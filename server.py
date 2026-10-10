@@ -349,8 +349,7 @@ class Handler(BaseHTTPRequestHandler):
         extra_img_src = getattr(self, "_csp_extra_img_src", None)
         self.send_header("Content-Security-Policy-Report-Only", self.csp_report_only_policy(extra_connect_src, extra_frame_src, extra_img_src))
         self.send_header("Report-To", self._CSP_REPORT_TO)
-        if hsts_header := hsts_header_value(self):
-            self.send_header("Strict-Transport-Security", hsts_header)
+        if hsts := hsts_header_value(self): self.send_header("Strict-Transport-Security", hsts)
         advertise_connection_close(self)  # tell the client when the socket dies
         super().end_headers()
 
