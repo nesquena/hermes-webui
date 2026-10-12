@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 from api.config import STATE_DIR, get_config, load_settings
 from api.helpers import request_declares_body
@@ -1375,7 +1376,7 @@ def _is_loopback(addr: str) -> bool:
         return False
 
 
-def _is_secure_transport(handler=None) -> bool:
+def _is_secure_transport(handler: Any = None) -> bool:
     """Return True only when the request arrived over an HTTPS transport.
 
     Direct TLS is identified from the wrapped socket. Reverse-proxy TLS
@@ -1395,8 +1396,14 @@ def _is_secure_transport(handler=None) -> bool:
     trust_fwd = os.getenv("HERMES_WEBUI_TRUST_FORWARDED_PROTO", "").strip().lower()
     if trust_fwd in ("1", "true", "yes", "on"):
         headers = getattr(handler, "headers", None)
-        forwarded_proto = headers.get("X-Forwarded-Proto", "") if headers is not None else ""
-        return forwarded_proto.strip().lower() == "https"
+        get_all = getattr(headers, "get_all", None)
+        if callable(get_all):
+            values = get_all("X-Forwarded-Proto") or []
+        else:
+            single = headers.get("X-Forwarded-Proto") if headers is not None else None
+            values = [single] if single is not None else []
+        # Proxies must replace this field, not append to client-supplied values.
+        return len(values) == 1 and values[0].strip().lower() == "https"
 
     return False
 

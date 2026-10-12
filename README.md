@@ -288,7 +288,7 @@ If an AI assistant is helping with install, reinstall, bootstrap, provider setup
 - Signed HMAC HTTP-only cookie with 24h TTL
 - Minimal dark-themed login page at `/login`
 - Security headers on all responses (X-Content-Type-Options, X-Frame-Options, Referrer-Policy)
-- Optional HSTS (`HERMES_WEBUI_HSTS_MAX_AGE=86400`) for permanently HTTPS deployments; it is emitted only on actual HTTPS requests. To roll back, serve `HERMES_WEBUI_HSTS_MAX_AGE=0` over HTTPS before switching the hostname back to HTTP. HSTS applies across all ports on the hostname; Firefox does not exempt `localhost`. `includeSubDomains` and `preload` are intentionally not enabled.
+- Optional HSTS (`HERMES_WEBUI_HSTS_MAX_AGE=86400`) for permanently HTTPS deployments; configure it in the operator/launcher environment, not a profile `.env`. Start a fresh server process when deploying this protection. It is emitted only on direct TLS or when `HERMES_WEBUI_TRUST_FORWARDED_PROTO=1` explicitly trusts a proxy that replaces `X-Forwarded-Proto` with exactly one `https` field; duplicate fields and comma lists are rejected. To roll back, serve `HERMES_WEBUI_HSTS_MAX_AGE=0` over HTTPS before switching the hostname back to HTTP. HSTS applies across all ports on the hostname; Firefox does not exempt `localhost`. `includeSubDomains` and `preload` are intentionally not enabled.
 - 20MB POST body size limit
 - CDN resources pinned with SRI integrity hashes
 
