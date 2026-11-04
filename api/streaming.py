@@ -20041,7 +20041,16 @@ def cancel_stream(
             held_lock.release()
         for _agent in deferred_interrupts:
             try:
-                _agent.interrupt(reason or "Cancelled by user")
+                # Local patch (2026-11-16, review repair 2026-12-05): HARD
+                # interrupt on the deferred apply path too — same parity as
+                # the direct path in _cancel_stream_impl (gateway /stop
+                # semantics). The adapter is WebUI-owned (api.stop_interrupt)
+                # so an older Agent installation without agent.interrupt_compat
+                # still receives the interrupt; this call site stays outside
+                # every held lock on purpose (see the cancel_stream docstring).
+                from api.stop_interrupt import request_hard_interrupt
+
+                request_hard_interrupt(_agent, reason or "Cancelled by user")
             except Exception:
                 logger.debug("Failed to interrupt agent for stream %s", stream_id, exc_info=True)
 
@@ -20219,7 +20228,23 @@ def _cancel_stream_impl(
         deferred_interrupts.append(agent)
     elif agent:
         try:
-            agent.interrupt(reason or "Cancelled by user")
+            # Local patch (2026-11-05, rebased 2026-11-16): a Stop press is an
+            # explicit stop, so send a HARD interrupt — the same producer the
+            # messaging gateway's /stop uses (gateway/run_agent_cache.
+            # _interrupt_running_turn: "a soft interrupt can't reach a truly
+            # hung executor thread"). Hard interrupts are also the only class
+            # compression honours while masking ordinary interrupts (agent/
+            # interrupt_control), which made WebUI Stop during compaction leave
+            # inference running. request_hard_interrupt keeps the legacy
+            # soft-ABI fallback internally. Imported from the WebUI-owned
+            # adapter (2026-12-05 review repair): the Agent installation's
+            # agent.interrupt_compat module may be absent on older hosts, and
+            # an ImportError raised inside this try would have swallowed the
+            # whole interrupt — the review's reproduction showed the Agent
+            # then received neither hard nor soft.
+            from api.stop_interrupt import request_hard_interrupt
+
+            request_hard_interrupt(agent, reason or "Cancelled by user")
         except Exception as e:
             # Log but don't block the cancel flow
             import logging
