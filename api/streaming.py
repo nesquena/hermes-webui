@@ -4390,6 +4390,21 @@ def _drain_webui_process_notifications(
     # single time so an invalid value logs at most one warning per drain.
     stale_completion_max_age = _stale_completion_max_age_seconds()
 
+    # Local patch (2026-11-05, review repair 2026-12-05): honour the OWNING
+    # profile's ``display.background_process_notifications: off`` (mirror of
+    # tui_gateway/session_notifications in hermes-agent). Evaluated per event
+    # against this drain's session — the gate resolves that session's profile,
+    # which is not necessarily the profile that launched the server (WebUI
+    # profile switches are per-browser). async delegations are unaffected.
+    try:
+        from api.background_process import (
+            _background_notifications_off as _bg_notifications_off_for_session,
+            emit_completion_card_for_dropped_wakeup as _emit_suppressed_completion_card,
+        )
+    except Exception:
+        _bg_notifications_off_for_session = None
+        _emit_suppressed_completion_card = None
+
     while True:
         try:
             evt = completion_queue.get_nowait()
@@ -4517,6 +4532,34 @@ def _drain_webui_process_notifications(
                 "session %s (age %.0fs > cap %.0fs)",
                 evt_sid, stale_age, stale_completion_max_age,
             )
+            _mark_process_completion_consumed(process_registry, evt_sid)
+            continue
+
+        _wake_off = False
+        if _bg_notifications_off_for_session is not None:
+            try:
+                _wake_off = _bg_notifications_off_for_session(session_id)
+            except Exception:
+                _wake_off = False
+        if _wake_off:
+            logger.info(
+                "Dropping background-process completion for session %s "
+                "(display.background_process_notifications: off)", evt_sid,
+            )
+            # ``off`` suppresses only the agent wake: if the B-drain never got
+            # to emit the SSE completion card for this event (we took it from
+            # the shared queue first), emit the display half here before
+            # consuming, so the result UI survives the suppression. The helper
+            # is idempotent against the B-drain's own card via the shared
+            # BG_TASK_COMPLETE_EVENTS_SEEN gate.
+            if _emit_suppressed_completion_card is not None:
+                try:
+                    _emit_suppressed_completion_card(session_id, evt)
+                except Exception:
+                    logger.debug(
+                        "suppressed-wakeup completion card emit failed for "
+                        "session %s", session_id, exc_info=True,
+                    )
             _mark_process_completion_consumed(process_registry, evt_sid)
             continue
 
