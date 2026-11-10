@@ -8336,6 +8336,106 @@ def _prefer_fuller_snapshots_for_sidebar(sessions: list[dict]) -> list[dict]:
     return out
 
 
+def _sidebar_surface_key(session: dict) -> str:
+    """Return the surface a sidebar row belongs to (webui, telegram, ...).
+
+    Compression continuations stay on the surface that produced them, so this is
+    the discriminator that keeps the collapse from touching a cross-surface
+    projection of one thread. ``/api/sessions`` intentionally lists a WebUI row
+    and its Telegram projection separately (only exact duplicate WebUI
+    projections are suppressed), so collapsing by lineage alone would drop the
+    external thread.
+    """
+    for field in ('source_tag', 'raw_source', 'session_source', 'source'):
+        value = str(session.get(field) or '').strip().lower()
+        if value:
+            return value
+    return ''
+
+
+def _collapse_superseded_compression_segments_for_sidebar(sessions: list[dict]) -> list[dict]:
+    """Keep one sidebar row per compression lineage.
+
+    A conversation that compresses twice leaves two messageful continuation rows
+    in the same lineage. Compaction rewrites the head of the transcript instead of
+    appending to it, so the older segment is NOT a prefix of the newer one, yet
+    both rows derive the same title from the same opening prompt. Left alone the
+    sidebar paints one headline twice, with a different transcript behind each
+    row (user-visible "conversation appearing twice").
+
+    The newest messageful row is the tip the user continues, so every older
+    messageful row in that lineage is flagged ``_superseded_compression_segment``.
+    The caller decides what to do with the flag — the /api/sessions sidebar
+    builder drops flagged rows (see ``api.routes._collapse_compression_lineage_rows``)
+    while /api/sessions/search, which shares ``all_sessions()``, keeps them so text
+    that survives only in a superseded segment stays findable. Nothing is deleted:
+    the rows stay in the index and remain openable by session id.
+
+    Deliberately conservative — a lineage is left completely untouched when
+    ``_prefer_fuller_snapshots_for_sidebar`` re-exposed a fuller snapshot, or when
+    any row in it is streaming / holding a pending turn. Those are exactly the
+    cases where hiding a row could hide the only reachable copy of a message.
+
+    Set ``HERMES_WEBUI_COLLAPSE_LINEAGE=0`` to disable without a code revert.
+    """
+    import os as _os
+    if str(_os.environ.get("HERMES_WEBUI_COLLAPSE_LINEAGE", "1")).strip().lower() in (
+        "0", "false", "no", "off",
+    ):
+        return sessions
+
+    sessions_by_id = {
+        str(session.get('session_id')): session
+        for session in sessions
+        if session.get('session_id')
+    }
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for session in sessions:
+        sid = str(session.get('session_id') or '')
+        source = session.get('source_tag') or session.get('source')
+        if source == 'cron' or sid.startswith('cron_'):
+            continue
+        if session.get('archived'):
+            # Leave archived rows completely alone: the archived view is an
+            # explicit "show me everything" surface, and its counts are asserted
+            # by the sidebar tests.
+            continue
+        if str(session.get('session_source') or '').strip().lower() == 'fork':
+            # A /branch fork starts a new conversation, not a compression segment.
+            groups.setdefault((sid, _sidebar_surface_key(session)), []).append(session)
+            continue
+        # _sidebar_lineage_root_id walks the visible rows' parent links, so a
+        # lineage whose intermediate segments are hidden from the list keeps them
+        # in separate groups and is deliberately left alone (it is not a
+        # compression continuation the model layer recognises).
+        root = _sidebar_lineage_root_id(session, sessions_by_id)
+        groups.setdefault((root, _sidebar_surface_key(session)), []).append(session)
+
+    for group in groups.values():
+        if any(_has_live_sidebar_state(session) for session in group):
+            continue
+        if any(session.get('_show_pre_compression_snapshot') for session in group):
+            continue
+        messageful = [
+            session for session in group
+            if not session.get('pre_compression_snapshot')
+            and _sidebar_message_count(session) > 0
+        ]
+        if len(messageful) < 2:
+            continue
+        tip = max(
+            messageful,
+            key=lambda session: (
+                _session_sort_timestamp(session),
+                _sidebar_message_count(session),
+            ),
+        )
+        for session in messageful:
+            if session is not tip:
+                session['_superseded_compression_segment'] = True
+    return sessions
+
+
 def _strip_sidebar_internal_flags(sessions: list[dict]) -> None:
     for session in sessions:
         session.pop('_show_pre_compression_snapshot', None)
