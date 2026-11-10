@@ -3221,6 +3221,27 @@ def _prune_orphaned_webui_zero_message_sessions(rows, *, diag_stage=None):
     ]
 
 
+def _collapse_compression_lineage_rows(rows: list[dict]) -> list[dict]:
+    """Drop superseded compression-lineage segments from a sidebar row list.
+
+    A conversation that compacted twice leaves two messageful rows in the same
+    lineage. Both derive their title from the same opening prompt, and because
+    compaction rewrites the head of the transcript the older segment is NOT a
+    prefix of the newer one — so the sidebar painted the same headline twice
+    with a different transcript behind each row.
+
+    Deliberately sidebar-only: this is called by the /api/sessions builder, not
+    by ``all_sessions()``, because ``all_sessions()`` also backs
+    /api/sessions/search. Collapsing inside the model layer would make text that
+    survives only in a superseded segment unfindable. Here the rows merely leave
+    the list; they stay in the index and remain openable by session id.
+    """
+    if not rows:
+        return rows
+    flagged = _collapse_superseded_compression_segments_for_sidebar(rows)
+    return [row for row in flagged if not row.pop('_superseded_compression_segment', False)]
+
+
 def _build_session_list_cache_payload(
     active_profile: str | None,
     all_profiles: bool,
@@ -3624,6 +3645,12 @@ def _build_session_list_cache_payload(
         visible_scoped = [
             s for s in visible_scoped if _session_has_server_visible_messages(s)
         ]
+    # One row per compression lineage. See _collapse_compression_lineage_rows:
+    # the superseded segments leave this list but stay reachable by session id
+    # and stay matchable by /api/sessions/search.
+    diag_stage("collapse_compression_lineage")
+    visible_scoped = _collapse_compression_lineage_rows(visible_scoped)
+    archived_scoped = _collapse_compression_lineage_rows(archived_scoped)
     if exclude_hidden:
         archived_scoped = [s for s in archived_scoped if not s.get("default_hidden")]
         visible_scoped = [s for s in visible_scoped if not s.get("default_hidden")]
@@ -14557,6 +14584,7 @@ from api.models import (
     _persisted_session_meta_prefix,
     _is_empty_partial_activity_message,
     _hide_from_default_sidebar,
+    _collapse_superseded_compression_segments_for_sidebar,
     prune_session_from_index,
     agent_session_rows_existing,
     agent_session_rows_existing_strict,
