@@ -68,13 +68,20 @@ def state_db_session_origin(session) -> str:
             return ""
     except Exception:
         return ""
+    # A malformed sidecar can carry a non-string profile (an int, a list, a
+    # dict). The profile resolver rejects those, and this read must never be
+    # the reason a request 500s: an unresolvable owner means an UNKNOWN
+    # origin, which stays writable.
+    profile = session.get("profile")
+    if not isinstance(profile, str):
+        profile = None
     try:
         from api.agent_sessions import read_session_source
         from api.profiles import get_hermes_home_for_profile
     except Exception:
         return ""
     try:
-        db_path = Path(get_hermes_home_for_profile(session.get("profile"))) / "state.db"
+        db_path = Path(get_hermes_home_for_profile(profile)) / "state.db"
         return read_session_source(db_path, sid)
     except Exception:
         return ""
@@ -104,7 +111,16 @@ def config_for_session(session):
     """
     from api.config import get_config_for_profile_home
     from api.profiles import get_hermes_home_for_profile
-    home = get_hermes_home_for_profile(session.get("profile"))
+    # A malformed sidecar can carry a non-string profile (an int, a list, a
+    # dict). The profile resolver rejects those, and this resolver must never
+    # be the reason a request 500s: an unresolvable owner means the ambient
+    # config, exactly as a session with no profile resolves.
+    profile = session.get("profile")
+    if not isinstance(profile, str):
+        profile = None
+    home = get_hermes_home_for_profile(profile)
+    if not home:
+        return {}
     is_root = Path(home).resolve() == Path(get_hermes_home_for_profile("default")).resolve()
     return get_config_for_profile_home(home, isolate_config_override=is_root)
 

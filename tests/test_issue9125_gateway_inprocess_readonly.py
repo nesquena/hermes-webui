@@ -158,6 +158,20 @@ def test_unknown_origin_fork_stays_writable(profile_home, monkeypatch):
     assert not result.get("chat_read_only_reason")
 
 
+@pytest.mark.parametrize("bad_profile", [123, ["default"], {"name": "default"}, True])
+def test_malformed_profile_never_raises(profile_home, monkeypatch, bad_profile):
+    # A malformed sidecar can carry a non-string profile. Reading the owning
+    # row must not be the reason a request 500s, and a malformed owner must
+    # resolve exactly like an absent one (the root profile), never differently.
+    _set_origin(profile_home, "sid-malformed", WEBUI_ORIGIN)
+    monkeypatch.setenv("HERMES_WEBUI_CHAT_BACKEND", "gateway")
+
+    with_bad = _project("sid-malformed", profile=bad_profile)
+    without = _project("sid-malformed", profile=None)
+
+    assert with_bad.get("chat_read_only_reason") == without.get("chat_read_only_reason")
+
+
 # --------------------------------------------------------------------------
 # The write path refuses before the Agent's own 409.
 # --------------------------------------------------------------------------
