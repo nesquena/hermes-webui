@@ -3461,8 +3461,19 @@ async function bulkUpdateKanban(){
   const ids = _kanbanSelectedTaskIds();
   const status = $('kanbanBulkStatus') ? $('kanbanBulkStatus').value : '';
   if (!ids.length || !status) return;
+  // Bulk uses the same note policy as the detail view and drag-drop: ask once,
+  // send the same reason for every card, and send nothing when cancelled.
+  let reason = '';
+  if (_kanbanTransitionNeedsNote(status)) {
+    const note = await _kanbanNotePrompt({status: String(status).trim().toLowerCase(), bulk: ids.length});
+    if (note === null) return;
+    const raw = typeof note === 'string' ? note : '';
+    reason = raw.trim() ? raw : '';
+  }
+  const payload = {ids, status};
+  if (reason) payload.reason = reason;
   try {
-    const res = await api('/api/kanban/tasks/bulk' + _kanbanBoardQuery(), {method: 'POST', body: JSON.stringify({ids, status})});
+    const res = await api('/api/kanban/tasks/bulk' + _kanbanBoardQuery(), {method: 'POST', body: JSON.stringify(payload)});
     // The endpoint answers 200 with a per-card result; a refused card must not read as success.
     const refused = (res && Array.isArray(res.results)) ? res.results.filter(r => r && r.ok === false) : [];
     if (refused.length) showToast(t('kanban_bulk_refused', refused.length, ids.length, refused[0].error || ''), 'error');
@@ -3472,8 +3483,12 @@ async function bulkUpdateKanban(){
 }
 
 async function blockKanbanTask(taskId){
+  // The note is context for whoever reads the card next; it is not a wake
+  // timer. Cancelling the prompt must not touch the server at all.
+  const note = await _kanbanNotePrompt({status: 'blocked'});
+  if (note === null) return;
   try {
-    await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + '/block' + _kanbanBoardQuery(), {method: 'POST', body: JSON.stringify({reason: 'blocked from WebUI'})});
+    await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + '/block' + _kanbanBoardQuery(), {method: 'POST', body: JSON.stringify(_kanbanReasonOnlyBody(note))});
     await loadKanbanTask(taskId);
     await loadKanban(true);
   } catch(e) { showToast(t('kanban_unavailable') + ': ' + (e.message || e), 'error'); }
@@ -4161,13 +4176,102 @@ async function submitKanbanTaskModal(){
   }
 }
 
+// ── Kanban transition affordances (#8282) ──────────────────────────────
+// Every status move is routed by the bridge through the Agent's own verb, and
+// each verb owns its guard: schedule_task() takes todo/ready/running/blocked,
+// request_review() takes ready/running, complete_task() takes
+// running/ready/blocked/review, block_task() takes ready/running and
+// unblock_task() takes blocked/scheduled. Those guards remain authoritative
+// (disabling a button must never replace server validation) — this table only
+// stops the detail view from advertising a move the server is known to refuse.
+// triage / todo / ready and archived carry no source guard in the bridge:
+// the first three go through _set_status_direct() and archived through
+// archive_task().
+// Transitions that carry context into the card's history. The note is context
+// for the next reader (and lands in the run/event summary) — it is explicitly
+// NOT a wake timer: nothing here schedules, resumes or unparks a run.
+const KANBAN_NOTE_STATUSES = ['scheduled', 'blocked'];
+
+function _kanbanTransitionNeedsNote(status){
+  return KANBAN_NOTE_STATUSES.includes(String(status || '').trim().toLowerCase());
+}
+
+// A note the user actually typed, or nothing at all: an omitted reason must
+// stay absent rather than being replaced by a UI-authored placeholder that
+// would then masquerade as the worker's own summary. The typed text is sent
+// verbatim — only an all-whitespace note counts as "omitted".
+function _kanbanTransitionBody(status, note){
+  const body = {status};
+  const raw = typeof note === 'string' ? note : '';
+  if (raw.trim()) body.reason = raw;
+  return body;
+}
+
+function _kanbanReasonOnlyBody(note){
+  const raw = typeof note === 'string' ? note : '';
+  return raw.trim() ? {reason: raw} : {};
+}
+
+// Collect the optional transition note. Resolves with the typed string (which
+// may be empty) or null when the user cancels — a null result means the caller
+// must send no request at all.
+function _kanbanNotePrompt(opts){
+  const cfg = opts || {};
+  const status = String(cfg.status || '').trim().toLowerCase();
+  const targetLabel = _kanbanColumnLabel(status);
+  const title = cfg.title || String(t('kanban_note_title')).replace('{0}', targetLabel);
+  const hint = cfg.hint || t('kanban_note_hint');
+  return new Promise(resolve => {
+    if (typeof document === 'undefined' || !document.body) { resolve(''); return; }
+    const overlay = document.createElement('div');
+    overlay.className = 'kanban-note-overlay';
+    overlay.innerHTML = `<div class="kanban-note-card" role="dialog" aria-modal="true" aria-labelledby="kanbanNoteTitle" aria-describedby="kanbanNoteHint">
+        <div class="kanban-note-title" id="kanbanNoteTitle">${esc(title)}</div>
+        <div class="kanban-note-hint" id="kanbanNoteHint">${esc(hint)}</div>
+        <textarea id="kanbanNoteInput" class="kanban-note-input" rows="3" aria-describedby="kanbanNoteHint"></textarea>
+        <div class="kanban-note-actions">
+          <button type="button" class="btn secondary kanban-note-cancel">${esc(t('cancel'))}</button>
+          <button type="button" class="btn primary kanban-note-submit">${esc(t('kanban_note_submit'))}</button>
+        </div>
+      </div>`;
+    let settled = false;
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener('keydown', onKey, true);
+      if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+      resolve(value);
+    };
+    const onKey = event => {
+      if (event.key === 'Escape') { event.preventDefault(); finish(null); }
+    };
+    const input = overlay.querySelector('#kanbanNoteInput');
+    overlay.querySelector('.kanban-note-cancel').addEventListener('click', () => finish(null));
+    overlay.querySelector('.kanban-note-submit').addEventListener('click', () => finish(input ? input.value : ''));
+    document.addEventListener('keydown', onKey, true);
+    document.body.appendChild(overlay);
+    if (input) { try { input.focus(); } catch(_) {} }
+  });
+}
+
 async function updateKanbanTask(taskId, patch, opts){
   if (!taskId || !patch) return;
+  const o = opts || {};
+  const requested = String(patch.status || '').trim().toLowerCase();
+  let body = patch;
+  // Detail button, drag-drop and the quick card actions all funnel here, so
+  // the note policy is identical across entry points. A card carrying an
+  // explicit reason in the patch was already collected upstream.
+  if (requested && _kanbanTransitionNeedsNote(requested) && o.skipNote !== true && !Object.prototype.hasOwnProperty.call(patch, 'reason')) {
+    const note = await _kanbanNotePrompt({status: requested});
+    if (note === null) return;
+    body = Object.assign({}, patch, _kanbanTransitionBody(requested, note));
+  }
   try {
     const openDetail = !opts || opts.openDetail !== false;
     const updated = await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + _kanbanBoardQuery(), {
       method: 'PATCH',
-      body: JSON.stringify(patch),
+      body: JSON.stringify(body),
     });
     await loadKanban(true);
     if (openDetail) await loadKanbanTask((updated && updated.task && updated.task.id) || taskId);

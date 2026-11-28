@@ -825,6 +825,12 @@ def _bulk_tasks_payload(body: dict, *, board=None):
                     if review_assignee_in_patch:
                         patch_body["assignee"] = body.get("assignee")
                         assignee_in_patch = True
+                    # Transition context rides the same field a single PATCH
+                    # uses (schedule_task(reason=...) / block_task(reason=...)).
+                    # An omitted reason stays absent so bulk never invents a
+                    # summary the caller did not write.
+                    if body.get("reason"):
+                        patch_body["reason"] = body.get("reason")
                     _patch_task(conn, task_id, patch_body)
                 if body.get("assignee") is not None and not assignee_in_patch:
                     if not kb.assign_task(conn, task_id, body.get("assignee") or None):
