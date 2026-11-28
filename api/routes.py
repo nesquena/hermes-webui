@@ -33090,7 +33090,7 @@ def _handle_chat_sync(handler, body):
     try:
         AIAgent = require_ai_agent_class()
 
-        with CHAT_LOCK:
+        with CHAT_LOCK, api_config.managed_provider_read_scope(getattr(s, "profile", None)):
             from api.config import resolve_model_provider
 
             _model, _provider, _base_url = resolve_model_provider(

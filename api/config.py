@@ -27,6 +27,7 @@ import urllib.error
 import urllib.request
 import uuid
 import weakref
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -3344,7 +3345,7 @@ def _get_provider_base_url(provider_id):
     explicit = (prov_cfg.get("base_url") or "").strip().rstrip("/")
     if explicit:
         return explicit
-    model_cfg = cfg.get("model", {}) or {}
+    model_cfg = _provider_read_config().get("model", {}) or {}
     if isinstance(model_cfg, dict):
         model_provider = str(model_cfg.get("provider") or "").strip().lower()
         if model_provider == str(provider_id).strip().lower():
@@ -3354,8 +3355,75 @@ def _get_provider_base_url(provider_id):
     return None
 
 
+@contextmanager
+def managed_provider_read_scope(profile=None):
+    """A catalog/turn-only view. Settings and the shared config cache stay raw.
+
+    Read the profile file by identity: the global cache has already expanded
+    references against process env and cannot safely be the base for this merge.
+    Keep key_env lookups under the same binding as template expansion.
+    """
+    managed = _managed_scope_mapping().get("providers")
+    if not isinstance(managed, dict) or not managed:
+        yield
+        return
+
+    from api.profiles import get_hermes_home_for_profile, profile_env_binding
+    from hermes_cli.config import _deep_merge
+
+    home = get_hermes_home_for_profile(profile) if profile else _active_profile_home()
+    path = isolated_profile_config_path(home)
+    raw = _load_yaml_config_file_raw(path) if path is not None else {}
+    env = profile_env_binding(home)
+    previous_env = getattr(_thread_ctx, "env", {})
+    previous_block = getattr(_thread_ctx, "block_process_env_fallback", False)
+    previous_view = getattr(_thread_ctx, "provider_read_config", None)
+    previous_pins = getattr(_thread_ctx, "literal_key_destinations", None)
+    destinations: dict[str, set[str]] = {}
+    for record in managed.values():
+        if not isinstance(record, dict):
+            continue
+        key = record.get("api_key")
+        if isinstance(key, str) and key.strip() and not _has_env_ref(key):
+            # An operator-owned literal must not follow a profile-owned URL.
+            # Keep only destinations declared by the same administrator record.
+            urls = destinations.setdefault(key.strip(), set())
+            for field in _RAW_PROVIDER_URL_FIELDS:
+                url = record.get(field)
+                if isinstance(url, str) and url.strip() and not _has_env_ref(url):
+                    urls.add(url.strip().rstrip("/"))
+    try:
+        _thread_ctx.literal_key_destinations = destinations
+        _thread_ctx.env = env
+        _thread_ctx.block_process_env_fallback = True
+        view = _expand_env_vars(_deep_merge(raw, {"providers": managed}))
+        assert isinstance(view, dict)  # a mapping merged and expanded as a mapping
+        _apply_config_defaults(view)
+        _thread_ctx.provider_read_config = view
+        yield
+    finally:
+        _thread_ctx.literal_key_destinations = previous_pins
+        _thread_ctx.provider_read_config = previous_view
+        _thread_ctx.env = previous_env
+        _thread_ctx.block_process_env_fallback = previous_block
+
+
+def _managed_key_allows_destination(key, base_url):
+    pins = getattr(_thread_ctx, "literal_key_destinations", None)
+    if pins is None:
+        return True
+    if _has_env_ref(key) or _has_env_ref(base_url):
+        return False  # a reference absent from this profile cannot authorize a send
+    return not isinstance(key, str) or key not in pins or str(base_url or "").rstrip("/") in pins[key]
+
+
+def _provider_read_config(*, refresh=False):
+    view = getattr(_thread_ctx, "provider_read_config", None)
+    return view if view is not None else (get_config() if refresh else cfg)
+
+
 def _get_providers_cfg() -> dict:
-    providers_cfg = cfg.get("providers")
+    providers_cfg = _provider_read_config().get("providers")
     return providers_cfg if isinstance(providers_cfg, dict) else {}
 
 
@@ -3550,6 +3618,7 @@ def resolve_model_provider(model_id: str, *, explicitly_picked: bool = False) ->
     legacy redundant-prefix strip so it keeps routing when cold. Warm provenance
     (endpoint-advertised ids) always takes precedence over this flag.
     """
+    cfg = _provider_read_config()
     config_provider = None
     config_base_url = None
     model_cfg = cfg.get("model", {})
@@ -4213,6 +4282,12 @@ def raise_for_custom_provider_route(bundle: dict) -> dict:
     at the constructor.
     """
     verdict = custom_provider_route_error(bundle)
+    if verdict is None and not _managed_key_allows_destination(bundle.get("api_key"), bundle.get("base_url")):
+        raise CustomProviderRouteError(
+            "The managed credential has no matching administrator-configured endpoint.",
+            reason=CUSTOM_ROUTE_NO_CREDENTIAL, provider=bundle.get("provider"),
+            hint="Pin the provider endpoint alongside its literal key, or use a profile-scoped key_env.",
+        )
     if verdict is None:
         return bundle
     raise CustomProviderRouteError(
@@ -4484,6 +4559,24 @@ def _provider_identity_sources(config: object) -> tuple:
     return (_with_managed_scope(raw), _with_managed_scope(get_config_snapshot()))
 
 
+def _managed_scope_mapping() -> dict:
+    try:
+        from hermes_cli.managed_scope import load_managed_config
+        try:
+            # Handle parser errors here: a YAML exception can echo credential lines.
+            data = load_managed_config(strict=True)
+        except TypeError as exc:
+            if "unexpected keyword argument 'strict'" not in str(exc):
+                raise
+            data = load_managed_config()  # older Agent reader
+        return data if isinstance(data, dict) else {}
+    except ImportError:
+        return {}
+    except Exception:
+        logger.debug("managed configuration unreadable; using profile configuration")
+        return {}
+
+
 def _with_managed_scope(view: object) -> object:
     """``view`` with the Agent's managed-scope config.yaml merged on top (Codex r5).
 
@@ -4498,11 +4591,10 @@ def _with_managed_scope(view: object) -> object:
     """
     try:
         from hermes_cli.config import _deep_merge
-        from hermes_cli.managed_scope import load_managed_config
     except ImportError:
         return view
     try:
-        managed = load_managed_config() if isinstance(view, dict) else None
+        managed = _managed_scope_mapping() if isinstance(view, dict) else None
         return _deep_merge(copy.deepcopy(view), managed) if isinstance(managed, dict) and managed else view
     except Exception:
         # The Agent fails open the same way (``apply_managed_overlay``).
@@ -4971,7 +5063,7 @@ def resolve_custom_provider_connection(
 
     # Read the live config snapshot to avoid stale module-level cache edge
     # cases after profile switches or runtime config edits.
-    record, _source, is_exact, _status = _select_custom_provider_record(pid, slug, get_config())
+    record, _source, is_exact, _status = _select_custom_provider_record(pid, slug, _provider_read_config(refresh=True))
     if record is None:
         # Nothing owns this slug. Returning ``(None, None)`` is the whole point:
         # an unknown named route must not inherit an unrelated row's endpoint or
@@ -5311,7 +5403,7 @@ def resolve_custom_provider_bundle(
             "owned": {},
         }
 
-    record, source, is_exact, status = _select_custom_provider_record(pid, slug, get_config())
+    record, source, is_exact, status = _select_custom_provider_record(pid, slug, _provider_read_config(refresh=True))
     if record is None:
         return _unowned_custom_provider_bundle(pid, slug, status)
 
@@ -8643,8 +8735,10 @@ def _configured_model_badges_from_static_catalog(
     return badges
 
 
+@managed_provider_read_scope()
 def _minimal_static_models_catalog() -> dict:
     """Return the emergency one-model fallback for /api/models."""
+    cfg = _provider_read_config()
     try:
         active_provider = None
         cfg_base_url = ""
@@ -8707,8 +8801,10 @@ def _minimal_static_models_catalog() -> dict:
         })
 
 
+@managed_provider_read_scope()
 def _static_models_catalog_without_live_probes() -> dict:
     """Return a network-free /api/models catalog from local config/auth only."""
+    cfg = _provider_read_config()
     try:
         from api.providers import _provider_has_key
 
@@ -9670,13 +9766,28 @@ def _models_cache_source_fingerprint() -> dict:
     edits (which can change anything) and does not churn on a timer.
     """
     home = _active_profile_home()
-    return {
+    sources: dict = {
         "config_yaml": _models_cache_file_fingerprint(_get_config_path()),
         "auth_json": _auth_store_semantic_fingerprint(_get_auth_store_path()),
         "env": _models_cache_env_fingerprint(home / ".env"),
         "plugins": _models_cache_plugin_fingerprint(home),
         "catalog": _models_cache_catalog_fingerprint(),
     }
+    try:
+        from hermes_cli.managed_scope import get_managed_dir
+        directory = get_managed_dir()
+        if directory is not None:
+            path = directory / "config.yaml"
+            stat = path.stat()
+            profile_path = isolated_profile_config_path(home) or home / "config.yaml"
+            sources["config_yaml"] = _models_cache_file_fingerprint(profile_path)
+            # No values: catches in-place edits, chmod and atomic replacement.
+            sources["managed_config"] = [
+                str(path), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino,
+            ]
+    except (ImportError, OSError):
+        pass  # no managed input: keep existing installations' cache identity
+    return sources
 
 
 def _delete_models_cache_on_disk() -> None:
@@ -11090,7 +11201,9 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
             raise value
         return copy.deepcopy(value)
 
+    @managed_provider_read_scope()
     def _build_available_models_uncached() -> dict:
+        cfg = _provider_read_config()
         active_provider = None
         default_model = get_effective_default_model(cfg)
         groups = []
@@ -11681,6 +11794,8 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                 endpoint_url = _models_endpoint_for_base_url(base)
                 headers = {}
                 key = str(api_key or "").strip()
+                if not _managed_key_allows_destination(key, base):
+                    return [], _custom_endpoint_error(provider)
                 if key:
                     headers["Authorization"] = f"Bearer {key}"
 
@@ -12443,7 +12558,7 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                         lm_cfg = _get_provider_cfg("lmstudio")
                         lm_base_url = _get_provider_base_url("lmstudio") or ""
                         lm_api_key = str(lm_cfg.get("api_key") or "").strip()
-                        if lm_base_url:
+                        if lm_base_url and _managed_key_allows_destination(lm_api_key, lm_base_url):
                             headers = {"User-Agent": "OpenAI/Python 1.0"}
                             if lm_api_key:
                                 headers["Authorization"] = f"Bearer {lm_api_key}"

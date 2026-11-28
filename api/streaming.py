@@ -50,6 +50,7 @@ from api.config import (
     resolve_model_alias_runtime,
     merge_model_alias_runtime_bundle,
     resolve_custom_provider_connection,
+    managed_provider_read_scope,
     apply_custom_provider_connection_authority,
     merge_custom_provider_runtime_bundle,
     CustomProviderRouteError,
@@ -16244,7 +16245,7 @@ def _run_agent_streaming(
             _session_requested_provider = None
             with profiles_api.profile_scope_for_detached_worker(
                 _resolved_profile_name, "model + credential resolution", logger_override=logger
-            ):
+            ), managed_provider_read_scope(_resolved_profile_name):
                 warm_models_catalog_provenance_if_cold()
                 _alias_route = resolve_model_alias_runtime(provider_context, expected_model=model)
                 if _alias_route is not None:

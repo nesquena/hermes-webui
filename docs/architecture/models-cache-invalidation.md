@@ -24,7 +24,7 @@ which the #7556 review flagged as an undocumented runtime contract.
   `_sync_models_cache_provenance()` must run at every site that publishes or
   invalidates the snapshot, so the tuple can never tear.
 
-## The five source axes
+## The source axes
 
 `_models_cache_source_fingerprint()` is the single chokepoint. A cache is served
 only when every axis matches the value recorded in the cache — the disk reader
@@ -34,6 +34,7 @@ the fingerprint captured at publish time.
 | Axis | Identity | Why it is fingerprinted this way |
 | --- | --- | --- |
 | `config_yaml` | stat identity: `mtime_ns` + size (`_models_cache_file_fingerprint`) | The file is rewritten only on deliberate user edits, and any edit can change the provider/model set, so the cheap conservative identity wins. |
+| `managed_config` (when present) | Managed file path, mtime/ctime in nanoseconds, size and inode; no file contents | The catalog also reads administrator-pinned provider leaves. Edits, creation and removal must invalidate the catalog even when the profile file is untouched. With no managed file, the legacy fingerprint is unchanged. |
 | `auth_json` | content hash with a volatile-key deny-list (`_auth_store_semantic_fingerprint`, `_AUTH_FINGERPRINT_VOLATILE_KEYS`) | The credential store is rewritten roughly every 14 minutes by credential-pool / OAuth refresh; none of those rotating fields feed `detected_providers` or the returned catalog, and stat identity made the 24h cache churn on every refresh (RCA `t_d127953d` / `t_16551f61`). |
 | `env` | `[key, HMAC-SHA256(signing key, value)]` per non-empty `.env` entry, parsed by `providers._load_env_file` (`_models_cache_env_fingerprint`); plaintext values are never recorded | Env keys decide `detected_providers` and values such as `LM_BASE_URL` decide which endpoint is probed, so both key and value changes invalidate. |
 | `plugins` | `[relpath, mtime_ns, size]` of every non-bytecode file of each model-provider plugin, discovered like `providers._scan_home_layer`, flat manifests parsed with PyYAML like the agent (`_models_cache_plugin_fingerprint`) | The loader execs plugin code that builds `fallback_models`, so any file edit must invalidate, even without a `version` bump. |
@@ -41,6 +42,12 @@ the fingerprint captured at publish time.
 
 The over-budget stale fallback (`_load_stale_models_cache_from_disk`) tolerates a stale
 `_webui_version` but never a source-fingerprint mismatch: such a snapshot is a wrong catalog.
+
+The managed `providers` overlay is request-owned. Catalog and chat expand references
+and resolve `key_env` using the consuming profile; they do not write the overlay
+back through Settings. A literal administrator key is usable server-side across
+profiles only with an endpoint pinned in the same managed record. Use `key_env`
+when profiles supply their own endpoint or credential.
 
 ## Codex catalog and routing
 
