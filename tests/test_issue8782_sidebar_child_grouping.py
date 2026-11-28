@@ -246,6 +246,7 @@ for (const fn of ['_isSessionLocallyStreaming','_hasPendingUserMessageSignal','_
   '_collapseSessionLineageForSidebar','_attachChildSessionsToSidebarRows','_sessionAttentionState',
   '_sidebarRowHasVisibleMessages','_isDelegatedSubagentRow','_sidebarProjectResolver','_sidebarRowsById','_sidebarHasUnprojectedRows',
   '_isDelegatedSubagentChild','_sidebarSameProfileForLineage','_sidebarDisplayBucketIsCli',
+  '_sidebarProfileGroupKey',
   '_partitionSidebarSessionRows','_scopedSidebarReferenceRows','_renderSidebarRowsFromRawSessions']) {
   eval.call(global, extractFunc(fn));
 }
@@ -271,54 +272,77 @@ def test_the_client_fallback_profile_key_matches_the_servers_group_key():
     into ONE group. A parent tagged '' and a child tagged 'default' are the same
     profile for the server, so the client must resolve the child against that
     parent too — otherwise the client and the server disagree about the child's
-    bucket."""
+    bucket.
+
+    The disagreement is only observable when the bare-id fallback cannot paper
+    over it: another profile must hold a same-id parent, so the bare-id map
+    resolves THAT row instead of the child's own profile's parent. The server
+    resolves the child's parent inside the child's profile group, so the
+    child's bucket is the ROOT parent's (CLI); the client resolved the other
+    profile's (WebUI) parent and kept the child's own WebUI bucket."""
     out = _run("""
 global._activeProject = NO_PROJECT_FILTER;
-// The parent has no profile (None/''); the child says 'default'. The server
-// treats both as the root group, so the child must find its parent.
-const parent = { session_id:'p1', title:'Parent', profile:'', session_source:'cli',
-  raw_source:'cli', source_tag:'cli', is_cli_session:true, message_count:5,
-  last_message_at:100, updated_at:100 };
-const child = { session_id:'c1', title:'Child', profile:'default', parent_session_id:'p1',
+const base = { message_count:5, last_message_at:100, updated_at:100 };
+// The root profile's parent: no profile tag at all. The child says 'default'.
+// The server folds both onto the root group, so the child follows THIS parent.
+const rootParent = Object.assign({}, base, {session_id:'p1', profile:'', session_source:'cli',
+  raw_source:'cli', source_tag:'cli', is_cli_session:true});
+const child = {session_id:'c1', profile:'default', parent_session_id:'p1',
   relationship_type:'child_session', raw_source:'subagent', source_tag:'subagent',
   session_source:'other', is_cli_session:false, read_only:true, message_count:3,
-  last_message_at:101, updated_at:101 };
-const rows = _sidebarRowsById([[parent, child]]);
+  last_message_at:101, updated_at:101};
+// Another profile holds a same-id parent, inserted FIRST so the bare-id map
+// resolves it. It is a WebUI parent, so following it would keep the child in
+// the WebUI group — the disagreement the server does not have.
+const foreignParent = Object.assign({}, base, {session_id:'p1', profile:'alpha',
+  session_source:'webui', raw_source:'webui', source_tag:'webui', is_cli_session:false});
+const rows = _sidebarRowsById([[foreignParent, rootParent, child]]);
 const memo = new Map();
 console.log(JSON.stringify({
   cli: _sidebarDisplayBucketIsCli(child, rows, memo),
-  parentCli: _sidebarDisplayBucketIsCli(parent, rows, memo),
+  parentCli: _sidebarDisplayBucketIsCli(rootParent, rows, memo),
+  foreignCli: _sidebarDisplayBucketIsCli(foreignParent, rows, memo),
 }));
 """)
-    # The child follows its CLI parent, exactly as the server's group key sees it.
+    # The root group's parent is a CLI row; the other profile's same-id parent
+    # is a WebUI row. The child belongs to the root group, so it follows the
+    # CLI parent.
     assert out["parentCli"] is True, out
+    assert out["foreignCli"] is False, out
     assert out["cli"] is True, (
         f"the client must resolve a '' parent for a 'default' child: {out}")
+
 
 
 def test_the_client_nests_a_child_under_its_own_profiles_same_id_parent():
     """#8782 (3): the client attached a child to its parent by BARE session id.
     With All profiles on, two profiles can hold the same ids, so beta's child
     attached under alpha's same-id parent (the reverse also holds). The lookup
-    must be scoped to the child's own profile group."""
+    must be scoped to the child's own profile group.
+
+    Both parents sit in the CLI group, so both tabs list them: the child's own
+    parent must be the one it renders under."""
     out = _run("""
 global._activeProject = NO_PROJECT_FILTER;
 const base = { message_count:5, last_message_at:100, updated_at:100 };
 // alpha: a CLI parent 'shared_p' with a delegated child 'shared_c'.
-// beta:  a WebUI parent 'shared_p' with a delegated child 'shared_c'.
+// beta:  a CLI parent 'shared_p' with a delegated child 'shared_c'.
+// Both parents are CLI, so both land in the CLI tab together and the bare-id
+// lookup can hand a child the other profile's parent.
 const aP = Object.assign({}, base, {session_id:'shared_p', profile:'alpha', session_source:'cli',
   raw_source:'cli', source_tag:'cli', is_cli_session:true});
-const bP = Object.assign({}, base, {session_id:'shared_p', profile:'beta', session_source:'webui',
-  raw_source:'webui', source_tag:'webui', is_cli_session:false});
+const bP = Object.assign({}, base, {session_id:'shared_p', profile:'beta', session_source:'cli',
+  raw_source:'cli', source_tag:'cli', is_cli_session:true});
 const child = {session_id:'shared_c', parent_session_id:'shared_p', relationship_type:'child_session',
   raw_source:'subagent', source_tag:'subagent', session_source:'other', is_cli_session:false,
   read_only:true, message_count:3, last_message_at:101, updated_at:101};
 const aC = Object.assign({}, child, {profile:'alpha'});
 const bC = Object.assign({}, child, {profile:'beta'});
 global._allSessions = [aP, aC, bP, bC];
+global._sessionSourceFilter = 'cli';
 const part = _partitionSidebarSessionRows([aP, aC, bP, bC], null);
 const out = _renderSidebarRowsFromRawSessions(part.sessionsRaw,
-  [...part.webuiReferenceRaw, ..._scopedSidebarReferenceRows(false, part.projectIdFor)]);
+  [...part.cliReferenceRaw, ..._scopedSidebarReferenceRows(true, part.projectIdFor)]);
 const key = r => (r.profile||'default')+':'+r.session_id;
 const rendered = {};
 for (const row of out) {
@@ -326,7 +350,6 @@ for (const row of out) {
   for (const c of (row._child_sessions||[])) rendered[key(c)] = key(row);
 }
 console.log(JSON.stringify({rendered,
-  webuiRaw: part.webuiSessionsRaw.map(key).sort(),
   cliRaw: part.cliSessionsRaw.map(key).sort()}));
 """)
     assert out["rendered"].get("alpha:shared_c") == "alpha:shared_p", out

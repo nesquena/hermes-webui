@@ -10342,7 +10342,9 @@ function _sidebarProjectResolver(rowsById){
   // _sidebarDisplayBucketIsCli: with All profiles on, a bare id can name another profile's same-id
   // parent and hand its project to this child. When the row's own profile has no such id, fall back to
   // the bare id as before, so a legacy row tagged 'default' under a renamed root still finds its parent.
-  const scopedKey=(owner,id)=>String((owner&&(owner.profile||owner.profile_name))||'').trim()+'\u0000'+String(id||'');
+  // #8782 (2): the profile part is the SERVER's profile group (routes._sidebar_profile_group_key),
+  // so a parent tagged '' and a child tagged 'default' are one profile here as they are there.
+  const scopedKey=(owner,id)=>_sidebarProfileGroupKey(owner)+'\u0000'+String(id||'');
   const byProfileId=rowsById&&rowsById.byProfileId instanceof Map?rowsById.byProfileId:null;
   // Resolve the parent like the attach step does: a child of a compressed parent names its
   // pre-compression segment, which the payload carries only as the tip's _lineage_root_id.
@@ -10385,6 +10387,33 @@ function _sidebarProjectResolver(rowsById){
   };
 }
 
+// A row's profile group: the canonical key the server uses for sidebar lineage
+// scoping (routes._sidebar_profile_group_key). None/'' and 'default' are the
+// root profile, and so is the root under its renamed name (the active profile
+// when it is the root, or a roster entry flagged is_default) — the server
+// folds those aliases onto one group.
+//
+// #8782 (2): the browser's fallback lookups used the RAW `profile ||
+// profile_name` string, so a parent tagged '' and a child tagged 'default' —
+// one profile for the server — were two different keys for the browser. The
+// browser then resolved another profile's same-id parent (or no parent at
+// all) and disagreed with the server about the child's group. Every
+// profile-scoped lookup uses this key.
+//
+// The server publishes the same value as `sidebar_profile_group`; prefer it
+// when it is present, so a renamed root stays folded even before the roster
+// has loaded.
+function _sidebarProfileGroupKey(s){
+  const published=s&&typeof s.sidebar_profile_group==='string'?s.sidebar_profile_group.trim():'';
+  if(published) return published;
+  const profile=String((s&&(s.profile||s.profile_name))||'').trim();
+  if(!profile||profile==='default') return 'default';
+  const roster=(typeof _profilesCache!=='undefined'&&_profilesCache&&Array.isArray(_profilesCache.profiles))?_profilesCache.profiles:[];
+  if(typeof S!=='undefined'&&S&&S.activeProfileIsDefault&&profile===String(S.activeProfile||'').trim()) return 'default';
+  if(roster.some(p=>p&&p.is_default&&p.name===profile)) return 'default';
+  return profile;
+}
+
 function _sidebarRowsById(rows){
   const byId=new Map();
   // #8245: the All-profiles view can hold two profiles' rows with the same
@@ -10398,7 +10427,10 @@ function _sidebarRowsById(rows){
     for(const s of list){
       if(!s||!s.session_id) continue;
       if(!byId.has(s.session_id)) byId.set(s.session_id,s);
-      const scoped=String(s.profile||s.profile_name||'').trim()+'\u0000'+s.session_id;
+      // #8782 (2): the profile-scoped key is the SERVER's profile group, not
+      // the raw profile string, so a row tagged '' and a row tagged 'default'
+      // are one profile here as they are on the server.
+      const scoped=_sidebarProfileGroupKey(s)+'\u0000'+s.session_id;
       if(!byProfileId.has(scoped)) byProfileId.set(scoped,s);
     }
   }
@@ -10430,10 +10462,12 @@ function _isDelegatedSubagentChild(s){
 // the All-profiles view merges several homes into one lookup map. Treat a row
 // whose profile differs as absent rather than following the edge — inheriting
 // another profile's bucket misclassifies the row (#8245 re-gate, 2026-10-19).
+// #8782 (2): the comparison is on the SERVER's profile group, so the root
+// aliases ('', 'default', a renamed root) stay one profile on both sides.
 function _sidebarSameProfileForLineage(a,b){
   if(!a||!b) return false;
-  const pa=String(a.profile||a.profile_name||'').trim();
-  const pb=String(b.profile||b.profile_name||'').trim();
+  const pa=_sidebarProfileGroupKey(a);
+  const pb=_sidebarProfileGroupKey(b);
   if(!pa||!pb) return true;   // a row without profile info carries no cross-profile risk
   return pa===pb;
 }
@@ -10447,9 +10481,12 @@ function _sidebarDisplayBucketIsCli(s, rowsById, memo){
   const serverBucket=(r)=>(r&&typeof r.sidebar_is_cli_session==='boolean')?r.sidebar_is_cli_session:null;
   const ownBucket=(r)=>{ const b=serverBucket(r); return b===null?_isCliSession(r):b; };
   if(serverBucket(s)!==null) return serverBucket(s);
-  // Lineage lookups and memo entries are keyed by profile + id: session ids
-  // are only unique within one profile home (#8245 release gate r1103).
-  const profileKey=(r,id)=>String((r&&(r.profile||r.profile_name))||'').trim()+'\u0000'+String(id||'');
+  // Lineage lookups and memo entries are keyed by profile group + id: session
+  // ids are only unique within one profile home (#8245 release gate r1103).
+  // #8782 (2): the profile part is the SERVER's profile group, so a row tagged
+  // '' and a row tagged 'default' resolve against each other exactly as they
+  // do on the server.
+  const profileKey=(r,id)=>_sidebarProfileGroupKey(r)+'\u0000'+String(id||'');
   const lookup=(owner,id)=>{
     const scoped=rowsById&&rowsById.byProfileId;
     const hit=scoped?scoped.get(profileKey(owner,id)):undefined;
@@ -10636,16 +10673,9 @@ function _renderSidebarRowsFromRawSessions(sessionsRaw, referenceSessionsRaw, pa
   // it: ''/missing and 'default' are the root profile, and so is the root under its renamed name (the active
   // profile when it is the root, or a roster entry flagged is_default) — mirroring
   // routes._sidebar_profile_group_key, _profileMatchesActiveProfile and _cronProfileNameIsRootAlias.
-  const roster=(typeof _profilesCache!=='undefined'&&_profilesCache&&Array.isArray(_profilesCache.profiles))?_profilesCache.profiles:[];
-  const groupOf=(s)=>{
-    const published=s&&typeof s.sidebar_profile_group==='string'?s.sidebar_profile_group.trim():'';
-    if(published) return published;
-    const profile=String((s&&(s.profile||s.profile_name))||'').trim();
-    if(!profile||profile==='default') return 'default';
-    if(typeof S!=='undefined'&&S&&S.activeProfileIsDefault&&profile===String(S.activeProfile||'').trim()) return 'default';
-    if(roster.some(p=>p&&p.is_default&&p.name===profile)) return 'default';
-    return profile;
-  };
+  // #8782 (2): the shared helper owns that rule now, so the group here and the
+  // profile-scoped lookup key cannot drift apart.
+  const groupOf=(s)=>_sidebarProfileGroupKey(s);
   const payloadRows=payloadRowsById instanceof Map
     ? [...((payloadRowsById.byProfileId instanceof Map)?payloadRowsById.byProfileId:payloadRowsById).values()]
     : null;
