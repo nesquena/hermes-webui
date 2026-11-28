@@ -411,6 +411,9 @@ def test_ready_anchor_scrolls_ready_into_view_on_first_paint(behaviour):
 
 
 def test_refresh_does_not_reset_horizontal_position(behaviour):
+    # Anchor the expectation to a real number first: comparing two nulls would
+    # also "pass" on a tree whose anchor never ran at all.
+    assert behaviour["anchor_first"] == 788
     assert behaviour["anchor_after_refresh"] == behaviour["anchor_first"]
 
 
@@ -419,4 +422,8 @@ def test_refresh_keeps_a_reader_scrolled_elsewhere(behaviour):
 
 
 def test_no_overflow_leaves_scroll_untouched(behaviour):
+    # Paired with the overflow case on purpose: "0 here" only means something
+    # if a board that DOES overflow was actually moved. Without this the
+    # assertion passes on a tree that never scrolls at all.
+    assert behaviour["anchor_first"] == 788
     assert behaviour["no_overflow_scroll"] == 0
