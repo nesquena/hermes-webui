@@ -32493,7 +32493,16 @@ def _save_chat_start_compression_recovery(session):
 
 
 def _handle_chat_start(handler, body, diag=None):
+    # The session is resolved below, before _start_chat_stream_for_session takes its
+    # lock and saves that same object: keep it out of eviction until this handler
+    # returns (see api.models.pin_session_for_chat_start).
+    _eviction_pin = contextlib.ExitStack()
     try:
+        _pin_sid = body.get("session_id") if isinstance(body, dict) else None
+        if isinstance(_pin_sid, str) and _pin_sid:
+            from api.models import pin_session_for_chat_start
+
+            _eviction_pin.enter_context(pin_session_for_chat_start(_pin_sid))
         diag.stage("validate_session_id") if diag else None
         try:
             require(body, "session_id")
@@ -32909,6 +32918,7 @@ def _handle_chat_start(handler, body, diag=None):
         diag.stage("response_write") if diag else None
         return j(handler, response, status=status)
     finally:
+        _eviction_pin.close()
         if diag:
             diag.finish()
 
