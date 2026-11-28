@@ -26472,7 +26472,25 @@ def _detect_text_lang(text: str) -> str:
     if re.search(r"\bnon\s*[,;:!?]", text or "", re.IGNORECASE):
         weak_it_words.add("non")
     strong_it_votes = it_votes - sum(1 for w in words if w in weak_it_words)
-    if strong_it_votes and not any(w in other_romance_words for w in words):
+    # Weak and shared words alone can still be Italian when no other language
+    # uses all of them: come (it/en) with la, or il (it/fr) with con (it/es),
+    # as in "Come la vedi?" and "Il test con la build.". "Il voit la ..." and
+    # "Lo veo con la ..." keep French or Spanish in common and stay weak.
+    weak_shared_langs = {
+        "il": {"it", "fr"}, "lo": {"it", "es"}, "di": {"it", "es"},
+        "ma": {"it", "fr"}, "come": {"it", "en"}, "cosa": {"it", "es", "pt"},
+        "non": {"it", "fr"}, "la": {"it", "fr", "es"}, "le": {"it", "fr", "es"},
+        "un": {"it", "fr", "es"}, "una": {"it", "es"}, "con": {"it", "es"},
+    }
+    common_langs = None
+    for w in words:
+        if w in weak_it_words or w in shared_words:
+            langs = weak_shared_langs.get(w, {"it"})
+            common_langs = langs if common_langs is None else common_langs & langs
+    only_italian_in_common = common_langs == {"it"}
+    if (strong_it_votes or only_italian_in_common) and not any(
+        w in other_romance_words for w in words
+    ):
         it_votes += sum(1 for w in words if w in shared_words)
     if it_votes >= 2 and it_votes > en_votes:
         return "it"

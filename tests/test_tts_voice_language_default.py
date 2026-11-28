@@ -94,6 +94,14 @@ def _patch_profile_config(monkeypatch, cfg):
 # ── language detection ────────────────────────────────────────────────────
 
 
+# Ordinary Italian replies made only of weak and shared words. Frozen master
+# read them as Italian; the configured it voice must keep reading them.
+_WEAK_PAIR_ITALIAN_REPLIES = [
+    "Come la vedi?",
+    "Il test con la build.",
+]
+
+
 # Italian replies opening with a quotation mark ('...' and ‘...’).
 _QUOTED_ITALIAN_REPLIES = [
     "'La build non passa.'",
@@ -129,6 +137,10 @@ _QUOTED_ITALIAN_REPLIES = [
         ("Lo hago con una herramienta.", ""),
         ("Cosa hago con una herramienta?", ""),
         ("Cuando la build termina?", ""),
+        # Weak + shared words that one other language also uses together.
+        ("Il voit la build.", ""),
+        ("Lo veo con la build.", ""),
+        ("Come with the build.", "en"),
         ("Quando a build termina?", ""),
         ("Je ne sais pas, non, la build est verte.", ""),
         # French "non" as interjection before punctuation does not anchor Italian backup.
@@ -163,6 +175,9 @@ _QUOTED_ITALIAN_REPLIES = [
             "Com'è andata la build?",
             "Perché fallisce sempre?",
             "Con la nuova patch funziona.",
+            # Only weak and shared words, but no other language uses them
+            # together: come (it/en) + la, il (it/fr) + con (it/es).
+            *_WEAK_PAIR_ITALIAN_REPLIES,
         ]],
         # Splitting on the apostrophe must not make French elisions vote Italian.
         ("C'est la configuration.", ""),
@@ -387,6 +402,7 @@ _SHORT_ITALIAN_REPLIES = [
     "Com'è andata la build?",
     "Perché fallisce sempre?",
     "Con la nuova patch funziona.",
+    *_WEAK_PAIR_ITALIAN_REPLIES,
 ]
 
 
@@ -568,3 +584,26 @@ def test_explicit_unsupported_voice_is_still_rejected(monkeypatch):
 def test_selection_and_handler_share_one_allowlist():
     assert "it-IT-ElsaNeural" in routes._EDGE_TTS_ALLOWED_VOICES
     assert "en-US-ChristopherNeural" not in routes._EDGE_TTS_ALLOWED_VOICES
+
+
+@pytest.mark.parametrize("text", _WEAK_PAIR_ITALIAN_REPLIES)
+def test_weak_pair_italian_reply_keeps_italian_voice_through_profile_file(monkeypatch, tmp_path, text):
+    # The real profile-file loader: only the active home is pointed at tmp_path.
+    import api.profiles as profiles
+
+    (tmp_path / "config.yaml").write_text(
+        "tts:\n"
+        "  edge:\n"
+        "    voice: en-US-GuyNeural\n"
+        "    voices:\n"
+        "      it: it-IT-IsabellaNeural\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(profiles, "get_active_hermes_home", lambda: str(tmp_path))
+    assert routes._detect_text_lang(text) == "it"
+    captured = {}
+    _stub_edge_tts(monkeypatch, captured)
+    h = _post({"text": text, "engine": "edge"}, client="10.42.1.11")
+    routes._handle_tts(h, None)
+    assert h.status == 200, h.payload()
+    assert captured["voice"] == "it-IT-IsabellaNeural"
