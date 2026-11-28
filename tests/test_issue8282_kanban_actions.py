@@ -70,6 +70,9 @@ EXTRACTED_FUNCTIONS = [
     "_kanbanReasonOnlyBody",
     "_kanbanNotePrompt",
     "_kanbanRenderColumn",
+    "_kanbanScrollTargets",
+    "_kanbanAllScrollHosts",
+    "_kanbanBoardScrollPosition",
     "_kanbanRenderTaskDetail",
     "_kanbanApplyBoardScroll",
 ]
@@ -244,11 +247,11 @@ def _build_driver() -> str:
     js = PANELS_JS.read_text(encoding="utf-8")
     const_block = _extract_kanban_consts(js)
 
-    anchor_decl = re.search(r"^let _kanbanAnchoredBoard = null;$", js, re.MULTILINE)
+    state_decls = re.findall(r"^let _(?:kanbanAnchoredBoard|kanbanLastScrollLeft)\s*=\s*[^;]+;$", js, re.MULTILINE)
 
     parts = [const_block, ""]
-    if anchor_decl:
-        parts.insert(0, anchor_decl.group(0))
+    if state_decls:
+        parts.insert(0, "\n".join(state_decls))
     parts.extend(_try_extract(js, name) for name in EXTRACTED_FUNCTIONS)
     parts.extend(_try_extract(js, name, prefix="async function") for name in EXTRACTED_ASYNC_FUNCTIONS)
     return "\n\n".join(p for p in parts if p) + "\n" + STUBS + "\n" + SCENARIOS
@@ -397,3 +400,23 @@ def test_omitted_note_keeps_status_only_body(behaviour):
     assert bulk == {"ids": ["t_1", "t_2"], "status": "scheduled"}
     block = json.loads(behaviour["block_empty"][0]["body"])
     assert block == {}
+
+
+# ── 5. The initial Ready anchor runs once; refreshes keep the scroll ──────
+
+def test_ready_anchor_scrolls_ready_into_view_on_first_paint(behaviour):
+    # Ready starts 800px right of the viewport edge; the anchor parks it at the
+    # leading edge minus the 12px board gap rather than leaving it off-screen.
+    assert behaviour["anchor_first"] == 788
+
+
+def test_refresh_does_not_reset_horizontal_position(behaviour):
+    assert behaviour["anchor_after_refresh"] == behaviour["anchor_first"]
+
+
+def test_refresh_keeps_a_reader_scrolled_elsewhere(behaviour):
+    assert behaviour["anchor_after_reader_refresh"] == 300
+
+
+def test_no_overflow_leaves_scroll_untouched(behaviour):
+    assert behaviour["no_overflow_scroll"] == 0

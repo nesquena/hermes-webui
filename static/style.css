@@ -7596,6 +7596,15 @@ main.main.showing-insights > #mainInsights{display:flex;overflow-y:auto;}
    minimum. Scoped to pointer:coarse per the repo's existing touch precedents
    so desktop (fine pointer) rendering is unchanged. */
 @media (pointer:coarse){.kanban-status-actions .btn{min-height:44px;}}
+/* #8282: an empty column is a drag target, not a heading that needs a column's
+   width. Narrow it on pointer-friendly viewports only (the ≤640px single-column
+   snap layout keeps its 82vw columns) so a populated board fits more real
+   cards without shrinking any column that actually holds text. */
+@media (min-width:641px){
+  .kanban-column.is-empty{min-width:120px;max-width:140px;flex:0 0 auto;}
+  .kanban-column.is-empty .kanban-column-body{min-height:0;}
+  .kanban-column.is-empty .kanban-empty{font-size:11px;}
+}
 /* Generic styled buttons used throughout the Kanban panel. The Kanban PR
    stack standardised on `.btn` / `.btn.secondary` class names but never
    shipped the matching CSS, so without these rules buttons fall back to

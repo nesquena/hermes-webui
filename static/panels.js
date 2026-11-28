@@ -2995,7 +2995,10 @@ function _kanbanLaneNames(columns){
 
 function _kanbanRenderColumn(col){
   const tasks = col.tasks || [];
-  return `<section class="kanban-column" data-status="${esc(col.name)}" data-kanban-status="${esc(col.name)}" ondragover="allowKanbanDrop(event)" ondragenter="event.currentTarget.classList.add('drop-target')" ondragleave="clearKanbanDrop(event)" ondrop="dropKanbanTask(event, ${jsArg(col.name)})">
+  // #8282: an empty column is still a drop target but no longer reserves a
+  // full 260px of board width — see the .kanban-column.is-empty rule.
+  const emptyClass = tasks.length ? '' : ' is-empty';
+  return `<section class="kanban-column${emptyClass}" data-status="${esc(col.name)}" data-kanban-status="${esc(col.name)}" ondragover="allowKanbanDrop(event)" ondragenter="event.currentTarget.classList.add('drop-target')" ondragleave="clearKanbanDrop(event)" ondrop="dropKanbanTask(event, ${jsArg(col.name)})">
       <div class="kanban-column-head">
         <span>${esc(_kanbanColumnLabel(col.name))}</span>
         <span class="kanban-count">${tasks.length}</span>
@@ -3034,6 +3037,87 @@ function clearKanbanFilters(){
   loadKanban(true);
 }
 
+// #8282: seven columns overflow the default viewport and Scheduled sits ahead
+// of Ready, so the first painted board can open on Triage/Todo with Ready
+// off-screen. Anchor the horizontal position ONCE per board so Ready is
+// discoverable on first paint. A refresh must never re-run the anchor — that
+// would yank the board back from under whoever is reading it — so the anchor
+// key is remembered and the previous scrollLeft is restored instead.
+let _kanbanAnchoredBoard = null;
+// loadKanban(true) blanks #kanbanBoard with a loading placeholder before the
+// real render, which takes the scroll containers (and their scrollLeft) with
+// it. Remember the last known position so that blanking cannot reset the
+// reader to the far left.
+let _kanbanLastScrollLeft = 0;
+
+// Profile lanes nest each lane's columns in its own .kanban-board, so the
+// element that actually scrolls is not always #kanbanBoard. Pick whichever
+// containers overflow — the board itself in the consolidated view, the lane
+// boards when lanes are on (the default).
+function _kanbanScrollTargets(board){
+  if (!board) return [];
+  const inner = typeof board.querySelectorAll === 'function'
+    ? Array.from(board.querySelectorAll('.kanban-board'))
+    : [];
+  const overflowing = inner.filter(el => el.scrollWidth > el.clientWidth + 1);
+  if (overflowing.length) return overflowing;
+  return board.scrollWidth > board.clientWidth + 1 ? [board] : [];
+}
+
+// Every element that can scroll the columns: the board itself in the
+// consolidated view, each lane board when lanes are on.
+function _kanbanAllScrollHosts(board){
+  if (!board) return [];
+  const inner = typeof board.querySelectorAll === 'function'
+    ? Array.from(board.querySelectorAll('.kanban-board'))
+    : [];
+  return [board, ...inner];
+}
+
+function _kanbanBoardScrollPosition(board){
+  for (const el of _kanbanAllScrollHosts(board)) {
+    if (el.scrollLeft > 0) return el.scrollLeft;
+  }
+  return 0;
+}
+
+function _kanbanApplyBoardScroll(board, prevScroll){
+  if (!board) return;
+  const key = _kanbanCurrentBoard || '__default__';
+  const targets = _kanbanScrollTargets(board);
+  // Only the same board's refresh preserves the reader's position; switching
+  // boards legitimately starts from a fresh anchor.
+  if (_kanbanAnchoredBoard === key) {
+    // innerHTML swaps can clamp scrollLeft when the column mix changes, so
+    // write the previous position back. Write every candidate host rather than
+    // re-detecting overflow here: a just-swapped tree may not have laid out
+    // yet, and a missed host is exactly how a refresh used to jump to zero.
+    if (prevScroll > 0) _kanbanAllScrollHosts(board).forEach(el => { el.scrollLeft = prevScroll; });
+    _kanbanLastScrollLeft = prevScroll;
+    return;
+  }
+  if (!board.clientWidth) return; // not laid out yet — try on the next render
+  if (!targets.length) { _kanbanAnchoredBoard = key; return; }
+  const host = targets[0];
+  const hostRect = host.getBoundingClientRect();
+  const ready = host.querySelector('.kanban-column[data-status="ready"]');
+  if (!ready) return;
+  const readyRect = ready.getBoundingClientRect();
+  if (readyRect.left >= hostRect.left && readyRect.right <= hostRect.right) {
+    _kanbanAnchoredBoard = key;
+    return;
+  }
+  // Land Ready flush against the viewport edge minus the board gap so the
+  // columns to its left stay visibly present — no new navigation control.
+  const gap = 12;
+  const shift = (readyRect.left - hostRect.left) - gap;
+  _kanbanAllScrollHosts(board).forEach(el => {
+    el.scrollLeft = Math.max(0, el.scrollLeft + shift);
+  });
+  _kanbanAnchoredBoard = key;
+  _kanbanLastScrollLeft = _kanbanBoardScrollPosition(board);
+}
+
 function _kanbanRenderBoard(){
   const board = $('kanbanBoard');
   if (!board) return;
@@ -3051,7 +3135,9 @@ function _kanbanRenderBoard(){
     board.innerHTML = unfilteredTotal > 0 ? _kanbanHiddenByFiltersHtml() : _kanbanEmptyBoardHtml();
     return;
   }
+  const prevScroll = _kanbanBoardScrollPosition(board) || _kanbanLastScrollLeft;
   board.innerHTML = _kanbanLanesByProfile ? _kanbanRenderProfileLanes(columns) : columns.map(_kanbanRenderColumn).join('');
+  _kanbanApplyBoardScroll(board, prevScroll);
 }
 
 function _kanbanCard(task, status){
@@ -3184,7 +3270,13 @@ async function loadKanban(animate){
   const board = $('kanbanBoard');
   const list = $('kanbanList');
   try {
-    if (animate && board) board.innerHTML = `<div style="padding:16px;color:var(--muted);font-size:13px">${esc(t('loading'))}</div>`;
+    if (animate && board) {
+      // Snapshot the reader's horizontal position BEFORE the placeholder
+      // replaces the columns — the placeholder destroys the scroll containers,
+      // and a refresh must not send the board back to the far left (#8282).
+      _kanbanLastScrollLeft = _kanbanBoardScrollPosition(board) || _kanbanLastScrollLeft;
+      board.innerHTML = `<div style="padding:16px;color:var(--muted);font-size:13px">${esc(t('loading'))}</div>`;
+    }
     // Resolve the active board before board-scoped requests. If another CLI or
     // tab archived the previous board, /boards can fall back to default instead
     // of leaving config/board pinned to a ghost slug.
