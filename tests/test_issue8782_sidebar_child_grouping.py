@@ -89,9 +89,11 @@ if scenario in ("sidecar", "sidecar_archived"):
     # The user opened the delegated child: a WebUI-owned sidecar now exists.
     sidecar("ck-kid", "ck", archived=(scenario == "sidecar_archived"), ts=ts)
 elif scenario == "sidecar_archived_parent_later_page":
-    # Both the parent and the child are archived, and the parent sorts AFTER
-    # the child, so the child's parent lands on a later archive page.
-    sidecar("ck", None, source_tag="cli", is_cli=True, read_only=False, archived=True, ts=ts)
+    # Both the parent and the child are archived, and the parent is OLDER than
+    # the child, so the archived pager (newest first) puts the CHILD on page 1
+    # and the parent on a later page.
+    sidecar("ck", None, source_tag="cli", is_cli=True, read_only=False, archived=True,
+            ts=ts - 100)
     sidecar("ck-kid", "ck", archived=True, ts=ts)
 
 models.clear_cli_sessions_cache()
@@ -112,6 +114,20 @@ for show_cli in (True, False):
             "webui_session_count": payload["webui_session_count"],
             "cli_session_count": payload["cli_session_count"],
         }
+if scenario == "sidecar_archived_parent_later_page":
+    # The archived tab, paged: the child's archived parent lands on a LATER
+    # archive page, so it is not on this page.
+    page = routes._build_session_list_cache_payload(
+        active_profile="default", all_profiles=False, show_cli_sessions=True,
+        include_archived=True, archived_limit=1,
+        show_previous_messaging_sessions=False, show_cron_sessions=False,
+        show_claude_code_sessions=False, sidebar_source="cli",
+    )
+    out["archived_page"] = {
+        "ids": [r["session_id"] for r in page["sessions"]],
+        "refs": [r["session_id"] for r in page.get("sidebar_reference_sessions", [])],
+        "archived_count": page["archived_count"],
+    }
 print(json.dumps(out))
 '''
 
@@ -178,6 +194,52 @@ def test_a_sidecar_backed_child_leaves_the_webui_group_when_the_cli_group_is_hid
 
     cli_off_cli = payloads["cli=False cli"]
     assert "ck-kid" not in cli_off_cli["ids"], cli_off_cli
+
+
+def test_an_archived_child_gets_a_reference_row_for_its_later_page_parent(tmp_path):
+    """#8782 (4): an archived child's parent can sit on a LATER archive page.
+    The browser then has no parent row to nest under and renders the child as
+    a top-level archived row until "Load more archived" brings the parent in.
+
+    The server knows the whole archived set, so it can publish the parent's
+    reference row with the page: the browser then recognises the hidden
+    ancestor and keeps the child out of the top-level list. The counts stay
+    the same either way."""
+    payloads = _payloads("sidecar_archived_parent_later_page", tmp_path)
+    page = payloads["archived_page"]
+    assert page["ids"] == ["ck-kid"], page
+    # The parent is NOT on this page (it is on a later one), so the reference
+    # row is what tells the browser the child has a hidden archived ancestor.
+    assert page["refs"] == ["ck"], page
+    assert page["archived_count"] == 2, page
+
+    # The browser must then keep the child out of the top-level list: the
+    # reference row says the child has a hidden archived ancestor.
+    out = _run("""
+global._showArchived = true;
+global._activeProject = NO_PROJECT_FILTER;
+global._sessionSourceFilter = 'cli';
+const child = {session_id:'ck-kid', profile:'default', parent_session_id:'ck',
+  relationship_type:'child_session', raw_source:'subagent', source_tag:'subagent',
+  session_source:'other', is_cli_session:false, read_only:true, archived:true,
+  message_count:3, last_message_at:101, updated_at:101, sidebar_is_cli_session:true};
+const ref = {session_id:'ck', profile:'default', archived:true, session_source:'cli',
+  raw_source:'cli', source_tag:'cli', is_cli_session:true, message_count:5,
+  last_message_at:100, updated_at:100, sidebar_is_cli_session:true};
+global._allSessions = [child, ref];
+const part = _partitionSidebarSessionRows([child], null);
+const out = _renderSidebarRowsFromRawSessions(part.sessionsRaw,
+  [...part.cliReferenceRaw, ..._scopedSidebarReferenceRows(true, part.projectIdFor)]);
+const key = r => (r.profile||'default')+':'+r.session_id;
+const rendered = {};
+for (const row of out) {
+  rendered[key(row)] = null;
+  for (const c of (row._child_sessions||[])) rendered[key(c)] = key(row);
+}
+console.log(JSON.stringify({rendered, top: out.map(key)}));
+""")
+    assert "ck-kid" not in out["rendered"], (
+        f"the child must not render as a top-level archived row: {out}")
 
 
 # ---------------------------------------------------------------------------

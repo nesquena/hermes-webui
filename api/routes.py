@@ -3756,6 +3756,18 @@ def _build_session_list_cache_payload(
             visible_scoped_filtered,
             archived_scoped_filtered,
         )
+    else:
+        # #8782 (4): the archived tab is paged, so a child's archived parent can
+        # sit on a LATER page. The browser then has no parent row to nest under
+        # and renders the child as a top-level archived row until "Load more
+        # archived" brings the parent in. The server knows the whole archived
+        # set, so it publishes the missing ancestor as a reference row with the
+        # page: the browser then recognises the hidden ancestor and keeps the
+        # child out of the top-level list. The counts are unchanged.
+        sidebar_reference_sessions = _hidden_archived_sidebar_reference_sessions(
+            scoped,
+            archived_scoped_filtered,
+        )
     if not include_archived:
         diag_stage("filter_archived_sessions")
     diag_stage("visible_lineage_metadata")
