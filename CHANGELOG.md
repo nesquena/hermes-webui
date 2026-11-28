@@ -47,6 +47,8 @@
 
 ### Fixed
 
+- **List items containing a line or paragraph separator (U+2028/U+2029) render again (#9222, #9217).** Markdown lists in chat replies and shared pages used to drop such an item. When the list started with one, the whole list disappeared, and a later one merged into the previous item. U+2028 turns up in pasted text and in some model output. The list parser now matches the rest of the line, so these items render. Output for every other input is unchanged. Thanks @chhxbchhxb.
+
 - **Gateway delegation results no longer stay parked when a session's file names another session (#9236, item 1 of #9041).** When a session's file was swapped for another session's after the poller had reserved its pending delivery rows, the poller logged a warning on every sweep, and the rows kept their reservation until it expired after 120 seconds. The readers that run after the reservation now treat this like the check before it, as "owner unknown": the reservation is released, so the rows can be delivered as soon as the file is repaired. Nothing is published to the swapped conversation. A locked session read that sees the swap now answers with the same `session_owner_unknown` reason as the first read, not a bare 404. Thanks @chhxbchhxb.
 
 - **The System health disk gauge now measures the disk that holds WebUI's state (#9178, related: #9167).** It used to measure the root filesystem (`/`). In a container that's the image filesystem, so a nearly full state volume could show close to 0%. If the state directory can't be measured, the disk metric is reported as unavailable instead of falling back to `/`. Thanks @angelusbr.
