@@ -9681,23 +9681,37 @@ function _attachChildSessionsToSidebarRows(collapsedRows, rawSessions, rawRefere
   // hid this profile's child, and the child vanished from the sidebar. The
   // profile-scoped index is consulted first; the bare id stays as the
   // fallback for a row that carries no profile information at all.
+  //
+  // The profile-group rule is an inline closure (the node harnesses load a
+  // fixed list of top-level functions, so a new top-level helper would be
+  // missing from them). It mirrors routes._sidebar_profile_group_key.
+  const profileGroup=(s)=>{
+    const published=s&&typeof s.sidebar_profile_group==='string'?s.sidebar_profile_group.trim():'';
+    if(published) return published;
+    const profile=String((s&&(s.profile||s.profile_name))||'').trim();
+    if(!profile||profile==='default') return 'default';
+    const roster=(typeof _profilesCache!=='undefined'&&_profilesCache&&Array.isArray(_profilesCache.profiles))?_profilesCache.profiles:[];
+    if(typeof S!=='undefined'&&S&&S.activeProfileIsDefault&&profile===String(S.activeProfile||'').trim()) return 'default';
+    if(roster.some(p=>p&&p.is_default&&p.name===profile)) return 'default';
+    return profile;
+  };
   const rawSessionsByProfileId=new Map();
   for(const s of referenceSessions){
     if(!s||!s.session_id) continue;
-    const scoped=_sidebarProfileGroupKey(s)+'\u0000'+s.session_id;
+    const scoped=profileGroup(s)+'\u0000'+s.session_id;
     if(!rawSessionsByProfileId.has(scoped)) rawSessionsByProfileId.set(scoped,s);
   }
   const rawSessionFor=(owner,id)=>{
     if(!owner||!id) return null;
-    const scoped=rawSessionsByProfileId.get(_sidebarProfileGroupKey(owner)+'\u0000'+id);
+    const scoped=rawSessionsByProfileId.get(profileGroup(owner)+'\u0000'+id);
     if(scoped) return scoped;
     const bare=rawSessionsById.get(id);
     if(!bare) return null;
     // A bare-id fallback is only safe when it cannot name another profile's
     // row: either the owner has no profile, or the bare row is in the same
     // profile group.
-    if(!_sidebarProfileGroupKey(owner)) return bare;
-    return _sidebarProfileGroupKey(bare)===_sidebarProfileGroupKey(owner)?bare:null;
+    if(!profileGroup(owner)) return bare;
+    return profileGroup(bare)===profileGroup(owner)?bare:null;
   };
   const cleanSidebarRow=(s)=>{
     const row={...s};
@@ -9757,10 +9771,10 @@ function _attachChildSessionsToSidebarRows(collapsedRows, rawSessions, rawRefere
     if(!s||!s.session_id) return;
     if(!payloadById.has(s.session_id)) payloadById.set(s.session_id,s);
     if(s._lineage_root_id&&!payloadByLineageRoot.has(s._lineage_root_id)) payloadByLineageRoot.set(s._lineage_root_id,s);
-    const scoped=_sidebarProfileGroupKey(s)+'\u0000'+s.session_id;
+    const scoped=profileGroup(s)+'\u0000'+s.session_id;
     if(!payloadByProfileId.has(scoped)) payloadByProfileId.set(scoped,s);
     if(s._lineage_root_id){
-      const rootScoped=_sidebarProfileGroupKey(s)+'\u0000'+s._lineage_root_id;
+      const rootScoped=profileGroup(s)+'\u0000'+s._lineage_root_id;
       if(!payloadByProfileLineageRoot.has(rootScoped)) payloadByProfileLineageRoot.set(rootScoped,s);
     }
   };
@@ -9771,7 +9785,7 @@ function _attachChildSessionsToSidebarRows(collapsedRows, rawSessions, rawRefere
     if(!pid) return null;
     // #8782 (3): resolve the parent inside the child's own profile group
     // first; the bare id stays the fallback for a row with no profile.
-    const group=_sidebarProfileGroupKey(s);
+    const group=profileGroup(s);
     const scopedHit=group
       ? (payloadByProfileId.get(group+'\u0000'+pid)
          ||(s._parent_lineage_tip_id&&payloadByProfileId.get(group+'\u0000'+s._parent_lineage_tip_id))
@@ -9784,7 +9798,7 @@ function _attachChildSessionsToSidebarRows(collapsedRows, rawSessions, rawRefere
     if(!bare||!group) return bare;
     // The bare hit belongs to another profile: refuse it rather than nesting
     // the child under it.
-    return _sidebarProfileGroupKey(bare)===group?bare:null;
+    return profileGroup(bare)===group?bare:null;
   };
   const visibleBySid=new Map();
   const visibleBySegmentSid=new Map();
@@ -10396,8 +10410,14 @@ function _sidebarProjectResolver(rowsById){
   // parent and hand its project to this child. When the row's own profile has no such id, fall back to
   // the bare id as before, so a legacy row tagged 'default' under a renamed root still finds its parent.
   // #8782 (2): the profile part is the SERVER's profile group (routes._sidebar_profile_group_key),
-  // so a parent tagged '' and a child tagged 'default' are one profile here as they are there.
-  const scopedKey=(owner,id)=>_sidebarProfileGroupKey(owner)+'\u0000'+String(id||'');
+  // so a parent tagged '' and a child tagged 'default' are one profile here as they are there. The
+  // rule travels with the row index (see _sidebarRowsById).
+  const scopedKey=(owner,id)=>{
+    const group=(rowsById&&typeof rowsById.profileGroupKey==='function')
+      ? rowsById.profileGroupKey(owner)
+      : String((owner&&(owner.profile||owner.profile_name))||'').trim();
+    return group+'\u0000'+String(id||'');
+  };
   const byProfileId=rowsById&&rowsById.byProfileId instanceof Map?rowsById.byProfileId:null;
   // Resolve the parent like the attach step does: a child of a compressed parent names its
   // pre-compression segment, which the payload carries only as the tip's _lineage_root_id.
@@ -10440,33 +10460,6 @@ function _sidebarProjectResolver(rowsById){
   };
 }
 
-// A row's profile group: the canonical key the server uses for sidebar lineage
-// scoping (routes._sidebar_profile_group_key). None/'' and 'default' are the
-// root profile, and so is the root under its renamed name (the active profile
-// when it is the root, or a roster entry flagged is_default) — the server
-// folds those aliases onto one group.
-//
-// #8782 (2): the browser's fallback lookups used the RAW `profile ||
-// profile_name` string, so a parent tagged '' and a child tagged 'default' —
-// one profile for the server — were two different keys for the browser. The
-// browser then resolved another profile's same-id parent (or no parent at
-// all) and disagreed with the server about the child's group. Every
-// profile-scoped lookup uses this key.
-//
-// The server publishes the same value as `sidebar_profile_group`; prefer it
-// when it is present, so a renamed root stays folded even before the roster
-// has loaded.
-function _sidebarProfileGroupKey(s){
-  const published=s&&typeof s.sidebar_profile_group==='string'?s.sidebar_profile_group.trim():'';
-  if(published) return published;
-  const profile=String((s&&(s.profile||s.profile_name))||'').trim();
-  if(!profile||profile==='default') return 'default';
-  const roster=(typeof _profilesCache!=='undefined'&&_profilesCache&&Array.isArray(_profilesCache.profiles))?_profilesCache.profiles:[];
-  if(typeof S!=='undefined'&&S&&S.activeProfileIsDefault&&profile===String(S.activeProfile||'').trim()) return 'default';
-  if(roster.some(p=>p&&p.is_default&&p.name===profile)) return 'default';
-  return profile;
-}
-
 function _sidebarRowsById(rows){
   const byId=new Map();
   // #8245: the All-profiles view can hold two profiles' rows with the same
@@ -10475,19 +10468,37 @@ function _sidebarRowsById(rows){
   // profile + NUL + id so lineage lookups can stay inside the row's profile.
   // It is a property, not map entries, so forEach/size consumers are unchanged.
   const byProfileId=new Map();
+  // #8782 (2): the profile-scoped key is the SERVER's profile group, not the
+  // raw profile string, so a row tagged '' and a row tagged 'default' are one
+  // profile here as they are on the server (routes._sidebar_profile_group_key
+  // folds None, '', 'default' and a renamed root onto one group).
+  //
+  // The rule is an inline closure on purpose: the node harnesses load a fixed
+  // list of top-level functions, so a new top-level helper would be missing
+  // from them. It is exposed as a property of the returned map so the other
+  // lookups use the SAME key without a new top-level function.
+  const publishedGroup=(s)=>s&&typeof s.sidebar_profile_group==='string'?s.sidebar_profile_group.trim():'';
+  const roster=(typeof _profilesCache!=='undefined'&&_profilesCache&&Array.isArray(_profilesCache.profiles))?_profilesCache.profiles:[];
+  const profileGroup=(s)=>{
+    const published=publishedGroup(s);
+    if(published) return published;
+    const profile=String((s&&(s.profile||s.profile_name))||'').trim();
+    if(!profile||profile==='default') return 'default';
+    if(typeof S!=='undefined'&&S&&S.activeProfileIsDefault&&profile===String(S.activeProfile||'').trim()) return 'default';
+    if(roster.some(p=>p&&p.is_default&&p.name===profile)) return 'default';
+    return profile;
+  };
   for(const list of rows){
     if(!Array.isArray(list)) continue;
     for(const s of list){
       if(!s||!s.session_id) continue;
       if(!byId.has(s.session_id)) byId.set(s.session_id,s);
-      // #8782 (2): the profile-scoped key is the SERVER's profile group, not
-      // the raw profile string, so a row tagged '' and a row tagged 'default'
-      // are one profile here as they are on the server.
-      const scoped=_sidebarProfileGroupKey(s)+'\u0000'+s.session_id;
+      const scoped=profileGroup(s)+'\u0000'+s.session_id;
       if(!byProfileId.has(scoped)) byProfileId.set(scoped,s);
     }
   }
   byId.byProfileId=byProfileId;
+  byId.profileGroupKey=profileGroup;
   return byId;
 }
 
@@ -10516,11 +10527,23 @@ function _isDelegatedSubagentChild(s){
 // whose profile differs as absent rather than following the edge — inheriting
 // another profile's bucket misclassifies the row (#8245 re-gate, 2026-10-19).
 // #8782 (2): the comparison is on the SERVER's profile group, so the root
-// aliases ('', 'default', a renamed root) stay one profile on both sides.
+// aliases ('', 'default', a renamed root) stay one profile on both sides. The
+// rule is an inline closure: the node harnesses load a fixed list of
+// top-level functions, so a new top-level helper would be missing from them.
 function _sidebarSameProfileForLineage(a,b){
   if(!a||!b) return false;
-  const pa=_sidebarProfileGroupKey(a);
-  const pb=_sidebarProfileGroupKey(b);
+  const groupOf=(s)=>{
+    const published=s&&typeof s.sidebar_profile_group==='string'?s.sidebar_profile_group.trim():'';
+    if(published) return published;
+    const profile=String((s&&(s.profile||s.profile_name))||'').trim();
+    if(!profile||profile==='default') return 'default';
+    const roster=(typeof _profilesCache!=='undefined'&&_profilesCache&&Array.isArray(_profilesCache.profiles))?_profilesCache.profiles:[];
+    if(typeof S!=='undefined'&&S&&S.activeProfileIsDefault&&profile===String(S.activeProfile||'').trim()) return 'default';
+    if(roster.some(p=>p&&p.is_default&&p.name===profile)) return 'default';
+    return profile;
+  };
+  const pa=groupOf(a);
+  const pb=groupOf(b);
   if(!pa||!pb) return true;   // a row without profile info carries no cross-profile risk
   return pa===pb;
 }
@@ -10538,8 +10561,15 @@ function _sidebarDisplayBucketIsCli(s, rowsById, memo){
   // ids are only unique within one profile home (#8245 release gate r1103).
   // #8782 (2): the profile part is the SERVER's profile group, so a row tagged
   // '' and a row tagged 'default' resolve against each other exactly as they
-  // do on the server.
-  const profileKey=(r,id)=>_sidebarProfileGroupKey(r)+'\u0000'+String(id||'');
+  // do on the server. The rule travels with the row index (see
+  // _sidebarRowsById); without it the raw profile string is used, which is
+  // what the row index itself keyed on.
+  const profileKey=(r,id)=>{
+    const group=(rowsById&&typeof rowsById.profileGroupKey==='function')
+      ? rowsById.profileGroupKey(r)
+      : String((r&&(r.profile||r.profile_name))||'').trim();
+    return group+'\u0000'+String(id||'');
+  };
   const lookup=(owner,id)=>{
     const scoped=rowsById&&rowsById.byProfileId;
     const hit=scoped?scoped.get(profileKey(owner,id)):undefined;
@@ -10727,8 +10757,19 @@ function _renderSidebarRowsFromRawSessions(sessionsRaw, referenceSessionsRaw, pa
   // profile when it is the root, or a roster entry flagged is_default) — mirroring
   // routes._sidebar_profile_group_key, _profileMatchesActiveProfile and _cronProfileNameIsRootAlias.
   // #8782 (2): the shared helper owns that rule now, so the group here and the
-  // profile-scoped lookup key cannot drift apart.
-  const groupOf=(s)=>_sidebarProfileGroupKey(s);
+  // profile-scoped lookup key cannot drift apart. The rule is an inline
+  // closure: the node harnesses load a fixed list of top-level functions, so
+  // a new top-level helper would be missing from them.
+  const groupOf=(s)=>{
+    const published=s&&typeof s.sidebar_profile_group==='string'?s.sidebar_profile_group.trim():'';
+    if(published) return published;
+    const profile=String((s&&(s.profile||s.profile_name))||'').trim();
+    if(!profile||profile==='default') return 'default';
+    const roster=(typeof _profilesCache!=='undefined'&&_profilesCache&&Array.isArray(_profilesCache.profiles))?_profilesCache.profiles:[];
+    if(typeof S!=='undefined'&&S&&S.activeProfileIsDefault&&profile===String(S.activeProfile||'').trim()) return 'default';
+    if(roster.some(p=>p&&p.is_default&&p.name===profile)) return 'default';
+    return profile;
+  };
   const payloadRows=payloadRowsById instanceof Map
     ? [...((payloadRowsById.byProfileId instanceof Map)?payloadRowsById.byProfileId:payloadRowsById).values()]
     : null;
