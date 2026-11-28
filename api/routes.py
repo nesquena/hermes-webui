@@ -7502,6 +7502,33 @@ def _resolve_share_session_pair(sid: str, handler):
         return synth, None, cli_meta
 
 
+def _share_snapshot_source_for_session(sid: str, snapshot_session, *, cli_meta: dict | None = None):
+    """The session a public share snapshot is built from.
+
+    The transcript comes from the resolved snapshot session's own view: a raw
+    messaging session has no WebUI sidecar to read messages from, and building
+    the snapshot from the sidecar instead would lose that transcript (#8255
+    review, second round). When a sidecar does exist, its newest state is the
+    fresher source, so it is preferred.
+
+    #8797: this runs BEFORE the share lock is taken. The snapshot build is the
+    slow part of a share, and holding the lock across it starved a revoke of
+    the same session until the 5s bound expired (503 "Session busy"). The
+    build is a pure read of the conversation, so doing it outside the lock
+    changes what is published (a snapshot taken a moment earlier) and not
+    what is persisted: the persist patches only the share fields.
+    """
+    current = _reload_session_for_share(sid)
+    if current is not None:
+        source = copy.copy(current)
+        source.messages = _share_snapshot_messages_for_session(
+            current,
+            cli_meta=cli_meta,
+        )
+        return source
+    return snapshot_session
+
+
 def _reload_session_for_share(sid: str):
     """Durable sidecar for a share mutation, or ``None`` when it cannot be read.
 
@@ -20362,12 +20389,32 @@ def handle_post(handler, parsed) -> bool:
             snapshot_session, stored_session, cli_meta = _resolve_share_session_pair(sid, handler)
         except KeyError:
             return bad(handler, "Session not found", 404)
-        # #8255 review (second round): build the snapshot from the session as it
-        # is INSIDE the lock. A writer that saves while the snapshot is being
-        # built used to be reverted, because the snapshot was taken before the
-        # lock and the persist saved that older state back. The lock now covers
-        # the build as well, so the published snapshot and the persisted state
-        # are the same state.
+        # #8797: the snapshot build is the slow part of a share -- redaction,
+        # media embedding and a large transcript take seconds -- and holding the
+        # per-session share lock across it starves a revoke of the same session
+        # until the 5s bound expires (503 "Session busy"). Build it BEFORE the
+        # lock, then take the lock only for the state read, the token
+        # resolution, the publish and the share-field persist.
+        #
+        # The #8255 guarantee that a writer which finishes during the build is
+        # not reverted does NOT depend on the build being inside the lock: the
+        # persist patches only share_token/share_created_at into the sidecar
+        # (#8255 review, third round) instead of saving the whole session, so a
+        # conversation write that landed during the build is never written back
+        # over. What the lock still guarantees is the token authority: the
+        # durable sidecar's token, the resident token as its fallback and the
+        # revoked-token check are resolved against the state under the lock, so
+        # a revoked token is never republished and a create never orphans the
+        # link it is refreshing.
+        snapshot_source = _share_snapshot_source_for_session(
+            sid,
+            snapshot_session,
+            cli_meta=cli_meta,
+        )
+        try:
+            snapshot = build_share_snapshot(snapshot_source)
+        except ValueError as exc:
+            return bad(handler, str(exc), 400)
         share_lock = _get_session_share_lock(sid)
         if not share_lock.acquire(timeout=SHARE_SESSION_LOCK_TIMEOUT_SECONDS):
             return bad(handler, "Session busy, try again", 503)
@@ -20387,33 +20434,6 @@ def handle_post(handler, parsed) -> bool:
                     snapshot_session,
                     cli_meta=cli_meta,
                 )
-            try:
-                # The transcript still comes from the resolved snapshot session: a
-                # raw messaging session has no WebUI sidecar to read messages
-                # from, and building the snapshot from the sidecar instead would
-                # lose that transcript (#8255 review, second round). What changed
-                # is WHERE the snapshot is built: inside the lock, and from the
-                # newest state, so a writer that saves during the snapshot I/O is
-                # not reverted by the persist.
-                current = _reload_session_for_share(sid)
-                if current is not None:
-                    snapshot_source = copy.copy(current)
-                    snapshot_source.messages = _share_snapshot_messages_for_session(
-                        current,
-                        cli_meta=cli_meta,
-                    )
-                else:
-                    snapshot_source = snapshot_session
-                snapshot = build_share_snapshot(snapshot_source)
-            except ValueError as exc:
-                return bad(handler, str(exc), 400)
-            # A writer may have saved while the snapshot was being built. Re-read
-            # once more so the state we persist is the newest one, not the copy
-            # that was current when the snapshot started (#8255 review, second
-            # round: a writer that saves during the snapshot I/O was reverted).
-            refreshed = _reload_session_for_share(sid)
-            if refreshed is not None:
-                persisted_session = refreshed
             # Create side of #8255: reuse the token the durable sidecar already
             # records instead of minting a new one, otherwise the previous snapshot
             # stays live and unreachable by revoke.
