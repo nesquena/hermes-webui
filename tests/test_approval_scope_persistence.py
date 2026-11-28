@@ -163,9 +163,9 @@ def _bound_profile(sid):
 
 
 @pytest.mark.parametrize("choice", ["session", "always"])
-def test_always_with_an_agent_bound_grants_the_session_only(grants, sid, monkeypatch, choice):
-    """No approve_permanent and no save: the answer is asked again in a later session.
-    Also covers an Agent without a keys-shaped ``_persist_choice`` (the fixture's None)."""
+def test_an_agent_without_a_save_path_grants_the_session_only(grants, sid, monkeypatch, choice):
+    """Without a keys-shaped ``_persist_choice`` (the fixture's None) WebUI cannot drive the
+    Agent's save, so the answer is granted for the session only and asked again later."""
     monkeypatch.setitem(route_approvals.APPROVAL_BRIDGE, "agent", True)
     monkeypatch.setattr(routes, "_session_profile_grant_scope", _bound_profile)
     keys = ["first key", "tirith:some_rule", "second key"]
@@ -281,7 +281,9 @@ def test_agent_less_mode_still_saves_unscoped(grants, monkeypatch):
 
 
 @pytest.mark.parametrize("choice", ["session", "always"])
-def test_raw_answer_uses_a_keys_persist_choice_only_for_session(grants, sid, monkeypatch, choice):
+def test_a_raw_answer_uses_the_agents_keys_persist_choice_for_both_scopes(grants, sid, monkeypatch, choice):
+    """A WebUI-held answer goes through the Agent's own ``_persist_choice`` for both
+    scopes: "session" and "always" alike (#9128)."""
     persisted = []
     monkeypatch.setattr(routes, "persist_grant_choice", lambda *args: persisted.append(args))
     entry = {**_card(), "pattern_keys": ["first key", "second key"], "approval_id": f"aid-{sid}"}
@@ -290,12 +292,13 @@ def test_raw_answer_uses_a_keys_persist_choice_only_for_session(grants, sid, mon
 
     assert routes._resolve_approval_legacy(sid, entry["approval_id"], choice) is True
 
-    if choice == "session":
+    if route_approvals.APPROVAL_BRIDGE["agent"]:
+        # The Agent's own save path carries the answer, and WebUI adds no grant of its own.
+        assert persisted == [(sid, choice, ["first key", "second key"])]
+        assert grants == []
+    elif choice == "session":
         assert persisted == [(sid, "session", ["first key", "second key"])]
         assert grants == []  # not WebUI's own grant calls as well
-    elif route_approvals.APPROVAL_BRIDGE["agent"]:  # granted for the session only
-        assert persisted == []
-        assert grants == [("approve_session", (sid, "first key")), ("approve_session", (sid, "second key"))]
     else:  # agent-less: only the keys granted now, never a copy of the in-memory set
         assert persisted == []
         assert grants == [
