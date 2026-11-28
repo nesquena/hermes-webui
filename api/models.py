@@ -17343,12 +17343,31 @@ def reconciled_state_db_messages_for_session(
     if prefer_context and local_messages:
         if using_context_messages:
             sidecar_messages = getattr(session, 'messages', None) or []
+            # #9370: length/prefix alone cannot tell a display that a
+            # chat-start refresh just adopted from state.db (the #5270
+            # continuity path) from a display that merely grew past the
+            # context because a Stop/error turn appended its prompt, partial
+            # text and/or the terminal carrier. The refresh stamps
+            # `_cli_refreshed_messages_tail_key` with the exact tail merge key
+            # it adopted; the display may stand in for the model context only
+            # when its current tail still IS that refreshed tail. A stopped or
+            # failed turn that extended the display changes the tail, so the
+            # branch stays inert and the Agent's already-persisted answer for
+            # that turn is admitted from state.db by the normal merge instead
+            # of being treated as owned by the display. A missing marker means
+            # this display was not refreshed in this flow, so it is not
+            # authoritative either.
+            _refreshed_tail_key = getattr(
+                session, '_cli_refreshed_messages_tail_key', None
+            )
             if (
                 getattr(session, 'is_cli_session', False)
                 and not getattr(session, 'read_only', False)
                 and sidecar_messages
                 and len(sidecar_messages) > len(local_messages)
                 and _session_messages_have_prefix(sidecar_messages, local_messages)
+                and _refreshed_tail_key is not None
+                and _session_message_merge_key(sidecar_messages[-1]) == _refreshed_tail_key
             ):
                 # A claimed CLI sidecar can carry a stale context prefix while the
                 # stitched CLI transcript already landed in session.messages. On the

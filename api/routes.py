@@ -7214,6 +7214,24 @@ def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False,
                 # WebUI continuation path without clobbering later divergent
                 # WebUI-owned turns.
                 s.messages = list(latest_messages)
+                # #9370: the reconcile path (api.models
+                # `reconciled_state_db_messages_for_session`) must be able to
+                # tell a display that was just refreshed from state.db from a
+                # display that only LOOKS longer because a stopped/failed turn
+                # appended its prompt/carrier. When this refresh replaced the
+                # transcript, stamp the exact tail merge key of the freshly
+                # stitched clone. The reconcile branch then keys on this marker
+                # (plus the current display still ending at that same tail)
+                # instead of the bare length/prefix relation, so a Stop/error
+                # turn that extended the display without a state.db refresh can
+                # no longer masquerade as the refreshed transcript and swallow
+                # the Agent's persisted answer for that turn.
+                _cli_refresh_tail = latest_messages[-1] if latest_messages else None
+                s._cli_refreshed_messages_tail_key = (
+                    _session_message_merge_key(_cli_refresh_tail)
+                    if isinstance(_cli_refresh_tail, dict)
+                    else None
+                )
         return s
     except SessionFileNamesOtherSession:
         raise  # #9019: sid's file exists; never materialize over it
