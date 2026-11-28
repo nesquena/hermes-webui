@@ -3862,19 +3862,28 @@ def _hidden_archived_sidebar_reference_sessions(
     browser still needs a tiny reference row for an archived parent/ancestor so
     `_attachChildSessionsToSidebarRows()` can suppress its visible child rows
     instead of rendering them as orphan top-level conversations (#4293).
+
+    #8782 (3): the lookup is keyed by PROFILE GROUP + id, not by the bare id.
+    With All-profiles on, two profiles can hold the same session id (a cloned
+    profile or a copied state.db), and the bare-id map resolved whichever row
+    came last — so alpha's child received BETA's same-id archived parent as
+    its reference row. The browser then nested (or hid) the child under the
+    wrong profile's parent. The key matches the server's per-profile maps
+    (``_sidebar_rows_by_profile``) and the browser's
+    ``_sidebarRowsById(...).byProfileId``.
     """
-    archived_by_id = {
-        str(row.get("session_id")): row
+    archived_by_profile_id = {
+        (_sidebar_profile_group_key(row.get("profile")), str(row.get("session_id"))): row
         for row in archived_rows
         if isinstance(row, dict) and row.get("archived") and row.get("session_id")
     }
-    if not archived_by_id:
+    if not archived_by_profile_id:
         return []
 
     references: list[dict] = []
-    added: set[str] = set()
-    visible_ids = {
-        str(row.get("session_id"))
+    added: set[tuple[str, str]] = set()
+    visible_profile_ids = {
+        (_sidebar_profile_group_key(row.get("profile")), str(row.get("session_id")))
         for row in visible_rows
         if isinstance(row, dict) and row.get("session_id")
     }
@@ -3882,18 +3891,19 @@ def _hidden_archived_sidebar_reference_sessions(
     for row in visible_rows:
         if not isinstance(row, dict):
             continue
+        group = _sidebar_profile_group_key(row.get("profile"))
         parent_id = str(row.get("parent_session_id") or "").strip()
         seen: set[str] = set()
         while parent_id and parent_id not in seen:
             seen.add(parent_id)
-            if parent_id in visible_ids:
+            if (group, parent_id) in visible_profile_ids:
                 break
-            parent = archived_by_id.get(parent_id)
+            parent = archived_by_profile_id.get((group, parent_id))
             if not parent:
                 break
-            if parent_id not in added:
+            if (group, parent_id) not in added:
                 references.append(parent)
-                added.add(parent_id)
+                added.add((group, parent_id))
             parent_id = str(parent.get("parent_session_id") or "").strip()
 
     return references

@@ -9674,6 +9674,31 @@ function _attachChildSessionsToSidebarRows(collapsedRows, rawSessions, rawRefere
   }catch(_e){ searchActive=false; }
   const sessionIdsInList=new Set(referenceSessions.map(s=>s&&s.session_id).filter(Boolean));
   const rawSessionsById=new Map(referenceSessions.filter(s=>s&&s.session_id).map(s=>[s.session_id,s]));
+  // #8782 (3): the ancestor lookup below must stay inside the child's own
+  // profile group. With All profiles on, two profiles can hold the same
+  // session id (a cloned profile or a copied state.db), and the bare-id map
+  // resolved whichever row came last — so another profile's ARCHIVED parent
+  // hid this profile's child, and the child vanished from the sidebar. The
+  // profile-scoped index is consulted first; the bare id stays as the
+  // fallback for a row that carries no profile information at all.
+  const rawSessionsByProfileId=new Map();
+  for(const s of referenceSessions){
+    if(!s||!s.session_id) continue;
+    const scoped=_sidebarProfileGroupKey(s)+'\u0000'+s.session_id;
+    if(!rawSessionsByProfileId.has(scoped)) rawSessionsByProfileId.set(scoped,s);
+  }
+  const rawSessionFor=(owner,id)=>{
+    if(!owner||!id) return null;
+    const scoped=rawSessionsByProfileId.get(_sidebarProfileGroupKey(owner)+'\u0000'+id);
+    if(scoped) return scoped;
+    const bare=rawSessionsById.get(id);
+    if(!bare) return null;
+    // A bare-id fallback is only safe when it cannot name another profile's
+    // row: either the owner has no profile, or the bare row is in the same
+    // profile group.
+    if(!_sidebarProfileGroupKey(owner)) return bare;
+    return _sidebarProfileGroupKey(bare)===_sidebarProfileGroupKey(owner)?bare:null;
+  };
   const cleanSidebarRow=(s)=>{
     const row={...s};
     // Child-session decoration is render-derived.  Drop stale copies so an
@@ -9723,18 +9748,43 @@ function _attachChildSessionsToSidebarRows(collapsedRows, rawSessions, rawRefere
   // pre-compression segment resolves to the row that represents that lineage in this payload.
   const payloadById=new Map();
   const payloadByLineageRoot=new Map();
+  // #8782 (3): the payload index is also consulted per profile group, for the
+  // same reason as the raw-session index above: a bare id can name another
+  // profile's same-id parent.
+  const payloadByProfileId=new Map();
+  const payloadByProfileLineageRoot=new Map();
   const indexPayloadRow=(s)=>{
     if(!s||!s.session_id) return;
     if(!payloadById.has(s.session_id)) payloadById.set(s.session_id,s);
     if(s._lineage_root_id&&!payloadByLineageRoot.has(s._lineage_root_id)) payloadByLineageRoot.set(s._lineage_root_id,s);
+    const scoped=_sidebarProfileGroupKey(s)+'\u0000'+s.session_id;
+    if(!payloadByProfileId.has(scoped)) payloadByProfileId.set(scoped,s);
+    if(s._lineage_root_id){
+      const rootScoped=_sidebarProfileGroupKey(s)+'\u0000'+s._lineage_root_id;
+      if(!payloadByProfileLineageRoot.has(rootScoped)) payloadByProfileLineageRoot.set(rootScoped,s);
+    }
   };
   if(payloadRowsById instanceof Map) payloadRowsById.forEach(indexPayloadRow);
   [...(rawSessions||[]),...referenceSessions].forEach(indexPayloadRow);
   const payloadParentFor=(s)=>{
     const pid=s&&s.parent_session_id;
     if(!pid) return null;
-    return payloadById.get(pid)||payloadById.get(s._parent_lineage_tip_id)
+    // #8782 (3): resolve the parent inside the child's own profile group
+    // first; the bare id stays the fallback for a row with no profile.
+    const group=_sidebarProfileGroupKey(s);
+    const scopedHit=group
+      ? (payloadByProfileId.get(group+'\u0000'+pid)
+         ||(s._parent_lineage_tip_id&&payloadByProfileId.get(group+'\u0000'+s._parent_lineage_tip_id))
+         ||payloadByProfileLineageRoot.get(group+'\u0000'+pid)
+         ||(s._parent_lineage_root_id&&payloadByProfileLineageRoot.get(group+'\u0000'+s._parent_lineage_root_id)))
+      : null;
+    if(scopedHit) return scopedHit;
+    const bare=payloadById.get(pid)||payloadById.get(s._parent_lineage_tip_id)
       ||payloadByLineageRoot.get(pid)||payloadByLineageRoot.get(s._parent_lineage_root_id)||null;
+    if(!bare||!group) return bare;
+    // The bare hit belongs to another profile: refuse it rather than nesting
+    // the child under it.
+    return _sidebarProfileGroupKey(bare)===group?bare:null;
   };
   const visibleBySid=new Map();
   const visibleBySegmentSid=new Map();
@@ -9768,13 +9818,16 @@ function _attachChildSessionsToSidebarRows(collapsedRows, rawSessions, rawRefere
     if(!session||!session.session_id||archivedRowsVisible) return false;
     const seen=new Set();
     let parentSid=session.parent_session_id;
+    let owner=session;
     while(parentSid){
       if(hiddenArchivedChildTree.has(parentSid)) return true;
       if(seen.has(parentSid)) break;
       seen.add(parentSid);
-      const rawParent=rawSessionsById.get(parentSid);
+      // #8782 (3): resolve the ancestor inside the child's own profile group.
+      const rawParent=rawSessionFor(owner,parentSid);
       if(!rawParent) break;
       if(rawParent.archived) return true;
+      owner=rawParent;
       parentSid=rawParent.parent_session_id;
     }
     return false;

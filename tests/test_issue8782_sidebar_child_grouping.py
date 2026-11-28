@@ -314,6 +314,40 @@ console.log(JSON.stringify({
 
 
 
+def test_a_foreign_profiles_archived_parent_does_not_hide_the_child():
+    """#8782 (3): the attach step resolves a child's archived ancestor by BARE
+    session id. With All-profiles on, another profile can hold the same id, so
+    the OTHER profile's archived parent hid this profile's child: the child
+    disappeared from the sidebar entirely, even though its own parent is not
+    archived at all.
+
+    The lookup must be scoped to the child's own profile group."""
+    out = _run("""
+global._activeProject = NO_PROJECT_FILTER;
+const base = { message_count:5, last_message_at:100, updated_at:100 };
+const child = {session_id:'shared_c', profile:'alpha', parent_session_id:'shared_p',
+  relationship_type:'child_session', raw_source:'subagent', source_tag:'subagent',
+  session_source:'other', is_cli_session:false, read_only:true, message_count:3,
+  last_message_at:101, updated_at:101};
+// beta's archived parent shares the id. It is NOT alpha's parent: alpha's own
+// parent is not archived, so alpha's child must still be listed.
+const foreignRef = Object.assign({}, base, {session_id:'shared_p', profile:'beta', archived:true,
+  session_source:'cli', raw_source:'cli', source_tag:'cli', is_cli_session:true});
+const out = _attachChildSessionsToSidebarRows([child], [child], [foreignRef], null);
+const key = r => (r.profile||'default')+':'+r.session_id;
+const rendered = {};
+for (const row of out) {
+  rendered[key(row)] = null;
+  for (const c of (row._child_sessions||[])) rendered[key(c)] = key(row);
+}
+console.log(JSON.stringify({rendered, top: out.map(key)}));
+""")
+    assert "alpha:shared_c" in out["rendered"], (
+        f"another profile's archived parent must not hide this child: {out}")
+    assert out["rendered"]["alpha:shared_c"] is None, (
+        f"the child must render as a top-level row in its own profile: {out}")
+
+
 def test_the_client_nests_a_child_under_its_own_profiles_same_id_parent():
     """#8782 (3): the client attached a child to its parent by BARE session id.
     With All profiles on, two profiles can hold the same ids, so beta's child
