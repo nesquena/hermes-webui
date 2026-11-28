@@ -342,6 +342,10 @@ let _collapsedCats = new Set();
 let _memoryData = null;
 let _memoryMode = 'read';
 let _currentMemorySection = null;
+// The loaders publish only while the generation they started is still the newest one;
+// declaring the counters here mirrors the module globals panels.js keeps for them.
+let _skillsLoadGeneration = 0;
+let _memoryLoadGeneration = 0;
 __FUNCS__
 (async () => {
 __BODY__
