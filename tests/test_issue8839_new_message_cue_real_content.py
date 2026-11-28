@@ -158,6 +158,7 @@ let _messageUserUnpinned = true;
 let _scrollPinned = false;
 let _nearBottomCount = 0;
 let _newMessageCueVisible = false;
+let _messageTailStateSeen = null;
 let _programmaticScroll = false;
 let _programmaticScrollSetAt = 0;
 let _lastScrollTop = 3000;
@@ -220,7 +221,8 @@ function _messageJumpSessionId(){ return 'sid-1'; }
 // #8839 helpers are optional so this same harness can also drive the
 // pre-fix source and record the RED baseline it is built to catch.
 try { eval(extractFunc(uiSrc, '_messageScrollTailIdentity')); } catch (_) {}
-try { eval(extractFunc(uiSrc, '_messageScrollTailFingerprint')); } catch (_) {}
+try { eval(extractFunc(uiSrc, '_messageScrollTailState')); } catch (_) {}
+try { eval(extractFunc(uiSrc, '_messageScrollTailStateAdvanced')); } catch (_) {}
 try { eval(extractFunc(uiSrc, '_messageScrollContentAdvanced')); } catch (_) {}
 eval(extractFunc(uiSrc, '_captureMessageScrollSnapshot'));
 eval(extractFunc(uiSrc, '_setScrollToBottomCueText'));
@@ -229,6 +231,7 @@ eval(extractFunc(uiSrc, '_showNewMessageScrollCue'));
 eval(extractFunc(uiSrc, '_clearNewMessageScrollCue'));
 eval(extractFunc(uiSrc, '_maybeShowNewMessageScrollCue'));
 eval(extractFunc(uiSrc, '_scrollAfterMessageRender'));
+try { eval(extractFunc(uiSrc, '_advanceMessageTailStateSeen')); } catch (_) {}
 eval(extractFunc(uiSrc, '_captureMessageRecoveryOwnership'));
 eval(extractFunc(uiSrc, '_maybeRecoverVirtualizedBlankViewport'));
 eval(extractFunc(uiSrc, '_beginMessageJumpScroll'));
@@ -244,6 +247,15 @@ function cueState(){
     pillDisplay: pill.style.display === undefined ? null : pill.style.display,
     newMessageClass: pill.classList.contains('scroll-to-bottom-btn--new-message'),
   };
+}
+// #8839 helpers for the scenarios: plant the "reader has seen this tail"
+// baseline the way production does after a render, and mimic a real render's
+// post-settle advance (a no-op on the pre-fix source).
+function plantSeen(){
+  if(typeof _messageScrollTailState === 'function') _messageTailStateSeen = _messageScrollTailState();
+}
+function advanceSeen(){
+  if(typeof _advanceMessageTailStateSeen === 'function') _advanceMessageTailStateSeen();
 }
 """
 
@@ -268,8 +280,10 @@ function renderMessages(options){
   container.scrollHeight += 1200;
   userRowPresent = true;
   _scrollAfterMessageRender(!!(options && options.preserveScroll), snap);
+  advanceSeen();
 }
 (async () => {
+  plantSeen();
   await jumpToTurnQuestion(5, -1, {});
   runFrames();
   console.log(JSON.stringify({ cue: cueState(), renders: _renderCallCount, framesLeft: frames.length }));
@@ -292,10 +306,12 @@ function renderMessages(options){
 def test_internal_measurement_render_does_not_raise_cue():
     source = _harness(
         r"""
+plantSeen();
 const snap = _captureMessageScrollSnapshot();
 // Re-measurement of the mounted rows: taller rows, same content.
 container.scrollHeight += 300;
 _scrollAfterMessageRender(true, snap);
+advanceSeen();
 console.log(JSON.stringify({ cue: cueState() }));
 """
     )
@@ -320,8 +336,10 @@ function renderMessages(options){
   // Recovery re-mounts the window after the blank detection.
   container.scrollHeight += 2400;
   _scrollAfterMessageRender(!!(options && options.preserveScroll), snap);
+  advanceSeen();
 }
 const virtualWindow = { virtualized: true, start: 0, end: 40, topPad: 0, bottomPad: 8000, total: 300, tailStart: 40 };
+plantSeen();
 const recovered = _maybeRecoverVirtualizedBlankViewport({}, true, virtualWindow, _captureMessageRecoveryOwnership());
 console.log(JSON.stringify({ cue: cueState(), recovered, renders: _renderCallCount }));
 """
@@ -350,6 +368,7 @@ const tailReply = plain(30, 'assistant', 'Answer 30: the tail of the transcript.
 S.messages = [];
 for(let i = 1; i <= 29; i++) S.messages.push(plain(i, i % 2 ? 'user' : 'assistant', 'row ' + i));
 S.messages.push(tailUser, tailReply);
+plantSeen();
 const snap = _captureMessageScrollSnapshot();
 // _ensureAllMessagesLoaded(): wholesale replace, older history prepended,
 // newest message untouched (its raw index moves 30 -> 230).
@@ -383,12 +402,14 @@ S.activeStreamId = 'stream-1';
 S.messages = [{ role: 'user', content: 'Question 1' }];
 liveTurn.present = true;
 liveTurn.textContent = 'partial answer';
+plantSeen();
 const snap = _captureMessageScrollSnapshot();
 // The next streamed token arrives while the measurement render runs: the
 // live turn grows and the rebuilt transcript is taller.
 liveTurn.textContent += ' and a much longer continuation of the streamed answer. '.repeat(40);
 container.scrollHeight += 400;
 _scrollAfterMessageRender(true, snap);
+advanceSeen();
 console.log(JSON.stringify({ cue: cueState() }));
 """
     )
@@ -440,12 +461,14 @@ S.activeStreamId = null;
 liveTurn.present = true;
 liveTurn.textContent = 'the full streamed reply';
 S.messages = [{ role: 'user', content: 'Question 1' }, { role: 'assistant', content: 'the full streamed reply' }];
+plantSeen();
 const snap = _captureMessageScrollSnapshot();
 // Terminal render: the live turn is replaced by the settled row and the
 // transcript comes out SHORTER than the pre-wipe height.
 liveTurn.present = false;
 container.scrollHeight = 3800;
 _scrollAfterMessageRender(true, snap);
+advanceSeen();
 console.log(JSON.stringify({ before, cue: cueState() }));
 """
     )
@@ -468,6 +491,7 @@ def test_settled_stream_keeps_new_message_cue_for_unpinned_reader():
 S.busy = true;
 S.activeStreamId = 'stream-1';
 _showNewMessageScrollCue();
+plantSeen();
 const snap = _captureMessageScrollSnapshot();
 // Settle: the live turn becomes a stored message, live text drains out of the
 // DOM, and the transcript grows slightly below the reader.
@@ -477,6 +501,7 @@ S.activeStreamId = null;
 S.busy = false;
 container.scrollHeight += 12; // under the 24px growth threshold
 _scrollAfterMessageRender(true, snap);
+advanceSeen();
 console.log(JSON.stringify({ cue: cueState() }));
 """
     )
@@ -494,6 +519,7 @@ def test_cue_shown_before_jump_survives_the_jump():
     source = _harness(
         r"""
 _showNewMessageScrollCue();
+plantSeen();
 const before = cueState();
 function renderMessages(options){
   _renderCallCount++;
@@ -501,6 +527,7 @@ function renderMessages(options){
   // _renderTranscriptForJump(): full render that mounts older history.
   container.scrollHeight += 3000;
   _scrollAfterMessageRender(!!(options && options.preserveScroll), snap);
+  advanceSeen();
 }
 _renderTranscriptForJump();
 console.log(JSON.stringify({ before, after: cueState() }));
@@ -513,3 +540,59 @@ console.log(JSON.stringify({ before, after: cueState() }));
         f"{result['after']}"
     )
     assert result["after"]["visible"] is True
+
+
+# --------------------------------------------------------------------------- #
+# 10. GATE: an idle append renders AFTER the push, so the render's own snapshot
+#     already contains the new tail. The seen-baseline must still detect it —
+#     a snapshot-only judge (the geometry-marking family of fixes) swallows it.
+# --------------------------------------------------------------------------- #
+def test_idle_append_under_unpinned_reader_raises_cue():
+    source = _harness(
+        r"""
+plantSeen();
+S.messages.push({ role: 'assistant', content: 'A reply that arrived while the reader was away.' });
+function renderMessages(options){
+  _renderCallCount++;
+  const snap = _captureMessageScrollSnapshot();
+  // The appended row mounts: the transcript grows below the reader. The
+  // snapshot was captured AFTER the push, so it and the post-render tail are
+  // identical — only the seen-baseline can tell this from geometry.
+  container.scrollHeight += 160;
+  _scrollAfterMessageRender(!!(options && options.preserveScroll), snap);
+  advanceSeen();
+}
+renderMessages({ preserveScroll: true });
+console.log(JSON.stringify({ cue: cueState(), renders: _renderCallCount }));
+"""
+    )
+    result = _run_node(source)
+    assert result["renders"] == 1
+    assert result["cue"]["label"] == "New message", (
+        "a real reply that landed just before a render must raise the cue "
+        f"(snapshot-only judges swallow it), got {result['cue']}"
+    )
+    assert result["cue"]["newMessageClass"] is True
+
+
+# --------------------------------------------------------------------------- #
+# 11. Boot/restore: an unpinned session's first full render mounts the whole
+#     history (huge growth, no reply arriving). Must stay on End.
+# --------------------------------------------------------------------------- #
+def test_boot_mount_of_full_history_does_not_raise_cue():
+    source = _harness(
+        r"""
+// Fresh page: no render has advanced the seen-baseline yet.
+const snap = _captureMessageScrollSnapshot();
+container.scrollHeight += 9000; // the whole history mounts below the reader
+_scrollAfterMessageRender(true, snap);
+advanceSeen();
+console.log(JSON.stringify({ cue: cueState() }));
+"""
+    )
+    result = _run_node(source)
+    assert result["cue"]["label"] == "End", (
+        "restoring an unpinned session mounts history below the reader; that "
+        f"is not a reply, got {result['cue']}"
+    )
+    assert result["cue"]["visible"] is False

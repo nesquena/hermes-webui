@@ -92,20 +92,6 @@ async ({messages, lastText}) => {
 """
 
 
-def _set_virtualization(page, on: bool) -> None:
-    page.evaluate(
-        """({on}) => {
-          window._autoScrollFollow = false;
-          window._virtualizeTranscript = on;
-          window._scrollPinned = true;
-          window._messageUserUnpinned = false;
-          renderMessages({preserveScroll: true});
-        }""",
-        {"on": on},
-    )
-    page.wait_for_timeout(400)
-
-
 def _pill(page) -> dict:
     return page.evaluate(
         """() => {
@@ -113,7 +99,7 @@ def _pill(page) -> dict:
           const label = pill && pill.querySelector('.session-jump-btn__text');
           const style = pill ? getComputedStyle(pill) : null;
           return {
-            visible: typeof window._newMessageCueVisible === 'boolean' ? window._newMessageCueVisible : null,
+            visible: typeof _newMessageCueVisible === 'boolean' ? _newMessageCueVisible : null,
             text: label ? label.textContent : null,
             display: style ? style.display : null,
             newMessageClass: pill ? pill.classList.contains('scroll-to-bottom-btn--new-message') : null,
@@ -122,14 +108,66 @@ def _pill(page) -> dict:
     )
 
 
+_VIRT_STATE_JS = """
+({virtualized}) => {
+  const c = document.getElementById('messages');
+  window._autoScrollFollow = false;
+  window._virtualizeTranscript = virtualized;
+  window._scrollPinned = true;
+  window._messageUserUnpinned = false;
+  c.scrollTop = c.scrollHeight; // the reader sits at the tail before the jump
+  renderMessages({preserveScroll: true});
+  return {
+    rows: c.querySelectorAll('[data-msg-idx]').length,
+    scrollHeight: c.scrollHeight,
+    virtualizeFlag: window._virtualizeTranscript,
+  };
+}
+"""
+
+
+def _cell_virtualization_state(page, virtualized: bool) -> dict:
+    state = page.evaluate(_VIRT_STATE_JS, {"virtualized": virtualized})
+    page.wait_for_timeout(250)
+    state = page.evaluate(
+        """() => {
+          const c = document.getElementById('messages');
+          return {
+            rows: c.querySelectorAll('[data-msg-idx]').length,
+            scrollHeight: c.scrollHeight,
+            flag: window._virtualizeTranscript,
+          };
+        }"""
+    )
+    if state["flag"] is not virtualized:
+        # A late boot/settings write flipped the flag; re-assert once.
+        state = page.evaluate(_VIRT_STATE_JS, {"virtualized": virtualized})
+        page.wait_for_timeout(250)
+        state = page.evaluate(
+            """() => {
+              const c = document.getElementById('messages');
+              return {
+                rows: c.querySelectorAll('[data-msg-idx]').length,
+                scrollHeight: c.scrollHeight,
+                flag: window._virtualizeTranscript,
+              };
+            }"""
+        )
+    return state
+
+
 def _jump_probe(page, via_full_path: bool) -> dict:
     """Far search jump from the tail: the exact #8839 reproduction shape."""
     return page.evaluate(
         """async ({viaFullPath}) => {
           const c = document.getElementById('messages');
+          // Clean slate: drop any leftover cue from an earlier probe and put the
+          // reader back at the tail — the #8839 setup ("the reader is back at the
+          // tail, then a far hit is selected"). scrollToBottom() also
+          // re-baselines the tail fingerprint.
+          if (typeof _cancelBottomSettle === 'function') _cancelBottomSettle();
+          if (typeof scrollToBottom === 'function') scrollToBottom();
           c.scrollTop = c.scrollHeight;
-          window._scrollPinned = true;
-          window._messageUserUnpinned = false;
           const sid = S.session.session_id;
           if (typeof _ensureAllMessagesLoaded === 'function') await _ensureAllMessagesLoaded();
           if (viaFullPath) {
@@ -146,7 +184,7 @@ def _jump_probe(page, via_full_path: bool) -> dict:
           const pill = document.getElementById('scrollToBottomBtn');
           const label = pill && pill.querySelector('.session-jump-btn__text');
           return {
-            newMessageVisible: typeof window._newMessageCueVisible === 'boolean' ? window._newMessageCueVisible : null,
+            newMessageVisible: typeof _newMessageCueVisible === 'boolean' ? _newMessageCueVisible : null,
             pillText: label ? label.textContent : null,
             pillDisplay: pill ? getComputedStyle(pill).display : null,
             scrollTop: c.scrollTop,
@@ -159,23 +197,35 @@ def _jump_probe(page, via_full_path: bool) -> dict:
 
 
 def _unpinned_append_probe(page) -> dict:
-    """Real content arrives while the reader is scrolled up: cue must show."""
+    """Real content arrives while the reader is scrolled up: cue must show.
+
+    The scroll-up gets two frames to settle (the app's own re-window/settle runs
+    there), then the snapshot -> push -> render run as ONE synchronous block so
+    nothing can interleave between the baseline and the decision. The cue
+    decision is synchronous, so the pill read right after the render is the true
+    post-decision state.
+    """
     return page.evaluate(
         """async () => {
           const c = document.getElementById('messages');
-          const maxTop = Math.max(0, c.scrollHeight - c.clientHeight);
-          c.scrollTop = Math.floor(maxTop * 0.2);
-          window._scrollPinned = false;
-          window._messageUserUnpinned = true;
-          S.messages.push({role: 'assistant', content: 'Real reply arriving while scrolled up.'});
+          _scrollPinned = false;
+          _messageUserUnpinned = true;
+          const up = () => Math.floor(Math.max(0, c.scrollHeight - c.clientHeight) * 0.25);
+          c.scrollTop = up();
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          if (c.scrollHeight - c.scrollTop - c.clientHeight < 250) c.scrollTop = up();
+          const distanceBefore = c.scrollHeight - c.scrollTop - c.clientHeight;
+          const snap = _captureMessageScrollSnapshot();
+          S.messages.push({role: 'assistant', content: 'Real reply arriving while the reader is scrolled up.'});
           renderMessages({preserveScroll: true});
-          await new Promise((r) => setTimeout(r, 800));
           const pill = document.getElementById('scrollToBottomBtn');
           const label = pill && pill.querySelector('.session-jump-btn__text');
           return {
-            newMessageVisible: typeof window._newMessageCueVisible === 'boolean' ? window._newMessageCueVisible : null,
+            distanceBefore,
+            newMessageVisible: _newMessageCueVisible,
             pillText: label ? label.textContent : null,
             pillDisplay: pill ? getComputedStyle(pill).display : null,
+            snapBottom: snap ? snap.bottom : null,
           };
         }"""
     )
@@ -184,20 +234,21 @@ def _unpinned_append_probe(page) -> dict:
 def _pinned_append_probe(page) -> dict:
     """Real content arrives while pinned at the tail: cue must stay hidden."""
     return page.evaluate(
-        """async () => {
+        """() => {
           const c = document.getElementById('messages');
           if (typeof scrollToBottom === 'function') scrollToBottom();
-          window._scrollPinned = true;
-          window._messageUserUnpinned = false;
-          S.messages.push({role: 'assistant', content: 'Reply while pinned.'});
+          _scrollPinned = true;
+          _messageUserUnpinned = false;
+          S.messages.push({role: 'assistant', content: 'Reply while pinned at the tail.'});
           renderMessages({preserveScroll: true});
-          await new Promise((r) => setTimeout(r, 800));
           const pill = document.getElementById('scrollToBottomBtn');
           const label = pill && pill.querySelector('.session-jump-btn__text');
           return {
-            newMessageVisible: typeof window._newMessageCueVisible === 'boolean' ? window._newMessageCueVisible : null,
+            newMessageVisible: _newMessageCueVisible,
             pillText: label ? label.textContent : null,
             pillDisplay: pill ? getComputedStyle(pill).display : null,
+            scrollTop: c.scrollTop,
+            distance: c.scrollHeight - c.scrollTop - c.clientHeight,
           };
         }"""
     )
@@ -210,19 +261,27 @@ def _run_cell(browser, base_url: str, viewport: dict, virtualized: bool, label: 
     page.goto(base_url + "/", wait_until="domcontentloaded")
     page.wait_for_selector("#msg", state="visible", timeout=20000)
     page.wait_for_function("() => typeof window._autoScrollFollow === 'boolean'", timeout=20000)
+    # The boot settings load writes window._virtualizeTranscript (boot.js); it
+    # must settle BEFORE the probe sets the cell's mode or it silently reverts.
+    page.wait_for_function("() => typeof S !== 'undefined' && S._bootReady === true", timeout=20000)
     page.evaluate(_IMPORT_AND_LOAD_JS, {"messages": _long_transcript_messages(), "lastText": LAST_TEXT})
-    _set_virtualization(page, virtualized)
+    virt_state = _cell_virtualization_state(page, virtualized)
 
-    cheap_jump = _jump_probe(page, via_full_path=False)
-    outline_jump = _jump_probe(page, via_full_path=True)
+    # Content controls run FIRST, on a clean transcript: a jump can leave a
+    # residual cue on a build that still has the bug (that residue is the bug
+    # itself, not evidence about the append path), and it would poison the
+    # append observation.
     unpinned_append = _unpinned_append_probe(page)
     pinned_append = _pinned_append_probe(page)
+    cheap_jump = _jump_probe(page, via_full_path=False)
+    outline_jump = _jump_probe(page, via_full_path=True)
     pill_now = _pill(page)
 
     out = {
         "label": label,
         "virtualized": virtualized,
         "viewport": viewport,
+        "virtState": virt_state,
         "cheapJump": cheap_jump,
         "outlineJump": outline_jump,
         "unpinnedAppend": unpinned_append,
@@ -314,20 +373,44 @@ def main() -> int:
                         flush=True,
                     )
                     ok = False
-                elif probe["rowCount"] == 120:
-                    print(f"FAIL {label_}/{probe_name}: probe never exercised a virtualization window", flush=True)
+                if cell["virtualized"] and cell["virtState"]["rows"] >= 120:
+                    print(
+                        f"FAIL {label_}: virtualization did not engage before the jump "
+                        f"({cell['virtState']['rows']} rows)",
+                        flush=True,
+                    )
+                    ok = False
+                if not cell["virtualized"] and cell["virtState"]["rows"] != 120:
+                    print(
+                        f"FAIL {label_}: full-render control rendered {cell['virtState']['rows']} rows",
+                        flush=True,
+                    )
                     ok = False
             unpinned = cell["unpinnedAppend"]
+            if unpinned["distanceBefore"] <= 250 or (unpinned["snapBottom"] or 0) <= 250:
+                print(
+                    f"FAIL {label_}/unpinnedAppend: probe precondition lost — reader was not "
+                    f"scrolled up ({unpinned})",
+                    flush=True,
+                )
+                ok = False
             if unpinned["pillText"] != "New message":
                 print(
-                    f"FAIL {label_}/{cell['label']}/unpinnedAppend: real reply under unpinned reader "
+                    f"FAIL {label_}/unpinnedAppend: real reply under unpinned reader "
                     f"showed {unpinned['pillText']!r}",
                     flush=True,
                 )
                 ok = False
             pinned = cell["pinnedAppend"]
             if pinned["pillText"] == "New message":
-                print(f"FAIL {label_}/{cell['label']}/pinnedAppend: pinned follow showed a cue", flush=True)
+                print(f"FAIL {label_}/pinnedAppend: pinned follow showed 'New message'", flush=True)
+                ok = False
+            if pinned["distance"] > 120:
+                print(
+                    f"FAIL {label_}/pinnedAppend: pinned follow did not stay at the tail "
+                    f"(distance {pinned['distance']})",
+                    flush=True,
+                )
                 ok = False
         if not ok:
             return 1
