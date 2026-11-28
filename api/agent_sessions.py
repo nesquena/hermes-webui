@@ -1612,6 +1612,34 @@ def read_session_lineage_report(db_path: Path, session_id: str | None, max_hops:
     }
 
 
+def read_session_source(db_path: Path, session_id: str) -> str:
+    """Return the lowercased ``sessions.source`` of ONE session row.
+
+    The owning row is the authoritative record of who owns a conversation:
+    the in-process WebUI runtime writes ``webui``, the Gateway's API
+    admission writes ``api_server``. A WebUI sidecar carries no source for
+    its own conversations, so this is the only way to tell a conversation the
+    in-process backend created from one the Gateway created.
+
+    Returns "" when the origin cannot be proven -- a missing row, an older
+    schema without the column, or an unreadable database. An unknown origin
+    is never reported as a specific owner.
+    """
+    sid = str(session_id or '').strip()
+    if not sid or not Path(db_path).exists():
+        return ""
+    try:
+        with closing(open_state_db_readonly(Path(db_path))) as conn:
+            row = conn.execute(
+                "SELECT source FROM sessions WHERE id = ?", (sid,)
+            ).fetchone()
+    except Exception:
+        return ""
+    if not row:
+        return ""
+    return str(row[0] or '').strip().lower()
+
+
 def read_session_lineage_metadata(db_path: Path, session_ids: list[str] | set[str]) -> dict[str, dict]:
     """Return compression-lineage metadata for known WebUI sidebar sessions.
 
