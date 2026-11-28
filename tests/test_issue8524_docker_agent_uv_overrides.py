@@ -211,12 +211,16 @@ def _install(tmp_path: Path, pyproject_text: str | None, *, helper: Path = HELPE
     bindir.mkdir()
     (bindir / "uv").write_text(FAKE_UV, encoding="utf-8")
     (bindir / "uv").chmod(0o755)
+    # Sim the image's 3.12+ python3 (tomllib), not a host python3.9.
+    (bindir / "python3").write_text(f'#!/bin/bash\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+    (bindir / "python3").chmod(0o755)
     log = tmp_path / "uv.log"
     work_tmp = tmpdir if tmpdir is not None else tmp_path / "tmp"
     if tmpdir is None:
         work_tmp.mkdir()
     script = "\n".join([
         f'_venv_helper="{helper}"',
+        _bash_function(INIT_SH, "agent_extras_selection"),
         _bash_function(INIT_SH, "install_staged_agent"),
         f'rc=0; install_staged_agent "{stage}" || rc=$?; echo "rc=$rc"',
     ])

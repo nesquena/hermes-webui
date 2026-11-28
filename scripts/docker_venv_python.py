@@ -517,6 +517,162 @@ def _run_uv_overrides(argv: list[str]) -> int:
     return 0
 
 
+# ── Opt-in Agent extras (#8849) ─────────────────────────────────────────────
+# `[project.optional-dependencies]` keys are extra names, not package names:
+# ASCII alphanumerics separated by `.`, `_` or `-`, never starting or ending
+# with a separator. Anything else — whitespace, shell metacharacters, a
+# comparison operator, a requirements-file directive — is not an extra name.
+_EXTRA_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+# The distribution a PEP 508 requirement names: `firecrawl-py==4.53.2` -> `firecrawl-py`,
+# `kittentts @ https://...` -> `kittentts`, `misaki[en] @ ...` -> `misaki`.
+_DIST_NAME_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)")
+
+
+def agent_extra_keys(pyproject_text: str) -> list[str]:
+    """The staged agent's declared extra names, in declaration order (#8849).
+
+    Anything unreadable, invalid TOML or an absent table declares no extras,
+    which makes any selection invalid: the caller must never fall back to
+    installing an unvalidated name.
+
+    Without tomllib (Python < 3.11 — this script also runs on the base image's
+    bare interpreter, e.g. a host python3 in the test harness), the table
+    cannot be parsed, so no extra is declared — the same fail-closed result as
+    unreadable TOML.
+    """
+    if tomllib is None:
+        return []
+    try:
+        data = tomllib.loads(pyproject_text)
+    except (tomllib.TOMLDecodeError, ValueError):
+        return []
+    project = data.get("project")
+    optional = project.get("optional-dependencies") if isinstance(project, dict) else None
+    if not isinstance(optional, dict):
+        return []
+    # A key whose value is not a list of requirements cannot be installed, so
+    # it is not a declared extra: the selection must never reach uv with a
+    # table entry it cannot resolve.
+    return [str(name) for name, requirements in optional.items() if isinstance(requirements, list)]
+
+
+def agent_extra_selection(pyproject_text: str, raw: str) -> list[str]:
+    """Validate and normalise ``HERMES_WEBUI_AGENT_EXTRAS`` (#8849).
+
+    ``raw`` is a comma-separated selection of the staged agent's own declared
+    extras. A blank value selects nothing, which keeps the historical
+    ``[all]``-only install. Anything that is not a declared extra raises
+    ``ValueError`` naming the offending entry and the extras the agent does
+    declare: the selection must never become a channel for an arbitrary pip
+    package.
+    """
+    if not raw.strip():
+        return []
+    declared = agent_extra_keys(pyproject_text)
+    if not declared:
+        raise ValueError(
+            "the staged agent declares no [project.optional-dependencies], so no extra can be selected"
+        )
+    chosen: list[str] = []
+    for item in raw.split(","):
+        name = item.strip()
+        if not name:
+            raise ValueError(f"empty entry in {raw!r}; entries are comma-separated extra names")
+        if not _EXTRA_NAME_RE.match(name):
+            raise ValueError(
+                f"{name!r} is not a valid extra name: use ASCII letters and digits "
+                "separated by '.', '_' or '-'"
+            )
+        if name not in declared:
+            raise ValueError(
+                f"{name!r} is not an extra of the staged agent; it declares: {', '.join(declared)}"
+            )
+        if name not in chosen:
+            chosen.append(name)
+    return chosen
+
+
+def agent_extra_distributions(pyproject_text: str, selection: list[str]) -> list[tuple[str, str]]:
+    """``(extra, distribution)`` pairs the cached-restart check probes (#8849).
+
+    ``docker_init.bash`` runs ``uv pip show <distribution>`` for each pair and
+    reinstalls the selection only when one is missing. A requirement whose
+    distribution name cannot be read is skipped, so the probe never wedges a
+    container start on a value it cannot check.
+    """
+    if tomllib is None:
+        return []
+    try:
+        data = tomllib.loads(pyproject_text)
+    except (tomllib.TOMLDecodeError, ValueError):
+        return []
+    project = data.get("project")
+    optional = project.get("optional-dependencies") if isinstance(project, dict) else None
+    if not isinstance(optional, dict):
+        return []
+    pairs: list[tuple[str, str]] = []
+    for extra in selection:
+        requirements = optional.get(extra)
+        if not isinstance(requirements, list):
+            continue
+        for requirement in requirements:
+            match = _DIST_NAME_RE.match(str(requirement))
+            if match is None:
+                continue
+            pairs.append((extra, match.group(1)))
+    return pairs
+
+
+def _run_agent_extras(argv: list[str]) -> int:
+    """``docker_venv_python.py --agent-extras <pyproject> <selection>``.
+
+    Prints the normalised comma-separated selection on stdout (empty when the
+    value is blank). Unreadable or invalid input exits non-zero with the reason
+    on stderr, so ``docker_init.bash`` refuses the selection instead of
+    installing something it could not validate.
+    """
+    if len(argv) != 4:
+        print("usage: docker_venv_python.py --agent-extras <pyproject> <selection>", file=sys.stderr)
+        return 2
+    try:
+        text = Path(argv[2]).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"-- could not read {argv[2]} for HERMES_WEBUI_AGENT_EXTRAS validation: {exc}", file=sys.stderr)
+        return 1
+    try:
+        selection = agent_extra_selection(text, argv[3])
+    except ValueError as exc:
+        print(f"-- {exc}", file=sys.stderr)
+        return 1
+    if selection:
+        print(",".join(selection))
+    return 0
+
+
+def _run_extra_dists(argv: list[str]) -> int:
+    """``docker_venv_python.py --extra-dists <pyproject> <selection>``.
+
+    One ``<extra>\\t<distribution>`` line per requirement the cached-restart
+    check probes with ``uv pip show``.
+    """
+    if len(argv) != 4:
+        print("usage: docker_venv_python.py --extra-dists <pyproject> <selection>", file=sys.stderr)
+        return 2
+    try:
+        text = Path(argv[2]).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"-- could not read {argv[2]} for extra requirements: {exc}", file=sys.stderr)
+        return 1
+    try:
+        selection = agent_extra_selection(text, argv[3])
+    except ValueError as exc:
+        print(f"-- {exc}", file=sys.stderr)
+        return 1
+    for extra, dist in agent_extra_distributions(text, selection):
+        print(f"{extra}\t{dist}")
+    return 0
+
+
 def _run_admits(argv: list[str]) -> int:
     """``docker_venv_python.py --admits <pyproject> <venv_dir>``.
 
@@ -566,6 +722,10 @@ def main(argv: list[str]) -> int:
         return _run_admits(argv)
     if len(argv) >= 2 and argv[1] == "--uv-overrides":
         return _run_uv_overrides(argv)
+    if len(argv) >= 2 and argv[1] == "--agent-extras":
+        return _run_agent_extras(argv)
+    if len(argv) >= 2 and argv[1] == "--extra-dists":
+        return _run_extra_dists(argv)
 
     if len(argv) != 4:
         print("usage: docker_venv_python.py <pyproject> <venv_dir> <major.minor[.micro]>", file=sys.stderr)

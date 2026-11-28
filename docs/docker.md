@@ -551,6 +551,76 @@ scripts/docker_first_start_race.sh IMAGE [RACE_ROUNDS]
 
 Exit code 0 means every case passed. CI runs it in `docker-smoke.yml`.
 
+### 11. Opt-in Agent extras (firecrawl / exa / parallel-web) missing after a container recreation (#8849)
+
+**Symptom**: With `web.backend: firecrawl` (or another opt-in provider) in
+`config.yaml`, web search and extract fail from the WebUI in the two-container
+setup, even though the same backend works in the agent container. Installing
+`firecrawl-py` into `/app/venv` by hand fixes it until the WebUI container is
+recreated — then it is gone again.
+
+**Cause**: `docker_init.bash` installs the staged Agent with only its curated
+`[all]` extra. Provider extras such as `firecrawl`, `exa` and `parallel-web`
+are deliberately outside `[all]` (they are opt-in), and the Agent's lazy
+install refuses to run from an interpreter outside its selected dependency
+environment. The WebUI server runs from `/app/venv`, so it can never install
+them itself, and container recreation drops anything installed by hand.
+
+**Fix**: Name the extras you selected in the **WebUI service** environment and
+recreate the container:
+
+```yaml
+services:
+  hermes-webui:
+    environment:
+      # Comma-separated Agent extras. Each value must be an extra the staged
+      # Agent declares in its own [project.optional-dependencies].
+      - HERMES_WEBUI_AGENT_EXTRAS=firecrawl,exa
+```
+
+The init script installs the staged Agent as `[all,<selection>]` (for example
+`[all,firecrawl,exa]`), carrying the Agent's `[tool.uv] override-dependencies`
+exactly as a plain install does. **Supported values** are the extra names the
+staged Agent itself declares — at Agent v0.22.5 that includes `firecrawl`,
+`exa`, `parallel-web`, `ddgs`, `anthropic`, `fal` and `edge-tts`. Every name is
+validated against that Agent's `pyproject.toml`: an unknown name, a pip
+requirement such as `firecrawl==4.53.2`, whitespace, a comma-spliced extra or
+a shell metacharacter is refused before uv runs, and the container exits with
+`Failed to validate HERMES_WEBUI_AGENT_EXTRAS`. The selection is never a
+channel for arbitrary pip packages. Leaving the variable empty (the default)
+keeps the historical `[all]`-only install byte for byte, so the default image
+does not grow every provider.
+
+**Cached restarts and config changes**: the extras check runs outside the
+`.deps_installed` fast-restart guard, like the Hindsight client dependency.
+On a cached restart it probes each selected extra with `uv pip show`, and only
+when a distribution is missing does it reinstall the selection. Changing
+`HERMES_WEBUI_AGENT_EXTRAS` therefore converges on the next restart. An extra
+you stop selecting is left installed (but unused); removing packages is
+deliberately not part of the cached path.
+
+**Read-only agent source mounts**: nothing here needs the agent source mount
+to be writable. The install reads the staged Agent's `pyproject.toml` and
+installs into `/app/venv` from the writable staged copy
+(`/app/hermes-agent-src`), exactly as the `[all]` install already does. Keep
+the WebUI-side agent source volume/bind mount read-only as the compose
+examples do; `HERMES_WEBUI_AGENT_EXTRAS` changes neither the mount nor the
+Agent PM guard on the agent side.
+
+**Verify** (the selected backend must import from the WebUI's own venv, and
+survive a restart and a recreation):
+
+```bash
+docker compose -f docker-compose.two-container.yml exec hermes-webui \
+  /app/venv/bin/python -c "import firecrawl"
+
+# Cached restart and recreation must both keep the selection working.
+docker compose -f docker-compose.two-container.yml restart hermes-webui
+docker compose -f docker-compose.two-container.yml up -d --force-recreate
+docker compose -f docker-compose.two-container.yml exec hermes-webui \
+  /app/venv/bin/python -c "import firecrawl"
+```
+
 ## Multi-container architecture
 
 The two- and three-container setups use **named Docker volumes** (not bind mounts) by default for a reason: named volumes solve the UID/GID problem by construction. Docker creates the volume's root directory with the correct ownership, all containers reading/writing to it see the same files, no host-side permission setup required.
@@ -576,7 +646,7 @@ The two- and three-container setups use **named Docker volumes** (not bind mount
       └─────────────────────────┘
 ```
 
-The WebUI container doesn't ship with the agent's Python deps. At startup it copies the agent source from the shared volume into a writable stage (`/app/hermes-agent-src`) and installs it with `uv pip install -e "/app/hermes-agent-src[all]"`, passing the agent's own `[tool.uv] override-dependencies` as `--overrides` (since agent v0.22.5 its requirements only resolve with them, #8524). The WebUI mount is read-only; the agent container is the only writer.
+The WebUI container doesn't ship with the agent's Python deps. At startup it copies the agent source from the shared volume into a writable stage (`/app/hermes-agent-src`) and installs it with `uv pip install -e "/app/hermes-agent-src[all]"`, passing the agent's own `[tool.uv] override-dependencies` as `--overrides` (since agent v0.22.5 its requirements only resolve with them, #8524). Opt-in provider extras named by `HERMES_WEBUI_AGENT_EXTRAS` are appended to that install (`[all,<selection>]`; see [troubleshooting #11](#11-opt-in-agent-extras-firecrawl--exa--parallel-web-missing-after-a-container-recreation-8849)). The WebUI mount is read-only; the agent container is the only writer.
 
 ## Upgrading the agent container
 
