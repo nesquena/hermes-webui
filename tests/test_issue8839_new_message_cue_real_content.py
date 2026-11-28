@@ -1,0 +1,515 @@
+"""Regression gate for #8839: the scroll pill must tell "new content" apart
+from "layout grew" when transcript virtualization is on.
+
+Master inferred "a reply arrived" from transcript height growth alone
+(`el.scrollHeight > snapshot.scrollHeight + 24`, more than 80px from the
+bottom). Every render that mounts old history or re-measures rows grows the
+transcript the same way, so a far search/outline/jump-to-question landed on a
+pill reading "New message" with nothing new in the session. #5106 cleared the
+mis-report only for renders it wrapped (`_renderTranscriptForJump`); the
+virtualized jump's own `renderMessages({preserveScroll:true})`, the internal
+measurement render and the blank-viewport recovery's nested render bypass it.
+
+The fix judges REAL content, not render type: the transcript tail is the only
+place a reply can appear (the newest stored message, or the live streamed
+turn's text before persistence), so a render that leaves the tail untouched
+cannot raise the cue. Deliberately NOT `_geometryOnly`-style render marking —
+the Codex gate proved that swallows a token that arrives during a measurement
+render and leaves the pill on "End" through completion; the streaming tests
+below pin that lesson.
+
+The composed harness runs the REAL `_captureMessageScrollSnapshot`,
+`_scrollAfterMessageRender`, `_maybeShowNewMessageScrollCue` (+ pill sync),
+`jumpToTurnQuestion`, `_renderTranscriptForJump` and
+`_maybeRecoverVirtualizedBlankViewport` from static/ui.js and static/outline.js
+against a deterministic DOM whose scrollHeight can grow without the content
+changing. Only viewport restore itself is stubbed (it has its own tests); the
+cue decision under test is the real code path.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).parent.parent.resolve()
+UI_JS = REPO_ROOT / "static" / "ui.js"
+OUTLINE_JS = REPO_ROOT / "static" / "outline.js"
+NODE = shutil.which("node")
+
+pytestmark = pytest.mark.skipif(NODE is None, reason="node not on PATH")
+
+
+def _run_node(source: str) -> dict:
+    result = subprocess.run(
+        [NODE, "-e", source, str(UI_JS), str(OUTLINE_JS)],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        raise AssertionError(result.stderr)
+    return json.loads(result.stdout.strip())
+
+
+# --------------------------------------------------------------------------- #
+# Shared node world: extraction, DOM stub, module state, dependency stubs.
+# Each test appends its own scenario + actions after this prelude.
+# --------------------------------------------------------------------------- #
+_PRELUDE = r"""
+const fs = require('fs');
+const uiSrc = fs.readFileSync(process.argv[1], 'utf8');
+const outlineSrc = fs.readFileSync(process.argv[2], 'utf8');
+function extractFunc(src, name){
+  const re = new RegExp('(?:async\\s+)?function\\s+' + name + '\\s*\\(');
+  const m = re.exec(src);
+  if(!m) throw new Error('missing function ' + name);
+  const start = m.index;
+  let i = src.indexOf('{', start);
+  if(i < 0) throw new Error('missing body for ' + name);
+  let depth = 1; i++;
+  while(depth > 0 && i < src.length){
+    if(src[i] === '{') depth++;
+    else if(src[i] === '}') depth--;
+    i++;
+  }
+  return src.slice(start, i);
+}
+
+// ── DOM stub ──────────────────────────────────────────────────────────────
+// scrollHeight/top/clientHeight are mutable so a scenario can model "the
+// render mounted more rows" (height grows, content identical) or "a token
+// landed" (height and live text both grow).
+const container = {
+  scrollTop: 3000,
+  clientHeight: 600,
+  scrollHeight: 5000,
+  classList: { toggle(){}, remove(){}, add(){}, contains(){ return false; } },
+  style: {},
+  getBoundingClientRect(){ return { top: 0, bottom: this.clientHeight }; },
+  querySelectorAll(){ return []; },
+  querySelector(){ return null; },
+  scrollIntoView(){},
+};
+const inner = { innerHTML: '' };
+const pillLabel = { textContent: 'End', setAttribute(){}, };
+const pill = {
+  classList: {
+    _classes: new Set(),
+    toggle(cls, on){ if(on) this._classes.add(cls); else this._classes.delete(cls); },
+    contains(cls){ return this._classes.has(cls); },
+  },
+  style: {},
+  attrs: {},
+  setAttribute(k, v){ this.attrs[k] = v; },
+  getAttribute(k){ return this.attrs[k] === undefined ? null : this.attrs[k]; },
+  querySelector(sel){ return String(sel).indexOf('session-jump-btn__text') >= 0 ? pillLabel : null; },
+};
+const liveTurn = { present: false, textContent: '' };
+let userRowPresent = false;
+const userRow = {
+  scrollIntoView(){},
+  getBoundingClientRect(){ return { top: 100, bottom: 400 }; },
+  getClientRects(){ return [{ width: 10, height: 10 }]; },
+};
+const document = {
+  getElementById(id){
+    if(id === 'messages') return container;
+    if(id === 'msgInner') return inner;
+    if(id === 'scrollToBottomBtn') return pill;
+    if(id === 'liveAssistantTurn') return liveTurn.present ? liveTurn : null;
+    if(userRowPresent && id === 'msg-user-5') return userRow;
+    return null;
+  },
+  querySelector(){ return null; },
+  addEventListener(){},
+};
+function $(id){ return document.getElementById(id); }
+const window = {};
+const performance = { now(){ return 1000; } };
+function t(key){
+  return ({
+    session_new_message: 'New message',
+    session_jump_end: 'End',
+    session_new_message_label: 'New message available, jump to end',
+    session_jump_end_label: 'Jump to end',
+  })[key] || key;
+}
+let setTimeoutCalls = 0;
+const realSetTimeout = setTimeout;
+function setTimeoutStub(fn){ setTimeoutCalls++; return 0; }
+
+// ── module state production writes ────────────────────────────────────────
+const S = {
+  session: { session_id: 'sid-1' },
+  messages: [
+    { role: 'user', content: 'Question 1' },
+    { role: 'assistant', content: 'Answer 1' },
+  ],
+  busy: false,
+  activeStreamId: null,
+};
+let _messageUserUnpinned = true;
+let _scrollPinned = false;
+let _nearBottomCount = 0;
+let _newMessageCueVisible = false;
+let _programmaticScroll = false;
+let _programmaticScrollSetAt = 0;
+let _lastScrollTop = 3000;
+let _lastMessageClientHeight = 600;
+let _lastMessageScrollHeight = 5000;
+let _messageScrollInputGeneration = 0;
+let _messageVirtualWindowKey = '';
+let _messageJumpScrollOwner = null;
+let _messageJumpScrollSettleTimer = 0;
+let _messageJumpScrollGeneration = 0;
+let _messageVirtualBlankClampAttempts = 0;
+let _blankViewportRecoveryToken = 0;
+let _blankViewportRecoveryApplied = 0;
+let _messageRenderWindowSize = 100;
+let _renderCallCount = 0;
+const INFLIGHT = {};
+const _sessionHtmlCacheSid = 'sid-1';
+const _sessionHtmlCache = {
+  _d: new Map(),
+  get(s){ return this._d.get(s); },
+  set(s, v){ this._d.set(s, v); },
+  delete(s){ this._d.delete(s); },
+  keys(){ return this._d.keys(); },
+  get size(){ return this._d.size; },
+};
+let frames = [];
+function requestAnimationFrame(fn){ frames.push(fn); return frames.length; }
+function runFrames(limit){
+  let n = 0;
+  while(frames.length && n++ < (limit || 12)){ const fn = frames.shift(); fn(); }
+}
+
+// ── dependency stubs (each has its own dedicated test elsewhere) ──────────
+function _shouldFollowMessagesOnDomReplace(){ return !_messageUserUnpinned; }
+function _followMessagesAfterDomReplace(){ return !_messageUserUnpinned; }
+function _recentMessageScrollIntent(){ return false; }
+function _restoreMessageScrollSnapshot(){ /* viewport restore has its own tests */ }
+function _deferClearProgrammaticScroll(){}
+function _captureMessageViewportAnchor(){ return null; }
+function _restoreMessageViewportAnchor(){ return false; }
+function _remountMessageViewportAnchor(){ return false; }
+function _messageViewportIntersectsRenderedRow(){ return false; }
+function _freshProgrammaticScrollActive(){ return false; }
+function _cancelBottomSettle(){}
+function _highlightQuestionRow(){}
+function _messageVisibleIndexForRawIdx(){ return -1; }
+function _messageVirtualScrollTopForVisibleIdx(){ return 0; }
+function _messageHiddenBeforeCount(){ return 2; }
+function _currentMessageRenderWindowSize(){ return 100; }
+function _messageRenderableMessageCount(){ return 100; }
+function _scheduleMessageJumpScrollReconcile(){ return 0; }
+function _cancelMessageJumpScroll(){ _messageJumpScrollOwner = null; }
+function _getVisibleMessagesWithIdx(){ return []; }
+function _resetMessageVirtualMeasurementBurst(){}
+function _compensateScrollForMeasurementDelta(fn){ fn(); }
+function _clampVirtualizedBlankViewportToRenderedEdge(){ return true; }
+function _messageJumpSessionId(){ return 'sid-1'; }
+
+// ── the REAL functions under test ─────────────────────────────────────────
+// #8839 helpers are optional so this same harness can also drive the
+// pre-fix source and record the RED baseline it is built to catch.
+try { eval(extractFunc(uiSrc, '_messageScrollTailIdentity')); } catch (_) {}
+try { eval(extractFunc(uiSrc, '_messageScrollTailFingerprint')); } catch (_) {}
+try { eval(extractFunc(uiSrc, '_messageScrollContentAdvanced')); } catch (_) {}
+eval(extractFunc(uiSrc, '_captureMessageScrollSnapshot'));
+eval(extractFunc(uiSrc, '_setScrollToBottomCueText'));
+eval(extractFunc(uiSrc, '_syncScrollToBottomCue'));
+eval(extractFunc(uiSrc, '_showNewMessageScrollCue'));
+eval(extractFunc(uiSrc, '_clearNewMessageScrollCue'));
+eval(extractFunc(uiSrc, '_maybeShowNewMessageScrollCue'));
+eval(extractFunc(uiSrc, '_scrollAfterMessageRender'));
+eval(extractFunc(uiSrc, '_captureMessageRecoveryOwnership'));
+eval(extractFunc(uiSrc, '_maybeRecoverVirtualizedBlankViewport'));
+eval(extractFunc(uiSrc, '_beginMessageJumpScroll'));
+eval(extractFunc(uiSrc, '_userMessageDomId'));
+eval(extractFunc(uiSrc, '_messageJumpScrollBehavior'));
+eval(extractFunc(uiSrc, 'jumpToTurnQuestion'));
+eval(extractFunc(outlineSrc, '_renderTranscriptForJump'));
+
+function cueState(){
+  return {
+    visible: _newMessageCueVisible,
+    label: pillLabel.textContent,
+    pillDisplay: pill.style.display === undefined ? null : pill.style.display,
+    newMessageClass: pill.classList.contains('scroll-to-bottom-btn--new-message'),
+  };
+}
+"""
+
+
+def _harness(scenario: str) -> str:
+    return _PRELUDE + "\n" + scenario
+
+
+# --------------------------------------------------------------------------- #
+# 1. Cheap virtualized jump: the jump's OWN preserve-scroll render mounts the
+#    target into the virtual window. It bypasses _renderTranscriptForJump(),
+#    so before the fix it raised the cue on pure geometry.
+# --------------------------------------------------------------------------- #
+def test_virtualized_jump_own_render_does_not_raise_cue():
+    source = _harness(
+        r"""
+function renderMessages(options){
+  // The virtualized jump render: capture the pre-render viewport, mount the
+  // target row plus its neighbours into the window, done. Tail untouched.
+  _renderCallCount++;
+  const snap = _captureMessageScrollSnapshot();
+  container.scrollHeight += 1200;
+  userRowPresent = true;
+  _scrollAfterMessageRender(!!(options && options.preserveScroll), snap);
+}
+(async () => {
+  await jumpToTurnQuestion(5, -1, {});
+  runFrames();
+  console.log(JSON.stringify({ cue: cueState(), renders: _renderCallCount, framesLeft: frames.length }));
+})().catch((err) => { console.error(err && err.stack || err); process.exit(1); });
+"""
+    )
+    result = _run_node(source)
+    assert result["renders"] == 1, "the jump must have run its own preserve-scroll render"
+    assert result["cue"]["label"] == "End", (
+        "mounting older history into the virtual window is not a new reply; "
+        f"the pill must stay on End, got {result['cue']}"
+    )
+    assert result["cue"]["visible"] is False
+
+
+# --------------------------------------------------------------------------- #
+# 2. Internal measurement render: re-measuring rows grows the transcript with
+#    no content change (the `_internalMeasurement` render stays unwrapped).
+# --------------------------------------------------------------------------- #
+def test_internal_measurement_render_does_not_raise_cue():
+    source = _harness(
+        r"""
+const snap = _captureMessageScrollSnapshot();
+// Re-measurement of the mounted rows: taller rows, same content.
+container.scrollHeight += 300;
+_scrollAfterMessageRender(true, snap);
+console.log(JSON.stringify({ cue: cueState() }));
+"""
+    )
+    result = _run_node(source)
+    assert result["cue"]["label"] == "End", (
+        "a measurement render that only re-measures rows must not read as a "
+        f"new reply, got {result['cue']}"
+    )
+    assert result["cue"]["visible"] is False
+
+
+# --------------------------------------------------------------------------- #
+# 3. Blank-viewport recovery: the nested renderMessages() runs after the jump
+#    released the pin, and its re-window grows the transcript.
+# --------------------------------------------------------------------------- #
+def test_blank_viewport_recovery_nested_render_does_not_raise_cue():
+    source = _harness(
+        r"""
+function renderMessages(options){
+  _renderCallCount++;
+  const snap = _captureMessageScrollSnapshot();
+  // Recovery re-mounts the window after the blank detection.
+  container.scrollHeight += 2400;
+  _scrollAfterMessageRender(!!(options && options.preserveScroll), snap);
+}
+const virtualWindow = { virtualized: true, start: 0, end: 40, topPad: 0, bottomPad: 8000, total: 300, tailStart: 40 };
+const recovered = _maybeRecoverVirtualizedBlankViewport({}, true, virtualWindow, _captureMessageRecoveryOwnership());
+console.log(JSON.stringify({ cue: cueState(), recovered, renders: _renderCallCount }));
+"""
+    )
+    result = _run_node(source)
+    assert result["recovered"] is True
+    assert result["renders"] == 1, "recovery must have run its nested render"
+    assert result["cue"]["label"] == "End", (
+        "the blank-viewport recovery render mounts existing rows; it must not "
+        f"raise the cue, got {result['cue']}"
+    )
+    assert result["cue"]["visible"] is False
+
+
+# --------------------------------------------------------------------------- #
+# 4. `_ensureAllMessagesLoaded()` prepends older history and shifts the last
+#    message's raw index. The tail identity must survive that wholesale
+#    replace: no id on imported rows, same newest message.
+# --------------------------------------------------------------------------- #
+def test_older_history_prepend_does_not_raise_cue():
+    source = _harness(
+        r"""
+function plain(i, role, text){ return { role, content: text }; }
+const tailUser = plain(29, 'user', 'Question 30');
+const tailReply = plain(30, 'assistant', 'Answer 30: the tail of the transcript.');
+S.messages = [];
+for(let i = 1; i <= 29; i++) S.messages.push(plain(i, i % 2 ? 'user' : 'assistant', 'row ' + i));
+S.messages.push(tailUser, tailReply);
+const snap = _captureMessageScrollSnapshot();
+// _ensureAllMessagesLoaded(): wholesale replace, older history prepended,
+// newest message untouched (its raw index moves 30 -> 230).
+const older = [];
+for(let i = 1; i <= 200; i++) older.push(plain(i, i % 2 ? 'user' : 'assistant', 'prepended ' + i));
+S.messages = older.concat(S.messages);
+container.scrollHeight += 4000;
+_scrollAfterMessageRender(true, snap);
+console.log(JSON.stringify({ cue: cueState(), prepended: S.messages.length, tail: S.messages[S.messages.length - 1].content }));
+"""
+    )
+    result = _run_node(source)
+    assert result["prepended"] == 231, "scenario must have prepended older history"
+    assert result["tail"].startswith("Answer 30"), "the newest message must be the same row"
+    assert result["cue"]["label"] == "End", (
+        "prepending older history is not a new reply; the pill must stay on "
+        f"End, got {result['cue']}"
+    )
+    assert result["cue"]["visible"] is False
+
+
+# --------------------------------------------------------------------------- #
+# 5. STREAMING GATE (the case that killed _geometryOnly): a token lands while
+#    a measurement render is in flight. The growth must still raise the cue.
+# --------------------------------------------------------------------------- #
+def test_streaming_measurement_render_coinciding_with_token_raises_cue():
+    source = _harness(
+        r"""
+S.busy = true;
+S.activeStreamId = 'stream-1';
+S.messages = [{ role: 'user', content: 'Question 1' }];
+liveTurn.present = true;
+liveTurn.textContent = 'partial answer';
+const snap = _captureMessageScrollSnapshot();
+// The next streamed token arrives while the measurement render runs: the
+// live turn grows and the rebuilt transcript is taller.
+liveTurn.textContent += ' and a much longer continuation of the streamed answer. '.repeat(40);
+container.scrollHeight += 400;
+_scrollAfterMessageRender(true, snap);
+console.log(JSON.stringify({ cue: cueState() }));
+"""
+    )
+    result = _run_node(source)
+    assert result["cue"]["label"] == "New message", (
+        "a real token that lands during a measurement render must still raise "
+        f"the cue, got {result['cue']}"
+    )
+    assert result["cue"]["newMessageClass"] is True
+
+
+# --------------------------------------------------------------------------- #
+# 6. STREAMING GATE: a pinned follower sees the reply at the tail; no cue.
+# --------------------------------------------------------------------------- #
+def test_pinned_follow_new_reply_does_not_show_new_message_cue():
+    source = _harness(
+        r"""
+_messageUserUnpinned = false;
+_scrollPinned = true;
+container.scrollHeight = 5000;
+container.scrollTop = 4400; // bottom gap 0: pinned at the tail
+S.busy = true;
+S.activeStreamId = 'stream-1';
+liveTurn.present = true;
+liveTurn.textContent = 'streaming';
+const snap = _captureMessageScrollSnapshot();
+liveTurn.textContent += ' more tokens arriving now';
+container.scrollHeight += 300;
+_scrollAfterMessageRender(true, snap);
+console.log(JSON.stringify({ cue: cueState() }));
+"""
+    )
+    result = _run_node(source)
+    assert result["cue"]["visible"] is False
+    assert result["cue"]["label"] == "End"
+
+
+# --------------------------------------------------------------------------- #
+# 7. STREAMING GATE: the terminal render shrinks the transcript when the live
+#    turn is swapped for the settled row. A cue already showing must survive.
+# --------------------------------------------------------------------------- #
+def test_terminal_shrink_render_keeps_an_already_raised_cue():
+    source = _harness(
+        r"""
+_showNewMessageScrollCue();
+const before = cueState();
+S.busy = false;
+S.activeStreamId = null;
+liveTurn.present = true;
+liveTurn.textContent = 'the full streamed reply';
+S.messages = [{ role: 'user', content: 'Question 1' }, { role: 'assistant', content: 'the full streamed reply' }];
+const snap = _captureMessageScrollSnapshot();
+// Terminal render: the live turn is replaced by the settled row and the
+// transcript comes out SHORTER than the pre-wipe height.
+liveTurn.present = false;
+container.scrollHeight = 3800;
+_scrollAfterMessageRender(true, snap);
+console.log(JSON.stringify({ before, cue: cueState() }));
+"""
+    )
+    result = _run_node(source)
+    assert result["before"]["label"] == "New message"
+    assert result["cue"]["label"] == "New message", (
+        "a shrink must not clear (or falsely re-judge) an already raised cue, "
+        f"got {result['cue']}"
+    )
+    assert result["cue"]["visible"] is True
+
+
+# --------------------------------------------------------------------------- #
+# 8. STREAMING GATE: after the stream settles, an unpinned reader's cue is
+#    still showing (settle render grows below the restored viewport).
+# --------------------------------------------------------------------------- #
+def test_settled_stream_keeps_new_message_cue_for_unpinned_reader():
+    source = _harness(
+        r"""
+S.busy = true;
+S.activeStreamId = 'stream-1';
+_showNewMessageScrollCue();
+const snap = _captureMessageScrollSnapshot();
+// Settle: the live turn becomes a stored message, live text drains out of the
+// DOM, and the transcript grows slightly below the reader.
+liveTurn.present = false;
+S.messages = [{ role: 'user', content: 'Question 1' }, { role: 'assistant', content: 'the settled reply' }];
+S.activeStreamId = null;
+S.busy = false;
+container.scrollHeight += 12; // under the 24px growth threshold
+_scrollAfterMessageRender(true, snap);
+console.log(JSON.stringify({ cue: cueState() }));
+"""
+    )
+    result = _run_node(source)
+    assert result["cue"]["label"] == "New message", (
+        "a real reply that settles under an unpinned reader must keep the cue, "
+        f"got {result['cue']}"
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 9. Acceptance: a cue already showing BEFORE a jump survives the jump.
+# --------------------------------------------------------------------------- #
+def test_cue_shown_before_jump_survives_the_jump():
+    source = _harness(
+        r"""
+_showNewMessageScrollCue();
+const before = cueState();
+function renderMessages(options){
+  _renderCallCount++;
+  const snap = _captureMessageScrollSnapshot();
+  // _renderTranscriptForJump(): full render that mounts older history.
+  container.scrollHeight += 3000;
+  _scrollAfterMessageRender(!!(options && options.preserveScroll), snap);
+}
+_renderTranscriptForJump();
+console.log(JSON.stringify({ before, after: cueState() }));
+"""
+    )
+    result = _run_node(source)
+    assert result["before"]["label"] == "New message"
+    assert result["after"]["label"] == "New message", (
+        "a cue that was already showing before the jump must be kept, got "
+        f"{result['after']}"
+    )
+    assert result["after"]["visible"] is True

@@ -9238,7 +9238,13 @@ function _maybeShowNewMessageScrollCue(scrollSnapshot){
   if(!el||!scrollSnapshot) return;
   const previousHeight=Number(scrollSnapshot.scrollHeight)||0;
   const distance=el.scrollHeight-el.scrollTop-el.clientHeight;
-  if(el.scrollHeight>previousHeight+24 && distance>80) _showNewMessageScrollCue();
+  // #8839: growth alone is not arrival. Require the transcript TAIL to have
+  // advanced since the snapshot (a new/edit tail message or live-turn text)
+  // before reading a taller transcript as "New message": mounting older
+  // history, re-measuring rows and the blank-viewport recovery's nested render
+  // all grow scrollHeight while the tail is untouched. The distance/growth
+  // thresholds are unchanged; this only removes the geometry-only false cue.
+  if(el.scrollHeight>previousHeight+24 && distance>80 && _messageScrollContentAdvanced(scrollSnapshot)) _showNewMessageScrollCue();
   else _syncScrollToBottomCue(distance>80,{newMessage:_newMessageCueVisible});
 }
 if(typeof document!=='undefined'){
@@ -21621,6 +21627,67 @@ function _hydrateIdLinkedHistoricalToolScenes(messages, options){
   return hydrated;
 }
 
+// #8839: a taller transcript is not a new message. Mounting older history,
+// re-measuring rows and re-windowing the virtual list all grow scrollHeight
+// without any reply arriving, and the cue's growth heuristic could not tell
+// those renders apart from a real one. The transcript TAIL is the only place
+// real content can appear: a reply either replaces/extends the newest stored
+// message, or — while it is still streaming — grows the live turn's own text,
+// which is where tokens land before the message is persisted. A render that
+// only mounts head-side rows changes neither, so the fingerprint captured
+// before a render is identical after it.
+//
+// The identity deliberately EXCLUDES the message count and the raw index:
+// `_ensureAllMessagesLoaded()` wholesale-replaces S.messages so older history
+// is prepended (count 30 -> 240, last message raw index 29 -> 239) while the
+// newest message is untouched — a count/index-based judge would read that as
+// new content. Imported rows often carry no id at all, so the tail's role,
+// text length and text hash stand in for the id there.
+function _messageScrollTailIdentity(message){
+  if(message&&typeof message==='object'){
+    for(const key of ['message_id','id','local_id']){
+      const value=message[key];
+      if(typeof value==='string'&&value.trim()) return 'id:'+value.trim();
+      if(typeof value==='number'&&Number.isFinite(value)) return 'id:'+String(value);
+    }
+  }
+  let text='';
+  if(message&&typeof message==='object'){
+    const content=message.content;
+    if(typeof content==='string') text=content;
+    else if(Array.isArray(content)) text=content.filter(part=>part&&typeof part==='object'&&part.type==='text').map(part=>String(part.text||'')).join('\n');
+  }
+  let hash=2166136261;
+  for(let i=0;i<text.length;i++){ hash^=text.charCodeAt(i); hash=Math.imul(hash,16777619)>>>0; }
+  return `text:${String((message&&message.role)||'')}:${text.length}:${hash.toString(16)}`;
+}
+function _messageScrollTailFingerprint(){
+  // textContent (not innerText) keeps this off the layout path: the cue check
+  // already pays one scrollHeight read, and a streaming turn re-renders many
+  // times per second. Hidden worklog/anchor segments inflate the length, but
+  // that only makes the judge MORE sensitive — the failure mode that matters
+  // is missing a real reply, and extra sensitivity at worst re-raises a cue
+  // the pre-#8839 growth heuristic would have raised anyway.
+  let liveLength=-1;
+  if(typeof document!=='undefined'&&document&&typeof document.getElementById==='function'){
+    const live=document.getElementById('liveAssistantTurn');
+    if(live){
+      const text=(typeof live.textContent==='string')?live.textContent:'';
+      liveLength=text.length;
+    }
+  }
+  const messages=(typeof S!=='undefined'&&S&&Array.isArray(S.messages))?S.messages:[];
+  const tail=messages.length?_messageScrollTailIdentity(messages[messages.length-1]):'empty';
+  return `tail:${tail}|live:${liveLength}`;
+}
+function _messageScrollContentAdvanced(scrollSnapshot){
+  // A snapshot without a fingerprint (synthetic callers, older harnesses) has
+  // nothing to compare: keep the pre-#8839 growth-only judgement rather than
+  // silently muting the cue for that caller.
+  if(!scrollSnapshot||typeof scrollSnapshot.tailFingerprint!=='string'||!scrollSnapshot.tailFingerprint) return true;
+  if(typeof _messageScrollTailFingerprint!=='function') return true;
+  return _messageScrollTailFingerprint()!==scrollSnapshot.tailFingerprint;
+}
 function _captureMessageScrollSnapshot(){
   const el=$('messages');
   if(!el) return null;
@@ -21638,6 +21705,9 @@ function _captureMessageScrollSnapshot(){
     inputGeneration:typeof _messageScrollInputGeneration==='number' ? _messageScrollInputGeneration : 0,
     pinned:readerAwayFromBottom?false:_shouldFollowMessagesOnDomReplace(),
     userUnpinned:readerAwayFromBottom?true:_messageUserUnpinned,
+    // #8839: the content identity taken BEFORE this render, so its cue check
+    // can tell a reply that landed during the render from head-side growth.
+    tailFingerprint:(typeof _messageScrollTailFingerprint==='function')?_messageScrollTailFingerprint():'',
   };
 }
 function _messageScrollSnapshotInputChanged(snapshot){
