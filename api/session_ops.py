@@ -759,6 +759,56 @@ def _truncation_watermark_for(messages):
         return 0.0
 
 
+def _truncation_refresh_mark_for(session, full_messages, keep: int):
+    """Return the state.db row id the pre-truncation copy had consumed.
+
+    #9369: a claimed CLI/TUI copy is refreshed from state.db on chat-start
+    only while it is a prefix of that transcript.  Truncating it keeps it a
+    prefix, so a plain refresh restores the removed rows.  Recording the
+    durable position the copy reached BEFORE the shrink lets the refresh
+    append only rows after it: the removal survives while origin turns added
+    later still arrive.
+
+    Returns None (no mark) for non-CLI copies, clear-to-empty truncations, or
+    when no unambiguous state.db prefix can be proven -- the caller then keeps
+    its historical refresh behaviour.
+    """
+    if keep <= 0 or not getattr(session, 'is_cli_session', False):
+        return None
+    sid = getattr(session, 'session_id', None)
+    if not sid:
+        return None
+    try:
+        from api.models import (
+            _session_message_merge_key,
+            get_state_db_session_messages,
+        )
+        rows = get_state_db_session_messages(
+            sid,
+            stitch_continuations=True,
+            profile=getattr(session, 'profile', None),
+            include_row_identity=True,
+        )
+    except Exception:
+        return None
+    if not rows or not full_messages:
+        return None
+    matched = 0
+    for local, remote in zip(full_messages, rows, strict=False):
+        try:
+            if _session_message_merge_key(local) != _session_message_merge_key(remote):
+                break
+        except Exception:
+            break
+        matched += 1
+    if matched == 0:
+        return None
+    row_id = rows[matched - 1].get('_state_db_row_id')
+    if row_id in (None, ''):
+        return None
+    return str(row_id)
+
+
 def _stamp_intentional_shrink_generation(session, old_message_count: int, new_message_count: int) -> bool:
     """Stamp a new generation only when the visible message list shrinks."""
     if new_message_count >= old_message_count:
@@ -1097,6 +1147,12 @@ def truncate_session_at_keep(session, keep: int) -> tuple[int, int]:
         )
     session.truncation_watermark = _truncation_watermark_for(session.messages)
     session.truncation_boundary = session.truncation_watermark
+    # #9369: remember where the pre-shrink copy stopped in the origin
+    # transcript so the next chat-start refresh resumes AFTER that point
+    # instead of replaying (and thus resurrecting) the removed rows.
+    session.truncation_refresh_mark = _truncation_refresh_mark_for(
+        session, full_messages, keep
+    )
     # Gateway delegation results delivered before this point are cleared away with the transcript.
     session.delegation_cutoff_ts = time.time()
     return old_msg_count, old_ctx_count

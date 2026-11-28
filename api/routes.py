@@ -7164,6 +7164,89 @@ def _handle_session_anchor_scene(handler, body):
     return j(handler, {"ok": True, "message_index": idx, "message_ref": ref})
 
 
+def _without_state_db_row_ids(messages):
+    """Drop private durable row ids before a row enters the public transcript."""
+    result = []
+    for message in messages or []:
+        if isinstance(message, dict) and "_state_db_row_id" in message:
+            message = {
+                key: value
+                for key, value in message.items()
+                if key != "_state_db_row_id"
+            }
+        result.append(message)
+    return result
+
+
+def _refresh_truncated_cli_messages(session):
+    """Refresh a truncated claimed CLI/TUI copy without restoring removed rows.
+
+    #9369: truncating a claimed copy leaves it a prefix of the state.db
+    transcript, so the historical prefix refresh replaced it with the full
+    origin and brought the removed rows back.  ``truncation_refresh_mark``
+    records the last origin row the copy had consumed BEFORE the shrink; this
+    helper resumes immediately after that mark and appends only rows the copy
+    has not absorbed yet (including turns the origin added later).
+
+    Returns the refreshed message list, or None when the mark cannot prove a
+    coherent truncated-copy shape -- the caller then keeps its legacy prefix
+    replacement (no new behaviour for untruncated copies).
+    """
+    mark = getattr(session, "truncation_refresh_mark", None)
+    if not mark:
+        return None
+    sid = getattr(session, "session_id", None)
+    if not sid or str(sid).startswith(f"{CLAUDE_CODE_SOURCE}_"):
+        return None
+    rows = get_state_db_session_messages(
+        sid,
+        stitch_continuations=True,
+        profile=getattr(session, "profile", None),
+        include_row_identity=True,
+    )
+    if not rows:
+        return None
+    mark_index = None
+    for idx, row in enumerate(rows):
+        if isinstance(row, dict) and str(row.get("_state_db_row_id")) == str(mark):
+            mark_index = idx
+            break
+    if mark_index is None:
+        return None
+
+    current = list(getattr(session, "messages", None) or [])
+    if not current:
+        return None
+    latest = _without_state_db_row_ids(rows)
+    # Longest common prefix: the rows the truncation kept verbatim.  It must
+    # stop at or before the mark; rows past it were consumed pre-truncation
+    # and must not be replayed.
+    prefix_len = 0
+    for local, remote in zip(current, latest, strict=False):
+        if _session_message_merge_key(local) != _session_message_merge_key(remote):
+            break
+        prefix_len += 1
+    if prefix_len > mark_index + 1:
+        return None
+    absorbed = len(current) - prefix_len
+    expected = latest[mark_index + 1: mark_index + 1 + absorbed]
+    if len(expected) != absorbed:
+        return None  # origin lost rows this copy already absorbed: don't guess
+    for local, remote in zip(current[prefix_len:], expected, strict=False):
+        if _session_message_merge_key(local) != _session_message_merge_key(remote):
+            # WebUI appended/edited its own rows after the tag; leave them be.
+            return None
+
+    tail_rows = rows[mark_index + 1 + absorbed:]
+    if not tail_rows:
+        return current
+    # The mark stays at the pre-shrink boundary on purpose: rows between the
+    # kept prefix and the mark were removed, so the absorbed tail is always
+    # "everything after the mark the copy already has".  Advancing the mark
+    # would make the next refresh read that absorbed tail as pre-mark rows.
+    return current + _without_state_db_row_ids(tail_rows)
+
+
 def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False, for_chat: bool = False):
     """Get a session, materializing from CLI/agent metadata if not in WebUI store.
 
@@ -7200,20 +7283,27 @@ def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False,
         ):
             raise PermissionError("read-only subagent child session")
         if refresh_cli_messages and getattr(s, "is_cli_session", False):
-            latest_messages = get_cli_session_messages(
-                sid,
-                profile=getattr(s, "profile", None),
-            )
             current_messages = list(getattr(s, "messages", None) or [])
-            if (
-                latest_messages
-                and len(latest_messages) >= len(current_messages)
-                and _session_messages_have_prefix(latest_messages, current_messages)
-            ):
-                # Keep the stitched CLI transcript authoritative on the first
-                # WebUI continuation path without clobbering later divergent
-                # WebUI-owned turns.
-                s.messages = list(latest_messages)
+            truncated_messages = _refresh_truncated_cli_messages(s)
+            if truncated_messages is not None:
+                # #9369: a claimed copy that WebUI truncated resumes AFTER its
+                # durable pre-shrink origin mark.  Only newer origin rows are
+                # appended, so the removed rows stay removed.
+                s.messages = truncated_messages
+            else:
+                latest_messages = get_cli_session_messages(
+                    sid,
+                    profile=getattr(s, "profile", None),
+                )
+                if (
+                    latest_messages
+                    and len(latest_messages) >= len(current_messages)
+                    and _session_messages_have_prefix(latest_messages, current_messages)
+                ):
+                    # Keep the stitched CLI transcript authoritative on the first
+                    # WebUI continuation path without clobbering later divergent
+                    # WebUI-owned turns.
+                    s.messages = list(latest_messages)
         return s
     except SessionFileNamesOtherSession:
         raise  # #9019: sid's file exists; never materialize over it
