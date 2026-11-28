@@ -4187,6 +4187,15 @@ async function submitKanbanTaskModal(){
 // triage / todo / ready and archived carry no source guard in the bridge:
 // the first three go through _set_status_direct() and archived through
 // archive_task().
+const KANBAN_MOVE_SOURCES = {
+  scheduled: ['todo', 'ready', 'running', 'blocked'],
+  review: ['ready', 'running'],
+  done: ['ready', 'running', 'blocked', 'review'],
+};
+const KANBAN_UNGUARDED_MOVES = ['triage', 'todo', 'ready', 'archived'];
+const KANBAN_BLOCK_SOURCES = ['ready', 'running'];
+const KANBAN_UNBLOCK_SOURCES = ['blocked', 'scheduled'];
+
 // Transitions that carry context into the card's history. The note is context
 // for the next reader (and lands in the run/event summary) — it is explicitly
 // NOT a wake timer: nothing here schedules, resumes or unparks a run.
@@ -4194,6 +4203,34 @@ const KANBAN_NOTE_STATUSES = ['scheduled', 'blocked'];
 
 function _kanbanTransitionNeedsNote(status){
   return KANBAN_NOTE_STATUSES.includes(String(status || '').trim().toLowerCase());
+}
+
+// Accessible explanation for a move that does something non-obvious. A
+// transition the card cannot make is not rendered at all, so this hint is the
+// only place the re-gating / context semantics become discoverable.
+function _kanbanMoveHint(status, current){
+  if (status === 'ready' && (current === 'blocked' || current === 'scheduled')) {
+    return t('kanban_move_regated');
+  }
+  if (status === 'scheduled' || status === 'blocked') return t('kanban_move_context');
+  return '';
+}
+
+function _kanbanStatusActionsFor(task){
+  const current = String((task && task.status) || '').trim().toLowerCase();
+  const moves = [];
+  ['triage', 'todo', 'scheduled', 'ready', 'review', 'done', 'archived'].forEach(status => {
+    if (status === current) return;
+    const sources = KANBAN_MOVE_SOURCES[status];
+    if (sources) { if (sources.includes(current)) moves.push(status); return; }
+    if (KANBAN_UNGUARDED_MOVES.includes(status)) moves.push(status);
+  });
+  return {
+    current,
+    moves,
+    block: KANBAN_BLOCK_SOURCES.includes(current),
+    unblock: KANBAN_UNBLOCK_SOURCES.includes(current),
+  };
 }
 
 // A note the user actually typed, or nothing at all: an omitted reason must
@@ -4349,9 +4386,37 @@ function _kanbanRenderTaskDetail(data){
   // 'review' is the touch path INTO the Review column for the same reason;
   // the bridge routes it through request_review() so the reviewer handoff
   // keeps its provenance instead of becoming a raw status write.
-  const statusButtons = ['triage', 'todo', 'scheduled', 'ready', 'blocked', 'review', 'done', 'archived'].map(status =>
-    `<button class="btn secondary" onclick="updateKanbanTask(${jsArg(task.id)},{status:'${status}'})">${esc(_kanbanColumnLabel(status))}</button>`
-  ).join('') + `<button class="btn secondary" onclick="blockKanbanTask(${jsArg(task.id)})">${esc(t('kanban_block'))}</button><button class="btn secondary" onclick="unblockKanbanTask(${jsArg(task.id)})">${esc(t('kanban_unblock'))}</button>`;
+  // Which of those moves a given card actually offers is decided by
+  // _kanbanStatusActionsFor() (see #8282 below): a move the Agent's verb is
+  // known to refuse is not rendered, and Block/Unblock are contextual — they
+  // appear only from the statuses those verbs accept.
+  // Ordinary status moves and the contextual Block/Unblock pair are rendered
+  // as two sibling groups in ONE flex flow (#8282): the guard table decides
+  // which moves even exist for this card's current status, so the row no
+  // longer advertises contradictory actions, and the contextual pair stops
+  // being pushed onto its own line by eight unguarded buttons. Screen readers
+  // still get the split via role="group"; display:contents keeps the buttons
+  // in the same wrapping row. Touch sizing is unchanged — nothing here
+  // shrinks padding to buy a line.
+  const actions = _kanbanStatusActionsFor(task);
+  const moveButtons = actions.moves.map(status => {
+    const hint = _kanbanMoveHint(status, actions.current);
+    const titleAttr = hint ? ` title="${esc(hint)}"` : '';
+    return `<button class="btn secondary kanban-status-move" data-kanban-target="${status}" onclick="updateKanbanTask(${jsArg(task.id)},{status:'${status}'})"${titleAttr}>${esc(_kanbanColumnLabel(status))}</button>`;
+  }).join('');
+  const contextualButtons = [];
+  if (actions.block) {
+    const hint = t('kanban_move_blocked') || 'Marks this card blocked and records your note as context';
+    contextualButtons.push(`<button class="btn secondary kanban-action--contextual" data-kanban-action="block" onclick="blockKanbanTask(${jsArg(task.id)})" title="${esc(hint)}">${esc(t('kanban_block'))}</button>`);
+  }
+  if (actions.unblock) {
+    const hint = t('kanban_move_unblock') || 'Restores this card; parent tasks are re-checked before it leaves Blocked or Scheduled';
+    contextualButtons.push(`<button class="btn secondary kanban-action--contextual" data-kanban-action="unblock" onclick="unblockKanbanTask(${jsArg(task.id)})" title="${esc(hint)}">${esc(t('kanban_unblock'))}</button>`);
+  }
+  const statusButtons = `<div class="kanban-status-group" role="group" aria-label="${esc(t('kanban_status_moves') || 'Status moves')}">${moveButtons}</div>`
+    + (contextualButtons.length
+      ? `<div class="kanban-status-group kanban-status-group--contextual" role="group" aria-label="${esc(t('kanban_contextual_actions') || 'Contextual actions')}">${contextualButtons.join('')}</div>`
+      : '');
   return `<div class="kanban-task-preview-header">
       <button class="btn secondary kanban-back-btn" onclick="closeKanbanTaskDetail()">${esc(t('kanban_back_to_board'))}</button>
       <div class="kanban-task-preview-title">${esc(title)}</div>

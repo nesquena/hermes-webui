@@ -268,6 +268,74 @@ def behaviour(tmp_path_factory):
     return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
+# ── 1. Only transitions the Agent's verb accepts are offered ───────────────
+
+def test_offered_actions_follow_current_status(behaviour):
+    matrix = behaviour["matrix"]
+
+    # ready: everything except running, blocked is contextual (Block only)
+    assert matrix["ready"]["moves"] == ["triage", "todo", "scheduled", "review", "done", "archived"]
+    assert matrix["ready"]["block"] is True
+    assert matrix["ready"]["unblock"] is False
+
+    # done: the terminal statuses are gone from the move list
+    assert matrix["done"]["moves"] == ["triage", "todo", "ready", "archived"]
+    assert matrix["done"]["block"] is False
+    assert matrix["done"]["unblock"] is False
+
+    # blocked: Scheduled is still reachable, Unblock replaces Block
+    assert "scheduled" in matrix["blocked"]["moves"]
+    assert "review" not in matrix["blocked"]["moves"]
+    assert matrix["blocked"]["block"] is False
+    assert matrix["blocked"]["unblock"] is True
+
+    # scheduled: Unblock is the way out, Review/Done are refused there
+    assert matrix["scheduled"]["moves"] == ["triage", "todo", "ready", "archived"]
+    assert matrix["scheduled"]["block"] is False
+    assert matrix["scheduled"]["unblock"] is True
+
+    # todo: Complete and Review are not legal from To do
+    assert matrix["todo"]["moves"] == ["triage", "scheduled", "ready", "archived"]
+    assert matrix["todo"]["block"] is False
+    assert matrix["todo"]["unblock"] is False
+
+    # running: Block is legal, Unblock is not
+    assert matrix["running"]["block"] is True
+    assert matrix["running"]["unblock"] is False
+    assert "scheduled" in matrix["running"]["moves"]
+
+    # review: approve (done) is offered, Review itself is not re-offered
+    assert "done" in matrix["review"]["moves"]
+    assert "review" not in matrix["review"]["moves"]
+    assert matrix["review"]["block"] is False
+
+    # archived: only the recovery moves survive
+    assert matrix["archived"]["moves"] == ["triage", "todo", "ready"]
+
+
+def test_detail_renders_only_offered_actions(behaviour):
+    html = behaviour["render"]
+
+    # blocked: Scheduled button present, Review button absent, Unblock present
+    assert 'data-kanban-target="scheduled"' in html["blocked"]
+    assert 'data-kanban-target="review"' not in html["blocked"]
+    assert 'data-kanban-action="unblock"' in html["blocked"]
+    assert 'data-kanban-action="block"' not in html["blocked"]
+
+    # ready: Block present, Unblock absent
+    assert 'data-kanban-action="block"' in html["ready"]
+    assert 'data-kanban-action="unblock"' not in html["ready"]
+
+    # done: no contextual buttons at all
+    assert 'data-kanban-action="block"' not in html["done"]
+    assert 'data-kanban-action="unblock"' not in html["done"]
+    assert 'data-kanban-target="scheduled"' not in html["done"]
+
+    # the two groups stay siblings in one action container
+    assert 'role="group" aria-label="kanban_status_moves"' in html["blocked"]
+    assert 'role="group" aria-label="kanban_contextual_actions"' in html["blocked"]
+
+
 # ── 2. Cancelling the note sends no request ───────────────────────────────
 
 @pytest.mark.parametrize("label", ["detail_cancel", "drag_cancel", "bulk_cancel", "block_cancel"])
