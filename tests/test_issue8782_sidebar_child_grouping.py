@@ -1,0 +1,333 @@
+"""#8782: the #8245 follow-ups — a delegated child keeps its parent's sidebar group.
+
+Four residuals of #8245 (delegated children follow their parent's group):
+
+1. A child that became sidecar-backed stopped following its parent: the server
+   files it by its raw source, so it left the CLI payload and reappeared in the
+   WebUI group.
+2. The client's fallback profile key did not match the server's
+   (``_sidebar_profile_group_key`` folds None/''/'default'/renamed root into one
+   group; the client keyed the raw ``profile || profile_name`` string).
+3. Nesting and archived-parent references still matched children to parents by
+   bare session id, so two profiles holding the same id could nest a child under
+   another profile's parent.
+4. (low) An archived child showed as a top-level row until its parent's archive
+   page loaded.
+
+The server-side tests drive the REAL payload builder over a REAL state.db and a
+REAL persisted WebUI sidecar (no monkeypatched ``all_sessions``); the client-side
+tests drive the REAL helpers from ``static/sessions.js`` under node.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+SESSIONS_JS = REPO / "static" / "sessions.js"
+NODE = shutil.which("node")
+
+pytestmark = pytest.mark.skipif(NODE is None, reason="node not on PATH")
+
+
+# ---------------------------------------------------------------------------
+# Server-side: a REAL sidecar for a child of a CLI parent.
+# ---------------------------------------------------------------------------
+
+_PROBE = r'''
+import json, sqlite3, sys
+from pathlib import Path
+from api import models, routes
+
+home, workspace, scenario = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+SCHEMA = """CREATE TABLE sessions(id TEXT PRIMARY KEY, source TEXT, title TEXT, model TEXT, started_at REAL,
+  message_count INTEGER, parent_session_id TEXT, model_config TEXT, end_reason TEXT, ended_at REAL);
+CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp REAL);"""
+clock = [1800000000.0]
+
+
+def add(db, sid, source, parent=None, delegate=None, end_reason=None):
+    clock[0] += 10
+    cfg = json.dumps({"_delegate_from": delegate}) if delegate else None
+    db.execute("INSERT INTO sessions VALUES (?,?,?,?,?,?,?,?,?,?)",
+               (sid, source, "Title " + sid, "m", clock[0], 2, parent, cfg, end_reason,
+                clock[0] + 5 if end_reason else None))
+    for role in ("user", "assistant"):
+        db.execute("INSERT INTO messages(session_id, role, content, timestamp) VALUES (?,?,?,?)",
+                   (sid, role, "x", clock[0]))
+    return clock[0]
+
+
+def sidecar(sid, parent=None, *, source_tag="subagent", is_cli=False, read_only=True,
+            archived=False, ts=None):
+    s = models.Session(sid, title="Opened " + sid, workspace=workspace, profile="default",
+                       messages=[{"role": "user", "content": "x", "timestamp": ts},
+                                 {"role": "assistant", "content": "x", "timestamp": ts}],
+                       created_at=ts, updated_at=ts, parent_session_id=parent,
+                       session_source="other" if source_tag == "subagent" else source_tag,
+                       source_tag=source_tag, raw_source=source_tag, read_only=read_only,
+                       is_cli_session=is_cli, archived=archived)
+    s.save(touch_updated_at=False)
+
+
+db = sqlite3.connect(home / "state.db")
+db.executescript(SCHEMA)
+# A CLI parent and its delegated child, exactly as Hermes Agent records them.
+add(db, "ck", "cli")
+ts = add(db, "ck-kid", "subagent", parent="ck", delegate="ck")
+db.commit()
+db.close()
+
+if scenario in ("sidecar", "sidecar_archived"):
+    # The user opened the delegated child: a WebUI-owned sidecar now exists.
+    sidecar("ck-kid", "ck", archived=(scenario == "sidecar_archived"), ts=ts)
+elif scenario == "sidecar_archived_parent_later_page":
+    # Both the parent and the child are archived, and the parent sorts AFTER
+    # the child, so the child's parent lands on a later archive page.
+    sidecar("ck", None, source_tag="cli", is_cli=True, read_only=False, archived=True, ts=ts)
+    sidecar("ck-kid", "ck", archived=True, ts=ts)
+
+models.clear_cli_sessions_cache()
+
+out = {}
+for show_cli in (True, False):
+    for group in ("webui", "cli"):
+        payload = routes._build_session_list_cache_payload(
+            active_profile="default", all_profiles=False,
+            show_cli_sessions=show_cli, include_archived=False,
+            show_previous_messaging_sessions=False, show_cron_sessions=False,
+            show_claude_code_sessions=False, sidebar_source=group,
+        )
+        out["cli=%s %s" % (show_cli, group)] = {
+            "ids": [r["session_id"] for r in payload["sessions"]],
+            "buckets": {r["session_id"]: r.get("sidebar_is_cli_session")
+                        for r in payload["sessions"]},
+            "webui_session_count": payload["webui_session_count"],
+            "cli_session_count": payload["cli_session_count"],
+        }
+print(json.dumps(out))
+'''
+
+
+def _payloads(scenario: str, tmp_path: Path) -> dict:
+    """Run the probe in an isolated HOME with a real state.db and a real sidecar."""
+    home = tmp_path / "home"
+    state = tmp_path / "webui"
+    (state / "sessions").mkdir(parents=True)
+    home.mkdir()
+    env = os.environ.copy()
+    env.update(
+        {
+            "HOME": str(tmp_path),
+            "HERMES_HOME": str(home),
+            "HERMES_BASE_HOME": str(home),
+            "HERMES_WEBUI_STATE_DIR": str(state),
+            "HERMES_WEBUI_ISOLATED_PROFILE": "0",
+            "HERMES_DISABLE_LAZY_INSTALLS": "1",
+            "HERMES_WEBUI_TEST_NETWORK_BLOCK": "1",
+            "PYTHONPATH": str(REPO),
+        }
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", _PROBE, str(home), str(tmp_path), scenario],
+        cwd=REPO, env=env, capture_output=True, text=True, timeout=180,
+    )
+    assert proc.returncode == 0, proc.stderr[-4000:]
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def test_a_sidecar_backed_child_stays_in_its_parents_cli_group(tmp_path):
+    """#8782 (1): opening a delegated child gives it a WebUI sidecar. The server
+    then filed it by its raw source, so it left the CLI payload and reappeared
+    in the WebUI group. The sidecar-backed child must still travel with its CLI
+    parent: it must be in the CLI bucket, absent from the WebUI bucket, and the
+    two counters must agree with the buckets."""
+    payloads = _payloads("sidecar", tmp_path)
+
+    cli_on = payloads["cli=True cli"]
+    assert sorted(cli_on["ids"]) == ["ck", "ck-kid"], cli_on
+    assert cli_on["buckets"]["ck-kid"] is True, cli_on
+    assert cli_on["webui_session_count"] == 0, cli_on
+    assert cli_on["cli_session_count"] == 2, cli_on
+
+    cli_on_webui = payloads["cli=True webui"]
+    assert "ck-kid" not in cli_on_webui["ids"], cli_on_webui
+    assert cli_on_webui["webui_session_count"] == 0, cli_on_webui
+    assert cli_on_webui["cli_session_count"] == 2, cli_on_webui
+
+
+def test_a_sidecar_backed_child_leaves_the_webui_group_when_the_cli_group_is_hidden(tmp_path):
+    """#8782 (1): with the CLI group hidden, the CLI parent leaves the payload
+    entirely. Its delegated child must follow it out instead of staying behind
+    as a WebUI conversation that can never render (the parent's group is
+    hidden, so the child renders nowhere)."""
+    payloads = _payloads("sidecar", tmp_path)
+
+    cli_off_webui = payloads["cli=False webui"]
+    assert "ck-kid" not in cli_off_webui["ids"], (
+        f"a CLI-owned child must not stay in the WebUI group: {cli_off_webui}")
+    assert cli_off_webui["webui_session_count"] == 0, cli_off_webui
+    assert cli_off_webui["cli_session_count"] == 0, cli_off_webui
+
+    cli_off_cli = payloads["cli=False cli"]
+    assert "ck-kid" not in cli_off_cli["ids"], cli_off_cli
+
+
+# ---------------------------------------------------------------------------
+# Server-side: archived-parent references must be profile-scoped.
+# ---------------------------------------------------------------------------
+
+
+def _routes():
+    import api.routes as routes  # noqa: F401 (ensures the repo import path is set up)
+    return routes
+
+
+def _sidebar_row(sid, profile, *, archived=False, parent=None):
+    row = {"session_id": sid, "profile": profile, "archived": archived}
+    if parent:
+        row["parent_session_id"] = parent
+    return row
+
+
+def test_archived_parent_reference_keeps_its_own_profile():
+    """#8782 (3): the hidden-archived reference rows are matched to a visible
+    child by BARE session id. With All profiles on, two profiles can hold the
+    same id, so alpha's child resolved beta's same-id archived parent: the
+    reference row belonged to another profile, and the client then nested (or
+    hid) the child under the wrong parent. The lookup must be scoped to the
+    child's own profile group."""
+    routes = _routes()
+    visible = [_sidebar_row("c", "alpha", parent="p")]
+    archived = [
+        _sidebar_row("p", "alpha", archived=True),
+        _sidebar_row("p", "beta", archived=True),
+    ]
+    refs = routes._hidden_archived_sidebar_reference_sessions(visible, archived)
+    assert [(r["session_id"], r.get("profile")) for r in refs] == [("p", "alpha")], refs
+
+
+# ---------------------------------------------------------------------------
+# Client-side: the REAL helpers from static/sessions.js under node.
+# ---------------------------------------------------------------------------
+
+_CLIENT_PREAMBLE = r"""
+const src = %s;
+function extractFunc(name) {
+  const start = src.search(new RegExp('function\\s+' + name + '\\s*\\('));
+  if (start < 0) throw new Error(name + ' not found');
+  let i = src.indexOf('{', start) + 1, depth = 1;
+  while (depth > 0 && i < src.length) { if (src[i] === '{') depth++; else if (src[i] === '}') depth--; i++; }
+  return src.slice(start, i);
+}
+function _isCliSession(s){ return !!(s && (s.is_cli_session || s.session_source==='cli')); }
+function _isExternalSession(s){ return !!(s && (s.is_cli_session || s.session_source === 'messaging')); }
+function _isMessagingSession(s){ return !!(s && s.session_source==='messaging'); }
+function _hasUnreadForSession(s){ return !!(s && s.has_unread); }
+function _sessionDisplayTitle(s){ return s && s.title; }
+Object.assign(global, {_isCliSession, _isExternalSession, _isMessagingSession, _hasUnreadForSession, _sessionDisplayTitle});
+global.INFLIGHT = {};
+global.NO_PROJECT_FILTER = '__no_project__';
+global.window = {};
+global._archivedCliCount = 0; global._archivedWebuiCount = 0;
+global._sidebarReferenceSessions = [];
+global.S = { session: null, busy: false, activeStreamId: null };
+global._showArchived = false;
+global._sessionSourceFilter = 'webui';
+for (const fn of ['_isSessionLocallyStreaming','_hasPendingUserMessageSignal','_isSessionEffectivelyStreaming',
+  '_isChildSession','_isForkWithResolvableParent','_sessionLineageKey','_sidebarLineageKeyForRow',
+  '_collapseSessionLineageForSidebar','_attachChildSessionsToSidebarRows','_sessionAttentionState',
+  '_sidebarRowHasVisibleMessages','_isDelegatedSubagentRow','_sidebarProjectResolver','_sidebarRowsById','_sidebarHasUnprojectedRows',
+  '_isDelegatedSubagentChild','_sidebarSameProfileForLineage','_sidebarDisplayBucketIsCli',
+  '_partitionSidebarSessionRows','_scopedSidebarReferenceRows','_renderSidebarRowsFromRawSessions']) {
+  eval.call(global, extractFunc(fn));
+}
+"""
+
+
+def _run(scenario: str) -> dict:
+    assert NODE is not None
+    source = (_CLIENT_PREAMBLE % json.dumps(SESSIONS_JS.read_text(encoding="utf-8"))) + scenario
+    result = subprocess.run(
+        [NODE], input=source, cwd=str(REPO), capture_output=True, text=True,
+        encoding="utf-8", timeout=60,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr)
+    return json.loads(result.stdout.strip())
+
+
+def test_the_client_fallback_profile_key_matches_the_servers_group_key():
+    """#8782 (2): the client's fallback profile key used the raw
+    ``profile || profile_name`` string, while the server's
+    ``_sidebar_profile_group_key`` folds None, '', 'default' and a renamed root
+    into ONE group. A parent tagged '' and a child tagged 'default' are the same
+    profile for the server, so the client must resolve the child against that
+    parent too — otherwise the client and the server disagree about the child's
+    bucket."""
+    out = _run("""
+global._activeProject = NO_PROJECT_FILTER;
+// The parent has no profile (None/''); the child says 'default'. The server
+// treats both as the root group, so the child must find its parent.
+const parent = { session_id:'p1', title:'Parent', profile:'', session_source:'cli',
+  raw_source:'cli', source_tag:'cli', is_cli_session:true, message_count:5,
+  last_message_at:100, updated_at:100 };
+const child = { session_id:'c1', title:'Child', profile:'default', parent_session_id:'p1',
+  relationship_type:'child_session', raw_source:'subagent', source_tag:'subagent',
+  session_source:'other', is_cli_session:false, read_only:true, message_count:3,
+  last_message_at:101, updated_at:101 };
+const rows = _sidebarRowsById([[parent, child]]);
+const memo = new Map();
+console.log(JSON.stringify({
+  cli: _sidebarDisplayBucketIsCli(child, rows, memo),
+  parentCli: _sidebarDisplayBucketIsCli(parent, rows, memo),
+}));
+""")
+    # The child follows its CLI parent, exactly as the server's group key sees it.
+    assert out["parentCli"] is True, out
+    assert out["cli"] is True, (
+        f"the client must resolve a '' parent for a 'default' child: {out}")
+
+
+def test_the_client_nests_a_child_under_its_own_profiles_same_id_parent():
+    """#8782 (3): the client attached a child to its parent by BARE session id.
+    With All profiles on, two profiles can hold the same ids, so beta's child
+    attached under alpha's same-id parent (the reverse also holds). The lookup
+    must be scoped to the child's own profile group."""
+    out = _run("""
+global._activeProject = NO_PROJECT_FILTER;
+const base = { message_count:5, last_message_at:100, updated_at:100 };
+// alpha: a CLI parent 'shared_p' with a delegated child 'shared_c'.
+// beta:  a WebUI parent 'shared_p' with a delegated child 'shared_c'.
+const aP = Object.assign({}, base, {session_id:'shared_p', profile:'alpha', session_source:'cli',
+  raw_source:'cli', source_tag:'cli', is_cli_session:true});
+const bP = Object.assign({}, base, {session_id:'shared_p', profile:'beta', session_source:'webui',
+  raw_source:'webui', source_tag:'webui', is_cli_session:false});
+const child = {session_id:'shared_c', parent_session_id:'shared_p', relationship_type:'child_session',
+  raw_source:'subagent', source_tag:'subagent', session_source:'other', is_cli_session:false,
+  read_only:true, message_count:3, last_message_at:101, updated_at:101};
+const aC = Object.assign({}, child, {profile:'alpha'});
+const bC = Object.assign({}, child, {profile:'beta'});
+global._allSessions = [aP, aC, bP, bC];
+const part = _partitionSidebarSessionRows([aP, aC, bP, bC], null);
+const out = _renderSidebarRowsFromRawSessions(part.sessionsRaw,
+  [...part.webuiReferenceRaw, ..._scopedSidebarReferenceRows(false, part.projectIdFor)]);
+const key = r => (r.profile||'default')+':'+r.session_id;
+const rendered = {};
+for (const row of out) {
+  rendered[key(row)] = null;
+  for (const c of (row._child_sessions||[])) rendered[key(c)] = key(row);
+}
+console.log(JSON.stringify({rendered,
+  webuiRaw: part.webuiSessionsRaw.map(key).sort(),
+  cliRaw: part.cliSessionsRaw.map(key).sort()}));
+""")
+    assert out["rendered"].get("alpha:shared_c") == "alpha:shared_p", out
+    assert out["rendered"].get("beta:shared_c") == "beta:shared_p", out

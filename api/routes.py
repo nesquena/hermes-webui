@@ -3518,6 +3518,35 @@ def _build_session_list_cache_payload(
             diag_stage=diag_stage,
         )
         diag_stage("filter_webui_sessions")
+        # #8782 (1): the CLI group is hidden here, so the state.db rows are
+        # never merged into the WebUI rows and a delegated child's sidecar
+        # still carries neither its relationship nor its parent's lineage.
+        # The bucket derivation below could not see that the row is delegated
+        # work and filed it by its own raw source: the child stayed in the
+        # WebUI group while its CLI parent had left the payload entirely, so
+        # it rendered in neither. Read the child's own state.db lineage (per
+        # profile) BEFORE the verdicts, exactly as the merge loop above does
+        # for the CLI-visible branch.
+        _delegated_lineage, _delegated_host_sources = (
+            _sidebar_delegated_child_lineage_metadata(webui_sessions)
+        )
+        for s in webui_sessions:
+            entry = _delegated_lineage.get(str(s.get("session_id") or ""))
+            if not entry:
+                continue
+            for key in (
+                "relationship_type",
+                "_parent_lineage_root_id",
+                "_parent_lineage_tip_id",
+            ):
+                if not s.get(key) and entry.get(key):
+                    s[key] = entry[key]
+
+        def _delegated_host_source(row: dict):
+            """The host's raw state.db source for a delegated child (#8782)."""
+            if not isinstance(row, dict):
+                return None
+            return _delegated_host_sources.get(str(row.get("session_id") or ""))
         # #8141 + 2026-10-27 re-gate: display-only bucket derivation for
         # parent-owned delegated children. CLI sessions are dropped from this
         # payload entirely when the CLI bucket is hidden, so resolve the
@@ -3545,6 +3574,7 @@ def _build_session_list_cache_payload(
                 _cli_off_rows_by_profile.get(
                     _sidebar_profile_group_key(s.get("profile")), {}
                 ),
+                host_source_lookup=_delegated_host_source,
             )
         ]
         # #4985 second pass — see _prune_orphaned_webui_zero_message_sessions
@@ -13966,7 +13996,11 @@ def _sidebar_profile_group_key(profile) -> str:
     return name
 
 
-def _sidebar_display_is_cli(row: dict, rows_by_id: dict | None = None) -> bool:
+def _sidebar_display_is_cli(
+    row: dict,
+    rows_by_id: dict | None = None,
+    host_source_lookup=None,
+) -> bool:
     """Display-only CLI bucket decision for a logical sidebar row (#8141).
 
     A parent-owned delegated child travels with its resolved parent/lineage
@@ -13977,6 +14011,14 @@ def _sidebar_display_is_cli(row: dict, rows_by_id: dict | None = None) -> bool:
     ``is_cli_session_row`` classification. Raw source, ``read_only``, and
     ownership flags are never touched — this projection only decides which
     sidebar bucket (and badge) a row is counted under.
+
+    ``host_source_lookup`` answers the same question from the agent's own
+    ``state.db`` when the host row is not in the payload at all (#8782). With
+    the CLI group hidden, the CLI rows are dropped from the payload, so a
+    delegated child could resolve no parent there and kept its own (WebUI)
+    bucket while its host sat in the hidden CLI group — it rendered in
+    neither. The lookup is consulted only for a delegated child whose parent
+    could not be resolved from the payload.
     """
     if not isinstance(row, dict):
         return False
@@ -13988,6 +14030,13 @@ def _sidebar_display_is_cli(row: dict, rows_by_id: dict | None = None) -> bool:
     while _is_delegated_subagent_child(current):
         parent = _sidebar_delegation_parent(current, rows_by_id)
         if parent is None or id(parent) in seen:
+            # The host row is not in the payload (with the CLI group hidden,
+            # the CLI rows are dropped entirely). The agent's own state.db
+            # still knows the host's source (#8782).
+            if host_source_lookup is not None:
+                host_source = host_source_lookup(current)
+                if host_source:
+                    return _sidebar_host_source_is_cli(host_source)
             break
         seen.add(id(parent))
         current = parent
@@ -14013,6 +14062,157 @@ def _sidebar_delegation_parent(row: dict, rows_by_id: dict) -> dict | None:
         if parent is not None and parent is not row:
             return parent
     return None
+
+
+def _sidebar_delegated_child_lineage_metadata(rows) -> tuple[dict[str, dict], dict[str, str]]:
+    """Return delegated-child lineage metadata and host sources, read per profile.
+
+    #8782 (1): a delegated child the user opened carries a WebUI sidecar, and
+    that sidecar names the parent but not the child's relationship or its
+    parent's compression lineage. The sidebar bucket derivation therefore
+    could not see that the row is delegated work, and filed it by its own raw
+    source: it left the CLI group and reappeared in the WebUI group.
+
+    Two facts are read from the profile's OWN ``state.db``:
+
+    * the child's relationship and its parent's compression lineage, and
+    * the raw source of the child's HOST — the first ancestor that is not
+      itself delegated work.
+
+    The host source is what decides the child's bucket when the host row is
+    not in the payload at all: with the CLI group hidden, the CLI rows are
+    dropped from the payload entirely, so the child cannot resolve its parent
+    there and would keep its own (WebUI) bucket — the exact failure #8782
+    reports.
+
+    The metadata lives per profile: with All profiles on, two profiles can
+    hold the same session id, and one profile's row must never stand in for
+    another's (the same rule ``_sidebar_rows_by_profile`` follows).
+
+    Returns ``(lineage_by_session_id, host_source_by_session_id)``. Nothing is
+    mutated here.
+    """
+    from api.agent_sessions import read_session_lineage_metadata
+    from api.models import _agent_state_db_path
+
+    by_profile: dict[str, list[str]] = defaultdict(list)
+    for row in rows:
+        if not (isinstance(row, dict) and row.get("session_id")):
+            continue
+        # Only a row that already looks like delegated work needs the lookup:
+        # the sidecar's own raw source is 'subagent' and it names a parent.
+        if not str(row.get("parent_session_id") or "").strip():
+            continue
+        raw_source = str(
+            row.get("raw_source") or row.get("source_tag")
+            or row.get("session_source") or row.get("source") or ""
+        ).strip().lower()
+        if raw_source != "subagent":
+            continue
+        by_profile[str(row.get("profile") or "")].append(str(row["session_id"]))
+
+    lineage: dict[str, dict] = {}
+    host_sources: dict[str, str] = {}
+    for profile, session_ids in by_profile.items():
+        try:
+            db_path = _agent_state_db_path(profile=profile or None)
+        except Exception:
+            db_path = None
+        if not db_path or not Path(db_path).exists():
+            continue
+        try:
+            found = read_session_lineage_metadata(Path(db_path), set(session_ids))
+        except Exception:
+            logger.debug(
+                "Failed to read delegated-child lineage metadata for profile %r",
+                profile,
+                exc_info=True,
+            )
+            found = {}
+        for sid, entry in (found or {}).items():
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("relationship_type") != "child_session":
+                continue
+            lineage[sid] = entry
+        try:
+            host_sources.update(
+                _state_db_delegated_host_sources(Path(db_path), session_ids)
+            )
+        except Exception:
+            logger.debug(
+                "Failed to read delegated-child host sources for profile %r",
+                profile,
+                exc_info=True,
+            )
+    return lineage, host_sources
+
+
+def _state_db_delegated_host_sources(db_path: Path, session_ids) -> dict[str, str]:
+    """Return ``{session_id: host_source}`` for delegated children in ``db_path``.
+
+    The host of a delegated child is the first ancestor that is not itself
+    delegated work. Its raw ``sessions.source`` decides the child's sidebar
+    group, and it is needed when the host row is not part of the payload (the
+    CLI group hidden drops the CLI rows entirely).
+
+    Degrades to an empty mapping when the schema has no ``source`` /
+    ``parent_session_id`` columns.
+    """
+    wanted = [str(sid) for sid in (session_ids or []) if sid]
+    if not wanted:
+        return {}
+    hosts: dict[str, str] = {}
+    with closing(sqlite3.connect(str(db_path))) as conn:
+        conn.row_factory = sqlite3.Row
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+        if "source" not in cols:
+            return {}
+        parent_expr = "parent_session_id" if "parent_session_id" in cols else "NULL"
+        for sid in wanted:
+            current = sid
+            seen: set[str] = set()
+            while current and current not in seen:
+                seen.add(current)
+                row = conn.execute(
+                    f"SELECT source, {parent_expr} FROM sessions WHERE id = ?",
+                    (current,),
+                ).fetchone()
+                if row is None:
+                    break
+                source = str(row["source"] or "").strip().lower()
+                if source and source != "subagent":
+                    hosts[sid] = source
+                    break
+                current = str(row[parent_expr] or "").strip()
+    return hosts
+
+
+def _sidebar_host_source_is_cli(source) -> bool:
+    """True when a raw agent ``sessions.source`` belongs to the CLI group.
+
+    Mirrors the source normalization the sidebar projection uses for a
+    state.db row (``normalize_agent_session_source`` +
+    ``is_cli_session_row``): CLI/TUI/Desktop/ACP are the CLI group, WebUI and
+    the background sources are not, and a delegated child is neither (it
+    travels with its host).
+    """
+    from api.agent_sessions import is_cli_session_row, normalize_agent_session_source
+
+    raw = str(source or "").strip().lower()
+    if not raw or raw == "subagent":
+        return False
+    meta = normalize_agent_session_source(raw)
+    return is_cli_session_row(
+        {
+            "source": raw,
+            "source_tag": meta.get("raw_source"),
+            "raw_source": meta.get("raw_source"),
+            "session_source": meta.get("session_source"),
+            "source_label": meta.get("source_label"),
+            "is_cli_session": True,
+        }
+    )
 
 
 def _sidebar_rows_by_profile(rows) -> dict[str, dict[str, dict]]:
