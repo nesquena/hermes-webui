@@ -2307,7 +2307,7 @@ function _cronProviderForClear(prevDetail, pickerTouched) {
   return (prev.model == null) ? prev.provider : null;
 }
 
-function _cronEditChangedFields(updates, prevDetail) {
+function _cronEditChangedFields(updates, prevDetail, pickerTouched) {
   // #9403: the edit form is filled once, when it opens, and update_job merges
   // the body over the stored job field by field. Re-sending a field the user
   // left alone would revert a change made meanwhile (`hermes cron edit`, the
@@ -2328,14 +2328,13 @@ function _cronEditChangedFields(updates, prevDetail) {
     if (key === 'model' || key === 'provider') continue;
     if (!(key in opened) || value !== opened[key]) changed[key] = value;
   }
-  // model and provider are one choice: send both when either differs.
-  if ('model' in updates || 'provider' in updates) {
-    const model = updates.model || null;
-    const provider = updates.provider || null;
-    if (model !== (prev.model || null) || provider !== (prev.provider || null)) {
-      changed.model = model;
-      changed.provider = provider;
-    }
+  // model and provider are one choice: send both, and only when the user
+  // changed the picker. The picker restores a saved model in its own spelling
+  // (`@openai:gpt-5` -> `gpt-5`, canonical aliases), so comparing its value with
+  // the saved pair would resend an untouched model over a newer one.
+  if (pickerTouched && ('model' in updates || 'provider' in updates)) {
+    changed.model = updates.model || null;
+    changed.provider = updates.provider || null;
   }
   return changed;
 }
@@ -2440,7 +2439,7 @@ async function saveCronForm(){
         // else: select not yet populated — omit model/provider to preserve saved value
       }
       const editedId = _editingCronId;
-      await api('/api/crons/update', {method:'POST', body: JSON.stringify(_cronEditChangedFields(updates, _cronPreFormDetail))});
+      await api('/api/crons/update', {method:'POST', body: JSON.stringify(_cronEditChangedFields(updates, _cronPreFormDetail, _cronModelPickerTouched))});
       showToast(t('cron_job_updated'));
       const saveViewCurrent = formStillCurrent();
       if (!saveViewCurrent && _currentPanel !== 'tasks') return;

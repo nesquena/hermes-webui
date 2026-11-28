@@ -81,7 +81,8 @@ OPENED_JOB = {
 }
 
 
-def _save_body(form: dict, *, picker_touched: bool = False, model_value: str = "") -> dict:
+def _save_body(form: dict, *, picker_touched: bool = False, model_value: str = "",
+               opened: dict = OPENED_JOB) -> dict:
     """Run the real saveCronForm with the edit form showing ``form``."""
     sources = "\n".join(
         _optional_source(n)
@@ -96,8 +97,8 @@ def _save_body(form: dict, *, picker_touched: bool = False, model_value: str = "
     script = f"""
 {sources}
 {_function_source('saveCronForm')}
-let _cronPreFormDetail = {json.dumps(OPENED_JOB)};
-let _editingCronId = {json.dumps(OPENED_JOB['id'])};
+let _cronPreFormDetail = {json.dumps(opened)};
+let _editingCronId = {json.dumps(opened['id'])};
 let _cronModelPickerTouched = {json.dumps(picker_touched)};
 let _cronMode = 'edit', _currentPanel = 'tasks', _currentCronDetailKey = 'k';
 let _cronIsDuplicate = false, _cronSelectedSkills = [], _cronList = [];
@@ -229,3 +230,37 @@ def test_model_pick_is_sent_and_untouched_default_is_not():
     assert "provider" in picked
     untouched = _save_body(_unchanged_form())
     assert "model" not in untouched and "provider" not in untouched, untouched
+
+
+# A job saved with a provider-prefixed model. The picker restores it under its
+# normalized spelling (`gpt-5`), so its value never equals the raw saved pair.
+PREFIXED_JOB = {**OPENED_JOB, "model": "@openai:gpt-5", "provider": "openai"}
+
+
+@pytest.mark.parametrize(
+    "restored_value",
+    [
+        pytest.param("gpt-5", id="prefix_stripped"),
+        pytest.param("@openai:gpt-5", id="prefixed"),
+        pytest.param("openai/gpt-5", id="canonical_alias"),
+    ],
+)
+def test_untouched_picker_does_not_resend_normalized_model(monkeypatch, restored_value):
+    # A opens a job saved as @openai:gpt-5; B switches it to another pair;
+    # A changes only Name and saves without touching the model picker.
+    body = _save_body(_unchanged_form(name="sales (weekly)"),
+                      model_value=restored_value, opened=PREFIXED_JOB)
+    assert "model" not in body and "provider" not in body, body
+    job_after_b = {**PREFIXED_JOB, "model": "claude-other", "provider": "anthropic"}
+    after = _apply_through_route(monkeypatch, body, job_after_b)
+    assert after["name"] == "sales (weekly)"
+    assert (after["model"], after["provider"]) == ("claude-other", "anthropic")
+
+
+def test_touched_picker_on_prefixed_job_still_sends_the_pair(monkeypatch):
+    body = _save_body(_unchanged_form(), picker_touched=True,
+                      model_value="gpt-5-mini", opened=PREFIXED_JOB)
+    assert body["model"] == "gpt-5-mini"
+    assert "provider" in body
+    after = _apply_through_route(monkeypatch, body, PREFIXED_JOB)
+    assert after["model"] == "gpt-5-mini"

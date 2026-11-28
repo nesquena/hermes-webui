@@ -30,7 +30,7 @@ let _currentCronDetail='existing',_currentCronDetailKey='existing',_cronMode='de
 let renders=0,clears=0,opened=null,writes=[],renderedJob=null;const pending=[];
 let _cronDetailRefreshKey = null,_cronLatestLoadSettled=Promise.resolve();
 const localStorage = {getItem(){return null;},setItem(){}};
-let _currentPanel = 'tasks';
+let _currentPanel = 'tasks', _cronModelPickerTouched = false;
 function api(url,opts){if(opts){writes.push(url);return Promise.resolve({id:'saved'});}return new Promise((resolve,reject)=>pending.push({resolve,reject}));}
 async function loadCronProfiles(){} function loadCronGatewayNotice(){}
 function esc(s){return String(s);} function t(s){return s;} function showToast(){}
