@@ -1557,6 +1557,10 @@
   .system-health-metric{min-width:0;display:flex;flex-direction:column;gap:5px;padding:10px 11px;border:1px solid var(--border);border-radius:8px;background:var(--surface);}
   .system-health-label{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;line-height:1;color:var(--muted);}
   .system-health-value{font-variant-numeric:tabular-nums;color:var(--text);font-weight:650;}
+  .system-health-metric.is-unavailable{opacity:.62;}
+  .system-health-metric.is-unavailable .system-health-value{color:var(--muted);font-weight:600;}
+  .system-health-metric.is-unavailable .system-health-bar{background:color-mix(in srgb,var(--border) 45%,transparent);}
+  .system-health-metric.is-unavailable .system-health-bar-fill{background:none;}
   .system-health-bar{height:5px;overflow:hidden;border-radius:999px;background:color-mix(in srgb,var(--border) 70%,transparent);border:1px solid color-mix(in srgb,var(--border) 75%,transparent);}
   .system-health-bar-fill{height:100%;width:0%;border-radius:inherit;background:linear-gradient(90deg,var(--accent),var(--accent-hover));transition:width .25s ease;}
   .system-health-foot{font-size:11px;color:var(--muted);line-height:1.45;opacity:.82;}
