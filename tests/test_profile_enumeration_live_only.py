@@ -37,6 +37,56 @@ if str(WEBUI_ROOT) not in sys.path:
 pytest.importorskip("hermes_cli.profiles", reason="hermes-agent not installed")
 
 
+# ── Helper gates for older Agent exports (#9358) ─────────────────────────────
+# Several tests below exercise marker/tombstone helpers added with the
+# profile-liveness rule. Older Agent exports (e.g. the late-August to
+# mid-September 2026 builds the issue calls out) don't ship them, so those
+# tests would fail in setup/assertions for reasons unrelated to the WebUI code
+# under test. Skip them there instead of forcing a failure.
+
+
+def _require_constants(*names: str) -> None:
+    """Skip when the installed ``hermes_constants`` lacks the named helpers."""
+    import hermes_constants
+
+    missing = [n for n in names if not callable(getattr(hermes_constants, n, None))]
+    if missing:
+        pytest.skip(
+            f"installed Agent lacks hermes_constants.{', '.join(missing)}"
+        )
+
+
+def _require_cli_profiles(*names: str) -> None:
+    """Skip when the installed ``hermes_cli.profiles`` lacks the named helpers."""
+    import hermes_cli.profiles
+
+    missing = [n for n in names if not callable(getattr(hermes_cli.profiles, n, None))]
+    if missing:
+        pytest.skip(
+            f"installed Agent lacks hermes_cli.profiles.{', '.join(missing)}"
+        )
+
+
+def _require_marker_rule() -> None:
+    """Skip unless the installed core can judge a home's identity and tombstone.
+
+    Tests asserting tombstoned and marker-less named homes are DENIED need a
+    rule that can produce that verdict: ``named_profile_is_live``, or the
+    ``named_profile_has_identity`` + ``named_profile_is_deleted`` pair the
+    helper-less fallback applies. A pre-marker core admits by directory
+    existence and cannot satisfy the assertion.
+    """
+    import hermes_constants
+
+    if callable(getattr(hermes_constants, "named_profile_is_live", None)):
+        return
+    if callable(getattr(hermes_constants, "named_profile_has_identity", None)) and callable(
+        getattr(hermes_constants, "named_profile_is_deleted", None)
+    ):
+        return
+    pytest.skip("installed Agent has no marker/tombstone rule to deny hidden named homes")
+
+
 def _make_homes(tmp_path: Path):
     home = tmp_path / ".hermes"
     home.mkdir()
@@ -68,6 +118,7 @@ def test_fast_path_skips_tombstoned_and_markerless_dirs(tmp_path, monkeypatch):
     from api import profiles as webui_profiles
     import hermes_cli.profiles as upstream
 
+    _require_cli_profiles("named_profile_has_identity", "named_profile_is_deleted")
     home, profiles, live, ghost, shell = _make_homes(tmp_path)
     monkeypatch.setattr(upstream, "_get_default_hermes_home", lambda: home)
     monkeypatch.setattr(upstream, "_get_profiles_root", lambda: profiles)
@@ -86,6 +137,7 @@ def test_cron_read_predicate_skips_non_live_named_homes(tmp_path):
     """`/api/crons` gates every home with this predicate before calling list_jobs()."""
     from api import profiles as webui_profiles
 
+    _require_marker_rule()
     home, profiles, live, ghost, shell = _make_homes(tmp_path)
 
     assert webui_profiles.is_live_profile_home_for_reads(home) is True  # default home
@@ -103,6 +155,7 @@ def test_tombstone_alone_rejects_an_otherwise_live_home(tmp_path):
     from api import profiles as webui_profiles
     import hermes_constants
 
+    _require_constants("named_profile_is_live", "clear_named_profile_deleted")
     home, profiles, live, ghost, shell = _make_homes(tmp_path)
     # Precondition: ghost carries the same identity marker as the live profile.
     assert (ghost / "config.yaml").is_file() == (live / "config.yaml").is_file()
@@ -118,6 +171,7 @@ def test_read_predicate_fails_closed_when_liveness_cannot_be_confirmed(tmp_path,
     from api import profiles as webui_profiles
     import hermes_constants
 
+    _require_constants("named_profile_is_live")
     home, profiles, live, ghost, shell = _make_homes(tmp_path)
 
     def _boom(_home):
@@ -166,6 +220,9 @@ def test_read_predicate_applies_agent_rule_when_liveness_helper_is_missing(tmp_p
     from api import profiles as webui_profiles
     import hermes_constants
 
+    _require_constants(
+        "named_profile_home", "named_profile_has_identity", "named_profile_is_deleted"
+    )
     home, profiles, live, ghost, shell = _make_homes(tmp_path)
 
     monkeypatch.delattr(hermes_constants, "named_profile_is_live", raising=False)
@@ -252,6 +309,7 @@ def test_default_home_beneath_unrelated_profiles_ancestor_stays_readable(tmp_pat
     assert hermes_constants.get_default_hermes_root() == base
     assert hermes_constants.named_profile_home(base) is None
 
+    _require_constants("get_default_hermes_root", "named_profile_home")
     _point_runtime_at_base(monkeypatch, base, [{"name": "default", "visible": True}])
 
     assert webui_profiles.is_live_profile_home_for_reads(base) is True, rel_base
@@ -281,6 +339,8 @@ def test_real_reader_skips_tombstoned_named_home_without_creating_cron_dir(tmp_p
     (base / "profiles" / ".deleted").mkdir()
     (base / "profiles" / ".deleted" / "ghostprof").write_text("deleted\n", encoding="utf-8")
 
+    _require_constants("named_profile_home")
+    _require_marker_rule()
     _point_runtime_at_base(monkeypatch, base, [{"name": "ghostprof", "visible": True}])
 
     assert hermes_constants.named_profile_home(ghost) == ghost
@@ -297,6 +357,7 @@ def test_read_predicate_fails_closed_when_the_classifier_raises(tmp_path, monkey
     from api import profiles as webui_profiles
     import hermes_constants
 
+    _require_constants("named_profile_home", "named_profile_is_live")
     home, profiles, live, ghost, shell = _make_homes(tmp_path)
 
     def _boom(_home):
@@ -320,6 +381,8 @@ def test_symlinked_profiles_root_does_not_bypass_named_home_liveness(tmp_path, m
     from api import routes as webui_routes
     import hermes_constants
 
+    _require_constants("named_profile_home")
+    _require_marker_rule()
     base = tmp_path / ".hermes"
     base.mkdir()
     (base / "config.yaml").write_text("model: base\n", encoding="utf-8")
@@ -413,6 +476,8 @@ def _assert_reader_receives_resolved_child(monkeypatch, base, storage, child):
     from api import profiles as webui_profiles
     import hermes_constants
 
+    _require_constants("named_profile_home")
+    _require_marker_rule()
     _point_runtime_at_base(monkeypatch, base, [{"name": "actualprof", "visible": True}])
     resolved = webui_profiles.get_hermes_home_for_profile("actualprof")
     assert resolved == child
@@ -519,6 +584,8 @@ def test_symlinked_profile_dir_is_checked_under_its_logical_name(tmp_path, monke
     from api import profiles as webui_profiles
     from api import routes as webui_routes
 
+    _require_cli_profiles("named_profile_has_identity")
+    _require_marker_rule()
     base, profiles, storage, worker_home = _make_symlinked_profile_dir(tmp_path)
     _write_saved_default_job(worker_home, "worker")
 
@@ -558,6 +625,7 @@ def test_symlinked_profile_dir_tombstone_uses_the_logical_name(tmp_path, monkeyp
     from api import profiles as webui_profiles
     from api import routes as webui_routes
 
+    _require_marker_rule()
     base, profiles, storage, worker_home = _make_symlinked_profile_dir(tmp_path)
     _write_saved_default_job(worker_home, "worker")
     (profiles / ".deleted").mkdir()
@@ -596,6 +664,8 @@ def test_custom_default_home_under_profiles_ancestor_stays_readable(tmp_path, mo
     (base / "config.yaml").write_text("model: custom\n", encoding="utf-8")
     _write_saved_default_job(base, "custom")
 
+    _require_constants("get_default_hermes_root", "named_profile_home")
+    _require_marker_rule()
     # Precondition pins: both authorities accept the custom root as the default...
     monkeypatch.setenv("HERMES_BASE_HOME", str(base))
     monkeypatch.setenv("HERMES_HOME", str(base))
