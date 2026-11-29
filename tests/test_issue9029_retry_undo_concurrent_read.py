@@ -957,3 +957,284 @@ def test_every_attempt_overtaken_never_republishes_a_pre_shrink_snapshot(
     assert "q3" not in disk_contents and "a3" not in disk_contents, (
         f"the removed turn came back on disk: {disk_contents}"
     )
+
+# ---------------------------------------------------------------------------
+# Gate round 4: the resolved session state and the canonical state the
+# mutation consumers use must be the SAME object.
+#
+# The certificate symptom: after retry/undo the reader saw the wrong message
+# count, and undo removed the wrong turn. Both come from one split: the
+# resolver hands back an object while the cache holds another, and the
+# mutation consumer -- which re-binds to SESSIONS -- shrinks and saves a
+# transcript that is not the resolved one.
+#
+# The schedule below produces the split: the cache starts EMPTY, so a full
+# read takes the cold path, and a concurrent writer keeps committing a new
+# sidecar version while the read is in flight. The reader's snapshot is
+# overtaken, the cache ends up holding the writer's newer object, and the
+# reader is handed the object it read -- a different one.
+#
+# The controls pin the three single-variable legs (concurrent read only,
+# retry only, undo only) so a regression can be attributed to one schedule.
+# ---------------------------------------------------------------------------
+
+
+def _expected_after_removing_the_last_user_turn(resolved):
+    """The transcript a mutation must leave behind for the reader it served.
+
+    retry_last and undo_last both cut the session at the last VISIBLE user
+    turn: everything from that turn onwards goes, everything before it
+    stays. The expectation is derived from the transcript the reader was
+    served, so the assertion states the invariant directly: the mutation
+    must act on the transcript the reader saw.
+    """
+    messages = resolved.messages or []
+    last_user_idx = None
+    for i in range(len(messages) - 1, -1, -1):
+        if messages[i].get("role") == "user":
+            last_user_idx = i
+            break
+    assert last_user_idx is not None, "the resolved transcript has no user turn"
+    return [m["content"] for m in messages[:last_user_idx]]
+
+
+def _seed_cold_session(models, session_id: str):
+    """A four-row sidecar and an EMPTY cache: the next full read is cold."""
+    from api.models import Session
+
+    session = Session(
+        session_id=session_id,
+        messages=[
+            _msg("user", "q1", 1.0, "u1"),
+            _msg("assistant", "a1", 2.0, "a1"),
+            _msg("user", "q2", 3.0, "u2"),
+            _msg("assistant", "a2", 4.0, "a2"),
+        ],
+    )
+    session.save()
+    models.SESSIONS.pop(session_id, None)
+    return session
+
+
+def _arm_overtaking_writer(monkeypatch, models, session_id: str):
+    """A writer that commits a new sidecar version after every read.
+
+    It appends one row, so the sidecar only ever grows, and it publishes
+    its own object into the cache -- the shape that leaves the reader
+    holding a snapshot the cache no longer holds.
+    """
+    real_load = models.Session.load.__func__
+    counter = {"n": 0}
+
+    def _load(cls, sid):
+        session = real_load(cls, sid)
+        if (
+            sid == session_id
+            and threading.current_thread().name == "split-reader"
+            and counter["n"] <= models._COLD_PUBLISH_ATTEMPTS
+        ):
+            counter["n"] += 1
+            n = counter["n"]
+
+            def _writer():
+                other = models.Session.load(session_id)
+                other.messages = other.messages + [
+                    _msg("user", f"extra{n}", 10.0 + n, f"x{n}")
+                ]
+                other.save()
+                with models.LOCK:
+                    models.SESSIONS[session_id] = other
+
+            writer = threading.Thread(target=_writer, name="split-writer")
+            writer.start()
+            writer.join(10)
+            assert not writer.is_alive(), "the concurrent writer never finished"
+        return session
+
+    monkeypatch.setattr(models.Session, "load", classmethod(_load))
+    return counter
+
+
+def _run_split_read(monkeypatch, models, session_id: str):
+    """A cold full read that loses its race to the overtaking writer."""
+    counter = _arm_overtaking_writer(monkeypatch, models, session_id)
+    results: dict = {}
+
+    def _read():
+        try:
+            results["session"] = models.get_session(session_id)
+        except BaseException as exc:  # noqa: BLE001 - surfaced by the assertion
+            results["error"] = exc
+
+    reader = threading.Thread(target=_read, name="split-reader")
+    reader.start()
+    reader.join(15)
+    assert not reader.is_alive(), "the reader never finished"
+    assert "error" not in results, f"the reader raised: {results.get('error')}"
+    return results["session"], counter
+
+
+def test_control_concurrent_read_only_serves_the_canonical_object(
+    monkeypatch, tmp_path
+):
+    """Control 1 -- concurrent read only: no mutation runs.
+
+    The reader must serve the object the canonical cache holds, so the
+    message count it reports is the one a mutation would act on.
+    """
+    models = _prepare_session_dir(monkeypatch, tmp_path, "ctl-split")
+    _seed_cold_session(models, "ctl-split")
+
+    resolved, _counter = _run_split_read(monkeypatch, models, "ctl-split")
+
+    with models.LOCK:
+        canonical = models.SESSIONS.get("ctl-split")
+    assert canonical is not None, "the session vanished from the cache"
+    resolved_contents = [m["content"] for m in (resolved.messages or [])]
+    canonical_contents = [m["content"] for m in (canonical.messages or [])]
+    assert resolved is canonical, (
+        "the concurrent read served an object the canonical cache does not "
+        f"hold: resolved={resolved_contents}, "
+        f"canonical={canonical_contents}"
+    )
+    assert resolved_contents == canonical_contents, (
+        f"the reader saw a different transcript than the cache: "
+        f"{resolved_contents} vs {canonical_contents}"
+    )
+
+
+def test_control_retry_only_undoes_the_last_turn(monkeypatch, tmp_path):
+    """Control 2 -- retry only: no concurrent read runs.
+
+    Retry must remove the last user turn and keep the rest on disk.
+    """
+    import api.session_ops as session_ops
+
+    models = _prepare_session_dir(monkeypatch, tmp_path, "ctl-retry")
+    _seed_cold_session(models, "ctl-retry")
+
+    result = session_ops.retry_last("ctl-retry")
+    assert result["removed_count"] == 2, result
+
+    on_disk = models.Session.load("ctl-retry")
+    contents = [m["content"] for m in (on_disk.messages or [])]
+    assert contents == ["q1", "a1"], (
+        f"retry without concurrency removed the wrong turn: {contents}"
+    )
+
+
+def test_control_undo_only_undoes_the_last_turn(monkeypatch, tmp_path):
+    """Control 3 -- undo only: no concurrent read runs.
+
+    Undo must remove the last user turn and keep the rest on disk.
+    """
+    import api.session_ops as session_ops
+
+    models = _prepare_session_dir(monkeypatch, tmp_path, "ctl-undo")
+    _seed_cold_session(models, "ctl-undo")
+
+    result = session_ops.undo_last("ctl-undo")
+    assert result["removed_count"] == 2, result
+
+    on_disk = models.Session.load("ctl-undo")
+    contents = [m["content"] for m in (on_disk.messages or [])]
+    assert contents == ["q1", "a1"], (
+        f"undo without concurrency removed the wrong turn: {contents}"
+    )
+
+
+def test_a_split_read_serves_the_canonical_transcript(monkeypatch, tmp_path):
+    """Gate round 4: the reader must serve the canonical object.
+
+    The cold read's snapshot is overtaken by the writer, so the cache holds
+    a newer object. The resolver must serve THAT object, not the snapshot it
+    read: the message count the caller sees is the count a mutation
+    consumer will act on.
+    """
+    models = _prepare_session_dir(monkeypatch, tmp_path, "splitread")
+    _seed_cold_session(models, "splitread")
+
+    resolved, counter = _run_split_read(monkeypatch, models, "splitread")
+    assert counter["n"] >= 2, (
+        "the writer never ran twice, so the read was never overtaken and the "
+        "split schedule was not exercised"
+    )
+
+    with models.LOCK:
+        canonical = models.SESSIONS.get("splitread")
+    assert canonical is not None, "the session vanished from the cache"
+    resolved_contents = [m["content"] for m in (resolved.messages or [])]
+    canonical_contents = [m["content"] for m in (canonical.messages or [])]
+    assert resolved is canonical, (
+        "the resolver served an object the canonical cache does not hold: "
+        f"resolved={resolved_contents}, canonical={canonical_contents}"
+    )
+    assert len(resolved_contents) == len(canonical_contents), (
+        f"the reader saw {len(resolved_contents)} messages while the cache "
+        f"holds {len(canonical_contents)}"
+    )
+
+
+def test_retry_after_a_split_read_undoes_the_turn_the_reader_saw(
+    monkeypatch, tmp_path
+):
+    """Gate round 4: retry after a split read must remove the right turn.
+
+    The mutation consumer re-binds to SESSIONS, so it shrinks the canonical
+    object. When the reader was served that same object, the turn it
+    removed is the turn the reader was looking at.
+    """
+    import api.session_ops as session_ops
+
+    models = _prepare_session_dir(monkeypatch, tmp_path, "splitretry")
+    _seed_cold_session(models, "splitretry")
+
+    resolved, _counter = _run_split_read(monkeypatch, models, "splitretry")
+    resolved_contents = [m["content"] for m in (resolved.messages or [])]
+
+    expected = _expected_after_removing_the_last_user_turn(resolved)
+
+    result = session_ops.retry_last("splitretry")
+    assert result["removed_count"] == len(resolved_contents) - len(expected), (
+        f"retry removed {result['removed_count']} rows instead of the last "
+        "turn: it shrank a transcript that was not the resolved one "
+        f"({resolved_contents})"
+    )
+    on_disk = models.Session.load("splitretry")
+    disk_contents = [m["content"] for m in (on_disk.messages or [])]
+    assert disk_contents == expected, (
+        f"retry after a split read removed the wrong turn: {disk_contents} "
+        f"(the reader saw {resolved_contents}, expected {expected})"
+    )
+
+
+def test_undo_after_a_split_read_removes_the_turn_the_reader_saw(
+    monkeypatch, tmp_path
+):
+    """Gate round 4: undo after a split read must remove the right turn.
+
+    This is the certificate's second symptom: undo removed a turn other
+    than the one the reader was looking at.
+    """
+    import api.session_ops as session_ops
+
+    models = _prepare_session_dir(monkeypatch, tmp_path, "splitundo")
+    _seed_cold_session(models, "splitundo")
+
+    resolved, _counter = _run_split_read(monkeypatch, models, "splitundo")
+    resolved_contents = [m["content"] for m in (resolved.messages or [])]
+
+    expected = _expected_after_removing_the_last_user_turn(resolved)
+
+    result = session_ops.undo_last("splitundo")
+    assert result["removed_count"] == len(resolved_contents) - len(expected), (
+        f"undo removed {result['removed_count']} rows instead of the last "
+        "turn: it shrank a transcript that was not the resolved one "
+        f"({resolved_contents})"
+    )
+    on_disk = models.Session.load("splitundo")
+    disk_contents = [m["content"] for m in (on_disk.messages or [])]
+    assert disk_contents == expected, (
+        f"undo after a split read removed the wrong turn: {disk_contents} "
+        f"(the reader saw {resolved_contents}, expected {expected})"
+    )

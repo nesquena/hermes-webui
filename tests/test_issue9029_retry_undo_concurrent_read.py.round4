@@ -1,0 +1,296 @@
+
+# ---------------------------------------------------------------------------
+# Gate round 4: the resolved session state and the canonical state the
+# mutation consumers use must be the SAME object, in BOTH arrival orders.
+#
+# The certificate symptom: after retry/undo the reader saw the wrong message
+# count (four instead of six) and undo removed the wrong turn (q2 instead of
+# q3). Both come from the same split: the resolver hands back one object while
+# the cache holds another, and the mutation consumer -- which re-binds to
+# SESSIONS -- shrinks and saves a transcript that is not the resolved one.
+#
+# The controls below pin the three single-variable legs (concurrent read
+# only, retry only, undo only) so a regression can be attributed to one
+# schedule instead of "the race".
+# ---------------------------------------------------------------------------
+
+
+def _seed_four_resident_six_sidecar(models, session_id: str):
+    """Cache four messages, sidecar six: a full read must reload."""
+    from api.models import Session
+
+    six = [
+        _msg("user", "q1", 1.0, "u1"),
+        _msg("assistant", "a1", 2.0, "a1"),
+        _msg("user", "q2", 3.0, "u2"),
+        _msg("assistant", "a2", 4.0, "a2"),
+        _msg("user", "q3", 5.0, "u3"),
+        _msg("assistant", "a3", 6.0, "a3"),
+    ]
+    resident = Session(session_id=session_id, messages=list(six[:4]))
+    resident.save()
+    models.SESSIONS[session_id] = resident
+    other = Session.load(session_id)
+    other.messages = list(six)
+    other.save()
+    models.SESSIONS[session_id] = resident
+    return resident
+
+
+def _canonical_under_lock(models, session_id):
+    with models.LOCK:
+        return models.SESSIONS.get(session_id)
+
+
+def test_control_concurrent_read_only_serves_the_newer_sidecar(
+    monkeypatch, tmp_path
+):
+    """Control 1 -- concurrent read only: no mutation runs.
+
+    The reader must serve the six-message sidecar, and the object it serves
+    must be the object the cache holds. This is the schedule the two
+    regression tests below build on, so it has to hold on its own.
+    """
+    models = _prepare_session_dir(monkeypatch, tmp_path, "ctlread")
+    _seed_four_resident_six_sidecar(models, "ctlread")
+
+    real_load = models.Session.load.__func__
+    fired = []
+
+    def _load(cls, sid):
+        session = real_load(cls, sid)
+        if (
+            sid == "ctlread"
+            and threading.current_thread().name == "ctl-read-reader"
+            and not fired
+        ):
+            fired.append(True)
+
+            def _writer():
+                models.set_session_reasoning_effort("ctlread", "high")
+
+            writer = threading.Thread(target=_writer, name="ctl-read-writer")
+            writer.start()
+            writer.join(10)
+            assert not writer.is_alive(), "the concurrent writer never finished"
+        return session
+
+    monkeypatch.setattr(models.Session, "load", classmethod(_load))
+
+    results: dict = {}
+
+    def _read():
+        try:
+            results["session"] = models.get_session("ctlread")
+        except BaseException as exc:  # noqa: BLE001 - surfaced by the assertion
+            results["error"] = exc
+
+    reader = threading.Thread(target=_read, name="ctl-read-reader")
+    reader.start()
+    reader.join(10)
+    assert not reader.is_alive(), "the reader never finished"
+    assert "error" not in results, f"the reader raised: {results.get('error')}"
+
+    resolved = results["session"]
+    contents = [m["content"] for m in (resolved.messages or [])]
+    assert contents == ["q1", "a1", "q2", "a2", "q3", "a3"], (
+        f"a concurrent read alone served the lagging resident: {contents}"
+    )
+    canonical = _canonical_under_lock(models, "ctlread")
+    assert canonical is resolved, (
+        "the concurrent read served an object the canonical cache does not "
+        "hold: a mutation consumer would shrink a non-canonical snapshot"
+    )
+
+
+def test_control_retry_only_undoes_the_last_turn(monkeypatch, tmp_path):
+    """Control 2 -- retry only: no concurrent read runs.
+
+    Retry must remove the last user turn (q3) and keep q1, a1, q2, a2 on
+    disk. This pins the plain mutation semantics the concurrent schedules
+    are compared against.
+    """
+    import api.session_ops as session_ops
+
+    models = _prepare_session_dir(monkeypatch, tmp_path, "ctlretry")
+    _seed_four_resident_six_sidecar(models, "ctlretry")
+
+    result = session_ops.retry_last("ctlretry")
+    assert result["removed_count"] == 2, result
+
+    on_disk = models.Session.load("ctlretry")
+    contents = [m["content"] for m in (on_disk.messages or [])]
+    assert contents == ["q1", "a1", "q2", "a2"], (
+        f"retry without concurrency removed the wrong turn: {contents}"
+    )
+
+
+def test_control_undo_only_undoes_the_last_turn(monkeypatch, tmp_path):
+    """Control 3 -- undo only: no concurrent read runs.
+
+    Undo must remove the last user turn (q3) and keep q1, a1, q2, a2 on
+    disk.
+    """
+    import api.session_ops as session_ops
+
+    models = _prepare_session_dir(monkeypatch, tmp_path, "ctlundo")
+    _seed_four_resident_six_sidecar(models, "ctlundo")
+
+    result = session_ops.undo_last("ctlundo")
+    assert result["removed_count"] == 2, result
+
+    on_disk = models.Session.load("ctlundo")
+    contents = [m["content"] for m in (on_disk.messages or [])]
+    assert contents == ["q1", "a1", "q2", "a2"], (
+        f"undo without concurrency removed the wrong turn: {contents}"
+    )
+
+
+def _arm_conflicting_writer(monkeypatch, models, session_id, thread_name):
+    """Make the next full read lose its race to a field-only writer.
+
+    The writer rewrites the sidecar without touching the transcript, so the
+    read's snapshot is overtaken and the resolver must re-read. The session
+    store, the sidecar writer and the resolver are all real; only the
+    ordering is controlled.
+    """
+    real_load = models.Session.load.__func__
+    fired = []
+
+    def _load(cls, sid):
+        session = real_load(cls, sid)
+        if (
+            sid == session_id
+            and threading.current_thread().name == thread_name
+            and not fired
+        ):
+            fired.append(True)
+
+            def _writer():
+                models.set_session_reasoning_effort(session_id, "high")
+
+            writer = threading.Thread(target=_writer, name=thread_name + "-writer")
+            writer.start()
+            writer.join(10)
+            assert not writer.is_alive(), "the concurrent writer never finished"
+        return session
+
+    monkeypatch.setattr(models.Session, "load", classmethod(_load))
+    return fired
+
+
+def test_retry_after_a_conflicting_reload_serves_the_canonical_transcript(
+    monkeypatch, tmp_path
+):
+    """Round 4, arrival order A: the reader loses its race, then retry runs.
+
+    The reader's snapshot is overtaken by a field-only write, so the reload
+    retries. What the reader finally serves must be the canonical object --
+    and it must be the same object a later mutation consumer shrinks.
+    """
+    import api.session_ops as session_ops
+
+    models = _prepare_session_dir(monkeypatch, tmp_path, "rt4a")
+    _seed_four_resident_six_sidecar(models, "rt4a")
+
+    _arm_conflicting_writer(monkeypatch, models, "rt4a", "rt4a-reader")
+
+    results: dict = {}
+
+    def _read():
+        try:
+            results["session"] = models.get_session("rt4a")
+        except BaseException as exc:  # noqa: BLE001 - surfaced by the assertion
+            results["error"] = exc
+
+    reader = threading.Thread(target=_read, name="rt4a-reader")
+    reader.start()
+    reader.join(10)
+    assert not reader.is_alive(), "the reader never finished"
+    assert "error" not in results, f"the reader raised: {results.get('error')}"
+
+    resolved = results["session"]
+    resolved_contents = [m["content"] for m in (resolved.messages or [])]
+    assert resolved_contents == ["q1", "a1", "q2", "a2", "q3", "a3"], (
+        f"the reader served the lagging resident instead of the sidecar: "
+        f"{resolved_contents}"
+    )
+
+    canonical = _canonical_under_lock(models, "rt4a")
+    assert canonical is resolved, (
+        "the reader served an object the canonical cache does not hold: "
+        f"resolved={resolved_contents}, "
+        f"canonical={_canonical_under_lock(models, 'rt4a') and [m['content'] for m in (_canonical_under_lock(models, 'rt4a').messages or [])]}"
+    )
+
+    # Now the mutation consumer runs. It re-binds to SESSIONS, so it must
+    # shrink the SAME transcript the reader served -- six messages, with q3
+    # as the last user turn.
+    result = session_ops.retry_last("rt4a")
+    assert result["removed_count"] == 2, (
+        f"retry removed {result['removed_count']} rows instead of the last "
+        "turn: it shrank a transcript that was not the resolved one"
+    )
+    on_disk = models.Session.load("rt4a")
+    disk_contents = [m["content"] for m in (on_disk.messages or [])]
+    assert disk_contents == ["q1", "a1", "q2", "a2"], (
+        f"retry after a conflicting reload removed the wrong turn: "
+        f"{disk_contents}"
+    )
+
+
+def test_undo_after_a_conflicting_reload_removes_the_right_turn(
+    monkeypatch, tmp_path
+):
+    """Round 4, arrival order B: the reader loses its race, then undo runs.
+
+    Undo must remove q3 (the last user turn of the six-message transcript),
+    not q2 (the last user turn of the four-message resident). Removing the
+    wrong turn is the certificate's second symptom.
+    """
+    import api.session_ops as session_ops
+
+    models = _prepare_session_dir(monkeypatch, tmp_path, "rt4b")
+    _seed_four_resident_six_sidecar(models, "rt4b")
+
+    _arm_conflicting_writer(monkeypatch, models, "rt4b", "rt4b-reader")
+
+    results: dict = {}
+
+    def _read():
+        try:
+            results["session"] = models.get_session("rt4b")
+        except BaseException as exc:  # noqa: BLE001 - surfaced by the assertion
+            results["error"] = exc
+
+    reader = threading.Thread(target=_read, name="rt4b-reader")
+    reader.start()
+    reader.join(10)
+    assert not reader.is_alive(), "the reader never finished"
+    assert "error" not in results, f"the reader raised: {results.get('error')}"
+
+    resolved = results["session"]
+    resolved_contents = [m["content"] for m in (resolved.messages or [])]
+    assert resolved_contents == ["q1", "a1", "q2", "a2", "q3", "a3"], (
+        f"the reader served the lagging resident instead of the sidecar: "
+        f"{resolved_contents}"
+    )
+
+    canonical = _canonical_under_lock(models, "rt4b")
+    assert canonical is resolved, (
+        "the reader served an object the canonical cache does not hold: "
+        f"resolved={resolved_contents}, canonical="
+        f"{canonical and [m['content'] for m in (canonical.messages or [])]}"
+    )
+
+    result = session_ops.undo_last("rt4b")
+    assert result["removed_count"] == 2, (
+        f"undo removed {result['removed_count']} rows instead of the last "
+        "turn: it shrank a transcript that was not the resolved one"
+    )
+    on_disk = models.Session.load("rt4b")
+    disk_contents = [m["content"] for m in (on_disk.messages or [])]
+    assert disk_contents == ["q1", "a1", "q2", "a2"], (
+        f"undo after a conflicting reload removed the wrong turn: "
+        f"{disk_contents}"
+    )

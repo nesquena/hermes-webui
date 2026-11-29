@@ -7167,6 +7167,52 @@ def _publish_reloaded_session(sid, snapshot, *, promote_cache=True):
         return current
 
 
+def _canonical_resolved_session(sid, resolved):
+    """Return the object the mutation consumers will act on (#9229).
+
+    ``retry_last`` / ``undo_last`` re-bind to ``SESSIONS`` before they
+    shrink, so the object the resolver hands back must be the one the
+    canonical cache holds. Otherwise the reader is served one transcript
+    and the mutation shrinks and saves a different one: the reader sees a
+    stale message count, and the mutation removes a turn the reader was
+    never looking at.
+
+    The cache-hit path compares the cached object against the sidecar, but
+    that comparison says nothing about the cache SLOT: another writer can
+    replace the entry between the read and the return, and the resolver
+    would then hand back the object it read while the cache holds a newer
+    one.
+
+    So before returning, re-read the slot. If it still holds *resolved*,
+    nothing changed. If it holds a different object, that object is the
+    canonical state -- serve it instead of the stale snapshot.
+
+    The other writer's object is only served when it is at least as
+    complete as the snapshot: a writer that published BEFORE a shrink
+    would otherwise hand back an object that still carries the removed
+    turn, and the mutation would cut the wrong place. When the snapshot is
+    the newer state, it becomes the canonical one -- publishing it is what
+    keeps the resolver's answer and the cache in step.
+    """
+    if resolved is None:
+        return resolved
+    with LOCK:
+        current = SESSIONS.get(sid)
+        if current is None or current is resolved:
+            return resolved
+        # Another writer published in the gap. That object is canonical:
+        # mutation consumers will read it, so serve it -- unless it is
+        # LESS complete than the snapshot we just read from the sidecar
+        # (it was published before a shrink landed), in which case the
+        # snapshot is the newer state and becomes the canonical one.
+        current_count = len(getattr(current, 'messages', None) or [])
+        resolved_count = len(getattr(resolved, 'messages', None) or [])
+        if current_count < resolved_count:
+            SESSIONS[sid] = resolved
+            return resolved
+        return current
+
+
 def _persisted_message_count(sid) -> int | None:
     """Return the on-disk message count for *sid* without a full load (#4765).
 
@@ -7667,6 +7713,14 @@ def _resolve_session_once(
                 logger.debug(
                     "state.db newer-sidecar sync failed on cache hit for session %s", sid, exc_info=True,
                 )
+        # #9229: the cache slot may have been replaced by another writer
+        # while this read was in flight. The freshness check above compares
+        # the OBJECT against the sidecar, not the slot, so it can pass with
+        # an object that is no longer the canonical one. Serve the canonical
+        # object so a mutation consumer shrinks the transcript the reader
+        # was served.
+        if not metadata_only:
+            cached = _canonical_resolved_session(sid, cached)
         return cached
     if metadata_only:
         s = Session.load_metadata_only(sid)
