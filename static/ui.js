@@ -10093,14 +10093,15 @@ function _mergeUsageForCtxIndicator(latest, fallback){
 // percent and threshold state when the user opts in through settings.
 function _applyContextUsageBarVisibility(){
   const bar=$('contextUsageBar');
-  if(bar) bar.hidden=!window._showContextUsageBar;
+  if(bar) bar.hidden=!(window._showContextUsageBar&&window._contextUsageBarHasReading);
 }
 
 function _syncContextUsageBar(pct,visible){
   const bar=$('contextUsageBar');
   const fill=$('contextUsageBarFill');
   if(!bar||!fill)return;
-  const show=!!window._showContextUsageBar&&!!visible;
+  window._contextUsageBarHasReading=!!visible;
+  const show=!!window._showContextUsageBar&&window._contextUsageBarHasReading;
   bar.hidden=!show;
   if(!show)return;
   const bounded=Math.max(0,Math.min(100,Number(pct)||0));
