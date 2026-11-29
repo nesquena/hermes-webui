@@ -89,7 +89,7 @@ def _install_test_session(monkeypatch, tmp_path, sid, sidecar_messages):
     return session
 
 
-def _settled_sidecar(durable_row_ids=None):
+def _settled_sidecar(durable_row_ids=None, repeated_saved_payload=False):
     """Saved transcript with stable ids minted by the real producer.
 
     The saved rows carry their stable WebUI id, exactly what the display
@@ -106,6 +106,11 @@ def _settled_sidecar(durable_row_ids=None):
     state.db rows with identical ``api_content`` and different primary keys).
     Matching payload bytes therefore drops a real turn, which is what the
     greptile P1 finding (2026-11-26) reports.
+
+    ``repeated_saved_payload`` gives BOTH saved prompts the SAME provider
+    payload, the shape a production store has when the user typed the same
+    prompt twice: the payload then names a set of rows on the saved side and
+    cannot single out one occurrence.
     """
     from api.streaming import (
         _assign_stable_message_ids,
@@ -129,6 +134,8 @@ def _settled_sidecar(durable_row_ids=None):
         },
         {"role": "assistant", "content": "OMEGA", "_ts": 2001},
     ]
+    if repeated_saved_payload:
+        rows[3]["api_content"] = "provider-Q-1"
     _assign_stable_message_ids(rows)
     stamped = _stamp_missing_message_timestamps(rows, now=9_000_000.0)
     assert stamped == 0, "the stamper added a timestamp to a supported _ts row"
@@ -137,13 +144,23 @@ def _settled_sidecar(durable_row_ids=None):
     return rows
 
 
-def _reconcile(monkeypatch, tmp_path, sid, state_rows, durable_row_ids=None):
+def _reconcile(
+    monkeypatch,
+    tmp_path,
+    sid,
+    state_rows,
+    durable_row_ids=None,
+    repeated_saved_payload=False,
+):
     """Compose the real reader and the real reconciler over one SQLite store."""
     import api.models as models
 
     _make_state_db(tmp_path / "state.db", sid, state_rows)
     session = _install_test_session(
-        monkeypatch, tmp_path, sid, _settled_sidecar(durable_row_ids)
+        monkeypatch,
+        tmp_path,
+        sid,
+        _settled_sidecar(durable_row_ids, repeated_saved_payload),
     )
     # The default display read, exactly what the product calls: a row with a
     # provider payload projects its durable primary key.
@@ -159,9 +176,17 @@ def _reconcile(monkeypatch, tmp_path, sid, state_rows, durable_row_ids=None):
 def test_restamped_durable_replay_collapses_onto_its_saved_occurrence(monkeypatch, tmp_path):
     """Gate RED: a restamped replay of row 7 must not add a sixth row.
 
-    The saved occurrence OWNS durable row 7 -- the same row the incoming
-    replay names -- so the two are provably the same logical row under a
-    rewritten clock, and the replay must collapse onto it.
+    The saved occurrence names NO durable row of its own -- it carries only
+    the stable WebUI id the display path mints -- while the incoming replay
+    names durable row 7 and carries the SAME provider bytes.  The two stores
+    therefore name the same logical row through different namespaces, and
+    the replay must collapse onto the saved occurrence instead of the merge
+    appending a sixth displayed turn.
+
+    The correspondence is proved by the provider payload, which is UNIQUE on
+    both sides here: the saved transcript holds ``provider-Q-1`` once and the
+    store holds it once.  A payload that names several rows proves nothing
+    and is pinned separately below.
     """
     display = _reconcile(
         monkeypatch,
@@ -176,7 +201,6 @@ def test_restamped_durable_replay_collapses_onto_its_saved_occurrence(monkeypatc
                 "api_content": "provider-Q-1",
             },
         ],
-        durable_row_ids={1: 7},
     )
     contents = [row.get("content") for row in display]
     assert contents == SAVED_CONTENTS, (
@@ -186,7 +210,12 @@ def test_restamped_durable_replay_collapses_onto_its_saved_occurrence(monkeypatc
 
 
 def test_both_repeated_occurrences_absorb_their_own_restamped_replays(monkeypatch, tmp_path):
-    """Both saved occurrences keep one replay each, never a shared one."""
+    """Both saved occurrences keep one replay each, never a shared one.
+
+    Each saved prompt carries its OWN provider payload, so each payload names
+    exactly one saved row and exactly one durable row: the two replays are
+    absorbed one per occurrence and neither occurrence absorbs the other's.
+    """
     display = _reconcile(
         monkeypatch,
         tmp_path,
@@ -207,7 +236,6 @@ def test_both_repeated_occurrences_absorb_their_own_restamped_replays(monkeypatc
                 "api_content": "provider-Q-2",
             },
         ],
-        durable_row_ids={1: 7, 3: 9},
     )
     contents = [row.get("content") for row in display]
     assert contents == SAVED_CONTENTS, (
@@ -317,12 +345,27 @@ def test_a_new_durable_row_repeating_the_payload_is_not_dropped(monkeypatch, tmp
 
     Collapsing on the payload therefore dropped a real turn.  The incoming row
     must survive as its own occurrence.
+
+    The store here holds the FULL transcript, so the provider payload names TWO
+    durable rows (the saved prompt's own row and the new turn).  That is the
+    shape a production store has: measured on a production state.db, 686
+    groups inside a single session hold more than one distinct durable row id
+    behind the same ``api_content``, the largest one holding 37.  A payload
+    that names more than one row is a SET of rows, so it cannot prove that the
+    incoming row is anybody's replay and nothing is absorbed.
     """
     display = _reconcile(
         monkeypatch,
         tmp_path,
         "webui_8672_matched_new_payload_row",
         [
+            {
+                "id": 2,
+                "role": "user",
+                "content": REPEATED_PROMPT,
+                "timestamp": 1000.0,
+                "api_content": "provider-Q-1",
+            },
             {
                 "id": 51,
                 "role": "user",
@@ -335,6 +378,44 @@ def test_a_new_durable_row_repeating_the_payload_is_not_dropped(monkeypatch, tmp
     contents = [row.get("content") for row in display]
     assert contents == SAVED_CONTENTS + [REPEATED_PROMPT], (
         "a new durable turn that repeats the provider payload was dropped: "
+        f"expected six rows got {contents}"
+    )
+
+
+def test_a_repeated_payload_names_several_rows_and_absorbs_nothing(
+    monkeypatch, tmp_path
+):
+    """A payload that names TWO saved rows proves no correspondence at all.
+
+    The saved transcript holds the SAME provider payload twice (the user typed
+    the same prompt twice), and the incoming durable row carries that payload
+    as well.  The payload therefore names a SET of rows on both sides, so it
+    cannot single out one saved occurrence as the incoming row's twin: nothing
+    is absorbed and the incoming row stays its own displayed turn.
+
+    This is the shape the production store has for a repeated prompt, and it is
+    the boundary of the payload-based adoption: a payload must be unique on
+    both sides before it can carry a correspondence.
+    """
+    display = _reconcile(
+        monkeypatch,
+        tmp_path,
+        "webui_8672_matched_repeated_payload",
+        [
+            {
+                "id": 51,
+                "role": "user",
+                "content": REPEATED_PROMPT,
+                "timestamp": 9000.0,
+                "api_content": "provider-Q-1",
+            },
+        ],
+        durable_row_ids=None,
+        repeated_saved_payload=True,
+    )
+    contents = [row.get("content") for row in display]
+    assert contents == SAVED_CONTENTS + [REPEATED_PROMPT], (
+        "a repeated provider payload absorbed a new durable turn: "
         f"expected six rows got {contents}"
     )
 

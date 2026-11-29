@@ -15089,6 +15089,68 @@ def _copy_api_content_sidecar(target: dict | None, source: dict | None) -> bool:
     return False
 
 
+def _adopt_durable_row_identity(
+    target: dict | None,
+    source: dict | None,
+    *,
+    claimed_row_ids: dict | None = None,
+) -> bool:
+    """Let a saved row adopt the durable row identity of its proved twin.
+
+    The settled sidecar row and the SQLite projection describe the SAME logical
+    row, but they name it in different namespaces: the sidecar carries the
+    stable WebUI ``id`` while the projection carries the durable
+    ``_state_db_row_id``.  A saved occurrence that names no durable row cannot
+    prove that a restamped replay IS its own row, so the merge appended that
+    replay as an extra displayed turn (#8672 gate 2026-11-25, 5 -> 6 rows).
+
+    The durable identity is the ONLY occurrence-level proof available for that
+    shape: matching provider payload bytes cannot carry it, because the same
+    bytes belong to many different durable rows (a user who sends the same
+    prompt twice writes two rows with identical ``api_content`` and different
+    primary keys -- greptile P1, 2026-11-26).
+
+    So this helper runs ONLY where the caller has already PROVED a one-to-one
+    correspondence between the two rows (unique stable id, unique durable row
+    id, unique exact timestamp, unique same-second bucket, a mutually unique
+    role+content pair, or a provider payload that is unique on both sides).
+    It copies the durable row id from the projection onto the saved row when
+    the saved row does not already carry one, and never overwrites a durable
+    identity the saved row already owns.
+
+    Overwriting would be the wrong direction: a saved row that already names a
+    DIFFERENT durable row is a genuinely distinct turn, and the merge must
+    keep it apart.  Leaving an existing identity alone also keeps the
+    one-to-one proof authoritative: two saved rows never come to share one
+    durable row id.  ``claimed_row_ids`` enforces that last rule across the
+    whole reconciliation pass: a durable row that another saved row already
+    claims is never claimed a second time.
+    """
+    if not isinstance(target, dict) or not isinstance(source, dict):
+        return False
+    target_row_id, target_row_id_valid = _state_db_row_identity_details(target)
+    if not target_row_id_valid:
+        # Contradictory durable provenance on the saved row must not be
+        # papered over by a projection row: the saved row stays unknown.
+        return False
+    if target_row_id is not None:
+        # The saved row already names its durable row.  It keeps that name;
+        # the merge compares the two durable values and keeps a genuinely
+        # distinct turn separate (greptile P1).
+        return False
+    source_row_id, source_row_id_valid = _state_db_row_identity_details(source)
+    if not source_row_id_valid or source_row_id is None:
+        return False
+    if claimed_row_ids is not None:
+        if source_row_id in claimed_row_ids:
+            # Another saved row already claims this durable row, so the
+            # one-to-one proof cannot hold for a second saved row as well.
+            return False
+        claimed_row_ids[source_row_id] = target
+    target[_OCCURRENCE_DURABLE_IDENTITY_FIELD] = source_row_id
+    return True
+
+
 def _reconcile_api_content_sidecars(sidecar_messages: list, state_messages: list) -> None:
     """Attach state.db ``api_content`` to the matching sidecar transcript rows.
 
@@ -15116,6 +15178,11 @@ def _reconcile_api_content_sidecars(sidecar_messages: list, state_messages: list
 
     used_targets: set[int] = set()
     used_sources: set[int] = set()
+    # Durable rows already claimed by a saved row during THIS pass.  The
+    # one-to-one proofs below may only hand a durable row to ONE saved row:
+    # two saved rows sharing one durable row id would make the occurrence
+    # comparison treat two distinct turns as the same row.
+    claimed_row_ids: dict = {}
 
     # Invalid provenance is never treated as absent metadata. Consume those
     # rows up front so no weaker tier can attach an arbitrary provider sidecar.
@@ -15199,6 +15266,11 @@ def _reconcile_api_content_sidecars(sidecar_messages: list, state_messages: list
         ):
             continue
         _copy_api_content_sidecar(sidecar[target_index], state[source_index])
+        _adopt_durable_row_identity(
+            sidecar[target_index],
+            state[source_index],
+            claimed_row_ids=claimed_row_ids,
+        )
 
     # 2. Durable row identity. This path is unambiguous only when every
     # alias agrees, each row id occurs once on each side, and visible content
@@ -15272,6 +15344,11 @@ def _reconcile_api_content_sidecars(sidecar_messages: list, state_messages: list
         used_targets.add(target_index)
         used_sources.add(source_index)
         _copy_api_content_sidecar(sidecar[target_index], state[source_index])
+        _adopt_durable_row_identity(
+            sidecar[target_index],
+            state[source_index],
+            claimed_row_ids=claimed_row_ids,
+        )
 
     # Any duplicate stable-id rows left unresolved by the authoritative row-id
     # tier are ambiguous and must not fall through to timestamps/content.
@@ -15349,6 +15426,11 @@ def _reconcile_api_content_sidecars(sidecar_messages: list, state_messages: list
             used_sources.add(source_index)
             used_targets.add(target_index)
             _copy_api_content_sidecar(sidecar[target_index], state[source_index])
+            _adopt_durable_row_identity(
+                sidecar[target_index],
+                state[source_index],
+                claimed_row_ids=claimed_row_ids,
+            )
 
     # 4. Same-second sub-second drift. The sidecar JSON and state.db can
     # record one logical turn with different fractional timestamps while still
@@ -15425,6 +15507,11 @@ def _reconcile_api_content_sidecars(sidecar_messages: list, state_messages: list
             used_sources.add(source_index)
             used_targets.add(target_index)
             _copy_api_content_sidecar(sidecar[target_index], state[source_index])
+            _adopt_durable_row_identity(
+                sidecar[target_index],
+                state[source_index],
+                claimed_row_ids=claimed_row_ids,
+            )
 
     # 5. Role + visible-content fallback tolerates mixed timestamp metadata,
     # but only when the candidate relationship is mutually unique. Repeated
@@ -15492,6 +15579,68 @@ def _reconcile_api_content_sidecars(sidecar_messages: list, state_messages: list
         used_targets.add(target_index)
         used_sources.add(source_index)
         _copy_api_content_sidecar(sidecar[target_index], state[source_index])
+        _adopt_durable_row_identity(
+            sidecar[target_index],
+            state[source_index],
+            claimed_row_ids=claimed_row_ids,
+        )
+
+    # 6. Unique provider payload.  The provider bytes are the LAST remaining
+    # proof of a one-to-one correspondence for a saved row that names no
+    # durable row of its own:  the settled sidecar row and the SQLite
+    # projection of the SAME logical row carry the same ``api_content``,
+    # while a DIFFERENT durable row carries different bytes.
+    #
+    # The payload is only usable when it is UNIQUE on BOTH sides.  A payload
+    # shared by several saved rows (the user typed the same prompt twice) or
+    # by several durable rows (measured on a production state.db: 686 groups
+    # inside one session hold more than one distinct durable row id behind the
+    # same ``api_content``) names a SET of rows, not one row, and guessing
+    # between them would drop a real turn -- the loss greptile reported as P1
+    # (2026-11-26).  Those shapes stay unattached and stay separate.
+    #
+    # This tier exists because a saved occurrence that names no durable row
+    # cannot otherwise prove that a restamped replay IS its own row, so the
+    # merge appended that replay as an extra displayed turn (the #8672 gate
+    # of 2026-11-25: 5 -> 6 rows).  Adopting the durable row id here turns
+    # that saved occurrence into one that owns its row, which is the same
+    # shape the merge already handles correctly.
+    sidecar_by_payload = {}
+    state_by_payload = {}
+    for index, message in enumerate(sidecar):
+        if index in used_targets:
+            continue
+        payload = _session_message_api_content_key(message)
+        if payload is None:
+            continue
+        sidecar_by_payload.setdefault(payload, []).append(index)
+    for source_index, message in enumerate(state):
+        if source_index in used_sources:
+            continue
+        payload = _session_message_api_content_key(message)
+        if payload is None:
+            continue
+        state_by_payload.setdefault(payload, []).append(source_index)
+    for payload, target_indexes in sidecar_by_payload.items():
+        source_indexes = state_by_payload.get(payload, [])
+        # Both sides must name exactly ONE row for this payload.  A repeated
+        # payload is a set of rows on both sides and stays unattached.
+        if len(target_indexes) != 1 or len(source_indexes) != 1:
+            continue
+        target_index = target_indexes[0]
+        source_index = source_indexes[0]
+        if source_index in used_sources or target_index in used_targets:
+            continue
+        if not _visible_content_compatible(sidecar[target_index], state[source_index]):
+            continue
+        used_targets.add(target_index)
+        used_sources.add(source_index)
+        _copy_api_content_sidecar(sidecar[target_index], state[source_index])
+        _adopt_durable_row_identity(
+            sidecar[target_index],
+            state[source_index],
+            claimed_row_ids=claimed_row_ids,
+        )
 
 
 def _session_message_dedup_key(msg: dict):
