@@ -8,7 +8,6 @@ deleted-WebUI refusals are preserved.
 
 import io
 import json
-from types import SimpleNamespace
 from urllib.parse import urlparse
 
 import pytest
