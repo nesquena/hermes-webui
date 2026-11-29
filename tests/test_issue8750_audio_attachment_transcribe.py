@@ -55,7 +55,9 @@ def test_audio_attachment_chip_exposes_transcribe_action():
     source = _read("static/ui.js")
     css = _read("static/style.css")
     i18n = _read("static/i18n.js")
+    html = _read("static/index.html")
 
+    assert 'id="fileInput"' in html and 'audio/*' in html.split('id="fileInput"',1)[1].split('>',1)[0]
     assert 'class="attach-transcribe"' in source
     assert "transcribeBtn.onclick=()=>_transcribeAudioAttachment(f,transcribeBtn)" in source
     assert "form.append('file',file,file.name)" in source
