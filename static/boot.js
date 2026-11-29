@@ -220,7 +220,10 @@ function _isTouchKeyboardViewport(){
     if(!matchMedia('(hover:none) and (pointer:coarse)').matches) return false;
     // Phone UAs bypass the same phantom any-pointer:fine signal as the
     // composer Enter behavior; tablets still require no coexisting fine pointer.
-    return _isTouchOnlyDevice();
+    // Keep a legacy fallback for browserless extraction harnesses that execute
+    // this predicate without also extracting `_isTouchOnlyDevice`.
+    if(typeof _isTouchOnlyDevice==='function') return _isTouchOnlyDevice();
+    return !_hasFinePointerCoexisting();
   }catch(_){return false;}
 }
 
