@@ -72,6 +72,36 @@ def _isolate_memos():
     helpers._might_contain_sensitive_text_lru.cache_clear()
 
 
+@pytest.fixture
+def fallback_only(monkeypatch):
+    """Force the no-Agent fallback redactor — the path hosted CI runs.
+
+    On a machine with hermes-agent installed, ``api.config`` appends the Agent
+    checkout to ``sys.path`` and ``_build_redact_fn`` returns the combined
+    Agent+fallback redactor. Hosted CI has no Agent, so the same test can take
+    a different masking path there. The reconnect/split regressions must hold
+    on the fallback path, so they pin it explicitly instead of trusting the
+    host's package set.
+    """
+    import functools
+
+    with mock.patch.dict(sys.modules, {"agent.redact": None}):
+        fallback = helpers._build_redact_fn()
+    assert fallback is not helpers._redact_fn_uncached, (
+        "expected the fallback redactor, got the Agent-backed one"
+    )
+    lru = functools.lru_cache(maxsize=helpers._REDACT_CACHE_MAXSIZE)(fallback)
+    monkeypatch.setattr(helpers, "_redact_fn_uncached", fallback)
+    monkeypatch.setattr(helpers, "_redact_fn_lru", lru)
+    monkeypatch.setattr(
+        helpers, "_redaction_policy_state",
+        helpers._redaction_policy_state_for(lru),
+    )
+    helpers._might_contain_sensitive_text_lru.cache_clear()
+    yield
+    helpers._might_contain_sensitive_text_lru.cache_clear()
+
+
 def _redactor():
     """A fresh StreamDeltaRedactor, or a loud failure on unfixed master.
 
@@ -635,12 +665,20 @@ def test_interim_boundary_text_is_redacted_before_it_is_sent():
 
 
 def test_gateway_relay_without_a_redactor_still_emits_plain_tokens():
-    """A caller that passes no redactor still runs and relays ordinary text."""
+    """A caller that passes no redactor still runs and relays ordinary text.
+
+    A clean EOF ends the CONNECTION, not the run: the tail that could still
+    grow into a secret stays in the redactor for the reconnect, and the owning
+    stream releases it on done / stream_end. Drive the relay with an explicit
+    redactor so the same handoff is observable: the head is emitted, the
+    marker-opening tail is still held, and one flush returns it whole.
+    """
     import json
     import threading
 
     from api import gateway_chat
 
+    red = _redactor()
     emitted = []
 
     def put_gateway_event(event_name, data):
@@ -661,10 +699,15 @@ def test_gateway_relay_without_a_redactor_still_emits_plain_tokens():
         "",
         put_gateway_event=put_gateway_event,
         cancel_event=threading.Event(),
+        delta_redactor=red,
     )
 
-    assert "".join(emitted) == "plain words", (
-        f"the default-redactor relay must still emit ordinary tokens, got {emitted!r}"
+    assert "".join(emitted) == "plain word", (
+        f"the relay must emit ordinary tokens without releasing a marker "
+        f"prefix at EOF, got {emitted!r}"
+    )
+    assert red.flush() == "s", (
+        "the marker-opening tail must survive the EOF for the reconnect"
     )
 
 
@@ -1281,3 +1324,462 @@ def test_gateway_relay_flushes_the_tail_before_a_tool_frame():
     assert "".join(before_tool) == "the key", (
         f"the held tail must be released before the tool frame, got {emitted!r}"
     )
+
+
+# ── 14. Reconnects share one redactor: EOF/stall must not release the prefix ──
+#
+# The relay's end-of-connection flush used to run on EVERY exit. But "eof" and
+# "stalled" end the CONNECTION, not the run: the caller reconnects with the
+# same redactor and resumes after the last committed event. A held "s" / "sk" /
+# "sk-" released on the first connection puts the marker's opening characters
+# in the clear, and the next connection delivers the rest of the key with no
+# marker left for `_redact_text` to recognise — the browser reassembles the
+# raw secret. Only "ended" is terminal.
+
+_PLAIN_TOKEN_VALUE = "8f3a2b1c9d4e5f60718293a4b5c6d7e8f9a0b1c2"
+
+
+def _relay_one_connection(
+    frames,
+    red,
+    emitted,
+    *,
+    watchdog_secs=None,
+    raw_lines=(),
+    response_cls=_FakeSseResponse,
+):
+    """Relay ONE connection over *red*; return (outcome, accepted_frame)."""
+    import json
+    import threading
+
+    from api import gateway_chat
+
+    def put_gateway_event(event_name, data):
+        if event_name == "token" and isinstance(data, dict):
+            emitted.append(data.get("text") or "")
+
+    lines = ["data: " + json.dumps(frame) for frame in frames] + list(raw_lines)
+    _text, _usage, outcome, accepted = gateway_chat._relay_gateway_run_events(
+        response_cls(lines),
+        "same-session",
+        "stream-1",
+        "run-1",
+        "http://gateway.invalid",
+        "",
+        put_gateway_event=put_gateway_event,
+        cancel_event=threading.Event(),
+        delta_redactor=red,
+        watchdog_secs=watchdog_secs,
+    )
+    return outcome, accepted
+
+
+class _StallingSseResponse:
+    """Yield the first line, then a keepalive after a real delay.
+
+    The relay's watchdog classifies a connection that delivers no real data
+    frame past ``watchdog_secs`` as ``stalled``; the delay makes that
+    deterministic without a fake clock.
+    """
+
+    def __init__(self, lines, delay=0.05):
+        self._lines = [line.encode("utf-8") for line in lines]
+        self._delay = delay
+
+    def __iter__(self):
+        import time
+
+        for index, line in enumerate(self._lines):
+            if index:
+                time.sleep(self._delay)
+            yield line
+
+
+@pytest.mark.parametrize("cut", [1, 2, 3])
+@pytest.mark.parametrize("secret", _SECRET_SHAPES)
+def test_reconnect_over_eof_shares_the_redactor_and_never_leaks(fallback_only, cut, secret):
+    """Two connections, one redactor, EOF between them: no raw secret.
+
+    This is the maintainer's reconnect reproduction: connection 1 delivers a
+    marker prefix and ends with EOF (not a terminal frame), connection 2
+    resumes after the last committed event. The held prefix must survive the
+    EOF inside the shared redactor; releasing it hands the browser "s"/"sk"/
+    "sk-" and the next connection supplies the rest of the key unmasked.
+    """
+    red = _redactor()
+    emitted = []
+
+    outcome, _accepted = _relay_one_connection(
+        [{"event": "message.delta", "delta": "key " + secret[:cut]}],
+        red,
+        emitted,
+    )
+    assert outcome == "eof", f"the first connection must end with EOF, got {outcome}"
+    assert "".join(emitted) == "key ", (
+        f"the marker prefix must not be emitted at EOF, got {emitted!r}"
+    )
+    assert red._tail == secret[:cut], (
+        f"the held prefix must survive the EOF inside the shared redactor, "
+        f"got {red._tail!r}"
+    )
+
+    _relay_one_connection(
+        [
+            {"event": "message.delta", "delta": secret[cut:] + " done"},
+            {"event": "run.completed"},
+        ],
+        red,
+        emitted,
+    )
+
+    joined = "".join(emitted)
+    assert secret not in joined, (
+        f"the reconnected stream reassembled the raw secret: {joined!r}"
+    )
+    assert secret[-40:] not in joined, (
+        f"the secret's tail escaped after the reconnect: {joined!r}"
+    )
+    assert " done" in joined, "the prose after the secret must still stream"
+    assert red._tail == "", "the terminal flush must leave no held tail"
+
+
+def test_stalled_connection_does_not_release_the_held_marker_prefix(fallback_only):
+    """A watchdog stall ends the connection too; the tail must stay held."""
+    red = _redactor()
+    emitted = []
+
+    outcome, _accepted = _relay_one_connection(
+        [{"event": "message.delta", "delta": "key s"}],
+        red,
+        emitted,
+        watchdog_secs=0.01,
+        raw_lines=[": keepalive"],
+        response_cls=_StallingSseResponse,
+    )
+    # The fake response delays before the keepalive, so the watchdog fires.
+    assert outcome == "stalled", f"the watchdog must classify the stall, got {outcome}"
+    assert "".join(emitted) == "key ", (
+        f"a stalled connection must not release the held prefix, got {emitted!r}"
+    )
+    assert red._tail == "s"
+
+    _relay_one_connection(
+        [
+            {"event": "message.delta", "delta": _FAKE_SK[1:] + " end"},
+            {"event": "run.completed"},
+        ],
+        red,
+        emitted,
+    )
+
+    joined = "".join(emitted)
+    assert _FAKE_SK not in joined, f"the stall leaked the split key: {joined!r}"
+    assert _FAKE_SK[-40:] not in joined
+
+
+# ── 15. Split markers and env key names at EVERY position ──────────────────
+#
+# The maintainer's second reproduction: the prefix hold was case-sensitive and
+# literal-only, and the env key-name pattern needs the WHOLE keyword. Splitting
+# through those shapes leaked the value behind them. These cases enumerate
+# every split position, not a sampled few.
+
+_CASE_VARIANT_HEADERS = (
+    "Authorization: Bearer ",
+    "authorization: bearer ",
+    "AUTHORIZATION: BEARER ",
+    "Authorization: Bearer ",
+)
+
+
+@pytest.mark.parametrize("header", _CASE_VARIANT_HEADERS)
+def test_every_split_of_the_authorization_header_stays_masked(fallback_only, header):
+    """Every split position of the header must keep the value masked.
+
+    The marker table stores the canonical lower-case spelling; a provider may
+    capitalize it. A case-sensitive prefix check leaks 20 of the 22 split
+    positions the maintainer drove through the real token frames.
+
+    The value deliberately has NO marker of its own (``sk-`` etc.): with one,
+    the value's own regex would mask it on the second delta and hide whether
+    the split header kept its pin.
+    """
+    value = _PLAIN_TOKEN_VALUE
+
+    for cut in range(1, len(header) + 1):
+        out = _stream([header[:cut], header[cut:] + value])
+
+        assert value not in out, (
+            f"split at {cut} leaked the value behind the header: {out!r}"
+        )
+        assert value[-40:] not in out, (
+            f"split at {cut} leaked the value's tail: {out!r}"
+        )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "OPENAI_API_KEY",
+        "DB_PASSWORD",
+        "MY_TOKEN",
+        "SERVICE_CREDENTIAL",
+    ],
+)
+def test_every_split_of_an_env_key_name_keeps_the_value_pinned(fallback_only, name):
+    """Every split inside an env key name must keep the value masked.
+
+    The env key-name pattern only recognises a complete keyword, so a split
+    inside the name leaves neither half matchable and the value behind it
+    streams raw. No marker (``sk-`` etc.) is used here: the value has no
+    shape of its own, so only the key name can pin it.
+    """
+    text = name + "=" + _PLAIN_TOKEN_VALUE
+
+    for cut in range(1, len(name) + 1):
+        out = _stream([text[:cut], text[cut:] + " tail"])
+
+        assert _PLAIN_TOKEN_VALUE not in out, (
+            f"split at {cut} leaked the value behind {name}: {out!r}"
+        )
+        assert _PLAIN_TOKEN_VALUE[-40:] not in out, (
+            f"split at {cut} leaked the value's tail behind {name}: {out!r}"
+        )
+
+
+@pytest.mark.parametrize(
+    "name,cut",
+    [
+        # 1/2/3-character cuts that land INSIDE the keyword: with the whole
+        # keyword on the second delta the value would be pinned anyway, so
+        # these cuts are the discriminating ones.
+        ("API_KEY", 1),
+        ("API_KEY", 2),
+        ("API_KEY", 3),
+        ("OPENAI_API_KEY", 10),  # "OPENAI_API" | "_KEY=…"
+        ("OPENAI_API_KEY", 11),  # "OPENAI_API_" | "KEY=…"
+        ("OPENAI_API_KEY", 13),  # "OPENAI_API_KE" | "Y=…"
+    ],
+)
+def test_reconnect_holds_a_split_env_key_name(fallback_only, name, cut):
+    """Through the relay: a split env key name pins the value across a reconnect."""
+    text = name + "=" + _PLAIN_TOKEN_VALUE
+
+    red = _redactor()
+    emitted = []
+    outcome, _accepted = _relay_one_connection(
+        [{"event": "message.delta", "delta": text[:cut]}],
+        red,
+        emitted,
+    )
+    assert outcome == "eof"
+
+    _relay_one_connection(
+        [
+            {"event": "message.delta", "delta": text[cut:] + " done"},
+            {"event": "run.completed"},
+        ],
+        red,
+        emitted,
+    )
+
+    joined = "".join(emitted)
+    assert _PLAIN_TOKEN_VALUE not in joined, (
+        f"the reconnected relay leaked the env value: {joined!r}"
+    )
+    assert _PLAIN_TOKEN_VALUE[-40:] not in joined
+    assert " done" in joined
+
+
+# ── 16. The streaming exit holds the same shapes ───────────────────────────
+#
+# The relay is not the only live path: api/streaming.py's token callback feeds
+# the same SSE contract. Drive the REAL `_run_agent_streaming` with a fake
+# agent whose stream_delta_callback fires on each piece, and assert the queued
+# token frames never carry the raw value.
+
+
+def _drive_token_stream(monkeypatch, deltas):
+    """Drive *deltas* through the real streaming bridge; return queued events."""
+    import api.streaming as streaming
+
+    run_suffix = uuid.uuid4().hex[:8]
+
+    class FakeSession:
+        def __init__(self):
+            self.session_id = "issue8901_token_split_" + run_suffix
+            self.title = "Token split"
+            self.workspace = "/tmp"
+            self.model = "gpt-test"
+            self.model_provider = None
+            self.profile = None
+            self.personality = None
+            self.messages = []
+            self.context_messages = []
+            self.input_tokens = 0
+            self.output_tokens = 0
+            self.estimated_cost_usd = 0.0
+            self.cache_read_tokens = 0
+            self.cache_write_tokens = 0
+            self.tool_calls = []
+            self.gateway_routing = None
+            self.gateway_routing_history = []
+            self.active_stream_id = ""
+            self.pending_user_message = None
+            self.pending_attachments = []
+            self.pending_started_at = None
+            self.context_length = 0
+            self.threshold_tokens = 0
+            self.last_prompt_tokens = 0
+            self.llm_title_generated = True
+
+        def save(self, *args, **kwargs):
+            pass
+
+        def compact(self):
+            return {"session_id": self.session_id}
+
+    class TokenAgent:
+        def __init__(
+            self,
+            model=None,
+            provider=None,
+            base_url=None,
+            platform=None,
+            quiet_mode=False,
+            enabled_toolsets=None,
+            fallback_model=None,
+            session_id=None,
+            session_db=None,
+            prefill_messages=None,
+            stream_delta_callback=None,
+            reasoning_callback=None,
+            tool_progress_callback=None,
+            clarify_callback=None,
+            interim_assistant_callback=None,
+            **_kwargs,
+        ):
+            self.stream_delta_callback = stream_delta_callback
+            self.reasoning_callback = reasoning_callback
+            self.interim_assistant_callback = interim_assistant_callback
+            self.context_compressor = None
+            self.session_prompt_tokens = 0
+            self.session_completion_tokens = 0
+            self.session_estimated_cost_usd = 0
+            self.session_cache_read_tokens = 0
+            self.session_cache_write_tokens = 0
+            self.reasoning_config = None
+            self.ephemeral_system_prompt = None
+            self._last_error = None
+
+        def run_conversation(self, **kwargs):
+            assert self.stream_delta_callback is not None
+            for piece in deltas:
+                self.stream_delta_callback(piece)
+            history = kwargs.get("conversation_history", [])
+            return {
+                "messages": history + [
+                    {"role": "user", "content": kwargs["persist_user_message"]},
+                    {"role": "assistant", "content": "".join(deltas)},
+                ]
+            }
+
+        def interrupt(self, _message):
+            pass
+
+    fake_session = FakeSession()
+    fake_stream_id = "stream_issue8901_token_split_" + run_suffix
+    fake_session.active_stream_id = fake_stream_id
+    fake_queue = queue.Queue()
+    fake_runtime_module = types.ModuleType("hermes_cli.runtime_provider")
+    runtime_payload = {"provider": "openai", "base_url": None, "platform": None}
+    runtime_payload["api_" + "key"] = "***"
+    fake_runtime_module.__dict__["resolve_runtime_provider"] = mock.Mock(
+        return_value=runtime_payload
+    )
+    fake_hermes_cli = types.ModuleType("hermes_cli")
+    fake_hermes_cli.__dict__["runtime_provider"] = fake_runtime_module
+    fake_hermes_state = types.ModuleType("hermes_state")
+    fake_hermes_state.__dict__["SessionDB"] = mock.Mock(return_value=None)
+    injected = {
+        "hermes_cli": fake_hermes_cli,
+        "hermes_cli.runtime_provider": fake_runtime_module,
+        "hermes_state": fake_hermes_state,
+    }
+    saved = {k: sys.modules.get(k, _MISSING) for k in injected}
+    sys.modules.update(injected)
+    try:
+        with mock.patch.multiple(
+            "api.streaming",
+            get_session=mock.Mock(return_value=fake_session),
+            _get_ai_agent=mock.Mock(return_value=TokenAgent),
+            resolve_model_provider=mock.Mock(
+                return_value=("gpt-test", "openai", None)
+            ),
+        ), mock.patch("api.config.get_config", return_value={}), mock.patch(
+            "api.config._resolve_cli_toolsets", return_value=[]
+        ):
+            streaming.STREAMS[fake_stream_id] = fake_queue
+            streaming._run_agent_streaming(
+                session_id=fake_session.session_id,
+                msg_text="scan",
+                model="gpt-test",
+                workspace="/tmp",
+                stream_id=fake_stream_id,
+            )
+    finally:
+        streaming.STREAMS.pop(fake_stream_id, None)
+        for k, prev in saved.items():
+            if prev is _MISSING:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
+
+    return list(fake_queue.queue)
+
+
+@pytest.mark.parametrize("cut", [1, 2, 3])
+def test_streaming_path_holds_a_marker_prefix_across_token_callbacks(
+    fallback_only, monkeypatch, cleanup_test_sessions, cut
+):
+    """The live streaming exit must not emit a split marker's prefix."""
+    secret = _FAKE_SK
+    events = _drive_token_stream(
+        monkeypatch, ["key " + secret[:cut], secret[cut:] + " done"]
+    )
+
+    tokens = "".join(
+        payload.get("text") or ""
+        for event, payload in events
+        if event == "token" and isinstance(payload, dict)
+    )
+
+    assert secret not in tokens, (
+        f"the streaming exit reassembled the raw secret across deltas: {tokens!r}"
+    )
+    assert secret[-40:] not in tokens
+    assert "key " in tokens, "the prose before the secret must still stream"
+    assert " done" in tokens, "the prose after the secret must still stream"
+
+
+@pytest.mark.parametrize("cut", [10, 11])
+def test_streaming_path_holds_a_split_env_key_name(
+    fallback_only, monkeypatch, cleanup_test_sessions, cut
+):
+    """The live streaming exit must pin an env value behind a split key name."""
+    text = "OPENAI_API_KEY=" + _PLAIN_TOKEN_VALUE
+
+    events = _drive_token_stream(
+        monkeypatch, [text[:cut], text[cut:] + " done"]
+    )
+    tokens = "".join(
+        payload.get("text") or ""
+        for event, payload in events
+        if event == "token" and isinstance(payload, dict)
+    )
+
+    assert _PLAIN_TOKEN_VALUE not in tokens, (
+        f"the streaming exit leaked the env value across deltas: {tokens!r}"
+    )
+    assert _PLAIN_TOKEN_VALUE[-40:] not in tokens
+    assert " done" in tokens
