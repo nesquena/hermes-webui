@@ -80,7 +80,18 @@ OPEN_SETTINGS_JS = """async () => {
   switchSettingsSection('preferences');
   openSettingsModelDropdown();
   await new Promise((resolve) => setTimeout(resolve, 80));
-  return !!document.querySelector('#settingsModelDropdown.open .model-search-input');
+  const dd = document.getElementById('settingsModelDropdown');
+  const sel = document.getElementById('settingsModel');
+  const pane = document.getElementById('settingsPanePreferences');
+  return {
+    input: !!document.querySelector('#settingsModelDropdown.open .model-search-input'),
+    dropdown: !!dd,
+    open: !!(dd && dd.classList.contains('open')),
+    children: dd ? dd.children.length : -1,
+    select: !!sel,
+    options: sel ? sel.options.length : -1,
+    pane: pane ? pane.className : '',
+  };
 }"""
 
 PREPARE_FIELD_JS = """(selector) => {
@@ -181,8 +192,9 @@ def _run_browser_checks(browser, base):
         failures.append("  [composer picker] setup: dropdown did not open with a search input")
     else:
         failures.extend(_check_field(cdp, page, "composer picker", "#composerModelDropdown .model-search-input"))
-    if not page.evaluate(OPEN_SETTINGS_JS):
-        failures.append("  [settings picker] setup: dropdown did not open with a search input")
+    settings_open = page.evaluate(OPEN_SETTINGS_JS)
+    if not settings_open.get("input"):
+        failures.append(f"  [settings picker] setup: dropdown did not open with a search input: {settings_open}")
     else:
         failures.extend(_check_field(cdp, page, "settings picker", "#settingsModelDropdown .model-search-input"))
     for err in errors:
