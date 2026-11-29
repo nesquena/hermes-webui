@@ -27155,6 +27155,76 @@ if(!S._expandedDirs) S._expandedDirs=new Set();
 // Cache of fetched directory contents: path -> entries[]
 if(!S._dirCache) S._dirCache={};
 
+// Client-side loaded-tree filter (#4673 phase 1). This filters entries already
+// in S._dirCache by name/relative path; it deliberately does no backend search.
+if(typeof S.workspaceTreeFilter!=='string') S.workspaceTreeFilter='';
+if(!(S._filterCollapsedDirs instanceof Set)) S._filterCollapsedDirs=new Set();
+
+function _workspaceTreeFilterNeedle(){
+  return String(S.workspaceTreeFilter||'').trim().toLowerCase();
+}
+function _syncWorkspaceTreeFilterUI(){
+  const input=$('workspaceFilterInput');
+  const clearBtn=$('workspaceFilterClearBtn');
+  const raw=typeof S.workspaceTreeFilter==='string'?S.workspaceTreeFilter:'';
+  if(input){
+    if(input.value!==raw) input.value=raw;
+    input.placeholder=t('workspace_filter_placeholder')||'Filter loaded files…';
+    input.disabled=!(S.session&&S.session.workspace);
+  }
+  if(clearBtn){
+    const hasFilter=!!raw.trim();
+    clearBtn.hidden=!hasFilter;
+    clearBtn.disabled=!hasFilter;
+  }
+}
+function setWorkspaceTreeFilter(value){
+  const prev=typeof S.workspaceTreeFilter==='string'?S.workspaceTreeFilter:'';
+  S.workspaceTreeFilter=String(value||'');
+  if(S._filterCollapsedDirs&&S.workspaceTreeFilter!==prev) S._filterCollapsedDirs.clear();
+  _syncWorkspaceTreeFilterUI();
+  // Synchronous by design (#5911 review): no debounced render can outlive a
+  // workspace/session switch and paint the previous tree into the new one.
+  renderFileTree();
+}
+function clearWorkspaceTreeFilter(){
+  S.workspaceTreeFilter='';
+  if(S._filterCollapsedDirs) S._filterCollapsedDirs.clear();
+  _syncWorkspaceTreeFilterUI();
+  renderFileTree();
+  const input=$('workspaceFilterInput');
+  if(input) input.focus();
+}
+function _workspaceEntryMatchesFilter(item,needle){
+  if(!needle)return true;
+  const name=String(item&&item.name||'').toLowerCase();
+  const path=String(item&&item.path||'').toLowerCase();
+  return name.includes(needle)||path.includes(needle);
+}
+// Recursive walk over the loaded tree. Matching descendant folders stay in the
+// result as ancestors, with surviving children attached as _filteredChildren
+// so collapsed-but-cached folders can surface their matches.
+function _filterWorkspaceTreeEntries(entries,needle){
+  const list=Array.isArray(entries)?entries:[];
+  if(!needle)return list;
+  const out=[];
+  for(const item of list){
+    if(!item)continue;
+    const isExternalLink=item.type==='symlink'&&item.target_outside_workspace;
+    const isDirLike=!isExternalLink&&(item.type==='dir'||(item.type==='symlink'&&item.is_dir));
+    let filteredChildren=[];
+    if(isDirLike&&S._dirCache&&S._dirCache[item.path]){
+      filteredChildren=_filterWorkspaceTreeEntries(_workspaceEntriesForRender(S._dirCache[item.path]||[]),needle);
+    }
+    if(_workspaceEntryMatchesFilter(item,needle)||filteredChildren.length){
+      const next=Object.assign({},item);
+      if(filteredChildren.length)next._filteredChildren=filteredChildren;
+      out.push(next);
+    }
+  }
+  return out;
+}
+
 function renderFileTree(opts={}){
   const box=$('fileTree');
   // #5657: capture the scroll position before wiping the container. box.innerHTML=''
@@ -27178,6 +27248,7 @@ function renderFileTree(opts={}){
   const prevTreeFocus=(typeof a11yTreeRememberFocus==='function')
     ? a11yTreeRememberFocus(box, {completesRefill: (opts&&opts.completesRefill)||null}) : null;
   box.innerHTML='';
+  _syncWorkspaceTreeFilterUI();
   // No rows will be rendered: the container is not a tree any more, and focus
   // that was on a row goes to the Files tab instead of dropping to <body>.
   const treeEmptied=()=>{
@@ -27202,12 +27273,17 @@ function renderFileTree(opts={}){
   if(emptyEl) emptyEl.style.display='none';
   box.style.display='';
   const visibleEntries=_workspaceEntriesForRender(S.entries);
-  if(!visibleEntries.length){
-    if(emptyEl){emptyEl.textContent=t('workspace_empty_dir');emptyEl.style.display='flex';}
+  const filterNeedle=_workspaceTreeFilterNeedle();
+  const filteredEntries=filterNeedle?_filterWorkspaceTreeEntries(visibleEntries,filterNeedle):visibleEntries;
+  if(!filteredEntries.length){
+    if(emptyEl){
+      emptyEl.textContent=filterNeedle?(t('workspace_filter_no_matches')||'No loaded files match this filter.'):t('workspace_empty_dir');
+      emptyEl.style.display='flex';
+    }
     treeEmptied();
     return;
   }
-  _renderTreeItems(box, visibleEntries, 0);
+  _renderTreeItems(box, filteredEntries, 0, {filterActive:!!filterNeedle});
   // The container must be a TREE, not a set of loose divs: without role=tree a
   // screen reader neither announces it nor offers its own navigation, and
   // without a name the user does not know what they entered. Called after EVERY
@@ -27402,7 +27478,8 @@ function _treeRowRenamed(oldPath, newName){
   if(row) row.dataset.a11yTreePath=_workspaceJoinTargetPath(_workspaceParentDir(oldPath), newName);
 }
 
-function _renderTreeItems(container, entries, depth){
+function _renderTreeItems(container, entries, depth, opts={}){
+  const filterActive=!!(opts&&opts.filterActive);
   for(const item of entries){
     const el=document.createElement('div');el.className='file-item';
     el.style.paddingLeft=(8+depth*16)+'px';
@@ -27427,6 +27504,8 @@ function _renderTreeItems(container, entries, depth){
     // The read gate (safe_resolve_ws) still blocks navigation through them.
     const isDirLike = !isExternalLink && (item.type === 'dir' || (isLk && item.is_dir));
     const isFileLike = !isExternalLink && !isDirLike;
+    const filterCollapsed=filterActive&&isDirLike&&!!(S._filterCollapsedDirs&&S._filterCollapsedDirs.has(item.path));
+    const forcedExpanded=filterActive&&isDirLike&&!filterCollapsed&&Array.isArray(item._filteredChildren)&&!!item._filteredChildren.length;
     el.dataset.wsIsDir = String(isDirLike);
     if(isExternalLink || isReadOnlyEscape){el.removeAttribute('draggable');el.ondragstart=null;}
 
@@ -27434,7 +27513,7 @@ function _renderTreeItems(container, entries, depth){
       // Toggle arrow for directories
       const arrow=document.createElement('span');
       arrow.className='file-tree-toggle';
-      const isExpanded=S._expandedDirs.has(item.path);
+      const isExpanded=forcedExpanded||S._expandedDirs.has(item.path);
       arrow.textContent=isExpanded?'\u25BE':'\u25B8';
       // The glyph says nothing to a screen reader; the row's aria-expanded
       // carries the state.
@@ -27591,12 +27670,14 @@ function _renderTreeItems(container, entries, depth){
       // Single-click toggles expand/collapse
       el.onclick=async(e)=>{
         e.stopPropagation();
-        if(S._expandedDirs.has(item.path)){
+        if(S._expandedDirs.has(item.path)||forcedExpanded){
           S._expandedDirs.delete(item.path);
+          if(filterActive&&S._filterCollapsedDirs)S._filterCollapsedDirs.add(item.path);
           if(typeof _saveExpandedDirs==='function')_saveExpandedDirs();
           renderFileTree();
         }else{
           S._expandedDirs.add(item.path);
+          if(S._filterCollapsedDirs)S._filterCollapsedDirs.delete(item.path);
           if(typeof _saveExpandedDirs==='function')_saveExpandedDirs();
           // Fetch children if not cached
           if(!S._dirCache[item.path]){
@@ -27664,12 +27745,14 @@ function _renderTreeItems(container, entries, depth){
 
     container.appendChild(el);
 
-    // Render children if directory is expanded
-    if(isDirLike&&S._expandedDirs.has(item.path)){
-      const children=_workspaceEntriesForRender(S._dirCache[item.path]||[]);
+    // Render children if directory is expanded. In filter mode a cached folder
+    // with matching descendants is force-opened even when it was collapsed.
+    const showFilteredChildren=filterActive&&!filterCollapsed&&Array.isArray(item._filteredChildren)&&!!item._filteredChildren.length;
+    if(isDirLike&&(S._expandedDirs.has(item.path)||showFilteredChildren)){
+      const children=showFilteredChildren?item._filteredChildren:_workspaceEntriesForRender(S._dirCache[item.path]||[]);
       if(children.length){
-        _renderTreeItems(container, children, depth+1);
-      }else{
+        _renderTreeItems(container, children, depth+1, opts);
+      }else if(!filterActive){
         const empty=document.createElement('div');
         empty.className='file-item file-empty';
         empty.style.paddingLeft=(8+(depth+1)*16)+'px';

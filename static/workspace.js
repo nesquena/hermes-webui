@@ -988,6 +988,9 @@ const _WS_SKELETON_ROWS = [
 // UNCONDITIONALLY at switch start (even when the workspace panel is closed, since
 // loadDir('.') still runs then), so the stale response is rejected.
 let _wsTreeGen = 0;
+// Workspace path the loaded-tree filter belongs to. Same-workspace refreshes
+// preserve it; an actual workspace change clears the needle and collapse state.
+let _lastWorkspaceFilterPath = null;
 function bumpWorkspaceTreeGen(){
   _wsTreeGen = (typeof _wsTreeGen === 'number' ? _wsTreeGen : 0) + 1;
   return _wsTreeGen;
@@ -1054,6 +1057,13 @@ async function loadDir(path, opts={}){
     if(!path||path==='.'||refreshExpanded){
       if(typeof _syncWorkspaceBirthtimeSupportScope==='function') _syncWorkspaceBirthtimeSupportScope((S.session&&S.session.workspace)||'');
       S._dirCache={};
+      const currentWorkspace=(S.session&&S.session.workspace)||null;
+      if(_lastWorkspaceFilterPath!==null&&currentWorkspace!==_lastWorkspaceFilterPath){
+        S.workspaceTreeFilter='';
+        if(S._filterCollapsedDirs instanceof Set)S._filterCollapsedDirs.clear();
+        if(typeof _syncWorkspaceTreeFilterUI==='function')_syncWorkspaceTreeFilterUI();
+      }
+      _lastWorkspaceFilterPath=currentWorkspace;
       _restoreExpandedDirs();  // restore per-workspace expanded state after root and refresh resets
     }
     S.currentDir=path||'.';
