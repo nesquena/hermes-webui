@@ -216,7 +216,12 @@ function _isPhoneWidthViewport(){
 }
 
 function _isTouchKeyboardViewport(){
-  try{return matchMedia('(hover:none) and (pointer:coarse)').matches&&!_hasFinePointerCoexisting();}catch(_){return false;}
+  try{
+    if(!matchMedia('(hover:none) and (pointer:coarse)').matches) return false;
+    // Phone UAs bypass the same phantom any-pointer:fine signal as the
+    // composer Enter behavior; tablets still require no coexisting fine pointer.
+    return _isTouchOnlyDevice();
+  }catch(_){return false;}
 }
 
 // Validated visualViewport read (#8531): iOS 27 standalone PWAs on foldables
