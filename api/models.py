@@ -7206,31 +7206,6 @@ def _session_sidecar_exists(sid) -> bool | None:
 _UNSAVED_SHELL_GRACE_S = 1800
 
 
-# Session ids a /api/chat/start is preparing (count per id). That handler resolves the
-# session before it takes the session lock and then saves that same object under the
-# lock; evicting it in between leaves two live objects for one id, so a rename or draft
-# saved meanwhile is written over, and the turn's worker reads the other object and
-# skips its writeback. Mutated and read under LOCK.
-_CHAT_START_PINNED: dict[str, int] = {}
-
-
-@contextmanager
-def pin_session_for_chat_start(sid):
-    """Keep ``sid`` out of LRU eviction while a chat start holds its object."""
-    key = str(sid)
-    with LOCK:
-        _CHAT_START_PINNED[key] = _CHAT_START_PINNED.get(key, 0) + 1
-    try:
-        yield
-    finally:
-        with LOCK:
-            left = _CHAT_START_PINNED.get(key, 1) - 1
-            if left > 0:
-                _CHAT_START_PINNED[key] = left
-            else:
-                _CHAT_START_PINNED.pop(key, None)
-
-
 def _session_is_evictable(s) -> bool:
     """Return True only when *s* can be safely dropped from the LRU (#4765).
 
@@ -7280,8 +7255,6 @@ def _session_is_evictable(s) -> bool:
     sid = getattr(s, 'session_id', None)
     if not sid:
         return False
-    if str(sid) in _CHAT_START_PINNED:
-        return False  # a /api/chat/start holds this object until its locked save
     # Metadata-only stubs never carry unsaved messages (messages=[] by design),
     # so they are always disk-backed and safe to drop.
     if getattr(s, '_loaded_metadata_only', False):

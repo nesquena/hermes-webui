@@ -31081,6 +31081,21 @@ def _start_chat_stream_for_session(
     journal_event = {}
     while True:
         with session_lock:
+            # #9404: the session was resolved OUTSIDE this lock, and the LRU
+            # eviction can drop that object in between. A concurrent writer on
+            # the same conversation (a rename, a draft) then publishes a
+            # DIFFERENT object for the same id, so admitting the turn on the
+            # outside-resolved object splits the session's identity: the
+            # admitted object carries the turn while the worker's later
+            # get_session() resolves the other one, whose active_stream_id is
+            # not this stream -- the writeback is skipped as stale and the
+            # turn never reaches the sidecar. Re-resolve the canonical object
+            # under the lock (the same helper the rename/draft routes use,
+            # #7738) so admission and settlement share one object, and that
+            # object carries the metadata a concurrent writer saved meanwhile.
+            _admitted = _resolve_session_under_lock(s.session_id, s)
+            if _admitted is not None:
+                s = _admitted
             locked_stream_id = getattr(s, "active_stream_id", None)
             if locked_stream_id:
                 if _active_stream_blocks_chat_start(s, locked_stream_id):
@@ -31183,6 +31198,16 @@ def _start_chat_stream_for_session(
                         stream_id=stream_id,
                         source=source,
                     )
+                    # #9404: the admitted object must be the one the cache
+                    # holds, or the worker's get_session() resolves a second
+                    # object for this id -- one without this turn's
+                    # active_stream_id, so the settlement writeback is skipped
+                    # as stale and the turn never reaches the sidecar. The
+                    # re-resolve above can return an object the LRU no longer
+                    # holds (it was evicted in the gap), so publish it here.
+                    # The pending state is saved and active_stream_id is set,
+                    # so this object is not evictable.
+                    _publish_saved_session(s.session_id, s)
                     diag.stage("turn_journal_submitted") if diag else None
                     try:
                         from api.turn_journal import append_turn_journal_event
@@ -32493,16 +32518,7 @@ def _save_chat_start_compression_recovery(session):
 
 
 def _handle_chat_start(handler, body, diag=None):
-    # The session is resolved below, before _start_chat_stream_for_session takes its
-    # lock and saves that same object: keep it out of eviction until this handler
-    # returns (see api.models.pin_session_for_chat_start).
-    _eviction_pin = contextlib.ExitStack()
     try:
-        _pin_sid = body.get("session_id") if isinstance(body, dict) else None
-        if isinstance(_pin_sid, str) and _pin_sid:
-            from api.models import pin_session_for_chat_start
-
-            _eviction_pin.enter_context(pin_session_for_chat_start(_pin_sid))
         diag.stage("validate_session_id") if diag else None
         try:
             require(body, "session_id")
@@ -32918,7 +32934,6 @@ def _handle_chat_start(handler, body, diag=None):
         diag.stage("response_write") if diag else None
         return j(handler, response, status=status)
     finally:
-        _eviction_pin.close()
         if diag:
             diag.finish()
 
