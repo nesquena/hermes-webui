@@ -8,20 +8,25 @@ hold another profile's home.  The memo must never read that mirror as proof
 of ownership: a negative capability decision recorded for profile A must not
 change a default-profile title request.
 
-This regression is written against the production worker scope and stays
-green on frozen master (which has no memo), then goes red on the unfixed
-integration because the memo key resolves to profile A's home through the
-shared env mirror.
+These regressions drive the real production worker scope
+(``_run_background_title_update``), including the concurrent case where a
+named profile's worker is mirroring its home into the process environment
+while the default profile's worker runs.  They stay green on frozen master
+(which has no memo), go red on the unfixed integration because the memo key
+resolves to profile A's home through the shared env mirror, and pass again on
+the repaired candidate.
 """
 
+import os
+import threading
 import types
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from api import streaming
 
-PROFILE_A_HOME = "/example/profile-a"
+PROFILE_A = "profile-a"
 ENDPOINT = "https://shared.example.test/v1"
 MODEL = "same-model"
 
@@ -56,17 +61,42 @@ def _agent(create):
 
 
 def _session(profile=None):
-    session = MagicMock()
-    session.profile = profile
-    session.session_id = "s-9245-profile-partition"
-    session.title = "Untitled"
-    session.llm_title_generated = False
-    session.messages = [
+    from api.models import title_from
+
+    messages = [
         {"role": "user", "content": "Explain the docker volume permission fix."},
         {"role": "assistant", "content": "Use a named volume with the right owner."},
     ]
+    session = MagicMock()
+    session.profile = profile
+    session.session_id = f"s-9245-{profile or 'default'}"
+    session.title = title_from(messages, "Untitled")
+    session.llm_title_generated = False
+    session.messages = messages
+    # A MagicMock auto-creates any attribute, so the #8852/#9019 mark would read
+    # as set and get_session would refuse this session.
+    session._sidecar_names_other_session = None
     session.save = MagicMock()
     return session
+
+
+def _run_title_worker(session, create):
+    """Drive the real production background-title worker."""
+    events = []
+    with patch("api.streaming._aux_title_generation_enabled", return_value=True), \
+         patch("api.streaming._aux_title_configured", return_value=False), \
+         patch("api.streaming.get_session", return_value=session), \
+         patch("api.streaming.SESSIONS", {}), \
+         patch("api.streaming.LOCK", threading.Lock()):
+        streaming._run_background_title_update(
+            session.session_id,
+            "Explain the docker volume permission fix.",
+            "Use a named volume with the right owner.",
+            session.title,
+            lambda event, data: events.append((event, data)),
+            agent=_agent(create),
+        )
+    return events
 
 
 @pytest.fixture(autouse=True)
@@ -85,76 +115,93 @@ def _clear_memo_when_present():
             memo.clear()
 
 
-def test_default_profile_worker_does_not_reuse_another_profiles_refusal(monkeypatch):
-    """The default profile owns no refusal: its worker must send the schema.
+def test_default_profile_worker_does_not_inherit_a_concurrent_named_profiles_refusal():
+    """A default-profile title worker must not reuse a named profile's refusal.
 
-    Reproduces the production sequence: a non-default profile worker mirrored
-    its home into the process env, recorded a schema refusal, and exited; a
-    default-profile title worker then runs without a pinned thread-local env.
+    Production sequence: profile A's background title worker mirrors its home
+    into the process environment, records a schema refusal on the shared
+    endpoint+model, and is still running.  The default profile's worker starts
+    in that window.  The default profile never refused the schema, so it must
+    probe the schema again instead of inheriting A's negative decision.
     """
-    from api import config
+    named_calls = []
+    refusal_recorded = threading.Event()
+    release_named = threading.Event()
 
-    # The process-wide mirror left behind by another profile's worker.
-    monkeypatch.setenv("HERMES_HOME", PROFILE_A_HOME)
-    # Default-profile workers do not pin thread-local env
-    # (profile_env_for_background_worker is a no-op for "default").
-    monkeypatch.setattr(config._thread_ctx, "env", {}, raising=False)
-
-    # Profile A's negative capability decision is already remembered.
-    memo = getattr(streaming, "_TITLE_SCHEMA_REFUSALS", None)
-    if memo is not None:
-        with streaming._TITLE_SCHEMA_REFUSALS_LOCK:
-            memo.add(("custom", MODEL, ENDPOINT, PROFILE_A_HOME))
-
-    calls = []
-
-    def create(**kwargs):
-        calls.append("response_format" in kwargs)
+    def named_create(**kwargs):
+        named_calls.append("response_format" in kwargs)
+        if "response_format" in kwargs:
+            raise _StatusError(400, _SCHEMA_REJECTED)
+        # The named worker's scope is still active here: its home is mirrored
+        # into the process environment for the whole worker body.  The refusal
+        # is already recorded, so this request is the memo hit that keeps the
+        # worker inside the scope while the default worker runs.
+        refusal_recorded.set()
+        release_named.wait(30)
         return _response("Docker Volume Permissions")
 
-    from api import profiles as profiles_api
-    from api.streaming import _generate_llm_session_title_for_agent
+    def run_named():
+        # The first title records the refusal; the second one is sent while
+        # the refusal is already remembered.
+        _run_title_worker(_session(PROFILE_A), named_create)
 
-    session = _session(profile=None)
-    with profiles_api.profile_env_for_background_worker(session, "background title"):
-        title, status, _ = _generate_llm_session_title_for_agent(
-            _agent(create), "q", "a",
-        )
+    named_worker = threading.Thread(target=run_named)
+    named_worker.start()
+    try:
+        assert refusal_recorded.wait(30), "the named profile worker never reached the request"
+        # The named worker's home is what the default worker would wrongly read
+        # from the process-wide mirror.
+        assert PROFILE_A in str(os.environ.get("HERMES_HOME") or "")
 
-    assert (title, status) == ("Docker Volume Permissions", "llm")
+        default_calls = []
+
+        def default_create(**kwargs):
+            default_calls.append("response_format" in kwargs)
+            return _response("Default Profile Title")
+
+        _run_title_worker(_session(None), default_create)
+    finally:
+        release_named.set()
+        named_worker.join(30)
+
     # The default profile never refused the schema, so the schema must be sent.
-    assert calls == [True]
+    assert default_calls == [True]
 
 
 @pytest.mark.skipif(
     getattr(streaming, "_TITLE_SCHEMA_REFUSALS", None) is None,
     reason="schema-refusal memo does not exist on the frozen master baseline",
 )
-def test_profile_worker_still_reuses_its_own_refusal(monkeypatch):
-    """Control: profile A's own worker may reuse profile A's decision."""
-    from api import config
+def test_named_profile_worker_reuses_only_its_own_refusal():
+    """Control: profile A's own worker may reuse profile A's decision.
 
-    monkeypatch.setenv("HERMES_HOME", PROFILE_A_HOME)
-    monkeypatch.setattr(config._thread_ctx, "env", {}, raising=False)
+    The same named-profile worker that recorded the refusal keeps skipping the
+    schema, and a different named profile on the same endpoint+model still
+    probes it.
+    """
+    own_calls = []
 
-    calls = []
-
-    def create(**kwargs):
-        calls.append("response_format" in kwargs)
+    def own_create(**kwargs):
+        own_calls.append("response_format" in kwargs)
         if "response_format" in kwargs:
             raise _StatusError(400, _SCHEMA_REJECTED)
         return _response("Docker Volume Permissions")
 
-    from api import profiles as profiles_api
-    from api.streaming import _generate_llm_session_title_for_agent
+    _run_title_worker(_session(PROFILE_A), own_create)
+    # First attempt: schema, then the refused request resent without it.
+    assert own_calls == [True, False]
 
-    session = _session(profile="profile-a")
-    with profiles_api.profile_env_for_background_worker(session, "background title"):
-        first = _generate_llm_session_title_for_agent(_agent(create), "q", "a")
-        calls.clear()
-        second = _generate_llm_session_title_for_agent(_agent(create), "q", "a")
+    own_calls.clear()
+    _run_title_worker(_session(PROFILE_A), own_create)
+    # Same profile: the memo is reused, no schema is sent.
+    assert own_calls == [False]
 
-    assert first[0] == "Docker Volume Permissions"
-    assert second[0] == "Docker Volume Permissions"
-    # First attempt: schema then no-schema retry. Second title: own memo hit.
-    assert calls == [False]
+    other_calls = []
+
+    def other_create(**kwargs):
+        other_calls.append("response_format" in kwargs)
+        return _response("Other Profile Title")
+
+    _run_title_worker(_session("profile-b"), other_create)
+    # Another profile on the same endpoint+model must probe the schema again.
+    assert other_calls == [True]

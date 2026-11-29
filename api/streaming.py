@@ -6898,6 +6898,45 @@ def _title_structured_output_rejected(exc) -> bool:
 _TITLE_SCHEMA_REFUSALS = set()
 _TITLE_SCHEMA_REFUSALS_LOCK = threading.Lock()
 
+# Owning-profile slot of the schema-refusal memo key.  The default profile
+# owns a slot of its own; an unresolved owning profile owns a DIFFERENT one.
+# They must never collapse into the same slot: the default profile's title
+# worker is a no-op in ``profile_env_for_background_worker``, so the
+# process-wide HERMES_HOME mirror can hold another profile's home while it
+# runs, and a decision recorded under that borrowed home is not the default
+# profile's decision (#9245).
+_TITLE_REFUSAL_PROFILE_DEFAULT = "profile:default"
+_TITLE_REFUSAL_PROFILE_UNRESOLVED = "profile:unresolved"
+
+
+def _title_refusal_profile_slot(profile_home: Optional[str]) -> str:
+    """The memo key's owning-profile slot for a captured profile home.
+
+    The captured home is the owning identity of the title request, so the
+    slot is derived from that home alone.  ``None``/empty means the owning
+    profile could not be captured, which is its own slot — NOT the default
+    profile's, and NOT the empty string.
+    """
+    raw = str(profile_home or "").strip()
+    if not raw:
+        return _TITLE_REFUSAL_PROFILE_UNRESOLVED
+    try:
+        from api.memory_profile_scope import profile_home_key  # noqa: PLC0415
+
+        key = profile_home_key(raw)
+    except Exception:
+        key = None
+    if not key:
+        return raw
+    try:
+        from api.profiles import _is_root_profile_home  # noqa: PLC0415
+
+        if _is_root_profile_home(raw):
+            return _TITLE_REFUSAL_PROFILE_DEFAULT
+    except Exception:
+        pass
+    return f"profile:{key}"
+
 
 def _send_title_request(send, provider=None, model=None, *, base_url=None, profile_home=None):
     """Call ``send(response_format)`` asking for a strict ``{"title"}`` object.
@@ -6912,14 +6951,21 @@ def _send_title_request(send, provider=None, model=None, *, base_url=None, profi
     unsupported is resent once without the schema. Every other error
     propagates unchanged to the caller's existing retry and error path. When
     the caller passes both a ``provider`` and a ``model``, a refusal is
-    remembered per (provider, model, endpoint, profile home) for the process
+    remembered per (provider, model, endpoint, owning profile) for the process
     lifetime. Another model, endpoint or profile does not inherit it (#9154).
+    The owning-profile slot comes from the CAPTURED profile identity of the
+    request, never from the shared process-wide HERMES_HOME mirror, so one
+    profile's decision never reaches another profile's title request.
     The Agent's auxiliary client keeps its own per-process memory for the
     auxiliary route, which passes neither here. Each send gets its own copy of
     the schema, so an adapter that edits the request cannot change the module
     constant.
     """
-    refusal_key = (provider, model, base_url, profile_home) if provider is not None and model is not None else None
+    refusal_key = (
+        (provider, model, base_url, _title_refusal_profile_slot(profile_home))
+        if provider is not None and model is not None
+        else None
+    )
     if refusal_key is not None:
         with _TITLE_SCHEMA_REFUSALS_LOCK:
             remembered = refusal_key in _TITLE_SCHEMA_REFUSALS
@@ -7079,18 +7125,18 @@ def generate_title_raw_via_agent(agent, user_text: str, assistant_text: str, *, 
         return None, 'missing_agent'
 
     from api.config import _thread_ctx
-    from api.profiles import get_hermes_home_for_profile
 
     # Capability memo ownership (#9245 re-gate): the caller that owns the title
-    # request passes the session's captured profile home. When it does not, only
-    # the thread-local context counts; a default-profile worker (whose profile
-    # env context is a no-op) resolves to the default home. The process-wide
-    # os.environ HERMES_HOME mirror is never proof of ownership: another
-    # profile's concurrent background worker can be holding it.
+    # request passes the session's captured profile home. When it does not,
+    # only the thread-local profile context counts; the process-wide
+    # os.environ HERMES_HOME mirror is never proof of ownership, because
+    # another profile's concurrent background worker can be holding it. The
+    # default profile owns its own memo slot, so an uncaptured owner must not
+    # borrow it: it gets the unresolved slot instead.
     if profile_home is None:
         thread_env = getattr(_thread_ctx, "env", {})
         thread_home = thread_env.get("HERMES_HOME") if isinstance(thread_env, dict) else None
-        profile_home = str(thread_home or get_hermes_home_for_profile("default"))
+        profile_home = str(thread_home) if thread_home else None
     qa, prompts = _title_prompts(user_text, assistant_text, pinned_language)
     base_max_tokens = _title_completion_budget(
         getattr(agent, 'provider', ''),
