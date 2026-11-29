@@ -1349,22 +1349,45 @@ function _micToastKeyForRecognitionError(error){
     return !!(SpeechRecognition&&_getMicForceMediaRecorderStored()!=='1');
   }
 
-  async function _transcribeBlob(blob, prefixSnapshot){
+  // Shared server-STT transport for dictation and turn-based voice mode.
+  // Returns the trimmed transcript ('' means silence); no composer effects.
+  async function _postTranscription(blob){
     const ext=(blob.type&&blob.type.includes('ogg'))?'ogg':'webm';
     const form=new FormData();
     form.append('file',new File([blob],`voice-input.${ext}`,{type:blob.type||`audio/${ext}`}));
+    const res=await fetch('api/transcribe',{method:'POST',body:form});
+    const data=await res.json().catch(()=>({}));
+    if(!res.ok){
+      const err=new Error(data.error||'Transcription failed');
+      err.status=res.status;
+      throw err;
+    }
+    return (data.transcript||'').trim();
+  }
+
+  // Server STT unavailable: switch to browser recognition unless the user
+  // pinned server STT. Returns true when the fallback was applied.
+  function _fallBackToBrowserStt(err){
+    if(!(_isServerSttUnavailable(err)&&_allowBrowserSttFallback())) return false;
+    _setMicForceMediaRecorder('0');
+    _forceMediaRecorder=false;
+    recognition=_ensureSpeechRecognition();
+    return true;
+  }
+
+  // Backend selection + transport shared with turn-based voice mode (#9272).
+  window._hermesStt={
+    backend:()=>(_forceMediaRecorder&&_canRecordAudio)?'media':(SpeechRecognition?'speech':(_canRecordAudio?'media':null)),
+    transcribe:_postTranscription,
+    fallBackToBrowser:_fallBackToBrowserStt,
+  };
+
+  async function _transcribeBlob(blob, prefixSnapshot){
     // Snapshot is passed in from the recorder.onstop handler — taken there
     // BEFORE _setRecording(false) clears _prefix (async server STT path).
     setComposerStatus('Transcribing…');
     try{
-      const res=await fetch('api/transcribe',{method:'POST',body:form});
-      const data=await res.json().catch(()=>({}));
-      if(!res.ok){
-        const err=new Error(data.error||'Transcription failed');
-        err.status=res.status;
-        throw err;
-      }
-      const transcript=(data.transcript||'').trim();
+      const transcript=await _postTranscription(blob);
       if(!transcript){
         // Silence, not failure: the server answers 200 with an empty transcript
         // (and no_speech) when the audio carried no speech. Committing an empty
@@ -1386,15 +1409,8 @@ function _micToastKeyForRecognitionError(error){
       }
       _commitTranscript(transcript, prefixSnapshot);
     }catch(err){
-      if(_isServerSttUnavailable(err)&&_allowBrowserSttFallback()){
-        window._micPendingSend=false;
-        _setMicForceMediaRecorder('0');
-        _forceMediaRecorder=false;
-        recognition=_ensureSpeechRecognition();
-        showToast(err.message||t('mic_network'));
-        return;
-      }
       window._micPendingSend=false;
+      _fallBackToBrowserStt(err);
       showToast(err.message||t('mic_network'));
     }finally{
       setComposerStatus('');
@@ -2054,11 +2070,11 @@ window.renderTranscript=function(container, messages, opts){
 // Chained flow: listen → send → (agent processes) → TTS response → listen again
 (function(){
   const SpeechRecognition=window.SpeechRecognition||window.webkitSpeechRecognition;
-  const hasSTT=!(!SpeechRecognition);
-  const hasTTS=!!('speechSynthesis' in window);
-
-  // Need both STT and TTS for turn-based voice mode
-  if(!hasSTT||!hasTTS) return;
+  const _canRecordAudio=!!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia&&window.MediaRecorder);
+  // STT is browser recognition or server STT via MediaRecorder (#9272). TTS is
+  // checked on activation: a selected server /api/tts engine needs no
+  // speechSynthesis.
+  if(!SpeechRecognition&&!_canRecordAudio) return;
 
   const modeBtn=$('btnVoiceMode');
   const bar=$('voiceModeBar');
@@ -2066,6 +2082,7 @@ window.renderTranscript=function(container, messages, opts){
   const label=$('voiceModeLabel');
   const micBtn=$('btnMic');
   const ta=$('msg');
+  const doneBtn=$('voiceModeDone');
 
   if(!modeBtn||!bar||!indicator||!label) return;
 
@@ -2115,6 +2132,155 @@ window.renderTranscript=function(container, messages, opts){
   function _voiceSilenceMs(){
     const _silenceMsRaw=parseInt(localStorage.getItem('hermes-voice-silence-ms'),10);
     return (Number.isFinite(_silenceMsRaw)&&_silenceMsRaw>0)?Math.max(200,_silenceMsRaw):1800;
+  }
+
+  const _SERVER_TTS_ENGINES=['openai','elevenlabs','edge'];
+  function _voiceTtsAvailable(){
+    const engine=localStorage.getItem('hermes-tts-engine')||'browser';
+    if(_SERVER_TTS_ENGINES.includes(engine)) return true;
+    if(typeof window._hermesTtsIsRegistered==='function'&&window._hermesTtsIsRegistered(engine)) return true;
+    return ('speechSynthesis' in window)&&typeof SpeechSynthesisUtterance!=='undefined';
+  }
+
+  // ── Server-STT capture (#9272) ──
+  // MediaRecorder -> shared /api/transcribe transport. _voiceCaptureTurn
+  // invalidates every pending recorder/transcription callback on Stop,
+  // re-arm, or send, so one utterance can produce at most one send.
+  let _voiceCaptureTurn=0;
+  let _voiceCapture=null;
+  const _VOICE_SPEECH_RMS=0.02;
+  const _VOICE_NO_SPEECH_MS=15000;
+  function _voiceCurrentSid(){
+    return (typeof S!=='undefined'&&S.session)?S.session.session_id:null;
+  }
+  function _voiceUsesServerStt(){
+    const stt=window._hermesStt;
+    if(!_canRecordAudio||!stt||typeof stt.transcribe!=='function') return false;
+    return typeof stt.backend==='function'&&stt.backend()==='media';
+  }
+  function _setVoiceDoneVisible(on){ if(doneBtn) doneBtn.hidden=!on; }
+  function _releaseVoiceCaptureMedia(cap){
+    clearInterval(cap.timer);
+    cap.timer=null;
+    if(cap.stream) cap.stream.getTracks().forEach(tr=>{ try{ tr.stop(); }catch(_){} });
+    if(cap.audioCtx){ try{ cap.audioCtx.close(); }catch(_){} cap.audioCtx=null; }
+  }
+  function _stopVoiceCapture(){
+    _voiceCaptureTurn++;
+    const cap=_voiceCapture;
+    _voiceCapture=null;
+    _setVoiceDoneVisible(false);
+    if(!cap) return;
+    try{ if(cap.recorder&&cap.recorder.state!=='inactive') cap.recorder.stop(); }catch(_){}
+    _releaseVoiceCaptureMedia(cap);
+  }
+  // End of speech: the input level stays below the speech threshold for the
+  // configured silence window after speech was heard. Without Web Audio the
+  // visible Done button is the only end-of-speech signal.
+  function _watchVoiceSilence(cap){
+    const Ctx=window.AudioContext||window.webkitAudioContext;
+    if(!Ctx) return;
+    let analyser,buf;
+    try{
+      cap.audioCtx=new Ctx();
+      if(cap.audioCtx.resume) Promise.resolve(cap.audioCtx.resume()).catch(()=>{});
+      analyser=cap.audioCtx.createAnalyser();
+      analyser.fftSize=2048;
+      cap.audioCtx.createMediaStreamSource(cap.stream).connect(analyser);
+      buf=new Uint8Array(analyser.fftSize);
+    }catch(_){ return; }
+    const started=Date.now();
+    let lastVoice=started;
+    cap.timer=setInterval(()=>{
+      if(cap.turn!==_voiceCaptureTurn||cap.finishing){ clearInterval(cap.timer); return; }
+      analyser.getByteTimeDomainData(buf);
+      let sum=0;
+      for(let i=0;i<buf.length;i++){ const v=(buf[i]-128)/128; sum+=v*v; }
+      const now=Date.now();
+      if(Math.sqrt(sum/buf.length)>=_VOICE_SPEECH_RMS){ cap.heard=true; lastVoice=now; }
+      if(cap.heard&&now-lastVoice>=_voiceSilenceMs()) _finishVoiceUtterance();
+      else if(!cap.heard&&now-started>=_VOICE_NO_SPEECH_MS) _startListening();
+    },100);
+  }
+  async function _startServerListening(){
+    const turn=_voiceCaptureTurn;
+    const cap={turn,sid:_voiceCurrentSid(),chunks:[],finishing:false,heard:false,timer:null};
+    _voiceCapture=cap;
+    _setState('listening');
+    let stream;
+    try{ stream=await navigator.mediaDevices.getUserMedia({audio:true}); }
+    catch(_err){
+      if(turn!==_voiceCaptureTurn) return;
+      _deactivate();
+      showToast(t(_micToastKeyForRecognitionError('not-allowed')||'mic_denied'));
+      return;
+    }
+    if(turn!==_voiceCaptureTurn||!_voiceModeActive){
+      stream.getTracks().forEach(tr=>{ try{ tr.stop(); }catch(_){} });
+      return;
+    }
+    cap.stream=stream;
+    const preferredTypes=['audio/webm;codecs=opus','audio/webm','audio/ogg;codecs=opus','audio/ogg'];
+    const mimeType=preferredTypes.find(type=>window.MediaRecorder.isTypeSupported?.(type))||'';
+    try{
+      const recorder=new MediaRecorder(stream,mimeType?{mimeType}:undefined);
+      cap.recorder=recorder;
+      recorder.ondataavailable=e=>{ if(e.data&&e.data.size) cap.chunks.push(e.data); };
+      recorder.onerror=()=>{
+        if(turn!==_voiceCaptureTurn) return;
+        _deactivate();
+        showToast(t('mic_network'));
+      };
+      recorder.onstop=()=>{
+        _releaseVoiceCaptureMedia(cap);
+        if(turn!==_voiceCaptureTurn||!cap.finishing||!_voiceModeActive) return;
+        _voiceCapture=null;
+        const blob=new Blob(cap.chunks,{type:recorder.mimeType||mimeType||'audio/webm'});
+        if(!blob.size){ _startListening(); return; }
+        _transcribeVoiceUtterance(blob,turn,cap.sid);
+      };
+      recorder.start();
+    }catch(_){
+      _deactivate();
+      showToast(t('mic_network'));
+      return;
+    }
+    _setVoiceDoneVisible(true);
+    _watchVoiceSilence(cap);
+  }
+  function _finishVoiceUtterance(){
+    const cap=_voiceCapture;
+    if(!cap||cap.finishing||cap.turn!==_voiceCaptureTurn||!cap.recorder) return;
+    cap.finishing=true;
+    clearInterval(cap.timer);
+    _setVoiceDoneVisible(false);
+    _setState('transcribing');
+    try{ cap.recorder.stop(); }catch(_){ _startListening(); }
+  }
+  async function _transcribeVoiceUtterance(blob,turn,sid){
+    let text='';
+    try{ text=await window._hermesStt.transcribe(blob); }
+    catch(err){
+      if(turn!==_voiceCaptureTurn||!_voiceModeActive) return;
+      // Same fallback rule as dictation: a pinned server-STT choice never
+      // silently switches to browser recognition.
+      if(window._hermesStt.fallBackToBrowser(err)&&SpeechRecognition){
+        showToast(err.message||t('mic_network'));
+        _startListening();
+        return;
+      }
+      _deactivate();
+      showToast(err.message||t('mic_network'));
+      return;
+    }
+    if(turn!==_voiceCaptureTurn||!_voiceModeActive) return;
+    // Silence, or the user switched sessions mid-utterance: listen again
+    // without sending.
+    if(!text||sid!==_voiceCurrentSid()){ _startListening(); return; }
+    _voiceCaptureTurn++;
+    ta.value=text;
+    autoResize();
+    _voiceModeSend();
   }
 
   function _clearBrowserTtsRecovery(){
@@ -2211,7 +2377,7 @@ window.renderTranscript=function(container, messages, opts){
     indicator.className='voice-mode-indicator '+state;
     label.textContent=state==='listening'?t('voice_listening')
       :state==='speaking'?t('voice_speaking')
-      :state==='thinking'?t('voice_thinking')
+      :(state==='thinking'||state==='transcribing')?t('voice_thinking')
       :'';
     bar.style.display=_voiceModeActive?(state==='idle'?'none':''):'none';
   }
@@ -2224,6 +2390,8 @@ window.renderTranscript=function(container, messages, opts){
       return;
     }
     _clearBrowserTtsRecovery();
+    _stopVoiceCapture();
+    if(_voiceUsesServerStt()){ _startServerListening(); return; }
     _setState('listening');
 
     _recognition=new SpeechRecognition();
@@ -2292,6 +2460,15 @@ window.renderTranscript=function(container, messages, opts){
       // Already started or other error — retry shortly
       setTimeout(()=>{ if(_voiceModeActive) _startListening(); },1000);
     }
+  }
+
+  // Composer Send while voice mode is active. It only acts while listening
+  // (a stray Send must not re-arm the mic during thinking/playback). During
+  // server-STT capture it ends the utterance; the transcript sends once.
+  function _voiceModeSendRequest(){
+    if(_voiceCapture){ _finishVoiceUtterance(); return; }
+    if(_voiceModeState!=='listening') return;
+    _voiceModeSend();
   }
 
   function _voiceModeSend(){
@@ -2572,6 +2749,10 @@ window.renderTranscript=function(container, messages, opts){
       });
       return;
     }
+    if(!('speechSynthesis' in window)||typeof SpeechSynthesisUtterance==='undefined'){
+      _scheduleVoiceMicRearm(500);
+      return;
+    }
     const utter=new SpeechSynthesisUtterance(clean);
 
     // Apply saved voice preferences
@@ -2654,6 +2835,10 @@ window.renderTranscript=function(container, messages, opts){
       showToast(t('mic_insecure_origin'));
       return;
     }
+    if(!_voiceTtsAvailable()){
+      showToast(t('voice_error'));
+      return;
+    }
     _voiceModeActive=true;
     modeBtn.classList.add('active');
     _setButtonTooltip(modeBtn, t('voice_mode_toggle_active'));
@@ -2679,6 +2864,7 @@ window.renderTranscript=function(container, messages, opts){
     clearTimeout(_silenceTimer);
     _clearBrowserTtsRecovery();
     _clearVoiceMicRearm();
+    _stopVoiceCapture();
     try{ if(_recognition) _recognition.abort(); }catch(_){}
     _recognition=null;
     if(typeof stopTTS==='function') stopTTS();
@@ -2688,6 +2874,8 @@ window.renderTranscript=function(container, messages, opts){
     ta.value='';
     autoResize();
   }
+
+  if(doneBtn) doneBtn.onclick=_finishVoiceUtterance;
 
   modeBtn.onclick=()=>{
     if(_voiceModeActive){
@@ -2701,7 +2889,7 @@ window.renderTranscript=function(container, messages, opts){
   // Expose for external use
   window._voiceModeActive=()=>_voiceModeActive;
   window._voiceModeDeactivate=_deactivate;
-  window._voiceModeImmediateSend=_voiceModeSend;
+  window._voiceModeImmediateSend=_voiceModeSendRequest;
 })();
 function _currentSessionIsReusableEmptyChat(){
   if(!S.session) return false;
