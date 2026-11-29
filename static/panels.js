@@ -5505,7 +5505,8 @@ async function loadSkills() {
 let _collapsedCats = new Set(); // persisted collapsed state across re-renders
 
 function _toggleCatCollapse(cat) {
-  if (_collapsedCats.has(cat)) _collapsedCats.delete(cat);
+  const el = [...document.querySelectorAll('.skills-category')].find(s => s.querySelector('.skills-cat-header')?.dataset.cat === cat);
+  if (el?.classList.contains('collapsed') ?? _collapsedCats.has(cat)) _collapsedCats.delete(cat);
   else _collapsedCats.add(cat);
   // Toggle DOM without full re-render
   document.querySelectorAll('.skills-category').forEach(sec => {
@@ -5541,7 +5542,7 @@ function renderSkills(skills) {
   box.innerHTML = '';
   if (!filtered.length) { box.innerHTML = `<div style="padding:12px;color:var(--muted);font-size:12px">${esc(t('skills_no_match'))}</div>`; return; }
   for (const [cat, items] of Object.entries(cats).sort()) {
-    const collapsed = _collapsedCats.has(cat);
+    const collapsed = !query && _collapsedCats.has(cat);
     const sec = document.createElement('div');
     sec.className = 'skills-category' + (collapsed ? ' collapsed' : '');
     const hdr = document.createElement('div');
