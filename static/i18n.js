@@ -13529,6 +13529,12 @@ const LOCALES = {
     mic_no_speech: '未偵測到語音。請再試一次。',
     mic_network: '語音辨識無法使用。',
     mic_error: '語音輸入錯誤：',
+    attachment_transcribe: '轉寫',
+    attachment_transcribing: '轉寫中…',
+    attachment_transcribing_provider: '正在使用 {0} 轉寫音訊…',
+    attachment_transcript_ready: '轉寫稿已加入輸入框',
+    attachment_transcript_wrong_chat: '切換聊天後轉寫完成；結果已捨棄',
+    attachment_transcribe_failed: '轉寫失敗',
     // Composer voice buttons (#1488 — distinct labels for dictation vs voice mode)
     voice_dictate: '聽寫',
     voice_dictate_active: '停止聽寫',
