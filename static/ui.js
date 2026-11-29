@@ -27248,7 +27248,7 @@ function renderFileTree(opts={}){
   const prevTreeFocus=(typeof a11yTreeRememberFocus==='function')
     ? a11yTreeRememberFocus(box, {completesRefill: (opts&&opts.completesRefill)||null}) : null;
   box.innerHTML='';
-  _syncWorkspaceTreeFilterUI();
+  if(typeof _syncWorkspaceTreeFilterUI==='function')_syncWorkspaceTreeFilterUI();
   // No rows will be rendered: the container is not a tree any more, and focus
   // that was on a row goes to the Files tab instead of dropping to <body>.
   const treeEmptied=()=>{
@@ -27273,8 +27273,10 @@ function renderFileTree(opts={}){
   if(emptyEl) emptyEl.style.display='none';
   box.style.display='';
   const visibleEntries=_workspaceEntriesForRender(S.entries);
-  const filterNeedle=_workspaceTreeFilterNeedle();
-  const filteredEntries=filterNeedle?_filterWorkspaceTreeEntries(visibleEntries,filterNeedle):visibleEntries;
+  // typeof guards keep minimal extraction harnesses (which isolate this
+  // function without the filter helpers above) on the unfiltered path.
+  const filterNeedle=typeof _workspaceTreeFilterNeedle==='function'?_workspaceTreeFilterNeedle():'';
+  const filteredEntries=filterNeedle&&typeof _filterWorkspaceTreeEntries==='function'?_filterWorkspaceTreeEntries(visibleEntries,filterNeedle):visibleEntries;
   if(!filteredEntries.length){
     if(emptyEl){
       emptyEl.textContent=filterNeedle?(t('workspace_filter_no_matches')||'No loaded files match this filter.'):t('workspace_empty_dir');
