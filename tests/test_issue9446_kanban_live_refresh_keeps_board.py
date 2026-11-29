@@ -80,7 +80,7 @@ def test_rerender_keeps_board_lane_and_column_scroll():
         for n in (
             "_kanbanLaneKey", "_kanbanLaneLabel", "_kanbanLaneNames", "_kanbanRenderColumn",
             "_kanbanRenderProfileLanes", "_kanbanRenderBoard", "_kanbanScrollKey",
-            "_kanbanScrollSnapshot", "_kanbanRestoreScroll",
+            "_kanbanScrollScope", "_kanbanScrollSnapshot", "_kanbanRestoreScroll",
         )
     )
     script = FAKE_DOM + r"""
@@ -94,6 +94,8 @@ const _kanbanCard = task => `<article class="kanban-card" data-task-id="${esc(ta
 const _kanbanRenderSidebar = () => {};
 let _kanbanLanesByProfile = true;
 let _kanbanBoard;
+let _kanbanCurrentBoard = null;
+const S = {activeProfile: 'default'};
 const _kanbanVisibleTasks = () => _kanbanBoard.columns;
 """ + fns + r"""
 const cards = (n, assignee, p) => Array.from({length: n}, (_, i) => ({id: p + i, assignee}));
@@ -136,6 +138,16 @@ result.consolidated = {
   readyTop: board.querySelectorAll('.kanban-column-body').find(el => el.parent.dataset.kanbanStatus === 'ready').scrollTop,
   triageTop: board.querySelectorAll('.kanban-column-body').find(el => el.parent.dataset.kanbanStatus === 'triage').scrollTop,
 };
+const readyBody = () => board.querySelectorAll('.kanban-column-body').find(el => el.parent.dataset.kanbanStatus === 'ready');
+const scrolled = () => ({boardLeft: board.scrollLeft, readyTop: readyBody().scrollTop});
+// Another profile (same board slug) or another board must not inherit offsets.
+S.activeProfile = 'work';
+_kanbanRenderBoard();
+result.profileSwitch = scrolled();
+board.scrollLeft = 300; readyBody().scrollTop = 90;
+_kanbanCurrentBoard = 'ops';
+_kanbanRenderBoard();
+result.boardSwitch = scrolled();
 process.stdout.write(JSON.stringify(result));
 """
     result = _run(script)
@@ -144,3 +156,5 @@ process.stdout.write(JSON.stringify(result));
         "bobLeft": 0, "bobReadyTop": 0,
     }
     assert result["consolidated"] == {"boardLeft": 808, "readyTop": 120, "triageTop": 0}
+    assert result["profileSwitch"] == {"boardLeft": 0, "readyTop": 0}
+    assert result["boardSwitch"] == {"boardLeft": 0, "readyTop": 0}

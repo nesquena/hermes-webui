@@ -3064,17 +3064,25 @@ function _kanbanScrollKey(el){
   return [el.classList.contains('kanban-column-body') ? 'col' : 'lane', lane ? lane.dataset.kanbanLane : '', col ? col.dataset.kanbanStatus : ''].join('\u0000');
 }
 
+// Offsets belong to one profile's board; another profile or board starts at the origin.
+function _kanbanScrollScope(){
+  return [(typeof S !== 'undefined' && S && S.activeProfile) || 'default', _kanbanCurrentBoard || 'default'].join('\u0000');
+}
+
 function _kanbanScrollSnapshot(board){
-  const snap = new Map([['', [board.scrollLeft, board.scrollTop]]]);
+  const scope = _kanbanScrollScope();
+  if (board.dataset.kanbanScrollScope !== scope) return {scope, pos: new Map([['', [0, 0]]])};
+  const pos = new Map([['', [board.scrollLeft, board.scrollTop]]]);
   board.querySelectorAll('.kanban-board-in-lane, .kanban-column-body').forEach(el => {
-    if (el.scrollLeft || el.scrollTop) snap.set(_kanbanScrollKey(el), [el.scrollLeft, el.scrollTop]);
+    if (el.scrollLeft || el.scrollTop) pos.set(_kanbanScrollKey(el), [el.scrollLeft, el.scrollTop]);
   });
-  return snap;
+  return {scope, pos};
 }
 
 function _kanbanRestoreScroll(board, snap){
+  board.dataset.kanbanScrollScope = snap.scope;
   [board, ...board.querySelectorAll('.kanban-board-in-lane, .kanban-column-body')].forEach(el => {
-    const pos = snap.get(el === board ? '' : _kanbanScrollKey(el));
+    const pos = snap.pos.get(el === board ? '' : _kanbanScrollKey(el));
     if (pos) { el.scrollLeft = pos[0]; el.scrollTop = pos[1]; }
   });
 }
