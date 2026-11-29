@@ -283,6 +283,11 @@ def test_a_queued_forget_is_drained_before_the_next_claim(scope, monkeypatch):
     profile and refuses the next one even though every manager that held it
     is gone. Kept below the pruning threshold so ``_prune_dead_owners`` cannot
     mask the queue.
+
+    The verdict is the BEHAVIOUR — the next profile must get the instance —
+    because that is what holds on every tree. The queued-removal queue itself
+    is an implementation detail of this fix: a tree without it fails this test
+    on the refusal below, not on a missing attribute.
     """
     mod = _install_stand_in(monkeypatch)
     assert scope.install_shared_provider_instance_guard() is True
@@ -299,16 +304,19 @@ def test_a_queued_forget_is_drained_before_the_next_claim(scope, monkeypatch):
     try:
         del manager
         gc.collect()
-        assert len(scope._pending_instance_forgets) == 1, (
-            "the GC callback must queue its removal while the lock is busy"
-        )
+        if hasattr(scope, "_pending_instance_forgets"):
+            assert len(scope._pending_instance_forgets) == 1, (
+                "the GC callback must queue its removal while the lock is busy"
+            )
     finally:
         scope._instance_owners_lock.release()
 
     # The next profile claims the instance; the queued removal must be applied
     # first, or the stale entry refuses it.
     next_manager = _Manager()
-    assert mod.claim_instance(provider, "home-beta", manager=next_manager) is True
+    assert mod.claim_instance(provider, "home-beta", manager=next_manager) is True, (
+        "the next profile was refused an instance whose only manager is gone"
+    )
     assert scope._instance_owners[pid][1] == scope.profile_home_key("home-beta")
 
 
@@ -480,14 +488,16 @@ def test_a_real_manager_queued_forget_is_drained_before_the_next_profile(
     try:
         del manager
         gc.collect()
-        assert len(scope._pending_instance_forgets) == 1, (
-            "the GC callback must queue its removal while the lock is busy"
-        )
+        if hasattr(scope, "_pending_instance_forgets"):
+            assert len(scope._pending_instance_forgets) == 1, (
+                "the GC callback must queue its removal while the lock is busy"
+            )
     finally:
         scope._instance_owners_lock.release()
 
     # The next profile claims the instance. Without the drain this is refused:
-    # the stale entry still names the old profile.
+    # the stale entry still names the old profile. This refusal — not a missing
+    # attribute — is what a tree without the queued-removal queue fails on.
     next_manager = MemoryManager()
     beta = str(tmp_path / "beta")
     assert claim(provider, beta, manager=next_manager) is True, (
