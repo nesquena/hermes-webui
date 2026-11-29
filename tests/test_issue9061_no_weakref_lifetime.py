@@ -324,6 +324,23 @@ def _real_manager_class():
     return MemoryManager
 
 
+def _real_claim():
+    """The REAL ``agent.memory_manager.claim_instance``, or None when the Agent
+    has no such seam (an Agent older than 2026-10-17).
+
+    The guard wraps exactly this name in the ``agent.memory_manager`` module, so
+    returning the module attribute (not a stand-in) is what makes the real
+    manager lifecycle drive the guarded claim.
+    """
+    mm = sys.modules.get("agent.memory_manager")
+    if mm is None:
+        return None
+    claim = getattr(mm, "claim_instance", None)
+    if not callable(claim):
+        return None
+    return claim
+
+
 def _real_slots_provider_class():
     """A DUCK-TYPED provider that satisfies the Agent's provider contract AND has
     no weak reference support.
@@ -372,19 +389,23 @@ def test_a_real_manager_registers_initializes_and_releases_through_the_guard(
     if MemoryManager is None:
         pytest.skip("the Hermes Agent (agent.memory_manager) is not importable here")
 
-    mm = sys.modules.get("agent.memory_manager")
-    if mm is None or not callable(getattr(mm, "claim_instance", None)):
+    # The guard REPLACES the module attribute, so it has to be installed
+    # BEFORE the claim is read: reading it earlier hands back the unwrapped
+    # original and the test would stop proving that the manager lifecycle
+    # drives the guarded claim.
+    assert scope.install_shared_provider_instance_guard() is True
+
+    claim = _real_claim()
+    if claim is None:
         pytest.skip("this Hermes Agent has no memory_manager.claim_instance seam")
+    assert claim is not None  # narrowed for the type checker
+    assert getattr(claim, scope._GUARD_MARK, False) is True
 
     Provider = _real_slots_provider_class()
-
-    assert scope.install_shared_provider_instance_guard() is True
-    assert getattr(mm.claim_instance, scope._GUARD_MARK, False) is True
 
     provider = Provider()
     with pytest.raises(TypeError):
         weakref.ref(provider)  # the premise: no weak reference support
-
     manager = MemoryManager()
     home = str(tmp_path / "alpha")
     manager.add_provider(provider)
@@ -406,5 +427,70 @@ def test_a_real_manager_registers_initializes_and_releases_through_the_guard(
 
     next_manager = _Manager()
     beta = str(tmp_path / "beta")
-    assert mm.claim_instance(provider, beta, manager=next_manager) is True
+    assert claim(provider, beta, manager=next_manager) is True
+    assert scope._instance_owners[pid][1] == scope.profile_home_key(beta)
+
+
+def test_a_real_manager_queued_forget_is_drained_before_the_next_profile(
+    scope, monkeypatch, tmp_path
+):
+    """The maintainer's own reproduction, on the real manager lifecycle.
+
+    The manager dies while the table lock is busy, so its GC callback only
+    queues the removal. The next profile must still be able to claim the
+    instance: the queued removal has to be applied BEFORE the ownership is
+    read, otherwise the stale entry refuses a profile whose manager is gone.
+
+    The uncontended transfer is already covered above; this is the queued
+    variant, on the real ``add_provider`` → ``initialize_all`` path, with one
+    tracked provider. Kept below the pruning threshold so ``_prune_dead_owners``
+    cannot mask the queue.
+    """
+    MemoryManager = _real_manager_class()
+    if MemoryManager is None:
+        pytest.skip("the Hermes Agent (agent.memory_manager) is not importable here")
+
+    # The guard REPLACES the module attribute, so it has to be installed
+    # BEFORE the claim is read: reading it earlier hands back the unwrapped
+    # original and the test would stop proving that the manager lifecycle
+    # drives the guarded claim.
+    assert scope.install_shared_provider_instance_guard() is True
+
+    claim = _real_claim()
+    if claim is None:
+        pytest.skip("this Hermes Agent has no memory_manager.claim_instance seam")
+    assert claim is not None  # narrowed for the type checker
+    assert getattr(claim, scope._GUARD_MARK, False) is True
+
+    Provider = _real_slots_provider_class()
+
+    provider = Provider()
+    manager = MemoryManager()
+    home = str(tmp_path / "alpha")
+    manager.add_provider(provider)
+    manager.initialize_all("session-1", hermes_home=home)
+
+    pid = id(provider)
+    assert provider.bound_home == home
+    assert pid in scope._instance_owners
+
+    # The manager dies while this thread holds the table lock: the GC callback
+    # takes the busy path and only QUEUES the removal.
+    assert scope._instance_owners_lock.acquire(blocking=False) is True
+    try:
+        del manager
+        gc.collect()
+        assert len(scope._pending_instance_forgets) == 1, (
+            "the GC callback must queue its removal while the lock is busy"
+        )
+    finally:
+        scope._instance_owners_lock.release()
+
+    # The next profile claims the instance. Without the drain this is refused:
+    # the stale entry still names the old profile.
+    next_manager = MemoryManager()
+    beta = str(tmp_path / "beta")
+    assert claim(provider, beta, manager=next_manager) is True, (
+        "the queued removal was not drained before the ownership was read"
+    )
     assert scope._instance_owners[pid][1] == scope.profile_home_key(beta)
