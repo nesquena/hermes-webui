@@ -25821,6 +25821,20 @@ def _handle_session_run_journal_stream_for_session(handler, parsed, session_id):
 _handle_session_sse_stream_for_session = _handle_session_run_journal_stream_for_session
 
 
+def _terminal_dimension(body, field, default):
+    value = body.get(field)
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError(f"{field} must be an integer")
+    if value == "" or value == 0:
+        return default
+    try:
+        return int(value)
+    except (ValueError, OverflowError):
+        raise ValueError(f"{field} must be an integer") from None
+
+
 def _terminal_session_lookup(body_or_query):
     sid = str(body_or_query.get("session_id", "")).strip()
     if not sid:
@@ -25862,8 +25876,8 @@ def _handle_terminal_start(handler, body):
         term = start_terminal(
             sid,
             workspace,
-            rows=int(body.get("rows") or 24),
-            cols=int(body.get("cols") or 80),
+            rows=_terminal_dimension(body, "rows", 24),
+            cols=_terminal_dimension(body, "cols", 80),
             restart=bool(body.get("restart")),
         )
         return j(
@@ -25910,8 +25924,8 @@ def _handle_terminal_resize(handler, body):
         from api.terminal import resize_terminal
         resize_terminal(
             body["session_id"],
-            rows=int(body.get("rows") or 24),
-            cols=int(body.get("cols") or 80),
+            rows=_terminal_dimension(body, "rows", 24),
+            cols=_terminal_dimension(body, "cols", 80),
         )
         return j(handler, {"ok": True})
     except KeyError as e:
