@@ -259,12 +259,29 @@ def _observe_overlap(monkeypatch, tmp_path, *, alpha_exits_first: bool) -> dict:
     event only after it has left its scope, and the first worker is not
     released until the second one has actually left — so the case proves which
     worker exited first instead of assuming it.
+
+    The setup also snapshots the WHOLE process env before either worker enters.
+    #9244 asks for the "true baseline, nothing more and nothing less": the
+    single-key assertions below would miss a stray restore of a name no case
+    names, so the caller can compare the complete mapping afterwards.
     """
     _setup_server(monkeypatch, tmp_path)
-    _install_fake_secret_scope(monkeypatch, [])
+    calls: list = []
+    _install_fake_secret_scope(monkeypatch, calls)
 
     import os
     import threading
+
+    # An operator value no profile declares as a credential: the scrub must
+    # only remove names a profile config declares, so this value has to stay
+    # readable for the whole overlap. Set before the baseline so the complete
+    # restore check below also covers it.
+    monkeypatch.setenv("OPERATOR_TOKEN", OPERATOR_TOKEN)
+
+    # The complete process env before any scope claims a name. Restoring the
+    # "true baseline" means every key here keeps its value and no other key
+    # appears (or disappears).
+    baseline = dict(os.environ)
 
     observed: dict = {}
     alpha_entered = threading.Event()
@@ -343,6 +360,9 @@ def _observe_overlap(monkeypatch, tmp_path, *, alpha_exits_first: bool) -> dict:
     assert first_exited.wait(60), "the first worker never left its scope"
     observed["second_still_live"] = still_running
     observed["second_live_read"] = os.environ.get(f"{still_running.upper()}_CUSTOM_KEY")
+    # The operator value must survive even while only ONE worker remains live
+    # (it is not a declared credential name for any profile).
+    observed["operator_while_second_live"] = os.environ.get("OPERATOR_TOKEN")
 
     second.set()
     assert second_exited.wait(60), "the second worker never left its scope"
@@ -354,9 +374,15 @@ def _observe_overlap(monkeypatch, tmp_path, *, alpha_exits_first: bool) -> dict:
     assert "alpha_error" not in observed, observed.get("alpha_error")
     assert "beta_error" not in observed, observed.get("beta_error")
     observed["final"] = os.environ.get("ALPHA_CUSTOM_KEY")
+    observed["baseline_env"] = baseline
+    observed["final_env"] = dict(os.environ)
     observed["alpha_exited"] = alpha_exited.is_set()
     observed["beta_exited"] = beta_exited.is_set()
     observed["exit_order"] = list(exit_log)
+    # Each scope installed its own secret mapping (context-local). Record the
+    # mappings so the isolation assertions can prove the overlap never made one
+    # profile's declared key visible inside the other worker's scope.
+    observed["secret_scope_calls"] = list(calls)
     return observed
 
 
@@ -383,6 +409,100 @@ def test_overlapping_workers_restore_the_true_baseline(
     assert observed["final"] is None, (
         "a finished worker's credential survived both scopes (exit order: "
         f"{'alpha-first' if alpha_exits_first else 'beta-first'}): {observed['final']!r}"
+    )
+
+
+@pytest.mark.parametrize("alpha_exits_first", [True, False], ids=["alpha-first", "beta-first"])
+def test_overlapping_workers_restore_the_complete_baseline(
+    monkeypatch, tmp_path, alpha_exits_first
+):
+    """The WHOLE process env comes back — nothing more and nothing less.
+
+    #9244's wording is "restore the true baseline in both exit orders". The
+    single-key assertions above only prove that one named credential is gone;
+    they cannot see a stray restore of a name no case mentions, or a key the
+    workers put back with the wrong value. This case compares the complete
+    mapping captured before either worker entered with the mapping after both
+    have left, so a name that is missing, extra or changed is reported by name.
+    """
+    observed = _observe_overlap(monkeypatch, tmp_path, alpha_exits_first=alpha_exits_first)
+    baseline = observed["baseline_env"]
+    final = observed["final_env"]
+    order = "alpha-first" if alpha_exits_first else "beta-first"
+
+    missing = sorted(set(baseline) - set(final))
+    extra = sorted(set(final) - set(baseline))
+    changed = {
+        name: (baseline[name], final[name])
+        for name in sorted(set(baseline) & set(final))
+        if baseline[name] != final[name]
+    }
+
+    assert not missing, (
+        f"[{order}] the completed overlap dropped process-env keys it found: {missing}"
+    )
+    assert not extra, (
+        f"[{order}] the completed overlap left process-env keys that were not "
+        f"there before: {extra}"
+    )
+    assert not changed, (
+        f"[{order}] the completed overlap restored wrong values: {changed}"
+    )
+
+
+@pytest.mark.parametrize("alpha_exits_first", [True, False], ids=["alpha-first", "beta-first"])
+def test_overlapping_workers_keep_undeclared_operator_values_readable(
+    monkeypatch, tmp_path, alpha_exits_first
+):
+    """A value no profile declares is not a credential and survives the overlap.
+
+    The scrub is fail-closed over *declared* credential names only. Adding a
+    foreign profile's key to the scrub set must not turn an operator value
+    (``OPERATOR_TOKEN``, which no ``config.yaml`` here declares) into collateral
+    damage while one worker is still live.
+    """
+    observed = _observe_overlap(monkeypatch, tmp_path, alpha_exits_first=alpha_exits_first)
+    assert observed["operator_while_second_live"] == OPERATOR_TOKEN, (
+        "an undeclared operator value was scrubbed while one worker was still "
+        f"live: {observed['operator_while_second_live']!r}"
+    )
+
+
+@pytest.mark.parametrize("alpha_exits_first", [True, False], ids=["alpha-first", "beta-first"])
+def test_overlapping_workers_keep_the_secret_scopes_isolated(
+    monkeypatch, tmp_path, alpha_exits_first
+):
+    """The context-local secret scope stays per-profile even under overlap.
+
+    ``agent.secret_scope`` is a contextvar mapping installed per worker; the
+    whole isolation guarantee for credential RESOLUTION lives there, not in the
+    shared ``os.environ`` (which is process-wide and deliberately readable by
+    every live worker, per the documented compatibility contract). This case
+    proves the overlap did not leak one profile's declared key into the other
+    worker's installed mapping: alpha's scope holds alpha's values only, and
+    beta's scope holds beta's values only.
+    """
+    observed = _observe_overlap(monkeypatch, tmp_path, alpha_exits_first=alpha_exits_first)
+    scopes = {
+        profile: mapping
+        for (mapping, _stamp) in observed["secret_scope_calls"]
+        if isinstance(mapping, dict)
+        for profile in (str(Path(mapping.get("HERMES_HOME", "")).name),)
+        if profile in (ALPHA, BETA)
+    }
+    assert set(scopes) == {ALPHA, BETA}, (
+        "the overlap did not install one secret scope per worker: "
+        f"{list(scopes)}"
+    )
+    assert scopes[ALPHA].get("ALPHA_CUSTOM_KEY") == SECRET_A
+    assert "BETA_CUSTOM_KEY" not in scopes[ALPHA], (
+        "alpha's secret scope resolved beta's declared credential: "
+        f"{scopes[ALPHA]}"
+    )
+    assert scopes[BETA].get("BETA_CUSTOM_KEY") == SECRET_B
+    assert "ALPHA_CUSTOM_KEY" not in scopes[BETA], (
+        "beta's secret scope resolved alpha's declared credential: "
+        f"{scopes[BETA]}"
     )
 
 
