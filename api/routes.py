@@ -24890,6 +24890,32 @@ def _handle_escape_file_read(handler, parsed):
         return bad(handler, _sanitize_error(exc), 404)
 
 
+# Inline previews are framed by workspace.js, so the preview response cannot
+# fall back to _security_headers() (which sends X-Frame-Options: DENY) — it
+# needs a non-empty CSP that leaves the document frameable.
+PREVIEW_FRAME_CSP = "frame-ancestors 'self'"
+# Sandboxed previews carry no allow-same-origin, so the document gets an opaque
+# origin and cannot read WebUI cookies/storage or postMessage the parent.
+HTML_PREVIEW_CSP = "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox"
+
+
+def _inline_preview_csp(mime: str, inline_preview: bool, disposition: str, force_download: bool) -> str | None:
+    """CSP for a workspace/escape preview response, None for a plain file.
+
+    PDFs deliberately do not get the sandbox directive. CSP sandbox sets
+    SandboxFlag::Plugins, and WebKit then refuses to instantiate the PDF plugin
+    inside the preview iframe (SubframeLoader::pluginIsLoadable), which renders
+    the preview blank; Chromium is unaffected because its PDF viewer is a
+    MimeHandlerView, not a plugin. A framing-only policy keeps the iframe
+    frameable without sandboxing content the plugin never loads.
+    """
+    if not (inline_preview and not force_download and disposition == "inline"):
+        return None
+    if mime == "application/pdf":
+        return PREVIEW_FRAME_CSP
+    return HTML_PREVIEW_CSP
+
+
 def _handle_escape_file_raw(handler, parsed):
     qs = parse_qs(parsed.query)
     sid = qs.get("session_id", [""])[0]
@@ -24920,11 +24946,11 @@ def _handle_escape_file_raw(handler, parsed):
     dangerous_types = {"text/html", "application/xhtml+xml", "image/svg+xml"}
     html_inline_ok = inline_preview and mime == "text/html"
     disposition = "attachment" if force_download or (mime in dangerous_types and not html_inline_ok) else "inline"
-    sandbox_csp = "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox"
-    # Content-Security-Policy sandboxing is carried through the csp=sandbox_csp handoff below.
-    csp = sandbox_csp if (inline_preview and not force_download and disposition == "inline") else None
+    # CSP is carried through the csp handoff below; PDFs get a framing-only
+    # policy instead of the sandbox directive (see _inline_preview_csp).
+    csp = _inline_preview_csp(mime, inline_preview, disposition, force_download)
     if html_inline_ok:
-        return _serve_inline_html_preview(handler, target, "no-store", csp=sandbox_csp, anchor_root=anchor_root)
+        return _serve_inline_html_preview(handler, target, "no-store", csp=HTML_PREVIEW_CSP, anchor_root=anchor_root)
     return _serve_file_bytes(handler, target, mime, disposition, "no-store", csp=csp, anchor_root=anchor_root)
 
 
@@ -27940,11 +27966,10 @@ def _handle_file_raw(handler, parsed):
     # CSP sandbox directive applies the same isolation server-side: without
     # allow-same-origin, the document is treated as a unique opaque origin and
     # cannot read WebUI cookies, localStorage, or postMessage to the parent.
-    sandbox_csp = "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox"
-    csp = sandbox_csp if (inline_preview and not force_download and disposition == "inline") else None
+    csp = _inline_preview_csp(mime, inline_preview, disposition, force_download)
     # _serve_file_bytes sends Content-Security-Policy when csp is set.
     if html_inline_ok:
-        return _serve_inline_html_preview(handler, target, "no-store", csp=sandbox_csp, anchor_root=anchor_root)
+        return _serve_inline_html_preview(handler, target, "no-store", csp=HTML_PREVIEW_CSP, anchor_root=anchor_root)
     return _serve_file_bytes(handler, target, mime, disposition, "no-store", csp=csp, anchor_root=anchor_root)
 
 
