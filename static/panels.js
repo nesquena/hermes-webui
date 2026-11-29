@@ -13820,6 +13820,7 @@ function _onAuxProviderChange(taskKey,providers){
  if(!provSel||!modelSel) return;
  const provider=provSel.value;
  _buildAuxModelOptions(modelSel,provider===AUX_SESSION_MODEL?'auto':provider,providers,'');
+ modelSel.disabled=provider===AUX_SESSION_MODEL;
  const advancedBtn=$('aux-advanced-'+taskKey);
  if(advancedBtn) advancedBtn.disabled=provider===AUX_SESSION_MODEL&&!_auxOriginalConfig?.[taskKey]?.uses_session_model;
  _markAuxDirty();
@@ -13908,6 +13909,7 @@ function _mainModelSupportsServiceTier(cfg){
 function _openAuxAdvancedOptions(taskCfg,cfg){
  const isMain=taskCfg==='__main__';
  const taskKey=isMain?'__main__':(taskCfg&&typeof taskCfg==='object'&&typeof taskCfg.task==='string'?taskCfg.task:typeof taskCfg==='string'?taskCfg:'');
+ const useSessionModel=!isMain&&$('aux-prov-'+taskKey)?.value===AUX_SESSION_MODEL;
  const slot=isMain?{task:taskKey,label:(t('settings_label_model')||'Default model')}:_auxTaskLabelFromMeta(taskKey,taskCfg);
  const overlay=_ensureAuxAdvancedModal();
  overlay.dataset.task=taskKey;
@@ -13933,6 +13935,9 @@ function _openAuxAdvancedOptions(taskCfg,cfg){
     `<label style="display:grid;gap:4px;font-size:12px;color:var(--text)"><span style="font-weight:600">${esc(t('settings_aux_advanced_extra_body')||'Extra body JSON')}</span><textarea id="auxAdvancedExtraBody" rows="6" style="width:100%;box-sizing:border-box;padding:7px 8px;background:var(--code-bg);color:var(--text);border:1px solid var(--border2);border-radius:6px;font-size:12px;font-family:var(--font-mono)">${esc(extraBody)}</textarea><span style="font-size:10px;color:var(--muted);line-height:1.35">${esc(t('settings_aux_advanced_extra_body_desc')||'Optional JSON object merged into the model request body.')}</span></label>`+
    _auxAdvancedInputHtml('auxAdvancedApiKey',t('settings_aux_advanced_api_key')||'API key override','',apiKeyHint,'text','autocomplete="one-time-code" inputmode="text" readonly onfocus="this.removeAttribute(&quot;readonly&quot;)"',';-webkit-text-security:disc')+
    `<label style="display:${cfg&&cfg.api_key_set?'flex':'none'};align-items:center;gap:8px;font-size:12px;color:var(--text)"><input id="auxAdvancedApiKeyClear" type="checkbox" style="width:15px;height:15px;accent-color:var(--accent)"><span>${esc(t('settings_aux_advanced_api_key_clear')||'Clear existing API key override')}</span></label>`;
+  if(useSessionModel){
+   for(const id of ['auxAdvancedBaseUrl','auxAdvancedExtraBody','auxAdvancedApiKey','auxAdvancedApiKeyClear']) $(id).disabled=true;
+  }
  }
  const save=$('auxAdvancedSave');
  if(save){
@@ -13961,7 +13966,9 @@ function _openAuxAdvancedOptions(taskCfg,cfg){
     advanced.max_concurrency=$('auxAdvancedMaxConcurrency')?.value||'';
    }
    try{
-    await api('/api/model/set',{method:'POST',body:JSON.stringify({scope:isMain?'main':'auxiliary',task:isMain?'':taskKey,provider,model,advanced})});
+    const assignment={scope:isMain?'main':'auxiliary',task:isMain?'':taskKey,provider,model,advanced};
+    if(!isMain&&provSel) assignment.use_session_model=useSessionModel;
+    await api('/api/model/set',{method:'POST',body:JSON.stringify(assignment)});
     if(typeof showToast==='function') showToast(isMain?(t('settings_main_advanced_saved')||'Main model options saved'):(t('settings_aux_advanced_saved')||'Auxiliary options saved'));
     overlay.style.display='none';
     _loadAuxiliaryModels();
@@ -14091,13 +14098,12 @@ async function _loadAuxiliaryModels(){
    provSel.id='aux-prov-'+task.task;
    provSel.style.cssText=_auxSelectStyle();
    _buildAuxProviderOptions(provSel,_auxProviders,cfg.provider);
-   if(task.task==='compression'){
+   if(auxData?.supports_session_model||cfg.uses_session_model){
     const sessionOpt=document.createElement('option');
     sessionOpt.value=AUX_SESSION_MODEL;
     sessionOpt.textContent=t('settings_aux_use_session_model');
-    provSel.prepend(sessionOpt);
+    provSel.appendChild(sessionOpt);
     if(cfg.uses_session_model) provSel.value=AUX_SESSION_MODEL;
-    if(cfg.uses_session_model||cfg.provider!=='auto') provSel.querySelector('option[value="auto"]').remove();
    }
    provSel.addEventListener('change',()=>_onAuxProviderChange(task.task,_auxProviders));
    row.appendChild(provSel);
@@ -14107,6 +14113,7 @@ async function _loadAuxiliaryModels(){
    modelSel.id='aux-model-'+task.task;
    modelSel.style.cssText=_auxSelectStyle();
    const canonicalModel=_buildAuxModelOptions(modelSel,cfg.provider,_auxProviders,cfg.model);
+   modelSel.disabled=cfg.uses_session_model;
    if(canonicalModel!==cfg.model) needsCanonicalSave=true;
    modelSel.addEventListener('change',()=>_onAuxModelChange(task.task));
    row.appendChild(modelSel);
@@ -14167,10 +14174,9 @@ async function _applyAuxModels(){
   const model=(modelSel&&modelSel.value!=='__custom__')?(modelSel.value||''):'';
   const orig=_auxOriginalConfig?.[task.task]||{provider:'auto',model:''};
   // Only save if changed
-  if((useSessionModel&&!orig.uses_session_model)||provider!==orig.provider||model!==orig.model){
+  if(useSessionModel!==!!orig.uses_session_model||provider!==orig.provider||model!==orig.model){
    try{
-    const assignment={scope:'auxiliary',task:task.task,provider,model};
-    if(useSessionModel) assignment.use_session_model=true;
+    const assignment={scope:'auxiliary',task:task.task,provider,model,use_session_model:useSessionModel};
     await api('/api/model/set',{method:'POST',body:JSON.stringify(assignment)});
     saved++;
    }catch(e){
