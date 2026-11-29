@@ -1,7 +1,6 @@
 """#9446: a live Kanban update must not blank the board or reset its scroll."""
 
 import json
-import re
 import subprocess
 from pathlib import Path
 
