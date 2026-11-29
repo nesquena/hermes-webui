@@ -18997,10 +18997,45 @@ function _transparentLiveRowAttributePairs(node){
 function _transparentLiveRowInteractiveState(row){
   const card = row&&row.querySelector ? row.querySelector('.tool-card,.thinking-card') : null;
   const detail = row&&row.querySelector ? row.querySelector('.tool-card-detail') : null;
+  let focusKey='';
+  try{
+    const active=(typeof document!=='undefined'&&document.activeElement)?document.activeElement:null;
+    const activeRow=active&&active.closest?active.closest('.transparent-event-row'):null;
+    if(active&&(active===row||activeRow===row)){
+      const detailTab=active.closest?active.closest('.transparent-detail-mode'):null;
+      const copyButton=active.closest?active.closest('.transparent-event-copy,.thinking-copy-btn'):null;
+      const moreButton=active.closest?active.closest('.tool-card-more'):null;
+      const header=active.closest?active.closest('.tool-card-header,.thinking-card-header'):null;
+      if(detailTab) focusKey='detail:'+String(detailTab.getAttribute('data-mode')||'');
+      else if(copyButton) focusKey='copy';
+      else if(moreButton) focusKey='more';
+      else if(header) focusKey='header';
+    }
+  }catch(_){ /* focus preservation is best-effort */ }
   return {
     expanded: !!((card&&card.classList&&card.classList.contains('open')) || (row&&row.getAttribute&&row.getAttribute('data-expanded')==='1')),
     detailMode: detail&&detail.getAttribute ? String(detail.getAttribute('data-transparent-detail-mode') || '') : '',
+    focusKey,
   };
+}
+
+function _restoreTransparentLiveRowFocus(row, focusKey){
+  if(!row||!focusKey||!row.querySelector) return;
+  let target=null;
+  if(focusKey==='header'){
+    target=row.querySelector('.tool-card-header,.thinking-card-header');
+  }else if(focusKey==='copy'){
+    target=row.querySelector('.transparent-event-copy,.thinking-copy-btn');
+  }else if(focusKey==='more'){
+    target=row.querySelector('.tool-card-more');
+  }else if(focusKey.indexOf('detail:')===0){
+    const mode=focusKey.slice('detail:'.length);
+    const escaped=(typeof CSS!=='undefined'&&CSS.escape)?CSS.escape(mode):mode.replace(/\\/g,'\\\\').replace(/"/g,'\\"');
+    target=row.querySelector(`.transparent-detail-mode[data-mode="${escaped}"]`);
+  }
+  if(target&&typeof target.focus==='function'){
+    try{ target.focus({preventScroll:true}); }catch(_){ try{ target.focus(); }catch(__){} }
+  }
 }
 
 function _rehydrateTransparentLiveRow(existing, node, preservedState){
@@ -19026,6 +19061,7 @@ function _rehydrateTransparentLiveRow(existing, node, preservedState){
       if(el.classList && typeof el.classList.toggle === 'function') el.classList.toggle('active', mode===preservedState.detailMode);
     });
   }
+  if(preservedState&&preservedState.focusKey) _restoreTransparentLiveRowFocus(existing,preservedState.focusKey);
 }
 
 function _refreshTransparentThinkingLiveRow(existing, node){
@@ -25262,26 +25298,13 @@ function appendLiveToolCard(tc){
           burstId,
         });
         replacement.dataset.liveTid=tid;
-        // Preserve the user's expand state + detail tab across tool completion:
-        // the running row is rebuilt fresh on toolComplete, which would otherwise
-        // snap an expanded row shut and reset its Full/Output tab. The detail-mode
-        // is preserved regardless of open state (a user who picked Output then
-        // collapsed should still get Output on re-open). (Trifecta O-Bug2 + r2.)
-        try{
-          const _oldCard=existing.querySelector('.tool-card,.thinking-card');
-          const _newCard=replacement.querySelector('.tool-card,.thinking-card');
-          const _oldDetail=existing.querySelector('.tool-card-detail');
-          const _newDetail=replacement.querySelector('.tool-card-detail');
-          const _mode=_oldDetail&&_oldDetail.getAttribute('data-transparent-detail-mode');
-          if(_newDetail&&_mode){
-            const _tab=_newDetail.querySelector(`.transparent-detail-mode[data-mode="${_mode}"]`);
-            if(_tab) _setTransparentDetailMode(_tab,_mode);
-          }
-          if(_oldCard&&_newCard&&_oldCard.classList.contains('open')){
-            _setTransparentCardOpen(_newCard,true);
-          }
-        }catch(_){ /* non-fatal: completion still renders, just collapsed */ }
-        existing.replaceWith(replacement);
+        // #8506: completion must reconcile the existing row in place rather
+        // than remove/reinsert it. `_refreshTransparentLiveRow` copies the
+        // completed card content/attributes while preserving the row node,
+        // expansion/detail-tab state, and keyboard focus on equivalent
+        // controls; keeping the node stable also avoids the visual focus-ring
+        // flicker caused by a wholesale `replaceWith`.
+        _refreshTransparentLiveRow(existing,replacement,{preserveEventAt:replacementTs});
         _syncTransparentEventControls(turn);
         _moveLiveRunStatusToTurnEnd();
         if(typeof scrollIfPinned==='function') scrollIfPinned();
