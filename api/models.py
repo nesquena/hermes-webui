@@ -15448,6 +15448,140 @@ def _has_visible_duplicate(visible_key: tuple, visible_keys: set[tuple]) -> bool
     return _matching_visible_duplicate(visible_key, visible_keys) is not None
 
 
+def _visible_duplicate_replay_proof(
+    existing_message: dict | None,
+    incoming_message: dict | None,
+    existing_content: str,
+    incoming_content: str,
+) -> bool:
+    """Return whether a visible match is provably the SAME transcript row.
+
+    Textual similarity alone cannot tell a replayed row from a new row whose
+    text merely relates to an older one.  ``'yes, push it to the release
+    branch'`` contains ``'yes'``, and the Agent's durable image payload wraps
+    the visible text with a protocol suffix — both look like containment, yet
+    only the second is the same logical row.
+
+    A match is therefore only accepted as a replay when it carries a
+    non-textual proof:
+
+    * both sides carry a durable state.db row identity and they agree — equal
+      ids are the same row, different ids are different rows no matter how
+      their texts relate;
+    * the two rows are clock-compatible — the same logical row carries one
+      second-level clock in both stores (the stores may disagree on the
+      sub-second part), while a genuinely newer row lands in a later second.
+      A row without a clock carries no counter-evidence, so it stays
+      compatible;
+    * the two texts are one protocol artefact seen in two projections — the
+      compaction handoff card, the native-image payload, or the model-facing
+      ``[Workspace::v1: …]`` prompt wrapper.
+
+    Equal text alone is NOT a proof: a repeated turn (``'continue'`` twice, a
+    repeated empty tool result, a repeated ``'Done.'``) is a DIFFERENT row
+    that merely reads the same, and absorbing it silently drops a real turn
+    from the model history (#9368).
+    """
+    existing_row_id, existing_row_id_valid = _state_db_row_identity_details(
+        existing_message
+    )
+    incoming_row_id, incoming_row_id_valid = _state_db_row_identity_details(
+        incoming_message
+    )
+    if (
+        existing_row_id_valid
+        and incoming_row_id_valid
+        and existing_row_id is not None
+        and incoming_row_id is not None
+    ):
+        # Durable row identity is authoritative: equal ids are the same row,
+        # different ids are different rows no matter how their texts relate.
+        return existing_row_id == incoming_row_id
+
+    if existing_message is not None and incoming_message is not None:
+        existing_tool_call_id = str(existing_message.get("tool_call_id") or "")
+        incoming_tool_call_id = str(incoming_message.get("tool_call_id") or "")
+        if existing_tool_call_id and incoming_tool_call_id:
+            # Two results of two different tool calls are two rows even when
+            # their texts read the same — a tool result can be dropped while
+            # its tool call is kept (#9368).
+            if existing_tool_call_id != incoming_tool_call_id:
+                return False
+
+        if _visible_duplicate_protocol_replay(existing_content, incoming_content):
+            # A protocol projection carries a text the other store never had,
+            # so its clock legitimately differs.  The wrapper marker is the
+            # proof, and it outranks the clock comparison below.
+            return True
+
+        existing_clock = _normalized_message_timestamp_for_key(
+            existing_message.get("timestamp")
+        )
+        incoming_clock = _normalized_message_timestamp_for_key(
+            incoming_message.get("timestamp")
+        )
+        if existing_clock and incoming_clock:
+            # One logical row carries one second-level clock in both stores;
+            # the two stores may disagree on the sub-second part.  A genuinely
+            # newer row lands in a later second.
+            if existing_clock != incoming_clock:
+                return False
+            return True
+
+    return False
+
+
+def _visible_duplicate_protocol_replay(existing_content: str, incoming_content: str) -> bool:
+    """Return whether the two texts are one row behind a protocol wrapper.
+
+    Three projections store a different text than the WebUI copy for one and
+    the same logical row:
+
+    * the compaction handoff card — state.db keeps the model-facing
+      instruction, the sidecar owns the visible card;
+    * the native-image payload — state.db keeps the visible text plus the
+      ``[screenshot]`` placeholder and the Agent's queued notes;
+    * the model-facing ``[Workspace::v1: …]`` prompt wrapper — state.db keeps
+      the wrapper, the sidecar owns the bare prompt.
+
+    Each has a protocol marker that tells it apart from an ordinary
+    containment relation between two different rows.  The wrapper sits at the
+    start of the model-facing text for the prompt wrapper and at its end for
+    the other two.
+    """
+    if not existing_content or not incoming_content:
+        return False
+    shorter, longer = sorted((existing_content, incoming_content), key=len)
+    if not shorter.strip() or shorter.strip() == longer.strip():
+        return False
+
+    # The wrapper may prefix the model-facing text (the prompt wrapper) or
+    # suffix it (the native-image notes, the compaction card's tail).
+    for remainder in (longer[len(shorter):], longer[:len(longer) - len(shorter)]):
+        remainder = remainder.strip()
+        if not remainder:
+            continue
+
+        # The compaction handoff card is a synthetic artefact, so its own
+        # marker identifies it.
+        if is_context_compression_marker({"role": "user", "content": longer}):
+            return True
+
+        # The native-image payload keeps the screenshot placeholder.
+        if "[screenshot]" in remainder:
+            return True
+
+        # The model-facing prompt wrapper: the state.db copy carries the
+        # workspace prefix that the sidecar does not.
+        from api.streaming import _strip_workspace_prefix
+
+        stripped = _strip_workspace_prefix(longer, include_legacy=True)
+        if stripped.strip() == shorter.strip():
+            return True
+
+    return False
+
+
 def _sidecar_has_terminal_partial_error(sidecar_messages: list, *, live_only: bool = False) -> bool:
     """Return True when WebUI already owns an interrupted live partial turn.
 
@@ -17047,11 +17181,25 @@ def _merge_session_messages_append_only_impl(
         replay_target = None
         if not post_cancel_state and state_replay_idx < len(sidecar_visible_sequence):
             expected_visible_key = sidecar_visible_sequence[state_replay_idx]
-            if visible_key == expected_visible_key or _has_visible_duplicate(
-                visible_key, {expected_visible_key}
-            ):
+            expected_message = sidecar_visible_messages[state_replay_idx]
+            if visible_key == expected_visible_key:
                 replays_sidecar_prefix = True
-                replay_target = sidecar_visible_messages[state_replay_idx]
+            elif _has_visible_duplicate(visible_key, {expected_visible_key}):
+                # A fuzzy alignment against the sidecar's expected next row is
+                # only a replay when it is PROVEN to be the same row (#9368).
+                # Without this proof the walk re-syncs on a merely-related
+                # text: a newer row whose text contains (or is contained in) an
+                # older row's text would be consumed as a replay and lost from
+                # the model history.
+                if _visible_duplicate_replay_proof(
+                    expected_message,
+                    msg,
+                    str(expected_message.get("content") or ""),
+                    str(msg.get("content") or ""),
+                ):
+                    replays_sidecar_prefix = True
+            if replays_sidecar_prefix:
+                replay_target = expected_message
                 state_replay_idx += 1
         if replays_sidecar_prefix:
             _merge_session_display_metadata(replay_target, msg)
@@ -17132,6 +17280,31 @@ def _merge_session_messages_append_only_impl(
             sidecar_visible_keys,
             sidecar_visible_lookup,
         )
+        if matched_visible_key is not None and not post_cancel_state:
+            matched_visible_message = merged_by_visible_key.get(matched_visible_key)
+            # The RAW texts decide whether this is one row seen twice or two
+            # rows that read the same.  The key folds the model-facing
+            # ``[Workspace::v1: …]`` wrapper into the identity, so the key's
+            # text is the same for both rows even when the raw texts differ.
+            existing_raw_content = ""
+            if matched_visible_message is not None:
+                existing_raw_content = str(
+                    matched_visible_message.get("content") or ""
+                )
+            incoming_raw_content = str(msg.get("content") or "")
+            # A visible match is only a replay when it is PROVEN to be the same
+            # row (#9368).  Bare text equality or containment is not a proof: a
+            # newer row that merely reads like an older one is a DIFFERENT row
+            # and must reach the model history.  Without this guard the row is
+            # silently dropped here and the loss is persisted into
+            # context_messages.
+            if not _visible_duplicate_replay_proof(
+                matched_visible_message,
+                msg,
+                existing_raw_content,
+                incoming_raw_content,
+            ):
+                matched_visible_key = None
         if matched_visible_key is not None and not post_cancel_state:
             skipped_count = skipped_state_visible_counts.get(matched_visible_key, 0)
             sidecar_count = sidecar_visible_counts.get(matched_visible_key, 0)
