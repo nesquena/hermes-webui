@@ -10672,6 +10672,10 @@ async function loadSettingsPanel(){
         _schedulePreferencesAutosave();
       },{once:false});
     }
+    const terminalAutoExpandCb=$('settingsTerminalAutoExpand');
+    if(terminalAutoExpandCb){terminalAutoExpandCb.checked=!!settings.terminal_auto_expand_on_output;window._terminalAutoExpandOnOutput=terminalAutoExpandCb.checked;terminalAutoExpandCb.addEventListener('change',_schedulePreferencesAutosave,{once:false});}
+    const screenReaderModeCb=$('settingsScreenReaderMode');
+    if(screenReaderModeCb){screenReaderModeCb.checked=!!settings.screen_reader_mode;setScreenReaderMode(screenReaderModeCb.checked);screenReaderModeCb.addEventListener('change',_schedulePreferencesAutosave,{once:false});}
     const contextUsageBarCb=$('settingsContextUsageBar');
     if(contextUsageBarCb){
       contextUsageBarCb.checked=!!settings.show_context_usage_bar;
@@ -10683,10 +10687,6 @@ async function loadSettingsPanel(){
         _scheduleAppearanceAutosave();
       },{once:false});
     }
-    const terminalAutoExpandCb=$('settingsTerminalAutoExpand');
-    if(terminalAutoExpandCb){terminalAutoExpandCb.checked=!!settings.terminal_auto_expand_on_output;window._terminalAutoExpandOnOutput=terminalAutoExpandCb.checked;terminalAutoExpandCb.addEventListener('change',_schedulePreferencesAutosave,{once:false});}
-    const screenReaderModeCb=$('settingsScreenReaderMode');
-    if(screenReaderModeCb){screenReaderModeCb.checked=!!settings.screen_reader_mode;setScreenReaderMode(screenReaderModeCb.checked);screenReaderModeCb.addEventListener('change',_schedulePreferencesAutosave,{once:false});}
     const workspaceTodosTabCb=$('settingsWorkspaceTodosTab');
     if(workspaceTodosTabCb){
       workspaceTodosTabCb.checked=!!settings.workspace_todos_tab;
