@@ -7254,7 +7254,7 @@ def _generate_llm_session_title_via_aux(user_text: str, assistant_text: str, age
         model = ''
         base_url = ''
     runtime_kwargs = {}
-    if _get_aux_title_config().get('use_session_model') is True:
+    if (agent is not None or session is not None) and _get_aux_title_config().get('use_session_model') is True:
         live_runtime = getattr(agent, '_current_main_runtime', None)
         if callable(live_runtime):
             runtime_kwargs['main_runtime'] = live_runtime()
