@@ -21,7 +21,6 @@ after chat/start returns, in the test thread.
 import io
 import json
 import sys
-import threading
 import types
 import urllib.parse
 from collections import OrderedDict
