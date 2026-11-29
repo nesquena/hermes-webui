@@ -13685,6 +13685,7 @@ async function checkUpdatesNow(channelOverride){
 let _auxProviders=[];       // cached provider list from /api/models
 let _auxTasks=[];           // sanitized auxiliary task configs from /api/model/auxiliary
 let _auxOriginalConfig=null; // snapshot of initial config for dirty detection
+const AUX_SESSION_MODEL='__session_model__';
 let _mainAdvancedConfig=null; // current advanced config for the default chat model
 
 function _auxSelectStyle(){
@@ -13727,6 +13728,7 @@ function _normalizeAuxiliaryTasks(rawTasks){
       max_concurrency:rawTask.max_concurrency,
       extra_body:rawTask.extra_body&&typeof rawTask.extra_body==='object'?rawTask.extra_body:{},
       api_key_set:!!rawTask.api_key_set,
+      uses_session_model:rawTask.uses_session_model===true,
       label:meta.label,
       description:meta.description,
     };
@@ -13817,7 +13819,9 @@ function _onAuxProviderChange(taskKey,providers){
  const modelSel=$('aux-model-'+taskKey);
  if(!provSel||!modelSel) return;
  const provider=provSel.value;
- _buildAuxModelOptions(modelSel,provider,providers,'');
+ _buildAuxModelOptions(modelSel,provider===AUX_SESSION_MODEL?'auto':provider,providers,'');
+ const advancedBtn=$('aux-advanced-'+taskKey);
+ if(advancedBtn) advancedBtn.disabled=provider===AUX_SESSION_MODEL&&!_auxOriginalConfig?.[taskKey]?.uses_session_model;
  _markAuxDirty();
 }
 
@@ -13940,7 +13944,7 @@ function _openAuxAdvancedOptions(taskCfg,cfg){
     if(!extra||Array.isArray(extra)||typeof extra!=='object'){if(typeof showToast==='function') showToast(t('settings_aux_advanced_extra_body_object_required')||'Extra body must be a JSON object');return;}
    }
    const provSel=isMain?null:$('aux-prov-'+taskKey),modelSel=isMain?$('settingsModel'):$('aux-model-'+taskKey);
-   const provider=isMain?((cfg&&cfg.provider)||''):(provSel?provSel.value:((cfg&&cfg.provider)||'auto'));
+   const provider=isMain?((cfg&&cfg.provider)||''):(provSel&&provSel.value!==AUX_SESSION_MODEL?provSel.value:((cfg&&cfg.provider)||'auto'));
    const model=modelSel&&modelSel.value!=='__custom__'?(modelSel.value||''):((cfg&&cfg.model)||'');
    const advanced={
     base_url:$('auxAdvancedBaseUrl')?.value||'',
@@ -14087,6 +14091,14 @@ async function _loadAuxiliaryModels(){
    provSel.id='aux-prov-'+task.task;
    provSel.style.cssText=_auxSelectStyle();
    _buildAuxProviderOptions(provSel,_auxProviders,cfg.provider);
+   if(task.task==='compression'){
+    const sessionOpt=document.createElement('option');
+    sessionOpt.value=AUX_SESSION_MODEL;
+    sessionOpt.textContent=t('settings_aux_use_session_model');
+    provSel.prepend(sessionOpt);
+    if(cfg.uses_session_model) provSel.value=AUX_SESSION_MODEL;
+    if(cfg.uses_session_model||cfg.provider!=='auto') provSel.querySelector('option[value="auto"]').remove();
+   }
    provSel.addEventListener('change',()=>_onAuxProviderChange(task.task,_auxProviders));
    row.appendChild(provSel);
 
@@ -14100,6 +14112,7 @@ async function _loadAuxiliaryModels(){
    row.appendChild(modelSel);
 
    const advancedBtn=document.createElement('button');
+   advancedBtn.id='aux-advanced-'+task.task;
    advancedBtn.type='button';
    advancedBtn.className='aux-advanced-btn model-advanced-btn';
    const advTitle=t('settings_aux_advanced_button_title')||'Advanced options';
@@ -14149,13 +14162,16 @@ async function _applyAuxModels(){
   const provSel=$('aux-prov-'+task.task);
   const modelSel=$('aux-model-'+task.task);
   if(!provSel) continue;
-  const provider=provSel.value;
+  const useSessionModel=provSel.value===AUX_SESSION_MODEL;
+  const provider=useSessionModel?'auto':provSel.value;
   const model=(modelSel&&modelSel.value!=='__custom__')?(modelSel.value||''):'';
   const orig=_auxOriginalConfig?.[task.task]||{provider:'auto',model:''};
   // Only save if changed
-  if(provider!==orig.provider||model!==orig.model){
+  if((useSessionModel&&!orig.uses_session_model)||provider!==orig.provider||model!==orig.model){
    try{
-    await api('/api/model/set',{method:'POST',body:JSON.stringify({scope:'auxiliary',task:task.task,provider,model})});
+    const assignment={scope:'auxiliary',task:task.task,provider,model};
+    if(useSessionModel) assignment.use_session_model=true;
+    await api('/api/model/set',{method:'POST',body:JSON.stringify(assignment)});
     saved++;
    }catch(e){
     console.warn('[settings] failed to save aux task',task.task,e);

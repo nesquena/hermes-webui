@@ -20935,6 +20935,10 @@ def handle_post(handler, parsed) -> bool:
         if scope == "auxiliary":
             from api.config import set_auxiliary_model
             try:
+                if body.get("use_session_model") is True:
+                    return j(handler, set_auxiliary_model(
+                        task, provider, model, advanced=advanced, use_session_model=True,
+                    ))
                 return j(handler, set_auxiliary_model(task, provider, model, advanced=advanced))
             except Exception as exc:
                 return bad(handler, str(exc), status=400)

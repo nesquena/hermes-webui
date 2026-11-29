@@ -555,6 +555,7 @@ global.api = async (path, opts) => { posted.push(JSON.parse(opts.body)); return 
 
 // _applyAuxModels is async: extract() slices from the `function` keyword, so
 // re-add the modifier before evaluating the declaration.
+const AUX_SESSION_MODEL = '__session_model__';
 eval('async ' + extract('_applyAuxModels'));
 
 _applyAuxModels().then(() => {
@@ -723,6 +724,39 @@ class TestAuxiliaryModelsBackend:
 
     ROUTES_PY = (ROOT / "api" / "routes.py").read_text(encoding="utf-8")
     CONFIG_PY = (ROOT / "api" / "config.py").read_text(encoding="utf-8")
+
+    def test_compression_session_model_switch_clears_old_route(self, monkeypatch, tmp_path):
+        import yaml
+        from api import config, routes
+
+        path = tmp_path / "config.yaml"
+        vision = {"provider": "openai", "model": "vision-model"}
+        path.write_text(yaml.safe_dump({"auxiliary": {
+            "vision": vision,
+            "compression": {
+                "provider": "custom:old", "model": "old-model",
+                "base_url": "https://example.invalid/v1", "api_key": "${OLD_KEY}",
+                "api_mode": "anthropic", "key_env": "OLD_KEY",
+                "extra_body": {"thinking": {"type": "enabled"}}, "timeout": 180,
+            },
+        }}), encoding="utf-8")
+        monkeypatch.setattr(config, "_get_config_path", lambda: path)
+        monkeypatch.setattr(config, "reload_config", lambda: None)
+        monkeypatch.setattr(routes, "_csrf_exempt_path", lambda _path: True)
+        monkeypatch.setattr(routes, "j", lambda _handler, payload, **_kwargs: payload)
+        monkeypatch.setattr(routes, "read_body", lambda _handler: {
+            "scope": "auxiliary", "task": "compression", "provider": "auto",
+            "model": "", "use_session_model": True,
+        })
+
+        response = routes.handle_post(object(), SimpleNamespace(path="/api/model/set", query=""))
+        assert response["ok"]
+        saved = yaml.safe_load(path.read_text(encoding="utf-8"))["auxiliary"]
+        assert saved == {
+            "vision": vision, "compression": {"provider": "auto", "model": "", "timeout": 180},
+        }
+        assert config._aux_task_payload("compression", saved["compression"])["uses_session_model"]
+        assert not config._aux_task_payload("compression", {"key_env": "OLD_KEY"})["uses_session_model"]
 
     def test_model_auxiliary_route_exists(self):
         """/api/model/auxiliary route must be registered in routes.py."""

@@ -7853,11 +7853,17 @@ AUX_TASK_SLOTS: tuple[str, ...] = tuple(item["key"] for item in AUXILIARY_TASK_C
 RETIRED_AUX_TASK_SLOTS: tuple[str, ...] = ("session_search",)
 
 
+_COMPRESSION_MODEL_OVERRIDES = (
+    "base_url", "api_key", "api_mode", "key_env", "api_key_env",
+    "extra_body", "reasoning_effort",
+)
+
+
 def _aux_task_payload(task_key: str, entry: dict, fallback_label: str = "", fallback_description: str = "") -> dict:
     """Build the API payload row for a single auxiliary task."""
     if not isinstance(entry, dict):
         entry = {}
-    return {
+    row = {
         "task": task_key,
         "provider": str(entry.get("provider") or "auto").strip() or "auto",
         "model": str(entry.get("model") or "").strip(),
@@ -7870,6 +7876,12 @@ def _aux_task_payload(task_key: str, entry: dict, fallback_label: str = "", fall
         "label": fallback_label,
         "description": fallback_description,
     }
+    if task_key == "compression":
+        row["uses_session_model"] = (
+            row["provider"] == "auto" and not row["model"]
+            and not any(entry.get(key) for key in _COMPRESSION_MODEL_OVERRIDES)
+        )
+    return row
 
 
 def _iter_auxiliary_task_rows() -> list[dict]:
@@ -7964,7 +7976,10 @@ def _provider_native_auxiliary_model(provider: str, model: str) -> str:
     )
 
 
-def set_auxiliary_model(task: str, provider: str, model: str, advanced: dict | None = None) -> dict:
+def set_auxiliary_model(
+    task: str, provider: str, model: str, advanced: dict | None = None,
+    *, use_session_model: bool = False,
+) -> dict:
     """Persist an auxiliary model assignment in config.yaml.
 
     Special case: task='__reset__' clears all auxiliary slots.
@@ -7974,6 +7989,8 @@ def set_auxiliary_model(task: str, provider: str, model: str, advanced: dict | N
     """
     provider = str(provider or "").strip() or "auto"
     model = str(model or "").strip()
+    if use_session_model and (task != "compression" or provider != "auto" or model or advanced is not None):
+        raise ValueError("Use session model requires the automatic compression assignment")
     config_path = _get_config_path()
     with _cfg_lock:
         # RAW load (#8032 write rule): untouched slots/fields keep their
@@ -8005,6 +8022,10 @@ def set_auxiliary_model(task: str, provider: str, model: str, advanced: dict | N
             slot_cfg = aux_cfg.get(task, {})
             if not isinstance(slot_cfg, dict):
                 slot_cfg = {}
+            if use_session_model:
+                # These belong to the previously pinned model. Keep task limits.
+                for key in ("provider", "model", *_COMPRESSION_MODEL_OVERRIDES):
+                    slot_cfg.pop(key, None)
             # Keep a ${VAR} that already resolves to the submitted value: the
             # advanced dialog re-posts the provider/model it displayed (#8032).
             slot_cfg["provider"] = _preserve_env_ref(slot_cfg.get("provider"), provider, normalize=str.strip)
