@@ -5,7 +5,6 @@ resume paths do), and the WebUI's LRU agent eviction ends the rows it reopened a
 WebUI-owned rows, compression seals and deliberate boundaries are never reopened.
 """
 
-import re
 import types
 from pathlib import Path
 
@@ -173,9 +172,89 @@ def test_streaming_reopens_before_the_agent_writes_the_turn():
     assert 0 < gate and "not in ('', 'webui')" in STREAMING_SRC[gate:reopen]
 
 
-def test_only_the_lru_cache_eviction_ends_a_reopened_row():
+def test_lru_cache_eviction_ends_a_reopened_row():
     assert STREAMING_SRC.count("end_reopened_session(") == 1
     lru_close = STREAMING_SRC.index("_close_evicted_agent_at_session_boundary(_evicted_sid, _evicted_agent)")
     end = STREAMING_SRC.index("end_reopened_session(_evicted_sid)")
     assert 0 < end - lru_close < 400
-    assert not re.search(r"end_reopened_session\(", (Path(__file__).resolve().parents[1] / "api" / "config.py").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("failure", ["open", "read", "write"])
+def test_a_failed_end_keeps_the_claim_for_the_next_release(fake_store, monkeypatch, failure):
+    rows, calls, _ = fake_store
+    rows["sid"] = _row("local")
+    assert state_sync.reopen_claimed_session("sid") is True
+    healthy = state_sync._get_state_db
+
+    class _Failing(_FakeDB):
+        def get_session(self, session_id):
+            if failure == "read":
+                raise RuntimeError("database is locked")
+            return super().get_session(session_id)
+
+        def end_session(self, session_id, end_reason):
+            raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(
+        state_sync, "_get_state_db",
+        lambda profile=None: None if failure == "open" else _Failing(rows, calls),
+    )
+    assert state_sync.end_reopened_session("sid") is False
+    assert rows["sid"]["ended_at"] is None and "sid" in state_sync._REOPENED_CLAIMS
+
+    monkeypatch.setattr(state_sync, "_get_state_db", healthy)
+    assert state_sync.end_reopened_session("sid") is True
+    assert rows["sid"]["end_reason"] == "lru_evict" and "sid" not in state_sync._REOPENED_CLAIMS
+
+
+def test_a_deleted_row_settles_the_claim(fake_store):
+    rows, _, _ = fake_store
+    rows["sid"] = _row("local")
+    assert state_sync.reopen_claimed_session("sid") is True
+    del rows["sid"]
+    assert state_sync.end_reopened_session("sid") is False
+    assert "sid" not in state_sync._REOPENED_CLAIMS
+
+
+class _EvictAgent:
+    def __init__(self):
+        self._session_db = types.SimpleNamespace(close=lambda: None)
+
+
+@pytest.fixture
+def evict_env(monkeypatch):
+    import api.config as config
+    import api.session_lifecycle as lifecycle
+
+    ended = []
+    monkeypatch.setattr(state_sync, "end_reopened_session", lambda sid: ended.append(sid) or True)
+    monkeypatch.setattr(lifecycle, "has_uncommitted_work", lambda sid: False)
+    with config.ACTIVE_RUNS_LOCK:
+        saved_runs = dict(config.ACTIVE_RUNS)
+        config.ACTIVE_RUNS.clear()
+    yield config, ended
+    with config.ACTIVE_RUNS_LOCK:
+        config.ACTIVE_RUNS.clear()
+        config.ACTIVE_RUNS.update(saved_runs)
+    with config.SESSION_AGENT_CACHE_LOCK:
+        config.SESSION_AGENT_CACHE.pop("claimed-evict", None)
+
+
+@pytest.mark.parametrize("cached", [True, False])
+def test_explicit_drop_ends_the_reopened_row(evict_env, cached):
+    """Delete, clear and model switch release the session via _evict_session_agent."""
+    config, ended = evict_env
+    if cached:
+        with config.SESSION_AGENT_CACHE_LOCK:
+            config.SESSION_AGENT_CACHE["claimed-evict"] = (_EvictAgent(), "sig")
+    config._evict_session_agent("claimed-evict")
+    assert ended == ["claimed-evict"]
+
+
+def test_explicit_drop_during_a_live_run_keeps_the_row_open(evict_env):
+    config, ended = evict_env
+    with config.SESSION_AGENT_CACHE_LOCK:
+        config.SESSION_AGENT_CACHE["claimed-evict"] = (_EvictAgent(), "sig")
+    config.register_active_run("stream-9365", session_id="claimed-evict")
+    config._evict_session_agent("claimed-evict")
+    assert ended == []

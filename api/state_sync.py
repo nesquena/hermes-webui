@@ -540,6 +540,8 @@ def reopen_claimed_session(session_id: str, profile: Optional[str] = None) -> bo
     ``_REOPENABLE_END_REASONS`` is reopened; WebUI-owned rows, open rows and sealed or
     boundary ends are left untouched. Returns True when the row was reopened, and then
     remembers it so ``end_reopened_session`` can end it at the WebUI session boundary.
+    The read and the Agent's ``reopen`` are two calls: the storage interface has no
+    reopen-if-reason verb, so an end its origin stamps in between is not detected.
     """
     if not session_id:
         return False
@@ -570,13 +572,16 @@ def reopen_claimed_session(session_id: str, profile: Optional[str] = None) -> bo
 
 
 def end_reopened_session(session_id: str) -> bool:
-    """End a claimed row this process reopened, once WebUI drops its agent for it.
+    """End a claimed row this process reopened, once WebUI releases its agent for it.
 
-    A row that is already ended again (its origin client or the Agent ended it) is
-    left as is. Returns True when the row was ended.
+    The claim is dropped only once its outcome is settled: the row was ended here,
+    is gone, or was already ended again by its origin client or the Agent (the
+    Agent's ``end_session`` only stamps a row whose ``ended_at`` is still NULL).
+    A state.db open/write failure keeps the claim so the next release retries.
+    Returns True when the row was ended.
     """
     with _REOPENED_CLAIMS_LOCK:
-        profile = _REOPENED_CLAIMS.pop(session_id, None)
+        profile = _REOPENED_CLAIMS.get(session_id)
     if profile is None:
         return False
     db = _get_state_db(profile=profile)
@@ -584,10 +589,12 @@ def end_reopened_session(session_id: str) -> bool:
         return False
     try:
         row = db.get_session(session_id)
-        if not row or row.get("ended_at") is not None:
-            return False
-        db.end_session(session_id, _WEBUI_EVICTION_END_REASON)
-        return True
+        ended = bool(row) and row.get("ended_at") is None
+        if ended:
+            db.end_session(session_id, _WEBUI_EVICTION_END_REASON)
+        with _REOPENED_CLAIMS_LOCK:
+            _REOPENED_CLAIMS.pop(session_id, None)
+        return ended
     except Exception:
         _log_sync_failure("claimed session end", session_id)
         return False
