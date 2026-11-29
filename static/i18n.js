@@ -1673,6 +1673,7 @@ const LOCALES = {
     clear_conversation_message: 'Clear all messages? This cannot be undone.',
     clear_failed: 'Clear failed: ',
     skills_no_match: 'No skills match.',
+    skills_unavailable: 'Skills are unavailable: this server cannot import the Hermes Agent skills module.',
     skill_enabled: 'Enabled',
     skill_disabled: 'Disabled',
     skill_toggle_failed: 'Failed to toggle skill: ',

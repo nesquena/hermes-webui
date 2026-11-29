@@ -19614,7 +19614,15 @@ def handle_get(handler, parsed) -> bool:
     if parsed.path == "/api/skills":
         qs = parse_qs(parsed.query)
         category = qs.get("category", [None])[0]
-        data = _skills_list_from_dir(_active_skills_dir(), category=category)
+        # Like /api/crons (#4768): when the Agent's skills modules are not on the
+        # import path, serve an empty list flagged unavailable instead of a 500.
+        # A missing dependency inside an installed Agent still surfaces.
+        try:
+            data = _skills_list_from_dir(_active_skills_dir(), category=category)
+        except ModuleNotFoundError as exc:
+            if exc.name in ("agent", "agent.skill_utils", "tools", "tools.skills_tool"):
+                return j(handler, {"skills": [], "skills_unavailable": True, "profile": _get_active_profile_name()})
+            raise
         # ``profile``: the owner the panel's writes echo back as expected_profile (#9077).
         return j(handler, {"skills": data.get("skills", []), "profile": _get_active_profile_name()})
 
