@@ -357,6 +357,23 @@ def _write_office_upload_sidecar(workspace: Path, dest: Path, file_bytes: bytes)
         return {'error': error_message}
 
 
+def _materialize_sidecarless_upload_target(handler, session_id):
+    """#8669: resolve an upload target that has no WebUI sidecar (a Desktop/CLI chat).
+
+    Uses the same materialization as rename, pin and chat start, which stays
+    active-profile-only and refuses read-only/messaging and subagent sessions.
+    Returns the Session, or None once the 404/403 refusal has been sent.
+    """
+    from api.routes import _get_or_materialize_session
+    try:
+        return _get_or_materialize_session(session_id)
+    except KeyError:
+        j(handler, {'error': 'Session not found'}, status=404)
+    except PermissionError:
+        j(handler, {'error': 'Read-only sessions cannot receive uploads'}, status=403)
+    return None
+
+
 def handle_upload(handler):
     import traceback as _tb
     try:
@@ -375,7 +392,9 @@ def handle_upload(handler):
         try:
             s = get_session(session_id)
         except KeyError:
-            return j(handler, {'error': 'Session not found'}, status=404)
+            s = _materialize_sidecarless_upload_target(handler, session_id)
+            if s is None:
+                return True
         if _reject_invisible_session(handler, s):
             return True
         safe_name = _sanitize_upload_name(filename)
@@ -581,7 +600,9 @@ def handle_upload_extract(handler):
         try:
             s = get_session(session_id)
         except KeyError:
-            return j(handler, {'error': 'Session not found'}, status=404)
+            s = _materialize_sidecarless_upload_target(handler, session_id)
+            if s is None:
+                return True
         if _reject_invisible_session(handler, s):
             return True
         session_dir = _session_attachment_dir(session_id)
@@ -841,7 +862,9 @@ def handle_workspace_upload(handler):
         try:
             session = get_session(session_id)
         except KeyError:
-            return j(handler, {'error': 'Session not found'}, status=404)
+            session = _materialize_sidecarless_upload_target(handler, session_id)
+            if session is None:
+                return True
         if _reject_invisible_session(handler, session):
             return True
 

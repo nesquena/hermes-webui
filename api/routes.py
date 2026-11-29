@@ -17606,6 +17606,25 @@ def _render_index_shell_base() -> str:
     return base
 
 
+def _sidecarless_session_readonly(handler, sid):
+    """Resolve a session with no WebUI sidecar for a read-only route (#8669).
+
+    Same admission as the missing-sidecar branch of GET /api/session: the row must
+    be visible to the active profile, and a deleted WebUI session or an id with no
+    foreign state resolves to nothing. The synthesized Session is never saved, so
+    a read never materializes a sidecar. Returns the Session, or None.
+    """
+    cli_meta = _lookup_cli_session_metadata(sid)
+    if not _is_profile_agnostic_foreign_session(cli_meta) and not _session_visible_to_active_profile(
+        (cli_meta or {}).get("profile") or None, handler
+    ):
+        return None
+    synth, reason = _claim_or_synthesize_cli_session(sid, cli_meta=cli_meta or {})
+    if reason == "was_webui":
+        return None
+    return synth
+
+
 def _handle_session_get(handler, parsed) -> bool:
     """GET /api/session — full session payload (messages, tool calls, lineage...). Extracted verbatim from handle_get; every early-return path calls _diag.finish() (see the tier2c note inside)."""
     import time as _time
@@ -19019,7 +19038,13 @@ def handle_get(handler, parsed) -> bool:
             return bad(handler, "Missing session_id")
         try:
             from api.session_ops import session_status
-            _clear_stale_stream_state(get_session(sid, metadata_only=True))
+            try:
+                _clear_stale_stream_state(get_session(sid, metadata_only=True))
+            except KeyError:
+                synth = _sidecarless_session_readonly(handler, sid)
+                if synth is None:
+                    raise
+                return j(handler, session_status(sid, session=synth))
             return j(handler, session_status(sid))
         except KeyError:
             return bad(handler, "Session not found", 404)
@@ -21383,7 +21408,9 @@ def handle_post(handler, parsed) -> bool:
             try:
                 s = get_session(sid)
             except KeyError:
-                return bad(handler, "Session not found", 404)
+                s = _sidecarless_session_readonly(handler, sid)
+                if s is None:
+                    return bad(handler, "Session not found", 404)
             draft = getattr(s, "composer_draft", {}) or {}
             return j(handler, {"draft": draft})
         # POST
@@ -21438,7 +21465,12 @@ def handle_post(handler, parsed) -> bool:
         try:
             s = get_session(sid)
         except KeyError:
-            return bad(handler, "Session not found", 404)
+            try:
+                s = _get_or_materialize_session(sid)
+            except KeyError:
+                return bad(handler, "Session not found", 404)
+            except PermissionError:
+                return bad(handler, "Read-only imported sessions cannot store a draft from WebUI", 403)
         _draft_mark("after_get_session")
         # Optional compare-and-clear: only write when the stored draft still equals
         # if_text (and if_files when given), so a stale retire keeps newer drafts.
@@ -23024,7 +23056,12 @@ def handle_post(handler, parsed) -> bool:
             s = get_session(body["session_id"])
             s = _ensure_full_session_before_mutation(body["session_id"], s)
         except KeyError:
-            return bad(handler, "Session not found", 404)
+            try:
+                s = _get_or_materialize_session(body["session_id"])
+            except KeyError:
+                return bad(handler, "Session not found", 404)
+            except PermissionError:
+                return bad(handler, "Read-only imported sessions cannot be pinned from WebUI", 403)
         pin_requested = bool(body.get("pinned", True))
         # TOCTOU guard (Opus stage-389): the count check and the pin write
         # must happen under the same lock, otherwise two parallel pin
