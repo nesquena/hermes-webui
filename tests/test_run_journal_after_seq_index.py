@@ -221,11 +221,10 @@ def test_failed_append_replay_cannot_skip_committed_regrowth(
     assert got["events"][0]["payload"]["text"] == "committed 257"
 
 
-@pytest.mark.parametrize("hold_suffix_read", [False, True], ids=["control", "rollback_during_read"])
-def test_checkpoint_and_suffix_come_from_one_coherent_read(
-    tmp_path, monkeypatch, hold_suffix_read,
+def _run_coherent_read_suffix_scenario(
+    tmp_path, monkeypatch, hold_suffix_read, abort_after_writer_joins=False, state=None,
 ):
-    """Checkpoint validation and replay must not straddle producer generations."""
+    """Run one coherent-snapshot suffix-barrier scenario and return its final result."""
     monkeypatch.setenv(rj._FSYNC_MODE_ENV, rj._FSYNC_MODE_EAGER)
     path = rj._run_path(SID, RID, session_dir=tmp_path)
     for seq in range(1, 256):
@@ -325,18 +324,29 @@ def test_checkpoint_and_suffix_come_from_one_coherent_read(
         except BaseException as exc:
             thread_errors.append(exc)
 
-    if hold_suffix_read:
-        writer = threading.Thread(target=failed_append)
-        writer.start()
-        try:
+    writer = None
+    if state is not None:
+        state["release_failed_fsync"] = release_failed_fsync
+        state["allow_suffix_read"] = allow_suffix_read
+        state["writer"] = None
+        state["reader"] = None
+    try:
+        if hold_suffix_read:
+            writer = threading.Thread(target=failed_append)
+            writer.start()
+            if state is not None:
+                state["writer"] = writer
             assert failed_append_parked.wait(20), (thread_errors, suffix_read_waiting.is_set())
-        finally:
+            if state is not None:
+                state["reader"] = observed.get("reader")
             release_failed_fsync.set()
             writer.join(20)
-        assert not writer.is_alive()
-    else:
-        failed_append()
-    try:
+            assert not writer.is_alive()
+            if abort_after_writer_joins:
+                raise AssertionError("injected early assertion failure after writer parked")
+        else:
+            failed_append()
+
         assert not thread_errors
         assert path.read_bytes() == committed_prefix
 
@@ -362,11 +372,15 @@ def test_checkpoint_and_suffix_come_from_one_coherent_read(
         )
         assert [event["seq"] for event in rj._read_jsonl(path)[0]][-3:] == [256, 257, 258]
     finally:
-        if hold_suffix_read:
-            allow_suffix_read.set()
-            reader = observed.get("reader")
-            if reader is not None:
-                reader.join(20)
+        release_failed_fsync.set()
+        allow_suffix_read.set()
+        if writer is not None:
+            writer.join(20)
+        reader = observed.get("reader")
+        if reader is not None:
+            reader.join(20)
+        if state is not None:
+            state["reader"] = observed.get("reader")
 
     if hold_suffix_read:
         assert not observed["reader"].is_alive()
@@ -376,6 +390,31 @@ def test_checkpoint_and_suffix_come_from_one_coherent_read(
     else:
         got = rj.read_run_events(SID, RID, after_seq=256, session_dir=tmp_path)
     assert [event["seq"] for event in got["events"]] == [257, 258]
+
+
+@pytest.mark.parametrize("hold_suffix_read", [False, True], ids=["control", "rollback_during_read"])
+def test_checkpoint_and_suffix_come_from_one_coherent_read(
+    tmp_path, monkeypatch, hold_suffix_read,
+):
+    """Checkpoint validation and replay must not straddle producer generations."""
+    _run_coherent_read_suffix_scenario(tmp_path, monkeypatch, hold_suffix_read)
+
+
+def test_coherent_read_early_assertion_releases_suffix_barrier(tmp_path, monkeypatch):
+    """An early assertion failure after the writer parks must still release and join threads."""
+    state = {}
+    with pytest.raises(AssertionError, match="injected early assertion failure"):
+        _run_coherent_read_suffix_scenario(
+            tmp_path,
+            monkeypatch,
+            hold_suffix_read=True,
+            abort_after_writer_joins=True,
+            state=state,
+        )
+    assert state["release_failed_fsync"].is_set()
+    assert state["allow_suffix_read"].is_set()
+    assert state["writer"] is not None and not state["writer"].is_alive()
+    assert state["reader"] is not None and not state["reader"].is_alive()
 
 
 def test_oversized_malformed_rows_are_not_cached(tmp_path, monkeypatch):
@@ -566,17 +605,31 @@ def test_delete_racing_in_flight_read_cannot_publish_stale_index(tmp_path, monke
 def test_cached_partial_segment_mismatch_falls_back(tmp_path):
     """Extending from checkpoint 0 validates cached partial-segment bytes."""
     path = rj._run_path(SID, RID, session_dir=tmp_path)
-    _write(path, _row(1) + "bad_old\n" + "".join(_row(i) for i in range(2, 50)))
+    stale_journal = _row(1) + "bad_old\n" + "".join(_row(i) for i in range(2, 201))
+    _write(path, stale_journal)
     first = rj.read_run_events(SID, RID, after_seq=0, session_dir=tmp_path)
     assert len(first["malformed"]) == 1
     assert str(path) in rj._after_seq_index
 
-    # Rewrite with larger clean content without deleting index state directly.
-    replacement = "".join(_row(i, pad="z" * 40) for i in range(1, 300))
+    # Rewrite the same inode to a larger clean 900-row journal without deleting
+    # index state directly; public reads must detect the mismatch both on the
+    # extending read and at a later checkpoint cursor, and the indexed helper
+    # itself must return None rather than reusing the stale partial tail.
+    replacement = "".join(_row(i, pad="z" * 40) for i in range(1, 901))
     _write(path, replacement)
     got = rj.read_run_events(SID, RID, after_seq=10, session_dir=tmp_path)
     assert got == _oracle(path, 10)
     assert got["malformed"] == []
+
+    tail = rj.read_run_events(SID, RID, after_seq=850, session_dir=tmp_path)
+    assert tail == _oracle(path, 850)
+    assert tail["malformed"] == []
+
+    rj._after_seq_index.clear()
+    _write(path, stale_journal)
+    assert len(rj.read_run_events(SID, RID, after_seq=0, session_dir=tmp_path)["malformed"]) == 1
+    _write(path, replacement)
+    assert rj._read_jsonl_after_seq_indexed(path, 10) is None
 
 
 def test_many_tiny_malformed_rows_exhaust_memory_budget(tmp_path, monkeypatch):
