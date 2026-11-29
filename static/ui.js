@@ -28153,7 +28153,15 @@ async function uploadPendingFiles(options={}){
       const url=new URL(isArchive?'api/upload/extract':'api/upload',document.baseURI||location.href).href;
       const res=await fetch(url,{method:'POST',credentials:'include',body:fd});
       if(_redirectIfUnauth(res)) return;
-      if(!res.ok){const err=await res.text();throw new Error(err);}
+      if(!res.ok){
+        // Surface the server's {"error": ...} text, not the raw JSON body; fall
+        // back to the HTTP status for empty, HTML (reverse-proxy) or error-less JSON bodies.
+        const text=await res.text().catch(()=>'');
+        let message='',parsed=false;
+        try{const body=JSON.parse(text);parsed=true;message=body&&(typeof body.error==='string'?body.error:typeof body.message==='string'?body.message:'');}catch(_){}
+        if(!message&&!parsed&&text&&!/^\s*</.test(text))message=text.trim();
+        throw new Error(message||`HTTP ${res.status}${res.statusText?' '+res.statusText:''}`);
+      }
       const data=await res.json();
       if(data.error)throw new Error(data.error);
       if(isArchive){
