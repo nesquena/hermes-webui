@@ -9475,6 +9475,7 @@ function _appearancePayloadFromUi(){
     session_jump_buttons: !!($('settingsSessionJumpButtons')||{}).checked,
     session_endless_scroll: !!($('settingsSessionEndlessScroll')||{}).checked,
     auto_scroll_follow: !!($('settingsAutoScrollFollow')||{}).checked,
+    show_context_usage_bar: !!($('settingsContextUsageBar')||{}).checked,
     render_user_markdown: !!($('settingsRenderUserMarkdown')||{}).checked,
     large_text_paste_as_attachment: !!($('settingsLargeTextPasteAsAttachment')||{}).checked,
     project_quick_create_buttons: !!($('settingsProjectQuickCreate')||{}).checked,
@@ -9596,6 +9597,8 @@ async function _autosaveAppearanceSettings(payload){
     }
     window._sessionEndlessScrollEnabled=!!(saved&&saved.session_endless_scroll);
     window._autoScrollFollow=!saved||saved.auto_scroll_follow!==false;
+    window._showContextUsageBar=!!(saved&&saved.show_context_usage_bar);
+    if(typeof _applyContextUsageBarVisibility==='function') _applyContextUsageBarVisibility();
     // #6819: persist ONLY from an explicit boolean in the server response.
     // A failed autosave (`saved` falsy) or a partial response without the key
     // would otherwise write the synthesized default (ON) into the mirror,
@@ -10667,6 +10670,17 @@ async function loadSettingsPanel(){
       fadeTextCb.addEventListener('change',()=>{
         window._fadeTextEffect=fadeTextCb.checked;
         _schedulePreferencesAutosave();
+      },{once:false});
+    }
+    const contextUsageBarCb=$('settingsContextUsageBar');
+    if(contextUsageBarCb){
+      contextUsageBarCb.checked=!!settings.show_context_usage_bar;
+      window._showContextUsageBar=contextUsageBarCb.checked;
+      if(typeof _applyContextUsageBarVisibility==='function') _applyContextUsageBarVisibility();
+      contextUsageBarCb.addEventListener('change',()=>{
+        window._showContextUsageBar=contextUsageBarCb.checked;
+        if(typeof _applyContextUsageBarVisibility==='function') _applyContextUsageBarVisibility();
+        _scheduleAppearanceAutosave();
       },{once:false});
     }
     const terminalAutoExpandCb=$('settingsTerminalAutoExpand');
@@ -13514,6 +13528,8 @@ function _applySavedSettingsUi(saved, body, opts){
     window._autoScrollFollow=body.auto_scroll_follow!==false;
     if(typeof _persistAutoScrollFollow==='function') _persistAutoScrollFollow(window._autoScrollFollow);
   }
+  window._showContextUsageBar=!!body.show_context_usage_bar;
+  if(typeof _applyContextUsageBarVisibility==='function') _applyContextUsageBarVisibility();
   window._largeTextPasteAsAttachment=body.large_text_paste_as_attachment!==false;
   window._projectQuickCreate=!!body.project_quick_create_buttons;
   if(Object.prototype.hasOwnProperty.call(body,'structured_code_default_view')){
@@ -14217,6 +14233,7 @@ async function saveSettings(andClose){
     : 'compact_worklog';
   body.transparent_stream_event_timestamps=(($('settingsTransparentEventTimestamps')||{}).checked)!==false;
   body.auto_scroll_follow=!!($('settingsAutoScrollFollow')||{}).checked;
+  body.show_context_usage_bar=!!($('settingsContextUsageBar')||{}).checked;
   body.render_user_markdown=!!($('settingsRenderUserMarkdown')||{}).checked;
   body.large_text_paste_as_attachment=!!($('settingsLargeTextPasteAsAttachment')||{}).checked;
   body.project_quick_create_buttons=!!($('settingsProjectQuickCreate')||{}).checked;
