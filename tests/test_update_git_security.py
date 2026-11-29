@@ -22,6 +22,7 @@ from api.workspace_git import GitWorkspaceError, git_fetch
 from tests._git_host_config_isolation import (
     EMULATED_HOST_WITH_SENTINEL_HELPERS,
     credential_helpers_seen,
+    without_builtin_scope,
 )
 
 # Git children here must never read the host's system/global git config: on a
@@ -207,7 +208,9 @@ def test_authenticated_fetch_never_runs_host_credential_helpers(
         pytest.skip("executable credential helper setup is POSIX-only")
 
     # The emulation is live: a scrubbed git child of the bare host sees both helpers.
-    assert credential_helpers_seen(host_git.executable, tmp_path, clean_git_env()) == [
+    assert without_builtin_scope(
+        credential_helpers_seen(host_git.executable, tmp_path, clean_git_env())
+    ) == [
         f"system\t{host_git.sentinel_helpers[0]}",
         f"global\t{host_git.sentinel_helpers[1]}",
     ]
@@ -239,6 +242,12 @@ def test_authenticated_fetch_never_runs_host_credential_helpers(
         _git(repo, "remote", "add", "origin", f"http://127.0.0.1:{server.server_port}/origin.git")
         _git(repo, "config", "--global", "credential.helper",
              f"!{shlex.quote(sys.executable)} {shlex.quote(str(helper))}")
+        # Under the test runner a git child sees the test's own helper and nothing from the host.
+        test_git = shutil.which("git")
+        assert test_git is not None and test_git != host_git.executable
+        assert credential_helpers_seen(test_git, repo, clean_git_env()) == [
+            f"global\t!{shlex.quote(sys.executable)} {shlex.quote(str(helper))}",
+        ]
         if caller == "updates":
             output, ok = updates._run_git(["fetch", "origin"], repo, timeout=30)
             assert ok, output

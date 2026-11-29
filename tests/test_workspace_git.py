@@ -16,6 +16,7 @@ from tests._pytest_port import BASE
 from tests._git_host_config_isolation import (
     EMULATED_HOST_WITH_SENTINEL_HELPERS,
     credential_helpers_seen,
+    without_builtin_scope,
 )
 
 # Git children here must never read the host's system/global git config: on a
@@ -1422,6 +1423,7 @@ def test_git_fetch_never_runs_host_credential_helpers(tmp_path, host_git):
     ``isolated_host_git_config`` both sentinels answer the 401.
     """
     import os
+    import shutil
 
     if os.name == "nt":
         pytest.skip("executable credential helper setup is POSIX-only")
@@ -1430,7 +1432,9 @@ def test_git_fetch_never_runs_host_credential_helpers(tmp_path, host_git):
     from api.workspace_git import GitWorkspaceError, git_fetch
 
     # The emulation is live: a scrubbed git child of the bare host sees both helpers.
-    assert credential_helpers_seen(host_git.executable, tmp_path, clean_git_env()) == [
+    assert without_builtin_scope(
+        credential_helpers_seen(host_git.executable, tmp_path, clean_git_env())
+    ) == [
         f"system\t{host_git.sentinel_helpers[0]}",
         f"global\t{host_git.sentinel_helpers[1]}",
     ]
@@ -1452,6 +1456,10 @@ def test_git_fetch_never_runs_host_credential_helpers(tmp_path, host_git):
     thread.start()
     try:
         _git(repo, "remote", "add", "origin", f"http://127.0.0.1:{server.server_port}/repo.git")
+        # Under the test runner a git child of the host's HOME sees no credential helper.
+        test_git = shutil.which("git")
+        assert test_git is not None and test_git != host_git.executable
+        assert credential_helpers_seen(test_git, repo, clean_git_env()) == []
         with pytest.raises(GitWorkspaceError) as exc:
             git_fetch(repo)
     finally:
