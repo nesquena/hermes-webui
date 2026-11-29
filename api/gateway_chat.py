@@ -1293,12 +1293,16 @@ def _relay_gateway_run_events(
         usage.update({k: v for k, v in _gateway_stream_usage(payload).items() if v})
         commit()
     commit()
-    # #8901: a healthy stream that ends without a terminal frame (plain
-    # [DONE] / EOF) must release the held tail too — the error and failure
-    # paths above flush before unwinding, and without this the last
-    # streamed characters stay swallowed in the redactor's window and the
-    # transcript ends truncated.
-    flush_stream_delta_tail(delta_redactor, emit)
+    # #8901: only a TERMINAL outcome may release the held tail here. "eof" and
+    # "stalled" end this CONNECTION, not the run: the caller reconnects with the
+    # same redactor and resumes after the last committed event. Releasing a held
+    # marker prefix ("s", "sk", "sk-") on this connection emits it in the clear,
+    # and the next connection delivers the rest of the key with no marker left
+    # for _redact_text to recognise — the secret reassembles in the browser.
+    # The owning stream already flushes on done / stream_end / apperror, so the
+    # tail survives a reconnect intact and is released once the run truly ends.
+    if outcome == "ended":
+        flush_stream_delta_tail(delta_redactor, emit)
     return final_text, usage, outcome, accepted_frame
 
 

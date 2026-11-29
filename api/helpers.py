@@ -1149,6 +1149,25 @@ _SENSITIVE_LOWER_MARKERS = (
 _SENSITIVE_TELEGRAM_MARKER_RE = _re.compile(r"(?:bot)?\d{8,}:[-A-Za-z0-9_]{30,}")
 _SENSITIVE_DISCORD_MARKER_RE = _re.compile(r"<@!?\d{17,20}>")
 _SENSITIVE_PHONE_MARKER_RE = _re.compile(r"(?<![A-Za-z0-9])\+[1-9]\d{6,14}(?![A-Za-z0-9])")
+# Env/assignment key names start the secret at the NAME, not at the "=" the
+# value regexes anchor on — and the env key-name pattern only recognises a
+# complete keyword. When a delta boundary falls inside one ("OPENAI_API" |
+# "_KEY=…"), neither half carries a matchable shape, so the value that
+# follows streams raw. These are the keyword literals that pattern's
+# alternation reduces to; the prefilter below and the stream tail window both
+# need them: PASSWD / CREDENTIAL / AUTH are masked by the env regex but are
+# absent from the fixed marker table, so without this the prefilter would
+# short-circuit and return the value verbatim.
+_STREAM_ENV_KEYWORDS = (
+    "api_key",
+    "apikey",
+    "token",
+    "secret",
+    "PASSWORD",
+    "passwd",
+    "credential",
+    "auth",
+)
 
 
 # The prefilter runs on every string of every API response — ~74k strings /
@@ -1195,6 +1214,13 @@ def _might_contain_sensitive_text_uncached(text: str) -> bool:
     if "<@" in text and _SENSITIVE_DISCORD_MARKER_RE.search(text):
         return True
     if "+" in text and _SENSITIVE_PHONE_MARKER_RE.search(text):
+        return True
+    # The env regex masks values behind PASSWD / CREDENTIAL / AUTH too, but
+    # none of those words is in the fixed marker table above: without this the
+    # prefilter short-circuits and _redact_text returns the assignment
+    # verbatim, so the value behind an env key — complete or split across
+    # deltas — would never be masked.
+    if "=" in text and any(keyword in lower for keyword in _STREAM_ENV_KEYWORDS):
         return True
     return False
 
@@ -1289,6 +1315,9 @@ _STREAM_MARKER_PREFIXES = tuple(
         _SENSITIVE_CASE_MARKERS + _SENSITIVE_LOWER_MARKERS
     ) if isinstance(marker, str) and marker
 )
+# The env pattern's key-name arms are ``[A-Z0-9_]{0,50}`` on both sides of the
+# keyword, so only a trailing upper-case run can be part of a matchable name.
+_STREAM_ENV_NAME_RUN_RE = _re.compile(r"[A-Z0-9_]{1,50}$")
 
 
 def _stream_secret_starts(text: str) -> tuple[list[int], set[int]]:
@@ -1370,6 +1399,28 @@ class StreamDeltaRedactor:
         """The effective api_redact_enabled snapshot taken at stream start."""
         return self._enabled
 
+    def _stream_env_key_prefix_tail(self, text: str) -> str:
+        """Hold a trailing upper-case key-name run ending in a partial keyword.
+
+        The env key-name pattern only recognises a *complete* keyword, so a
+        delta boundary that falls inside one leaves neither half matchable
+        (``"OPENAI_API"`` | ``"_KEY=…"``, ``"DB_PASS"`` | ``"WORD=…"``) and the
+        value that follows streams raw. When the trailing ``[A-Z0-9_]`` run
+        ends in a keyword's proper prefix, hold the WHOLE run: the next delta
+        completes the name, the pattern matches from the run's start, and the
+        value stays pinned behind it.
+        """
+        run = _STREAM_ENV_NAME_RUN_RE.search(text)
+        if run is None:
+            return ""
+        lower_run = run.group(0).lower()
+        for keyword in _STREAM_ENV_KEYWORDS:
+            upper = len(keyword) - 1
+            for size in range(min(upper, len(lower_run)), 0, -1):
+                if keyword.startswith(lower_run[-size:]):
+                    return text[run.start():]
+        return ""
+
     def _stream_marker_prefix_tail(self, text: str) -> str:
         """Return the trailing part of *text* that could still grow into a marker.
 
@@ -1384,6 +1435,16 @@ class StreamDeltaRedactor:
         keeps a non-secret message from being split in the middle across two
         frames.
 
+        The comparison is CASE-INSENSITIVE: the marker table stores the
+        canonical lower-case spelling, while a provider can capitalise the
+        same header. A case-sensitive check fails the exact case the tail
+        window exists for, so the split header goes out raw and the value
+        behind it follows on the next delta with no marker left for
+        ``_redact_text`` to key on.
+
+        Env key names are matched separately (:meth:`_stream_env_key_prefix_tail`)
+        because their trigger is a regex over the whole keyword, not a literal.
+
         A ONE-character suffix is held too, even though it splits ordinary
         words ending in a marker's first letter ("this", "check"). The split
         is frame-level only — the client concatenates token frames into one
@@ -1395,15 +1456,19 @@ class StreamDeltaRedactor:
         """
         if not text:
             return ""
+        lower = text.lower()
         best = ""
         for marker in _STREAM_MARKER_PREFIXES:
-            upper = len(marker) - 1
+            canonical = marker.lower()
+            upper = len(canonical) - 1
             for size in range(min(upper, len(text)), 0, -1):
-                candidate = text[-size:]
-                if marker.startswith(candidate):
+                if canonical.startswith(lower[-size:]):
                     if size > len(best):
-                        best = candidate
+                        best = text[-size:]
                     break
+        env_tail = self._stream_env_key_prefix_tail(text)
+        if len(env_tail) > len(best):
+            best = env_tail
         return best
 
     def _mask_runs_to_buffer_end(self, buf: str, start: int) -> bool:
