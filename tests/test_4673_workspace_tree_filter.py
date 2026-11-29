@@ -69,8 +69,8 @@ class TestFilterWiring:
         assert "preventDefault" in handler
 
     def test_workspace_identity_clear_gate(self):
-        assert "let _lastWorkspaceFilterPath" in WORKSPACE_JS
-        assert "currentWorkspace!==_lastWorkspaceFilterPath" in WORKSPACE_JS
+        assert "S._lastWorkspaceFilterPath" in WORKSPACE_JS
+        assert "currentWorkspace!==S._lastWorkspaceFilterPath" in WORKSPACE_JS
         assert "S.workspaceTreeFilter=''" in WORKSPACE_JS
 
 
