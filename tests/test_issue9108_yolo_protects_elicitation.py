@@ -191,15 +191,16 @@ def runner_spy(monkeypatch):
 
 
 def _clear(session_id):
+    # Only storages every version of the code has: the point of the tests is
+    # the BEHAVIOUR, not the presence of a symbol this PR introduced.
     with route_approvals._lock:
         route_approvals._gateway_queues.pop(session_id, None)
         route_approvals._pending.pop(session_id, None)
-        for key in [
-            key
-            for key in route_approvals._answered_approval_markers
-            if key[0] == session_id
-        ]:
-            del route_approvals._answered_approval_markers[key]
+    markers = getattr(route_approvals, "_answered_approval_markers", None)
+    if isinstance(markers, dict):
+        with route_approvals._lock:
+            for key in [k for k in markers if k[0] == session_id]:
+                del markers[key]
 
 
 def _park(session_id, data):
@@ -343,6 +344,36 @@ def test_resolve_gateway_pending_local_all_retains_protected_waiters(sid):
         retained = route_approvals._gateway_queues.get(sid) or []
         assert protected in retained
     assert _parked_protected_rows(sid), "the protected card must stay published"
+
+
+def test_resolve_gateway_pending_local_all_retains_unclassified_waiters(sid):
+    """The drain must skip a waiter it cannot classify, not only a known one.
+
+    A prompt with no pattern key and no surface carries nothing that proves
+    it is an ordinary command: the canonical Gateway producer publishes it
+    that way. A later ordinary command triggers the shared drain, and that
+    drain must not sweep the unclassified waiter up — otherwise the consent
+    prompt it might be is answered with ``once`` while the user watches an
+    unrelated command being approved (#9251).
+    """
+    unclassified = _park(sid, UNCLASSIFIED)
+    common = _park(sid, COMMON)
+    with route_approvals._lock:
+        route_approvals._gateway_queues[sid] = [unclassified, common]
+        route_approvals._pending[sid] = [dict(unclassified.data), dict(common.data)]
+
+    resolved, _head, _total = route_approvals.resolve_gateway_pending_local_all(sid, "once")
+
+    assert resolved == 1, "only the ordinary command may be drained"
+    assert common.event.is_set()
+    assert common.result == "once"
+    assert not unclassified.event.is_set(), (
+        "the drain answered an approval it could not classify"
+    )
+    assert unclassified.result is None
+    with route_approvals._lock:
+        retained = route_approvals._gateway_queues.get(sid) or []
+        assert unclassified in retained
 
 
 # ── Run-backed settle path ──────────────────────────────────────────────────

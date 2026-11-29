@@ -469,9 +469,23 @@ Concretely:
   some Agent versions the `approval.request` event drops them too — nothing in
   the payload proves the prompt is an ordinary command. YOLO leaves such a
   prompt as a card for an explicit answer instead of inferring permission from
-  the missing classification. This is the compatibility boundary: a Gateway
-  that publishes the Agent's markers keeps automatic command approval, and one
-  that strips them parks every prompt until a person answers it.
+  the missing classification.
+- **The classification is read from the Agent's own producer, not from an
+  earlier event.** The canonical Gateway producer rebuilds a pending prompt
+  from kind, prompt id, execution generation, command, description and
+  choices, so the consent marker never reaches WebUI through the payload. The
+  Agent's own native approval entry still carries it, and that entry is parked
+  before the Gateway publishes the prompt — so the classification is available
+  on the very first observation of a prompt and on a reattach with an empty
+  local cache alike. WebUI reads the classification from that entry (matched by
+  the prompt's own id) and falls back to the markers it recorded for an
+  earlier description of the same prompt. A prompt that is still
+  unclassifiable after both is treated as protected: it is parked as a card,
+  and it is never released by a later ordinary command's drain.
+  This is the compatibility boundary: a Gateway that publishes the Agent's
+  markers, or an Agent whose native producer entry WebUI can see, keeps
+  automatic command approval; one that strips the markers and whose producer
+  entry is not reachable parks every prompt until a person answers it.
 - **Enabling YOLO is refused while a protected approval is parked.** The
   request answers `409` with `{"code": "gateway_protected_approval_pending",
   "error": "A protected approval (an MCP elicitation or a publish action) is
@@ -483,6 +497,12 @@ Concretely:
   been answered — that answer cannot be undone — so a `409` is not proof that
   nothing ran; it means YOLO was not enabled and the protected prompt is
   still waiting.
+- **Enabling YOLO is refused while an unclassifiable approval is parked.** The
+  request answers `409` with `{"code": "gateway_unclassified_approval_pending",
+  "error": "A pending approval carries no pattern key and no surface, so YOLO
+  cannot tell whether it is a command approval or a consent prompt; answer it
+  explicitly before enabling YOLO."}`. The same guarantee holds: YOLO is not
+  enabled and nothing is answered.
 - **A protected approval stays visible and stays answerable.** It keeps its
   card in the approval queue and a manual answer reaches the Gateway exactly
   as it would without YOLO. Answer it explicitly, then retry the enable.

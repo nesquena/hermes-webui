@@ -893,25 +893,48 @@ def _recover_gateway_consent_markers(
     marker to judge it by, and would hand a consent prompt straight to
     session YOLO.
 
-    Recovering the markers WebUI already recorded for that prompt keeps the
-    protection identical on both descriptions. The payload's own values win:
-    nothing is recovered for a payload that carries a marker already. The
-    recovery is fenced by the run and the execution generation, because one
-    prompt id may describe a different command at a newer generation.
+    Two sources are consulted, in this order, and the payload's own values
+    always win:
+
+    1. the Agent's OWN native producer entry for this prompt — the
+       authoritative classification, parked before the Gateway publishes the
+       prompt, so it answers the FIRST observation and a reattach alike
+       without depending on an earlier cached event;
+    2. the markers WebUI already recorded for a prompt it mirrored earlier —
+       the generation-fenced fallback for a prompt whose native entry is
+       gone (already answered, or a Gateway in another process).
+
+    The cache fallback is fenced by the run and the execution generation,
+    because one prompt id may describe a different command at a newer
+    generation. The native producer entry is fenced by the prompt's own
+    identity: the projection's ``prompt_id`` IS the native entry's
+    ``request_id``, so a match is the same prompt by construction.
     """
     if not session_id or not isinstance(approval_data, dict):
         return approval_data
     if approval_data.get("pattern_key") or approval_data.get("pattern_keys"):
         return approval_data
-    from api.route_approvals import known_approval_consent_markers
-
-    generation = approval_data.get("_gateway_execution_generation")
-    known_keys, known_surface = known_approval_consent_markers(
-        session_id,
-        str(approval_data.get("approval_id") or ""),
-        execution_generation=generation if type(generation) is int else None,
-        run_id=run_id or str(approval_data.get("run_id") or ""),
+    from api.route_approvals import (
+        known_approval_consent_markers,
+        native_approval_consent_markers,
     )
+
+    prompt_id = str(
+        approval_data.get("approval_id")
+        or approval_data.get("prompt_id")
+        or approval_data.get("request_id")
+        or ""
+    ).strip()
+    # The Agent's own producer entry: authoritative on the first observation.
+    known_keys, known_surface = native_approval_consent_markers(session_id, prompt_id)
+    if not known_keys and not known_surface:
+        generation = approval_data.get("_gateway_execution_generation")
+        known_keys, known_surface = known_approval_consent_markers(
+            session_id,
+            str(approval_data.get("approval_id") or ""),
+            execution_generation=generation if type(generation) is int else None,
+            run_id=run_id or str(approval_data.get("run_id") or ""),
+        )
     if not known_keys and not known_surface:
         return approval_data
     recovered = dict(approval_data)

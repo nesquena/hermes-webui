@@ -613,6 +613,64 @@ def remember_answered_approval_markers(session_key: str, approval: dict) -> None
             _answered_approval_markers.pop(next(iter(_answered_approval_markers)))
 
 
+def native_approval_consent_markers(
+    session_key: str,
+    *identifiers: str,
+) -> tuple[list[str], str]:
+    """The consent markers the Agent's OWN producer stamped on one prompt.
+
+    The canonical Gateway producer rebuilds a pending prompt from kind, prompt
+    id, execution generation, command, description and choices — it DROPS the
+    Agent's ``pattern_key`` / ``pattern_keys`` / ``surface``. The native
+    approval entry the Agent parked in its shared
+    ``tools.approval._gateway_queues`` still carries them: the Agent builds
+    that entry's data with the marker (``tools/approval.py`` stamps
+    ``pattern_key``/``pattern_keys`` for every gate, ``mcp_elicitation`` for an
+    MCP consent) and the Gateway producer only ever sees a projection of it.
+
+    This is the authoritative source for the classification, and it needs no
+    earlier cached event: the native entry is parked BEFORE the Gateway
+    publishes the prompt, so the very first observation of a prompt can read
+    its own classification. The projection's ``prompt_id`` is the native
+    entry's ``request_id`` (the producer reads ``data['request_id']``), so the
+    two are the same prompt.
+
+    Returns ``(pattern_keys, surface)``; both are empty when this process
+    holds no native producer entry for the prompt (a Gateway in another
+    process, or a prompt that was already answered), so the caller keeps the
+    payload's own values and never infers anything from a miss.
+    """
+    wanted = {str(identifier or "").strip() for identifier in identifiers}
+    wanted.discard("")
+    if not wanted:
+        return [], ""
+    pattern_keys: list[str] = []
+    surface = ""
+    with _lock:
+        entries = _gateway_queues.get(session_key) or []
+        for entry in entries:
+            data = getattr(entry, "data", None) or {}
+            if not isinstance(data, dict):
+                continue
+            ids = {
+                str(data.get("request_id") or "").strip(),
+                str(data.get("prompt_id") or "").strip(),
+                str(data.get("approval_id") or "").strip(),
+            }
+            if not (ids & wanted):
+                continue
+            for key in data.get("pattern_keys") or []:
+                key = str(key or "").strip()
+                if key and key not in pattern_keys:
+                    pattern_keys.append(key)
+            if not pattern_keys:
+                single = str(data.get("pattern_key") or "").strip()
+                if single:
+                    pattern_keys.append(single)
+            surface = surface or str(data.get("surface") or "").strip()
+    return pattern_keys, surface
+
+
 def known_approval_consent_markers(
     session_key: str,
     *identifiers: str,
@@ -1455,10 +1513,12 @@ def resolve_gateway_pending_local_all(
 ) -> tuple[int, dict | None, int]:
     """Resolve every parked local/no-run approval without touching remote runs.
 
-    Protected consent prompts (elicitation / publish, ``is_protected_approval``)
-    are retained unpublished-for-answer instead of drained: the YOLO auto-answer
-    behind this drain must not sweep one up, whichever ordinary command
-    triggered the drain (#9108).
+    Only an approval that session YOLO may answer automatically is drained
+    (``may_auto_answer_approval``): a consent prompt is retained because YOLO
+    never covers consent, and an UNCLASSIFIED prompt is retained too because
+    nothing in the payload proves it is not a consent prompt (#9251). The
+    auto-answer behind this drain must not sweep either one up, whichever
+    ordinary command triggered the drain (#9108).
     """
     targets = []
     removed_pending = False
@@ -1469,7 +1529,7 @@ def resolve_gateway_pending_local_all(
         retained_gateway_queue = []
         for entry in gateway_queue:
             data = getattr(entry, "data", None) or {}
-            if str(data.get("run_id") or "").strip() or is_protected_approval(data):
+            if str(data.get("run_id") or "").strip() or not may_auto_answer_approval(data):
                 retained_gateway_queue.append(entry)
             else:
                 targets.append(entry)
@@ -1487,7 +1547,7 @@ def resolve_gateway_pending_local_all(
                 _is_gateway_mirror_entry(entry)
                 and str(entry.get("run_id") or "").strip()
             )
-            or is_protected_approval(entry)
+            or not may_auto_answer_approval(entry)
         ]
         removed_pending = len(retained_pending) != len(entries)
         if retained_pending:
