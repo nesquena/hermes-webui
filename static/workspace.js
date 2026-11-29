@@ -1623,6 +1623,10 @@ async function openFile(path, opts={}){
       // resolves after a newer open, a session switch or a closed panel must not
       // commit or report success (release gate repro: delayed .md + loadDir('.')).
       if(!_previewOpenOwned(_openGen,_openSid,_openWsGen)) return false;
+      if(data.binary){
+        downloadFile(path);
+        return false;   // downloaded, nothing previewed
+      }
       _previewRawContent = data.content;
       _previewRawContentPath = path;
       if(!forceRichMarkdown && shouldRenderMarkdownPreviewAsPlainText(data.content)){
