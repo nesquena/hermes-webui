@@ -713,14 +713,17 @@ python3 -c "import agent.memory_manager as m; print('claim_instance:', callable(
 
 ## Credentials appear masked (or unmasked) in the server log (#8984)
 
-**Symptom.** The server log shows a provider `base_url` whose userinfo is replaced by asterisks — `https://***:***@host/v1` — instead of the `user:password@host` form. A credential in clear is not expected behaviour: the WebUI masks the userinfo pair at its own log boundary in every state (see Why), so a clear credential points at the redaction opt-out or a bug.
+**Symptom.** The server log shows a provider `base_url` whose userinfo is replaced by asterisks — `https://***:***@host/v1` — instead of the `user:<password>@host` form. A credential in clear is not expected behaviour: the WebUI masks the credential shapes at its own log boundary (see Why), so a clear credential points at the redaction opt-out or a bug.
 
-**Why.** The WebUI installs one root log handler on stderr at WARNING so that Agent library warnings are masked instead of falling through to Python's last-resort handler. Two layers mask the line, and the WebUI's handler owns the boundary:
+**Why.** The WebUI installs one root log handler on stderr at WARNING so that Agent library warnings are masked instead of falling through to Python's last-resort handler. The handler owns the boundary, and it enforces the credential-output guarantee itself — it does not delegate it to the Agent:
 
-- **The WebUI's own mask** runs on the handler's output in every state — no Agent installed, an Agent build whose formatter does not mask this shape, or a formatter that raises. It replaces the whole userinfo pair (`user:password@` becomes `***:***@`) and leaves the scheme and host readable, so a diagnostic line never disappears and never carries the credential.
-- **The Agent's own `agent.redact.RedactingFormatter`** is the primary, richer policy whenever it is importable — it masks far more than URLs (API keys, tokens, headers). The handler resolves it **when a record is formatted**, not when the handler is installed, because the Agent can become importable after startup (the bootstrap transition that installs missing Agent dependencies runs later in the process's life).
+- **The boundary mask** runs on the handler's output in every dependency state — no Agent installed, an Agent build whose formatter does not mask a shape, or a formatter that raises. It masks the URL userinfo pair (`user:<password>@` becomes `***:***@`), a credential-named query parameter, a credential-named JSON/YAML field, a credential-named assignment (`OPENAI_API_KEY=<value>`), a `Bearer` token, and the token shapes the WebUI's own patterns carry. The scheme and the host stay readable, so a diagnostic line keeps its value.
+- **The Agent's own `agent.redact.RedactingFormatter`** is the primary, richer policy whenever it is importable — it masks far more than the shapes above (API keys, tokens, headers, private keys). The handler resolves it **when a record is formatted**, not when the handler is installed, because the Agent can become importable after startup (the bootstrap transition that installs missing Agent dependencies runs later in the process's life).
+- **When a shape still cannot be masked**, the record is REFUSED, not written: the line is replaced with `[credential redacted: masking unavailable]` instead of the credential. This is the fail-closed case — the log loses that line's detail, but the credential does not reach the log.
 
-The WebUI's own mask exists because the Agent's coverage of this shape depends on its version: `RedactingFormatter.format` only started masking the whole userinfo pair in Agent v0.23.2 (via `redact_log_urls`); builds from v0.23.0/v0.23.1 mask the password alone, and v0.22.0 masks neither. Both layers produce the same shape, so the line looks identical whichever layer masked it.
+The WebUI's own mask exists because the Agent's coverage depends on its version: `RedactingFormatter.format` only started masking the whole userinfo pair in Agent v0.23.2 (via `redact_log_urls`); builds from v0.23.0/v0.23.1 mask the password alone, and v0.22.0 masks neither. Both layers produce the same shape, so the line looks identical whichever layer masked it.
+
+The boundary covers the credential shapes it recognises. It is a pattern-based mask, not a complete secret scanner: a credential in a shape no pattern matches (a bare, unlabelled secret in free text, for instance) is not covered, and a shape it cannot mask is refused rather than written — but a shape it does not recognise at all cannot be detected. Treat the server log as sensitive and redact it before sharing.
 
 One legitimate clear case: redaction follows the Agent's `security.redact_secrets` policy, so an Agent explicitly configured to allow raw credentials in logs is honoured — the WebUI does not override the operator's policy. Without an Agent there is no policy to honour, so the built-in mask applies.
 
@@ -756,11 +759,11 @@ from agent.redact import RedactingFormatter; print(RedactingFormatter)"
 "$PY" -c "from agent.redact import RedactingFormatter; print(RedactingFormatter)"
 ```
 
-A failure here means the Agent is not importable for the server's interpreter — the Agent venv (`<agent dir>/venv/bin/python`) is the one that normally has it. The URL userinfo shape is still masked by the WebUI's own boundary mask, but the Agent's broader policy (API keys, tokens, headers) is only active when the formatter is importable, so fix that; see "AIAgent not available -- check that hermes-agent is on sys.path" above for the full recovery flow.
+A failure here means the Agent is not importable for the server's interpreter — the Agent venv (`<agent dir>/venv/bin/python`) is the one that normally has it. The credential shapes the boundary knows are still masked by the WebUI's own mask, but the Agent's broader policy (private keys, database connection strings, platform-specific token formats) is only active when the formatter is importable, so fix that; see "AIAgent not available -- check that hermes-agent is on sys.path" above for the full recovery flow.
 
 **Fix.** Nothing to fix if the userinfo is masked — that is the intended behavior. If a credential is in clear, check the opt-out first: an Agent configured with `security.redact_secrets: false` (or `HERMES_REDACT_SECRETS=false`) deliberately logs raw credentials, and the WebUI honours that policy. With redaction not opted out, a clear credential is a bug — install the Hermes Agent (or its dependencies) and restart the WebUI, then file it if it persists.
 
-**When to file a bug.** File a WebUI bug if a credential is in clear in the server log while redaction is not opted out (the Agent's formatter being importable is no longer required — the WebUI masks the shape itself), or if masking changes the shape of a non-secret log line.
+**When to file a bug.** File a WebUI bug if a credential is in clear in the server log while redaction is not opted out (the Agent's formatter being importable is no longer required — the WebUI masks the recognised shapes itself), if a line was refused with `[credential redacted: masking unavailable]` while the credential was in a shape the boundary should recognise, or if masking changes the shape of a non-secret log line.
 
 ---
 
