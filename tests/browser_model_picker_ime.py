@@ -47,7 +47,7 @@ PREEDIT_2 = "模型"
 COMMIT = "模型"
 
 SEED_JS = """() => {
-  for (const id of ['modelSelect', 'settingsModel']) {
+  window.__seedImeModelOptions = (id) => {
     const sel = document.getElementById(id);
     sel.innerHTML = '';
     const group = document.createElement('optgroup');
@@ -61,10 +61,14 @@ SEED_JS = """() => {
     }
     sel.appendChild(group);
     sel.value = 'ime-fixture/model-one';
+  };
+  window.__seedImeModelOptions('modelSelect');
+  window.__seedImeModelOptions('settingsModel');
+  if (!document.getElementById('imeOrdinaryControl')) {
+    const control = document.createElement('input');
+    control.id = 'imeOrdinaryControl';
+    document.body.appendChild(control);
   }
-  const control = document.createElement('input');
-  control.id = 'imeOrdinaryControl';
-  document.body.appendChild(control);
   return true;
 }"""
 
@@ -76,8 +80,13 @@ OPEN_COMPOSER_JS = """async () => {
 
 OPEN_SETTINGS_JS = """async () => {
   if (typeof closeModelDropdown === 'function') closeModelDropdown();
-  await switchPanel('settings');
-  switchSettingsSection('preferences');
+  // Show the static Settings pane as a DOM fixture without starting
+  // loadSettingsPanel(): that data load deliberately repopulates the select
+  // asynchronously, which is outside the picker composition contract under test.
+  document.querySelector('main.main').classList.add('showing-settings');
+  document.querySelectorAll('.settings-pane').forEach((pane) => pane.classList.remove('active'));
+  document.getElementById('settingsPanePreferences').classList.add('active');
+  window.__seedImeModelOptions('settingsModel');
   openSettingsModelDropdown();
   await new Promise((resolve) => setTimeout(resolve, 80));
   const dd = document.getElementById('settingsModelDropdown');
