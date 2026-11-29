@@ -1,6 +1,5 @@
 """Regression coverage for #4378: opt-in horizontal context-usage bar."""
 import json
-import re
 import subprocess
 from pathlib import Path
 
