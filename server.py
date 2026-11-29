@@ -102,6 +102,10 @@ from urllib.parse import urlparse
 _webui_root = os.path.dirname(os.path.abspath(__file__))
 if _webui_root not in sys.path:
     sys.path.insert(0, _webui_root)
+# #9052: cap glibc malloc arenas HERE, while only the main thread exists and before
+# any Agent or api.* import can start one: glibc latches its arena limit later.
+from startup_memory_limits import apply_startup_arena_cap
+apply_startup_arena_cap()
 from managed_agent_startup import activate_managed_agent
 activate_managed_agent()
 
@@ -125,7 +129,6 @@ from api.run_drain import RunAdmissionClosed, ShutdownDrain, send_admission_clos
 from api.startup import auto_install_agent_deps, fix_credential_permissions
 from api.updates import WEBUI_VERSION
 from api.crash_visibility import install_crash_visibility
-from api.log_redaction import install_server_log_redaction, refresh_server_log_redaction
 
 
 class QuietHTTPServer(ThreadingHTTPServer):
@@ -570,9 +573,6 @@ def main() -> None:
     # instead of a silent death. The paired memory root-cause is #4765.
     install_crash_visibility()
 
-    # Log redaction (issue #8984): mask credentials in the server log.
-    install_server_log_redaction()
-
     print_startup_config()
 
     fd_limit = _raise_fd_soft_limit()
@@ -644,12 +644,6 @@ def main() -> None:
             print('     Agent features may not work correctly.', flush=True)
         else:
             print('[ok] Agent dependencies installed successfully.', flush=True)
-
-    # The bootstrap transition above can make the Agent importable AFTER the
-    # redaction handler was installed (#8984 round 2): the handler resolved the
-    # Agent's formatter at install time and kept the plain fallback for good.
-    # It now resolves it per record; this makes the switch happen now.
-    refresh_server_log_redaction()
 
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     SESSION_DIR.mkdir(parents=True, exist_ok=True)
