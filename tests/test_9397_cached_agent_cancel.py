@@ -381,6 +381,94 @@ def test_cancelled_cache_hit_worker_does_not_drain_successor_steer(worker_scene,
     )
 
 
+def test_cancelled_cache_hit_worker_before_refresh_does_not_drain_successor_steer(
+    worker_scene, monkeypatch
+):
+    """The pre-refresh cancellation exit must not consume a successor's Steer.
+
+    The other successor-Steer regression pauses the old worker inside the
+    cached runtime refresh, so it exercises the SECOND cancellation exit
+    (the re-check after the refresh). This one pauses the old worker BEFORE
+    the refresh — right after it borrowed the cached Agent — so it exercises
+    the FIRST exit. Both exits hold a borrowed handle to the shared cached
+    object, and both must relinquish it before terminal cleanup: Stop has
+    already detached the old stream, so the outer finally's pending-steer
+    fallback (``AGENT_INSTANCES.get(stream_id) or agent``) would otherwise
+    resolve to the successor's shared object and drain its guidance.
+    """
+    scene = worker_scene
+    _install_fake_session_db_factory(monkeypatch)
+    monkeypatch.setattr(config, "SESSION_WRITEBACK_OWNERS", {})
+
+    def run_stream(stream_id):
+        return streaming._run_agent_streaming(
+            "original", "Do the task.", "test-model",
+            str(scene.session.workspace), stream_id,
+        )
+
+    # Prime the shared cache.
+    scene.run()
+    agent = scene.agent
+    assert config.SESSION_AGENT_CACHE.get("original") is not None
+
+    # Pause the old worker at the cache-signature computation: that is before
+    # the borrow and before the pre-refresh cancellation check, so the old
+    # worker is guaranteed to take the FIRST exit once it resumes.
+    real_signature = streaming._compute_agent_cache_signature
+    signature_calls = []
+    old_paused, release_old = threading.Event(), threading.Event()
+
+    def gated_signature(*args, **kwargs):
+        signature_calls.append(1)
+        if len(signature_calls) == 1:
+            old_paused.set()
+            assert release_old.wait(10), "old worker was never released"
+        return real_signature(*args, **kwargs)
+
+    monkeypatch.setattr(streaming, "_compute_agent_cache_signature", gated_signature)
+    _arm_resend(scene, "run")
+    old_thread = threading.Thread(target=lambda: run_stream("run"), daemon=True)
+    old_thread.start()
+    assert old_paused.wait(10), "old worker never reached the pre-borrow window"
+
+    # Stop detaches the old stream before the successor is admitted.
+    assert streaming.cancel_stream("run")
+
+    # Successor: same session, same cached Agent, blocked in run_conversation.
+    _arm_resend(scene, "run2")
+    successor_running, release_successor = threading.Event(), threading.Event()
+
+    def successor_on_run():
+        successor_running.set()
+        assert release_successor.wait(10), "successor was never released"
+
+    scene.on_run = successor_on_run
+    successor_thread = threading.Thread(target=lambda: run_stream("run2"), daemon=True)
+    successor_thread.start()
+    assert successor_running.wait(10), "successor never started running"
+
+    # Real Steer handler accepts guidance for the successor only.
+    steer = streaming._steer_bound_stream("original", "run2", "successor-only guidance")
+    assert steer and steer.get("accepted") is True, steer
+    assert agent.pending == ["successor-only guidance"]
+
+    # Release the cancelled old worker. Its terminal cleanup must leave the
+    # successor's guidance pending and must not drain it.
+    release_old.set()
+    old_thread.join(timeout=10)
+    assert not old_thread.is_alive()
+    leaked = list(agent.pending)
+    assert "successor-only guidance" not in "".join(scene.drained), (
+        "old cancelled worker drained the successor's pending guidance"
+    )
+
+    release_successor.set()
+    successor_thread.join(timeout=10)
+    assert leaked == ["successor-only guidance"], (
+        f"old cancelled worker consumed the successor's guidance: {leaked!r}"
+    )
+
+
 def test_installed_agent_exposes_clear_interrupt():
     """Anchor the Agent API the reuse path now depends on.
 
