@@ -31093,8 +31093,16 @@ def _start_chat_stream_for_session(
             # under the lock (the same helper the rename/draft routes use,
             # #7738) so admission and settlement share one object, and that
             # object carries the metadata a concurrent writer saved meanwhile.
-            _admitted = _resolve_session_under_lock(s.session_id, s)
-            if _admitted is not None:
+            _admitted = None
+            try:
+                _admitted = _resolve_session_under_lock(s.session_id, s)
+            except KeyError:
+                # The session is gone (deleted, or an unreadable metadata-only
+                # stub). Keep the outside object: the admission below reports
+                # the refusal, exactly as it did before this re-resolve.
+                _admitted = None
+            _canonical = _admitted is not None
+            if _canonical:
                 s = _admitted
             locked_stream_id = getattr(s, "active_stream_id", None)
             if locked_stream_id:
@@ -31203,11 +31211,17 @@ def _start_chat_stream_for_session(
                     # object for this id -- one without this turn's
                     # active_stream_id, so the settlement writeback is skipped
                     # as stale and the turn never reaches the sidecar. The
-                    # re-resolve above can return an object the LRU no longer
-                    # holds (it was evicted in the gap), so publish it here.
+                    # re-resolve above returns the CACHE RESIDENT when there
+                    # is one (already published); it returns a fresh object
+                    # only when the session was evicted in the gap, and that
+                    # one has to be published so the worker resolves it too.
                     # The pending state is saved and active_stream_id is set,
                     # so this object is not evictable.
-                    _publish_saved_session(s.session_id, s)
+                    if _canonical and isinstance(s, Session):
+                        with LOCK:
+                            _resident = SESSIONS.get(s.session_id)
+                        if _resident is not s:
+                            _publish_saved_session(s.session_id, s)
                     diag.stage("turn_journal_submitted") if diag else None
                     try:
                         from api.turn_journal import append_turn_journal_event
