@@ -6,7 +6,6 @@ WebUI-owned rows, compression seals and deliberate boundaries are never reopened
 """
 
 import re
-import sys
 import types
 from pathlib import Path
 
