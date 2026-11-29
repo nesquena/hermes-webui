@@ -33534,6 +33534,7 @@ def _selected_profile_snapshot_updates(
     *,
     provider,
     model,
+    no_agent: bool = False,
 ) -> dict[str, str | None]:
     selected_profile = str(profile or "").strip()
     if not selected_profile or (provider is not None and model is not None):
@@ -33560,7 +33561,7 @@ def _selected_profile_snapshot_updates(
                     provider=provider,
                     model=model,
                     base_url=None,
-                    no_agent=False,
+                    no_agent=no_agent,
                 )
     except Exception:
         logger.warning(
@@ -33579,13 +33580,21 @@ def _selected_profile_snapshot_updates(
 
 
 def _handle_cron_create(handler, body):
+    # A script-only (no_agent) job carries its script instead of a prompt;
+    # Duplicate on such a job must not be rejected or turned into an agent job.
+    no_agent = body.get("no_agent") is True
     try:
-        require(body, "prompt", "schedule")
+        require(body, *(("script", "schedule") if no_agent else ("prompt", "schedule")))
     except ValueError as e:
         return bad(handler, str(e))
     try:
         from cron.jobs import create_job, update_job
 
+        script_job_kwargs = {}
+        if no_agent:
+            script_job_kwargs = {"no_agent": True, "script": body["script"]}
+            if body.get("workdir"):
+                script_job_kwargs["workdir"] = body["workdir"]
         profile = _normalize_cron_profile_value(body.get("profile"))
         toast_notifications = body.get("toast_notifications") is not False
         badge_notifications = body.get("badge_notifications") is not False
@@ -33601,6 +33610,7 @@ def _handle_cron_create(handler, body):
                     profile,
                     provider=requested_provider,
                     model=requested_model,
+                    no_agent=no_agent,
                 )
             )
         if not toast_notifications:
@@ -33614,13 +33624,14 @@ def _handle_cron_create(handler, body):
         # while holding the jobs lock.
         with _cron_agent_jobs_lock():
             job = create_job(
-                prompt=body["prompt"],
+                prompt=body.get("prompt") or "",
                 schedule=body["schedule"],
                 name=body.get("name") or None,
                 deliver=body.get("deliver") or "local",
                 skills=body.get("skills") or [],
                 model=requested_model,
                 provider=requested_provider,
+                **script_job_kwargs,
             )
             if post_create_updates:
                 job = update_job(job["id"], post_create_updates) or job
