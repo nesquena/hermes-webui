@@ -146,10 +146,13 @@ def test_typing_focus_is_preserved_across_rerenders():
     # input after the old one detached), so a pre-teardown snapshot exists.
     assert "_searchHadFocusBefore" in body
     assert "_ddHadFocusBefore" in body
-    # The snapshot must be taken in the render entry, before the children are
-    # torn down (the real statement, not the comment that mentions it).
+    # Filtering rebuilds only dynamic rows. Clearing innerHTML here would detach
+    # the search input mid-composition and break IME input (#8530); the snapshot
+    # still has to happen in the render entry, before a full render replaces the
+    # previous generation of picker chrome.
+    assert "dd.innerHTML=''" not in body
     snapshot_idx = body.index("const _searchHadFocusBefore=")
-    teardown_idx = body.index("    dd.innerHTML='';")
+    teardown_idx = body.index("for(const child of Array.from(dd.children||[]))")
     assert snapshot_idx < teardown_idx, "snapshot must precede the child teardown"
 
 
