@@ -10118,7 +10118,7 @@ function _syncCtxIndicator(usage){
   if(ctxHidden){
     if(wrap) wrap.style.display='none';
     _syncMobileCtxDisplay({visible:false});
-    _syncContextUsageBar(0,false);
+    if(typeof _syncContextUsageBar==='function')_syncContextUsageBar(0,false);
     return;
   }
   // #1436: Use last_prompt_tokens only — NEVER fall back to cumulative
@@ -10142,7 +10142,7 @@ function _syncCtxIndicator(usage){
   if(!promptTok&&!totalTok&&!cost&&!cacheReadTok&&!cacheWriteTok){
     if(wrap) wrap.style.display='none';
     _syncMobileCtxDisplay({visible:false});
-    _syncContextUsageBar(0,false);
+    if(typeof _syncContextUsageBar==='function')_syncContextUsageBar(0,false);
     return;
   }
   if(wrap){
@@ -10171,7 +10171,7 @@ function _syncCtxIndicator(usage){
   const hasExplicitCtx=!!usage.context_length;
   el.classList.toggle('ctx-mid',pct>50&&pct<=75);
   el.classList.toggle('ctx-high',pct>75);
-  _syncContextUsageBar(pct,hasPromptTok);
+  if(typeof _syncContextUsageBar==='function')_syncContextUsageBar(pct,hasPromptTok);
   // ── Compress affordance (#524) ──
   // Show a hint in the tooltip when context usage is high so users
   // discover /compress without having to know the slash command.

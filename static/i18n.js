@@ -10833,7 +10833,7 @@ const LOCALES = {
     settings_label_auto_scroll_follow: 'Automatisches Scrollen zu neuen Inhalten',
     settings_desc_auto_scroll_follow: 'Wenn aktiviert, scrollt die Ansicht automatisch nach unten, während neue Tokens eintreffen. Wenn deaktiviert, steuerst du die Scrollposition selbst.',
     settings_label_context_usage_bar: 'Horizontale Kontextnutzungsleiste anzeigen',
-    settings_desc_context_usage_bar: 'Fügt über der Unterhaltung eine dünne Fortschrittslinie hinzu, die sich mit dem Kontextfenster füllt. Standardmäßig deaktiviert; der vorhandene Kontextring bleibt verfügbar.',
+    settings_desc_context_usage_bar: 'Fügt über dem Chat eine dünne Fortschrittslinie hinzu, die sich mit dem Kontextfenster füllt. Standardmäßig deaktiviert; der vorhandene Kontextring bleibt verfügbar.',
     settings_label_render_user_markdown: 'Markdown in eigenen Nachrichten darstellen',
     settings_label_show_titlebar_profile: 'Profilwechsler in der Titelleiste anzeigen',
     settings_desc_show_titlebar_profile: 'Wenn aktiviert, erscheint in der Titelleiste der App oben links eine Schaltfläche zum Profilwechsel, sodass du das Profil von jedem Tab aus wechseln kannst. Standardmäßig deaktiviert; die Fußzeile des Editors hat unabhängig von dieser Einstellung immer einen Profilwechsler.',
