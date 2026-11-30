@@ -14542,8 +14542,13 @@ function _updateSystemHealthMetric(name,metric){
   const text=_formatSystemHealthPercent(rawPercent);
   if(label){
     label.textContent=text;
-    const bytes=(name==='memory'||name==='disk')?_formatSystemHealthBytes(metric):'';
-    label.title=bytes||text;
+    if(unavailable){
+      // The visible placeholder is just an em dash, so hover must explain why.
+      label.title='Not measured';
+    }else{
+      const bytes=(name==='memory'||name==='disk')?_formatSystemHealthBytes(metric):'';
+      label.title=bytes||text;
+    }
   }
   if(row.classList) row.classList.toggle('is-unavailable',unavailable);
   if(bar){

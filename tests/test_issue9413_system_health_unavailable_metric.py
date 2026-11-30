@@ -179,6 +179,7 @@ _DRIVER = textwrap.dedent(
         const bar = row._children.bar;
         out[name] = {
           label: row._children.label.textContent,
+          title: row._children.label.title,
           barAttrs: {...bar._attrs},
           fillWidth: row._children.fill.style.width,
           classes: [...row.classList._set],
@@ -228,6 +229,16 @@ _DRIVER = textwrap.dedent(
         available: true,
         cpu: {percent: ''},
         memory: {percent: 12.5},
+        disk: {percent: 40},
+      });
+    } else if (scenario === 'ram-bytes') {
+      // A measurable RAM row with byte accounting: the title must keep the
+      // human-readable byte breakdown (bytes win over the percentage).
+      context.renderSystemHealth({
+        status: 'ok',
+        available: true,
+        cpu: {percent: 12.5},
+        memory: {percent: 40, used_bytes: 536870912, total_bytes: 1073741824},
         disk: {percent: 40},
       });
     } else if (scenario === 'percent-fn') {
@@ -410,4 +421,58 @@ def test_system_health_unavailable_state_is_expressed_in_source():
     )
     assert ".system-health-metric.is-unavailable" in style_css, (
         "style.css must mute the unavailable metric row"
+    )
+
+
+@requires_node
+def test_system_health_unavailable_row_tooltip_explains_the_em_dash():
+    """Hovering an unavailable metric must say why, not echo the "—" glyph.
+
+    #9417 review note: the muted row got its own look, but its `title` stayed
+    "—", so a hover gave no reason. The tooltip has to explain the placeholder
+    while the visible label keeps reading "—".
+    """
+    partial = _run_driver("partial")
+    disk = partial["rows"]["disk"]
+
+    assert disk["label"] == "—", f"the visible placeholder must stay the em dash, got {disk['label']!r}"
+    assert disk["title"] == "Not measured", (
+        "an unavailable row must explain itself on hover, "
+        f"got {disk['title']!r}"
+    )
+    assert disk["title"] != disk["label"], "the tooltip must not be the bare em dash"
+
+    unavailable = _run_driver("unavailable")
+    for name in ("cpu", "memory", "disk"):
+        row = unavailable["rows"][name]
+        assert row["label"] == "—", f"{name} must still read the em dash, got {row['label']!r}"
+        assert row["title"] == "Not measured", (
+            f"{name} must explain the unavailable state on hover, got {row['title']!r}"
+        )
+
+
+@requires_node
+def test_system_health_available_row_tooltip_is_unchanged():
+    """Measurable rows must keep the exact tooltip they had before #9417.
+
+    Percentage-only rows show the percentage; rows with byte accounting show
+    the used/total byte breakdown.
+    """
+    partial = _run_driver("partial")
+    assert partial["rows"]["cpu"]["title"] == "12.5%", (
+        f"measurable CPU tooltip must stay its percentage, got {partial['rows']['cpu']['title']!r}"
+    )
+    assert partial["rows"]["memory"]["title"] == "40%", (
+        f"measurable RAM tooltip must stay its percentage, got {partial['rows']['memory']['title']!r}"
+    )
+
+    zero = _run_driver("zero")
+    assert zero["rows"]["cpu"]["title"] == "0%", (
+        f"a genuine zero tooltip must stay 0%, got {zero['rows']['cpu']['title']!r}"
+    )
+
+    ram_bytes = _run_driver("ram-bytes")
+    assert ram_bytes["rows"]["memory"]["title"] == "512 MB / 1.0 GB", (
+        "a measurable row with byte accounting must keep the used/total tooltip, "
+        f"got {ram_bytes['rows']['memory']['title']!r}"
     )
