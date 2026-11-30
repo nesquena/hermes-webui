@@ -735,6 +735,10 @@ eval(extractTopLevel(uiSrc, '_peekResumeGoalContinuationToken', 'function'));
 // ---- REAL helpers + the WHOLE send() from static/messages.js ----
 eval(extractTopLevel(messagesSrc, '_normalizeGoalContinuationId', 'function'));
 eval(extractTopLevel(messagesSrc, '_isLiteralResumeContinue', 'function'));
+// Same merge-ref fix as round 13: master's send() calls _isSessionCurrentPane
+// for its owner-on-screen tracking, so the harness must slice the helper in
+// (guarded by typeof for _loadingSessionId). Round 19 reuses this driver.
+eval(extractTopLevel(messagesSrc, '_isSessionCurrentPane', 'function'));
 const sendStart = messagesSrc.indexOf('async function send(){');
 if(sendStart < 0) throw new Error('async function send(){ not found');
 const sendText = messagesSrc.slice(sendStart, scanEnd(messagesSrc, messagesSrc.indexOf('{', sendStart)) + 1);
