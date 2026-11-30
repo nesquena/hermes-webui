@@ -4,7 +4,7 @@ Before this fix the streaming kwargs block never passed ``checkpoints_enabled``
 to ``AIAgent``, so every WebUI-created agent fell back to the constructor
 default (``False``) and filesystem checkpoints never fired no matter what the
 operator had in ``config.yaml``. The messaging gateway
-(``gateway/run.py::_checkpoint_agent_kwargs``) and the TUI gateway
+(``gateway/session_worker_construct.py::checkpoint_agent_kwargs``) and the TUI gateway
 (``tui_gateway/checkpoints.py::resolve_checkpoints_enabled``) already resolve
 this; the WebUI was the only entry point that did not.
 
@@ -14,9 +14,33 @@ injection into the agent kwargs dict. They do not create a real agent.
 """
 from __future__ import annotations
 
+import sys
+import types
+
 import pytest
 
 import api.streaming as streaming
+
+
+def _install_agent_config_stub(monkeypatch, load_config):
+    """Install a stub ``hermes_cli.config`` for this test.
+
+    CI runs the WebUI suite without hermes-agent installed (it reports
+    "hermes-agent not found" and skips the agent-dependent tests), so importing
+    the real ``hermes_cli.config`` at test level would fail the whole file with
+    ``ModuleNotFoundError``. The stub keeps these resolution tests running and
+    hermetic everywhere, and ``monkeypatch`` restores the real modules after
+    each test.
+    """
+    config_mod = types.ModuleType("hermes_cli.config")
+    config_mod.load_config = load_config
+    config_mod.DEFAULT_CONFIG = {"checkpoints": {"enabled": False}}
+    package = types.ModuleType("hermes_cli")
+    package.__path__ = []
+    package.config = config_mod
+    monkeypatch.setitem(sys.modules, "hermes_cli", package)
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", config_mod)
+    return config_mod
 
 
 @pytest.fixture(autouse=True)
@@ -46,10 +70,14 @@ def test_legacy_bool_true_section_still_works():
     ) is False
 
 
-@pytest.mark.parametrize("cfg", [{}, {"checkpoints": {}}, {"checkpoints": "nonsense"}, None])
-def test_absent_or_malformed_section_falls_to_default_false(cfg):
+@pytest.mark.parametrize(
+    "cfg", [{}, {"checkpoints": {}}, {"checkpoints": "nonsense"}, None]
+)
+def test_absent_or_malformed_section_falls_to_default_false(monkeypatch, cfg):
     # DEFAULT_CONFIG["checkpoints"]["enabled"] is False today; this asserts the
-    # fallback contract, not that checkpoints are permanently off.
+    # fallback contract, not that checkpoints are permanently off. The stub
+    # keeps the cfg=None case (which calls load_config) hermetic.
+    _install_agent_config_stub(monkeypatch, lambda: {})
     assert streaming._checkpoints_enabled_from_config(cfg) is False
 
 
@@ -65,23 +93,17 @@ def test_env_override_wins(monkeypatch):
 
 
 def test_reads_load_config_when_cfg_is_none(monkeypatch):
-    import hermes_cli.config as agent_config
-
-    monkeypatch.setattr(
-        agent_config,
-        "load_config",
-        lambda: {"checkpoints": {"enabled": True}},
+    _install_agent_config_stub(
+        monkeypatch, lambda: {"checkpoints": {"enabled": True}}
     )
     assert streaming._checkpoints_enabled_from_config() is True
 
 
 def test_load_config_failure_degrades_to_false(monkeypatch):
-    import hermes_cli.config as agent_config
-
     def _boom():
         raise RuntimeError("config unreadable")
 
-    monkeypatch.setattr(agent_config, "load_config", _boom)
+    _install_agent_config_stub(monkeypatch, _boom)
     # Must not raise: a config read failure cannot take down the stream.
     assert streaming._checkpoints_enabled_from_config() is False
 
