@@ -72,6 +72,13 @@ DIRECTORY_ROW = {
 # about are load-bearing.
 _HARNESS = """\
 const vm = require('vm');
+// Real browser `File` objects are only ever stored LIVE (in-memory) — a draft
+// persisted to the server JSON-serializes File to {} (sessions.js comment).
+// Node 20+ exposes a spec-compliant File; the harness injects it so tests can
+// tell a live object from the plain {name,path,size,type} metadata shape.
+const FileCtor = (typeof require('node:buffer').File === 'function')
+  ? require('node:buffer').File
+  : null;
 
 const apiCalls = [];
 const queueEntries = [];
@@ -146,6 +153,7 @@ const ctx = {
   cancelAnimationFrame: (id) => clearTimeout(id),
   setTimeout, clearTimeout, setInterval, clearInterval,
   URL, URLSearchParams, TextEncoder, TextDecoder,
+  File: FileCtor,
   getComputedStyle: () => ({ minHeight: '0px', lineHeight: '0px', paddingTop: '0px', paddingBottom: '0px', borderTopWidth: '0px', borderBottomWidth: '0px' }),
   t: (k) => k,
   $: (id) => documentStub.getElementById(id),
@@ -177,11 +185,59 @@ const ctx = {
   _switchLog: [],
   _draftRevBySid: new Map(),
   _composerDraftLastPayloadBySid: new Map(),
+  _composerDraftLocalFallbackBySid: new Map(),
+  _composerDraftLatestIntentSequenceBySid: new Map(),
+  _composerDraftIntentSequence: 0,
   _composerDraftRevision(sid) { return ctx._draftRevBySid.get(sid) || 0; },
+  // Mirror of sessions.js _composerDraftFileSignature: live File objects are
+  // NOT serializable, so both the wire metadata and the last-payload signature
+  // are built from the plain {name,path,size,type} projection — exactly what
+  // the real module does (sessions.js:83-120).
+  _composerDraftFileSignature(file) {
+    if (typeof file === 'string') return { value: file };
+    if (!file || typeof file !== 'object') return { value: String(file || '') };
+    return {
+      name: String(file.name || file.filename || ''),
+      path: String(file.path || ''),
+      size: Number.isFinite(Number(file.size)) ? Number(file.size) : null,
+      type: String(file.type || file.mime || ''),
+    };
+  },
+  _composerDraftFilesForPersist(files) {
+    const list = Array.isArray(files) ? files.filter(Boolean) : [];
+    return list.map((file) => {
+      if (typeof file === 'string') return file;
+      if (!file || typeof file !== 'object') return String(file || '');
+      const canon = {
+        name: String(file.name || file.filename || ''),
+        path: String(file.path || ''),
+        size: Number.isFinite(Number(file.size)) ? Number(file.size) : null,
+        type: String(file.type || file.mime || ''),
+      };
+      if (Number.isFinite(Number(file.lastModified))) canon.lastModified = Number(file.lastModified);
+      return canon;
+    });
+  },
+  _composerDraftPayloadSignature(text, files) {
+    const normFiles = ctx._composerDraftFilesForPersist(files).map(ctx._composerDraftFileSignature);
+    return JSON.stringify({ text: String(text || ''), files: normFiles });
+  },
+  _setComposerDraftLocalIntent(sid, text, files) {
+    const liveFiles = Array.isArray(files) ? files.filter(Boolean).slice() : [];
+    const intent = Object.freeze({
+      text: String(text || ''),
+      files: Object.freeze(liveFiles),
+      sequence: ++ctx._composerDraftIntentSequence,
+    });
+    ctx._composerDraftLocalFallbackBySid.set(sid, intent);
+    ctx._composerDraftLatestIntentSequenceBySid.set(sid, intent.sequence);
+    return intent;
+  },
   _saveComposerDraftNow(sid, text, files) {
     const normText = String(text || '');
-    const normFiles = (files || []).filter(Boolean);
-    const sig = JSON.stringify({ text: normText, files: normFiles });
+    const liveFiles = Array.isArray(files) ? files.filter(Boolean).slice() : [];
+    const normFiles = ctx._composerDraftFilesForPersist(files);
+    const sig = ctx._composerDraftPayloadSignature(normText, normFiles);
     if (normText || normFiles.length) {
       if (ctx._composerDraftLastPayloadBySid.get(sid) !== sig) {
         ctx._composerDraftLastPayloadBySid.set(sid, sig);
@@ -190,15 +246,59 @@ const ctx = {
     } else {
       ctx._composerDraftLastPayloadBySid.set(sid, sig);
     }
-    ctx._draftSaves.push({ sid, text, files: (files || []) });
+    ctx._setComposerDraftLocalIntent(sid, normText, liveFiles);
+    ctx._draftSaves.push({ sid, text: normText, files: [].concat(liveFiles) });
+    // Test-only failure knob: the restore's OWN save (text-bearing) may be
+    // rejected, so the failure path (_handleComposerDraftPostFailure) can be
+    // verified end-to-end. Empty departures (e.g. __switchSession's
+    // departing-save) are never faulted — they are not the call under test.
+    if (ctx._failNextDraftSave > 0 && normText) {
+      ctx._failNextDraftSave -= 1;
+      return Promise.reject(new Error('stubbed composer draft POST failure'));
+    }
     return Promise.resolve();
   },
+  // sessions.js records the payload it reports after a POST failure. The
+  // restore's failure path must hand it live File objects, never metadata.
+  _failNextDraftSave: 0,
+  _draftFailures: [],
+  _handleComposerDraftPostFailure(error, sid, text, files) {
+    ctx._draftFailures.push({ sid, text: String(text || ''), files: [].concat((files || []).filter(Boolean)) });
+  },
+  __failNextDraftSave(count) { ctx._failNextDraftSave = Number(count) || 0; },
+  __draftFailures() { return ctx._draftFailures; },
+  __resetDraftFailures() { ctx._draftFailures.length = 0; },
+  __fileKinds(files) {
+    return ((files || []).filter(Boolean)).map((f) => ({
+      name: f && f.name,
+      size: f && f.size,
+      type: f && f.type,
+      isFile: !!(FileCtor && f instanceof FileCtor),
+      hasArrayBuffer: !!(f && typeof f.arrayBuffer === 'function'),
+      tag: (f && f.__tag) || null,
+    }));
+  },
+  __saveKinds() {
+    return ctx._draftSaves.map((s) => ({ sid: s.sid, text: s.text, fileKinds: ctx.__fileKinds(s.files) }));
+  },
+  __failKinds() {
+    return ctx._draftFailures.map((f) => ({ sid: f.sid, text: f.text, fileKinds: ctx.__fileKinds(f.files) }));
+  },
+  __resetLocalIntents() { ctx._composerDraftLocalFallbackBySid.clear(); ctx._composerDraftIntentSequence = 0; },
+  __setLocalIntent(sid, text, files) { ctx._setComposerDraftLocalIntent(sid, text, files || []); },
+  __localIntent(sid) { const intent = ctx._composerDraftLocalFallbackBySid.get(sid); return intent ? intent.files : null; },
   __draftSaves() { return ctx._draftSaves; },
   __resetDraftSaves() { ctx._draftSaves.length = 0; },
   __draftPayloads() { return Object.fromEntries(ctx._composerDraftLastPayloadBySid); },
   __resetDraftPayloads() { ctx._composerDraftLastPayloadBySid = new Map(); },
   __resetDraftRevisions() { ctx._draftRevBySid = new Map(); },
   __setPendingFiles(files) { ctx.S.pendingFiles = files ? files.map((f) => Object.assign({}, f)) : []; },
+  // #7781 (P1 4719418028): the real restore path hands live browser `File`
+  // objects to the draft helpers. This knob stages them WITHOUT the clone the
+  // line above applies (which would erase object identity), so a test can
+  // assert the save/failure payload holds the very same objects.
+  __setPendingFilesReal(files) { ctx.S.pendingFiles = files || []; },
+  __setLastPayload(sid, signature) { ctx._composerDraftLastPayloadBySid.set(sid, signature); },
   __switchLog() { return ctx._switchLog; },
   __resetSwitchLog() { ctx._switchLog.length = 0; },
   removeThinking(){},
@@ -637,6 +737,108 @@ vm.runInContext(__MESSAGES_JS__, ctx);
         window._defaultMessageMode = 'steer';
         return out;
       };
+      // #7781 (P1 4719418028, greptile 2026-11-27): a restored command must
+      // never write the last-payload signature's serialized file DESCRIPTIONS
+      // into the owning chat's draft. Only the LIVE browser File objects
+      // sessions.js keeps in its local intent may be written back; otherwise a
+      // return to that chat puts metadata-only objects into S.pendingFiles and
+      // URL.createObjectURL/upload throw. These runners drive the restore
+      // helper directly so every branch is pinned against object identity.
+      const makeLiveFile = (name, type, tag) => {
+        const file = new File([name], name, { type: type || 'application/octet-stream' });
+        file.__tag = tag;
+        return file;
+      };
+      const signatureFor = (text, files) => JSON.stringify({
+        text: text || '',
+        files: (files || []).map((f) => ({
+          name: f.name || '', path: f.path || '', size: Number(f.size) || null, type: f.type || '',
+        })),
+      });
+      const runRestoreRealFiles = async (opts) => {
+        __resetDraftSaves();
+        __resetDraftFailures();
+        __resetLocalIntents();
+        __resetDraftPayloads();
+        __failNextDraftSave(0);
+        S.session = { session_id: opts.currentSid };
+        __setPendingFilesReal(opts.pendingFiles || []);
+        __setLastPayload('sess-A', opts.currentSig);
+        if (opts.localIntentPresent) __setLocalIntent('sess-A', opts.localIntentText || '', opts.localIntentFiles || []);
+        __setComposer(opts.composerText || '');
+        __failNextDraftSave(opts.failSave ? 1 : 0);
+        _restoreCommandToOwnerChat('sess-A', opts.cmd, opts.capturedFiles || [], opts.capturedSig);
+        // Let the failure branch's .catch microtask run.
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        return {
+          composerAfter: __composer(),
+          draftSaves: __saveKinds(),
+          failures: __failKinds(),
+          localIntentTags: (__localIntent('sess-A') || []).map((f) => (f && f.__tag) || 'no-tag'),
+        };
+      };
+      // End-to-end: the busy plugin-skill send parks on the content fetch, the
+      // user re-stages a different live File, then opens another chat. The
+      // switch's departing save is what moves the owner's signature, so the
+      // restore must resolve its file list from the LIVE local intent — not
+      // from the signature the departing save wrote.
+      const runBusyRestoreRealFiles = async (composerText, skills, contentMap, opts) => {
+        __resetDraftSaves();
+        __resetDraftFailures();
+        __resetLocalIntents();
+        __resetDraftPayloads();
+        __setComposer(composerText);
+        __setSkills(skills);
+        __clearSkillContent();
+        for (const k in (contentMap || {})) __setSkillContent(k, contentMap[k]);
+        __resetApiCalls();
+        __resetQueue();
+        __failSkillsListing(false);
+        __failNextDraftSave(0);
+        S.session = { session_id: opts.ownerSid };
+        S.messages = [];
+        INFLIGHT = {};
+        S.busy = true;
+        S.activeStreamId = 'run-steer-1';
+        // Live browser files staged by the user, plus the autosave bookkeeping
+        // sessions.js would already hold for them (signature + local intent).
+        __setPendingFilesReal(opts.stagedFiles);
+        __setLastPayload(opts.ownerSid, signatureFor('', opts.stagedFiles));
+        __setLocalIntent(opts.ownerSid, '', opts.stagedFiles);
+        window._defaultMessageMode = 'steer';
+        __deferFetch(opts.defer || 'content');
+        let thrown = null;
+        const sendPromise = send(composerText).catch((e) => { thrown = String((e && e.message) || e); });
+        for (let i = 0; i < 200; i++) {
+          const reached = __apiCalls().some((c) => c && (opts.defer === 'listing'
+            ? c.path === '/api/skills'
+            : c.path.indexOf('/api/skills/content?name=') === 0));
+          if (reached) break;
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        // While the skill loads, the user replaces the staged file with
+        // another live one, then opens chat B: loadSession() persists that
+        // edit onto the owner's draft (signature moves, live intent moves).
+        __setPendingFilesReal(opts.replacementFiles);
+        __failNextDraftSave(opts.failRestoreSave ? 1 : 0);
+        __switchSession(opts.switchToSid, opts.draft);
+        __settleFetch('success');
+        await sendPromise;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        const out = {
+          composerAfter: __composer(),
+          steerCalls: __apiCalls().filter((c) => c && c.path === '/api/chat/steer').length,
+          draftSaves: __saveKinds(),
+          failures: __failKinds(),
+          localIntentTags: (__localIntent(opts.ownerSid) || []).map((f) => (f && f.__tag) || 'no-tag'),
+          thrown,
+        };
+        S.busy = false;
+        S.activeStreamId = null;
+        S.pendingFiles = [];
+        window._defaultMessageMode = 'steer';
+        return out;
+      };
       const runDeadRunRecovery = async () => {
         __setComposer('/reviewdemo:under_score do EXACT');
         __setSkills([__UNDERSCORE_ROW__]);
@@ -728,6 +930,71 @@ vm.runInContext(__MESSAGES_JS__, ctx);
       // #7781 (P1, greptile 2026-11-26): the switch lands while the COMMAND
       // metadata is still loading — before the idle resolver clears anything.
       const _deadRun = await runDeadRunRecovery();
+      // #7781 (P1 4719418028, greptile 2026-11-27): the LIVE browser File
+      // objects staged for the owning chat must survive the restore's draft
+      // write — never replaced by the signature's serialized metadata.
+      const _restoreRealFilesOwnerDraft = await runRestoreRealFiles({
+        currentSid: 'sess-B', capturedSig: 'sig-before-park',
+        currentSig: signatureFor('', [{ name: 'edited.txt', size: 99, type: 'text/plain' }]),
+        localIntentPresent: true, localIntentFiles: [makeLiveFile('edited.txt', 'text/plain', 'live-edited')],
+        cmd: '/reviewdemo:under_score do EXACT', capturedFiles: [makeLiveFile('notes.txt', 'text/plain', 'captured-notes')],
+      });
+      const _restoreRealFilesFailurePath = await runRestoreRealFiles({
+        currentSid: 'sess-B', capturedSig: 'sig-before-park',
+        currentSig: signatureFor('', [{ name: 'edited.txt', size: 99, type: 'text/plain' }]),
+        localIntentPresent: true, localIntentFiles: [makeLiveFile('edited.txt', 'text/plain', 'live-edited')],
+        cmd: '/reviewdemo:under_score do EXACT', capturedFiles: [makeLiveFile('notes.txt', 'text/plain', 'captured-notes')],
+        failSave: true,
+      });
+      const _restoreRealFilesNoLocalIntentWithCapture = await runRestoreRealFiles({
+        currentSid: 'sess-B', capturedSig: 'sig-before-park',
+        currentSig: signatureFor('', [{ name: 'edited.txt', size: 99, type: 'text/plain' }]),
+        localIntentPresent: false, cmd: '/reviewdemo:under_score do EXACT',
+        capturedFiles: [makeLiveFile('notes.txt', 'text/plain', 'captured-notes')],
+      });
+      // #7781 (P1 4719418028): no local intent any more (its save POST
+      // succeeded and sessions.js dropped it), but the saved signature still
+      // describes exactly the send-time capture — the user never touched the
+      // attachments. The live captured objects are still valid and must be
+      // written back instead of dropping the file.
+      const _restoreRealFilesNoLocalIntentSameCapture = await runRestoreRealFiles({
+        currentSid: 'sess-B', capturedSig: 'sig-before-park',
+        currentSig: signatureFor('', [{ name: 'notes.txt', size: 9, type: 'text/plain' }]),
+        localIntentPresent: false, cmd: '/reviewdemo:under_score do EXACT',
+        capturedFiles: [makeLiveFile('notes.txt', 'text/plain', 'captured-notes')],
+      });
+      const _restoreRealFilesRemovedAll = await runRestoreRealFiles({
+        currentSid: 'sess-B', capturedSig: 'sig-before-park',
+        currentSig: signatureFor('', []),
+        localIntentPresent: true, localIntentText: '', localIntentFiles: [],
+        cmd: '/reviewdemo:under_score do EXACT', capturedFiles: [makeLiveFile('notes.txt', 'text/plain', 'captured-notes')],
+      });
+      const _restoreRealFilesSigUnchanged = await runRestoreRealFiles({
+        currentSid: 'sess-B', capturedSig: signatureFor('', [{ name: 'notes.txt', size: 5, type: 'text/plain' }]),
+        currentSig: signatureFor('', [{ name: 'notes.txt', size: 5, type: 'text/plain' }]),
+        localIntentPresent: true, localIntentFiles: [makeLiveFile('edited.txt', 'text/plain', 'live-edited')],
+        cmd: '/reviewdemo:under_score do EXACT', capturedFiles: [makeLiveFile('notes.txt', 'text/plain', 'captured-notes')],
+      });
+      const _restoreRealFilesCurrentSidPending = await runRestoreRealFiles({
+        currentSid: 'sess-A', capturedSig: 'sig-before-park',
+        currentSig: signatureFor('', [{ name: 'edited.txt', size: 99, type: 'text/plain' }]),
+        localIntentPresent: true, localIntentFiles: [makeLiveFile('edited.txt', 'text/plain', 'live-edited')],
+        cmd: '/reviewdemo:under_score do EXACT', capturedFiles: [makeLiveFile('notes.txt', 'text/plain', 'captured-notes')],
+        pendingFiles: [makeLiveFile('onscreen.txt', 'text/plain', 'onscreen-pending')],
+      });
+      const _busyRestoreRealFiles = await runBusyRestoreRealFiles(
+        '/reviewdemo:under_score do EXACT', [__UNDERSCORE_ROW__], { 'reviewdemo:under_score': 'UNDERSCORE SKILL BODY' },
+        { defer: 'content', ownerSid: 'sess-A', switchToSid: 'sess-B', draft: 'chat B draft',
+          stagedFiles: [makeLiveFile('report.pdf', 'application/pdf', 'staged-pdf')],
+          replacementFiles: [makeLiveFile('final.docx', 'application/octet-stream', 'replacement-docx')] },
+      );
+      const _busyRestoreRealFilesFailure = await runBusyRestoreRealFiles(
+        '/reviewdemo:under_score do EXACT', [__UNDERSCORE_ROW__], { 'reviewdemo:under_score': 'UNDERSCORE SKILL BODY' },
+        { defer: 'content', ownerSid: 'sess-A', switchToSid: 'sess-B', draft: 'chat B draft',
+          stagedFiles: [makeLiveFile('report.pdf', 'application/pdf', 'staged-pdf')],
+          replacementFiles: [makeLiveFile('final.docx', 'application/octet-stream', 'replacement-docx')],
+          failRestoreSave: true },
+      );
       return {
         positive: _positive,
         negative: _negative,
@@ -752,6 +1019,17 @@ vm.runInContext(__MESSAGES_JS__, ctx);
         removedAttachment: _removedAttachment,
         switchDuringMetadata: _switchDuringMetadata,
         deadRunRecovery: _deadRun,
+        restoreRealFiles: {
+          ownerDraft: _restoreRealFilesOwnerDraft,
+          failurePath: _restoreRealFilesFailurePath,
+          noLocalIntentWithCapture: _restoreRealFilesNoLocalIntentWithCapture,
+          noLocalIntentSameCapture: _restoreRealFilesNoLocalIntentSameCapture,
+          removedAll: _restoreRealFilesRemovedAll,
+          sigUnchanged: _restoreRealFilesSigUnchanged,
+          currentSidPending: _restoreRealFilesCurrentSidPending,
+        },
+        busyRestoreRealFiles: _busyRestoreRealFiles,
+        busyRestoreRealFilesFailure: _busyRestoreRealFilesFailure,
       };
     })()`, ctx);
     process.stdout.write(JSON.stringify(result), () => process.exit(0));
@@ -1250,3 +1528,169 @@ def test_removed_staged_attachment_does_not_return_on_restore():
     last = saves[-1]
     assert last["text"] == "/reviewdemo:under_score do EXACT", result
     assert last["files"] == [], result
+
+
+# ── #7781 (P1 4719418028, greptile 2026-11-27): restored attachments cannot ──
+# ── upload ─────────────────────────────────────────────────────────────────────
+# The restore resolves the owning chat's file list from the last-payload
+# SIGNATURE when a save happened during the park. That signature is JSON —
+# it holds file DESCRIPTIONS (name/path/size/type), never contents. Writing
+# those into the draft replaced the live browser `File` objects sessions.js
+# keeps in its local intent; returning to the chat then put metadata-only
+# objects into S.pendingFiles, so image previews threw at
+# URL.createObjectURL and every other file failed to upload.
+#
+# Rule: only the LIVE local-intent objects may be written, and an intent that
+# exists-but-is-empty (the user deleted every attachment) wins over the
+# send-time capture. With no local intent the live objects are gone, so the
+# restore must write an empty list rather than fabricate bytes-less Files
+# from the signature (nor resurrect the send-time snapshot).
+#
+
+
+def _sess_a_saves(result: dict) -> list:
+    return [s for s in result["draftSaves"] if s["sid"] == "sess-A"]
+
+
+def test_restore_writes_live_file_objects_not_signature_descriptions():
+    """A save during the park moved the owner's draft signature, and the
+    owner's local intent still holds the live File the user staged. The
+    restore's draft save must carry THAT object — not the plain metadata
+    parsed out of the signature (greptile P1 4719418028)."""
+    result = _run_send_harness()["restoreRealFiles"]["ownerDraft"]
+    saves = _sess_a_saves(result)
+    assert saves, result
+    last = saves[-1]
+    assert last["text"] == "/reviewdemo:under_score do EXACT", result
+    assert len(last["fileKinds"]) == 1, result
+    kind = last["fileKinds"][0]
+    assert kind["isFile"] is True, result
+    assert kind["hasArrayBuffer"] is True, result
+    assert kind["tag"] == "live-edited", result
+    # The signature's description must never replace the local intent either.
+    assert result["localIntentTags"] == ["live-edited"], result
+
+
+def test_restore_failure_path_carries_the_same_live_file_objects():
+    """The draft POST rejects: _handleComposerDraftPostFailure must receive
+    the same live File objects, so a retry path cannot re-member a
+    metadata-only attachment (greptile P1 4719418028)."""
+    result = _run_send_harness()["restoreRealFiles"]["failurePath"]
+    assert result["failures"], result
+    failure = result["failures"][-1]
+    assert failure["sid"] == "sess-A", result
+    assert len(failure["fileKinds"]) == 1, result
+    kind = failure["fileKinds"][0]
+    assert kind["isFile"] is True, result
+    assert kind["hasArrayBuffer"] is True, result
+    assert kind["tag"] == "live-edited", result
+
+
+def test_restore_without_a_local_intent_never_writes_plain_descriptions():
+    """The owner's local intent is gone (sessions.js drops it once the save
+    POST succeeds) while its signature describes a DIFFERENT file list than
+    the send-time capture — the user edited the attachments in a way this
+    settle cannot rebuild. No live object exists for that list, so the restore
+    must write an EMPTY list: rebuilding from the signature would put a
+    bytes-less object into the draft, and falling back to the send-time
+    capture would resurrect a removed attachment."""
+    result = _run_send_harness()["restoreRealFiles"]["noLocalIntentWithCapture"]
+    saves = _sess_a_saves(result)
+    assert saves, result
+    last = saves[-1]
+    assert last["text"] == "/reviewdemo:under_score do EXACT", result
+    assert last["fileKinds"] == [], result
+    assert result["localIntentTags"] == [], result
+
+
+def test_restore_without_a_local_intent_reuses_an_unchanged_capture():
+    """The intent is gone (its save POST succeeded) but the saved signature
+    still describes exactly the send-time capture: nothing was added or
+    removed while the skill loaded, so those live File objects are still the
+    authoritative list and must reach the draft instead of being dropped."""
+    result = _run_send_harness()["restoreRealFiles"]["noLocalIntentSameCapture"]
+    saves = _sess_a_saves(result)
+    assert saves, result
+    last = saves[-1]
+    assert last["text"] == "/reviewdemo:under_score do EXACT", result
+    assert len(last["fileKinds"]) == 1, result
+    kind = last["fileKinds"][0]
+    assert kind["isFile"] is True, result
+    assert kind["hasArrayBuffer"] is True, result
+    assert kind["tag"] == "captured-notes", result
+    assert result["localIntentTags"] == ["captured-notes"], result
+
+
+def test_restore_signature_unchanged_keeps_the_captured_files():
+    """Control: nothing was saved during the park, so the send-time capture
+    (live File objects) is still the authoritative list."""
+    result = _run_send_harness()["restoreRealFiles"]["sigUnchanged"]
+    saves = _sess_a_saves(result)
+    assert saves, result
+    last = saves[-1]
+    assert len(last["fileKinds"]) == 1, result
+    kind = last["fileKinds"][0]
+    assert kind["isFile"] is True, result
+    assert kind["tag"] == "captured-notes", result
+
+
+def test_restore_owner_on_screen_uses_live_pending_files():
+    """Control: the owning chat is still visible, so its live tray
+    (S.pendingFiles) is the most current edit and must win outright."""
+    result = _run_send_harness()["restoreRealFiles"]["currentSidPending"]
+    saves = _sess_a_saves(result)
+    assert saves, result
+    last = saves[-1]
+    assert len(last["fileKinds"]) == 1, result
+    kind = last["fileKinds"][0]
+    assert kind["isFile"] is True, result
+    assert kind["tag"] == "onscreen-pending", result
+
+
+def test_restore_removed_attachments_stay_empty():
+    """Control: an existing-but-empty local intent (every attachment deleted
+    while the skill loaded) must write an empty list — the send-time capture
+    may not resurrect the removed file."""
+    result = _run_send_harness()["restoreRealFiles"]["removedAll"]
+    saves = _sess_a_saves(result)
+    assert saves, result
+    last = saves[-1]
+    assert last["fileKinds"] == [], result
+    assert result["localIntentTags"] == [], result
+
+
+def test_busy_restore_carries_live_files_end_to_end():
+    """End-to-end through the real send(): the user re-stages a different
+    live File while the plugin skill loads, then switches chats. The
+    departing save moves the owner's signature; the restore must still write
+    the live replacement object, not its serialized description."""
+    result = _run_send_harness()["busyRestoreRealFiles"]
+    assert result["steerCalls"] == 0, result
+    assert result["composerAfter"] == "chat B draft", result
+    assert result["thrown"] is None, result
+    saves = _sess_a_saves(result)
+    assert saves, result
+    last = saves[-1]
+    assert last["text"] == "/reviewdemo:under_score do EXACT", result
+    assert len(last["fileKinds"]) == 1, result
+    kind = last["fileKinds"][0]
+    assert kind["isFile"] is True, result
+    assert kind["hasArrayBuffer"] is True, result
+    assert kind["tag"] == "replacement-docx", result
+    # The live local intent must not be replaced by metadata either.
+    assert "replacement-docx" in result["localIntentTags"], result
+
+
+def test_busy_restore_failure_path_carries_live_files_end_to_end():
+    """End-to-end failure path: the restore's draft POST rejects after the
+    switch. _handleComposerDraftPostFailure must receive the live replacement
+    File object, never the signature's description."""
+    result = _run_send_harness()["busyRestoreRealFilesFailure"]
+    assert result["steerCalls"] == 0, result
+    assert result["failures"], result
+    failure = [f for f in result["failures"] if f["sid"] == "sess-A"][-1]
+    assert len(failure["fileKinds"]) == 1, result
+    kind = failure["fileKinds"][0]
+    assert kind["isFile"] is True, result
+    assert kind["hasArrayBuffer"] is True, result
+    assert kind["tag"] == "replacement-docx", result

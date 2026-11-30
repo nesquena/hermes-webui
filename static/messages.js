@@ -1637,6 +1637,10 @@ function _ownerChatSavedDraftPayload(ownerSid){
   // sessions.js keeps the last payload signature per sid ({"text","files"}).
   // Read it defensively: the helper is useless (and must not disable the
   // restore) when that module is not loaded.
+  // NOTE (#7781 P1 4719418028): this signature is JSON — the `files` entries
+  // are serialized DESCRIPTIONS (name/path/size/type), NOT browser `File`
+  // objects (a live File JSON-serializes to `{}`). Only `text` may drive the
+  // restore; the file list must come from _ownerChatLiveDraftFiles below.
   try{
     if(typeof _composerDraftLastPayloadBySid==='undefined'||!_composerDraftLastPayloadBySid
        ||typeof _composerDraftLastPayloadBySid.get!=='function') return null;
@@ -1648,6 +1652,37 @@ function _ownerChatSavedDraftPayload(ownerSid){
         files:Array.isArray(payload.files)?payload.files:[]}
       :null;
   }catch(_error){ return null; }
+}
+
+// #7781 (P1 4719418028, greptile 2026-11-27): the live browser `File` objects
+// of a chat exist ONLY in sessions.js's local fallback intent. Every other
+// draft view (the last-payload signature, the server draft,
+// S.session.composer_draft) holds the serialized metadata shape — no bytes.
+// An intent that exists with an empty list is the user's "deleted every
+// attachment" edit and is authoritative; `null` means no live objects are
+// available any more (sessions.js drops the intent once the save POST that
+// wrote this payload succeeds, sessions.js:445).
+function _ownerChatLiveDraftFiles(ownerSid){
+  try{
+    if(typeof _composerDraftLocalFallbackBySid==='undefined'||!_composerDraftLocalFallbackBySid
+       ||typeof _composerDraftLocalFallbackBySid.get!=='function') return null;
+    const intent=_composerDraftLocalFallbackBySid.get(ownerSid);
+    if(!intent||!Array.isArray(intent.files)) return null;
+    return intent.files.filter(Boolean).slice();
+  }catch(_error){ return null; }
+}
+
+// #7781 (P1 4719418028): true when the send-time live capture still describes
+// exactly the file list the owning chat's last saved signature carries. The
+// signature is the _composerDraftFilesForPersist projection, so an unchanged
+// attachment set compares equal even though neither side carries the bytes.
+function _capturedFilesMatchSavedPayload(capturedFiles, savedFiles){
+  try{
+    if(typeof _composerDraftFilesForPersist!=='function'
+       ||typeof _composerDraftFileSignature!=='function') return false;
+    const projected=_composerDraftFilesForPersist(capturedFiles).map(_composerDraftFileSignature);
+    return JSON.stringify(projected)===JSON.stringify(Array.isArray(savedFiles)?savedFiles:[]);
+  }catch(_error){ return false; }
 }
 
 function _restoreCommandToOwnerChat(ownerSid, commandText, ownerFiles, capturedDraftSignature){
@@ -1680,10 +1715,45 @@ function _restoreCommandToOwnerChat(ownerSid, commandText, ownerFiles, capturedD
   // chat is still on screen, its LIVE staged files are the most current edit
   // of all: the tray the user sees (and already pruned) is what the draft
   // must mirror, not an older capture.
+  //
+  // #7781 (P1 4719418028): the "latest saved files" can ONLY come from the
+  // owning chat's LIVE local-intent objects. The saved payload's `files` are
+  // serialized descriptions from the JSON signature — handing them to
+  // _saveComposerDraftNow/_handleComposerDraftPostFailure would plant bytes-
+  // less objects into the draft, so a later return to the chat puts them into
+  // S.pendingFiles and URL.createObjectURL/upload throw. `null` from
+  // _ownerChatLiveDraftFiles means no live objects exist: write an empty list
+  // rather than fabricate Files from the signature (nor fall back to the
+  // send-time capture, which would resurrect a removed attachment).
   const currentSid=S.session&&S.session.session_id||null;
-  let files=(savedPayload&&Array.isArray(savedPayload.files))
-    ?savedPayload.files.filter(Boolean)
-    :capturedFiles;
+  let files=capturedFiles;
+  if(savedPayload&&Array.isArray(savedPayload.files)){
+    // A save during the park moved the owner's draft (①/③). The list the
+    // command writes back must be the LIVE objects from the owner's local
+    // intent: an intent that exists (even with an empty list — every
+    // attachment was deleted) is the user's current edit and wins. `null`
+    // from _ownerChatLiveDraftFiles means no live objects exist any more
+    // (sessions.js drops the intent once the save POST that recorded this
+    // signature succeeded): rebuilding Files from the signature is impossible
+    // and would resurrect removed attachments, so write an empty list — the
+    // command text still returns, the attachments are gone for good.
+    const liveDraftFiles=(typeof _ownerChatLiveDraftFiles==='function')
+      ?_ownerChatLiveDraftFiles(ownerSid)
+      :null;
+    if(liveDraftFiles!==null){
+      files=liveDraftFiles;
+    }else{
+      // The intent is gone because its save POST succeeded (sessions.js drops
+      // it in the success handler), but the send-time capture may still be
+      // exactly the user's list. Reuse those live objects only when the saved
+      // signature still describes the same files: then nothing was added or
+      // removed while the skill loaded. A differing list means the user edited
+      // the attachments in a way this settle cannot rebuild (the bytes have no
+      // source), so write an empty list — never the signature's descriptions.
+      files=_capturedFilesMatchSavedPayload(capturedFiles,savedPayload.files)
+        ?capturedFiles:[];
+    }
+  }
   if(currentSid===ownerSid&&typeof S!=='undefined'&&Array.isArray(S.pendingFiles)){
     files=S.pendingFiles.filter(Boolean).slice();
   }
