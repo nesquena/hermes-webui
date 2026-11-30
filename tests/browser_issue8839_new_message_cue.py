@@ -22,10 +22,7 @@ import json
 import os
 import sys
 import tempfile
-import time
 from pathlib import Path
-
-from playwright.sync_api import sync_playwright
 
 from browser_conversation_lifecycle import (
     _capture_page_errors,
@@ -338,7 +335,6 @@ def main() -> int:
     })
 
     proc = log = log_path = playwright = browser = None
-    exit_code = 1
     try:
         proc, log, log_path, base_url = _start_webui_server(repo_root, env, state_dir)
         playwright = sync_playwright().start()
@@ -415,7 +411,6 @@ def main() -> int:
         if not ok:
             return 1
         print(f"\nISSUE 8839 CUE GATE PASSED ({label})", flush=True)
-        exit_code = 0
         return 0
     finally:
         if browser is not None:
