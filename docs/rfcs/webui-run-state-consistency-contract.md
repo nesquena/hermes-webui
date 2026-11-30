@@ -238,7 +238,17 @@ legacy exact-key replacement is preserved unchanged. An exact key may hold
 several independent owners: when the row occupying the key's indexed slot
 carries no durable id but the key already holds a different durable owner,
 that occupant is a second owner of the key and the incoming owner is admitted
-as its own owner instead of replacing it. A row whose own exact key is already
+as its own owner instead of replacing it. An id-less incoming row that would
+legally take over a slot whose occupant is the exact key's ONLY durable owner
+is likewise admitted as its own occurrence and never deletes that owner: the
+legacy replacement is reserved for a slot the key still has another durable
+owner behind, so the complete accepted ownership set survives every
+subsequent build/settle and the next cold request cannot drop a retained
+historical owner from the model context while the display keeps it. This
+admission is for a row carrying a DIFFERENT turn token only; an id-less replay
+that carries the occupant's own turn token is that same turn seen again and
+keeps the legacy in-place takeover. A row
+whose own exact key is already
 occupied by another row is a duplicate of that occurrence: its owner is
 already retained, so it collapses rather than taking a second slot or
 rewriting the owner's clock backwards. The clock rewrite is what made an

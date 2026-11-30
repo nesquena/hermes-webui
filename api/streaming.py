@@ -9509,6 +9509,55 @@ def _deduplicate_context_messages(messages, protected_rows=None):
                             incoming_stable_id
                         )
                         continue
+                    # #8574 review (nesquena-hermes 2026-11-29): the guard above
+                    # requires an incoming VALID stable id, so the id-less row
+                    # of the NEXT pass reaches the legacy exact-key replacement
+                    # instead. That replacement is correct while the occupant is
+                    # only ONE of the key's owners - the accepted first-pass
+                    # shape (owner 1 + id-less s3:100 + owner 3, pinned by
+                    # tests/test_issue6310_sync_chat_route_parity.py:1751). It
+                    # is WRONG when the occupant is the key's ONLY durable
+                    # owner: replacing it deletes that owner's last retained
+                    # row from the model context while the display keeps it.
+                    # That is the maintainer's cold-follow-up loss (historical
+                    # owner 1 / s1:100 disappeared on the second request; see
+                    # tests/test_issue6310_sync_chat_route_parity.py:1949).
+                    # Distinguish the two shapes by the ACCOUNTED ownership of
+                    # the exact key: the accepted legacy replacement always
+                    # leaves a different durable owner of the key standing
+                    # (R1's key holds {1, 3} and the id-less row replaces 3),
+                    # while the loss would take the key's entire ownership set
+                    # away (R2's key holds {1} and the id-less row replaces 1).
+                    # In the latter case admit the id-less row as its own
+                    # occurrence and leave the occupant in place, so the
+                    # complete accepted ownership set survives the settle.
+                    #
+                    # Only a row carrying a DIFFERENT turn token is a distinct
+                    # occurrence of the key. An id-less replay that carries the
+                    # occupant's own token is that same turn seen again, so it
+                    # keeps the legacy in-place takeover and must never be
+                    # admitted as a second copy of the turn.
+                    occupant_token = deduped[prior_exact_idx].get('_active_turn_token')
+                    occupant_is_only_owner = bool(
+                        prior_stable_valid
+                        and prior_stable_id is not None
+                        and not any(owner != prior_stable_id for owner in key_owners)
+                    )
+                    if (
+                        occupant_is_only_owner
+                        and not (
+                            incoming_stable_valid and incoming_stable_id is not None
+                        )
+                        and occupant_token
+                        and msg.get('_active_turn_token') != occupant_token
+                    ):
+                        deduped.append(msg)
+                        _register_seen_stable_id(key, msg, seen_stable_by_key)
+                        _register_retained_owner_slot(
+                            key, msg, len(deduped) - 1, retained_owner_slots
+                        )
+                        user_exact_index[user_exact_key] = len(deduped) - 1
+                        continue
                     # #8574 gate certification RED, finding 1 (nesquena-hermes
                     # 2026-10-31): a token-bearing user row may be an
                     # INDEPENDENTLY OWNED turn that repeats an earlier turn's

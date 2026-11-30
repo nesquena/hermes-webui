@@ -976,6 +976,79 @@ def _p2_schedule(replacement_kwargs):
     ]
 
 
+def _sole_owner_history(replacement_row):
+    """One durable owner (id 1 / ``s1:100``) followed by the given user row."""
+    return [
+        _p2_user_row("higher", 100.0, "s1:100", 1),
+        {"role": "assistant", "content": "guess 50", "timestamp": 101.0, "id": 2},
+        replacement_row,
+        {"role": "assistant", "content": "guess 75", "timestamp": 103.0, "id": 4},
+    ]
+
+
+def test_dedup_sole_owner_keeps_the_takeover_of_its_own_id_less_replay():
+    """An id-less replay of the occupant's own turn is that same turn.
+
+    It carries the occupant's turn token, so it is NOT a distinct occurrence:
+    the legacy in-place takeover stays and the turn never appears twice in the
+    model context. (Boundary of the #8574 cold-follow-up retention guard.)
+    """
+    from api.streaming import _deduplicate_context_messages
+
+    out = _deduplicate_context_messages(
+        _sole_owner_history(_p2_user_row("higher", 100.0, "s1:100"))
+    )
+    assert _contents(out) == ["higher", "guess 50", "guess 75"], (
+        f"an id-less replay carrying the occupant's own token must stay one "
+        f"turn; got {_contents(out)}"
+    )
+    assert _user_ids(out) == [None], f"got ids={_user_ids(out)}"
+    assert out[0].get("_active_turn_token") == "s1:100"
+
+
+def test_dedup_sole_owner_keeps_the_takeover_of_its_own_invalid_id_replay():
+    """The same boundary for an invalid (boolean) id carrying the same token."""
+    from api.streaming import _deduplicate_context_messages
+
+    out = _deduplicate_context_messages(
+        _sole_owner_history(_p2_user_row("higher", 100.0, "s1:100", True))
+    )
+    assert _contents(out) == ["higher", "guess 50", "guess 75"], (
+        f"an invalid-id replay carrying the occupant's own token must stay one "
+        f"turn; got {_contents(out)}"
+    )
+    assert _user_ids(out) == [True], f"got ids={_user_ids(out)}"
+
+
+@pytest.mark.parametrize(
+    "replacement", [
+        _p2_user_row("higher", 100.0, "s3:100"),
+        _p2_user_row("higher", 100.0, "s3:100", True),
+    ],
+    ids=["id-less", "boolean-id"],
+)
+def test_dedup_sole_owner_survives_an_id_less_row_of_another_turn(replacement):
+    """A different turn's id-less row must not delete the key's only owner.
+
+    This is the helper-level shape of the maintainer's cold-follow-up loss
+    (#8574 review, nesquena-hermes 2026-11-29): historical owner 1 / ``s1:100``
+    was the exact key's ONLY durable owner and the legacy replacement removed
+    it. A row carrying a DIFFERENT turn token is its own occurrence, so both
+    survive.
+    """
+    from api.streaming import _deduplicate_context_messages
+
+    out = _deduplicate_context_messages(_sole_owner_history(replacement))
+    user_rows = [r for r in out if isinstance(r, dict) and r.get("role") == "user"]
+    assert [(r.get("id"), r.get("_active_turn_token")) for r in user_rows] == [
+        (1, "s1:100"),
+        (replacement.get("id"), "s3:100"),
+    ], f"got ids={_user_ids(out)}"
+    assert _contents(out) == ["higher", "guess 50", "higher", "guess 75"], (
+        f"got {_contents(out)}"
+    )
+
+
 def test_dedup_token_branch_invalid_id_replacement_invalidates_the_superseded_slot():
     """#8574 review P2: the 4-step schedule keeps the replacement AND the replay.
 
@@ -1946,66 +2019,169 @@ def test_sync_chat_keeps_a_tokenless_mirror_from_becoming_a_second_owner(
     )
 
 
-def test_sync_chat_cold_follow_up_retains_the_replacement(tmp_path, monkeypatch):
-    """The second real request must keep the retained replacement.
+def _user_owner_pairs(rows):
+    """The ``(id, token)`` ownership pair of every user row on a surface."""
+    return [
+        (r.get("id"), r.get("_active_turn_token"))
+        for r in rows
+        if isinstance(r, dict) and r.get("role") == "user"
+    ]
 
-    The extended schedule retains ``s3:100`` on the first request. On the
-    NEXT real request (cold load, no re-seed) the replacement must still be
-    in the persisted context, together with the new exchange.
+
+def test_sync_chat_cold_follow_up_retains_the_replacement(tmp_path, monkeypatch):
+    """The complete accepted ownership set survives every cold follow-up.
+
+    #8574 review (nesquena-hermes 2026-11-29): the earlier form of this test
+    only asserted that the ``s3:100`` replacement was present and that *some*
+    ``higher`` reached the context. That permitted the maintainer's cold
+    follow-up ownership loss: on the second request the id-less ``s3:100``
+    row arrived with the same exact key as historical owner 1 / ``s1:100``,
+    reached the legacy exact-key replacement and overwrote that owner, so the
+    model-facing context lost ID 1 while the display transcript kept it.
+
+    The test now pins the COMPLETE accepted ownership set as ``(id, token)``
+    in order on BOTH surfaces, the ordered contents, and the new exchange at
+    the tail - across a second and a third cold follow-up (no re-seed).
     """
+    sid = "i8574-p2-cold-followup"
     reloaded = _sync_http_send(
         tmp_path,
         monkeypatch,
-        "i8574-p2-cold-followup",
+        sid,
         _p2_extended_schedule(),
         "lower",
         "guess 90",
     )
     assert reloaded is not None
-    first_kept = [
-        r
-        for r in reloaded.context_messages
-        if isinstance(r, dict) and r.get("_active_turn_token") == "s3:100"
-    ]
-    assert len(first_kept) == 1, (
-        "the first request must retain the id-less s3:100 replacement; got "
-        f"ids={_user_ids(reloaded.context_messages)}"
+    # Request 1: the accepted shape the maintainer signed off on.
+    first_context_rows = reloaded.context_messages
+    first_display_rows = reloaded.messages
+    assert _user_owner_pairs(first_context_rows) == [
+        (1, "s1:100"),
+        (None, "s3:100"),
+        (3, "s2:100"),
+        (9, None),
+    ], (
+        "request 1 must retain owner 1, the id-less s3:100 replacement, owner "
+        "3 and the new turn, in order; got "
+        f"owners={_user_owner_pairs(first_context_rows)}"
     )
+    assert _contents(first_context_rows) == [
+        "higher",
+        "guess 50",
+        "higher",
+        "guess 75",
+        "guess 100",
+        "higher",
+        "lower",
+        "guess 90",
+    ], (
+        f"request 1 context contents drifted; got {_contents(first_context_rows)}"
+    )
+    assert _user_owner_pairs(first_display_rows) == [
+        (1, "s1:100"),
+        (3, "s2:100"),
+        (None, "s3:100"),
+        (3, "s2:100"),
+        (9, None),
+    ], (
+        "the display transcript keeps every visible row, including both "
+        "owner-3 occurrences; got "
+        f"owners={_user_owner_pairs(first_display_rows)}"
+    )
+    first_display_contents = _contents(first_display_rows)
 
     follow_up = _sync_http_send(
         tmp_path,
         monkeypatch,
-        "i8574-p2-cold-followup",
-        reloaded.context_messages,
+        sid,
+        copy.deepcopy(first_context_rows),
         "done",
         "finished",
         reseed=False,
     )
     assert follow_up is not None
-    for label, rows in (
-        ("model context", follow_up.context_messages),
-        ("display transcript", follow_up.messages),
-    ):
-        kept = [
-            r
-            for r in rows
-            if isinstance(r, dict) and r.get("_active_turn_token") == "s3:100"
-        ]
-        assert len(kept) == 1, (
-            f"the {label} of the cold follow-up must still retain the id-less "
-            "s3:100 replacement; got "
-            f"ids={_user_ids(rows)} contents={_contents(rows)}"
-        )
-    assert _contents(follow_up.context_messages)[-2:] == ["done", "finished"], (
-        "the new exchange must be persisted after the retained history; got "
+    assert _user_owner_pairs(follow_up.context_messages) == [
+        (1, "s1:100"),
+        (None, "s3:100"),
+        (3, "s2:100"),
+        (9, None),
+        (15, None),
+    ], (
+        "the cold follow-up must retain the COMPLETE accepted ownership set "
+        "- historical owner 1 / s1:100 included - followed by the new turn; "
+        f"got owners={_user_owner_pairs(follow_up.context_messages)}"
+    )
+    assert _contents(follow_up.context_messages) == _contents(first_context_rows) + [
+        "done",
+        "finished",
+    ], (
+        "the cold follow-up context must be the retained history in order "
+        "followed by the new exchange; got "
         f"{_contents(follow_up.context_messages)}"
     )
-    # The display transcript keeps every visible row, including the replay
-    # rows the model-facing context collapses, so the two surfaces differ in
-    # ROW COUNT by design - what must not differ is the OWNERSHIP they carry.
-    assert "higher" in _contents(follow_up.context_messages), (
-        "the retained history must still reach the model context; got "
+    assert [
+        r.get("content") for r in follow_up.context_messages[-2:]
+        if isinstance(r, dict)
+    ] == ["done", "finished"], (
+        "the new exchange must sit at the tail of the model context; got "
         f"{_contents(follow_up.context_messages)}"
+    )
+    assert _user_owner_pairs(follow_up.messages) == _user_owner_pairs(
+        first_display_rows
+    ) + [(15, None)], (
+        "the display transcript must keep every visible historical owner and "
+        f"the new turn; got owners={_user_owner_pairs(follow_up.messages)}"
+    )
+    assert _contents(follow_up.messages) == first_display_contents + [
+        "done",
+        "finished",
+    ], (
+        "the display transcript must keep its visible history in order "
+        f"followed by the new exchange; got {_contents(follow_up.messages)}"
+    )
+
+    # A THIRD cold follow-up on the same persisted session: the same ownership
+    # set must survive another build/settle round.
+    third = _sync_http_send(
+        tmp_path,
+        monkeypatch,
+        sid,
+        copy.deepcopy(follow_up.context_messages),
+        "again",
+        "ok",
+        reseed=False,
+    )
+    assert third is not None
+    assert _user_owner_pairs(third.context_messages) == [
+        (1, "s1:100"),
+        (None, "s3:100"),
+        (3, "s2:100"),
+        (9, None),
+        (15, None),
+        (23, None),
+    ], (
+        "the third cold request must still carry the complete accepted "
+        f"ownership set; got owners={_user_owner_pairs(third.context_messages)}"
+    )
+    assert _contents(third.context_messages) == _contents(
+        follow_up.context_messages
+    ) + ["again", "ok"], (
+        "the third cold request context must be the retained history in order "
+        f"followed by the new exchange; got {_contents(third.context_messages)}"
+    )
+    assert _user_owner_pairs(third.messages) == _user_owner_pairs(
+        follow_up.messages
+    ) + [(23, None)], (
+        "the display transcript of the third cold request must keep every "
+        f"visible historical owner; got owners={_user_owner_pairs(third.messages)}"
+    )
+    assert _contents(third.messages) == _contents(follow_up.messages) + [
+        "again",
+        "ok",
+    ], (
+        "the display transcript of the third cold request must be the visible "
+        f"history followed by the new exchange; got {_contents(third.messages)}"
     )
 
 
