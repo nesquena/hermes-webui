@@ -121,3 +121,75 @@ def test_small_visible_set_preserves_fuzzy_recovery():
     fuzzy_only = ("assistant", "canonical answer with suffix", "")
 
     assert models._matching_visible_duplicate(fuzzy_only, keys) in keys
+
+
+# ---------------------------------------------------------------------------
+# #9368: containment must not absorb genuinely newer rows
+# ---------------------------------------------------------------------------
+
+
+def test_matching_visible_duplicate_rejects_containment_for_new_row():
+    """#9368: a newer row whose text contains an earlier row's text is NOT a
+    duplicate — it is a genuinely new row that must be merged.
+    """
+    import api.models as models
+
+    # Existing row: short reply
+    keys = {("user", "yes", "")}
+    # New row: longer instruction that happens to contain "yes"
+    new_row = ("user", "yes, push it to the release branch", "")
+
+    assert models._matching_visible_duplicate(new_row, keys) is None
+
+
+def test_matching_visible_duplicate_rejects_reverse_containment_for_new_row():
+    """#9368: a newer row whose text is contained in an earlier row's text is
+    NOT a duplicate — it is a genuinely new row that must be merged.
+    """
+    import api.models as models
+
+    # Existing row: longer instruction
+    keys = {("user", "yes, push it to the release branch", "")}
+    # New row: short reply that happens to be contained in the earlier row
+    new_row = ("user", "yes", "")
+
+    assert models._matching_visible_duplicate(new_row, keys) is None
+
+
+def test_matching_visible_duplicate_rejects_token_containment_for_new_row():
+    """#9368: loose token containment must not absorb a new row whose tokens
+    happen to contain an earlier row's tokens.
+    """
+    import api.models as models
+
+    # Existing row: "ok"
+    keys = {("user", "ok", "")}
+    # New row: "Let's check the token budget…" — loose tokens contain "ok"
+    # inside "token", but this is a genuinely new instruction.
+    new_row = ("user", "Let's check the token budget…", "")
+
+    assert models._matching_visible_duplicate(new_row, keys) is None
+
+
+def test_matching_visible_duplicate_keeps_exact_replay():
+    """#9368: an exact replay of an existing row is still absorbed — the fix
+    must not break the legitimate dedup case.
+    """
+    import api.models as models
+
+    keys = {("user", "yes", "")}
+    replay = ("user", "yes", "")
+
+    assert models._matching_visible_duplicate(replay, keys) in keys
+
+
+def test_matching_visible_duplicate_keeps_near_equal_replay():
+    """#9368: a near-equal replay (minor whitespace/case difference) is still
+    absorbed — the fix must not break legitimate fuzzy recovery.
+    """
+    import api.models as models
+
+    keys = {("user", "yes, push it", "")}
+    near_equal = ("user", "  yes, push it  ", "")
+
+    assert models._matching_visible_duplicate(near_equal, keys) in keys

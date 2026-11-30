@@ -15429,6 +15429,16 @@ def _matching_visible_duplicate(visible_key: tuple, visible_keys: set[tuple], lo
         # for giant payloads.
         if max(len(content), len(existing_content)) > 200_000:
             continue
+        # #9368: raw substring containment (either direction) absorbs genuinely
+        # newer rows whose text happens to contain or be contained in an
+        # earlier row — e.g. "yes, push it to the release branch" swallowed by
+        # "yes". A replay differs by whitespace/case/punctuation or a short
+        # suffix/prefix, not by one text being a tiny substring of the other.
+        # Gate any containment match on a minimum absolute length for the
+        # shorter text so a very short row cannot swallow a much longer one.
+        shorter_len = min(len(content), len(existing_content))
+        if shorter_len < 10:
+            continue
         if content in existing_content or existing_content in content:
             return existing_key
         if loose_content is None:
@@ -15438,7 +15448,7 @@ def _matching_visible_duplicate(visible_key: tuple, visible_keys: set[tuple], lo
             loose_existing = _loose_session_message_content(existing_content)
             loose_by_key[existing_key] = loose_existing
         if loose_content and loose_existing and (
-            loose_content in loose_existing or loose_existing in loose_content
+            loose_content == loose_existing
         ):
             return existing_key
     return None
