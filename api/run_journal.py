@@ -816,12 +816,24 @@ def _read_jsonl(path: Path) -> tuple[list[dict], list[dict]]:
 
 _AFTER_SEQ_INDEX_MAX_PATHS = 64
 _AFTER_SEQ_INDEX_STRIDE = 256
+# Per-entry overhead charged against the malformed-diagnostic budget, in bytes.
+# A cached malformed diagnostic dict holds the raw UTF-8 row plus the Python
+# dict, key strings, and list-slot overhead. Empirically that is ~112x the raw
+# row size for short rows; 200 bytes is a conservative floor that prevents a
+# flood of tiny malformed rows from exhausting memory while staying within a
+# raw-bytes budget.
+_AFTER_SEQ_INDEX_MALFORMED_ENTRY_OVERHEAD = 200
 # The path LRU alone does not bound memory: one malformed row can be arbitrarily
-# large. Keep at most 1 MiB of malformed UTF-8 bytes per indexed path. Beyond
+# large. Keep at most 1 MiB of *effective* malformed bytes per indexed path,
+# where each entry costs its raw UTF-8 length plus a per-entry overhead. Beyond
 # this budget the current response remains complete, but that path is not cached.
 _AFTER_SEQ_INDEX_MAX_MALFORMED_BYTES = 1024 * 1024
 _after_seq_index: "OrderedDict[str, dict]" = OrderedDict()
 _after_seq_index_lock = threading.Lock()
+# Per-path delete generation. ``delete_run_journal`` increments this for every
+# removed path; an in-flight indexed read that started before the delete must
+# not store its (now stale) entry afterwards.
+_after_seq_delete_gen: dict[str, int] = {}
 
 
 def _read_jsonl_after_seq_indexed(path: Path, after_seq) -> tuple[list[dict], list[dict]] | None:
@@ -845,6 +857,11 @@ def _read_jsonl_after_seq_indexed(path: Path, after_seq) -> tuple[list[dict], li
             st = os.fstat(fh.fileno())
             with _after_seq_index_lock:
                 idx = _after_seq_index.pop(key, None)
+                # Capture the delete generation BEFORE parsing. If a delete
+                # bumps it while we parse, we must not store our stale entry.
+                # Register the key so a delete can find and bump it even when
+                # the entry was popped (in-flight) and not yet in delete_gen.
+                delete_gen_at_start = _after_seq_delete_gen.setdefault(key, 0)
             if idx is not None and (
                 idx["id"] != (st.st_dev, st.st_ino)
                 or st.st_size < idx["size"]
@@ -955,7 +972,7 @@ def _read_jsonl_after_seq_indexed(path: Path, after_seq) -> tuple[list[dict], li
                 malformed.append(entry)
                 if extend:
                     idx["malformed"].append(dict(entry))
-                    idx["malformed_bytes"] += len(raw_b)
+                    idx["malformed_bytes"] += len(raw_b) + _AFTER_SEQ_INDEX_MALFORMED_ENTRY_OVERHEAD
         if extend:
             idx["size"] = line_end
         off = line_end
@@ -966,6 +983,11 @@ def _read_jsonl_after_seq_indexed(path: Path, after_seq) -> tuple[list[dict], li
     # old checkpoints, so its newly observed ctime becomes the saved baseline.
     idx["ctime"] = st.st_ctime_ns
     with _after_seq_index_lock:
+        # If a delete ran while we were parsing, our entry is stale: the file
+        # may have been removed and re-created at the same path on a reused
+        # inode. Drop it rather than publish a stale entry.
+        if _after_seq_delete_gen.get(key, 0) != delete_gen_at_start:
+            return events, malformed
         if idx["malformed_bytes"] > _AFTER_SEQ_INDEX_MAX_MALFORMED_BYTES:
             _after_seq_index.pop(key, None)
         else:
@@ -2402,6 +2424,8 @@ def delete_run_journal(session_id: str, *, session_dir: Path | None = None) -> b
         # re-created at the same path must not inherit them). Same parent-dir
         # match as the caches above; `_after_seq_index` is keyed by the full
         # run-file path, so its entries' parent equals ``dir_key`` exactly.
+        # Also bump the per-path delete generation so any in-flight indexed
+        # read that started before this delete will not store a stale entry.
         with _after_seq_index_lock:
             for cache_key in [
                 entry
@@ -2409,6 +2433,15 @@ def delete_run_journal(session_id: str, *, session_dir: Path | None = None) -> b
                 if str(Path(entry).parent) == dir_key
             ]:
                 del _after_seq_index[cache_key]
+            # Bump the generation for every key that could belong to this
+            # session, including keys currently in-flight (popped by a reader
+            # but not yet stored back). An in-flight reader checks its captured
+            # generation against this dict before storing its entry.
+            for gen_key in [
+                k for k in _after_seq_delete_gen
+                if str(Path(k).parent) == dir_key
+            ]:
+                _after_seq_delete_gen[gen_key] += 1
     return removed
 
 

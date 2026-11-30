@@ -9,8 +9,11 @@ the JSONL journal and its archived copy remain authoritative.
 The index applies only to a live `.jsonl` file with no archive present. It stores
 one entry every 256 complete rows, including the entry's maximum sequence,
 absolute byte offset, line number, and SHA-256 digest of the byte segment since
-the previous checkpoint. A bounded LRU retains at most 64 paths. Malformed-row
-text is retained only up to 1 MiB per path; the current response remains complete
+the previous checkpoint; checkpoints therefore grow with journal length (one
+per 256 rows). A bounded LRU retains at most 64 paths. Malformed-row
+diagnostics are charged against a 1 MiB per-path budget by effective size:
+each entry costs its raw UTF-8 length plus a 200-byte per-entry overhead to
+approximate the Python object memory. The current response remains complete
 when that budget is exceeded, but the path is not cached.
 
 Authoritative recovery (`validated_recovery=True`) uses the existing locking and

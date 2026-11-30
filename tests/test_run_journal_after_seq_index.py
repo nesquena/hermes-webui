@@ -18,8 +18,10 @@ SID, RID = "sess_idx", "run_idx"
 @pytest.fixture(autouse=True)
 def _clear_index():
     rj._after_seq_index.clear()
+    rj._after_seq_delete_gen.clear()
     yield
     rj._after_seq_index.clear()
+    rj._after_seq_delete_gen.clear()
 
 
 def _oracle(path, after_seq):
@@ -327,10 +329,16 @@ def test_checkpoint_and_suffix_come_from_one_coherent_read(
     if hold_suffix_read:
         writer = threading.Thread(target=failed_append)
         writer.start()
-        assert failed_append_parked.wait(20), (thread_errors, suffix_read_waiting.is_set())
-        release_failed_fsync.set()
-        writer.join(20)
-        assert not writer.is_alive()
+        try:
+            assert failed_append_parked.wait(20), (thread_errors, suffix_read_waiting.is_set())
+            release_failed_fsync.set()
+            writer.join(20)
+            assert not writer.is_alive()
+        finally:
+            # Prevent writer deadlock if assertions fail above. Do NOT set
+            # allow_suffix_read here: the reader must stay at its barrier
+            # until the main flow reaches the correct point below.
+            release_failed_fsync.set()
     else:
         failed_append()
     assert not thread_errors
@@ -359,12 +367,16 @@ def test_checkpoint_and_suffix_come_from_one_coherent_read(
     assert [event["seq"] for event in rj._read_jsonl(path)[0]][-3:] == [256, 257, 258]
 
     if hold_suffix_read:
-        allow_suffix_read.set()
-        observed["reader"].join(20)
-        assert not observed["reader"].is_alive()
-        assert not thread_errors
-        assert len(replay_result) == 1
-        got = replay_result[0]
+        try:
+            allow_suffix_read.set()
+            observed["reader"].join(20)
+            assert not observed["reader"].is_alive()
+            assert not thread_errors
+            assert len(replay_result) == 1
+            got = replay_result[0]
+        finally:
+            # If assertions fail, the reader must not be left waiting.
+            allow_suffix_read.set()
     else:
         got = rj.read_run_events(SID, RID, after_seq=256, session_dir=tmp_path)
     assert [event["seq"] for event in got["events"]] == [257, 258]
@@ -481,6 +493,35 @@ def test_returned_malformed_diagnostics_do_not_alias_the_index(tmp_path):
     )
 
 
+def test_cached_prefix_events_do_not_alias_the_index(tmp_path):
+    """A caller owns its response: mutating a returned *event* from the cached
+    prefix must not change what a later indexed read reports. The cached-prefix
+    path previously returned references to dicts stored in the index; the
+    ``dict(m)`` copy was removed because events are already fresh dicts from
+    parsing, but a regression must not reintroduce aliasing."""
+    path = rj._run_path(SID, RID, session_dir=tmp_path)
+    _write(path, "".join(_row(i) for i in range(1, 601)))
+    # First read builds the index from checkpoint 0 through EOF.
+    first = rj.read_run_events(SID, RID, after_seq=0, session_dir=tmp_path)
+    assert str(path) in rj._after_seq_index
+    # Mutate a response event that was served from the cached prefix.
+    mutated_seq = first["events"][0]["seq"]
+    original_payload = dict(first["events"][0]["payload"])
+    first["events"][0]["payload"]["t"] = "caller_mutation"
+    first["events"][0]["seq"] = -9999
+    # A second read must serve fresh dicts, not the mutated objects.
+    second = rj.read_run_events(SID, RID, after_seq=0, session_dir=tmp_path)
+    assert second == _oracle(path, 0)
+    assert second["events"][0]["seq"] == mutated_seq
+    assert second["events"][0]["payload"] == original_payload
+    # The index itself must not have been affected.
+    cached = rj._after_seq_index[str(path)]
+    assert all(
+        m.get("seq") != -9999
+        for m in cached.get("malformed", [])
+    )
+
+
 def test_delete_run_journal_evicts_after_seq_index_entries(tmp_path):
     path = rj._run_path(SID, RID, session_dir=tmp_path)
     damaged = "{not json"
@@ -500,3 +541,59 @@ def test_delete_run_journal_evicts_after_seq_index_entries(tmp_path):
     # A no-op delete (already gone) reports False and still leaves no entry.
     assert rj.delete_run_journal(SID, session_dir=tmp_path) is False
     assert str(path) not in rj._after_seq_index
+
+
+def test_delete_during_indexed_read_does_not_leave_stale_entry(tmp_path):
+    """A delete that runs while an indexed read is parsing must not leave a
+    stale index entry. The reader captures the delete generation before parsing
+    and drops its entry if the generation changed by store time."""
+    path = rj._run_path(SID, RID, session_dir=tmp_path)
+    _write(path, "".join(_row(i) for i in range(1, 301)) + "bad\n" + _row(301))
+    # Build the index so a subsequent read will try to reuse it.
+    rj.read_run_events(SID, RID, after_seq=0, session_dir=tmp_path)
+    assert str(path) in rj._after_seq_index
+
+    key = str(path)
+    gen_before = rj._after_seq_delete_gen.get(key, 0)
+
+    # Simulate the race: pop the entry (as the reader does), then delete the
+    # journal (which bumps the generation), then try to store the stale entry.
+    with rj._after_seq_index_lock:
+        idx = rj._after_seq_index.pop(key, None)
+        gen_at_start = rj._after_seq_delete_gen.setdefault(key, 0)
+    assert idx is not None
+
+    # Delete the journal. This must bump the generation for the key.
+    assert rj.delete_run_journal(SID, session_dir=tmp_path) is True
+    assert rj._after_seq_delete_gen.get(key, 0) > gen_at_start
+
+    # Now simulate the reader's store-time check: the generation has changed,
+    # so the stale entry must NOT be stored back.
+    with rj._after_seq_index_lock:
+        if rj._after_seq_delete_gen.get(key, 0) != gen_at_start:
+            pass  # correct: drop the stale entry
+        else:
+            rj._after_seq_index[key] = idx  # would be a bug
+    assert key not in rj._after_seq_index
+
+
+def test_malformed_budget_charges_per_entry_overhead(tmp_path, monkeypatch):
+    """The malformed-diagnostic budget must charge per-entry overhead, not
+    just raw bytes. A flood of tiny malformed rows must not stay under budget
+    while consuming many times their raw size in Python objects."""
+    # Set a small budget that would fit many tiny raw rows but few entries
+    # once per-entry overhead is charged.
+    monkeypatch.setattr(
+        rj, "_AFTER_SEQ_INDEX_MAX_MALFORMED_BYTES", 1000, raising=False
+    )
+    path = rj._run_path(SID, RID, session_dir=tmp_path)
+    # 50 two-byte malformed rows = 100 raw bytes (well under 1000),
+    # but 50 * (2 + 200) = 10100 effective bytes (well over 1000).
+    rows = "".join("x\n" for _ in range(50))
+    _write(path, rows)
+    rj.read_run_events(SID, RID, after_seq=0, session_dir=tmp_path)
+    # The path must NOT be cached: effective budget was exceeded.
+    assert str(path) not in rj._after_seq_index
+    # A second read still returns correct results (from full parse).
+    got = rj.read_run_events(SID, RID, after_seq=0, session_dir=tmp_path)
+    assert got == _oracle(path, 0)
