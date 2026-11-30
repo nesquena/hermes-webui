@@ -224,7 +224,7 @@ def test_missing_creation_funnel_fails_loudly(monkeypatch):
         types.ModuleType("tools.terminal_tool_backends"),
     )
 
-    with pytest.raises(Exception):
+    with pytest.raises(RuntimeError):
         streaming._install_terminal_env_generation_guard()
     assert streaming._terminal_env_guard_installed is False
 
