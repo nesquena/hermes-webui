@@ -3782,6 +3782,9 @@ from api.workspace import _resolve_path
 # metadata added by the webui and must be stripped before the API call.
 # `reasoning_content` is provider-facing for reasoning-capable models. Display
 # metadata such as `reasoning`, `thinking`, and `_reasoning` stays omitted here.
+_API_SAFE_MSG_KEYS = {
+    'role', 'content', 'tool_calls', 'tool_call_id', 'name', 'refusal', 'reasoning_content',
+}
 
 # Discriminators the Agent pass-0 merge needs to see on a row in order to
 # decide whether two adjacent assistant messages are actually mergeable. These
@@ -4222,6 +4225,7 @@ _TERMINAL_CONTAINER_BACKENDS: frozenset[str] = frozenset({
 
 # Backend identity and generation tracking
 _backend_generation_lock = threading.Lock()
+_terminal_guard_install_lock = threading.Lock()
 _current_backend_generation: int = 0  # monotonically increasing, bumps on identity change
 _env_backend_generations: dict[str, int] = {}  # task_key -> generation that created it
 _file_backend_generations: dict[str, int] = {}  # task_key -> generation for file ops cache
@@ -4295,29 +4299,36 @@ def _get_turn_backend_config() -> types.MappingProxyType | None:
 
 def _normalize_backend_config(
     profile_runtime_env: dict | None,
+    base_env: Mapping | None = None,
 ) -> types.MappingProxyType:
     """Freeze ONE immutable selected-profile terminal config for this turn.
 
     Carries only the env keys the agent's terminal construction actually
-    reads (``_BACKEND_IDENTITY_KEYS``), coerced to str.  The returned
+    reads (``_BACKEND_IDENTITY_KEYS``), coerced to str.  Takes the
+    ``_BACKEND_IDENTITY_KEYS`` present in ``os.environ`` (the launch
+    settings the Agent itself would read) as the base and overlays the
+    selected profile's ``profile_runtime_env`` on top.  The returned
     mapping is the single authority for this turn's identity fingerprint
     AND its backend construction (via the wrapped ``_get_env_config``), so
     the object that is fingerprinted is the object that is built — and
     neither step can be raced by a concurrent profile turn rewriting
     process-global ``os.environ`` between them.
     """
-    src = profile_runtime_env or {}
-    normalized: dict[str, str] = {}
+    src_base = os.environ if base_env is None else base_env
+    merged: dict[str, str] = {}
     for key in _BACKEND_IDENTITY_KEYS:
-        if key not in src:
-            continue
-        val = src[key]
-        if isinstance(val, bool):
-            val = 'true' if val else 'false'
-        elif not isinstance(val, str):
-            val = str(val)
-        normalized[key] = val
-    return types.MappingProxyType(normalized)
+        val = None
+        if profile_runtime_env is not None and key in profile_runtime_env:
+            val = profile_runtime_env[key]
+        elif key in src_base:
+            val = src_base[key]
+        if val is not None:
+            if isinstance(val, bool):
+                val = 'true' if val else 'false'
+            elif not isinstance(val, str):
+                val = str(val)
+            merged[key] = val
+    return types.MappingProxyType(merged)
 
 
 def _is_unusable_container_cwd(cwd: str) -> bool:
@@ -4463,7 +4474,7 @@ def _build_env_config_from_snapshot(
             snapshot.get('TERMINAL_PERSISTENT_SHELL', 'true'),
         )).lower() in {'true', '1', 'yes'},
         'local_persistent': str(snapshot.get(
-            'TERMINAL_LOCAL_PERSISTENT', 'false',
+            'TERMINAL_LOCAL_PERSISTENT', 'true',
         )).lower() in {'true', '1', 'yes'},
         'container_cpu': container_cpu,
         'container_memory': container_memory,
@@ -4497,7 +4508,10 @@ def _compute_backend_identity(profile_runtime_env: dict | None) -> str:
     profiles with the same TERMINAL_ENV but different SSH hosts, Docker images,
     resource limits, etc. produce distinct fingerprints.
     """
-    env = profile_runtime_env or {}
+    if isinstance(profile_runtime_env, types.MappingProxyType):
+        env = profile_runtime_env
+    else:
+        env = _normalize_backend_config(profile_runtime_env)
     parts: list[str] = []
     for key in _BACKEND_IDENTITY_KEYS:
         val = env.get(key, '')
@@ -5173,9 +5187,9 @@ def _begin_turn_generation(profile_runtime_env: dict | None) -> None:
     does not finish raises, refusing the turn rather than letting a
     replacement attach to a still-removing container.
     """
-    turn_config = _normalize_backend_config(profile_runtime_env)
     try:
         with _backend_generation_lock:
+            turn_config = _normalize_backend_config(profile_runtime_env)
             stale_generation = _publish_backend_identity(turn_config)
             generation = _current_backend_generation
             _TURN_BACKEND_GENERATION.set(generation)
@@ -5329,364 +5343,440 @@ def _install_terminal_env_generation_guard() -> None:
     if _terminal_env_guard_installed:
         return
 
-    try:
-        tt = importlib.import_module('tools.terminal_tool')
-    except ImportError:
-        logger.debug('Could not install terminal env generation guard', exc_info=True)
-        return
+    with _terminal_guard_install_lock:
+        if _terminal_env_guard_installed:
+            return
 
-    # 0) terminal_tool._get_env_config — the construction authority.  When a
-    #    WebUI turn is bound, the config is built from the turn's immutable
-    #    normalized snapshot (the SAME object that was fingerprinted and
-    #    published as the owner) — never from process-global os.environ,
-    #    which a concurrent profile turn can replace between this turn's
-    #    identity capture and its real constructor read (selected-profile-vs-
-    #    process-global TOCTOU).
-    if hasattr(tt, '_get_env_config'):
-        original_get_env_config = tt._get_env_config
+        try:
+            tt = importlib.import_module('tools.terminal_tool')
+        except ImportError:
+            logger.debug('Could not install terminal env generation guard', exc_info=True)
+            return
 
-        def _wrapped_get_env_config():
-            turn_config = _TURN_BACKEND_CONFIG.get()
-            if turn_config is None:
-                return original_get_env_config()
-            return _build_env_config_from_snapshot(turn_config)
+        if getattr(tt, '_webui_terminal_guard_installed', False):
+            _terminal_env_guard_installed = True
+            return
 
-        tt._get_env_config = _wrapped_get_env_config
+        backends_mod = None
+        try:
+            backends_mod = importlib.import_module('tools.terminal_tool_backends')
+        except Exception:
+            backends_mod = sys.modules.get('tools.terminal_tool_backends')
 
-    # 0b) terminal_tool._cleanup_inactive_envs — the agent's idle reaper.
-    #     The installed terminal_tool STARTS the cleanup daemon on every call
-    #     (before the by-key env lookup), and the reaper pops idle envs
-    #     DIRECTLY from _active_environments.  A pop between the WebUI's final
-    #     ownership check and the installed lookup would make the command
-    #     execute against a replacement — or against a freshly created,
-    #     never-validated env.  A leased environment (a guarded terminal
-    #     command executing against that exact object) is kept alive instead:
-    #     its activity stamp is refreshed so the sweep skips it, and it is
-    #     only retired after the last lease releases (via the deferred
-    #     eviction drain).
-    if hasattr(tt, '_cleanup_inactive_envs'):
-        original_cleanup_inactive_envs = tt._cleanup_inactive_envs
+        funnel_found = False
+        if backends_mod is not None and hasattr(backends_mod, '_create_environment'):
+            funnel_found = True
+        elif hasattr(tt, '_create_environment'):
+            funnel_found = True
 
-        def _wrapped_cleanup_inactive_envs(lifetime_seconds: int = 300):
-            with _env_execution_leases_lock:
-                leased_ids = set(_env_execution_leases.keys())
-            if leased_ids:
+        if not funnel_found:
+            raise RuntimeError(
+                'Terminal environment creation funnel (_create_environment) not '
+                'found in tools.terminal_tool_backends or tools.terminal_tool'
+            )
+
+        # 0) terminal_tool._get_env_config — the construction authority.  When a
+        #    WebUI turn is bound, the config is built from the turn's immutable
+        #    normalized snapshot (the SAME object that was fingerprinted and
+        #    published as the owner) — never from process-global os.environ,
+        #    which a concurrent profile turn can replace between this turn's
+        #    identity capture and its real constructor read (selected-profile-vs-
+        #    process-global TOCTOU).
+        if hasattr(tt, '_get_env_config'):
+            original_get_env_config = tt._get_env_config
+
+            def _wrapped_get_env_config():
+                turn_config = _TURN_BACKEND_CONFIG.get()
+                if turn_config is None:
+                    return original_get_env_config()
+                return _build_env_config_from_snapshot(turn_config)
+
+            tt._get_env_config = _wrapped_get_env_config
+
+        # 0b) terminal_tool._cleanup_inactive_envs — the agent's idle reaper.
+        #     The installed terminal_tool STARTS the cleanup daemon on every call
+        #     (before the by-key env lookup), and the reaper pops idle envs
+        #     DIRECTLY from _active_environments.  A pop between the WebUI's final
+        #     ownership check and the installed lookup would make the command
+        #     execute against a replacement — or against a freshly created,
+        #     never-validated env.  A leased environment (a guarded terminal
+        #     command executing against that exact object) is kept alive instead:
+        #     its activity stamp is refreshed so the sweep skips it, and it is
+        #     only retired after the last lease releases (via the deferred
+        #     eviction drain).
+        if hasattr(tt, '_cleanup_inactive_envs'):
+            original_cleanup_inactive_envs = tt._cleanup_inactive_envs
+
+            def _wrapped_cleanup_inactive_envs(lifetime_seconds: int = 300):
+                with _env_execution_leases_lock:
+                    leased_ids = set(_env_execution_leases.keys())
+                if leased_ids:
+                    with tt._env_lock:
+                        for task_id, env in list(tt._active_environments.items()):
+                            if id(env) in leased_ids:
+                                # Backdate one tick so an immediate sweep with lifetime 0 still
+                                # reaps the env once the lease releases (exact-zero age would not).
+                                tt._last_activity[task_id] = time.time() - 0.05
+                return original_cleanup_inactive_envs(lifetime_seconds)
+
+            tt._cleanup_inactive_envs = _wrapped_cleanup_inactive_envs
+
+        # 1) terminal_tool.terminal_tool — split into env acquisition (inside the
+        #    shared transaction) and command execution (AFTER the transaction):
+        #    the installed terminal implementation acquires/reuses the
+        #    environment AND calls env.execute() in one call, so passing the
+        #    whole original tool as the acquire fn validated ownership only AFTER
+        #    command side effects had happened, and held the acquisition lock
+        #    across approval/execution/retries/result-processing.  Here the
+        #    transaction acquires and validates the exact environment object
+        #    (validate → reuse/create → tag/publish → final exact-object check),
+        #    the lock is released, and only then does the original tool execute
+        #    the command against that validated object.
+        if hasattr(tt, 'terminal_tool'):
+            original_terminal_tool = tt.terminal_tool
+
+            def _wrapped_terminal_tool(
+                command, background=False, timeout=None, task_id=None,
+                session_id=None, force=False, workdir=None, pty=False,
+                notify_on_complete=False, watch_patterns=None,
+                **kwargs,
+            ):
+                effective_task_id = tt._resolve_container_task_id(task_id)
+
+                def _acquire_env():
+                    # Get-or-create the environment ONLY — never executes the
+                    # command.  Registry reuse first, then the agent's single
+                    # creation funnel (_create_environment, wrapped to tag) with
+                    # the turn-bound config — the exact object the fingerprint
+                    # was computed from.
+                    with tt._env_lock:
+                        env = (
+                            tt._active_environments.get(effective_task_id)
+                            or (tt._active_environments.get(task_id) if task_id else None)
+                        )
+                        if env is not None:
+                            tt._last_activity[effective_task_id] = time.time()
+                            return env
+                    config = tt._get_env_config()
+                    env_type = config['env_type']
+                    if env_type == 'docker':
+                        image = config.get('docker_image', '')
+                    elif env_type == 'singularity':
+                        image = config.get('singularity_image', '')
+                    elif env_type == 'modal':
+                        image = config.get('modal_image', '')
+                    elif env_type == 'daytona':
+                        image = config.get('daytona_image', '')
+                    else:
+                        image = ''
+                    cwd = config.get('cwd') or '/root'
+                    ssh_config = None
+                    if env_type == 'ssh':
+                        ssh_config = {
+                            'host': config.get('ssh_host', ''),
+                            'user': config.get('ssh_user', ''),
+                            'port': config.get('ssh_port', 22),
+                            'key': config.get('ssh_key', ''),
+                            'persistent': config.get('ssh_persistent', False),
+                        }
+                    container_config = None
+                    if env_type in _TERMINAL_CONTAINER_BACKENDS:
+                        container_config = {
+                            'container_cpu': config.get('container_cpu', 1),
+                            'container_memory': config.get('container_memory', 5120),
+                            'container_disk': config.get('container_disk', 51200),
+                            'container_persistent': config.get('container_persistent', True),
+                            'modal_mode': config.get('modal_mode', 'auto'),
+                            'vercel_runtime': config.get('vercel_runtime', ''),
+                            'docker_volumes': config.get('docker_volumes', []),
+                            'docker_mount_cwd_to_workspace': config.get(
+                                'docker_mount_cwd_to_workspace', False),
+                            'docker_forward_env': config.get('docker_forward_env', []),
+                            'docker_env': config.get('docker_env', {}),
+                            'docker_run_as_host_user': config.get(
+                                'docker_run_as_host_user', False),
+                            'docker_extra_args': config.get('docker_extra_args', []),
+                            'docker_shm_size': config.get('docker_shm_size', '1g'),
+                            'docker_network': config.get('docker_network', True),
+                            'docker_persist_across_processes': config.get(
+                                'docker_persist_across_processes', True),
+                            'docker_orphan_reaper': config.get(
+                                'docker_orphan_reaper', True),
+                        }
+                    local_config = None
+                    if env_type == 'local':
+                        local_config = {
+                            'persistent': config.get('local_persistent', True),
+                        }
+                    create_env = getattr(
+                        sys.modules.get('tools.terminal_tool_backends'), '_create_environment',
+                        getattr(backends_mod, '_create_environment', getattr(tt, '_create_environment', None)),
+                    )
+                    new_env = create_env(
+                        env_type=env_type, image=image, cwd=cwd,
+                        timeout=timeout or config.get('timeout', 180),
+                        ssh_config=ssh_config, container_config=container_config,
+                        local_config=local_config, task_id=effective_task_id,
+                        host_cwd=config.get('host_cwd'),
+                    )
+                    with tt._env_lock:
+                        tt._active_environments[effective_task_id] = new_env
+                        tt._last_activity[effective_task_id] = time.time()
+                    return new_env
+
+                def _publish(result, gen, validated_env):
+                    # Owner publication inside the transaction: the live env was
+                    # validated as THIS turn's generation, so the recorded
+                    # per-task owner tracks the exact object.
+                    if gen is not None and validated_env is not None:
+                        try:
+                            _mark_env_backend_generation(effective_task_id, gen)
+                        except Exception:
+                            pass
+
+                try:
+                    env = _acquire_backend_object(
+                        tt, effective_task_id, task_id, _acquire_env,
+                        on_acquired=_publish,
+                    )
+                except ImportError:
+                    # Backend disabled — same graceful contract the installed
+                    # terminal tool returns when environment creation fails.
+                    return json.dumps({
+                        'output': '',
+                        'exit_code': -1,
+                        'error': 'Terminal tool disabled: environment creation failed',
+                        'status': 'disabled',
+                    }, ensure_ascii=False)
+                # Fail-closed pre-execution gate: the exact validated object must
+                # still occupy the registry slot the original tool will reuse —
+                # execution must never begin against a replacement. The execution
+                # lease is published in the SAME lock transaction as the check, so
+                # a retirement between the check and the lease can never slip in
+                # (#6586 gap 1): once the lock is released, every retirement path
+                # sees the lease and defers removal until the command finishes.
                 with tt._env_lock:
-                    for task_id, env in list(tt._active_environments.items()):
-                        if id(env) in leased_ids:
-                            tt._last_activity[task_id] = time.time()
-            return original_cleanup_inactive_envs(lifetime_seconds)
-
-        tt._cleanup_inactive_envs = _wrapped_cleanup_inactive_envs
-
-    # 1) terminal_tool.terminal_tool — split into env acquisition (inside the
-    #    shared transaction) and command execution (AFTER the transaction):
-    #    the installed terminal implementation acquires/reuses the
-    #    environment AND calls env.execute() in one call, so passing the
-    #    whole original tool as the acquire fn validated ownership only AFTER
-    #    command side effects had happened, and held the acquisition lock
-    #    across approval/execution/retries/result-processing.  Here the
-    #    transaction acquires and validates the exact environment object
-    #    (validate → reuse/create → tag/publish → final exact-object check),
-    #    the lock is released, and only then does the original tool execute
-    #    the command against that validated object.
-    if hasattr(tt, 'terminal_tool'):
-        original_terminal_tool = tt.terminal_tool
-
-        def _wrapped_terminal_tool(
-            command, background=False, timeout=None, task_id=None,
-            session_id=None, force=False, workdir=None, pty=False,
-            notify_on_complete=False, watch_patterns=None,
-        ):
-            effective_task_id = tt._resolve_container_task_id(task_id)
-
-            def _acquire_env():
-                # Get-or-create the environment ONLY — never executes the
-                # command.  Registry reuse first, then the agent's single
-                # creation funnel (_create_environment, wrapped to tag) with
-                # the turn-bound config — the exact object the fingerprint
-                # was computed from.
-                with tt._env_lock:
-                    env = (
+                    live = (
                         tt._active_environments.get(effective_task_id)
                         or (tt._active_environments.get(task_id) if task_id else None)
                     )
+                    if live is not env:
+                        raise RuntimeError(
+                            'Terminal backend environment changed after ownership '
+                            'validation; refusing to execute against a replacement '
+                            '(fail-closed)'
+                        )
                     if env is not None:
-                        tt._last_activity[effective_task_id] = time.time()
-                        return env
-                config = tt._get_env_config()
-                env_type = config['env_type']
-                if env_type == 'docker':
-                    image = config.get('docker_image', '')
-                elif env_type == 'singularity':
-                    image = config.get('singularity_image', '')
-                elif env_type == 'modal':
-                    image = config.get('modal_image', '')
-                elif env_type == 'daytona':
-                    image = config.get('daytona_image', '')
-                else:
-                    image = ''
-                cwd = config.get('cwd') or '/root'
-                ssh_config = None
-                if env_type == 'ssh':
-                    ssh_config = {
-                        'host': config.get('ssh_host', ''),
-                        'user': config.get('ssh_user', ''),
-                        'port': config.get('ssh_port', 22),
-                        'key': config.get('ssh_key', ''),
-                        'persistent': config.get('ssh_persistent', False),
-                    }
-                container_config = None
-                if env_type in _TERMINAL_CONTAINER_BACKENDS:
-                    container_config = {
-                        'container_cpu': config.get('container_cpu', 1),
-                        'container_memory': config.get('container_memory', 5120),
-                        'container_disk': config.get('container_disk', 51200),
-                        'container_persistent': config.get('container_persistent', True),
-                        'modal_mode': config.get('modal_mode', 'auto'),
-                        'vercel_runtime': config.get('vercel_runtime', ''),
-                        'docker_volumes': config.get('docker_volumes', []),
-                        'docker_mount_cwd_to_workspace': config.get(
-                            'docker_mount_cwd_to_workspace', False),
-                        'docker_forward_env': config.get('docker_forward_env', []),
-                        'docker_env': config.get('docker_env', {}),
-                        'docker_run_as_host_user': config.get(
-                            'docker_run_as_host_user', False),
-                        'docker_extra_args': config.get('docker_extra_args', []),
-                        'docker_shm_size': config.get('docker_shm_size', '1g'),
-                        'docker_network': config.get('docker_network', True),
-                        'docker_persist_across_processes': config.get(
-                            'docker_persist_across_processes', True),
-                        'docker_orphan_reaper': config.get(
-                            'docker_orphan_reaper', True),
-                    }
-                local_config = None
-                if env_type == 'local':
-                    local_config = {
-                        'persistent': config.get('local_persistent', False),
-                    }
-                new_env = tt._create_environment(
-                    env_type=env_type, image=image, cwd=cwd,
-                    timeout=timeout or config.get('timeout', 180),
-                    ssh_config=ssh_config, container_config=container_config,
-                    local_config=local_config, task_id=effective_task_id,
-                    host_cwd=config.get('host_cwd'),
-                )
-                with tt._env_lock:
-                    tt._active_environments[effective_task_id] = new_env
-                    tt._last_activity[effective_task_id] = time.time()
-                return new_env
+                        _acquire_env_execution_lease(env)
+                # Lock released — only now does the command execute, against the
+                # exact validated environment. The lease (published above, under
+                # the same lock) pins the object: every WebUI retirement path
+                # defers removal while a lease is held, and the registry is
+                # re-checked on release.
+                try:
+                    return original_terminal_tool(
+                        command, background=background, timeout=timeout,
+                        task_id=task_id, session_id=session_id, force=force,
+                        workdir=workdir, pty=pty,
+                        notify_on_complete=notify_on_complete,
+                        watch_patterns=watch_patterns,
+                        **kwargs,
+                    )
+                finally:
+                    if env is not None:
+                        _release_env_execution_lease(env)
 
-            def _publish(result, gen, validated_env):
-                # Owner publication inside the transaction: the live env was
-                # validated as THIS turn's generation, so the recorded
-                # per-task owner tracks the exact object.
-                if gen is not None and validated_env is not None:
-                    try:
-                        _mark_env_backend_generation(effective_task_id, gen)
-                    except Exception:
-                        pass
+            _wrapped_terminal_tool._is_webui_guard = True
+            tt.terminal_tool = _wrapped_terminal_tool
 
-            try:
-                env = _acquire_backend_object(
-                    tt, effective_task_id, task_id, _acquire_env,
+        # 2) file_tools._get_file_ops — previously bypassed the guard entirely:
+        #    it reused _active_environments directly without any ownership check,
+        #    and its post-hoc tag could bless a wrapper whose underlying env came
+        #    from another generation.  The final exact check now gates the tag,
+        #    and the wrapper must PROVE it references the exact validated registry
+        #    object: the installed fast path returns a cached wrapper whenever a
+        #    live env occupies the task slot, so a cached wrapper around a
+        #    replaced env X can be returned while registry env Y is what passed
+        #    the ownership check.  Stale wrappers are evicted before the original
+        #    runs and the returned wrapper is verified by object identity.
+        try:
+            ft = importlib.import_module('tools.file_tools')
+        except ImportError:
+            ft = None
+        if ft is not None and hasattr(ft, '_get_file_ops'):
+            original_get_file_ops = ft._get_file_ops
+
+            def _wrapped_get_file_ops(task_id="default"):
+                effective_task_id = tt._resolve_container_task_id(task_id)
+                turn_gen = _get_turn_generation()
+
+                def _acquire():
+                    if turn_gen is not None:
+                        _evict_stale_file_ops_cache_entry(
+                            ft, effective_task_id, turn_gen,
+                        )
+                        _evict_file_ops_wrapping_stale_env(
+                            ft, effective_task_id, tt, task_id,
+                        )
+                    return original_get_file_ops(task_id)
+
+                def _publish(file_ops, gen, validated_env):
+                    # Bless the wrapper ONLY when it references the EXACT
+                    # validated registry object (object identity, not a tag):
+                    # a cached wrapper around a replaced env must never be
+                    # blessed just because the registry env passed the check.
+                    if (
+                        gen is not None
+                        and file_ops is not None
+                        and validated_env is not None
+                        and getattr(file_ops, 'env', None) is validated_env
+                    ):
+                        try:
+                            file_ops._webui_backend_generation = gen
+                            _mark_file_backend_generation(effective_task_id, gen)
+                        except Exception:
+                            pass
+
+                result = _acquire_backend_object(
+                    tt, effective_task_id, task_id, _acquire,
                     on_acquired=_publish,
                 )
-            except ImportError:
-                # Backend disabled — same graceful contract the installed
-                # terminal tool returns when environment creation fails.
-                return json.dumps({
-                    'output': '',
-                    'exit_code': -1,
-                    'error': 'Terminal tool disabled: environment creation failed',
-                    'status': 'disabled',
-                }, ensure_ascii=False)
-            # Fail-closed pre-execution gate: the exact validated object must
-            # still occupy the registry slot the original tool will reuse —
-            # execution must never begin against a replacement. The execution
-            # lease is published in the SAME lock transaction as the check, so
-            # a retirement between the check and the lease can never slip in
-            # (#6586 gap 1): once the lock is released, every retirement path
-            # sees the lease and defers removal until the command finishes.
-            with tt._env_lock:
-                live = (
-                    tt._active_environments.get(effective_task_id)
-                    or (tt._active_environments.get(task_id) if task_id else None)
-                )
-                if live is not env:
-                    raise RuntimeError(
-                        'Terminal backend environment changed after ownership '
-                        'validation; refusing to execute against a replacement '
-                        '(fail-closed)'
-                    )
-                if env is not None:
-                    _acquire_env_execution_lease(env)
-            # Lock released — only now does the command execute, against the
-            # exact validated environment. The lease (published above, under
-            # the same lock) pins the object: every WebUI retirement path
-            # defers removal while a lease is held, and the registry is
-            # re-checked on release.
-            try:
-                return original_terminal_tool(
-                    command, background=background, timeout=timeout,
-                    task_id=task_id, session_id=session_id, force=force,
-                    workdir=workdir, pty=pty,
-                    notify_on_complete=notify_on_complete,
-                    watch_patterns=watch_patterns,
-                )
-            finally:
-                if env is not None:
-                    _release_env_execution_lease(env)
-
-        tt.terminal_tool = _wrapped_terminal_tool
-
-    # 2) file_tools._get_file_ops — previously bypassed the guard entirely:
-    #    it reused _active_environments directly without any ownership check,
-    #    and its post-hoc tag could bless a wrapper whose underlying env came
-    #    from another generation.  The final exact check now gates the tag,
-    #    and the wrapper must PROVE it references the exact validated registry
-    #    object: the installed fast path returns a cached wrapper whenever a
-    #    live env occupies the task slot, so a cached wrapper around a
-    #    replaced env X can be returned while registry env Y is what passed
-    #    the ownership check.  Stale wrappers are evicted before the original
-    #    runs and the returned wrapper is verified by object identity.
-    try:
-        ft = importlib.import_module('tools.file_tools')
-    except ImportError:
-        ft = None
-    if ft is not None and hasattr(ft, '_get_file_ops'):
-        original_get_file_ops = ft._get_file_ops
-
-        def _wrapped_get_file_ops(task_id="default"):
-            effective_task_id = tt._resolve_container_task_id(task_id)
-            turn_gen = _get_turn_generation()
-
-            def _acquire():
                 if turn_gen is not None:
-                    _evict_stale_file_ops_cache_entry(
-                        ft, effective_task_id, turn_gen,
-                    )
-                    _evict_file_ops_wrapping_stale_env(
-                        ft, effective_task_id, tt, task_id,
-                    )
-                return original_get_file_ops(task_id)
+                    # Fail-closed exact-identity gate: never serve a wrapper that
+                    # does not reference the exact validated registry object.
+                    live_env = _get_registry_env(tt, effective_task_id, task_id)
+                    if getattr(result, 'env', None) is not live_env:
+                        raise RuntimeError(
+                            'File ops wrapper does not reference the exact '
+                            'validated backend environment; refusing to serve a '
+                            'stale wrapper (fail-closed)'
+                        )
+                return result
 
-            def _publish(file_ops, gen, validated_env):
-                # Bless the wrapper ONLY when it references the EXACT
-                # validated registry object (object identity, not a tag):
-                # a cached wrapper around a replaced env must never be
-                # blessed just because the registry env passed the check.
-                if (
-                    gen is not None
-                    and file_ops is not None
-                    and validated_env is not None
-                    and getattr(file_ops, 'env', None) is validated_env
-                ):
+            ft._get_file_ops = _wrapped_get_file_ops
+
+        # 3) code_execution_tool._get_or_create_env — previously bypassed the
+        #    guard entirely: it reused _active_environments directly.
+        try:
+            cet = importlib.import_module('tools.code_execution_tool')
+        except ImportError:
+            cet = None
+        if cet is not None and hasattr(cet, '_get_or_create_env'):
+            original_get_or_create_env = cet._get_or_create_env
+
+            def _wrapped_get_or_create_env(task_id):
+                effective_task_id = tt._resolve_container_task_id(task_id)
+                turn_gen = _get_turn_generation()
+
+                def _acquire():
+                    return original_get_or_create_env(task_id)
+
+                def _publish(result, gen, validated_env):
+                    # Publish ownership ONLY when the returned env IS the exact
+                    # validated registry object — a replaced env must never be
+                    # blessed or recorded as this turn's owner.
+                    if (
+                        gen is not None
+                        and result is not None
+                        and validated_env is not None
+                    ):
+                        try:
+                            env = result[0] if isinstance(result, tuple) else result
+                            if env is validated_env:
+                                if (
+                                    env is not None
+                                    and getattr(env, '_webui_backend_generation', None)
+                                    is None
+                                ):
+                                    env._webui_backend_generation = gen
+                                _mark_env_backend_generation(effective_task_id, gen)
+                        except Exception:
+                            pass
+
+                result = _acquire_backend_object(
+                    tt, effective_task_id, task_id, _acquire,
+                    on_acquired=_publish,
+                )
+                if turn_gen is not None:
+                    # Fail-closed exact-identity gate: never hand the caller an
+                    # env that is not the exact validated registry object.
+                    live_env = _get_registry_env(tt, effective_task_id, task_id)
+                    env = result[0] if isinstance(result, tuple) else result
+                    if env is not live_env:
+                        raise RuntimeError(
+                            'Execute-code environment does not reference the '
+                            'exact validated backend environment; refusing to '
+                            'use a replaced env (fail-closed)'
+                        )
+                return result
+
+            cet._get_or_create_env = _wrapped_get_or_create_env
+
+        # 4) Tag envs at creation — the single creation funnel shared by all three
+        #    paths. Bind where defined (tools.terminal_tool_backends in current Agent,
+        #    tools.terminal_tool as fallback).
+        if backends_mod is not None and hasattr(backends_mod, '_create_environment'):
+            original_create_environment_backends = backends_mod._create_environment
+
+            def _wrapped_create_environment_backends(*args, **kwargs):
+                env = original_create_environment_backends(*args, **kwargs)
+                turn_gen = _get_turn_generation()
+                if turn_gen is not None and env is not None:
                     try:
-                        file_ops._webui_backend_generation = gen
-                        _mark_file_backend_generation(effective_task_id, gen)
+                        env._webui_backend_generation = turn_gen
                     except Exception:
                         pass
+                return env
 
-            result = _acquire_backend_object(
-                tt, effective_task_id, task_id, _acquire,
-                on_acquired=_publish,
-            )
-            if turn_gen is not None:
-                # Fail-closed exact-identity gate: never serve a wrapper that
-                # does not reference the exact validated registry object.
-                live_env = _get_registry_env(tt, effective_task_id, task_id)
-                if getattr(result, 'env', None) is not live_env:
-                    raise RuntimeError(
-                        'File ops wrapper does not reference the exact '
-                        'validated backend environment; refusing to serve a '
-                        'stale wrapper (fail-closed)'
-                    )
-            return result
+            backends_mod._create_environment = _wrapped_create_environment_backends
 
-        ft._get_file_ops = _wrapped_get_file_ops
+        if hasattr(tt, '_create_environment'):
+            original_create_environment_tt = tt._create_environment
 
-    # 3) code_execution_tool._get_or_create_env — previously bypassed the
-    #    guard entirely: it reused _active_environments directly.
-    try:
-        cet = importlib.import_module('tools.code_execution_tool')
-    except ImportError:
-        cet = None
-    if cet is not None and hasattr(cet, '_get_or_create_env'):
-        original_get_or_create_env = cet._get_or_create_env
-
-        def _wrapped_get_or_create_env(task_id):
-            effective_task_id = tt._resolve_container_task_id(task_id)
-            turn_gen = _get_turn_generation()
-
-            def _acquire():
-                return original_get_or_create_env(task_id)
-
-            def _publish(result, gen, validated_env):
-                # Publish ownership ONLY when the returned env IS the exact
-                # validated registry object — a replaced env must never be
-                # blessed or recorded as this turn's owner.
-                if (
-                    gen is not None
-                    and result is not None
-                    and validated_env is not None
-                ):
+            def _wrapped_create_environment_tt(*args, **kwargs):
+                env = original_create_environment_tt(*args, **kwargs)
+                turn_gen = _get_turn_generation()
+                if turn_gen is not None and env is not None:
                     try:
-                        env = result[0] if isinstance(result, tuple) else result
-                        if env is validated_env:
-                            if (
-                                env is not None
-                                and getattr(env, '_webui_backend_generation', None)
-                                is None
-                            ):
-                                env._webui_backend_generation = gen
-                            _mark_env_backend_generation(effective_task_id, gen)
+                        env._webui_backend_generation = turn_gen
                     except Exception:
                         pass
+                return env
 
-            result = _acquire_backend_object(
-                tt, effective_task_id, task_id, _acquire,
-                on_acquired=_publish,
-            )
-            if turn_gen is not None:
-                # Fail-closed exact-identity gate: never hand the caller an
-                # env that is not the exact validated registry object.
-                live_env = _get_registry_env(tt, effective_task_id, task_id)
-                env = result[0] if isinstance(result, tuple) else result
-                if env is not live_env:
-                    raise RuntimeError(
-                        'Execute-code environment does not reference the '
-                        'exact validated backend environment; refusing to '
-                        'use a replaced env (fail-closed)'
-                    )
-            return result
+            tt._create_environment = _wrapped_create_environment_tt
 
-        cet._get_or_create_env = _wrapped_get_or_create_env
+        # 5) tools.environments.base.get_sandbox_dir — immutable turn input
+        try:
+            env_base = importlib.import_module('tools.environments.base')
+        except Exception:
+            env_base = sys.modules.get('tools.environments.base')
 
-    # 4) Tag envs at creation — the single creation funnel shared by all three
-    #    paths (terminal_tool, _get_file_ops, _get_or_create_env all call
-    #    _create_environment when no env exists).  Tagging happens before the
-    #    env is stored in the registry, so there is no untagged window.
-    if hasattr(tt, '_create_environment'):
-        original_create_environment = tt._create_environment
+        if env_base is not None and hasattr(env_base, 'get_sandbox_dir'):
+            if not getattr(env_base.get_sandbox_dir, '_is_webui_guard', False):
+                original_get_sandbox_dir = env_base.get_sandbox_dir
 
-        def _wrapped_create_environment(*args, **kwargs):
-            env = original_create_environment(*args, **kwargs)
-            turn_gen = _get_turn_generation()
-            if turn_gen is not None and env is not None:
-                try:
-                    env._webui_backend_generation = turn_gen
-                except Exception:
-                    pass
-            return env
+                def _wrapped_get_sandbox_dir(*args, **kwargs):
+                    turn_config = _TURN_BACKEND_CONFIG.get()
+                    if turn_config is not None:
+                        turn_dir = turn_config.get('TERMINAL_SANDBOX_DIR')
+                        if turn_dir:
+                            p = Path(turn_dir)
+                            try:
+                                p.mkdir(parents=True, exist_ok=True)
+                            except Exception:
+                                pass
+                            return p
+                    return original_get_sandbox_dir(*args, **kwargs)
 
-        tt._create_environment = _wrapped_create_environment
+                _wrapped_get_sandbox_dir._is_webui_guard = True
+                env_base.get_sandbox_dir = _wrapped_get_sandbox_dir
 
-    _terminal_env_guard_installed = True
-    logger.debug(
-        'Installed terminal env generation guard '
-        '(terminal/file/code-execution paths)'
-    )
+        tt._webui_terminal_guard_installed = True
+        _terminal_env_guard_installed = True
+        logger.debug(
+            'Installed terminal env generation guard '
+            '(terminal/file/code-execution paths)'
+        )
 
 
 # ── Per-turn session identity (xsession wakeup misroute root fix — Option 1) ─
