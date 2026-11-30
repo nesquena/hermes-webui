@@ -7840,7 +7840,8 @@ function _applySessionListPayload(sessData, projData, opts){
   if (!_showAllProfiles && !_recordFilterActive) {
     _recordSessionProfileCount(_allSessionsScope.profile, _allSessions.length);
   }
-  if (window._showCliSessions && _sessionSourceFilter === 'cli' && requestedSource === 'cli' && _serverCliSessionCount === 0) {
+  if (typeof window !== 'undefined' && window._showCliSessions
+      && _sessionSourceFilter === 'cli' && requestedSource === 'cli' && _serverCliSessionCount === 0) {
     _sessionSourceFilter = 'webui';
     try { localStorage.setItem('hermes-session-source-filter', 'webui'); } catch (_e) {}
     if(typeof renderSessionList==='function') void renderSessionList({deferWhileInteracting:false});
