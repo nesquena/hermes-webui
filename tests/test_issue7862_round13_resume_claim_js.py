@@ -104,6 +104,10 @@ eval(extractTopLevel(uiSrc, '_peekResumeGoalContinuationToken', 'function'));
 // ---- REAL helpers + the WHOLE send() from static/messages.js ----
 eval(extractTopLevel(messagesSrc, '_normalizeGoalContinuationId', 'function'));
 eval(extractTopLevel(messagesSrc, '_isLiteralResumeContinue', 'function'));
+// send() on newer masters calls _isSessionCurrentPane for the owner-on-screen
+// tracking; the CI merge ref combines that send() with this harness, so the
+// helper must be sliced in too (it is guarded by typeof for _loadingSessionId).
+eval(extractTopLevel(messagesSrc, '_isSessionCurrentPane', 'function'));
 const sendStart = messagesSrc.indexOf('async function send(){');
 if(sendStart < 0) throw new Error('async function send(){ not found');
 const sendText = messagesSrc.slice(sendStart, scanEnd(messagesSrc, messagesSrc.indexOf('{', sendStart)) + 1);
