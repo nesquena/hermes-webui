@@ -992,3 +992,43 @@ def test_streaming_window_does_not_extend_idle_ttl(monkeypatch):
     _age_cache_entry(key, routes._SESSIONS_CACHE_TTL_SECONDS + 0.5)
     payload, fresh = routes._session_list_cache_get(key)
     assert payload is None and fresh is False
+
+
+def test_adaptive_idle_ttl_outlives_a_slow_rebuild_and_is_capped(monkeypatch):
+    """#9474: the idle window must not be shorter than the rebuild it caches.
+
+    A store whose rebuild takes ~6s with a 2.5s TTL rebuilds on every poll.
+    ``_session_list_cache_set(build_seconds=...)`` publishes the measured
+    duration and the probe scales the next window to 2x it, bounded at 30s.
+    """
+    cache = routes._route_session_list_cache
+    monkeypatch.setattr(cache, "_SESSIONS_CACHE_LAST_BUILD_SECONDS", 0.0)
+    monkeypatch.setattr(routes, "_session_list_cache_source_stamp", lambda k: ("stable",))
+    monkeypatch.setattr(routes, "_active_stream_ids", lambda: set())
+    routes._session_list_cache_clear()
+    key = _streaming_ttl_key()
+
+    # No measured build yet: the idle TTL is the historical base TTL.
+    assert cache._sessions_cache_effective_ttl() == routes._SESSIONS_CACHE_TTL_SECONDS
+
+    assert routes._session_list_cache_set(
+        key, _session_cache_payload("slow"), build_seconds=6.0
+    )
+    assert cache._sessions_cache_effective_ttl() == 12.0
+    # A poll arriving after the base TTL but inside the scaled window is FRESH,
+    # instead of paying the 6s rebuild again.
+    _age_cache_entry(key, routes._SESSIONS_CACHE_TTL_SECONDS + 2.5)
+    payload, fresh = routes._session_list_cache_get(key)
+    assert payload == _session_cache_payload("slow") and fresh is True
+
+    # A pathologically slow rebuild still expires at the ceiling.
+    assert routes._session_list_cache_set(
+        key, _session_cache_payload("capped"), build_seconds=120.0
+    )
+    assert (
+        cache._sessions_cache_effective_ttl()
+        == cache._SESSIONS_CACHE_ADAPTIVE_TTL_MAX_SECONDS
+    )
+    _age_cache_entry(key, cache._SESSIONS_CACHE_ADAPTIVE_TTL_MAX_SECONDS)
+    payload, fresh = routes._session_list_cache_get(key)
+    assert payload is None and fresh is False
