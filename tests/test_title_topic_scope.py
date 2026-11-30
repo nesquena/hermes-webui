@@ -223,7 +223,10 @@ def test_context_samples_return_recent_real_requests_without_the_opener():
         {'role': 'assistant', 'content': '찾았습니다.'},
     ]
     samples = streaming._title_context_samples(messages)
-    assert samples == ['계속', '비슷한 이슈도 찾아줘']
+    # First real request after the opener + newest, never the two most recent:
+    # the trailing turns ("계속", "비슷한 이슈도 찾아줘") read as refinements,
+    # while the request that states the work must reach the prompt as context.
+    assert samples == ['WebUI 제목 생성 버그를 고쳐줘', '비슷한 이슈도 찾아줘']
     assert '이거 좀 봐줘' not in samples
 
 
@@ -267,6 +270,62 @@ def test_context_samples_empty_for_single_exchange():
         {'role': 'assistant', 'content': 'Only answer'},
     ]
     assert streaming._title_context_samples(messages) == []
+
+
+def test_context_samples_lead_with_the_first_real_request_on_a_long_session():
+    """A long session's trailing turns are refinements, not the task.
+
+    Taking the two most recent rows would carry "continue" and "answer in
+    Korean this time" here and drop the nginx request that actually states the
+    work. The first real request after the opener is the task the warm-up
+    opener alluded to, so it must ride along with the newest turn.
+    """
+    messages = [
+        {'role': 'user', 'content': 'can you take a look at this'},
+        {'role': 'assistant', 'content': 'Sure, what should I look at?'},
+        {'role': 'user', 'content': 'our nginx returns 502 after the docker upgrade, here is the log ...'},
+        {'role': 'assistant', 'content': 'I see upstream timeouts.'},
+        {'role': 'user', 'content': 'ok try that'},
+        {'role': 'assistant', 'content': 'Applied.'},
+        {'role': 'user', 'content': 'continue'},
+        {'role': 'assistant', 'content': 'Done.'},
+        {'role': 'user', 'content': 'answer in Korean this time'},
+        {'role': 'assistant', 'content': '네.'},
+    ]
+    samples = streaming._title_context_samples(messages)
+    assert samples == [
+        'our nginx returns 502 after the docker upgrade, here is the log ...',
+        'answer in Korean this time',
+    ]
+    assert 'can you take a look at this' not in samples
+
+
+def test_context_samples_keep_both_turns_when_the_session_is_short():
+    # Two real requests after the opener is the whole set; first+newest must
+    # not drop either of them.
+    messages = [
+        {'role': 'user', 'content': 'opener'},
+        {'role': 'assistant', 'content': 'ok'},
+        {'role': 'user', 'content': 'first real request'},
+        {'role': 'assistant', 'content': 'ok'},
+        {'role': 'user', 'content': 'second real request'},
+        {'role': 'assistant', 'content': 'ok'},
+    ]
+    assert streaming._title_context_samples(messages) == [
+        'first real request', 'second real request',
+    ]
+
+
+def test_context_samples_do_not_repeat_a_lone_request_as_first_and_latest():
+    # One real request after the opener is both "first" and "latest"; it must
+    # appear once, not twice.
+    messages = [
+        {'role': 'user', 'content': 'opener'},
+        {'role': 'assistant', 'content': 'ok'},
+        {'role': 'user', 'content': 'the only real request'},
+        {'role': 'assistant', 'content': 'done'},
+    ]
+    assert streaming._title_context_samples(messages) == ['the only real request']
 
 
 # --- prompt wiring ----------------------------------------------------------
@@ -370,6 +429,43 @@ def test_manual_regeneration_passes_context_samples(monkeypatch):
     assert captured['user_text'] == '이거 좀 봐줘'
     assert captured['assistant_text'] == '무엇을 도와드릴까요?'
     assert captured['recent_user_texts'] == ['WebUI 제목 생성 버그를 고쳐줘']
+
+
+def test_manual_regeneration_on_a_long_session_keeps_the_task_request(monkeypatch):
+    """The manual path (#7939) must hand the aux model the task request too."""
+    captured = {}
+
+    def _fake_aux(user_text, assistant_text, **kwargs):
+        captured['user_text'] = user_text
+        captured['recent_user_texts'] = kwargs.get('recent_user_texts')
+        return 'Generated Title', 'llm_aux', ''
+
+    monkeypatch.setattr(profiles_api, 'profile_env_for_background_worker', lambda *a, **k: _ProfileEnv())
+    monkeypatch.setattr(streaming, '_aux_title_generation_enabled', lambda: True)
+    monkeypatch.setattr(streaming, '_generate_llm_session_title_via_aux', _fake_aux)
+
+    session = MagicMock()
+    session.session_id = 'title-scope-long'
+    session.messages = [
+        {'role': 'user', 'content': 'can you take a look at this'},
+        {'role': 'assistant', 'content': 'Sure.'},
+        {'role': 'user', 'content': 'our nginx returns 502 after the docker upgrade'},
+        {'role': 'assistant', 'content': 'I see upstream timeouts.'},
+        {'role': 'user', 'content': 'ok try that'},
+        {'role': 'assistant', 'content': 'Applied.'},
+        {'role': 'user', 'content': 'continue'},
+        {'role': 'assistant', 'content': 'Done.'},
+        {'role': 'user', 'content': 'answer in Korean this time'},
+        {'role': 'assistant', 'content': '네.'},
+    ]
+
+    title, status, _raw = streaming.generate_session_title_for_session(session)
+    assert (title, status) == ('Generated Title', 'llm_aux')
+    assert captured['user_text'] == 'can you take a look at this'
+    assert captured['recent_user_texts'] == [
+        'our nginx returns 502 after the docker upgrade',
+        'answer in Korean this time',
+    ]
 
 
 def test_manual_regeneration_on_prefer_latest_does_not_repeat_its_source(monkeypatch):

@@ -5877,14 +5877,20 @@ def _title_exchange_for_unresolved_title(messages):
 
 
 def _title_context_samples(messages, *, limit: int = 2, chars: int = 200, exclude_text: str = '') -> list:
-    """Return up to *limit* recent real user requests, oldest first.
+    """Return up to *limit* real user requests: the first after the opener plus
+    the latest, oldest first.
 
     These are prompt CONTEXT, never a title source: the opening exchange names
     the session, and these rows only tell the model what the work became when
-    the opener was a warm-up ("can you take a look at this"). Injected rows are
-    excluded, and the request already used as the title source is never
-    repeated here — on the ``prefer_latest`` path the newest request IS the
-    source, and listing it again would feed the model the same text twice.
+    the opener was a warm-up ("can you take a look at this"). The FIRST real
+    request after the opener carries the task the warm-up alluded to ("our
+    nginx returns 502 after the docker upgrade, here is the log ..."), while
+    the LATEST keeps the context current — the two most recent rows alone are
+    typically trailing refinements ("continue", "answer in Korean this time")
+    that say nothing about the work. Injected rows are excluded, and the
+    request already used as the title source is never repeated here — on the
+    ``prefer_latest`` path the newest request IS the source, and listing it
+    again would feed the model the same text twice.
     """
     if limit <= 0:
         return []
@@ -5902,7 +5908,12 @@ def _title_context_samples(messages, *, limit: int = 2, chars: int = 200, exclud
                 return False
             return candidate_norm.startswith(source) or source.startswith(candidate_norm)
         candidates = [t for t in candidates if not _is_the_source(t)]
-    return [t[:chars] for t in candidates[-limit:]]
+    if not candidates:
+        return []
+    picked = [candidates[0]]
+    if candidates[-1] != candidates[0]:
+        picked.append(candidates[-1])
+    return [t[:chars] for t in picked[:limit]]
 
 
 def _count_exchanges(messages):
