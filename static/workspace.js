@@ -822,10 +822,73 @@ function _textWriteOpTargets(text, opts){
     let m;
     // 1. shell redirects: `> file` / `>> file` (excludes numeric-fd / stderr dup
     //    forms like `2> err.log` and `2>&1` — those don't mutate the target).
-    const redirRe=/(^|[\s;|&(])(?:>>?)\s*(?:"([^"]*)"|'([^']*)'|([^\s;|&<>"'`]+))/g;
-    while((m=redirRe.exec(seg))){
-      const t=m[2]||m[3]||m[4];
-      if(t && !/^&?\d+$/.test(t)) push(t);
+    // #5747 re-gate (round 8): accept >, >>, 1>, 1>> with or without whitespace,
+    // keeping operand quoting and backslash escapes intact.
+    let segQuote=null;
+    for(let j=0;j<seg.length;j++){
+      const ch=seg[j];
+      if(segQuote==="'"){
+        if(ch==="'") segQuote=null;
+      }else if(segQuote==='"'){
+        if(ch==='\\'&&j+1<seg.length) j++;
+        else if(ch==='"') segQuote=null;
+      }else{
+        if(ch==="'"||ch==='"'){
+          segQuote=ch;
+        }else if(ch==='\\'&&j+1<seg.length){
+          j++;
+        }else if(ch==='>'){
+          const opStart=j;
+          let opEnd=j;
+          if(j+1<seg.length && seg[j+1]==='>'){
+            j++;
+            opEnd=j;
+          }
+          let k=opStart-1;
+          while(k>=0 && /\d/.test(seg[k])) k--;
+          const fdStr=seg.slice(k+1, opStart);
+          const isStdout=(fdStr==='' || fdStr==='1') && (opStart===0 || seg[opStart-1]!=='<');
+          let p=opEnd+1;
+          while(p<seg.length && /\s/.test(seg[p])) p++;
+          let target='';
+          let opQuote=null;
+          let q=p;
+          for(;q<seg.length;q++){
+            const c=seg[q];
+            if(opQuote==="'"){
+              if(c==="'") opQuote=null;
+              else target+=c;
+            }else if(opQuote==='"'){
+              if(c==='"') opQuote=null;
+              else if(c==='\\'&&q+1<seg.length){
+                if(seg[q+1]==='"'||seg[q+1]==='\\'||seg[q+1]==='$'||seg[q+1]==='`'){
+                  q++; target+=seg[q];
+                }else{
+                  target+='/';
+                }
+              }else target+=c;
+            }else{
+              if(c==="'"||c==='"'){
+                opQuote=c;
+              }else if(c==='\\'&&q+1<seg.length){
+                if(seg[q+1]==='\\'){
+                  q++; target+='/';
+                }else if(/[a-zA-Z0-9_.]/.test(seg[q+1])){
+                  target+='/';
+                }else{
+                  q++; target+=seg[q];
+                }
+              }else if(/\s/.test(c) || c===';' || c==='&' || c==='|' || c==='<' || c==='>' || c==='(' || c===')'){
+                break;
+              }else{
+                target+=c;
+              }
+            }
+          }
+          if(isStdout && target && !/^&?\d+$/.test(target)) push(target);
+          if(q>opEnd) j=q-1;
+        }
+      }
     }
     // 2. `sed -i ... <file>` — file operands of the sed invocation.
     const sedRe=/(?:^|[\s;|&])sed\s+-i\b/g;
@@ -905,10 +968,91 @@ function _textWriteOpTargets(text, opts){
   // Python write ops embedded in code/command text: parsed across full text so
   // calls whose arguments span newlines are captured without duplicating mode checks,
   // resolving against the effective directory in force at the call site.
-  const openRe=/\bopen\s*\(\s*(?:"([^"]+)"|'([^']+)')\s*,\s*(?:"([^"]*)"|'([^']*)')(?:\s*,[^)]*)?\s*\)/g;
+  // #5747 re-gate (round 8): supports keyword file=/mode= arguments in any combination.
+  const openRe=/\bopen\s*\(/g;
   let pyM;
   while((pyM=openRe.exec(text))){
-    if(isWriteMode(pyM[3]||pyM[4])) push(pyM[1]||pyM[2], dirAt(pyM.index));
+    const callIndex=pyM.index;
+    let depth=1;
+    let quote=null;
+    let end=-1;
+    for(let j=openRe.lastIndex;j<text.length;j++){
+      const c=text[j];
+      if(quote==="'"){
+        if(c==='\\'&&j+1<text.length) j++;
+        else if(c==="'") quote=null;
+      }else if(quote==='"'){
+        if(c==='\\'&&j+1<text.length) j++;
+        else if(c==='"') quote=null;
+      }else{
+        if(c==="'"||c==='"') quote=c;
+        else if(c==='(') depth++;
+        else if(c===')'){
+          depth--;
+          if(depth===0){ end=j; break; }
+        }
+      }
+    }
+    if(end===-1) continue;
+    const argsStr=text.slice(openRe.lastIndex, end);
+    openRe.lastIndex=end+1;
+    const args=[];
+    let curArg='';
+    let aQuote=null;
+    for(let j=0;j<argsStr.length;j++){
+      const c=argsStr[j];
+      if(aQuote==="'"){
+        curArg+=c;
+        if(c==='\\'&&j+1<argsStr.length){ j++; curArg+=argsStr[j]; }
+        else if(c==="'") aQuote=null;
+      }else if(aQuote==='"'){
+        curArg+=c;
+        if(c==='\\'&&j+1<argsStr.length){ j++; curArg+=argsStr[j]; }
+        else if(c==='"') aQuote=null;
+      }else{
+        if(c==="'"||c==='"'){
+          aQuote=c;
+          curArg+=c;
+        }else if(c===','){
+          args.push(curArg.trim());
+          curArg='';
+        }else{
+          curArg+=c;
+        }
+      }
+    }
+    if(curArg.trim()) args.push(curArg.trim());
+
+    let filePath=null;
+    let mode=null;
+    for(let idx=0;idx<args.length;idx++){
+      const arg=args[idx];
+      const fileKw=/^\s*file\s*=\s*(?:"((?:\\.|[^"\\])+)"|'((?:\\.|[^'\\])+)')\s*$/.exec(arg);
+      if(fileKw){
+        filePath=fileKw[1]||fileKw[2];
+        continue;
+      }
+      const modeKw=/^\s*mode\s*=\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)')\s*$/.exec(arg);
+      if(modeKw){
+        mode=modeKw[1]||modeKw[2];
+        continue;
+      }
+      if(idx===0 && !/^\s*file\s*=/.test(arg)){
+        const posFile=/^\s*(?:"((?:\\.|[^"\\])+)"|'((?:\\.|[^'\\])+)')\s*$/.exec(arg);
+        if(posFile && filePath===null){
+          filePath=posFile[1]||posFile[2];
+          continue;
+        }
+      }
+      if(idx===1 && !/^\s*mode\s*=/.test(arg)){
+        const posMode=/^\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)')\s*$/.exec(arg);
+        if(posMode && mode===null){
+          mode=posMode[1]||posMode[2];
+          continue;
+        }
+      }
+    }
+    if(filePath && isWriteMode(mode)) push(filePath, dirAt(callIndex));
   }
   const wfRe=/\bwrite_file\s*\(\s*(?:"([^"]+)"|'([^']+)')/g;
   while((pyM=wfRe.exec(text))) push(pyM[1]||pyM[2], dirAt(pyM.index));
