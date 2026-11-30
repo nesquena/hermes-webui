@@ -3368,13 +3368,17 @@ def managed_provider_read_scope(profile=None):
         yield
         return
 
-    from api.profiles import get_hermes_home_for_profile, profile_env_binding
+    from api.profiles import get_hermes_home_for_profile, load_profile_config, profile_env_binding
     from hermes_cli.config import _deep_merge
 
     home = get_hermes_home_for_profile(profile) if profile else _active_profile_home()
     path = isolated_profile_config_path(home)
-    raw = _load_yaml_config_file_raw(path) if path is not None else {}
     env = profile_env_binding(home)
+    # Parse through the profile loader, pinned to the isolated config source, so
+    # this reader goes through the helper like every other ${VAR}-bound reader:
+    # the RAW document merges with the managed overlay first, and the single
+    # expansion below (under the same binding) covers the merged view.
+    raw = load_profile_config(home, env=env, raw=True, config_path=path) if path is not None else {}
     previous_env = getattr(_thread_ctx, "env", {})
     previous_block = getattr(_thread_ctx, "block_process_env_fallback", False)
     previous_view = getattr(_thread_ctx, "provider_read_config", None)
