@@ -80,7 +80,7 @@ from api.helpers import (
 from api.compression_anchor import is_context_compression_marker, visible_messages_for_anchor
 from api.compression_recovery import stamp_compression_exhausted_recovery
 from api.gateway_chat import WEBUI_LOCAL_CHAT_BACKEND
-from api.metering import meter
+from api.metering import meter, settle_turn_tps
 from api.run_journal import RunJournalWriter
 from api.todo_state import attach_todo_state, emit_todo_state
 from api.turn_journal import append_turn_journal_event_for_stream
@@ -15237,7 +15237,9 @@ def _run_agent_streaming(
         # Register this stream with the global streaming meter and start the 1 Hz
         # metering ticker. Kept INSIDE the outer try so the outer `finally`'s
         # end_session()/_metering_stop.set() teardown is always paired (#4633/#2476).
-        meter().begin_session(stream_id)
+        # The requested model rides along as the calibration key: tokens-per-delta
+        # differs per model, and the meter learns it from settled turns.
+        meter().begin_session(stream_id, model_key=model)
         _metering_thread.start()
         # Bind THIS turn's session identity to the worker thread/context BEFORE
         # any agent work (so every mid-turn notify_on_complete background spawn
@@ -16097,6 +16099,10 @@ def _run_agent_streaming(
                     return
 
             def on_tool_start(tool_call_id, name, args):
+                # The model has stopped emitting for this API call; the turn is now
+                # spending wall-clock in a tool. Close the generation span so the
+                # live TPS denominator does not keep growing while no tokens arrive.
+                meter().pause(stream_id)
                 if tool_call_id:
                     _tool_call_reasoning_idx.setdefault(tool_call_id, []).append(_unbound_reasoning_idx[0])
                     _tool_start_order.append(tool_call_id)
@@ -18127,8 +18133,25 @@ def _run_agent_streaming(
                 except Exception:
                     _turn_duration_seconds = 0.0
                 _turn_tps = None
-                if output_tokens and _turn_duration_seconds > 0:
-                    _turn_tps = round(float(output_tokens) / _turn_duration_seconds, 1)
+                # Generation speed for THIS turn: its own completion tokens (not the
+                # cached agent's cumulative session counter, which carries every
+                # earlier turn and would inflate the figure) over the summed spans
+                # in which the model was actually emitting deltas. Falls back to
+                # tokens / whole-turn wall-clock only when no live deltas were seen.
+                try:
+                    _generation_span_seconds = meter().generation_span(stream_id)
+                except Exception:
+                    _generation_span_seconds = 0.0
+                _turn_tps = settle_turn_tps(
+                    turn_output_tokens, _generation_span_seconds, _turn_duration_seconds,
+                )
+                # Teach the meter this model's tokens-per-delta so the next turn's
+                # live reading is token-based rather than a raw delta-event rate.
+                meter().record_calibration(
+                    model,
+                    turn_output_tokens,
+                    _metering_output_deltas[0] + _metering_reasoning_deltas[0],
+                )
                 _gateway_routing = _extract_gateway_routing_metadata(
                     agent,
                     result,
