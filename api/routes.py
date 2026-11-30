@@ -31547,6 +31547,36 @@ def _start_chat_stream_for_session(
                             stream_id,
                         )
                         raise _GoalContinuationCommitFailed(session_id=s.session_id)
+                    # #7862 re-gate round 21 (CORE finding 1, ordinary-start
+                    # launch fence): the binding above renewed the ownership
+                    # lease and then RELEASED its file transaction, and the
+                    # ordinary route's worker executes the moment thr.start()
+                    # runs. A peer can take the admission over inside that
+                    # window — elapsed age is not a fence through launch.
+                    # Mirror the regeneration route's last-step revalidation
+                    # so a takeover refuses the launch HERE: the surrounding
+                    # except compensates the start instead of answering 200
+                    # and running a second goal worker for one intent. The
+                    # check stays BEFORE the launch rather than inside the
+                    # worker for the same reason as regeneration: the route
+                    # discharges the admission right after a successful start.
+                    if (
+                        consumed_goal_continuation
+                        and goal_continuation_attempt_id
+                        and not goal_continuation_attempt_owns_admission(
+                            s.session_id, goal_continuation_attempt_id, stream_id
+                        )
+                    ):
+                        logger.error(
+                            "Session %s: the goal-continuation admission for "
+                            "attempt %s was discharged or taken over while the "
+                            "ordinary start was being committed; refusing to "
+                            "launch stream %s",
+                            s.session_id,
+                            goal_continuation_attempt_id,
+                            stream_id,
+                        )
+                        raise _GoalContinuationCommitFailed(session_id=s.session_id)
                     thr.start()
                     # #7862 round 5: the launch SUCCEEDED, so this attempt can
                     # no longer be rolled back and its receipt has no consumer.
