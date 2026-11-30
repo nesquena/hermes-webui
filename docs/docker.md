@@ -593,11 +593,20 @@ does not grow every provider.
 
 **Cached restarts and config changes**: the extras check runs outside the
 `.deps_installed` fast-restart guard, like the Hindsight client dependency.
-On a cached restart it probes each selected extra with `uv pip show`, and only
-when a distribution is missing does it reinstall the selection. Changing
-`HERMES_WEBUI_AGENT_EXTRAS` therefore converges on the next restart. An extra
-you stop selecting is left installed (but unused); removing packages is
-deliberately not part of the cached path.
+A successful install records its identity — the normalised selection plus a
+digest of the staged Agent's `pyproject.toml` it resolved from — in
+`/app/venv/.agent-extras-installed`. A cached restart whose recorded identity
+matches the current selection and staged inputs skips the install entirely;
+a changed selection, a changed staged Agent source, or a venv from an image
+built before the selection existed reinstalls the selection. A bare
+`uv pip show` probe is deliberately not used as evidence: an extra may name
+the Agent's own root package (for example `termux-all` depends on
+`hermes-agent[termux]`), whose distribution is always present while the nested
+extras are missing. An extra you stop selecting is left installed (but
+unused); removing packages is deliberately not part of the cached path. A
+failed rebuild rolls back to the previous venv and keeps its reduced-mode
+boot: the post-guard extras retry only warns there, so a selection that cannot
+be installed never turns that boot into a failed start.
 
 **Read-only agent source mounts**: nothing here needs the agent source mount
 to be writable. The install reads the staged Agent's `pyproject.toml` and

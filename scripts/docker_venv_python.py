@@ -38,6 +38,7 @@ any other syntax is reported as unparseable rather than approximated.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import subprocess
 import sys
@@ -523,9 +524,6 @@ def _run_uv_overrides(argv: list[str]) -> int:
 # with a separator. Anything else — whitespace, shell metacharacters, a
 # comparison operator, a requirements-file directive — is not an extra name.
 _EXTRA_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
-# The distribution a PEP 508 requirement names: `firecrawl-py==4.53.2` -> `firecrawl-py`,
-# `kittentts @ https://...` -> `kittentts`, `misaki[en] @ ...` -> `misaki`.
-_DIST_NAME_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)")
 
 
 def agent_extra_keys(pyproject_text: str) -> list[str]:
@@ -592,35 +590,53 @@ def agent_extra_selection(pyproject_text: str, raw: str) -> list[str]:
     return chosen
 
 
-def agent_extra_distributions(pyproject_text: str, selection: list[str]) -> list[tuple[str, str]]:
-    """``(extra, distribution)`` pairs the cached-restart check probes (#8849).
+def agent_extras_identity(pyproject_bytes: bytes, selection: list[str]) -> str:
+    """The identity a successful selected-extras install records (#8849).
 
-    ``docker_init.bash`` runs ``uv pip show <distribution>`` for each pair and
-    reinstalls the selection only when one is missing. A requirement whose
-    distribution name cannot be read is skipped, so the probe never wedges a
-    container start on a value it cannot check.
+    Both inputs a reinstall would resolve from are covered: the selection and
+    the staged ``pyproject.toml`` bytes (extra requirements and ``[tool.uv]``
+    override inputs). A per-distribution ``uv pip show`` probe is not proof
+    that an extra is usable — a nested requirement such as
+    ``hermes-agent[termux]`` names the already-installed root package while the
+    nested extras' own dependencies can be missing — so a recorded identity,
+    written only after a successful install, is the cached-restart evidence.
+    The selection is order-insensitive: reordering the same extras is not a
+    different install.
     """
-    if tomllib is None:
-        return []
+    digest = hashlib.sha256(pyproject_bytes).hexdigest()
+    return f"{','.join(sorted(selection))}|{digest}"
+
+
+def _run_extras_identity(argv: list[str]) -> int:
+    """``docker_venv_python.py --extras-identity <pyproject> <selection>``.
+
+    Prints the identity of a successful selected-extras install:
+    ``<normalised selection>|<sha256 of the pyproject.toml bytes>``. The shell
+    writes it into the venv after an install and compares it on a cached
+    restart; a changed selection or changed staged inputs reinstall.
+    """
+    if len(argv) != 4:
+        print("usage: docker_venv_python.py --extras-identity <pyproject> <selection>", file=sys.stderr)
+        return 2
     try:
-        data = tomllib.loads(pyproject_text)
-    except (tomllib.TOMLDecodeError, ValueError):
-        return []
-    project = data.get("project")
-    optional = project.get("optional-dependencies") if isinstance(project, dict) else None
-    if not isinstance(optional, dict):
-        return []
-    pairs: list[tuple[str, str]] = []
-    for extra in selection:
-        requirements = optional.get(extra)
-        if not isinstance(requirements, list):
-            continue
-        for requirement in requirements:
-            match = _DIST_NAME_RE.match(str(requirement))
-            if match is None:
-                continue
-            pairs.append((extra, match.group(1)))
-    return pairs
+        data = Path(argv[2]).read_bytes()
+    except OSError as exc:
+        print(f"-- could not read {argv[2]} for the extras identity: {exc}", file=sys.stderr)
+        return 1
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        print(f"-- could not read {argv[2]} for the extras identity: {exc}", file=sys.stderr)
+        return 1
+    try:
+        selection = agent_extra_selection(text, argv[3])
+    except ValueError as exc:
+        print(f"-- {exc}", file=sys.stderr)
+        return 1
+    if not selection:
+        return 0
+    print(agent_extras_identity(data, selection))
+    return 0
 
 
 def _run_agent_extras(argv: list[str]) -> int:
@@ -646,30 +662,6 @@ def _run_agent_extras(argv: list[str]) -> int:
         return 1
     if selection:
         print(",".join(selection))
-    return 0
-
-
-def _run_extra_dists(argv: list[str]) -> int:
-    """``docker_venv_python.py --extra-dists <pyproject> <selection>``.
-
-    One ``<extra>\\t<distribution>`` line per requirement the cached-restart
-    check probes with ``uv pip show``.
-    """
-    if len(argv) != 4:
-        print("usage: docker_venv_python.py --extra-dists <pyproject> <selection>", file=sys.stderr)
-        return 2
-    try:
-        text = Path(argv[2]).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        print(f"-- could not read {argv[2]} for extra requirements: {exc}", file=sys.stderr)
-        return 1
-    try:
-        selection = agent_extra_selection(text, argv[3])
-    except ValueError as exc:
-        print(f"-- {exc}", file=sys.stderr)
-        return 1
-    for extra, dist in agent_extra_distributions(text, selection):
-        print(f"{extra}\t{dist}")
     return 0
 
 
@@ -724,8 +716,8 @@ def main(argv: list[str]) -> int:
         return _run_uv_overrides(argv)
     if len(argv) >= 2 and argv[1] == "--agent-extras":
         return _run_agent_extras(argv)
-    if len(argv) >= 2 and argv[1] == "--extra-dists":
-        return _run_extra_dists(argv)
+    if len(argv) >= 2 and argv[1] == "--extras-identity":
+        return _run_extras_identity(argv)
 
     if len(argv) != 4:
         print("usage: docker_venv_python.py <pyproject> <venv_dir> <major.minor[.micro]>", file=sys.stderr)

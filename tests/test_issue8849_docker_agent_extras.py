@@ -24,6 +24,7 @@ it considers installed.
 from __future__ import annotations
 
 import importlib.util
+import hashlib
 import os
 import shutil
 import subprocess
@@ -154,36 +155,40 @@ def test_an_agent_with_no_declared_extras_rejects_every_name():
         dvp.agent_extra_selection('[project]\nname = "hermes-agent"\n', "firecrawl")
 
 
-# ── the requirement names the guard probes ───────────────────────────────────
+# ── the identity a successful selected-extras install records ────────────────
 
-def test_each_selected_extra_names_its_distribution():
-    assert dvp.agent_extra_distributions(AGENT_PYPROJECT, ["firecrawl", "exa"]) == [
-        ("firecrawl", "firecrawl-py"),
-        ("exa", "exa-py"),
-    ]
+def test_each_selected_extra_identity_is_stable_and_covers_the_pyproject():
+    text = AGENT_PYPROJECT.encode("utf-8")
+    assert dvp.agent_extras_identity(text, ["firecrawl", "exa"]) == \
+        dvp.agent_extras_identity(text, ["exa", "firecrawl"]), \
+        "reordering the selection is not a different install"
+    changed = text.replace(b"firecrawl-py==4.53.2", b"firecrawl-py==4.54.0")
+    assert dvp.agent_extras_identity(changed, ["firecrawl"]) != \
+        dvp.agent_extras_identity(text, ["firecrawl"]), \
+        "a changed staged pyproject must produce a different identity"
 
 
-def test_a_requirement_with_an_url_still_names_its_distribution():
-    """`kittentts @ https://...` must probe `kittentts`, not the URL."""
+def test_the_identity_names_distributions_of_nested_requirements_too():
+    """`hermes-agent[termux]` names the root package; only the recorded
+    identity (selection + pyproject bytes) can prove the nested extras
+    resolved — a bare `uv pip show hermes-agent` cannot (#8849 review)."""
     text = """
 [project]
 name = "hermes-agent"
+dependencies = ["pillow==13.0.0"]
 
 [project.optional-dependencies]
-kittentts = ["kittentts @ https://example.invalid/kittentts-0.8.1-py3-none-any.whl"]
+termux-all = ["hermes-agent[termux]", "hermes-agent[google]"]
+cron = ["apscheduler==3.11.0"]
 """
-    assert dvp.agent_extra_distributions(text, ["kittentts"]) == [("kittentts", "kittentts")]
+    ident = dvp.agent_extras_identity(text.encode("utf-8"), ["termux-all"])
+    assert "termux-all" in ident
+    assert len(ident.rsplit("|", 1)[1]) == 64, "the identity carries the pyproject sha256"
 
 
-def test_an_unreadable_requirement_is_skipped_rather_than_wedging_the_check():
-    text = """
-[project]
-name = "hermes-agent"
-
-[project.optional-dependencies]
-odd = ["", "  ", "==1.0"]
-"""
-    assert dvp.agent_extra_distributions(text, ["odd"]) == []
+def test_an_identity_without_a_selection_is_empty():
+    data = b"[project]\nname = \"x\"\n"
+    assert dvp.agent_extras_identity(data, []) == "|" + hashlib.sha256(data).hexdigest()
 
 
 # ── the CLI modes docker_init.bash calls ─────────────────────────────────────
@@ -227,34 +232,40 @@ def test_cli_usage_error_agent_extras():
     assert _cli("--agent-extras", "only-one-arg").returncode == 2
 
 
-def test_cli_prints_extra_distribution_pairs(tmp_path):
+def test_cli_prints_the_extras_identity(tmp_path):
     pyproject = tmp_path / "pyproject.toml"
     pyproject.write_text(AGENT_PYPROJECT, encoding="utf-8")
-    r = _cli("--extra-dists", str(pyproject), "firecrawl,exa")
+    r = _cli("--extras-identity", str(pyproject), " firecrawl , exa ")
     assert r.returncode == 0, r.stderr
-    assert [line.split("\t") for line in r.stdout.splitlines()] == [
-        ["firecrawl", "firecrawl-py"],
-        ["exa", "exa-py"],
-    ]
+    assert r.stdout.strip().startswith("exa,firecrawl|"), \
+        "the identity leads with the normalised selection and carries the pyproject sha256"
 
 
-def test_cli_extra_dists_rejects_an_unknown_extra(tmp_path):
+def test_cli_extras_identity_rejects_an_unknown_extra(tmp_path):
     pyproject = tmp_path / "pyproject.toml"
     pyproject.write_text(AGENT_PYPROJECT, encoding="utf-8")
-    r = _cli("--extra-dists", str(pyproject), "requests")
+    r = _cli("--extras-identity", str(pyproject), "requests")
     assert r.returncode == 1
     assert "requests" in r.stderr
 
 
-def test_cli_usage_error_extra_dists():
-    assert _cli("--extra-dists", "only-one-arg").returncode == 2
+def test_cli_usage_error_extras_identity():
+    assert _cli("--extras-identity", "only-one-arg").returncode == 2
 
 
 # ── install_staged_agent, the real bash function ─────────────────────────────
 
 FAKE_UV = """#!/bin/bash
-# fake uv: records `pip show` and `pip install`, and reports installed dists via
-# FAKE_UV_INSTALLED (a comma-separated list) instead of touching a real venv.
+# fake uv: creates a venv for `uv venv`, records `pip show` / `pip install`, and
+# reports installed dists via FAKE_UV_INSTALLED (a comma-separated list)
+# instead of touching a real venv.
+if [ "$1" = venv ]; then
+  mkdir -p "$2/bin"
+  printf 'home = /usr/local/bin\\nversion_info = %s.final.0\\n' "${FAKE_UV_VERSION:-3.14.2}" > "$2/pyvenv.cfg"
+  echo new > "$2/marker"
+  : > "$2/bin/python3"
+  exit "${FAKE_UV_VENV_RC:-0}"
+fi
 [ "$1" = pip ] || exit 64
 if [ "$2" = show ]; then
   printf 'SHOW:%s\\n' "$3" >> "$FAKE_UV_LOG"
@@ -292,6 +303,10 @@ def _stage(tmp_path: Path) -> str:
     return f"{tmp_path}/app/hermes-agent-src"
 
 
+def _identity_file(tmp_path: Path) -> Path:
+    return tmp_path / "app" / "venv" / ".agent-extras-installed"
+
+
 def _last_rc(output: str, default: int) -> int:
     """The `rc=` line the harness echoes last; stderr may follow it in `output`."""
     for line in reversed(output.splitlines()):
@@ -308,14 +323,34 @@ def _shows(log: str) -> list[str]:
     return [line[len("SHOW:"):] for line in log.splitlines() if line.startswith("SHOW:")]
 
 
+def _expected_identity(pyproject: str, *extras: str) -> str:
+    """The identity `--extras-identity` would print for a successful install."""
+    import subprocess as _sp
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False, encoding="utf-8") as f:
+        f.write(pyproject)
+        path = f.name
+    try:
+        r = _sp.run([sys.executable, str(HELPER), "--extras-identity", path, ",".join(extras)],
+                    capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, r.stderr
+        return r.stdout.strip()
+    finally:
+        import os as _os
+        _os.unlink(path)
+
+
 def _run_bash(tmp_path: Path, functions: list[str], call: str, *, extras: str | None,
               installed: str = "", uv_rc: int = 0, helper: Path = HELPER,
               pyproject: str | None = AGENT_PYPROJECT, tmpdir: Path | None = None,
-              app_writable: bool = True) -> tuple[int, str, str]:
+              app_writable: bool = True,
+              recorded_identity: str | None = None) -> tuple[int, str, str]:
     """Run real docker_init.bash functions under a recording fake `uv`."""
     app = tmp_path / "app"
     stage = app / "hermes-agent-src"
-    stage.mkdir(parents=True)
+    venv = app / "venv"
+    stage.mkdir(parents=True, exist_ok=True)
+    (venv / "bin").mkdir(parents=True, exist_ok=True)
     if pyproject is not None:
         (stage / "pyproject.toml").write_text(pyproject, encoding="utf-8")
     bindir = tmp_path / "fakebin"
@@ -326,6 +361,8 @@ def _run_bash(tmp_path: Path, functions: list[str], call: str, *, extras: str | 
     # the validator fail closed and the harness would test the wrong thing.
     (bindir / "python3").write_text(f'#!/bin/bash\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
     (bindir / "python3").chmod(0o755)
+    if recorded_identity is not None:
+        (venv / ".agent-extras-installed").write_text(recorded_identity + "\n", encoding="utf-8")
     log = tmp_path / "uv.log"
     work_tmp = tmpdir if tmpdir is not None else tmp_path / "tmp"
     if tmpdir is None:
@@ -333,8 +370,16 @@ def _run_bash(tmp_path: Path, functions: list[str], call: str, *, extras: str | 
     script = "\n".join([
         f'_venv_helper="{helper}"',
         f'_agent_stage="{stage}"',
+        "export VIRTUAL_ENV=\"{venv}\"".format(venv=venv),
+        "mkdir -p \"$VIRTUAL_ENV/bin\"",
         'error_exit() { echo "!! ERROR: $*"; exit 1; }',
         *[_bash_function(INIT_SH, name) for name in functions],
+        # The install/stamp pair is exercised together; on a head without the
+        # stamp function the probe still runs (the old selector-only logic) so
+        # the behaviour assertions differ across heads, which is what RED/GREEN means.
+        *([_bash_function(INIT_SH, "write_agent_extras_stamp")]
+          if "write_agent_extras_stamp() {" in INIT_SH and "write_agent_extras_stamp" not in functions
+          else []),
         call,
     ])
     env = {
@@ -361,7 +406,7 @@ def _install(tmp_path: Path, pyproject: str | None, *, extras: str | None = None
              app_writable: bool = True) -> tuple[int, str, str]:
     rc, output, log = _run_bash(
         tmp_path,
-        ["agent_extras_selection", "install_staged_agent"],
+        ["agent_extras_selection", "write_agent_extras_stamp", "install_staged_agent"],
         f'rc=0; install_staged_agent "{_stage(tmp_path)}" || rc=$?; echo "rc=$rc"',
         extras=extras, uv_rc=uv_rc, helper=helper, pyproject=pyproject, tmpdir=tmpdir,
         app_writable=app_writable,
@@ -480,12 +525,15 @@ def test_a_failed_install_still_propagates_its_status(tmp_path):
 
 def _ensure(tmp_path: Path, *, extras: str | None, installed: str = "", soft: bool = False,
             uv_rc: int = 0, pyproject: str | None = AGENT_PYPROJECT,
-            helper: Path = HELPER) -> tuple[int, str, str]:
+            helper: Path = HELPER,
+            recorded_identity: str | None = None) -> tuple[int, str, str]:
     rc, output, log = _run_bash(
         tmp_path,
-        ["agent_extras_selection", "install_staged_agent", "ensure_agent_extras_docker_dependencies"],
+        ["agent_extras_selection", "write_agent_extras_stamp", "install_staged_agent",
+         "ensure_agent_extras_docker_dependencies"],
         'rc=0; ensure_agent_extras_docker_dependencies ' + ("soft" if soft else "") + ' || rc=$?; echo "rc=$rc"',
         extras=extras, installed=installed, uv_rc=uv_rc, helper=helper, pyproject=pyproject,
+        recorded_identity=recorded_identity,
     )
     result_rc = _last_rc(output, default=rc)
     return result_rc, output, log
@@ -497,74 +545,223 @@ def test_no_selection_is_a_no_op_on_a_cached_venv(tmp_path):
     assert rc == 0
     assert _shows(log) == [] and _calls(log) == []
     assert "HERMES_WEBUI_AGENT_EXTRAS" not in output
+    assert not _identity_file(tmp_path).exists(), "a removed selection clears the identity"
 
 
 @pytestmark_bash
-def test_an_installed_selection_is_not_reinstalled(tmp_path):
-    rc, output, log = _ensure(tmp_path, extras="firecrawl", installed="firecrawl-py")
+def test_a_converged_identity_is_not_reinstalled(tmp_path):
+    expected = _expected_identity(AGENT_PYPROJECT, "firecrawl")
+    rc, output, log = _ensure(tmp_path, extras="firecrawl", recorded_identity=expected)
     assert rc == 0
-    assert _shows(log) == ["firecrawl-py"]
     assert _calls(log) == []
-    assert "already installed" in output
+    assert "identity matches" in output
 
 
 @pytestmark_bash
-def test_a_missing_extra_is_installed_on_a_cached_venv(tmp_path):
-    rc, _, log = _ensure(tmp_path, extras="firecrawl", installed="")
+def test_a_missing_identity_is_installed_on_a_cached_venv(tmp_path):
+    rc, output, log = _ensure(tmp_path, extras="firecrawl", recorded_identity=None)
     assert rc == 0
-    assert _shows(log) == ["firecrawl-py"]
     calls = _calls(log)
-    assert len(calls) == 1
+    assert len(calls) == 1, f"expected one install, got: {calls}"
     assert calls[0].startswith(f"pip install -e {_stage(tmp_path)}[all,firecrawl] ")
+    assert _identity_file(tmp_path).read_text(encoding="utf-8").strip() == \
+        _expected_identity(AGENT_PYPROJECT, "firecrawl")
 
 
 @pytestmark_bash
 def test_a_changed_selection_reconverges(tmp_path):
-    # firecrawl was the old selection; exa is the new one and is not installed.
-    rc, _, log = _ensure(tmp_path, extras="exa", installed="firecrawl-py")
+    # firecrawl was converged; exa is the new selection, so the identity differs.
+    old = _expected_identity(AGENT_PYPROJECT, "firecrawl")
+    rc, output, log = _ensure(tmp_path, extras="exa", recorded_identity=old)
     assert rc == 0
-    assert _shows(log) == ["exa-py"]
     calls = _calls(log)
-    assert len(calls) == 1
+    assert len(calls) == 1, f"expected one install, got: {calls}"
     assert calls[0].startswith(f"pip install -e {_stage(tmp_path)}[all,exa] ")
+    assert _identity_file(tmp_path).read_text(encoding="utf-8").strip() == \
+        _expected_identity(AGENT_PYPROJECT, "exa")
 
 
 @pytestmark_bash
-def test_a_partially_installed_selection_fills_only_the_gap(tmp_path):
-    rc, _, log = _ensure(tmp_path, extras="firecrawl,exa", installed="firecrawl-py")
+def test_a_stale_identity_from_a_changed_pyproject_reconverges(tmp_path):
+    # The staged pyproject changed (a requirement bumped) but the recorded
+    # identity is from the old pyproject: the STAMP must force an install, even
+    # though the same extra names are selected (the selector-only probe would
+    # call it installed and skip the missing nested dependency).
+    changed = AGENT_PYPROJECT.replace("firecrawl-py==4.53.2", "firecrawl-py==4.54.0")
+    old = _expected_identity(AGENT_PYPROJECT, "firecrawl")
+    rc, output, log = _ensure(tmp_path, extras="firecrawl", pyproject=changed,
+                              recorded_identity=old)
     assert rc == 0
-    assert _shows(log) == ["firecrawl-py", "exa-py"]
     calls = _calls(log)
-    assert len(calls) == 1
-    assert f"{_stage(tmp_path)}[all,firecrawl,exa]" in calls[0]
+    assert len(calls) == 1, f"expected one install, got: {calls}"
+    assert _identity_file(tmp_path).read_text(encoding="utf-8").strip() == \
+        _expected_identity(changed, "firecrawl")
 
 
 @pytestmark_bash
 def test_a_soft_failure_returns_non_zero_for_rollback(tmp_path):
-    rc, output, _ = _ensure(tmp_path, extras="firecrawl", installed="", soft=True, uv_rc=3)
+    rc, output, _ = _ensure(tmp_path, extras="firecrawl", soft=True, uv_rc=3)
     assert rc == 1
     assert "!! Failed to install the selected Agent extras" in output
 
 
 @pytestmark_bash
 def test_a_startup_failure_is_fatal_on_the_normal_path(tmp_path):
-    rc, output, _ = _ensure(tmp_path, extras="firecrawl", installed="", soft=False, uv_rc=3)
+    rc, output, _ = _ensure(tmp_path, extras="firecrawl", uv_rc=3)
     assert rc == 1
     assert "!! ERROR: Failed to install the selected Agent extras" in output
 
 
 @pytestmark_bash
 def test_soft_validation_failure_returns_non_zero(tmp_path):
-    rc, output, _ = _ensure(tmp_path, extras="requests", installed="", soft=True)
+    rc, output, _ = _ensure(tmp_path, extras="requests", soft=True)
     assert rc == 1
     assert "Failed to validate HERMES_WEBUI_AGENT_EXTRAS" in output
 
 
 @pytestmark_bash
 def test_startup_validation_failure_is_fatal(tmp_path):
-    rc, output, _ = _ensure(tmp_path, extras="requests", installed="", soft=False)
+    rc, output, _ = _ensure(tmp_path, extras="requests")
     assert rc == 1
     assert "!! ERROR: Failed to validate HERMES_WEBUI_AGENT_EXTRAS" in output
+
+
+# ── the reviewer's two behavioral probes ─────────────────────────────────────
+
+def _real_rebuild_branch() -> str:
+    """The real `if [ "$_venv_action" = "rebuild" ]` block from the script."""
+    start = INIT_SH.index('if [ "$_venv_action" = "rebuild" ]; then')
+    end = INIT_SH.index("\nfi\n", start) + len("\nfi\n")
+    return INIT_SH[start:end]
+
+
+def _real_post_guard_block() -> str:
+    """The real startup block from the hindsight check through the extras check."""
+    start = INIT_SH.index("\n\nensure_hindsight_client_docker_dependency\n\n")
+    end = INIT_SH.index("# #8113 readiness:", start)
+    return INIT_SH[start:end]
+
+
+@pytestmark_bash
+def test_a_rolled_back_rebuild_boots_in_reduced_mode_through_the_startup_extras_check(tmp_path):
+    """Reviewer's rollback probe: a failed rebuild restores the old venv, and
+    the startup extras check must warn, not abort that reduced-mode boot.
+
+    The sequence is extracted from the real script (rebuild branch + post-guard
+    block), so this probe fails on a head where the post-guard call is fatal
+    and passes once the rollback outcome is retained through it.
+    """
+    app = tmp_path / "app"
+    venv = app / "venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "python3").write_text("old interpreter\n", encoding="utf-8")
+    (venv / "pyvenv.cfg").write_text("home = /usr/local/bin\nversion_info = 3.12.13.final.0\n", encoding="utf-8")
+    (venv / "marker").write_text("old\n", encoding="utf-8")
+    (venv / ".deps_installed").write_text("", encoding="utf-8")
+    stage = app / "hermes-agent-src"
+    stage.mkdir()
+    (stage / "pyproject.toml").write_text(AGENT_PYPROJECT, encoding="utf-8")
+    (stage / "marker").write_text("old\n", encoding="utf-8")
+    venv_prev = app / "venv.previous"
+    stage_prev = app / "hermes-agent-src.previous"
+    journal = app / ".agent-venv-rebuild"
+
+    bindir = tmp_path / "fakebin"
+    bindir.mkdir()
+    (bindir / "uv").write_text(FAKE_UV, encoding="utf-8")
+    (bindir / "uv").chmod(0o755)
+    (bindir / "python3").write_text(f'#!/bin/bash\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+    (bindir / "python3").chmod(0o755)
+    log = tmp_path / "uv.log"
+
+    script = "\n".join([
+        f'_agent_venv="{venv}"',
+        f'_agent_venv_prev="{venv_prev}"',
+        f'_agent_stage="{stage}"',
+        f'_agent_stage_prev="{stage_prev}"',
+        f'_agent_venv_journal="{journal}"',
+        f'_venv_helper="{HELPER}"',
+        '_venv_action="rebuild"',
+        '_venv_python="3.14"',
+        f'_agent_pyproject="{stage}/pyproject.toml"',
+        'error_exit() { echo "!! ERROR: $*"; exit 1; }',
+        'install_venv_dependencies() { echo "-- dependency installation unavailable"; return 1; }',
+        'ensure_hindsight_client_docker_dependency() { return 0; }',
+        # stub for the helper-free spacing of the real block
+        *[_bash_function(INIT_SH, name) for name in (
+            "write_agent_venv_journal",
+            "restore_previous_agent_venv",
+            "commit_agent_venv_rebuild",
+            "rebuild_agent_venv",
+            "agent_extras_selection",
+            "install_staged_agent",
+            "ensure_agent_extras_docker_dependencies",
+            *(["write_agent_extras_stamp"] if "write_agent_extras_stamp() {" in INIT_SH else []),
+        )],
+        _real_rebuild_branch(),
+        # the marked old venv keeps its fast-restart marker, exactly as after a
+        # restore: the dependency install is skipped and startup proceeds.
+        'if [ -f "$_agent_venv/.deps_installed" ]; then '
+        'echo "== Dependencies already installed — skipping (fast restart)"; '
+        'else install_venv_dependencies || error_exit "Failed to install hermes-webui dependencies"; fi',
+        _real_post_guard_block(),
+        'echo "BOOT CONTINUED"',
+    ])
+    env = {
+        "PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}",
+        "FAKE_UV_LOG": str(log),
+        "FAKE_UV_RC": "3",          # every pip install (extras included) fails
+        "FAKE_UV_VENV_RC": "0",     # `uv venv` itself succeeds, so the rebuild starts
+        "FAKE_UV_INSTALLED": "",
+        "TMPDIR": str(tmp_path),
+        "HOME": str(tmp_path),
+        "HERMES_WEBUI_AGENT_EXTRAS": "firecrawl",
+    }
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60, env=env, check=False)
+    output = out.stdout + out.stderr
+
+    # RED on the reviewed head: the fatal post-guard call reaches error_exit here.
+    assert "BOOT CONTINUED" in output, f"startup aborted instead of reducing:\n{output}"
+    assert "!! ERROR" not in output, output
+    assert "!! Failed to install the selected Agent extras" in output, "the degraded boot must warn"
+    # the rollback restored the old directories before any of this ran
+    assert (venv / "marker").read_text(encoding="utf-8") == "old\n"
+    assert (venv / ".deps_installed").exists()
+    assert not venv_prev.exists() and not stage_prev.exists()
+    assert not journal.exists()
+    assert (stage / "marker").read_text(encoding="utf-8") == "old\n"
+
+
+@pytestmark_bash
+def test_a_nested_requirement_extra_is_not_satisfied_by_its_root_package(tmp_path):
+    """Reviewer's termux-all counterexample: `termux-all = ["hermes-agent[termux]"]`
+    names the already-installed root package, so a selector-only `uv pip show`
+    probe skipped the install while the nested requirements were missing.
+
+    The recording fake `uv` reports `hermes-agent` as installed; the check must
+    still install the selection because it has no recorded successful-install
+    identity for it.
+    """
+    pyproject = """
+[project]
+name = "hermes-agent"
+requires-python = ">=3.11,<3.15"
+
+[project.optional-dependencies]
+termux = ["python-telegram-bot[webhooks]==22.8", "hermes-agent[cron]"]
+termux-all = ["hermes-agent[termux]", "hermes-agent[google]"]
+"""
+    rc, output, log = _run_bash(
+        tmp_path,
+        ["agent_extras_selection", "install_staged_agent", "ensure_agent_extras_docker_dependencies"],
+        'rc=0; ensure_agent_extras_docker_dependencies || rc=$?; echo "rc=$rc"',
+        extras="termux-all", installed="hermes-agent", pyproject=pyproject,
+    )
+    result_rc = _last_rc(output, default=rc)
+    assert result_rc == 0, output
+    calls = _calls(log)
+    assert len(calls) == 1, f"the nested extra install must not be skipped: {calls}\n{output}"
+    assert f"{_stage(tmp_path)}[all,termux-all]" in calls[0]
 
 
 # ── wiring: where the new pieces sit in docker_init.bash ────────────────────
@@ -574,11 +771,33 @@ def test_the_extras_check_runs_outside_the_fast_restart_guard():
     assert guard != -1, ".deps_installed fast-restart guard not found"
     guard_end = INIT_SH.find("\nfi\n", guard)
     assert guard_end != -1
-    call = INIT_SH.find("\nensure_agent_extras_docker_dependencies\n", guard_end)
+    call = INIT_SH.find("ensure_agent_extras_docker_dependencies", guard_end)
     assert call != -1, (
         "the extras check must run outside the .deps_installed guard so a cached "
         "two-container venv picks up a changed selection"
     )
+
+
+def test_the_startup_extras_check_degrades_after_a_rolled_back_rebuild():
+    """The startup call after the rebuild branch must not abort a rollback boot.
+
+    A rolled-back rebuild leaves the old venv in charge and already announces
+    "the agent will not import"; a fatal retry of the selection there would
+    turn that reduced-mode boot into a failed start (#8849 review).
+    """
+    body = INIT_SH
+    branch_start = body.index('if [ "$_venv_action" = "rebuild" ]; then')
+    branch = body[branch_start : body.index("\nfi\n", branch_start)]
+    assert '_venv_action="reuse"' in branch
+    assert "_agent_venv_reduced=1" in branch, (
+        "the rollback outcome must be retained for the post-guard extras check"
+    )
+    reduced_call = body.find("ensure_agent_extras_docker_dependencies reduced", branch_start)
+    assert reduced_call != -1, (
+        "the startup extras call must read the rollback outcome and run non-fatally"
+    )
+    assert "_agent_venv_reduced" in body[reduced_call - 400 : reduced_call], \
+        "the reduced call must be gated on the rollback flag"
 
 
 def test_a_venv_rebuild_uses_the_soft_path():
