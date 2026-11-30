@@ -3820,15 +3820,7 @@ function _clearSessionSourceTabCounts() {
 }
 
 function _requestedSessionSidebarSource() {
-  // When the source filter is 'cli' AND showCliSessions is enabled, do NOT
-  // send sidebar_source=cli — the server would then filter out all non-CLI
-  // sessions (Telegram, Discord, etc.) from the response.  Instead leave
-  // sidebar_source off so the server returns ALL sessions; the frontend's
-  // _partitionSidebarSessionRows handles tab-level filtering client-side.
-  // When showCliSessions is disabled, always return 'webui' (no tabs).
-  if (!window._showCliSessions) return 'webui';
-  if (_sessionSourceFilter === 'cli') return null;
-  return 'webui';
+  return window._showCliSessions ? _sessionSourceFilter : 'webui';
 }
 
 function _sessionListExcludeHiddenEnabled() {
@@ -3846,8 +3838,7 @@ function _sessionArchivePagingFilterActive() {
 
 function _sessionListQueryString() {
   const qs = new URLSearchParams();
-  const sidebarSource = _requestedSessionSidebarSource();
-  if (sidebarSource) qs.set('sidebar_source', sidebarSource);
+  qs.set('sidebar_source', _requestedSessionSidebarSource());
   if(_sessionListExcludeHiddenEnabled()) qs.set('exclude_hidden','1');
   if(_showAllProfiles) qs.set('all_profiles','1');
   if(_showArchived){
@@ -7821,12 +7812,20 @@ function _applySessionListPayload(sessData, projData, opts){
   // all-profiles flag). If a later /api/sessions fails right after a profile
   // switch, the catch path checks this so it won't re-render the PRIOR
   // profile's rows as if they were current (#4167 review item 3).
+  // #6542 re-review item 1: the response carries the source it was REQUESTED
+  // under, so a payload fetched for another source can never rewrite the
+  // selection or masquerade as this view's settled result.
+  // Guarded: several harnesses slice this function alone and never define the
+  // query helpers, so a bare call would turn into a ReferenceError there.
+  const requestedSource = (typeof sessData._requestedSidebarSource === 'string')
+    ? sessData._requestedSidebarSource
+    : ((typeof _requestedSessionSidebarSource === 'function') ? _requestedSessionSidebarSource() : 'webui');
   _allSessionsScope = {
     profile: (typeof sessData.active_profile === 'string' && sessData.active_profile)
       ? sessData.active_profile
       : (S.activeProfile || 'default'),
     allProfiles: !!_showAllProfiles,
-    sidebarSource: _requestedSessionSidebarSource(),
+    sidebarSource: requestedSource,
     excludeHidden: _sessionListExcludeHiddenEnabled(),
   };
   // Record this profile's session count so the NEXT switch into it can pick an
@@ -7840,6 +7839,11 @@ function _applySessionListPayload(sessData, projData, opts){
     || (typeof _sessionSourceFilter !== 'undefined' && _sessionSourceFilter === 'cli');
   if (!_showAllProfiles && !_recordFilterActive) {
     _recordSessionProfileCount(_allSessionsScope.profile, _allSessions.length);
+  }
+  if (window._showCliSessions && _sessionSourceFilter === 'cli' && requestedSource === 'cli' && _serverCliSessionCount === 0) {
+    _sessionSourceFilter = 'webui';
+    try { localStorage.setItem('hermes-session-source-filter', 'webui'); } catch (_e) {}
+    if(typeof renderSessionList==='function') void renderSessionList({deferWhileInteracting:false});
   }
   _syncSessionAttentionSoundState(_allSessions);
   _pruneLineageReportCacheToVisibleSessions(_allSessions);
@@ -8021,6 +8025,9 @@ async function _runRenderSessionListRefresh(opts, _gen){
   const unreadGen = (typeof _cronPollGeneration === 'number') ? _cronPollGeneration : 0;
   try{
     if(!($('sessionSearch').value||'').trim()) _contentSearchResults = [];
+    const requestedSource = (typeof _requestedSessionSidebarSource === 'function')
+      ? _requestedSessionSidebarSource()
+      : 'webui';
     const sessionListQS = _sessionListQueryString();
     // #5394: the sidebar session-list GET is idempotent, so 502/503/504 retry
     // must be unconditional. Previously retries/retryStatuses were boot-gated, so
@@ -8038,6 +8045,10 @@ async function _runRenderSessionListRefresh(opts, _gen){
       sessionRequestOpts.retryTimeouts=true;
     }
     const {sessData, projData}=await _loadSidebarSessionListPayload(sessionListQS, sessionRequestOpts);
+    // #6542 re-review item 1: stamp the requested source on the response so the
+    // pending-payload drain and the apply path share ONE origin (never recomputed
+    // from whatever filter happens to be selected when the payload lands).
+    sessData._requestedSidebarSource = requestedSource;
     // Discard stale response — a newer renderSessionList() call superseded us.
     if (_gen !== _renderSessionListGen) return;
     // #4671: while a profile switch is mid-flight, drop ANY payload — even one whose
@@ -10584,7 +10595,11 @@ function _partitionSidebarSessionRows(allMatched, activeSidForSidebar){
     if(!_showArchived&&s.archived) continue;
     sessionsRaw.push(s);
   }
-  if(_sessionSourceFilter==='cli' && cliSessionCount===0){
+  // #6542 re-review item 1: with the source tabs shown (window._showCliSessions)
+  // a zero local count from a cache fetched for another source is NOT proof
+  // that the CLI bucket is empty, so the tab selection is never rewritten here;
+  // the settled-response fallback lives in _applySessionListPayload.
+  if(_sessionSourceFilter==='cli' && !window._showCliSessions && cliSessionCount===0){
     _sessionSourceFilter='webui';
   }
   const showCliOnly=_sessionSourceFilter==='cli';
