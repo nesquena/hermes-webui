@@ -7184,9 +7184,11 @@ def _refresh_truncated_cli_messages(session):
     #9369: truncating a claimed copy leaves it a prefix of the state.db
     transcript, so the historical prefix refresh replaced it with the full
     origin and brought the removed rows back.  ``truncation_refresh_mark``
-    records the last origin row the copy had consumed BEFORE the shrink; this
-    helper resumes immediately after that mark and appends only rows the copy
-    has not absorbed yet (including turns the origin added later).
+    records the durable origin frontier the copy has already consumed; this
+    helper validates that the copy is still an ordered subsequence of the
+    origin transcript and appends ONLY the origin rows past that frontier
+    (including turns the origin added later), advancing the frontier so a
+    repeated refresh stays idempotent.
 
     Returns the refreshed message list, or None when the mark cannot prove a
     coherent truncated-copy shape -- the caller then keeps its legacy prefix
@@ -7198,6 +7200,11 @@ def _refresh_truncated_cli_messages(session):
     sid = getattr(session, "session_id", None)
     if not sid or str(sid).startswith(f"{CLAUDE_CODE_SOURCE}_"):
         return None
+    try:
+        frontier = int(mark)
+    except (TypeError, ValueError):
+        return None
+
     rows = get_state_db_session_messages(
         sid,
         stitch_continuations=True,
@@ -7206,45 +7213,56 @@ def _refresh_truncated_cli_messages(session):
     )
     if not rows:
         return None
-    mark_index = None
-    for idx, row in enumerate(rows):
-        if isinstance(row, dict) and str(row.get("_state_db_row_id")) == str(mark):
-            mark_index = idx
-            break
-    if mark_index is None:
-        return None
-
     current = list(getattr(session, "messages", None) or [])
     if not current:
         return None
-    latest = _without_state_db_row_ids(rows)
-    # Longest common prefix: the rows the truncation kept verbatim.  It must
-    # stop at or before the mark; rows past it were consumed pre-truncation
-    # and must not be replayed.
-    prefix_len = 0
-    for local, remote in zip(current, latest, strict=False):
-        if _session_message_merge_key(local) != _session_message_merge_key(remote):
-            break
-        prefix_len += 1
-    if prefix_len > mark_index + 1:
-        return None
-    absorbed = len(current) - prefix_len
-    expected = latest[mark_index + 1: mark_index + 1 + absorbed]
-    if len(expected) != absorbed:
-        return None  # origin lost rows this copy already absorbed: don't guess
-    for local, remote in zip(current[prefix_len:], expected, strict=False):
-        if _session_message_merge_key(local) != _session_message_merge_key(remote):
-            # WebUI appended/edited its own rows after the tag; leave them be.
-            return None
 
-    tail_rows = rows[mark_index + 1 + absorbed:]
+    # The copy must be an ordered subsequence of the origin transcript (its
+    # rows all appear in origin, in order).  Origin rows the copy skipped are
+    # the removed/truncated ones; a divergent WebUI turn makes the copy NOT a
+    # subsequence and the legacy path keeps it untouched.
+    try:
+        from api.session_ops import _matches_claimed_copy_rows_to_origin
+    except Exception:
+        return None
+    matched_ids = _matches_claimed_copy_rows_to_origin(current, rows)
+    if matched_ids is None:
+        return None
+
+    # The copy itself re-proves any consumption the persisted mark may have
+    # missed (a refresh that advanced the mark but was not saved before a
+    # cold reload).  Taking the max keeps a stale on-disk mark from replaying
+    # rows the copy already holds, while a cut inside the absorbed tail (where
+    # the copy's highest match sits BELOW the durable frontier) keeps the
+    # frontier authority instead.
+    frontier = max(frontier, max(matched_ids))
+
+    # Only origin rows past the consumed frontier are genuinely new to the
+    # copy.  Rows below the frontier were either cut away (and must stay gone)
+    # or already absorbed by an earlier cut/refresh (and are already present).
+    tail_rows = []
+    for row in rows:
+        row_id = row.get("_state_db_row_id") if isinstance(row, dict) else None
+        if row_id is None:
+            return None
+        try:
+            if int(row_id) > frontier:
+                tail_rows.append(row)
+        except (TypeError, ValueError):
+            return None
     if not tail_rows:
         return current
-    # The mark stays at the pre-shrink boundary on purpose: rows between the
-    # kept prefix and the mark were removed, so the absorbed tail is always
-    # "everything after the mark the copy already has".  Advancing the mark
-    # would make the next refresh read that absorbed tail as pre-mark rows.
-    return current + _without_state_db_row_ids(tail_rows)
+
+    result = list(current) + _without_state_db_row_ids(tail_rows)
+    # Advance the durable frontier to the origin tail so the next refresh
+    # appends only rows added after this one (idempotence across repeats).
+    last_id = rows[-1].get("_state_db_row_id") if isinstance(rows[-1], dict) else None
+    if last_id is not None:
+        try:
+            session.truncation_refresh_mark = str(int(last_id))
+        except (TypeError, ValueError):
+            pass
+    return result
 
 
 def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False, for_chat: bool = False):

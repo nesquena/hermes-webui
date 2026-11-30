@@ -296,3 +296,93 @@ def test_webui_turn_after_truncation_is_not_clobbered(monkeypatch, tmp_path):
     assert contents[-2:] == ["webui-turn", "webui-reply"]
     assert "row-26" not in contents
     assert "row-27" not in contents
+
+
+def _grow_then_second_cut(monkeypatch, tmp_path, *, sid, second_keep):
+    """First cut → absorb the grown origin tail → second cut → two newer rows.
+
+    Reproduces the schedules in the #9419 re-gate: the copy after the first
+    refresh has a deliberate gap (rows 26/27 were truncated away, rows 28..47
+    arrived), so a second cut must not derive its origin frontier from that
+    gapped transcript's common prefix.
+    """
+    models, routes, state_db = _install_env(monkeypatch, tmp_path)
+    _make_state_db(state_db, sid, row_count=ORIGINAL_ROWS)
+    session = _saved_sidecar(models, tmp_path, sid, ORIGINAL_ROWS)
+
+    from api.session_ops import truncate_session_at_keep
+
+    truncate_session_at_keep(session, KEEP)
+    session.save(touch_updated_at=False)
+
+    _append_state_db_rows(state_db, sid, start=ORIGINAL_ROWS, count=NEW_ORIGIN_ROWS)
+    first = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    assert _contents(first.messages) == (
+        [f"row-{i:02d}" for i in range(KEEP)]
+        + [f"row-{i:02d}" for i in range(ORIGINAL_ROWS, ORIGINAL_ROWS + NEW_ORIGIN_ROWS)]
+    )
+
+    # Second cut INSIDE the absorbed post-mark tail.
+    truncate_session_at_keep(first, second_keep)
+    first.save(touch_updated_at=False)
+
+    # Save + cold reload: the frontier must ride the sidecar, not memory.
+    models.SESSIONS.clear()
+    cold = models.get_session(sid)
+    assert cold.truncation_refresh_mark
+
+    _append_state_db_rows(state_db, sid, start=48, count=2)
+    refreshed = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    return routes, sid, refreshed
+
+
+def _assert_next_turn_model_history(refreshed, sid, expected_contents):
+    from api.models import (
+        get_state_db_session_messages,
+        reconciled_state_db_messages_for_session,
+    )
+
+    model_context = reconciled_state_db_messages_for_session(
+        refreshed,
+        prefer_context=True,
+        state_messages=get_state_db_session_messages(sid),
+    )
+    assert _contents(model_context) == expected_contents
+
+
+def test_second_truncation_to_24_keeps_removed_rows_out_and_delivers_new_ones(
+    monkeypatch, tmp_path,
+):
+    """keep=24: expected 00..23 + 48,49 — not the resurrected 26..49."""
+    routes, sid, refreshed = _grow_then_second_cut(
+        monkeypatch, tmp_path, sid="issue9369_second_cut_24", second_keep=24
+    )
+
+    expected = [f"row-{i:02d}" for i in range(24)] + ["row-48", "row-49"]
+    assert _contents(refreshed.messages) == expected
+    assert "row-24" not in _contents(refreshed.messages)
+    assert "row-25" not in _contents(refreshed.messages)
+    assert "row-26" not in _contents(refreshed.messages)
+    assert "row-27" not in _contents(refreshed.messages)
+    _assert_next_turn_model_history(refreshed, sid, expected)
+
+
+def test_second_truncation_to_30_keeps_tail_and_delivers_new_rows(
+    monkeypatch, tmp_path,
+):
+    """keep=30: expected 00..25,28..31,48,49 — newer rows must still arrive."""
+    routes, sid, refreshed = _grow_then_second_cut(
+        monkeypatch, tmp_path, sid="issue9369_second_cut_30", second_keep=30
+    )
+
+    expected = (
+        [f"row-{i:02d}" for i in range(KEEP)]
+        + [f"row-{i:02d}" for i in range(28, 32)]
+        + ["row-48", "row-49"]
+    )
+    assert _contents(refreshed.messages) == expected
+    assert "row-26" not in _contents(refreshed.messages)
+    assert "row-27" not in _contents(refreshed.messages)
+    assert "row-48" in _contents(refreshed.messages)
+    assert "row-49" in _contents(refreshed.messages)
+    _assert_next_turn_model_history(refreshed, sid, expected)

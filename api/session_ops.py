@@ -759,8 +759,46 @@ def _truncation_watermark_for(messages):
         return 0.0
 
 
+def _matches_claimed_copy_rows_to_origin(full_messages, rows):
+    """Greedy subsequence match: every claimed-copy row must appear in origin.
+
+    Returns the list of matched state.db row ids (one per copy row), or None
+    when the copy carries a row the origin does not have (a divergent WebUI
+    turn) or any matched row lacks a durable id -- callers then keep the copy
+    unchanged rather than guessing.  The greedy scan is safe because the copy
+    is always an ordered subsequence of the append-only origin transcript;
+    origin rows left behind between two matches are exactly the rows a
+    previous truncation removed (or that a future refresh must skip).
+    """
+    try:
+        from api.models import _session_message_merge_key
+    except Exception:
+        return None
+    ids = []
+    ptr = 0
+    n = len(rows)
+    for local in full_messages or []:
+        found_row = None
+        while ptr < n:
+            try:
+                if _session_message_merge_key(local) == _session_message_merge_key(rows[ptr]):
+                    found_row = rows[ptr]
+                    ptr += 1
+                    break
+            except Exception:
+                return None
+            ptr += 1
+        if found_row is None:
+            return None
+        _id = found_row.get('_state_db_row_id') if isinstance(found_row, dict) else None
+        if _id in (None, ''):
+            return None
+        ids.append(int(_id))
+    return ids
+
+
 def _truncation_refresh_mark_for(session, full_messages, keep: int):
-    """Return the state.db row id the pre-truncation copy had consumed.
+    """Return the highest state.db row id the copy has already consumed.
 
     #9369: a claimed CLI/TUI copy is refreshed from state.db on chat-start
     only while it is a prefix of that transcript.  Truncating it keeps it a
@@ -769,20 +807,32 @@ def _truncation_refresh_mark_for(session, full_messages, keep: int):
     append only rows after it: the removal survives while origin turns added
     later still arrive.
 
+    The mark is a MONOTONIC frontier, advanced by the actual origin rows the
+    pre-shrink copy provably absorbed (matched across the deliberate gap a
+    previous truncation left) and never re-derived from the gapped
+    transcript's longest common prefix -- re-deriving would move the mark
+    BACKWARD (row 28 -> 26 in the re-gate schedule) and a second cut would
+    both resurrect removed rows and strand newer origin rows.  A cut inside
+    an already absorbed post-mark tail therefore keeps the older authority:
+    ``max(persisted, derived)`` only ever advances.
+
     Returns None (no mark) for non-CLI copies, clear-to-empty truncations, or
-    when no unambiguous state.db prefix can be proven -- the caller then keeps
-    its historical refresh behaviour.
+    when no unambiguous state.db consumption can be proven -- the caller then
+    keeps its historical refresh behaviour.
     """
     if keep <= 0 or not getattr(session, 'is_cli_session', False):
         return None
     sid = getattr(session, 'session_id', None)
     if not sid:
         return None
+    persisted = getattr(session, 'truncation_refresh_mark', None)
+    persisted_frontier = None
+    if isinstance(persisted, int):
+        persisted_frontier = int(persisted)
+    elif isinstance(persisted, str) and persisted.isdigit():
+        persisted_frontier = int(persisted)
     try:
-        from api.models import (
-            _session_message_merge_key,
-            get_state_db_session_messages,
-        )
+        from api.models import get_state_db_session_messages
         rows = get_state_db_session_messages(
             sid,
             stitch_continuations=True,
@@ -790,23 +840,21 @@ def _truncation_refresh_mark_for(session, full_messages, keep: int):
             include_row_identity=True,
         )
     except Exception:
-        return None
+        return str(persisted_frontier) if persisted_frontier is not None else None
     if not rows or not full_messages:
-        return None
-    matched = 0
-    for local, remote in zip(full_messages, rows, strict=False):
-        try:
-            if _session_message_merge_key(local) != _session_message_merge_key(remote):
-                break
-        except Exception:
-            break
-        matched += 1
-    if matched == 0:
-        return None
-    row_id = rows[matched - 1].get('_state_db_row_id')
-    if row_id in (None, ''):
-        return None
-    return str(row_id)
+        return str(persisted_frontier) if persisted_frontier is not None else None
+
+    matched_ids = _matches_claimed_copy_rows_to_origin(full_messages, rows)
+    if matched_ids is None:
+        # The copy carries rows the origin does not have: keep the durable
+        # frontier (never discard authority we already proved).
+        return str(persisted_frontier) if persisted_frontier is not None else None
+    if matched_ids:
+        derived = max(matched_ids)
+        if persisted_frontier is not None:
+            return str(max(persisted_frontier, derived))
+        return str(derived)
+    return str(persisted_frontier) if persisted_frontier is not None else None
 
 
 def _stamp_intentional_shrink_generation(session, old_message_count: int, new_message_count: int) -> bool:
