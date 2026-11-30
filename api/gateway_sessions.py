@@ -84,6 +84,59 @@ def restore_raw_display_turn(messages, agent_message, raw_text):
     return messages
 
 
+def _skill_row_text(value):
+    """Normalized row text used to line recorded skill turns up with history."""
+    from api.streaming import _message_text
+
+    return " ".join(_message_text(value).split())
+
+
+def raw_skill_pairs(context_messages):
+    """Ordered ``(normalized expansion, raw command)`` pairs from a sidecar context.
+
+    ``_rewrite_context_user_turn()`` records the raw user text on the expanded
+    model-context row. The list keeps chronological order: two spellings of the
+    same skill (``/my_skill x`` then ``/my-skill x``) resolve to an identical
+    expansion, so a map keyed on that text cannot tell them apart.
+    """
+    pairs = []
+    for row in context_messages or []:
+        if not isinstance(row, dict) or row.get("role") != "user":
+            continue
+        raw = row.get("_skill_raw_user_text")
+        if not isinstance(raw, str) or not raw:
+            continue
+        expansion = _skill_row_text(row.get("content"))
+        if expansion:
+            pairs.append((expansion, raw))
+    return pairs
+
+
+def occurrence_aligned_raw_texts(rows, pairs):
+    """Match every recorded raw command to its OWN row, in order.
+
+    Canonical Gateway history stores the model-facing expansion as the user
+    row, and each recorded pair belongs to exactly one turn. Walking both lists
+    in order and consuming a pair at most once keeps each turn's own spelling;
+    a text-keyed map would rewrite every equal expansion with one spelling and
+    silently change what the user sent (#5896 re-gate).
+    """
+    assignments = {}
+    cursor = 0
+    for index, row in enumerate(rows or []):
+        if not isinstance(row, dict) or row.get("role") != "user":
+            continue
+        text = _skill_row_text(row.get("content"))
+        if not text:
+            continue
+        for offset in range(cursor, len(pairs)):
+            if pairs[offset][0] == text:
+                assignments[index] = pairs[offset][1]
+                cursor = offset + 1
+                break
+    return assignments
+
+
 def config_for_session(session):
     """Use the owning profile on workers without request-local profile context.
 

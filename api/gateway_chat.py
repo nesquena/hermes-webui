@@ -3790,52 +3790,45 @@ def _run_gateway_chat_streaming(
                 # with just this WebUI user/assistant pair, or append a recovered pair twice.
                 canonical_messages = canonical_snapshot.get("messages") or []
                 # #5896 re-gate: earlier `/skill` turns are stored in the Gateway
-                # as their model-facing expansion. Keep the raw <-> expansion map
-                # from the sidecar context so the canonical adoption does not turn
-                # every earlier skill bubble back into the skill body.
-                _expansion_to_raw = {}
-                from api.streaming import _message_text
+                # as their model-facing expansion. Keep the recorded raw commands
+                # paired with their OWN turn: two spellings of one skill
+                # (`/my_skill x`, then `/my-skill x`) resolve to an identical
+                # expansion, so a text-keyed map would rewrite both rows with a
+                # single spelling and silently change what the user sent.
+                from api.gateway_sessions import (
+                    display_history,
+                    occurrence_aligned_raw_texts,
+                    raw_skill_pairs,
+                    restore_raw_display_turn,
+                )
 
-                def _display_text_for_skill_map(value):
-                    return " ".join(_message_text(value).split())
-
-                for _prior in (s.context_messages or []):
-                    if (
-                        isinstance(_prior, dict)
-                        and _prior.get("role") == "user"
-                        and isinstance(_prior.get("_skill_raw_user_text"), str)
-                    ):
-                        _exp = _display_text_for_skill_map(_prior.get("content"))
-                        if _exp:
-                            _expansion_to_raw[_exp] = _prior["_skill_raw_user_text"]
+                _skill_pairs = raw_skill_pairs(s.context_messages)
                 s.context_messages = [
                     dict(_m) if isinstance(_m, dict) else _m for _m in canonical_messages
                 ]
-                if _expansion_to_raw:
-                    for _row in s.context_messages:
-                        if isinstance(_row, dict) and _row.get("role") == "user":
-                            _raw = _expansion_to_raw.get(_display_text_for_skill_map(_row.get("content")))
-                            if _raw:
-                                _row["_skill_raw_user_text"] = _raw
-                from api.gateway_sessions import display_history, restore_raw_display_turn
+                for _ctx_idx, _ctx_raw in occurrence_aligned_raw_texts(
+                    s.context_messages, _skill_pairs
+                ).items():
+                    s.context_messages[_ctx_idx]["_skill_raw_user_text"] = _ctx_raw
                 s.messages = display_history(canonical_snapshot)
-                if _expansion_to_raw:
-                    for _row in s.messages:
-                        if isinstance(_row, dict) and _row.get("role") == "user":
-                            _raw = _expansion_to_raw.get(_display_text_for_skill_map(_row.get("content")))
-                            if _raw:
-                                from api.streaming import _replace_user_text_content
-
-                                _row["content"] = _replace_user_text_content(
-                                    _row.get("content"), _raw
-                                )
-                                if "text" in _row:
-                                    _row["text"] = _raw
                 # The Gateway stores prompt.submit.text, which is the skill
-                # expansion. Restore the raw command on THIS turn's display row
-                # so the transcript keeps the raw/model split even when the
-                # canonical snapshot is authoritative (#5896 re-gate).
+                # expansion. Restore THIS turn's display row FIRST: its raw
+                # command is authoritative in memory, and once the row holds
+                # that text the historical walk below can no longer rewrite it
+                # with an earlier turn's spelling (#5896 re-gate).
                 restore_raw_display_turn(s.messages, agent_message, msg_text)
+                if _skill_pairs:
+                    from api.streaming import _replace_user_text_content
+
+                    for _hist_idx, _hist_raw in occurrence_aligned_raw_texts(
+                        s.messages, _skill_pairs
+                    ).items():
+                        _hist_row = s.messages[_hist_idx]
+                        _hist_row["content"] = _replace_user_text_content(
+                            _hist_row.get("content"), _hist_raw
+                        )
+                        if "text" in _hist_row:
+                            _hist_row["text"] = _hist_raw
                 info = canonical_snapshot.get("info") or {}
                 persisted_model = info.get("model") or s.model
                 persisted_model_provider = info.get("provider") or s.model_provider

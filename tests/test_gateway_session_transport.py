@@ -335,6 +335,132 @@ def test_canonical_display_restores_the_raw_skill_command():
     assert rich[0]["content"][1]["type"] == "image_url"
 
 
+def test_raw_skill_pairs_keep_spellings_in_order():
+    """Two spellings of one skill share an expansion, so the recorded raw
+    commands must stay ordered instead of collapsing into one map value."""
+    pairs = sessions.raw_skill_pairs([
+        {"role": "user", "content": "EXPANSION", "_skill_raw_user_text": "/my_skill x"},
+        {"role": "assistant", "content": "answer"},
+        {"role": "user", "content": "EXPANSION", "_skill_raw_user_text": "/my-skill x"},
+    ])
+    assert pairs == [("EXPANSION", "/my_skill x"), ("EXPANSION", "/my-skill x")]
+
+    assignments = sessions.occurrence_aligned_raw_texts(
+        [
+            {"role": "user", "content": "EXPANSION"},
+            {"role": "assistant", "content": "answer"},
+            {"role": "user", "content": "EXPANSION"},
+        ],
+        pairs,
+    )
+    assert assignments == {0: "/my_skill x", 2: "/my-skill x"}
+
+    # A pair is consumed at most once: an extra equal row is never rewritten
+    # with a spelling that belongs to another turn, and ordinary rows between
+    # skill turns do not consume a pair.
+    rows = [
+        {"role": "user", "content": "EXPANSION"},
+        {"role": "user", "content": "HELLO"},
+        {"role": "user", "content": "EXPANSION"},
+        {"role": "user", "content": "EXPANSION"},
+    ]
+    assert sessions.occurrence_aligned_raw_texts(rows, pairs) == {
+        0: "/my_skill x", 2: "/my-skill x",
+    }
+
+
+def test_canonical_adoption_keeps_each_turns_own_skill_spelling(monkeypatch):
+    """#5896 re-gate: `/my_skill x` then `/my-skill x` resolve to the SAME
+    expansion, so a text-keyed expansion->raw map rewrites both saved rows
+    with one spelling. The canonical Gateway adoption must give every row the
+    command its own turn sent, and keep the model-context link per turn."""
+    import queue as _queue
+
+    import api.gateway_chat as gateway_chat
+    from api.config import STREAMS, STREAMS_LOCK
+    from api.models import Session
+
+    expansion = "EXPANSION-BODY"
+    session = Session(session_id="canonical-skill-spelling", workspace="/tmp")
+    session.messages = [
+        {"role": "user", "content": "/my_skill x", "timestamp": 1.0},
+        {"role": "assistant", "content": "older", "timestamp": 2.0},
+    ]
+    session.context_messages = [
+        {
+            "role": "user",
+            "content": expansion,
+            "timestamp": 1.0,
+            "_skill_raw_user_text": "/my_skill x",
+        },
+        {"role": "assistant", "content": "older", "timestamp": 2.0},
+    ]
+    session.pending_user_message = "/my-skill x"
+    session.active_stream_id = "stream-canonical-spelling"
+
+    snapshot = {
+        "display_messages": [
+            {"role": "user", "text": expansion, "row_id": 1, "timestamp": 1.0},
+            {"role": "assistant", "text": "older", "row_id": 2, "timestamp": 2.0},
+            {"role": "user", "text": expansion, "row_id": 3, "timestamp": 3.0},
+            {"role": "assistant", "text": "answer", "row_id": 4, "timestamp": 4.0},
+        ],
+        "messages": [
+            {"role": "user", "content": expansion, "timestamp": 1.0},
+            {"role": "assistant", "content": "older", "timestamp": 2.0},
+            {"role": "user", "content": expansion, "timestamp": 3.0},
+            {"role": "assistant", "content": "answer", "timestamp": 4.0},
+        ],
+        "info": {"model": "test-model", "provider": None},
+    }
+
+    stream_id = "stream-canonical-spelling"
+    with STREAMS_LOCK:
+        STREAMS[stream_id] = _queue.Queue()
+
+    monkeypatch.setattr(
+        sessions, "run_session", lambda *a, **k: ("answer", {}, snapshot)
+    )
+    monkeypatch.setattr(sessions, "configured", lambda *a, **k: True)
+    monkeypatch.setattr(
+        sessions,
+        "config_for_session",
+        lambda _shape: {"webui_gateway_session_transport": "local"},
+    )
+    monkeypatch.setattr(gateway_chat, "get_session", lambda _sid: session)
+    monkeypatch.setattr(gateway_chat, "_stream_writeback_is_current", lambda *a, **k: True)
+    monkeypatch.setattr(gateway_chat, "_gateway_use_runs_api_enabled", lambda _cfg: True)
+    monkeypatch.setattr(
+        gateway_chat, "_gateway_reasoning_effort_for_request", lambda *a, **k: None
+    )
+    monkeypatch.setattr(Session, "save", lambda *_a, **_k: None)
+
+    try:
+        gateway_chat._run_gateway_chat_streaming(
+            session_id="canonical-skill-spelling",
+            msg_text="/my-skill x",
+            model="test-model",
+            workspace="/tmp",
+            stream_id=stream_id,
+            agent_message=expansion,
+        )
+    finally:
+        with STREAMS_LOCK:
+            STREAMS.pop(stream_id, None)
+
+    user_rows = [
+        row["content"] for row in session.messages if row.get("role") == "user"
+    ]
+    assert user_rows == ["/my_skill x", "/my-skill x"], user_rows
+    context_rows = [
+        row for row in session.context_messages if row.get("role") == "user"
+    ]
+    assert [row.get("_skill_raw_user_text") for row in context_rows] == [
+        "/my_skill x",
+        "/my-skill x",
+    ], context_rows
+
+
 def test_distinct_clarification_ids_do_not_collapse_equal_questions():
     from api import clarify
     sid = "canonical-clarify-identity-test"
