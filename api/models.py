@@ -15448,6 +15448,40 @@ def _has_visible_duplicate(visible_key: tuple, visible_keys: set[tuple]) -> bool
     return _matching_visible_duplicate(visible_key, visible_keys) is not None
 
 
+def _same_native_image_row(first: dict | None, second: dict | None) -> bool:
+    """Return whether two messages are the rich/scalar projections of one row.
+
+    A native image-bearing turn reaches the two stores in two different
+    shapes: the sidecar keeps the structured content (text parts + image
+    parts), while the Agent store keeps the scalar mirror of it (the text with
+    ``[screenshot]`` tokens).  Their exact multimodal mirror identity — exact
+    timestamp plus the projected text — proves the pair, which a second-level
+    clock or a raw-text comparison cannot.  Both directions are checked because
+    callers may hand the two stores over in either order.
+    """
+    if not isinstance(first, dict) or not isinstance(second, dict):
+        return False
+    first_rich = _session_message_multimodal_mirror_key(
+        first, require_image_parts=True
+    )
+    if first_rich is not None:
+        second_plain = _session_message_multimodal_mirror_key(
+            second, require_scalar_mirror=True
+        )
+        if first_rich == second_plain:
+            return True
+    second_rich = _session_message_multimodal_mirror_key(
+        second, require_image_parts=True
+    )
+    if second_rich is not None:
+        first_plain = _session_message_multimodal_mirror_key(
+            first, require_scalar_mirror=True
+        )
+        if second_rich == first_plain:
+            return True
+    return False
+
+
 def _visible_duplicate_replay_proof(
     existing_message: dict | None,
     incoming_message: dict | None,
@@ -15526,7 +15560,20 @@ def _visible_duplicate_replay_proof(
             # newer row lands in a later second.
             if existing_clock != incoming_clock:
                 return False
-            return True
+            # Sharing a second is NOT row identity on its own: the Agent store
+            # accepts genuinely different rows within the same second
+            # (millisecond-separated timestamps are real rows, #9368).  A
+            # scalar replay must additionally carry the same text once
+            # whitespace is normalised; a merely related text (containment) is
+            # a new row.  A native-image row legitimately reaches the two
+            # stores in different shapes — rich structured content vs its
+            # scalar mirror — so its exact multimodal identity proves it.
+            if (
+                " ".join(existing_content.split())
+                == " ".join(incoming_content.split())
+            ):
+                return True
+            return _same_native_image_row(existing_message, incoming_message)
 
     return False
 
@@ -15539,15 +15586,18 @@ def _visible_duplicate_protocol_replay(existing_content: str, incoming_content: 
 
     * the compaction handoff card — state.db keeps the model-facing
       instruction, the sidecar owns the visible card;
-    * the native-image payload — state.db keeps the visible text plus the
-      ``[screenshot]`` placeholder and the Agent's queued notes;
+    * the native-image payload — state.db keeps the visible text plus one
+      ``[screenshot]`` token per attached image;
     * the model-facing ``[Workspace::v1: …]`` prompt wrapper — state.db keeps
       the wrapper, the sidecar owns the bare prompt.
 
     Each has a protocol marker that tells it apart from an ordinary
-    containment relation between two different rows.  The wrapper sits at the
-    start of the model-facing text for the prompt wrapper and at its end for
-    the other two.
+    containment relation between two different rows.  A bare substring is NOT
+    such a marker: an ordinary user message can literally mention
+    ``[screenshot]``, and a newer row can contain an older row's text while
+    being a genuinely different row (#9368).  A projection is only proven
+    when the marker is *removed* and the remainder equals the other side
+    exactly.
     """
     if not existing_content or not incoming_content:
         return False
@@ -15555,29 +15605,38 @@ def _visible_duplicate_protocol_replay(existing_content: str, incoming_content: 
     if not shorter.strip() or shorter.strip() == longer.strip():
         return False
 
-    # The wrapper may prefix the model-facing text (the prompt wrapper) or
-    # suffix it (the native-image notes, the compaction card's tail).
-    for remainder in (longer[len(shorter):], longer[:len(longer) - len(shorter)]):
-        remainder = remainder.strip()
-        if not remainder:
-            continue
+    # The compaction handoff card is a synthetic artefact, so its own marker
+    # identifies it regardless of how much of the tail the other copy kept.
+    if is_context_compression_marker({"role": "user", "content": longer}):
+        return True
 
-        # The compaction handoff card is a synthetic artefact, so its own
-        # marker identifies it.
-        if is_context_compression_marker({"role": "user", "content": longer}):
-            return True
+    # The model-facing prompt wrapper: the state.db copy carries the
+    # workspace prefix that the sidecar does not.  Equality AFTER stripping is
+    # the proof; a bare containment is not.
+    from api.streaming import _strip_workspace_prefix
 
-        # The native-image payload keeps the screenshot placeholder.
-        if "[screenshot]" in remainder:
-            return True
+    if _strip_workspace_prefix(longer, include_legacy=True).strip() == shorter.strip():
+        return True
 
-        # The model-facing prompt wrapper: the state.db copy carries the
-        # workspace prefix that the sidecar does not.
-        from api.streaming import _strip_workspace_prefix
+    # The native-image projection: state.db keeps the visible text with one
+    # ``[screenshot]`` token per attached image.  The token must occupy its
+    # own slot — removing every token has to leave exactly the sidecar's plain
+    # text (whitespace collapsed).  A ``[screenshot]`` occurring inside
+    # ordinary prose therefore proves nothing (#9368).
+    plain = " ".join(longer.replace("[screenshot]", " ").split())
+    if plain and plain == " ".join(shorter.split()):
+        return True
 
-        stripped = _strip_workspace_prefix(longer, include_legacy=True)
-        if stripped.strip() == shorter.strip():
-            return True
+    # The Agent store also appends its queued notes after the placeholder:
+    # ``<visible text> [screenshot] <notes>``.  The token has to sit exactly
+    # where the producer puts it — immediately after the visible text — so a
+    # ``[screenshot]`` merely mentioned inside user prose is not a projection.
+    long_folded = " ".join(
+        _strip_workspace_prefix(longer, include_legacy=True).split()
+    )
+    short_folded = " ".join(shorter.split())
+    if short_folded and long_folded.startswith(short_folded + " [screenshot]"):
+        return True
 
     return False
 

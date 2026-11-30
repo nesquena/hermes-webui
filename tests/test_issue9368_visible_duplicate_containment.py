@@ -516,3 +516,208 @@ def test_replay_proof_accepts_the_same_row_in_two_projections():
     assert _visible_duplicate_replay_proof(
         older, newer, older["content"], newer["content"]
     )
+
+
+# ── reviewer P1 regressions: real worker + saved context_messages path ─────
+
+
+def _persist_through_worker(sidecar, state, session_id, tmp_path, monkeypatch):
+    """Drive the real reconciliation worker and a real cold reload.
+
+    ``reconciled_state_db_messages_for_session(prefer_context=True)`` is the
+    continuation worker's own merge: it reconciles state.db rows against the
+    model-facing context and the result is what the worker saves as
+    ``context_messages``.  Reloading the session proves the newer row survives
+    the persisted context, not merely an in-memory helper result.
+    """
+    import api.models as models
+
+    state_dir = tmp_path / "state"
+    session_dir = state_dir / "sessions"
+    session_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(models, "SESSION_DIR", session_dir)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", state_dir / "session_index.json")
+    session = models.Session(
+        session_id=session_id,
+        workspace=str(tmp_path),
+        messages=list(sidecar),
+        context_messages=list(sidecar),
+        model="test-model",
+        model_provider="test-provider",
+    )
+    merged_context = models.reconciled_state_db_messages_for_session(
+        session,
+        prefer_context=True,
+        state_messages=list(state),
+    )
+    merged_display = models.reconciled_state_db_messages_for_session(
+        session,
+        state_messages=list(state),
+    )
+    session.context_messages = merged_context
+    session.messages = merged_display
+    session.save(touch_updated_at=False)
+    reloaded = models.Session.load(session_id)
+    assert reloaded is not None, "the cold reload must find the persisted session"
+    return reloaded
+
+
+def _surface_texts(reloaded, surface):
+    return [str(m.get("content") or "") for m in getattr(reloaded, surface) or []]
+
+
+def test_replay_proof_accepts_the_producer_notes_format():
+    """``<visible text> [screenshot] <notes>`` is the producer's exact shape."""
+    from api.models import _visible_duplicate_replay_proof
+
+    older = _user("describe this image", 1000.0)
+    newer = _user(
+        "describe this image [screenshot] recall note: the sample is neutral",
+        1000.0,
+    )
+
+    assert _visible_duplicate_replay_proof(
+        older, newer, older["content"], newer["content"]
+    )
+
+
+def test_replay_proof_rejects_a_token_outside_the_producer_position():
+    """A same-second message that merely mentions the token is still new.
+
+    Even inside the same integer second, ``[screenshot]`` in user prose does
+    not stand where the producer puts the placeholder, so it proves nothing
+    (#9368 reviewer P1-2).
+    """
+    from api.models import _visible_duplicate_replay_proof
+
+    older = _user("yes", 1000.0)
+    newer = _user(
+        "yes, document the literal [screenshot] token in the README", 1000.0
+    )
+
+    assert not _visible_duplicate_replay_proof(
+        older, newer, older["content"], newer["content"]
+    )
+
+
+def test_worker_keeps_a_newer_row_written_in_the_same_second(tmp_path, monkeypatch):
+    """Distinct rows within one second are distinct rows (#9368 reviewer P1-1).
+
+    The Agent store accepts millisecond-separated timestamps, so sharing the
+    integer second must not be treated as row identity.  The newer instruction
+    must reach both the model-facing context and the display transcript, and
+    the persisted context must carry it after a cold reload.
+    """
+    older = _user("yes", 1000.1)
+    newer = _user("yes, push the release", 1000.9)
+    sidecar = [older, _assistant("ok", 1000.5)]
+    state = [newer]
+
+    reloaded = _persist_through_worker(
+        sidecar, state, "i9368_same_second", tmp_path, monkeypatch
+    )
+
+    for surface in ("messages", "context_messages"):
+        texts = _surface_texts(reloaded, surface)
+        assert "yes, push the release" in texts, (surface, texts)
+        assert texts.count("yes") == 1, (surface, texts)
+
+
+def test_worker_keeps_ordinary_prose_mentioning_the_screenshot_token(
+    tmp_path, monkeypatch
+):
+    """A literal ``[screenshot]`` in user prose proves nothing (#9368 P1-2).
+
+    The token is only evidence of an image projection when removing it leaves
+    exactly the other row's plain text.  A newer ordinary message that merely
+    mentions the token is still a newer row and must be preserved.
+    """
+    newer_text = "yes, document the literal [screenshot] token in the README"
+    older = _user("yes", 1000.0)
+    newer = _user(newer_text, 5000.0)
+    sidecar = [older, _assistant("ok", 1000.5)]
+    state = [newer]
+
+    reloaded = _persist_through_worker(
+        sidecar, state, "i9368_screenshot_prose", tmp_path, monkeypatch
+    )
+
+    for surface in ("messages", "context_messages"):
+        texts = _surface_texts(reloaded, surface)
+        assert newer_text in texts, (surface, texts)
+        assert texts.count("yes") == 1, (surface, texts)
+
+
+def test_worker_keeps_the_ordinary_later_turn_positive_control(
+    tmp_path, monkeypatch
+):
+    """The ordinary later-turn control stays preserved through the worker."""
+    newer_text = "yes, push it to the release branch"
+    older = _user("yes", 1000.0)
+    newer = _user(newer_text, 5000.0)
+    sidecar = [older, _assistant("ok", 1000.5)]
+    state = [newer]
+
+    reloaded = _persist_through_worker(
+        sidecar, state, "i9368_ordinary_control", tmp_path, monkeypatch
+    )
+
+    for surface in ("messages", "context_messages"):
+        texts = _surface_texts(reloaded, surface)
+        assert newer_text in texts, (surface, texts)
+
+
+def test_worker_keeps_a_newer_row_at_a_later_second_when_older_text_is_prefixed(
+    tmp_path, monkeypatch
+):
+    """Containment plus a later second stays a new row through the worker."""
+    older = _user("canonical prompt", 499.5)
+    newer = _user("canonical prompt, and one more thing", 2000.0)
+    sidecar = [older, _assistant("ok", 500.0)]
+    state = [newer]
+
+    reloaded = _persist_through_worker(
+        sidecar, state, "i9368_prefixed_newer", tmp_path, monkeypatch
+    )
+
+    for surface in ("messages", "context_messages"):
+        texts = _surface_texts(reloaded, surface)
+        assert "canonical prompt, and one more thing" in texts, (surface, texts)
+
+
+def test_worker_still_absorbs_the_native_image_projection(tmp_path, monkeypatch):
+    """The legitimate image projection is still absorbed through the worker.
+
+    state.db stores ``<visible text> [screenshot]`` for an image-bearing turn;
+    removing the token leaves exactly the sidecar's plain text, so the pair is
+    one row and must collapse — the P1-2 fix must not regress this control.
+    """
+    visible_text = "describe this image"
+    sidecar = [_user(visible_text, 1000.0)]
+    state = [
+        {
+            "role": "user",
+            "content": f"{visible_text}\n[screenshot]",
+            "timestamp": 1000.0,
+        }
+    ]
+
+    reloaded = _persist_through_worker(
+        sidecar, state, "i9368_image_projection", tmp_path, monkeypatch
+    )
+
+    texts = _surface_texts(reloaded, "context_messages")
+    assert texts.count(visible_text) == 1, texts
+
+
+def test_worker_still_absorbs_the_restamped_replay(tmp_path, monkeypatch):
+    """A same-text replay inside one second is still one row through the worker."""
+    sidecar = [_user("deploy the release", 1000.0), _assistant("on it", 1000.5)]
+    state = [_user("deploy the release", 1000.4)]
+
+    reloaded = _persist_through_worker(
+        sidecar, state, "i9368_restamped", tmp_path, monkeypatch
+    )
+
+    texts = _surface_texts(reloaded, "context_messages")
+    assert texts.count("deploy the release") == 1, texts
