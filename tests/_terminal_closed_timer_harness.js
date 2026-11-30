@@ -177,10 +177,32 @@ const bootstrap = `
     };
   }
 
+  // callback-guard scenario: a replacement stream takes the pane through the
+  // start path (which does not cancel the queued close), so only the ownership
+  // re-check inside the retained callback can save it
+  async function guardWithReplacementStream(){
+    resetPane();
+    await _startComposerTerminal(false);
+    var first=TERMINAL_UI.source;
+    first.emit("terminal_closed");
+    var queued=pendingTimers();
+    await _startComposerTerminal(false);
+    var second=TERMINAL_UI.source;
+    advance(260);
+    return {
+      scheduledBeforeDelay:queued,
+      timerStillQueued:("sourceCloseTimer" in TERMINAL_UI)&&TERMINAL_UI.sourceCloseTimer!==null||pendingTimers()>0,
+      replacedStream:!!second&&second!==first,
+      openAfterDelay:TERMINAL_UI.open,
+      replacementStreamOpen:!!(second&&second.readyState!==2),
+    };
+  }
+
   return (async function(){
     var r=await restartWithinWindow();
     var l=await closeWithoutRestart();
-    return {restart:r,legitClose:l};
+    var g=await guardWithReplacementStream();
+    return {restart:r,legitClose:l,guard:g};
   })();
 })()
 `;

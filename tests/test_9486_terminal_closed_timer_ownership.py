@@ -12,6 +12,7 @@ cancel the queued timer. The legitimate path (shell exited, nobody restarted)
 must still close after 260 ms.
 """
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -67,9 +68,14 @@ def test_terminal_closed_timer_is_owner_guarded_and_keeps_the_delay():
     scheduled = body[timeout_at:]
     close_at = scheduled.find("closeComposerTerminal(null,{skipApi:true})")
     assert close_at != -1, "delayed close call disappeared from the terminal_closed path"
-    guard_at = scheduled.find("TERMINAL_UI.source")
-    assert guard_at != -1, "delayed close callback must re-check which stream owns the pane"
-    assert guard_at < close_at, "ownership guard must run before the delayed close"
+    # A bare substring search is vacuous here: "TERMINAL_UI.sourceCloseTimer"
+    # also contains "TERMINAL_UI.source". Match the actual guard statement.
+    guard = re.search(r"if\s*\(\s*TERMINAL_UI\.source\s*\)\s*return\s*;?", scheduled)
+    assert guard, (
+        "delayed close callback must re-check stream ownership "
+        "(if(TERMINAL_UI.source)return;) before closing the pane"
+    )
+    assert guard.start() < close_at, "ownership guard must run before the delayed close"
     assert "},260)" in scheduled or ",260)" in scheduled, "legit close delay must stay 260 ms"
     # The closed banner is user-visible behaviour and must not change.
     assert "[terminal closed]" in body
@@ -133,3 +139,22 @@ def test_close_without_restart_still_closes_after_the_delay():
     assert legit["openAfterDelay"] is False
     assert legit["sourceAfterDelay"] is True
     assert legit["closedBannerWritten"] is True
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+def test_retained_callback_guard_spares_a_replacement_stream():
+    """Behavioural proof of the callback guard itself.
+
+    Here the replacement stream is installed through ``_startComposerTerminal``
+    directly (a path that does not cancel the queued close), so the timer still
+    fires. Only the ownership re-check inside the retained callback can keep the
+    new stream alive; without it this scenario reproduces #9486 exactly.
+    """
+    rc, result = _run_harness(REPO_ROOT / "static" / "terminal.js")
+    guard = result.get("guard", {})
+    assert rc == 0, f"harness crashed: {result}"
+    assert guard, "harness did not report the guard scenario"
+    assert guard["scheduledBeforeDelay"] == 1
+    assert guard["replacedStream"] is True
+    assert guard["openAfterDelay"] is True
+    assert guard["replacementStreamOpen"] is True
