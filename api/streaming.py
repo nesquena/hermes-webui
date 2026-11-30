@@ -16679,6 +16679,27 @@ def _run_agent_streaming(
                         agent = None
 
                 if agent is not None:
+                    # #9397: Cancelled workers must not mutate a shared cached
+                    # Agent.  A Stop that clears active_stream_id early lets a
+                    # resend start a new worker while this one is still starting.
+                    # Without this guard the old worker rebinds callbacks and
+                    # adopts a per-request SessionDB on the borrowed Agent before
+                    # _register_agent_if_current() notices the cancel — leaking
+                    # a handle and leaving both workers on the same Agent.
+                    with STREAMS_LOCK:
+                        _pre_admission_cancelled = (
+                            cancel_event.is_set() or stream_id not in STREAMS
+                        )
+                    if _pre_admission_cancelled:
+                        with _agent_lock:
+                            _finalize_cancelled_turn(
+                                s, ephemeral=ephemeral,
+                                message='Task cancelled before start.',
+                                stream_id=stream_id,
+                            )
+                        put('cancel', _cancel_event_payload('Cancelled by user'))
+                        return
+
                     # Refresh per-turn callbacks — these close over request-scoped
                     # objects (put queue, cancel_event) that are new each request.
                     agent.stream_delta_callback = _agent_kwargs.get('stream_delta_callback')
@@ -16716,10 +16737,18 @@ def _run_agent_streaming(
                         agent._api_call_count = 0
                     # Reset interrupt state from a prior cancel so the reused
                     # agent does not think it is still interrupted.
-                    if hasattr(agent, '_interrupted'):
-                        agent._interrupted = False
-                    if hasattr(agent, '_interrupt_message'):
-                        agent._interrupt_message = None
+                    # #9397: Current Agent versions track the interrupt request
+                    # in ``_interrupt_requested`` and expose ``clear_interrupt()``.
+                    # Prefer that method; fall back to direct attribute resets
+                    # for older Agents that lack it.
+                    _clear_interrupt = getattr(agent, 'clear_interrupt', None)
+                    if callable(_clear_interrupt):
+                        _clear_interrupt()
+                    else:
+                        if hasattr(agent, '_interrupted'):
+                            agent._interrupted = False
+                        if hasattr(agent, '_interrupt_message'):
+                            agent._interrupt_message = None
                 else:
                     # #8517: memory bound to this session's profile, else not cached.
                     agent, _cache_new_agent = construct_profile_scoped_agent(
