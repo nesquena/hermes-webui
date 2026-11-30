@@ -214,7 +214,7 @@ function saveInflightState(sid, state){
   rec('saveInflightState', sid, state && state.streamId, (state && state.messages || []).map(m => m.content));
 }
 function clearInflightState(sid){ rec('clearInflightState', sid); }
-function queueSessionMessage(sid, payload){ rec('queueSessionMessage', sid, payload && payload.text); }
+function queueSessionMessage(sid, payload){ rec('queueSessionMessage', sid, payload && payload.text); rec('queueAgentMessage', sid, payload && payload.agent_message); }
 function _clearComposerAfterQueuedSelectionSend(){}
 function updateQueueBadge(sid){ rec('updateQueueBadge', sid); }
 function showToast(msg, ms, type){
@@ -383,7 +383,10 @@ def test_switch_before_start_posts_the_owner_model_workspace_and_profile(switch_
     assert body["workspace"] == "/a"
     assert body["profile"] == "pa"
     assert body["attachments"] == [{"name": "f.txt", "path": "/ws/f.txt"}]
-    assert body["message"].startswith("/use writer")
+    # #5896: the visible/persisted message stays raw; the forced directive is
+    # the model-facing text carried beside it.
+    assert body["message"] == "hello\n\n[Attached files: /ws/f.txt]"
+    assert body["agent_message"].startswith("/use writer")
 
 
 # ── /api/chat/start succeeded after the switch ──────────────────────────────
@@ -477,9 +480,10 @@ def test_start_conflict_after_switch_queues_for_the_owner_and_reloads_it_as_mast
     result = _run(start="409-conflict", **scenario)
     _assert_master_queue_and_return(result)
     if scenario.get("directive"):
-        queued = _named(result, "queueSessionMessage")[0][1]
-        assert queued.startswith("/use writer\n\n[FORCED SKILL CONTEXT: writer]\nguide\n[/FORCED SKILL CONTEXT]")
-        assert queued.endswith("hello\n\n[Attached files: /ws/f.txt]")
+        assert _named(result, "queueSessionMessage")[0][1] == result["startBody"]["message"]
+        queued_agent = _named(result, "queueAgentMessage")[0][1]
+        assert queued_agent.startswith("/use writer\n\n[FORCED SKILL CONTEXT: writer]\nguide\n[/FORCED SKILL CONTEXT]")
+        assert queued_agent.endswith("hello\n\n[Attached files: /ws/f.txt]")
 
 
 def test_start_error_after_switch_does_not_add_an_error_bubble_to_the_new_pane():

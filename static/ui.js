@@ -12008,7 +12008,7 @@ function setBusy(v){
         // into THIS send() invocation. Round 4 published it to a shared module
         // slot that any concurrent send could read, letting a genuine user
         // turn consume the goal. An argument cannot leak across calls.
-        send({goalContinuationId:next.goal_continuation_id||''});
+        send({goalContinuationId:next.goal_continuation_id||'', agentMessage:next.agent_message||''});
       },120);
     }
   }

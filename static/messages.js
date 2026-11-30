@@ -1866,7 +1866,10 @@ async function send(){
     return;
   }
   let _slashDisplayTextOverride=null;
-  let _skillAgentMessage=null;
+  // A drained queue entry carries the model-facing text this send already
+  // resolved. A forced `/use` directive is transient, and a skill payload must
+  // not be expanded twice, so honor the carried text instead of resolving again.
+  let _skillAgentMessage=options.agentMessage||null;
   let _pendingMoaConfig=null;
   // #8717: the session and composer text that issued a slash command,
   // captured before the metadata awaits in the intercept below. Composer
@@ -2076,7 +2079,7 @@ async function send(){
       // sees the skill content without corrupting the transcript (#5896 re-gate).
       // Match the cached skill by normalized slug (`/my_skill` == `my-skill`),
       // mirroring the Agent contract's `_` → `-` normalization.
-      if(!_bundleCmd && !_agentCmd && _parsedCmd && typeof loadSkillCommands==='function'){
+      if(!_bundleCmd && !_agentCmd && !_skillAgentMessage && _parsedCmd && typeof loadSkillCommands==='function'){
         _skillAgentMessage = await _resolveSkillAgentMessage(text, _parsedCmd, _sendProjectPickerClaim, {ownerSid:_slashOwner.sid});
       }
       // #7683 [CORE]: the fail-closed guard runs LAST, after every dispatch
@@ -2498,8 +2501,13 @@ async function send(){
       // goal loop. Re-read the token from THIS invocation (the rejected POST
       // already consumed the server side), never from a shared slot.
       const _retryContId=_normalizeGoalContinuationId(_goalContinuationId);
-      const _retryEntry={text:msgText,files:[],model:_retryModelState.model,model_provider:_retryModelState.model_provider,profile:S.activeProfile||'default'};
+      // Queue exactly what was posted: the visible text plus the model-facing
+      // text. A forced `/use` directive is transient (this send consumed it),
+      // and `msgText` already carries it, so queueing `msgText` replayed the
+      // directive as the user's own visible message when the queue drained.
+      const _retryEntry={text:_persistedMessage,files:[],model:_retryModelState.model,model_provider:_retryModelState.model_provider,profile:S.activeProfile||'default'};
       if(_retryContId) _retryEntry.goal_continuation_id=_retryContId;
+      if(_agentMessage) _retryEntry.agent_message=_agentMessage;
       queueSessionMessage(activeSid,_retryEntry);
       updateQueueBadge(activeSid);
       showToast('Current session is still running. Reconnected and queued your message.',2600);
