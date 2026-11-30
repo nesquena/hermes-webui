@@ -30,7 +30,6 @@ missing / corrupt / unreadable / oversized-prefix metadata.
 """
 import json
 import os
-import pathlib
 import stat
 from collections import OrderedDict
 
@@ -162,7 +161,7 @@ def test_share_pair_and_reasoning_effort_are_read_from_the_same_read(session_sto
 def test_missing_metadata_falls_back_without_raising(session_store, monkeypatch):
     """A sidecar that does not exist yet: no prefix read answers, and the
     save still succeeds (no reasoning effort / share pair to preserve)."""
-    counter = _PrefixReadCounter(monkeypatch)
+    _PrefixReadCounter(monkeypatch)
     sid = "sess-8796-missing"
     session = M.Session(session_id=sid, title="T", workspace=str(session_store.parent),
                         model="glm", messages=_msgs(1))
@@ -255,7 +254,7 @@ def test_marker_gated_message_count_survives_the_reuse(session_store, monkeypatc
     still falls back to the full parse, a MARKED one still uses the prefix.
     """
     sid = "sess-8796-marker"
-    session = _make(session_store, sid, n=2)
+    _make(session_store, sid, n=2)
     path = session_store / f"{sid}.json"
 
     marked = M._prefix_message_count(path)
@@ -274,7 +273,6 @@ def test_shrink_still_backs_up_the_sidecar(session_store, monkeypatch):
     """
     sid = "sess-8796-shrink"
     session = _make(session_store, sid, n=5)
-    path = session_store / f"{sid}.json"
 
     session.messages = _msgs(2)
     session.save()
