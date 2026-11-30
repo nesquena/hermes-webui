@@ -134,7 +134,24 @@ def test_injection_skipped_for_older_agent_build():
 def test_streaming_kwargs_block_calls_injection():
     # Guard the wiring itself: the agent kwargs block must invoke the helper,
     # not merely define it. Deleting the call site is the #9363 regression.
+    # Parse the AST instead of grepping the source: a substring check would
+    # still match a commented-out call, which is exactly how the regression
+    # would come back.
+    import ast
     import inspect
 
-    src = inspect.getsource(streaming)
-    assert "_apply_checkpoints_kwargs(_agent_kwargs, _agent_params, _cfg)" in src
+    tree = ast.parse(inspect.getsource(streaming))
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_apply_checkpoints_kwargs"
+    ]
+    assert calls, "the agent kwargs block no longer calls _apply_checkpoints_kwargs"
+    args = calls[0].args
+    assert [getattr(arg, "id", None) for arg in args] == [
+        "_agent_kwargs",
+        "_agent_params",
+        "_cfg",
+    ]
