@@ -1735,7 +1735,6 @@ def test_docker_container_exists_fails_closed_on_nonzero_ps(monkeypatch):
     raise (fail-closed), never report 'container absent' — a daemon outage or
     permission failure must not permit a replacement that reattaches by
     labels."""
-    import subprocess as _subprocess
     import api.streaming as streaming
 
     class _FakeCompleted:
