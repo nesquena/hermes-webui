@@ -109,9 +109,12 @@ def test_ambiguous_multiple_response_headings_does_not_guess():
     preview WORSE than master, which is exactly what the 10-12 review
     reproduced.
 
-    The document then falls through to the fence-aware unframed scan,
-    which resolves the writer's real delimiter here (both headings are
-    outside any fence) — the answer is complete, matching master.
+    The document then falls through to the fence-aware unframed scan —
+    but BOTH headings survive it (neither is inside a fence), so the scan
+    has no evidence for which one is the writer's delimiter. Picking the
+    first would be exactly the "guessed suffix" the review forbids: the
+    projection stays raw-primary, while the collapsed snippet keeps
+    master's first-heading preview so the row never previews worse.
     """
     text = textwrap.dedent(
         """\
@@ -131,10 +134,18 @@ def test_ambiguous_multiple_response_headings_does_not_guess():
         """
     )
     out = parse_cron_output(text)
-    assert out.has_response_boundary is True
-    assert out.response == (
+    assert out.has_response_boundary is False, (
+        "two unprotected candidates are ambiguous — the projection must not "
+        f"promote a guessed suffix: {out.response!r}"
+    )
+    assert out.response == ""
+    assert out.raw == text
+    # Master's snippet cut at the FIRST response heading; keep that preview.
+    from api.cron_output_parser import response_snippet
+
+    assert response_snippet(text) == (
         "<example answer placeholder>\n\n## Response\n\nReal answer for 7 volumes."
-    ), f"the envelope path guessed the wrong boundary: {out.response!r}"
+    )
 
 
 def test_framed_document_still_goes_through_frame_validation():

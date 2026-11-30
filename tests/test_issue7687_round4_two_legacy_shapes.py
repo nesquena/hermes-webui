@@ -180,3 +180,62 @@ def test_single_candidate_envelope_still_resolves_the_writer_delimiter():
     out = parse_cron_output(text)
     assert out.has_response_boundary is True
     assert out.response == "Backup completed for 3 volumes."
+
+
+def test_unframed_document_with_two_bare_response_headings_stays_raw_primary():
+    """Finding 1 remainder: an UNFRAMED document with more than one
+    unprotected canonical ``## Response`` has no evidence for which heading
+    is the boundary. The projection must not promote the first guessed
+    suffix; the collapsed snippet still matches master's first-heading
+    preview so the row never previews worse than master.
+    """
+    from api.cron_output_parser import response_snippet
+
+    text = textwrap.dedent(
+        """\
+        Free-form run output without a prompt section.
+        ## Response
+        First guessed answer.
+        ## Response
+        Second guessed answer.
+        """
+    )
+    out = parse_cron_output(text)
+    assert out.has_response_boundary is False, (
+        f"an ambiguous unframed document must not promote a guessed suffix: "
+        f"{out.response!r}"
+    )
+    assert out.response == ""
+    assert out.raw == text
+    # Master's ``_cron_output_snippet`` cuts at the FIRST response heading.
+    assert response_snippet(text) == "First guessed answer.\n## Response\nSecond guessed answer."
+
+
+def test_envelope_with_two_bare_response_headings_stays_raw_primary():
+    """Same ambiguity inside a legacy writer envelope: both headings are
+    unprotected, so the fence-aware scan has no evidence to pick the
+    writer's delimiter (unlike the fenced-template row above). Raw-primary
+    projection, master-parity snippet.
+    """
+    from api.cron_output_parser import response_snippet
+
+    text = textwrap.dedent(
+        """\
+        ## Prompt
+        Do the backup.
+        ## Response
+        Backup completed for 3 volumes.
+
+        ## Response
+        Second bare heading in the answer.
+        """
+    )
+    out = parse_cron_output(text)
+    assert out.has_response_boundary is False, (
+        f"two unprotected candidates must not promote a guessed suffix: "
+        f"{out.response!r}"
+    )
+    assert out.response == ""
+    assert response_snippet(text) == (
+        "Backup completed for 3 volumes.\n\n## Response\nSecond bare heading in the answer."
+    )

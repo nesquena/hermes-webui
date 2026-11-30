@@ -316,7 +316,7 @@ def parse_cron_output(text: str) -> CronOutputProjection:
     # HTML as the response boundary.
     _pre_depth = 0
     _code_depth = 0
-    response_idx: int | None = None
+    response_candidates: list[int] = []
     fence_char: str | None = None
     fence_len = 0
 
@@ -433,9 +433,17 @@ def parse_cron_output(text: str) -> CronOutputProjection:
             continue
 
         if _RESPONSE_HEADING_RE.match(line):
-            response_idx = i
-            break
+            # #7687 finding 1: do NOT stop at the first candidate. The scan
+            # is promoted only when exactly ONE unprotected canonical
+            # heading survives the whole document — with several surviving
+            # candidates the boundary is ambiguous, so the projection stays
+            # raw-primary instead of promoting a guessed suffix (the
+            # snippet keeps master's first-heading preview separately).
+            response_candidates.append(i)
 
+    response_idx: int | None = (
+        response_candidates[0] if len(response_candidates) == 1 else None
+    )
     if response_idx is None:
         return CronOutputProjection(
             response="",
@@ -469,6 +477,17 @@ def response_snippet(text: str, limit: int = 600) -> str:
         # Front-matter may appear, but the snippet is still bounded by
         # *limit* so the previews are consistent.
         body = projection.context or text
+        # #7687 finding 1: an ambiguous document (several canonical
+        # response headings, so the projection stays raw-primary) must not
+        # preview WORSE than master. Master's ``_cron_output_snippet``
+        # always cut at the FIRST response-style heading, so reproduce
+        # that preview here while the expanded view keeps the raw document.
+        _master_headings = [
+            _i for _i, _line in enumerate(text.split("\n"))
+            if _line.startswith("## Response") or _line.startswith("# Response")
+        ]
+        if len(_master_headings) >= 2:
+            body = "\n".join(text.split("\n")[_master_headings[0] + 1:])
     # Trim before slicing: leading whitespace must not consume the
     # character budget. A run that starts with indented front-matter
     # (600+ leading spaces) otherwise previews as a blank string and
