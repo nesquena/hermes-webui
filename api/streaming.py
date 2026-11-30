@@ -1292,6 +1292,69 @@ def _drop_unresolved_routing_refs(block):
     return clean, dropped
 
 
+def _checkpoints_enabled_from_config(cfg=None) -> bool:
+    """Resolve whether WebUI-created agents should enable filesystem checkpoints.
+
+    Mirrors ``tui_gateway/checkpoints.py::resolve_checkpoints_enabled`` and the
+    messaging gateway's ``gateway/session_worker_construct.py::
+    checkpoint_agent_kwargs``: the explicit ``HERMES_TUI_CHECKPOINTS`` opt-in
+    wins when set, otherwise the ``checkpoints`` config section applies. The
+    legacy ``checkpoints: true`` bool form keeps working, and an absent or
+    malformed section falls back to ``DEFAULT_CONFIG`` (today ``False``).
+
+    The ``False`` default is deliberate (``hermes_cli/config_defaults.py``);
+    the WebUI honours the operator's config, it does not enable checkpoints on
+    its own. Any failure while reading config degrades to ``False`` instead of
+    taking down the stream.
+
+    ``tui_gateway`` is not imported here: it is not a stable import path from
+    the WebUI process, so the two-line resolution rule is replicated instead.
+    """
+    env_val = os.environ.get('HERMES_TUI_CHECKPOINTS')
+    if env_val is not None:
+        try:
+            from utils import is_truthy_value
+            return bool(is_truthy_value(env_val))
+        except Exception:
+            return str(env_val).strip().lower() in (
+                '1', 'true', 'yes', 'on', 'y', 't')
+
+    if cfg is None:
+        try:
+            from hermes_cli.config import load_config
+            cfg = load_config()
+        except Exception:
+            logger.warning(
+                "checkpoints config load failed; defaulting to disabled",
+                exc_info=True,
+            )
+            cfg = None
+
+    cp_cfg = cfg.get('checkpoints', {}) if isinstance(cfg, dict) else {}
+    if isinstance(cp_cfg, bool):
+        cp_cfg = {'enabled': cp_cfg}
+    elif not isinstance(cp_cfg, dict):
+        cp_cfg = {}
+
+    try:
+        from hermes_cli.config import DEFAULT_CONFIG
+        default_enabled = bool(DEFAULT_CONFIG['checkpoints']['enabled'])
+    except Exception:
+        default_enabled = False
+    return bool(cp_cfg.get('enabled', default_enabled))
+
+
+def _apply_checkpoints_kwargs(agent_kwargs, agent_params, cfg=None) -> None:
+    """Inject ``checkpoints_enabled`` into the agent kwargs when supported.
+
+    ``agent_params`` is the inspected ``AIAgent.__init__`` parameter set, so an
+    older agent build without the kwarg keeps working (nothing is injected).
+    """
+    if 'checkpoints_enabled' not in agent_params:
+        return
+    agent_kwargs['checkpoints_enabled'] = _checkpoints_enabled_from_config(cfg)
+
+
 def _provider_routing_kwargs_for_agent(cfg, agent_params):
     """Map a profile config's ``provider_routing`` block to AIAgent kwargs.
 
@@ -16539,6 +16602,13 @@ def _run_agent_streaming(
                 tool_progress_callback=on_tool,
                 clarify_callback=_clarify_callback,
             )
+            # Filesystem checkpoints: honour the operator's profile config
+            # (``checkpoints.enabled``, legacy ``checkpoints: true``) by
+            # passing it to AIAgent, mirroring tui_gateway/checkpoints.py and
+            # the messaging gateway. Without this, WebUI-created agents used
+            # AIAgent's False default and checkpoints never fired (#9363).
+            # The guard keeps older agent builds without the kwarg working.
+            _apply_checkpoints_kwargs(_agent_kwargs, _agent_params, _cfg)
             # reasoning_config has been an AIAgent param for several releases,
             # but guard defensively to avoid TypeError on an older agent build.
             if 'reasoning_config' in _agent_params and _reasoning_config is not None:
