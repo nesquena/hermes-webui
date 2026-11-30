@@ -7210,10 +7210,23 @@ def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False,
                 and len(latest_messages) >= len(current_messages)
                 and _session_messages_have_prefix(latest_messages, current_messages)
             ):
-                # Keep the stitched CLI transcript authoritative on the first
-                # WebUI continuation path without clobbering later divergent
-                # WebUI-owned turns.
-                s.messages = list(latest_messages)
+                # #9369: a truncated claimed conversation is still a prefix of
+                # the state.db transcript, so a naive refresh would resurrect
+                # the removed rows.  When a truncation marker is present, keep
+                # the WebUI prefix and append only state.db rows after the
+                # recorded row count — genuinely new origin rows still arrive,
+                # removed rows stay gone.
+                _trunc_count = getattr(s, "truncation_state_db_row_count", None)
+                if _trunc_count is not None:
+                    kept = list(current_messages)
+                    for row in latest_messages[_trunc_count:]:
+                        kept.append(row)
+                    s.messages = kept
+                else:
+                    # Keep the stitched CLI transcript authoritative on the first
+                    # WebUI continuation path without clobbering later divergent
+                    # WebUI-owned turns.
+                    s.messages = list(latest_messages)
         return s
     except SessionFileNamesOtherSession:
         raise  # #9019: sid's file exists; never materialize over it

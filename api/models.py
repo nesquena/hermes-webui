@@ -1895,6 +1895,7 @@ class Session:
                  compression_recovery_action=None,
                  truncation_watermark=None,
                  truncation_boundary=None,
+                 truncation_state_db_row_count=None,
                  clear_generation=None,
                  intentional_shrink_generation=None,
                  transcript_generation: int=0,
@@ -2038,6 +2039,7 @@ class Session:
         )
         self.truncation_watermark = truncation_watermark
         self.truncation_boundary = truncation_boundary
+        self.truncation_state_db_row_count = truncation_state_db_row_count
         # Validate the fact only now: the check reads ``truncation_boundary``,
         # which is fresh from this call's argument, and a truncated transcript
         # means the checkpointed row may already be gone.
@@ -2249,6 +2251,7 @@ class Session:
             'compression_recovery_source_session_id', 'compression_recovery_action',
             'truncation_watermark',
             'truncation_boundary',
+            'truncation_state_db_row_count',
             'clear_generation',
             'intentional_shrink_generation',
             'transcript_generation',
