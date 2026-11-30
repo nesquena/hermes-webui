@@ -7,9 +7,6 @@ silently excluded from the session list even with the preference enabled.
 """
 import json
 from urllib.parse import urlparse
-from unittest.mock import patch
-
-import pytest
 
 from api import routes
 from api import profiles
