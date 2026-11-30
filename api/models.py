@@ -2265,6 +2265,11 @@ class Session:
             'skill_provenance_generation',
         ]
         guarded_messages, exact_replay_rows_removed = _deduplicate_exact_stable_messages(self.messages)
+        # #9370: the display-refreshed marker is consumed by the reconciliation
+        # branch for the NEXT turn only.  A save (any mutation that persists the
+        # session) invalidates it, so a later stop/error cannot ride on a stale
+        # refresh stamp.
+        self._display_refreshed_from_state_db = False
         if exact_replay_rows_removed:
             logger.warning(
                 "Removed %d exact stable replay messages from persisted snapshot for session %s",
@@ -17349,6 +17354,12 @@ def reconciled_state_db_messages_for_session(
                 and sidecar_messages
                 and len(sidecar_messages) > len(local_messages)
                 and _session_messages_have_prefix(sidecar_messages, local_messages)
+                # #9370: only a display that was genuinely refreshed from
+                # state.db may replace the context. A display that is longer
+                # because of a stopped or failed turn must not take this branch,
+                # or the Agent's persisted answer for that turn is left out of
+                # the next model history.
+                and getattr(session, '_display_refreshed_from_state_db', False)
             ):
                 # A claimed CLI sidecar can carry a stale context prefix while the
                 # stitched CLI transcript already landed in session.messages. On the
