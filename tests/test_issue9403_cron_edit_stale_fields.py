@@ -82,7 +82,7 @@ OPENED_JOB = {
 
 
 def _save_body(form: dict, *, picker_touched: bool = False, model_value: str = "",
-               opened: dict = OPENED_JOB) -> dict:
+               opened: dict = OPENED_JOB, touched: tuple = ()) -> dict:
     """Run the real saveCronForm with the edit form showing ``form``."""
     sources = "\n".join(
         _optional_source(n)
@@ -100,6 +100,7 @@ def _save_body(form: dict, *, picker_touched: bool = False, model_value: str = "
 let _cronPreFormDetail = {json.dumps(opened)};
 let _editingCronId = {json.dumps(opened['id'])};
 let _cronModelPickerTouched = {json.dumps(picker_touched)};
+let _cronFormTouched = new Set({json.dumps(list(touched))});
 let _cronMode = 'edit', _currentPanel = 'tasks', _currentCronDetailKey = 'k';
 let _cronIsDuplicate = false, _cronSelectedSkills = [], _cronList = [];
 const form = {json.dumps(form)};
@@ -264,3 +265,60 @@ def test_touched_picker_on_prefixed_job_still_sends_the_pair(monkeypatch):
     assert "provider" in body
     after = _apply_through_route(monkeypatch, body, PREFIXED_JOB)
     assert after["model"] == "gpt-5-mini"
+
+
+# #9403 gate: a field the user edited must be sent even when its final value
+# equals what the form opened with, or the user's choice loses to another writer.
+@pytest.mark.parametrize(
+    "field, form_override, other_edit",
+    [
+        pytest.param("name", {}, {"name": "sales (B)"}, id="name_restored"),
+        pytest.param("prompt", {}, {"prompt": "P1 include refunds"}, id="prompt_restored"),
+        pytest.param("deliver", {}, {"deliver": "telegram"}, id="deliver_reselected"),
+        pytest.param("toast_notifications", {}, {"toast_notifications": False}, id="toast_toggled_back"),
+    ],
+)
+def test_field_the_user_edited_back_to_its_opened_value_is_sent(monkeypatch, field, form_override, other_edit):
+    # A edits the field (e.g. types a new name, then restores the old one) and
+    # saves; meanwhile B changed that same field. A's deliberate choice wins.
+    body = _save_body(_unchanged_form(**form_override), touched=(field,))
+    assert field in body, body
+    after = _apply_through_route(monkeypatch, body, {**OPENED_JOB, **other_edit})
+    assert after[field] == OPENED_JOB[field]
+
+
+def test_second_save_from_the_same_form_sends_the_latest_choice(monkeypatch):
+    # First save (name -> "sales v2") is accepted, the form stays open, and the
+    # user sets the name back to the value the form opened with and saves again.
+    first = _save_body(_unchanged_form(name="sales v2"), touched=("name",))
+    stored = _apply_through_route(monkeypatch, first, OPENED_JOB)
+    assert stored["name"] == "sales v2"
+    second = _save_body(_unchanged_form(), touched=("name",))
+    assert second == {"job_id": OPENED_JOB["id"], "name": OPENED_JOB["name"]}
+    after = _apply_through_route(monkeypatch, second, stored)
+    assert after["name"] == OPENED_JOB["name"]
+
+
+def test_untouched_fields_stay_out_when_another_field_was_touched():
+    body = _save_body(_unchanged_form(name="sales (weekly)"), touched=("name",))
+    assert set(body) == {"job_id", "name"}, body
+
+
+def test_form_controls_mark_their_field_touched():
+    script = f"""
+let _cronFormTouched = new Set();
+{_function_source('_cronFormFieldForControl')}
+{_function_source('_bindCronFormTouched')}
+const listeners = {{}};
+const form = {{addEventListener: (type, fn) => {{ (listeners[type] = listeners[type] || []).push(fn); }}}};
+_bindCronFormTouched(form);
+const fire = (type, id) => listeners[type].forEach(fn => fn({{target: {{id}}}}));
+fire('input', 'cronFormName');
+fire('change', 'cronFormScheduleWeekday');
+fire('change', 'cronFormBadgeNotifications');
+fire('input', 'cronFormSkillSearch');
+process.stdout.write(JSON.stringify([..._cronFormTouched].sort()));
+"""
+    result = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == ["badge_notifications", "name", "schedule"]
