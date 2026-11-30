@@ -115,3 +115,99 @@ def test_symlinked_hermes_config_path_does_not_trigger_spurious_reload(
     assert spy.call_count == 0
     assert loaded.get("model", {}).get("default") == "symlink-model"
     assert snap.get("model", {}).get("default") == "symlink-model"
+
+
+def test_retargeted_symlink_plus_direct_path_invalidates_cache_with_same_mtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_a = tmp_path / "a.yaml"
+    cfg_b = tmp_path / "b.yaml"
+    cfg_a.write_text("model:\n  default: model-a\n", encoding="utf-8")
+    cfg_b.write_text("model:\n  default: model-b\n", encoding="utf-8")
+    shared_mtime = cfg_a.stat().st_mtime
+    os.utime(cfg_b, (shared_mtime, shared_mtime))
+
+    active_link = tmp_path / "active.yaml"
+    try:
+        active_link.symlink_to(cfg_a)
+    except OSError as exc:
+        pytest.skip(f"Symlinks not permitted in this environment: {exc}")
+
+    monkeypatch.setenv("HERMES_CONFIG_PATH", str(active_link))
+    config.reload_config()
+    assert config.get_config().get("model", {}).get("default") == "model-a"
+
+    active_link.unlink()
+    active_link.symlink_to(cfg_b)
+    monkeypatch.setenv("HERMES_CONFIG_PATH", str(cfg_b))
+
+    loaded = config.get_config()
+    snap = config.get_config_snapshot()
+    assert loaded.get("model", {}).get("default") == "model-b"
+    assert snap.get("model", {}).get("default") == "model-b"
+
+
+def test_retargeted_symlink_same_spelling_invalidates_cache_with_same_mtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_a = tmp_path / "a.yaml"
+    cfg_b = tmp_path / "b.yaml"
+    cfg_a.write_text("model:\n  default: model-a\n", encoding="utf-8")
+    cfg_b.write_text("model:\n  default: model-b\n", encoding="utf-8")
+    shared_mtime = cfg_a.stat().st_mtime
+    os.utime(cfg_b, (shared_mtime, shared_mtime))
+
+    active_link = tmp_path / "active.yaml"
+    try:
+        active_link.symlink_to(cfg_a)
+    except OSError as exc:
+        pytest.skip(f"Symlinks not permitted in this environment: {exc}")
+
+    monkeypatch.setenv("HERMES_CONFIG_PATH", str(active_link))
+    config.reload_config()
+    assert config.get_config().get("model", {}).get("default") == "model-a"
+
+    active_link.unlink()
+    active_link.symlink_to(cfg_b)
+
+    assert config.get_config().get("model", {}).get("default") == "model-b"
+
+
+def test_cyclic_symlink_or_runtime_error_returns_false_without_raising(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_a = tmp_path / "a.yaml"
+    cfg_b = tmp_path / "b.yaml"
+
+    def _raise_loop(self: Path, strict: bool = False) -> Path:
+        raise RuntimeError("Symlink loop")
+
+    monkeypatch.setattr(Path, "resolve", _raise_loop)
+    assert config._config_file_identity(cfg_a) is None
+    assert config._same_config_file(cfg_a, cfg_b) is False
+
+
+def test_models_cache_invalidation_only_on_same_file_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    nested = tmp_path / "sub"
+    nested.mkdir()
+    cfg_a = tmp_path / "a.yaml"
+    cfg_b = tmp_path / "b.yaml"
+    cfg_a.write_text("model:\n  default: model-a\n", encoding="utf-8")
+    cfg_b.write_text("model:\n  default: model-b\n", encoding="utf-8")
+
+    monkeypatch.setenv("HERMES_CONFIG_PATH", str(cfg_a))
+    config.reload_config()
+
+    monkeypatch.chdir(nested)
+    with patch.object(config, "_delete_models_cache_on_disk") as delete_spy:
+        # Reloading the same file through a relative alias should still bust the models cache.
+        monkeypatch.setenv("HERMES_CONFIG_PATH", os.path.join("..", "a.yaml"))
+        config.reload_config()
+        assert delete_spy.call_count == 1
+
+        # Switching to a different config file should NOT bust the models disk cache.
+        monkeypatch.setenv("HERMES_CONFIG_PATH", str(cfg_b))
+        config.reload_config()
+        assert delete_spy.call_count == 1
