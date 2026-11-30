@@ -22433,6 +22433,9 @@ def handle_post(handler, parsed) -> bool:
     if parsed.path == "/api/goal":
         return _handle_goal_command(handler, body)
 
+    if parsed.path == "/api/subgoal":
+        return _handle_subgoal_command(handler, body)
+
     if parsed.path == "/api/bg-task-complete-ack":
         return _handle_bg_task_complete_ack(handler, body)
 
@@ -32433,6 +32436,91 @@ def _handle_goal_command(handler, body):
             payload["ok"] = False
             return j(handler, payload, status=status)
 
+    return j(handler, payload)
+
+
+def _handle_subgoal_command(handler, body):
+    """Handle WebUI /subgoal command controls — criteria appended to an existing goal.
+
+    Unlike /goal, /subgoal NEVER kicks off a stream: it only mutates the active
+    goal's subgoal list (add/remove/clear/list). The parent goal, its turn
+    budget and any active stream stay exactly as they were.
+    """
+    try:
+        require(body, "session_id")
+    except ValueError as e:
+        return bad(handler, str(e))
+    if _is_silent_control_message(body.get("args") or body.get("text")):
+        return j(
+            handler,
+            {"status": "suppressed", "reason": "silent_control_message"},
+            status=200,
+        )
+    if _session_is_subagent_view_only(str(body.get("session_id") or "")):
+        return bad(handler, "Subagent sessions are view-only and cannot run /subgoal from WebUI", 400)
+    try:
+        s = get_session(body["session_id"])
+    except KeyError:
+        return bad(handler, "Session not found", 404)
+
+    requested_profile = str(body.get("profile") or "").strip()
+    if requested_profile:
+        try:
+            from api.profiles import _PROFILE_ID_RE
+
+            if requested_profile != "default" and not _PROFILE_ID_RE.fullmatch(requested_profile):
+                return bad(handler, "invalid profile", 400)
+        except ImportError:
+            requested_profile = ""
+    if requested_profile and not _profiles_match(getattr(s, "profile", None), requested_profile):
+        session_profile, retag_result = _retag_empty_session_profile(
+            s, requested_profile
+        )
+        if retag_result == "external":
+            return bad(handler, "Session belongs to a different profile", 403)
+        if retag_result == "pinned_empty":
+            return _session_profile_mismatch_response(
+                handler, body.get("session_id", ""), session_profile
+            )
+
+    try:
+        from api.profiles import get_hermes_home_for_profile
+
+        profile_home = get_hermes_home_for_profile(str(getattr(s, "profile", None) or "default"))
+    except Exception:
+        profile_home = None
+
+    from api.goals import subgoal_command_payload
+
+    subgoal_args = str(body.get("args", "") or body.get("text", "") or "")
+
+    # Runner-owned goals: the runner backend owns goal state and does not
+    # expose a subgoal control. Refuse explicitly rather than mutating local
+    # state the runner would never read (silent local-state fallback).
+    from api.runtime_adapter import runtime_adapter_runner_enabled
+
+    if runtime_adapter_runner_enabled():
+        return j(
+            handler,
+            {
+                "ok": False,
+                "status": "unsupported",
+                "error": (
+                    "Subgoal controls are not supported by the runner backend. "
+                    "Existing goal state is unchanged."
+                ),
+            },
+            status=501,
+        )
+
+    payload = subgoal_command_payload(
+        s.session_id,
+        subgoal_args,
+        profile_home=profile_home,
+    )
+    if not payload.get("ok", True):
+        status = 501 if payload.get("error") == "unsupported" else 400
+        return j(handler, payload, status=status)
     return j(handler, payload)
 
 
