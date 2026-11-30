@@ -158,6 +158,45 @@ def _install_fake_session_db_factory(monkeypatch):
     return handles
 
 
+class _NoopHomeOverride:
+    """Context-local HERMES_HOME override stand-in: nothing to bind."""
+
+    def set_hermes_home_override(self, _home):
+        return None
+
+    def reset_hermes_home_override(self, _token):
+        return None
+
+
+def _pin_dynamic_skill_home(monkeypatch):
+    """Keep this worker pair on the dynamic skill-home path.
+
+    The legacy path acquires ``api.profiles._SKILL_HOME_MODULE_PATCH_LOCK`` and
+    holds it until the turn's outermost ``finally`` (see the acquire/release
+    pair around ``_run_agent_streaming``'s skill-home patch block), so two
+    workers on the SAME session are serialized: a successor cannot start until
+    the cancelled old worker has fully exited. The successor-Steer race these
+    tests cover is unreachable on that path — and CI always takes it (no
+    hermes-agent checkout means ``_skill_modules_support_profile_home`` answers
+    False), so the successor never runs inside the 10 s window there.
+
+    Pin the dynamic capability a profile-aware Agent build provides, so the
+    race exists in every environment. No timeout is widened and no assertion
+    changes; the worker simply stops serializing same-session turns through a
+    process-global skill-module lock.
+    """
+    from api import profiles as profiles_mod
+
+    monkeypatch.setattr(
+        profiles_mod, "_skill_modules_support_profile_home",
+        lambda *_args, **_kwargs: True,
+    )
+    monkeypatch.setattr(
+        streaming, "_set_streaming_hermes_home_override",
+        lambda _home: (_NoopHomeOverride(), None, True),
+    )
+
+
 def test_stop_before_run_then_resend_clears_new_agent_interrupt(worker_scene, monkeypatch):
     """Defect 2: a Stop before run_conversation must not fail the next turn.
 
@@ -312,6 +351,7 @@ def test_cancelled_cache_hit_worker_does_not_drain_successor_steer(worker_scene,
     cleanup; it must not interrupt, close or drain the successor's object.
     """
     scene = worker_scene
+    _pin_dynamic_skill_home(monkeypatch)
     _install_fake_session_db_factory(monkeypatch)
     monkeypatch.setattr(config, "SESSION_WRITEBACK_OWNERS", {})
 
@@ -397,6 +437,7 @@ def test_cancelled_cache_hit_worker_before_refresh_does_not_drain_successor_stee
     resolve to the successor's shared object and drain its guidance.
     """
     scene = worker_scene
+    _pin_dynamic_skill_home(monkeypatch)
     _install_fake_session_db_factory(monkeypatch)
     monkeypatch.setattr(config, "SESSION_WRITEBACK_OWNERS", {})
 
