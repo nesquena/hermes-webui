@@ -16922,7 +16922,11 @@ function _copyEventToClipboard(row,control){
         }catch(e){ argsForCopy=tc.args; }
       }
       let argsJson='';
-      try{ argsJson=JSON.stringify(argsForCopy,null,2); }catch(_){ argsJson='[Object]'; }
+      // Nested string leaves are masked by the replacer before JSON escaping.
+      const copyRedact=typeof _redactToolTargetLabel==='function'
+        ? ((_k,v)=>{ if(typeof v!=='string') return v; try{ return _redactToolTargetLabel(v); }catch(_){ return v; } })
+        : null;
+      try{ argsJson=JSON.stringify(argsForCopy,copyRedact,2); }catch(_){ argsJson='[Object]'; }
       parts.push('args: '+argsJson);
     }
     if(tc.snippet){
@@ -17193,7 +17197,7 @@ function _transparentToolDetailHtml(tc, status){
   if(tc&&tc.duration!==undefined&&tc.duration!==null) meta.push(['duration', _str(tc.duration)]);
   const preview=_str(tc&&(tc.snippet||tc.preview||tc.result||tc.output),{pretty:true}).trim();
   const argHtml=[...meta,...argEntries].map(([k,v])=>{
-    let sv=_str(v,{pretty:true,preserveNull:true});
+    let sv=_str(v,{pretty:true,preserveNull:true,redact:true});
     // Redact secret-bearing arg values before rendering the transparent Full
     // tab — content args can be long multi-line commands (#4928) whose later
     // lines may carry secrets the short label never showed (#4928 gate).
@@ -21400,7 +21404,7 @@ function _toolArgsSnapshot(args, limit){
   ].slice(0,max);
   const out={};
   keys.forEach(k=>{
-    const v=typeof _stringifyToolValue==='function'?_stringifyToolValue(args[k],{preserveNull:true}):String(args[k]);
+    const v=typeof _stringifyToolValue==='function'?_stringifyToolValue(args[k],{preserveNull:true,redact:true}):String(args[k]);
     const cap=contentKeys.has(String(k).toLowerCase())?CONTENT_CAP:120;
     let val=v.slice(0,cap)+(v.length>cap?'...':'');
     // Now that content args are retained up to 4000 chars (#4928), a secret on
@@ -24891,8 +24895,18 @@ function _stringifyToolValue(value, opts){
   if(type==='number'||type==='boolean'||type==='bigint') return String(value);
   if(type==='object'){
     const space=opts&&opts.pretty?2:undefined;
+    // Display-only redaction: mask each nested string leaf BEFORE JSON escaping
+    // turns its newlines into a literal "\n" (which defeats the whitespace
+    // boundary of the env-assignment redactor). The replacer never mutates the
+    // original value; identity serializers must not pass opts.redact.
+    const redact=opts&&opts.redact&&typeof _redactToolTargetLabel==='function'
+      ? (function(_k,v){
+          if(typeof v!=='string') return v;
+          try{ return _redactToolTargetLabel(v); }catch(_){ return v; }
+        })
+      : null;
     try{
-      const json=JSON.stringify(value,null,space);
+      const json=JSON.stringify(value,redact,space);
       if(typeof json==='string') return json;
     }catch(_){ /* cyclic or hostile toJSON */ }
     return '[Object]';
@@ -25057,7 +25071,7 @@ function buildToolCard(tc){
         ${detailLead}
         ${visibleArgs.length?`<div class="tool-card-args">${
           visibleArgs.map(([k,v])=>{
-            let sv=_str(v,{preserveNull:true});
+            let sv=_str(v,{preserveNull:true,redact:true});
             if(typeof _redactToolTargetLabel==='function'){ try{ sv=_redactToolTargetLabel(sv); }catch(e){} }
             return `<div class="tool-arg-pair"><span class="tool-arg-key">${esc(k)}</span><span class="tool-arg-val">${esc(sv)}</span></div>`;
           }).join('')

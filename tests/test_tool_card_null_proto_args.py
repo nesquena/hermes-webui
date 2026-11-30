@@ -382,3 +382,54 @@ def test_messages_anchor_scene_payload_helpers_and_ui_identity_handle_cyclic_nul
     assert "indexing" in data["summary"]
     assert "[Object]" in data["ident"]
 
+
+
+_NESTED_ENV_CANARY = "harmless-canary-0000"
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.parametrize(
+    "surface", ["cardHtml", "snapOps", "fullHtml", "directCardHtml", "directSnap"]
+)
+def test_nested_multiline_env_assignment_redacted_in_card_and_snapshot(surface):
+    """Nested structured string leaves must be redacted BEFORE JSON escaping.
+
+    JSON.stringify turns a newline into the two characters ``\\n``, which removes
+    the whitespace boundary the env-assignment redactor needs. A nested
+    ``skill_manage.operations[].content`` carrying ``DEMO_API_KEY=<canary>`` on a
+    later line must be masked on the card, the snapshot, and the transparent
+    Full tab, while a direct multiline string stays masked and non-secret
+    content stays visible. The original args must not be mutated.
+    """
+    data = _run_node_harness(
+        """
+        const CANARY = %s;
+        const nestedContent = 'echo ready\\nDEMO_API_KEY=' + CANARY;
+        const op = Object.create(null);
+        op.action = 'patch';
+        op.name = 'example-workflow-skill';
+        op.content = nestedContent;
+        const nestedArgs = { operations: [op] };
+        const directArgs = { content: nestedContent };
+        const card = buildToolCard({ name: 'skill_manage', args: nestedArgs, done: true });
+        const directCard = buildToolCard({ name: 'skill_manage', args: directArgs, done: true });
+        const snap = _toolArgsSnapshot(nestedArgs);
+        const directSnap = _toolArgsSnapshot(directArgs);
+        const full = _transparentToolDetailHtml({ name: 'skill_manage', args: nestedArgs }, 'done');
+        process.stdout.write(JSON.stringify({
+          cardHtml: card.innerHTML,
+          directCardHtml: directCard.innerHTML,
+          snapOps: snap.operations,
+          directSnap: directSnap.content,
+          fullHtml: full,
+          unmutated: op.content === nestedContent,
+        }));
+        """
+        % json.dumps(_NESTED_ENV_CANARY)
+    )
+    assert _NESTED_ENV_CANARY not in data[surface]
+    assert "[redacted]" in data[surface]
+    assert "echo ready" in data[surface]
+    assert "example-workflow-skill" in data["cardHtml"]
+    assert "example-workflow-skill" in data["snapOps"]
+    assert data["unmutated"] is True
