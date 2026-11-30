@@ -1373,6 +1373,7 @@ function $(id){return id==='msg'?msg:{value:'',focus(){}};}
 function _composerTextWithPendingSelections(){return msg.value;}
 function _flushSelectionBlocksToComposer(){}
 function _clearStaleBusyStateBeforeSend(){}
+function _isSessionCurrentPane(){return true;}
 function parseCommand(t){return String(t||'').startsWith('/my-skill')?{name:'my-skill',args:'do x'}:null;}
 async function loadSkillCommands(){return [{name:'my-skill'}];}
 async function resolveSkillCommand(){return {message:'EXPANSION'};}
@@ -1472,6 +1473,7 @@ function $(id){return id==='msg'?msg:{value:'',focus(){}};}
 function _composerTextWithPendingSelections(){return msg.value;}
 function _flushSelectionBlocksToComposer(){}
 function _clearStaleBusyStateBeforeSend(){}
+function _isSessionCurrentPane(){return true;}
 function parseCommand(t){return String(t||'').startsWith('/my-skill')?{name:'my-skill',args:'do x'}:null;}
 async function loadSkillCommands(){return [{name:'my-skill'}];}
 async function resolveSkillCommand(){resolverStartedResolve();await resolverGate;return {message:'EXPANSION'};}
@@ -1871,6 +1873,7 @@ function $(id){return id==='msg'?msg:{value:'',focus(){}};}
 function _composerTextWithPendingSelections(){return msg.value;}
 function _flushSelectionBlocksToComposer(){}
 function _clearStaleBusyStateBeforeSend(){}
+function _isSessionCurrentPane(){return true;}
 function parseCommand(t){return String(t||'').startsWith('/moa')?{name:'moa',args:'do x'}:null;}
 function _isWebuiDispatchableAgentCommand(){return true;}
 async function getAgentCommandMetadata(){return {command:{name:'moa'}};}
@@ -1964,6 +1967,7 @@ function $(id){return id==='msg'?msg:{value:'',focus(){}};}
 function _composerTextWithPendingSelections(){return msg.value;}
 function _flushSelectionBlocksToComposer(){}
 function _clearStaleBusyStateBeforeSend(){}
+function _isSessionCurrentPane(){return true;}
 function parseCommand(t){return String(t||'').startsWith('/my-skill')?{name:'my-skill',args:'do x'}:null;}
 function _isWebuiDispatchableAgentCommand(){return true;}
 async function getAgentCommandMetadata(){return null;}
@@ -2061,6 +2065,7 @@ function $(id){return id==='msg'?msg:{value:'',focus(){}};}
 function _composerTextWithPendingSelections(){return msg.value;}
 function _flushSelectionBlocksToComposer(){}
 function _clearStaleBusyStateBeforeSend(){}
+function _isSessionCurrentPane(){return true;}
 function parseCommand(t){return String(t||'').startsWith('/my-skill')?{name:'my-skill',args:'do x'}:null;}
 function _isWebuiDispatchableAgentCommand(){return true;}
 async function getAgentCommandMetadata(){return null;}
