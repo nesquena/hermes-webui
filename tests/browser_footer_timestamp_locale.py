@@ -10,9 +10,7 @@ Before the #9224 follow-up fix the date separator rendered in German
 ("Oct 12, 3:34 AM"). After the fix both speak German.
 """
 
-import json
 import pathlib
-import re
 import sys
 
 from playwright.sync_api import sync_playwright
