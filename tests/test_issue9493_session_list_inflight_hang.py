@@ -97,8 +97,11 @@ def test_sidebar_reconcile_walk_is_bounded_aggregate(monkeypatch):
     assert elapsed < 0.6, f"walk ran {elapsed:.2f}s past its budget"
     assert len(walked) == 1, "budget must stop the walk after the first over-budget row"
     # The walked row reports the reconciled total; rows past the budget keep the
-    # pre-existing raw-delta fallback (state.db growth credited monotonically).
-    assert [row["visible_message_count"] for row in rows] == [12] + [20] * 19
+    # visible count they already had (#9497: a deferred row is not an unreadable
+    # one, so the raw state.db delta -- which includes archived rows -- must not
+    # be credited to a visible total) and their work is retained for a later
+    # build.
+    assert [row["visible_message_count"] for row in rows] == [12] + [10] * 19
 
 
 def test_sidebar_reconcile_budget_is_env_tunable(monkeypatch):
