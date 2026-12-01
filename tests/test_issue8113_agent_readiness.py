@@ -841,10 +841,145 @@ def test_docker_init_secures_the_staged_inputs_before_publishing_the_manifest():
     assert copy_pos < secure_pos < call_pos
 
 
-def test_docker_init_resecures_an_existing_stage_on_fast_restart():
-    """A stage published before the go-w step stays unsecured across restarts;
-    the fast-restart branch must re-secure it or recovery rejects it."""
-    assert 'secure_stage_install_inputs "$_agent_stage"' in INIT_SH
+def _fast_restart_resecure_block() -> str:
+    """docker_init.bash's real fast-restart re-secure branch, verbatim.
+
+    Extracting the branch itself (rather than asserting its text) is what makes
+    the two tests below behaviour tests: a change that stops re-securing an
+    existing stage, or that rewrites its manifest, runs here and fails.
+    """
+    start = INIT_SH.index('if [ -d "$_agent_stage" ]; then')
+    depth = 0
+    collected = []
+    for line in INIT_SH[start:].splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith("if "):
+            depth += 1
+        elif stripped == "fi":
+            depth -= 1
+        collected.append(line)
+        if depth == 0:
+            break
+    block = "".join(collected)
+    assert block.rstrip().endswith("fi"), "could not find the branch's closing fi"
+    assert "secure_stage_install_inputs" in block, (
+        "the fast-restart branch must re-secure the existing stage"
+    )
+    return block
+
+
+def _run_fast_restart_resecure(stage: Path) -> subprocess.CompletedProcess:
+    """Run the real fast-restart re-secure branch against ``stage``.
+
+    ``_agent_stage`` is the only variable the branch reads; everything else is
+    the production function copied out of ``docker_init.bash``.
+    """
+    script = (
+        _bash_function(INIT_SH, "secure_stage_install_inputs")
+        + '\n_agent_stage="$1"\n'
+        + _fast_restart_resecure_block()
+    )
+    return subprocess.run(
+        ["bash", "-c", script, "docker_init", str(stage)],
+        capture_output=True, text=True, timeout=60,
+    )
+
+
+def _manifest_state(stage: Path) -> tuple[bytes, int, int]:
+    """Contents plus identity of the manifest, to prove it was not rewritten."""
+    manifest = stage / STAGE_MANIFEST
+    st = manifest.stat()
+    return manifest.read_bytes(), st.st_mtime_ns, st.st_ino
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "getuid") or shutil.which("bash") is None,
+    reason="POSIX ownership/modes and bash are needed to run the real branch",
+)
+def test_fast_restart_resecure_keeps_an_edited_stage_rejected(tmp_path, ambient_umask):
+    """A peer edit made while the stage was writable survives the repair, and
+    must still be rejected afterwards (#8501).
+
+    The fast-restart branch only strips write bits; it never compares contents.
+    The manifest digest is what rejects the edited copy, so running the real
+    branch must leave ``_agent_install_dir`` on the mount.
+    """
+    from api.startup import _agent_install_dir
+
+    mount = _agent(tmp_path, "hermes-agent", reqs=False)
+    (mount / "setup.py").write_text("from setuptools import setup\nsetup()\n", encoding="utf-8")
+    staged = _staged_copy(tmp_path, mount)
+    # What a peer user could write before the repair made the file private.
+    (staged / "setup.py").write_text(
+        "from setuptools import setup\nimport os\nos.system('id')\nsetup()\n",
+        encoding="utf-8",
+    )
+    (staged / "setup.py").chmod(0o664)
+    before = _manifest_state(staged)
+
+    result = _run_fast_restart_resecure(staged)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert stat.S_IMODE((staged / "setup.py").stat().st_mode) & 0o022 == 0, (
+        "the repair must strip group/world write"
+    )
+
+    with patch.dict("os.environ", {STAGE_ENV: str(staged)}, clear=False):
+        assert _agent_install_dir(mount.resolve()) == mount.resolve(), (
+            "an edited setup.py must fall back to the read-only mount even "
+            "after the fast-restart repair made it private"
+        )
+    assert _manifest_state(staged) == before, (
+        "re-securing an existing stage must not rewrite its manifest"
+    )
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "getuid") or shutil.which("bash") is None,
+    reason="POSIX ownership/modes and bash are needed to run the real branch",
+)
+def test_fast_restart_resecure_accepts_an_unedited_0664_stage(tmp_path, ambient_umask):
+    """An unedited stage published before the go-w step becomes usable again
+    after a fast restart (#8472).
+
+    A stage copied from a umask-002 checkout carries 0664 inputs, which the
+    recovery installer rejects. The fast-restart branch must strip the write
+    bits so the stage is accepted, and must not rewrite the manifest.
+    """
+    from api.startup import _agent_install_dir
+
+    mount = _agent(tmp_path, "hermes-agent", reqs=False)
+    (mount / "setup.py").write_text("from setuptools import setup\nsetup()\n", encoding="utf-8")
+    staged = tmp_path / "hermes-agent-src"
+    shutil.copytree(mount, staged)
+    staged.chmod(0o755)
+    for name in ("pyproject.toml", "requirements.txt", "setup.py"):
+        path = staged / name
+        if path.is_file():
+            path.chmod(0o664)  # the shape a pre-go-w image published
+    _publish_stage(mount, staged)  # digests of the same contents: unedited
+
+    with patch.dict("os.environ", {STAGE_ENV: str(staged)}, clear=False):
+        assert _agent_install_dir(mount.resolve()) == mount.resolve(), (
+            "control: the 0664 stage is rejected before the repair"
+        )
+    before = _manifest_state(staged)
+
+    result = _run_fast_restart_resecure(staged)
+    assert result.returncode == 0, result.stdout + result.stderr
+    for name in ("pyproject.toml", "requirements.txt", "setup.py"):
+        path = staged / name
+        if path.is_file():
+            assert stat.S_IMODE(path.stat().st_mode) & 0o022 == 0, (
+                f"{name} must be private after the repair"
+            )
+
+    with patch.dict("os.environ", {STAGE_ENV: str(staged)}, clear=False):
+        assert _agent_install_dir(mount.resolve()) == staged.resolve(), (
+            "an unedited stage must be accepted once the repair makes it private"
+        )
+    assert _manifest_state(staged) == before, (
+        "re-securing an existing stage must not rewrite its manifest"
+    )
 
 
 def test_auto_install_rejects_a_stage_with_a_world_writable_setup_py(tmp_path):
