@@ -9525,10 +9525,45 @@ def _apply_sidebar_state_db_override_metadata(
         _SIDEBAR_RECONCILE_MEMO.reset(memo_token)
 
 
+# #9493: aggregate wall-clock budget for the sidebar transcript reconciliation
+# walk. Env-overridable so an operator can trade freshness for latency on a huge
+# store without a code change; read at call time.
+_SIDEBAR_RECONCILE_BUDGET_SECONDS_DEFAULT = 1.0
+
+
+def _sidebar_reconcile_budget_seconds() -> float:
+    try:
+        value = float(
+            os.environ.get(
+                "HERMES_WEBUI_SIDEBAR_RECONCILE_BUDGET_SECONDS",
+                _SIDEBAR_RECONCILE_BUDGET_SECONDS_DEFAULT,
+            )
+        )
+    except (TypeError, ValueError):
+        return _SIDEBAR_RECONCILE_BUDGET_SECONDS_DEFAULT
+    return max(0.0, value)
+
+
 def _apply_sidebar_state_db_override_rows(
     sessions: list[dict],
     metadata: dict[str, dict],
 ) -> None:
+    # #9493: the transcript reconciliation below is the only UNBOUNDED part of
+    # a sidebar build: one full sidecar+state.db merge per grown row, measured
+    # at ~0.19 s for a 1576-message session (the comment further down used to
+    # claim a ``reconcile_ids`` bound; that bound was removed in 3855ef34d and
+    # the walk now runs for every grown row). A power user with hundreds of
+    # grown rows turns one build into minutes, and because every concurrent
+    # /api/sessions request that misses the cache runs its own build, requests
+    # look like they never return and the in-flight marker ratchets.
+    #
+    # Bound the AGGREGATE walk wall-clock per build. Rows past the budget take
+    # the pre-existing raw-delta fallback (the same branch used when a row
+    # cannot be read) and are reconciled on a later build once their count
+    # advances again. The overlay's other tiers stay unbudgeted: they are cheap
+    # sessions-table reads and they decide row visibility.
+    reconcile_deadline = time.monotonic() + _sidebar_reconcile_budget_seconds()
+    reconcile_skipped = 0
     for session in sessions:
         sid = session.get('session_id')
         if sid not in metadata:
@@ -9624,7 +9659,8 @@ def _apply_sidebar_state_db_override_rows(
             # Only the transcript reconciliation is expensive (one full
             # sidecar+state.db merge per grown row: measured 98 rows x 0.19 s
             # = 18.8 s of a 20 s build, 307k _cached_message_key calls), so
-            # only that call is bounded by ``reconcile_ids``.
+            # only that call is bounded by the per-build aggregate wall-clock
+            # budget (#9493).
             # The timestamp guard is load-bearing: it is what keeps a
             # TRUNCATED session truncated. Without it, the state.db rows for
             # the removed suffix still carry an older ``last_message_at`` and
@@ -9722,15 +9758,23 @@ def _apply_sidebar_state_db_override_rows(
                     # while state.db has not advanced again. The raw delta
                     # survives only as the fallback when the sources cannot be
                     # read at all (``None``), never as a proven total.
-                    reconciled_visible = _reconciled_visible_count_for_sidebar(
-                        session.get('session_id'),
-                        expected_state_count=expected_state_count,
-                        expected_last_message_at=state_last or None,
-                        fresh_if_unchanged_state_count=(
-                            current_count,
-                            current_visible,
-                        ),
-                    )
+                    if time.monotonic() >= reconcile_deadline:
+                        # #9493: the aggregate walk budget is spent. Take the
+                        # raw-delta fallback (identical to the "sources cannot
+                        # be read" branch) instead of letting this build run for
+                        # minutes on the tail of grown rows.
+                        reconciled_visible = None
+                        reconcile_skipped += 1
+                    else:
+                        reconciled_visible = _reconciled_visible_count_for_sidebar(
+                            session.get('session_id'),
+                            expected_state_count=expected_state_count,
+                            expected_last_message_at=state_last or None,
+                            fresh_if_unchanged_state_count=(
+                                current_count,
+                                current_visible,
+                            ),
+                        )
                     if reconciled_visible is not None:
                         # The walk returns its count together with whether it
                         # already excluded the pending hidden row. A bare int
@@ -9812,6 +9856,11 @@ def _apply_sidebar_state_db_override_rows(
             and ' '.join(str(title or '').split()) == 'Subagent Session'
         ):
             session['display_title'] = state_db_display_title
+    if reconcile_skipped:
+        logger.debug(
+            "sidebar reconcile walk budget spent; %d grown row(s) kept the raw-delta count this build",
+            reconcile_skipped,
+        )
 
 
 def _overlay_old_fork_sources_by_owner(fork_rows: list[dict]) -> None:
