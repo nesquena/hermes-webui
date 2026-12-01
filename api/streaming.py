@@ -18088,7 +18088,7 @@ def _run_agent_streaming(
                 cache_write_tokens = getattr(agent, 'session_cache_write_tokens', 0) or 0
                 prev_input_tokens = getattr(s, 'input_tokens', 0) or 0
                 prev_output_tokens = getattr(s, 'output_tokens', 0) or 0
-                turn_output_base = (
+                calibration_output_base = (
                     _metering_turn_output_base
                     if _metering_turn_output_base is not None else prev_output_tokens
                 )
@@ -18104,7 +18104,10 @@ def _run_agent_streaming(
                 prev_cache_write_tokens = getattr(s, 'cache_write_tokens', 0) or 0
                 prev_estimated_cost = getattr(s, 'estimated_cost', 0.0) or 0.0
                 turn_input_tokens = max(0, input_tokens - prev_input_tokens)
-                turn_output_tokens = max(0, output_tokens - turn_output_base)
+                # Persisted per-turn usage stays relative to the session's saved
+                # totals; live TPS calibration uses the agent's pre-run counter.
+                turn_output_tokens = max(0, output_tokens - prev_output_tokens)
+                calibration_output_tokens = max(0, output_tokens - calibration_output_base)
                 turn_cache_read_tokens = max(0, cache_read_tokens - prev_cache_read_tokens)
                 turn_cache_write_tokens = max(0, cache_write_tokens - prev_cache_write_tokens)
                 turn_estimated_cost = max(0.0, (estimated_cost or 0.0) - prev_estimated_cost)
@@ -18175,7 +18178,7 @@ def _run_agent_streaming(
                 except Exception:
                     _generation_span_seconds = 0.0
                 _turn_tps = settle_turn_tps(
-                    turn_output_tokens, _generation_span_seconds, _turn_duration_seconds,
+                    calibration_output_tokens, _generation_span_seconds, _turn_duration_seconds,
                 )
                 # Teach the meter this model/route's streamed-channel ratios.
                 # Tool-call argument tokens are excluded from content calibration;
@@ -18190,7 +18193,7 @@ def _run_agent_streaming(
                 )
                 meter().record_calibration(
                     _calibration_model,
-                    turn_output_tokens,
+                    calibration_output_tokens,
                     _metering_output_deltas[0] + _metering_reasoning_deltas[0],
                     route_key=_calibration_route,
                     has_tool_calls=_metering_saw_tool_call[0],

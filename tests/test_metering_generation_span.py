@@ -202,12 +202,15 @@ def test_settled_tps_falls_back_to_wall_clock_only_without_live_deltas():
 
 
 def test_streaming_settles_on_the_turns_own_tokens_and_generation_span():
-    # The settlement site must feed the TURN's token delta, never the agent's
-    # cumulative session counter, and derive the rate from the generation span.
+    # Settlement uses the turn delta from the agent's pre-run counter, never
+    # the cumulative session counter, and derives the rate from the span.
     assert "_turn_tps = settle_turn_tps(" in STREAMING_PY
     settle_start = STREAMING_PY.find("_turn_tps = settle_turn_tps(")
     settle_call = STREAMING_PY[settle_start:settle_start + 200]
-    assert "turn_output_tokens, _generation_span_seconds, _turn_duration_seconds" in settle_call
+    assert "calibration_output_tokens, _generation_span_seconds, _turn_duration_seconds" in settle_call
+    assert "turn_output_tokens = max(0, output_tokens - prev_output_tokens)" in STREAMING_PY, (
+        "persisted _turnUsage must stay relative to the session's saved totals"
+    )
     assert "float(output_tokens) / _turn_duration_seconds" not in STREAMING_PY, (
         "cumulative session tokens must not be divided by one turn's duration"
     )
