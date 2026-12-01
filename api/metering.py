@@ -7,14 +7,14 @@ header while the turn is running.
 
 Architecture
 ────────────
-Each streaming session is tracked independently.  The live value is:
+Each streaming session is tracked independently.  While the model streams,
+the live value is a calibrated estimate:
 
-    live_tps = estimated_visible_content_tokens / visible_content_seconds
+    live_tps = estimated_reasoning_and_content_tokens / generation_seconds
 
-It is emitted only while visible content is streaming.  Reasoning and tool
-phases withhold the reading because reasoning delta packing is unstable and
-tool arguments never reach the content callback.  ``visible_content_seconds``
-excludes reasoning, tool execution, and first-token waits.
+Reasoning and content use independent tokens-per-delta ratios.  During tool
+execution the estimator is replaced by the exact rate of the last completed
+API call, so the chip never freezes a stale guess.
 
 The settled per-turn value is authoritative and uses the turn's OWN completion
 tokens over full generation spans -- each API call's first delta through API
@@ -67,6 +67,7 @@ import math
 import os
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
@@ -78,10 +79,15 @@ _STALE_SECS = 60.0    # consider a session inactive after this (unless paused mi
 # The wide sanity band rejects impossible reports; the median/MAD gate below
 # rejects turn-specific outliers once a stable history exists.
 _MIN_TOKENS_PER_DELTA = 0.02
-_MAX_TOKENS_PER_DELTA = 8.0
+_MAX_CONTENT_TOKENS_PER_DELTA = 8.0
+_MAX_REASONING_TOKENS_PER_DELTA = 128.0
 _MAX_CALIBRATION_SAMPLES = 9
 _MAX_CALIBRATED_MODELS = 256
-_CALIBRATION_VERSION = 2
+_CALIBRATION_VERSION = 3
+
+
+def _max_tokens_per_delta(kind: str) -> float:
+    return _MAX_REASONING_TOKENS_PER_DELTA if kind == "reasoning" else _MAX_CONTENT_TOKENS_PER_DELTA
 
 
 def _scope_key(model_key: str | None, route_key: str | None = None) -> str | None:
@@ -107,9 +113,8 @@ class _SessionMeter:
     route_key: str | None = None
     span_start_ts: float = 0.0    # first delta of the CURRENT generation span
     generation_span_seconds: float = 0.0   # sum of closed generation spans
-    content_span_start_ts: float = 0.0     # first content delta of the CURRENT content span
-    content_span_seconds: float = 0.0      # sum of closed visible-content spans
     phase: str | None = None              # reasoning | content | paused | complete
+    exact_tps: float | None = None         # authoritative rate for the last completed API call
     paused: bool = False          # a tool is executing; no model deltas expected
 
     def total_tokens(self) -> int:
@@ -122,31 +127,33 @@ class _SessionMeter:
             open_span = self.last_token_ts - self.span_start_ts
         return max(0.0, self.generation_span_seconds + open_span)
 
-    def content_generation_span(self) -> float:
-        """Seconds spent streaming visible content (closed + open span)."""
-        open_span = 0.0
-        if self.content_span_start_ts > 0.0 and self.last_token_ts > self.content_span_start_ts:
-            open_span = self.last_token_ts - self.content_span_start_ts
-        return max(0.0, self.content_span_seconds + open_span)
-
     def tps(self, calibration: float | dict | None = None) -> float | None:
-        """Visible-content tokens per visible-content second.
+        """Calibrated all-stream tokens per full generation second.
 
-        Reasoning and tool phases deliberately withhold the live reading: their
-        delta packing is unstable, and tool arguments never stream through the
-        content callback.  The settled value remains the authoritative all-token
-        rate over the full generation spans.
+        Reasoning and content use independent tokens-per-delta ratios.  Tool
+        phases do not call this estimator: they display the exact rate from
+        the last completed API call instead.
         """
-        span = self.content_generation_span()
-        if span <= 0.0 or self.output_tokens <= 0:
+        span = self.generation_span()
+        if span <= 0.0:
             return None
         if isinstance(calibration, dict):
-            ratio = calibration.get("content") or calibration.get("total")
+            if calibration.get("total") is not None:
+                tokens = self.total_tokens() * float(calibration["total"])
+            else:
+                tokens = 0.0
+                for count, name in (
+                    (self.reasoning_tokens, "reasoning"),
+                    (self.output_tokens, "content"),
+                ):
+                    ratio = calibration.get(name)
+                    if count > 0:
+                        if ratio is None:
+                            return None
+                        tokens += count * float(ratio)
         else:
-            ratio = calibration or 1.0
-        if ratio is None:
-            return None
-        return self.output_tokens * float(ratio) / span
+            tokens = self.total_tokens() * float(calibration or 1.0)
+        return tokens / span
 
 
 def settle_turn_tps(
@@ -187,6 +194,7 @@ class GlobalMeter:
         '_readings',          # [(monotonic_ts, tps), ...] rolling 60-minute history
         '_window_start',      # monotonic ts of current window
         '_calibration',       # scope -> {reasoning/content/total: [samples]}
+        '_calibration_rejected',  # scope -> kind -> recent agreeing outliers
         '_persistence_path',
     )
 
@@ -195,7 +203,8 @@ class GlobalMeter:
         self._sessions: dict[str, _SessionMeter] = {}
         self._readings: list[tuple[float, float]] = []
         self._window_start = time.monotonic()
-        self._calibration: dict[str, dict[str, list[float]]] = {}
+        self._calibration: OrderedDict[str, dict[str, list[float]]] = OrderedDict()
+        self._calibration_rejected: dict[str, dict[str, list[float]]] = {}
         self._persistence_path = Path(persistence_path) if persistence_path else None
         if self._persistence_path is not None:
             self._load_calibration()
@@ -252,7 +261,7 @@ class GlobalMeter:
                 return
             if s.first_token_ts == 0.0:
                 s.first_token_ts = now
-            self._touch(s, now, "content")
+            self._touch(s, now)
             s.output_tokens = running_output_tokens
             if s.ttft_ms is None and s.pending_started_at is not None:
                 s.ttft_ms = max(0, round((time.time() - s.pending_started_at) * 1000))
@@ -265,7 +274,7 @@ class GlobalMeter:
                 return
             if s.first_token_ts == 0.0:
                 s.first_token_ts = now
-            self._touch(s, now, "reasoning")
+            self._touch(s, now)
             s.reasoning_tokens = running_reasoning_tokens
 
     def pause(self, stream_id: str) -> None:
@@ -280,9 +289,15 @@ class GlobalMeter:
             if s is None or s.paused:
                 return
             self._close_span(s, now)
-            self._close_content_span(s, now)
             s.phase = "paused"
             s.paused = True
+
+    def set_exact_tps(self, stream_id: str, value: float | None) -> None:
+        """Publish the authoritative rate for the last completed API call."""
+        with self._lock:
+            session = self._sessions.get(stream_id)
+            if session is not None:
+                session.exact_tps = float(value) if value is not None and value > 0 else None
 
     def finish_generation(self, stream_id: str) -> None:
         """Close the final API call's generation span at turn settlement."""
@@ -292,7 +307,6 @@ class GlobalMeter:
             if s is None:
                 return
             self._close_span(s, now)
-            self._close_content_span(s, now)
             s.phase = "complete"
             s.paused = True
 
@@ -370,6 +384,8 @@ class GlobalMeter:
         scope = _scope_key(model_key, route_key)
         with self._lock:
             groups = self._calibration.get(scope, {}) if scope else {}
+            if scope in self._calibration:
+                self._calibration.move_to_end(scope)
             return {
                 kind: (round(float(median(groups[kind])), 6) if groups.get(kind) else None)
                 for kind in ("reasoning", "content", "total")
@@ -407,20 +423,22 @@ class GlobalMeter:
             active = [s for s in self._sessions.values() if s.first_token_ts > 0]
             readings = []
             for s in active:
-                # Live TPS is a visible-content metric only.  Reasoning deltas
-                # batch unpredictably, and paused/tool phases have no streamed
-                # content denominator; both must clear the header chip.
-                if s.phase != "content":
+                if s.paused:
+                    if s.exact_tps is not None and s.exact_tps > 0:
+                        readings.append((s.exact_tps, True))
                     continue
                 if s.model_key is None:
                     calibration, calibrated = 1.0, False
                 else:
-                    groups = self._calibration.get(_scope_key(s.model_key, s.route_key) or "", {})
+                    scope = _scope_key(s.model_key, s.route_key)
+                    groups = self._calibration.get(scope or "", {})
+                    if scope in self._calibration:
+                        self._calibration.move_to_end(scope)
                     calibration = {
                         kind: (float(median(groups[kind])) if groups.get(kind) else None)
                         for kind in ("reasoning", "content", "total")
                     }
-                    if calibration.get("content") is None and calibration.get("total") is None:
+                    if not any(value is not None for value in calibration.values()):
                         continue
                     calibrated = True
                 value = s.tps(calibration)
@@ -456,18 +474,14 @@ class GlobalMeter:
     # ── Internals (caller holds the lock) ─────────────────────────────────────
 
     @staticmethod
-    def _touch(s: _SessionMeter, now: float, channel: str) -> None:
-        """Record a delta arrival and advance the matching generation span."""
-        if channel == "reasoning":
-            GlobalMeter._close_content_span(s, now)
-        elif channel == "content" and s.phase != "content":
-            GlobalMeter._close_content_span(s, now)
-            s.content_span_start_ts = now
+    def _touch(s: _SessionMeter, now: float) -> None:
+        """Record a delta arrival: open a span on the first delta (or the first
+        delta after a pause), then advance the span end."""
         if s.span_start_ts == 0.0 or s.paused:
             s.span_start_ts = now
             s.paused = False
+        s.exact_tps = None
         s.last_token_ts = now
-        s.phase = channel
 
     @staticmethod
     def _close_span(s: _SessionMeter, ended_at: float | None = None) -> None:
@@ -476,31 +490,40 @@ class GlobalMeter:
             s.generation_span_seconds += end - s.span_start_ts
         s.span_start_ts = 0.0
 
-    @staticmethod
-    def _close_content_span(s: _SessionMeter, ended_at: float | None = None) -> None:
-        end = float(ended_at if ended_at is not None else s.last_token_ts)
-        if s.content_span_start_ts > 0.0 and end > s.content_span_start_ts:
-            s.content_span_seconds += end - s.content_span_start_ts
-        s.content_span_start_ts = 0.0
-
     def _accept_sample(self, scope: str, kind: str, observed: float) -> bool:
-        if not math.isfinite(observed) or not (_MIN_TOKENS_PER_DELTA <= observed <= _MAX_TOKENS_PER_DELTA):
+        maximum = _max_tokens_per_delta(kind)
+        if not math.isfinite(observed) or not (_MIN_TOKENS_PER_DELTA <= observed <= maximum):
             return False
         groups = self._calibration.setdefault(scope, {})
+        self._calibration.move_to_end(scope)
         values = groups.setdefault(kind, [])
+        rejected = self._calibration_rejected.setdefault(scope, {}).setdefault(kind, [])
         if len(values) >= 3:
             center = median(values)
             mad = median(abs(value - center) for value in values)
             tolerance = max(3.0 * 1.4826 * mad, center * 0.25, 0.05)
             if abs(observed - center) > tolerance:
+                rejected.append(observed)
+                del rejected[:-3]
+                if len(rejected) >= 3:
+                    new_center = median(rejected)
+                    new_mad = median(abs(value - new_center) for value in rejected)
+                    new_tolerance = max(3.0 * 1.4826 * new_mad, new_center * 0.25, 0.05)
+                    if max(rejected) - min(rejected) <= new_tolerance:
+                        values[:] = rejected[-3:]
+                        rejected.clear()
+                        del values[:-_MAX_CALIBRATION_SAMPLES]
+                        return True
                 return False
+        rejected.clear()
         values.append(observed)
         del values[:-_MAX_CALIBRATION_SAMPLES]
         return True
 
     def _trim_calibration_locked(self) -> None:
         while len(self._calibration) > _MAX_CALIBRATED_MODELS:
-            self._calibration.pop(next(iter(self._calibration)))
+            scope, _ = self._calibration.popitem(last=False)
+            self._calibration_rejected.pop(scope, None)
 
     def _load_calibration(self) -> None:
         if self._persistence_path is None:
@@ -509,8 +532,9 @@ class GlobalMeter:
             payload = json.loads(self._persistence_path.read_text(encoding="utf-8"))
         except (OSError, ValueError, TypeError):
             return
-        if not isinstance(payload, dict) or payload.get("version") != _CALIBRATION_VERSION:
+        if not isinstance(payload, dict) or payload.get("version") not in (2, _CALIBRATION_VERSION):
             return
+        cache_version = payload.get("version")
         profiles = payload.get("profiles")
         if not isinstance(profiles, dict):
             return
@@ -519,13 +543,18 @@ class GlobalMeter:
                 continue
             cleaned: dict[str, list[float]] = {}
             for kind in ("reasoning", "content", "total"):
+                # v2 rejected every large reasoning sample at the old global
+                # ceiling, so its persisted reasoning median is selection-biased.
+                if cache_version == 2 and kind == "reasoning":
+                    continue
                 values = groups.get(kind)
                 if not isinstance(values, list):
                     continue
+                maximum = _max_tokens_per_delta(kind)
                 valid = [
                     float(value) for value in values[-_MAX_CALIBRATION_SAMPLES:]
                     if isinstance(value, (int, float)) and math.isfinite(value)
-                    and _MIN_TOKENS_PER_DELTA <= value <= _MAX_TOKENS_PER_DELTA
+                    and _MIN_TOKENS_PER_DELTA <= value <= maximum
                 ]
                 if valid:
                     cleaned[kind] = valid

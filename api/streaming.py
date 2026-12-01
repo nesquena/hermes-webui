@@ -15663,7 +15663,11 @@ def _run_agent_streaming(
             _reasoning_buffer = ['']
             _metering_output_deltas = [0]
             _metering_reasoning_deltas = [0]
-            _metering_saw_tool_call = [False]
+            _metering_call_output_base = [None]
+            _metering_call_reasoning_base = [None]
+            _metering_call_span_base = [0.0]
+            _metering_call_output_delta_base = [0]
+            _metering_call_reasoning_delta_base = [0]
 
             def _flush_reasoning_buffer():
                 # #4729: emit any coalesced-but-not-yet-flushed reasoning text immediately.
@@ -16106,11 +16110,49 @@ def _run_agent_streaming(
                     return
 
             def on_tool_start(tool_call_id, name, args):
-                _metering_saw_tool_call[0] = True
                 # The model has stopped emitting for this API call; the turn is now
                 # spending wall-clock in a tool. Close the generation span so the
                 # live TPS denominator does not keep growing while no tokens arrive.
                 meter().pause(stream_id)
+                try:
+                    current_completion = int(getattr(agent, 'session_completion_tokens', 0) or 0)
+                    current_reasoning = int(getattr(agent, 'session_reasoning_tokens', 0) or 0)
+                    call_completion = max(0, current_completion - int(_metering_call_output_base[0] or 0))
+                    call_reasoning = max(0, current_reasoning - int(_metering_call_reasoning_base[0] or 0))
+                    call_span = max(0.0, meter().generation_span(stream_id) - _metering_call_span_base[0])
+                    call_reasoning_deltas = max(
+                        0, _metering_reasoning_deltas[0] - _metering_call_reasoning_delta_base[0]
+                    )
+                    call_content_deltas = max(
+                        0, _metering_output_deltas[0] - _metering_call_output_delta_base[0]
+                    )
+                    if call_completion > 0 and call_span > 0:
+                        meter().set_exact_tps(stream_id, round(call_completion / call_span, 1))
+                        calibration_model = (
+                            _last_runtime_model_identity[1]
+                            if _last_runtime_model_identity else (resolved_model or model)
+                        )
+                        calibration_route = (
+                            getattr(agent, 'base_url', None)
+                            or resolved_base_url or resolved_provider
+                        )
+                        meter().record_calibration(
+                            calibration_model,
+                            call_completion,
+                            call_reasoning_deltas + call_content_deltas,
+                            route_key=calibration_route,
+                            has_tool_calls=True,
+                            reasoning_tokens=call_reasoning,
+                            reasoning_deltas=call_reasoning_deltas,
+                            content_deltas=call_content_deltas,
+                        )
+                    _metering_call_output_base[0] = current_completion
+                    _metering_call_reasoning_base[0] = current_reasoning
+                    _metering_call_span_base[0] = meter().generation_span(stream_id)
+                    _metering_call_output_delta_base[0] = _metering_output_deltas[0]
+                    _metering_call_reasoning_delta_base[0] = _metering_reasoning_deltas[0]
+                except Exception:
+                    logger.debug('Failed to settle per-call TPS at tool start', exc_info=True)
                 if tool_call_id:
                     _tool_call_reasoning_idx.setdefault(tool_call_id, []).append(_unbound_reasoning_idx[0])
                     _tool_start_order.append(tool_call_id)
@@ -17116,6 +17158,8 @@ def _run_agent_streaming(
             # object is the only authoritative per-turn baseline.
             _metering_turn_output_base = getattr(agent, 'session_completion_tokens', None)
             _metering_turn_reasoning_base = getattr(agent, 'session_reasoning_tokens', None)
+            _metering_call_output_base[0] = int(_metering_turn_output_base or 0)
+            _metering_call_reasoning_base[0] = int(_metering_turn_reasoning_base or 0)
             result = agent.run_conversation(**_run_conversation_kwargs)
             _remember_pending_steer_result(result)
             # #7237 review round-N+1 residual (nesquena-hermes, 2026-09-28):
@@ -18092,14 +18136,6 @@ def _run_agent_streaming(
                     _metering_turn_output_base
                     if _metering_turn_output_base is not None else prev_output_tokens
                 )
-                turn_reasoning_base = (
-                    _metering_turn_reasoning_base
-                    if _metering_turn_reasoning_base is not None else 0
-                )
-                turn_reasoning_tokens = (
-                    max(0, int(session_reasoning_tokens or 0) - int(turn_reasoning_base))
-                    if session_reasoning_tokens is not None else None
-                )
                 prev_cache_read_tokens = getattr(s, 'cache_read_tokens', 0) or 0
                 prev_cache_write_tokens = getattr(s, 'cache_write_tokens', 0) or 0
                 prev_estimated_cost = getattr(s, 'estimated_cost', 0.0) or 0.0
@@ -18185,9 +18221,9 @@ def _run_agent_streaming(
                 _turn_tps = settle_turn_tps(
                     calibration_output_tokens, _generation_span_seconds, _turn_duration_seconds,
                 )
-                # Teach the meter this model/route's streamed-channel ratios.
-                # Tool-call argument tokens are excluded from content calibration;
-                # only an explicit reasoning-token breakdown may teach a tool turn.
+                # Teach the meter from the FINAL API call only.  Earlier tool
+                # calls were calibrated at their tool-start boundary; folding
+                # the whole turn together would mix different chunking regimes.
                 _calibration_model = (
                     _last_runtime_model_identity[1]
                     if _last_runtime_model_identity else (resolved_model or model)
@@ -18196,16 +18232,29 @@ def _run_agent_streaming(
                     getattr(agent, 'base_url', None)
                     or resolved_base_url or resolved_provider
                 )
-                meter().record_calibration(
-                    _calibration_model,
-                    calibration_output_tokens,
-                    _metering_output_deltas[0] + _metering_reasoning_deltas[0],
-                    route_key=_calibration_route,
-                    has_tool_calls=_metering_saw_tool_call[0],
-                    reasoning_tokens=turn_reasoning_tokens,
-                    reasoning_deltas=_metering_reasoning_deltas[0],
-                    content_deltas=_metering_output_deltas[0],
+                _final_call_completion = max(
+                    0, int(output_tokens or 0) - int(_metering_call_output_base[0] or 0)
                 )
+                _final_call_reasoning = max(
+                    0, int(session_reasoning_tokens or 0) - int(_metering_call_reasoning_base[0] or 0)
+                )
+                _final_reasoning_deltas = max(
+                    0, _metering_reasoning_deltas[0] - _metering_call_reasoning_delta_base[0]
+                )
+                _final_content_deltas = max(
+                    0, _metering_output_deltas[0] - _metering_call_output_delta_base[0]
+                )
+                if _final_call_completion > 0 and (_final_reasoning_deltas + _final_content_deltas) > 0:
+                    meter().record_calibration(
+                        _calibration_model,
+                        _final_call_completion,
+                        _final_reasoning_deltas + _final_content_deltas,
+                        route_key=_calibration_route,
+                        has_tool_calls=False,
+                        reasoning_tokens=_final_call_reasoning,
+                        reasoning_deltas=_final_reasoning_deltas,
+                        content_deltas=_final_content_deltas,
+                    )
                 _gateway_routing = _extract_gateway_routing_metadata(
                     agent,
                     result,

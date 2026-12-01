@@ -8,10 +8,12 @@ Three defects this file pins (all reproduced on the pre-fix tree):
 2. The settled denominator stopped at the last streamed text delta, omitting
    unstreamed tool-argument tails and inflating tool-heavy turns.  It must run
    from each API call's first delta through API completion.
-3. The live numerator counted SSE delta EVENTS as tokens, and reasoning delta
-   packing is too unstable to calibrate safely.  Live TPS is now a
-   visible-content-only metric; reasoning/tool phases withhold the reading.
+3. The live numerator counted SSE delta EVENTS as tokens, and the old global
+   ceiling rejected Step 5's large reasoning samples.  Live TPS now uses
+   separate reasoning/content ratios, accepts large reasoning batches, and
+   replaces the estimate with an exact per-call rate during tool execution.
 """
+import json
 from pathlib import Path
 
 import pytest
@@ -70,11 +72,15 @@ def test_live_tps_denominator_excludes_tool_gap(clock):
     _stream(meter, clock, "s", 10, start=10)   # 10 more content deltas over 1.0s
 
     stats = meter.get_stats("s")
-    # 20 deltas * 2 tokens / 1.9 visible-content seconds == 21.1 tok/s.
-    # Reasoning/tool time and whole-turn wall-clock are not in the denominator.
+    # 20 deltas * 2 tokens / 1.9 generation seconds == 21.1 tok/s.
+    # Tool time and whole-turn wall-clock are not in the denominator.
     assert stats["tps_available"] is True
     assert stats["tps_calibrated"] is True
     assert stats["tps"] == pytest.approx(21.1, abs=0.05)
+
+    meter.pause("s")
+    meter.set_exact_tps("s", 123.4)
+    assert meter.get_stats("s")["tps"] == pytest.approx(123.4)
 
 
 def test_generation_span_sums_closed_and_open_spans(clock):
@@ -110,9 +116,12 @@ def test_finish_generation_includes_unstreamed_tool_argument_tail(clock):
     assert settle_turn_tps(600, meter.generation_span("s"), 30.0) == 200.0
 
 
-def test_content_live_span_excludes_reasoning_and_tool_gaps(clock):
+def test_live_tps_includes_reasoning_and_content(clock):
     meter = GlobalMeter()
-    meter.record_calibration("m", 200, 100)  # 2 tokens per content delta
+    meter.record_calibration(
+        "m", 1600, 1000, has_tool_calls=False,
+        reasoning_tokens=1000, reasoning_deltas=500, content_deltas=500,
+    )
     meter.begin_session("s", model_key="m")
     for i in range(1, 11):
         meter.record_reasoning("s", i)
@@ -120,13 +129,11 @@ def test_content_live_span_excludes_reasoning_and_tool_gaps(clock):
     for i in range(1, 11):
         meter.record_token("s", i)
         clock.advance(0.1)
+    # (10 reasoning * 2 + 10 content * 1.2) / 1.9s == 16.8 tok/s.
+    assert meter.get_stats("s")["tps"] == pytest.approx(16.8, abs=0.1)
     meter.pause("s")
-    clock.advance(30.0)
-    for i in range(11, 21):
-        meter.record_token("s", i)
-        clock.advance(0.1)
-    # 20 content deltas * 2 tokens / 1.9 content seconds == 21.1 tok/s.
-    assert meter.get_stats("s")["tps"] == pytest.approx(21.1, abs=0.05)
+    meter.set_exact_tps("s", 99.1)
+    assert meter.get_stats("s")["tps"] == pytest.approx(99.1)
 
 
 # ── live reading: numerator (tokens, not delta events) ────────────────────────
@@ -249,10 +256,14 @@ def test_streaming_settles_on_the_turns_own_tokens_and_generation_span():
 
     tool_start = STREAMING_PY.find("def on_tool_start(tool_call_id, name, args):")
     assert tool_start != -1
-    tool_start_body = STREAMING_PY[tool_start:tool_start + 600]
+    tool_start_body = STREAMING_PY[tool_start:tool_start + 2200]
     assert "meter().pause(stream_id)" in tool_start_body, (
         "a tool starting must close the live generation span"
     )
+    assert "meter().set_exact_tps(stream_id" in tool_start_body
+    assert "has_tool_calls=True" in tool_start_body
+    assert "_final_call_completion" in STREAMING_PY
+    assert "has_tool_calls=False" in STREAMING_PY
 
 
 # ── calibrated live TPS: tool tokens must not poison the ratio ────────────────
@@ -279,7 +290,7 @@ def test_tool_turn_can_teach_reasoning_but_never_content_ratio(clock):
     assert ratios["total"] is None
 
 
-def test_live_tps_uses_content_span_and_ratio_only(clock):
+def test_live_tps_uses_separate_reasoning_and_content_ratios(clock):
     meter = GlobalMeter()
     meter.record_calibration(
         "m", 1600, 1000, has_tool_calls=False,
@@ -289,13 +300,12 @@ def test_live_tps_uses_content_span_and_ratio_only(clock):
     for i in range(1, 11):
         meter.record_reasoning("s", i)
         clock.advance(0.1)
-    assert meter.get_stats("s")["tps_available"] is False
+    assert meter.get_stats("s")["tps_available"] is True
     for i in range(1, 11):
         meter.record_token("s", i)
         clock.advance(0.1)
-    # Only the 10 visible-content deltas and their 0.9s open span count:
-    # 10 * 1.2 / 0.9 == 13.3 tok/s.  Reasoning neither adds tokens nor time.
-    assert meter.get_stats("s")["tps"] == pytest.approx(13.3, abs=0.1)
+    # 10 reasoning deltas * 2 + 10 content deltas * 1.2 = 32 tokens / 1.9s.
+    assert meter.get_stats("s")["tps"] == pytest.approx(16.8, abs=0.1)
 
 
 def test_tool_heavy_live_turn_stays_near_true_rate_after_clean_calibration(clock):
@@ -311,10 +321,11 @@ def test_tool_heavy_live_turn_stays_near_true_rate_after_clean_calibration(clock
     for i in range(1, 11):
         meter.record_token("tool-heavy", i)
         clock.advance(0.1)
-    assert meter.get_stats("tool-heavy")["tps"] == pytest.approx(13.3, abs=0.1)
+    assert meter.get_stats("tool-heavy")["tps"] == pytest.approx(17.9, abs=0.1)
     meter.pause("tool-heavy")
-    # Tool execution must clear the chip rather than freeze a stale estimate.
     assert meter.get_stats("tool-heavy")["tps_available"] is False
+    meter.set_exact_tps("tool-heavy", 143.2)
+    assert meter.get_stats("tool-heavy")["tps"] == pytest.approx(143.2)
 
 
 def test_missing_channel_ratio_withholds_live_reading(clock):
@@ -342,6 +353,49 @@ def test_outlier_is_rejected_and_median_survives_one_bad_sample():
     for value in (2.0, 2.1, 1.9, 2.0, 7.9):
         meter.record_calibration("m", int(value * 100), 100)
     assert meter.tokens_per_delta("m") == pytest.approx(2.0, abs=0.01)
+
+
+def test_large_reasoning_batches_are_accepted():
+    meter = GlobalMeter()
+    meter.record_calibration(
+        "m", 3300, 100, has_tool_calls=True,
+        reasoning_tokens=3300, reasoning_deltas=100, content_deltas=0,
+    )
+    assert meter.calibration_ratios("m")["reasoning"] == pytest.approx(33.0)
+
+
+def test_three_agreeing_outliers_reset_a_stale_calibration():
+    meter = GlobalMeter()
+    for value in (2.0, 2.1, 1.9):
+        meter.record_calibration("m", int(value * 100), 100)
+    for _ in range(3):
+        meter.record_calibration("m", 600, 100)
+    assert meter.tokens_per_delta("m") == pytest.approx(6.0)
+
+
+def test_v2_cache_migration_drops_biased_reasoning_but_keeps_content(tmp_path):
+    path = tmp_path / "calibration.json"
+    path.write_text(json.dumps({
+        "version": 2,
+        "profiles": {"m": {"reasoning": [2.4], "content": [1.9], "total": [2.0]}},
+    }), encoding="utf-8")
+    meter = GlobalMeter(persistence_path=path)
+    ratios = meter.calibration_ratios("m")
+    assert ratios["reasoning"] is None
+    assert ratios["content"] == pytest.approx(1.9)
+    assert ratios["total"] == pytest.approx(2.0)
+
+
+def test_calibration_trim_evicts_least_recently_used_route(monkeypatch):
+    monkeypatch.setattr(metering, "_MAX_CALIBRATED_MODELS", 2)
+    meter = GlobalMeter()
+    meter.record_calibration("a", 200, 100)
+    meter.record_calibration("b", 200, 100)
+    assert meter.tokens_per_delta("a") == pytest.approx(2.0)
+    meter.record_calibration("c", 200, 100)
+    assert meter.tokens_per_delta("a") == pytest.approx(2.0)
+    assert meter.tokens_per_delta("b") is None
+    assert meter.tokens_per_delta("c") == pytest.approx(2.0)
 
 
 def test_calibration_persists_across_meter_instances(tmp_path):
