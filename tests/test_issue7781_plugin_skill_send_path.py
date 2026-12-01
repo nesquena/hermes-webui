@@ -86,6 +86,10 @@ let skillsPayload = [];
 const skillContentByName = {};
 // #7781 should-fix knob: make the /api/skills listing fetch reject.
 let skillsListingShouldFail = false;
+// #7781 (review 2026-11-30) knob: make the steer endpoint answer with a
+// fallback code instead of accepting. 'stream_dead' is the dead-run case the
+// client turns into the recovery strip whose button re-sends.
+let steerFallback = null;
 // #7781 [CORE] knobs: park a fetch on a promise the test settles only AFTER
 // switching the viewed session — the cross-chat race the finding describes.
 const deferredFetch = { target: null, resolve: null, reject: null };
@@ -346,6 +350,10 @@ const ctx = {
       return { content: skillContentByName[name] || '' };
     }
     if (path === '/api/chat/steer') {
+      // #7781 (review 2026-11-30): the steer target can answer stream_dead
+      // (the run ended / is cancelling / no longer belongs to this session).
+      // The client then shows the recovery strip whose button re-sends.
+      if (steerFallback) return { accepted: false, fallback: steerFallback };
       return { accepted: true, fallback: null, stream_id: 'run-steer-1' };
     }
     if (path === '/api/chat/start') {
@@ -369,6 +377,7 @@ const ctx = {
   __setComposer(text) { getEl('msg').value = text; },
   __composer() { const el = elementCache['msg']; return el ? el.value : null; },
   __failSkillsListing(v) { skillsListingShouldFail = !!v; },
+  __setSteerFallback(v) { steerFallback = v || null; },
   __deferFetch(target) { deferredFetch.target = target; deferredFetch.resolve = null; deferredFetch.reject = null; },
   __settleFetch(mode, message) {
     const settle = deferredFetch.resolve;
@@ -543,6 +552,92 @@ vm.runInContext(__MESSAGES_JS__, ctx);
         S.activeStreamId = null;
         window._defaultMessageMode = 'steer';
         return out;
+      };
+      // #7781 (review 2026-11-30): the dead-run recovery path. The steer
+      // endpoint answers stream_dead, the client renders the recovery strip,
+      // and the strip's button re-sends. This runner drives that WHOLE chain
+      // and records what the NEXT turn's /api/chat/start body carries — the
+      // content the agent actually receives, not an intermediate field.
+      const runDeadRunRecoveryChain = async (composerText, skills, contentMap, opts) => {
+        opts = opts || {};
+        __resetDraftSaves();
+        __resetDraftPayloads();
+        __resetDraftRevisions();
+        __setComposer(composerText);
+        __setSkills(skills);
+        __clearSkillContent();
+        for (const k in (contentMap || {})) __setSkillContent(k, contentMap[k]);
+        __resetApiCalls();
+        __resetQueue();
+        __resetCreated();
+        const _inner = document.getElementById('msgInner');
+        if (_inner) _inner.children.length = 0;
+        __failSkillsListing(false);
+        __setSteerFallback('stream_dead');
+        S.session = { session_id: opts.sessionId || 'sess-1', active_stream_id: 'run-steer-1' };
+        S.messages = [];
+        INFLIGHT = { 'sess-1': { messages: [] } };
+        S.busy = true;
+        S.activeStreamId = 'run-steer-1';
+        S.pendingFiles = [];
+        window._defaultMessageMode = opts.mode || 'steer';
+        let thrown = null;
+        // 1) the producer: a normal busy Send of a plugin-qualified command.
+        await send(composerText).catch((e) => { thrown = String((e && e.message) || e); });
+        const steerCalls = __apiCalls().filter((c) => c && c.path === '/api/chat/steer');
+        const steerCall = steerCalls[steerCalls.length - 1];
+        const steerText = steerCall ? JSON.parse(steerCall.opts.body).text : null;
+        // 2) the recovery strip the dead-run failure produced. It is appended
+        //    to the msgInner transcript, so look it up there.
+        const inner = document.getElementById('msgInner');
+        const strip = inner && inner.children
+          ? inner.children.find((e) => e && e.className === 'steer-recovery')
+          : null;
+        const retry = strip && strip.children.find((c) => c && c.tagName === 'BUTTON');
+        let fired = false;
+        let recoveryThrown = null;
+        if (retry && retry.__fire) {
+          fired = true;
+          __resetApiCalls();
+          try {
+            retry.__fire('click');
+          } catch (e) {
+            recoveryThrown = String((e && e.message) || e);
+          }
+          for (let i = 0; i < 200; i++) {
+            if (__apiCalls().some((c) => c && c.path === '/api/chat/start')) break;
+            await new Promise((r) => setTimeout(r, 5));
+          }
+        }
+        const startCall = __apiCalls().find((c) => c && c.path === '/api/chat/start');
+        const startBody = startCall ? JSON.parse(startCall.opts.body) : null;
+        // #7781 review 2026-11-30: the recovery must CARRY the resolved body
+        // into the next turn, not re-resolve it there. A second content fetch
+        // would mean the payload was dropped and the idle resolver had to
+        // look the skill up again — which also breaks when the listing is
+        // unavailable. Record the fetches the recovery made so a test can
+        // tell "carried" apart from "re-resolved".
+        const recoveryContentFetches = __apiCalls()
+          .filter((c) => c && c.path.indexOf('/api/skills/content?name=') === 0)
+          .map((c) => c.path);
+        const recoverySkillsFetches = __apiCalls().filter((c) => c && c.path === '/api/skills').length;
+        __setSteerFallback(null);
+        S.busy = false;
+        S.activeStreamId = null;
+        window._defaultMessageMode = 'steer';
+        return {
+          fired,
+          steerCalls: steerCalls.length,
+          steerText,
+          startBody,
+          // The message the AGENT receives on the next turn.
+          nextTurnMessage: startBody ? startBody.message : null,
+          recoveryContentFetches,
+          recoverySkillsFetches,
+          composerAfter: __composer(),
+          thrown,
+          recoveryThrown,
+        };
       };
       // Owner fence for the busy path: the skill fetches park the send, the
       // user opens another chat with a draft, then the fetch settles. Nothing
@@ -857,7 +952,7 @@ vm.runInContext(__MESSAGES_JS__, ctx);
           + "'reviewdemo:under_score' content provided below before responding"
           + ' to the next message. UNDERSCORE SKILL BODY '
           + '[FORCED SKILL CONTEXT: reviewdemo:under_score] do EXACT';
-        _showSteerRecovery(payload, explicitSteer, 'stream_dead', '/reviewdemo:under_score do EXACT');
+        _showSteerRecovery(payload, explicitSteer, 'stream_dead', '/reviewdemo:under_score do EXACT', true);
         const strip = __created().find((e) => e && e.className === 'steer-recovery');
         const retry = strip && strip.children.find((c) => c && c.tagName === 'BUTTON');
         let fired = false;
@@ -931,6 +1026,15 @@ vm.runInContext(__MESSAGES_JS__, ctx);
       // metadata is still loading — before the idle resolver clears anything.
       const _deadRun = await runDeadRunRecovery(true);
       const _deadRunBusy = await runDeadRunRecovery(false);
+      // #7781 (review 2026-11-30): the WHOLE dead-run recovery chain driven
+      // from the normal producer — a busy Send of a plugin-qualified command
+      // whose steer answer is stream_dead, then the recovery strip's button.
+      // The assertion target is the NEXT turn's dispatched message.
+      const _deadRunBusyProducer = await runDeadRunRecoveryChain('/reviewdemo:under_score do EXACT', [__UNDERSCORE_ROW__], { 'reviewdemo:under_score': 'UNDERSCORE SKILL BODY' }, {});
+      // The same chain from the EXPLICIT steer producer: /steer with a
+      // plugin-qualified command must resolve the skill body too, and the
+      // recovery re-send must keep it.
+      const _deadRunExplicitSteer = await runDeadRunRecoveryChain('/steer /reviewdemo:under_score do EXACT', [__UNDERSCORE_ROW__], { 'reviewdemo:under_score': 'UNDERSCORE SKILL BODY' }, { explicitSteer: true });
       // #7781 (P1 4719418028, greptile 2026-11-27): the LIVE browser File
       // objects staged for the owning chat must survive the restore's draft
       // write — never replaced by the signature's serialized metadata.
@@ -1021,6 +1125,8 @@ vm.runInContext(__MESSAGES_JS__, ctx);
         switchDuringMetadata: _switchDuringMetadata,
         deadRunRecovery: _deadRun,
         deadRunRecoveryBusy: _deadRunBusy,
+        deadRunBusyProducer: _deadRunBusyProducer,
+        deadRunExplicitSteer: _deadRunExplicitSteer,
         restoreRealFiles: {
           ownerDraft: _restoreRealFilesOwnerDraft,
           failurePath: _restoreRealFilesFailurePath,
@@ -1356,8 +1462,71 @@ def test_dead_run_recovery_send_keeps_the_skill_body():
     assert result["composerAfter"].startswith("[USER OVERRIDE]"), result
 
 
+# ── #7781 review 2026-11-30: the dead-run recovery must keep the resolved
+# plugin skill body on BOTH producers ────────────────────────────────────────
+# The earlier round only covered the EXPLICIT steer producer, and it did so
+# by handing ``_showSteerRecovery`` a hand-built payload. The NORMAL producer
+# — the busy Send branch that assembles the skill payload and steers it —
+# lost the body entirely: the recovery strip re-sent the short command with
+# ``literalSlash``, which skips the plugin resolver, so the next turn ran
+# without its skill. These tests drive the WHOLE chain and assert the content
+# the AGENT receives on the next turn.
+
+
+def test_dead_run_recovery_keeps_the_skill_body_from_the_busy_producer():
+    """busy Send -> steer answers stream_dead -> recovery strip -> Send.
+
+    The next turn must start with the resolved skill body plus the typed
+    instruction — the content the agent actually receives.
+    """
+    result = _run_send_harness()["deadRunBusyProducer"]
+    # The producer resolved the skill and steered it.
+    assert result["steerCalls"] == 1, result
+    assert "UNDERSCORE SKILL BODY" in (result["steerText"] or ""), result
+    # The dead-run failure produced the recovery strip and its button fired.
+    assert result["fired"] is True, result
+    # The next turn's dispatched message — what the agent receives — must
+    # carry the skill body, the typed args and the directive.
+    message = result["nextTurnMessage"]
+    assert message is not None, result
+    assert "UNDERSCORE SKILL BODY" in message, result
+    assert "do EXACT" in message, result
+    assert "[FORCED SKILL CONTEXT: reviewdemo:under_score]" in message, result
+    assert "You MUST follow the skill 'reviewdemo:under_score'" in message, result
+    # The body must be CARRIED into the next turn, not re-resolved there: the
+    # recovery must not need another listing/content round-trip. A re-resolve
+    # would also drop the body whenever the skill listing is unavailable.
+    assert result["recoveryContentFetches"] == [], result
+    assert result["recoverySkillsFetches"] == 0, result
+
+
+def test_dead_run_recovery_keeps_the_skill_body_from_the_explicit_steer():
+    """The same chain from the EXPLICIT steer producer must keep the body.
+
+    ``/steer`` with a plugin-qualified command has to resolve the skill too,
+    and the dead-run recovery must not drop it on the way out.
+    """
+    result = _run_send_harness()["deadRunExplicitSteer"]
+    assert result["steerCalls"] == 1, result
+    assert "UNDERSCORE SKILL BODY" in (result["steerText"] or ""), result
+    assert result["fired"] is True, result
+    message = result["nextTurnMessage"]
+    assert message is not None, result
+    assert "UNDERSCORE SKILL BODY" in message, result
+    assert "do EXACT" in message, result
+    assert "[FORCED SKILL CONTEXT: reviewdemo:under_score]" in message, result
+    # Carried, not re-resolved — see the busy-producer case above.
+    assert result["recoveryContentFetches"] == [], result
+    assert result["recoverySkillsFetches"] == 0, result
+
+
 def test_busy_dead_run_recovery_send_keeps_the_skill_body():
-    """普通 busy Send 的 explicitSteer=false 也必须重用已组装 payload。"""
+    """The recovery strip must reuse the payload the busy branch assembled.
+
+    A direct unit of the recovery helper: the strip is handed the assembled
+    skill payload and the short command, and the retry it performs must
+    dispatch the payload — not the short command.
+    """
     result = _run_send_harness()["deadRunRecoveryBusy"]
     assert result["fired"] is True, result
     body = result["startBody"]

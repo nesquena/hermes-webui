@@ -1756,7 +1756,31 @@ async function cmdSteer(args){
     return;
   }
   if(!S.session){showToast(t('no_active_session'));return;}
-  await _trySteer(msg, /*explicitSteer=*/true);
+  // #7781 review 2026-11-30: an EXPLICIT /steer of a plugin-qualified command
+  // is a skill invocation too. Resolve it the same way the busy Send branch
+  // does, so the steered text carries the skill body and the dead-run
+  // recovery has a real payload to hand to the next turn.
+  let steerText=msg;
+  let resolvedPayload=false;
+  if(typeof _loadPluginSkillForCommand==='function'&&typeof _buildPluginSkillSteerPayload==='function'&&msg.startsWith('/')){
+    const _cmd=typeof parseCommand==='function'&&parseCommand(msg);
+    if(_cmd&&String(_cmd.name||'').indexOf(':')>=0){
+      let _resolved=null;
+      let _error=null;
+      try{
+        _resolved=await _loadPluginSkillForCommand(_cmd.name,S.session.session_id);
+      }catch(e){_error=e;}
+      if(_error){
+        showToast(`Plugin skill error: ${_error&&_error.message||_error}`,3500);
+        return;
+      }
+      if(_resolved){
+        steerText=_buildPluginSkillSteerPayload(_resolved,_cmd.args);
+        resolvedPayload=true;
+      }
+    }
+  }
+  await _trySteer(steerText, /*explicitSteer=*/true, {restoreText:msg, resolvedPayload:resolvedPayload});
 }
 
 function _steerFailureMessageKey(fallback) {
@@ -1786,7 +1810,14 @@ function _showSteerIndicator(text){
   if(typeof scrollToBottom==='function') scrollToBottom();
 }
 
-function _showSteerRecovery(msg, explicitSteer, fallback, restoreText) {
+function _showSteerRecovery(msg, explicitSteer, fallback, restoreText, resolvedPayload) {
+  // `resolvedPayload` states that the steered text IS an assembled plugin
+  // skill payload. It may arrive as a boolean or as an options bag
+  // ({resolvedPayload:true}) so a caller can pass its own option set through
+  // without inventing another positional slot.
+  const carriesResolvedPayload=!!(resolvedPayload&&typeof resolvedPayload==='object'
+    ?resolvedPayload.resolvedPayload
+    :resolvedPayload);
   const inner = document.getElementById('msgInner');
   if (!inner) return;
   const old = inner.querySelector('.steer-recovery');
@@ -1806,21 +1837,35 @@ function _showSteerRecovery(msg, explicitSteer, fallback, restoreText) {
       // #7781 review 2026-11-23 [CORE]: a dead-run retry must start the next
       // turn with the SAME skill body. `literalSlash` skips the plugin
       // resolver, so restoring only the short command dropped the assembled
-      // payload and the new turn ran without its skill. When the payload
-      // differs from the visible text, restore and send the PAYLOAD itself —
+      // payload and the new turn ran without its skill.
+      // #7781 review 2026-11-30: the payload gate used to be `explicitSteer`,
+      // which only the EXPLICIT /steer producer satisfied. The NORMAL producer
+      // — the busy Send branch — assembles the very same skill payload and
+      // steers it, so its dead-run retry dropped the body too. The producer
+      // now states plainly whether the steered text IS a resolved plugin
+      // skill payload (`resolvedPayload`), and that flag — not the steer
+      // flavour — decides whether the retry carries the payload.
+      //
+      // When the payload is carried, send() receives it WITHOUT literalSlash:
       // it no longer parses as a plugin command, so send() passes it through
-      // untouched. Only the plain (unresolved) case keeps literalSlash's
-      // verbatim behaviour.
+      // untouched and the next turn starts with the skill body. A plain
+      // (unresolved) steer keeps literalSlash's verbatim behaviour.
+      // The payload goes into the composer first, because send() reads its
+      // text from there — carrying the payload without putting it there would
+      // re-send the short command and drop the body all over again.
       const assembled=String(msg||'');
       const visible=String(restoreText!=null?restoreText:msg||'');
-      const payload=(assembled&&assembled!==visible)?assembled:null;
+      const carriesPayload=carriesResolvedPayload&&!!assembled&&assembled!==visible;
+      const payload=carriesPayload?assembled:null;
+      // send() takes its text from the composer, so a carried payload has to
+      // BE the composer content — otherwise the retry would re-send the short
+      // command and drop the skill body again.
       if(payload||explicitSteer){
         const inp=$('msg');
         if(inp){
           // `msg` may be the assembled skill payload while `restoreText` is
-          // the short command the user typed. This applies to normal busy
-          // Send as well as explicit /steer. Explicit plain-text steer keeps
-          // its existing `/steer x` → `x` recovery behaviour.
+          // the short command the user typed. This applies to the normal busy
+          // Send producer as well as the explicit /steer one.
           inp.value=(payload||visible).trim();
           if(typeof autoResize==='function')autoResize();
         }
@@ -2319,7 +2364,7 @@ async function _trySteer(msg, explicitSteer, opts){
   }
   const clearedDeadRun=deadRunFallback&&_steerClearCurrentOwnerDeadRun(ownerSid,ownerStreamId);
   if(!deadRunFallback||applyCurrentFailure)showToast(t(_steerFailureMessageKey(fallbackCode)), 3500);
-  if(_steerOwnerIsCurrent(ownerSid)&&(!deadRunFallback||clearedDeadRun)) _showSteerRecovery(originalMsg, explicitSteer, fallbackCode, restoreMsg);
+  if(_steerOwnerIsCurrent(ownerSid)&&(!deadRunFallback||clearedDeadRun)) _showSteerRecovery(originalMsg, explicitSteer, fallbackCode, restoreMsg, !!(opts&&opts.resolvedPayload));
   return false;
 }
 

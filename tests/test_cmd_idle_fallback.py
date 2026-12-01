@@ -14,6 +14,59 @@ import pathlib
 COMMANDS_JS = (pathlib.Path(__file__).parent.parent / "static" / "commands.js").read_text(encoding="utf-8")
 
 
+def _function_body(source: str, fn_name: str, window: int = 800) -> str:
+    """Return the real body of ``async function <fn_name>(...)`` from ``source``.
+
+    #7781 review 2026-11-30: cmdSteer grew (it now resolves a plugin-qualified
+    command), so a fixed character window can cut the function before its
+    _trySteer call. Take the real function body by brace matching — comments
+    and string literals are skipped so their braces do not skew the count —
+    and fall back to the window when the body cannot be delimited.
+    """
+    idx = source.find(f"async function {fn_name}(")
+    assert idx >= 0, f"{fn_name} not found in commands.js"
+    start = source.find("{", idx)
+    if start >= 0:
+        depth = 0
+        in_string = None
+        escaped = False
+        i = start
+        while i < len(source):
+            ch = source[i]
+            nxt = source[i + 1] if i + 1 < len(source) else ""
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == in_string:
+                    in_string = None
+            elif ch == "/" and nxt == "/":
+                # Line comment: skip to the newline (comments may contain
+                # quotes and braces that must not affect the matching).
+                j = source.find("\n", i)
+                if j < 0:
+                    break
+                i = j
+                continue
+            elif ch == "/" and nxt == "*":
+                j = source.find("*/", i + 2)
+                if j < 0:
+                    break
+                i = j + 2
+                continue
+            elif ch in ("'", '"', "`"):
+                in_string = ch
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return source[idx: i + 1]
+            i += 1
+    return source[idx: idx + window]
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Source-level structural checks
 # ─────────────────────────────────────────────────────────────────────────────
@@ -23,9 +76,7 @@ class TestIdleFallbackStructure:
     showing an error toast."""
 
     def _get_function_body(self, fn_name: str, window: int = 800) -> str:
-        idx = COMMANDS_JS.find(f"async function {fn_name}(")
-        assert idx >= 0, f"{fn_name} not found in commands.js"
-        return COMMANDS_JS[idx: idx + window]
+        return _function_body(COMMANDS_JS, fn_name, window)
 
     # /queue ──────────────────────────────────────────────────────────────────
 
@@ -137,9 +188,7 @@ class TestBusyPathsStillWork:
     """Active-session paths must be unchanged — guards are preserved."""
 
     def _get_function_body(self, fn_name: str, window: int = 800) -> str:
-        idx = COMMANDS_JS.find(f"async function {fn_name}(")
-        assert idx >= 0
-        return COMMANDS_JS[idx: idx + window]
+        return _function_body(COMMANDS_JS, fn_name, window)
 
     def test_queue_still_queues_when_busy(self):
         """When S.busy, cmdQueue must still call queueSessionMessage."""

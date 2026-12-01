@@ -101,7 +101,10 @@ class TestSlashCommandHandlers:
         delegation and blocks the old cancel-on-failure path."""
         idx = COMMANDS_JS.find("async function cmdSteer(")
         assert idx >= 0
-        body = COMMANDS_JS[idx:idx + 800]
+        # #7781 review 2026-11-30: cmdSteer grew (it now resolves a
+        # plugin-qualified command), so take the whole function body instead
+        # of a fixed character window.
+        body = _source_between(COMMANDS_JS, "async function cmdSteer(", "\nfunction _steerFailureMessageKey(")
         # cmdSteer delegates to _trySteer; fallback must not cancel.
         assert "_trySteer" in body, "cmdSteer must call _trySteer to use the real /api/chat/steer endpoint"
         # The shared helper must contain the non-cancelling fallback path.
@@ -332,7 +335,12 @@ class TestSendBusyBranchDispatch:
         # #7781: the steer payload is the resolved plugin-skill directive when
         # the composer text is a qualified skill invocation, and the typed
         # text otherwise; the restore text always stays the short command.
-        assert "await _trySteer(_busySteerPayload, /*explicitSteer=*/false, {restoreText:_busySteerRestoreText})" in branch
+        # #7781 review 2026-11-30: the payload flag rides along so the dead-run
+        # recovery knows the steered text IS the resolved skill body.
+        assert (
+            "await _trySteer(_busySteerPayload, /*explicitSteer=*/false, "
+            "{restoreText:_busySteerRestoreText, resolvedPayload:_busyResolvedPayload})"
+        ) in branch
         assert "_trySteer captures the owner session/files before awaiting uploads" in branch
         assert "_trySteer clears staged files only after /api/chat/steer accepts" in branch
         assert "_clearComposerDraft(S.session.session_id,text" not in branch

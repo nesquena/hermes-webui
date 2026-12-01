@@ -321,7 +321,10 @@ class TestFrontendWiring:
     def test_cmd_steer_calls_endpoint(self):
         idx = self.cmds.find("async function cmdSteer(")
         assert idx >= 0
-        body = self.cmds[idx:idx + 600]
+        # #7781 review 2026-11-30: cmdSteer grew (it now resolves a
+        # plugin-qualified command), so take the whole function body instead
+        # of a fixed character window.
+        body = _source_between(self.cmds, "async function cmdSteer(", "\nfunction _steerFailureMessageKey(")
         # Should call _trySteer (which calls the endpoint), not directly cancelStream
         assert "_trySteer" in body, "cmdSteer must delegate to _trySteer"
 

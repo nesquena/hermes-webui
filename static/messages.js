@@ -1928,6 +1928,11 @@ async function send(){
         // unchanged) and literalSlash keeps master's verbatim behaviour.
         let _busySteerPayload=text;
         let _busySteerRestoreText=text;
+        // #7781 review 2026-11-30: set once the plugin-qualified command has
+        // been resolved into a real skill payload. The dead-run recovery needs
+        // to know the steered text IS that payload (not the user's literal
+        // text) so it can carry the body into the next turn.
+        let _busyResolvedPayload=false;
         // Owner fence: snapshot the issuing session BEFORE clearing anything.
         // #7781 (P1, greptile 2026-11-26): the clear used to run unconditionally
         // ahead of this snapshot, so a send that resumed after a chat switch had
@@ -1979,12 +1984,16 @@ async function send(){
             }
             if(_busyResolved){
               _busySteerPayload=_buildPluginSkillSteerPayload(_busyResolved,_busyCmd.args);
+              // #7781 review 2026-11-30: the payload IS a resolved plugin skill
+              // body now. Say so, so the dead-run recovery carries it into the
+              // next turn instead of re-sending only the short command.
+              _busyResolvedPayload=true;
             }
           }
         }
         // Do NOT clear pendingFiles yet — _trySteer uploads with clearPending=false,
         // and a failed steer must keep staged files available for the user's next explicit action.
-        await _trySteer(_busySteerPayload, /*explicitSteer=*/false, {restoreText:_busySteerRestoreText});
+        await _trySteer(_busySteerPayload, /*explicitSteer=*/false, {restoreText:_busySteerRestoreText, resolvedPayload:_busyResolvedPayload});
         // _trySteer clears staged files only after /api/chat/steer accepts, and
         // only when the visible session still matches the captured owner sid.
       } else if(defaultMessageMode==='interrupt'){
