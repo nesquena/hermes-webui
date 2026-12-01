@@ -150,10 +150,10 @@ def test_calibration_is_per_model_smoothed_and_bounded():
     assert meter.tokens_per_delta("b") is None, "the ratio is per model"
     assert meter.tokens_per_delta(None) is None
 
-    meter.record_calibration("c", 1, 1000)         # 0.001 -> clamped to the floor
-    assert meter.tokens_per_delta("c") == pytest.approx(metering._MIN_TOKENS_PER_DELTA)
-    meter.record_calibration("d", 100000, 1)      # 100000 -> clamped to the ceiling
-    assert meter.tokens_per_delta("d") == pytest.approx(metering._MAX_TOKENS_PER_DELTA)
+    meter.record_calibration("c", 1, 1000)         # impossible -> rejected, not clamped
+    assert meter.tokens_per_delta("c") is None
+    meter.record_calibration("d", 100000, 1)      # impossible -> rejected, not clamped
+    assert meter.tokens_per_delta("d") is None
 
     # Malformed / uninformative reports teach nothing.
     meter.record_calibration("e", 0, 10)
@@ -221,3 +221,125 @@ def test_streaming_settles_on_the_turns_own_tokens_and_generation_span():
     assert "meter().pause(stream_id)" in tool_start_body, (
         "a tool starting must close the live generation span"
     )
+
+
+# ── calibrated live TPS: tool tokens must not poison the ratio ────────────────
+
+def test_tool_heavy_total_usage_is_rejected_as_calibration(clock):
+    meter = GlobalMeter()
+    meter.begin_session("s", model_key="m")
+    _stream(meter, clock, "s", 20)
+    # 3800 tokens were tool-call arguments that never streamed as text/reasoning.
+    meter.record_calibration("m", 4000, 20, has_tool_calls=True)
+    assert meter.tokens_per_delta("m") is None
+    assert meter.get_stats("s")["tps_available"] is False
+
+
+def test_tool_turn_can_teach_reasoning_but_never_content_ratio(clock):
+    meter = GlobalMeter()
+    meter.record_calibration(
+        "m", 4000, 210, has_tool_calls=True,
+        reasoning_tokens=1000, reasoning_deltas=200, content_deltas=10,
+    )
+    ratios = meter.calibration_ratios("m")
+    assert ratios["reasoning"] == pytest.approx(5.0)
+    assert ratios["content"] is None
+    assert ratios["total"] is None
+
+
+def test_live_tps_uses_separate_reasoning_and_content_ratios(clock):
+    meter = GlobalMeter()
+    meter.record_calibration(
+        "m", 1600, 1000, has_tool_calls=False,
+        reasoning_tokens=1000, reasoning_deltas=500, content_deltas=500,
+    )
+    meter.begin_session("s", model_key="m")
+    for _ in range(10):
+        meter.record_reasoning("s", 10)
+        clock.advance(0.1)
+    for _ in range(10):
+        meter.record_token("s", 10)
+        clock.advance(0.1)
+    # 10 reasoning deltas * 2 + 10 content deltas * 1.2 = 32 tokens / 1.9s.
+    assert meter.get_stats("s")["tps"] == pytest.approx(16.8, abs=0.1)
+
+
+def test_tool_heavy_live_turn_stays_near_true_rate_after_clean_calibration(clock):
+    meter = GlobalMeter()
+    meter.record_calibration(
+        "m", 1600, 1000, has_tool_calls=False,
+        reasoning_tokens=1000, reasoning_deltas=500, content_deltas=500,
+    )
+    meter.begin_session("tool-heavy", model_key="m")
+    for i in range(1, 21):
+        meter.record_reasoning("tool-heavy", i)
+        clock.advance(0.1)
+    for _ in range(10):
+        meter.record_token("tool-heavy", 10)
+        clock.advance(0.1)
+    meter.pause("tool-heavy")
+    # The old calibrator could turn this into hundreds/thousands of t/s after
+    # learning from hidden tool arguments. Clean channel ratios keep it bounded.
+    assert meter.get_stats("tool-heavy")["tps"] == pytest.approx(17.9, abs=0.1)
+
+
+def test_missing_channel_ratio_withholds_live_reading(clock):
+    meter = GlobalMeter()
+    meter.record_calibration(
+        "m", 1000, 500, has_tool_calls=True,
+        reasoning_tokens=1000, reasoning_deltas=500, content_deltas=0,
+    )
+    meter.begin_session("s", model_key="m")
+    _stream(meter, clock, "s", 10)
+    assert meter.get_stats("s")["tps_available"] is False
+
+
+def test_calibration_is_isolated_by_route():
+    meter = GlobalMeter()
+    meter.record_calibration("m", 200, 100, route_key="route-a")
+    meter.record_calibration("m", 800, 100, route_key="route-b")
+    assert meter.calibration_ratios("m", route_key="route-a/")["total"] == pytest.approx(2.0)
+    assert meter.calibration_ratios("m", route_key="route-b")["total"] == pytest.approx(8.0)
+    assert meter.calibration_ratios("m")["total"] is None
+
+
+def test_outlier_is_rejected_and_median_survives_one_bad_sample():
+    meter = GlobalMeter()
+    for value in (2.0, 2.1, 1.9, 2.0, 7.9):
+        meter.record_calibration("m", int(value * 100), 100)
+    assert meter.tokens_per_delta("m") == pytest.approx(2.0, abs=0.01)
+
+
+def test_calibration_persists_across_meter_instances(tmp_path):
+    path = tmp_path / "calibration.json"
+    first = GlobalMeter(persistence_path=path)
+    first.record_calibration(
+        "m", 1600, 1000, route_key="route-a", has_tool_calls=False,
+        reasoning_tokens=1000, reasoning_deltas=500, content_deltas=500,
+    )
+    assert path.exists()
+    assert "route-a" not in path.read_text(encoding="utf-8")
+    second = GlobalMeter(persistence_path=path)
+    ratios = second.calibration_ratios("m", route_key="route-a")
+    assert ratios["reasoning"] == pytest.approx(2.0)
+    assert ratios["content"] == pytest.approx(1.2)
+
+
+def test_corrupt_calibration_cache_fails_closed(tmp_path):
+    path = tmp_path / "calibration.json"
+    path.write_text("{not-json", encoding="utf-8")
+    meter = GlobalMeter(persistence_path=path)
+    assert meter.calibration_ratios("m")["total"] is None
+
+
+def test_streaming_wires_route_and_separate_calibration_inputs():
+    assert "meter().set_calibration_scope(" in STREAMING_PY
+    assert "stream_id, resolved_model, resolved_base_url or resolved_provider" in STREAMING_PY
+    calibration_start = STREAMING_PY.find("meter().record_calibration(")
+    calibration_call = STREAMING_PY[calibration_start:calibration_start + 500]
+    assert "has_tool_calls=" in calibration_call
+    assert "reasoning_tokens=" in calibration_call
+    assert "reasoning_deltas=" in calibration_call
+    assert "content_deltas=" in calibration_call
+    assert "_metering_turn_output_base" in STREAMING_PY
+    assert "_metering_turn_reasoning_base" in STREAMING_PY

@@ -15068,6 +15068,12 @@ def _run_agent_streaming(
         model_id = (parsed[0] if parsed else raw_model).strip()
         if not model_id:
             return
+        # A fallback can change the serving route mid-turn.  Rebind before the
+        # identity short-circuit so live TPS never mixes routes.
+        if hasattr(meter(), 'set_calibration_scope'):
+            meter().set_calibration_scope(
+                stream_id, model_id, getattr(agent, 'base_url', None) or provider or None,
+            )
         fallback_active = getattr(agent, '_provider_fallback_active', None) is True
         identity = (provider, model_id.lower(), fallback_active)
         if identity == _last_runtime_model_identity:
@@ -15657,6 +15663,7 @@ def _run_agent_streaming(
             _reasoning_buffer = ['']
             _metering_output_deltas = [0]
             _metering_reasoning_deltas = [0]
+            _metering_saw_tool_call = [False]
 
             def _flush_reasoning_buffer():
                 # #4729: emit any coalesced-but-not-yet-flushed reasoning text immediately.
@@ -16099,6 +16106,7 @@ def _run_agent_streaming(
                     return
 
             def on_tool_start(tool_call_id, name, args):
+                _metering_saw_tool_call[0] = True
                 # The model has stopped emitting for this API call; the turn is now
                 # spending wall-clock in a tool. Close the generation span so the
                 # live TPS denominator does not keep growing while no tokens arrive.
@@ -16353,6 +16361,12 @@ def _run_agent_streaming(
                 resolved_provider = _runtime_bundle['provider']
                 resolved_api_key = _runtime_bundle['api_key']
                 resolved_base_url = _runtime_bundle['base_url']
+                # Chunk density is a property of the model AND the route that
+                # served it.  Bind the resolved scope before any delta arrives.
+                if hasattr(meter(), 'set_calibration_scope'):
+                    meter().set_calibration_scope(
+                        stream_id, resolved_model, resolved_base_url or resolved_provider,
+                    )
 
             # Read per-profile config at call time (not module-level snapshot).
             # The streaming worker is a detached thread that does NOT inherit the
@@ -17097,6 +17111,11 @@ def _run_agent_streaming(
             _run_conversation_projected_history = _agent_replay_settle_projection(
                 _run_conversation_kwargs.get("conversation_history") or []
             )
+            # Capture the cached agent's counters BEFORE this turn.  Persisted
+            # session totals can lag or belong to a rebuilt agent; the live
+            # object is the only authoritative per-turn baseline.
+            _metering_turn_output_base = getattr(agent, 'session_completion_tokens', None)
+            _metering_turn_reasoning_base = getattr(agent, 'session_reasoning_tokens', None)
             result = agent.run_conversation(**_run_conversation_kwargs)
             _remember_pending_steer_result(result)
             # #7237 review round-N+1 residual (nesquena-hermes, 2026-09-28):
@@ -18063,16 +18082,29 @@ def _run_agent_streaming(
                 # on stage-320: prevents restart-induced regression of session usage data.
                 input_tokens = getattr(agent, 'session_prompt_tokens', 0) or 0
                 output_tokens = getattr(agent, 'session_completion_tokens', 0) or 0
+                session_reasoning_tokens = getattr(agent, 'session_reasoning_tokens', None)
                 estimated_cost = getattr(agent, 'session_estimated_cost_usd', None)
                 cache_read_tokens = getattr(agent, 'session_cache_read_tokens', 0) or 0
                 cache_write_tokens = getattr(agent, 'session_cache_write_tokens', 0) or 0
                 prev_input_tokens = getattr(s, 'input_tokens', 0) or 0
                 prev_output_tokens = getattr(s, 'output_tokens', 0) or 0
+                turn_output_base = (
+                    _metering_turn_output_base
+                    if _metering_turn_output_base is not None else prev_output_tokens
+                )
+                turn_reasoning_base = (
+                    _metering_turn_reasoning_base
+                    if _metering_turn_reasoning_base is not None else 0
+                )
+                turn_reasoning_tokens = (
+                    max(0, int(session_reasoning_tokens or 0) - int(turn_reasoning_base))
+                    if session_reasoning_tokens is not None else None
+                )
                 prev_cache_read_tokens = getattr(s, 'cache_read_tokens', 0) or 0
                 prev_cache_write_tokens = getattr(s, 'cache_write_tokens', 0) or 0
                 prev_estimated_cost = getattr(s, 'estimated_cost', 0.0) or 0.0
                 turn_input_tokens = max(0, input_tokens - prev_input_tokens)
-                turn_output_tokens = max(0, output_tokens - prev_output_tokens)
+                turn_output_tokens = max(0, output_tokens - turn_output_base)
                 turn_cache_read_tokens = max(0, cache_read_tokens - prev_cache_read_tokens)
                 turn_cache_write_tokens = max(0, cache_write_tokens - prev_cache_write_tokens)
                 turn_estimated_cost = max(0.0, (estimated_cost or 0.0) - prev_estimated_cost)
@@ -18145,12 +18177,26 @@ def _run_agent_streaming(
                 _turn_tps = settle_turn_tps(
                     turn_output_tokens, _generation_span_seconds, _turn_duration_seconds,
                 )
-                # Teach the meter this model's tokens-per-delta so the next turn's
-                # live reading is token-based rather than a raw delta-event rate.
+                # Teach the meter this model/route's streamed-channel ratios.
+                # Tool-call argument tokens are excluded from content calibration;
+                # only an explicit reasoning-token breakdown may teach a tool turn.
+                _calibration_model = (
+                    _last_runtime_model_identity[1]
+                    if _last_runtime_model_identity else (resolved_model or model)
+                )
+                _calibration_route = (
+                    getattr(agent, 'base_url', None)
+                    or resolved_base_url or resolved_provider
+                )
                 meter().record_calibration(
-                    model,
+                    _calibration_model,
                     turn_output_tokens,
                     _metering_output_deltas[0] + _metering_reasoning_deltas[0],
+                    route_key=_calibration_route,
+                    has_tool_calls=_metering_saw_tool_call[0],
+                    reasoning_tokens=turn_reasoning_tokens,
+                    reasoning_deltas=_metering_reasoning_deltas[0],
+                    content_deltas=_metering_output_deltas[0],
                 )
                 _gateway_routing = _extract_gateway_routing_metadata(
                     agent,

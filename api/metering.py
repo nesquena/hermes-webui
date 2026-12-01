@@ -9,27 +9,24 @@ Architecture
 ────────────
 Each streaming session is tracked independently.  TPS per stream is:
 
-    stream_tps = (stream_delta_events * tokens_per_delta) / generation_span_seconds
+    stream_tps = estimated_streamed_tokens / generation_span_seconds
 
 ``generation_span_seconds`` is the SUM of the spans during which the model was
 actually emitting deltas -- first delta to last delta of each model API call.
 Time the turn spends executing tools (``pause()``) and waiting for the next
-call's first token is not part of the denominator, so a tool-heavy turn does not
-drag the live number toward zero.
+call's first token is not part of the denominator.
 
-``tokens_per_delta`` is NOT assumed to be 1.  Providers batch several tokens into
-one SSE delta (4-16 characters per chunk is common through gateways), so
-counting delta events as tokens under-reports by the batch factor -- and the
-ratio differs per model.  The meter learns it per model from the authoritative
-``completion_tokens`` the turn reports at settlement (``record_calibration``)
-and reports ``tps_calibrated`` so consumers can withhold a reading until a real
-ratio is known instead of presenting the raw delta rate as tokens.
+Providers batch several tokens into one SSE delta, so delta events are not
+tokens.  The meter learns separate reasoning/content tokens-per-delta ratios
+from authoritative usage reported at settlement.  Tool-call argument tokens
+are not streamed through either callback and MUST NOT teach the content ratio;
+a tool-heavy turn may teach only its explicitly reported reasoning ratio.
+Samples are isolated by model + route, filtered for outliers, reduced by their
+median, and persisted so a restart does not blind the first live turn.
 
 The settled per-turn value (``settle_turn_tps``) uses the turn's OWN completion
-tokens -- not the agent's cumulative session counter, which keeps growing
-across the turns of a cached agent -- over the same generation span, so it is
-the model's generation speed for that turn rather than a figure inflated by
-earlier turns or deflated by tool time.
+tokens over the same generation span.  It is authoritative; the live value is
+a calibrated estimate and is withheld when the needed ratio is unknown.
 
 For HIGH/LOW tracking, every stats snapshot records the current global tps
 (only when > 0 -- idle periods are skipped) into a rolling 60-minute history.
@@ -40,16 +37,21 @@ are actively receiving output deltas so message headers update at 1 Hz, and 10.0
 when idle so the ticker exits and no idle readings are emitted.
 
 Usage from api/streaming.py
-─────────────────────────────
+────────────────────────────
   from api.metering import meter, settle_turn_tps
 
   meter().begin_session(stream_id, model_key=model)   # stream starts
+  meter().set_calibration_scope(stream_id, resolved_model, resolved_base_url)
   meter().record_token(stream_id, running_output_deltas)
   meter().record_reasoning(stream_id, running_reasoning_deltas)
   meter().pause(stream_id)                            # a tool starts executing
   ...
   span = meter().generation_span(stream_id)           # at settlement
-  meter().record_calibration(model_key, turn_completion_tokens, delta_events)
+  meter().record_calibration(
+      model_key, turn_completion_tokens, total_deltas, route_key=route,
+      has_tool_calls=bool(tool_calls), reasoning_tokens=turn_reasoning_tokens,
+      reasoning_deltas=reasoning_deltas, content_deltas=content_deltas,
+  )
 
 The SSE `metering` event payload:
   {
@@ -65,20 +67,38 @@ The SSE `metering` event payload:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+import os
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
+from statistics import median
 
 _HOUR_SECS = 3600.0   # rolling window for HIGH/LOW tracking
 _STALE_SECS = 60.0    # consider a session inactive after this (unless paused mid-turn)
 
-# Tokens-per-delta learning: exponential moving average over settled turns, with
-# sanity bounds so one malformed usage report cannot poison every later reading.
-_CALIBRATION_ALPHA = 0.5
-_MIN_TOKENS_PER_DELTA = 0.1
-_MAX_TOKENS_PER_DELTA = 50.0
+# Calibration samples are tokens per streamed delta, not tokens per character.
+# The wide sanity band rejects impossible reports; the median/MAD gate below
+# rejects turn-specific outliers once a stable history exists.
+_MIN_TOKENS_PER_DELTA = 0.02
+_MAX_TOKENS_PER_DELTA = 8.0
+_MAX_CALIBRATION_SAMPLES = 9
 _MAX_CALIBRATED_MODELS = 256
+_CALIBRATION_VERSION = 2
+
+
+def _scope_key(model_key: str | None, route_key: str | None = None) -> str | None:
+    if not model_key:
+        return None
+    if not route_key:
+        return str(model_key)
+    # Route URLs can contain private hostnames.  Persist only a stable digest.
+    normalized_route = str(route_key).strip().rstrip('/')
+    digest = hashlib.sha256(f"{model_key}\0{normalized_route}".encode("utf-8")).hexdigest()
+    return f"route:{digest}"
 
 
 @dataclass
@@ -90,6 +110,7 @@ class _SessionMeter:
     pending_started_at: float | None = None
     ttft_ms: int | None = None
     model_key: str | None = None
+    route_key: str | None = None
     span_start_ts: float = 0.0    # first delta of the CURRENT generation span
     generation_span_seconds: float = 0.0   # sum of closed generation spans
     paused: bool = False          # a tool is executing; no model deltas expected
@@ -104,12 +125,33 @@ class _SessionMeter:
             open_span = self.last_token_ts - self.span_start_ts
         return max(0.0, self.generation_span_seconds + open_span)
 
-    def tps(self, tokens_per_delta: float | None = None) -> float | None:
-        """Delta events (scaled to tokens when calibrated) per generation second."""
+    def tps(self, calibration: float | dict | None = None) -> float | None:
+        """Calibrated delta events per generation second.
+
+        ``calibration`` may be the legacy single ratio or a mapping with
+        separate ``reasoning``, ``content`` and ``total`` ratios.  A missing
+        ratio for a channel that actually streamed fails closed.
+        """
         span = self.generation_span()
         if span <= 0.0:
             return None
-        return (self.total_tokens() * (tokens_per_delta or 1.0)) / span
+        if isinstance(calibration, dict):
+            if calibration.get("total") is not None:
+                tokens = self.total_tokens() * float(calibration["total"])
+            else:
+                tokens = 0.0
+                for count, name in (
+                    (self.reasoning_tokens, "reasoning"),
+                    (self.output_tokens, "content"),
+                ):
+                    ratio = calibration.get(name)
+                    if count > 0:
+                        if ratio is None:
+                            return None
+                        tokens += count * float(ratio)
+        else:
+            tokens = self.total_tokens() * float(calibration or 1.0)
+        return tokens / span
 
 
 def settle_turn_tps(
@@ -149,15 +191,19 @@ class GlobalMeter:
         '_sessions',          # stream_id -> _SessionMeter
         '_readings',          # [(monotonic_ts, tps), ...] rolling 60-minute history
         '_window_start',      # monotonic ts of current window
-        '_tokens_per_delta',  # model_key -> learned tokens per delta event
+        '_calibration',       # scope -> {reasoning/content/total: [samples]}
+        '_persistence_path',
     )
 
-    def __init__(self) -> None:
+    def __init__(self, persistence_path: str | Path | None = None) -> None:
         self._lock = threading.Lock()
         self._sessions: dict[str, _SessionMeter] = {}
         self._readings: list[tuple[float, float]] = []
-        self._window_start: float = time.monotonic()
-        self._tokens_per_delta: dict[str, float] = {}
+        self._window_start = time.monotonic()
+        self._calibration: dict[str, dict[str, list[float]]] = {}
+        self._persistence_path = Path(persistence_path) if persistence_path else None
+        if self._persistence_path is not None:
+            self._load_calibration()
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -166,6 +212,16 @@ class GlobalMeter:
             self._sessions[stream_id] = _SessionMeter(
                 model_key=str(model_key) if model_key else None
             )
+
+    def set_calibration_scope(
+        self, stream_id: str, model_key: str | None, route_key: str | None = None,
+    ) -> None:
+        """Bind the resolved model/route before the first streamed delta."""
+        with self._lock:
+            session = self._sessions.get(stream_id)
+            if session is not None:
+                session.model_key = str(model_key) if model_key else None
+                session.route_key = str(route_key) if route_key else None
 
     def set_pending_started_at(self, stream_id: str, pending_started_at) -> None:
         try:
@@ -187,7 +243,6 @@ class GlobalMeter:
         """
         now = time.monotonic()
         with self._lock:
-            # Only count sessions that have received at least one token recently.
             active_sids = {
                 sid for sid, s in self._sessions.items()
                 if s.first_token_ts > 0 and (now - s.last_token_ts) <= _STALE_SECS
@@ -219,9 +274,7 @@ class GlobalMeter:
             s.reasoning_tokens = running_reasoning_tokens
 
     def pause(self, stream_id: str) -> None:
-        """Close the current generation span: the model stopped emitting and the
-        turn is now doing something else (executing a tool).  The next delta opens
-        a new span, so the gap never enters the TPS denominator."""
+        """Close the current generation span before tool execution."""
         with self._lock:
             s = self._sessions.get(stream_id)
             if s is None or s.paused:
@@ -236,36 +289,84 @@ class GlobalMeter:
             return s.generation_span() if s is not None else 0.0
 
     def record_calibration(
-        self, model_key: str | None, completion_tokens: int, delta_events: int,
+        self,
+        model_key: str | None,
+        completion_tokens: int | None,
+        delta_events: int | None,
+        *,
+        route_key: str | None = None,
+        has_tool_calls: bool = False,
+        reasoning_tokens: int | None = None,
+        reasoning_deltas: int = 0,
+        content_deltas: int = 0,
     ) -> None:
-        """Learn tokens-per-delta for ``model_key`` from a settled turn.
+        """Learn robust tokens-per-delta ratios from one settled turn.
 
-        ``completion_tokens`` is the provider-reported count for THAT turn and
-        ``delta_events`` the number of content+reasoning deltas streamed during
-        it; their ratio is the batch factor the live reading was missing."""
-        if not model_key or delta_events <= 0 or completion_tokens <= 0:
+        Tool-call argument tokens are counted in ``completion_tokens`` but do
+        not pass through text/reasoning callbacks.  Therefore a tool turn may
+        teach an explicitly reported reasoning ratio, never a content/total
+        ratio.  Pure-text turns teach separate channels when usage includes a
+        reasoning breakdown; otherwise they teach the legacy total ratio.
+        """
+        scope = _scope_key(model_key, route_key)
+        if scope is None:
             return
-        observed = float(completion_tokens) / float(delta_events)
-        if not math.isfinite(observed) or observed <= 0.0:
+        total_deltas = int(reasoning_deltas or 0) + int(content_deltas or 0)
+        if not total_deltas:
+            total_deltas = int(delta_events or 0)
+        completion = int(completion_tokens or 0)
+        if completion <= 0 or total_deltas <= 0:
             return
-        key = str(model_key)
-        with self._lock:
-            previous = self._tokens_per_delta.get(key)
-            if previous is None:
-                if len(self._tokens_per_delta) >= _MAX_CALIBRATED_MODELS:
-                    self._tokens_per_delta.pop(next(iter(self._tokens_per_delta)))
-                learned = observed
-            else:
-                learned = previous + _CALIBRATION_ALPHA * (observed - previous)
-            self._tokens_per_delta[key] = min(
-                max(learned, _MIN_TOKENS_PER_DELTA), _MAX_TOKENS_PER_DELTA
-            )
 
-    def tokens_per_delta(self, model_key: str | None) -> float | None:
-        if not model_key:
-            return None
+        samples: list[tuple[str, float]] = []
+        if has_tool_calls:
+            if (
+                reasoning_tokens is not None and int(reasoning_tokens) > 0
+                and int(reasoning_deltas or 0) > 0
+            ):
+                samples.append(("reasoning", int(reasoning_tokens) / int(reasoning_deltas)))
+        elif reasoning_tokens is not None and int(reasoning_tokens) > 0:
+            reasoning_count = int(reasoning_deltas or 0)
+            content_count = int(content_deltas or 0)
+            if reasoning_count > 0:
+                samples.append(("reasoning", int(reasoning_tokens) / reasoning_count))
+            visible_tokens = completion - int(reasoning_tokens)
+            if content_count > 0 and visible_tokens >= 0:
+                samples.append(("content", visible_tokens / content_count))
+        elif int(reasoning_deltas or 0) > 0:
+            # Usage omitted the reasoning breakdown: only a total ratio is safe.
+            samples.append(("total", completion / total_deltas))
+        elif int(content_deltas or 0) > 0:
+            samples.append(("content", completion / int(content_deltas)))
+        else:
+            samples.append(("total", completion / total_deltas))
+
         with self._lock:
-            return self._tokens_per_delta.get(str(model_key))
+            changed = False
+            for kind, observed in samples:
+                if self._accept_sample(scope, kind, observed):
+                    changed = True
+            if changed:
+                self._trim_calibration_locked()
+                self._save_calibration_locked()
+
+    def calibration_ratios(
+        self, model_key: str | None, route_key: str | None = None,
+    ) -> dict[str, float | None]:
+        scope = _scope_key(model_key, route_key)
+        with self._lock:
+            groups = self._calibration.get(scope, {}) if scope else {}
+            return {
+                kind: (round(float(median(groups[kind])), 6) if groups.get(kind) else None)
+                for kind in ("reasoning", "content", "total")
+            }
+
+    def tokens_per_delta(
+        self, model_key: str | None, route_key: str | None = None,
+    ) -> float | None:
+        """Backward-compatible single-ratio view of the current calibration."""
+        ratios = self.calibration_ratios(model_key, route_key=route_key)
+        return ratios["total"] or ratios["content"] or ratios["reasoning"]
 
     def end_session(self, stream_id: str, final_output_tokens: int, input_tokens: int = 0) -> None:
         with self._lock:
@@ -279,9 +380,6 @@ class GlobalMeter:
     def get_stats(self, stream_id: str | None = None) -> dict:
         now = time.monotonic()
         with self._lock:
-            # Prune stale sessions.  A paused session (tool executing mid-turn) is
-            # expected to stay silent for as long as the tool runs, and its
-            # owner pops it at settlement, so it is not stale.
             stale = [
                 sid for sid, s in self._sessions.items()
                 if s.first_token_ts > 0 and not s.paused
@@ -289,49 +387,34 @@ class GlobalMeter:
             ]
             for sid in stale:
                 self._sessions.pop(sid, None)
-
-            # Reset window if everything went stale
             if not self._sessions:
                 self._window_start = now
 
-            # Compute global tps: average only streams with a real reading.  A
-            # stream whose model has no tokens-per-delta ratio yet yields no
-            # reading: the UI hides TPS rather than presenting the raw delta
-            # rate as tokens.
             active = [s for s in self._sessions.values() if s.first_token_ts > 0]
             readings = []
             for s in active:
                 if s.model_key is None:
-                    # Keyless caller: no model to learn a ratio for. Report the
-                    # raw delta rate, flagged uncalibrated, as before.
-                    ratio, calibrated = 1.0, False
+                    calibration, calibrated = 1.0, False
                 else:
-                    ratio = self._tokens_per_delta.get(s.model_key)
-                    if ratio is None:
-                        # No tokens-per-delta known for this model yet: the raw
-                        # delta rate must not pass as tokens/second.
+                    groups = self._calibration.get(_scope_key(s.model_key, s.route_key) or "", {})
+                    calibration = {
+                        kind: (float(median(groups[kind])) if groups.get(kind) else None)
+                        for kind in ("reasoning", "content", "total")
+                    }
+                    if not any(value is not None for value in calibration.values()):
                         continue
                     calibrated = True
-                value = s.tps(ratio)
+                value = s.tps(calibration)
                 if value is not None and value > 0:
                     readings.append((value, calibrated))
             active_tps = [v for v, _ in readings]
-            if active_tps:
-                global_tps = sum(active_tps) / len(active_tps)
-            else:
-                global_tps = None
+            global_tps = sum(active_tps) / len(active_tps) if active_tps else None
 
-            # Prune readings older than 1 hour
             cutoff = now - _HOUR_SECS
             self._readings = [(ts, v) for ts, v in self._readings if ts > cutoff]
-
-            # Only record this snapshot for HIGH/LOW if there is active work.
-            # This prevents idle periods from flooding the history and keeps
-            # HIGH/LOW meaningful for the past hour of actual throughput.
             if global_tps is not None and global_tps > 0:
                 self._readings.append((now, global_tps))
 
-            # HIGH/LOW from the past hour (skip near-zero idle readings)
             active_readings = [v for _, v in self._readings if v >= 1.0]
             high = max(active_readings) if active_readings else 0.0
             low = min(active_readings) if active_readings else 0.0
@@ -368,11 +451,89 @@ class GlobalMeter:
             s.generation_span_seconds += s.last_token_ts - s.span_start_ts
         s.span_start_ts = 0.0
 
+    def _accept_sample(self, scope: str, kind: str, observed: float) -> bool:
+        if not math.isfinite(observed) or not (_MIN_TOKENS_PER_DELTA <= observed <= _MAX_TOKENS_PER_DELTA):
+            return False
+        groups = self._calibration.setdefault(scope, {})
+        values = groups.setdefault(kind, [])
+        if len(values) >= 3:
+            center = median(values)
+            mad = median(abs(value - center) for value in values)
+            tolerance = max(3.0 * 1.4826 * mad, center * 0.25, 0.05)
+            if abs(observed - center) > tolerance:
+                return False
+        values.append(observed)
+        del values[:-_MAX_CALIBRATION_SAMPLES]
+        return True
 
-# ── Module-level singleton ─────────────────────────────────────────────────────
+    def _trim_calibration_locked(self) -> None:
+        while len(self._calibration) > _MAX_CALIBRATED_MODELS:
+            self._calibration.pop(next(iter(self._calibration)))
 
-_meter = GlobalMeter()
+    def _load_calibration(self) -> None:
+        if self._persistence_path is None:
+            return
+        try:
+            payload = json.loads(self._persistence_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return
+        if not isinstance(payload, dict) or payload.get("version") != _CALIBRATION_VERSION:
+            return
+        profiles = payload.get("profiles")
+        if not isinstance(profiles, dict):
+            return
+        for scope, groups in list(profiles.items())[-_MAX_CALIBRATED_MODELS:]:
+            if not isinstance(scope, str) or not isinstance(groups, dict):
+                continue
+            cleaned: dict[str, list[float]] = {}
+            for kind in ("reasoning", "content", "total"):
+                values = groups.get(kind)
+                if not isinstance(values, list):
+                    continue
+                valid = [
+                    float(value) for value in values[-_MAX_CALIBRATION_SAMPLES:]
+                    if isinstance(value, (int, float)) and math.isfinite(value)
+                    and _MIN_TOKENS_PER_DELTA <= value <= _MAX_TOKENS_PER_DELTA
+                ]
+                if valid:
+                    cleaned[kind] = valid
+            if cleaned:
+                self._calibration[scope] = cleaned
+
+    def _save_calibration_locked(self) -> None:
+        if self._persistence_path is None:
+            return
+        payload = {"version": _CALIBRATION_VERSION, "profiles": self._calibration}
+        try:
+            self._persistence_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self._persistence_path.with_name(
+                self._persistence_path.name + f".tmp.{os.getpid()}"
+            )
+            temporary.write_text(
+                json.dumps(payload, ensure_ascii=True, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            os.replace(temporary, self._persistence_path)
+        except OSError:
+            # Cache persistence is an optimization; live metering must continue.
+            return
+
+
+# ── Module-level singleton ───────────────────────────────────────────────────
+
+_meter: GlobalMeter | None = None
+_meter_lock = threading.Lock()
+
+
+def _default_calibration_path() -> Path:
+    from api.config import STATE_DIR
+    return STATE_DIR / "tps-calibration.json"
 
 
 def meter() -> GlobalMeter:
+    global _meter
+    if _meter is None:
+        with _meter_lock:
+            if _meter is None:
+                _meter = GlobalMeter(persistence_path=_default_calibration_path())
     return _meter
