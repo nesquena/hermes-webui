@@ -72,14 +72,14 @@ def test_bar_uses_same_percentage_and_thresholds_as_ring():
         """
 window._showContextUsageBar=true;
 _syncCtxIndicator({last_prompt_tokens:60000,context_length:100000});
-const first={hidden:nodes.contextUsageBar.hidden,width:nodes.contextUsageBarFill.style.width,mid:nodes.contextUsageBarFill.classes.has('ctx-mid'),high:nodes.contextUsageBarFill.classes.has('ctx-high'),ring:nodes.ctxPercent.textContent};
+const first={hidden:nodes.contextUsageBar.hidden,width:nodes.contextUsageBarFill.style.width,mid:nodes.contextUsageBarFill.classes.has('ctx-mid'),high:nodes.contextUsageBarFill.classes.has('ctx-high'),ring:nodes.ctxPercent.textContent,aria:nodes.contextUsageBar['aria-valuenow']};
 _syncCtxIndicator({last_prompt_tokens:80000,context_length:100000});
-const second={width:nodes.contextUsageBarFill.style.width,mid:nodes.contextUsageBarFill.classes.has('ctx-mid'),high:nodes.contextUsageBarFill.classes.has('ctx-high'),ring:nodes.ctxPercent.textContent};
+const second={width:nodes.contextUsageBarFill.style.width,mid:nodes.contextUsageBarFill.classes.has('ctx-mid'),high:nodes.contextUsageBarFill.classes.has('ctx-high'),ring:nodes.ctxPercent.textContent,aria:nodes.contextUsageBar['aria-valuenow']};
 console.log(JSON.stringify({first,second}));
 """
     )
-    assert out["first"] == {"hidden": False, "width": "60%", "mid": True, "high": False, "ring": "60"}
-    assert out["second"] == {"width": "80%", "mid": False, "high": True, "ring": "80"}
+    assert out["first"] == {"hidden": False, "width": "60%", "mid": True, "high": False, "ring": "60", "aria": "60"}
+    assert out["second"] == {"width": "80%", "mid": False, "high": True, "ring": "80", "aria": "80"}
 
 
 def test_bar_defaults_off_hides_without_usage_and_reapplies_last_state():
@@ -107,7 +107,12 @@ console.log(JSON.stringify({off,enabled,noUsage,noPromptPercent}));
 def test_markup_css_and_all_locale_copy_are_present():
     assert INDEX_HTML.index('id="contextUsageBar"') < INDEX_HTML.index('id="chatTodosPanel"') < INDEX_HTML.index('id="messages"')
     assert 'class="context-usage-bar"' in INDEX_HTML
-    assert 'aria-hidden="true"' in INDEX_HTML[INDEX_HTML.index('id="contextUsageBar"') - 80 : INDEX_HTML.index('id="contextUsageBar"') + 180]
+    bar_markup = INDEX_HTML[INDEX_HTML.index('id="contextUsageBar"') - 80 : INDEX_HTML.index('id="contextUsageBar"') + 280]
+    assert 'role="progressbar"' in bar_markup
+    assert 'aria-label="Context window usage"' in bar_markup
+    assert 'aria-valuemin="0"' in bar_markup
+    assert 'aria-valuemax="100"' in bar_markup
+    assert 'aria-valuenow="0"' in bar_markup
     assert ".context-usage-bar{flex:0 0 auto;width:100%;height:3px" in STYLE_CSS
     assert ".context-usage-bar-fill.ctx-mid{background:var(--warning)" in STYLE_CSS
     assert ".context-usage-bar-fill.ctx-high{background:var(--error)" in STYLE_CSS

@@ -10088,9 +10088,9 @@ function _mergeUsageForCtxIndicator(latest, fallback){
   return merged;
 }
 
-// Opt-in horizontal context usage bar (#4378). It duplicates the ring's
-// already-computed percentage visually, so it stays aria-hidden; the ring owns
-// the accessible context-usage label and details.
+// Opt-in horizontal context usage bar (#4378). It reuses the ring's
+// already-computed percentage; expose it as a non-focusable progressbar so the
+// opt-in display remains understandable when composer chrome is customized.
 function _syncContextUsageBar(state){
   const bar=$('contextUsageBar');
   if(!bar)return;
@@ -10098,6 +10098,7 @@ function _syncContextUsageBar(state){
   const visible=!!(state&&state.visible);
   const pct=Math.max(0,Math.min(100,Number(state&&state.pct)||0));
   bar.hidden=!visible;
+  bar.setAttribute('aria-valuenow',String(Math.round(pct)));
   if(fill){
     fill.style.width=visible?String(pct)+'%':'0%';
     fill.classList.toggle('ctx-mid',visible&&pct>50&&pct<=75);
