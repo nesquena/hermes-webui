@@ -1858,6 +1858,38 @@ def _normalize_skill_provenance(value) -> dict[str, int]:
     return normalized
 
 
+def _session_transcript_signature(messages) -> tuple:
+    """Stable identity for the visible transcript fields that define refresh authority."""
+    signature = []
+    for message in messages or []:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        tool_calls = message.get("tool_calls")
+        signature.append((
+            str(message.get("role") or ""),
+            json.dumps(content, sort_keys=True, default=str, ensure_ascii=False),
+            repr(message.get("timestamp")),
+            str(message.get("tool_call_id") or ""),
+            json.dumps(tool_calls, sort_keys=True, default=str, ensure_ascii=False) if tool_calls else "",
+            str(message.get("_state_db_row_id") or ""),
+        ))
+    return tuple(signature)
+
+
+def _mark_display_refreshed_from_state_db(session) -> None:
+    session._display_refreshed_from_state_db = True
+    session._display_refreshed_signature = _session_transcript_signature(session.messages)
+
+
+def _display_refreshed_from_state_db_is_current(session) -> bool:
+    return bool(
+        getattr(session, "_display_refreshed_from_state_db", False)
+        and getattr(session, "_display_refreshed_signature", None)
+        == _session_transcript_signature(getattr(session, "messages", None))
+    )
+
+
 class Session:
     def __init__(self, session_id: str=None, title: str='Untitled',
                  workspace=str(DEFAULT_WORKSPACE), created_workspace=None,
@@ -2003,6 +2035,11 @@ class Session:
             )
         )
         self.context_messages = context_messages if isinstance(context_messages, list) else []
+        # #9370: authority for selecting a genuinely refreshed display over a
+        # stale context. The signature makes pending-state saves harmless while
+        # any local transcript mutation invalidates the authority.
+        self._display_refreshed_from_state_db = False
+        self._display_refreshed_signature = None
         self.compression_anchor_visible_idx = compression_anchor_visible_idx
         self.compression_anchor_message_key = compression_anchor_message_key
         self.compression_anchor_summary = compression_anchor_summary
@@ -2265,11 +2302,6 @@ class Session:
             'skill_provenance_generation',
         ]
         guarded_messages, exact_replay_rows_removed = _deduplicate_exact_stable_messages(self.messages)
-        # #9370: the display-refreshed marker is consumed by the reconciliation
-        # branch for the NEXT turn only.  A save (any mutation that persists the
-        # session) invalidates it, so a later stop/error cannot ride on a stale
-        # refresh stamp.
-        self._display_refreshed_from_state_db = False
         if exact_replay_rows_removed:
             logger.warning(
                 "Removed %d exact stable replay messages from persisted snapshot for session %s",
@@ -17359,7 +17391,7 @@ def reconciled_state_db_messages_for_session(
                 # because of a stopped or failed turn must not take this branch,
                 # or the Agent's persisted answer for that turn is left out of
                 # the next model history.
-                and getattr(session, '_display_refreshed_from_state_db', False)
+                and _display_refreshed_from_state_db_is_current(session)
             ):
                 # A claimed CLI sidecar can carry a stale context prefix while the
                 # stitched CLI transcript already landed in session.messages. On the

@@ -7217,7 +7217,8 @@ def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False,
                 # #9370: mark the display as genuinely refreshed from state.db,
                 # so the reconciliation branch can tell it apart from a display
                 # that is longer because of a stopped or failed turn.
-                s._display_refreshed_from_state_db = True
+                from api.models import _mark_display_refreshed_from_state_db
+                _mark_display_refreshed_from_state_db(s)
         return s
     except SessionFileNamesOtherSession:
         raise  # #9019: sid's file exists; never materialize over it

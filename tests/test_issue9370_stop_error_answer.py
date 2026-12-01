@@ -8,9 +8,10 @@ After a Stop, the display carries the stopped turn (prompt + partial), so it
 is longer than the context. The display was NOT refreshed from state.db — it
 grew locally — so the state.db answer for that turn is never merged in.
 
-Fix: only a display that was genuinely refreshed from state.db (marked by
-``_display_refreshed_from_state_db``) may replace the context. A display that
-grew because of a local stop/error does not take the branch.
+Fix: only a display that was genuinely refreshed from state.db (marked with
+the refreshed transcript signature) may replace the context. Pending-state
+saves and repeated reconciliation reads preserve that authority; local
+transcript mutations invalidate it.
 """
 from __future__ import annotations
 
@@ -113,7 +114,7 @@ def test_reconciled_selects_display_after_genuine_refresh(
         _state_db_row(2, "assistant", "SAME_ANSWER", 2.0),
     ]
     # Mark the display as genuinely refreshed from state.db.
-    session._display_refreshed_from_state_db = True
+    models._mark_display_refreshed_from_state_db(session)
 
     state_db_rows = list(refreshed_messages)
 
@@ -128,20 +129,80 @@ def test_reconciled_selects_display_after_genuine_refresh(
     assert len(reconciled) == 4
 
 
-def test_save_clears_display_refreshed_marker(tmp_path, monkeypatch):
-    """#9370: a save invalidates the display-refreshed marker, so a later
-    stop/error cannot ride on a stale refresh stamp.
-    """
-    sid = "claimed-save-clear-9370"
+def test_refresh_marker_survives_pending_save_across_reconciliation_reads(
+    tmp_path, monkeypatch,
+):
+    """A genuine refresh keeps its authority through pending-state saves and
+    both context reads in the worker start pipeline."""
+    sid = "claimed-pending-save-9370"
     session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
-    session.messages = [
-        _state_db_row(1, "user", "first", 1.0),
+    refreshed_messages = [
+        _state_db_row(1, "user", "SAME_QUESTION", 1.0),
+        _state_db_row(2, "assistant", "SAME_ANSWER", 2.0),
+        _state_db_row(3, "user", "CURRENT_QUESTION", 10.0),
+        _state_db_row(4, "assistant", "NEW_STOPPED_DB_CONTEXT", 13.0),
     ]
-    session._display_refreshed_from_state_db = True
-    session.save()
+    session.messages = list(refreshed_messages)
+    session.context_messages = [
+        _state_db_row(1, "user", "SAME_QUESTION", 1.0),
+        _state_db_row(2, "assistant", "SAME_ANSWER", 2.0),
+    ]
+    models._mark_display_refreshed_from_state_db(session)
 
-    assert session._display_refreshed_from_state_db is False
+    session.pending_user_message = "next WebUI turn"
+    session.pending_started_at = 20.0
+    session.save(touch_updated_at=False)
+    assert models._display_refreshed_from_state_db_is_current(session)
 
-    SESSIONS.clear()
-    reloaded = Session.load(sid)
-    assert getattr(reloaded, "_display_refreshed_from_state_db", False) is False
+    reconciled = models.reconciled_state_db_messages_for_session(
+        session,
+        prefer_context=True,
+        state_messages=list(refreshed_messages),
+    )
+
+    assert [m.get("content") for m in reconciled] == [
+        m.get("content") for m in refreshed_messages
+    ]
+    assert models._display_refreshed_from_state_db_is_current(session)
+
+    reconciled_again = models.reconciled_state_db_messages_for_session(
+        session,
+        prefer_context=True,
+        state_messages=list(refreshed_messages),
+    )
+    assert [m.get("content") for m in reconciled_again] == [
+        m.get("content") for m in refreshed_messages
+    ]
+    assert models._display_refreshed_from_state_db_is_current(session)
+
+
+def test_local_transcript_change_invalidates_refresh_marker(tmp_path, monkeypatch):
+    """A local Stop/error partial makes the earlier refresh authority stale."""
+    sid = "claimed-local-mutation-9370"
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    refreshed_messages = [
+        _state_db_row(1, "user", "SAME_QUESTION", 1.0),
+        _state_db_row(2, "assistant", "SAME_ANSWER", 2.0),
+    ]
+    session.messages = list(refreshed_messages)
+    session.context_messages = list(refreshed_messages)
+    models._mark_display_refreshed_from_state_db(session)
+
+    session.messages.append({
+        "role": "assistant",
+        "content": "LOCAL_STOP_PARTIAL",
+        "timestamp": 14.0,
+        "_partial": True,
+    })
+    assert not models._display_refreshed_from_state_db_is_current(session)
+
+    state_db_rows = refreshed_messages + [
+        _state_db_row(3, "assistant", "NEW_STOPPED_DB_CONTEXT", 13.0),
+    ]
+    reconciled = models.reconciled_state_db_messages_for_session(
+        session,
+        prefer_context=True,
+        state_messages=state_db_rows,
+    )
+
+    assert "NEW_STOPPED_DB_CONTEXT" in [m.get("content") for m in reconciled]
