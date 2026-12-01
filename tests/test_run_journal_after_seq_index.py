@@ -554,7 +554,6 @@ def test_delete_during_indexed_read_does_not_leave_stale_entry(tmp_path):
     assert str(path) in rj._after_seq_index
 
     key = str(path)
-    gen_before = rj._after_seq_delete_gen.get(key, 0)
 
     # Simulate the race: pop the entry (as the reader does), then delete the
     # journal (which bumps the generation), then try to store the stale entry.
