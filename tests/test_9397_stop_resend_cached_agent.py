@@ -14,6 +14,7 @@ an "old" Agent (attribute-reset fallback only).
 import queue
 import sys
 import threading
+import time
 import types
 from collections import OrderedDict
 from unittest.mock import MagicMock
@@ -288,6 +289,10 @@ def test_9397_cancelled_worker_does_not_drain_successor_pending_steer(
     4. Release the old worker: its finalizer's _settle_pending_steer() must
        NOT drain the successor's pending guidance through the old worker's
        local borrowed-Agent reference.
+
+    Every barrier is released and both workers are joined in the ``finally``
+    so a failed assertion can never leak a paused worker thread (and any
+    registry lock it holds) into the next test.
     """
     session, events, lock, maps = _make_session(tmp_path, monkeypatch)
     _patch_common(monkeypatch, session, FakeAgentCurrent)
@@ -303,96 +308,125 @@ def test_9397_cancelled_worker_does_not_drain_successor_pending_steer(
     # with its local `agent` variable holding the borrowed cached Agent.
     old_borrowed = threading.Event()
     old_release = threading.Event()
+    successor_running = threading.Event()
+    successor_release = threading.Event()
+    old_worker = None
+    successor = None
 
     def _refresh_with_pause(agent, agent_kwargs):
         if threading.current_thread().name == "old-worker":
             old_borrowed.set()
-            assert old_release.wait(15), "old worker was never released"
+            old_release.wait(60)
         return True
 
     monkeypatch.setattr(
         streaming, "_refresh_cached_agent_runtime", _refresh_with_pause)
 
-    old_events = queue.Queue()
-    maps["STREAMS"]["old-run"] = old_events
-    maps["STREAM_SESSION_OWNERS"]["old-run"] = "s9397"
-    maps["CANCEL_FLAGS"]["old-run"] = threading.Event()
-    config.register_session_writeback_owner("s9397", "old-run")
-    session.active_stream_id = "old-run"
-    session.pending_user_message = "Do the task."
-    session.pending_started_at = 2.0
-    session.save()
+    try:
+        old_events = queue.Queue()
+        maps["STREAMS"]["old-run"] = old_events
+        maps["STREAM_SESSION_OWNERS"]["old-run"] = "s9397"
+        maps["CANCEL_FLAGS"]["old-run"] = threading.Event()
+        config.register_session_writeback_owner("s9397", "old-run")
+        session.active_stream_id = "old-run"
+        session.pending_user_message = "Do the task."
+        session.pending_started_at = 2.0
+        session.save()
 
-    old_worker = threading.Thread(
-        target=streaming._run_agent_streaming,
-        args=("s9397", "Do the task.", "test-model", str(tmp_path), "old-run"),
-        name="old-worker",
-        daemon=True,
-    )
-    old_worker.start()
-    assert old_borrowed.wait(15), "old worker never borrowed the cached Agent"
+        old_worker = threading.Thread(
+            target=streaming._run_agent_streaming,
+            args=("s9397", "Do the task.", "test-model", str(tmp_path), "old-run"),
+            name="old-worker",
+            daemon=True,
+        )
+        old_worker.start()
+        assert old_borrowed.wait(60), \
+            "old worker never borrowed the cached Agent"
 
-    # --- Step 3: Stop the old worker ---------------------------------------
-    streaming.cancel_stream("old-run")
+        # --- Step 3: Stop the old worker -----------------------------------
+        streaming.cancel_stream("old-run")
 
-    # --- Step 4: successor starts on the same cached Agent and stays running
-    successor_running = threading.Event()
-    successor_release = threading.Event()
+        # --- Step 4: successor starts on the same cached Agent, stays running
+        def _blocking_run_conversation(**kwargs):
+            successor_running.set()
+            successor_release.wait(60)
+            history = list(kwargs.get("conversation_history") or [])
+            cb = getattr(cached_agent, 'stream_delta_callback', None)
+            if callable(cb):
+                cb("Finished.")
+            return {"messages": history + [
+                {"role": "user", "content": "Do the task."},
+                {"role": "assistant", "content": "Finished."},
+            ]}
 
-    def _blocking_run_conversation(**kwargs):
-        successor_running.set()
-        assert successor_release.wait(15), "successor was never released"
-        history = list(kwargs.get("conversation_history") or [])
-        cb = getattr(cached_agent, 'stream_delta_callback', None)
-        if callable(cb):
-            cb("Finished.")
-        return {"messages": history + [
-            {"role": "user", "content": "Do the task."},
-            {"role": "assistant", "content": "Finished."},
-        ]}
+        monkeypatch.setattr(
+            cached_agent, "run_conversation", _blocking_run_conversation)
 
-    monkeypatch.setattr(
-        cached_agent, "run_conversation", _blocking_run_conversation)
+        resend_events = queue.Queue()
+        maps["STREAMS"]["resend"] = resend_events
+        maps["STREAM_SESSION_OWNERS"]["resend"] = "s9397"
+        config.register_session_writeback_owner("s9397", "resend")
+        session.active_stream_id = "resend"
+        session.pending_user_message = "Do the task."
+        session.pending_started_at = 3.0
+        session.save()
 
-    resend_events = queue.Queue()
-    maps["STREAMS"]["resend"] = resend_events
-    maps["STREAM_SESSION_OWNERS"]["resend"] = "s9397"
-    config.register_session_writeback_owner("s9397", "resend")
-    session.active_stream_id = "resend"
-    session.pending_user_message = "Do the task."
-    session.pending_started_at = 3.0
-    session.save()
+        successor = threading.Thread(
+            target=streaming._run_agent_streaming,
+            args=("s9397", "Do the task.", "test-model", str(tmp_path), "resend"),
+            name="successor-worker",
+            daemon=True,
+        )
+        successor.start()
 
-    successor = threading.Thread(
-        target=streaming._run_agent_streaming,
-        args=("s9397", "Do the task.", "test-model", str(tmp_path), "resend"),
-        name="successor-worker",
-        daemon=True,
-    )
-    successor.start()
-    assert successor_running.wait(15), \
-        "successor never reached run_conversation"
-    assert maps["AGENT_INSTANCES"].get("resend") is cached_agent
+        # Wait for the successor's registration rather than only for its
+        # run_conversation: a successor that built a FRESH agent (cache miss)
+        # finishes instantly and would otherwise look like a slow worker.
+        deadline = time.monotonic() + 60
+        registered = None
+        while time.monotonic() < deadline:
+            registered = maps["AGENT_INSTANCES"].get("resend")
+            if registered is not None or not successor.is_alive():
+                break
+            time.sleep(0.05)
+        assert registered is cached_agent, (
+            "successor did not reuse the cached Agent: "
+            f"registered={registered!r} alive={successor.is_alive()} "
+            f"cache_keys={list(maps['SESSION_AGENT_CACHE'])}")
+        assert successor_running.wait(60), \
+            "successor never reached run_conversation"
 
-    # --- Step 5: real Steer handler accepts guidance onto the cached Agent --
-    steer_result = streaming._steer_bound_stream(
-        "s9397", "resend", "keep successor guidance")
-    assert steer_result == {
-        "accepted": True, "fallback": None, "stream_id": "resend",
-    }, steer_result
-    assert cached_agent.pending == ["keep successor guidance"]
+        # --- Step 5: real Steer handler accepts guidance on the cached Agent
+        steer_result = streaming._steer_bound_stream(
+            "s9397", "resend", "keep successor guidance")
+        assert steer_result == {
+            "accepted": True, "fallback": None, "stream_id": "resend",
+        }, steer_result
+        assert cached_agent.pending == ["keep successor guidance"]
 
-    # --- Step 6: release the old worker; its finalizer runs ----------------
-    old_release.set()
-    old_worker.join(15)
-    assert not old_worker.is_alive(), "old worker did not finish"
+        # --- Step 6: release the old worker; its finalizer runs ------------
+        old_release.set()
+        old_worker.join(60)
+        assert not old_worker.is_alive(), "old worker did not finish"
 
-    # The old worker's _settle_pending_steer() must not have drained the
-    # pending guidance accepted by the still-running successor.
-    assert cached_agent.pending == ["keep successor guidance"], \
-        "cancelled worker's finalizer drained the successor's pending Steer"
-
-    # --- Cleanup: let the successor finish normally -------------------------
-    successor_release.set()
-    successor.join(15)
-    assert not successor.is_alive(), "successor did not finish"
+        # The old worker's _settle_pending_steer() must not have drained the
+        # pending guidance accepted by the still-running successor.
+        assert cached_agent.pending == ["keep successor guidance"], \
+            "cancelled worker's finalizer drained the successor's pending Steer"
+    finally:
+        # Release every barrier even on assertion failure so no paused
+        # worker survives into the next test holding registry locks.
+        old_release.set()
+        successor_release.set()
+        for worker in (old_worker, successor):
+            if worker is not None:
+                worker.join(timeout=30)
+        leaked = [w.name for w in (old_worker, successor)
+                  if w is not None and w.is_alive()]
+        if leaked:
+            # Dump every thread's stack: the leaked worker's stack shows
+            # exactly where it is stuck (visible in the CI log).
+            import faulthandler
+            import sys
+            faulthandler.dump_traceback(file=sys.stderr)
+            raise AssertionError(f"worker threads leaked: {leaked}")
