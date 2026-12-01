@@ -16,8 +16,6 @@ import sys
 import threading
 import types
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
