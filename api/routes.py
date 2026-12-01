@@ -7205,24 +7205,34 @@ def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False,
                 profile=getattr(s, "profile", None),
             )
             current_messages = list(getattr(s, "messages", None) or [])
-            if (
-                latest_messages
-                and len(latest_messages) >= len(current_messages)
-                and _session_messages_have_prefix(latest_messages, current_messages)
-            ):
-                # #9369: a truncated claimed conversation is still a prefix of
-                # the state.db transcript, so a naive refresh would resurrect
-                # the removed rows.  When a truncation marker is present, keep
-                # the WebUI prefix and append only state.db rows after the
-                # recorded row count — genuinely new origin rows still arrive,
-                # removed rows stay gone.
+            if latest_messages:
                 _trunc_count = getattr(s, "truncation_state_db_row_count", None)
                 if _trunc_count is not None:
-                    kept = list(current_messages)
-                    for row in latest_messages[_trunc_count:]:
-                        kept.append(row)
-                    s.messages = kept
-                else:
+                    # #9369: the post-truncation copy is no longer a contiguous
+                    # prefix of the complete origin transcript.  The marker is
+                    # the number of origin rows already consumed, so append only
+                    # the unseen suffix and advance it.  This is append-only:
+                    # divergent WebUI-owned turns are never replaced.
+                    if len(latest_messages) > _trunc_count:
+                        kept = list(current_messages)
+                        seen_row_ids = {
+                            str(row.get("_state_db_row_id"))
+                            for row in kept
+                            if isinstance(row, dict) and row.get("_state_db_row_id") is not None
+                        }
+                        for row in latest_messages[_trunc_count:]:
+                            row_id = row.get("_state_db_row_id") if isinstance(row, dict) else None
+                            if row_id is not None and str(row_id) in seen_row_ids:
+                                continue
+                            kept.append(row)
+                            if row_id is not None:
+                                seen_row_ids.add(str(row_id))
+                        s.messages = kept
+                        s.truncation_state_db_row_count = len(latest_messages)
+                elif (
+                    len(latest_messages) >= len(current_messages)
+                    and _session_messages_have_prefix(latest_messages, current_messages)
+                ):
                     # Keep the stitched CLI transcript authoritative on the first
                     # WebUI continuation path without clobbering later divergent
                     # WebUI-owned turns.

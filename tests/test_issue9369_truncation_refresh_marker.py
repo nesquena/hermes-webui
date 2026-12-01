@@ -229,3 +229,129 @@ def test_refresh_with_marker_but_no_newer_rows_keeps_truncated_copy(
     assert len(result.messages) == 2
     assert result.messages[0]["content"] == "first"
     assert result.messages[1]["content"] == "reply first"
+
+
+def test_repeated_marked_refresh_admits_successive_origin_additions_across_reload(
+    tmp_path, monkeypatch,
+):
+    """Two origin additions must each arrive once, with a save/reload and a
+    no-new-rows refresh between them."""
+    sid = "claimed-repeat-9369"
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    session.messages = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+    ]
+    session.truncation_state_db_row_count = 4
+    session.save()
+    SESSIONS.clear()
+
+    origin_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "second (truncated)", 3.0),
+        _state_db_row(4, "assistant", "reply second (truncated)", 4.0),
+        _state_db_row(5, "user", "third (new)", 5.0),
+        _state_db_row(6, "assistant", "reply third (new)", 6.0),
+    ]
+    monkeypatch.setattr(
+        routes, "get_cli_session_messages", lambda _sid, *, profile=None: list(origin_rows),
+    )
+    monkeypatch.setattr(routes, "_get_active_profile_name", lambda: "default")
+
+    first = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    assert [m["content"] for m in first.messages] == [
+        "first", "reply first", "third (new)", "reply third (new)",
+    ]
+    assert first.truncation_state_db_row_count == 6
+    first.save()
+    SESSIONS.clear()
+
+    # Same origin snapshot: idempotent, no duplicate pair.
+    second = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    assert [m["content"] for m in second.messages] == [
+        "first", "reply first", "third (new)", "reply third (new)",
+    ]
+    assert second.truncation_state_db_row_count == 6
+    second.save()
+    SESSIONS.clear()
+
+    origin_rows.extend([
+        _state_db_row(7, "user", "fourth (new)", 7.0),
+        _state_db_row(8, "assistant", "reply fourth (new)", 8.0),
+    ])
+    third = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    assert [m["content"] for m in third.messages] == [
+        "first", "reply first", "third (new)", "reply third (new)",
+        "fourth (new)", "reply fourth (new)",
+    ]
+    assert third.truncation_state_db_row_count == 8
+
+
+def test_marked_refresh_appends_without_overwriting_divergent_webui_turn(
+    tmp_path, monkeypatch,
+):
+    """A marked refresh may append new origin rows, but must not replace a
+    genuinely divergent WebUI-owned turn."""
+    sid = "claimed-divergent-9369"
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    session.messages = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        {"role": "user", "content": "WEBUI OWNED TURN", "timestamp": 4.5},
+    ]
+    session.truncation_state_db_row_count = 4
+    session.save()
+    SESSIONS.clear()
+
+    origin_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "second (truncated)", 3.0),
+        _state_db_row(4, "assistant", "reply second (truncated)", 4.0),
+        _state_db_row(5, "user", "third (new)", 5.0),
+        _state_db_row(6, "assistant", "reply third (new)", 6.0),
+    ]
+    monkeypatch.setattr(
+        routes, "get_cli_session_messages", lambda _sid, *, profile=None: list(origin_rows),
+    )
+    monkeypatch.setattr(routes, "_get_active_profile_name", lambda: "default")
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+
+    contents = [m["content"] for m in result.messages]
+    assert "WEBUI OWNED TURN" in contents
+    assert "third (new)" in contents
+    assert "reply third (new)" in contents
+    assert "second (truncated)" not in contents
+    assert result.truncation_state_db_row_count == 6
+
+
+def test_unmarked_refresh_still_rejects_divergent_webui_turn(tmp_path, monkeypatch):
+    """Without a truncation marker the existing prefix guard remains in force."""
+    sid = "claimed-unmarked-divergent-9369"
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    session.messages = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        {"role": "user", "content": "WEBUI OWNED TURN", "timestamp": 4.5},
+    ]
+    session.save()
+    SESSIONS.clear()
+
+    origin_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "second", 3.0),
+        _state_db_row(4, "assistant", "reply second", 4.0),
+    ]
+    monkeypatch.setattr(
+        routes, "get_cli_session_messages", lambda _sid, *, profile=None: list(origin_rows),
+    )
+    monkeypatch.setattr(routes, "_get_active_profile_name", lambda: "default")
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+
+    assert [m["content"] for m in result.messages] == [
+        "first", "reply first", "WEBUI OWNED TURN",
+    ]
