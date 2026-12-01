@@ -206,3 +206,140 @@ def test_local_transcript_change_invalidates_refresh_marker(tmp_path, monkeypatc
     )
 
     assert "NEW_STOPPED_DB_CONTEXT" in [m.get("content") for m in reconciled]
+
+
+# --- End-to-end coverage of the user-visible consequence -------------------
+#
+# The tests above exercise the refresh-authority helpers directly. Those
+# helpers are an implementation detail, so a change to their shape can leave
+# every one of them green while the actual defect is back: the Agent's
+# persisted answer dropped out of the next turn's model history.
+#
+# The tests below deliberately drive only the public reconcile entry point and
+# never touch the helpers, so they fail whenever the persisted answer is lost
+# again — whatever the marker mechanism looks like.
+
+_PERSISTED_ANSWER = "PERSISTED_ANSWER_FROM_STATE_DB"
+
+
+def _seed_stop_or_error_display(tmp_path, monkeypatch, sid, *, trailing_row):
+    """Seed a claimed session whose display grew locally past its context.
+
+    ``trailing_row`` is the row that made the display longer than the
+    context — a Stop partial, a bare echo, or an error line.
+    """
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    session.messages = [
+        _state_db_row(1, "user", "SAME_QUESTION", 1.0),
+        _state_db_row(2, "assistant", "SAME_ANSWER", 2.0),
+        _state_db_row(3, "user", "CURRENT_QUESTION", 10.0),
+        trailing_row,
+    ]
+    session.context_messages = [
+        _state_db_row(1, "user", "SAME_QUESTION", 1.0),
+        _state_db_row(2, "assistant", "SAME_ANSWER", 2.0),
+    ]
+    state_db_rows = [
+        _state_db_row(1, "user", "SAME_QUESTION", 1.0),
+        _state_db_row(2, "assistant", "SAME_ANSWER", 2.0),
+        _state_db_row(3, "user", "CURRENT_QUESTION", 10.0),
+        _state_db_row(4, "assistant", _PERSISTED_ANSWER, 13.0),
+    ]
+    return session, state_db_rows
+
+
+def _reconciled_contents(session, state_db_rows):
+    reconciled = models.reconciled_state_db_messages_for_session(
+        session,
+        prefer_context=True,
+        state_messages=list(state_db_rows),
+    )
+    return [m.get("content") for m in reconciled]
+
+
+def test_persisted_answer_survives_stop_partial_into_next_history(tmp_path, monkeypatch):
+    """#9370: a Stop that left a partial in the display must not cost the next
+    turn the answer the Agent already persisted."""
+    session, state_db_rows = _seed_stop_or_error_display(
+        tmp_path,
+        monkeypatch,
+        "claimed-stop-partial-e2e",
+        trailing_row={
+            "role": "assistant",
+            "content": "STOP_PARTIAL",
+            "timestamp": 14.0,
+            "_partial": True,
+        },
+    )
+
+    contents = _reconciled_contents(session, state_db_rows)
+
+    assert _PERSISTED_ANSWER in contents, (
+        "the Agent's persisted answer must reach the next model history "
+        "after a Stop that grew the display"
+    )
+
+
+def test_persisted_answer_survives_stop_without_partial_into_next_history(tmp_path, monkeypatch):
+    """#9370: a Stop that left no partial must not cost the next turn the
+    answer the Agent already persisted."""
+    session, state_db_rows = _seed_stop_or_error_display(
+        tmp_path,
+        monkeypatch,
+        "claimed-stop-no-partial-e2e",
+        trailing_row={
+            "role": "assistant",
+            "content": "STOP_WITHOUT_PARTIAL",
+            "timestamp": 14.0,
+        },
+    )
+
+    contents = _reconciled_contents(session, state_db_rows)
+
+    assert _PERSISTED_ANSWER in contents, (
+        "the Agent's persisted answer must reach the next model history "
+        "after a Stop that left no partial"
+    )
+
+
+def test_persisted_answer_survives_error_into_next_history(tmp_path, monkeypatch):
+    """#9370: an error turn must not cost the next turn the answer the Agent
+    already persisted."""
+    session, state_db_rows = _seed_stop_or_error_display(
+        tmp_path,
+        monkeypatch,
+        "claimed-error-e2e",
+        trailing_row={
+            "role": "assistant",
+            "content": "ERROR_TEXT",
+            "timestamp": 14.0,
+        },
+    )
+
+    contents = _reconciled_contents(session, state_db_rows)
+
+    assert _PERSISTED_ANSWER in contents, (
+        "the Agent's persisted answer must reach the next model history "
+        "after an error turn"
+    )
+
+
+def test_genuine_refresh_still_replaces_the_stale_context(tmp_path, monkeypatch):
+    """#9370 control: a display that really was refreshed from state.db stays
+    authoritative, so the CLI transcript is not needlessly re-merged."""
+    sid = "claimed-genuine-refresh-e2e"
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    refreshed_messages = [
+        _state_db_row(1, "user", "SAME_QUESTION", 1.0),
+        _state_db_row(2, "assistant", "SAME_ANSWER", 2.0),
+        _state_db_row(3, "user", "CURRENT_QUESTION", 10.0),
+        _state_db_row(4, "assistant", _PERSISTED_ANSWER, 13.0),
+    ]
+    session.messages = list(refreshed_messages)
+    session.context_messages = refreshed_messages[:2]
+    models._mark_display_refreshed_from_state_db(session)
+
+    contents = _reconciled_contents(session, refreshed_messages)
+
+    assert contents == [m.get("content") for m in refreshed_messages]
+
