@@ -76,6 +76,8 @@ def test_helper_connection_rejects_writes(tmp_path):
     db = tmp_path / "state.db"
     _make_lineage_db(db)
     with closing(open_state_db_readonly(db)) as conn:
+        # 2 == MEMORY. Keeps sidebar aggregates from spilling etilqs temp files.
+        assert conn.execute("PRAGMA temp_store").fetchone()[0] == 2
         with pytest.raises(sqlite3.OperationalError):
             conn.execute("INSERT INTO sessions (id) VALUES ('x')")
 

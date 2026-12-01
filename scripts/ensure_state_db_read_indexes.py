@@ -48,6 +48,14 @@ from api.agent_sessions import state_db_file_uri  # same UNC-aware URI as the re
 INDEXES = {
     "idx_messages_session": ("messages", (("session_id", "BINARY"), ("timestamp", "BINARY"))),
     "idx_messages_session_role": ("messages", (("session_id", "BINARY"), ("role", "NOCASE"))),
+    # Covers the sidebar projection aggregates:
+    # COUNT(*), COUNT(role='user'), MAX(timestamp) per session. Without the
+    # timestamp column the role count still pulled message overflow pages
+    # (content blobs) on a multi-GiB state.db.
+    "idx_messages_session_ts_role": (
+        "messages",
+        (("session_id", "BINARY"), ("timestamp", "BINARY"), ("role", "BINARY")),
+    ),
     "idx_sessions_webui_fingerprint": ("sessions", tuple((c, "BINARY") for c in
         ("source", "id", "message_count", "last_activity_at"))),
 }

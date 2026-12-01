@@ -87,7 +87,12 @@ def open_state_db_readonly(db_path: Path, log: logging.Logger | None = None) -> 
     """
     if not db_path.exists():
         raise FileNotFoundError(f"agent state.db not found: {db_path}")
-    return sqlite3.connect(state_db_readonly_uri(db_path.resolve()), uri=True)
+    conn = sqlite3.connect(state_db_readonly_uri(db_path.resolve()), uri=True)
+    # Aggregates over a multi-GiB messages table must not spill SQLite temp
+    # files (etilqs_*). A spill here wrote ~90 MB per sidebar projection and
+    # filled swap until the Mac watchdog panicked.
+    conn.execute("PRAGMA temp_store=MEMORY")
+    return conn
 
 
 MESSAGING_SOURCES = {

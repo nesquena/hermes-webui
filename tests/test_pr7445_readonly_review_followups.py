@@ -286,11 +286,12 @@ def test_maintenance_skips_indexes_an_older_schema_cannot_hold(tmp_path, mainten
     assert result == {
         "idx_messages_session": "created",
         "idx_messages_session_role": "created",
+        "idx_messages_session_ts_role": "created",
         "idx_sessions_webui_fingerprint": "skipped",
     }
     with closing(sqlite3.connect(str(path))) as conn:
         names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
-    assert {"idx_messages_session", "idx_messages_session_role"} <= names
+    assert {"idx_messages_session", "idx_messages_session_role", "idx_messages_session_ts_role"} <= names
     assert "idx_sessions_webui_fingerprint" not in names
 
 
