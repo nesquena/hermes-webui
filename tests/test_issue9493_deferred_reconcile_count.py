@@ -27,8 +27,6 @@ import sqlite3
 import time
 from collections import OrderedDict
 
-import pytest
-
 from api import models
 
 SIDEBAR_RECONCILE_BUDGET = "HERMES_WEBUI_SIDEBAR_RECONCILE_BUDGET_SECONDS"
