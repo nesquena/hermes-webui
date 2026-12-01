@@ -100,25 +100,28 @@ class _OIDCNetworkPolicy:
         """Classify one resolved address for outbound OIDC connections.
 
         Link-local / metadata (169.254.0.0/16), multicast, unspecified, and
-        reserved ranges are ALWAYS blocked — even for the exact configured
-        origin.  Loopback / private ranges are permitted only for the exact
-        configured origin under the explicit opt-in.
+        non-loopback reserved ranges are ALWAYS blocked — even for the exact
+        configured origin.  Loopback / private ranges are permitted only for
+        the exact configured origin under the explicit opt-in.
         """
         candidate = getattr(address, "ipv4_mapped", None) or address
         if (
             candidate.is_link_local
             or candidate.is_multicast
             or candidate.is_unspecified
-            or candidate.is_reserved
         ):
             return False
-        if candidate.is_loopback or candidate.is_private or not candidate.is_global:
-            # Loopback / private / shared (e.g. 100.64.0.0/10) and every
-            # other non-global class are reachable ONLY for the exact
-            # configured origin under the explicit opt-in.  CPython classifies
-            # 100.64.0.0/10 as neither private nor global, so the explicit
-            # `not is_global` discriminator is required to keep shared address
-            # space out of the default-allow path.
+        if candidate.is_loopback:
+            return self.is_exact_configured_origin(host, port)
+        if candidate.is_reserved:
+            return False
+        if candidate.is_private or not candidate.is_global:
+            # Private / shared (e.g. 100.64.0.0/10) and every other non-global
+            # class are reachable ONLY for the exact configured origin under the
+            # explicit opt-in.  CPython classifies 100.64.0.0/10 as neither
+            # private nor global, so the explicit `not is_global` discriminator
+            # is required to keep shared address space out of the default-allow
+            # path.
             return self.is_exact_configured_origin(host, port)
         return True
 
@@ -358,6 +361,8 @@ def complete_authorization_code_flow(
 
 
 def _resolve_oidc_config() -> dict[str, Any]:
+    from api import profiles
+
     raw = {}
     try:
         cfg = get_config()
@@ -371,6 +376,11 @@ def _resolve_oidc_config() -> dict[str, Any]:
         env_value = os.getenv(env_name)
         return env_value if env_value is not None else raw.get(name)
 
+    def pick_operator_grant(name: str, env_name: str) -> Any:
+        if env_name in profiles._INITIAL_OIDC_GRANT:
+            return profiles._INITIAL_OIDC_GRANT[env_name]
+        return raw.get(name)
+
     scopes = _normalize_scopes(pick("scopes", "HERMES_WEBUI_OIDC_SCOPES"))
     raw_allow = pick("allow_values", "HERMES_WEBUI_OIDC_ALLOW_VALUES")
     allow_values = _normalize_allow_values(raw_allow)
@@ -383,7 +393,7 @@ def _resolve_oidc_config() -> dict[str, Any]:
         if key not in _warned_allow_values:
             _warned_allow_values.add(key)
             logger.warning(_ALLOW_VALUES_WHITESPACE_WARNING)
-    allow_private_raw = pick(
+    allow_private_raw = pick_operator_grant(
         "allow_private_endpoints", "HERMES_WEBUI_OIDC_ALLOW_PRIVATE_ENDPOINTS"
     )
     allow_private = False
@@ -393,7 +403,7 @@ def _resolve_oidc_config() -> dict[str, Any]:
         else:
             allow_private = str(allow_private_raw).strip().lower() in ("1", "true", "yes")
     return {
-        "issuer": str(pick("issuer", "HERMES_WEBUI_OIDC_ISSUER") or "").strip(),
+        "issuer": str(pick_operator_grant("issuer", "HERMES_WEBUI_OIDC_ISSUER") or "").strip(),
         "client_id": str(pick("client_id", "HERMES_WEBUI_OIDC_CLIENT_ID") or "").strip(),
         "client_secret": str(pick("client_secret", "HERMES_WEBUI_OIDC_CLIENT_SECRET") or "").strip(),
         "redirect_uri": str(pick("redirect_uri", "HERMES_WEBUI_OIDC_REDIRECT_URI") or "").strip(),

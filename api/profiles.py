@@ -119,6 +119,15 @@ _INITIAL_HERMES_HOME_LAUNCHER_DOTENV = (
     _launcher_dotenv_values(Path(_INITIAL_HERMES_HOME) / '.env') if _INITIAL_HERMES_HOME else {})
 _NAMED_LAUNCH_HOME_AGENT_READINGS: dict[str, dict[str, str]] = {}
 _INITIAL_ISOLATED_PROFILE_OPT_IN = os.getenv('HERMES_WEBUI_ISOLATED_PROFILE', '').strip().lower()
+# Operator-only OIDC SSRF grant captured together at import time from
+# _INITIAL_PROCESS_ENV so a profile .env loaded later (by _reload_dotenv or
+# the Agent's own dotenv reader) cannot enable private endpoints or move the
+# granted issuer origin (#6286).
+_INITIAL_OIDC_GRANT: dict[str, str] = {
+    k: _INITIAL_PROCESS_ENV[k]
+    for k in ('HERMES_WEBUI_OIDC_ALLOW_PRIVATE_ENDPOINTS', 'HERMES_WEBUI_OIDC_ISSUER')
+    if k in _INITIAL_PROCESS_ENV
+}
 _ISOLATED_SYMLINK_WARNING_EMITTED = False
 _ISOLATED_PROFILE_SHAPE_WITHOUT_OPT_IN_WARNING_EMITTED = False
 _ISOLATED_PROFILE_TRUTHY_VALUES = frozenset({'1', 'true', 'yes', 'on'})
@@ -349,6 +358,10 @@ _PROTECTED_ENV_KEYS = frozenset({
     # .env must never redirect it for every thread through a worker or turn mirror
     # or a reload (the Agent's own .env readers drop it too).
     'HERMES_MANAGED_DIR',
+    # #6286: operator-only OIDC SSRF grant — must not be overridden by a
+    # profile's .env.
+    'HERMES_WEBUI_OIDC_ALLOW_PRIVATE_ENDPOINTS',
+    'HERMES_WEBUI_OIDC_ISSUER',
 })
 
 
@@ -1651,6 +1664,9 @@ _BLOCKED_RUNTIME_ENV_KEYS = {
     # switches rather than re-sizing to whatever the first-loaded
     # profile env set.
     'HERMES_WEBUI_MAX_SESSION_RESOLVE',
+    # #6286: operator-only OIDC SSRF grant — never project from profile env.
+    'HERMES_WEBUI_OIDC_ALLOW_PRIVATE_ENDPOINTS',
+    'HERMES_WEBUI_OIDC_ISSUER',
 }
 
 
