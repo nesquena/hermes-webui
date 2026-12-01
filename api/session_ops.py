@@ -797,32 +797,30 @@ def _state_db_row_count_for_session(sid, *, profile=None):
     return len(rows)
 
 
-def _truncation_state_db_row_frontier(session):
-    """Return the durable state.db row id the ORIGIN transcript had reached.
+def _truncation_state_db_row_frontier(messages):
+    """Return the durable state.db row id the copy had reached before the cut.
 
-    #9369: the frontier is the position the origin transcript had reached
-    when the copy was truncated — NOT the highest row id the copy happens to
-    retain.  The two differ exactly in the rows the user removed, and those
-    removed rows are the ones the refresh must never re-admit.
+    #9369: the frontier is the boundary the COPY had reached in the origin
+    transcript — the last origin row the copy held before the user truncated
+    it.  It must be read from the copy's OWN rows before the truncation, not
+    from the origin transcript: the origin may already have moved further
+    ahead than the copy (the origin client keeps adding rows), and reading the
+    origin's tail would push the frontier past genuinely new rows and swallow
+    them.
 
-    Reading the frontier from the origin transcript (rather than from a row
-    COUNT) is what makes the refresh repeatable: the origin transcript keeps
-    growing, so a COUNT would keep pointing at rows a previous refresh had
-    already appended, while a row id keeps naming the same boundary.
+    The rows the user removed sit at or below this frontier, so they are never
+    re-admitted; the rows the origin added afterwards sit above it, so they
+    are admitted exactly once.
+
+    Reading the frontier as a row ID — rather than a row COUNT — is what
+    makes the refresh repeatable: the origin transcript keeps growing, so a
+    COUNT keeps pointing at rows the previous refresh had already appended,
+    while a row id keeps naming the same boundary.
 
     Returns ``None`` when no origin row identity can be proven, in which case
     the caller falls back to the legacy count-based marker.
     """
-    try:
-        import api.models as models
-        origin_rows = models.get_cli_session_messages(
-            getattr(session, 'session_id', None),
-            profile=getattr(session, 'profile', None),
-            include_row_identity=True,
-        )
-    except Exception:
-        return None
-    return _max_state_db_row_id(origin_rows)
+    return _max_state_db_row_id(messages)
 
 
 def _stamp_intentional_shrink_generation(session, old_message_count: int, new_message_count: int) -> bool:
@@ -1169,13 +1167,16 @@ def truncate_session_at_keep(session, keep: int) -> tuple[int, int]:
     session.truncation_state_db_row_count = _state_db_row_count_for_session(
         session.session_id, profile=getattr(session, "profile", None),
     )
-    # #9369: the durable row id of the last origin row this copy still
-    # holds.  The REFRESHED copy is no longer a contiguous prefix of the
-    # origin transcript, so the prefix check cannot decide what is new; the
-    # row frontier can.  It is recorded from the RETAINED rows (the copy as
-    # it stands after the truncation), so the rows the user removed are
-    # exactly the ones the refresh must not re-admit.
-    session.truncation_state_db_row_frontier = _truncation_state_db_row_frontier(session)
+    # #9369: the durable row id of the last origin row this copy had reached
+    # BEFORE the cut.  The REFRESHED copy is no longer a contiguous prefix of
+    # the origin transcript, so the prefix check cannot decide what is new;
+    # the row frontier can.  It is read from the copy's own rows as they stood
+    # before the truncation, so the rows the user removed are exactly the ones
+    # the refresh must not re-admit — and the rows the origin added afterwards
+    # are not swallowed by a frontier read from the origin's own tail.
+    session.truncation_state_db_row_frontier = _truncation_state_db_row_frontier(
+        full_messages,
+    )
     # Gateway delegation results delivered before this point are cleared away with the transcript.
     session.delegation_cutoff_ts = time.time()
     return old_msg_count, old_ctx_count

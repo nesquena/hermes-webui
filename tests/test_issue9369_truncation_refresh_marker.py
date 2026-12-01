@@ -660,3 +660,124 @@ def test_marked_refresh_survives_an_origin_transcript_that_shrinks(
     assert not any(
         "truncated" in (m.get("content") or "") for m in second.messages
     )
+
+
+# ---------------------------------------------------------------------------
+# Negative controls: bare text resemblance is never proof of row identity.
+# A genuinely new origin row must survive even when its text resembles a row
+# the copy already holds, and a removed row must not come back even when the
+# copy's remaining rows resemble it.
+# ---------------------------------------------------------------------------
+
+
+def test_new_origin_row_resembling_a_held_row_is_still_admitted(
+    tmp_path, monkeypatch,
+):
+    """#9369: a new origin row whose text resembles a row the copy holds must
+    still be admitted — text resemblance is not row identity.
+    """
+    sid = "claimed-resembling-new-9369"
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    session.messages = [
+        _state_db_row(1, "user", "please deploy the release", 1.0),
+    ]
+    session.truncation_state_db_row_frontier = 1
+    session.save()
+    _reload_from_disk()
+
+    origin_rows = [
+        _state_db_row(1, "user", "please deploy the release", 1.0),
+        _state_db_row(2, "assistant", "please deploy the release now", 2.0),
+    ]
+    _install_origin_rows(monkeypatch, origin_rows)
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+
+    assert _contents(result.messages) == [
+        "please deploy the release",
+        "please deploy the release now",
+    ], _contents(result.messages)
+
+
+def test_user_prose_resembling_an_older_row_does_not_absorb_the_new_row(
+    tmp_path, monkeypatch,
+):
+    """#9369 negative control: user prose that merely resembles an older row
+    must not absorb the genuinely newer origin row.
+    """
+    sid = "claimed-resembling-prose-9369"
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    session.messages = [
+        _state_db_row(1, "user", "status of the token budget", 1.0),
+    ]
+    session.truncation_state_db_row_frontier = 1
+    session.save()
+    _reload_from_disk()
+
+    origin_rows = [
+        _state_db_row(1, "user", "status of the token budget", 1.0),
+        _state_db_row(
+            2, "user",
+            "status of the token budget and the release branch", 2.0,
+        ),
+    ]
+    _install_origin_rows(monkeypatch, origin_rows)
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+
+    assert _contents(result.messages) == [
+        "status of the token budget",
+        "status of the token budget and the release branch",
+    ], _contents(result.messages)
+
+
+def test_removed_row_resembling_a_newer_row_is_not_resurrected(
+    tmp_path, monkeypatch,
+):
+    """#9369 negative control on the removal side: a removed origin row must
+    not come back, even when the copy's remaining rows resemble it.
+
+    The copy held origin rows 1-4 and the user truncated it to rows 1-2, so
+    rows 3-4 are the removed ones.  The origin added row 5 before the
+    truncation and rows 6-7 after it: row 5 was beyond the frontier the copy
+    had reached and must arrive, rows 3-4 must not.
+    """
+    sid = "claimed-resembling-removed-9369"
+    origin_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "removed turn", 3.0),
+        _state_db_row(4, "assistant", "reply removed", 4.0),
+        _state_db_row(5, "user", "brand new turn", 5.0),
+    ]
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    # The copy held rows 1-4; the origin had already added row 5.
+    session.messages = [dict(row) for row in origin_rows[:4]]
+    monkeypatch.setattr(
+        "api.session_ops._state_db_row_count_for_session",
+        lambda _sid, *, profile=None: len(origin_rows),
+    )
+    _install_origin_reader(monkeypatch, origin_rows)
+    _truncate(session, 2)
+    session.save()
+    _reload_from_disk()
+
+    # The origin adds two more rows after the truncation.
+    origin_rows = origin_rows + [
+        _state_db_row(6, "assistant", "reply brand new", 6.0),
+        _state_db_row(7, "user", "newest turn", 7.0),
+    ]
+    _install_origin_rows(monkeypatch, origin_rows)
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+
+    contents = _contents(result.messages)
+    assert contents == [
+        "first",
+        "reply first",
+        "brand new turn",
+        "reply brand new",
+        "newest turn",
+    ], contents
+    assert "removed turn" not in contents
+    assert "reply removed" not in contents
