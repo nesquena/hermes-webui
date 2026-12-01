@@ -15387,7 +15387,13 @@ def _build_visible_duplicate_lookup(visible_keys: set[tuple]) -> dict:
 _VISIBLE_DUPLICATE_FUZZY_MAX_KEYS = 1000
 
 
-def _matching_visible_duplicate(visible_key: tuple, visible_keys: set[tuple], lookup: dict | None = None):
+def _matching_visible_duplicate(
+    visible_key: tuple,
+    visible_keys: set[tuple],
+    lookup: dict | None = None,
+    *,
+    allow_containment: bool = True,
+):
     if visible_key in visible_keys:
         return visible_key
     role = visible_key[0]
@@ -15429,17 +15435,15 @@ def _matching_visible_duplicate(visible_key: tuple, visible_keys: set[tuple], lo
         # for giant payloads.
         if max(len(content), len(existing_content)) > 200_000:
             continue
-        # #9368: raw substring containment (either direction) absorbs genuinely
-        # newer rows whose text happens to contain or be contained in an
-        # earlier row — e.g. "yes, push it to the release branch" swallowed by
-        # "yes". A replay differs by whitespace/case/punctuation or a short
-        # suffix/prefix, not by one text being a tiny substring of the other.
-        # Gate any containment match on a minimum absolute length for the
-        # shorter text so a very short row cannot swallow a much longer one.
+        # #9368: raw containment is only replay evidence when the caller has
+        # aligned this row with the sidecar's visible sequence.  A genuinely
+        # newer row can contain an older row's text without being a replay.
         shorter_len = min(len(content), len(existing_content))
-        if shorter_len < 10:
-            continue
-        if content in existing_content or existing_content in content:
+        if (
+            allow_containment
+            and shorter_len >= 10
+            and (content in existing_content or existing_content in content)
+        ):
             return existing_key
         if loose_content is None:
             loose_content = _loose_session_message_content(content)
@@ -15447,15 +15451,29 @@ def _matching_visible_duplicate(visible_key: tuple, visible_keys: set[tuple], lo
         if loose_existing is None:
             loose_existing = _loose_session_message_content(existing_content)
             loose_by_key[existing_key] = loose_existing
-        if loose_content and loose_existing and (
-            loose_content == loose_existing
-        ):
-            return existing_key
+        if loose_content and loose_existing:
+            if (
+                allow_containment
+                and shorter_len >= 10
+                and (loose_content in loose_existing or loose_existing in loose_content)
+            ):
+                return existing_key
+            if loose_content == loose_existing:
+                return existing_key
     return None
 
 
-def _has_visible_duplicate(visible_key: tuple, visible_keys: set[tuple]) -> bool:
-    return _matching_visible_duplicate(visible_key, visible_keys) is not None
+def _has_visible_duplicate(
+    visible_key: tuple,
+    visible_keys: set[tuple],
+    *,
+    allow_containment: bool = True,
+) -> bool:
+    return _matching_visible_duplicate(
+        visible_key,
+        visible_keys,
+        allow_containment=allow_containment,
+    ) is not None
 
 
 def _sidecar_has_terminal_partial_error(sidecar_messages: list, *, live_only: bool = False) -> bool:
@@ -17058,7 +17076,9 @@ def _merge_session_messages_append_only_impl(
         if not post_cancel_state and state_replay_idx < len(sidecar_visible_sequence):
             expected_visible_key = sidecar_visible_sequence[state_replay_idx]
             if visible_key == expected_visible_key or _has_visible_duplicate(
-                visible_key, {expected_visible_key}
+                visible_key,
+                {expected_visible_key},
+                allow_containment=state_replay_idx > 0,
             ):
                 replays_sidecar_prefix = True
                 replay_target = sidecar_visible_messages[state_replay_idx]
@@ -17141,6 +17161,7 @@ def _merge_session_messages_append_only_impl(
             visible_key,
             sidecar_visible_keys,
             sidecar_visible_lookup,
+            allow_containment=False,
         )
         if matched_visible_key is not None and not post_cancel_state:
             skipped_count = skipped_state_visible_counts.get(matched_visible_key, 0)

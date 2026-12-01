@@ -193,3 +193,64 @@ def test_matching_visible_duplicate_keeps_near_equal_replay():
     near_equal = ("user", "  yes, push it  ", "")
 
     assert models._matching_visible_duplicate(near_equal, keys) in keys
+
+
+@pytest.mark.parametrize(
+    "role,old_content,new_content,extra",
+    (
+        (
+            "user",
+            "review the plan",
+            "review the plan and then run the deployment checks",
+            {},
+        ),
+        (
+            "assistant",
+            "review the plan",
+            "review the plan and then run the deployment checks",
+            {},
+        ),
+        (
+            "tool",
+            "review the plan",
+            "review the plan and then run the deployment checks",
+            {"tool_call_id": "new-tool-call"},
+        ),
+    ),
+)
+def test_merge_preserves_longer_containment_as_new_row(
+    role, old_content, new_content, extra
+):
+    """Containment alone must not hide a genuinely newer merged row."""
+    import api.models as models
+
+    old_extra = {"tool_call_id": "old-tool-call"} if role == "tool" else {}
+    sidecar = [
+        {"role": role, "content": old_content, "timestamp": 100, **old_extra},
+        {"role": "assistant", "content": "settled answer", "timestamp": 101},
+    ]
+    incoming = {"role": role, "content": new_content, "timestamp": 200, **extra}
+
+    merged = models.merge_session_messages_append_only(sidecar, [incoming])
+
+    assert merged[-1] is incoming
+    assert sum(message.get("content") == new_content for message in merged) == 1
+
+
+@pytest.mark.parametrize(
+    "incoming_content",
+    ("review the plan", "  Review   the plan  "),
+)
+def test_merge_keeps_exact_and_near_equal_replay_controls(incoming_content):
+    import api.models as models
+
+    sidecar = [
+        {"role": "user", "content": "review the plan", "timestamp": 100},
+        {"role": "assistant", "content": "settled answer", "timestamp": 101},
+    ]
+    incoming = {"role": "user", "content": incoming_content, "timestamp": 200}
+
+    merged = models.merge_session_messages_append_only(sidecar, [incoming])
+
+    assert len(merged) == len(sidecar)
+    assert merged[-1]["content"] == "settled answer"
