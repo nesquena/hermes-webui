@@ -5,15 +5,12 @@ Three defects this file pins (all reproduced on the pre-fix tree):
 1. The settled per-turn figure divided the cached agent's CUMULATIVE session
    completion tokens by THIS turn's duration, so every turn after the first
    was inflated by all earlier turns.  It must use the turn's own tokens.
-2. Both the live and the settled figure divided by wall-clock that included
-   tool execution and every model round-trip's first-token wait, so a
-   tool-heavy turn read far below the model's real generation speed.  The
-   denominator must be the summed spans in which the model was emitting.
-3. The live numerator counted SSE delta EVENTS as tokens, but providers batch
-   several tokens per delta (and the batch size differs per model), so the
-   live reading under-reported by that factor.  The meter learns
-   tokens-per-delta per model from the settled turn's authoritative usage and
-   withholds an uncalibrated reading instead of presenting a raw delta rate.
+2. The settled denominator stopped at the last streamed text delta, omitting
+   unstreamed tool-argument tails and inflating tool-heavy turns.  It must run
+   from each API call's first delta through API completion.
+3. The live numerator counted SSE delta EVENTS as tokens, and reasoning delta
+   packing is too unstable to calibrate safely.  Live TPS is now a
+   visible-content-only metric; reasoning/tool phases withhold the reading.
 """
 from pathlib import Path
 
@@ -66,17 +63,18 @@ def test_live_tps_denominator_excludes_tool_gap(clock):
     # tokens-per-delta for "m" learned from an earlier settled turn: 2.0
     meter.record_calibration("m", 200, 100)
 
-    _stream(meter, clock, "s", 10)      # 10 deltas, first->last 0.9s
+    _stream(meter, clock, "s", 10)      # 10 content deltas over 1.0s
     meter.pause("s")
+    assert meter.get_stats("s")["tps_available"] is False
     clock.advance(30.0)                 # a tool runs for half a minute
-    _stream(meter, clock, "s", 10, start=10)   # 10 more deltas, first->last 0.9s
+    _stream(meter, clock, "s", 10, start=10)   # 10 more content deltas over 1.0s
 
     stats = meter.get_stats("s")
-    # 20 deltas * 2 tokens / 1.8 generation seconds == 22.2 tok/s.
-    # Whole-turn wall-clock (31.8s) would have reported 1.3 tok/s.
+    # 20 deltas * 2 tokens / 1.9 visible-content seconds == 21.1 tok/s.
+    # Reasoning/tool time and whole-turn wall-clock are not in the denominator.
     assert stats["tps_available"] is True
     assert stats["tps_calibrated"] is True
-    assert stats["tps"] == pytest.approx(22.2, abs=0.05)
+    assert stats["tps"] == pytest.approx(21.1, abs=0.05)
 
 
 def test_generation_span_sums_closed_and_open_spans(clock):
@@ -86,22 +84,52 @@ def test_generation_span_sums_closed_and_open_spans(clock):
     _stream(meter, clock, "s", 10)      # span 1: 0.9s, still open
     assert meter.generation_span("s") == pytest.approx(0.9)
     meter.pause("s")
-    assert meter.generation_span("s") == pytest.approx(0.9)
+    assert meter.generation_span("s") == pytest.approx(1.0)
     clock.advance(45.0)                 # gap: counted nowhere
-    assert meter.generation_span("s") == pytest.approx(0.9)
+    assert meter.generation_span("s") == pytest.approx(1.0)
 
     _stream(meter, clock, "s", 5, start=10)      # span 2 opens: 0.4s
-    assert meter.generation_span("s") == pytest.approx(1.3)
+    assert meter.generation_span("s") == pytest.approx(1.4)
     meter.pause("s")
     meter.pause("s")                    # idempotent
-    assert meter.generation_span("s") == pytest.approx(1.3)
+    assert meter.generation_span("s") == pytest.approx(1.5)
 
     _stream(meter, clock, "s", 1)       # a single delta opens no measurable span
-    assert meter.generation_span("s") == pytest.approx(1.3)
+    assert meter.generation_span("s") == pytest.approx(1.5)
     assert meter.generation_span("unknown") == 0.0
 
 
-# ── live reading: numerator (tokens, not delta events) ───────────────────────
+def test_finish_generation_includes_unstreamed_tool_argument_tail(clock):
+    meter = GlobalMeter()
+    meter.begin_session("s", model_key="m")
+    _stream(meter, clock, "s", 10)      # text deltas over 0.9s
+    clock.advance(2.0)                 # unstreamed tool-argument generation tail
+    assert meter.generation_span("s") == pytest.approx(0.9)
+    meter.finish_generation("s")
+    assert meter.generation_span("s") == pytest.approx(3.0)
+    assert settle_turn_tps(600, meter.generation_span("s"), 30.0) == 200.0
+
+
+def test_content_live_span_excludes_reasoning_and_tool_gaps(clock):
+    meter = GlobalMeter()
+    meter.record_calibration("m", 200, 100)  # 2 tokens per content delta
+    meter.begin_session("s", model_key="m")
+    for i in range(1, 11):
+        meter.record_reasoning("s", i)
+        clock.advance(0.1)
+    for i in range(1, 11):
+        meter.record_token("s", i)
+        clock.advance(0.1)
+    meter.pause("s")
+    clock.advance(30.0)
+    for i in range(11, 21):
+        meter.record_token("s", i)
+        clock.advance(0.1)
+    # 20 content deltas * 2 tokens / 1.9 content seconds == 21.1 tok/s.
+    assert meter.get_stats("s")["tps"] == pytest.approx(21.1, abs=0.05)
+
+
+# ── live reading: numerator (tokens, not delta events) ────────────────────────
 
 def test_uncalibrated_model_withholds_live_reading_until_a_turn_settles(clock):
     meter = GlobalMeter()
@@ -179,7 +207,7 @@ def test_paused_session_survives_a_tool_longer_than_the_stale_window(clock):
     # A silent stream is pruned; a paused one is mid-turn and must survive so
     # the settled figure still has its generation span.
     assert meter.generation_span("silent") == 0.0
-    assert meter.generation_span("paused") == pytest.approx(0.4)
+    assert meter.generation_span("paused") == pytest.approx(1.0)
     meter.end_session("paused", 0)
     assert meter.generation_span("paused") == 0.0
 
@@ -214,6 +242,7 @@ def test_streaming_settles_on_the_turns_own_tokens_and_generation_span():
     assert "float(output_tokens) / _turn_duration_seconds" not in STREAMING_PY, (
         "cumulative session tokens must not be divided by one turn's duration"
     )
+    assert "meter().finish_generation(stream_id)" in STREAMING_PY
     assert "meter().generation_span(stream_id)" in STREAMING_PY
     assert "meter().record_calibration(" in STREAMING_PY
     assert "meter().begin_session(stream_id, model_key=model)" in STREAMING_PY
@@ -250,21 +279,23 @@ def test_tool_turn_can_teach_reasoning_but_never_content_ratio(clock):
     assert ratios["total"] is None
 
 
-def test_live_tps_uses_separate_reasoning_and_content_ratios(clock):
+def test_live_tps_uses_content_span_and_ratio_only(clock):
     meter = GlobalMeter()
     meter.record_calibration(
         "m", 1600, 1000, has_tool_calls=False,
         reasoning_tokens=1000, reasoning_deltas=500, content_deltas=500,
     )
     meter.begin_session("s", model_key="m")
-    for _ in range(10):
-        meter.record_reasoning("s", 10)
+    for i in range(1, 11):
+        meter.record_reasoning("s", i)
         clock.advance(0.1)
-    for _ in range(10):
-        meter.record_token("s", 10)
+    assert meter.get_stats("s")["tps_available"] is False
+    for i in range(1, 11):
+        meter.record_token("s", i)
         clock.advance(0.1)
-    # 10 reasoning deltas * 2 + 10 content deltas * 1.2 = 32 tokens / 1.9s.
-    assert meter.get_stats("s")["tps"] == pytest.approx(16.8, abs=0.1)
+    # Only the 10 visible-content deltas and their 0.9s open span count:
+    # 10 * 1.2 / 0.9 == 13.3 tok/s.  Reasoning neither adds tokens nor time.
+    assert meter.get_stats("s")["tps"] == pytest.approx(13.3, abs=0.1)
 
 
 def test_tool_heavy_live_turn_stays_near_true_rate_after_clean_calibration(clock):
@@ -277,13 +308,13 @@ def test_tool_heavy_live_turn_stays_near_true_rate_after_clean_calibration(clock
     for i in range(1, 21):
         meter.record_reasoning("tool-heavy", i)
         clock.advance(0.1)
-    for _ in range(10):
-        meter.record_token("tool-heavy", 10)
+    for i in range(1, 11):
+        meter.record_token("tool-heavy", i)
         clock.advance(0.1)
+    assert meter.get_stats("tool-heavy")["tps"] == pytest.approx(13.3, abs=0.1)
     meter.pause("tool-heavy")
-    # The old calibrator could turn this into hundreds/thousands of t/s after
-    # learning from hidden tool arguments. Clean channel ratios keep it bounded.
-    assert meter.get_stats("tool-heavy")["tps"] == pytest.approx(17.9, abs=0.1)
+    # Tool execution must clear the chip rather than freeze a stale estimate.
+    assert meter.get_stats("tool-heavy")["tps_available"] is False
 
 
 def test_missing_channel_ratio_withholds_live_reading(clock):

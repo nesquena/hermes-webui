@@ -18171,8 +18171,13 @@ def _run_agent_streaming(
                 # Generation speed for THIS turn: its own completion tokens (not the
                 # cached agent's cumulative session counter, which carries every
                 # earlier turn and would inflate the figure) over the summed spans
-                # in which the model was actually emitting deltas. Falls back to
-                # tokens / whole-turn wall-clock only when no live deltas were seen.
+                # from each call's first delta to API completion.  Closing at tool
+                # start / settlement includes unstreamed tool-argument tails while
+                # still excluding tool execution and next-call first-token waits.
+                try:
+                    meter().finish_generation(stream_id)
+                except Exception:
+                    pass
                 try:
                     _generation_span_seconds = meter().generation_span(stream_id)
                 except Exception:

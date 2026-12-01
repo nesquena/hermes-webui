@@ -7,26 +7,19 @@ header while the turn is running.
 
 Architecture
 ────────────
-Each streaming session is tracked independently.  TPS per stream is:
+Each streaming session is tracked independently.  The live value is:
 
-    stream_tps = estimated_streamed_tokens / generation_span_seconds
+    live_tps = estimated_visible_content_tokens / visible_content_seconds
 
-``generation_span_seconds`` is the SUM of the spans during which the model was
-actually emitting deltas -- first delta to last delta of each model API call.
-Time the turn spends executing tools (``pause()``) and waiting for the next
-call's first token is not part of the denominator.
+It is emitted only while visible content is streaming.  Reasoning and tool
+phases withhold the reading because reasoning delta packing is unstable and
+tool arguments never reach the content callback.  ``visible_content_seconds``
+excludes reasoning, tool execution, and first-token waits.
 
-Providers batch several tokens into one SSE delta, so delta events are not
-tokens.  The meter learns separate reasoning/content tokens-per-delta ratios
-from authoritative usage reported at settlement.  Tool-call argument tokens
-are not streamed through either callback and MUST NOT teach the content ratio;
-a tool-heavy turn may teach only its explicitly reported reasoning ratio.
-Samples are isolated by model + route, filtered for outliers, reduced by their
-median, and persisted so a restart does not blind the first live turn.
-
-The settled per-turn value (``settle_turn_tps``) uses the turn's OWN completion
-tokens over the same generation span.  It is authoritative; the live value is
-a calibrated estimate and is withheld when the needed ratio is unknown.
+The settled per-turn value is authoritative and uses the turn's OWN completion
+tokens over full generation spans -- each API call's first delta through API
+completion, including unstreamed tool-argument tails.  Tool execution and the
+next call's first-token wait remain outside the denominator.
 
 For HIGH/LOW tracking, every stats snapshot records the current global tps
 (only when > 0 -- idle periods are skipped) into a rolling 60-minute history.
@@ -46,6 +39,7 @@ Usage from api/streaming.py
   meter().record_reasoning(stream_id, running_reasoning_deltas)
   meter().pause(stream_id)                            # a tool starts executing
   ...
+  meter().finish_generation(stream_id)               # final API call completed
   span = meter().generation_span(stream_id)           # at settlement
   meter().record_calibration(
       model_key, turn_completion_tokens, total_deltas, route_key=route,
@@ -113,6 +107,9 @@ class _SessionMeter:
     route_key: str | None = None
     span_start_ts: float = 0.0    # first delta of the CURRENT generation span
     generation_span_seconds: float = 0.0   # sum of closed generation spans
+    content_span_start_ts: float = 0.0     # first content delta of the CURRENT content span
+    content_span_seconds: float = 0.0      # sum of closed visible-content spans
+    phase: str | None = None              # reasoning | content | paused | complete
     paused: bool = False          # a tool is executing; no model deltas expected
 
     def total_tokens(self) -> int:
@@ -125,33 +122,31 @@ class _SessionMeter:
             open_span = self.last_token_ts - self.span_start_ts
         return max(0.0, self.generation_span_seconds + open_span)
 
-    def tps(self, calibration: float | dict | None = None) -> float | None:
-        """Calibrated delta events per generation second.
+    def content_generation_span(self) -> float:
+        """Seconds spent streaming visible content (closed + open span)."""
+        open_span = 0.0
+        if self.content_span_start_ts > 0.0 and self.last_token_ts > self.content_span_start_ts:
+            open_span = self.last_token_ts - self.content_span_start_ts
+        return max(0.0, self.content_span_seconds + open_span)
 
-        ``calibration`` may be the legacy single ratio or a mapping with
-        separate ``reasoning``, ``content`` and ``total`` ratios.  A missing
-        ratio for a channel that actually streamed fails closed.
+    def tps(self, calibration: float | dict | None = None) -> float | None:
+        """Visible-content tokens per visible-content second.
+
+        Reasoning and tool phases deliberately withhold the live reading: their
+        delta packing is unstable, and tool arguments never stream through the
+        content callback.  The settled value remains the authoritative all-token
+        rate over the full generation spans.
         """
-        span = self.generation_span()
-        if span <= 0.0:
+        span = self.content_generation_span()
+        if span <= 0.0 or self.output_tokens <= 0:
             return None
         if isinstance(calibration, dict):
-            if calibration.get("total") is not None:
-                tokens = self.total_tokens() * float(calibration["total"])
-            else:
-                tokens = 0.0
-                for count, name in (
-                    (self.reasoning_tokens, "reasoning"),
-                    (self.output_tokens, "content"),
-                ):
-                    ratio = calibration.get(name)
-                    if count > 0:
-                        if ratio is None:
-                            return None
-                        tokens += count * float(ratio)
+            ratio = calibration.get("content") or calibration.get("total")
         else:
-            tokens = self.total_tokens() * float(calibration or 1.0)
-        return tokens / span
+            ratio = calibration or 1.0
+        if ratio is None:
+            return None
+        return self.output_tokens * float(ratio) / span
 
 
 def settle_turn_tps(
@@ -257,7 +252,7 @@ class GlobalMeter:
                 return
             if s.first_token_ts == 0.0:
                 s.first_token_ts = now
-            self._touch(s, now)
+            self._touch(s, now, "content")
             s.output_tokens = running_output_tokens
             if s.ttft_ms is None and s.pending_started_at is not None:
                 s.ttft_ms = max(0, round((time.time() - s.pending_started_at) * 1000))
@@ -270,16 +265,35 @@ class GlobalMeter:
                 return
             if s.first_token_ts == 0.0:
                 s.first_token_ts = now
-            self._touch(s, now)
+            self._touch(s, now, "reasoning")
             s.reasoning_tokens = running_reasoning_tokens
 
     def pause(self, stream_id: str) -> None:
-        """Close the current generation span before tool execution."""
+        """Close the current generation span before tool execution.
+
+        The span ends now, not at the last text delta: the tail can contain
+        tool-call argument tokens that never reach the text callback.
+        """
+        now = time.monotonic()
         with self._lock:
             s = self._sessions.get(stream_id)
             if s is None or s.paused:
                 return
-            self._close_span(s)
+            self._close_span(s, now)
+            self._close_content_span(s, now)
+            s.phase = "paused"
+            s.paused = True
+
+    def finish_generation(self, stream_id: str) -> None:
+        """Close the final API call's generation span at turn settlement."""
+        now = time.monotonic()
+        with self._lock:
+            s = self._sessions.get(stream_id)
+            if s is None:
+                return
+            self._close_span(s, now)
+            self._close_content_span(s, now)
+            s.phase = "complete"
             s.paused = True
 
     def generation_span(self, stream_id: str) -> float:
@@ -393,6 +407,11 @@ class GlobalMeter:
             active = [s for s in self._sessions.values() if s.first_token_ts > 0]
             readings = []
             for s in active:
+                # Live TPS is a visible-content metric only.  Reasoning deltas
+                # batch unpredictably, and paused/tool phases have no streamed
+                # content denominator; both must clear the header chip.
+                if s.phase != "content":
+                    continue
                 if s.model_key is None:
                     calibration, calibrated = 1.0, False
                 else:
@@ -401,7 +420,7 @@ class GlobalMeter:
                         kind: (float(median(groups[kind])) if groups.get(kind) else None)
                         for kind in ("reasoning", "content", "total")
                     }
-                    if not any(value is not None for value in calibration.values()):
+                    if calibration.get("content") is None and calibration.get("total") is None:
                         continue
                     calibrated = True
                 value = s.tps(calibration)
@@ -437,19 +456,32 @@ class GlobalMeter:
     # ── Internals (caller holds the lock) ─────────────────────────────────────
 
     @staticmethod
-    def _touch(s: _SessionMeter, now: float) -> None:
-        """Record a delta arrival: open a span on the first delta (or the first
-        delta after a pause), then advance the span end."""
+    def _touch(s: _SessionMeter, now: float, channel: str) -> None:
+        """Record a delta arrival and advance the matching generation span."""
+        if channel == "reasoning":
+            GlobalMeter._close_content_span(s, now)
+        elif channel == "content" and s.phase != "content":
+            GlobalMeter._close_content_span(s, now)
+            s.content_span_start_ts = now
         if s.span_start_ts == 0.0 or s.paused:
             s.span_start_ts = now
             s.paused = False
         s.last_token_ts = now
+        s.phase = channel
 
     @staticmethod
-    def _close_span(s: _SessionMeter) -> None:
-        if s.span_start_ts > 0.0 and s.last_token_ts > s.span_start_ts:
-            s.generation_span_seconds += s.last_token_ts - s.span_start_ts
+    def _close_span(s: _SessionMeter, ended_at: float | None = None) -> None:
+        end = float(ended_at if ended_at is not None else s.last_token_ts)
+        if s.span_start_ts > 0.0 and end > s.span_start_ts:
+            s.generation_span_seconds += end - s.span_start_ts
         s.span_start_ts = 0.0
+
+    @staticmethod
+    def _close_content_span(s: _SessionMeter, ended_at: float | None = None) -> None:
+        end = float(ended_at if ended_at is not None else s.last_token_ts)
+        if s.content_span_start_ts > 0.0 and end > s.content_span_start_ts:
+            s.content_span_seconds += end - s.content_span_start_ts
+        s.content_span_start_ts = 0.0
 
     def _accept_sample(self, scope: str, kind: str, observed: float) -> bool:
         if not math.isfinite(observed) or not (_MIN_TOKENS_PER_DELTA <= observed <= _MAX_TOKENS_PER_DELTA):
