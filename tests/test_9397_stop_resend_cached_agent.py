@@ -297,6 +297,31 @@ def test_9397_cancelled_worker_does_not_drain_successor_pending_steer(
     session, events, lock, maps = _make_session(tmp_path, monkeypatch)
     _patch_common(monkeypatch, session, FakeAgentCurrent)
 
+    # The worker acquires _SKILL_HOME_MODULE_PATCH_LOCK for the WHOLE turn on
+    # non-dynamic skill-module setups (streaming.py:15440) and releases it only
+    # in the outer finally. Parking the old worker while it holds that lock
+    # would deadlock the successor at its own acquire (observed on CI: the
+    # successor's stack sat at line 15440 until pytest-timeout killed the
+    # test). The lock guards skill-module patching, which is irrelevant to
+    # this interleaving. It is imported per worker call from api.profiles, so
+    # neutralize it AT THE SOURCE for both workers; where api.profiles is not
+    # importable the worker never acquires it (local runs take that branch).
+    class _NullLock:
+        def acquire(self, *args, **kwargs):
+            return True
+
+        def release(self):
+            pass
+
+    try:
+        from api import profiles as _profiles_mod
+    except ImportError:
+        _profiles_mod = None
+    if _profiles_mod is not None:
+        monkeypatch.setattr(
+            _profiles_mod, "_SKILL_HOME_MODULE_PATCH_LOCK", _NullLock(),
+            raising=False)
+
     # --- Step 1: initial run to populate the cache -------------------------
     streaming._run_agent_streaming(
         "s9397", "Do the task.", "test-model", str(tmp_path), "run")
@@ -316,7 +341,7 @@ def test_9397_cancelled_worker_does_not_drain_successor_pending_steer(
     def _refresh_with_pause(agent, agent_kwargs):
         if threading.current_thread().name == "old-worker":
             old_borrowed.set()
-            old_release.wait(60)
+            old_release.wait(30)
         return True
 
     monkeypatch.setattr(
@@ -340,7 +365,7 @@ def test_9397_cancelled_worker_does_not_drain_successor_pending_steer(
             daemon=True,
         )
         old_worker.start()
-        assert old_borrowed.wait(60), \
+        assert old_borrowed.wait(30), \
             "old worker never borrowed the cached Agent"
 
         # --- Step 3: Stop the old worker -----------------------------------
@@ -349,7 +374,7 @@ def test_9397_cancelled_worker_does_not_drain_successor_pending_steer(
         # --- Step 4: successor starts on the same cached Agent, stays running
         def _blocking_run_conversation(**kwargs):
             successor_running.set()
-            successor_release.wait(60)
+            successor_release.wait(30)
             history = list(kwargs.get("conversation_history") or [])
             cb = getattr(cached_agent, 'stream_delta_callback', None)
             if callable(cb):
@@ -382,7 +407,7 @@ def test_9397_cancelled_worker_does_not_drain_successor_pending_steer(
         # Wait for the successor's registration rather than only for its
         # run_conversation: a successor that built a FRESH agent (cache miss)
         # finishes instantly and would otherwise look like a slow worker.
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + 30
         registered = None
         while time.monotonic() < deadline:
             registered = maps["AGENT_INSTANCES"].get("resend")
@@ -393,7 +418,7 @@ def test_9397_cancelled_worker_does_not_drain_successor_pending_steer(
             "successor did not reuse the cached Agent: "
             f"registered={registered!r} alive={successor.is_alive()} "
             f"cache_keys={list(maps['SESSION_AGENT_CACHE'])}")
-        assert successor_running.wait(60), \
+        assert successor_running.wait(30), \
             "successor never reached run_conversation"
 
         # --- Step 5: real Steer handler accepts guidance on the cached Agent
@@ -406,7 +431,7 @@ def test_9397_cancelled_worker_does_not_drain_successor_pending_steer(
 
         # --- Step 6: release the old worker; its finalizer runs ------------
         old_release.set()
-        old_worker.join(60)
+        old_worker.join(30)
         assert not old_worker.is_alive(), "old worker did not finish"
 
         # The old worker's _settle_pending_steer() must not have drained the
@@ -420,7 +445,7 @@ def test_9397_cancelled_worker_does_not_drain_successor_pending_steer(
         successor_release.set()
         for worker in (old_worker, successor):
             if worker is not None:
-                worker.join(timeout=30)
+                worker.join(timeout=10)
         leaked = [w.name for w in (old_worker, successor)
                   if w is not None and w.is_alive()]
         if leaked:
