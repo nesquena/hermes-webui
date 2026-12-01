@@ -7612,15 +7612,8 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       if(!S.session||S.session.session_id!==activeSid) return;
       try{
         const d=JSON.parse(e.data);
-        if(d.type==='turn_start_timeout'){
-          // #9221: the warning names a turn that has not started its agent
-          // call. Drop it when this stream has already produced output (the
-          // worker crossed the deadline and started a moment later), and clear
-          // it as soon as output begins — never leave restart advice up until
-          // `done`.
-          _turnStartNotice.timeout(d.message,_turnStreamHasOutput());
-          return;
-        }
+        // #9221: clear the turn-start warning once output starts.
+        if(d.type==='turn_start_timeout'){_turnStartNotice.timeout(d.message,_turnStreamHasOutput());return;}
         if(d.type==='approval_gateway_unsupported'){
           if(typeof showToast==='function') showToast(typeof t==='function'?t('approval_gateway_unsupported_label'):'Approvals not supported',4000,'warning');
           return;
