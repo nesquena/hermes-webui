@@ -32,32 +32,6 @@ function _apiUrl(path) {
   return new URL(path, document.baseURI || location.href).href;
 }
 
-// #9221: the turn-start watchdog warns when a worker has not started its agent
-// call within the deadline ("Restart the WebUI process to recover"). That
-// notice describes a stall *before* any output; once the worker actually starts
-// streaming it must disappear, not linger until `done`. State is per SSE
-// connection so a journal replay on reconnect can show it again for the same
-// stream.
-function _createTurnStartTimeoutNotice(setStatus) {
-  let shown = false;
-  const apply = (text) => {
-    try { if (typeof setStatus === 'function') setStatus(text); } catch (_) { }
-  };
-  return {
-    timeout(message, hasOutput) {
-      if (shown || hasOutput) return;
-      shown = true;
-      apply(String(message || ''));
-    },
-    progress() {
-      if (!shown) return;
-      shown = false;
-      apply('');
-    },
-    get showing() { return shown; },
-  };
-}
-
 // Module-scope dedupe ring buffer for bg_task_complete events. Shared between
 // the in-turn STREAMS path (per-turn EventSource inside the chat-stream wirer)
 // and the persistent session-scoped path (/api/session/stream), so the
@@ -6525,8 +6499,23 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     // #9221: per-connection turn-start notice. "Already produced output" is
     // checked when the warning arrives so a worker that crosses the deadline
     // and then starts a moment later never leaves the restart advice on screen.
-    const _turnStartNotice = _createTurnStartTimeoutNotice(
-      (text) => { if (typeof setComposerStatus === 'function') setComposerStatus(text); });
+    // Kept inline (not a module-level helper): upstream tests extract this
+    // function's source and eval it alone, so any external helper would be a
+    // ReferenceError there.
+    let _turnStartNoticeShown = false;
+    const _turnStartNotice = {
+      timeout(message, hasOutput) {
+        if (_turnStartNoticeShown || hasOutput) return;
+        _turnStartNoticeShown = true;
+        try { if (typeof setComposerStatus === 'function') setComposerStatus(String(message || '')); } catch (_) { }
+      },
+      progress() {
+        if (!_turnStartNoticeShown) return;
+        _turnStartNoticeShown = false;
+        try { if (typeof setComposerStatus === 'function') setComposerStatus(''); } catch (_) { }
+      },
+      get showing() { return _turnStartNoticeShown; },
+    };
     const _turnStreamHasOutput = () => {
       if (assistantRow) return true;
       if (String(assistantText || '').length) return true;

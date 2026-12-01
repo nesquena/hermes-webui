@@ -33,26 +33,23 @@ _DRIVER_SRC = r"""
 const fs = require('fs');
 const src = fs.readFileSync(process.env.MESSAGES_JS, 'utf8');
 
-function extractFunction(name) {
-  const marker = 'function ' + name + '(';
-  const start = src.indexOf(marker);
-  if (start < 0) throw new Error(name + ' not found');
-  let i = src.indexOf('{', start);
-  let depth = 1;
-  i++;
-  while (depth > 0 && i < src.length) {
-    if (src[i] === '{') depth++;
-    else if (src[i] === '}') depth--;
-    i++;
-  }
-  return src.slice(start, i);
-}
+// The notice state machine lives inside _wireSSE (upstream tests eval that
+// function alone, so it cannot depend on module-level helpers). Extract the
+// inline block between its two stable anchors.
+const START = 'let _turnStartNoticeShown = false;';
+const END = 'const _turnStreamHasOutput = () => {';
+const start = src.indexOf(START);
+if (start < 0) throw new Error('notice block start not found');
+const end = src.indexOf(END, start);
+if (end < 0) throw new Error('notice block end not found');
+const block = src.slice(start, end);
 
-eval(extractFunction('_createTurnStartTimeoutNotice'));
-
+global.__statusCalls = [];
+global.setComposerStatus = (text) => { global.__statusCalls.push(text); };
+eval(block + '\n;globalThis.__notice = _turnStartNotice;');
+const notice = globalThis.__notice;
+const calls = global.__statusCalls;
 const scenario = JSON.parse(process.env.SCENARIO);
-const calls = [];
-const notice = _createTurnStartTimeoutNotice(text => calls.push(text));
 
 if (scenario.flow === 'timeout-then-progress') {
   notice.timeout('blocked before the agent call', false);
