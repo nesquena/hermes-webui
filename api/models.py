@@ -1896,6 +1896,7 @@ class Session:
                  truncation_watermark=None,
                  truncation_boundary=None,
                  truncation_state_db_row_count=None,
+                 truncation_state_db_row_frontier=None,
                  clear_generation=None,
                  intentional_shrink_generation=None,
                  transcript_generation: int=0,
@@ -2040,6 +2041,13 @@ class Session:
         self.truncation_watermark = truncation_watermark
         self.truncation_boundary = truncation_boundary
         self.truncation_state_db_row_count = truncation_state_db_row_count
+        # #9369: the durable state.db row id the WebUI copy had reached when
+        # it was truncated.  Row identity — not a row COUNT — is the authority
+        # for "which origin rows are already admitted", because the origin
+        # transcript keeps growing: a count would re-admit rows it had
+        # already appended, and the truncated copy is no longer a contiguous
+        # prefix of the origin transcript.
+        self.truncation_state_db_row_frontier = truncation_state_db_row_frontier
         # Validate the fact only now: the check reads ``truncation_boundary``,
         # which is fresh from this call's argument, and a truncated transcript
         # means the checkpointed row may already be gone.
@@ -2252,6 +2260,7 @@ class Session:
             'truncation_watermark',
             'truncation_boundary',
             'truncation_state_db_row_count',
+            'truncation_state_db_row_frontier',
             'clear_generation',
             'intentional_shrink_generation',
             'transcript_generation',
@@ -17413,7 +17422,7 @@ def reconciled_state_db_messages_for_session(
     )
 
 
-def get_cli_session_messages(sid, *, profile=None) -> list:
+def get_cli_session_messages(sid, *, profile=None, include_row_identity: bool = False) -> list:
     """Read messages for a single CLI/external-agent session.
 
     Preserve tool-call/result and reasoning metadata from the agent state.db so
@@ -17421,10 +17430,20 @@ def get_cli_session_messages(sid, *, profile=None) -> list:
     sessions. When the requested session is the tip of a compression/CLI-close
     continuation chain, return the stitched full transcript across all segments
     in chronological order. Returns empty list on any error.
+
+    ``include_row_identity=True`` keeps the durable state.db row id on every
+    projected row.  #9369 needs it to tell "which origin rows the WebUI copy
+    has already admitted" apart from "which origin rows are genuinely new":
+    row identity survives the copy's own truncation, a row COUNT does not.
     """
     if str(sid or '').startswith(f'{CLAUDE_CODE_SOURCE}_'):
         return get_claude_code_session_messages(sid)
-    return get_state_db_session_messages(sid, stitch_continuations=True, profile=profile)
+    return get_state_db_session_messages(
+        sid,
+        stitch_continuations=True,
+        profile=profile,
+        include_row_identity=include_row_identity,
+    )
 
 
 def count_conversation_rounds(sid: str, since: float | None = None) -> int:
