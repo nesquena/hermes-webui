@@ -336,37 +336,45 @@ def test_canonical_display_restores_the_raw_skill_command():
 
 
 def test_raw_skill_pairs_keep_spellings_in_order():
-    """Two spellings of one skill share an expansion, so the recorded raw
-    commands must stay ordered instead of collapsing into one map value."""
+    """Native identity decides which turn owns a recorded raw command; the
+    expansion text is only used when the correspondence is unambiguous."""
     pairs = sessions.raw_skill_pairs([
-        {"role": "user", "content": "EXPANSION", "_skill_raw_user_text": "/my_skill x"},
+        {"role": "user", "content": "EXPANSION", "_skill_raw_user_text": "/my_skill x", "row_id": 3},
         {"role": "assistant", "content": "answer"},
-        {"role": "user", "content": "EXPANSION", "_skill_raw_user_text": "/my-skill x"},
+        {"role": "user", "content": "EXPANSION", "_skill_raw_user_text": "/my-skill x", "row_id": 5},
     ])
-    assert pairs == [("EXPANSION", "/my_skill x"), ("EXPANSION", "/my-skill x")]
+    assert pairs == [
+        {"identity": ("row_id", "3"), "expansion": "EXPANSION", "raw": "/my_skill x"},
+        {"identity": ("row_id", "5"), "expansion": "EXPANSION", "raw": "/my-skill x"},
+    ]
 
-    assignments = sessions.occurrence_aligned_raw_texts(
-        [
-            {"role": "user", "content": "EXPANSION"},
-            {"role": "assistant", "content": "answer"},
-            {"role": "user", "content": "EXPANSION"},
-        ],
-        pairs,
-    )
-    assert assignments == {0: "/my_skill x", 2: "/my-skill x"}
-
-    # A pair is consumed at most once: an extra equal row is never rewritten
-    # with a spelling that belongs to another turn, and ordinary rows between
-    # skill turns do not consume a pair.
+    # Equal text, distinct identities: each row keeps its own spelling, and the
+    # ordinary row with the same text is left alone.
     rows = [
-        {"role": "user", "content": "EXPANSION"},
-        {"role": "user", "content": "HELLO"},
+        {"role": "user", "content": "EXPANSION", "row_id": 1},
+        {"role": "assistant", "content": "answer", "row_id": 2},
+        {"role": "user", "content": "EXPANSION", "row_id": 3},
+        {"role": "user", "content": "EXPANSION", "row_id": 5},
+    ]
+    assert sessions.occurrence_aligned_raw_texts(rows, pairs) == {
+        2: "/my_skill x", 3: "/my-skill x",
+    }
+
+    # Legacy rows without identity: two equal rows leave the correspondence
+    # ambiguous, so neither is rewritten.
+    ambiguous = [
         {"role": "user", "content": "EXPANSION"},
         {"role": "user", "content": "EXPANSION"},
     ]
-    assert sessions.occurrence_aligned_raw_texts(rows, pairs) == {
-        0: "/my_skill x", 2: "/my-skill x",
-    }
+    legacy = [{"identity": None, "expansion": "EXPANSION", "raw": "/only x"}]
+    assert sessions.occurrence_aligned_raw_texts(ambiguous, legacy) == {}
+
+    # One row, one pair: unambiguous, so the legacy row is repaired.
+    single = [
+        {"role": "user", "content": "HELLO"},
+        {"role": "user", "content": "EXPANSION"},
+    ]
+    assert sessions.occurrence_aligned_raw_texts(single, legacy) == {1: "/only x"}
 
 
 def test_canonical_adoption_keeps_each_turns_own_skill_spelling(monkeypatch):
@@ -387,13 +395,16 @@ def test_canonical_adoption_keeps_each_turns_own_skill_spelling(monkeypatch):
         {"role": "assistant", "content": "older", "timestamp": 2.0},
     ]
     session.context_messages = [
+        {"role": "user", "content": expansion, "timestamp": 1.0, "row_id": 1},
+        {"role": "assistant", "content": "older", "timestamp": 2.0, "row_id": 2},
         {
             "role": "user",
             "content": expansion,
-            "timestamp": 1.0,
+            "timestamp": 3.0,
             "_skill_raw_user_text": "/my_skill x",
+            "row_id": 3,
         },
-        {"role": "assistant", "content": "older", "timestamp": 2.0},
+        {"role": "assistant", "content": "older two", "timestamp": 4.0, "row_id": 4},
     ]
     session.pending_user_message = "/my-skill x"
     session.active_stream_id = "stream-canonical-spelling"
@@ -403,13 +414,17 @@ def test_canonical_adoption_keeps_each_turns_own_skill_spelling(monkeypatch):
             {"role": "user", "text": expansion, "row_id": 1, "timestamp": 1.0},
             {"role": "assistant", "text": "older", "row_id": 2, "timestamp": 2.0},
             {"role": "user", "text": expansion, "row_id": 3, "timestamp": 3.0},
-            {"role": "assistant", "text": "answer", "row_id": 4, "timestamp": 4.0},
+            {"role": "assistant", "text": "older two", "row_id": 4, "timestamp": 4.0},
+            {"role": "user", "text": expansion, "row_id": 5, "timestamp": 5.0},
+            {"role": "assistant", "text": "answer", "row_id": 6, "timestamp": 6.0},
         ],
         "messages": [
-            {"role": "user", "content": expansion, "timestamp": 1.0},
-            {"role": "assistant", "content": "older", "timestamp": 2.0},
-            {"role": "user", "content": expansion, "timestamp": 3.0},
-            {"role": "assistant", "content": "answer", "timestamp": 4.0},
+            {"role": "user", "content": expansion, "row_id": 1, "timestamp": 1.0},
+            {"role": "assistant", "content": "older", "row_id": 2, "timestamp": 2.0},
+            {"role": "user", "content": expansion, "row_id": 3, "timestamp": 3.0},
+            {"role": "assistant", "content": "older two", "row_id": 4, "timestamp": 4.0},
+            {"role": "user", "content": expansion, "row_id": 5, "timestamp": 5.0},
+            {"role": "assistant", "content": "answer", "row_id": 6, "timestamp": 6.0},
         ],
         "info": {"model": "test-model", "provider": None},
     }
@@ -451,11 +466,14 @@ def test_canonical_adoption_keeps_each_turns_own_skill_spelling(monkeypatch):
     user_rows = [
         row["content"] for row in session.messages if row.get("role") == "user"
     ]
-    assert user_rows == ["/my_skill x", "/my-skill x"], user_rows
+    # The ordinary earlier message keeps its text; each skill turn keeps the
+    # command it actually sent, matched by row identity.
+    assert user_rows == [expansion, "/my_skill x", "/my-skill x"], user_rows
     context_rows = [
         row for row in session.context_messages if row.get("role") == "user"
     ]
     assert [row.get("_skill_raw_user_text") for row in context_rows] == [
+        None,
         "/my_skill x",
         "/my-skill x",
     ], context_rows

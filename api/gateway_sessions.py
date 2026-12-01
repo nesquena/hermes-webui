@@ -91,13 +91,26 @@ def _skill_row_text(value):
     return " ".join(_message_text(value).split())
 
 
-def raw_skill_pairs(context_messages):
-    """Ordered ``(normalized expansion, raw command)`` pairs from a sidecar context.
+def _skill_row_identity(row):
+    """Native identity of a canonical row, when the transport carries one."""
+    if not isinstance(row, dict):
+        return None
+    for key in ("row_id", "_state_db_row_id"):
+        value = row.get(key)
+        if value is not None and value != "":
+            return (key, str(value))
+    return None
 
-    ``_rewrite_context_user_turn()`` records the raw user text on the expanded
-    model-context row. The list keeps chronological order: two spellings of the
-    same skill (``/my_skill x`` then ``/my-skill x``) resolve to an identical
-    expansion, so a map keyed on that text cannot tell them apart.
+
+def raw_skill_pairs(context_messages):
+    """Ordered skill turns recorded on the model-context rows.
+
+    Each entry carries the row's native identity when it has one, plus the
+    normalized expansion and the raw command the user actually sent.
+    ``_rewrite_context_user_turn()`` records the raw text on the expanded
+    model-context row; two spellings of one skill (``/my_skill x`` then
+    ``/my-skill x``) resolve to an identical expansion, so text alone cannot
+    tell them apart.
     """
     pairs = []
     for row in context_messages or []:
@@ -108,32 +121,67 @@ def raw_skill_pairs(context_messages):
             continue
         expansion = _skill_row_text(row.get("content"))
         if expansion:
-            pairs.append((expansion, raw))
+            pairs.append(
+                {
+                    "identity": _skill_row_identity(row),
+                    "expansion": expansion,
+                    "raw": raw,
+                }
+            )
     return pairs
 
 
 def occurrence_aligned_raw_texts(rows, pairs):
-    """Match every recorded raw command to its OWN row, in order.
+    """Match every recorded raw command to the row that actually owns it.
 
-    Canonical Gateway history stores the model-facing expansion as the user
-    row, and each recorded pair belongs to exactly one turn. Walking both lists
-    in order and consuming a pair at most once keeps each turn's own spelling;
-    a text-keyed map would rewrite every equal expansion with one spelling and
-    silently change what the user sent (#5896 re-gate).
+    Native row identity decides the match. Rows without an identity only get a
+    raw command when the text correspondence is genuinely unambiguous, meaning
+    exactly one remaining row and exactly one remaining pair share that text;
+    anything else is left unchanged. Consuming pairs in order alone is not
+    enough, because an ordinary earlier message can carry the same text as a
+    later skill expansion and would steal that turn's command.
     """
+    candidates = [
+        (index, row)
+        for index, row in enumerate(rows or [])
+        if isinstance(row, dict) and row.get("role") == "user"
+    ]
     assignments = {}
-    cursor = 0
-    for index, row in enumerate(rows or []):
-        if not isinstance(row, dict) or row.get("role") != "user":
+    used = set()
+
+    for index, row in candidates:
+        identity = _skill_row_identity(row)
+        if not identity:
             continue
+        for position, pair in enumerate(pairs or []):
+            if position in used or pair.get("identity") != identity:
+                continue
+            assignments[index] = pair["raw"]
+            used.add(position)
+            break
+
+    remaining_pairs = [
+        pair for position, pair in enumerate(pairs or []) if position not in used
+    ]
+    remaining_rows = [(index, row) for index, row in candidates if index not in assignments]
+    pair_counts = {}
+    for pair in remaining_pairs:
+        pair_counts[pair["expansion"]] = pair_counts.get(pair["expansion"], 0) + 1
+    row_counts = {}
+    for _index, row in remaining_rows:
         text = _skill_row_text(row.get("content"))
-        if not text:
+        if text:
+            row_counts[text] = row_counts.get(text, 0) + 1
+
+    for index, row in remaining_rows:
+        text = _skill_row_text(row.get("content"))
+        if not text or row_counts.get(text) != 1 or pair_counts.get(text) != 1:
             continue
-        for offset in range(cursor, len(pairs)):
-            if pairs[offset][0] == text:
-                assignments[index] = pairs[offset][1]
-                cursor = offset + 1
+        for pair in remaining_pairs:
+            if pair["expansion"] == text:
+                assignments[index] = pair["raw"]
                 break
+
     return assignments
 
 
