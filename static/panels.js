@@ -9751,9 +9751,6 @@ function _reconcileSpeechRefusalOnMirrorLanded(storageKey,writtenValue){
 function _writeSettingsStorageMirror(storageKey,value){
   try{
     localStorage.setItem(storageKey,String(value));
-    _settingsLastStorageWriteRefused=false;
-    _reconcileSpeechRefusalOnMirrorLanded(storageKey,value);
-    return true;
   }catch(e){
     _settingsLastStorageWriteRefused=true;
     if(!_settingsStorageWriteRefusedWarned){
@@ -9762,6 +9759,17 @@ function _writeSettingsStorageMirror(storageKey,value){
     }
     return false;
   }
+  // The write landed. Keep the reconcile outside the refusal boundary: it is
+  // best-effort bookkeeping, and an exception there must not report a durable
+  // storage write as refused (callers would keep the unapplied note and
+  // withhold a value that is already cached).
+  _settingsLastStorageWriteRefused=false;
+  try{
+    _reconcileSpeechRefusalOnMirrorLanded(storageKey,value);
+  }catch(e){
+    console.warn('[settings] speech refusal reconcile failed after a landed mirror',storageKey,e);
+  }
+  return true;
 }
 
 function _syncSpeechPreferenceCache(settingKey,value){

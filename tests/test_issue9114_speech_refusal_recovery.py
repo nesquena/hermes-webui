@@ -298,7 +298,12 @@ def test_stale_cache_rewrite_after_refused_longer_server_voice_keeps_guard():
 
 
 def test_landed_server_voice_releases_pending_protection():
-    """#9242 control: once the real server value lands, the key is released."""
+    """#9242 control: once the real server value lands, the key is released.
+
+    The sibling `tts_rate` key is refused in the same hydration and stays
+    pending: releasing the voice key must not clear another key's entry (a
+    "delete every pending entry" mutant has to fail here).
+    """
     _upstream._run_native_select_scenario(r"""
   const hasKey = (key) => Object.prototype.hasOwnProperty.call(_unappliedSpeechServerValues, key);
 
@@ -306,12 +311,16 @@ def test_landed_server_voice_releases_pending_protection():
   REFUSE_LONGER = false;
   store.set('hermes-tts-engine', 'browser');
   store.set('hermes-tts-voice', 'Old Voice');
+  store.set('hermes-tts-rate', '1');
 
   REFUSE_LONGER = true;
   const payload = nativePayload('browser', 'Third Voice');
+  payload.tts_rate = 1.4;
   __hydrateHead(payload);
   __hydrate(payload);
   assert.strictEqual(hasKey('tts_voice'), true, 'the refused server voice is pending');
+  assert.strictEqual(hasKey('tts_rate'), true,
+    'the sibling refused key must be pending so the isolation assertion is meaningful');
 
   // Storage frees up; the next repopulation writes the real server value.
   REFUSE_LONGER = false;
@@ -320,6 +329,8 @@ def test_landed_server_voice_releases_pending_protection():
     'the real server value landed in the cache');
   assert.strictEqual(hasKey('tts_voice'), false,
     'a landed server value must release the pending protection');
+  assert.strictEqual(hasKey('tts_rate'), true,
+    'releasing the voice key must not clear a sibling key\'s pending entry');
   assert.strictEqual(rowNote(), null, 'no unapplied note once the server value landed');
 
   els.settingsNotificationsEnabled.checked = true;
@@ -329,6 +340,59 @@ def test_landed_server_voice_releases_pending_protection():
   const body = JSON.parse(posts[posts.length - 1].body);
   assert.strictEqual(body.tts_voice, 'Third Voice',
     'the landed value is no longer withheld from unrelated saves');
+  assert.ok(!Object.prototype.hasOwnProperty.call(body, 'tts_rate'),
+    'the sibling pending key stays withheld from unrelated saves: ' + JSON.stringify(body));
+""")
+
+
+def test_reconcile_failure_after_landed_write_is_not_a_refusal():
+    """#9242 note 2: a landed mirror stays landed when the post-write reconcile
+    bookkeeping throws.
+
+    The storage write is durable, so the caller must still see success and the
+    last-write flag must stay cleared.  Once reconcile works again a later
+    write releases the pending entry normally.
+    """
+    _upstream._run_native_select_scenario(r"""
+  const hasKey = (key) => Object.prototype.hasOwnProperty.call(_unappliedSpeechServerValues, key);
+
+  REFUSE = false;
+  REFUSE_LONGER = false;
+  store.set('hermes-tts-engine', 'browser');
+  store.set('hermes-tts-voice', 'Old Voice');
+
+  // Hydration leaves the longer server voice pending (its mirror was refused).
+  REFUSE_LONGER = true;
+  const payload = nativePayload('browser', 'Third Voice');
+  __hydrateHead(payload);
+  __hydrate(payload);
+  assert.strictEqual(hasKey('tts_voice'), true, 'the refused server voice is pending');
+
+  // Storage recovers, but the post-write reconcile bookkeeping throws.
+  REFUSE_LONGER = false;
+  const realReconcile = _reconcileSpeechRefusalOnMirrorLanded;
+  let reconcileCalls = 0;
+  _reconcileSpeechRefusalOnMirrorLanded = function(){
+    reconcileCalls += 1;
+    throw new Error('reconcile blew up');
+  };
+  try{
+    const ok = _writeSettingsStorageMirror('hermes-tts-voice', 'Third Voice');
+    assert.strictEqual(ok, true,
+      'a landed write must report success even when reconcile throws');
+    assert.strictEqual(store.get('hermes-tts-voice'), 'Third Voice',
+      'the write itself is durable');
+    assert.strictEqual(_settingsLastStorageWriteRefused, false,
+      'a landed write must not leave the last-write-refused flag set');
+    assert.strictEqual(reconcileCalls, 1, 'reconcile was attempted once');
+  } finally {
+    _reconcileSpeechRefusalOnMirrorLanded = realReconcile;
+  }
+
+  // Reconcile works again: the next landed write releases the pending entry.
+  assert.strictEqual(_writeSettingsStorageMirror('hermes-tts-voice', 'Third Voice'), true);
+  assert.strictEqual(hasKey('tts_voice'), false,
+    'a later write with working reconcile still releases the pending entry');
 """)
 
 
