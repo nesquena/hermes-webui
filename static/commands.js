@@ -1813,12 +1813,14 @@ function _showSteerRecovery(msg, explicitSteer, fallback, restoreText) {
       // verbatim behaviour.
       const assembled=String(msg||'');
       const visible=String(restoreText!=null?restoreText:msg||'');
-      const payload=(explicitSteer&&assembled&&assembled!==visible)?assembled:null;
-      if(explicitSteer){
+      const payload=(assembled&&assembled!==visible)?assembled:null;
+      if(payload||explicitSteer){
         const inp=$('msg');
         if(inp){
-          // The visible/restored text is the short command the user typed;
-          // `msg` may be the assembled skill payload.
+          // `msg` may be the assembled skill payload while `restoreText` is
+          // the short command the user typed. This applies to normal busy
+          // Send as well as explicit /steer. Explicit plain-text steer keeps
+          // its existing `/steer x` → `x` recovery behaviour.
           inp.value=(payload||visible).trim();
           if(typeof autoResize==='function')autoResize();
         }

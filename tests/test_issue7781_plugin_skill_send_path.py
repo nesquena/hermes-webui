@@ -839,7 +839,7 @@ vm.runInContext(__MESSAGES_JS__, ctx);
         window._defaultMessageMode = 'steer';
         return out;
       };
-      const runDeadRunRecovery = async () => {
+      const runDeadRunRecovery = async (explicitSteer=true) => {
         __setComposer('/reviewdemo:under_score do EXACT');
         __setSkills([__UNDERSCORE_ROW__]);
         __clearSkillContent();
@@ -857,7 +857,7 @@ vm.runInContext(__MESSAGES_JS__, ctx);
           + "'reviewdemo:under_score' content provided below before responding"
           + ' to the next message. UNDERSCORE SKILL BODY '
           + '[FORCED SKILL CONTEXT: reviewdemo:under_score] do EXACT';
-        _showSteerRecovery(payload, true, 'stream_dead', '/reviewdemo:under_score do EXACT');
+        _showSteerRecovery(payload, explicitSteer, 'stream_dead', '/reviewdemo:under_score do EXACT');
         const strip = __created().find((e) => e && e.className === 'steer-recovery');
         const retry = strip && strip.children.find((c) => c && c.tagName === 'BUTTON');
         let fired = false;
@@ -929,7 +929,8 @@ vm.runInContext(__MESSAGES_JS__, ctx);
       const _removedAttachment = await runBusyRemoveStagedFileAndSwitch('/reviewdemo:under_score do EXACT', [__UNDERSCORE_ROW__], { 'reviewdemo:under_score': 'UNDERSCORE SKILL BODY' }, { defer: 'content', ownerSid: 'sess-A', switchToSid: 'sess-B', draft: 'chat B draft', pendingFilesInitial: [{ name: 'report.pdf', size: 1024, type: 'application/pdf' }], pendingFilesAfterRemoval: [] });
       // #7781 (P1, greptile 2026-11-26): the switch lands while the COMMAND
       // metadata is still loading — before the idle resolver clears anything.
-      const _deadRun = await runDeadRunRecovery();
+      const _deadRun = await runDeadRunRecovery(true);
+      const _deadRunBusy = await runDeadRunRecovery(false);
       // #7781 (P1 4719418028, greptile 2026-11-27): the LIVE browser File
       // objects staged for the owning chat must survive the restore's draft
       // write — never replaced by the signature's serialized metadata.
@@ -1019,6 +1020,7 @@ vm.runInContext(__MESSAGES_JS__, ctx);
         removedAttachment: _removedAttachment,
         switchDuringMetadata: _switchDuringMetadata,
         deadRunRecovery: _deadRun,
+        deadRunRecoveryBusy: _deadRunBusy,
         restoreRealFiles: {
           ownerDraft: _restoreRealFilesOwnerDraft,
           failurePath: _restoreRealFilesFailurePath,
@@ -1352,6 +1354,17 @@ def test_dead_run_recovery_send_keeps_the_skill_body():
     assert "UNDERSCORE SKILL BODY" in dumped, result
     assert "do EXACT" in dumped, result
     assert result["composerAfter"].startswith("[USER OVERRIDE]"), result
+
+
+def test_busy_dead_run_recovery_send_keeps_the_skill_body():
+    """普通 busy Send 的 explicitSteer=false 也必须重用已组装 payload。"""
+    result = _run_send_harness()["deadRunRecoveryBusy"]
+    assert result["fired"] is True, result
+    body = result["startBody"]
+    assert body is not None, result
+    dumped = json.dumps(body, ensure_ascii=False)
+    assert "UNDERSCORE SKILL BODY" in dumped, result
+    assert "do EXACT" in dumped, result
 
 
 def test_idle_switch_during_command_metadata_keeps_the_other_chats_draft():
