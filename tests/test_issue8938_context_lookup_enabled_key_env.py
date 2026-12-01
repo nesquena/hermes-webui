@@ -317,10 +317,8 @@ def test_the_config_selection_alone_reads_the_requested_id(aliases):
 
 
 def test_a_disabled_builtin_spelling_beside_the_enabled_record_with_a_url_keeps_its_pair():
-    # The chat sends KX to A here (the enabled record's own URL and key). Only this dict order: the lookup's URL comes
-    # from the FIRST matching record, enabled or not, so with the switched-off spelling first it asks the provider's
-    # default host and the key, owned only at A, is dropped there. That URL rule predates this PR (exp-v0.52.659 gives
-    # the same) and this PR changes keys only, never URLs.
+    # The chat sends KX to A here (the enabled record's own URL and key). After #8955 the switched-off spelling is
+    # skipped for URL/override selection too, so the enabled record supplies the pair in either dict order.
     got = _lookup({"model": {"provider": "openai"},
                    "providers": {"openai": {"base_url": A, "api_key": "KX"}, "OpenAI": {"enabled": False}}},
                   provider="openai")
