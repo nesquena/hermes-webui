@@ -9737,29 +9737,44 @@ function _intlFormatter(locales, options){
   if(!fmt){ fmt=new Intl.DateTimeFormat(locales,options); f._cache.set(key,fmt); }
   return fmt;
 }
-function _activityClockLabel(ts){
+function _activityClockLabel(ts, locale){
   const stamp=Number(ts||_activityNowSeconds());
   if(!Number.isFinite(stamp)||stamp<=0)return'';
   try{
     const d=new Date(stamp*1000);
+    // #9224: render in the interface language, not the browser's default.
+    // The tag is _locale._speech (the BCP 47 tag setLocale() applies). The
+    // guard keeps this readable before i18n.js has booted and on pages that
+    // never load it (share.html); the probe keeps an invalid tag from
+    // throwing a RangeError out of a render path.
+    let loc;
+    const tag=(typeof locale==='string'&&locale)?String(locale).trim()
+      :((typeof _locale==='undefined'||!_locale)?'':String(_locale._speech||'').trim());
+    if(tag){ try{ new Intl.DateTimeFormat(tag); loc=tag; }catch(_){ loc=undefined; } }
     // Date's locale methods return "Invalid Date", whereas Intl.format throws.
-    if(isNaN(d.getTime()))return d.toLocaleTimeString([], {hour:'numeric',minute:'2-digit'});
+    if(isNaN(d.getTime()))return d.toLocaleTimeString(loc? [loc]:[], {hour:'numeric',minute:'2-digit'});
     const opts={hour:'numeric',minute:'2-digit'};
-    const fmt=typeof _intlFormatter==='function'?_intlFormatter([],opts):new Intl.DateTimeFormat([],opts);
+    const fmt=typeof _intlFormatter==='function'?_intlFormatter(loc? [loc]:[],opts):new Intl.DateTimeFormat(loc? [loc]:[],opts);
     return fmt.format(d);
   }catch(_){return'';}
 }
 // Full date+time label for the worklog event-time tooltip (title attr). Guards the
 // same valid-Date range as _timestampSeconds so a bad epoch never yields "Invalid
 // Date" in the tooltip. (#5739)
-function _activityFullClockLabel(ts){
+function _activityFullClockLabel(ts, locale){
   const stamp=Number(ts);
   if(!Number.isFinite(stamp)||stamp<=0||stamp>8.64e12)return'';
   try{
     const d=new Date(stamp*1000);
     if(isNaN(d.getTime()))return'';
+    // #9224: same interface-locale rule as _activityClockLabel -- the month
+    // names in this tooltip must match the interface language.
+    let loc;
+    const tag=(typeof locale==='string'&&locale)?String(locale).trim()
+      :((typeof _locale==='undefined'||!_locale)?'':String(_locale._speech||'').trim());
+    if(tag){ try{ new Intl.DateTimeFormat(tag); loc=tag; }catch(_){ loc=undefined; } }
     const opts={year:'numeric',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'};
-    const fmt=typeof _intlFormatter==='function'?_intlFormatter([],opts):new Intl.DateTimeFormat([],opts);
+    const fmt=typeof _intlFormatter==='function'?_intlFormatter(loc? [loc]:[],opts):new Intl.DateTimeFormat(loc? [loc]:[],opts);
     return fmt.format(d);
   }catch(_){return'';}
 }
@@ -20853,14 +20868,13 @@ function _formatMessageFooterTimestamp(tsVal){
   // default locale, so a German interface shows "12. Okt., 15:34" next to the
   // "12. Okt." separator instead of mixing in "Oct 12, 3:34 PM".
   //
-  // _locale._speech is the BCP 47 tag setLocale() applied (the same source
-  // boot.js feeds to SpeechRecognition.lang). The guard keeps this readable
-  // before i18n.js has booted and on pages that never load it (share.html),
-  // where _locale is not defined at all. The tag itself is validated inside
-  // the formatter, so an unset or invalid one falls back to the browser
-  // default instead of throwing a RangeError out of a render path.
+  // The tag is _locale._speech (the BCP 47 tag setLocale() applies). The
+  // guard keeps this readable before i18n.js has booted and on pages that
+  // never load it (share.html); the probe keeps an unset or invalid tag
+  // from throwing a RangeError out of a render path.
+  let loc;
   const tag=(typeof _locale==='undefined'||!_locale)?'':String(_locale._speech||'').trim();
-  const loc=tag||undefined;
+  if(tag){ try{ new Intl.DateTimeFormat(tag); loc=tag; }catch(_){ loc=undefined; } }
   if(_isSameLocalDay(date, now)){
     const opts={hour:'2-digit', minute:'2-digit'};
     if(fmt) return fmt(date,opts,loc);
@@ -23162,8 +23176,9 @@ function renderMessages(options){
     // below it -- render both in the interface language, never in the
     // browser's default locale. An unset or invalid tag falls back to the
     // browser default inside the formatter.
+    let _tsLoc;
     const _tsTag=(typeof _locale==='undefined'||!_locale)?'':String(_locale._speech||'').trim();
-    const _tsLoc=_tsTag||undefined;
+    if(_tsTag){ try{ new Intl.DateTimeFormat(_tsTag); _tsLoc=_tsTag; }catch(_){ _tsLoc=undefined; } }
     let tsTitle='';
     if(tsVal){
       if(_fmtSv) tsTitle=_fmtSv(new Date(tsVal*1000),{},_tsLoc);
