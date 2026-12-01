@@ -8,11 +8,11 @@ pathspecs, and keeps all Git subprocess calls shell-free and bounded.
 from __future__ import annotations
 
 import difflib
+import locale
 import logging
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import threading
 import re
@@ -21,23 +21,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-logger = logging.getLogger(__name__)
-
-
-def _windows_hide_flags() -> int:
-    """Win32 ``creationflags`` that hide a short-lived console child's window
-    (``CREATE_NO_WINDOW``) without detaching it, so ``capture_output`` still
-    works. Returns ``0`` on non-Windows — the ``subprocess`` default, a genuine
-    no-op. Mirrors the ``api/updates.py`` pattern; kept local so workspace-git
-    never takes a hard dependency on the optional ``hermes_cli`` package (a
-    standalone/agent-less WebUI must keep full git functionality). See #5692.
-    """
-    if sys.platform == "win32":
-        return getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    return 0
-
-
+from api.subprocess_utils import (
+    clean_git_env,
+    noninteractive_git_env,
+    noninteractive_git_argv,
+    repository_git_proxy_blocks,
+    trusted_git_credential_config,
+    windows_hide_flags,
+)
 from api.workspace import rmtree_anchored, safe_resolve_ws, unlink_anchored
+
+logger = logging.getLogger(__name__)
 
 
 GIT_TIMEOUT = 5
@@ -46,35 +40,12 @@ STATUS_FILE_LIMIT = 500
 DIFF_SIZE_LIMIT = 512 * 1024
 COMMIT_MESSAGE_DIFF_LIMIT = 64 * 1024
 WORKSPACE_GIT_DESTRUCTIVE_ENV = "HERMES_WEBUI_WORKSPACE_GIT_DESTRUCTIVE"
-_GIT_ENV_SCRUB_KEYS = (
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_CONFIG_GLOBAL",
-    "GIT_CONFIG_SYSTEM",
-    "GIT_CONFIG_COUNT",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_ASKPASS",
-    "SSH_ASKPASS",
-    "GIT_SSH",
-    "GIT_SSH_COMMAND",
-)
-_GIT_ENV_SCRUB_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
 _HERMES_BRANCH_SWITCH_STASH_PREFIX = "hermes-webui branch switch"
 _GIT_HARDENED_CONFIG = (
     # Workspace Git operations can run against repositories provided by agents,
     # restored sessions, or mounted workspaces. Keep repo-local configuration
     # from turning read/status/fetch calls into host command execution.
     ("core.fsmonitor", "false"),
-    # Force the unmodified system ssh binary rather than clearing it — an empty
-    # value would break legitimate ssh fetches, while "ssh" overrides any
-    # repo-local core.sshCommand that points at an attacker helper.
-    ("core.sshCommand", "ssh"),
-    ("core.askPass", ""),
-    ("credential.helper", ""),
-    ("protocol.ext.allow", "never"),
-    # Neutralize repo-local core.gitProxy, which specifies an external proxy
-    # command reachable on `git fetch` against a git:// remote.
-    ("core.gitProxy", ""),
     # Prevent submodule operations from recursing into nested repos, which
     # could trigger hooks or fetch from attacker-controlled submodule URLs.
     ("submodule.recurse", "false"),
@@ -96,11 +67,12 @@ _GIT_DESTRUCTIVE_HARDENED_CONFIG = (
 def _hardened_git_argv(
     args: list[str],
     *,
+    credential_config: tuple[tuple[str, str], ...] = (),
     destructive: bool = False,
     attributes_file: str | None = None,
     hooks_path: str | None = None,
 ) -> list[str]:
-    argv = ["git"]
+    argv = noninteractive_git_argv([], credential_config=credential_config)
     for key, value in _GIT_HARDENED_CONFIG:
         argv.extend(["-c", f"{key}={value}"])
     if destructive:
@@ -124,16 +96,7 @@ def workspace_git_destructive_enabled() -> bool:
 
 
 def _clean_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = os.environ.copy()
-    if extra:
-        env.update(extra)
-    for key in _GIT_ENV_SCRUB_KEYS:
-        env.pop(key, None)
-    for key in list(env):
-        if key.startswith(_GIT_ENV_SCRUB_PREFIXES):
-            env.pop(key, None)
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    return env
+    return clean_git_env(extra)
 
 
 class GitWorkspaceError(RuntimeError):
@@ -182,7 +145,17 @@ def _classify_git_error(message: str, args: list[str] | None = None) -> str:
         return "not_a_repo"
     if "outside the workspace" in text or "outside the git repository" in text:
         return "path_outside_workspace"
-    if "authentication failed" in text or "permission denied" in text or "could not read username" in text:
+    if (
+        "authentication failed" in text
+        or "permission denied" in text
+        or "could not read username" in text
+        or "unable to get password from user" in text
+        # Git Credential Manager on Windows refuses to prompt when interaction is
+        # disabled (GCM_INTERACTIVE=never / credential.interactive=false): git then
+        # reports "Cannot prompt because user interactivity has been disabled."
+        # That is still an authentication failure, not a generic git failure.
+        or "cannot prompt because user interactivity has been disabled" in text
+    ):
         return "auth_failed"
     if "no upstream" in text or "no configured push destination" in text or "has no upstream branch" in text:
         return "no_upstream"
@@ -217,14 +190,34 @@ def _run_git(
     disable_filter_attributes: bool = False,
     neutralize_filter_programs: bool = False,
     neutralize_remote_helpers: bool = False,
+    preserve_output_newlines: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     cwd = ctx_or_cwd.repo_root if isinstance(ctx_or_cwd, GitContext) else ctx_or_cwd
     run_env = _clean_git_env(env)
+    if args and args[0] == "status":
+        # Status is a read. Without this, Git may take .git/index.lock to
+        # refresh the index, and a status killed at its timeout can leave
+        # that lock behind and block the user's next commit (#8520).
+        run_env["GIT_OPTIONAL_LOCKS"] = "0"
+    if repository_git_proxy_blocks(args, cwd, run_env):
+        raise GitWorkspaceError(
+            "Repository-configured core.gitProxy is not allowed for git:// remotes",
+            "unsafe_git_config",
+        )
+    credential_config = ()
+    if args and args[0] in {"fetch", "pull", "push", "ls-remote"}:
+        credential_config = trusted_git_credential_config(cwd, run_env)
+        run_env = noninteractive_git_env(cwd, run_env, args=args)
     effective_destructive = destructive and workspace_git_destructive_enabled()
     hardened_destructive_path = effective_destructive or force_destructive_hardening
     attributes_file = None
     hooks_path = None
     extra_configs: list[tuple[str, str]] = []
+    if args and args[0] == "diff":
+        # `git diff` ignores GIT_OPTIONAL_LOCKS and refreshes a stale index
+        # on its own, which takes .git/index.lock. The panel only reads, so
+        # skip that refresh (#8520). Commands that write keep normal locking.
+        extra_configs.append(("diff.autoRefreshIndex", "false"))
     temporary_attributes: list[str] = []
     temporary_dirs: list[str] = []
     try:
@@ -253,6 +246,7 @@ def _run_git(
         result = subprocess.run(
             _hardened_git_argv(
                 args,
+                credential_config=credential_config,
                 destructive=hardened_destructive_path,
                 attributes_file=attributes_file,
                 hooks_path=hooks_path,
@@ -260,10 +254,10 @@ def _run_git(
             cwd=str(cwd),
             shell=False,
             capture_output=True,
-            text=True,
+            text=not preserve_output_newlines,
             timeout=timeout,
             env=run_env,
-            creationflags=_windows_hide_flags(),
+            creationflags=windows_hide_flags(),
         )
     except subprocess.TimeoutExpired as exc:
         raise GitWorkspaceError("Git command timed out", "timeout") from exc
@@ -276,6 +270,12 @@ def _run_git(
             Path(path).unlink(missing_ok=True)
         for path in temporary_dirs:
             shutil.rmtree(path, ignore_errors=True)
+    if preserve_output_newlines:
+        # Same codec text=True would use, minus universal-newline translation:
+        # a CR inside a changed line stays inside that line.
+        encoding = locale.getpreferredencoding(False)
+        result.stdout = result.stdout.decode(encoding)
+        result.stderr = result.stderr.decode(encoding)
     if check and result.returncode != 0:
         message = (result.stderr or result.stdout or "Git command failed").strip()
         raise GitWorkspaceError(message, _classify_git_error(message, args))
@@ -306,7 +306,7 @@ def _config_names_for_scope(
         capture_output=True,
         timeout=GIT_TIMEOUT,
         env=env,
-        creationflags=_windows_hide_flags(),
+        creationflags=windows_hide_flags(),
     )
     if result.returncode not in {0, 1}:
         if ignore_unsupported:
@@ -1220,10 +1220,35 @@ def git_stash_and_checkout(
     }
 
 
+def _iter_lf_records(text: str):
+    """Yield the LF-delimited records of ``text`` one at a time (same records as
+    ``text.split("\\n")``) without building the whole list: the counts cover the
+    full patch, which can hold millions of lines."""
+    start = 0
+    while True:
+        end = text.find("\n", start)
+        if end < 0:
+            yield text[start:]
+            return
+        yield text[start:end]
+        start = end + 1
+
+
 def _diff_stats(diff_text: str) -> tuple[int, int]:
     additions = deletions = 0
-    for line in diff_text.splitlines():
-        if line.startswith("+++") or line.startswith("---"):
+    in_hunk = False
+    # Patch records end at LF only. str.splitlines() also breaks on CR, VT, FF,
+    # NEL and U+2028/9, which turned changed content into phantom +/- records.
+    # Every file header starts with "diff " (--git, --cc, --combined), so the
+    # header state resets for combined diffs of unmerged paths too.
+    for line in _iter_lf_records(diff_text):
+        if line.startswith("diff "):
+            in_hunk = False
+            continue
+        if line.startswith("@@"):
+            in_hunk = True
+            continue
+        if not in_hunk and (line.startswith("+++ ") or line.startswith("--- ")):
             continue
         if line.startswith("+"):
             additions += 1
@@ -1293,13 +1318,19 @@ def git_diff(workspace: str | Path, path: str, kind: str = "unstaged") -> dict:
     if kind == "staged":
         args.append("--cached")
     args.extend(["--", repo_rel])
-    result = _run_git(ctx, args, check=True, neutralize_filter_programs=True)
-    diff = result.stdout
+    result = _run_git(
+        ctx, args, check=True, neutralize_filter_programs=True, preserve_output_newlines=True)
+    # Count from git's own LF-delimited records; the payload keeps the
+    # universal-newline form it always had (CRLF and lone CR become LF).
+    raw = result.stdout
+    diff = raw.replace("\r\n", "\n").replace("\r", "\n")
     binary = "Binary files " in diff or "GIT binary patch" in diff
+    # Count the whole patch: cutting the raw text at the payload limit would
+    # reach fewer lines than the payload whenever it still holds CRs.
+    additions, deletions = _diff_stats(raw)
     too_large = len(diff.encode("utf-8", errors="replace")) > DIFF_SIZE_LIMIT
     if too_large:
         diff = diff[:DIFF_SIZE_LIMIT]
-    additions, deletions = _diff_stats(diff)
     return {
         "path": workspace_rel,
         "kind": kind,
