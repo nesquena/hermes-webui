@@ -6526,7 +6526,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     // checked when the warning arrives so a worker that crosses the deadline
     // and then starts a moment later never leaves the restart advice on screen.
     const _turnStartNotice = _createTurnStartTimeoutNotice(
-      typeof setComposerStatus === 'function' ? setComposerStatus : null);
+      (text) => { if (typeof setComposerStatus === 'function') setComposerStatus(text); });
     const _turnStreamHasOutput = () => {
       if (assistantRow) return true;
       if (String(assistantText || '').length) return true;
