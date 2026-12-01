@@ -20849,12 +20849,30 @@ function _formatMessageFooterTimestamp(tsVal){
   // offsets like India +0530 that Etc/GMT cannot express. Falls back to plain
   // toLocaleString when sessions.js hasn't loaded yet.
   const fmt=(typeof _formatInServerTz==='function')?_formatInServerTz:null;
+  // #9224: render the footer in the interface language, not the browser's
+  // default locale, so a German interface shows "12. Okt., 15:34" next to the
+  // "12. Okt." separator instead of mixing in "Oct 12, 3:34 PM".
+  //
+  // _locale._speech is the BCP 47 tag setLocale() applied (the same source
+  // boot.js feeds to SpeechRecognition.lang). The guard keeps this readable
+  // before i18n.js has booted and on pages that never load it (share.html),
+  // where _locale is not defined at all. The tag itself is validated inside
+  // the formatter, so an unset or invalid one falls back to the browser
+  // default instead of throwing a RangeError out of a render path.
+  const tag=(typeof _locale==='undefined'||!_locale)?'':String(_locale._speech||'').trim();
+  const loc=tag||undefined;
   if(_isSameLocalDay(date, now)){
     const opts={hour:'2-digit', minute:'2-digit'};
-    return fmt?fmt(date,opts):date.toLocaleTimeString([], opts);
+    if(fmt) return fmt(date,opts,loc);
+    // Fallback path (sessions.js not loaded yet): an invalid tag would throw
+    // a RangeError out of the render, so fall back to the browser default.
+    try{ return date.toLocaleTimeString(loc? [loc]:[], opts); }
+    catch(_){ return date.toLocaleTimeString([], opts); }
   }
   const opts={month:'short', day:'numeric', hour:'numeric', minute:'2-digit'};
-  return fmt?fmt(date,opts):date.toLocaleString([], opts);
+  if(fmt) return fmt(date,opts,loc);
+  try{ return date.toLocaleString(loc? [loc]:[], opts); }
+  catch(_){ return date.toLocaleString([], opts); }
 }
 function _compressionEngineForSession(){
   return String(
@@ -23140,7 +23158,20 @@ function renderMessages(options){
     // _formatInServerTz handles fractional-hour offsets (India +0530 etc.)
     // correctly via offset arithmetic; bare toLocaleString is the browser-tz fallback.
     const _fmtSv=(typeof _formatInServerTz==='function')?_formatInServerTz:null;
-    const tsTitle=tsVal?(_fmtSv?_fmtSv(new Date(tsVal*1000),{}):new Date(tsVal*1000).toLocaleString()):'';
+    // #9224: the hover title is the full form of the footer timestamp right
+    // below it -- render both in the interface language, never in the
+    // browser's default locale. An unset or invalid tag falls back to the
+    // browser default inside the formatter.
+    const _tsTag=(typeof _locale==='undefined'||!_locale)?'':String(_locale._speech||'').trim();
+    const _tsLoc=_tsTag||undefined;
+    let tsTitle='';
+    if(tsVal){
+      if(_fmtSv) tsTitle=_fmtSv(new Date(tsVal*1000),{},_tsLoc);
+      else{
+        try{ tsTitle=new Date(tsVal*1000).toLocaleString(_tsLoc? [_tsLoc]:[]); }
+        catch(_){ tsTitle=new Date(tsVal*1000).toLocaleString(); }
+      }
+    }
     const tsTime=_formatMessageFooterTimestamp(tsVal);
     const timeHtml = tsTime ? `<span class="msg-time" title="${esc(tsTitle)}">${tsTime}</span>` : '';
     // #3114: show jump-to-question on every assistant message that has a
