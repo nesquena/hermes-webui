@@ -1,7 +1,6 @@
-"""PR #9221 round 2: watchdog gaps named in review.
+"""PR #9221: watchdog gaps named in review.
 
-The turn-start watchdog from #9221 was reviewed with three findings. Each
-one pins a scenario the first cut missed:
+Round 2 findings (each pinned by a scenario the first cut missed):
 
 1. the watchdog was disarmed at ``update_active_run(phase="running")``,
    *before* the session agent lock wait — a worker parked on another
@@ -11,6 +10,16 @@ one pins a scenario the first cut missed:
    and the deadline produced a false "worker is blocked" warning;
 3. the warning was queued with ``put_nowait()`` only, so a browser that
    reconnected after the alert could not replay it from the run journal.
+
+Round 3 findings (round-2 coverage stopped at the session lock):
+
+4. profile setup, MCP discovery, model/credential resolution and agent
+   construction all run before ``run_conversation()``; a worker parked
+   there was still silent. The watchdog now stays armed until the agent
+   call itself, and is pinned here by parking model resolution.
+5. ``_settle_pending_steer()`` can raise during ``finally`` teardown; the
+   watchdog must be disarmed before it, or the timer stays armed and
+   fires a false warning while the turn is already dead.
 
 These tests use a sub-second ``HERMES_WEBUI_TURN_START_TIMEOUT`` instead
 of the 120 s default.
@@ -296,3 +305,134 @@ def test_worker_lock_wait_warning_replayed_from_run_journal(tmp_path, monkeypatc
     assert warnings, (
         "the worker path did not journal the warning; a reconnect could not "
         "replay it")
+
+
+def test_watchdog_covers_pre_run_model_resolution_park(tmp_path, monkeypatch):
+    """Round 3: a worker parked before run_conversation() still warns.
+
+    Model/credential resolution, profile setup and agent construction all run
+    after the session lock but before ``run_conversation()``. Round 2 disarmed
+    the watchdog right after the session lock, so a worker parked here stayed
+    silent — the exact gap the round-3 review named.
+    """
+    sid = "prerun-session"
+    stream_id = "prerun-stream-01"
+    _session, event_queue = _seed_session(tmp_path, monkeypatch, sid, stream_id)
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _blocking_resolve(*_args, **_kwargs):
+        entered.set()
+        release.wait(10)
+        return ("gpt-4o", "openai", None)
+
+    _worker_patches(monkeypatch, _session)
+    # Installed after _worker_patches so it replaces the plain resolver.
+    monkeypatch.setattr(streaming, "resolve_model_provider", _blocking_resolve)
+    monkeypatch.setenv("HERMES_WEBUI_TURN_START_TIMEOUT", "0.5")
+
+    worker = threading.Thread(
+        target=streaming._run_agent_streaming,
+        kwargs={
+            "session_id": sid,
+            "msg_text": "Do the task.",
+            "model": "gpt-4o",
+            "workspace": str(tmp_path),
+            "stream_id": stream_id,
+        },
+        daemon=True,
+    )
+    worker.start()
+    try:
+        assert entered.wait(5), "worker never reached model resolution"
+        warning = _wait_for_timeout_warning(event_queue, timeout=5)
+    finally:
+        release.set()
+        worker.join(10)
+
+    assert warning is not None, (
+        "watchdog disarmed before run_conversation(); a worker parked in "
+        "pre-run model resolution stayed silent")
+    assert warning["stream_id"] == stream_id
+
+
+def test_watchdog_disarms_before_pending_steer_settle(tmp_path, monkeypatch):
+    """Round 3: a raising ``_settle_pending_steer()`` must not leave it armed.
+
+    ``_settle_pending_steer()`` is the first teardown call in ``finally`` and
+    can raise (``update_active_run``). If the watchdog were disarmed after it,
+    the raise would skip the disarm and the deadline would fire a false
+    "worker is blocked" warning for a turn that has already finished.
+
+    The worker is driven into the pre-invoke admission failure branch: it
+    returns before ``run_conversation()`` without a terminal ``done`` /
+    ``apperror`` frame, so ``finally`` is the first caller of
+    ``_settle_pending_steer()``.
+    """
+    sid = "settle-raise-session"
+    stream_id = "settle-raise-stream"
+    _session, event_queue = _seed_session(tmp_path, monkeypatch, sid, stream_id)
+    _worker_patches(monkeypatch, _session)
+    monkeypatch.setenv("HERMES_WEBUI_TURN_START_TIMEOUT", "0.5")
+
+    # _agent_can_invoke() compares the constructed candidate against the
+    # registry entry. Never returning the candidate makes admission fail
+    # without setting cancel_event, so the teardown settles a live stream.
+    class _NeverMatchingAgents(dict):
+        def get(self, key, default=None):
+            return default if default is not None else object()
+
+    monkeypatch.setattr(streaming, "AGENT_INSTANCES", _NeverMatchingAgents())
+
+    _real_update_active_run = streaming.update_active_run
+
+    def _fail_on_finalize(stream_id_arg, **metadata):
+        if metadata.get("phase") == "finalizing":
+            raise RuntimeError("settle teardown boom")
+        return _real_update_active_run(stream_id_arg, **metadata)
+
+    monkeypatch.setattr(streaming, "update_active_run", _fail_on_finalize)
+
+    # The settle raise escapes the worker's finally; the contract under test
+    # is that it cannot leave the watchdog armed.
+    with pytest.raises(RuntimeError, match="settle teardown boom"):
+        streaming._run_agent_streaming(
+            session_id=sid,
+            msg_text="Do the task.",
+            model="gpt-4o",
+            workspace=str(tmp_path),
+            stream_id=stream_id,
+        )
+
+    # Outlive the deadline: an armed watchdog would fire here.
+    time.sleep(1.2)
+
+    assert _timeout_warnings(_drain(event_queue)) == [], (
+        "watchdog was still armed after finally teardown raised; it fired a "
+        "false 'worker is blocked' warning for a finished turn")
+
+
+def test_finally_disarms_watchdog_before_pending_steer_settle():
+    """Round 3, review note 4: ordering contract inside the outer ``finally``.
+
+    ``_settle_pending_steer()`` can raise, and a raise skips every later
+    statement in ``finally``. The disarm must therefore come first. Pinned at
+    source level because ``_steer_settled`` is set before the only injectable
+    raise, so a black-box worker cannot observe the pre-fix ordering (the
+    round-2 code disarmed earlier, after the session lock).
+    """
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parents[1] / "api" / "streaming.py").read_text()
+    fn_start = src.index("def _run_agent_streaming(")
+    finally_at = src.index("\n    finally:\n", fn_start)
+    # The outer finally's first statements only; the metering teardown follows.
+    window = src[finally_at:finally_at + 2000]
+
+    disarm_at = window.index("\n            _turn_start_watchdog_done.set()")
+    settle_at = window.index("\n        _settle_pending_steer()")
+    assert disarm_at < settle_at, (
+        "the turn-start watchdog must be disarmed before "
+        "_settle_pending_steer(): a raise there would skip the disarm and "
+        "leave a false 'worker is blocked' warning armed")

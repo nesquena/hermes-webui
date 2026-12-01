@@ -14372,12 +14372,14 @@ def _refresh_cached_agent_primary_runtime_snapshot(agent) -> None:
 
 
 def _start_turn_start_watchdog(*, stream_id, session_id, channel, journal_writer=None):
-    """Surface a worker that never reaches the running phase.
+    """Surface a worker that never starts its agent call.
 
-    A worker can block on a process-wide lock (model-catalog rebuild, another
-    turn's session lock) long before it publishes its first SSE frame. Without
-    this, the browser keeps showing its processing placeholder forever and
-    nothing records why: the turn journal only ever holds ``worker_started``.
+    A worker can block for a long time before it publishes its first SSE
+    frame: profile setup, MCP discovery, model/credential resolution, agent
+    construction, a catalog rebuild, or another turn's session lock all run
+    before ``run_conversation()``. Without this, the browser keeps showing its
+    processing placeholder forever and nothing records why: the turn journal
+    only ever holds ``worker_started``.
 
     The watchdog logs once and pushes a ``warning`` frame so the tab can say
     what happened. When a ``journal_writer`` is supplied the frame is appended
@@ -14405,9 +14407,10 @@ def _start_turn_start_watchdog(*, stream_id, session_id, channel, journal_writer
         if done.wait(timeout):
             return
         logger.warning(
-            "turn start watchdog: stream=%s session=%s has not reached the "
-            "running phase after %.0fs — the worker is blocked before its "
-            "first agent call (most likely a process-wide lock)",
+            "turn start watchdog: stream=%s session=%s has not started the "
+            "agent call after %.0fs — the worker is blocked before "
+            "run_conversation() (profile setup, MCP discovery, model/credential "
+            "resolution, agent construction, or a process-wide lock)",
             stream_id,
             session_id,
             timeout,
@@ -14418,7 +14421,7 @@ def _start_turn_start_watchdog(*, stream_id, session_id, channel, journal_writer
             'type': 'turn_start_timeout',
             'message': (
                 'This turn has not started after %.0f seconds: the worker is '
-                'blocked on a server-side lock. Restart the WebUI process to '
+                'blocked before the agent call. Restart the WebUI process to '
                 'recover.' % timeout
             ),
             'stream_id': stream_id,
@@ -15184,14 +15187,6 @@ def _run_agent_streaming(
                 _turn_owns_persisted_model = True
                 _turn_route_model = model
                 _turn_route_provider = provider_context
-
-        # #9221 round 2: disarm the turn-start watchdog only now. phase="running"
-        # above proves update_active_run() ran, not that the turn is underway:
-        # a worker parked on another turn's session agent lock has reached
-        # nothing yet, and that wait is exactly the stall the watchdog must
-        # surface. The outer finally covers every other exit.
-        if _turn_start_watchdog_done is not None:
-            _turn_start_watchdog_done.set()
 
         # TD1: set thread-local env context so concurrent sessions don't clobber globals
         # Check for pre-flight cancel (user cancelled before agent even started)
@@ -16994,6 +16989,14 @@ def _run_agent_streaming(
             _run_conversation_projected_history = _agent_replay_settle_projection(
                 _run_conversation_kwargs.get("conversation_history") or []
             )
+            # #9221 round 3: disarm only here, immediately before the agent call.
+            # Everything above — profile setup, MCP discovery, model/credential
+            # resolution and agent construction — runs before run_conversation()
+            # and can park silently; phase="running" is published earlier still,
+            # so neither is evidence that the turn actually started. From this
+            # point the turn is observable through its SSE stream.
+            if _turn_start_watchdog_done is not None:
+                _turn_start_watchdog_done.set()
             result = agent.run_conversation(**_run_conversation_kwargs)
             _remember_pending_steer_result(result)
             # #7237 review round-N+1 residual (nesquena-hermes, 2026-09-28):
@@ -19464,6 +19467,14 @@ def _run_agent_streaming(
             _error_payload['old_session_id'] = session_id
         put('apperror', _error_payload)
     finally:
+        # #9221 round 3: disarm BEFORE any other teardown. _settle_pending_steer()
+        # can raise (update_active_run / queued leftover), and a raise here would
+        # skip the rest of this block; disarm first so a turn that dies while
+        # unwinding can never leave the timer armed to fire a false "worker is
+        # blocked" warning. Event.set() is idempotent, and this also covers the
+        # normal path that disarmed just before run_conversation().
+        if _turn_start_watchdog_done is not None:
+            _turn_start_watchdog_done.set()
         _settle_pending_steer()
         # #4633/#2476: symmetric metering teardown. begin_session() (top of the
         # outer try) had no paired end_session(), so zero-token turns leaked a
@@ -19482,14 +19493,6 @@ def _run_agent_streaming(
         except Exception:
             logger.debug("Failed to end metering session for stream %s", stream_id, exc_info=True)
         _metering_stop.set()
-        # #9221 round 2: disarm the turn-start watchdog on EVERY exit. Only the
-        # success path used to, so a worker that exited before reaching running
-        # (get_session raised, pre-flight cancel, early return) left the
-        # watchdog armed and its deadline fired a false "worker is blocked"
-        # warning. Event.set() is idempotent, so this also covers the path that
-        # already disarmed after the session agent lock was acquired.
-        if _turn_start_watchdog_done is not None:
-            _turn_start_watchdog_done.set()
         # Stop the periodic checkpoint thread before the final recovery path.
         # The checkpoint thread also uses the per-session lock; joining it first
         # avoids contending with checkpoint writes during stale-pending repair.

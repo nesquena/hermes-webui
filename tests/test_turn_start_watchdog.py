@@ -6,9 +6,10 @@ shows its processing placeholder forever while the turn journal holds only
 ``worker_started``. These tests pin the watchdog's three behaviours:
 
 * it emits exactly one ``warning`` frame once the deadline passes;
-* it stays silent when the worker reaches the running phase in time;
+* it stays silent once the worker is disarmed (the agent call started in time);
 * a non-positive timeout disables it entirely.
 """
+import threading
 import time
 
 import pytest
@@ -87,3 +88,20 @@ def test_watchdog_accepts_snapshot_channel_shape(monkeypatch):
     assert event == "warning"
     assert payload["type"] == "turn_start_timeout"
     assert event_id is None
+
+
+def test_watchdog_thread_exits_once_disarmed(monkeypatch):
+    """Disarming must retire the thread, not leave one parked per turn."""
+    done, _channel = _start(monkeypatch, 60, stream_id="e" * 32)
+    assert done is not None
+    thread_name = f"turn-start-watchdog-{'e' * 8}"
+
+    done.set()
+
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if all(t.name != thread_name for t in threading.enumerate()):
+            return
+        time.sleep(0.02)
+    alive = [t.name for t in threading.enumerate() if t.name == thread_name]
+    assert not alive, f"watchdog thread survived disarm: {alive}"
