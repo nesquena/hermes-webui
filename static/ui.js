@@ -10088,17 +10088,44 @@ function _mergeUsageForCtxIndicator(latest, fallback){
   return merged;
 }
 
+// Opt-in horizontal context usage bar (#4378). It duplicates the ring's
+// already-computed percentage visually, so it stays aria-hidden; the ring owns
+// the accessible context-usage label and details.
+function _syncContextUsageBar(state){
+  const bar=$('contextUsageBar');
+  if(!bar)return;
+  const fill=$('contextUsageBarFill');
+  const visible=!!(state&&state.visible);
+  const pct=Math.max(0,Math.min(100,Number(state&&state.pct)||0));
+  bar.hidden=!visible;
+  if(fill){
+    fill.style.width=visible?String(pct)+'%':'0%';
+    fill.classList.toggle('ctx-mid',visible&&pct>50&&pct<=75);
+    fill.classList.toggle('ctx-high',visible&&pct>75);
+  }
+}
+if(typeof window!=='undefined') window._syncContextUsageBar=_syncContextUsageBar;
+
+function _applyContextUsageBarVisibility(){
+  if(typeof _syncContextUsageBar!=='function')return;
+  _syncContextUsageBar({
+    visible:window._showContextUsageBar===true&&window._contextUsageBarAvailable===true,
+    pct:window._contextUsageBarPct||0,
+  });
+}
+if(typeof window!=='undefined') window._applyContextUsageBarVisibility=_applyContextUsageBarVisibility;
+
 // Context usage indicator in composer footer
 function _syncCtxIndicator(usage){
   const wrap=$('ctxIndicatorWrap');
   const el=$('ctxIndicator');
   if(!el)return;
+  const publishUsageBar=(available,pct=0)=>{
+    window._contextUsageBarAvailable=available;
+    window._contextUsageBarPct=pct;
+    if(typeof _applyContextUsageBarVisibility==='function') _applyContextUsageBarVisibility();
+  };
   const ctxHidden=!!(window._composerControlVisibility&&window._composerControlVisibility.hide_composer_context);
-  if(ctxHidden){
-    if(wrap) wrap.style.display='none';
-    _syncMobileCtxDisplay({visible:false});
-    return;
-  }
   // #1436: Use last_prompt_tokens only — NEVER fall back to cumulative
   // input_tokens for the "context window % used" calculation.  input_tokens
   // is summed across all turns, so dividing it by the context window gives a
@@ -10118,11 +10145,12 @@ function _syncCtxIndicator(usage){
   const cost=usage.estimated_cost;
   // Show indicator whenever we have any usage data (tokens or cost)
   if(!promptTok&&!totalTok&&!cost&&!cacheReadTok&&!cacheWriteTok){
+    publishUsageBar(false);
     if(wrap) wrap.style.display='none';
     _syncMobileCtxDisplay({visible:false});
     return;
   }
-  if(wrap){
+  if(wrap&&!ctxHidden){
     // Defensive reset: keep dynamic context display from being stuck hidden.
     wrap.classList.remove('composer-control-hidden');
     wrap.removeAttribute('aria-hidden');
@@ -10133,6 +10161,12 @@ function _syncCtxIndicator(usage){
   const rawPct=hasPromptTok?Math.round((contextPromptTok/ctxWindow)*100):0;
   const pct=Math.min(100,rawPct);
   const overflowed=rawPct>100;
+  publishUsageBar(hasPromptTok,pct);
+  if(ctxHidden){
+    if(wrap) wrap.style.display='none';
+    _syncMobileCtxDisplay({visible:false});
+    return;
+  }
   const ring=$('ctxRingValue');
   const center=$('ctxPercent');
   const usageLine=$('ctxTooltipUsage');
