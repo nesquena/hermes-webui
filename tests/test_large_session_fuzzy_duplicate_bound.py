@@ -254,3 +254,120 @@ def test_merge_keeps_exact_and_near_equal_replay_controls(incoming_content):
 
     assert len(merged) == len(sidecar)
     assert merged[-1]["content"] == "settled answer"
+
+
+# ---------------------------------------------------------------------------
+# #9368 follow-up: the containment gate must still absorb the PROTOCOL
+# PROJECTIONS the two stores legitimately differ by.  Refusing every
+# containment also refuses those, and the row is then merged twice.
+# ---------------------------------------------------------------------------
+
+
+def test_merge_absorbs_native_image_protocol_projection():
+    """state.db keeps the visible text plus one ``[screenshot]`` token.
+
+    The sidecar owns the structured content, the Agent store owns the scalar
+    mirror.  They are one row, so the merge must keep a single user row.
+    """
+    import api.models as models
+
+    sidecar = [
+        {
+            "role": "user",
+            "content": "Describe this image",
+            "timestamp": 900.0,
+            "attachments": [
+                {"name": "sample.png", "mime": "image/png", "is_image": True}
+            ],
+        }
+    ]
+    incoming = {
+        "role": "user",
+        "content": (
+            "[Workspace::v1: /fixture] Describe this image [screenshot] "
+            "Recall note: the sample is neutral."
+        ),
+        "timestamp": 900.0,
+        "_state_db_row_id": 1,
+    }
+
+    merged = models.merge_session_messages_append_only(sidecar, [incoming])
+
+    users = [message for message in merged if message.get("role") == "user"]
+    assert len(users) == 1, [message.get("content") for message in users]
+
+
+def test_merge_absorbs_workspace_prefix_protocol_projection():
+    """The bare ``[Workspace::v1: …]`` prompt wrapper is one row seen twice."""
+    import api.models as models
+
+    sidecar = [
+        {"role": "user", "content": "noch weitere prs?", "timestamp": 900.0},
+    ]
+    incoming = {
+        "role": "user",
+        "content": "[Workspace::v1: /fixture] noch weitere prs?",
+        "timestamp": 900.0,
+        "_state_db_row_id": 7,
+    }
+
+    merged = models.merge_session_messages_append_only(sidecar, [incoming])
+
+    users = [message for message in merged if message.get("role") == "user"]
+    assert len(users) == 1, [message.get("content") for message in users]
+
+
+def test_screenshot_token_in_user_prose_is_not_a_protocol_projection():
+    """A user message that merely mentions ``[screenshot]`` proves nothing.
+
+    Absorbing such a row would drop a genuinely newer turn from the model
+    history (#9368).
+    """
+    import api.models as models
+
+    sidecar = [
+        {
+            "role": "user",
+            "content": "please include the [screenshot] in your answer",
+            "timestamp": 100.0,
+        }
+    ]
+    incoming = {
+        "role": "user",
+        "content": (
+            "please include the [screenshot] in your answer [screenshot] "
+            "and add more detail"
+        ),
+        "timestamp": 200.0,
+    }
+
+    merged = models.merge_session_messages_append_only(sidecar, [incoming])
+
+    assert any(
+        message.get("content") == incoming["content"] for message in merged
+    ), [message.get("content") for message in merged]
+
+
+def test_compaction_card_next_to_unrelated_row_is_not_a_projection():
+    """A synthetic card beside an unrelated newer row is two rows.
+
+    The card marker alone proves nothing: only a card paired with the SAME
+    card is one row stored twice.
+    """
+    import api.models as models
+
+    sidecar = [
+        {"role": "user", "content": "[Session Arc Summary] compacted"},
+        {"role": "assistant", "content": "last compacted answer"},
+    ]
+    incoming = {
+        "role": "user",
+        "content": "fresh follow-up",
+        "timestamp": 200.0,
+    }
+
+    merged = models.merge_session_messages_append_only(sidecar, [incoming])
+
+    assert any(
+        message.get("content") == incoming["content"] for message in merged
+    ), [message.get("content") for message in merged]
