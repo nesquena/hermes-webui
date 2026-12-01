@@ -16691,6 +16691,17 @@ def _run_agent_streaming(
                             cancel_event.is_set() or stream_id not in STREAMS
                         )
                     if _pre_admission_cancelled:
+                        # A cache hit is a borrowed reusable object, not this
+                        # worker's private candidate. Relinquish it BEFORE
+                        # terminal cleanup: a successor may already be running
+                        # on it, and the outer finally's
+                        # _settle_pending_steer() falls back to this local
+                        # reference — draining it here would eat the
+                        # successor's accepted Steer guidance. Same rule as
+                        # the rejected-admission path in
+                        # _register_agent_if_current(): no drain, close or
+                        # interrupt of the borrowed Agent.
+                        agent = None
                         with _agent_lock:
                             _finalize_cancelled_turn(
                                 s, ephemeral=ephemeral,

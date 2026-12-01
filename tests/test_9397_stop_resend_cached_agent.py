@@ -131,10 +131,19 @@ class _FakeAgentBase:
         pass
 
     def steer(self, text):
+        # Real Agent semantics: stash guidance for the next tool-result
+        # boundary; _drain_pending_steer() hands it to the worker finalizer.
+        with self.pending_lock:
+            self.pending.append(text)
         return True
 
     def _drain_pending_steer(self):
-        return None
+        with self.pending_lock:
+            if not self.pending:
+                return None
+            text = "\n".join(self.pending)
+            self.pending.clear()
+            return text
 
 
 class FakeAgentCurrent(_FakeAgentBase):
@@ -260,3 +269,130 @@ def test_9397_resend_clears_stale_interrupt(
     # detector may still fire because the FakeAgent does not fully replicate
     # a real provider streaming lifecycle — that is outside the scope of
     # this regression test.)
+
+
+# ---------------------------------------------------------------------------
+# Review finding on cc862d998: the cancelled worker's finalizer must not
+# drain the successor's accepted Steer guidance on the shared cached Agent.
+# ---------------------------------------------------------------------------
+
+def test_9397_cancelled_worker_does_not_drain_successor_pending_steer(
+        tmp_path, monkeypatch):
+    """Two-worker Stop/resend/accepted-Steer interleaving.
+
+    Schedule:
+    1. The old worker borrows the cached Agent, then pauses before admission.
+    2. Stop the old worker; the successor starts on the SAME cached Agent
+       and keeps running.
+    3. The real Steer handler accepts guidance; it is pending on the Agent.
+    4. Release the old worker: its finalizer's _settle_pending_steer() must
+       NOT drain the successor's pending guidance through the old worker's
+       local borrowed-Agent reference.
+    """
+    session, events, lock, maps = _make_session(tmp_path, monkeypatch)
+    _patch_common(monkeypatch, session, FakeAgentCurrent)
+
+    # --- Step 1: initial run to populate the cache -------------------------
+    streaming._run_agent_streaming(
+        "s9397", "Do the task.", "test-model", str(tmp_path), "run")
+    cached_agent = maps["SESSION_AGENT_CACHE"]["s9397"][0]
+
+    # --- Step 2: old worker borrows the cache entry, then pauses -----------
+    # _refresh_cached_agent_runtime runs right after the cache hit (before
+    # the pre-admission cancel check), so pausing there parks the old worker
+    # with its local `agent` variable holding the borrowed cached Agent.
+    old_borrowed = threading.Event()
+    old_release = threading.Event()
+
+    def _refresh_with_pause(agent, agent_kwargs):
+        if threading.current_thread().name == "old-worker":
+            old_borrowed.set()
+            assert old_release.wait(15), "old worker was never released"
+        return True
+
+    monkeypatch.setattr(
+        streaming, "_refresh_cached_agent_runtime", _refresh_with_pause)
+
+    old_events = queue.Queue()
+    maps["STREAMS"]["old-run"] = old_events
+    maps["STREAM_SESSION_OWNERS"]["old-run"] = "s9397"
+    maps["CANCEL_FLAGS"]["old-run"] = threading.Event()
+    config.register_session_writeback_owner("s9397", "old-run")
+    session.active_stream_id = "old-run"
+    session.pending_user_message = "Do the task."
+    session.pending_started_at = 2.0
+    session.save()
+
+    old_worker = threading.Thread(
+        target=streaming._run_agent_streaming,
+        args=("s9397", "Do the task.", "test-model", str(tmp_path), "old-run"),
+        name="old-worker",
+        daemon=True,
+    )
+    old_worker.start()
+    assert old_borrowed.wait(15), "old worker never borrowed the cached Agent"
+
+    # --- Step 3: Stop the old worker ---------------------------------------
+    streaming.cancel_stream("old-run")
+
+    # --- Step 4: successor starts on the same cached Agent and stays running
+    successor_running = threading.Event()
+    successor_release = threading.Event()
+
+    def _blocking_run_conversation(**kwargs):
+        successor_running.set()
+        assert successor_release.wait(15), "successor was never released"
+        history = list(kwargs.get("conversation_history") or [])
+        cb = getattr(cached_agent, 'stream_delta_callback', None)
+        if callable(cb):
+            cb("Finished.")
+        return {"messages": history + [
+            {"role": "user", "content": "Do the task."},
+            {"role": "assistant", "content": "Finished."},
+        ]}
+
+    monkeypatch.setattr(
+        cached_agent, "run_conversation", _blocking_run_conversation)
+
+    resend_events = queue.Queue()
+    maps["STREAMS"]["resend"] = resend_events
+    maps["STREAM_SESSION_OWNERS"]["resend"] = "s9397"
+    config.register_session_writeback_owner("s9397", "resend")
+    session.active_stream_id = "resend"
+    session.pending_user_message = "Do the task."
+    session.pending_started_at = 3.0
+    session.save()
+
+    successor = threading.Thread(
+        target=streaming._run_agent_streaming,
+        args=("s9397", "Do the task.", "test-model", str(tmp_path), "resend"),
+        name="successor-worker",
+        daemon=True,
+    )
+    successor.start()
+    assert successor_running.wait(15), \
+        "successor never reached run_conversation"
+    assert maps["AGENT_INSTANCES"].get("resend") is cached_agent
+
+    # --- Step 5: real Steer handler accepts guidance onto the cached Agent --
+    steer_result = streaming._steer_bound_stream(
+        "s9397", "resend", "keep successor guidance")
+    assert steer_result == {
+        "accepted": True, "fallback": None, "stream_id": "resend",
+    }, steer_result
+    assert cached_agent.pending == ["keep successor guidance"]
+
+    # --- Step 6: release the old worker; its finalizer runs ----------------
+    old_release.set()
+    old_worker.join(15)
+    assert not old_worker.is_alive(), "old worker did not finish"
+
+    # The old worker's _settle_pending_steer() must not have drained the
+    # pending guidance accepted by the still-running successor.
+    assert cached_agent.pending == ["keep successor guidance"], \
+        "cancelled worker's finalizer drained the successor's pending Steer"
+
+    # --- Cleanup: let the successor finish normally -------------------------
+    successor_release.set()
+    successor.join(15)
+    assert not successor.is_alive(), "successor did not finish"
