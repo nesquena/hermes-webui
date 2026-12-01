@@ -79,10 +79,13 @@ def aliases(monkeypatch):
 
 
 @pytest.mark.parametrize("flag", [False, "off", "no", "false", 0])
-def test_a_disabled_record_for_the_session_provider_gives_no_key(flag):
+def test_a_disabled_record_for_the_session_provider_gives_no_key_or_url(flag):
+    # #8955: a switched-off record is invisible to the URL/override selection too,
+    # not only to key selection. With no enabled matching record there is no
+    # provider-record endpoint to ask.
     got = _lookup({"model": {"provider": "custom:my-proxy"},
                    "providers": {"custom:my-proxy": {"base_url": B, "api_key": "K1", "enabled": flag}}})
-    assert (got.base_url, got.api_key) == (B, "")
+    assert (got.base_url, got.api_key) == ("", "")
 
 
 @pytest.mark.parametrize("flag", [True, "on", None])
