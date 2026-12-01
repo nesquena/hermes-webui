@@ -367,6 +367,7 @@ def test_behavioral_save_settings_payload_branches(tmp_path):
         _function(ui_src, "_providerQualifiedPresetRest"),
         _function(ui_src, "_modelStateForSelect"),
         _function(ui_src, "_captureModelDropdownSelection"),
+        _function(ui_src, "_normalizeQuotaChipWindow"),
     ]
 
     start = panels_src.index("async function saveSettings(andClose){")
