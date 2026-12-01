@@ -75,6 +75,7 @@ def _run_footer(
     server_tz: str,
     same_day: bool,
     tz: str = "UTC",
+    now_ms: int | None = None,
 ) -> dict:
     """Drive the real footer formatter under a controlled interface/browser pair.
 
@@ -88,6 +89,12 @@ def _run_footer(
     ``server_tz`` is the value ``_serverTz`` carries (the server's UTC offset).
     ``same_day`` selects the footer's two branches: a message from today
     renders "HH:MM" only, an older message renders "Mon, D, HH:MM".
+
+    ``now_ms`` pins the reference instant. Leave it unset for the
+    single-render checks; set it to the SAME value across calls whenever
+    several renderings are compared against each other -- otherwise each
+    call samples its own "now" and a run that crosses a minute boundary
+    makes two identical instants render different minute fields.
 
     The returned row carries the footer text *and* reference renderings pinned
     to literal ``de-DE`` / ``en-US`` / ``ko-KR`` / ``ru-RU`` tags plus the
@@ -107,6 +114,9 @@ def _run_footer(
         else "{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}"
     )
     ref_fn = "toLocaleTimeString" if same_day else "toLocaleString"
+    now_src = (
+        f"new Date({now_ms})" if now_ms is not None else "new Date()"
+    )
     script = textwrap.dedent(
         f"""
         var _serverTz = {json.dumps(server_tz)};
@@ -117,7 +127,7 @@ def _run_footer(
         {_extract_function(SESSIONS_JS.read_text(encoding="utf-8"), "_formatInServerTz")}
         // Anchor the sample instant: same-day -> 3 hours ago, otherwise
         // 40 days back, so the two footer branches are both reachable.
-        const now = new Date();
+        const now = {now_src};
         const tsVal = Math.floor((now.getTime() - ({"3600000" if same_day else "40 * 86400000"})) / 1000);
         const date = new Date(tsVal * 1000);
         const opts = {opts_src};
@@ -259,7 +269,12 @@ def test_server_timezone_semantics_unchanged_by_locale():
     For one fixed server offset, the minute-of-hour must be identical in every
     interface locale -- if the locale leaked into the timezone arithmetic, the
     wall clock would drift with it.
+
+    Every render here uses the SAME pinned instant. Sampling "now" per call
+    would let a run that crosses a minute boundary render two identical
+    instants with different minute fields.
     """
+    now_ms = 1_770_000_000_000
     for server_tz in ("+0000", "+0800", "+0530", "-0330"):
         minutes = set()
         for tag in ("de-DE", "en-US", "ko-KR", "ru-RU"):
@@ -268,6 +283,7 @@ def test_server_timezone_semantics_unchanged_by_locale():
                 browser_locale="en_US.UTF-8",
                 server_tz=server_tz,
                 same_day=False,
+                now_ms=now_ms,
             )
             minutes.add(_minutes(row["footer"]))
         assert len(minutes) == 1, (
@@ -282,12 +298,14 @@ def test_server_offset_still_shifts_the_footers_wall_clock():
     (480 minutes) ahead of a +0000 server, and a +0530 server 330 minutes
     ahead -- regardless of the interface locale.
     """
+    now_ms = 1_770_000_000_000
     for tag in ("en-US", "de-DE"):
         base = _run_footer(
             speech_tag=tag,
             browser_locale="en_US.UTF-8",
             server_tz="+0000",
             same_day=False,
+            now_ms=now_ms,
         )
         base_minutes = _minutes(base["footer"])
         for server_tz, delta in (("+0800", 480), ("+0530", 330), ("-0330", -210)):
@@ -296,6 +314,7 @@ def test_server_offset_still_shifts_the_footers_wall_clock():
                 browser_locale="en_US.UTF-8",
                 server_tz=server_tz,
                 same_day=False,
+                now_ms=now_ms,
             )
             expected = (base_minutes + delta) % 60
             assert _minutes(row["footer"]) == expected, (
