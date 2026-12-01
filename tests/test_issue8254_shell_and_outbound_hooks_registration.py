@@ -6,7 +6,6 @@ import os
 import sys
 import types
 from unittest.mock import MagicMock
-import pytest
 
 from api.config import register_profile_hooks
 
