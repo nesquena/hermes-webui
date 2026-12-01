@@ -9336,7 +9336,17 @@ function _formatSessionDate(timestampMs, nowMs) {
   const now = new Date(nowMs);
   const options = {month:'short', day:'numeric'};
   if (date.getFullYear() !== now.getFullYear()) options.year = 'numeric';
-  return date.toLocaleDateString(undefined, options);
+  // Use the interface locale (_locale._speech) so the sidebar matches the
+  // transcript separators and message footer timestamps.  Validate the tag
+  // the same way _formatInServerTz does — an invalid or missing tag must
+  // degrade to the browser default, never throw a RangeError.
+  const tag = (typeof _locale !== 'undefined' && _locale && _locale._speech)
+    ? String(_locale._speech).trim() : '';
+  let loc;
+  if (tag) {
+    try { new Intl.DateTimeFormat(tag); loc = tag; } catch (_) { loc = undefined; }
+  }
+  return date.toLocaleDateString(loc, options);
 }
 
 function _formatRelativeSessionTime(timestampMs, nowMs) {
