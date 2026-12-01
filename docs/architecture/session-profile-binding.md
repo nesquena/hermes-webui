@@ -40,6 +40,14 @@ inherit the process-wide active profile — that would run a root chat in anothe
 tab's named profile and Docker container while its config still comes from the
 root home.
 
+Both execution paths resolve the same way: the streaming worker
+(`_run_agent_streaming`) and the non-streaming `/api/chat` handler
+(`_handle_chat_sync`) both call `_resolve_turn_profile_name(session)`. The
+request's `hermes_profile` cookie is NOT part of a turn's identity — it
+decides which sessions a request may SEE (the session-visibility guard), not
+which profile owns the turn. A root-alias cookie therefore binds a legacy chat
+to the root profile (`None`), exactly like the streaming path.
+
 ## What the turn publishes
 
 - **ContextVar `gateway.session_context._SESSION_PROFILE`** — bound by
@@ -92,5 +100,32 @@ Agent does not provide.
   (named vs unresolved), and the mirror-bypass repair.
 - `tests/test_issue1968_mcp_profile_discovery.py` — MCP discovery's dotenv
   publication and the re-assert path.
-- `tests/test_issue8490_legacy_root_chat.py` — a legacy chat with no `profile`
-  keeps the root identity even while another tab publishes a named profile.
+- `tests/test_issue8490_legacy_root_chat.py` — the legacy-chat RESOLVER in
+  isolation: `_resolve_turn_profile_name()` returns `None` for a chat with no
+  `profile` even when the process-wide active profile says otherwise, and the
+  streaming worker assigns that resolver's result. It does NOT run a turn —
+  it calls the helper and inspects the worker's source text.
+- `tests/test_issue8490_legacy_root_chat_worker.py` — the WORKER-level
+  regression for the same scenario: the real `_run_agent_streaming` runs a
+  legacy chat through `_StreamingScene` while another tab's named profile is
+  active, and the assertions read what the worker actually bound, published
+  and read — the turn identity, the process-env mirror, the credential scope
+  (`profile_scope_for_detached_worker`), the connection bundle
+  (`_resolve_runtime_connection_bundle`) and the compression-continuation
+  stamp.
+- `tests/test_issue8490_sync_root_alias.py` — the non-streaming `/api/chat`
+  path resolves a legacy chat to the root profile even under a root-alias
+  cookie (`default`, or a renamed root), through the real cookie parser and
+  the real per-request profile TLS. It covers the turn binding only.
+
+### Not covered here
+
+- The HTTP session-visibility guard (`_session_visible_to_active_profile`) is
+  a separate layer with its own tests; the alias behaviour described above
+  concerns the turn's profile binding, not which sessions a request may see.
+- The real native composition chain (the installed Agent's own
+  `discover_mcp_tools()` → `load_hermes_dotenv()` path, and a real
+  `HERMES_HOME` on disk) is exercised by the `#8452` suite's
+  `real_native_chain` scenes, not by the legacy-chat regressions above.
+- A renamed-root cookie is covered as a cookie VALUE only; the test does not
+  create or rename a root profile on disk.

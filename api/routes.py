@@ -31009,20 +31009,29 @@ def _handle_chat_sync(handler, body):
         _publish_turn_session_profile,
         _release_turn_session_profile,
         _reset_turn_session_identity,
+        _resolve_turn_profile_name,
         _set_turn_session_identity,
     )
 
     # #8452: resolve this session's profile the same way the streaming worker
-    # does — the session's own record first, then this handler thread's active
-    # profile (set_request_profile TLS IS set on the HTTP handler thread, so
-    # get_active_profile_name() is valid here, unlike the streaming worker).
-    _sync_profile_name = getattr(s, "profile", None)
-    if not _sync_profile_name:
-        try:
-            from api.profiles import get_active_profile_name
-            _sync_profile_name = get_active_profile_name()
-        except Exception:
-            _sync_profile_name = None
+    # does — the SESSION'S OWN record only.
+    #
+    # The previous fallback to this handler thread's active profile
+    # (get_active_profile_name()) bound a chat with no ``profile`` to the
+    # cookie's profile name. Under a ROOT ALIAS cookie ('default', or a
+    # renamed root) that published the alias as the turn's identity even
+    # though the chat belongs to the root profile — the sync path's answer
+    # disagreed with the streaming worker's, and the comment above claimed
+    # the two paths resolved "the same way the streaming worker does".
+    #
+    # ``_resolve_turn_profile_name(s)`` is the streaming worker's own
+    # resolver: the session's stamped profile, or None for the root profile.
+    # A legacy chat therefore resolves None here exactly as it does in the
+    # worker, and the visible session-visibility guard
+    # (``_session_visible_to_active_profile``) is untouched — it is an
+    # independent HTTP-layer check that already cross-matches the root alias
+    # via ``_profiles_match``.
+    _sync_profile_name = _resolve_turn_profile_name(s)
     # Pre-init so the finally can always reset even if the bind below is never
     # reached (mirrors the streaming worker's pre-init).
     _sync_session_identity_tokens = None
