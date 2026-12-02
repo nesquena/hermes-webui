@@ -114,6 +114,7 @@ logger = logging.getLogger(__name__)
 from api.request_logging import emit_request_log
 from api.routes import request_log_forwarded_fields  # #7863
 from api.auth import check_auth_or_close, reset_trusted_auth_request_state
+from api.client_admission import serve_client_request
 from api.config import HOST, PORT, STATE_DIR, SESSION_DIR, DEFAULT_WORKSPACE
 from api.helpers import (
     j,
@@ -393,6 +394,8 @@ class Handler(BaseHTTPRequestHandler):
             set_request_profile(cookie_profile)
         try:
             parsed = fold_api_path(self, urlparse(self.path))  # case-insensitive /api/ routing (#3943)
+            if serve_client_request(self, parsed, handle_get):
+                return
             # Body-pending-aware: a body-bearing GET failing auth would poison reuse (#7550).
             if not check_auth_or_close(self, parsed): return
             result = handle_get(self, parsed)
@@ -421,6 +424,8 @@ class Handler(BaseHTTPRequestHandler):
             set_request_profile(cookie_profile)
         try:
             parsed = fold_api_path(self, urlparse(self.path))  # case-insensitive /api/ routing (#3943)
+            if serve_client_request(self, parsed, route_func):
+                return
             _is_csp_report_post = parsed.path == "/api/csp-report" and self.command == "POST"
             if not _is_csp_report_post and not check_auth_or_close(self, parsed): return
             result = route_func(self, parsed)
@@ -562,7 +567,7 @@ def _abort_if_already_serving(host: str, port: int) -> None:
         pass
 
 
-def main() -> None:
+def main(*, client_admission=None) -> None:
     from api.config import print_startup_config, verify_hermes_imports, _HERMES_FOUND, _AGENT_DIR
 
     _ignore_sigpipe()
@@ -689,6 +694,7 @@ def main() -> None:
 
     _abort_if_already_serving(HOST, PORT)
     httpd = QuietHTTPServer((HOST, PORT), Handler)
+    httpd.client_admission = client_admission
     from api.gateway_chat import resume_gateway_runs_after_restart; resume_gateway_runs_after_restart()  # bound, not yet serving
 
     from api.config import TLS_ENABLED, TLS_CERT, TLS_KEY
