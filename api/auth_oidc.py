@@ -1,6 +1,7 @@
 import copy
 import base64
 import hashlib
+import http.client
 import ipaddress
 import json
 import logging
@@ -8,11 +9,11 @@ import math
 import os
 import secrets
 import socket
+import ssl
+import sys
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from typing import Any
 
 from cryptography.exceptions import InvalidSignature
@@ -48,11 +49,6 @@ _ALLOW_VALUES_WHITESPACE_WARNING = (
     'Use a comma-delimited scalar (e.g. "value1,value2") or a YAML array. '
     "If this is one intentional multi-word group, it is already correct and no action is needed."
 )
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
 
 
 class OIDCConfigError(Exception):
@@ -451,23 +447,140 @@ def _cache_put(
         cache[key] = (time.time() + _CACHE_TTL_SECONDS, copy.deepcopy(value))
 
 
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS connection that dials a validated IP while preserving hostname for SNI/Host."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        address: str,
+        timeout: float = 10.0,
+    ):
+        super().__init__(host, port=port, timeout=timeout)
+        self._pinned_address = address
+
+    def connect(self) -> None:
+        sys.audit("http.client.connect", self, self.host, self.port)
+        sock = socket.create_connection(
+            (self._pinned_address, self.port),
+            self.timeout,
+            self.source_address,
+        )
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        try:
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        except Exception:
+            sock.close()
+            raise
+
+
+def _pinned_connection(
+    host: str,
+    port: int,
+    address: str,
+    timeout: float = 10.0,
+) -> http.client.HTTPSConnection:
+    return _PinnedHTTPSConnection(host, port, address, timeout=timeout)
+
+
+def _verify_pinned_peer(conn: http.client.HTTPSConnection, expected_address: str) -> None:
+    sock = getattr(conn, "sock", None)
+    if sock is None:
+        raise OIDCAuthError(
+            f"OIDC endpoint peer address could not be verified for {expected_address}",
+            status_code=502,
+        )
+    try:
+        peer_info = sock.getpeername()
+    except OSError as exc:
+        raise OIDCAuthError(
+            f"OIDC endpoint peer address could not be verified for {expected_address}",
+            status_code=502,
+        ) from exc
+    peer_raw = str(peer_info[0]) if peer_info else ""
+    peer_ip = _parse_ip_address(peer_raw)
+    expected_ip = _parse_ip_address(expected_address)
+    if peer_ip is None or expected_ip is None or peer_ip != expected_ip:
+        raise OIDCAuthError(
+            f"OIDC endpoint peer address {peer_raw!r} did not match approved address {expected_address!r}",
+            status_code=502,
+        )
+
+
+def _pinned_request_json(
+    method: str,
+    url: str,
+    *,
+    body: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    reach_error_message: str,
+    invalid_json_message: str,
+    timeout: float = 10.0,
+) -> dict[str, Any]:
+    approved_addresses = _validate_outbound_oidc_url(url)
+    split = urllib.parse.urlsplit(url)
+    host = str(split.hostname or "").strip()
+    port = split.port or 443
+    path = split.path or "/"
+    if split.query:
+        path = f"{path}?{split.query}"
+
+    request_headers = dict(headers or {})
+    request_headers.setdefault("Connection", "close")
+
+    raw_body: bytes | None = None
+    last_connect_error: Exception | None = None
+    for address in approved_addresses:
+        conn = _pinned_connection(host, port, address, timeout=timeout)
+        try:
+            try:
+                conn.connect()
+            except (OSError, ssl.SSLError) as exc:
+                last_connect_error = exc
+                continue
+
+            _verify_pinned_peer(conn, address)
+
+            try:
+                conn.request(method, path, body=body, headers=request_headers)
+                resp = conn.getresponse()
+                status = int(resp.status)
+                payload_bytes = resp.read()
+            except (OSError, ssl.SSLError, http.client.HTTPException) as exc:
+                raise OIDCAuthError(reach_error_message, status_code=502) from exc
+
+            if status < 200 or status >= 300:
+                raise OIDCAuthError(reach_error_message, status_code=502)
+
+            raw_body = payload_bytes
+            break
+        finally:
+            conn.close()
+    else:
+        raise OIDCAuthError(reach_error_message, status_code=502) from last_connect_error
+
+    try:
+        payload = json.loads(
+            raw_body.decode("utf-8"),
+            parse_constant=_reject_non_finite_json_constant,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise OIDCAuthError(invalid_json_message, status_code=502) from exc
+    return payload if isinstance(payload, dict) else {}
+
+
 def _fetch_json(url: str) -> dict[str, Any]:
-    _validate_outbound_oidc_url(url)
-    req = urllib.request.Request(
+    return _pinned_request_json(
+        "GET",
         url,
         headers={"Accept": "application/json"},
+        reach_error_message=f"Failed to reach OIDC endpoint: {url}",
+        invalid_json_message=f"OIDC endpoint returned invalid JSON: {url}",
     )
-    try:
-        with _oidc_opener().open(req, timeout=10) as resp:
-            payload = json.loads(
-                resp.read().decode("utf-8"),
-                parse_constant=_reject_non_finite_json_constant,
-            )
-    except (urllib.error.HTTPError, urllib.error.URLError) as exc:
-        raise OIDCAuthError(f"Failed to reach OIDC endpoint: {url}", status_code=502) from exc
-    except (json.JSONDecodeError, ValueError) as exc:
-        raise OIDCAuthError(f"OIDC endpoint returned invalid JSON: {url}", status_code=502) from exc
-    return payload if isinstance(payload, dict) else {}
 
 
 def _post_form_json(
@@ -475,7 +588,6 @@ def _post_form_json(
     form_data: dict[str, Any],
     headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    _validate_outbound_oidc_url(url)
     body = urllib.parse.urlencode(form_data).encode("utf-8")
     request_headers = {
         "Accept": "application/json",
@@ -483,30 +595,17 @@ def _post_form_json(
     }
     if headers:
         request_headers.update(headers)
-    req = urllib.request.Request(
+    return _pinned_request_json(
+        "POST",
         url,
-        data=body,
+        body=body,
         headers=request_headers,
-        method="POST",
+        reach_error_message="Failed to exchange the OIDC authorization code",
+        invalid_json_message="OIDC token endpoint returned invalid JSON",
     )
-    try:
-        with _oidc_opener().open(req, timeout=10) as resp:
-            payload = json.loads(
-                resp.read().decode("utf-8"),
-                parse_constant=_reject_non_finite_json_constant,
-            )
-    except (urllib.error.HTTPError, urllib.error.URLError) as exc:
-        raise OIDCAuthError("Failed to exchange the OIDC authorization code", status_code=502) from exc
-    except (json.JSONDecodeError, ValueError) as exc:
-        raise OIDCAuthError("OIDC token endpoint returned invalid JSON", status_code=502) from exc
-    return payload if isinstance(payload, dict) else {}
 
 
-def _oidc_opener() -> urllib.request.OpenerDirector:
-    return urllib.request.build_opener(_NoRedirect)
-
-
-def _validate_outbound_oidc_url(url: str) -> None:
+def _validate_outbound_oidc_url(url: str) -> list[str]:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https":
         raise OIDCAuthError("OIDC endpoint URLs must use https", status_code=502)
@@ -515,13 +614,84 @@ def _validate_outbound_oidc_url(url: str) -> None:
     hostname = str(parsed.hostname or "").strip()
     if not hostname:
         raise OIDCAuthError("OIDC endpoint URL was missing a hostname", status_code=502)
-    if _is_exempt_issuer_origin(parsed):
-        return
-    if _is_disallowed_oidc_host(hostname):
+    try:
+        port = parsed.port or 443
+    except ValueError as exc:
+        raise OIDCAuthError("OIDC endpoint URL had an invalid port", status_code=502) from exc
+
+    exempt = _is_exempt_issuer_origin(parsed)
+    literal_ip = _parse_ip_address(hostname)
+    if literal_ip is not None:
+        if _is_disallowed_oidc_ip(literal_ip, allow_private=exempt):
+            if exempt:
+                raise OIDCAuthError(
+                    f"OIDC endpoint address {literal_ip} is not an authorized address for the configured issuer origin",
+                    status_code=502,
+                )
+            raise OIDCAuthError(
+                "OIDC endpoint URLs must not target private or local addresses",
+                status_code=502,
+            )
+        return [str(literal_ip)]
+
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise OIDCAuthError(
+            f"OIDC endpoint host {hostname} could not be resolved to an approved address",
+            status_code=502,
+        ) from exc
+
+    if not infos:
+        raise OIDCAuthError(
+            f"OIDC endpoint host {hostname} could not be resolved to an approved address",
+            status_code=502,
+        )
+
+    approved: list[str] = []
+    rejected: list[str] = []
+    seen_approved: set[str] = set()
+    seen_rejected: set[str] = set()
+    for info in infos:
+        sockaddr = info[4] if len(info) > 4 else None
+        raw_ip = str(sockaddr[0]).strip() if isinstance(sockaddr, (tuple, list)) and sockaddr else ""
+        address = _parse_ip_address(raw_ip)
+        if address is None:
+            raise OIDCAuthError(
+                f"OIDC endpoint host {hostname} could not be resolved to an approved address",
+                status_code=502,
+            )
+        ip_str = str(address)
+        if _is_disallowed_oidc_ip(address, allow_private=exempt):
+            if ip_str not in seen_rejected:
+                seen_rejected.add(ip_str)
+                rejected.append(ip_str)
+        elif ip_str not in seen_approved:
+            seen_approved.add(ip_str)
+            approved.append(ip_str)
+
+    if rejected:
+        if exempt:
+            if approved:
+                raise OIDCAuthError(
+                    f"OIDC endpoint host {hostname} resolved to a non-authorized address",
+                    status_code=502,
+                )
+            raise OIDCAuthError(
+                f"OIDC endpoint host {hostname} resolved to an address that is not an authorized address for the configured issuer origin",
+                status_code=502,
+            )
         raise OIDCAuthError(
             "OIDC endpoint URLs must not target private or local addresses",
             status_code=502,
         )
+
+    if not approved:
+        raise OIDCAuthError(
+            f"OIDC endpoint host {hostname} could not be resolved to an approved address",
+            status_code=502,
+        )
+    return approved
 
 
 def _is_exempt_issuer_origin(target: urllib.parse.ParseResult) -> bool:
@@ -560,22 +730,6 @@ def _is_exempt_issuer_origin(target: urllib.parse.ParseResult) -> bool:
         return False
 
 
-def _is_disallowed_oidc_host(hostname: str) -> bool:
-    literal_ip = _parse_ip_address(hostname)
-    if literal_ip is not None:
-        return _is_disallowed_oidc_ip(literal_ip)
-    try:
-        infos = socket.getaddrinfo(hostname, 443, type=socket.SOCK_STREAM)
-    except socket.gaierror:
-        return False
-    for info in infos:
-        sockaddr = info[4]
-        address = _parse_ip_address(sockaddr[0] if sockaddr else "")
-        if address is not None and _is_disallowed_oidc_ip(address):
-            return True
-    return False
-
-
 def _parse_ip_address(value: str):
     try:
         return ipaddress.ip_address(value)
@@ -583,16 +737,19 @@ def _parse_ip_address(value: str):
         return None
 
 
-def _is_disallowed_oidc_ip(address) -> bool:
+def _is_disallowed_oidc_ip(address, *, allow_private: bool = False) -> bool:
     candidate = getattr(address, "ipv4_mapped", None) or address
-    return (
+    if (
         candidate.is_loopback
-        or candidate.is_private
         or candidate.is_link_local
         or candidate.is_multicast
         or candidate.is_unspecified
         or candidate.is_reserved
-    )
+    ):
+        return True
+    if allow_private:
+        return not (candidate.is_global or candidate.is_private)
+    return candidate.is_private or not candidate.is_global
 
 
 def _reject_non_finite_json_constant(value: str):
