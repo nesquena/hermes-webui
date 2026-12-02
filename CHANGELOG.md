@@ -308,6 +308,8 @@
 
 ### Internal
 
+- **Two more tests no longer break each other when runs share a checkout (#9510).** The stale-turn-duration test wrote its Node driver to a fixed file in the repository root, and the composer control-order test used a fixed directory there and deleted it afterwards, so two runs in one checkout could remove each other's file (`MODULE_NOT_FOUND` or `FileNotFoundError`). The driver now gets its own temporary file per call, and the settings test uses its own temporary directory. Test-only; no app change.
+
 - **The cron delivery-options test passes on current Agents again (#9499).** Feishu/Lark, QQ Bot and Weixin left Agent core for separate plugins, so the cron delivery picker lists them only when their plugin is installed, which is correct. The test still required Feishu and failed on every Agent after that move. It now requires only local, Telegram, Discord and Slack, which every supported Agent ships and loads by default; the test that checks the endpoint against the Agent's own list is unchanged. Test-only; no app change.
 
 - **CI lint gate:** the ruff diff gate keeps the full history when it fetches `origin/master`, so it diffs against the real merge-base instead of reporting upstream findings as introduced by the PR. Thanks @happy5318.
