@@ -760,6 +760,60 @@ NAMED_KEY = "DUMMY_KEY_PROFILE_A"
 
 
 @needs_bash
+def test_restored_exports_named_after_loader_variables_do_not_change_the_record(tmp_path):
+    """Operator exports named like the loader's old bookkeeping (``restored``, ``assignment``) are restored after the
+    file loads; they must not change the record (the file's credential would leave it and reach root's scope),
+    and a file key named ``name`` is still exported."""
+    data = b'restored=DUMMY_FILE\nassignment=DUMMY_FILE\nname=DUMMY_NAME\nOPENROUTER_API_KEY=DUMMY_FILE_KEY\n'
+    keys = ("OPENROUTER_API_KEY", "name", "restored", "assignment")
+    marker, values = _ctl_sh_record(tmp_path, data, keys=keys,
+                                    operator={"restored": " OPENROUTER_API_KEY ", "assignment": "OPENROUTER_API_KEY"})
+    assert marker.split() == ["name", "OPENROUTER_API_KEY"], marker
+    assert values == {"OPENROUTER_API_KEY": "DUMMY_FILE_KEY", "name": "DUMMY_NAME",
+                      "restored": " OPENROUTER_API_KEY ", "assignment": "OPENROUTER_API_KEY"}
+
+
+@needs_bash
+def test_a_repo_env_that_is_the_launch_home_env_is_recorded(tmp_path):
+    """A repo .env linked to the launch home's .env: ctl.sh leaves it to _load_hermes_dotenv, which records its
+    keys; loaded by the repo loader first, they looked like operator exports and went unrecorded."""
+    repo = tmp_path / "repo"
+    (repo / "scripts" / "lib").mkdir(parents=True)
+    shutil.copy2(REPO / "ctl.sh", repo / "ctl.sh")
+    shutil.copy2(REPO / "scripts" / "lib" / "health_probe.sh", repo / "scripts" / "lib" / "health_probe.sh")
+    home = tmp_path / "launch-home"
+    home.mkdir()
+    (home / ".env").write_bytes(b'OPENROUTER_API_KEY=DUMMY_FILE_KEY\nA1=DUMMY_A1\n')
+    (repo / ".env").symlink_to(home / ".env")
+    script = (f'. "{repo / "ctl.sh"}" "" >/dev/null\n_load_repo_dotenv_preserving_env\n_load_hermes_dotenv\n'
+              'printf "%s|%s|%s" "${HERMES_WEBUI_LAUNCH_DOTENV_KEYS-<unset>}" "${OPENROUTER_API_KEY-}" "${A1-}"\n')
+    env = {"PATH": LAUNCH_PATH, "LC_ALL": "C.UTF-8", "HOME": str(tmp_path), "HERMES_HOME": str(home)}
+    cp = subprocess.run(["bash", "-c", script], env=env, capture_output=True, timeout=60)
+    assert cp.returncode == 0, cp.stderr.decode(errors="replace")[-1500:]
+    marker, key, a1 = cp.stdout.decode().split("|")
+    assert marker.split() == ["OPENROUTER_API_KEY", "A1"], marker
+    assert (key, a1) == ("DUMMY_FILE_KEY", "DUMMY_A1")
+
+
+@needs_bash
+def test_an_oversized_record_is_dropped_for_by_value_provenance(tmp_path):
+    """A record past the per-variable exec limit would stop the server from starting: above 64 KiB ctl.sh exports
+    none (WebUI falls back to by-value provenance), and the server's exec still works."""
+    names = [f"K{i:03d}_" + "X" * 1000 for i in range(132)]
+    data = "".join(f"{n}=DUMMY\n" for n in names).encode()
+    marker, values = _ctl_sh_record(tmp_path, data, keys=(names[0], names[-1]))
+    assert marker is None, "an oversized record was exported"
+    assert values == {names[0]: "DUMMY", names[-1]: "DUMMY"}
+    home = tmp_path / "launch-home"  # the file _ctl_sh_record wrote; now exec a child with the loaded env
+    cp = subprocess.run(["bash", "-c", f'. "{REPO / "ctl.sh"}" "" >/dev/null\n_load_hermes_dotenv\nexec env true\n'],
+                        env={"PATH": LAUNCH_PATH, "LC_ALL": "C.UTF-8", "HOME": str(tmp_path), "HERMES_HOME": str(home)},
+                        capture_output=True, timeout=60)
+    assert cp.returncode == 0, cp.stderr.decode(errors="replace")[-500:]
+    marker, _ = _ctl_sh_record(tmp_path, data[: len(data) // 4], keys=())
+    assert marker is not None and len(marker.split()) == 33
+
+
+@needs_bash
 @pytest.mark.parametrize('launcher', ['shell_sourced', 'ctl_sh'])
 @pytest.mark.parametrize('record_line', ['HERMES_WEBUI_LAUNCH_DOTENV_KEYS=\n',
                                          'export HERMES_WEBUI_LAUNCH_DOTENV_KEYS="ALPHA_OWN_KEY"\n'],

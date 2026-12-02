@@ -101,6 +101,9 @@ _load_repo_dotenv_preserving_env() {
   [[ "${HERMES_WEBUI_NO_DOTENV:-0}" == "1" ]] && return 0
   local env_file="${REPO_ROOT}/.env"
   [[ -f "${env_file}" ]] || return 0
+  # #9253: a repo .env that is the launch home's .env (a link) is left to _load_hermes_dotenv, which loads the
+  # same values and records them; loaded here first, its keys would look like operator exports there.
+  [[ "${env_file}" -ef "${HERMES_HOME:-${HOME}/.hermes}/.env" ]] && return 0
 
   local -a preserved=()
   local line key value
@@ -150,9 +153,9 @@ _load_hermes_dotenv() {
   # call (empty when nothing was loaded), so an inherited one never survives,
   # and the keys an earlier call set (restart = stop + start) are unset first
   # so they are not taken for operator exports.
-  local name
-  for name in ${_ctl_launch_dotenv_keys[@]+"${_ctl_launch_dotenv_keys[@]}"}; do
-    unset "${name}" 2>/dev/null || true
+  local _ctl_name
+  for _ctl_name in ${_ctl_launch_dotenv_keys[@]+"${_ctl_launch_dotenv_keys[@]}"}; do
+    unset "${_ctl_name}" 2>/dev/null || true
   done
   _ctl_launch_dotenv_keys=()
   export HERMES_WEBUI_LAUNCH_DOTENV_KEYS=""
@@ -173,7 +176,7 @@ _load_hermes_dotenv() {
     key="${key//[[:space:]]/}"
     [[ "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
     case "${key}" in
-      UID | GID | EUID | EGID | PPID) continue ;;
+      UID | GID | EUID | EGID | PPID | _ctl_*) continue ;;
     esac
     if [[ -n "${!key+x}" ]]; then
       value="${!key}"
@@ -184,27 +187,35 @@ _load_hermes_dotenv() {
   local -a _ctl_dotenv_applied=("")
   _apply_env_file_safely "${hermes_env}"
 
-  local assignment restored=" "
+  # The loader's own variables are all _ctl_*: a .env line or a restored export can't name one.
+  local _ctl_assignment _ctl_restored=" "
   if [[ ${#_ctl_preserved[@]} -gt 0 ]]; then
-    for assignment in "${_ctl_preserved[@]}"; do
-      export "${assignment}"
-      restored="${restored}${assignment%%=*} "
+    for _ctl_assignment in "${_ctl_preserved[@]}"; do
+      export "${_ctl_assignment}"
+      _ctl_restored="${_ctl_restored}${_ctl_assignment%%=*} "
     done
   fi
 
-  local i=1 names=" "
-  local -a loaded=()
-  while [[ ${i} -lt ${#_ctl_dotenv_applied[@]} ]]; do
-    name="${_ctl_dotenv_applied[i]}"
-    i=$((i + 1))
-    case "${restored}${names}" in *" ${name} "*) continue ;; esac
-    [[ "${name}" == HERMES_WEBUI_LAUNCH_DOTENV_KEYS ]] && continue
-    names="${names}${name} "
-    loaded+=("${name}")
+  local _ctl_i=1 _ctl_names=" "
+  local -a _ctl_loaded=()
+  while [[ ${_ctl_i} -lt ${#_ctl_dotenv_applied[@]} ]]; do
+    _ctl_name="${_ctl_dotenv_applied[_ctl_i]}"
+    _ctl_i=$((_ctl_i + 1))
+    case "${_ctl_restored}${_ctl_names}" in *" ${_ctl_name} "*) continue ;; esac
+    [[ "${_ctl_name}" == HERMES_WEBUI_LAUNCH_DOTENV_KEYS ]] && continue
+    _ctl_names="${_ctl_names}${_ctl_name} "
+    _ctl_loaded+=("${_ctl_name}")
   done
-  _ctl_launch_dotenv_keys=(${loaded[@]+"${loaded[@]}"})
-  names="${names# }"
-  export HERMES_WEBUI_LAUNCH_DOTENV_KEYS="${names% }"
+  _ctl_launch_dotenv_keys=(${_ctl_loaded[@]+"${_ctl_loaded[@]}"})
+  _ctl_names="${_ctl_names# }"
+  _ctl_names="${_ctl_names% }"
+  # Past the per-variable exec limit (128 KiB on Linux) the record would stop the server from starting; without
+  # one, WebUI falls back to by-value provenance. The keys stay in _ctl_launch_dotenv_keys for a restart.
+  if [[ ${#_ctl_names} -gt 65536 ]]; then
+    unset HERMES_WEBUI_LAUNCH_DOTENV_KEYS
+  else
+    export HERMES_WEBUI_LAUNCH_DOTENV_KEYS="${_ctl_names}"
+  fi
 }
 
 _find_python() {
