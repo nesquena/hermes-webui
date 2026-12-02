@@ -1,0 +1,291 @@
+"""Scheduled jobs and remaining panel timestamps follow the interface locale.
+
+#9204 follow-up after #9224: the transcript separators, message footers, the
+activity clock and the session sidebar already render in the active interface
+language (``_locale._speech``).  The Scheduled jobs panel still formats
+``next_run_at`` / ``last_run_at`` through ``_formatInIsoTz``, which calls
+``toLocaleString(undefined, ...)`` -- so a German interface on an English
+browser renders "9/24/2026, 9:00:00 AM" there while the transcript next to it
+shows "24. Sept.".  Several remaining panel helpers share the same defect.
+
+This file drives the REAL functions out of ``static/sessions.js``,
+``static/panels.js`` and ``static/commands.js`` through node, with the browser
+default pinned to en-US via ``LC_ALL`` and the interface locale injected as
+``_locale._speech`` -- the same shape the browser runs.
+
+The fix keeps every call site self-contained (no shared helper): several
+existing tests extract these functions individually and eval them in
+isolation, so a new module-level helper would surface as a ``ReferenceError``
+there.  ``test_issue7140_cron_tz_display.py`` in particular pulls the live
+``_isoTz`` / ``_fmtDate`` statements out of ``_renderCronDetail`` verbatim,
+which is why the locale tag is computed between those two statements.
+"""
+
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import textwrap
+
+import pytest
+
+REPO = pathlib.Path(__file__).parent.parent.resolve()
+SESSIONS_JS_SRC = (REPO / "static" / "sessions.js").read_text(encoding="utf-8")
+PANELS_JS_SRC = (REPO / "static" / "panels.js").read_text(encoding="utf-8")
+COMMANDS_JS_SRC = (REPO / "static" / "commands.js").read_text(encoding="utf-8")
+
+NODE = shutil.which("node")
+needs_node = pytest.mark.skipif(NODE is None, reason="node not on PATH")
+
+# A German rendering of this instant (TZ=UTC, offset-carried wall clock 09:00).
+DE_SEPT_24 = "24.9.2026"
+EN_SEPT_24 = "9/24/2026"
+
+
+def _extract_function(source: str, name: str) -> str:
+    marker = f"function {name}"
+    start = source.index(marker)
+    brace_start = source.index("{", start)
+    depth = 0
+    for idx in range(brace_start, len(source)):
+        ch = source[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start : idx + 1]
+    raise AssertionError(f"Could not extract {name}")
+
+
+def _extract_cron_date_expr(source: str) -> str:
+    """Pull the live ``_isoTz`` / ``_fmtDate`` statements out of the panel.
+
+    ``test_issue7140_cron_tz_display.py`` uses the identical extraction, so the
+    slice must stay a self-contained expression: anything the statements
+    reference has to live between them.
+    """
+    start = source.index("function _renderCronDetail")
+    detail = source[start:]
+    iso_start = detail.index("const _isoTz = ")
+    fmt_marker = detail.index("const _fmtDate = ", iso_start)
+    end = detail.index(";\n", fmt_marker) + 2
+    return detail[iso_start:end]
+
+
+def _run_js(
+    body: str,
+    *,
+    speech_tag,
+    browser_locale: str = "en_US.UTF-8",
+    tz: str = "UTC",
+    prelude: str = "",
+) -> dict:
+    """Run ``body`` in node with the real helpers and a controllable locale.
+
+    ``speech_tag`` is injected as ``_locale._speech`` (``None`` leaves
+    ``_locale`` undefined, like a page where i18n.js never booted).
+    ``browser_locale`` sets LC_ALL/LANG -- what a bare ``toLocaleString()``
+    resolves to.
+    """
+    if speech_tag is None:
+        locale_prelude = "var _locale = undefined;"
+    else:
+        locale_prelude = "var _locale = { _speech: %s };" % json.dumps(speech_tag)
+
+    script = textwrap.dedent(
+        f"""
+        process.env.TZ = '{tz}';
+        {locale_prelude}
+        {prelude}
+        {body}
+        """
+    )
+    env = dict(os.environ)
+    env.update({"LC_ALL": browser_locale, "LANG": browser_locale, "TZ": tz})
+    proc = subprocess.run(
+        [NODE, "-e", script], check=True, capture_output=True, text=True, env=env
+    )
+    return json.loads(proc.stdout)
+
+
+def _cron_prelude() -> str:
+    return "\n".join(
+        [
+            _extract_function(SESSIONS_JS_SRC, "_isoOffsetMinutes"),
+            _extract_function(SESSIONS_JS_SRC, "_formatInIsoTz"),
+            _extract_cron_date_expr(PANELS_JS_SRC),
+        ]
+    )
+
+
+def _cron_render_body() -> str:
+    return textwrap.dedent(
+        """
+        const out = {
+          explicit: _fmtDate('2026-09-24T09:00:00-03:00'),
+          naive: _fmtDate('2026-09-24T09:00:00'),
+          browserDefault: new Date('2026-09-24T09:00:00').toLocaleString(),
+        };
+        process.stdout.write(JSON.stringify(out));
+        """
+    )
+
+
+# ---------------------------------------------------------------------------
+# The Scheduled jobs panel (next/last run) -- the reviewed follow-up point
+# ---------------------------------------------------------------------------
+
+@needs_node
+def test_cron_next_last_run_follow_the_interface_locale():
+    """German interface + English browser: the panel renders German dates."""
+    out = _run_js(
+        _cron_render_body(), speech_tag="de-DE", prelude=_cron_prelude()
+    )
+    assert DE_SEPT_24 in out["explicit"], out["explicit"]
+    assert "AM" not in out["explicit"], out["explicit"]
+    # The naive fallback (no offset in the string) follows the same language.
+    assert DE_SEPT_24 in out["naive"], out["naive"]
+    assert "AM" not in out["naive"], out["naive"]
+    # Control: the browser default itself is still English -- the German
+    # output above can only come from the interface tag.
+    assert "AM" in out["browserDefault"], out["browserDefault"]
+
+
+@needs_node
+def test_cron_panel_english_interface_stays_english():
+    out = _run_js(
+        _cron_render_body(), speech_tag="en-US", prelude=_cron_prelude()
+    )
+    assert EN_SEPT_24 in out["explicit"], out["explicit"]
+    assert "AM" in out["explicit"], out["explicit"]
+
+
+@needs_node
+def test_cron_panel_missing_interface_locale_falls_back_to_browser():
+    out = _run_js(_cron_render_body(), speech_tag=None, prelude=_cron_prelude())
+    assert EN_SEPT_24 in out["explicit"], out["explicit"]
+
+
+@needs_node
+def test_cron_panel_invalid_locale_falls_back_without_throwing():
+    out = _run_js(
+        _cron_render_body(), speech_tag="xx-XX", prelude=_cron_prelude()
+    )
+    assert EN_SEPT_24 in out["explicit"], out["explicit"]
+
+
+@needs_node
+def test_cron_panel_keeps_the_timestamps_own_offset():
+    """The locale must never move the wall clock the ISO offset carries."""
+    out = _run_js(
+        _cron_render_body(),
+        speech_tag="de-DE",
+        browser_locale="en_US.UTF-8",
+        tz="America/New_York",
+        prelude=_cron_prelude(),
+    )
+    # '2026-09-24T09:00:00-03:00' is 09:00 in its own zone; a browser-zone
+    # regression would render 08:00 (New York) here instead.
+    assert "09:00" in out["explicit"] or "9:00" in out["explicit"], out["explicit"]
+    assert "08:00" not in out["explicit"], out["explicit"]
+
+
+# ---------------------------------------------------------------------------
+# The remaining panel / status-bar date helpers
+# ---------------------------------------------------------------------------
+
+PANEL_FNS = [
+    "_kanbanFormatTimestamp",
+    "_formatLlmWikiTimestamp",
+    "_formatProviderQuotaReset",
+    "_formatProviderQuotaLastChecked",
+]
+
+_PANEL_BODY = textwrap.dedent(
+    """
+    const out = {
+      kanban: _kanbanFormatTimestamp('2026-09-24T09:00:00Z'),
+      wiki: _formatLlmWikiTimestamp('2026-09-24T09:00:00Z'),
+      quotaReset: _formatProviderQuotaReset('2026-09-24T09:00:00Z'),
+      quotaChecked: _formatProviderQuotaLastChecked({
+        account_limits: { fetched_at: '2026-09-24T09:00:00Z' },
+      }),
+    };
+    process.stdout.write(JSON.stringify(out));
+    """
+)
+
+
+def _panel_prelude() -> str:
+    return "\n".join(
+        [_extract_function(PANELS_JS_SRC, name) for name in PANEL_FNS]
+        + ["var t = (k, v) => (v === undefined ? k : v);"]
+    )
+
+
+@needs_node
+def test_remaining_panel_helpers_follow_the_interface_locale():
+    out = _run_js(_PANEL_BODY, speech_tag="de-DE", prelude=_panel_prelude())
+    for key, value in out.items():
+        assert DE_SEPT_24 in value, f"{key}: {value!r}"
+        assert "AM" not in value, f"{key}: {value!r}"
+
+
+@needs_node
+def test_remaining_panel_helpers_fall_back_to_browser_without_locale():
+    out = _run_js(_PANEL_BODY, speech_tag=None, prelude=_panel_prelude())
+    for key, value in out.items():
+        assert EN_SEPT_24 in value, f"{key}: {value!r}"
+
+
+@needs_node
+def test_status_timestamp_follows_the_interface_locale():
+    prelude = "\n".join(
+        [
+            _extract_function(COMMANDS_JS_SRC, "_formatStatusTimestamp"),
+            "var t = (k, v) => (v === undefined ? k : v);",
+        ]
+    )
+    body = textwrap.dedent(
+        """
+        process.stdout.write(JSON.stringify({
+          status: _formatStatusTimestamp('2026-09-24T09:00:00Z'),
+        }));
+        """
+    )
+    out = _run_js(body, speech_tag="de-DE", prelude=prelude)
+    assert DE_SEPT_24 in out["status"], out["status"]
+    assert "AM" not in out["status"], out["status"]
+
+    out = _run_js(body, speech_tag=None, prelude=prelude)
+    assert EN_SEPT_24 in out["status"], out["status"]
+
+
+# ---------------------------------------------------------------------------
+# Source audit: no remaining browser-default date formatting in these paths
+# ---------------------------------------------------------------------------
+
+def _body(source: str, name: str) -> str:
+    return _extract_function(source, name)
+
+
+def test_no_bare_date_tolocalestring_in_the_touched_helpers():
+    """Every touched helper must pass an explicit locale into its formatting.
+
+    ``toLocaleString()`` with no argument resolves to the browser default and
+    is exactly the leak this change closes.  Number formatting (``bytes``,
+    counters) is a different concern and is not asserted here.
+    """
+    offenders = []
+    for source in (PANELS_JS_SRC, COMMANDS_JS_SRC):
+        for name in PANEL_FNS + ["_formatStatusTimestamp"]:
+            try:
+                body = _body(source, name)
+            except ValueError:
+                continue
+            if re.search(r"\.toLocaleString\(\s*\)", body):
+                offenders.append(name)
+    assert offenders == [], offenders

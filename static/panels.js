@@ -1556,7 +1556,13 @@ function _renderCronDetail(job){
   // (`new Date(value).toLocaleString()`) — a naive string has no
   // trustworthy server offset to apply, so the panel always renders.
   const _isoTz = (typeof _formatInIsoTz === 'function') ? _formatInIsoTz : () => null;
-  const _fmtDate = (value) => _isoTz(value) || new Date(value).toLocaleString();
+  // #9204 follow-up: the naive fallback renders in the interface language
+  // too. This is deliberately defined between `_isoTz` and `_fmtDate`: the
+  // live-expression extraction in test_issue7140_cron_tz_display.py pulls
+  // that exact slice verbatim, so anything `_fmtDate` references must live
+  // inside it.
+  const _fmtLoc = (() => { const tag = (typeof _locale === 'undefined' || !_locale) ? '' : String(_locale._speech || '').trim(); if (!tag) return undefined; try { new Intl.DateTimeFormat(tag); return tag; } catch (_) { return undefined; } })();
+  const _fmtDate = (value) => _isoTz(value) || new Date(value).toLocaleString(_fmtLoc);
   const nextRun = job.next_run_at ? _fmtDate(job.next_run_at) : t('not_available');
   const lastRun = job.last_run_at ? _fmtDate(job.last_run_at) : t('never');
   const schedule = job.schedule_display || (job.schedule && job.schedule.expression) || '';
@@ -1688,7 +1694,7 @@ async function _loadCronDetailRuns(jobId, detailKey){
     const rows = data.runs.map((run, i) => {
       const ts = run.filename.replace('.md','').replace(/_/g,' ');
       const sizeStr = run.size > 1024 ? (run.size/1024).toFixed(1)+' KB' : run.size+' B';
-      const dateStr = new Date(run.modified * 1000).toLocaleString();
+      const dateStr = new Date(run.modified * 1000).toLocaleString(_fmtLoc);
       const rid = `cron-det-run-${jobId}-${i}`;
       const usageStrip = isScriptJob ? '' : _formatCronRunUsageStrip(run.usage);
       const runExpanded = _cronExpansionGet(_cronRunExpandKey(jobId, run.filename));
@@ -3509,7 +3515,9 @@ function _kanbanFormatTimestamp(value){
     date = new Date(value);
   }
   if (!date || Number.isNaN(date.getTime())) return String(value);
-  try { return date.toLocaleString(); } catch(e) { return date.toISOString(); }
+  // #9204 follow-up: interface language, not the browser default.
+  const loc = (() => { const tag = (typeof _locale === 'undefined' || !_locale) ? '' : String(_locale._speech || '').trim(); if (!tag) return undefined; try { new Intl.DateTimeFormat(tag); return tag; } catch (_) { return undefined; } })();
+  try { return date.toLocaleString(loc); } catch(e) { return date.toISOString(); }
 }
 
 function _kanbanEventSummary(event){
@@ -4829,6 +4837,8 @@ async function loadLogs(animate) {
 }
 
 function _renderLogs(data) {
+  // #9204 follow-up: the mtime stamp renders in the interface language.
+  const _loc = (() => { const tag = (typeof _locale === 'undefined' || !_locale) ? '' : String(_locale._speech || '').trim(); if (!tag) return undefined; try { new Intl.DateTimeFormat(tag); return tag; } catch (_) { return undefined; } })();
   const box = $('logsOutput');
   const status = $('logsStatus');
   if (!box) return;
@@ -4852,7 +4862,7 @@ function _renderLogs(data) {
   _syncLogsWrap();
   if (status) {
     const bytes = data && Number(data.total_bytes || 0);
-    const when = data && data.mtime ? new Date(data.mtime * 1000).toLocaleString() : t('logs_no_mtime');
+    const when = data && data.mtime ? new Date(data.mtime * 1000).toLocaleString(_loc) : t('logs_no_mtime');
     status.textContent = `${rawLines.length} / ${data.tail || _selectedLogsTail()} lines · ${bytes.toLocaleString()} bytes · ${when}`;
   }
 }
@@ -5039,7 +5049,7 @@ function _toDateLocal(d) {
 
 function _formatLlmWikiTimestamp(value) {
   if (!value) return 'Never';
-  try { return new Date(value).toLocaleString(); }
+  try { return new Date(value).toLocaleString((() => { const tag = (typeof _locale === 'undefined' || !_locale) ? '' : String(_locale._speech || '').trim(); if (!tag) return undefined; try { new Intl.DateTimeFormat(tag); return tag; } catch (_) { return undefined; } })()); }
   catch (_) { return String(value); }
 }
 
@@ -5988,6 +5998,8 @@ function _setMemoryHeaderButtons(mode) {
 }
 
 function _renderExternalNotesSources() {
+  // #9204 follow-up: the "recent AI notes" timestamps follow the interface language.
+  const _loc = (() => { const tag = (typeof _locale === 'undefined' || !_locale) ? '' : String(_locale._speech || '').trim(); if (!tag) return undefined; try { new Intl.DateTimeFormat(tag); return tag; } catch (_) { return undefined; } })();
   const title = $('memoryDetailTitle');
   const body = $('memoryDetailBody');
   const empty = $('memoryDetailEmpty');
@@ -6014,7 +6026,7 @@ function _renderExternalNotesSources() {
       ? `<section class="notes-source-card notes-ai-recent-card">
           <div class="notes-source-card-head notes-ai-recent-head"><strong>${li('bot', 14)}${esc(t('external_notes_recent_ai'))}</strong><span class="detail-badge">${esc(t('external_notes_auto'))}</span></div>
           <div class="notes-ai-recent-list">${recentAiNotes.map(note => {
-            const updated = note.updated_time ? new Date(Number(note.updated_time)).toLocaleString() : '';
+            const updated = note.updated_time ? new Date(Number(note.updated_time)).toLocaleString(_loc) : '';
             return `<button type="button" class="notes-result-card notes-ai-recent-item" onclick="previewExternalNote(${jsArg(note.source||'joplin')},${jsArg(note.id||'')})"><strong>${esc(note.title||note.label||'Untitled')}</strong><span>${li('clock', 14)}${esc(note.label||t('external_notes_recent_ai_reason'))}${updated ? ` · ${esc(updated)}` : ''}</span></button>`;
           }).join('')}</div>
         </section>`
@@ -6060,6 +6072,8 @@ function _renderExternalNotesSources() {
 }
 
 function _renderMemoryDetail(section) {
+  // #9204 follow-up: the section mtime follows the interface language.
+  const _loc = (() => { const tag = (typeof _locale === 'undefined' || !_locale) ? '' : String(_locale._speech || '').trim(); if (!tag) return undefined; try { new Intl.DateTimeFormat(tag); return tag; } catch (_) { return undefined; } })();
   if (section === 'external_notes') {
     _renderExternalNotesSources();
     return;
@@ -6073,7 +6087,7 @@ function _renderMemoryDetail(section) {
   title.textContent = _memorySectionLabel(meta);
   const content = _memorySectionContent(section);
   const mtime = _memorySectionMtime(section);
-  const mtimeStr = mtime ? new Date(mtime * 1000).toLocaleString() : '';
+  const mtimeStr = mtime ? new Date(mtime * 1000).toLocaleString(_loc) : '';
   const mtimeHtml = mtimeStr ? `<div class="memory-detail-mtime">${esc(mtimeStr)}</div>` : '';
   const path = _memorySectionPath(section);
   const fileName = section === 'project_context' && _memoryData
@@ -12424,7 +12438,9 @@ function _formatProviderQuotaReset(value){
   if(!value) return '';
   const d=new Date(value);
   if(Number.isNaN(d.getTime())) return '';
-  try{return d.toLocaleString();}catch(e){return value;}
+  // #9204 follow-up: interface language, not the browser default.
+  const loc = (() => { const tag = (typeof _locale === 'undefined' || !_locale) ? '' : String(_locale._speech || '').trim(); if (!tag) return undefined; try { new Intl.DateTimeFormat(tag); return tag; } catch (_) { return undefined; } })();
+  try{return d.toLocaleString(loc);}catch(e){return value;}
 }
 
 function _formatProviderQuotaWindowLabel(accountLimits,w){
@@ -12452,7 +12468,9 @@ function _formatProviderQuotaLastChecked(status){
   if(!value) return t('provider_quota_last_checked_after_refresh');
   const d=new Date(value);
   if(Number.isNaN(d.getTime())) return t('provider_quota_last_checked_after_refresh');
-  try{return t('provider_quota_last_checked',d.toLocaleString());}catch(e){return t('provider_quota_last_checked',value);}
+  // #9204 follow-up: interface language, not the browser default.
+  const loc = (() => { const tag = (typeof _locale === 'undefined' || !_locale) ? '' : String(_locale._speech || '').trim(); if (!tag) return undefined; try { new Intl.DateTimeFormat(tag); return tag; } catch (_) { return undefined; } })();
+  try{return t('provider_quota_last_checked',d.toLocaleString(loc));}catch(e){return t('provider_quota_last_checked',value);}
 }
 
 function _providerQuotaStateClass(value){
@@ -14918,6 +14936,8 @@ function _gatewayActionControls(r){
   return `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px">${actions.map(_gatewayActionButton).join('')}</div>`;
 }
 function _renderGatewayStatus(r){
+  // #9204 follow-up: "last active" renders in the interface language.
+  const _loc = (() => { const tag = (typeof _locale === 'undefined' || !_locale) ? '' : String(_locale._speech || '').trim(); if (!tag) return undefined; try { new Intl.DateTimeFormat(tag); return tag; } catch (_) { return undefined; } })();
   const card=$('gatewayStatusCard');
   if(!card||!r) return;
   if(!r.configured){
@@ -14951,7 +14971,7 @@ function _renderGatewayStatus(r){
   const _laText=_laSep
     ? _laLabel.slice(0,_laSep.index)+_laSep[1]+(_laSep[1]===':'?' ':'')
     : _laLabel+': ';
-  const lastActive=r.last_active?`<span style="font-size:11px;color:var(--muted)">${esc(_laText)}${esc(new Date(r.last_active).toLocaleString())}</span>`:'';
+  const lastActive=r.last_active?`<span style="font-size:11px;color:var(--muted)">${esc(_laText)}${esc(new Date(r.last_active).toLocaleString(_loc))}</span>`:'';
   const sessionInfo=r.session_count?`<span style="font-size:11px;color:var(--muted)">${r.session_count} ${esc(r.session_count!==1?t('gateway_sessions'):t('gateway_session'))}</span>`:'';
   card.innerHTML=`<div style="display:flex;align-items:center;gap:6px;margin-bottom:8px"><span style="width:8px;height:8px;border-radius:50%;background:#22c55e;display:inline-block"></span><span style="font-size:13px;font-weight:500;color:#22c55e">${esc(t('gateway_running'))}</span></div>${badges?`<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px">${badges}</div>`:''}<div style="display:flex;gap:12px">${sessionInfo}${lastActive}</div>${_gatewayActionControls(r)}`;
 }
