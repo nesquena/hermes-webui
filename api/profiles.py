@@ -48,6 +48,17 @@ _INITIAL_HERMES_HOME = os.getenv('HERMES_HOME', '').strip()
 # None: not launched by a ctl.sh that writes it (systemd, start.sh, an older ctl.sh), so by-value provenance applies.
 _LAUNCH_DOTENV_KEYS_ENV = 'HERMES_WEBUI_LAUNCH_DOTENV_KEYS'
 _launch_dotenv_keys = os.environ.pop(_LAUNCH_DOTENV_KEYS_ENV, None)
+if _launch_dotenv_keys is not None and _INITIAL_HERMES_HOME:
+    # Only ctl.sh (or the operator) may supply the record. A launcher that shell-sources the launch home's .env
+    # would take a record that file wrote, so a file that names the variable, or one that can't be read, gets
+    # by-value provenance instead.
+    try:
+        if _LAUNCH_DOTENV_KEYS_ENV.encode() in (Path(_INITIAL_HERMES_HOME).expanduser() / '.env').read_bytes():
+            _launch_dotenv_keys = None
+    except FileNotFoundError:
+        pass
+    except OSError:
+        _launch_dotenv_keys = None
 _LAUNCHER_DOTENV_KEYS: Optional[frozenset[str]] = None if _launch_dotenv_keys is None else frozenset(
     name for name in _launch_dotenv_keys.split() if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name))
 # Launcher/deployment env before any profile .env is applied (init_profile_state
@@ -1230,10 +1241,10 @@ def _matches_launch_home_env(key, value, readings=None) -> bool:
     the same value too). No root check: callers decide whether the launch home is a NAMED profile.
 
     When ctl.sh recorded the keys it set from that file (``_LAUNCHER_DOTENV_KEYS``, #9253), exactly those match,
-    whatever their value, and the file is not read: an operator export ctl.sh preserved is the operator's. The
-    marker is only ever subtracted from the launch snapshot (it adds no key and no value), and ctl.sh, the one
-    launcher that sources the launch home's .env, rewrites it on every load; so a marker forged on any other launch
-    path can only keep more keys out of root's scope (fail-safe)."""
+    whatever their value, and the file is not re-parsed: an operator export ctl.sh preserved is the operator's.
+    The record only ever takes keys out of the launch snapshot (it adds no key and no value). It is trusted only
+    as ctl.sh or the operator wrote it: ctl.sh rewrites it on every load, and a launch home .env that names it
+    (which a shell-sourcing launcher would have taken as the record) falls back to by-value provenance."""
     if _LAUNCHER_DOTENV_KEYS is not None:
         return key in _LAUNCHER_DOTENV_KEYS
     readings = _named_launch_home_readings() if readings is None else readings

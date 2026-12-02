@@ -90,9 +90,10 @@ _apply_env_file_safely() {
       value="${value%${value##*[![:space:]]}}"
     fi
 
-    export "${key}=${value}"
     # _load_hermes_dotenv's record of what the file set (#9253): names only (index 0 is a sentinel, never read).
+    # Recorded before the export, which a line named after a parser local (key=...) would rewrite.
     _ctl_dotenv_applied+=("${key}")
+    export "${key}=${value}"
   done < "${env_file}"
 }
 

@@ -745,6 +745,40 @@ def test_a_file_line_cannot_rewrite_ctl_sh_loader_state(tmp_path):
 
 
 @needs_bash
+def test_a_line_named_after_a_parser_local_does_not_change_the_record(tmp_path):
+    """``key=OPENROUTER_API_KEY`` assigns the parser's local ``key`` on export; the record must still name the
+    line's own key, not the operator's credential (which would then be dropped from root's scope)."""
+    marker, values = _ctl_sh_record(tmp_path, b'key=OPENROUTER_API_KEY\nvalue=X\nline=Y\nA1=DUMMY_A1\n',
+                                    keys=("OPENROUTER_API_KEY", "A1"), operator={"OPENROUTER_API_KEY": OPERATOR})
+    assert "OPENROUTER_API_KEY" not in marker.split(), marker
+    # key/value/line only ever name ctl.sh's own locals (never exported to the server), so they aren't recorded.
+    assert marker.split() == ["A1"], marker
+    assert values == {"OPENROUTER_API_KEY": OPERATOR, "A1": "DUMMY_A1"}
+
+
+NAMED_KEY = "DUMMY_KEY_PROFILE_A"
+
+
+@needs_bash
+@pytest.mark.parametrize('launcher', ['shell_sourced', 'ctl_sh'])
+@pytest.mark.parametrize('record_line', ['HERMES_WEBUI_LAUNCH_DOTENV_KEYS=\n',
+                                         'export HERMES_WEBUI_LAUNCH_DOTENV_KEYS="ALPHA_OWN_KEY"\n'],
+                         ids=['empty_record', 'partial_record'])
+def test_a_record_written_by_the_launch_home_env_is_not_trusted(tmp_path, launcher, record_line):
+    """Regression (#9253 review): a launcher that shell-sources the named launch home's .env would take a record
+    that file wrote; an empty (or partial) one must not switch off by-value provenance and let the file's
+    credential into root's scope. A file naming the variable gets by-value provenance, as without a record."""
+    obs = _run_named_launch_root_active(tmp_path, launcher, OPERATOR_SCOPE_CHILD, exports='',
+                                        alpha_env=f'OPENROUTER_API_KEY={NAMED_KEY}\n{record_line}')
+    assert obs['live'] == NAMED_KEY, "precondition: the launcher exported the named profile's key"
+    assert obs['marker'] is None, obs
+    for field in ('operator_env', 'root_binding'):
+        assert obs[field] is None, (field, obs)
+    assert obs['root_config'] != NAMED_KEY, obs
+    assert obs.get('root_agent_scope') in (None, ''), obs
+
+
+@needs_bash
 def test_ctl_sh_replaces_an_inherited_record(tmp_path):
     data = b'A1=DUMMY_A1\nHERMES_WEBUI_LAUNCH_DOTENV_KEYS=OPERATOR_ONLY_TOKEN\n'
     marker, values = _ctl_sh_record(tmp_path, data, keys=("A1", "OPERATOR_ONLY_TOKEN"),
