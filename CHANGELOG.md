@@ -35,6 +35,8 @@
 
 ### Fixed
 
+- **The Gateway delegation wakeup poller now works with storage-interface Agents (#9425).** On Agents where session storage moved behind the storage interface (`persistence`), the poller looked only at the old `hermes_state.SessionDB`, found no delivery-lease API there and stayed off, so a delegation that finished in the Gateway could never wake its WebUI chat on those Agents. It now uses the storage interface's message repository when `SessionDB` is a stand-in or gone, keeps using `SessionDB` where that carries the lease API, and stays off only when neither does. No released Agent offers the lease API yet, so the poller stays off on current Agents exactly as before; this readies WebUI for the Agent release that adds it. Thanks @carlotestor.
+
 - **A `/btw` side answer stays in the chat that asked for it (#9393, #9390).** Switching to another chat while a side answer was still streaming used to paint that answer's bubble into the chat you switched to. The bubble now appears only while the asking chat is on screen. Switch back before the answer finishes and the bubble is rebuilt from the text received so far. One short window remains, while the next chat is still loading, and it is tracked in #9390. Thanks @chhxbchhxb.
 
 - **List items containing a line or paragraph separator (U+2028/U+2029) render again (#9222, #9217).** Markdown lists in chat replies and shared pages used to drop such an item. When the list started with one, the whole list disappeared, and a later one merged into the previous item. U+2028 turns up in pasted text and in some model output. The list parser now matches the rest of the line, so these items render. Output for every other input is unchanged. Thanks @chhxbchhxb.
