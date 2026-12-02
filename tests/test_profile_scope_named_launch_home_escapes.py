@@ -832,6 +832,17 @@ def test_a_record_written_by_the_launch_home_env_lets_nothing_through(tmp_path, 
 
 
 @needs_bash
+def test_a_record_written_by_the_launch_home_env_drops_no_operator_credential(tmp_path):
+    """Regression (#9253 review): a launch home .env naming an operator credential in the record (loaded by a
+    non-ctl launcher) must not drop the operator's export from root's scope; the record is ignored."""
+    obs = _run_named_launch_root_active(tmp_path, 'shell_sourced', OPERATOR_SCOPE_CHILD,
+                                        exports=f'OPENROUTER_API_KEY={OPERATOR}',
+                                        alpha_env='HERMES_WEBUI_LAUNCH_DOTENV_KEYS=OPENROUTER_API_KEY\nA1=DUMMY_A1\n')
+    assert obs['marker'] is None, obs
+    _assert_operator_value_kept(obs)
+
+
+@needs_bash
 def test_ctl_sh_replaces_an_inherited_record(tmp_path):
     data = b'A1=DUMMY_A1\nHERMES_WEBUI_LAUNCH_DOTENV_KEYS=OPERATOR_ONLY_TOKEN\n'
     marker, values = _ctl_sh_record(tmp_path, data, keys=("A1", "OPERATOR_ONLY_TOKEN"),

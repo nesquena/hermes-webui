@@ -45,9 +45,21 @@ _INITIAL_HERMES_HOME = os.getenv('HERMES_HOME', '').strip()
 # ctl.sh's record of the launch home's .env (#9253): the NAMES, never the values, of the keys its
 # _load_hermes_dotenv set from that file (empty: none). ctl.sh rewrites it on every load; it is taken out of
 # os.environ so no process WebUI starts inherits it. It only ADDS to by-value provenance (a key it names is the
-# file's whatever its value), so a missing, partial or forged record can't let more through than by-value does.
+# file's whatever its value), so a missing or partial record can't let more through than by-value does.
 _LAUNCH_DOTENV_KEYS_ENV = 'HERMES_WEBUI_LAUNCH_DOTENV_KEYS'
 _launch_dotenv_keys = os.environ.pop(_LAUNCH_DOTENV_KEYS_ENV, None)
+if _launch_dotenv_keys is not None and _INITIAL_HERMES_HOME:
+    # Only ctl.sh (or the operator) may supply it. A launcher that loaded the launch home's .env some other way
+    # (shell-sourced, or bootstrap.py through a linked repo .env) would take a record that file wrote, which
+    # could name an operator credential and drop it; a file that names the variable, or can't be read, gets no
+    # record.
+    try:
+        if _LAUNCH_DOTENV_KEYS_ENV.encode() in (Path(_INITIAL_HERMES_HOME).expanduser() / '.env').read_bytes():
+            _launch_dotenv_keys = None
+    except FileNotFoundError:
+        pass
+    except OSError:
+        _launch_dotenv_keys = None
 _LAUNCHER_DOTENV_KEYS: Optional[frozenset[str]] = None if _launch_dotenv_keys is None else frozenset(
     name for name in _launch_dotenv_keys.split() if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name))
 # Launcher/deployment env before any profile .env is applied (init_profile_state
