@@ -19,6 +19,7 @@ Scenarios that drive Agent scope builders skip when the Agent is not importable.
 
 from __future__ import annotations
 
+import functools
 import inspect
 import json
 import logging
@@ -617,6 +618,27 @@ def test_launcher_reading_matches_ctl_sh_decoding(tmp_path):
     assert profiles._launcher_dotenv_values(env_file) == expected
 
 
+LAUNCHER_PATH = "/usr/bin:/bin"  # the PATH bash runs with here (no Homebrew bash on a Mac: /bin/bash 3.2)
+
+
+@functools.lru_cache(maxsize=None)
+def bash_truncates_at_nul(path: str) -> bool:
+    """Whether the bash found on *path* ends a ``read`` line at a NUL byte (bash 3.2, macOS's ``/bin/bash``) rather
+    than dropping the NUL (bash 4 and later). Probed once per PATH, so a NUL test asserts what its shell does."""
+    cp = subprocess.run(["bash", "-c", 'IFS= read -r l; printf %s "$l"'], input=b"A=x\0y\n", env={"PATH": path},
+                        capture_output=True, timeout=30)
+    assert cp.stdout in (b"A=x", b"A=xy"), f"bash on {path} read a NUL neither way: {cp.stdout!r} {cp.stderr!r}"
+    return cp.stdout == b"A=x"
+
+
+def test_webui_reading_matches_its_actual_strict_utf8_text_loader(tmp_path):
+    env_file = tmp_path / "t.env"
+    env_file.write_bytes(b"# DUMMY comment \xff\nA1=DUMMY_V1\nA2=DUMMY\xffV2\nB2=DUMMY_B2\rB3=x\nC3=DUMMY\x00V3\n")
+    assert profiles._read_dotenv_values(env_file) == {}, "WebUI cannot load a non-UTF8 file"
+    env_file.write_bytes(b"A1=DUMMY_V1\nB2=DUMMY_B2\rB3=x\n")
+    assert profiles._read_dotenv_values(env_file) == {"A1": "DUMMY_V1", "B2": "DUMMY_B2", "B3": "x"}
+
+
 # 6 ── the private Agent attribute the startup install replaces ──
 
 
@@ -713,6 +735,31 @@ def test_install_gives_a_named_launch_profile_the_current_root_env_values(monkey
 def test_install_leaves_the_root_env_to_a_root_launch_profiles_own_read(monkeypatch, tmp_path):
     module = _install_with_root_env(monkeypatch, tmp_path, "OPENROUTER_API_KEY=DUMMY_ROOT_KEY\n", launch_home=tmp_path)
     assert module._launch_env() == {"OPERATOR_ONLY_TOKEN": "DUMMY_OPERATOR_TOKEN"}
+
+
+def test_install_rereads_a_key_the_agent_reading_matched_as_the_agent_reads_it(monkeypatch, tmp_path):
+    """Coverage (``k not in agent_keys``): a launch value both the Agent's and the launcher's reading of the root .env
+    hold is re-read as the Agent reads it, so after an edit the launcher's decoding (a real tab) doesn't replace the
+    Agent's value (the escape kept literal)."""
+    monkeypatch.setattr(profiles, "_agent_env_file_reader", lambda: profiles._read_dotenv_values)  # keeps \t literal
+    module = _install_with_root_env(monkeypatch, tmp_path, "OPENROUTER_API_KEY=DUMMY_ROOT_KEY\n",
+                                    launch_home=tmp_path / "profiles" / "alpha")
+    (tmp_path / ".env").write_text('OPENROUTER_API_KEY="DUMMY_ROOT\\tKEY"\n', encoding="utf-8")
+    assert module._launch_env()["OPENROUTER_API_KEY"] == "DUMMY_ROOT\\tKEY", \
+        "a key the Agent's reading matched was re-read with the launcher's decoding"
+
+
+def test_install_leaves_a_launcher_decoded_root_key_to_roots_own_scope(monkeypatch, tmp_path):
+    """Coverage: root is the process profile and the launch value equals only the launcher's decoding of a key root's
+    own reading also holds (escaped, literal there): root's scope reads that key itself, so the launch env leaves
+    it out."""
+    monkeypatch.setattr(profiles, "_agent_env_file_reader", lambda: profiles._read_dotenv_values)  # keeps \n literal
+    module = _install_with_root_env(monkeypatch, tmp_path, 'OPENROUTER_API_KEY="DUMMY_ROOT_KEY\\n"\n',
+                                    launch_home=tmp_path)
+    assert profiles._read_dotenv_values(tmp_path / ".env") == {"OPENROUTER_API_KEY": "DUMMY_ROOT_KEY\\n"}, \
+        "precondition: root's own reading holds the key, not the launch value"
+    assert module._launch_env() == {"OPERATOR_ONLY_TOKEN": "DUMMY_OPERATOR_TOKEN"}, \
+        "a key root's own scope reads was kept in the launch env"
 
 
 @pytest.mark.parametrize("agent_reader", ["no_load_env_file", "no_secret_scope_module"])

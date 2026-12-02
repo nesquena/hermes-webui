@@ -42,6 +42,30 @@ _CLONE_CONFIG_FILES = ['config.yaml', '.env', 'SOUL.md']
 # startup control: a pinned profile's .env may be loaded into live os.environ
 # later, but must not be able to change whether the process is isolated.
 _INITIAL_HERMES_HOME = os.getenv('HERMES_HOME', '').strip()
+# ctl.sh's record of the launch home's .env (#9253): the NAMES, never the values, of the keys its
+# _load_hermes_dotenv set from that file (empty: none). ctl.sh rewrites it on every load; it is taken out of
+# os.environ so no process WebUI starts inherits it. It only ADDS to by-value provenance (a key it names is the
+# file's whatever its value), so a missing or partial record can't let more through than by-value does.
+_LAUNCH_DOTENV_KEYS_ENV = 'HERMES_WEBUI_LAUNCH_DOTENV_KEYS'
+_launch_dotenv_keys = os.environ.pop(_LAUNCH_DOTENV_KEYS_ENV, None)
+if _launch_dotenv_keys is not None and not _INITIAL_HERMES_HOME:
+    # No launch home here (ctl.sh doesn't export HERMES_HOME): the record can only name root's .env keys, and
+    # taking them for a named launch profile's would mark root's values profile-sourced.
+    _launch_dotenv_keys = None
+if _launch_dotenv_keys is not None:
+    # Only ctl.sh (or the operator) may supply it. A launcher that loaded the launch home's .env some other way
+    # (shell-sourced, or bootstrap.py through a linked repo .env) would take a record that file wrote, which
+    # could name an operator credential and drop it; a file that names the variable, or can't be read, gets no
+    # record.
+    try:
+        if _LAUNCH_DOTENV_KEYS_ENV.encode() in (Path(_INITIAL_HERMES_HOME).expanduser() / '.env').read_bytes():
+            _launch_dotenv_keys = None
+    except FileNotFoundError:
+        pass
+    except OSError:
+        _launch_dotenv_keys = None
+_LAUNCHER_DOTENV_KEYS: Optional[frozenset[str]] = None if _launch_dotenv_keys is None else frozenset(
+    name for name in _launch_dotenv_keys.split() if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name))
 # Launcher/deployment env before any profile .env is applied (init_profile_state
 # runs after this import). A root-profile read layers the root .env over this
 # instead of the live os.environ, which holds the switched-to profile's .env.
@@ -1513,7 +1537,13 @@ def _named_launch_home_readings() -> tuple[dict[str, str], ...]:
 def _matches_launch_home_env(key, value, readings=None) -> bool:
     """True when *value* for *key* equals the launch home's ``.env`` value by any startup reading: a shell
     launcher sourced it before Python started (#8435 provenance, by value; fail closed when the launcher exported
-    the same value too). No root check: callers decide whether the launch home is a NAMED profile."""
+    the same value too). No root check: callers decide whether the launch home is a NAMED profile.
+
+    A key ctl.sh recorded setting from that file (``_LAUNCHER_DOTENV_KEYS``, #9253) also matches, whatever its
+    value: ctl.sh's shell reading of a line can differ from every reading here. The record only adds matches, so
+    whatever it misses (another loader, a launcher that doesn't write it) still gets by-value provenance."""
+    if _LAUNCHER_DOTENV_KEYS and key in _LAUNCHER_DOTENV_KEYS:
+        return True
     readings = _named_launch_home_readings() if readings is None else readings
     return any(_value_from_dotenv(key, value, dotenv) for dotenv in readings)
 
@@ -1521,16 +1551,18 @@ def _matches_launch_home_env(key, value, readings=None) -> bool:
 def operator_env() -> dict[str, str]:
     """The trusted operator/deployment env: the launch-time snapshot (``api.paths.STARTUP_ENV``,
     captured at import, before any profile ``.env`` load or worker mirror) without the values a
-    shell launcher sourced from a NAMED launch home's ``.env``. Never the live ``os.environ``.
+    shell launcher sourced from a NAMED launch home's ``.env``, nor ctl.sh's record of them. Never the live
+    ``os.environ``.
 
     Root's ``${VAR}`` binding (``profile_env_binding``) layers root's ``.env`` over it, and the
     Agent's launch-profile secret scopes are built from it (``init_profile_state``)."""
     from api import paths as _paths
 
+    env = {k: v for k, v in _paths.STARTUP_ENV.items() if k != _LAUNCH_DOTENV_KEYS_ENV}
     if not _INITIAL_HERMES_HOME or _is_root_profile_home(_INITIAL_HERMES_HOME):
-        return dict(_paths.STARTUP_ENV)
+        return env
     readings = _named_launch_home_readings()
-    return {k: v for k, v in _paths.STARTUP_ENV.items() if not _matches_launch_home_env(k, v, readings)}
+    return {k: v for k, v in env.items() if not _matches_launch_home_env(k, v, readings)}
 
 
 def _profile_env_binding(home, dotenv: dict[str, str]) -> dict[str, str]:
@@ -2502,10 +2534,11 @@ def _install_operator_env_as_agent_launch_env() -> None:
     launch_env = operator_env()
     # A key matches the root .env as the Agent reads it or as ctl.sh decoded it (double-quoted \n \r \t);
     # each is re-read the way it matched, so a saved active named profile keeps the value base gave it.
-    agent_keys = {k for k, v in launch_env.items() if _value_from_dotenv(k, v, root_dotenv)}
-    launcher_keys = {k for k, v in launch_env.items()
-                     if k not in agent_keys and _value_from_dotenv(k, v, root_launcher)}
-    root_keys = agent_keys | launcher_keys
+    # Both keep launch-env order (not a set's), so the launch env lists its keys in the same order in every process.
+    agent_keys = dict.fromkeys(k for k, v in launch_env.items() if _value_from_dotenv(k, v, root_dotenv))
+    launcher_keys = dict.fromkeys(k for k, v in launch_env.items()
+                                  if k not in agent_keys and _value_from_dotenv(k, v, root_launcher))
+    root_keys = {*agent_keys, *launcher_keys}
     frozen = {k: v for k, v in launch_env.items() if k not in root_keys}
     if not root_keys or _is_root_profile_home(get_process_profile_home()):
         _lpp._launch_env = lambda: dict(frozen)
