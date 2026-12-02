@@ -43,22 +43,11 @@ _CLONE_CONFIG_FILES = ['config.yaml', '.env', 'SOUL.md']
 # later, but must not be able to change whether the process is isolated.
 _INITIAL_HERMES_HOME = os.getenv('HERMES_HOME', '').strip()
 # ctl.sh's record of the launch home's .env (#9253): the NAMES, never the values, of the keys its
-# _load_hermes_dotenv set from that file (empty: none). ctl.sh rewrites it on every load, so an inherited one never
-# reaches here through ctl.sh; it is taken out of os.environ so no process WebUI starts inherits it either.
-# None: not launched by a ctl.sh that writes it (systemd, start.sh, an older ctl.sh), so by-value provenance applies.
+# _load_hermes_dotenv set from that file (empty: none). ctl.sh rewrites it on every load; it is taken out of
+# os.environ so no process WebUI starts inherits it. It only ADDS to by-value provenance (a key it names is the
+# file's whatever its value), so a missing, partial or forged record can't let more through than by-value does.
 _LAUNCH_DOTENV_KEYS_ENV = 'HERMES_WEBUI_LAUNCH_DOTENV_KEYS'
 _launch_dotenv_keys = os.environ.pop(_LAUNCH_DOTENV_KEYS_ENV, None)
-if _launch_dotenv_keys is not None and _INITIAL_HERMES_HOME:
-    # Only ctl.sh (or the operator) may supply the record. A launcher that shell-sources the launch home's .env
-    # would take a record that file wrote, so a file that names the variable, or one that can't be read, gets
-    # by-value provenance instead.
-    try:
-        if _LAUNCH_DOTENV_KEYS_ENV.encode() in (Path(_INITIAL_HERMES_HOME).expanduser() / '.env').read_bytes():
-            _launch_dotenv_keys = None
-    except FileNotFoundError:
-        pass
-    except OSError:
-        _launch_dotenv_keys = None
 _LAUNCHER_DOTENV_KEYS: Optional[frozenset[str]] = None if _launch_dotenv_keys is None else frozenset(
     name for name in _launch_dotenv_keys.split() if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name))
 # Launcher/deployment env before any profile .env is applied (init_profile_state
@@ -1240,13 +1229,11 @@ def _matches_launch_home_env(key, value, readings=None) -> bool:
     launcher sourced it before Python started (#8435 provenance, by value; fail closed when the launcher exported
     the same value too). No root check: callers decide whether the launch home is a NAMED profile.
 
-    When ctl.sh recorded the keys it set from that file (``_LAUNCHER_DOTENV_KEYS``, #9253), exactly those match,
-    whatever their value, and the file is not re-parsed: an operator export ctl.sh preserved is the operator's.
-    The record only ever takes keys out of the launch snapshot (it adds no key and no value). It is trusted only
-    as ctl.sh or the operator wrote it: ctl.sh rewrites it on every load, and a launch home .env that names it
-    (which a shell-sourcing launcher would have taken as the record) falls back to by-value provenance."""
-    if _LAUNCHER_DOTENV_KEYS is not None:
-        return key in _LAUNCHER_DOTENV_KEYS
+    A key ctl.sh recorded setting from that file (``_LAUNCHER_DOTENV_KEYS``, #9253) also matches, whatever its
+    value: ctl.sh's shell reading of a line can differ from every reading here. The record only adds matches, so
+    whatever it misses (another loader, a launcher that doesn't write it) still gets by-value provenance."""
+    if _LAUNCHER_DOTENV_KEYS and key in _LAUNCHER_DOTENV_KEYS:
+        return True
     readings = _named_launch_home_readings() if readings is None else readings
     return any(_value_from_dotenv(key, value, dotenv) for dotenv in readings)
 
@@ -1264,7 +1251,7 @@ def operator_env() -> dict[str, str]:
     env = {k: v for k, v in _paths.STARTUP_ENV.items() if k != _LAUNCH_DOTENV_KEYS_ENV}
     if not _INITIAL_HERMES_HOME or _is_root_profile_home(_INITIAL_HERMES_HOME):
         return env
-    readings = None if _LAUNCHER_DOTENV_KEYS is not None else _named_launch_home_readings()
+    readings = _named_launch_home_readings()
     return {k: v for k, v in env.items() if not _matches_launch_home_env(k, v, readings)}
 
 

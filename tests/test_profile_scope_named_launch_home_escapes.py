@@ -610,10 +610,10 @@ OPERATOR_EXPORT_LINES = {
     'nbsp_inside_key': b'OPENROU\xc2\xa0TER_API_KEY=DUMMY_OPERATOR_OVERRIDE\n',
     'ideographic_space_before_comment': 'OPENROUTER_API_KEY=DUMMY_OPERATOR_OVERRIDE\u3000# provider comment\n'.encode(),
     'unclosed_quote': b'OPENROUTER_API_KEY="DUMMY_OPERATOR_OVERRIDE\n',
-    # By value (no record) an operator export equal to the file's value is left out (fail closed); with ctl.sh's
-    # record it is known to be the operator's, so it is kept.
-    'same_value_as_the_file': b'OPENROUTER_API_KEY=DUMMY_OPERATOR_OVERRIDE\n',
 }
+# An operator export equal to the file's value is left out by value (fail closed), as on master; ctl.sh's record
+# only adds to by-value provenance, so it doesn't change that.
+SAME_VALUE_LINE = b'OPENROUTER_API_KEY=DUMMY_OPERATOR_OVERRIDE\n'
 
 
 def _assert_operator_value_kept(obs):
@@ -818,14 +818,13 @@ def test_an_oversized_record_is_dropped_for_by_value_provenance(tmp_path):
 @pytest.mark.parametrize('record_line', ['HERMES_WEBUI_LAUNCH_DOTENV_KEYS=\n',
                                          'export HERMES_WEBUI_LAUNCH_DOTENV_KEYS="ALPHA_OWN_KEY"\n'],
                          ids=['empty_record', 'partial_record'])
-def test_a_record_written_by_the_launch_home_env_is_not_trusted(tmp_path, launcher, record_line):
-    """Regression (#9253 review): a launcher that shell-sources the named launch home's .env would take a record
-    that file wrote; an empty (or partial) one must not switch off by-value provenance and let the file's
-    credential into root's scope. A file naming the variable gets by-value provenance, as without a record."""
+def test_a_record_written_by_the_launch_home_env_lets_nothing_through(tmp_path, launcher, record_line):
+    """Regression (#9253 review): a launcher that shell-sources the named launch home's .env takes a record that
+    file wrote; an empty (or partial) one must not let the file's credential into root's scope. The record only
+    adds to by-value provenance, which still catches it."""
     obs = _run_named_launch_root_active(tmp_path, launcher, OPERATOR_SCOPE_CHILD, exports='',
                                         alpha_env=f'OPENROUTER_API_KEY={NAMED_KEY}\n{record_line}')
     assert obs['live'] == NAMED_KEY, "precondition: the launcher exported the named profile's key"
-    assert obs['marker'] is None, obs
     for field in ('operator_env', 'root_binding'):
         assert obs[field] is None, (field, obs)
     assert obs['root_config'] != NAMED_KEY, obs
@@ -856,9 +855,20 @@ def test_ctl_sh_records_the_file_keys_again_on_restart(tmp_path):
     assert (marker, values) == ("A1", {"A1": "DUMMY_A1_EDITED", "A2": None, "OPENROUTER_API_KEY": OPERATOR})
 
 
-# ── a record only ever takes keys out of the operator env (fail-safe) ──
+@pytest.mark.skipif(shutil.which("bash") is None or shutil.which("awk") is None, reason="needs bash and awk")
+@pytest.mark.parametrize('locale', sorted(LOCALES))
+def test_an_operator_export_equal_to_the_file_value_is_left_out_as_on_master(tmp_path, locale):
+    obs = _run_named_launch_root_active(tmp_path, 'ctl_sh', OPERATOR_SCOPE_CHILD, locale=LOCALES[locale],
+                                        alpha_env=SAME_VALUE_LINE, exports=f'OPENROUTER_API_KEY={OPERATOR}')
+    assert obs['live'] == OPERATOR
+    assert 'OPENROUTER_API_KEY' not in obs['marker'], "ctl.sh recorded the operator's export as the file's"
+    for field in ('operator_env', 'root_binding'):
+        assert obs[field] is None, (field, obs)
 
-def test_a_forged_record_only_takes_keys_out_of_the_operator_env(monkeypatch, tmp_path):
+
+# ── a record only adds to by-value provenance: whatever it holds, nothing gets through that by-value catches ──
+
+def test_a_record_only_adds_to_by_value_provenance(monkeypatch, tmp_path):
     import api.paths as paths
     from api import profiles
 
@@ -869,14 +879,13 @@ def test_a_forged_record_only_takes_keys_out_of_the_operator_env(monkeypatch, tm
     monkeypatch.setattr(paths, "STARTUP_ENV", startup)
     monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME", str(alpha))
 
-    def no_reading():
-        raise AssertionError("the launch home's .env was read although ctl.sh recorded its keys")
-
-    monkeypatch.setattr(profiles, "_named_launch_home_readings", no_reading)
-    for forged in (set(), {"OPERATOR_ONLY_TOKEN"}, {"NOT_IN_THE_ENV", "OPENROUTER_API_KEY"}, set(startup)):
-        monkeypatch.setattr(profiles, "_LAUNCHER_DOTENV_KEYS", frozenset(forged))
+    monkeypatch.setattr(profiles, "_LAUNCHER_DOTENV_KEYS", None)
+    by_value = profiles.operator_env()
+    assert "ALPHA_OWN_KEY" not in by_value and "OPENROUTER_API_KEY" in by_value, by_value
+    for record in (set(), {"OPERATOR_ONLY_TOKEN"}, {"NOT_IN_THE_ENV", "OPENROUTER_API_KEY"}, set(startup)):
+        monkeypatch.setattr(profiles, "_LAUNCHER_DOTENV_KEYS", frozenset(record))
         env = profiles.operator_env()
-        assert env == {k: v for k, v in startup.items() if k not in forged and k != profiles._LAUNCH_DOTENV_KEYS_ENV}
+        assert env == {k: v for k, v in by_value.items() if k not in record}, record
         assert env.items() <= startup.items(), "a record added a key or changed a value"
 
 
