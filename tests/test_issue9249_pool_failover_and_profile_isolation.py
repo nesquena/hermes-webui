@@ -90,7 +90,13 @@ def _pool_stub(monkeypatch, runtime):
     stubbed runtime module, so the lookup is installed directly in
     ``sys.modules`` — the same agent-free shape the repo's other
     credential-pool tests use.
+
+    Also install the fake ``CredentialPool`` constructor: ``_pool_with_entries``
+    otherwise imports the real Agent pool on CI, which filters these fake
+    entries out and makes ``choose()`` return None. The selection contract under
+    test is WebUI's, not the installed Agent's entry validation.
     """
+    _credential_pool_class_stub(monkeypatch)
     fake_runtime_module = types.ModuleType("hermes_cli.runtime_provider")
     fake_runtime_module._try_resolve_from_custom_pool = lambda *a, **k: runtime
     fake_hermes_cli = types.ModuleType("hermes_cli")
