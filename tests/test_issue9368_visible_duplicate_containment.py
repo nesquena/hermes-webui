@@ -1,0 +1,723 @@
+"""Regression coverage for issue #9368 — newer state.db rows dropped by the
+containment fallback in ``_matching_visible_duplicate``.
+
+The WebUI copy of a claimed CLI/TUI/Desktop conversation holds the rows the
+WebUI already knows about.  When the origin client adds newer rows, the
+stream worker merges them through
+``_merge_session_messages_append_only_impl``.  The fuzzy visible-duplicate
+fallback used to absorb a newer row whenever its text *contained*, or was
+*contained in*, the text of an older same-role row of the WebUI copy.  Such a
+row is genuinely new, so it was silently dropped from the merge — and the loss
+was then persisted into ``context_messages``.
+
+These tests pin two properties:
+
+* a genuinely newer state.db row is merged even when its text contains (or is
+  contained in) an older row of the same role, and even when it repeats an
+  older row's text verbatim;
+* the fuzzy fallback still absorbs replayed / restamped rows that are already
+  present in the WebUI copy.
+"""
+from __future__ import annotations
+
+import pytest
+
+from api import models
+
+
+# ── helpers ────────────────────────────────────────────────────────────────
+
+
+def _user(text: str, timestamp: float) -> dict:
+    return {"role": "user", "content": text, "timestamp": timestamp}
+
+
+def _assistant(text: str, timestamp: float) -> dict:
+    return {"role": "assistant", "content": text, "timestamp": timestamp}
+
+
+def _tool_result(text: str, timestamp: float, *, tool_call_id: str = "call_1") -> dict:
+    return {
+        "role": "tool",
+        "tool_call_id": tool_call_id,
+        "name": "shell",
+        "content": text,
+        "timestamp": timestamp,
+    }
+
+
+def _merge(sidecar: list, state: list) -> list:
+    return models.merge_session_messages_append_only(sidecar, state)
+
+
+def _texts(messages: list) -> list[str]:
+    return [str(m.get("content") or "") for m in messages]
+
+
+# ── the reported reproduction shape ────────────────────────────────────────
+
+
+def _reported_sidecar() -> list:
+    """28 rows the WebUI copy already owns.
+
+    They carry the short/repeated texts that later trigger the bug: ``'yes'``,
+    ``'ok'``, ``'continue'``, an empty tool result and ``'Done.'``.
+    """
+    rows = [
+        _user("yes", 1000.0),
+        _assistant("ok", 1000.5),
+        _user("continue", 1001.0),
+        {
+            "role": "assistant",
+            "content": "",
+            "timestamp": 1001.5,
+            "tool_calls": [
+                {"id": "call_1", "function": {"name": "shell", "arguments": "{}"}}
+            ],
+        },
+        _tool_result("", 1002.0, tool_call_id="call_1"),
+        _assistant("Done.", 1002.5),
+    ]
+    timestamp = 1003.0
+    for idx in range(11):
+        rows.append(_user(f"question #{idx} about the release", timestamp))
+        timestamp += 1.0
+        rows.append(_assistant(f"answer #{idx} about the release", timestamp))
+        timestamp += 1.0
+    assert len(rows) == 28, len(rows)
+    return rows
+
+
+def _reported_state() -> list:
+    """55 newer origin rows, including the five the issue reports as lost."""
+    rows = []
+    timestamp = 5000.0
+    for idx in range(25):
+        rows.append(_user(f"followup #{idx} about the release", timestamp))
+        timestamp += 1.0
+        rows.append(_assistant(f"reply #{idx} about the release", timestamp))
+        timestamp += 1.0
+    rows.append(_user("yes, push it to the release branch", timestamp))
+    timestamp += 1.0
+    rows.append(_assistant("Let's check the token budget first", timestamp))
+    timestamp += 1.0
+    rows.append(_user("continue", timestamp))
+    timestamp += 1.0
+    rows.append(_tool_result("", timestamp, tool_call_id="call_2"))
+    timestamp += 1.0
+    rows.append(_assistant("Done.", timestamp))
+    assert len(rows) == 55, len(rows)
+    return rows
+
+
+def _assert_no_newer_row_is_lost(merged: list, sidecar: list, state: list) -> None:
+    """Every newer state.db row must reach the merged model history."""
+    merged_counts = {}
+    for row in merged:
+        key = (row.get("role"), str(row.get("content") or ""), row.get("tool_call_id"))
+        merged_counts[key] = merged_counts.get(key, 0) + 1
+    sidecar_counts = {}
+    for row in sidecar:
+        key = (row.get("role"), str(row.get("content") or ""), row.get("tool_call_id"))
+        sidecar_counts[key] = sidecar_counts.get(key, 0) + 1
+    lost = []
+    for row in state:
+        key = (row.get("role"), str(row.get("content") or ""), row.get("tool_call_id"))
+        have = merged_counts.get(key, 0) - sidecar_counts.get(key, 0)
+        if have < 1:
+            lost.append(key)
+    assert lost == [], f"newer state.db rows were dropped by the merge: {lost!r}"
+
+
+def test_reported_containment_case_loses_no_newer_state_rows():
+    """The issue's own shape: 28 WebUI rows + 55 newer origin rows."""
+    sidecar = _reported_sidecar()
+    state = _reported_state()
+
+    merged = _merge(sidecar, state)
+
+    _assert_no_newer_row_is_lost(merged, sidecar, state)
+
+
+def test_reported_containment_case_loses_no_newer_state_rows_in_context():
+    """The same loss must not happen on the state_db provenance merge."""
+    sidecar = _reported_sidecar()
+    state = _reported_state()
+
+    merged = models.merge_session_messages_append_only(
+        sidecar, state, incoming_provenance="state_db"
+    )
+
+    _assert_no_newer_row_is_lost(merged, sidecar, state)
+
+
+def test_reported_containment_case_with_restamped_mirror_loses_no_newer_rows():
+    """state.db also holds a restamped mirror of the 28 WebUI rows."""
+    sidecar = _reported_sidecar()
+    state = _reported_state()
+    mirrored = [dict(row, timestamp=row["timestamp"] + 3000.0) for row in sidecar]
+
+    merged = _merge(sidecar, mirrored + state)
+
+    _assert_no_newer_row_is_lost(merged, sidecar, state)
+
+
+# ── individual containment shapes ──────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("older_text", "newer_text"),
+    [
+        ("yes", "yes, push it to the release branch"),
+        ("ok", "the token budget looks fine"),
+        ("Done.", "Done. Everything is merged and released."),
+        ("continue", "continue with the deployment"),
+    ],
+)
+def test_newer_row_containing_older_text_is_merged(older_text, newer_text):
+    sidecar = [_user(older_text, 1000.0), _assistant("sure", 1000.5)]
+    state = [_user(newer_text, 5000.0)]
+
+    merged = _merge(sidecar, state)
+
+    assert newer_text in _texts(merged)
+    assert len(merged) == 3
+
+
+@pytest.mark.parametrize(
+    ("newer_text", "older_text"),
+    [
+        ("ok", "ok, everything is fine"),
+        ("Done.", "Done. Everything is merged and released."),
+    ],
+)
+def test_newer_row_contained_in_older_text_is_merged(newer_text, older_text):
+    sidecar = [_user(older_text, 1000.0), _assistant("sure", 1000.5)]
+    state = [_user(newer_text, 5000.0)]
+
+    merged = _merge(sidecar, state)
+
+    assert newer_text in _texts(merged)
+    assert len(merged) == 3
+
+
+def test_repeated_short_reply_survives_after_the_mirrored_prefix():
+    """A repeated short reply is a new turn, not a replay of the old one.
+
+    state.db holds a restamped mirror of the WebUI prefix and then the
+    genuinely-new repeated turn.  The mirror consumes the replay walk; the
+    repeated turn must still reach the model history.
+    """
+    sidecar = [
+        _user("continue", 1000.0),
+        _assistant("working on it", 1000.5),
+    ]
+    state = [
+        _user("continue", 4000.0),
+        _user("continue", 5000.0),
+    ]
+
+    merged = _merge(sidecar, state)
+
+    assert sum(1 for text in _texts(merged) if text == "continue") == 2
+
+
+def test_repeated_empty_tool_result_survives_after_the_mirrored_prefix():
+    """A repeated empty tool result is a new row, not a replay."""
+    sidecar = [
+        _assistant("", 1000.0),
+        _tool_result("", 1000.5, tool_call_id="call_1"),
+        _assistant("done", 1001.0),
+    ]
+    state = [
+        _assistant("", 4000.0),
+        _tool_result("", 4000.5, tool_call_id="call_1"),
+        _assistant("done", 4001.0),
+        # the genuinely-new row: a second, different tool call
+        _assistant("", 5000.0),
+        _tool_result("", 5000.5, tool_call_id="call_2"),
+        _assistant("done", 5001.0),
+    ]
+
+    merged = _merge(sidecar, state)
+
+    tool_rows = [m for m in merged if m.get("role") == "tool"]
+    assert len(tool_rows) == 2, tool_rows
+    assert [m.get("tool_call_id") for m in tool_rows] == ["call_1", "call_2"]
+
+
+def test_newer_row_with_token_inside_older_word_is_merged():
+    """The loose word-token comparison must not match across word boundaries."""
+    sidecar = [_assistant("ok", 1000.0), _user("next", 1000.5)]
+    state = [_assistant("Let's check the token budget", 5000.0)]
+
+    merged = _merge(sidecar, state)
+
+    assert "Let's check the token budget" in _texts(merged)
+
+
+# ── preservation: replays and restamps are still absorbed ──────────────────
+
+
+def test_restamped_replay_of_older_row_is_absorbed():
+    """A replay of a row the WebUI copy already owns is absorbed.
+
+    The replay carries the same text and the same second-level clock; that is
+    what distinguishes a replay from a genuinely newer turn.
+    """
+    sidecar = [_user("deploy the release", 1000.0), _assistant("on it", 1000.5)]
+    state = [_user("deploy the release", 1000.4)]
+
+    merged = _merge(sidecar, state)
+
+    assert len(merged) == 2
+    assert sum(1 for text in _texts(merged) if text == "deploy the release") == 1
+
+
+def test_restamped_replay_with_trailing_whitespace_is_absorbed():
+    """A replay that differs only in whitespace is absorbed."""
+    sidecar = [_assistant("Done.", 1000.0)]
+    state = [_assistant("Done. ", 1000.4)]
+
+    merged = _merge(sidecar, state)
+
+    assert len(merged) == 1
+
+
+def test_replayed_state_row_with_distinct_tool_call_is_preserved():
+    """Different tool_calls mean a different row, even with the same text.
+
+    Upstream pins this for the assistant rows (``test_merge_key_tool_calls``);
+    the tool result follows its own tool call.
+    """
+    sidecar = [
+        {"role": "assistant", "content": "", "timestamp": 1000.0,
+         "tool_calls": [{"id": "call_1", "function": {"name": "read_file", "arguments": "{}"}}]},
+    ]
+    state = [
+        {"role": "assistant", "content": "", "timestamp": 1000.0,
+         "tool_calls": [{"id": "call_2", "function": {"name": "terminal", "arguments": "{}"}}]},
+    ]
+
+    merged = _merge(sidecar, state)
+
+    assert len(merged) == 2, merged
+    tc_ids = {
+        m["tool_calls"][0]["id"] for m in merged if m.get("tool_calls")
+    }
+    assert tc_ids == {"call_1", "call_2"}
+
+
+def test_tool_result_of_a_new_tool_call_is_kept_with_its_call():
+    """A tool result whose tool call is new must reach the model history.
+
+    The issue reports that "a tool result can be dropped while its tool call
+    is kept" — the two halves of one turn must stay together.
+    """
+    sidecar = [
+        {"role": "assistant", "content": "", "timestamp": 1000.0,
+         "tool_calls": [{"id": "call_1", "function": {"name": "read_file", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call_1", "name": "read_file",
+         "content": "file contents", "timestamp": 1000.5},
+    ]
+    state = [
+        {"role": "assistant", "content": "", "timestamp": 4000.0,
+         "tool_calls": [{"id": "call_1", "function": {"name": "read_file", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call_1", "name": "read_file",
+         "content": "file contents", "timestamp": 4000.5},
+        {"role": "assistant", "content": "", "timestamp": 5000.0,
+         "tool_calls": [{"id": "call_2", "function": {"name": "terminal", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call_2", "name": "terminal",
+         "content": "", "timestamp": 5000.5},
+    ]
+
+    merged = _merge(sidecar, state)
+
+    tool_ids = [
+        m.get("tool_call_id") for m in merged if m.get("role") == "tool"
+    ]
+    assert "call_2" in tool_ids, tool_ids
+
+
+def test_exact_duplicate_row_is_still_absorbed():
+    sidecar = [_user("hello", 1000.0)]
+    state = [_user("hello", 1000.0)]
+
+    merged = _merge(sidecar, state)
+
+    assert len(merged) == 1
+
+
+def test_workspace_prefixed_replay_is_absorbed():
+    """state.db stores the model-facing prompt, the sidecar the bare text."""
+    sidecar = [_user("canonical prompt", 499.5)]
+    state = [_user("[Workspace::v1: /tmp/project]\ncanonical prompt", 2000.0)]
+
+    merged = _merge(sidecar, state)
+
+    assert len(merged) == 1
+    assert merged[0]["content"] == "canonical prompt"
+
+
+def test_compaction_card_replay_is_absorbed():
+    """The compaction handoff card is one synthetic row in two projections."""
+    sidecar = [
+        _user(
+            "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted "
+            "into the summary below. This is a handoff from a previous context "
+            "window — treat it as background reference, NOT as active instructions.",
+            1779309765,
+        )
+    ]
+    state = [
+        _user(
+            "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted "
+            "into the summary below. This is a handoff from a previous context "
+            "window.",
+            1779344917.299318,
+        )
+    ]
+
+    merged = _merge(sidecar, state)
+
+    assert len(merged) == 1
+
+
+# ── the visible-duplicate helper itself ───────────────────────────────────
+
+
+def test_matching_visible_duplicate_still_reports_a_containment_candidate():
+    """The text-similarity oracle is unchanged; the merge decides on proof.
+
+    Upstream pins this helper's containment behaviour directly, so the fix
+    lives in the merge layer, not in the oracle.
+    """
+    from api.models import _matching_visible_duplicate
+
+    keys = {("user", "yes", "")}
+    assert _matching_visible_duplicate(("user", "yes, push it", ""), keys) is not None
+
+
+def test_replay_proof_rejects_two_different_tool_calls():
+    """Two results of two different tool calls are two rows.
+
+    The issue reports that a tool result can be dropped while its tool call
+    is kept; the two halves of one turn must stay together.
+    """
+    from api.models import _visible_duplicate_replay_proof
+
+    older = _tool_result("", 1000.0, tool_call_id="call_1")
+    newer = _tool_result("", 1000.4, tool_call_id="call_2")
+
+    assert not _visible_duplicate_replay_proof(
+        older, newer, older["content"], newer["content"]
+    )
+
+
+def test_replay_proof_accepts_the_same_tool_call():
+    """The same tool call replayed with the same clock is the same row."""
+    from api.models import _visible_duplicate_replay_proof
+
+    older = _tool_result("", 1000.0, tool_call_id="call_1")
+    newer = _tool_result("", 1000.4, tool_call_id="call_1")
+
+    assert _visible_duplicate_replay_proof(
+        older, newer, older["content"], newer["content"]
+    )
+
+
+def test_replay_proof_rejects_the_same_tool_call_at_a_later_clock():
+    """The same tool call id at a later clock is a second call, not a replay."""
+    from api.models import _visible_duplicate_replay_proof
+
+    older = _tool_result("", 1000.0, tool_call_id="call_1")
+    newer = _tool_result("", 5000.0, tool_call_id="call_1")
+
+    assert not _visible_duplicate_replay_proof(
+        older, newer, older["content"], newer["content"]
+    )
+
+
+def test_replay_proof_accepts_matching_durable_row_ids():
+    """Durable row identity proves the replay even at a different clock."""
+    from api.models import _visible_duplicate_replay_proof
+
+    older = {"role": "user", "content": "canonical prompt", "timestamp": 1000.0,
+             "_state_db_row_id": 42}
+    newer = {"role": "user", "content": "canonical prompt", "timestamp": 5000.0,
+             "_state_db_row_id": 42}
+
+    assert _visible_duplicate_replay_proof(
+        older, newer, older["content"], newer["content"]
+    )
+
+
+def test_replay_proof_rejects_conflicting_durable_row_ids():
+    """Different durable row ids are different rows, whatever the texts say."""
+    from api.models import _visible_duplicate_replay_proof
+
+    older = {"role": "user", "content": "canonical prompt", "timestamp": 1000.0,
+             "_state_db_row_id": 42}
+    newer = {"role": "user", "content": "canonical prompt", "timestamp": 5000.0,
+             "_state_db_row_id": 43}
+
+    assert not _visible_duplicate_replay_proof(
+        older, newer, older["content"], newer["content"]
+    )
+
+
+def test_replay_proof_accepts_one_row_behind_the_prompt_wrapper():
+    """The model-facing prompt wrapper is a protocol projection of one row."""
+    from api.models import _visible_duplicate_replay_proof
+
+    older = _user("canonical prompt", 499.5)
+    newer = _user("[Workspace::v1: /tmp/project]\ncanonical prompt", 2000.0)
+
+    assert _visible_duplicate_replay_proof(
+        older,
+        newer,
+        older["content"],
+        newer["content"],
+    )
+
+
+def test_replay_proof_rejects_a_later_row_that_merely_starts_alike():
+    """A newer row whose text merely starts with an older row's text is new."""
+    from api.models import _visible_duplicate_replay_proof
+
+    older = _user("canonical prompt", 499.5)
+    newer = _user("canonical prompt, and one more thing", 2000.0)
+
+    assert not _visible_duplicate_replay_proof(
+        older,
+        newer,
+        older["content"],
+        newer["content"],
+    )
+
+
+def test_replay_proof_rejects_a_merely_related_newer_row():
+    from api.models import _visible_duplicate_replay_proof
+
+    older = _user("yes", 1000.0)
+    newer = _user("yes, push it to the release branch", 5000.0)
+
+    assert not _visible_duplicate_replay_proof(
+        older, newer, older["content"], newer["content"]
+    )
+
+
+def test_replay_proof_accepts_the_same_row_in_two_projections():
+    from api.models import _visible_duplicate_replay_proof
+
+    older = _user("yes", 1000.0)
+    newer = _user("yes", 1000.4)
+
+    assert _visible_duplicate_replay_proof(
+        older, newer, older["content"], newer["content"]
+    )
+
+
+# ── reviewer P1 regressions: real worker + saved context_messages path ─────
+
+
+def _persist_through_worker(sidecar, state, session_id, tmp_path, monkeypatch):
+    """Drive the real reconciliation worker and a real cold reload.
+
+    ``reconciled_state_db_messages_for_session(prefer_context=True)`` is the
+    continuation worker's own merge: it reconciles state.db rows against the
+    model-facing context and the result is what the worker saves as
+    ``context_messages``.  Reloading the session proves the newer row survives
+    the persisted context, not merely an in-memory helper result.
+    """
+    import api.models as models
+
+    state_dir = tmp_path / "state"
+    session_dir = state_dir / "sessions"
+    session_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(models, "SESSION_DIR", session_dir)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", state_dir / "session_index.json")
+    session = models.Session(
+        session_id=session_id,
+        workspace=str(tmp_path),
+        messages=list(sidecar),
+        context_messages=list(sidecar),
+        model="test-model",
+        model_provider="test-provider",
+    )
+    merged_context = models.reconciled_state_db_messages_for_session(
+        session,
+        prefer_context=True,
+        state_messages=list(state),
+    )
+    merged_display = models.reconciled_state_db_messages_for_session(
+        session,
+        state_messages=list(state),
+    )
+    session.context_messages = merged_context
+    session.messages = merged_display
+    session.save(touch_updated_at=False)
+    reloaded = models.Session.load(session_id)
+    assert reloaded is not None, "the cold reload must find the persisted session"
+    return reloaded
+
+
+def _surface_texts(reloaded, surface):
+    return [str(m.get("content") or "") for m in getattr(reloaded, surface) or []]
+
+
+def test_replay_proof_accepts_the_producer_notes_format():
+    """``<visible text> [screenshot] <notes>`` is the producer's exact shape."""
+    from api.models import _visible_duplicate_replay_proof
+
+    older = _user("describe this image", 1000.0)
+    newer = _user(
+        "describe this image [screenshot] recall note: the sample is neutral",
+        1000.0,
+    )
+
+    assert _visible_duplicate_replay_proof(
+        older, newer, older["content"], newer["content"]
+    )
+
+
+def test_replay_proof_rejects_a_token_outside_the_producer_position():
+    """A same-second message that merely mentions the token is still new.
+
+    Even inside the same integer second, ``[screenshot]`` in user prose does
+    not stand where the producer puts the placeholder, so it proves nothing
+    (#9368 reviewer P1-2).
+    """
+    from api.models import _visible_duplicate_replay_proof
+
+    older = _user("yes", 1000.0)
+    newer = _user(
+        "yes, document the literal [screenshot] token in the README", 1000.0
+    )
+
+    assert not _visible_duplicate_replay_proof(
+        older, newer, older["content"], newer["content"]
+    )
+
+
+def test_worker_keeps_a_newer_row_written_in_the_same_second(tmp_path, monkeypatch):
+    """Distinct rows within one second are distinct rows (#9368 reviewer P1-1).
+
+    The Agent store accepts millisecond-separated timestamps, so sharing the
+    integer second must not be treated as row identity.  The newer instruction
+    must reach both the model-facing context and the display transcript, and
+    the persisted context must carry it after a cold reload.
+    """
+    older = _user("yes", 1000.1)
+    newer = _user("yes, push the release", 1000.9)
+    sidecar = [older, _assistant("ok", 1000.5)]
+    state = [newer]
+
+    reloaded = _persist_through_worker(
+        sidecar, state, "i9368_same_second", tmp_path, monkeypatch
+    )
+
+    for surface in ("messages", "context_messages"):
+        texts = _surface_texts(reloaded, surface)
+        assert "yes, push the release" in texts, (surface, texts)
+        assert texts.count("yes") == 1, (surface, texts)
+
+
+def test_worker_keeps_ordinary_prose_mentioning_the_screenshot_token(
+    tmp_path, monkeypatch
+):
+    """A literal ``[screenshot]`` in user prose proves nothing (#9368 P1-2).
+
+    The token is only evidence of an image projection when removing it leaves
+    exactly the other row's plain text.  A newer ordinary message that merely
+    mentions the token is still a newer row and must be preserved.
+    """
+    newer_text = "yes, document the literal [screenshot] token in the README"
+    older = _user("yes", 1000.0)
+    newer = _user(newer_text, 5000.0)
+    sidecar = [older, _assistant("ok", 1000.5)]
+    state = [newer]
+
+    reloaded = _persist_through_worker(
+        sidecar, state, "i9368_screenshot_prose", tmp_path, monkeypatch
+    )
+
+    for surface in ("messages", "context_messages"):
+        texts = _surface_texts(reloaded, surface)
+        assert newer_text in texts, (surface, texts)
+        assert texts.count("yes") == 1, (surface, texts)
+
+
+def test_worker_keeps_the_ordinary_later_turn_positive_control(
+    tmp_path, monkeypatch
+):
+    """The ordinary later-turn control stays preserved through the worker."""
+    newer_text = "yes, push it to the release branch"
+    older = _user("yes", 1000.0)
+    newer = _user(newer_text, 5000.0)
+    sidecar = [older, _assistant("ok", 1000.5)]
+    state = [newer]
+
+    reloaded = _persist_through_worker(
+        sidecar, state, "i9368_ordinary_control", tmp_path, monkeypatch
+    )
+
+    for surface in ("messages", "context_messages"):
+        texts = _surface_texts(reloaded, surface)
+        assert newer_text in texts, (surface, texts)
+
+
+def test_worker_keeps_a_newer_row_at_a_later_second_when_older_text_is_prefixed(
+    tmp_path, monkeypatch
+):
+    """Containment plus a later second stays a new row through the worker."""
+    older = _user("canonical prompt", 499.5)
+    newer = _user("canonical prompt, and one more thing", 2000.0)
+    sidecar = [older, _assistant("ok", 500.0)]
+    state = [newer]
+
+    reloaded = _persist_through_worker(
+        sidecar, state, "i9368_prefixed_newer", tmp_path, monkeypatch
+    )
+
+    for surface in ("messages", "context_messages"):
+        texts = _surface_texts(reloaded, surface)
+        assert "canonical prompt, and one more thing" in texts, (surface, texts)
+
+
+def test_worker_still_absorbs_the_native_image_projection(tmp_path, monkeypatch):
+    """The legitimate image projection is still absorbed through the worker.
+
+    state.db stores ``<visible text> [screenshot]`` for an image-bearing turn;
+    removing the token leaves exactly the sidecar's plain text, so the pair is
+    one row and must collapse — the P1-2 fix must not regress this control.
+    """
+    visible_text = "describe this image"
+    sidecar = [_user(visible_text, 1000.0)]
+    state = [
+        {
+            "role": "user",
+            "content": f"{visible_text}\n[screenshot]",
+            "timestamp": 1000.0,
+        }
+    ]
+
+    reloaded = _persist_through_worker(
+        sidecar, state, "i9368_image_projection", tmp_path, monkeypatch
+    )
+
+    texts = _surface_texts(reloaded, "context_messages")
+    assert texts.count(visible_text) == 1, texts
+
+
+def test_worker_still_absorbs_the_restamped_replay(tmp_path, monkeypatch):
+    """A same-text replay inside one second is still one row through the worker."""
+    sidecar = [_user("deploy the release", 1000.0), _assistant("on it", 1000.5)]
+    state = [_user("deploy the release", 1000.4)]
+
+    reloaded = _persist_through_worker(
+        sidecar, state, "i9368_restamped", tmp_path, monkeypatch
+    )
+
+    texts = _surface_texts(reloaded, "context_messages")
+    assert texts.count("deploy the release") == 1, texts
