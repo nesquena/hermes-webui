@@ -35,6 +35,10 @@
 
 ### Fixed
 
+- **A `/btw` side answer stays in the chat that asked for it (#9393, #9390).** Switching to another chat while a side answer was still streaming used to paint that answer's bubble into the chat you switched to. The bubble now appears only while the asking chat is on screen. Switch back before the answer finishes and the bubble is rebuilt from the text received so far. One short window remains, while the next chat is still loading, and it is tracked in #9390. Thanks @chhxbchhxb.
+
+- **List items containing a line or paragraph separator (U+2028/U+2029) render again (#9222, #9217).** Markdown lists in chat replies and shared pages used to drop such an item. When the list started with one, the whole list disappeared, and a later one merged into the previous item. U+2028 turns up in pasted text and in some model output. The list parser now matches the rest of the line, so these items render. Output for every other input is unchanged. Thanks @chhxbchhxb.
+
 - **Gateway delegation results no longer stay parked when a session's file names another session (#9236, item 1 of #9041).** When a session's file was swapped for another session's after the poller had reserved its pending delivery rows, the poller logged a warning on every sweep, and the rows kept their reservation until it expired after 120 seconds. The readers that run after the reservation now treat this like the check before it, as "owner unknown": the reservation is released, so the rows can be delivered as soon as the file is repaired. Nothing is published to the swapped conversation. A locked session read that sees the swap now answers with the same `session_owner_unknown` reason as the first read, not a bare 404. Thanks @chhxbchhxb.
 
 - **The System health disk gauge now measures the disk that holds WebUI's state (#9178, related: #9167).** It used to measure the root filesystem (`/`). In a container that's the image filesystem, so a nearly full state volume could show close to 0%. If the state directory can't be measured, the disk metric is reported as unavailable instead of falling back to `/`. Thanks @angelusbr.
@@ -303,6 +307,8 @@
 - **The busy-time send behavior is now called "Default message mode," and new installs default to Steer.** The Settings → Preferences control formerly labeled "Busy input mode" is renamed to "Default message mode," and a fresh install now defaults to **Steer** (inject a mid-turn correction without interrupting) instead of Queue. Your existing choice is preserved — if you ever saved settings, your current mode (Queue/Interrupt/Steer) is migrated as-is and unchanged; only never-configured installs pick up the new Steer default. The saved preference still survives a reload or a brief server outage (the localStorage mirror from the previous release is intact). Thanks @rodboev. (#5162, #5145)
 
 ### Internal
+
+- **The cron delivery-options test passes on current Agents again (#9499).** Feishu/Lark, QQ Bot and Weixin left Agent core for separate plugins, so the cron delivery picker lists them only when their plugin is installed, which is correct. The test still required Feishu and failed on every Agent after that move. It now requires only local, Telegram, Discord and Slack, which every supported Agent ships and loads by default; the test that checks the endpoint against the Agent's own list is unchanged. Test-only; no app change.
 
 - **CI lint gate:** the ruff diff gate keeps the full history when it fetches `origin/master`, so it diffs against the real merge-base instead of reporting upstream findings as introduced by the PR. Thanks @happy5318.
 
