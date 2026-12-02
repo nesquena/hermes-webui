@@ -413,6 +413,84 @@ def test_watchdog_disarms_before_pending_steer_settle(tmp_path, monkeypatch):
         "false 'worker is blocked' warning for a finished turn")
 
 
+def test_settle_raise_does_not_leak_the_skill_home_patch_lock(tmp_path, monkeypatch):
+    """Round 4: a raising settle must not leak the process-wide skill lock.
+
+    ``_settle_pending_steer()`` is the FIRST teardown call in the outer
+    ``finally``. A raise there used to escape the block and skip every later
+    step — including ``_SKILL_HOME_MODULE_PATCH_LOCK.release()`` — so the
+    process-wide lock stayed held by the dying worker FOREVER.
+
+    A later worker that needs the same lock (the models-catalog rebuild
+    thread, or another turn's profile setup) then parks on it indefinitely.
+    In CI that surfaced as a 7-failure mass red in
+    ``test_profile_switch_models_disk_cache.py`` and two 60 s timeouts in
+    ``test_self_heal_worker_cancellation.py`` — while master stayed green.
+
+    The lock is only TAKEN on the legacy fallback path (no context-local home
+    override available), which is why the leak was CI-only: CI installs no
+    Hermes Agent, so the override is never installed and the lock is always
+    taken. This test forces that fallback explicitly so the leak is caught in
+    EVERY environment, not only where the Agent is missing.
+    """
+    from api import profiles
+
+    sid = "lockleak-session"
+    stream_id = "lockleak-stream-01"
+    _session, event_queue = _seed_session(tmp_path, monkeypatch, sid, stream_id)
+    _worker_patches(monkeypatch, _session)
+    monkeypatch.setenv("HERMES_WEBUI_TURN_START_TIMEOUT", "0.5")
+
+    # Force the legacy fallback: no context-local home override -> the worker
+    # acquires the process-wide lock (the CI shape).
+    monkeypatch.setattr(streaming, "_set_streaming_hermes_home_override",
+                        lambda _home: (None, None, False))
+
+    class _NeverMatchingAgents(dict):
+        def get(self, key, default=None):
+            return default if default is not None else object()
+
+    monkeypatch.setattr(streaming, "AGENT_INSTANCES", _NeverMatchingAgents())
+
+    _real_update_active_run = streaming.update_active_run
+
+    def _fail_on_finalize(stream_id_arg, **metadata):
+        if metadata.get("phase") == "finalizing":
+            raise RuntimeError("settle teardown boom")
+        return _real_update_active_run(stream_id_arg, **metadata)
+
+    monkeypatch.setattr(streaming, "update_active_run", _fail_on_finalize)
+
+    with pytest.raises(RuntimeError, match="settle teardown boom"):
+        streaming._run_agent_streaming(
+            session_id=sid,
+            msg_text="Do the task.",
+            model="gpt-4o",
+            workspace=str(tmp_path),
+            stream_id=stream_id,
+        )
+
+    # The lock must be free for the next worker. A DIFFERENT thread must be
+    # able to take it — that is exactly what the catalog rebuild thread does.
+    lock = profiles._SKILL_HOME_MODULE_PATCH_LOCK
+    acquired = {}
+
+    def _other_thread():
+        got = lock.acquire(timeout=5)
+        acquired["ok"] = got
+        if got:
+            lock.release()
+
+    probe = threading.Thread(target=_other_thread, daemon=True)
+    probe.start()
+    probe.join(10)
+
+    assert acquired.get("ok"), (
+        "the skill-home patch lock was leaked by the raising settle: a later "
+        "worker would park on it forever (this is what turned PR #9221's own "
+        "settle-raises test into a CI-only mass failure)")
+
+
 def test_finally_disarms_watchdog_before_pending_steer_settle():
     """Round 3, review note 4: ordering contract inside the outer ``finally``.
 
@@ -421,7 +499,12 @@ def test_finally_disarms_watchdog_before_pending_steer_settle():
     source level because ``_steer_settled`` is set before the only injectable
     raise, so a black-box worker cannot observe the pre-fix ordering (the
     round-2 code disarmed earlier, after the session lock).
+
+    The settle call is located by regex so the assertion is about ORDER, not
+    about the exact indentation of the call site (round 4 wrapped the settle
+    in a try/except, which moved it one level deeper).
     """
+    import re
     from pathlib import Path
 
     src = (Path(__file__).resolve().parents[1] / "api" / "streaming.py").read_text()
@@ -430,8 +513,10 @@ def test_finally_disarms_watchdog_before_pending_steer_settle():
     # The outer finally's first statements only; the metering teardown follows.
     window = src[finally_at:finally_at + 2000]
 
-    disarm_at = window.index("\n            _turn_start_watchdog_done.set()")
-    settle_at = window.index("\n        _settle_pending_steer()")
+    disarm_at = window.index("_turn_start_watchdog_done.set()")
+    settle_match = re.search(r"^\s*_settle_pending_steer\(\)\s*$", window, re.M)
+    assert settle_match is not None, "the settle call is gone from the finally"
+    settle_at = settle_match.start()
     assert disarm_at < settle_at, (
         "the turn-start watchdog must be disarmed before "
         "_settle_pending_steer(): a raise there would skip the disarm and "
