@@ -1680,6 +1680,8 @@ function _setCronHeaderButtons(mode, job) {
 }
 
 async function _loadCronDetailRuns(jobId, detailKey){
+  // #9204 follow-up: run timestamps render in the interface language.
+  const _loc = (() => { const tag = (typeof _locale === 'undefined' || !_locale) ? '' : String(_locale._speech || '').trim(); if (!tag) return undefined; try { new Intl.DateTimeFormat(tag); return tag; } catch (_) { return undefined; } })();
   try {
     const data = await api(`/api/crons/history?job_id=${encodeURIComponent(jobId)}&limit=50`);
     if (!_cronDetailMatches(jobId, detailKey)) return;
@@ -1694,7 +1696,7 @@ async function _loadCronDetailRuns(jobId, detailKey){
     const rows = data.runs.map((run, i) => {
       const ts = run.filename.replace('.md','').replace(/_/g,' ');
       const sizeStr = run.size > 1024 ? (run.size/1024).toFixed(1)+' KB' : run.size+' B';
-      const dateStr = new Date(run.modified * 1000).toLocaleString(_fmtLoc);
+      const dateStr = new Date(run.modified * 1000).toLocaleString(_loc);
       const rid = `cron-det-run-${jobId}-${i}`;
       const usageStrip = isScriptJob ? '' : _formatCronRunUsageStrip(run.usage);
       const runExpanded = _cronExpansionGet(_cronRunExpandKey(jobId, run.filename));
