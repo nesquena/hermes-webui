@@ -35,6 +35,10 @@
 
 ### Fixed
 
+- **A `/btw` side answer stays in the chat that asked for it (#9393, #9390).** Switching to another chat while a side answer was still streaming used to paint that answer's bubble into the chat you switched to. The bubble now appears only while the asking chat is on screen. Switch back before the answer finishes and the bubble is rebuilt from the text received so far. One short window remains, while the next chat is still loading, and it is tracked in #9390. Thanks @chhxbchhxb.
+
+- **List items containing a line or paragraph separator (U+2028/U+2029) render again (#9222, #9217).** Markdown lists in chat replies and shared pages used to drop such an item. When the list started with one, the whole list disappeared, and a later one merged into the previous item. U+2028 turns up in pasted text and in some model output. The list parser now matches the rest of the line, so these items render. Output for every other input is unchanged. Thanks @chhxbchhxb.
+
 - **Gateway delegation results no longer stay parked when a session's file names another session (#9236, item 1 of #9041).** When a session's file was swapped for another session's after the poller had reserved its pending delivery rows, the poller logged a warning on every sweep, and the rows kept their reservation until it expired after 120 seconds. The readers that run after the reservation now treat this like the check before it, as "owner unknown": the reservation is released, so the rows can be delivered as soon as the file is repaired. Nothing is published to the swapped conversation. A locked session read that sees the swap now answers with the same `session_owner_unknown` reason as the first read, not a bare 404. Thanks @chhxbchhxb.
 
 - **The System health disk gauge now measures the disk that holds WebUI's state (#9178, related: #9167).** It used to measure the root filesystem (`/`). In a container that's the image filesystem, so a nearly full state volume could show close to 0%. If the state directory can't be measured, the disk metric is reported as unavailable instead of falling back to `/`. Thanks @angelusbr.
@@ -45,23 +49,11 @@
 
 - **A cached Agent whose context-engine rebind keeps failing no longer repeats the same traceback every turn (#9285, #9271).** When a cached Agent adopts a new session store and the context engine's `bind_session_state` hook raises, WebUI retries the bind on the next cached turn. Before, each retry logged the full traceback again. Now each Agent logs one WARNING naming the exception type and one traceback, on its first DEBUG entry. Later failures log a DEBUG line with the exception type and message, so a different later error stays diagnosable. A lock makes sure two concurrent failing turns on the same Agent log the first failure only once. Separately, a positional-only `run_conversation` parameter no longer receives a keyword argument it can't accept. The turn itself is unchanged: a failing bind never breaks it. Thanks @webtecnica.
 
-- **A managed-startup test no longer fails when the Agent's own dependency is missing from WebUI's venv (#9384).** `tests/test_managed_profile_startup.py::test_real_managed_bootstrap_preserves_named_profile_concurrency` failed under WebUI's venv because the installed Agent now imports `psutil`, which is optional for WebUI. The test now looks at why its isolated child failed. It skips only when the Agent's own source imports a package that the Agent declares as a runtime dependency in its `pyproject.toml`, and the child exited normally with an error. A deleted or renamed Agent module, a broken WebUI import or a crash still fails it. This is a test-only change.
-
-- **The dialog-to-conversation binding browser tests no longer time out intermittently (#9383).** `tests/test_dialog_actions_bind_their_conversation_browser.py` had two sources of flakiness:
-
   - Its draft-save hold could catch the composer's debounced autosave instead of the conversation switch's own save. The test now waits until the autosave has been answered and holds only the switch's save.
 
   - Its release step removed the route right after letting the held request through. Removing the page's last route turns Playwright's request interception off, which could strand the page's next request, so the switch never finished and the test timed out. The hold helper now keeps its route and passes requests through after release. This applies to all twelve tests that use it.
 
   This is a test-only change.
-
-- **A flaky provider-probe test now passes reliably under load (#9360).** `tests/test_issue7481_probe_dedup.py` ran the bounded model-list rebuild on the real clock with real probe threads. On a busy test host, a late probe thread could run out its time slice and the endpoint was probed twice. The module now uses the fake clock and inline probes that the sibling fairness test already uses. The assertions are unchanged. This is a test-only change.
-
-- **The server now caps glibc malloc arenas at startup (#9359, part of #9052).** On Linux with glibc, a long-running threaded WebUI server could build up many per-thread malloc arenas that never shrink. The server now applies a cap of 2 arenas with `mallopt` before the Agent or any `api` module loads. It does not export `MALLOC_ARENA_MAX`, so programs the server launches keep glibc's default. A `MALLOC_ARENA_MAX` or `GLIBC_TUNABLES` set in the launch environment still takes precedence. The new `HERMES_WEBUI_MALLOC_ARENA_MAX` setting changes the cap; `0`, `off` or `false` turn it off. On musl, macOS and Windows it does nothing. In a 48-thread load test, arena heaps dropped from 52 to 1 at the same throughput. Native code that allocates from many threads at once can be slower with two arenas; raise the cap or turn it off for that workload. The new module ships in the wheel and the Nix package.
-
-- **Selected text stays visible when you edit a sent message (#8625, @solarmaster961).** The inline editor for a sent message is a textarea on the user-bubble colours. On several skins the browser's selection tint matched the bubble, so you couldn't see what you'd selected. This happened on the default light gold bubble, Slate light and Geist Contrast light, and dark mode showed only a faint band. Inside an open inline edit, the selection now inverts the bubble's colours. Dark mode uses the opaque page background for the selected text, and Geist Contrast light uses its black/white pair. The caret also uses the bubble's text colour. This is a CSS-only change scoped to the open inline editor; nothing else on the page changes.
-
-- **Pasting an image whose data never arrived no longer adds a broken attachment (#9194, @chhxbchhxb).** Some screenshot tools and clipboards advertise an image without delivering its data. Pasting one used to add an empty `screenshot-….png` chip that could be sent, and to show a false "Image pasted" message. WebUI now skips image items with no data. If nothing readable was pasted, it shows an error: "Could not read the pasted image — take the screenshot again and re-paste." The message is translated in all 15 locales. If it keeps happening, retake the screenshot, or save the image and attach the saved file with the attachment button instead.
 
 - **The gateway-sync reset test runs on newer Hermes Agent versions too (#9261, closes #9258).** Both cases of the test that checks a reset conversation stays separate from its reopened parent failed against current Agents, because their fixture used storage calls newer Agents no longer have. The fixture now writes rows with `append_message`, ends the parent session through whichever reset call the installed Agent provides, and checks that the reset took effect.
 
@@ -316,6 +308,8 @@
 
 ### Internal
 
+- **The cron delivery-options test passes on current Agents again (#9499).** Feishu/Lark, QQ Bot and Weixin left Agent core for separate plugins, so the cron delivery picker lists them only when their plugin is installed, which is correct. The test still required Feishu and failed on every Agent after that move. It now requires only local, Telegram, Discord and Slack, which every supported Agent ships and loads by default; the test that checks the endpoint against the Agent's own list is unchanged. Test-only; no app change.
+
 - **CI lint gate:** the ruff diff gate keeps the full history when it fetches `origin/master`, so it diffs against the real merge-base instead of reporting upstream findings as introduced by the PR. Thanks @happy5318.
 
 - **The local full test suite passes in the release sandbox (test-only).** Twenty-one tests failed only because of the host: no package index, the worktree's git dir hidden from git, `HOME=/tmp`, unmapped supplementary groups, no network route for Chromium, a process-wide truststore injection, and two newer-Agent shape changes. They now pass there, or skip with the missing condition named (package index, spare group, Agent org skill mirror). No product code changes, and CI still runs the packaging tests.
@@ -333,6 +327,22 @@
 - **Test suite reads static assets as UTF-8 so it runs on Windows.** 34 test files that opened `static/` assets without an explicit encoding now pass `encoding="utf-8"`, so the suite no longer fails under a non-UTF-8 default locale (Windows `cp1252`). Two method signatures over-matched by the encoding sweep were reverted. Assertions are unchanged. Thanks @mo7al876any. (#5537)
 
 - **Added regression coverage for messaging clear-watermark semantics.** New test locks the watermark behavior so a future change can't silently regress it. Thanks @rodboev. (#5589, #5572)
+
+## [v0.52.757] — 2026-12-01
+
+### Fixed
+
+- **A managed-startup test no longer fails when the Agent's own dependency is missing from WebUI's venv (#9384).** `tests/test_managed_profile_startup.py::test_real_managed_bootstrap_preserves_named_profile_concurrency` failed under WebUI's venv because the installed Agent now imports `psutil`, which is optional for WebUI. The test now looks at why its isolated child failed. It skips only when the Agent's own source imports a package that the Agent declares as a runtime dependency in its `pyproject.toml`, and the child exited normally with an error. A deleted or renamed Agent module, a broken WebUI import or a crash still fails it. This is a test-only change.
+
+- **The dialog-to-conversation binding browser tests no longer time out intermittently (#9383).** `tests/test_dialog_actions_bind_their_conversation_browser.py` had two sources of flakiness:
+
+- **A flaky provider-probe test now passes reliably under load (#9360).** `tests/test_issue7481_probe_dedup.py` ran the bounded model-list rebuild on the real clock with real probe threads. On a busy test host, a late probe thread could run out its time slice and the endpoint was probed twice. The module now uses the fake clock and inline probes that the sibling fairness test already uses. The assertions are unchanged. This is a test-only change.
+
+- **The server now caps glibc malloc arenas at startup (#9359, part of #9052).** On Linux with glibc, a long-running threaded WebUI server could build up many per-thread malloc arenas that never shrink. The server now applies a cap of 2 arenas with `mallopt` before the Agent or any `api` module loads. It does not export `MALLOC_ARENA_MAX`, so programs the server launches keep glibc's default. A `MALLOC_ARENA_MAX` or `GLIBC_TUNABLES` set in the launch environment still takes precedence. The new `HERMES_WEBUI_MALLOC_ARENA_MAX` setting changes the cap; `0`, `off` or `false` turn it off. On musl, macOS and Windows it does nothing. In a 48-thread load test, arena heaps dropped from 52 to 1 at the same throughput. Native code that allocates from many threads at once can be slower with two arenas; raise the cap or turn it off for that workload. The new module ships in the wheel and the Nix package.
+
+- **Selected text stays visible when you edit a sent message (#8625, @solarmaster961).** The inline editor for a sent message is a textarea on the user-bubble colours. On several skins the browser's selection tint matched the bubble, so you couldn't see what you'd selected. This happened on the default light gold bubble, Slate light and Geist Contrast light, and dark mode showed only a faint band. Inside an open inline edit, the selection now inverts the bubble's colours. Dark mode uses the opaque page background for the selected text, and Geist Contrast light uses its black/white pair. The caret also uses the bubble's text colour. This is a CSS-only change scoped to the open inline editor; nothing else on the page changes.
+
+- **Pasting an image whose data never arrived no longer adds a broken attachment (#9194, @chhxbchhxb).** Some screenshot tools and clipboards advertise an image without delivering its data. Pasting one used to add an empty `screenshot-….png` chip that could be sent, and to show a false "Image pasted" message. WebUI now skips image items with no data. If nothing readable was pasted, it shows an error: "Could not read the pasted image — take the screenshot again and re-paste." The message is translated in all 15 locales. If it keeps happening, retake the screenshot, or save the image and attach the saved file with the attachment button instead.
 
 ## [v0.52.753] — 2026-11-29
 
