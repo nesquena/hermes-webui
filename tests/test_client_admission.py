@@ -143,3 +143,37 @@ def test_mounted_access_log_omits_query_without_changing_route_arguments():
     assert client_admission.serve_client_request(handler, urlparse(handler.path), serve)
     assert json.loads(logged[0].split(" ", 1)[1])["path"] == "/client/api/fixture"
     assert not hasattr(handler, "_client_log_path")
+
+
+def test_direct_methods_log_the_mount_without_query_on_the_wire():
+    import http.client
+    import threading
+    from http.server import ThreadingHTTPServer
+    from server import Handler
+
+    records = []
+    class RecordingHandler(Handler):
+        def _safe_webui_print(self, message):
+            records.append(json.loads(message.split(" ", 1)[1]))
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), RecordingHandler) as server:
+        server.client_admission = Mock(side_effect=AssertionError("direct method entered admission"))
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            for method, expected in (("OPTIONS", 200), ("HEAD", 501)):
+                connection = http.client.HTTPConnection(*server.server_address, timeout=3)
+                try:
+                    connection.request(method, "/client/api/fixture?view=one")
+                    response = connection.getresponse()
+                    assert response.status == expected
+                    response.read()
+                finally:
+                    connection.close()
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+            assert not thread.is_alive()
+    assert [(record["method"], record["path"]) for record in records] == [
+        ("OPTIONS", "/client/api/fixture"), ("HEAD", "/client/api/fixture")]
+    server.client_admission.assert_not_called()

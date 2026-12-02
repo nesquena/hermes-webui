@@ -1,7 +1,27 @@
 """Programmatic, request-scoped admission for the /client mount of an embedded WebUI."""
 import re
+from urllib.parse import urlparse
 
 from api.helpers import j
+
+
+def _client_path(path):
+    return path == "/client" or path.startswith("/client/")
+
+
+def access_log_path(handler):
+    """Strip query fields at recording time, including for methods without an admission handler."""
+    mounted = getattr(handler, "_client_log_path", None)
+    if mounted is not None:
+        return mounted
+    target = getattr(handler, "path", None) or "-"
+    if getattr(getattr(handler, "server", None), "client_admission", None) is None:
+        return target
+    try:
+        path = urlparse(target).path
+    except ValueError:
+        return target.partition("?")[0]
+    return path if _client_path(path) else target
 
 
 def has_client_grant(handler):
@@ -28,7 +48,7 @@ def _request_error(handler, parsed):
 
 def serve_client_request(handler, parsed, route_func):
     admit = getattr(getattr(handler, "server", None), "client_admission", None)
-    if admit is None or not (parsed.path == "/client" or parsed.path.startswith("/client/")):
+    if admit is None or not _client_path(parsed.path):
         return False
 
     # Core errors and access logs for this mount do not need query parameters.

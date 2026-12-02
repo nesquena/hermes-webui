@@ -114,7 +114,7 @@ logger = logging.getLogger(__name__)
 from api.request_logging import emit_request_log
 from api.routes import request_log_forwarded_fields  # #7863
 from api.auth import check_auth_or_close, reset_trusted_auth_request_state
-from api.client_admission import serve_client_request
+from api.client_admission import access_log_path, serve_client_request
 from api.config import HOST, PORT, STATE_DIR, SESSION_DIR, DEFAULT_WORKSPACE
 from api.helpers import (
     j,
@@ -374,7 +374,7 @@ class Handler(BaseHTTPRequestHandler):
             'ts': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
             'remote': remote,
             'method': getattr(self, 'command', None) or '-',
-            'path': getattr(self, '_client_log_path', None) or getattr(self, 'path', None) or '-',
+            'path': access_log_path(self),
             'status': int(code) if str(code).isdigit() else code,
             'ms': duration_ms,
         }
