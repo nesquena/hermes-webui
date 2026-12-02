@@ -308,7 +308,7 @@
 
 ### Internal
 
-- **The cron delivery-options test passes on current Agents again (#9499).** Feishu/Lark, QQ Bot and Weixin left Agent core for separate plugins, so the cron delivery picker lists them only when their plugin is installed, which is correct. The test still required Feishu and failed on every Agent after that move. It now requires only local, Telegram, Discord and Slack, which are core in every supported Agent; the test that checks the endpoint against the Agent's own list is unchanged. Test-only; no app change.
+- **The cron delivery-options test passes on current Agents again (#9499).** Feishu/Lark, QQ Bot and Weixin left Agent core for separate plugins, so the cron delivery picker lists them only when their plugin is installed, which is correct. The test still required Feishu and failed on every Agent after that move. It now requires only local, Telegram, Discord and Slack, which every supported Agent ships and loads by default; the test that checks the endpoint against the Agent's own list is unchanged. Test-only; no app change.
 
 - **CI lint gate:** the ruff diff gate keeps the full history when it fetches `origin/master`, so it diffs against the real merge-base instead of reporting upstream findings as introduced by the PR. Thanks @happy5318.
 
