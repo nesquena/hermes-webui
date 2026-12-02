@@ -389,3 +389,120 @@ def test_trusted_logout_url_is_still_returned(monkeypatch):
     cleared = _set_cookie(logout, "hermes_session")
     assert cleared and "Max-Age=0" in cleared
     assert auth.verify_session(cookie) is False
+
+
+# ── the login page's own status fetch must not undo Sign Out ───────────────
+
+
+def _get_status(monkeypatch, headers):
+    # login.js fetches api/auth/status (credentials included) whenever it
+    # renders the passkey button, i.e. on every password or passkey install.
+    monkeypatch.setattr(auth, "get_password_hash", lambda: "configured")
+    monkeypatch.setattr(auth, "_passkey_feature_flag_enabled", lambda: False)
+    handler = _Handler(headers=headers)
+    handler.path = "/api/auth/status"
+    routes.handle_get(handler, SimpleNamespace(path="/api/auth/status", query=""))
+    assert handler.status == 200
+    return handler, json.loads(handler.body_text())
+
+
+def test_hybrid_sign_out_then_status_fetch_does_not_mint_a_session(monkeypatch):
+    """Password plus trusted header: after Sign Out the login page fetches
+    api/auth/status with the proxy header still present. That fetch must not
+    reconcile the header into a new session."""
+    _trusted(monkeypatch)
+    _password(monkeypatch)
+    cookie = auth.create_session(auth_type="trusted", username="alice")
+    marker = _marker_pair(_logout({"Cookie": f"hermes_session={cookie}", "Remote-User": "alice"}))
+
+    calls = []
+    real_ensure = auth.ensure_trusted_auth_session
+    monkeypatch.setattr(
+        auth,
+        "ensure_trusted_auth_session",
+        lambda h: calls.append(h) or real_ensure(h),
+    )
+    sessions_before = dict(auth._sessions)
+
+    handler, payload = _get_status(monkeypatch, {"Cookie": marker, "Remote-User": "alice"})
+    assert payload["logged_in"] is False
+    assert "user" not in payload
+    assert _set_cookie(handler, "hermes_session") is None
+    assert calls == []
+    assert auth._sessions == sessions_before
+
+    # Control: without the marker the same fetch IS reconciled into a session.
+    control, control_payload = _get_status(monkeypatch, {"Remote-User": "alice"})
+    assert control_payload["logged_in"] is True
+    assert _set_cookie(control, "hermes_session")
+    assert len(calls) == 1
+
+
+def test_status_with_marker_still_reports_an_existing_password_session(monkeypatch):
+    _password(monkeypatch)
+    marker = f"hermes_session_signed_out={_marker_value(int(time.time()))}"
+    cookie = auth.create_session()
+    headers = {"Cookie": f"{marker}; hermes_session={cookie}"}
+
+    handler, payload = _get_status(monkeypatch, headers)
+    assert payload["logged_in"] is True
+    assert _set_cookie(handler, "hermes_session") is None
+
+    # /login itself keeps showing the form while the marker is valid.
+    login = _Handler(headers=headers)
+    _get_login(login)
+    _assert_form(login)
+
+
+def test_status_with_marker_ignores_a_trusted_session_without_touching_it(monkeypatch):
+    _trusted(monkeypatch)
+    _password(monkeypatch)
+    marker = f"hermes_session_signed_out={_marker_value(int(time.time()))}"
+    cookie = auth.create_session(auth_type="trusted", username="alice")
+    sessions_before = dict(auth._sessions)
+
+    handler, payload = _get_status(
+        monkeypatch, {"Cookie": f"{marker}; hermes_session={cookie}", "Remote-User": "bob"}
+    )
+    assert payload["logged_in"] is False
+    assert _set_cookie(handler, "hermes_session") is None
+    assert auth._sessions == sessions_before
+    assert auth.verify_session(cookie) is True
+
+
+# ── signing in ends the signed-out window ──────────────────────────────────
+
+
+def _post_login(monkeypatch, headers):
+    monkeypatch.setattr(routes, "read_body", lambda _handler: {"password": "pw"})
+    monkeypatch.setattr(auth, "verify_password", lambda password: password == "pw")
+    handler = _Handler(headers=headers)
+    handler.command = "POST"
+    handler.path = "/api/auth/login"
+    assert routes.handle_post(handler, SimpleNamespace(path="/api/auth/login", query="")) is True
+    assert handler.status == 200
+    return handler
+
+
+def test_password_sign_in_clears_the_marker(monkeypatch):
+    _password(monkeypatch)
+    marker = _marker_pair(_logout({"Cookie": f"hermes_session={auth.create_session()}"}))
+
+    login = _post_login(monkeypatch, {"Cookie": marker})
+    session_header = _set_cookie(login, "hermes_session")
+    cleared = _set_cookie(login, "hermes_session_signed_out")
+    assert session_header and "Max-Age=0" not in session_header
+    assert cleared and "Max-Age=0" in cleared and "Path=/" in cleared
+
+    # The browser now holds the new session and no marker: /login redirects.
+    new_cookie = session_header.split(";", 1)[0]
+    after = _Handler(headers={"Cookie": new_cookie})
+    _get_login(after)
+    _assert_redirect_to_mount_root(after)
+
+
+def test_sign_in_without_a_marker_sends_no_marker_cookie(monkeypatch):
+    _password(monkeypatch)
+    login = _post_login(monkeypatch, {})
+    assert _set_cookie(login, "hermes_session")
+    assert _set_cookie(login, "hermes_session_signed_out") is None
