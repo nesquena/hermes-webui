@@ -4190,6 +4190,7 @@ from api.helpers import (
     read_body,
     MAX_BODY_BYTES,
     _security_headers,
+    flush_pending_auth_cookies,
     _sanitize_error,
     redact_session_data,
     public_session_projection,
@@ -18426,6 +18427,31 @@ def handle_get(handler, parsed) -> bool:
         )
 
     if parsed.path == "/login":
+        from api.auth import ensure_trusted_auth_session, has_signed_out_marker, is_auth_enabled
+
+        # Already signed in (session cookie or trusted proxy header): send the
+        # client to the app instead of a form it cannot use, e.g. an installed
+        # web app relaunched at its last URL, /login. `/login` is public, so
+        # check_auth() never reconciled the identity; do it here. Right after an
+        # explicit Sign Out, skip both the reconciliation and the redirect so a
+        # still-present proxy header cannot sign the user straight back in.
+        # The target is always `./`, the mount root from `<mount>/login`.
+        # `next` is deliberately not echoed: a server-generated `next` is
+        # prefix-stripped behind a subpath proxy, and only login.js knows the
+        # mount to remap it, so echoing it here could leave the mount.
+        if (
+            is_auth_enabled()
+            and not has_signed_out_marker(handler)
+            and ensure_trusted_auth_session(handler)
+        ):
+            handler.send_response(302)
+            handler.send_header("Location", "./")
+            handler.send_header("Cache-Control", "no-store")
+            handler.send_header("Content-Length", "0")
+            _security_headers(handler)
+            flush_pending_auth_cookies(handler)
+            handler.end_headers()
+            return True
         _settings = load_settings()
         _bn = _html.escape(_settings.get("bot_name") or "Hermes")
         # `settings.language` is None until the user explicitly picks a locale
@@ -24219,7 +24245,7 @@ def handle_post(handler, parsed) -> bool:
         return j(handler, {"credentials": registered_credentials()})
 
     if parsed.path == "/api/auth/logout":
-        from api.auth import clear_auth_cookie, ensure_trusted_auth_session, get_trusted_auth_logout_url, invalidate_session, parse_cookie
+        from api.auth import clear_auth_cookie, ensure_trusted_auth_session, get_trusted_auth_logout_url, invalidate_session, parse_cookie, set_signed_out_marker
         from api.helpers import clear_profile_cookie
 
         session_info = ensure_trusted_auth_session(handler)
@@ -24239,6 +24265,7 @@ def handle_post(handler, parsed) -> bool:
         _security_headers(handler)
         clear_auth_cookie(handler)
         clear_profile_cookie(handler)
+        set_signed_out_marker(handler)
         handler.end_headers()
         handler.wfile.write(body)
         return True
