@@ -295,6 +295,7 @@ services:
       - hermes-agent-src:/opt/hermes
     environment:
       - HERMES_HOME=/home/hermes/.hermes
+      - HERMES_WRITE_SAFE_ROOT=/home/hermes/.hermes
       - HERMES_UID=${UID:-1000}
       - HERMES_GID=${GID:-1000}
       - HERMES_DASHBOARD_HOST=0.0.0.0
@@ -556,8 +557,8 @@ Exit code 0 means every case passed. CI runs it in `docker-smoke.yml`.
 **Symptom**: In the two- or three-container setup, the agent runs fine but
 background writers that touch the shared home fail silently. The clearest
 case is auto-TTS: no audio appears and no error is surfaced, because the
-underlying write is refused. Other agent-side writes into `hermes-home`
-(scratch files, session artifacts) fail the same way.
+underlying write is refused. The agent's file tools (`write_file`, `patch`)
+are refused the same way for any path in `hermes-home`.
 
 **Cause**: The agent image ships with **both** of these set to `/opt/data`:
 
@@ -566,16 +567,18 @@ HERMES_HOME=/opt/data
 HERMES_WRITE_SAFE_ROOT=/opt/data
 ```
 
-`HERMES_WRITE_SAFE_ROOT` is the agent's file-write guard: `write_file` and
-`patch` may only write under one of those directory prefixes
-(`agent/file_safety.py` → `get_safe_write_roots()`). The multi-container
+`HERMES_WRITE_SAFE_ROOT` is the safe-root part of the agent's file-write
+guard: the file tools (`write_file`, `patch`), TTS audio output and the other
+writers that use this guard may only write under one of its directory prefixes
+(`agent/file_safety.py` → `get_safe_write_roots()`). It doesn't cover shell
+commands or the Agent's internal state files. The multi-container
 compose files move the agent home onto the shared `hermes-home` volume at
 `/home/hermes/.hermes` and override `HERMES_HOME` accordingly — but they left
 `HERMES_WRITE_SAFE_ROOT` at the image default of `/opt/data`.
 
 So the home the agent actually uses (`/home/hermes/.hermes`) sits **outside**
-the configured safe root (`/opt/data`), and every self-write into the home is
-denied with:
+the configured safe root (`/opt/data`), and every guarded write into the home
+is denied with:
 
 ```
 Write denied: '/home/hermes/.hermes/...' is outside HERMES_WRITE_SAFE_ROOT (/opt/data)
@@ -598,17 +601,25 @@ environment:
    old path.
 2. **Keep the values identical.** `HERMES_WRITE_SAFE_ROOT` must equal
    `HERMES_HOME` (it may also list additional prefixes, separated by `:`).
-3. **Do not widen it to `/`.** `HERMES_WRITE_SAFE_ROOT=/` disables the guard
-   and is not a fix.
-4. **Do not unset it.** Removing the variable lets the image default
-   (`/opt/data`) apply again, which is the original bug.
-5. The guard stays enabled either way — this only moves it to the directory
-   the agent actually writes to.
+3. **Do not set it to `/`.** That doesn't widen the guard:
+   `HERMES_WRITE_SAFE_ROOT=/` makes the agent refuse every file-tool and TTS
+   write, including into its own home.
+4. **Do not remove or empty it.** Leaving the line out of the compose file
+   lets the image default (`/opt/data`) apply again, which is the original
+   bug. Setting it to an empty value (`HERMES_WRITE_SAFE_ROOT=`) turns the
+   safe-root check off entirely.
+5. Pairing keeps the safe-root check on and only moves it to the directory
+   the agent actually writes to. The guard's separate list of protected
+   credential files (such as `.env`) still applies. It doesn't protect every
+   settings file in the home: `config.yaml` and `auth.json` stay writable by
+   the file tools, as in the single-container setup.
 
 If you moved the home to a different path, update both variables to that
-path and recreate the containers (`docker compose up -d --force-recreate`).
-Verify the rendered values with `docker compose config` and inside the
-container with `docker exec hermes-agent env | grep HERMES_`.
+path and recreate the containers with the compose file you use, for example
+`docker compose -f docker-compose.two-container.yml up -d --force-recreate`
+(or `-f docker-compose.three-container.yml`). Verify the rendered values with
+`docker compose -f <file> config` and inside the container with
+`docker exec hermes-agent env | grep HERMES_`.
 
 ## Multi-container architecture
 
