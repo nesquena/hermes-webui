@@ -308,6 +308,8 @@
 
 ### Internal
 
+- **The cron delivery-options test passes on current Agents again (#9499).** Feishu/Lark, QQ Bot and Weixin left Agent core for separate plugins, so the cron delivery picker lists them only when their plugin is installed, which is correct. The test still required Feishu and failed on every Agent after that move. It now requires only local, Telegram, Discord and Slack, which are core in every supported Agent; the test that checks the endpoint against the Agent's own list is unchanged. Test-only; no app change.
+
 - **CI lint gate:** the ruff diff gate keeps the full history when it fetches `origin/master`, so it diffs against the real merge-base instead of reporting upstream findings as introduced by the PR. Thanks @happy5318.
 
 - **The local full test suite passes in the release sandbox (test-only).** Twenty-one tests failed only because of the host: no package index, the worktree's git dir hidden from git, `HOME=/tmp`, unmapped supplementary groups, no network route for Chromium, a process-wide truststore injection, and two newer-Agent shape changes. They now pass there, or skip with the missing condition named (package index, spare group, Agent org skill mirror). No product code changes, and CI still runs the packaging tests.
