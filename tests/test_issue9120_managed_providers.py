@@ -198,6 +198,58 @@ def test_managed_file_only_edit(installation, monkeypatch, tmp_path):
     assert chat(monkeypatch, tmp_path) == (400, "custom_provider_unroutable", [])
 
 
+def test_providers_less_managed_file_keeps_outer_config_fingerprint(
+    installation, monkeypatch, tmp_path
+):
+    """A managed file without providers must not fingerprint the profile file.
+
+    With a named profile active and ``HERMES_CONFIG_PATH`` pointing outside the
+    profile, the catalog keeps reading that outer file while
+    ``managed_provider_read_scope()`` is a no-op. The cache identity has to
+    follow the file the catalog reads, or editing the outer file leaves
+    ``/api/models`` serving the old provider list.
+    """
+    outer = tmp_path / "outside-profile.yaml"
+    write_yaml(
+        outer,
+        {
+            **SELECTION,
+            "providers": {
+                "example-relay": {
+                    **PROVIDER,
+                    "models": ["outer-one"],
+                }
+            },
+        },
+    )
+    named = installation.home / "profiles" / "named"
+    named.mkdir(parents=True)
+    write_yaml(named / "config.yaml", SELECTION)
+    monkeypatch.setenv("HERMES_CONFIG_PATH", str(outer))
+    write_yaml(installation.managed, {"mcp_servers": {"admin-only": {}}})
+    config.reload_config()
+    config.invalidate_models_cache()
+    profiles.set_request_profile("named")
+    try:
+        assert "outer-one" in catalog().get(PID, [])
+        write_yaml(
+            outer,
+            {
+                **SELECTION,
+                "providers": {
+                    "example-relay": {
+                        **PROVIDER,
+                        "models": ["outer-two"],
+                    }
+                },
+            },
+        )
+        # No config reload or explicit cache invalidation between requests.
+        assert "outer-two" in catalog().get(PID, [])
+    finally:
+        profiles.clear_request_profile()
+
+
 @pytest.mark.parametrize(
     "credential",
     [{"key_env": "FIXTURE_RELAY_KEY"}, {"api_key": "${FIXTURE_RELAY_KEY}"}],

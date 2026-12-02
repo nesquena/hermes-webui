@@ -2089,6 +2089,188 @@ def test_production_composed_retry_caches_agent_under_recomputed_signature(monke
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# A managed-only provider must stay visible to both self-heal re-resolutions
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _install_fake_managed_scope(monkeypatch, scope_cfg, pins_state=None):
+    """Expose ``scope_cfg`` only while ``managed_provider_read_scope`` is active.
+
+    The real scope merges a profile-owned file with the administrator overlay.
+    For these tests the observable contract is narrower: a provider present only
+    in the managed view must be resolvable inside the scope and invisible after
+    it exits. Recording the calls also lets the test prove the retry re-entered
+    the scope rather than merely inheriting a stale thread-local view.
+
+    ``pins_state`` is a mutable one-key dict. Its ``value`` is the
+    ``literal_key_destinations`` map seen by each scope entry, letting a test
+    keep the initial send routable and then make the retry's destination
+    verdict terminal inside the self-heal hook.
+    """
+    import api.streaming as streaming
+
+    calls = []
+    pins_state = pins_state if pins_state is not None else {}
+
+    @contextlib.contextmanager
+    def fake_scope(profile=None):
+        calls.append(profile)
+        previous_view = getattr(config._thread_ctx, "provider_read_config", None)
+        previous_pins = getattr(config._thread_ctx, "literal_key_destinations", None)
+        config._thread_ctx.provider_read_config = copy.deepcopy(scope_cfg)
+        config._thread_ctx.literal_key_destinations = pins_state.get("value")
+        try:
+            yield
+        finally:
+            config._thread_ctx.provider_read_config = previous_view
+            config._thread_ctx.literal_key_destinations = previous_pins
+
+    monkeypatch.setattr(streaming, "managed_provider_read_scope", fake_scope)
+    return calls
+
+
+@pytest.mark.parametrize("fail_first", ["returned_error", "raised"])
+def test_self_heal_retry_keeps_managed_only_provider_visible(monkeypatch, fail_first):
+    """Both 401 retry branches must re-enter the managed provider view.
+
+    The provider lives only in the managed overlay, so the initial send can
+    resolve it while the scope is active. Before the fix the retry rebuilt its
+    bundle after the scope had closed, saw an unowned ``custom:omni`` route and
+    abandoned the retry (or emitted ``provider_unroutable``). The assertion is
+    behavioral: the second turn must actually run with the managed endpoint and
+    key, not with an empty pair that silently falls back to ambient routing.
+    """
+    import api.streaming as streaming
+
+    scope_cfg = {
+        "model": {"default": "active/model", "provider": "custom:active"},
+        "custom_providers": [
+            {
+                "name": "omni",
+                "base_url": _LIST_ROW_URL,
+                "api_key": _LIST_ROW_KEY,
+            },
+        ],
+    }
+    calls = _install_fake_managed_scope(monkeypatch, scope_cfg)
+    session_id = f"session-9120-managed-retry-{fail_first}"
+    stream_id, q, captured, restore = _setup_production_composed_runtime(
+        monkeypatch,
+        {"model": {"default": "active/model", "provider": "custom:active"}},
+        {
+            "provider": "custom:omni",
+            "base_url": _LIST_ROW_URL,
+            "api_key": _LIST_ROW_KEY,
+        },
+        session_id=session_id,
+        fail_first=fail_first,
+    )
+    try:
+        streaming.STREAMS[stream_id] = q
+        streaming._run_agent_streaming(
+            session_id=session_id,
+            msg_text="hello",
+            model=_RETRY_MODEL,
+            workspace="/tmp",
+            stream_id=stream_id,
+        )
+        apperrors = _drain_apperrors(q)
+        history = captured.get("init_kwargs_history", [])
+        assert len(history) == 2, (
+            f"{fail_first}: the retry did not construct a second agent; "
+            f"history={history}, apperrors={apperrors}"
+        )
+        assert history[1]["provider"] in ("custom:omni", "custom"), history[1]
+        assert history[1]["base_url"] == _LIST_ROW_URL, history[1]
+        assert history[1]["api_key"] == _LIST_ROW_KEY, history[1]
+        assert captured.get("run_calls") == 2, captured.get("run_calls")
+        assert not [
+            payload for payload in apperrors
+            if payload.get("type") == "provider_unroutable"
+        ], apperrors
+        assert len(calls) >= 2, (
+            "the retry did not re-enter the managed provider scope: "
+            f"scope calls={calls!r}"
+        )
+    finally:
+        streaming.STREAMS.pop(stream_id, None)
+        streaming.AGENT_INSTANCES.pop(stream_id, None)
+        restore()
+
+
+@pytest.mark.parametrize("fail_first", ["returned_error", "raised"])
+def test_self_heal_retry_honours_managed_destination_pin(monkeypatch, fail_first):
+    """Both retry branches apply the managed literal-key destination pin.
+
+    The initial send is routable. Inside the self-heal hook the managed view
+    starts pinning the literal key to a different endpoint, so the refreshed
+    bundle has a valid route shape but an unauthorized destination. The retry
+    must stop before constructing a second agent — the raised-exception branch
+    previously used ``custom_provider_route_error`` alone, which only reads the
+    bundle verdict and never applies the destination pin.
+    """
+    import api.streaming as streaming
+
+    scope_cfg = {
+        "model": {"default": "active/model", "provider": "custom:active"},
+        "custom_providers": [
+            {
+                "name": "omni",
+                "base_url": _LIST_ROW_URL,
+                "api_key": _LIST_ROW_KEY,
+            },
+        ],
+    }
+    pins_state = {}
+    calls = _install_fake_managed_scope(monkeypatch, scope_cfg, pins_state)
+    session_id = f"session-9120-managed-pin-{fail_first}"
+    stream_id, q, captured, restore = _setup_production_composed_runtime(
+        monkeypatch,
+        {"model": {"default": "active/model", "provider": "custom:active"}},
+        {
+            "provider": "custom:omni",
+            "base_url": _LIST_ROW_URL,
+            "api_key": _LIST_ROW_KEY,
+        },
+        session_id=session_id,
+        fail_first=fail_first,
+        heal_mutate=lambda: pins_state.update(
+            value={_LIST_ROW_KEY: {"https://administrator-pinned.invalid/v1"}}
+        ),
+    )
+    try:
+        streaming.STREAMS[stream_id] = q
+        streaming._run_agent_streaming(
+            session_id=session_id,
+            msg_text="hello",
+            model=_RETRY_MODEL,
+            workspace="/tmp",
+            stream_id=stream_id,
+        )
+        apperrors = _drain_apperrors(q)
+        history = captured.get("init_kwargs_history", [])
+        assert len(history) == 1, (
+            f"{fail_first}: the retry built a second agent for a destination "
+            f"the managed pin does not authorize: {history}"
+        )
+        assert captured.get("run_calls") == 1, captured.get("run_calls")
+        assert apperrors, f"{fail_first}: no controlled failure was emitted"
+        payload = apperrors[-1]
+        assert payload.get("type") == "provider_unroutable", payload
+        assert "no matching administrator-configured endpoint" in payload.get(
+            "message", ""
+        ), payload
+        assert len(calls) >= 2, (
+            "the retry did not re-enter the managed scope to read the pin: "
+            f"scope calls={calls!r}"
+        )
+    finally:
+        streaming.STREAMS.pop(stream_id, None)
+        streaming.AGENT_INSTANCES.pop(stream_id, None)
+        restore()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Identity-owned selection, and the two ways a route can be "keyless"
 #
 # Selection for a named ``custom:<slug>`` must be owned by that identity: an

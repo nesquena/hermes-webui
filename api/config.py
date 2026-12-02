@@ -9783,8 +9783,16 @@ def _models_cache_source_fingerprint() -> dict:
         if directory is not None:
             path = directory / "config.yaml"
             stat = path.stat()
-            profile_path = isolated_profile_config_path(home) or home / "config.yaml"
-            sources["config_yaml"] = _models_cache_file_fingerprint(profile_path)
+            # The catalog reads the profile file only when the managed overlay
+            # actually contributes providers; a providers-less managed file is
+            # a no-op for `managed_provider_read_scope()`, so the catalog keeps
+            # reading the ambient/HERMES_CONFIG_PATH file in that case. Keep the
+            # cache identity on the same condition, or an edit to the file the
+            # catalog actually read would leave `/api/models` serving stale data.
+            managed_providers = _managed_scope_mapping().get("providers")
+            if isinstance(managed_providers, dict) and managed_providers:
+                profile_path = isolated_profile_config_path(home) or home / "config.yaml"
+                sources["config_yaml"] = _models_cache_file_fingerprint(profile_path)
             # No values: catches in-place edits, chmod and atomic replacement.
             sources["managed_config"] = [
                 str(path), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino,
