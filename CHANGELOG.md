@@ -27,6 +27,13 @@
 
 ### Security
 
+- **A named launch profile's `.env` values are no longer mistaken for shared operator settings (#9253, follow-up to #9212).**
+  - **Background:** when `ctl.sh` starts WebUI with a named profile as its home, it loads that profile's `.env` into the launch environment. WebUI then has to tell those values apart from settings the operator exported, which every profile shares. Until now it re-read the file and compared values.
+  - **The problem:** WebUI and the launcher shell read some lines differently (an undecodable byte, quoting, whitespace), so a profile value could pass for an operator setting. It could also go the other way, dropping a real operator setting as the profile's own.
+  - **The fix:** `ctl.sh` now records the names, never the values, of the keys it set from that file. It leaves out operator exports it restored, and rewrites the record on every start and restart. WebUI treats a recorded key as the profile's whatever its value, and removes the record from its environment at startup so no process it starts inherits it.
+  - **Value comparison still runs for every key,** so the record can only add exclusions. WebUI ignores the record when there is no launch home, when the profile's `.env` itself names the record variable, or when that file can't be read.
+  - **`ctl.sh` bookkeeping:** the loader's own variables are renamed so a `.env` key can no longer collide with them, and a repo `.env` that is a link to the launch home's file isn't loaded twice.
+
 - **A malformed passkey response is refused with 400/401, never a server error.** Registering or signing in with a
   crafted passkey response, for example one whose declared credential ID is longer than the real one, could make the
   CBOR reader raise an unexpected error and answer `500 Internal server error`. Every malformed registration or login
