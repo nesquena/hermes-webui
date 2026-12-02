@@ -37,6 +37,8 @@ not.
 from __future__ import annotations
 
 import re
+
+import pytest
 from pathlib import Path
 
 
@@ -58,18 +60,21 @@ def test_ctl_sh_sets_strict_mode() -> None:
     )
 
 
-def test_preserved_array_is_length_guarded_before_iteration() -> None:
-    """The dotenv-preserve loop must guard against empty `preserved=()` on bash 3.2.
+@pytest.mark.parametrize("array", ["preserved", "_ctl_preserved"])
+def test_preserved_array_is_length_guarded_before_iteration(array) -> None:
+    """The dotenv-preserve loops must guard against an empty array on bash 3.2.
 
     PR #2117 (ayushere) — guards the iteration with
     ``if [[ ${#preserved[@]} -gt 0 ]]; then ... fi``. Without the guard, bash
-    3.2 on macOS aborts ``ctl.sh start`` before bootstrap even launches.
+    3.2 on macOS aborts ``ctl.sh start`` before bootstrap even launches. The
+    launch-home loader keeps the same array as ``_ctl_preserved`` (#9253: a
+    .env line can't name a ``_ctl_*`` variable).
     """
     src = _read_ctl()
     # Must have the length guard somewhere upstream of the for-loop iteration.
     guarded = re.search(
-        r"if\s+\[\[\s+\$\{#preserved\[@\]\}\s+-gt\s+0\s+\]\];\s*then\s*"
-        r"\s*for\s+\w+\s+in\s+\"\$\{preserved\[@\]\}\"",
+        r"if\s+\[\[\s+\$\{#" + array + r"\[@\]\}\s+-gt\s+0\s+\]\];\s*then\s*"
+        r"\s*for\s+\w+\s+in\s+\"\$\{" + array + r"\[@\]\}\"",
         src,
     )
     assert guarded, (
@@ -109,10 +114,11 @@ def test_no_array_iteration_without_guard_in_ctl() -> None:
     author can decide which.
     """
     src = _read_ctl()
-    # Match every quoted-all-elements expansion outside the +alt form.
+    # Match every quoted-all-elements expansion outside the +alt form (``${arr[@]+"${arr[@]}"}`` is empty-safe).
+    src = re.sub(r'\$\{([A-Za-z_][A-Za-z0-9_]*)\[@\]\+"\$\{\1\[@\]\}"\}', '', src)
     raw_expansions = re.findall(r'"\$\{([A-Za-z_][A-Za-z0-9_]*)\[@\]\}"', src)
     # Already-allowed names (each has its own dedicated regression test above).
-    allowed = {"preserved", "CTL_BOOTSTRAP_ARGS"}
+    allowed = {"preserved", "_ctl_preserved", "CTL_BOOTSTRAP_ARGS"}
     new_unguarded = [name for name in raw_expansions if name not in allowed]
     assert not new_unguarded, (
         "New raw `\"${{{name}[@]}}\"` array expansion(s) appeared in ctl.sh: "

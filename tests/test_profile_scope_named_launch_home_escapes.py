@@ -2,10 +2,11 @@
 
 With the server launched under a named profile (``HERMES_HOME`` is that profile's directory) and root active,
 ``api.profiles.operator_env()`` tells the operator's exports apart from the values the launcher sourced from the
-launch home's ``.env`` by value. ctl.sh decodes a double-quoted ``\\t``/``\\n``/``\\r`` and drops an inline comment;
-a shell that sources the file (``set -a; . file``) drops the comment and keeps the escape literal. A value from
-another profile's ``.env`` read either way must not reach root's ``${VAR}`` binding, the runtime env a root
-background worker applies, or root's Agent credential scope, while an operator export with a different value does.
+launch home's ``.env``. ctl.sh's ``_load_hermes_dotenv`` records the names of the keys it set from that file in
+``HERMES_WEBUI_LAUNCH_DOTENV_KEYS`` (#9253) and WebUI keeps exactly those out; without that record (a shell that
+sources the file, ``set -a; . file``, or an older ctl.sh) WebUI matches by value as before. A value from another
+profile's ``.env`` must not reach root's ``${VAR}`` binding, the runtime env a root background worker applies, or
+root's Agent credential scope, while an operator export does.
 
 Each scenario runs the real launcher and the real startup in a fresh interpreter with an explicit minimal env, a
 synthetic home and ``DUMMY_*`` values only (harness of ``tests/test_profile_secret_scope_isolation.py``).
@@ -14,7 +15,6 @@ synthetic home and ``DUMMY_*`` values only (harness of ``tests/test_profile_secr
 from __future__ import annotations
 
 import json
-import re
 import shutil
 import subprocess
 import sys
@@ -24,11 +24,8 @@ import pytest
 
 from tests.test_profile_secret_scope_isolation import (
     AGENT_DIR,
-    DARWIN_BLANKS,
-    GLIBC_BLANKS,
     _write,
     bash_truncates_at_nul,
-    bash_utf8_blanks,
     needs_agent_scopes,
 )
 
@@ -123,23 +120,30 @@ EXPECTED_LIVE = {
 }
 
 
-def _launcher_script(launcher: str, exports: str = "OPERATOR_ONLY_TOKEN=DUMMY_OPERATOR_OVERRIDE") -> str:
-    """Sources the .env file named by ``$1`` as *launcher* does, then exports each of *exports* (the operator's)."""
+def _launcher_script(launcher: str, exports: str = "OPERATOR_ONLY_TOKEN=DUMMY_OPERATOR_OVERRIDE", *,
+                     marker: bool = True) -> str:
+    """Sources the launch home's .env (``$1``) as *launcher* does, with *exports* the operator's.
+
+    ``ctl_sh`` is the real ctl.sh: the operator exported *exports* before running it, and its ``_load_hermes_dotenv``
+    loads ``$HERMES_HOME/.env`` (keeping those exports) and records the keys it set; ``marker=False`` drops that
+    record, as an older ctl.sh launches. ``shell_sourced`` sources the file (``set -a; . file``) and the operator
+    re-exports *exports* after it, with no record."""
+    operator = "".join(f"export {item}\n" for item in exports.split())
     if launcher == "ctl_sh":
-        body = re.search(r"\n(_apply_env_file_safely\(\) \{.*?\n\})\n", (REPO / "ctl.sh").read_text(encoding="utf-8"),
-                         re.S)
-        assert body, "ctl.sh no longer defines _apply_env_file_safely"
-        source = body.group(1) + '\n_apply_env_file_safely "$1"\n'
+        source = (operator + f'. "{REPO / "ctl.sh"}" "" >/dev/null\n_load_hermes_dotenv\n'
+                  + ("" if marker else "unset HERMES_WEBUI_LAUNCH_DOTENV_KEYS\n"))
     else:
-        source = 'set -a; . "$1"; set +a\n'
-    return source + "".join(f"export {item}\n" for item in exports.split()) + 'shift\nexec "$@"\n'
+        source = 'set -a; . "$1"; set +a\n' + operator
+    return source + 'shift\nexec "$@"\n'
 
 
 def _run_named_launch_root_active(tmp_path, launcher, child=CHILD, *, alpha_env: str | bytes = ALPHA_ENV, active="root",
-                                  others=None, launch="alpha", root_env="ROOT_OWN_KEY=DUMMY_ROOT_KEY\n", exports=None):
+                                  others=None, launch="alpha", root_env="ROOT_OWN_KEY=DUMMY_ROOT_KEY\n", exports=None,
+                                  locale=None, marker=True):
     """Server launched under *launch* (``alpha`` by default, or ``root``) by *launcher*, which sources that home's
     ``.env`` first; *active* is the saved active profile (root by default); *others* maps further profile names to
-    their ``.env`` (text, or bytes written as they are); *exports* are the operator's exports after the source."""
+    their ``.env`` (text, or bytes written as they are); *exports* are the operator's (``_launcher_script``);
+    *locale* replaces ``LANG=C.UTF-8``; ``marker=False``: ctl.sh's record of the keys it set is dropped."""
     run = tmp_path / "run"
     root = run / "home" / ".hermes"
     for d in (root, run / "tmp", run / "state"):
@@ -159,12 +163,13 @@ def _run_named_launch_root_active(tmp_path, launcher, child=CHILD, *, alpha_env:
             _write(home / ".env", text)
     launch_home = root if launch == "root" else root / "profiles" / launch
     script = run / "launch.sh"
-    _write(script, _launcher_script(launcher) if exports is None else _launcher_script(launcher, exports))
+    _write(script, _launcher_script(launcher, marker=marker) if exports is None
+           else _launcher_script(launcher, exports, marker=marker))
     env = {
         "PATH": LAUNCH_PATH,
         "HOME": str(run / "home"),
         "TMPDIR": str(run / "tmp"),
-        "LANG": "C.UTF-8",
+        **(locale or {"LANG": "C.UTF-8"}),
         "PYTHONDONTWRITEBYTECODE": "1",
         "HERMES_DISABLE_LAZY_INSTALLS": "1",
         "HERMES_WEBUI_STATE_DIR": str(run / "state"),
@@ -191,9 +196,10 @@ def _run_named_launch_root_active(tmp_path, launcher, child=CHILD, *, alpha_env:
 
 @needs_agent_scopes
 @pytest.mark.skipif(shutil.which("bash") is None or shutil.which("awk") is None, reason="needs bash and awk")
-@pytest.mark.parametrize("launcher", sorted(EXPECTED_LIVE))
-def test_root_scope_takes_no_value_the_launcher_sourced_from_the_named_launch_profile_env(tmp_path, launcher):
-    obs = _run_named_launch_root_active(tmp_path, launcher)
+@pytest.mark.parametrize(("launcher", "marker"), [("ctl_sh", True), ("ctl_sh", False), ("shell_sourced", False)],
+                         ids=["ctl_sh", "ctl_sh_without_record", "shell_sourced"])
+def test_root_scope_takes_no_value_the_launcher_sourced_from_the_named_launch_profile_env(tmp_path, launcher, marker):
+    obs = _run_named_launch_root_active(tmp_path, launcher, marker=marker)
     assert obs["active_root"] is True, "precondition: root is active"
     assert obs["launch_home"] == "alpha", "precondition: launched under alpha"
     assert obs["live"] == EXPECTED_LIVE[launcher], "precondition: the launcher exported alpha's .env values"
@@ -245,18 +251,13 @@ def test_startup_records_the_agent_reading_before_a_later_edit_of_the_launch_pro
 
 
 def _record_launch_home(monkeypatch, profiles, home):
-    """The launch-home state ``api.profiles`` records at import, as if it started with ``HERMES_HOME`` = *home*."""
+    """The launch-home state ``api.profiles`` records at import, as if it started with ``HERMES_HOME`` = *home*
+    from a launcher that left no record of the keys it set (by-value provenance)."""
     env_file = home / ".env"
     monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME", str(home))
-    monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME_ENV_BYTES", env_file.read_bytes(), raising=False)
+    monkeypatch.setattr(profiles, "_LAUNCHER_DOTENV_KEYS", None)
     monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME_DOTENV", profiles._read_dotenv_values(env_file))
     monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME_LAUNCHER_DOTENV", profiles._launcher_dotenv_values(env_file))
-    if hasattr(profiles, "_INITIAL_HERMES_HOME_LAUNCHER_UNICODE_DOTENV"):  # recorded since the Unicode reading
-        monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME_LAUNCHER_UNICODE_DOTENV",
-                            profiles._launcher_dotenv_values(env_file, unicode_spaces=True))
-    if hasattr(profiles, "_INITIAL_HERMES_HOME_LAUNCHER_NUL_TRUNCATED_DOTENVS"):  # recorded since bash 3.2's reading
-        monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME_LAUNCHER_NUL_TRUNCATED_DOTENVS",
-                            profiles._launcher_nul_truncated_readings(env_file.read_bytes()))
     monkeypatch.setattr(profiles, "_NAMED_LAUNCH_HOME_AGENT_READINGS", {})
 
 
@@ -275,171 +276,9 @@ def test_a_fallback_reading_is_not_reused_once_the_agent_reader_is_available(mon
     assert profiles._matches_launch_home_env("ANTHROPIC_API_KEY", shell_export), "the fallback reading was reused"
 
 
-def test_a_late_agent_reading_is_of_the_launch_profile_env_as_it_was_at_startup(monkeypatch, tmp_path):
-    """The Agent's reader is importable only after startup, by which time alpha's .env was edited in Settings: the
-    reading taken then is not of the edited file, so a value added since is not taken for one the launcher sourced."""
-    import api.paths as paths
-    from api import profiles
-
-    alpha = tmp_path / "profiles" / "alpha"
-    _write(alpha / ".env", "ALPHA_OWN_KEY=DUMMY_KEY_PROFILE_A\n")
-    _record_launch_home(monkeypatch, profiles, alpha)
-    operator_only = {"OPERATOR_ONLY_TOKEN": "DUMMY_OPERATOR_TOKEN"}
-    monkeypatch.setattr(paths, "STARTUP_ENV", {"ALPHA_OWN_KEY": "DUMMY_KEY_PROFILE_A", **operator_only})
-    monkeypatch.setattr(profiles, "_agent_env_file_reader", lambda: profiles._read_dotenv_values)  # not importable
-    assert profiles.operator_env() == operator_only, "precondition: alpha's value is left out"
-    _write(alpha / ".env", "ALPHA_OWN_KEY=DUMMY_KEY_PROFILE_A\nOPERATOR_ONLY_TOKEN=DUMMY_OPERATOR_TOKEN\n")
-    # The Agent's reader is importable now (stand-in that reads the file it is given).
-    monkeypatch.setattr(profiles, "_agent_env_file_reader", lambda: lambda path: profiles._read_dotenv_values(path))
-    assert profiles.operator_env() == operator_only, \
-        "a value added to alpha's .env after startup is taken for one the launcher sourced from it"
-
-
-def test_an_empty_agent_reading_of_the_launch_profile_env_is_not_kept(monkeypatch, tmp_path):
-    """The Agent's reader returns nothing for a file that has values (a read error at startup): that is not kept as
-    its reading, and the next call takes it."""
-    from api import profiles
-
-    alpha = tmp_path / "profiles" / "alpha"
-    _write(alpha / ".env", 'ANTHROPIC_API_KEY="DUMMY_KEY\\tPROFILE_A" # provider key\n')
-    shell_export = "DUMMY_KEY\\tPROFILE_A"  # what `set -a; . file` exports: the escape stays literal
-    _record_launch_home(monkeypatch, profiles, alpha)
-    reads = []
-
-    def agent_reader(path):  # stand-in with the Agent's reading of that line; its first read fails
-        reads.append(path)
-        return {} if len(reads) == 1 else {"ANTHROPIC_API_KEY": shell_export}
-
-    monkeypatch.setattr(profiles, "_agent_env_file_reader", lambda: agent_reader)
-    monkeypatch.setattr(profiles, "_agent_bytes_parser", lambda: None)  # an Agent without the byte parser
-    assert not profiles._matches_launch_home_env("ANTHROPIC_API_KEY", shell_export), "precondition: the read failed"
-    assert profiles._matches_launch_home_env("ANTHROPIC_API_KEY", shell_export), "the empty reading was kept"
-
-
-def test_the_agent_reading_is_of_the_startup_bytes_even_after_an_edit(monkeypatch, tmp_path):
-    """Where the Agent exposes its byte parser, its reading is taken from the bytes read at import: a value only
-    that reading matches still matches after the file is edited, and the file's current bytes are never parsed."""
-    from api import profiles
-
-    alpha = tmp_path / "profiles" / "alpha"
-    startup_line = 'ANTHROPIC_API_KEY="DUMMY_KEY\\tPROFILE_A" # provider key\n'
-    _write(alpha / ".env", startup_line)
-    shell_export = "DUMMY_KEY\\tPROFILE_A"  # only the Agent's reading holds this value
-    _record_launch_home(monkeypatch, profiles, alpha)
-    _write(alpha / ".env", "ANTHROPIC_API_KEY=DUMMY_EDITED_LATER\n")  # a Settings edit after startup
-    parsed = []
-
-    def parse_bytes(raw):  # stand-in for the Agent's decode + tokenize of raw bytes
-        parsed.append(raw)
-        return {"ANTHROPIC_API_KEY": shell_export} if raw == startup_line.encode() else {}
-
-    monkeypatch.setattr(profiles, "_agent_env_file_reader", lambda: (lambda path: {"ANTHROPIC_API_KEY": "WRONG"}))
-    monkeypatch.setattr(profiles, "_agent_bytes_parser", lambda: parse_bytes)
-    assert profiles._matches_launch_home_env("ANTHROPIC_API_KEY", shell_export)
-    assert not profiles._matches_launch_home_env("ANTHROPIC_API_KEY", "DUMMY_EDITED_LATER")
-    assert not profiles._matches_launch_home_env("ANTHROPIC_API_KEY", "WRONG")
-    assert parsed == [startup_line.encode()]
-
-
-@pytest.mark.parametrize("startup_env", ["empty", "missing"])
-def test_the_agent_reading_of_a_launch_profile_env_without_values_is_kept_empty(monkeypatch, tmp_path, startup_env):
-    """Coverage: alpha's .env had no values at startup (comments only, or no file), so an empty Agent reading is its
-    real reading, not a read error: it is kept, and the file is not read again on later calls."""
-    from api import profiles
-
-    alpha = tmp_path / "profiles" / "alpha"
-    _write(alpha / ".env", "# DUMMY comment only\n")
-    _record_launch_home(monkeypatch, profiles, alpha)
-    if startup_env == "missing":
-        (alpha / ".env").unlink()
-        monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME_ENV_BYTES", None)
-    reads = []
-    monkeypatch.setattr(profiles, "_agent_env_file_reader", lambda: lambda path: reads.append(path) or {})
-    monkeypatch.setattr(profiles, "_agent_bytes_parser", lambda: None)  # an Agent without the byte parser
-    profiles._named_launch_home_readings()
-    profiles._named_launch_home_readings()
-    assert profiles._NAMED_LAUNCH_HOME_AGENT_READINGS == {str(alpha): {}}, "the empty reading was not kept"
-    assert len(reads) == (1 if startup_env == "empty" else 0), "the launch profile's .env was read again"
-
-
-# macOS's bash (Darwin's iswspace) counts the no-break spaces U+00A0, U+2007 and U+202F as [[:space:]] in a UTF-8
-# locale, so ctl.sh strips them like spaces there: alpha's line -> the value ctl.sh exported on a Mac.
-DARWIN_SHAPES = {
-    "nbsp_after_quoted": ('OPENROUTER_API_KEY="DUMMY_KEY_PROFILE_A"\u00a0# provider key\n', "DUMMY_KEY_PROFILE_A"),
-    "nbsp_unquoted": ("OPENROUTER_API_KEY=DUMMY_KEY_PROFILE_A\u00a0# provider key\n", "DUMMY_KEY_PROFILE_A"),
-    "figsp_unquoted": ("OPENROUTER_API_KEY=DUMMY_KEY_PROFILE_A\u2007# provider key\n", "DUMMY_KEY_PROFILE_A"),
-    "nnbsp_unquoted": ("OPENROUTER_API_KEY=DUMMY_KEY_PROFILE_A\u202f# provider key\n", "DUMMY_KEY_PROFILE_A"),
-    "nbsp_inside_key": ("OPENROU\u00a0TER_API_KEY=DUMMY_KEY_PROFILE_A\n", "DUMMY_KEY_PROFILE_A"),
-}
-
-
-def _root_scope_of_startup_value(monkeypatch, tmp_path, profiles, exported):
-    """operator_env() and root's ${VAR} binding for OPENROUTER_API_KEY = *exported* in the launch snapshot, by the
-    startup launcher readings alone (no Agent reading)."""
-    import api.paths as paths
-
-    root = tmp_path / "root"
-    root.mkdir(exist_ok=True)
-    monkeypatch.setattr(profiles, "_DEFAULT_HERMES_HOME", root)
-    monkeypatch.setattr(profiles, "_agent_env_file_reader", lambda: profiles._read_dotenv_values)
-    monkeypatch.setattr(paths, "STARTUP_ENV", {"OPENROUTER_API_KEY": exported,
-                                               "OPERATOR_ONLY_TOKEN": "DUMMY_OPERATOR_TOKEN"})
-    return (profiles.operator_env().get("OPENROUTER_API_KEY"),
-            profiles.profile_env_binding(root).get("OPENROUTER_API_KEY"))
-
-
-@pytest.mark.parametrize("shape", list(DARWIN_SHAPES))
-def test_a_value_macos_ctl_sh_exported_is_recognised_with_darwins_blanks(monkeypatch, tmp_path, shape):
-    """The launcher reading takes the host C library's blanks: given Darwin's, the value macOS's bash exported from
-    alpha's .env is alpha's (null in root's scope); given glibc's, that value is not what the file says there."""
-    from api import profiles
-
-    build = getattr(profiles, "_launcher_utf8_space", None)
-    assert build is not None, "no host classifier: the UTF-8 reading's blanks are glibc's on every host"
-    line, exported = DARWIN_SHAPES[shape]
-    alpha = tmp_path / "profiles" / "alpha"
-    _write(alpha / ".env", line)
-    monkeypatch.setattr(profiles, "_LAUNCHER_UTF8_SPACE", build(lambda ch: ch in GLIBC_BLANKS))
-    _record_launch_home(monkeypatch, profiles, alpha)
-    assert _root_scope_of_startup_value(monkeypatch, tmp_path, profiles, exported) == (exported, exported), \
-        "precondition: with glibc's blanks no reading holds the value"
-    monkeypatch.setattr(profiles, "_LAUNCHER_UTF8_SPACE", build(lambda ch: ch in DARWIN_BLANKS))
-    _record_launch_home(monkeypatch, profiles, alpha)
-    assert _root_scope_of_startup_value(monkeypatch, tmp_path, profiles, exported) == (None, None), \
-        "a value macOS's ctl.sh sourced from alpha's .env reaches root's scope"
-
-
-def test_both_shells_exports_of_a_line_with_a_nul_are_recognised_and_nothing_else(monkeypatch, tmp_path):
-    """bash 4 and later drop a NUL; macOS's /bin/bash 3.2 ends the line at it, so ``C3=DUMMY\\0V3`` exports
-    ``DUMMY`` and a NUL inside a key's name exports nothing. Either export is alpha's; nothing else is."""
-    import api.paths as paths
-    from api import profiles
-
-    alpha = tmp_path / "profiles" / "alpha"
-    (alpha).mkdir(parents=True)
-    (alpha / ".env").write_bytes(b"C3=DUMMY\x00V3\nC\x005=DUMMY_C5\nC7=DUMMY_C7\n")
-    _record_launch_home(monkeypatch, profiles, alpha)
-    monkeypatch.setattr(profiles, "_agent_env_file_reader", lambda: profiles._read_dotenv_values)
-    operator_only = {"OPERATOR_ONLY_TOKEN": "DUMMY_OPERATOR_TOKEN"}
-
-    def operator_env_with(**exports):
-        monkeypatch.setattr(paths, "STARTUP_ENV", {**exports, **operator_only})
-        return profiles.operator_env()
-
-    assert operator_env_with(C3="DUMMY") == operator_only, "bash 3.2's export (cut at the NUL) reached operator_env()"
-    assert operator_env_with(C3="DUMMYV3", C5="DUMMY_C5") == operator_only, "bash 4's export reached operator_env()"
-    assert operator_env_with(C7="DUMMY_C7") == operator_only, "a line after the NUL lines was not read"
-    for value in ("V3", "DUMMY_", "DUMMY\x01V3"):  # neither shell's export: the operator's
-        assert operator_env_with(C3=value) == {"C3": value, **operator_only}
-    assert operator_env_with(C="DUMMY_C5") == {"C": "DUMMY_C5", **operator_only}, \
-        "a key cut at a NUL in its name was taken for one the launcher exported"
-    # bash 3.2 cuts only the line holding the NUL: the next line is read as usual
-    assert profiles._launcher_dotenv_values(alpha / ".env", nul_truncates=True) == {"C3": "DUMMY", "C7": "DUMMY_C7"}
-    assert profiles._launcher_dotenv_values(alpha / ".env") == {"C3": "DUMMYV3", "C5": "DUMMY_C5", "C7": "DUMMY_C7"}
-
-
-# ctl.sh sources these shapes of alpha's .env differently from Python's text handling (see the launcher reading
-# tests in tests/test_profile_secret_scope_isolation.py); the value it exported is still alpha's.
+# ctl.sh sources these shapes of alpha's .env differently from Python's text handling, and differently per locale
+# (an invalid UTF-8 byte defeats bash's regexes in a UTF-8 locale) and per bash (a NUL); whatever it exported is
+# alpha's, and its record of the keys it set keeps each out of root's scope without any reading of the file.
 PARITY_CHILD = r"""
 import json, os, sys
 
@@ -458,6 +297,8 @@ try:
 
     obs["active_root"] = P._is_root_profile_home(P.get_process_profile_home())
     obs["live"] = alpha_keys(os.environ)
+    marker = getattr(P, "_LAUNCHER_DOTENV_KEYS", None)  # None: no record (or a WebUI without the record)
+    obs["marker"] = None if marker is None else sorted(marker)
     obs["operator_env"] = alpha_keys(P.operator_env())
     obs["binding"] = alpha_keys(P.profile_env_binding(P._DEFAULT_HERMES_HOME))
 except Exception as exc:  # surfaced by the parent assertion
@@ -475,17 +316,29 @@ PARITY_ALPHA_ENVS = {
     "nbsp_after_quoted": 'OPENROUTER_API_KEY="DUMMY_KEY\\tPROFILE_A"\u00a0# provider key\n'.encode(),
     "ideographic_space_before_comment": 'OPENROUTER_API_KEY=DUMMY_KEY_PROFILE_A\u3000# provider key\n'.encode(),
     "em_space_inside_key": 'OPENROUTER\u2003_API_KEY="DUMMY_KEY\\tPROFILE_A"\n'.encode(),
+    # The invalid-UTF-8 classes found at the release gate: a UTF-8 locale exports the quoted text literally, glues
+    # `export` to the key, or (a dangling lead byte) reads the value on; the C locale decodes each as usual.
+    "quoted_invalid_byte": b'OPENROUTER_API_KEY="DUMMY_KEY_PROFILE_A\xff"\n',
+    "quoted_escape_latin1_comment": b'OPENROUTER_API_KEY="DUMMY_KEY_PROFILE_A\\n" # caf\xe9 note\n',
+    "export_prefix_invalid_byte": b"export OPENROUTER_API_KEY=DUMMY_KEY_PROFILE_A\xff\n",
+    "dangling_lead_byte": b"OPENROUTER_API_KEY=DUMMY_KEY_PROFILE_A\xe9\nDUMMY_NEXT=x\n",
+    "export_tab": b"export\tOPENROUTER_API_KEY=DUMMY_KEY_PROFILE_A\n",
 }
+LOCALES = {"C": {"LC_ALL": "C"}, "C.UTF-8": {"LC_ALL": "C.UTF-8"}}
 
 
 @pytest.mark.skipif(shutil.which("bash") is None or shutil.which("awk") is None, reason="needs bash and awk")
+@pytest.mark.parametrize("locale", sorted(LOCALES))
 @pytest.mark.parametrize("case", sorted(PARITY_ALPHA_ENVS))
-def test_root_scope_takes_no_value_ctl_sh_sourced_from_these_launch_profile_env_shapes(tmp_path, case):
-    obs = _run_named_launch_root_active(tmp_path, "ctl_sh", PARITY_CHILD, alpha_env=PARITY_ALPHA_ENVS[case])
+def test_root_scope_takes_no_value_ctl_sh_sourced_from_these_launch_profile_env_shapes(tmp_path, case, locale):
+    obs = _run_named_launch_root_active(tmp_path, "ctl_sh", PARITY_CHILD, alpha_env=PARITY_ALPHA_ENVS[case],
+                                        locale=LOCALES[locale])
     assert obs["active_root"] is True, "precondition: root is active"
-    assert obs["live"] == ["OPENROUTER_API_KEY"], "precondition: ctl.sh exported alpha's value"
+    # In the C locale U+2003 is no blank, so that key is no identifier and ctl.sh exports nothing from the line.
+    assert obs["live"] or (case, locale) == ("em_space_inside_key", "C"), "precondition: ctl.sh exported alpha's value"
     assert obs["operator_env"] == [], "a value ctl.sh sourced from alpha's .env reaches operator_env()"
     assert obs["binding"] == [], "a value ctl.sh sourced from alpha's .env reaches root's ${VAR} binding"
+    assert set(obs["live"]) <= set(obs["marker"]), "ctl.sh's record misses a key it set from alpha's .env"
 
 
 # Gateway URL/key provenance (#8432) reads the launch home's .env the same ways.
@@ -726,9 +579,9 @@ def test_root_retains_the_provider_key_the_real_launcher_exported(tmp_path, line
     assert obs['cron_get_secret'] == 'DUMMY_ROOT_KEY', obs
 
 
-# An operator export that is NOT what the real launcher exported from the file stays the operator's: no reading
-# may invent a value the launcher didn't export (a Unicode space bash doesn't count, or an unreadable file).
-OPERATOR_SCOPE_CHILD = r'''
+# An operator export ctl.sh preserved stays the operator's, whatever the launch home's .env says for that key and
+# however bash read the line (#9253): ctl.sh restores it after loading the file and leaves it out of its record.
+OPERATOR_SCOPE_CHILD = r"""
 import json, os, sys
 sys.path.insert(0,sys.argv[1])
 if os.environ.get('HERMES_WEBUI_AGENT_DIR'):sys.path.insert(1,os.environ['HERMES_WEBUI_AGENT_DIR'])
@@ -738,72 +591,236 @@ key='OPENROUTER_API_KEY'
 root=P._DEFAULT_HERMES_HOME
 obs={'live':os.environ.get(key),'operator_env':P.operator_env().get(key),
      'root_binding':P.profile_env_binding(root).get(key),
-     'root_config':P.load_profile_config(root)['terminal']['docker_image']}
+     'root_config':P.load_profile_config(root)['terminal']['docker_image'],
+     'marker':None if getattr(P,'_LAUNCHER_DOTENV_KEYS',None) is None else sorted(P._LAUNCHER_DOTENV_KEYS)}
 if os.environ.get('HERMES_WEBUI_AGENT_DIR'):
  from tui_gateway import launch_profile_policy as L
  obs['root_agent_scope']=L.launch_secret_scope(root).get(key)
 print('RESULT '+json.dumps(obs),flush=True)
 os._exit(0)
-'''
-
-# Each line puts a Unicode space where a blank would make ctl.sh (in a UTF-8 locale) export the operator's value: it
-# does so only where the host's bash counts that character as [[:space:]] (U+00A0: macOS, not glibc; U+3000: both).
-# Then the operator's export equals one the launcher made, and is left out (fail closed); otherwise it survives.
+"""
+OPERATOR = 'DUMMY_OPERATOR_OVERRIDE'
+# The release-gate reproduction: a quoted value ending in a \n escape, one Latin-1 byte in its comment. In a UTF-8
+# locale bash's regex can't match the byte, so ctl.sh exports the quoted text literally; in the C locale it decodes
+# it to exactly the operator's value. Either way the operator's export is the one ctl.sh restored.
+RM_GATE_LINE = b'OPENROUTER_API_KEY="DUMMY_OPERATOR_OVERRIDE\\n" # caf\xe9 note\n'
 OPERATOR_EXPORT_LINES = {
-    'nbsp_before_comment': ('\u00a0', b'OPENROUTER_API_KEY=DUMMY_OPERATOR_OVERRIDE\xc2\xa0# provider comment\n'),
-    'nbsp_inside_key': ('\u00a0', b'OPENROU\xc2\xa0TER_API_KEY=DUMMY_OPERATOR_OVERRIDE\n'),
-    'ideographic_space_before_comment': (
-        '\u3000', 'OPENROUTER_API_KEY=DUMMY_OPERATOR_OVERRIDE\u3000# provider comment\n'.encode()),
-    'unclosed_quote': (None, b'OPENROUTER_API_KEY="DUMMY_OPERATOR_OVERRIDE\n'),
+    'rm_gate_quoted_escape_latin1_comment': RM_GATE_LINE,
+    'nbsp_before_comment': b'OPENROUTER_API_KEY=DUMMY_OPERATOR_OVERRIDE\xc2\xa0# provider comment\n',
+    'nbsp_inside_key': b'OPENROU\xc2\xa0TER_API_KEY=DUMMY_OPERATOR_OVERRIDE\n',
+    'ideographic_space_before_comment': 'OPENROUTER_API_KEY=DUMMY_OPERATOR_OVERRIDE\u3000# provider comment\n'.encode(),
+    'unclosed_quote': b'OPENROUTER_API_KEY="DUMMY_OPERATOR_OVERRIDE\n',
+    # By value (no record) an operator export equal to the file's value is left out (fail closed); with ctl.sh's
+    # record it is known to be the operator's, so it is kept.
+    'same_value_as_the_file': b'OPENROUTER_API_KEY=DUMMY_OPERATOR_OVERRIDE\n',
 }
 
 
-@pytest.mark.skipif(shutil.which("bash") is None or shutil.which("awk") is None, reason="needs bash and awk")
-@pytest.mark.parametrize('case', list(OPERATOR_EXPORT_LINES))
-def test_operator_export_not_equal_to_real_launcher_export_survives(tmp_path, case):
-    space, line = OPERATOR_EXPORT_LINES[case]
-    obs=_run_named_launch_root_active(tmp_path, 'ctl_sh', OPERATOR_SCOPE_CHILD,
-        alpha_env=b'# DUMMY non-UTF8 comment \xff\n'+line,
-        exports='OPENROUTER_API_KEY=DUMMY_OPERATOR_OVERRIDE')
-    assert obs['live']=='DUMMY_OPERATOR_OVERRIDE'
-    launcher_exported_it = space is not None and space in bash_utf8_blanks(LAUNCH_PATH)  # the host's bash decides
-    expected = None if launcher_exported_it else 'DUMMY_OPERATOR_OVERRIDE'
-    for field in ['operator_env','root_binding']:
-        assert obs[field]==expected,(field,obs)
-    assert obs['root_config']==(expected or '${OPENROUTER_API_KEY}'),obs
+def _assert_operator_value_kept(obs):
+    assert obs['live'] == OPERATOR, "precondition: ctl.sh kept the operator's export"
+    for field in ('operator_env', 'root_binding', 'root_config'):
+        assert obs[field] == OPERATOR, (field, obs)
     if 'root_agent_scope' in obs:
-        assert obs['root_agent_scope']==expected,obs
+        assert obs['root_agent_scope'] == OPERATOR, obs
 
 
-# A launcher-only root key kept in the launch env follows edits to root's .env and goes when removed.
-ROOT_EDITS_CHILD = r'''
-import json, os, sys
-from pathlib import Path
-sys.path[:0] = [sys.argv[1], os.environ['HERMES_WEBUI_AGENT_DIR']]
-import api.config
-from api import profiles as P
-from tui_gateway import launch_profile_policy as L
-root = Path(P._DEFAULT_HERMES_HOME)
-key = 'OPENROUTER_API_KEY'
-obs = {'initial': L._launch_env().get(key)}
-(root / '.env').write_bytes(b'OPENROU\0TER_API_KEY=DUMMY_ROOT_CHANGED\n')
-obs['changed'] = L._launch_env().get(key)
-(root / '.env').write_text('')
-obs['removed'] = L._launch_env().get(key)
-obs['scope_removed'] = L.launch_secret_scope(P.get_process_profile_home()).get(key)
-obs['live_after_removal'] = os.environ.get(key)
-print('RESULT ' + json.dumps(obs), flush=True)
-os._exit(0)
-'''
-
-@needs_agent_scopes
 @pytest.mark.skipif(shutil.which("bash") is None or shutil.which("awk") is None, reason="needs bash and awk")
-@pytest.mark.parametrize('active',['root','beta'])
-def test_retained_launcher_only_root_key_tracks_edits_and_removal(tmp_path, active):
-    obs = _run_named_launch_root_active(tmp_path, 'ctl_sh', ROOT_EDITS_CHILD, launch='root', active=active,
-        root_env='OPENROU\0TER_API_KEY=DUMMY_ROOT_KEY\n', exports='', others={'beta':'BETA_OWN_KEY=DUMMY_BETA\n'})
-    if bash_truncates_at_nul(LAUNCH_PATH):  # bash 3.2 ends the line at the NUL: no key exported, none retained
-        assert obs == dict.fromkeys(('initial', 'changed', 'removed', 'scope_removed', 'live_after_removal'))
-        return
-    assert obs == {'initial':'DUMMY_ROOT_KEY','changed':'DUMMY_ROOT_CHANGED','removed':None,
-                   'scope_removed':None,'live_after_removal':'DUMMY_ROOT_KEY'}
+@pytest.mark.parametrize('locale', sorted(LOCALES))
+@pytest.mark.parametrize('case', list(OPERATOR_EXPORT_LINES))
+def test_an_operator_export_ctl_sh_preserved_stays_the_operators(tmp_path, case, locale):
+    obs = _run_named_launch_root_active(tmp_path, 'ctl_sh', OPERATOR_SCOPE_CHILD, locale=LOCALES[locale],
+                                        alpha_env=b'# DUMMY non-UTF8 comment \xff\n' + OPERATOR_EXPORT_LINES[case],
+                                        exports=f'OPENROUTER_API_KEY={OPERATOR}')
+    _assert_operator_value_kept(obs)
+    assert 'OPENROUTER_API_KEY' not in obs['marker'], "ctl.sh recorded the operator's export as the file's"
+
+
+@pytest.mark.skipif(shutil.which("bash") is None or shutil.which("awk") is None, reason="needs bash and awk")
+@pytest.mark.parametrize('marker', [True, False], ids=['ctl_sh_record', 'no_record'])
+@pytest.mark.parametrize('locale', sorted(LOCALES))
+def test_rm_gate_operator_credential_is_kept_with_and_without_ctl_sh_record(tmp_path, locale, marker):
+    """Regression (#9253 release gate): alpha's .env holds exactly ``RM_GATE_LINE`` and the operator exported the
+    valid ``OPENROUTER_API_KEY``; the real ctl.sh loads alpha's .env. The operator's value stays in operator_env(),
+    root's ${VAR} binding and config, and root's Agent scope, with ctl.sh's record and (an older ctl.sh) without."""
+    obs = _run_named_launch_root_active(tmp_path, 'ctl_sh', OPERATOR_SCOPE_CHILD, alpha_env=RM_GATE_LINE,
+                                        exports=f'OPENROUTER_API_KEY={OPERATOR}', locale=LOCALES[locale],
+                                        marker=marker)
+    _assert_operator_value_kept(obs)
+    assert obs['marker'] == ([] if marker else None), obs
+
+
+# ── ctl.sh's record of the keys it set (HERMES_WEBUI_LAUNCH_DOTENV_KEYS), from a real ctl.sh run ──
+
+def _ctl_sh_record(tmp_path, data, *, locale="C.UTF-8", operator=None, keys=(), extra_env=None, reload_with=None):
+    """Runs the real ctl.sh's ``_load_hermes_dotenv`` for a launch home whose .env holds *data* (None: no file), in a
+    clean env (PATH, LC_ALL, HOME, HERMES_HOME, the *operator*'s exports and *extra_env*); with *reload_with*, the
+    file then holds those bytes and it loads again (``restart`` = stop + start). Returns the marker (None: unset)
+    and the values of *keys* only (None: unset); nothing else of the child's env is printed."""
+    home = tmp_path / "launch-home"
+    home.mkdir(parents=True, exist_ok=True)
+    if data is not None:
+        (home / ".env").write_bytes(data)
+    again = ""
+    if reload_with is not None:
+        (tmp_path / "next.env").write_bytes(reload_with)
+        again = 'cp "$HOME/next.env" "$HERMES_HOME/.env"; _load_hermes_dotenv\n'
+    script = (f'. "{REPO / "ctl.sh"}" "" >/dev/null\n_load_hermes_dotenv\n{again}'
+              'printf "%s\\0" "${HERMES_WEBUI_LAUNCH_DOTENV_KEYS-<unset>}"\n'
+              'for k in "$@"; do if [[ -n "${!k+x}" ]]; then printf "%s=%s\\0" "$k" "${!k}"; fi; done\n')
+    env = {"PATH": LAUNCH_PATH, "LC_ALL": locale, "HOME": str(tmp_path), "HERMES_HOME": str(home),
+           **(operator or {}), **(extra_env or {})}
+    cp = subprocess.run(["bash", "-c", script, "_", *keys], env=env, capture_output=True, timeout=60)
+    assert cp.returncode == 0, cp.stderr.decode(errors="replace")[-1500:]
+    marker, *pairs = cp.stdout.decode("utf-8", "surrogateescape").split("\0")[:-1]
+    values = dict.fromkeys(keys)
+    values.update(pair.split("=", 1) for pair in pairs)
+    return (None if marker == "<unset>" else marker), values
+
+
+needs_bash = pytest.mark.skipif(shutil.which("bash") is None or shutil.which("awk") is None,
+                                reason="needs bash and awk")
+
+
+@needs_bash
+@pytest.mark.parametrize('locale', sorted(LOCALES))
+def test_ctl_sh_records_the_keys_it_set_and_not_the_operators(tmp_path, locale):
+    data = (b'A1=DUMMY_A1\nOPENROUTER_API_KEY=DUMMY_FILE_KEY\n'
+            b'Q1="DUMMY\\tQ1" # comment\nQ2=\'DUMMY Q2\'\nQ3="DUMMY_Q3\\n"\nQ4=DUMMY_Q4 # comment\n'
+            b'export\tTABKEY=DUMMY_TAB\nexport\tEMPTYKEY=\n# A9=DUMMY_COMMENTED\n')
+    keys = ("A1", "OPENROUTER_API_KEY", "Q1", "Q2", "Q3", "Q4", "TABKEY", "EMPTYKEY", "A9")
+    marker, values = _ctl_sh_record(tmp_path, data, locale=LOCALES[locale]["LC_ALL"], keys=keys,
+                                    operator={"OPENROUTER_API_KEY": OPERATOR})
+    assert marker == "A1 Q1 Q2 Q3 Q4 TABKEY EMPTYKEY"
+    assert values == {"A1": "DUMMY_A1", "OPENROUTER_API_KEY": OPERATOR, "Q1": "DUMMY\tQ1", "Q2": "DUMMY Q2",
+                      "Q3": "DUMMY_Q3", "Q4": "DUMMY_Q4", "TABKEY": "DUMMY_TAB", "EMPTYKEY": "", "A9": None}
+
+
+@needs_bash
+@pytest.mark.parametrize('locale', sorted(LOCALES))
+def test_ctl_sh_records_the_key_it_set_from_a_line_with_an_invalid_utf8_byte(tmp_path, locale):
+    """In a UTF-8 locale bash glues ``export`` to the key of a line its regex can't match; in C it doesn't. The
+    record names whichever key bash actually set, and a pre-set variable the file overwrote under that name."""
+    data = b'export BAD=DUMMY_BAD\xff\nGOOD="DUMMY_GOOD\xff"\n'
+    keys = ("BAD", "exportBAD", "GOOD")
+    marker, values = _ctl_sh_record(tmp_path, data, locale=LOCALES[locale]["LC_ALL"], keys=keys)
+    assert marker.split() == [k for k in keys if values[k] is not None]
+    if locale == "C":
+        assert values["BAD"] is not None and values["exportBAD"] is None, values
+    else:  # glibc's bash: exportBAD; the record follows whichever name this host's bash set
+        assert (values["BAD"] is None) != (values["exportBAD"] is None), values
+    # A variable set before ctl.sh under the name bash then writes is overwritten, not preserved: it is recorded.
+    marker, values = _ctl_sh_record(tmp_path, data, locale=LOCALES[locale]["LC_ALL"], keys=keys,
+                                    operator={"exportBAD": "DUMMY_PRESET", "BAD": "DUMMY_PRESET"})
+    for key in ("BAD", "exportBAD"):
+        assert (key in marker.split()) == (values[key] not in (None, "DUMMY_PRESET")), (key, marker, values)
+
+
+@needs_bash
+@pytest.mark.parametrize(('data', 'extra_env'), [
+    (b'A1=DUMMY_A1\n', {"HERMES_WEBUI_NO_DOTENV": "1"}),
+    (None, {}),
+    (b'# DUMMY comments only\n', {}),
+], ids=['no_dotenv', 'absent_file', 'no_keys'])
+def test_ctl_sh_records_no_keys_when_it_loads_none(tmp_path, data, extra_env):
+    stale = {"HERMES_WEBUI_LAUNCH_DOTENV_KEYS": "OPERATOR_ONLY_TOKEN STALE_KEY"}
+    for inherited in ({}, stale):
+        marker, values = _ctl_sh_record(tmp_path, data, keys=("A1",), extra_env={**extra_env, **inherited})
+        assert marker == "", "ctl.sh ran without recording that it set nothing (or kept an inherited record)"
+        assert values == {"A1": None}
+
+
+@needs_bash
+def test_a_file_line_cannot_rewrite_ctl_sh_loader_state(tmp_path):
+    """A .env line naming ctl.sh's own loader variables must not change which keys were restored or recorded: a
+    line ``preserved=KEY`` (the loader's old local name) or ``_ctl_preserved=KEY`` could otherwise make ctl.sh
+    "restore" the file's own KEY, leaving it out of the record so its value reaches root's scope."""
+    data = (b'_ctl_preserved=SECRET_FROM_FILE\npreserved=SECRET_FROM_FILE\n_ctl_dotenv_applied=OPENROUTER_API_KEY\n'
+            b'_ctl_launch_dotenv_keys=OPENROUTER_API_KEY\nSECRET_FROM_FILE=DUMMY_FILE_SECRET\n'
+            b'OPENROUTER_API_KEY=DUMMY_FILE_KEY\n')
+    keys = ("SECRET_FROM_FILE", "OPENROUTER_API_KEY", "_ctl_preserved", "preserved")
+    marker, values = _ctl_sh_record(tmp_path, data, keys=keys, operator={"OPENROUTER_API_KEY": OPERATOR})
+    assert marker.split() == ["preserved", "SECRET_FROM_FILE"], marker
+    assert values == {"SECRET_FROM_FILE": "DUMMY_FILE_SECRET", "OPENROUTER_API_KEY": OPERATOR,
+                      "_ctl_preserved": None, "preserved": "SECRET_FROM_FILE"}
+
+
+@needs_bash
+def test_ctl_sh_replaces_an_inherited_record(tmp_path):
+    data = b'A1=DUMMY_A1\nHERMES_WEBUI_LAUNCH_DOTENV_KEYS=OPERATOR_ONLY_TOKEN\n'
+    marker, values = _ctl_sh_record(tmp_path, data, keys=("A1", "OPERATOR_ONLY_TOKEN"),
+                                    operator={"OPERATOR_ONLY_TOKEN": OPERATOR},
+                                    extra_env={"HERMES_WEBUI_LAUNCH_DOTENV_KEYS": "OPERATOR_ONLY_TOKEN STALE_KEY"})
+    assert marker == "A1", "an inherited record, or one in the file, survived ctl.sh's load"
+    assert values == {"A1": "DUMMY_A1", "OPERATOR_ONLY_TOKEN": OPERATOR}
+
+
+@needs_bash
+def test_ctl_sh_records_the_file_keys_again_on_restart(tmp_path):
+    """``restart`` loads the file in stop and again in start: the second load must not take the keys the first
+    one set for the operator's, and a key removed in between is gone."""
+    first = b'A1=DUMMY_A1\nA2=DUMMY_A2\nOPENROUTER_API_KEY=DUMMY_FILE_KEY\n'
+    keys = ("A1", "A2", "OPENROUTER_API_KEY")
+    operator = {"OPENROUTER_API_KEY": OPERATOR}
+    marker, values = _ctl_sh_record(tmp_path, first, keys=keys, operator=operator, reload_with=first)
+    assert (marker, values) == ("A1 A2", {"A1": "DUMMY_A1", "A2": "DUMMY_A2", "OPENROUTER_API_KEY": OPERATOR})
+    marker, values = _ctl_sh_record(tmp_path, first, keys=keys, operator=operator,
+                                    reload_with=b'A1=DUMMY_A1_EDITED\nOPENROUTER_API_KEY=DUMMY_FILE_KEY\n')
+    assert (marker, values) == ("A1", {"A1": "DUMMY_A1_EDITED", "A2": None, "OPENROUTER_API_KEY": OPERATOR})
+
+
+# ── a record only ever takes keys out of the operator env (fail-safe) ──
+
+def test_a_forged_record_only_takes_keys_out_of_the_operator_env(monkeypatch, tmp_path):
+    import api.paths as paths
+    from api import profiles
+
+    alpha = tmp_path / "profiles" / "alpha"
+    _write(alpha / ".env", "ALPHA_OWN_KEY=DUMMY_KEY_PROFILE_A\nOPERATOR_ONLY_TOKEN=DUMMY_OPERATOR_TOKEN\n")
+    startup = {"OPERATOR_ONLY_TOKEN": "DUMMY_OPERATOR_TOKEN", "OPENROUTER_API_KEY": OPERATOR,
+               "ALPHA_OWN_KEY": "DUMMY_KEY_PROFILE_A", profiles._LAUNCH_DOTENV_KEYS_ENV: "ANY"}
+    monkeypatch.setattr(paths, "STARTUP_ENV", startup)
+    monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME", str(alpha))
+
+    def no_reading():
+        raise AssertionError("the launch home's .env was read although ctl.sh recorded its keys")
+
+    monkeypatch.setattr(profiles, "_named_launch_home_readings", no_reading)
+    for forged in (set(), {"OPERATOR_ONLY_TOKEN"}, {"NOT_IN_THE_ENV", "OPENROUTER_API_KEY"}, set(startup)):
+        monkeypatch.setattr(profiles, "_LAUNCHER_DOTENV_KEYS", frozenset(forged))
+        env = profiles.operator_env()
+        assert env == {k: v for k, v in startup.items() if k not in forged and k != profiles._LAUNCH_DOTENV_KEYS_ENV}
+        assert env.items() <= startup.items(), "a record added a key or changed a value"
+
+
+FORGED_CHILD = r"""
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+from api import profiles as P
+env = P.operator_env()
+print("RESULT " + json.dumps({"marker": sorted(P._LAUNCHER_DOTENV_KEYS),
+      "operator_env": sorted(k for k in env if k.startswith(("OPERATOR_", "ALPHA_", "OPENROUTER_"))),
+      "record_in_operator_env": P._LAUNCH_DOTENV_KEYS_ENV in env,
+      "record_in_environ": P._LAUNCH_DOTENV_KEYS_ENV in os.environ}), flush=True)
+os._exit(0)
+"""
+
+
+def test_a_record_set_without_ctl_sh_is_validated_kept_out_and_not_inherited(tmp_path):
+    """A launcher other than ctl.sh (which rewrites the record) hands over a forged one: names that aren't
+    identifiers are ignored, the named keys only leave the operator env, and the record itself reaches neither
+    the operator env nor any process WebUI starts (it is taken out of os.environ at import)."""
+    alpha = tmp_path / "home" / ".hermes" / "profiles" / "alpha"
+    _write(alpha / ".env", "ALPHA_OWN_KEY=DUMMY_KEY_PROFILE_A\n")
+    env = {"PATH": LAUNCH_PATH, "HOME": str(tmp_path / "home"), "TMPDIR": str(tmp_path), "LANG": "C.UTF-8",
+           "PYTHONDONTWRITEBYTECODE": "1", "HERMES_DISABLE_LAZY_INSTALLS": "1", "HERMES_HOME": str(alpha),
+           "HERMES_WEBUI_STATE_DIR": str(tmp_path / "state"), "HTTP_PROXY": "http://127.0.0.1:9",
+           "HTTPS_PROXY": "http://127.0.0.1:9", "ALL_PROXY": "http://127.0.0.1:9",
+           "HERMES_WEBUI_LAUNCH_DOTENV_KEYS": "OPERATOR_ONLY_TOKEN not-a-name 9X =",
+           "OPERATOR_ONLY_TOKEN": "DUMMY_OPERATOR_TOKEN", "OPENROUTER_API_KEY": OPERATOR}
+    cp = subprocess.run([sys.executable, "-c", FORGED_CHILD, str(REPO)], env=env, cwd=str(REPO),
+                        capture_output=True, text=True, timeout=120)
+    lines = [line for line in cp.stdout.splitlines() if line.startswith("RESULT ")]
+    assert lines, f"child produced no result (rc={cp.returncode}): {cp.stderr[-1500:]}"
+    assert json.loads(lines[-1][len("RESULT "):]) == {
+        "marker": ["OPERATOR_ONLY_TOKEN"], "operator_env": ["OPENROUTER_API_KEY"],
+        "record_in_operator_env": False, "record_in_environ": False}

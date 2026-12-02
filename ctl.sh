@@ -5,6 +5,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib/health_probe.sh
 . "${REPO_ROOT}/scripts/lib/health_probe.sh"
 HERMES_HOME="${HERMES_HOME:-${HOME}/.hermes}"
+# _load_hermes_dotenv's record of the keys it set (#9253); never taken from the environment.
+unset _ctl_launch_dotenv_keys
 PID_FILE="${HERMES_WEBUI_PID_FILE:-${HERMES_HOME}/webui.pid}"
 LOG_FILE="${HERMES_WEBUI_LOG_FILE:-${HERMES_HOME}/webui.log}"
 STATE_FILE="${HERMES_WEBUI_CTL_STATE_FILE:-${HERMES_HOME}/webui.ctl.env}"
@@ -54,6 +56,8 @@ _apply_env_file_safely() {
     [[ "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
     case "${key}" in
       UID | GID | EUID | EGID | PPID) continue ;;
+      # ctl.sh's own loader state (#9253): a .env line must not rewrite which keys were restored or recorded.
+      _ctl_*) continue ;;
     esac
 
     value="${value#${value%%[![:space:]]*}}"
@@ -87,6 +91,8 @@ _apply_env_file_safely() {
     fi
 
     export "${key}=${value}"
+    # _load_hermes_dotenv's record of what the file set (#9253): names only (index 0 is a sentinel, never read).
+    _ctl_dotenv_applied+=("${key}")
   done < "${env_file}"
 }
 
@@ -132,15 +138,29 @@ _load_hermes_dotenv() {
   # resolve against provider credentials defined in the Hermes env file.
   # Repo .env takes precedence (loaded above); variables already exported
   # into the shell environment (including those just set by repo .env) are
-  # captured in preserved[] before _apply_env_file_safely runs and are
+  # captured in _ctl_preserved[] before _apply_env_file_safely runs and are
   # restored afterwards, so this acts as a fallback source for vars the
   # repo .env did not define.
+  #
+  # #9253: HERMES_WEBUI_LAUNCH_DOTENV_KEYS names (never the values of) the
+  # keys this file set: those _apply_env_file_safely exported minus those
+  # restored from _ctl_preserved[] (the operator's). WebUI keeps exactly those out
+  # of root's scope instead of re-parsing the file. It is rewritten on every
+  # call (empty when nothing was loaded), so an inherited one never survives,
+  # and the keys an earlier call set (restart = stop + start) are unset first
+  # so they are not taken for operator exports.
+  local name
+  for name in ${_ctl_launch_dotenv_keys[@]+"${_ctl_launch_dotenv_keys[@]}"}; do
+    unset "${name}" 2>/dev/null || true
+  done
+  _ctl_launch_dotenv_keys=()
+  export HERMES_WEBUI_LAUNCH_DOTENV_KEYS=""
   [[ "${HERMES_WEBUI_NO_DOTENV:-0}" == "1" ]] && return 0
   local hermes_home="${HERMES_HOME:-${HOME}/.hermes}"
   local hermes_env="${hermes_home}/.env"
   [[ -f "${hermes_env}" ]] || return 0
 
-  local -a preserved=()
+  local -a _ctl_preserved=()
   local line key value
   while IFS= read -r line || [[ -n "${line}" ]]; do
     line="${line#${line%%[![:space:]]*}}"
@@ -156,18 +176,34 @@ _load_hermes_dotenv() {
     esac
     if [[ -n "${!key+x}" ]]; then
       value="${!key}"
-      preserved+=("${key}=${value}")
+      _ctl_preserved+=("${key}=${value}")
     fi
   done < "${hermes_env}"
 
+  local -a _ctl_dotenv_applied=("")
   _apply_env_file_safely "${hermes_env}"
 
-  local assignment
-  if [[ ${#preserved[@]} -gt 0 ]]; then
-    for assignment in "${preserved[@]}"; do
+  local assignment restored=" "
+  if [[ ${#_ctl_preserved[@]} -gt 0 ]]; then
+    for assignment in "${_ctl_preserved[@]}"; do
       export "${assignment}"
+      restored="${restored}${assignment%%=*} "
     done
   fi
+
+  local i=1 names=" "
+  local -a loaded=()
+  while [[ ${i} -lt ${#_ctl_dotenv_applied[@]} ]]; do
+    name="${_ctl_dotenv_applied[i]}"
+    i=$((i + 1))
+    case "${restored}${names}" in *" ${name} "*) continue ;; esac
+    [[ "${name}" == HERMES_WEBUI_LAUNCH_DOTENV_KEYS ]] && continue
+    names="${names}${name} "
+    loaded+=("${name}")
+  done
+  _ctl_launch_dotenv_keys=(${loaded[@]+"${loaded[@]}"})
+  names="${names# }"
+  export HERMES_WEBUI_LAUNCH_DOTENV_KEYS="${names% }"
 }
 
 _find_python() {
