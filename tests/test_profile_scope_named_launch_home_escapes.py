@@ -161,7 +161,8 @@ def _run_named_launch_root_active(tmp_path, launcher, child=CHILD, *, alpha_env:
             (home / ".env").write_bytes(text)
         else:
             _write(home / ".env", text)
-    launch_home = root if launch == "root" else root / "profiles" / launch
+    # root_unexported: ctl.sh's default launch, HERMES_HOME unset (ctl.sh falls back to ~/.hermes, unexported).
+    launch_home = root if launch in ("root", "root_unexported") else root / "profiles" / launch
     script = run / "launch.sh"
     _write(script, _launcher_script(launcher, marker=marker) if exports is None
            else _launcher_script(launcher, exports, marker=marker))
@@ -179,6 +180,8 @@ def _run_named_launch_root_active(tmp_path, launcher, child=CHILD, *, alpha_env:
         "HTTPS_PROXY": "http://127.0.0.1:9",
         "ALL_PROXY": "http://127.0.0.1:9",
     }
+    if launch == "root_unexported":
+        del env["HERMES_HOME"]
     if AGENT_DIR is not None:
         env["HERMES_WEBUI_AGENT_DIR"] = str(AGENT_DIR)
     cp = subprocess.run(
@@ -427,14 +430,17 @@ GATEWAY_ROOT_ENV = "HERMES_WEBUI_GATEWAY_BASE_URL=http://root-gw.invalid/r\nAPI_
 
 
 @pytest.mark.skipif(shutil.which("bash") is None or shutil.which("awk") is None, reason="needs bash and awk")
+@pytest.mark.parametrize("launch", ["root", "root_unexported"])
 @pytest.mark.parametrize("active", ["root", "beta"])
-def test_gateway_values_ctl_sh_sourced_from_the_root_env_stay_shared(tmp_path, active):
+def test_gateway_values_ctl_sh_sourced_from_the_root_env_stay_shared(tmp_path, active, launch):
     """A key-only profile keeps root's shared URL with its own key; under a named active profile root's values are
-    not profile-sourced, while that profile's own Gateway key (mirrored from its .env) is (#8432)."""
+    not profile-sourced, while that profile's own Gateway key (mirrored from its .env) is (#8432). With HERMES_HOME
+    left unexported (``./ctl.sh start``'s default) ctl.sh's record names root's keys, and WebUI, which then sees no
+    launch home, must not take them for a named profile's (#9253)."""
     others = {"beta": "HERMES_WEBUI_GATEWAY_API_KEY=DUMMY_KEY_PROFILE_B\n",
               "gamma": "HERMES_WEBUI_GATEWAY_API_KEY=DUMMY_KEY_PROFILE_C\n"}
     obs = _run_named_launch_root_active(tmp_path, "ctl_sh", GATEWAY_CHILD, alpha_env="ALPHA_OWN_KEY=DUMMY_KEY_PROFILE_A\n",
-                                        active=active, others=others, launch="root", root_env=GATEWAY_ROOT_ENV)
+                                        active=active, others=others, launch=launch, root_env=GATEWAY_ROOT_ENV)
     assert obs["process_profile"] == active, "precondition: the saved active profile is the process profile"
     assert obs["url_may_belong_to_a_profile"] is False, "root's shared Gateway URL is taken for a profile's"
     assert obs["gamma_endpoint"] == ["root-url", "gamma"]
@@ -751,9 +757,22 @@ def test_a_line_named_after_a_parser_local_does_not_change_the_record(tmp_path):
     marker, values = _ctl_sh_record(tmp_path, b'key=OPENROUTER_API_KEY\nvalue=X\nline=Y\nA1=DUMMY_A1\n',
                                     keys=("OPENROUTER_API_KEY", "A1"), operator={"OPENROUTER_API_KEY": OPERATOR})
     assert "OPENROUTER_API_KEY" not in marker.split(), marker
-    # key/value/line only ever name ctl.sh's own locals (never exported to the server), so they aren't recorded.
-    assert marker.split() == ["A1"], marker
+    # key/value/line only ever assign _apply_env_file_safely's locals (never exported to the server); naming them
+    # leaves nothing else out.
+    assert marker.split() == ["key", "value", "line", "A1"], marker
     assert values == {"OPENROUTER_API_KEY": OPERATOR, "A1": "DUMMY_A1"}
+
+
+@needs_bash
+def test_an_operator_export_named_after_a_parser_local_stays_the_operators(tmp_path):
+    """An operator export named ``value``, ``key`` or ``line`` must be seen as the operator's even when the file
+    sets the same name first: a loader local of that name would hide it, so it was recorded as the file's and
+    dropped from root's scope."""
+    operator = {"value": "DUMMY_OPERATOR_VALUE", "key": "DUMMY_OPERATOR_KEY", "line": "DUMMY_OPERATOR_LINE"}
+    marker, values = _ctl_sh_record(tmp_path, b'value=X\nkey=K\nline=L\nA1=DUMMY_A1\n',
+                                    keys=("value", "key", "line", "A1"), operator=operator)
+    assert marker.split() == ["A1"], marker
+    assert values == {**operator, "A1": "DUMMY_A1"}
 
 
 NAMED_KEY = "DUMMY_KEY_PROFILE_A"
@@ -888,9 +907,8 @@ def test_a_record_only_adds_to_by_value_provenance(monkeypatch, tmp_path):
     startup = {"OPERATOR_ONLY_TOKEN": "DUMMY_OPERATOR_TOKEN", "OPENROUTER_API_KEY": OPERATOR,
                "ALPHA_OWN_KEY": "DUMMY_KEY_PROFILE_A", profiles._LAUNCH_DOTENV_KEYS_ENV: "ANY"}
     monkeypatch.setattr(paths, "STARTUP_ENV", startup)
-    monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME", str(alpha))
-
-    monkeypatch.setattr(profiles, "_LAUNCHER_DOTENV_KEYS", None)
+    # Startup readings of alpha's .env, so the check doesn't depend on the Agent's reader being importable.
+    _record_launch_home(monkeypatch, profiles, alpha)
     by_value = profiles.operator_env()
     assert "ALPHA_OWN_KEY" not in by_value and "OPENROUTER_API_KEY" in by_value, by_value
     for record in (set(), {"OPERATOR_ONLY_TOKEN"}, {"NOT_IN_THE_ENV", "OPENROUTER_API_KEY"}, set(startup)):

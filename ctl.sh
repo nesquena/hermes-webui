@@ -155,7 +155,7 @@ _load_hermes_dotenv() {
   # so they are not taken for operator exports.
   local _ctl_name
   for _ctl_name in ${_ctl_launch_dotenv_keys[@]+"${_ctl_launch_dotenv_keys[@]}"}; do
-    unset "${_ctl_name}" 2>/dev/null || true
+    unset -v "${_ctl_name}" 2>/dev/null || true
   done
   _ctl_launch_dotenv_keys=()
   export HERMES_WEBUI_LAUNCH_DOTENV_KEYS=""
@@ -165,22 +165,22 @@ _load_hermes_dotenv() {
   [[ -f "${hermes_env}" ]] || return 0
 
   local -a _ctl_preserved=()
-  local line key value
-  while IFS= read -r line || [[ -n "${line}" ]]; do
-    line="${line#${line%%[![:space:]]*}}"
-    [[ -z "${line}" || "${line}" == \#* || "${line}" != *=* ]] && continue
-    key="${line%%=*}"
-    if [[ "${key}" =~ ^export[[:space:]]+(.+)$ ]]; then
-      key="${BASH_REMATCH[1]}"
+  # _ctl_* names: a local named like a .env key (value=...) would hide the operator's export of it here.
+  local _ctl_line _ctl_key
+  while IFS= read -r _ctl_line || [[ -n "${_ctl_line}" ]]; do
+    _ctl_line="${_ctl_line#${_ctl_line%%[![:space:]]*}}"
+    [[ -z "${_ctl_line}" || "${_ctl_line}" == \#* || "${_ctl_line}" != *=* ]] && continue
+    _ctl_key="${_ctl_line%%=*}"
+    if [[ "${_ctl_key}" =~ ^export[[:space:]]+(.+)$ ]]; then
+      _ctl_key="${BASH_REMATCH[1]}"
     fi
-    key="${key//[[:space:]]/}"
-    [[ "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-    case "${key}" in
+    _ctl_key="${_ctl_key//[[:space:]]/}"
+    [[ "${_ctl_key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+    case "${_ctl_key}" in
       UID | GID | EUID | EGID | PPID | _ctl_*) continue ;;
     esac
-    if [[ -n "${!key+x}" ]]; then
-      value="${!key}"
-      _ctl_preserved+=("${key}=${value}")
+    if [[ -n "${!_ctl_key+x}" ]]; then
+      _ctl_preserved+=("${_ctl_key}=${!_ctl_key}")
     fi
   done < "${hermes_env}"
 

@@ -48,7 +48,11 @@ _INITIAL_HERMES_HOME = os.getenv('HERMES_HOME', '').strip()
 # file's whatever its value), so a missing or partial record can't let more through than by-value does.
 _LAUNCH_DOTENV_KEYS_ENV = 'HERMES_WEBUI_LAUNCH_DOTENV_KEYS'
 _launch_dotenv_keys = os.environ.pop(_LAUNCH_DOTENV_KEYS_ENV, None)
-if _launch_dotenv_keys is not None and _INITIAL_HERMES_HOME:
+if _launch_dotenv_keys is not None and not _INITIAL_HERMES_HOME:
+    # No launch home here (ctl.sh doesn't export HERMES_HOME): the record can only name root's .env keys, and
+    # taking them for a named launch profile's would mark root's values profile-sourced.
+    _launch_dotenv_keys = None
+if _launch_dotenv_keys is not None:
     # Only ctl.sh (or the operator) may supply it. A launcher that loaded the launch home's .env some other way
     # (shell-sourced, or bootstrap.py through a linked repo .env) would take a record that file wrote, which
     # could name an operator credential and drop it; a file that names the variable, or can't be read, gets no
