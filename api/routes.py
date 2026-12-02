@@ -19761,6 +19761,11 @@ def handle_get(handler, parsed) -> bool:
     if parsed.path == "/api/gateway/status":
         return j(handler, _gateway_status_payload())
 
+    # ── Matrix channel setup (GET; active profile's .env, secrets masked; #6660) ──
+    if parsed.path == "/api/channels/matrix":
+        from api.matrix_channel import matrix_status
+        return j(handler, matrix_status())
+
     # ── MCP Servers (GET) ──
     if parsed.path == "/api/mcp/servers":
         return _handle_mcp_servers_list(handler)
@@ -22669,6 +22674,17 @@ def handle_post(handler, parsed) -> bool:
 
     if parsed.path in {"/api/gateway/start", "/api/gateway/stop", "/api/gateway/restart"}:
         return _handle_gateway_lifecycle(handler, parsed.path.rsplit("/", 1)[-1], body)
+
+    # Matrix channel setup (#6660): writes only the active profile's .env;
+    # start/restart stays with the /api/gateway/* lifecycle owner above.
+    if parsed.path in {"/api/channels/matrix", "/api/channels/matrix/delete"}:
+        from api.matrix_channel import ProfileChanged, delete_matrix, save_matrix
+        try:
+            return j(handler, (delete_matrix if parsed.path.endswith("/delete") else save_matrix)(body))
+        except ProfileChanged as exc:
+            return bad(handler, str(exc), 409)
+        except ValueError as exc:
+            return bad(handler, str(exc), 400)
 
     # ── Profile API (POST) ──
     if parsed.path == "/api/profile/switch":
