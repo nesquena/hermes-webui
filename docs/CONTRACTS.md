@@ -237,7 +237,8 @@ document only defines the review expectation.
 Auxiliary title generation is routed through the Agent's
 `title_generation` auxiliary task. Its effective provider, model, and base URL
 form one request contract: the reasoning-compatibility gate and the LLM request
-must consume that same resolved route.
+must consume that same resolved route. The unresolved-route compatibility
+path described below is an exception.
 
 - A configured explicit provider/model/base URL is injected into the auxiliary
   request. A caller-supplied route does not receive the configured task API key.
@@ -254,30 +255,44 @@ must consume that same resolved route.
   not substitute the WebUI picker catalog or the main route.
 - A blank implicit/auto route is resolved using the Agent's full
   `title_generation` availability and fallback policy before WebUI injects
-  request controls. The Agent-selected provider/model/endpoint classifies
-  those controls rather than an unavailable main route. This also includes
-  `auxiliary.title_generation.prefer_fast_model`. Whichever route the Agent's
-  preflight selects, the main route or a configured fallback, the request
-  stays `provider: auto` with the profile's main runtime and only the title
-  task's model override, never that route's explicit provider, endpoint or
-  key. The Agent then selects the route itself, with its own credentials and
+  request controls, `auxiliary.title_generation.prefer_fast_model` included.
+  When that preflight selects a route, the main route or a configured
+  fallback, the Agent-selected provider/model/endpoint classifies those
+  controls rather than an unavailable main route, and the request stays
+  `provider: auto` with the profile's main runtime and only the title task's
+  model override, never that route's explicit provider, endpoint or key. The
+  Agent then selects the route itself, with its own credentials and
   transport, and keeps its HTTP-failure recovery: a 401 or 402 from the
-  selected route moves on to the next configured fallback. If only the
-  Agent's main-route candidate is available (its full resolver is missing or
-  raises ImportError), the request is that candidate's provider, endpoint,
+  selected route moves on to the next configured fallback.
+- If only the Agent's main-route candidate is available (its full resolver is
+  missing or raises ImportError, or selects a route but names no provider or
+  no model for it), the request is that candidate's provider, endpoint,
   key and transport, without that fallback; a title-model override changes
-  only the model. On each of these routes, a selected fallback included, the
-  override applies as on the Agent's own automatic route: an
-  OpenRouter-format `vendor/model` override gives way to the route's own model
-  when that model has no `/` and OpenRouter does not serve the route. If the
-  Agent cannot resolve the route at all, the request stays implicit; WebUI's
-  own guess only classifies request controls.
+  only the model. On this route and on the automatic one above, a selected
+  fallback included, the override applies as on the Agent's own automatic
+  route: an OpenRouter-format `vendor/model` override gives way to the
+  route's own model when that model has no `/` and OpenRouter does not serve
+  the route.
+- Unresolved-route compatibility exception, distinct from the automatic
+  resolution above: if the Agent offers no main-route candidate at all (no
+  `_main_route_target()`, an empty candidate, or an error other than
+  ImportError while resolving), the request stays implicit (`provider` unset,
+  or `auto` for the legacy `local` spelling, with the title task's model
+  override and no endpoint), while WebUI's own `resolve_model_provider()`
+  guess classifies the request controls. That guess is not the Agent's
+  route, so on this path the gate and the request can name different routes.
+  If the preflight runs and finds no available route, the request names no
+  provider or model, leaving the task to the Agent's own configuration, and
+  request controls are omitted.
 - An inherited main route retains the main model's resolved transport
   (`api_mode`, including `anthropic_messages`), even when title_generation
   specifies only a model override. An explicit title-task `api_key` or
   `api_mode` overrides the inherited main route. Both travel in the main
-  runtime, the only input the Agent's automatic route reads; a registered
-  named custom main provider still takes its key from its own entry.
+  runtime the request hands to the Agent's automatic route. An inherited
+  limit, unchanged by this route handling: when an automatic title task
+  inherits a registered `custom:<name>` main provider, the Agent takes the key
+  from that provider's entry, so the title task's `api_key` does not reach
+  the wire on that path.
 - A fallback provider retains its own selected endpoint, API key and transport
   (including named-custom fallback overrides), as the Agent builds it; WebUI
   never copies a fallback's credentials into the request. Title-task `api_key`
