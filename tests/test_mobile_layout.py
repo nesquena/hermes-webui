@@ -1795,9 +1795,10 @@ def test_viewport_requests_keyboard_content_resize():
 def test_pwa_safe_area_top_stays_scoped_to_installed_modes():
     """The PWA shell should not opt into cover-mode geometry for every browser surface.
 
-    The installed status bar must also stay non-edge-to-edge: iOS 26+ only
-    suppresses the top scroll-pocket blur while the status bar obscures the web
-    view, so `black-translucent` must not come back.
+    The installed status bar must also stay non-edge-to-edge: on iOS 27
+    (observed on device; iOS 26 inferred from the same WebKit family) the
+    system only suppresses the top scroll-pocket blur while the status bar
+    obscures the web view, so `black-translucent` must not come back.
     """
     assert 'viewport-fit=cover' not in HTML
     assert 'apple-mobile-web-app-status-bar-style" content="default"' in HTML
@@ -1809,15 +1810,17 @@ def test_pwa_safe_area_top_stays_scoped_to_installed_modes():
 
 def test_installed_ios_titlebar_is_the_status_bar_color_source():
     """iOS 26/27 draw a wide scroll-pocket blur over the top of an installed web
-    app unless an opaque fixed/sticky box is hit-tested at the top edge. The
-    opaque app titlebar provides that box, paired with status-bar-style=default.
+    app unless an opaque fixed/sticky box is hit-tested at the top edge (iOS 27
+    observed on device, iOS 26 inferred). The opaque app titlebar provides that
+    box, paired with status-bar-style=default.
 
-    The rule must exist in BOTH places, and neither copy is redundant:
-    style.css is what an HTTPS / service-worker deployment delivers, while the
-    inlined copy in index.html is the only channel that reaches an app installed
-    from a non-secure origin (no service worker registers there, and the `?v=`
-    stylesheet URL is immutable for a year). Dropping either copy silently
-    loses the fix on one of the two deployment shapes.
+    The rule must exist in BOTH places: style.css is the normal delivery path
+    for HTTPS / service-worker deployments, while the inlined copy in index.html
+    is a safeguard for installs still pinned to an older `?v=` stylesheet. On a
+    non-secure origin (plain HTTP on a LAN/Tailscale address) no service worker
+    registers, so a version bump is the only way a rebuilt style.css reaches the
+    app, whereas index.html is re-fetched on every launch. Dropping the inline
+    copy would leave a stale install unfixed until the next release.
     """
     pattern = r"\.pwa-standalone\.pwa-ios \.app-titlebar\{[^}]*\}"
     for label, source in (("style.css", CSS), ("index.html", HTML)):
