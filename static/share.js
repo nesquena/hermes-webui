@@ -297,14 +297,16 @@ function _shareRenderMessages(messages){
     const body=row.querySelector('.share-message-body');
     if(body&&_shareMissingWords(source,body).length) _shareShowPlainText(body,source);
     if(body) body.querySelectorAll('table').forEach(table=>{
-      if(table.closest('.csv-table-wrap')) return;
-      const scroll=document.createElement('div');
-      scroll.className='share-table-scroll';
+      let scroll=table.closest('.csv-table-wrap');
+      if(!scroll){
+        scroll=document.createElement('div');
+        scroll.className='share-table-scroll';
+        table.replaceWith(scroll);
+        scroll.appendChild(table);
+      }
       scroll.tabIndex=0;
       scroll.setAttribute('role','region');
       scroll.setAttribute('aria-label','Scrollable table');
-      table.replaceWith(scroll);
-      scroll.appendChild(table);
     });
     wrap.appendChild(row);
   });

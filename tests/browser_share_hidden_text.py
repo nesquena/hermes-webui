@@ -200,7 +200,7 @@ WIDE_TABLE = "\n".join(
 )
 
 TABLE_LIST = '<table><tr><td><ol><li value="9999">marker content</li></ol></td></tr></table>'
-CSV_TABLE = '```csv\nName,Value\nExample,42\n```'
+CSV_TABLE = '```csv\n' + ','.join(f'Column{n:02}' for n in range(WIDE_COLUMNS)) + '\n' + ','.join(['42'] * WIDE_COLUMNS) + '\n```'
 
 # Random messages: tokens renderMd treats specially, with numbered marker words.
 # Address tokens end with a space so a marker never joins an address.
@@ -370,8 +370,19 @@ def _check_csv_table(browser, token):
         page.goto(f"/share/{token}", wait_until="domcontentloaded")
         table = page.locator('.share-message-body .csv-table-wrap table')
         table.wait_for(timeout=10000)
-        nested = table.evaluate("table => Boolean(table.closest('.share-table-scroll'))")
-        return ["CSV table has a redundant share-table scroll container"] if nested else []
+        if table.evaluate("table => Boolean(table.closest('.share-table-scroll'))"):
+            return ["CSV table has a redundant share-table scroll container"]
+        region = page.get_by_role("region", name="Scrollable table")
+        if region.count() != 1 or region.get_attribute("tabindex") != "0":
+            return ["CSV table's scroll container must be a named keyboard focus target"]
+        region.focus()
+        page.keyboard.press("ArrowRight")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if region.evaluate("node => node === document.activeElement && node.scrollLeft > 0"):
+                return []
+            page.wait_for_timeout(50)
+        return ["ArrowRight did not scroll the focused CSV table"]
     finally:
         ctx.close()
 
