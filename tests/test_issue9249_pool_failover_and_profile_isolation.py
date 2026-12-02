@@ -63,15 +63,21 @@ class _Entry:
 class _Pool:
     """Minimal stand-in for ``agent.credential_pool.CredentialPool``."""
 
-    def __init__(self, entries, *, provider="custom:<slug>", pick=None):
+    def __init__(self, provider, entries, *, pick=None):
         self.provider = provider
         self._entries = list(entries)
         self._pick = pick
+        self._persisted_token_pairs = {}
 
     def entries(self):
         return list(self._entries)
 
     def choose(self):
+        if self._pick is not None:
+            return self._pick(self._entries)
+        return self._entries[0] if self._entries else None
+
+    def select(self):
         if self._pick is not None:
             return self._pick(self._entries)
         return self._entries[0] if self._entries else None
@@ -134,12 +140,25 @@ def _command_token_source_stub(monkeypatch):
     return module
 
 
+def _credential_pool_class_stub(monkeypatch):
+    """Install the minimal pool constructor used by ``_pool_with_entries``."""
+    package = sys.modules.get("agent")
+    if package is None:
+        package = types.ModuleType("agent")
+        package.__path__ = []
+        monkeypatch.setitem(sys.modules, "agent", package)
+    module = types.ModuleType("agent.credential_pool")
+    module.__dict__["CredentialPool"] = _Pool
+    monkeypatch.setitem(sys.modules, "agent.credential_pool", module)
+    return module
+
+
 # ── regression 2: one unresolved entry must not discard the whole pool ───────
 
 
 def test_mixed_pool_flips_past_an_unresolved_entry_to_the_usable_one(monkeypatch):
     """``[${VAR}, <valid>]`` must still complete a turn on the valid key."""
-    pool = _Pool([_Entry("dead", "${WEBUI_9249_UNSET}"), _Entry("live", "valid-pool-key")])
+    pool = _Pool("custom:<slug>", [_Entry("dead", "${WEBUI_9249_UNSET}"), _Entry("live", "valid-pool-key")])
     _pool_stub(monkeypatch, {"api_key": "${WEBUI_9249_UNSET}", "credential_pool": pool})
     _patch_cfg(monkeypatch, _record())
 
@@ -157,6 +176,7 @@ def test_the_pool_strategy_is_the_one_that_picks_the_entry(monkeypatch):
     """Selection uses the pool's own ``choose()`` rather than first-entry order."""
     live = _Entry("live", "valid-pool-key")
     pool = _Pool(
+        "custom:<slug>",
         [_Entry("dead", "${WEBUI_9249_UNSET}"), live],
         pick=lambda entries: next(e for e in entries if e.id == "live"),
     )
@@ -168,9 +188,57 @@ def test_the_pool_strategy_is_the_one_that_picks_the_entry(monkeypatch):
     assert runtime["api_key"] == "valid-pool-key"
 
 
+def test_an_exhausted_pool_does_not_fall_back_to_a_listed_key(monkeypatch):
+    """No selector result means no credential; never call select after choose."""
+    pool = _Pool("custom:<slug>", [_Entry("live", "valid-pool-key")])
+    select_calls = []
+    monkeypatch.setattr(pool, "choose", lambda: None)
+    monkeypatch.setattr(pool, "select", lambda: select_calls.append("called"))
+    monkeypatch.setattr(config, "_pool_with_entries", lambda original, entries: original)
+    _pool_stub(monkeypatch, {"api_key": "${WEBUI_9249_UNSET}", "credential_pool": pool})
+
+    runtime = config._custom_record_pool_runtime(_URL, _record())
+
+    assert runtime is None, runtime
+    assert select_calls == [], "choose() already owns selection; select() mutates the pool"
+
+
+def test_two_usable_entries_follow_the_pool_strategy(monkeypatch):
+    """With two usable rows, the strategy's second-row choice must win."""
+    first = _Entry("first", "first-key")
+    second = _Entry("second", "second-key")
+    pool = _Pool(
+        "custom:<slug>",
+        [_Entry("dead", "${WEBUI_9249_UNSET}"), first, second],
+        pick=lambda entries: next(e for e in entries if e.id == "second"),
+    )
+    monkeypatch.setattr(config, "_pool_with_entries", lambda original, entries: original)
+    _pool_stub(monkeypatch, {"api_key": "${WEBUI_9249_UNSET}", "credential_pool": pool})
+
+    runtime = config._custom_record_pool_runtime(_URL, _record())
+
+    assert runtime is not None
+    assert runtime["api_key"] == "second-key"
+
+
+def test_filtered_pool_keeps_persisted_token_baselines(monkeypatch):
+    """Rebuilding the filtered view must retain stale-generation protection."""
+    _credential_pool_class_stub(monkeypatch)
+    pool = _Pool("custom:<slug>", [_Entry("dead", "${WEBUI_9249_UNSET}"), _Entry("live", "valid-pool-key")])
+    baselines = {"live": ("persisted-access", "persisted-refresh")}
+    pool._persisted_token_pairs = baselines
+    _pool_stub(monkeypatch, {"api_key": "${WEBUI_9249_UNSET}", "credential_pool": pool})
+
+    runtime = config._custom_record_pool_runtime(_URL, _record())
+
+    assert runtime is not None
+    assert runtime["credential_pool"] is not pool
+    assert runtime["credential_pool"]._persisted_token_pairs == baselines
+
+
 def test_embedded_unresolved_entry_is_skipped_too(monkeypatch):
     """Unresolved means ``${...}`` ANYWHERE in the entry's credential."""
-    pool = _Pool([_Entry("dead", "prefix-${WEBUI_9249_UNSET}"), _Entry("live", "valid-pool-key")])
+    pool = _Pool("custom:<slug>", [_Entry("dead", "prefix-${WEBUI_9249_UNSET}"), _Entry("live", "valid-pool-key")])
     _pool_stub(monkeypatch, {"api_key": "prefix-${WEBUI_9249_UNSET}", "credential_pool": pool})
     _patch_cfg(monkeypatch, _record())
 
@@ -181,7 +249,7 @@ def test_embedded_unresolved_entry_is_skipped_too(monkeypatch):
 
 def test_a_pool_with_no_usable_entry_is_refused(monkeypatch):
     """Refusal stays terminal only when NOTHING usable remains."""
-    pool = _Pool([_Entry("d1", "${A}"), _Entry("d2", "pre-${B}")])
+    pool = _Pool("custom:<slug>", [_Entry("d1", "${A}"), _Entry("d2", "pre-${B}")])
     _pool_stub(monkeypatch, {"api_key": "${A}", "credential_pool": pool})
     _patch_cfg(monkeypatch, _record())
 
@@ -205,7 +273,7 @@ def test_a_stubbed_pool_without_entries_keeps_the_conservative_drop(monkeypatch)
 
 def test_record_without_its_own_key_refuses_rather_than_going_keyless(monkeypatch):
     """A record whose only credential source is an unresolved pool is NOT keyless."""
-    pool = _Pool([_Entry("dead", "${WEBUI_9249_UNSET}")])
+    pool = _Pool("custom:<slug>", [_Entry("dead", "${WEBUI_9249_UNSET}")])
     _pool_stub(monkeypatch, {"api_key": "${WEBUI_9249_UNSET}", "credential_pool": pool})
     _patch_cfg(monkeypatch, _record())  # no api_key of its own
 
@@ -486,6 +554,22 @@ def test_a_declared_key_cmd_blocks_the_host_key_too(monkeypatch):
     assert config.custom_provider_route_error(bundle) is None
 
 
+def test_key_cmd_survives_an_all_unresolved_pool(monkeypatch):
+    """A declared-but-keyless pool must not suppress the record's working key_cmd."""
+    pool = _Pool("custom:<slug>", [_Entry("dead", "${WEBUI_9249_UNSET}")])
+    _pool_stub(monkeypatch, {"api_key": "${WEBUI_9249_UNSET}", "credential_pool": pool})
+    _command_token_source_stub(monkeypatch)
+    _patch_cfg(
+        monkeypatch,
+        _record(base_url="https://api.openai.com/v1", key_cmd="printf test-token"),
+    )
+
+    bundle = _merge()
+    assert callable(bundle["api_key"]), bundle
+    assert bundle["api_key"]() == "test-token"
+    assert config.custom_provider_route_error(bundle) is None
+
+
 def test_a_record_with_no_declared_credential_still_uses_the_host_key(monkeypatch):
     """Control: the host-gated key keeps serving records that declare nothing."""
     monkeypatch.setattr(config, "_host_gated_env_key", lambda base_url: "host-env-key")
@@ -505,7 +589,7 @@ def test_a_record_with_no_declared_credential_still_uses_the_host_key(monkeypatc
 )
 def test_dollar_shapes_that_are_not_env_refs_keep_flowing(monkeypatch, value):
     """Only ``${...}`` is a reference; ordinary dollar text is a real key."""
-    pool = _Pool([_Entry("live", value)])
+    pool = _Pool("custom:<slug>", [_Entry("live", value)])
     _pool_stub(monkeypatch, {"api_key": value, "credential_pool": pool})
     _patch_cfg(monkeypatch, _record())
 

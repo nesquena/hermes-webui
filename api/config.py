@@ -5178,7 +5178,12 @@ def _pool_with_entries(pool, entries):
         from agent.credential_pool import CredentialPool
 
         provider = str(getattr(pool, "provider", "") or "custom")
-        return CredentialPool(provider, list(entries))
+        filtered = CredentialPool(provider, list(entries))
+        # Match the Agent's entry-scoped view: the filtered pool persists into
+        # the same store, so it must retain the last written token generations
+        # or a stale row can overwrite a peer's newer credential.
+        filtered._persisted_token_pairs = getattr(pool, "_persisted_token_pairs", {})
+        return filtered
     except Exception:
         return pool
 
@@ -5187,10 +5192,13 @@ def _pick_pool_entry(pool, entries):
     """The entry ``pool``'s own selection strategy would pick from ``entries``.
 
     ``choose`` is the Agent's own read-only selection (no counting, no
-    rotation, no persistence — the key has not been used yet). Without it,
-    ``select`` is the strategy's only other entry point, and the first usable
-    entry is the last resort. A choice whose credential is still unresolved
-    never wins.
+    rotation, no persistence — the key has not been used yet). If it is
+    absent, ``select`` is the strategy's only other entry point. Once a
+    selector exists, its empty result is authoritative: calling ``select``
+    after ``choose`` returned None can rotate and persist an exhausted pool,
+    and falling back to list order can send a key the selector rejected.
+    The first usable entry is therefore only a fallback for pools with no
+    selector at all. A choice whose credential is still unresolved never wins.
     """
     for name in ("choose", "select"):
         selector = getattr(pool, name, None)
@@ -5199,9 +5207,10 @@ def _pick_pool_entry(pool, entries):
         try:
             choice = selector()
         except Exception:
-            choice = None
+            return None
         if choice is not None and not _has_env_ref(_pool_entry_key(choice)):
             return choice
+        return None
     for entry in entries:
         if not _has_env_ref(_pool_entry_key(entry)):
             return entry
@@ -5517,6 +5526,7 @@ def resolve_custom_provider_bundle(
     # endpoint's credential AND its pool object come from the same lookup.
     api_key = None
     pool_runtime = None if lookup_only else _custom_record_pool_runtime(base_url, record)
+    pool_supplied_key = bool(pool_runtime and pool_runtime.get("api_key"))
     if pool_runtime:
         api_key = pool_runtime.get("api_key") or None
         if pool_runtime.get("credential_pool") is not None:
@@ -5536,9 +5546,9 @@ def resolve_custom_provider_bundle(
             api_key = _host_gated_env_key(base_url)
 
     # ``key_cmd`` beats a static api_key / key_env (short-lived bearers go stale
-    # mid-session), but never displaces a pooled credential, which the pool
-    # itself already rotates.
-    if not pool_runtime and not lookup_only:
+    # mid-session), but never displaces a pooled credential that actually
+    # supplied a key. A declared-but-empty pool still allows ``key_cmd``.
+    if not pool_supplied_key and not lookup_only:
         token_provider = _custom_record_key_cmd_provider(base_url, record, pid)
         if token_provider is not None:
             api_key = token_provider
