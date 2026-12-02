@@ -374,7 +374,7 @@ class Handler(BaseHTTPRequestHandler):
             'ts': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
             'remote': remote,
             'method': getattr(self, 'command', None) or '-',
-            'path': getattr(self, 'path', None) or '-',
+            'path': getattr(self, '_client_log_path', None) or getattr(self, 'path', None) or '-',
             'status': int(code) if str(code).isdigit() else code,
             'ms': duration_ms,
         }
@@ -567,7 +567,7 @@ def _abort_if_already_serving(host: str, port: int) -> None:
         pass
 
 
-def main(*, client_admission=None) -> None:
+def main(*, client_admission=None, client_get_paths=()) -> None:
     from api.config import print_startup_config, verify_hermes_imports, _HERMES_FOUND, _AGENT_DIR
 
     _ignore_sigpipe()
@@ -695,6 +695,7 @@ def main(*, client_admission=None) -> None:
     _abort_if_already_serving(HOST, PORT)
     httpd = QuietHTTPServer((HOST, PORT), Handler)
     httpd.client_admission = client_admission
+    httpd.client_get_paths = frozenset(client_get_paths)
     from api.gateway_chat import resume_gateway_runs_after_restart; resume_gateway_runs_after_restart()  # bound, not yet serving
 
     from api.config import TLS_ENABLED, TLS_CERT, TLS_KEY

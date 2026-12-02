@@ -56,7 +56,8 @@ leaves the mount disabled. The callback is Python code supplied by the embedding
 application, with the same trust as that application. Extension manifests,
 gallery entries, environment variables and HTTP requests cannot install it.
 
-The callback is a context manager called as `client_admission(handler, parsed)` for
+Once core has checked the URL, method, bearer shape, absence of cookies and origin,
+the callback is a context manager called as `client_admission(handler, parsed)` for
 the original request under `/client`. It must authenticate the bearer and bind its
 member, workspace, scope, expiry, exact method, path, query and origin before
 yielding an approved query string. It can remove credential-only query fields.
@@ -67,7 +68,10 @@ enforce revocation on long-lived or upgraded connections.
 
 Core dispatches only GET and POST, checks the origin, requires one explicit bearer
 and no cookies, and strips only the fixed `/client` prefix. The callback cannot
-select another API path. Cookie-free writes with an admitted grant retain origin
+select another API path. For an existing non-API streaming handler, an embedder may
+pass exact GET paths in `client_get_paths`. This accepts no wildcard or write method
+and defaults to empty. Every matching request still requires the admission callback.
+Cookie-free writes with an admitted grant retain origin
 checks. Ordinary browser requests retain their browser authentication and CSRF
 checks, including on a reused connection. No session cookie is created by the mount.
 

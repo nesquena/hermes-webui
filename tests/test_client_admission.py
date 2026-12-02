@@ -4,6 +4,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import urlparse
 
+import json
+
 import pytest
 
 from api import client_admission, routes
@@ -19,7 +21,8 @@ def request(*, admit=approve):
     headers["Host"] = "workspace.test"
     headers["Origin"] = "https://workspace.test"
     headers["Authorization"] = "Bearer fixture-grant"
-    return SimpleNamespace(headers=headers, command="POST", server=SimpleNamespace(client_admission=admit))
+    return SimpleNamespace(headers=headers, command="POST", path="/client/api/fixture?view=one",
+                           request_version="HTTP/1.1", server=SimpleNamespace(client_admission=admit))
 
 
 def test_grant_only_applies_during_one_scoped_dispatch(monkeypatch):
@@ -35,6 +38,7 @@ def test_grant_only_applies_during_one_scoped_dispatch(monkeypatch):
 
     assert client_admission.serve_client_request(handler, path, serve)
     assert seen == [("/api/fixture?view=one", "/api/fixture?view=one", True)]
+    assert handler.path == path.geturl()
     assert not routes._check_csrf(handler)
     assert not client_admission.serve_client_request(handler, urlparse("/api/fixture"), serve)
     assert not client_admission.serve_client_request(request(admit=None), path, serve)
@@ -42,7 +46,8 @@ def test_grant_only_applies_during_one_scoped_dispatch(monkeypatch):
 
 @pytest.mark.parametrize("case", ["cookie", "foreign_origin", "missing_bearer", "duplicate_bearer", "method", "other_path"])
 def test_native_mount_never_dispatches_an_ambiguous_request(monkeypatch, case):
-    handler = request()
+    never_called = Mock(side_effect=AssertionError("invalid input reached the provider"))
+    handler = request(admit=never_called)
     path = "/client/api/fixture"
     if case == "cookie":
         handler.headers["Cookie"] = "session=fixture"
@@ -60,7 +65,11 @@ def test_native_mount_never_dispatches_an_ambiguous_request(monkeypatch, case):
     monkeypatch.setattr(client_admission, "j", error)
     assert client_admission.serve_client_request(handler, urlparse(path), serve)
     assert handler.close_connection
-    assert error.call_args.kwargs["status"] == 403
+    assert error.call_args.kwargs["status"] == {
+        "method": 404, "other_path": 404, "missing_bearer": 401, "duplicate_bearer": 401,
+        "foreign_origin": 403, "cookie": 403,
+    }[case]
+    never_called.assert_not_called()
     serve.assert_not_called()
 
 
@@ -78,3 +87,59 @@ def test_denial_and_exception_never_retry_browser_auth():
         client_admission.serve_client_request(handler, path, Mock(side_effect=RuntimeError("fixture")))
     assert not client_admission.has_client_grant(handler)
     assert handler.close_connection
+
+
+def test_provider_exit_sees_original_request_on_success_and_failure():
+    exits = []
+    @contextmanager
+    def grant(handler, parsed):
+        try:
+            yield parsed.query
+        finally:
+            exits.append((handler.path, client_admission.has_client_grant(handler)))
+
+    handler = request(admit=grant)
+    for fail in (False, True):
+        handler.path = "/client/api/fixture?view=two"
+        route = urlparse(handler.path)
+        try:
+            client_admission.serve_client_request(
+                handler, route, Mock(side_effect=RuntimeError("failed") if fail else None))
+        except RuntimeError:
+            assert fail
+        assert not client_admission.has_client_grant(handler)
+    assert exits == [("/client/api/fixture?view=two", False)] * 2
+    assert handler.path == "/client/api/fixture"  # the outer error logger needs only the path
+
+
+def test_extra_get_is_exact_and_still_needs_a_grant(monkeypatch):
+    handler = request()
+    handler.server.client_get_paths = frozenset({"/stream/listen"})
+    serve, error = Mock(), Mock()
+    monkeypatch.setattr(client_admission, "j", error)
+    for method, path in (("POST", "/client/stream/listen"), ("GET", "/client/stream/listen/other")):
+        handler.command, handler.path = method, path
+        assert client_admission.serve_client_request(handler, urlparse(path), serve)
+        assert error.call_args.kwargs["status"] == 404
+    serve.assert_not_called()
+    handler.command, handler.path = "GET", "/client/stream/listen"
+    assert client_admission.serve_client_request(handler, urlparse(handler.path), serve)
+    assert serve.call_args.args[1].path == "/stream/listen"
+    del handler.headers["Authorization"]
+    assert client_admission.serve_client_request(handler, urlparse(handler.path), serve)
+    assert error.call_args.kwargs["status"] == 401
+    assert serve.call_count == 1
+
+
+def test_mounted_access_log_omits_query_without_changing_route_arguments():
+    from server import Handler
+    handler = request()
+    logged = []
+    handler._safe_webui_print = logged.append
+    handler.path = "/client/api/fixture?private=fixture"
+    def serve(handler, parsed):
+        assert parsed.query == "private=fixture"
+        Handler.log_request(handler, 200)
+    assert client_admission.serve_client_request(handler, urlparse(handler.path), serve)
+    assert json.loads(logged[0].split(" ", 1)[1])["path"] == "/client/api/fixture"
+    assert not hasattr(handler, "_client_log_path")
