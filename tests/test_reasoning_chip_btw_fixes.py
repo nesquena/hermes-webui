@@ -258,8 +258,13 @@ class TestBtwStreamDoneGuard:
         """Regression for PR #935: _ensureBtwRow reads $('msgInner') — the
         CURRENTLY-viewed session's container.  If the user switched sessions
         during the /btw stream, creating a bubble here would put it in the
-        wrong session.  The done handler must guard on S.session.session_id
-        matching the parent sid before creating a new bubble.
+        wrong session.  The done handler must guard on the parent sid being the
+        current pane before creating a new bubble.
+
+        The guard is expressed through `_isSessionCurrentPane(parentSid)`: a
+        bare `S.session.session_id === parentSid` comparison still passes while
+        `loadSession()` has swapped #msgInner for another session's loading
+        placeholder (#9390).
         """
         fn = self.get_attach_btw()
         done_block_m = re.search(
@@ -268,12 +273,16 @@ class TestBtwStreamDoneGuard:
         )
         assert done_block_m
         block = done_block_m.group(0)
-        # The _ensureBtwRow call must be guarded by a session-match check
-        assert ("S.session" in block and "parentSid" in block), (
-            "_ensureBtwRow() in the done handler must be gated on "
-            "S.session.session_id === parentSid — otherwise a user who "
-            "switched sessions during the /btw stream gets the answer "
-            "bubble injected into the wrong session's container"
+        # The _ensureBtwRow call must be gated on the parent sid still owning
+        # the pane; either the shared helper or an explicit session-id compare
+        # is acceptable, but the guard may not be dropped.
+        assert "parentSid" in block and (
+            "_isSessionCurrentPane" in block or "session_id" in block
+        ), (
+            "_ensureBtwRow() in the done handler must be gated on the current "
+            "pane still belonging to parentSid — otherwise a user who switched "
+            "sessions during the /btw stream gets the answer bubble injected "
+            "into the wrong session's container"
         )
 
     def test_stream_done_set_before_close_in_done(self):
