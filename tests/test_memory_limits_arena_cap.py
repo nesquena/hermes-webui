@@ -116,7 +116,7 @@ def test_exec_time_setting_wins_over_webui_knob():
 
 
 def test_other_tunables_are_not_an_arena_setting(info_log):
-    # Only an item named glibc.malloc.arena_max (or its alias) counts, not a lookalike.
+    # Only an item named exactly glibc.malloc.arena_max counts, not a lookalike.
     env = {"GLIBC_TUNABLES": "glibc.malloc.arena_test=1:xglibc.malloc.arena_max=9:glibc.malloc.arena_maxx=9"}
     applied, libc = _apply(env, launch_environ=dict(env))
     assert applied is True

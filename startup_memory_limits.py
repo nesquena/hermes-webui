@@ -125,7 +125,9 @@ def _launch_environ() -> dict[str, str] | None:
     from the block is retained or logged. A raw ``execve`` can pass a variable
     twice; the first entry that is an arena setting is kept, so a duplicate
     without one (blank, or a ``GLIBC_TUNABLES`` string with no arena item)
-    cannot hide a setting.
+    cannot hide a setting. That needs a readable launch block: when it can't
+    be read (``None``), ``os.environ`` holds only the first entry, which may
+    hide a later one.
     """
     try:
         with open(_EXEC_ENVIRON, "rb") as fh:
@@ -221,8 +223,10 @@ def apply_startup_arena_cap(
     * An arena setting in the exec-time environment is the operator's and
       wins, whatever its value: nothing is applied. That is a non-blank
       ``MALLOC_ARENA_MAX``, or a ``GLIBC_TUNABLES`` item named
-      ``glibc.malloc.arena_max`` (or ``MALLOC_ARENA_MAX``) with a non-blank
-      value. When the value is not a plain positive integer (``4``, but not
+      ``glibc.malloc.arena_max`` with a non-blank value. (A
+      ``MALLOC_ARENA_MAX`` item inside ``GLIBC_TUNABLES`` is ignored by
+      glibc, so it is no setting: it gets a warning and the default cap.)
+      When the value is not a plain positive integer (``4``, but not
       ``0``, ``-1``, ``abc``, ``010`` or a value with blanks around it), or
       the ``GLIBC_TUNABLES`` string is malformed, glibc may have set no cap
       from it, so one warning per setting says so. The module does not try
