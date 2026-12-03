@@ -109,103 +109,77 @@ def _launcher_dotenv_values(env_path) -> dict[str, str]:
     return values
 
 
-_SHELL_ASSIGNMENT = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)=')
+def _strip_literal_inline_comment(value: str) -> str:
+    """Drop a ``# ...`` comment after a value: a quoted value ends at its closing quote (backslash-aware
+    inside double quotes), an unquoted one at its first whitespace-then-``#``."""
+    value = value.strip()
+    if not value:
+        return value
+    quote = value[0]
+    if quote in ("'", '"'):
+        i = 1
+        while i < len(value):
+            ch = value[i]
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                return value[:i + 1] if value[i + 1:].lstrip().startswith("#") else value
+            i += 1
+        return value  # unterminated quote: left as written
+    return re.split(r"\s+#", value, maxsplit=1)[0].strip()
+
+
+def _parse_literal_env_value(raw_value: str) -> str:
+    """A bare, ``'single'`` or ``"double"`` value; inside double quotes only ``\\"`` and ``\\\\`` are
+    unescaped, so ``\\t`` and ``\\n`` stay two characters, as a shell keeps them."""
+    value = raw_value.strip()
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        quoted = value[1:-1]
+        parsed: list[str] = []
+        i = 0
+        while i < len(quoted):
+            escaped = quoted[i] == "\\" and quoted[i + 1:i + 2] in ('"', "\\")
+            parsed.append(quoted[i + 1] if escaped else quoted[i])
+            i += 2 if escaped else 1
+        return "".join(parsed)
+    if len(value) >= 2 and value[0] == value[-1] == "'":
+        return value[1:-1]
+    return value
 
 
 def _shell_sourced_dotenv_values(env_path) -> dict[str, str]:
-    """A .env file's values as a POSIX shell exports them after ``set -a; . file``; {} on error.
+    """A .env file's values with double-quoted escapes kept literal, the way a shell's ``set -a; . file``
+    exports the lines Hermes writes; {} when the file can't be read.
 
-    WebUI's own reading, so it does not depend on which ``.env`` parser the installed Agent uses
-    (``load_env_file`` read this way up to v0.23.5 and decodes escapes like python-dotenv since v0.23.6).
-    Single quotes are literal; inside double quotes a backslash escapes only ``$ ` " \\`` and a newline,
-    so ``\\t`` stays two characters; an unquoted backslash escapes the next character; ``#`` starts a
-    comment only at a word's start; quoted values may span lines. Only plain assignments count: a line
-    whose words are all ``NAME=word`` (optionally after ``export``). A value with a ``$`` or backtick
-    expansion or an unquoted ``~`` depends on the shell's state and is left out, as is a line that runs
-    a command (``NAME=v cmd``) or uses an operator (``; & | < > ( )``). An unterminated quote ends the
-    read, as it ends the shell's."""
-    values: dict[str, str] = {}
+    Up to v0.23.5 the Agent's ``load_env_file`` read files exactly this way, and WebUI's launch-env provenance
+    (``operator_env()``, the root launch env) was built and tested against it. Since v0.23.6 that reader decodes
+    ``\\t``/``\\n`` inside double quotes like python-dotenv, which a shell does not, so a shell-sourced value
+    stopped matching. This is a frozen copy of the earlier tokenizer, so the check no longer depends on the
+    installed Agent: ``export`` prefix, full-line and inline ``#`` comments, ``'single'`` literal,
+    ``"double"`` with only ``\\"`` and ``\\\\`` unescaped. It is deliberately not a shell parser:
+    multi-line quotes, ``;`` lists, expansions and commands read as they always did. Bytes decode the way
+    ``os.environ`` does (``os.fsdecode``), so a value with an invalid UTF-8 byte still matches its export."""
     try:
-        text = Path(env_path).expanduser().read_text(encoding="utf-8")
+        raw = Path(env_path).expanduser().read_bytes()
     except Exception:
-        return values
-    i, n = 0, len(text)
-    while i < n:
-        words: list[tuple[str, str, bool, int]] = []  # (value, unquoted lead, has expansion, first ~ index)
-        bad = False
-        while i < n and text[i] != '\n':  # one command: words up to an unquoted newline
-            c = text[i]
-            if c in ' \t' or (c == '\\' and text[i + 1:i + 2] == '\n'):
-                i += 1 if c != '\\' else 2
-                continue
-            if c == '#':
-                while i < n and text[i] != '\n':
-                    i += 1
-                break
-            chars: list[str] = []
-            lead: list[str] = []
-            leading, expansion, tilde = True, False, -1
-            while i < n and text[i] not in ' \t\n':
-                c = text[i]
-                if c == "'":
-                    end = text.find("'", i + 1)
-                    if end < 0:
-                        return values
-                    leading = False
-                    chars.extend(text[i + 1:end])
-                    i = end + 1
-                elif c == '"':
-                    leading = False
-                    i += 1
-                    while i < n and text[i] != '"':
-                        if text[i] == '\\' and text[i + 1:i + 2] in ('$', '`', '"', '\\', '\n'):
-                            if text[i + 1] != '\n':
-                                chars.append(text[i + 1])
-                            i += 2
-                            continue
-                        expansion = expansion or text[i] in '$`'
-                        chars.append(text[i])
-                        i += 1
-                    if i >= n:
-                        return values
-                    i += 1
-                elif c == '\\':
-                    if text[i + 1:i + 2] != '\n':
-                        leading = False
-                        chars.append(text[i + 1:i + 2])
-                    i += 2
-                else:
-                    bad = bad or c in ';&|<>()'
-                    expansion = expansion or c in '$`'
-                    if c == '~' and tilde < 0 and chars and chars[-1] in '=:':
-                        tilde = len(chars)  # an assignment expands ~ after its = or a :
-                    chars.append(c)
-                    if leading:
-                        lead.append(c)
-                    i += 1
-            words.append((''.join(chars), ''.join(lead), expansion, tilde))
-        i += 1
-        if bad or not words:
+        return {}
+    raw = raw[3:] if raw.startswith(b"\xef\xbb\xbf") else raw
+    try:
+        text = os.fsdecode(raw)
+    except Exception:
+        text = raw.decode("latin-1")
+    values: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
             continue
-        assignments: list[tuple[str, str, bool, int]] = []
-        if words[0][0] == 'export':
-            if any(word[0].startswith('-') for word in words[1:]):
-                continue
-            for value, _lead, expansion, tilde in words[1:]:
-                if m := _SHELL_ASSIGNMENT.match(value):
-                    assignments.append((m.group(1), value[m.end():], expansion, tilde - m.end()))
-        else:
-            for value, lead, expansion, tilde in words:
-                m = _SHELL_ASSIGNMENT.match(lead)
-                if not m:
-                    assignments = []  # NAME=v cmd: the assignments apply to the command only
-                    break
-                assignments.append((m.group(1), value[m.end():], expansion, tilde - m.end()))
-        for name, value, expansion, tilde in assignments:
-            if expansion or tilde >= 0:
-                values.pop(name, None)  # the shell's value is not knowable here
-            else:
-                values[name] = value
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        if sep and key:
+            values[key] = _parse_literal_env_value(_strip_literal_inline_comment(value))
     return values
 
 

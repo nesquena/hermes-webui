@@ -22,6 +22,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -617,34 +618,51 @@ def test_launcher_reading_matches_ctl_sh_decoding(tmp_path):
     assert profiles._launcher_dotenv_values(env_file) == expected
 
 
-# 5b ── WebUI's shell reading must match what `set -a; . file` exports (no Agent involved) ──
+# 5b ── WebUI's shell reading must match what `set -a; . file` exports for the line shapes it models ──
+# It is the Agent's pre-v0.23.6 tokenizer, frozen: one KEY=value per line, quotes, `export`, # comments. Multi-line
+# quotes, unquoted backslashes, several assignments on a line and expansions are not modelled (they read as base
+# read them on Agents up to v0.23.5).
 
 SHELL_CASES = [
     'S1="plain"', 'S2="tab\\there"', 'S3="nl\\n"', 'S4="q\\"x"', 'S5="bs\\\\"', 'S6="other\\zesc"', 'S7="v" # c',
-    "S8='lit\\n'", "S9='s' # c", 'T1=unq # c', 'T2=unq#nocomment', 'T3=  spaced  ', 'export T4="exp"',
-    'export   T5=e2', 'T6=', 'T7=""', '  T8="lead"', 'T9="a"b', 'U1="tab\\t"', 'U2="x\\\\n"', 'U3="nl\\n" # c',
-    'U4=a b c', 'U5=un\\ quoted\\ esc', 'U6="multi\nline"', "U7='multi\nsingle'", 'U8=a\\\nb', 'U9=one V1=two',
-    'V2="a"\'b\'c', 'V3=x#y # z', 'V4="DUMMY_ROOT\\tKEY" # provider key', 'V5=abc~def', 'V6="~/x"', 'V7=\\#x',
-    'V8="\\$HOME"', "V9='$HOME'", 'W1=val\t# tab comment',
+    "S8='lit\\n'", "S9='s' # c", 'T1=unq # c', 'T2=unq#nocomment', 'export T4="exp"', 'export   T5=e2', 'T6=',
+    'T7=""', '  T8="lead"', 'U1="tab\\t"', 'U2="x\\\\n"', 'U3="nl\\n" # c', 'V3=x#y # z',
+    'V4="DUMMY_ROOT\\tKEY" # provider key', 'V5=abc~def', 'V6="~/x"', "V9='$HOME'", 'W1=val\t# tab comment',
 ]
-SHELL_EXPANDING = ['X1=$HOME/x', 'X2="${HOME}"', 'X3=~/x', 'X4=a:~/b', 'X5=`echo hi`', 'X6=$(echo hi)']
+
+
+def _bash_exports(tmp_path, env_file):
+    cp = subprocess.run(["bash", "-c", 'set -a; . "$1" 2>/dev/null; set +a; exec "$2" -c '
+                         '"import json, os; print(json.dumps(dict(os.environ)))"', "_", str(env_file), sys.executable],
+                        env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path / "home")},
+                        capture_output=True, text=True, errors="surrogateescape", timeout=60)
+    return json.loads(cp.stdout)
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
 def test_shell_reading_matches_set_a_sourcing(tmp_path):
     env_file = tmp_path / "s.env"
-    env_file.write_text("\n".join(SHELL_CASES + SHELL_EXPANDING) + "\n", encoding="utf-8")
-    cp = subprocess.run(["bash", "-c", 'set -a; . "$1" 2>/dev/null; set +a; exec "$2" -c '
-                         '"import json, os; print(json.dumps(dict(os.environ)))"', "_", str(env_file), sys.executable],
-                        env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path / "home")},
-                        capture_output=True, text=True, timeout=60)
-    exported = json.loads(cp.stdout)
-    case = re.compile(r"[STUVWX][0-9]")
-    expected = {k: v for k, v in exported.items() if case.fullmatch(k) and not k.startswith("X")}
-    assert set(expected) >= {"S2", "V4", "U6", "U9", "V1"}, "precondition: bash exported the cases"
+    env_file.write_text("\n".join(SHELL_CASES) + "\n", encoding="utf-8")
+    exported = _bash_exports(tmp_path, env_file)
+    case = re.compile(r"[STUVW][0-9]")
+    expected = {k: v for k, v in exported.items() if case.fullmatch(k)}
+    assert set(expected) >= {"S2", "V4", "U1", "T4"}, "precondition: bash exported the cases"
+    assert profiles._shell_sourced_dotenv_values(env_file) == expected
+
+
+@pytest.mark.skipif(shutil.which("bash") is None or os.name == "nt", reason="needs bash and POSIX bytes")
+def test_shell_reading_survives_crlf_a_bom_and_non_utf8_bytes(tmp_path):
+    env_file = tmp_path / "b.env"
+    env_file.write_bytes(b'# caf\xe9 note\r\nB1="DUMMY_KEY\\tPROFILE_A" # provider key\r\nB2=a\xe9b\n')
     reading = profiles._shell_sourced_dotenv_values(env_file)
-    assert {k: v for k, v in reading.items() if not k.startswith("X")} == expected
-    assert not any(k.startswith("X") for k in reading), "a value the shell expanded is left out, not guessed"
+    exported = _bash_exports(tmp_path, env_file)
+    # A non-UTF-8 byte elsewhere in the file doesn't turn the reading off; CRLF matches once stripped, as
+    # every by-value check compares; an invalid byte decodes the way os.environ decodes the export.
+    assert reading["B1"] == "DUMMY_KEY\\tPROFILE_A" == exported["B1"].strip()
+    assert reading["B2"] == exported["B2"] == "a\udce9b"
+    bom = tmp_path / "bom.env"
+    bom.write_bytes(b'\xef\xbb\xbfK1="v\\tw"\n')
+    assert profiles._shell_sourced_dotenv_values(bom) == {"K1": "v\\tw"}
 
 
 # 6 ── the private Agent attribute the startup install replaces ──
