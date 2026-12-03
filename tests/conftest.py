@@ -1646,6 +1646,10 @@ def _restore_hermes_cli_submodules(snapshot: dict) -> None:
     long enough to time out the test server's /api/onboarding/status. Restoring the
     original objects, and the parent-package attributes that point at them, keeps one
     copy per module for the rest of the run.
+
+    Not covered: a submodule first imported while a test has the originals removed. It
+    is not in the snapshot and keeps the copies it bound, so such a test has to block
+    the import (a meta-path finder with find_spec) or remove what it imported.
     """
     for name, mod in snapshot.items():
         if sys.modules.get(name) is not mod:

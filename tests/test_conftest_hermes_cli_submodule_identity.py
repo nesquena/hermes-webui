@@ -31,6 +31,13 @@ def _fake_module(name: str, *, package: bool = False) -> types.ModuleType:
     return mod
 
 
+def _drop_probe_attribute() -> None:
+    # With the Agent installed, a restore binds the probe on the real hermes_cli package.
+    package = sys.modules.get("hermes_cli")
+    if package is not None:
+        vars(package).pop("_identity_guard_probe", None)
+
+
 @pytest.fixture
 def probe_package(monkeypatch):
     parent = _fake_module(_PROBE, package=True)
@@ -38,7 +45,8 @@ def probe_package(monkeypatch):
     parent.auth = child
     monkeypatch.setitem(sys.modules, _PROBE, parent)
     monkeypatch.setitem(sys.modules, f"{_PROBE}.auth", child)
-    return parent, child
+    yield parent, child
+    _drop_probe_attribute()
 
 
 def test_snapshot_lists_on_disk_submodules_only(probe_package, monkeypatch):
@@ -91,6 +99,26 @@ def test_submodules_first_imported_during_a_test_are_left_alone(probe_package, m
     conftest._restore_hermes_cli_submodules(snapshot)
 
     assert sys.modules[f"{_PROBE}.later"] is later
+
+
+@pytest.fixture(scope="class")
+def probe_registered_before_the_guard():
+    """Class scope on purpose: pytest sets this up before the function-scoped autouse
+    guard takes its snapshot, and tears it down after the guard has restored."""
+    probe = _fake_module(_PROBE, package=True)
+    sys.modules[_PROBE] = probe
+    yield probe
+    after_the_guard = sys.modules.pop(_PROBE, None)
+    _drop_probe_attribute()
+    assert after_the_guard is probe, "the autouse guard did not put the replaced submodule back"
+
+
+class TestTheAutouseGuardIsWired:
+    def test_a_submodule_replaced_during_a_test_is_back_afterwards(
+        self, probe_registered_before_the_guard
+    ):
+        # Checked in the class-scoped fixture's teardown, which runs after the guard's.
+        sys.modules[_PROBE] = _fake_module(_PROBE, package=True)
 
 
 def test_the_agent_credential_pool_and_a_fresh_import_agree_after_the_restore():
