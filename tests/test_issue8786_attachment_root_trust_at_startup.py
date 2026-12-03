@@ -581,6 +581,47 @@ def test_storage_fault_survives_a_spelling_change_mid_request(
     assert not list(tmp_path.rglob(written))
 
 
+def test_concurrent_first_resolution_keeps_the_entry_stored_first(tmp_path, monkeypatch):
+    """Two requests resolving a new spelling at once keep the entry stored first.
+
+    If the inbox is replaced by a symlink between two concurrent first
+    resolutions of the same spelling, the later resolution sees the
+    redirect target.  It must not replace the entry stored first: later
+    requests would then trust a directory outside the inbox.
+    """
+    att = tmp_path / "attachments"
+    outside = tmp_path / "outside"
+    _put(att)
+    _put(outside)
+    monkeypatch.setenv("HERMES_WEBUI_ATTACHMENT_DIR", str(att))
+    healthy = att.resolve()
+
+    real_resolve = upload._resolve_trusted_attachment_root
+    calls, late = [], []
+
+    def resolve_while_another_request_wins(key):
+        calls.append(key)
+        if len(calls) == 1:
+            # Another request resolves the same spelling and stores it first,
+            # then the inbox is replaced by a symlink before this one resolves.
+            assert upload._trusted_attachment_root_entry() == healthy
+            _swap_to(att, outside)
+            late.append(real_resolve(key))
+            return late[0]
+        return real_resolve(key)
+
+    monkeypatch.setattr(
+        upload, "_resolve_trusted_attachment_root", resolve_while_another_request_wins
+    )
+
+    assert upload._trusted_attachment_root_entry() == healthy
+    # The late resolution really saw the redirect, and lost.
+    assert len(calls) == 2
+    assert late == [outside.resolve()]
+    assert upload._TRUSTED_ATTACHMENT_ROOTS[str(att)] == healthy
+    assert upload._trusted_attachment_root() == healthy
+
+
 def test_root_failure_classification_split():
     """The classification itself: structural refusals vs storage faults."""
     loop = upload._classify_root_failure(OSError(errno.ELOOP, os.strerror(errno.ELOOP)))
