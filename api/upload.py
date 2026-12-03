@@ -333,6 +333,27 @@ def _resolve_trusted_attachment_root(key: str) -> Path | _AttachmentRootFailure:
     return resolved
 
 
+def _trusted_attachment_root_entry() -> Path | _AttachmentRootFailure:
+    """The startup trust decision for the active spelling, from one read of it.
+
+    Reads the configured spelling once and returns its cache entry, resolving
+    it on first use: the trusted root, or the classified reason it is
+    unavailable.  A caller that needs both the root and the failure
+    classification must take both from this one entry.  The spelling is
+    process-wide and can change between two reads (profile work mirrors
+    HERMES_WEBUI_ATTACHMENT_DIR into ``os.environ``), so a second read could
+    classify another spelling's entry and turn a storage fault into a
+    refusal (#9231).
+    """
+    key = _attachment_root_cache_key()
+    entry = _TRUSTED_ATTACHMENT_ROOTS.get(key)
+    if entry is None:
+        # setdefault: if two requests resolve a new spelling at once, both
+        # use the entry that was stored first.
+        entry = _TRUSTED_ATTACHMENT_ROOTS.setdefault(key, _resolve_trusted_attachment_root(key))
+    return entry
+
+
 def _trusted_attachment_root() -> Path | None:
     """The attachment root as trusted at server startup, or None (#8590, #8786).
 
@@ -344,24 +365,23 @@ def _trusted_attachment_root() -> Path | None:
     inside a workspace that contains the inbox) cannot move it.  A root that
     cannot be resolved is None (fail closed): uploads refuse, shares drop it,
     and the vision allow-check stops allowing it.  The reason it is None is
-    cached beside it -- ``_trusted_attachment_root_failure()`` -- so an upload
-    can tell a structural refusal from a server/storage fault (#9231) instead
-    of answering a silent 400 for both.
+    cached beside it, so an upload can tell a structural refusal from a
+    server/storage fault (#9231) instead of answering a silent 400 for both;
+    the upload path reads root and reason together through
+    ``_trusted_attachment_root_entry()``.
     """
-    key = _attachment_root_cache_key()
-    if key not in _TRUSTED_ATTACHMENT_ROOTS:
-        _TRUSTED_ATTACHMENT_ROOTS[key] = _resolve_trusted_attachment_root(key)
-    entry = _TRUSTED_ATTACHMENT_ROOTS[key]
+    entry = _trusted_attachment_root_entry()
     return entry if isinstance(entry, Path) else None
 
 
 def _trusted_attachment_root_failure() -> _AttachmentRootFailure | None:
     """The cached startup failure for the active spelling, if there is one.
 
-    Reads the same cache entry ``_trusted_attachment_root()`` reads, so the
-    two can never disagree about the active spelling.  Returns None when the
-    root is available (or has not been resolved yet -- callers consult this
-    only after a None root, which resolves it first).
+    This reads the configured spelling again, so it agrees with an earlier
+    ``_trusted_attachment_root()`` call only while the spelling is unchanged.
+    Code that needs the root and the failure for the same request uses
+    ``_trusted_attachment_root_entry()`` instead.  Returns None when the root
+    is available or the spelling has not been resolved yet.
     """
     entry = _TRUSTED_ATTACHMENT_ROOTS.get(_attachment_root_cache_key())
     return entry if isinstance(entry, _AttachmentRootFailure) else None
@@ -419,12 +439,16 @@ def _session_attachment_dir(session_id: str, *, root: Path | None = None) -> Pat
         # again -- a symlink planted over the inbox or one of its ancestors
         # afterwards must not redirect uploads.  The resolved destination is
         # compared against the trusted root below, so a redirect fails closed;
-        # an unresolvable root (None) refuses the upload instead of falling
-        # back to a by-name resolve, which would leave the hole open.
-        root = _trusted_attachment_root()
-        if root is None:
-            failure = _trusted_attachment_root_failure()
-            if failure is not None and failure.kind == 'storage':
+        # an unresolvable root refuses the upload instead of falling back to
+        # a by-name resolve, which would leave the hole open.  The root and
+        # the failure classification come from one cache entry, read once:
+        # the configured spelling can change between two reads (#9231).
+        entry = _trusted_attachment_root_entry()
+        if isinstance(entry, Path):
+            root = entry
+        else:
+            failure = entry
+            if failure.kind == 'storage':
                 # #9231: a server/storage fault during startup resolution is
                 # not a client mistake.  Raise a non-ValueError so the
                 # handlers' except-Exception branch answers 500 and logs the

@@ -520,6 +520,67 @@ def test_startup_storage_fault_on_extract_route_is_logged_500(
     assert not list(tmp_path.rglob("bundle"))
 
 
+@pytest.mark.parametrize("b_state", ["unresolved", "resolved"], ids=lambda s: f"b-{s}")
+@pytest.mark.parametrize("route", ["upload", "extract"])
+def test_storage_fault_survives_a_spelling_change_mid_request(
+    tmp_path, monkeypatch, capsys, route, b_state
+):
+    """Root and failure classification come from one read of the spelling.
+
+    HERMES_WEBUI_ATTACHMENT_DIR is process-wide, and profile work mirrors it
+    into ``os.environ``, so it can change while a request runs.  Spelling A
+    has a cached startup storage fault; the setting changes to B right after
+    the request reads A.  The request must still report A's storage fault
+    (a logged 500 with the restart diagnostic) instead of classifying B's
+    entry and answering a silent 400, on both upload routes.  B is either
+    not resolved yet or already resolved to a healthy root.
+    """
+    att_a = tmp_path / "attachments-a"
+    att_b = tmp_path / "attachments-b"
+    _put(att_a)
+    _put(att_b)
+    if b_state == "resolved":
+        monkeypatch.setenv("HERMES_WEBUI_ATTACHMENT_DIR", str(att_b))
+        assert upload._trusted_attachment_root() == att_b.resolve()
+    monkeypatch.setenv("HERMES_WEBUI_ATTACHMENT_DIR", str(att_a))
+    with monkeypatch.context() as fault:
+        _inject_stat_errno(fault, att_a, errno.EIO)
+        assert upload._trusted_attachment_root() is None
+    _assert_storage_recovered(att_a)
+
+    real_key = upload._attachment_root_cache_key
+    reads = []
+
+    def key_then_change():
+        key = real_key()
+        reads.append(key)
+        if len(reads) == 1:
+            # Another request's profile work switches the setting right
+            # after this request read it.
+            monkeypatch.setenv("HERMES_WEBUI_ATTACHMENT_DIR", str(att_b))
+        return key
+
+    monkeypatch.setattr(upload, "_attachment_root_cache_key", key_then_change)
+
+    if route == "upload":
+        h = _upload(monkeypatch, "sess-9231r", "x.txt", b"x")
+        log_tag, written = "[webui] upload error:", "x.txt"
+    else:
+        h = _upload_extract(monkeypatch, "sess-9231r", "bundle.zip", b"PK\x03\x04payload")
+        log_tag, written = "[webui] upload extract error:", "bundle"
+
+    # The seam fired: the request read spelling A, then the setting moved.
+    assert reads and reads[0] == str(att_a)
+    assert os.environ["HERMES_WEBUI_ATTACHMENT_DIR"] == str(att_b)
+    assert h.status == 500, h.payload()
+    out = capsys.readouterr().out
+    assert log_tag in out
+    assert "Attachment inbox is unavailable" in out
+    assert f"[Errno {errno.EIO}]" in out
+    assert "restart the server" in out
+    assert not list(tmp_path.rglob(written))
+
+
 def test_root_failure_classification_split():
     """The classification itself: structural refusals vs storage faults."""
     loop = upload._classify_root_failure(OSError(errno.ELOOP, os.strerror(errno.ELOOP)))
@@ -541,7 +602,9 @@ def test_failure_query_never_disagrees_with_the_root(tmp_path, monkeypatch):
 
     Healthy spelling: a root and no failure.  Storage-faulted spelling: no
     root and a classified failure.  The two readers share one cache entry,
-    so they cannot drift.
+    so they cannot drift while the spelling is unchanged; a spelling change
+    mid-request is covered by
+    test_storage_fault_survives_a_spelling_change_mid_request.
     """
     att = tmp_path / "attachments"
     _put(att)
