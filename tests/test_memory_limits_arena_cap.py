@@ -68,6 +68,12 @@ def _warning_lines(caplog):
 
 
 # ── decision logic ─────────────────────────────────────────────────────────
+#
+# The contract (#9382 review, "shape 2"): any non-blank arena setting in the
+# launch environment is the operator's, and WebUI never applies a cap over it,
+# whatever the value. The module does not work out what glibc made of the
+# value; it only warns, once, when the value does not read as a plain positive
+# integer in a well-formed setting, because glibc may then have set no cap.
 
 
 def test_default_cap_is_two(info_log):
@@ -75,24 +81,28 @@ def test_default_cap_is_two(info_log):
     assert applied is True
     assert libc.calls == [(M_ARENA_MAX, 2)]
     assert _info_lines(info_log) == ["malloc arena cap applied: M_ARENA_MAX=2 (default)"]
+    assert _warning_lines(info_log) == []
 
 
-def test_exec_time_malloc_arena_max_is_a_noop(info_log):
+def test_exec_time_malloc_arena_max_steps_aside_without_a_warning(info_log):
     env = {"MALLOC_ARENA_MAX": "4"}
     applied, libc = _apply(env, launch_environ=dict(env))
-    assert applied is False
-    assert libc.calls == []
-    (line,) = _info_lines(info_log)
-    assert "not applied" in line and "MALLOC_ARENA_MAX='4' at launch" in line
+    assert (applied, libc.calls) == (False, [])
+    assert _warning_lines(info_log) == []
+    assert _info_lines(info_log) == [
+        "malloc arena cap not applied: operator set MALLOC_ARENA_MAX='4' at launch; left to glibc"
+    ]
 
 
-def test_exec_time_glibc_tunable_is_a_noop(info_log):
+def test_exec_time_glibc_tunable_steps_aside_without_a_warning(info_log):
     env = {"GLIBC_TUNABLES": "glibc.malloc.tcache_count=0:glibc.malloc.arena_max=1"}
     applied, libc = _apply(env, launch_environ=dict(env))
-    assert applied is False
-    assert libc.calls == []
-    (line,) = _info_lines(info_log)
-    assert "glibc.malloc.arena_max='1' at launch" in line
+    assert (applied, libc.calls) == (False, [])
+    assert _warning_lines(info_log) == []
+    assert _info_lines(info_log) == [
+        "malloc arena cap not applied: operator set GLIBC_TUNABLES glibc.malloc.arena_max='1' at launch; "
+        "left to glibc"
+    ]
 
 
 def test_exec_time_setting_wins_over_webui_knob():
@@ -102,12 +112,202 @@ def test_exec_time_setting_wins_over_webui_knob():
     assert libc.calls == []
 
 
-def test_other_tunables_are_not_an_arena_setting():
-    # Only the exact glibc.malloc.arena_max item counts, not a lookalike name.
-    env = {"GLIBC_TUNABLES": "glibc.malloc.arena_test=1:xglibc.malloc.arena_max=9"}
+def test_other_tunables_are_not_an_arena_setting(info_log):
+    # Only an item named glibc.malloc.arena_max (or its alias) counts, not a lookalike.
+    env = {"GLIBC_TUNABLES": "glibc.malloc.arena_test=1:xglibc.malloc.arena_max=9:glibc.malloc.arena_maxx=9"}
     applied, libc = _apply(env, launch_environ=dict(env))
     assert applied is True
     assert libc.calls == [(M_ARENA_MAX, 2)]
+    assert _warning_lines(info_log) == []
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"MALLOC_ARENA_MAX": ""},
+        {"MALLOC_ARENA_MAX": "  "},
+        {"MALLOC_ARENA_MAX": "\t"},
+        {"GLIBC_TUNABLES": ""},
+        {"GLIBC_TUNABLES": "glibc.malloc.arena_max="},
+        {"GLIBC_TUNABLES": "glibc.malloc.arena_max= "},
+        {"GLIBC_TUNABLES": "glibc.malloc.arena_max=", "MALLOC_ARENA_MAX": ""},
+    ],
+)
+def test_blank_arena_setting_counts_as_unset(env, info_log):
+    # An empty or whitespace-only value is no setting (as in #9359): the WebUI
+    # default applies, quietly. glibc sets no cap from a blank value either.
+    applied, libc = _apply(env, launch_environ=dict(env))
+    assert applied is True
+    assert libc.calls == [(M_ARENA_MAX, 2)]
+    assert _warning_lines(info_log) == []
+
+
+_MALLOC = pytest.param("MALLOC_ARENA_MAX", "MALLOC_ARENA_MAX", "{}", id="MALLOC_ARENA_MAX")
+_TUNABLE_FORM = pytest.param(
+    "GLIBC_TUNABLES glibc.malloc.arena_max",
+    "GLIBC_TUNABLES",
+    "glibc.malloc.tcache_count=0:glibc.malloc.arena_max={}",
+    id="GLIBC_TUNABLES",
+)
+_BOTH_FORMS = [_MALLOC, _TUNABLE_FORM]
+_WARNING = "malloc arena cap: {}={!r} is {} and may set no cap; WebUI does not override an operator's arena setting"
+_NOT_PLAIN = "not a plain positive integer"
+
+
+@pytest.mark.parametrize(("shown_name", "var", "template"), _BOTH_FORMS)
+@pytest.mark.parametrize(
+    "value",
+    # Anything that is not a plain positive decimal integer: zero, signs,
+    # non-numbers, other bases or leading zeros, fractions, and surrounding
+    # whitespace (" 4", "4 ").
+    ["0", "-1", "abc", "-3", "00", "08", "010", "0x4", "+4", "2.5", "4abc", "1e3", "4 4",
+     " 4", "4 ", "\t4", "4\t", " 4 ", "\uff14"],
+)
+def test_malformed_launch_value_steps_aside_with_one_warning(shown_name, var, template, value, info_log):
+    env = {var: template.format(value), ENV_KNOB: "3", "SOME_SECRET": "do-not-log-me"}
+    applied, libc = _apply(env, launch_environ={var: env[var]})
+    # Operator-set whatever the value: no cap of WebUI's own, not even the knob's.
+    assert (applied, libc.calls) == (False, [])
+    assert _warning_lines(info_log) == [_WARNING.format(shown_name, value, _NOT_PLAIN)]
+    assert _info_lines(info_log) == [
+        f"malloc arena cap not applied: operator set {shown_name}={value!r} at launch; left to glibc"
+    ]
+    # Only the offending value is shown: no other tunable item, no other variable.
+    assert not any("do-not-log-me" in r.getMessage() or "tcache" in r.getMessage() for r in info_log.records)
+
+
+@pytest.mark.parametrize(("shown_name", "var", "template"), _BOTH_FORMS)
+@pytest.mark.parametrize("value", ["4", "1", "64", "99999999999", "18446744073709551616"])
+def test_plain_positive_launch_value_steps_aside_without_a_warning(shown_name, var, template, value, info_log):
+    env = {var: template.format(value), ENV_KNOB: "3"}
+    applied, libc = _apply(env, launch_environ={var: env[var]})
+    assert (applied, libc.calls) == (False, [])
+    assert _warning_lines(info_log) == []
+    assert _info_lines(info_log) == [
+        f"malloc arena cap not applied: operator set {shown_name}={value!r} at launch; left to glibc"
+    ]
+
+
+# The three strings from the #9382 review: glibc 2.39 discards each one whole
+# ("invalid GLIBC_TUNABLES ...: ignored"), so they may set no cap even though
+# the arena item itself reads 3.
+_MALFORMED_TUNABLE_STRINGS = [
+    pytest.param("glibc.malloc.arena_max=3:", id="trailing-colon"),
+    pytest.param("glibc.malloc.arena_max=3:glibc.malloc.tcache_count", id="bare-name"),
+    pytest.param("glibc.malloc.arena_max=3:glibc.malloc.tcache_count=0=1", id="second-equals"),
+    pytest.param(":glibc.malloc.arena_max=3", id="leading-colon"),
+    pytest.param("glibc.malloc.tcache_count=0::glibc.malloc.arena_max=3", id="empty-item"),
+    pytest.param("glibc.malloc.arena_max=3:=1", id="item-without-a-name"),
+]
+
+
+@pytest.mark.parametrize("tunables", _MALFORMED_TUNABLE_STRINGS)
+def test_malformed_tunables_string_steps_aside_with_one_warning(tunables, info_log):
+    env = {"GLIBC_TUNABLES": tunables, ENV_KNOB: "3"}
+    applied, libc = _apply(env, launch_environ={"GLIBC_TUNABLES": tunables})
+    assert (applied, libc.calls) == (False, [])
+    assert _warning_lines(info_log) == [
+        _WARNING.format("GLIBC_TUNABLES glibc.malloc.arena_max", "3", "in a malformed GLIBC_TUNABLES string")
+    ]
+    assert _info_lines(info_log) == [
+        "malloc arena cap not applied: operator set GLIBC_TUNABLES glibc.malloc.arena_max='3' at launch; "
+        "left to glibc"
+    ]
+    assert not any("tcache" in r.getMessage() for r in info_log.records)
+
+
+@pytest.mark.parametrize(
+    "tunables",
+    [
+        pytest.param("glibc.malloc.arena_max=3:glibc.malloc.tcache_count=0", id="review-well-formed"),
+        pytest.param("glibc.malloc.arena_max=3", id="single-item"),
+        pytest.param("glibc.malloc.tcache_count=:glibc.malloc.arena_max=3", id="other-item-empty-value"),
+        pytest.param("glibc.malloc.arena_max=5:glibc.malloc.arena_max=3", id="repeated-item"),
+    ],
+)
+def test_well_formed_tunables_string_steps_aside_without_a_warning(tunables, info_log):
+    env = {"GLIBC_TUNABLES": tunables}
+    applied, libc = _apply(env, launch_environ=dict(env))
+    assert (applied, libc.calls) == (False, [])
+    assert _warning_lines(info_log) == []
+    assert _info_lines(info_log) == [
+        "malloc arena cap not applied: operator set GLIBC_TUNABLES glibc.malloc.arena_max='3' at launch; "
+        "left to glibc"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("tunables", "shown", "problem"),
+    [
+        # The arena item itself has a second "=": its value is "3=4".
+        pytest.param("glibc.malloc.arena_max=3=4", "'3=4'", _NOT_PLAIN, id="second-equals-in-arena-item"),
+        # Any malformed arena item warns, even when a later one is fine.
+        pytest.param("glibc.malloc.arena_max=0:glibc.malloc.arena_max=3", "'0'", _NOT_PLAIN, id="zero-then-three"),
+        pytest.param("glibc.malloc.arena_max=3:glibc.malloc.arena_max=0", "'0'", _NOT_PLAIN, id="three-then-zero"),
+    ],
+)
+def test_malformed_arena_item_steps_aside_with_one_warning(tunables, shown, problem, info_log):
+    env = {"GLIBC_TUNABLES": tunables}
+    applied, libc = _apply(env, launch_environ=dict(env))
+    assert (applied, libc.calls) == (False, [])
+    (warning,) = _warning_lines(info_log)
+    assert warning.startswith(f"malloc arena cap: GLIBC_TUNABLES glibc.malloc.arena_max={shown} is {problem} ")
+
+
+def test_alias_written_inside_glibc_tunables_steps_aside_with_one_warning(info_log):
+    # MALLOC_ARENA_MAX is the tunable's environment alias; glibc does not read
+    # it as a GLIBC_TUNABLES item (ld.so --list-tunables shows arena_max 0x0),
+    # but it is plainly an operator's arena setting, so WebUI steps aside and
+    # says the item may set no cap.
+    env = {"GLIBC_TUNABLES": "glibc.malloc.tcache_count=0:MALLOC_ARENA_MAX=4"}
+    applied, libc = _apply(env, launch_environ=dict(env))
+    assert (applied, libc.calls) == (False, [])
+    assert _warning_lines(info_log) == [
+        _WARNING.format("GLIBC_TUNABLES MALLOC_ARENA_MAX", "4", "not a glibc.malloc.arena_max item")
+    ]
+
+
+def test_long_malformed_value_is_shown_truncated(info_log):
+    value = "x" * 100
+    applied, libc = _apply({"MALLOC_ARENA_MAX": value}, launch_environ={"MALLOC_ARENA_MAX": value})
+    assert (applied, libc.calls) == (False, [])
+    assert _warning_lines(info_log) == [_WARNING.format("MALLOC_ARENA_MAX", "x" * 40, _NOT_PLAIN)]
+
+
+def test_both_forms_set_are_both_named_and_each_malformed_one_warns(info_log):
+    env = {"GLIBC_TUNABLES": "glibc.malloc.arena_max=0", "MALLOC_ARENA_MAX": "4"}
+    applied, libc = _apply(env, launch_environ=dict(env))
+    assert (applied, libc.calls) == (False, [])
+    assert _warning_lines(info_log) == [_WARNING.format("GLIBC_TUNABLES glibc.malloc.arena_max", "0", _NOT_PLAIN)]
+    assert _info_lines(info_log) == [
+        "malloc arena cap not applied: operator set GLIBC_TUNABLES glibc.malloc.arena_max='0' and "
+        "MALLOC_ARENA_MAX='4' at launch; left to glibc"
+    ]
+
+
+def test_malformed_launch_value_still_wins_over_the_webui_knob():
+    for knob in ("3", "off"):
+        env = {"MALLOC_ARENA_MAX": "0", ENV_KNOB: knob}
+        applied, libc = _apply(env, launch_environ={"MALLOC_ARENA_MAX": "0"})
+        assert (applied, libc.calls) == (False, [])
+
+
+def test_launch_setting_wins_over_an_in_process_value(info_log):
+    # A launch value, even a malformed one, is the operator's; a different value
+    # set in os.environ later is not applied over it.
+    applied, libc = _apply({"MALLOC_ARENA_MAX": "6"}, launch_environ={"MALLOC_ARENA_MAX": "0"})
+    assert (applied, libc.calls) == (False, [])
+    assert _warning_lines(info_log) == [_WARNING.format("MALLOC_ARENA_MAX", "0", _NOT_PLAIN)]
+
+
+def test_same_malformed_value_at_launch_and_in_process_warns_once(info_log):
+    env = {"MALLOC_ARENA_MAX": "abc"}
+    applied, libc = _apply(env, launch_environ=dict(env))
+    assert (applied, libc.calls) == (False, [])
+    assert len(_warning_lines(info_log)) == 1
+
+
+# ── a setting only in os.environ (set after exec; glibc never saw it) ─────
 
 
 def test_os_environ_only_value_is_applied_with_operator_number(info_log):
@@ -117,6 +317,7 @@ def test_os_environ_only_value_is_applied_with_operator_number(info_log):
     assert _info_lines(info_log) == [
         "malloc arena cap applied: M_ARENA_MAX=6 (MALLOC_ARENA_MAX set after launch)"
     ]
+    assert _warning_lines(info_log) == []
 
 
 def test_os_environ_only_tunable_is_applied():
@@ -128,281 +329,42 @@ def test_os_environ_only_tunable_is_applied():
 _HUGE_DIGITS = pytest.param("9" * 5000, id="5000-digits")  # past Python's int-string limit
 
 
-def test_os_environ_only_octal_value_is_read_as_glibc_reads_it():
-    # glibc reads a leading 0 as octal: 010 is a cap of 8.
-    applied, libc = _apply({"MALLOC_ARENA_MAX": "010"}, launch_environ={})
-    assert (applied, libc.calls) == (True, [(M_ARENA_MAX, 8)])
-
-
-@pytest.mark.parametrize("value", ["2147483648", "18446744073709551615"])
+@pytest.mark.parametrize("value", ["2147483648", "18446744073709551615", _HUGE_DIGITS])
 def test_os_environ_only_value_past_mallopt_int_is_not_overridden(value, info_log):
-    # A positive integer, so the operator asked for (at least) that many arenas.
+    # A plain positive integer, so the operator asked for (at least) that many arenas.
     applied, libc = _apply({"MALLOC_ARENA_MAX": value}, launch_environ={})
-    assert applied is False
-    assert libc.calls == []
+    assert (applied, libc.calls) == (False, [])
     (line,) = _info_lines(info_log)
     assert line.endswith("after launch; above mallopt's int range")
     assert _warning_lines(info_log) == []
 
 
-@pytest.mark.parametrize("value", ["0", "-1", "abc", "08", _HUGE_DIGITS])
-def test_invalid_os_environ_only_value_is_ignored_with_a_warning(value, info_log):
-    applied, libc = _apply({"MALLOC_ARENA_MAX": value}, launch_environ={})
-    assert applied is True
-    assert libc.calls == [(M_ARENA_MAX, 2)]
-    assert _warning_lines(info_log) == [
-        f"malloc arena cap: ignoring invalid MALLOC_ARENA_MAX={value[:40]!r} (not a positive integer)"
-    ]
-
-
-@pytest.mark.parametrize(
-    "env",
-    [
-        {"MALLOC_ARENA_MAX": ""},
-        {"MALLOC_ARENA_MAX": "  "},
-        {"GLIBC_TUNABLES": "glibc.malloc.arena_max="},
-        {"GLIBC_TUNABLES": "glibc.malloc.arena_max=", "MALLOC_ARENA_MAX": ""},
-    ],
-)
-def test_blank_arena_setting_counts_as_unset(env, info_log):
-    # glibc ignores a blank value, so the WebUI default still applies, quietly.
-    applied, libc = _apply(env, launch_environ=dict(env))
-    assert applied is True
-    assert libc.calls == [(M_ARENA_MAX, 2)]
-    assert _warning_lines(info_log) == []
-
-
-# An arena setting glibc does not take (zero, negative, non-numeric) leaves the
-# process uncapped, so it must not count as "operator set" (#9359 review).
-_INVALID_LAUNCH_SETTINGS = [
-    pytest.param("MALLOC_ARENA_MAX", "MALLOC_ARENA_MAX", "{}", id="MALLOC_ARENA_MAX"),
-    pytest.param(
-        "GLIBC_TUNABLES glibc.malloc.arena_max",
-        "GLIBC_TUNABLES",
-        "glibc.malloc.tcache_count=0:glibc.malloc.arena_max={}",
-        id="GLIBC_TUNABLES",
-    ),
-]
-
-
-@pytest.mark.parametrize(("shown_name", "var", "template"), _INVALID_LAUNCH_SETTINGS)
-@pytest.mark.parametrize(
-    "value",
-    # No glibc version applies a cap for these (#9382 review): 08/09 read as
-    # octal 0, -3 wraps to no cap, 2**64 does not fit glibc's 64-bit parse.
-    ["0", "abc", "-3", "00", "0x0", "0x", "08", "09", "+", "-", ".5",
-     "18446744073709551616", "1" + "0" * 30],
-)
-def test_invalid_launch_value_is_ignored_and_the_default_applies(shown_name, var, template, value, info_log):
-    env = {var: template.format(value), "SOME_SECRET": "do-not-log-me"}
-    applied, libc = _apply(env, launch_environ={var: env[var]})
-    assert applied is True
-    assert libc.calls == [(M_ARENA_MAX, 2)]
-    assert _warning_lines(info_log) == [
-        f"malloc arena cap: ignoring invalid {shown_name}={value!r} (not a positive integer)"
-    ]
-    assert _info_lines(info_log) == ["malloc arena cap applied: M_ARENA_MAX=2 (default)"]
-    assert not any("do-not-log-me" in r.getMessage() or "tcache" in r.getMessage() for r in info_log.records)
-
-
-@pytest.mark.parametrize(("shown_name", "var", "template"), _INVALID_LAUNCH_SETTINGS)
-@pytest.mark.parametrize("value", ["4 ", "4\t", "2.5", "4 4", "0x4g", "4abc", "010x"])
-def test_number_with_trailing_text_is_left_to_glibc(shown_name, var, template, value, info_log):
-    # glibc before 2.39 applies the leading number and ignores the rest (2.39
-    # and later reject the value), so it may be a cap in force: never override
-    # it, and say what happens rather than claiming glibc applied it.
+@pytest.mark.parametrize(("shown_name", "var", "template"), _BOTH_FORMS)
+@pytest.mark.parametrize("value", ["0", "-1", "abc", "08", "010", " 4", "4 "])
+def test_malformed_os_environ_only_value_is_not_applied_with_one_warning(shown_name, var, template, value, info_log):
     env = {var: template.format(value), ENV_KNOB: "3"}
-    applied, libc = _apply(env, launch_environ={var: env[var]})
+    applied, libc = _apply(env, launch_environ={})
     assert (applied, libc.calls) == (False, [])
-    assert _warning_lines(info_log) == []
+    assert _warning_lines(info_log) == [_WARNING.format(shown_name, value, _NOT_PLAIN)]
     assert _info_lines(info_log) == [
-        f"malloc arena cap not applied: operator set {shown_name}={value!r} at launch; left to glibc, "
-        "which applies the leading number before 2.39 and ignores the value from 2.39"
+        f"malloc arena cap not applied: operator set {shown_name}={value!r} after launch; {_NOT_PLAIN}"
     ]
 
 
-class VersionedLibc(FakeLibc):
-    """A fake glibc that reports its version, as gnu_get_libc_version does."""
-
-    def __init__(self, version: bytes) -> None:
-        super().__init__()
-        self._version = version
-
-    def gnu_get_libc_version(self) -> bytes:
-        return self._version
-
-
-@pytest.mark.parametrize(("shown_name", "var", "template"), _INVALID_LAUNCH_SETTINGS)
-@pytest.mark.parametrize("version", [b"2.39", b"2.40", b"3.0"])
-@pytest.mark.parametrize("value", ["4 ", "2.5", "0x4g"])
-def test_trailing_text_is_invalid_where_glibc_rejects_it(shown_name, var, template, version, value, info_log):
-    # glibc 2.39 added the end-of-value check: the whole value is ignored, so the
-    # process would run uncapped (#9382 review, elf/dl-tunables.c at 2.39).
-    env = {var: template.format(value)}
-    applied, libc = _apply(env, launch_environ=dict(env), libc=VersionedLibc(version))
-    assert (applied, libc.calls) == (True, [(M_ARENA_MAX, 2)])
-    assert _warning_lines(info_log) == [
-        f"malloc arena cap: ignoring invalid {shown_name}={value!r} "
-        "(glibc 2.39 and later reject text after the number)"
-    ]
-
-
-@pytest.mark.parametrize("version", [b"2.35", b"2.38", b"2.17", b"weird", b""])
-def test_trailing_text_is_left_to_older_or_unknown_glibc(version, info_log):
-    # 2.26-2.38 apply the leading number and ignore the rest: a cap of 4 may be
-    # in force, so it must not be overridden.
-    env = {"MALLOC_ARENA_MAX": "4 "}
-    applied, libc = _apply(env, launch_environ=dict(env), libc=VersionedLibc(version))
+@pytest.mark.parametrize("tunables", _MALFORMED_TUNABLE_STRINGS)
+def test_malformed_os_environ_only_tunables_string_is_not_applied(tunables, info_log):
+    applied, libc = _apply({"GLIBC_TUNABLES": tunables}, launch_environ={})
     assert (applied, libc.calls) == (False, [])
-    assert _warning_lines(info_log) == []
-    (line,) = _info_lines(info_log)
-    assert "operator set MALLOC_ARENA_MAX='4 ' at launch; left to glibc" in line
-
-
-@pytest.mark.parametrize(
-    ("version", "in_force"),
-    [(b"2.39", "MALLOC_ARENA_MAX='5'"), (b"2.35", "GLIBC_TUNABLES glibc.malloc.arena_max='4 '")],
-)
-def test_trailing_text_tunable_precedence_follows_the_glibc_version(version, in_force, info_log):
-    env = {"GLIBC_TUNABLES": "glibc.malloc.arena_max=4 ", "MALLOC_ARENA_MAX": "5"}
-    applied, libc = _apply(env, launch_environ=dict(env), libc=VersionedLibc(version))
-    assert (applied, libc.calls) == (False, [])
-    (line,) = _info_lines(info_log)
-    assert f"operator set {in_force} at launch" in line
-
-
-def test_in_process_trailing_text_follows_the_glibc_version():
-    env = {"MALLOC_ARENA_MAX": "4 "}
-    applied, libc = _apply(env, launch_environ={}, libc=VersionedLibc(b"2.39"))
-    assert (applied, libc.calls) == (True, [(M_ARENA_MAX, 2)])
-    applied, libc = _apply(env, launch_environ={}, libc=VersionedLibc(b"2.35"))
-    assert (applied, libc.calls) == (True, [(M_ARENA_MAX, 4)])
-
-
-@pytest.mark.parametrize(
-    ("raw", "expected"),
-    [(b"2.39", (2, 39)), (b"2.35", (2, 35)), (b"2.40.9000", (2, 40)), (b"x", None), (b"", None)],
-)
-def test_glibc_version_parse(raw, expected):
-    assert memory_limits._glibc_version(VersionedLibc(raw)) == expected
-    assert memory_limits._glibc_version(FakeLibc()) is None
-
-
-@pytest.mark.parametrize(("value", "cap"), [("4 ", 4), ("2.5", 2), ("0x4g", 4)])
-def test_os_environ_only_number_with_trailing_text_is_applied_as_its_number(value, cap):
-    applied, libc = _apply({"MALLOC_ARENA_MAX": value}, launch_environ={})
-    assert (applied, libc.calls) == (True, [(M_ARENA_MAX, cap)])
-
-
-@pytest.mark.parametrize(("shown_name", "var", "template"), _INVALID_LAUNCH_SETTINGS)
-@pytest.mark.parametrize("value", ["", "  "])
-def test_empty_launch_value_is_unset_without_a_warning(shown_name, var, template, value, info_log):
-    env = {var: template.format(value)}
-    applied, libc = _apply(env, launch_environ=dict(env))
-    assert applied is True
-    assert libc.calls == [(M_ARENA_MAX, 2)]
-    assert _warning_lines(info_log) == []
-
-
-@pytest.mark.parametrize(("shown_name", "var", "template"), _INVALID_LAUNCH_SETTINGS)
-@pytest.mark.parametrize("value", ["4", " 4", "\t4", "+4", "0x4", "0X0004", "010", "99999999999"])
-def test_valid_launch_value_still_wins(shown_name, var, template, value, info_log):
-    # Forms glibc itself accepts (measured on glibc 2.39: " 4", +4 and 0x4 give 4
-    # arenas, 010 gives 8).
-    env = {var: template.format(value), ENV_KNOB: "3"}
-    applied, libc = _apply(env, launch_environ={var: env[var]})
-    assert applied is False
-    assert libc.calls == []
-    assert _warning_lines(info_log) == []
-    assert _info_lines(info_log) == [
-        f"malloc arena cap not applied: operator set {shown_name}={value!r} at launch; glibc already applied it"
-    ]
-
-
-def test_invalid_launch_value_leaves_the_webui_knob_in_charge():
-    applied, libc = _apply({"MALLOC_ARENA_MAX": "0", ENV_KNOB: "3"}, launch_environ={"MALLOC_ARENA_MAX": "0"})
-    assert (applied, libc.calls) == (True, [(M_ARENA_MAX, 3)])
-    applied, libc = _apply({"MALLOC_ARENA_MAX": "0", ENV_KNOB: "off"}, launch_environ={"MALLOC_ARENA_MAX": "0"})
-    assert (applied, libc.calls) == (False, [])
-
-
-def test_invalid_tunable_falls_through_to_a_valid_malloc_arena_max(info_log):
-    env = {"GLIBC_TUNABLES": "glibc.malloc.arena_max=0", "MALLOC_ARENA_MAX": "4"}
-    applied, libc = _apply(env, launch_environ=dict(env))
-    assert (applied, libc.calls) == (False, [])
-    assert _warning_lines(info_log) == [
-        "malloc arena cap: ignoring invalid GLIBC_TUNABLES glibc.malloc.arena_max='0' (not a positive integer)"
-    ]
-    (line,) = _info_lines(info_log)
-    assert "operator set MALLOC_ARENA_MAX='4' at launch" in line
-
-
-_TUNABLE = "GLIBC_TUNABLES glibc.malloc.arena_max"
-
-
-@pytest.mark.parametrize(
-    ("tunables", "malloc_arena_max", "in_force", "warned"),
-    [
-        # Measured on glibc 2.39 with 40 threads (arenas in brackets). The last
-        # tunable item glibc accepts wins; an accepted one beats MALLOC_ARENA_MAX.
-        pytest.param("glibc.malloc.arena_max=3:glibc.malloc.arena_max=5", None, "'5'", [], id="last-accepted-wins[5]"),
-        pytest.param("glibc.malloc.arena_max=3:glibc.malloc.arena_max=0", None, "'3'", ["'0'"], id="rejected-later-item-skipped[3]"),
-        pytest.param("glibc.malloc.arena_max=-3:glibc.malloc.arena_max=5", None, "'5'", [], id="wrapped-then-valid[5]"),
-        pytest.param("glibc.malloc.arena_max=3", "5", "'3'", [], id="tunable-beats-alias[3]"),
-    ],
-)
-def test_setting_in_force_follows_glibc_precedence(tunables, malloc_arena_max, in_force, warned, info_log):
-    env = {"GLIBC_TUNABLES": tunables}
-    if malloc_arena_max is not None:
-        env["MALLOC_ARENA_MAX"] = malloc_arena_max
-    applied, libc = _apply(env, launch_environ=dict(env))
-    assert (applied, libc.calls) == (False, [])
-    (line,) = _info_lines(info_log)
-    assert f"operator set {_TUNABLE}={in_force} at launch" in line
-    assert _warning_lines(info_log) == [
-        f"malloc arena cap: ignoring invalid {_TUNABLE}={value} (not a positive integer)" for value in warned
-    ]
-
-
-@pytest.mark.parametrize(
-    ("env", "warned"),
-    [
-        # glibc accepts a negative tunable (it wraps to a huge cap) and then never
-        # reads MALLOC_ARENA_MAX: measured 41 arenas, so the 4 must not be reported
-        # as in force (#9382 review).
-        pytest.param({"GLIBC_TUNABLES": "glibc.malloc.arena_max=-3", "MALLOC_ARENA_MAX": "4"},
-                     f"{_TUNABLE}='-3'", id="negative-tunable-shadows-alias[41]"),
-        pytest.param({"GLIBC_TUNABLES": "glibc.malloc.arena_max=3:glibc.malloc.arena_max=-3"},
-                     f"{_TUNABLE}='-3'", id="later-negative-item-wins[41]"),
-        pytest.param({"MALLOC_ARENA_MAX": "-0x4"}, "MALLOC_ARENA_MAX='-0x4'", id="negative-hex"),
-    ],
-)
-def test_wrapping_negative_setting_in_force_gets_the_default_cap(env, warned, info_log):
-    applied, libc = _apply(env, launch_environ=dict(env))
-    assert (applied, libc.calls) == (True, [(M_ARENA_MAX, 2)])
-    assert _warning_lines(info_log) == [f"malloc arena cap: ignoring invalid {warned} (not a positive integer)"]
-
-
-def test_same_invalid_value_at_launch_and_in_process_warns_once(info_log):
-    env = {"MALLOC_ARENA_MAX": "abc"}
-    applied, _ = _apply(env, launch_environ=dict(env))
-    assert applied is True
-    assert len(_warning_lines(info_log)) == 1
-
-
-def test_invalid_launch_value_with_valid_in_process_value_applies_it(info_log):
-    applied, libc = _apply({"MALLOC_ARENA_MAX": "6"}, launch_environ={"MALLOC_ARENA_MAX": "0"})
-    assert (applied, libc.calls) == (True, [(M_ARENA_MAX, 6)])
     assert len(_warning_lines(info_log)) == 1
 
 
 def test_warning_reaches_stderr_without_logging_handlers(capsys, monkeypatch):
     monkeypatch.setattr(memory_limits.logger, "isEnabledFor", lambda level: False)
     env = {"MALLOC_ARENA_MAX": "0"}
-    assert apply_startup_arena_cap(environ=env, launch_environ=dict(env), libc=FakeLibc()) is True
+    assert apply_startup_arena_cap(environ=env, launch_environ=dict(env), libc=FakeLibc()) is False
     assert capsys.readouterr().err == (
-        "[memory] WARNING malloc arena cap: ignoring invalid MALLOC_ARENA_MAX='0' (not a positive integer)\n"
-        "[memory] INFO malloc arena cap applied: M_ARENA_MAX=2 (default)\n"
+        "[memory] WARNING " + _WARNING.format("MALLOC_ARENA_MAX", "0", _NOT_PLAIN) + "\n"
+        "[memory] INFO malloc arena cap not applied: operator set MALLOC_ARENA_MAX='0' at launch; left to glibc\n"
     )
 
 
@@ -413,6 +375,37 @@ def test_unreadable_proc_environ_treats_os_environ_as_launch_env():
     )
     assert applied is False
     assert libc.calls == []
+
+
+def _write_exec_environ(tmp_path, monkeypatch, *entries: bytes) -> None:
+    path = tmp_path / "environ"
+    path.write_bytes(b"\0".join(entries) + b"\0")
+    monkeypatch.setattr(memory_limits, "_EXEC_ENVIRON", str(path))
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        pytest.param((b"MALLOC_ARENA_MAX=4", b"MALLOC_ARENA_MAX="), id="setting-then-blank"),
+        pytest.param((b"MALLOC_ARENA_MAX=", b"MALLOC_ARENA_MAX=4"), id="blank-then-setting"),
+    ],
+)
+def test_duplicate_exec_time_entries_cannot_hide_a_setting(tmp_path, monkeypatch, entries):
+    # A raw execve can pass a variable twice. A blank duplicate must not turn an
+    # operator's setting into "unset", or WebUI would cap over it.
+    _write_exec_environ(tmp_path, monkeypatch, b"PATH=/usr/bin", *entries, b"SOME_SECRET=x")
+    assert memory_limits._launch_environ() == {"MALLOC_ARENA_MAX": "4"}
+    libc = FakeLibc()
+    assert apply_startup_arena_cap(environ={}, libc=libc) is False
+    assert libc.calls == []
+
+
+def test_exec_time_environ_is_read_from_proc_by_default(tmp_path, monkeypatch, info_log):
+    _write_exec_environ(tmp_path, monkeypatch, b"GLIBC_TUNABLES=glibc.malloc.arena_max=3:", b"OTHER=y")
+    libc = FakeLibc()
+    assert apply_startup_arena_cap(environ={}, libc=libc) is False
+    assert libc.calls == []
+    assert len(_warning_lines(info_log)) == 1
 
 
 @pytest.mark.parametrize("value", ["0", "off", "false", "OFF", " False "])
@@ -616,13 +609,6 @@ def _is_glibc() -> bool:
         return False
 
 
-def _glibc_at_least(major: int, minor: int) -> bool:
-    if not _is_glibc():
-        return False
-    version = memory_limits._glibc_version(ctypes.CDLL(None))
-    return version is not None and version >= (major, minor)
-
-
 def _clean_env(**extra: str) -> dict[str, str]:
     env = {
         k: v
@@ -678,16 +664,15 @@ def test_server_runs_cap_with_only_the_main_thread(tmp_path):
     ("launch_env", "set_in_process", "expected"),
     [
         ({"MALLOC_ARENA_MAX": "4"}, None,
-         "not applied: operator set MALLOC_ARENA_MAX='4' at launch"),
+         "not applied: operator set MALLOC_ARENA_MAX='4' at launch; left to glibc"),
         ({"MALLOC_ARENA_MAX": "4"}, "6",
-         "not applied: operator set MALLOC_ARENA_MAX='4' at launch"),
+         "not applied: operator set MALLOC_ARENA_MAX='4' at launch; left to glibc"),
         ({"GLIBC_TUNABLES": "glibc.malloc.arena_max=1"}, None,
-         "not applied: operator set GLIBC_TUNABLES glibc.malloc.arena_max='1' at launch"),
+         "not applied: operator set GLIBC_TUNABLES glibc.malloc.arena_max='1' at launch; left to glibc"),
         ({}, "3", "applied: M_ARENA_MAX=3 (MALLOC_ARENA_MAX set after launch)"),
         ({ENV_KNOB: "off"}, None, "not applied: disabled by HERMES_WEBUI_MALLOC_ARENA_MAX='off'"),
-        ({"MALLOC_ARENA_MAX": "0"}, None, "applied: M_ARENA_MAX=2 (default)"),
-        ({"MALLOC_ARENA_MAX": "abc"}, None, "applied: M_ARENA_MAX=2 (default)"),
-        ({"GLIBC_TUNABLES": "glibc.malloc.arena_max=-3"}, None, "applied: M_ARENA_MAX=2 (default)"),
+        ({"MALLOC_ARENA_MAX": ""}, None, "applied: M_ARENA_MAX=2 (default)"),
+        ({"MALLOC_ARENA_MAX": "0"}, None, "not applied: operator set MALLOC_ARENA_MAX='0' at launch; left to glibc"),
     ],
 )
 def test_real_exec_time_env_versus_in_process_env(tmp_path, launch_env, set_in_process, expected):
@@ -709,45 +694,39 @@ def test_real_exec_time_env_versus_in_process_env(tmp_path, launch_env, set_in_p
 
 @pytest.mark.skipif(not _is_glibc(), reason="Linux glibc only")
 @pytest.mark.parametrize(
-    ("launch_env", "shown"),
+    ("launch_env", "shown", "problem"),
     [
-        ({"MALLOC_ARENA_MAX": "0"}, "MALLOC_ARENA_MAX='0'"),
-        ({"MALLOC_ARENA_MAX": "-3"}, "MALLOC_ARENA_MAX='-3'"),
-        ({"GLIBC_TUNABLES": "glibc.malloc.arena_max=abc"}, "GLIBC_TUNABLES glibc.malloc.arena_max='abc'"),
+        ({"MALLOC_ARENA_MAX": "0"}, "MALLOC_ARENA_MAX='0'", "not a plain positive integer"),
+        ({"MALLOC_ARENA_MAX": "4 "}, "MALLOC_ARENA_MAX='4 '", "not a plain positive integer"),
+        ({"GLIBC_TUNABLES": "glibc.malloc.arena_max=abc"}, "GLIBC_TUNABLES glibc.malloc.arena_max='abc'",
+         "not a plain positive integer"),
+        ({"GLIBC_TUNABLES": "glibc.malloc.arena_max=3:"}, "GLIBC_TUNABLES glibc.malloc.arena_max='3'",
+         "in a malformed GLIBC_TUNABLES string"),
     ],
 )
-def test_real_invalid_launch_value_warns_once_and_caps(tmp_path, launch_env, shown):
-    """Real exec-time env and real mallopt: glibc set no cap for these values,
-    so the server applies its own and says once that the value was ignored."""
+def test_real_malformed_launch_value_warns_once_and_steps_aside(tmp_path, launch_env, shown, problem):
+    """Real exec-time env and real mallopt: the operator's setting is left in
+    charge whatever glibc made of it, and one warning says it may set no cap."""
     script = f"""
         import sys
         sys.path.insert(0, {str(REPO_ROOT)!r})
         import startup_memory_limits as m
         print("applied=%s" % m.apply_startup_arena_cap())
     """
-    result = _run_python(script, _clean_env(**launch_env), tmp_path)
+    result = _run_python(script, _clean_env(**launch_env, **{ENV_KNOB: "3"}), tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "applied=True" in result.stdout
+    assert "applied=False" in result.stdout
     warnings = [line for line in result.stderr.splitlines() if line.startswith("[memory] WARNING")]
-    assert warnings == [f"[memory] WARNING malloc arena cap: ignoring invalid {shown} (not a positive integer)"]
-
+    assert warnings == [
+        f"[memory] WARNING malloc arena cap: {shown} is {problem} and may set no cap; "
+        "WebUI does not override an operator's arena setting"
+    ]
 
 
 @pytest.mark.skipif(not _is_glibc(), reason="Linux glibc only")
-@pytest.mark.parametrize(
-    "launch_env",
-    [
-        pytest.param({"MALLOC_ARENA_MAX": "08"}, id="08-not-octal"),
-        pytest.param({"GLIBC_TUNABLES": "glibc.malloc.arena_max=08"}, id="tunable-08"),
-        pytest.param({"GLIBC_TUNABLES": "glibc.malloc.arena_max=-3", "MALLOC_ARENA_MAX": "4"},
-                     id="negative-tunable-shadows-alias"),
-        pytest.param({"MALLOC_ARENA_MAX": "4 "}, id="trailing-blank-glibc-2.39+",
-                     marks=pytest.mark.skipif(not _glibc_at_least(2, 39), reason="glibc < 2.39 applies 4")),
-    ],
-)
-def test_real_glibc_rejected_value_still_ends_capped(tmp_path, launch_env):
-    """Measured, not assumed: glibc sets no cap for these values, so the server
-    must apply its own. Count the arenas real threads end up with."""
+def test_real_default_cap_holds_with_many_allocating_threads(tmp_path):
+    """Measured, not assumed: with no arena setting the server applies its cap,
+    and real threads allocating at once end up sharing at most two arenas."""
     script = f"""
         import ctypes, os, sys, tempfile, threading
         sys.path.insert(0, {str(REPO_ROOT)!r})
@@ -784,30 +763,9 @@ def test_real_glibc_rejected_value_still_ends_capped(tmp_path, launch_env):
         arenas = sum(1 for line in text.splitlines() if line.startswith("Arena "))
         print(f"applied={{applied}} arenas={{arenas}}")
     """
-    result = _run_python(script, _clean_env(**launch_env), tmp_path)
+    result = _run_python(script, _clean_env(), tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "applied=True" in result.stdout, result.stdout + result.stderr
     arenas = int(result.stdout.rsplit("arenas=", 1)[1].split()[0])
     assert 1 <= arenas <= 2, result.stdout
-    warnings = [line for line in result.stderr.splitlines() if line.startswith("[memory] WARNING")]
-    assert len(warnings) == 1, result.stderr
-
-
-@pytest.mark.skipif(not _is_glibc(), reason="Linux glibc only")
-def test_real_trailing_text_value_follows_the_host_glibc(tmp_path):
-    script = f"""
-        import sys
-        sys.path.insert(0, {str(REPO_ROOT)!r})
-        import startup_memory_limits as m
-        print("applied=%s" % m.apply_startup_arena_cap())
-    """
-    result = _run_python(script, _clean_env(MALLOC_ARENA_MAX="4 "), tmp_path)
-    assert result.returncode == 0, result.stdout + result.stderr
-    version = memory_limits._glibc_version(ctypes.CDLL(None))
-    if version is not None and version >= (2, 39):  # glibc ignored the value: the server caps
-        assert "applied=True" in result.stdout
-        assert "(glibc 2.39 and later reject text after the number)" in result.stderr
-    else:  # glibc applied 4: left alone
-        assert "applied=False" in result.stdout
-        assert "operator set MALLOC_ARENA_MAX='4 ' at launch; left to glibc" in result.stderr
-        assert "[memory] WARNING" not in result.stderr
+    assert "[memory] WARNING" not in result.stderr
