@@ -326,59 +326,71 @@ def test_checkpoint_and_suffix_come_from_one_coherent_read(
         except BaseException as exc:
             thread_errors.append(exc)
 
-    if hold_suffix_read:
-        writer = threading.Thread(target=failed_append)
-        writer.start()
-        try:
-            assert failed_append_parked.wait(20), (thread_errors, suffix_read_waiting.is_set())
-            release_failed_fsync.set()
-            writer.join(20)
-            assert not writer.is_alive()
-        finally:
-            # Prevent writer deadlock if assertions fail above. Do NOT set
-            # allow_suffix_read here: the reader must stay at its barrier
-            # until the main flow reaches the correct point below.
-            release_failed_fsync.set()
-    else:
-        failed_append()
-    assert not thread_errors
-    assert path.read_bytes() == committed_prefix
+    # Outer safety net: whatever fails between the inner cleanup blocks (an
+    # assertion on committed_prefix, a failed append), no reader may be left
+    # parked on its barrier waiting out its own timeout past teardown. Both
+    # events are released and every started thread is joined here.
+    try:
+        if hold_suffix_read:
+            writer = threading.Thread(target=failed_append)
+            writer.start()
+            try:
+                assert failed_append_parked.wait(20), (thread_errors, suffix_read_waiting.is_set())
+                release_failed_fsync.set()
+                writer.join(20)
+                assert not writer.is_alive()
+            finally:
+                # Prevent writer deadlock if assertions fail above. Do NOT set
+                # allow_suffix_read here: the reader must stay at its barrier
+                # until the main flow reaches the correct point below.
+                release_failed_fsync.set()
+        else:
+            failed_append()
+        assert not thread_errors
+        assert path.read_bytes() == committed_prefix
 
-    rj.append_run_event(
-        SID, RID, "token", {"text": "committed 256", "pad": ""},
-        session_dir=tmp_path, created_at=0.0,
-    )
-    final_without_padding = (
-        len(committed_prefix)
-        + _event_line_len(256, "committed 256")
-        + _event_line_len(257, "committed 257")
-    )
-    padding = observed["size"] - final_without_padding
-    assert padding > 0
-    rj.append_run_event(
-        SID, RID, "token", {"text": "committed 257", "pad": "P" * padding},
-        session_dir=tmp_path, created_at=0.0,
-    )
-    assert path.stat().st_size == observed["size"]
-    rj.append_run_event(
-        SID, RID, "token", {"text": "committed 258", "pad": ""},
-        session_dir=tmp_path, created_at=0.0,
-    )
-    assert [event["seq"] for event in rj._read_jsonl(path)[0]][-3:] == [256, 257, 258]
+        rj.append_run_event(
+            SID, RID, "token", {"text": "committed 256", "pad": ""},
+            session_dir=tmp_path, created_at=0.0,
+        )
+        final_without_padding = (
+            len(committed_prefix)
+            + _event_line_len(256, "committed 256")
+            + _event_line_len(257, "committed 257")
+        )
+        padding = observed["size"] - final_without_padding
+        assert padding > 0
+        rj.append_run_event(
+            SID, RID, "token", {"text": "committed 257", "pad": "P" * padding},
+            session_dir=tmp_path, created_at=0.0,
+        )
+        assert path.stat().st_size == observed["size"]
+        rj.append_run_event(
+            SID, RID, "token", {"text": "committed 258", "pad": ""},
+            session_dir=tmp_path, created_at=0.0,
+        )
+        assert [event["seq"] for event in rj._read_jsonl(path)[0]][-3:] == [256, 257, 258]
 
-    if hold_suffix_read:
-        try:
-            allow_suffix_read.set()
-            observed["reader"].join(20)
-            assert not observed["reader"].is_alive()
-            assert not thread_errors
-            assert len(replay_result) == 1
-            got = replay_result[0]
-        finally:
-            # If assertions fail, the reader must not be left waiting.
-            allow_suffix_read.set()
-    else:
-        got = rj.read_run_events(SID, RID, after_seq=256, session_dir=tmp_path)
+        if hold_suffix_read:
+            try:
+                allow_suffix_read.set()
+                observed["reader"].join(20)
+                assert not observed["reader"].is_alive()
+                assert not thread_errors
+                assert len(replay_result) == 1
+                got = replay_result[0]
+            finally:
+                # If assertions fail, the reader must not be left waiting.
+                allow_suffix_read.set()
+        else:
+            got = rj.read_run_events(SID, RID, after_seq=256, session_dir=tmp_path)
+    finally:
+        release_failed_fsync.set()
+        allow_suffix_read.set()
+        for name in ("writer", "reader"):
+            thread = observed.get(name)
+            if thread is not None:
+                thread.join(20)
     assert [event["seq"] for event in got["events"]] == [257, 258]
 
 
@@ -712,9 +724,14 @@ def test_lru_eviction_keeps_overlapping_readers_fenced(tmp_path, monkeypatch):
     release_reader = threading.Event()
     read_result = []
     thread_errors = []
+    paused = {"armed": False, "thread": None}
 
     def open_with_pause(file, *args, **kwargs):
-        if os.fspath(file) != os.fspath(victim_path) or not args or args[0] != "rb":
+        # Arm the hook for the paused reader only: the main thread issues other
+        # reads of this same path (the re-publish read below) that must not park.
+        if (os.fspath(file) != os.fspath(victim_path) or not args or args[0] != "rb"
+                or paused["armed"] or paused["thread"] is None
+                or threading.current_thread() is not paused["thread"]):
             return real_open(file, *args, **kwargs)
         raw = real_open(file, *args, **kwargs)
 
@@ -732,6 +749,7 @@ def test_lru_eviction_keeps_overlapping_readers_fenced(tmp_path, monkeypatch):
                 return getattr(self._inner, name)
 
             def read(self, size=-1):
+                paused["armed"] = True
                 reader_paused.set()
                 assert release_reader.wait(20), "test did not release the paused reader"
                 return self._inner.read(size)
@@ -749,19 +767,39 @@ def test_lru_eviction_keeps_overlapping_readers_fenced(tmp_path, monkeypatch):
             thread_errors.append(exc)
 
     reader = threading.Thread(target=paused_read)
+    paused["thread"] = reader
     reader.start()
     try:
         assert reader_paused.wait(20), "reader never reached its paused read"
+        # The paused reader popped its own entry before parking, so the index no
+        # longer holds the victim. Re-publish it from the main thread and move it
+        # to the OLDEST LRU position, so the filler reads below genuinely evict
+        # it. Without this the LRU never evicts the victim and the absence
+        # assertions below would pass vacuously.
+        with rj._after_seq_index_lock:
+            republished = rj._after_seq_index.get(victim_key)
+            if republished is None:
+                republished = {"id": (victim_path.stat().st_dev, victim_path.stat().st_ino),
+                               "ctime": victim_path.stat().st_ctime_ns, "size": 0,
+                               "maxes": [float("-inf")], "offs": [0], "sigs": [b""],
+                               "_segment_hash": rj.hashlib.sha256(),
+                               "lines": [0], "malformed": [], "malformed_bytes": 0, "rows": 0}
+            rj._after_seq_index[victim_key] = republished
+            rj._after_seq_index.move_to_end(victim_key, last=False)
+        assert victim_key in rj._after_seq_index
         # Drive enough distinct paths through the index to evict the victim's
-        # cached entry while its reader is still in flight.
+        # cached entry while its first reader is still in flight.
         for i in range(rj._AFTER_SEQ_INDEX_MAX_PATHS + 8):
             run_id = f"filler_{i}"
             path = rj._run_path(SID, run_id, session_dir=tmp_path)
             _write(path, "".join(_row(s) for s in range(1, 301)))
             rj.read_run_events(SID, run_id, after_seq=250, session_dir=tmp_path)
+        # The victim was genuinely evicted by the LRU (not merely absent).
         assert victim_key not in rj._after_seq_index
-        # The in-flight reader's fence must survive its own eviction.
-        assert victim_key in rj._after_seq_delete_gen
+        # The in-flight reader's fence must survive that eviction.
+        assert victim_key in rj._after_seq_delete_gen, (
+            "evicting a path a reader still holds must not retire its fence"
+        )
         # A delete now must still be observable by that older reader.
         assert rj.delete_run_journal(SID, session_dir=tmp_path) is True
         assert victim_key in rj._after_seq_delete_gen, (
