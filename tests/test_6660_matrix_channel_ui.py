@@ -224,7 +224,7 @@ def test_locked_file_disables_every_control_and_shows_the_read_only_notice():
     assert locked["noteDisplay"] == "" and locked["status"] == "Profile <b>default</b>: configured"
     assert locked["note"] == (
         "This form is read-only for profile <b>default</b>. Its .env file has a line the form can't rewrite "
-        "safely, such as a multi-line or quoted value. Matrix keeps working as configured. To change it, edit "
+        "safely, such as a value that runs over several lines. Matrix keeps working as configured. To change it, edit "
         "the MATRIX_* lines in that file or run hermes gateway setup."
     )
     # The profile name only ever lands in a text node; code spans are real elements.

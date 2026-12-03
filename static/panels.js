@@ -14994,7 +14994,7 @@ function _renderMatrixChannel(d){
   _matrixStatus(`Profile ${d.profile}: ${d.configured?'configured':'not configured'}`,false);
   const note=$('matrixChannelLockNote');note.textContent='';note.style.display=locked?'':'none';
   // Text nodes only: the profile name is never parsed as HTML.
-  if(locked) note.append(`This form is read-only for profile ${d.profile}. Its `,_matrixCode('.env'),` file has a line the form can't rewrite safely, such as a multi-line or quoted value. Matrix keeps working as configured. To change it, edit the `,_matrixCode('MATRIX_*'),' lines in that file or run ',_matrixCode('hermes gateway setup'),'.');
+  if(locked) note.append(`This form is read-only for profile ${d.profile}. Its `,_matrixCode('.env'),` file has a line the form can't rewrite safely, such as a value that runs over several lines. Matrix keeps working as configured. To change it, edit the `,_matrixCode('MATRIX_*'),' lines in that file or run ',_matrixCode('hermes gateway setup'),'.');
   _setMatrixDisabled(locked);
   $('matrixRemoveBtn').disabled=locked||!d.configured;_syncMatrixAuth();
 }
