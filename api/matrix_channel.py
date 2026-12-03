@@ -51,8 +51,12 @@ _LOOSE = re.compile(r"[ \t]*(?:export[ \t]+)?'?(?P<key>[A-Za-z_][A-Za-z0-9_]*)'?
 _QUOTED = re.compile(r"'(?:[^'\\]|\\'|\\(?!'))*'|\"(?:[^\"\\]|\\\"|\\(?!\"))*\"")
 _ESCAPES = {"'": re.compile(r"\\[\\']"), '"': re.compile(r"\\[\\'\"abfnrtv]")}
 _INLINE_COMMENT = re.compile(r"\s+#.*")
+# Text after "KEY=" that is blanks then "#": python-dotenv 1.2.4 (the Agent on Python 3.14+)
+# reads an empty value, 1.2.2 (below 3.14) reads the comment as the value.
+_BLANK_THEN_COMMENT = re.compile(r"[^\S\r\n]+#")
 _UNSUPPORTED = ("This profile's .env has lines this form can't safely edit, such as a multi-line "
-                "value, a quoted key or a ${VAR} reference in a Matrix setting. Edit its Matrix settings by hand.")
+                "value, a quoted key, or a Matrix setting with a ${VAR} reference or a blank value "
+                "before a # comment. Edit its Matrix settings by hand.")
 
 
 class ProfileChanged(ValueError):
@@ -75,22 +79,27 @@ def _load(env_path):
     # The Agent strips every NUL from the file before parsing it, which can turn a
     # line that looks single-line here into a multi-line value there: never edit one.
     matches = [None if "\x00" in line else _SIMPLE.fullmatch(line.rstrip("\r\n")) for line in lines]
-    # The Agent expands ${VAR} references when it loads the file, so the value the form
-    # would read for an owned key is not the one the gateway uses (an empty expansion
-    # still reads as a saved secret here). Never edit a file that has one.
-    return bom, lines, [None if match and match.group("key") in _KEYS and "${" in match.group("value") else match
-                        for match in matches]
+    # Never edit a file where the gateway may read an owned key differently from the form:
+    # the Agent expands ${VAR} references (an empty expansion would still read as a saved
+    # secret here), and the two supported python-dotenv versions read "KEY= # note" differently.
+    return bom, lines, [None if match and match.group("key") in _KEYS and _ambiguous(line) else match
+                        for line, match in zip(lines, matches, strict=True)]
+
+
+def _ambiguous(line: str) -> bool:
+    """True when the value after ``KEY=`` may not be what the gateway reads (see ``_load``)."""
+    raw = line.rstrip("\r\n").split("=", 1)[1]
+    return "${" in raw or bool(_BLANK_THEN_COMMENT.match(raw))
 
 
 def _dotenv_value(raw: str) -> str:
     """The value python-dotenv reads from the text after ``KEY=``.
 
-    ``KEY= # note`` is read as empty: python-dotenv 1.2.4 (what CI installs, and what
-    the Agent pins on Python 3.14+) reads it that way, while 1.2.2 reads "# note".
-    Empty is the conservative reading for both: a secret written like that does not
-    count as saved, and an E2EE mode written like that falls back to the legacy flag.
+    ``KEY= # note`` reads as empty, the 1.2.4 reading (1.2.2 reads "# note"). A form-owned
+    key written that way makes the file read-only for the form (``_load``), and
+    ``_values`` reads an E2EE mode written that way as not encrypting.
     """
-    if raw[:1] in (" ", "\t") and raw.lstrip().startswith("#"):
+    if _BLANK_THEN_COMMENT.match(raw):
         return ""
     raw = raw.lstrip()
     quoted = _QUOTED.match(raw)
@@ -110,7 +119,15 @@ def _values(lines, matches) -> dict:
         match = match or _LOOSE.match(line)
         if match and match.group("key"):
             # Everything after the first "=", blanks included (keys never contain "=").
-            values[match.group("key")] = _dotenv_value(line.rstrip("\r\n").split("=", 1)[1])
+            raw = line.rstrip("\r\n").split("=", 1)[1]
+            key = match.group("key")
+            if key == "MATRIX_E2EE_MODE" and _BLANK_THEN_COMMENT.match(raw):
+                # 1.2.2 reads "# note", an explicit mode that resolves to off; 1.2.4 reads
+                # empty and falls back to MATRIX_ENCRYPTION. Never show encryption that one
+                # of them doesn't have.
+                values[key] = "off"
+            else:
+                values[key] = _dotenv_value(raw)
     return values
 
 

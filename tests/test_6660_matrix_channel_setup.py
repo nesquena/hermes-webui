@@ -521,6 +521,12 @@ def test_an_unrelated_multiline_value_makes_the_form_refuse_every_write(homes, m
         ("export MATRIX_PASSWORD='${PW}'\n", False),
         ('MATRIX_E2EE_MODE="${MODE:-required}" # c\n', False),
         ("OTHER=${HOME}/x\nMATRIX_HOMESERVER=https://hs.example.org\n", True),  # not a Matrix setting
+        # python-dotenv 1.2.2 and 1.2.4 read a Matrix setting written blank-then-# differently.
+        ("MATRIX_E2EE_MODE= # later\n", False),
+        ("export MATRIX_ACCESS_TOKEN =\t# todo\n", False),
+        ("MATRIX_PASSWORD=\u00a0# x\n", False),
+        ("MATRIX_E2EE_MODE=#x\n", True),  # no blank before "#": both read "#x"
+        ("NOTES= # c\nMATRIX_HOMESERVER=https://hs.example.org\n", True),  # not a Matrix setting
     ],
 )
 def test_get_reports_whether_the_form_can_edit_the_file(homes, content, editable):
@@ -598,24 +604,49 @@ def test_a_save_that_keeps_the_shown_mode_writes_no_e2ee_keys(homes, monkeypatch
     assert _env(homes["alpha"])["MATRIX_E2EE_MODE"] == "required"
 
 
-def test_a_token_written_as_blank_then_a_comment_is_not_a_saved_token(homes, monkeypatch):
-    """python-dotenv 1.2.4 reads ``KEY= # note`` as empty, so the Agent has no token."""
+def test_a_matrix_setting_written_as_blank_then_a_comment_locks_the_form(homes, monkeypatch):
+    """python-dotenv 1.2.2 (the Agent below Python 3.14) reads ``KEY= # note`` as
+    "# note"; 1.2.4 reads it as empty. The form can't know which one the gateway
+    runs, so it shows the weaker state (no saved token, no encryption) and writes nothing."""
     homes, _active = homes
     (homes["alpha"] / ".env").write_text(
         "MATRIX_HOMESERVER=https://matrix.example.org\nMATRIX_ACCESS_TOKEN= # todo\n"
         "MATRIX_ALLOWED_USERS=@me:example.org\n",
         encoding="utf-8",
     )
+    before, lines = _identity(homes["alpha"]), _env_lines(homes["alpha"])
     _status, shown = _get("/api/channels/matrix")
+    assert shown["editable"] is False
     assert shown["has_access_token"] is False and shown["configured"] is False
-    status, data = _post(monkeypatch, "/api/channels/matrix", _unchanged_body(shown))
-    assert status == 400 and "required" in data["error"]
+    status, data = _post(monkeypatch, "/api/channels/matrix", _unchanged_body(shown, access_token=TOKEN_A))
+    assert status == 400 and _BY_HAND in data["error"]
+    assert _identity(homes["alpha"]) == before and _env_lines(homes["alpha"]) == lines
+
+
+@pytest.mark.parametrize("blank", [" ", "\t", "\u00a0"])
+def test_an_e2ee_mode_written_as_blank_then_a_comment_never_shows_encryption(homes, monkeypatch, blank):
+    """With MATRIX_ENCRYPTION=true, a 1.2.2 Agent reads the explicit mode "# later" and
+    runs with encryption off; a 1.2.4 Agent falls back to the flag. The form must not
+    claim encryption the gateway may not have, nor save over the ambiguous line."""
+    homes, _active = homes
+    (homes["alpha"] / ".env").write_text(
+        f"MATRIX_HOMESERVER=https://matrix.example.org\nMATRIX_ACCESS_TOKEN=DUMMY_TOKEN\n"
+        f"MATRIX_E2EE_MODE={blank}# later\nMATRIX_ENCRYPTION=true\nMATRIX_ALLOWED_USERS=@me:example.org\n",
+        encoding="utf-8",
+    )
+    before, lines = _identity(homes["alpha"]), _env_lines(homes["alpha"])
+    _status, shown = _get("/api/channels/matrix")
+    assert shown["e2ee_mode"] == "off" and shown["editable"] is False
+    status, data = _post(monkeypatch, "/api/channels/matrix", _unchanged_body(shown, e2ee_mode="required"))
+    assert status == 400 and _BY_HAND in data["error"]
+    assert _identity(homes["alpha"]) == before and _env_lines(homes["alpha"]) == lines
 
 
 # Single editable lines and the value python-dotenv reads for them (checked against
 # python-dotenv itself below when it is installed).
 # python-dotenv 1.2.4 reads blanks-then-# as empty; 1.2.2 reads the comment as the value.
-_BLANKS_THEN_COMMENT = "MATRIX_USER_ID= # after the blanks this is a comment"
+# Only a key the form doesn't own stays editable written that way.
+_BLANKS_THEN_COMMENT = "MATRIX_DEVICE_ID= # after the blanks this is a comment"
 _DOTENV_VALUES = [
     ("MATRIX_E2EE_MODE=required # pinned", "MATRIX_E2EE_MODE", "required"),
     ("MATRIX_HOMESERVER=https://hs.example.org\t# tab before the comment", "MATRIX_HOMESERVER", "https://hs.example.org"),
@@ -628,7 +659,7 @@ _DOTENV_VALUES = [
     ("MATRIX_ENCRYPTION=true#no-blank-so-not-a-comment", "MATRIX_ENCRYPTION", "true#no-blank-so-not-a-comment"),
     ("MATRIX_E2EE_MODE=   optional   ", "MATRIX_E2EE_MODE", "optional"),
     ("MATRIX_HOMESERVER=", "MATRIX_HOMESERVER", ""),
-    (_BLANKS_THEN_COMMENT, "MATRIX_USER_ID", ""),
+    (_BLANKS_THEN_COMMENT, "MATRIX_DEVICE_ID", ""),
 ]
 
 
@@ -646,11 +677,12 @@ def test_form_reads_values_like_python_dotenv(tmp_path, line, key, expected):
 def test_expected_values_are_what_python_dotenv_reads(line, key, expected):
     import importlib.metadata
     import io
+    import re
 
     dotenv = pytest.importorskip("dotenv")
     if line == _BLANKS_THEN_COMMENT:
-        version = tuple(int(part) for part in importlib.metadata.version("python-dotenv").split(".")[:3])
-        if version < (1, 2, 4):
+        found = re.match(r"(\d+)\.(\d+)\.(\d+)", importlib.metadata.version("python-dotenv"))
+        if found is None or tuple(int(part) for part in found.groups()) < (1, 2, 4):
             pytest.skip("python-dotenv < 1.2.4 reads the comment as the value; the form uses the 1.2.4 reading")
     assert dotenv.dotenv_values(stream=io.StringIO(line + "\n"), interpolate=False)[key] == expected
 
