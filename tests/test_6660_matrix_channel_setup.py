@@ -81,15 +81,20 @@ def _get(path):
     return handler.status, handler.get_json()
 
 
-def _env(home):
+def _env_lines(home):
+    """Raw (key, value) assignments in file order; ``export K`` stays distinct from ``K``."""
     path = home / ".env"
-    out = {}
+    out = []
     if path.exists():
         for line in path.read_text(encoding="utf-8").splitlines():
             if line.strip() and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
-                out[k] = v
+                out.append((k, v))
     return out
+
+
+def _env(home):
+    return dict(_env_lines(home))
 
 
 def _valid(**over):
@@ -184,6 +189,7 @@ def test_explicit_e2ee_mode_replaces_legacy_encryption_flag(homes, monkeypatch):
         ({"homeserver": "https://user:pw@matrix.example.org"}, "homeserver"),
         ({"homeserver": "https://matrix.example.org/#frag"}, "homeserver"),
         ({"homeserver": "ftp://matrix.example.org"}, "homeserver"),
+        ({"homeserver": "https://matrix.example.org/a b"}, "homeserver"),
         ({"user_id": "bot@example.org"}, "user ID"),
         ({"allowed_users": []}, "allowed user"),
         ({"allowed_users": ["@ok:example.org", "not-an-id"]}, "allowed user"),
@@ -238,20 +244,150 @@ def test_saved_values_are_not_mirrored_into_process_env(homes, monkeypatch):
     assert "MATRIX_HOMESERVER" not in os.environ
 
 
-def test_delete_removes_only_form_owned_keys_and_pops_stale_process_env(homes, monkeypatch):
+def test_delete_removes_every_copy_of_form_owned_keys_and_keeps_other_lines_byte_for_byte(homes, monkeypatch):
+    """The Agent's dotenv parser reads ``export KEY=`` lines and lets the last copy
+    win, so any copy Remove skipped would keep the bot logging in."""
     homes, _active = homes
-    _post(monkeypatch, "/api/channels/matrix", _valid())
-    with (homes["alpha"] / ".env").open("a", encoding="utf-8") as fh:
-        fh.write("# keep me\nMATRIX_DEVICE_ID=DEV1\nTELEGRAM_BOT_TOKEN=DUMMY_TG\nMATRIX_ENCRYPTION=true\n")
-    monkeypatch.setenv("MATRIX_ACCESS_TOKEN", "DUMMY_STALE_LAUNCH_TOKEN")
+    owned = [b"MATRIX_HOMESERVER=https://old.example.org\n", b"export MATRIX_ACCESS_TOKEN=DUMMY_OLD_EXPORTED\n",
+             b"MATRIX_ACCESS_TOKEN=DUMMY_OLD_PLAIN\r\n", b"  export\tMATRIX_PASSWORD = DUMMY_OLD_PW\n",
+             b"MATRIX_ENCRYPTION=true\n", b"MATRIX_ALLOWED_USERS=@me:example.org\n", b"MATRIX_ACCESS_TOKEN=DUMMY_OLD_DUP\n"]
+    kept = [b"# keep me  \r\n", b"MATRIX_DEVICE_ID=DEV1\n", b"export TELEGRAM_BOT_TOKEN=DUMMY_TG\n",
+            b"# MATRIX_ACCESS_TOKEN=only-a-comment\n", b"MATRIX_RECOVERY_KEY=DUMMY_RECOVERY\n", b"\n", b"LAST_LINE_NO_EOL=1"]
+    (homes["alpha"] / ".env").write_bytes(b"".join(line for pair in zip(owned, kept) for line in pair))
+    _status, before = _get("/api/channels/matrix")
+    assert before["configured"] is True and before["has_access_token"] is True and before["has_password"] is True
     status, data = _post(monkeypatch, "/api/channels/matrix/delete", {"profile": "alpha"})
     assert status == 200, data
-    assert data["configured"] is False
-    env = _env(homes["alpha"])
-    assert not any(k in env for k in ("MATRIX_HOMESERVER", "MATRIX_ACCESS_TOKEN", "MATRIX_USER_ID", "MATRIX_ALLOWED_USERS", "MATRIX_HOME_ROOM", "MATRIX_E2EE_MODE", "MATRIX_ENCRYPTION"))
-    assert env["MATRIX_DEVICE_ID"] == "DEV1" and env["TELEGRAM_BOT_TOKEN"] == "DUMMY_TG"
-    assert "# keep me" in (homes["alpha"] / ".env").read_text(encoding="utf-8")
-    assert "MATRIX_ACCESS_TOKEN" not in os.environ
+    assert data["configured"] is False and data["has_access_token"] is False and data["has_password"] is False
+    assert (homes["alpha"] / ".env").read_bytes() == b"".join(kept)
+
+
+def test_matrix_writes_leave_the_shared_process_env_alone(homes, monkeypatch):
+    """The WebUI process env comes from the launch profile and is inherited by every
+    ``hermes --profile <x> gateway ...`` the WebUI starts: editing this profile's
+    settings must neither add those values nor delete the launch profile's."""
+    launch = {"MATRIX_ACCESS_TOKEN": "DUMMY_LAUNCH_TOKEN", "MATRIX_PASSWORD": "DUMMY_LAUNCH_PW",
+              "MATRIX_HOMESERVER": "https://launch.example.org", "MATRIX_ENCRYPTION": "true",
+              "MATRIX_HOME_ROOM": "!launch:example.org"}
+    for key, value in launch.items():
+        monkeypatch.setenv(key, value)
+    for body in (_valid(), _valid(auth_method="password", access_token="", password=PW_A, home_room="")):
+        status, data = _post(monkeypatch, "/api/channels/matrix", body)
+        assert status == 200, data
+    status, data = _post(monkeypatch, "/api/channels/matrix/delete", {"profile": "alpha"})
+    assert status == 200, data
+    assert {key: os.environ.get(key) for key in launch} == launch
+    assert "MATRIX_USER_ID" not in os.environ and "MATRIX_ALLOWED_USERS" not in os.environ
+
+
+def test_shared_env_writer_still_mirrors_and_pops_for_its_existing_callers(tmp_path, monkeypatch):
+    from api.providers import _write_env_file
+
+    monkeypatch.setenv("WEBUI_6660_PROBE_KEY", "before")  # restored after the test
+    path = tmp_path / "shared-writer.env"
+    _write_env_file(path, {"WEBUI_6660_PROBE_KEY": "DUMMY_PROBE"})
+    assert os.environ["WEBUI_6660_PROBE_KEY"] == "DUMMY_PROBE"
+    _write_env_file(path, {"WEBUI_6660_PROBE_KEY": None})
+    assert "WEBUI_6660_PROBE_KEY" not in os.environ
+
+
+def test_status_counts_export_lines_and_the_last_copy_wins(homes):
+    homes, _active = homes
+    (homes["alpha"] / ".env").write_text(
+        "export MATRIX_HOMESERVER=https://hs.example.org\nexport MATRIX_ACCESS_TOKEN=DUMMY_EXPORTED_TOKEN\n"
+        "MATRIX_E2EE_MODE=required\nMATRIX_E2EE_MODE=off\nMATRIX_PASSWORD=DUMMY_OLD_PW\nMATRIX_PASSWORD=\n",
+        encoding="utf-8",
+    )
+    _status, data = _get("/api/channels/matrix")
+    assert data["configured"] is True and data["homeserver"] == "https://hs.example.org"
+    assert data["has_access_token"] is True and data["has_password"] is False
+    assert data["e2ee_mode"] == "off"
+
+
+def test_save_collapses_copies_and_switching_method_drops_every_old_secret(homes, monkeypatch):
+    homes, _active = homes
+    (homes["alpha"] / ".env").write_text(
+        "export MATRIX_HOMESERVER=https://old.example.org\n# note\nMATRIX_HOMESERVER=https://older.example.org\n"
+        "OTHER=1\nexport MATRIX_ACCESS_TOKEN=DUMMY_OLD_EXPORTED\nMATRIX_ACCESS_TOKEN=DUMMY_OLD_PLAIN\n",
+        encoding="utf-8",
+    )
+    # A blank token keeps the saved one, exported or not.
+    status, data = _post(monkeypatch, "/api/channels/matrix", _valid(access_token=""))
+    assert status == 200, data
+    assert data["has_access_token"] is True and data["homeserver"] == "https://matrix.example.org"
+    status, data = _post(monkeypatch, "/api/channels/matrix", _valid(auth_method="password", access_token="", password=PW_A))
+    assert status == 200, data
+    assert data["has_access_token"] is False and data["auth_method"] == "password"
+    assert _env_lines(homes["alpha"]) == [
+        ("export MATRIX_HOMESERVER", "https://matrix.example.org"),  # first copy replaced in place, the other dropped
+        ("OTHER", "1"),
+        ("MATRIX_USER_ID", "@bot:example.org"),
+        ("MATRIX_E2EE_MODE", "optional"),
+        ("MATRIX_ALLOWED_USERS", "@me:example.org,@ops:example.org:8448"),
+        ("MATRIX_HOME_ROOM", "!Abc123_-xyz"),
+        ("MATRIX_PASSWORD", PW_A),
+    ]
+
+
+@pytest.mark.parametrize(
+    "over, label",
+    [
+        ({"homeserver": "https://matrix.exa\x00mple.org"}, "homeserver"),
+        ({"homeserver": "https://matrix.example.org/\x1b[0m"}, "homeserver"),
+        ({"access_token": "syt_dummy\x00token"}, "access token"),
+        ({"access_token": "syt_dummy\x7ftoken"}, "access token"),
+        ({"user_id": "@bot\x00:example.org"}, "user ID"),
+        ({"auth_method": "password", "access_token": "", "password": "dummy\x01pw"}, "password"),
+        ({"password": "dummy\x00unused"}, "password"),  # validated even when the other method is chosen
+        ({"home_room": "!room\x00:example.org"}, "home room"),
+        ({"allowed_users": ["@me:example.org", "@ops\x00:example.org"]}, "allowed user"),
+        ({"allowed_users": "@me:example.org\n@ops\t:example.org"}, "allowed user"),
+    ],
+)
+def test_control_characters_are_rejected_in_every_field_before_any_write(homes, monkeypatch, over, label):
+    homes, _active = homes
+    status, data = _post(monkeypatch, "/api/channels/matrix", _valid(**over))
+    assert status == 400, data
+    assert label.lower() in data["error"].lower() and "control characters" in data["error"]
+    assert not (homes["alpha"] / ".env").exists()
+
+
+def test_allowed_users_text_is_one_id_per_line_deduplicated_in_order(homes, monkeypatch):
+    users = "@b:example.org\r\n@a:example.org\n\n@b:example.org, @c:example.org\n"
+    status, data = _post(monkeypatch, "/api/channels/matrix", _valid(allowed_users=users))
+    assert status == 200, data
+    assert data["allowed_users"] == ["@b:example.org", "@a:example.org", "@c:example.org"]
+
+
+@pytest.mark.parametrize(
+    "over, label",
+    [
+        ({"homeserver": "https://" + "h" * 4100 + ".example.org"}, "homeserver"),
+        ({"access_token": "t" * 4097}, "access token"),
+        ({"user_id": "@" + "u" * 4100 + ":example.org"}, "user ID"),
+        ({"auth_method": "password", "access_token": "", "password": "p" * 4097}, "password"),
+        ({"home_room": "!" + "r" * 4100}, "home room"),
+    ],
+)
+def test_oversized_fields_are_rejected_before_any_write(homes, monkeypatch, over, label):
+    homes, _active = homes
+    status, data = _post(monkeypatch, "/api/channels/matrix", _valid(**over))
+    assert status == 400, data
+    assert label.lower() in data["error"].lower() and "too long" in data["error"]
+    assert not (homes["alpha"] / ".env").exists()
+
+
+def test_allowed_users_are_capped_by_count_and_total_size(homes, monkeypatch):
+    status, data = _post(monkeypatch, "/api/channels/matrix", _valid(access_token="t" * 4096))
+    assert status == 200, data  # 4096 characters is still allowed
+    users = [f"@u{i}:example.org" for i in range(256)]
+    status, data = _post(monkeypatch, "/api/channels/matrix", _valid(allowed_users=users + users[:10]))
+    assert status == 200, data
+    assert data["allowed_users"] == users  # 256 distinct IDs, repeats dropped, order kept
+    for too_big in ([*users, "@u256:example.org"], ["@" + "a" * 300 + f"{i}:example.org" for i in range(60)]):
+        status, data = _post(monkeypatch, "/api/channels/matrix", _valid(allowed_users=too_big))
+        assert status == 400 and "at most 256" in data["error"], data
+    assert _get("/api/channels/matrix")[1]["allowed_users"] == users  # the rejected saves wrote nothing
 
 
 def test_channel_routes_are_behind_the_global_csrf_gate():

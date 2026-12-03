@@ -68,3 +68,15 @@ def test_every_control_has_a_visible_label_and_touch_targets_reach_44px():
     assert rule, "the Matrix form needs a 44px touch-target rule"
     assert "#matrixChannelSection .sm-btn" in rule.group(1)
     assert "#matrixChannelSection input" in rule.group(1)
+
+
+def test_remove_confirm_names_the_matrix_keys_it_keeps():
+    # Remove deletes only the form-owned keys; the confirm copy must not promise more.
+    from api.matrix_channel import _KEYS
+
+    start = PANELS_JS.index("async function removeMatrixChannel(")
+    remove_fn = PANELS_JS[start: PANELS_JS.index("\n}\n", start)]
+    named = set(re.findall(r"MATRIX_[A-Z_]+", remove_fn))
+    assert {"MATRIX_RECOVERY_KEY", "MATRIX_ALLOW_ALL_USERS"} <= named
+    assert not named & set(_KEYS)
+    assert "settings and secrets" not in remove_fn

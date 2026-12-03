@@ -9,20 +9,33 @@ stays with the existing /api/gateway/* lifecycle owner.
 
 from __future__ import annotations
 
+import contextlib
+import os
 import re
+import tempfile
 from urllib.parse import urlparse
 
 from api import profiles
-from api.providers import _load_env_file, _write_env_file
 
 # Every key the form owns; delete removes exactly these and nothing else.
 _KEYS = ("MATRIX_HOMESERVER", "MATRIX_ACCESS_TOKEN", "MATRIX_USER_ID", "MATRIX_PASSWORD",
          "MATRIX_E2EE_MODE", "MATRIX_ENCRYPTION", "MATRIX_ALLOWED_USERS", "MATRIX_HOME_ROOM")
+# The scalar text fields and the labels their errors use.
+_FIELDS = {"homeserver": "homeserver", "access_token": "access token", "user_id": "user ID",
+           "password": "password", "home_room": "home room"}
+_MAX_FIELD = 4096                            # characters per scalar field
+_MAX_USERS, _MAX_USERS_CHARS = 256, 16384    # allow-list entries / total input size
 _USER_RE = re.compile(r"@[A-Za-z0-9._=/+\-]+:[A-Za-z0-9.\-\[\]:]+")
 _ROOM_RE = re.compile(r"![A-Za-z0-9._~+/=\-]+(?::[A-Za-z0-9.\-\[\]:]+)?")  # room v12 IDs have no :server
 _ENV_UNSAFE = re.compile(r"[\s#'\"\\$`]")  # cannot survive an unquoted .env line
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _E2EE_ALIASES = {"required": ("required", "require", "true", "1", "yes", "on"),
                  "optional": ("optional", "prefer", "preferred")}
+# Lines split like the Agent's dotenv parser (\r\n, \r or \n), endings kept so a
+# rewrite can reproduce every other line byte-for-byte.
+_LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
+# An assignment as that parser reads it: optional ``export``, spaces around ``=``.
+_ASSIGN = re.compile(r"[ \t]*(export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=([^\r\n]*)")
 
 
 class ProfileChanged(ValueError):
@@ -31,6 +44,76 @@ class ProfileChanged(ValueError):
 
 def _active():
     return str(profiles.get_active_profile_name() or "default"), profiles.get_active_hermes_home() / ".env"
+
+
+def _lines(env_path) -> list[str]:
+    try:
+        return _LINE.findall(env_path.read_bytes().decode("utf-8"))
+    except FileNotFoundError:
+        return []
+
+
+def _read_env(env_path) -> dict:
+    """KEY -> value as the Agent sees it: ``export KEY=`` lines count and the last copy wins."""
+    try:
+        lines = _lines(env_path)
+    except (OSError, UnicodeError):
+        return {}
+    values = {}
+    for line in lines:
+        match = _ASSIGN.match(line)
+        if match:
+            values[match.group(2)] = match.group(3).strip().strip('"').strip("'")
+    return values
+
+
+def _write_owned(env_path, updates: dict) -> None:
+    """Apply ``updates`` (``None`` removes) to form-owned keys in one atomic 0600 replace.
+
+    Every copy of an updated key counts, ``export KEY=`` lines included, because
+    the Agent reads them all and the last one wins: a removal drops every copy,
+    a new value replaces the first copy and drops the rest, and a missing key is
+    appended. All other lines are kept byte-for-byte. Unlike ``_write_env_file``
+    this never sets or pops ``os.environ``: the WebUI process env comes from the
+    launch profile and is inherited by ``hermes --profile <other> gateway ...``.
+    """
+    from api.streaming import _ENV_LOCK  # the lock _write_env_file holds for these files
+
+    with _ENV_LOCK:
+        lines = _lines(env_path)
+        out, placed = [], set()
+        for line in lines:
+            match = _ASSIGN.match(line)
+            key = match.group(2) if match else None
+            if match is None or key not in updates:
+                out.append(line)
+            elif updates[key] is not None and key not in placed:
+                placed.add(key)
+                eol = "\r\n" if line.endswith("\r\n") else "\n"
+                out.append(f"{'export ' if match.group(1) else ''}{key}={updates[key]}{eol}")
+        added = [f"{key}={value}\n" for key, value in updates.items() if value is not None and key not in placed]
+        if added:
+            if out and not out[-1].endswith(("\n", "\r")):
+                out[-1] += "\n"
+            if out and out[-1].strip():
+                out.append("\n")
+            out += added
+        if out == lines:
+            return
+        data = "".join(out).encode("utf-8")
+        env_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=str(env_path.parent), prefix=".env_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, env_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
 
 
 def _e2ee_mode(env: dict) -> str:
@@ -43,7 +126,7 @@ def _e2ee_mode(env: dict) -> str:
 
 def matrix_status() -> dict:
     profile, env_path = _active()
-    env = _load_env_file(env_path)
+    env = _read_env(env_path)
     token, password = bool(env.get("MATRIX_ACCESS_TOKEN")), bool(env.get("MATRIX_PASSWORD"))
     return {
         "profile": profile,
@@ -68,11 +151,41 @@ def _env_path_for(payload):
     return env_path
 
 
+def _allowed_users(raw) -> list[str]:
+    """One user ID per line (commas also separate); de-duplicated in order."""
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ValueError("allowed users must be a list of user IDs")
+    too_many = f"allowed users: at most {_MAX_USERS} IDs and 16 KiB in total"
+    if len(raw) + sum(map(len, raw)) > _MAX_USERS_CHARS:
+        raise ValueError(too_many)
+    users = []
+    for user in (part.strip() for item in raw for part in re.split(r"[\r\n,]", item)):
+        if _CONTROL.search(user):
+            raise ValueError("allowed user IDs must not contain control characters")
+        if user and not _USER_RE.fullmatch(user):
+            raise ValueError(f"invalid allowed user ID: {user[:80]}")
+        if user:
+            users.append(user)
+    users = list(dict.fromkeys(users))
+    if not users:
+        raise ValueError("at least one allowed user ID is required, e.g. @you:example.org")
+    if len(users) > _MAX_USERS:
+        raise ValueError(too_many)
+    return users
+
+
 def save_matrix(payload) -> dict:
     env_path = _env_path_for(payload)
-    text = {k: str(payload.get(k) or "").strip() for k in ("homeserver", "access_token", "user_id", "password", "home_room")}
-    if any(ch in value for value in text.values() for ch in "\r\n"):
-        raise ValueError("values must not contain newline characters")
+    text = {}
+    for field, label in _FIELDS.items():
+        value = str(payload.get(field) or "").strip()
+        if len(value) > _MAX_FIELD:
+            raise ValueError(f"{label} is too long (at most {_MAX_FIELD} characters)")
+        if _CONTROL.search(value):
+            raise ValueError(f"{label} must not contain newlines or other control characters")
+        text[field] = value
     homeserver = text["homeserver"].rstrip("/")
     url = urlparse(homeserver)
     if (url.scheme not in ("https", "http") or not url.hostname or url.username or url.password or url.query
@@ -82,26 +195,16 @@ def save_matrix(payload) -> dict:
     method = payload.get("auth_method")
     if method not in ("access_token", "password"):
         raise ValueError("auth_method must be access_token or password")
-    label, secret = method.replace("_", " "), text[method]
+    label, secret = _FIELDS[method], text[method]
     secret_key, other_key = (("MATRIX_ACCESS_TOKEN", "MATRIX_PASSWORD") if method == "access_token"
                              else ("MATRIX_PASSWORD", "MATRIX_ACCESS_TOKEN"))
     if _ENV_UNSAFE.search(secret):
         raise ValueError(f"{label} contains whitespace, quotes, #, $ or a backslash, which a .env line cannot store safely")
-    if not secret and not _load_env_file(env_path).get(secret_key):
+    if not secret and not _read_env(env_path).get(secret_key):
         raise ValueError(f"{label} is required")
     if (text["user_id"] and not _USER_RE.fullmatch(text["user_id"])) or (method == "password" and not text["user_id"]):
         raise ValueError("user ID must look like @bot:example.org (required for password login)")
-    raw_users = payload.get("allowed_users")
-    if not isinstance(raw_users, (list, str)):
-        raise ValueError("allowed users must be a list of user IDs")
-    users = []
-    for user in (str(u).strip() for u in (raw_users.split(",") if isinstance(raw_users, str) else raw_users)):
-        if user and not _USER_RE.fullmatch(user):
-            raise ValueError(f"invalid allowed user ID: {user[:80]}")
-        if user and user not in users:
-            users.append(user)
-    if not users:
-        raise ValueError("at least one allowed user ID is required, e.g. @you:example.org")
+    users = _allowed_users(payload.get("allowed_users"))
     if text["home_room"] and not _ROOM_RE.fullmatch(text["home_room"]):
         raise ValueError("home room must be a room ID like !abc123:example.org")
     mode = payload.get("e2ee_mode", "off")
@@ -114,12 +217,10 @@ def save_matrix(payload) -> dict:
     }
     if secret:
         updates[secret_key] = secret
-    # Not mirrored into os.environ: the WebUI process env is inherited by
-    # `hermes --profile <other> gateway ...`, which would log in as this bot.
-    _write_env_file(env_path, updates, mirror_environ=False)
+    _write_owned(env_path, updates)
     return matrix_status()
 
 
 def delete_matrix(payload) -> dict:
-    _write_env_file(_env_path_for(payload), dict.fromkeys(_KEYS), mirror_environ=False)
+    _write_owned(_env_path_for(payload), dict.fromkeys(_KEYS))
     return matrix_status()

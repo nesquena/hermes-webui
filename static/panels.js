@@ -15009,7 +15009,7 @@ async function saveMatrixChannel(restart){
   showToast('Saved. This gateway is managed outside WebUI; restart it there to apply.',5000);
 }
 async function removeMatrixChannel(){
-  if(!(await showConfirmDialog({title:'Remove Matrix?',message:`Remove the Matrix settings and secrets from profile ${_matrixFormProfile}? Other profiles are not affected.`,confirmLabel:'Remove',danger:true,focusCancel:true}))) return;
+  if(!(await showConfirmDialog({title:'Remove Matrix?',message:`Remove the Matrix settings this form manages, including the saved access token or password, from profile ${_matrixFormProfile}? Other MATRIX_* keys, such as MATRIX_RECOVERY_KEY and MATRIX_ALLOW_ALL_USERS, are kept. Other profiles are not affected.`,confirmLabel:'Remove',danger:true,focusCancel:true}))) return;
   try{_renderMatrixChannel(await api('/api/channels/matrix/delete',{method:'POST',body:JSON.stringify({profile:_matrixFormProfile})}));showToast('Matrix settings removed',3000,'success');}catch(e){_matrixFailed(e);}
 }
 // Load MCP servers when system settings tab opens
