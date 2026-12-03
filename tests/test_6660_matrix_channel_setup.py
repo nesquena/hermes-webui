@@ -456,6 +456,30 @@ def test_a_quoted_key_file_is_refused_and_left_unchanged(homes, monkeypatch):
     assert _identity(homes["alpha"]) == before
 
 
+def test_a_variable_reference_in_a_matrix_setting_makes_the_form_refuse_every_write(homes, monkeypatch):
+    """The Agent expands the token to empty and logs in with the password. Read
+    literally, the form would see a saved token and a blank save would drop the
+    password, leaving the gateway with no usable credential."""
+    homes, _active = homes
+    (homes["alpha"] / ".env").write_text(
+        "EMPTY_MATRIX_TOKEN=\nMATRIX_ACCESS_TOKEN=${EMPTY_MATRIX_TOKEN}\nMATRIX_PASSWORD=DUMMY_PW\n"
+        "MATRIX_USER_ID=@bot:example.org\nMATRIX_HOMESERVER=https://matrix.example.org\n"
+        "MATRIX_ALLOWED_USERS=@me:example.org\n",
+        encoding="utf-8",
+    )
+    before, lines = _identity(homes["alpha"]), _env_lines(homes["alpha"])
+    _status, shown = _get("/api/channels/matrix")
+    assert shown["editable"] is False
+    for path, body in (
+        ("/api/channels/matrix", _valid(access_token="")),
+        ("/api/channels/matrix", _valid(auth_method="password", access_token="", password="")),
+        ("/api/channels/matrix/delete", {"profile": "alpha"}),
+    ):
+        status, data = _post(monkeypatch, path, body)
+        assert status == 400 and _BY_HAND in data["error"], (path, data)
+    assert _identity(homes["alpha"]) == before and _env_lines(homes["alpha"]) == lines
+
+
 def test_an_unrelated_multiline_value_makes_the_form_refuse_every_write(homes, monkeypatch):
     homes, _active = homes
     (homes["alpha"] / ".env").write_text(
@@ -492,6 +516,11 @@ def test_an_unrelated_multiline_value_makes_the_form_refuse_every_write(homes, m
         ("A=1\n\ufeffB=2\n", False),  # a BOM is only allowed at the very start
         ("A=\x00'x\nB=1'\n", False),  # the Agent drops NULs first, so this is a multi-line value
         ("A=1\x00\n", False),
+        # The Agent expands ${VAR}; an owned key using one is never edited, quoted or not.
+        ("MATRIX_ACCESS_TOKEN=${EMPTY_MATRIX_TOKEN}\n", False),
+        ("export MATRIX_PASSWORD='${PW}'\n", False),
+        ('MATRIX_E2EE_MODE="${MODE:-required}" # c\n', False),
+        ("OTHER=${HOME}/x\nMATRIX_HOMESERVER=https://hs.example.org\n", True),  # not a Matrix setting
     ],
 )
 def test_get_reports_whether_the_form_can_edit_the_file(homes, content, editable):

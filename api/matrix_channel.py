@@ -52,7 +52,7 @@ _QUOTED = re.compile(r"'(?:[^'\\]|\\'|\\(?!'))*'|\"(?:[^\"\\]|\\\"|\\(?!\"))*\""
 _ESCAPES = {"'": re.compile(r"\\[\\']"), '"': re.compile(r"\\[\\'\"abfnrtv]")}
 _INLINE_COMMENT = re.compile(r"\s+#.*")
 _UNSUPPORTED = ("This profile's .env has lines this form can't safely edit, such as a multi-line "
-                "value or a quoted key. Edit its Matrix settings by hand.")
+                "value, a quoted key or a ${VAR} reference in a Matrix setting. Edit its Matrix settings by hand.")
 
 
 class ProfileChanged(ValueError):
@@ -74,8 +74,12 @@ def _load(env_path):
     lines = _LINE.findall(text[len(bom):])
     # The Agent strips every NUL from the file before parsing it, which can turn a
     # line that looks single-line here into a multi-line value there: never edit one.
-    return bom, lines, [None if "\x00" in line else _SIMPLE.fullmatch(line.rstrip("\r\n"))
-                        for line in lines]
+    matches = [None if "\x00" in line else _SIMPLE.fullmatch(line.rstrip("\r\n")) for line in lines]
+    # The Agent expands ${VAR} references when it loads the file, so the value the form
+    # would read for an owned key is not the one the gateway uses (an empty expansion
+    # still reads as a saved secret here). Never edit a file that has one.
+    return bom, lines, [None if match and match.group("key") in _KEYS and "${" in match.group("value") else match
+                        for match in matches]
 
 
 def _dotenv_value(raw: str) -> str:
