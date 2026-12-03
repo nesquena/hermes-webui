@@ -138,6 +138,12 @@ contributor guidance; it does not change runtime behavior or CI gates.
   fail-closed rules under auth (`400 window_profile_invalid`,
   `403 window_profile_forbidden`). Start here before changing how a request
   picks its profile or the browser's profile switch paths.
+- [`docs/architecture/session-list-profile-filter.md`](architecture/session-list-profile-filter.md):
+  current contract for the sidebar's per-window profile filter tabs: the
+  `?sessions_profile=all|<profile>` URL state (not shared storage), the
+  `all_profiles=1&sessions_profile=` narrowing before the messaging dedupe,
+  `profile_counts`, and the 400 for an unknown profile. Start here before
+  changing the session list's profile scope or its tabs.
 - [`docs/architecture/session-archive-cross-profile.md`](architecture/session-archive-cross-profile.md):
   current contract for `POST /api/session/archive`: the request fields
   (`all_profiles` plus the required validated `profile` owner claim), the rule
