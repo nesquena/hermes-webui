@@ -60,6 +60,7 @@ UI_HELPERS_SRC = "\n".join(
         "_rememberPendingSessionModel",
         "_readPendingSessionModel",
         "_clearPendingSessionModel",
+        "_applyPendingSessionModelForSession",
     )
 )
 PICKER_START = BOOT_JS.index("$('modelSelect').onchange=async()=>{")
@@ -325,6 +326,22 @@ function snapshot(label) {
   }
   const afterPick = snapshot('after-pick');
 
+  if (scenario.roundTrip) {
+    // A -> B -> A inside the SPA. The session-update accepted the pick before
+    // navigation, so the accepted A reload already carries model-new. Production
+    // loadSession() then calls _applyPendingSessionModelForSession('A'), whose
+    // same-model/same-provider path consumes the one-shot pending marker.
+    await advanceTo(11000);
+    S.session = {session_id: 'B', workspace: '/b', model: 'model-b', model_provider: 'prov-b', title: 'Chat B'};
+    _loadingSessionId = 'B';
+    _loadingSessionId = 'A';
+    S.session = {...A_SESSION, model: 'model-new', model_provider: 'prov-new'};
+    _applyPendingSessionModelForSession('A');
+    _loadingSessionId = null;
+    modelSelect.value = 'model-new';
+  }
+  const afterRoundTrip = scenario.roundTrip ? snapshot('after-round-trip') : null;
+
   await advanceTo(20000);
   await firstSend;
   const afterStart = snapshot('after-start');
@@ -342,7 +359,7 @@ function snapshot(label) {
   await secondSend;
 
   console.log(JSON.stringify({
-    calls, startCalls, sessionUpdateCalls, beforePick, afterPick, afterStart,
+    calls, startCalls, sessionUpdateCalls, beforePick, afterPick, afterRoundTrip, afterStart,
     final: snapshot('final'),
     timerProof: {pickAt: scenario.pick ? 10000 : null, firstResponseAt: 20000, apiTimeoutMs: 30000},
   }));
@@ -407,6 +424,28 @@ def test_delayed_start_response_keeps_a_model_picked_while_it_was_pending():
     assert result["startCalls"][1]["body"]["model"] == "model-new"
     assert result["startCalls"][1]["body"]["model_provider"] == "prov-new"
     assert result["startCalls"][1]["body"]["explicit_model_pick"] is True
+
+
+def test_delayed_start_response_keeps_pick_after_navigation_roundtrip_consumes_pending_marker():
+    result = _run(pick=True, roundTrip=True)
+
+    assert result["timerProof"] == {"pickAt": 10000, "firstResponseAt": 20000, "apiTimeoutMs": 30000}
+    assert result["afterPick"]["session"]["model"] == "model-new"
+    assert result["afterRoundTrip"]["at"] == 11000
+    assert result["afterRoundTrip"]["session"]["model"] == "model-new"
+    assert result["afterRoundTrip"]["session"]["model_provider"] == "prov-new"
+    assert result["afterRoundTrip"]["pending"] is None
+
+    after_start = result["afterStart"]
+    assert after_start["at"] == 20000
+    assert after_start["session"]["model"] == "model-new"
+    assert after_start["session"]["model_provider"] == "prov-new"
+    assert after_start["selectValue"] == "model-new"
+    assert after_start["storage"]["legacy"] == "model-new"
+    assert after_start["storage"]["persisted"] == {"model": "model-new", "model_provider": "prov-new"}
+
+    assert result["startCalls"][1]["body"]["model"] == "model-new"
+    assert result["startCalls"][1]["body"]["model_provider"] == "prov-new"
 
 
 def test_delayed_start_response_still_reconciles_effective_model_without_a_newer_pick():
