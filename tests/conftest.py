@@ -1620,6 +1620,45 @@ def _hermes_cli_is_healthy() -> bool:
     return bool(isinstance(path, list) and len(path) > 0)
 
 
+def _hermes_cli_submodules_snapshot() -> dict:
+    """The on-disk hermes_cli.* submodules currently in sys.modules, by name."""
+    return {
+        name: mod
+        for name, mod in list(sys.modules.items())
+        if name.startswith("hermes_cli.")
+        and "hermes_cli" in str(getattr(mod, "__file__", None) or "")
+    }
+
+
+def _restore_hermes_cli_submodules(snapshot: dict) -> None:
+    """Put back every snapshotted hermes_cli submodule a test deleted or replaced.
+
+    A test that deletes hermes_cli.* entries from sys.modules and restores only the
+    package makes the next ``import hermes_cli.auth`` build a SECOND module object.
+    Agent modules that bound the first copy at import time keep using it
+    (agent/credential_pool.py does ``import hermes_cli.auth as auth_mod`` and imports
+    write_credential_pool from it), while lazy importers get the new copy. The Agent's
+    auth-store lock tracks re-entrancy per module object, and flock conflicts across
+    file descriptors even in one process, so one thread then holds the lock through
+    one copy and waits for it through the other until the 15 s lock timeout. In the
+    full suite that surfaced as provider-test "Timed out waiting for auth store lock"
+    failures and a catalog-rebuild thread holding the shared test state's auth.lock
+    long enough to time out the test server's /api/onboarding/status. Restoring the
+    original objects, and the parent-package attributes that point at them, keeps one
+    copy per module for the rest of the run.
+    """
+    for name, mod in snapshot.items():
+        if sys.modules.get(name) is not mod:
+            sys.modules[name] = mod
+        parent_name, _, attr = name.rpartition(".")
+        parent = sys.modules.get(parent_name)
+        if parent is not None and getattr(parent, attr, None) is not mod:
+            try:
+                setattr(parent, attr, mod)
+            except Exception:
+                pass
+
+
 @pytest.fixture(autouse=True)
 def _restore_hermes_cli_module():
     """Restore the real hermes_cli / hermes_state packages + agent-path env after
@@ -1633,6 +1672,7 @@ def _restore_hermes_cli_module():
     hermes_cli.profiles`, `import hermes_state`, or spawn a server subprocess
     that can't import the agent at all.
     """
+    submodules = _hermes_cli_submodules_snapshot()
     yield
     if _REAL_HERMES_CLI is not None and not _hermes_cli_is_healthy():
         # Restore the genuine package object + its real __path__.
@@ -1648,6 +1688,8 @@ def _restore_hermes_cli_module():
             _subfile = getattr(_sub, "__file__", None)
             if not _subfile or "hermes_cli" not in str(_subfile):
                 sys.modules.pop(_name, None)
+    # Keep one object per hermes_cli submodule (see _restore_hermes_cli_submodules).
+    _restore_hermes_cli_submodules(submodules)
     # Restore hermes_state if a test swapped/removed it for a stub.
     if _REAL_HERMES_STATE is not None:
         if sys.modules.get("hermes_state") is not _REAL_HERMES_STATE:
