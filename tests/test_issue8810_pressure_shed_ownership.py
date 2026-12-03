@@ -364,3 +364,106 @@ def test_every_clients_only_branch_cancels_prepared_compaction(
     governance.soft_release_transcript(unscoped, session_id="8810-b-unscoped")
     assert calls[-1] is unscoped, "the refused-teardown branch skipped release_for_agent"
     assert unscoped_provider.shutdowns == 0, "a refused teardown still closed the provider"
+
+
+class _PreparedCompressor:
+    """The slice of ``ContextCompressor`` the native prepare-ahead path reads.
+
+    ``maybe_prepare`` gates on the prompt band, plans the window, then copies this
+    object (``_worker_copy``) into the pass, so the three events are shared with the
+    worker on purpose: the test can park the real summarizer and release it later.
+    """
+
+    def __init__(self, session_id: str) -> None:
+        self._session_id = session_id
+        self._micro_compact_enabled = False
+        self.awaiting_real_usage_after_compression = False
+        self._fallback_compression_streak = 0
+        self.last_prompt_tokens = 9500  # inside the 12% band of threshold_tokens
+        self.threshold_tokens = 10000
+        self._summary_failure_cooldown_until = 0.0
+        self._previous_summary = ""
+        self._last_summary_error = None
+        self._active_compression_telemetry: dict = {}
+        self.prepared_compaction = None  # the test plugs the native state in
+        self.summary_started = threading.Event()
+        self.summary_may_finish = threading.Event()
+        self.summary_finished = threading.Event()
+
+    def _plan_compaction_window(self, messages):
+        return list(messages), [], 0, len(messages)
+
+    def _drop_blank_echoes(self, messages):
+        return list(messages)
+
+    def _derive_auto_focus_topic(self, messages):
+        return None
+
+    def _scan_window_handoffs(self, working, start, end, rows):
+        return SimpleNamespace(
+            tail_start=end, turns_to_summarize=[{"role": "user", "content": "summarize me"}]
+        )
+
+    def _begin_compression_telemetry(self, *, current_tokens=None):
+        self._active_compression_telemetry = {}
+
+    def _generate_summary(self, turns, focus_topic=None):
+        self.summary_started.set()
+        self.summary_may_finish.wait(30)
+        self.summary_finished.set()
+        return "a prepared summary the shed must not publish"
+
+
+def test_a_turn_end_pass_started_by_the_native_hook_is_cancelled_by_the_shed(
+    hc, homes, holder_registry
+):
+    """The clients-only release must cancel a pass that the REAL turn-end hook started.
+
+    Driving ``maybe_prepare(..., "turn-end")`` exercises what a hand-built
+    ``_PendingPass`` cannot: the native gates, the worker thread and its contextvars,
+    the slot budget, and the pass's own publication check after the summarizer
+    returns. A cancelled pass must wind down without publishing, and the peer that
+    still holds the provider must keep saving.
+    """
+    pc = pytest.importorskip("agent.prepared_compaction")
+    provider = SharedInstanceProvider()
+    agent = _build_phased(homes["alpha"], lambda: provider, "8810-turn-end-a")
+    peer = _build_phased(homes["alpha"], lambda: provider, "8810-turn-end-b")
+
+    state = pc.PreparedCompaction()
+    compressor = _PreparedCompressor("8810-turn-end-a")
+    compressor.prepared_compaction = state
+    agent.context_compressor = compressor
+    agent.compression_enabled = True
+    agent._persist_disabled = False
+    agent._oneshot_session = False  # a live chat turn, not a `chat -q` one-shot
+
+    messages = [
+        {"role": "user", "content": "turn one " + "x" * 80},
+        {"role": "assistant", "content": "turn two " + "y" * 80},
+    ]
+    thread = pc.maybe_prepare(agent, messages, origin="turn-end")
+    assert thread is not None, "the native turn-end hook refused to start a prepared pass"
+    token = state._pending
+    assert token is not None, "the started pass is not attached to the compressor"
+    assert compressor.summary_started.wait(10), "the pass never reached the summarizer"
+
+    governance.soft_release_transcript(agent, session_id="8810-turn-end-a")
+
+    assert token.cancelled.is_set(), "the shed left the native pass running"
+    assert token.cancel_reason == "agent_released", "the shed used another cancel reason"
+    assert state._pending is None, "the cancelled pass stayed attached to the compressor"
+
+    parked = time.monotonic()
+    compressor.summary_may_finish.set()  # the summarizer returns after the shed
+    thread.join(10)
+    assert not thread.is_alive(), "the pass did not wind down after the shed"
+    assert time.monotonic() - parked < 10, "the pass outlived its bound"
+    assert compressor.summary_finished.is_set(), "the pass never finished its call"
+    assert token.done.is_set(), "the pass never signalled completion"
+    assert state._entry is None, "the cancelled pass published its summary after the shed"
+    assert provider.shutdowns == 0, "the peer's provider was torn down with the shed"
+
+    peer.save("the peer still owns the provider")
+    assert provider.writes == ["the peer still owns the provider"]
+
