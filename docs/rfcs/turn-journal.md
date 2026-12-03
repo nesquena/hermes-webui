@@ -179,6 +179,11 @@ appending a duplicate. The matching rules are identity-scoped, not content-only:
   or after the current-turn boundary (`current_turn_min_idx`), so a stale
   stream's journal output cannot suppress or relocate the current turn's
   recovered output.
+- **Core provenance is not turn ownership.** The core-sync repair may reuse a
+  `_from_core_transcript` assistant row only inside a proven current-user ->
+  end window. The context projection applies the same owner window (or an
+  explicit matching stream/token identity); equal assistant text before that
+  owner is historical and must not suppress the current turn's answer.
 - **Tool-card dedupe proves ownership.** `_journal_tool_already_present()`
   matches tagged cards only within the same stream. Untagged cards must prove
   current-turn ownership through a valid integer `assistant_msg_idx` anchor at

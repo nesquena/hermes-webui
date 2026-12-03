@@ -1177,6 +1177,8 @@ def _append_recovered_context_projection(
     session,
     context_messages: list,
     recovered: dict,
+    *,
+    owner_idx: int | None = None,
 ) -> None:
     recovered_text = _normalize_journal_recovery_text(recovered.get('content'))
     if recovered_text:
@@ -1200,10 +1202,65 @@ def _append_recovered_context_projection(
             ):
                 return
         else:
-            for existing in reversed(context_messages[-8:]):
+            # Journal replay supplies the display row's owning user index.
+            # Only an equal context row AFTER that same owner may suppress the
+            # projection. A historical equal answer before the current user is
+            # a different turn and must not consume this turn's output.
+            context_owner_idx = None
+            if owner_idx is not None and 0 <= owner_idx < len(session.messages or []):
+                owner = session.messages[owner_idx]
+                if isinstance(owner, dict) and owner.get('role') == 'user':
+                    for idx, existing in enumerate(context_messages):
+                        if not isinstance(existing, dict) or existing.get('role') != 'user':
+                            continue
+                        if _normalize_journal_recovery_text(existing.get('content')) != (
+                            _normalize_journal_recovery_text(owner.get('content'))
+                        ):
+                            continue
+                        owner_token = owner.get('_active_turn_token')
+                        existing_token = existing.get('_active_turn_token')
+                        if owner_token and existing_token and owner_token != existing_token:
+                            continue
+                        owner_ts = owner.get('timestamp')
+                        existing_ts = existing.get('timestamp')
+                        if (
+                            owner_ts is not None
+                            and existing_ts is not None
+                            and owner_ts != existing_ts
+                        ):
+                            continue
+                        if _source_conflicts(
+                            existing.get('_source'), owner.get('_source')
+                        ):
+                            continue
+                        if _attachments_conflict(
+                            existing.get('attachments'), owner.get('attachments')
+                        ):
+                            continue
+                        context_owner_idx = idx
+                        break
+            for offset, existing in enumerate(reversed(context_messages[-8:])):
                 if not isinstance(existing, dict) or existing.get('role') != recovered.get('role'):
                     continue
-                if _normalize_journal_recovery_text(existing.get('content')) == recovered_text:
+                if _normalize_journal_recovery_text(existing.get('content')) != recovered_text:
+                    continue
+                if owner_idx is None:
+                    # Legacy direct callers have no display-owner seam; keep
+                    # their historical idempotence behaviour. Journal replay
+                    # always passes owner_idx and takes the scoped path below.
+                    return
+                existing_idx = len(context_messages) - 1 - offset
+                same_stream = (
+                    recovered.get('_recovered_stream_id')
+                    and existing.get('_recovered_stream_id') == recovered.get('_recovered_stream_id')
+                )
+                same_token = (
+                    recovered.get('_active_turn_token')
+                    and existing.get('_active_turn_token') == recovered.get('_active_turn_token')
+                )
+                if same_stream or same_token or (
+                    context_owner_idx is not None and existing_idx > context_owner_idx
+                ):
                     return
     context_messages.append(dict(recovered))
 
@@ -1223,10 +1280,17 @@ def _append_recovered_turn_to_context(session, recovered: dict) -> None:
         session.context_messages = context_messages
     if not context_messages:
         _seed_recovered_context_from_messages(session, context_messages)
+    # Internal ownership metadata travels in the payload so existing callers
+    # and test wrappers keep the historical two-argument signature.
+    owner_idx = None
+    if isinstance(recovered, dict):
+        owner_idx = recovered.pop('_recovery_context_owner_idx', None)
     projected = _recovered_model_context_projection(recovered)
     if projected is None:
         return
-    _append_recovered_context_projection(session, context_messages, projected)
+    _append_recovered_context_projection(
+        session, context_messages, projected, owner_idx=owner_idx
+    )
 
 
 def _recovered_pending_timestamp(value=None) -> int | float:
@@ -4945,9 +5009,9 @@ def _append_journaled_partial_output(
     append_context: bool = True,
     display_only: bool = False,
     # #7167: when True, a candidate row that came from the authoritative core
-    # transcript is accepted as proof the journal output is already
-    # represented. Default False keeps every existing caller byte-identical;
-    # only the core-sync repair path opts in.
+    # transcript may be authorized as the journal's already-saved output AFTER
+    # the ownership gate passes. Core origin alone is not turn ownership.
+    # Default False keeps every other caller on the stricter path.
     authorize_core_rows: bool = False,
     # #7167 CORE (2026-10-10): exact-stream completion proves the journal
     # output is already saved. When True, an ownership-proven current-turn
@@ -5221,11 +5285,18 @@ def _append_journaled_partial_output(
             return False
         return True
 
-    def append_context_projection(message: dict) -> None:
+    def append_context_projection(message: dict, message_idx: int) -> None:
         if not append_context:
             return
         context_projection = dict(message)
         context_projection.pop('reasoning', None)
+        owner_idx = None
+        for idx in range(message_idx - 1, -1, -1):
+            candidate = session.messages[idx]
+            if isinstance(candidate, dict) and candidate.get('role') == 'user':
+                owner_idx = idx
+                break
+        context_projection['_recovery_context_owner_idx'] = owner_idx
         _append_recovered_turn_to_context(session, context_projection)
 
     def attach_display_reasoning(message: dict, reasoning: str) -> bool:
@@ -5305,24 +5376,12 @@ def _append_journaled_partial_output(
                 )
                 if candidate_idx is None:
                     break
-                # Ownership gate applies to EVERY match, reasoning or not.
-                # Unproven ownership => fall through to append.
-                _cand_row = session.messages[candidate_idx]
-                # #7167 gate certification (2026-11-18): a row synced from the
-                # authoritative core transcript carries no WebUI turn identity
-                # (no _active_turn_token, no pending timestamp), so requiring
-                # one rejected the durable copy and every repair appended a
-                # second answer + tool card + false interruption marker. The
-                # caller opts in with ``authorize_core_rows`` ONLY on the
-                # branch that just assigned session.messages from the core
-                # transcript; ordinary session rows and other turns still
-                # must prove ownership.
-                _core_row_authorized = (
-                    authorize_core_rows
-                    and isinstance(_cand_row, dict)
-                    and _cand_row.get('_from_core_transcript') is True
-                )
-                if not content_match_owned_by_current_turn(candidate_idx) and not _core_row_authorized:
+                # Ownership applies to EVERY match, reasoning or not.
+                # Unproven ownership => fall through to append.  Core origin
+                # alone is not ownership: the core-sync caller must supply a
+                # proven current-user -> end window before a core row can be
+                # reused.
+                if not content_match_owned_by_current_turn(candidate_idx):
                     search_excluded.add(candidate_idx)
                     continue
                 # #7167: ownership alone is NOT authorization to reuse a row.
@@ -5379,7 +5438,7 @@ def _append_journaled_partial_output(
                         and not existing_message.get('_recovered_stream_id')
                     ):
                         existing_message['_recovered_stream_id'] = str(stream_id)
-                    append_context_projection(existing_message)
+                    append_context_projection(existing_message, existing_idx)
                     if attach_display_reasoning(existing_message, reasoning):
                         appended_any = True
                 # Content dedupe hit: the journal's token stream was already
@@ -5469,7 +5528,7 @@ def _append_journaled_partial_output(
         if display_only:
             recovered_assistant['_recovered_display_only'] = True
         session.messages.append(recovered_assistant)
-        append_context_projection(recovered_assistant)
+        append_context_projection(recovered_assistant, len(session.messages) - 1)
         current_assistant_idx = len(session.messages) - 1
         assistant_started_at = None
         appended_any = True
@@ -7432,9 +7491,12 @@ def _apply_core_sync_or_error_marker(
             # display-vs-identity note in the first repair branch).
             _recovered_row_ts = _recovered_pending_timestamp(session.pending_started_at)
             _last_user = None
-            for _m in reversed(session.messages or []):
+            _last_user_idx = None
+            for _idx in range(len(session.messages or []) - 1, -1, -1):
+                _m = session.messages[_idx]
                 if isinstance(_m, dict) and _m.get('role') == 'user':
                     _last_user = _m
+                    _last_user_idx = _idx
                     break
             _tail_user_already_checkpointed = _pending_user_row_already_materialized(
                 session,
@@ -7459,6 +7521,12 @@ def _apply_core_sync_or_error_marker(
                 _tail_user_already_checkpointed = True
             if _pending_text and _tail_user_already_checkpointed:
                 _backfill_pending_metadata_onto_reused_row(session, _last_user)
+            # Only a proven current user boundary opens the dedupe window.
+            # Historical core rows before that boundary are not candidates,
+            # even when their assistant text equals this stream's journal.
+            _dedupe_min_index = len(session.messages)
+            if _pending_text and _tail_user_already_checkpointed and _last_user_idx is not None:
+                _dedupe_min_index = _last_user_idx + 1
             if (
                 _pending_text
                 and not _tail_user_already_checkpointed
@@ -7468,24 +7536,22 @@ def _apply_core_sync_or_error_marker(
                 )
             ):
                 _append_recovered_pending_turn(session, timestamp=_recovered_row_ts)
+                _dedupe_min_index = len(session.messages)
             recovered_output, terminal_error_recovered, _output_accounted_for = (
                 _recover_journaled_output_and_terminal_error(
                     session,
                     _stream_id,
                     dedupe_existing=True,
                     terminal_recovery=_terminal_recovery,
-                    # #7167: this branch has just synced session.messages FROM
-                    # the core transcript, so a journal event already present
-                    # there is a genuine duplicate. Ordinary callers keep the
-                    # stricter default.
+                    # Core provenance authorizes reuse only AFTER the ownership
+                    # gate; it is not itself proof that a row belongs to this
+                    # turn. Ordinary callers keep the stricter default.
                     authorize_core_rows=True,
-                    # The core rows sit BEFORE the pending prompt this branch
-                    # may have just appended, so the default current-turn
-                    # window (nearest preceding user row) would hide them and
-                    # append a second copy of the same visible output. When the
-                    # whole transcript is core-synced, dedupe over all of it;
-                    # `authorize_core_rows` still restricts reuse to core rows.
-                    dedupe_min_index=0,
+                    # Search only the proven current-user -> end window.  A
+                    # historical same-text answer before the current user must
+                    # not consume the current stream's recovered output.
+                    dedupe_min_index=_dedupe_min_index,
+                    dedupe_max_index=len(session.messages),
                 )
             )
             _pending_started_at = session.pending_started_at

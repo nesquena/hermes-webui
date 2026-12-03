@@ -1271,15 +1271,22 @@ class TestNonEmptyMessagesPendingCleared:
 
         assert not streaming._stream_writeback_can_supersede_recovery_marker(s, "ship it")
 
-    def test_core_sync_branch_does_not_duplicate_journal_output_already_in_core(
+    def test_unstamped_core_history_does_not_consume_current_answer(
         self, hermes_home, monkeypatch
     ):
-        """If the core transcript already contains the same visible output, the
-        journal repair must not append a second copy."""
+        """An identity-less core row is history, not proof of the current turn.
+
+        The pending turn has positive identity, so repair must retain the
+        historical row and materialize the current user plus its own answer.
+        The stamped control below covers the genuine already-present
+        current-core case, where reuse remains singular.
+        """
         s = _make_session(messages=[])
         s.pending_user_message = "Check maintainer activity"
         s.pending_started_at = time.time() - 120
+        started_at = s.pending_started_at
         s.active_stream_id = "duplicate_core_journal_stream"
+        stream_id = s.active_stream_id
         s.save()
 
         core_messages = [
@@ -1330,10 +1337,27 @@ class TestNonEmptyMessagesPendingCleared:
 
         assert result is True
         contents = [m.get("content", "") for m in s.messages]
-        assert contents.count("I will check GitHub first.") == 1
-        assert len(s.tool_calls) == 1
-        assert s.tool_calls[0]["name"] == "terminal"
-        assert not [m for m in s.messages if m.get("_error")]
+        assert contents.count("I will check GitHub first.") == 2, (
+            "the historical answer stays and the current turn gets its own answer"
+        )
+        users = [m for m in s.messages if m.get("role") == "user"]
+        assert len(users) == 2
+        current_user_idx = next(
+            idx for idx, row in enumerate(s.messages)
+            if row.get("role") == "user"
+            and row.get("_active_turn_token") == f"{stream_id}:{started_at:.17g}"
+        )
+        current_answer_idx = next(
+            idx for idx, row in enumerate(s.messages)
+            if idx > current_user_idx and row.get("content") == "I will check GitHub first."
+        )
+        assert current_answer_idx > current_user_idx
+        assert s.messages[current_answer_idx].get("_recovered_stream_id") == stream_id
+        assert len(s.tool_calls) == 2
+        assert s.tool_calls[-1].get("_recovered_stream_id") == stream_id
+        markers = [m for m in s.messages if m.get("_error")]
+        assert len(markers) == 1
+        assert s.messages[-1] is markers[0]
 
     def test_core_sync_branch_does_not_duplicate_journal_output_already_in_core_stamped(
         self, hermes_home, monkeypatch
