@@ -6,6 +6,9 @@ Gateway worker commits the lease only once the Gateway accepts the run. A fake S
 reserve/commit/release contract (hermes-agent#125451).
 """
 import json
+import sys
+import types
+from typing import Any
 
 import pytest
 
@@ -13,7 +16,11 @@ import api.background_process as bp
 import api.gateway_delegation_wakeup as gdw
 from api.models import Session
 
-_REAL = {"pending": gdw._pending_session_ids, "webui_sid": gdw._webui_session_id}
+_REAL = {
+    "pending": gdw._pending_session_ids,
+    "webui_sid": gdw._webui_session_id,
+    "session_db_cls": gdw._session_db_cls,
+}
 
 
 class FakeDB:
@@ -416,37 +423,228 @@ def test_poller_inert_on_agent_without_reserve_commit(monkeypatch):
     assert gdw.start_gateway_delegation_poller() is False
 
 
+def _install_fake_storage_interface(monkeypatch, *, with_lease_api, open_persistence=None, profile_scope=None):
+    pkg: Any = types.ModuleType("persistence")
+    conv: Any = types.ModuleType("persistence.conversation")
+    msgs: Any = types.ModuleType("persistence.conversation.messages")
+    assembly: Any = types.ModuleType("persistence_assembly")
+
+    class _MessageRepository:
+        if with_lease_api:
+            def reserve_caller_history_deliveries(self, *a, **k): ...
+            def commit_caller_history_deliveries(self, *a, **k): ...
+            def release_caller_history_deliveries(self, *a, **k): ...
+
+    msgs.MessageRepository = _MessageRepository
+    conv.messages = msgs
+    pkg.conversation = conv
+    assembly.open_persistence = open_persistence or (lambda *_a, **_k: None)
+    assembly.profile_scope = profile_scope or (lambda **_k: None)
+    monkeypatch.setitem(sys.modules, "persistence", pkg)
+    monkeypatch.setitem(sys.modules, "persistence.conversation", conv)
+    monkeypatch.setitem(sys.modules, "persistence.conversation.messages", msgs)
+    monkeypatch.setitem(sys.modules, "persistence_assembly", assembly)
+
+
 def test_poller_inert_without_hermes_state(monkeypatch):
     monkeypatch.setattr("api.gateway_chat.webui_gateway_chat_enabled", lambda _cfg: True)
+    monkeypatch.setitem(sys.modules, "persistence_assembly", None)
 
     def missing():
         raise ImportError("hermes_state")
 
     monkeypatch.setattr(gdw, "_session_db_cls", missing)
+    assert gdw._claim_api_available() is False
     assert gdw.start_gateway_delegation_poller() is False
 
 
+@pytest.mark.parametrize("mode", ["standin", "removed"])
+def test_poller_inert_on_storage_interface_without_lease_api(monkeypatch, mode):
+    if mode == "standin":
+        stand_in_mod: Any = types.ModuleType("hermes_state")
+
+        class _StandInSessionDB:
+            pass
+
+        _StandInSessionDB.__module__ = "hermes_state"
+        stand_in_mod.SessionDB = _StandInSessionDB
+        monkeypatch.setitem(sys.modules, "hermes_state", stand_in_mod)
+    else:
+        monkeypatch.setitem(sys.modules, "hermes_state", None)
+    monkeypatch.setattr(gdw, "_session_db_cls", _REAL["session_db_cls"])
+    _install_fake_storage_interface(monkeypatch, with_lease_api=False)
+    assert gdw._claim_api_available() is False
+    assert gdw.start_gateway_delegation_poller() is False
+
+
+@pytest.mark.parametrize("mode", ["standin", "removed"])
+def test_storage_interface_leases_and_settles_with_standin_or_removed_hermes_state(
+    env, tmp_path, monkeypatch, mode
+):
+    calls, status = env
+    if mode == "standin":
+        stand_in_mod: Any = types.ModuleType("hermes_state")
+
+        class _StandInSessionDB:
+            pass
+
+        _StandInSessionDB.__module__ = "hermes_state"
+        stand_in_mod.SessionDB = _StandInSessionDB
+        monkeypatch.setitem(sys.modules, "hermes_state", stand_in_mod)
+    else:
+        monkeypatch.setitem(sys.modules, "hermes_state", None)
+    monkeypatch.setattr(gdw, "_session_db_cls", _REAL["session_db_cls"])
+
+    scopes = []
+    opened = []
+
+    class _FakeHandle:
+        def __init__(self, scope, eager):
+            self.scope = scope
+            self.eager = eager
+            self.messages = FakeDB()
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    def fake_profile_scope(*, home=None):
+        scopes.append(home)
+        return ("scope", home)
+
+    def fake_open_persistence(scope, *, eager=False):
+        handle = _FakeHandle(scope, eager)
+        opened.append(handle)
+        return handle
+
+    _install_fake_storage_interface(
+        monkeypatch,
+        with_lease_api=True,
+        open_persistence=fake_open_persistence,
+        profile_scope=fake_profile_scope,
+    )
+    assert gdw._claim_api_available() is True
+    monkeypatch.setattr(gdw, "_loop", lambda: gdw._STOP.wait(5))
+    try:
+        assert gdw.start_gateway_delegation_poller() is True
+    finally:
+        gdw.stop_gateway_delegation_poller()
+
+    FakeDB.add("sid1", "deleg_si_ok")
+    assert gdw.poll_once(0) == 1
+    assert calls[0]["prompt"] == gdw.WAKE_PROMPT
+    assert sum("deleg_si_ok" in str(m.get("content")) for m in _context()) == 1
+    assert FakeDB.rows[1]["consumed"] is True and FakeDB.rows[1]["lease"] is None
+    assert len(opened) == 2
+    assert scopes and all(h == tmp_path for h in scopes)
+    assert all(h.eager and h.closed for h in opened)
+
+    status["v"] = 409
+    rid2 = FakeDB.add("sid1", "deleg_si_retry")
+    assert gdw.poll_once(0) == 0
+    assert FakeDB.rows[rid2]["consumed"] is False and FakeDB.rows[rid2]["lease"] is None
+    assert len(opened) == 3 and all(h.closed for h in opened)
+
+    # Also cover settle_reservation(..., accepted=False) through the storage interface.
+    status["v"] = 200
+    gdw._BACKOFF.clear()
+    deferred = []
+
+    def defer_start(sid, prompt, source=None, on_admitted=None, **_kw):
+        import api.models as models
+
+        s = models.get_session(sid)
+        assert on_admitted is not None
+        on_admitted(s, "stream-defer")
+        s.save(touch_updated_at=False)
+        deferred.append(sid)
+        return {"stream_id": "stream-defer"}
+
+    monkeypatch.setattr("api.routes.start_session_turn", defer_start)
+    assert gdw.poll_once(0) == 1 and deferred == ["sid1"]
+    assert FakeDB.rows[rid2]["lease"] is not None
+    gdw.settle_reservation("sid1", "stream-defer", accepted=False)
+    assert FakeDB.rows[rid2]["consumed"] is False and FakeDB.rows[rid2]["lease"] is None
+    assert len(opened) == 5 and all(h.closed for h in opened)
+
+
 def test_real_agent_session_db_round_trip(env, tmp_path, monkeypatch):
-    hermes_state = pytest.importorskip("hermes_state")
-    if not callable(getattr(hermes_state.SessionDB, "reserve_caller_history_deliveries", None)):
+    try:
+        import hermes_state
+    except ImportError:
+        hermes_state = None
+    try:
+        from persistence.conversation.messages import DelegationDelivery, MessageRepository
+        from persistence.conversation.sessions import NewSession
+        from persistence.core.identity import SessionId
+        from persistence_assembly import open_persistence, profile_scope
+    except ImportError:
+        DelegationDelivery = MessageRepository = NewSession = SessionId = open_persistence = profile_scope = None
+
+    legacy_has_api = hermes_state is not None and all(
+        callable(getattr(hermes_state.SessionDB, name, None)) for name in gdw._LEASE_API
+    )
+    storage_has_api = MessageRepository is not None and all(
+        callable(getattr(MessageRepository, name, None)) for name in gdw._LEASE_API
+    )
+    if not legacy_has_api and not storage_has_api:
         pytest.skip("installed Hermes Agent predates the reservation API")
-    calls, _ = env
-    monkeypatch.setattr(gdw, "_session_db_cls", lambda: hermes_state.SessionDB)
+
+    calls, status = env
+    monkeypatch.setattr(gdw, "_session_db_cls", _REAL["session_db_cls"])
     monkeypatch.setattr(gdw, "_pending_session_ids", _REAL["pending"])
     monkeypatch.setattr(gdw, "_webui_session_id", _REAL["webui_sid"])
-    db_path = tmp_path / "real-state.db"
+    db_path = tmp_path / "state.db"
     monkeypatch.setattr(gdw, "_profile_state_dbs", lambda: [("default", db_path)])
-    db = hermes_state.SessionDB(db_path)
-    try:
-        db.create_session("sid1", source="api_server")
-        db.append_delegation_delivery("sid1", "[ASYNC DELEGATION COMPLETE — deleg_r]\nresult", {"delegation_id": "deleg_r"})
-        assert gdw.poll_once(0) == 1
-        assert calls[0]["prompt"] == gdw.WAKE_PROMPT
-        assert sum("deleg_r" in str(m.get("content")) for m in _context()) == 1
-        assert db.claim_caller_history_deliveries("sid1") == []
-        assert gdw.poll_once(0) == 0
-    finally:
-        db.close()
+    assert gdw._claim_api_available() is True
+
+    if legacy_has_api:
+        assert hermes_state is not None
+        seed = hermes_state.SessionDB(db_path)
+        try:
+            seed.create_session("sid1", source="api_server")
+            seed.append_delegation_delivery(
+                "sid1", "[ASYNC DELEGATION COMPLETE — deleg_r]\nresult", {"delegation_id": "deleg_r"}
+            )
+        finally:
+            seed.close()
+    else:
+        assert open_persistence is not None and profile_scope is not None
+        assert NewSession is not None and DelegationDelivery is not None and SessionId is not None
+        seed = open_persistence(profile_scope(home=tmp_path), eager=True)
+        try:
+            seed.sessions.create(NewSession(session_id=SessionId("sid1"), source="api_server"))
+            seed.messages.append_delegation_delivery(
+                SessionId("sid1"),
+                DelegationDelivery("[ASYNC DELEGATION COMPLETE — deleg_r]\nresult", {"delegation_id": "deleg_r"}),
+            )
+        finally:
+            seed.close()
+
+    status["v"] = 409
+    assert gdw.poll_once(0) == 0
+    assert not [m for m in _context() if m.get("_delegation_delivery_id")]
+
+    status["v"] = 200
+    gdw._BACKOFF.clear()
+    assert gdw.poll_once(0) == 1
+    assert calls[0]["prompt"] == gdw.WAKE_PROMPT
+    assert sum("deleg_r" in str(m.get("content")) for m in _context()) == 1
+    if legacy_has_api:
+        assert hermes_state is not None
+        check = hermes_state.SessionDB(db_path)
+        try:
+            assert check.claim_caller_history_deliveries("sid1") == []
+        finally:
+            check.close()
+    else:
+        assert open_persistence is not None and profile_scope is not None and SessionId is not None
+        check = open_persistence(profile_scope(home=tmp_path), eager=True)
+        try:
+            assert check.messages.claim_caller_history_deliveries(SessionId("sid1")) == []
+        finally:
+            check.close()
+    assert gdw.poll_once(0) == 0
 
 
 
