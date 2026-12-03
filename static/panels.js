@@ -2337,20 +2337,29 @@ function _bindCronFormTouched(form) {
   form.addEventListener('change', mark);
 }
 
+function _cronFormControlText(text, multiline) {
+  // The value a form control reports for stored text: a textarea turns CRLF and
+  // lone CR into LF, and a single-line input drops line breaks altogether.
+  const value = String(text || '').replace(/\r\n?/g, '\n');
+  return multiline ? value : value.replace(/\n/g, '');
+}
+
 function _cronEditChangedFields(updates, prevDetail, pickerTouched, touchedFields) {
   // #9403: the edit form is filled once, when it opens, and update_job merges
   // the body over the stored job field by field. Re-sending a field the user
   // left alone would revert a change made meanwhile (`hermes cron edit`, the
   // agent's cronjob tool, another tab), and re-sending `schedule` also moves
-  // next_run_at. Keep only the fields that differ from what the form opened with.
+  // next_run_at. Keep only the fields that differ from what the form opened with,
+  // compared as the controls show them: a stored `a\r\nb` prompt reads back from
+  // its textarea as `a\nb` without the user touching it.
   const prev = prevDetail || {};
   const opened = {
-    schedule: _cronScheduleForEdit(prev).trim(),
+    schedule: _cronFormControlText(_cronScheduleForEdit(prev), false).trim(),
     profile: prev.profile || '',
     toast_notifications: prev.toast_notifications !== false,
     badge_notifications: prev.badge_notifications !== false,
-    prompt: (prev.prompt || '').trim(),
-    name: (prev.name || '').trim(),
+    prompt: _cronFormControlText(prev.prompt, true).trim(),
+    name: _cronFormControlText(prev.name, false).trim(),
     deliver: prev.deliver || 'local',
   };
   // A field the user edited in this form is always sent, even when it ends up

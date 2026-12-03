@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -91,6 +92,7 @@ def _save_body(form: dict, *, picker_touched: bool = False, model_value: str = "
             "_modelBareNameForProvider",
             "_cronModelBareName",
             "_cronProviderForClear",
+            "_cronFormControlText",
             "_cronEditChangedFields",
         )
     )
@@ -322,3 +324,130 @@ process.stdout.write(JSON.stringify([..._cronFormTouched].sort()));
     result = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == ["badge_notifications", "name", "schedule"]
+
+
+# #9403 gate: a prompt stored with CRLF (or lone CR) line endings reads back from
+# its textarea with LF. Left untouched, it must still compare equal to what the
+# form opened with, or a name-only save resends the old prompt over a newer one.
+CRLF_JOB = {**OPENED_JOB, "prompt": "first line\r\nsecond line"}
+CR_JOB = {**OPENED_JOB, "prompt": "first line\rsecond line"}
+LF_JOB = {**OPENED_JOB, "prompt": "first line\nsecond line"}
+
+
+@pytest.mark.parametrize(
+    "opened",
+    [
+        pytest.param(CRLF_JOB, id="crlf"),
+        pytest.param(CR_JOB, id="lone_cr"),
+        pytest.param(LF_JOB, id="lf_control"),
+    ],
+)
+def test_untouched_multiline_prompt_is_not_resent(monkeypatch, opened):
+    # A opens the job; the textarea reports the prompt with LF line endings.
+    # B changes the prompt; A changes only Name and saves.
+    body = _save_body(_unchanged_form(name="sales (weekly)", prompt="first line\nsecond line"),
+                      opened=opened, touched=("name",))
+    assert set(body) == {"job_id", "name"}, body
+    after = _apply_through_route(monkeypatch, body, {**opened, "prompt": "P1 newer prompt"})
+    assert after["name"] == "sales (weekly)"
+    assert after["prompt"] == "P1 newer prompt"
+
+
+@pytest.mark.parametrize("touched", [("prompt",), ()], ids=["typed_edit", "untracked_edit"])
+def test_edited_multiline_prompt_is_still_sent(monkeypatch, touched):
+    body = _save_body(_unchanged_form(prompt="first line\nthird line"),
+                      opened=CRLF_JOB, touched=touched)
+    assert body["prompt"] == "first line\nthird line", body
+    after = _apply_through_route(monkeypatch, body, {**CRLF_JOB, "prompt": "P1 newer prompt"})
+    assert after["prompt"] == "first line\nthird line"
+
+
+def test_crlf_prompt_edited_back_is_sent(monkeypatch):
+    # The user edits the prompt and restores it: a deliberate choice, so it wins.
+    body = _save_body(_unchanged_form(prompt="first line\nsecond line"),
+                      opened=CRLF_JOB, touched=("prompt",))
+    assert body["prompt"] == "first line\nsecond line", body
+
+
+def test_untouched_crlf_prompt_in_a_real_textarea_is_not_resent():
+    """Fill the edit form's real controls the way _renderCronForm does (the
+    escaped prompt as textarea markup) in Chromium, then run the real
+    saveCronForm: the browser, not the test, normalizes the line endings."""
+    pw = pytest.importorskip("playwright.sync_api")
+    ui_src = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
+    esc_line = re.search(r"^const esc=.*$", ui_src, re.M)
+    assert esc_line, "esc() definition not found in static/ui.js"
+    sources = "\n".join(
+        _optional_source(n)
+        for n in (
+            "_cronScheduleForEdit",
+            "_modelBareNameForProvider",
+            "_cronModelBareName",
+            "_cronProviderForClear",
+            "_cronFormControlText",
+            "_cronEditChangedFields",
+            "_cronFormFieldForControl",
+            "_bindCronFormTouched",
+        )
+    )
+    harness = f"""
+{esc_line.group(0)}
+{sources}
+{_function_source('saveCronForm')}
+var _cronPreFormDetail = null, _editingCronId = null, _cronModelPickerTouched = false;
+var _cronFormTouched = new Set();
+var _cronMode = 'edit', _currentPanel = 'tasks', _currentCronDetailKey = 'k';
+var _cronIsDuplicate = false, _cronSelectedSkills = [], _cronList = [];
+var $ = id => document.getElementById(id);
+var t = k => k;
+var __sent = null;
+async function api(url, opts) {{ __sent = JSON.parse(opts.body); throw new Error('stop'); }}
+window.__openAndSave = async (job, newName, newPrompt) => {{
+  _cronPreFormDetail = job; _editingCronId = job.id; _cronFormTouched = new Set(); __sent = null;
+  const form = document.getElementById('cronForm');
+  form.innerHTML = `
+    <input id="cronFormName" value="${{esc(job.name || '')}}">
+    <input id="cronFormSchedule" value="${{esc(_cronScheduleForEdit(job))}}">
+    <textarea id="cronFormPrompt">${{esc(job.prompt || '')}}</textarea>
+    <select id="cronFormDeliver"><option value="local" selected>local</option></select>
+    <select id="cronFormProfile"><option value="" selected></option></select>
+    <input type="checkbox" id="cronFormToastNotifications" checked>
+    <input type="checkbox" id="cronFormBadgeNotifications" checked>
+    <div id="cronFormError"></div>`;
+  _bindCronFormTouched(form);
+  const opened = $('cronFormPrompt').value;
+  const type = (id, value) => {{
+    const el = $(id); el.value = value;
+    el.dispatchEvent(new Event('input', {{bubbles: true}}));
+  }};
+  if (newName !== null) type('cronFormName', newName);
+  if (newPrompt !== null) type('cronFormPrompt', newPrompt);
+  await saveCronForm();
+  return {{opened, sent: __sent}};
+}};
+"""
+    with pw.sync_playwright() as playwright:
+        try:
+            browser = playwright.chromium.launch(
+                headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"]
+            )
+        except Exception as exc:  # pragma: no cover - no browser binary
+            pytest.skip(f"chromium unavailable: {exc}")
+        try:
+            page = browser.new_page()
+            page.set_content("<!doctype html><html><body><form id='cronForm'></form></body></html>")
+            page.add_script_tag(content=harness)
+            run = lambda job, name, prompt: page.evaluate(
+                "([job, name, prompt]) => window.__openAndSave(job, name, prompt)", [job, name, prompt]
+            )
+            for job in (CRLF_JOB, CR_JOB, LF_JOB):
+                result = run(job, "sales (weekly)", None)
+                # The textarea really did normalize the stored line endings.
+                assert result["opened"] == "first line\nsecond line", result
+                assert result["sent"] == {"job_id": job["id"], "name": "sales (weekly)"}, (job, result)
+            edited = run(CRLF_JOB, None, "first line\nthird line")
+            assert edited["sent"] == {"job_id": CRLF_JOB["id"], "prompt": "first line\nthird line"}, edited
+            restored = run(CRLF_JOB, None, "first line\nsecond line")
+            assert restored["sent"] == {"job_id": CRLF_JOB["id"], "prompt": "first line\nsecond line"}, restored
+        finally:
+            browser.close()
