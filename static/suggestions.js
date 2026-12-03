@@ -331,13 +331,23 @@
     return null;
   }
 
+  // boot.js exports a stateful variant that also tracks the composition
+  // lifecycle (`compositionstart` … `compositionend`), which catches Safari's
+  // trailing keydown after compositionend where `isComposing` is already back
+  // to false. Prefer it; the plain check stays as a fallback for pages that
+  // load this module without boot.js's helper.
   function _isImeEnter(e){
+    if(typeof window._isImeEnter==='function') return !!window._isImeEnter(e);
     return !!(e.isComposing||e.keyCode===229);
   }
 
   function _handleComposerKeydown(e){
     if(!e||e.key!=='Enter') return;
     if(!(e.ctrlKey||e.metaKey)) return;
+    // Shift belongs to the composer's newline vocabularies (Shift+Enter always
+    // inserts a newline, whatever the send-key preference), so a modified chord
+    // with Shift is not our shortcut.
+    if(e.shiftKey) return;
     if(_isImeEnter(e)) return;
     const msg=document.getElementById('msg');
     if(!msg||msg.value.trim()) return;
