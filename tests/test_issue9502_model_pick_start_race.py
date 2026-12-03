@@ -328,6 +328,20 @@ function snapshot(label) {
   }
   const afterPick = snapshot('after-pick');
 
+  if (scenario.foreignSameModelPick) {
+    // A pick in another conversation is ordering evidence only for that other
+    // session. Even though it selects the same model/provider A currently has,
+    // it must not block effective-model reconciliation for A's older start.
+    await advanceTo(10000);
+    S.session = {session_id: 'B', workspace: '/b', model: 'model-b', model_provider: 'prov-b', title: 'Chat B'};
+    modelSelect.value = 'model-a';
+    const foreignPickPromise = modelSelect.onchange();
+    await settle();
+    await foreignPickPromise;
+    S.session = {...A_SESSION};
+    modelSelect.value = 'model-a';
+  }
+
   if (scenario.roundTrip) {
     // A -> B -> A inside the SPA. The session-update accepted the pick before
     // navigation, so the accepted A reload already carries model-new. Production
@@ -454,6 +468,36 @@ def test_delayed_start_response_keeps_pick_after_navigation_roundtrip_consumes_p
     assert final["storage"]["persisted"] == {"model": "model-new", "model_provider": "prov-new"}
     assert result["startCalls"][1]["body"]["model"] == "model-new"
     assert result["startCalls"][1]["body"]["model_provider"] == "prov-new"
+
+
+def test_pick_in_another_session_does_not_block_effective_model_reconciliation():
+    result = _run(
+        pick=False,
+        foreignSameModelPick=True,
+        firstEffectiveModel="model-effective",
+        firstEffectiveProvider="prov-effective",
+    )
+
+    assert result["sessionUpdateCalls"] == [
+        {
+            "at": 10000,
+            "body": {
+                "session_id": "B",
+                "workspace": "/b",
+                "model": "model-a",
+                "model_provider": "prov-a",
+            },
+        }
+    ]
+    after_start = result["afterStart"]
+    assert after_start["session"]["model"] == "model-effective"
+    assert after_start["session"]["model_provider"] == "prov-effective"
+    assert after_start["selectValue"] == "model-effective"
+    assert after_start["storage"]["legacy"] == "model-effective"
+    assert after_start["storage"]["persisted"] == {
+        "model": "model-effective",
+        "model_provider": "prov-effective",
+    }
 
 
 def test_delayed_start_response_still_reconciles_effective_model_without_a_newer_pick():
