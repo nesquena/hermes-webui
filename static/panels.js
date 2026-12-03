@@ -14996,7 +14996,7 @@ function _renderMatrixChannel(d){
   // Text nodes only: the profile name is never parsed as HTML.
   if(locked) note.append(`This form is read-only for profile ${d.profile}. Its `,_matrixCode('.env'),` file has a line the form can't rewrite safely, such as a value that runs over several lines. Matrix keeps working as configured. To change it, edit the `,_matrixCode('MATRIX_*'),' lines in that file or run ',_matrixCode('hermes gateway setup'),'.');
   _setMatrixDisabled(locked);
-  $('matrixRemoveBtn').disabled=locked||!d.configured;_syncMatrixAuth();
+  $('matrixRemoveBtn').disabled=locked||!d.has_any;_syncMatrixAuth();  // any form-owned key left, configured or not
 }
 function loadMatrixChannel(){
   if(!$('matrixChannelSection')) return;
@@ -15015,21 +15015,26 @@ async function _matrixFailed(e){
   if(typeof showToast==='function') showToast('Matrix: '+(e&&e.message||e),5000,'error');
 }
 async function saveMatrixChannel(restart){
-  if(!_matrixFormProfile) return;
+  const profile=_matrixFormProfile;  // fixed before any await: the profile this save is for
+  if(!profile) return;
   const v=id=>$(id).value;
-  const body={profile:_matrixFormProfile,homeserver:v('matrixHomeserver'),auth_method:v('matrixAuthMethod'),access_token:v('matrixAccessToken'),user_id:v('matrixUserId'),password:v('matrixPassword'),allowed_users:v('matrixAllowedUsers').split(/[\n,]/).map(s=>s.trim()).filter(Boolean),home_room:v('matrixHomeRoom'),e2ee_mode:v('matrixE2eeMode')};
+  const body={profile,homeserver:v('matrixHomeserver'),auth_method:v('matrixAuthMethod'),access_token:v('matrixAccessToken'),user_id:v('matrixUserId'),password:v('matrixPassword'),allowed_users:v('matrixAllowedUsers').split(/[\n,]/).map(s=>s.trim()).filter(Boolean),home_room:v('matrixHomeRoom'),e2ee_mode:v('matrixE2eeMode')};
   try{_renderMatrixChannel(await api('/api/channels/matrix',{method:'POST',body:JSON.stringify(body)}));}catch(e){return _matrixFailed(e);}
   showToast('Matrix settings saved',3000,'success');
   if(!restart) return;
   await loadGatewayStatus();
+  // The gateway buttons act on whichever profile is active now, which another tab may have switched.
+  let active=null;try{active=(await api('/api/channels/matrix')).profile;}catch(e){}
+  if(active!==profile) return showToast(`Matrix settings were saved for profile ${profile}, but the active profile ${active?`changed to ${active}`:'could not be checked'}, so the gateway was not restarted.`,6000,'warning');
   const btn=document.querySelector('.gateway-action-btn[data-gateway-action="restart"],.gateway-action-btn[data-gateway-action="start"]');
   if(btn) return _gatewayAction(btn.dataset.gatewayAction);
   showToast('Saved. This gateway is managed outside WebUI; restart it there to apply.',5000);
 }
 async function removeMatrixChannel(){
-  if(!_matrixFormProfile) return;
-  if(!(await showConfirmDialog({title:'Remove Matrix?',message:`Remove the Matrix settings this form manages, including the saved access token or password, from profile ${_matrixFormProfile}? Other MATRIX_* keys, such as MATRIX_RECOVERY_KEY and MATRIX_ALLOW_ALL_USERS, are kept. Other profiles are not affected.`,confirmLabel:'Remove',danger:true,focusCancel:true}))) return;
-  try{_renderMatrixChannel(await api('/api/channels/matrix/delete',{method:'POST',body:JSON.stringify({profile:_matrixFormProfile})}));showToast('Matrix settings removed',3000,'success');}catch(e){_matrixFailed(e);}
+  const profile=_matrixFormProfile;  // the profile the confirmation names is the one deleted; the server 409s if it is no longer active
+  if(!profile) return;
+  if(!(await showConfirmDialog({title:'Remove Matrix?',message:`Remove the Matrix settings this form manages, including the saved access token or password, from profile ${profile}? Other MATRIX_* keys, such as MATRIX_RECOVERY_KEY and MATRIX_ALLOW_ALL_USERS, are kept. Other profiles are not affected.`,confirmLabel:'Remove',danger:true,focusCancel:true}))) return;
+  try{_renderMatrixChannel(await api('/api/channels/matrix/delete',{method:'POST',body:JSON.stringify({profile})}));showToast('Matrix settings removed',3000,'success');}catch(e){_matrixFailed(e);}
 }
 // Load MCP servers when system settings tab opens
 const _origSwitchSettings=switchSettingsSection;

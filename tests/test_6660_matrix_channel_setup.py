@@ -262,7 +262,7 @@ def test_delete_removes_every_copy_of_form_owned_keys_and_keeps_other_lines_byte
              b"MATRIX_ENCRYPTION=true\n", b"MATRIX_ALLOWED_USERS=@me:example.org\n", b"MATRIX_ACCESS_TOKEN=DUMMY_OLD_DUP\n"]
     kept = [b"# keep me  \r\n", b"MATRIX_DEVICE_ID=DEV1\n", b"export TELEGRAM_BOT_TOKEN=DUMMY_TG\n",
             b"# MATRIX_ACCESS_TOKEN=only-a-comment\n", b"MATRIX_RECOVERY_KEY=DUMMY_RECOVERY\n", b"\n", b"LAST_LINE_NO_EOL=1"]
-    (homes["alpha"] / ".env").write_bytes(b"".join(line for pair in zip(owned, kept) for line in pair))
+    (homes["alpha"] / ".env").write_bytes(b"".join(line for pair in zip(owned, kept, strict=True) for line in pair))
     _status, before = _get("/api/channels/matrix")
     assert before["configured"] is True and before["has_access_token"] is True and before["has_password"] is True
     status, data = _post(monkeypatch, "/api/channels/matrix/delete", {"profile": "alpha"})
@@ -500,6 +500,110 @@ def test_get_reports_whether_the_form_can_edit_the_file(homes, content, editable
     (homes["alpha"] / ".env").write_text(content, encoding="utf-8", newline="")
     status, data = _get("/api/channels/matrix")
     assert status == 200 and data["editable"] is editable
+
+
+def test_inline_comment_on_e2ee_survives_a_save_that_does_not_touch_it(homes, monkeypatch):
+    """The Agent reads ``required # pinned`` as ``required``. If the form showed it as
+    off, posting the form back unchanged would silently turn encryption off."""
+    homes, _active = homes
+    (homes["alpha"] / ".env").write_text(
+        "MATRIX_HOMESERVER=https://matrix.example.org\nMATRIX_ACCESS_TOKEN=DUMMY_TOKEN\n"
+        "MATRIX_E2EE_MODE=required # pinned\nMATRIX_ALLOWED_USERS=@me:example.org\n",
+        encoding="utf-8",
+    )
+    _status, shown = _get("/api/channels/matrix")
+    # What the UI posts when nothing was changed: the shown values, secrets left blank.
+    body = {key: shown[key] for key in ("profile", "homeserver", "auth_method", "user_id", "allowed_users",
+                                        "home_room", "e2ee_mode")}
+    status, data = _post(monkeypatch, "/api/channels/matrix", {**body, "access_token": "", "password": ""})
+    assert status == 200, data
+    assert _env(homes["alpha"])["MATRIX_E2EE_MODE"] == "required"
+    assert shown["e2ee_mode"] == data["e2ee_mode"] == "required"
+
+
+# Single editable lines and the value python-dotenv reads for them (checked against
+# python-dotenv itself below when it is installed).
+_DOTENV_VALUES = [
+    ("MATRIX_E2EE_MODE=required # pinned", "MATRIX_E2EE_MODE", "required"),
+    ("MATRIX_HOMESERVER=https://hs.example.org\t# tab before the comment", "MATRIX_HOMESERVER", "https://hs.example.org"),
+    ("MATRIX_ALLOWED_USERS=@a:example.org,@b:example.org   #team", "MATRIX_ALLOWED_USERS", "@a:example.org,@b:example.org"),
+    ("export MATRIX_HOME_ROOM = !room:example.org # r", "MATRIX_HOME_ROOM", "!room:example.org"),
+    ("MATRIX_USER_ID='@bot:example.org' # quoted", "MATRIX_USER_ID", "@bot:example.org"),
+    ('MATRIX_ACCESS_TOKEN="tok\\"en" # escaped quote', "MATRIX_ACCESS_TOKEN", 'tok"en'),
+    ("MATRIX_PASSWORD='it\\'s'", "MATRIX_PASSWORD", "it's"),
+    ('MATRIX_PASSWORD="a\\tb # not a comment"', "MATRIX_PASSWORD", "a\tb # not a comment"),
+    ("MATRIX_ENCRYPTION=true#no-blank-so-not-a-comment", "MATRIX_ENCRYPTION", "true#no-blank-so-not-a-comment"),
+    ("MATRIX_E2EE_MODE=   optional   ", "MATRIX_E2EE_MODE", "optional"),
+    ("MATRIX_HOMESERVER=", "MATRIX_HOMESERVER", ""),
+    ("MATRIX_USER_ID= # after the blanks this is the value", "MATRIX_USER_ID", "# after the blanks this is the value"),
+]
+
+
+@pytest.mark.parametrize("line, key, expected", _DOTENV_VALUES)
+def test_form_reads_values_like_python_dotenv(tmp_path, line, key, expected):
+    from api import matrix_channel
+
+    path = tmp_path / "matrix-values"
+    path.write_text("OTHER=1\n" + line + "\n", encoding="utf-8")
+    values, editable = matrix_channel._read_env(path)
+    assert editable is True and values[key] == expected
+
+
+@pytest.mark.parametrize("line, key, expected", _DOTENV_VALUES)
+def test_expected_values_are_what_python_dotenv_reads(line, key, expected):
+    import io
+
+    dotenv = pytest.importorskip("dotenv")
+    assert dotenv.dotenv_values(stream=io.StringIO(line + "\n"), interpolate=False)[key] == expected
+
+
+def test_a_stale_blank_token_save_cannot_drop_both_secrets(homes, monkeypatch):
+    """Tab A was loaded with a saved token and saves with the token left blank while
+    tab B switches the profile to password login. A's save must judge "blank keeps
+    the saved token" against the file as it is under the lock, after B's write, and
+    refuse, instead of removing B's password and leaving no secret at all."""
+    from api import streaming
+
+    homes, _active = homes
+    status, data = _post(monkeypatch, "/api/channels/matrix", _valid())
+    assert status == 200 and data["has_access_token"] is True, data
+    real_lock, fired = streaming._ENV_LOCK, []
+
+    class _BLandsFirst:
+        """The first time A's save takes the env lock, B's whole save runs first."""
+
+        def __enter__(self):
+            if not fired:
+                fired.append(True)
+                b_status, b_data = _post(monkeypatch, "/api/channels/matrix",
+                                         _valid(auth_method="password", access_token="", password=PW_A))
+                assert b_status == 200 and b_data["has_password"] and not b_data["has_access_token"], b_data
+            return real_lock.__enter__()
+
+        def __exit__(self, *exc):
+            return real_lock.__exit__(*exc)
+
+    monkeypatch.setattr(streaming, "_ENV_LOCK", _BLandsFirst())
+    status, data = _post(monkeypatch, "/api/channels/matrix", _valid(access_token=""))
+    assert fired, "the interleaving never happened"
+    assert status == 400 and "access token is required" in data["error"], data
+    after = _get("/api/channels/matrix")[1]
+    assert after["configured"] is True and after["has_password"] is True and after["auth_method"] == "password"
+
+
+def test_status_reports_whether_any_form_owned_key_is_present(homes):
+    homes, _active = homes
+    assert _get("/api/channels/matrix")[1]["has_any"] is False  # no file
+    for content, has_any in (
+        ("OTHER=1\nMATRIX_ACCESS_TOKEN=DUMMY_LEFTOVER_TOKEN\n", True),  # a secret but no homeserver
+        ("export MATRIX_HOME_ROOM=!room:example.org\n", True),
+        ("MATRIX_ENCRYPTION=\n", True),  # present, if empty: Remove still has a line to delete
+        ("OTHER=1\nMATRIX_DEVICE_ID=DEV1\nMATRIX_RECOVERY_KEY=DUMMY_RECOVERY\n", False),  # not form-owned
+    ):
+        (homes["alpha"] / ".env").write_text(content, encoding="utf-8")
+        status, data = _get("/api/channels/matrix")
+        assert status == 200 and data["configured"] is False and data["has_any"] is has_any, content
+        assert "DUMMY_LEFTOVER_TOKEN" not in json.dumps(data) and "DUMMY_RECOVERY" not in json.dumps(data)
 
 
 def test_line_check_stays_fast_on_long_runs_of_blanks():

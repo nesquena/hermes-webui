@@ -9,6 +9,7 @@ stays with the existing /api/gateway/* lifecycle owner.
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import os
 import re
@@ -45,6 +46,11 @@ _SIMPLE = re.compile(
 )
 # Best-effort reading of lines outside that grammar, for status only.
 _LOOSE = re.compile(r"[ \t]*(?:export[ \t]+)?'?(?P<key>[A-Za-z_][A-Za-z0-9_]*)'?[ \t]*=(?P<value>.*)")
+# How python-dotenv reads a value: a quoted one decodes these escapes; an unquoted
+# one ends where whitespace is followed by "#".
+_QUOTED = re.compile(r"'(?:[^'\\]|\\'|\\(?!'))*'|\"(?:[^\"\\]|\\\"|\\(?!\"))*\"")
+_ESCAPES = {"'": re.compile(r"\\[\\']"), '"': re.compile(r"\\[\\'\"abfnrtv]")}
+_INLINE_COMMENT = re.compile(r"\s+#.*")
 _UNSUPPORTED = ("This profile's .env has lines this form can't safely edit, such as a multi-line "
                 "value or a quoted key. Edit its Matrix settings by hand.")
 
@@ -72,26 +78,45 @@ def _load(env_path):
                         for line in lines]
 
 
+def _dotenv_value(raw: str) -> str:
+    """The value python-dotenv reads from the text after ``KEY=``."""
+    raw = raw.lstrip()
+    quoted = _QUOTED.match(raw)
+    if quoted:
+        escapes = _ESCAPES[raw[0]]
+        return escapes.sub(lambda m: codecs.decode(m.group(0), "unicode-escape"), quoted.group(0)[1:-1])
+    if raw[:1] in ("'", '"'):  # the quote does not close on this line (a file the form won't edit)
+        return raw.strip().strip('"').strip("'")
+    return _INLINE_COMMENT.sub("", raw).rstrip()
+
+
+def _values(lines, matches) -> dict:
+    """KEY -> value as the Agent reads it: ``export KEY=`` lines count, the last copy
+    wins; lines outside ``_SIMPLE`` are read on a best-effort basis."""
+    values = {}
+    for line, match in zip(lines, matches, strict=True):  # matches holds one entry per line
+        match = match or _LOOSE.match(line)
+        if match and match.group("key"):
+            values[match.group("key")] = _dotenv_value(match.group("value"))
+    return values
+
+
 def _read_env(env_path) -> tuple[dict, bool]:
-    """(values, editable): KEY -> value as the Agent sees it (``export KEY=`` lines
-    count, the last copy wins); best effort when the file is not editable."""
+    """(values, editable): see ``_values``; editable is False when the form won't write the file."""
     try:
         _bom, lines, matches = _load(env_path)
     except (OSError, UnicodeError):
         return {}, False
-    values = {}
-    for line, match in zip(lines, matches):
-        match = match or _LOOSE.match(line)
-        if match and match.group("key"):
-            values[match.group("key")] = match.group("value").strip().strip('"').strip("'")
-    return values, all(matches)
+    return _values(lines, matches), all(matches)
 
 
-def _write_owned(env_path, updates: dict) -> None:
+def _write_owned(env_path, updates: dict, require: tuple[str, str] | None = None) -> None:
     """Apply ``updates`` (``None`` removes) to form-owned keys in one atomic 0600 replace.
 
     Refuses (ValueError, nothing written) unless every line is blank, a comment or
-    a ``_SIMPLE`` single-line assignment. Every copy of an updated key counts,
+    a ``_SIMPLE`` single-line assignment, and, when ``require`` is ``(KEY, message)``,
+    unless KEY has a value in the file as it is under the lock (a blank secret keeps
+    the saved one only if it is still there). Every copy of an updated key counts,
     ``export KEY=`` lines included, because the Agent reads them all and the last
     one wins: a removal drops every copy, a new value replaces the first copy and
     drops the rest, and a missing key is appended. All other lines, and a leading
@@ -107,8 +132,10 @@ def _write_owned(env_path, updates: dict) -> None:
             raise ValueError(_UNSUPPORTED) from None
         if not all(matches):
             raise ValueError(_UNSUPPORTED)
+        if require and not _values(lines, matches).get(require[0]):
+            raise ValueError(require[1])
         out, placed = [], set()
-        for line, match in zip(lines, matches):
+        for line, match in zip(lines, matches, strict=True):  # matches holds one entry per line
             key = match.group("key") if match else None
             if match is None or key not in updates:
                 out.append(line)
@@ -158,6 +185,7 @@ def matrix_status() -> dict:
         "profile": profile,
         "editable": editable,  # False: the form refuses to write this file (best-effort values)
         "configured": bool(env.get("MATRIX_HOMESERVER") and (token or password)),  # adapter _is_connected
+        "has_any": any(key in env for key in _KEYS),  # Remove has something to delete
         "homeserver": env.get("MATRIX_HOMESERVER", ""),
         "user_id": env.get("MATRIX_USER_ID", ""),
         "auth_method": "password" if password and not token else "access_token",
@@ -205,8 +233,7 @@ def _allowed_users(raw) -> list[str]:
 
 def save_matrix(payload) -> dict:
     env_path = _env_path_for(payload)
-    saved, editable = _read_env(env_path)
-    if not editable:  # say so before any field error; _write_owned re-checks under the lock
+    if not _read_env(env_path)[1]:  # say so before any field error; _write_owned re-checks under the lock
         raise ValueError(_UNSUPPORTED)
     text = {}
     for field, label in _FIELDS.items():
@@ -230,8 +257,6 @@ def save_matrix(payload) -> dict:
                              else ("MATRIX_PASSWORD", "MATRIX_ACCESS_TOKEN"))
     if _ENV_UNSAFE.search(secret):
         raise ValueError(f"{label} contains whitespace, quotes, #, $ or a backslash, which a .env line cannot store safely")
-    if not secret and not saved.get(secret_key):
-        raise ValueError(f"{label} is required")
     if (text["user_id"] and not _USER_RE.fullmatch(text["user_id"])) or (method == "password" and not text["user_id"]):
         raise ValueError("user ID must look like @bot:example.org (required for password login)")
     users = _allowed_users(payload.get("allowed_users"))
@@ -247,7 +272,9 @@ def save_matrix(payload) -> dict:
     }
     if secret:
         updates[secret_key] = secret
-    _write_owned(env_path, updates)
+    # A blank secret keeps the saved one, judged under the lock against the file as it
+    # is then: another tab may have switched the login method and removed it meanwhile.
+    _write_owned(env_path, updates, require=None if secret else (secret_key, f"{label} is required"))
     return matrix_status()
 
 

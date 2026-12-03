@@ -137,15 +137,16 @@ const document = {
     }));
   },
   createElement(tag) { return mk(null, tag); },
-  querySelector() { return null; },
+  querySelector(sel) { return sel.includes('gateway-action-btn') ? gatewayButton : null; },
 };
 const $ = id => els[id] || null;
-const calls = [], toasts = [];
+const calls = [], toasts = [], gatewayActions = [], confirmMessages = [];
 let api = async () => { throw new Error('api not set'); };
+let gatewayButton = null, duringConfirm = null;
 const showToast = (msg, ms, type) => { toasts.push([String(msg), type]); };
-const showConfirmDialog = async () => true;
+const showConfirmDialog = async (opts) => { confirmMessages.push(opts.message); if (duringConfirm) duringConfirm(); return true; };
 const loadGatewayStatus = async () => {};
-const _gatewayAction = async () => {};
+const _gatewayAction = async (action) => { gatewayActions.push(action); };
 const snap = () => ({
   disabled: Object.fromEntries(section.map(el => [el.id, el.disabled])),
   status: els.matrixChannelStatus.textContent, statusColor: els.matrixChannelStatus.style.color,
@@ -156,7 +157,8 @@ const snap = () => ({
   userIdLabel: els.matrixUserId.parentElement.firstChild.nodeValue,
   innerHTMLWrites: Object.values(els).reduce((n, el) => n + el.innerHTMLWrites, 0),
 });
-const status = (over) => Object.assign({profile: 'default', editable: true, configured: true, homeserver: 'https://matrix.example.org',
+const status = (over) => Object.assign({profile: 'default', editable: true, configured: true, has_any: true,
+  homeserver: 'https://matrix.example.org',
   user_id: '', auth_method: 'access_token', has_access_token: true, has_password: false, e2ee_mode: 'off',
   allowed_users: ['@me:example.org'], home_room: ''}, over);
 """
@@ -200,6 +202,35 @@ _NODE_SCENARIOS = r"""
   out.reloadFailed = snap();
   await saveMatrixChannel(false); await removeMatrixChannel();
   out.writesAfterFailedReload = calls.filter(c => c[1] !== 'GET');
+  // 7. Save & restart while another tab switches the active profile after the save.
+  const restartRun = async (switchTo) => {
+    _renderMatrixChannel(status({profile: 'alpha'}));
+    let active = 'alpha';
+    gatewayActions.length = 0; toasts.length = 0; gatewayButton = {dataset: {gatewayAction: 'restart'}};
+    api = async (path, opts) => {
+      if (opts && opts.method === 'POST') { const saved = status({profile: active}); if (switchTo) active = switchTo; return saved; }
+      return status({profile: active});
+    };
+    await saveMatrixChannel(true);
+    gatewayButton = null;
+    return {gatewayActions: gatewayActions.slice(), toasts: toasts.slice()};
+  };
+  out.restartSameProfile = await restartRun(null);
+  out.restartAfterSwitch = await restartRun('beta');
+  // 8. Remove: a System-pane reload switches the form to beta while the confirm is open.
+  _renderMatrixChannel(status({profile: 'alpha'}));
+  confirmMessages.length = 0;
+  const deleteBodies = [];
+  api = async (path, opts) => { deleteBodies.push(JSON.parse(opts.body)); return status({profile: 'alpha', configured: false, has_any: false}); };
+  duringConfirm = () => _renderMatrixChannel(status({profile: 'beta'}));
+  await removeMatrixChannel();
+  duringConfirm = null;
+  out.removeRace = {confirmMessages: confirmMessages.slice(), deleteBodies};
+  // 9. Remove stays available while any form-owned key is left, configured or not.
+  _renderMatrixChannel(status({configured: false, has_access_token: true, has_any: true, homeserver: ''}));
+  out.removeWithLeftovers = snap().disabled.matrixRemoveBtn;
+  _renderMatrixChannel(status({configured: false, has_access_token: false, has_any: false, homeserver: ''}));
+  out.removeWithNothing = snap().disabled.matrixRemoveBtn;
   console.log(JSON.stringify(out));
 })().catch(e => { console.error(e && e.stack || e); process.exit(1); });
 """
@@ -265,6 +296,33 @@ def test_bot_user_id_is_marked_optional_only_for_token_login():
     out = _drive_matrix_block()
     assert out["labelToken"] == "Bot user ID (optional)" and out["labelPassword"] == "Bot user ID"
     assert '<label>Bot user ID (optional)<input type="text" id="matrixUserId"' in _matrix_section()
+
+
+@needs_node
+def test_save_and_restart_never_acts_on_a_profile_the_form_did_not_save():
+    out = _drive_matrix_block()
+    assert out["restartSameProfile"]["gatewayActions"] == ["restart"]  # the normal path still restarts
+    switched = out["restartAfterSwitch"]
+    assert switched["gatewayActions"] == []
+    assert switched["toasts"][-1] == [
+        "Matrix settings were saved for profile alpha, but the active profile changed to beta, "
+        "so the gateway was not restarted.",
+        "warning",
+    ]
+
+
+@needs_node
+def test_remove_deletes_the_profile_its_confirmation_named():
+    race = _drive_matrix_block()["removeRace"]
+    assert len(race["confirmMessages"]) == 1 and "from profile alpha?" in race["confirmMessages"][0]
+    assert race["deleteBodies"] == [{"profile": "alpha"}]  # not the profile a reload switched the form to
+
+
+@needs_node
+def test_remove_is_enabled_while_any_form_owned_key_remains():
+    out = _drive_matrix_block()
+    assert out["removeWithLeftovers"] is False  # not configured, but a saved token is left
+    assert out["removeWithNothing"] is True
 
 
 @needs_node
