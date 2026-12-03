@@ -3704,9 +3704,17 @@ def _run_gateway_chat_streaming(
                         if translated:
                             event_name, event_payload = translated
                             if event_name == "reasoning":
-                                reason_delta = event_payload.get("text")
-                                if reason_delta and stream_id in STREAM_REASONING_TEXT:
-                                    STREAM_REASONING_TEXT[stream_id] += reason_delta
+                                # #8901: mask before the frame leaves; the
+                                # snapshot mirror happens inside
+                                # put_gateway_event, so this must not also
+                                # append the delta (that doubles it).
+                                _safe_reason = _reasoning_redactor.feed(
+                                    str(event_payload.get("text") or "")
+                                )
+                                if not _safe_reason:
+                                    sse_event = "message"
+                                    continue
+                                event_payload = {**event_payload, "text": _safe_reason}
                             elif stream_id in STREAM_LIVE_TOOL_CALLS:
                                 if event_name == "tool":
                                     STREAM_LIVE_TOOL_CALLS[stream_id].append({
@@ -3733,9 +3741,13 @@ def _run_gateway_chat_streaming(
                     if sse_event == "reasoning.available":
                         reason_delta = _gateway_reasoning_delta(payload)
                         if reason_delta:
-                            if stream_id in STREAM_REASONING_TEXT:
-                                STREAM_REASONING_TEXT[stream_id] += reason_delta
-                            put_gateway_event("reasoning", {"text": reason_delta})
+                            # #8901: reasoning frames carry the same redaction
+                            # contract here as in the runs relay. The snapshot
+                            # mirror happens inside put_gateway_event, so do
+                            # NOT also append the delta here (that doubles it).
+                            _safe_reason = _reasoning_redactor.feed(reason_delta)
+                            if _safe_reason:
+                                put_gateway_event("reasoning", {"text": _safe_reason})
                         sse_event = "message"
                         continue
                     last_payload = payload
@@ -3743,9 +3755,10 @@ def _run_gateway_chat_streaming(
                         terminal_error = str(payload["error"])
                     reasoning_delta = _gateway_sse_reasoning_delta(payload)
                     if reasoning_delta:
-                        if stream_id in STREAM_REASONING_TEXT:
-                            STREAM_REASONING_TEXT[stream_id] += reasoning_delta
-                        put_gateway_event("reasoning", {"text": reasoning_delta})
+                        # #8901: same contract and same single-mirror rule.
+                        _safe_reason = _reasoning_redactor.feed(reasoning_delta)
+                        if _safe_reason:
+                            put_gateway_event("reasoning", {"text": _safe_reason})
                     delta = _gateway_sse_delta(payload)
                     if delta:
                         final_text += delta
@@ -3760,6 +3773,12 @@ def _run_gateway_chat_streaming(
             usage.update({k: v for k, v in _gateway_stream_usage(last_payload).items() if v})
         assistant_text = final_text.strip()
         if terminal_error:
+            # #8901: release the reasoning redactor's held tail before the
+            # terminal-error snapshot reads STREAM_REASONING_TEXT — the
+            # partial turn must not lose a held marker opening letter.
+            _held_reason = _reasoning_redactor.flush()
+            if _held_reason:
+                put_gateway_event("reasoning", {"text": _held_reason})
             error_payload = _settle_gateway_terminal_error(
                 session_id,
                 stream_id,
@@ -3815,6 +3834,13 @@ def _run_gateway_chat_streaming(
                 active_turn_identity.get("timestamp") or now
             )
             assistant_msg = {"role": "assistant", "content": assistant_text, "timestamp": assistant_ts}
+            # #8901: release the reasoning redactor's held tail before the
+            # session snapshot reads STREAM_REASONING_TEXT. This direct
+            # chat-completions path has no reconnect, so a held marker opening
+            # letter would otherwise never reach the saved turn.
+            _held_reason = _reasoning_redactor.flush()
+            if _held_reason:
+                put_gateway_event("reasoning", {"text": _held_reason})
             saved_reasoning = STREAM_REASONING_TEXT.get(stream_id, "")
             if saved_reasoning:
                 assistant_msg["reasoning"] = saved_reasoning
