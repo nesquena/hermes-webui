@@ -17,6 +17,11 @@ from api.config import (
     DEFAULT_WORKSPACE,
     _FALLBACK_MODELS,
     _HERMES_FOUND,
+    AmbiguousCustomProviderError,
+    _ambiguous_provider_identity_message,
+    _canonicalise_provider_id,
+    _enabled_raw_keys_for_provider_identity,
+    _is_mistral_provider_identity,
     invalidate_models_cache,
     _PROVIDER_DISPLAY,
     _PROVIDER_MODELS,
@@ -199,14 +204,16 @@ _SUPPORTED_PROVIDER_SETUPS = {
         "models": list(_PROVIDER_MODELS.get("nvidia", [])),
         "category": "specialized",
     },
-    "mistralai": {
+    "mistral": {
         "label": "Mistral",
         "env_var": "MISTRAL_API_KEY",
         "default_model": "mistral-large-latest",
         "default_base_url": "https://api.mistral.ai/v1",
         "requires_base_url": False,
-        # No catalog entry for mistralai today — wizard shows a free-text input.
-        "models": list(_PROVIDER_MODELS.get("mistralai", [])),
+        # Canonical slug is ``mistral`` (#6894), which is also the
+        # _PROVIDER_MODELS key — the wizard gets the curated list rather than
+        # a free-text input.
+        "models": list(_PROVIDER_MODELS.get("mistral", [])),
         "category": "specialized",
     },
     "x-ai": {
@@ -582,6 +589,40 @@ def _extract_current_base_url(cfg: dict) -> str:
     return ""
 
 
+def _canonical_equivalent_provider_key(
+    provider: str, providers_cfg: dict
+) -> str | None:
+    """The ``providers:`` key that canonically matches *provider*, if any.
+
+    Scoped to the Mistral family (#8664), the only identity whose raw config key
+    may differ from the canonical slug. Every other provider keeps onboarding's
+    exact-key behaviour — this lookup cannot change how it reads a stored key.
+
+    A single enabled record always matches, regardless of spelling. When two or
+    more enabled records claim the identity, onboarding refuses exactly like
+    routing does: :class:`AmbiguousCustomProviderError` names the conflicting
+    records and how to repair them, so a dual-record config cannot be onboarded
+    as if one of them were the destination.
+
+    Returns ``None`` when no record matches — the caller then keeps its
+    existing exact-key result (an unconfigured provider stays unconfigured).
+    """
+    requested = str(provider or "").strip().lower()
+    if not requested:
+        return None
+    if not _is_mistral_provider_identity(requested):
+        return None
+    canonical = _canonicalise_provider_id(requested)
+    if not canonical:
+        return None
+    keys = _enabled_raw_keys_for_provider_identity(providers_cfg, canonical)
+    if len(keys) > 1:
+        raise AmbiguousCustomProviderError(
+            _ambiguous_provider_identity_message(canonical, keys)
+        )
+    return keys[0] if keys else None
+
+
 def _provider_api_key_present(
     provider: str, cfg: dict, env_values: dict[str, str]
 ) -> bool:
@@ -611,7 +652,30 @@ def _provider_api_key_present(
     # ``... or {}`` degrades that null to an empty mapping (salvage of #3967).
     providers_cfg = cfg.get("providers") or {}
     if isinstance(providers_cfg, dict):
+        # #8664 P2-2 (review 2026-11-02): the selector is canonicalised before
+        # this runs, so a request that still spells the LEGACY slug arrives here
+        # as ``mistral`` while the stored record is ``providers.mistralai``. An
+        # exact-key lookup then reports "no key configured" and onboarding
+        # raises ``MISTRAL_API_KEY is required`` for a config that already holds
+        # a usable key. Resolve the record the same canonical-aware way the
+        # catalog and the endpoint lookup do, so stored-key detection and
+        # connection ownership agree on ONE record. A genuinely absent key must
+        # still be rejected, so this only widens WHICH records are inspected —
+        # it never treats a missing value as present.
+        # #8664: refuse a dual-record Mistral identity BEFORE the exact-key
+        # shortcut below, or one record's stored key would make an ambiguous
+        # config look usable. Non-Mistral providers return ``None`` here and
+        # keep their exact-key behaviour.
+        canonical_key = _canonical_equivalent_provider_key(provider, providers_cfg)
         provider_cfg = providers_cfg.get(provider, {})
+        if not (
+            isinstance(provider_cfg, dict)
+            and str(provider_cfg.get("api_key") or "").strip()
+        ):
+            if canonical_key and canonical_key != provider:
+                sibling_cfg = providers_cfg.get(canonical_key)
+                if isinstance(sibling_cfg, dict):
+                    provider_cfg = sibling_cfg
         if (
             isinstance(provider_cfg, dict)
             and str(provider_cfg.get("api_key") or "").strip()
@@ -724,45 +788,53 @@ def _status_from_runtime(cfg: dict, imports_ok: bool) -> dict:
 
     provider_configured = bool(provider and model)
     provider_ready = False
+    ambiguity_message = ""
 
     if provider_configured:
-        meta = _SUPPORTED_PROVIDER_SETUPS.get(provider, {})
-        if provider in _SUPPORTED_PROVIDER_SETUPS:
-            # key_optional providers (lmstudio, ollama, custom) are ready as
-            # soon as the user has saved a provider+model+base_url; an api_key
-            # is allowed but not required.  The agent runtime substitutes a
-            # placeholder for keyless local servers (LMSTUDIO_NOAUTH_PLACEHOLDER
-            # for lmstudio, equivalent paths for ollama / custom).  See #1499
-            # third sub-bug from #1420.
-            if meta.get("key_optional"):
-                if meta.get("requires_base_url"):
-                    provider_ready = bool(base_url)
+        try:
+            meta = _SUPPORTED_PROVIDER_SETUPS.get(provider, {})
+            if provider in _SUPPORTED_PROVIDER_SETUPS:
+                # key_optional providers (lmstudio, ollama, custom) are ready as
+                # soon as the user has saved a provider+model+base_url; an api_key
+                # is allowed but not required.  The agent runtime substitutes a
+                # placeholder for keyless local servers (LMSTUDIO_NOAUTH_PLACEHOLDER
+                # for lmstudio, equivalent paths for ollama / custom).  See #1499
+                # third sub-bug from #1420.
+                if meta.get("key_optional"):
+                    if meta.get("requires_base_url"):
+                        provider_ready = bool(base_url)
+                    else:
+                        provider_ready = True
                 else:
-                    provider_ready = True
+                    # Standard wizard provider (openrouter, anthropic, openai, gemini,
+                    # deepseek, zai, …) — needs an api_key.  Custom historically also
+                    # took this branch, but is now key_optional via the meta flag.
+                    if meta.get("requires_base_url"):
+                        provider_ready = bool(
+                            base_url
+                            and _provider_api_key_present(provider, cfg, env_values)
+                        )
+                    else:
+                        provider_ready = _provider_api_key_present(provider, cfg, env_values)
+                    if not provider_ready and meta.get("oauth_provider"):
+                        provider_ready = _provider_oauth_authenticated(
+                            str(meta.get("oauth_provider")), _get_active_hermes_home()
+                        )
             else:
-                # Standard wizard provider (openrouter, anthropic, openai, gemini,
-                # deepseek, zai, …) — needs an api_key.  Custom historically also
-                # took this branch, but is now key_optional via the meta flag.
-                if meta.get("requires_base_url"):
-                    provider_ready = bool(
-                        base_url
-                        and _provider_api_key_present(provider, cfg, env_values)
-                    )
-                else:
-                    provider_ready = _provider_api_key_present(provider, cfg, env_values)
-                if not provider_ready and meta.get("oauth_provider"):
-                    provider_ready = _provider_oauth_authenticated(
-                        str(meta.get("oauth_provider")), _get_active_hermes_home()
-                    )
-        else:
-            # Unknown provider — may be an OAuth flow (openai-codex, copilot, etc.)
-            # OR an API-key provider not in the quick-setup list (minimax-cn, deepseek,
-            # xai, etc.).  Check both: api key presence first (covers the majority of
-            # third-party providers), then OAuth auth.json.
-            provider_ready = (
-                _provider_api_key_present(provider, cfg, env_values)
-                or _provider_oauth_authenticated(provider, _get_active_hermes_home())
-            )
+                # Unknown provider — may be an OAuth flow (openai-codex, copilot, etc.)
+                # OR an API-key provider not in the quick-setup list (minimax-cn, deepseek,
+                # xai, etc.).  Check both: api key presence first (covers the majority of
+                # third-party providers), then OAuth auth.json.
+                provider_ready = (
+                    _provider_api_key_present(provider, cfg, env_values)
+                    or _provider_oauth_authenticated(provider, _get_active_hermes_home())
+                )
+        except AmbiguousCustomProviderError as exc:
+            # Two enabled records claim this provider identity: onboarding cannot
+            # treat either one as the destination. Surface the actionable conflict
+            # instead of failing the whole status request.
+            provider_ready = False
+            ambiguity_message = exc.message
 
     chat_ready = bool(_HERMES_FOUND and imports_ok and provider_ready)
     note_args: list[str] = []
@@ -781,6 +853,10 @@ def _status_from_runtime(cfg: dict, imports_ok: bool) -> dict:
             provider, provider.title() if provider else "Hermes"
         )
         note = f"Hermes is minimally configured and ready to chat via {provider_name}."
+    elif ambiguity_message:
+        state = "provider_incomplete"
+        note_key = "onboarding_notice_provider_identity_ambiguous"
+        note = ambiguity_message
     elif provider_configured:
         state = "provider_incomplete"
         if provider == "custom" and not base_url:
@@ -981,6 +1057,29 @@ def get_onboarding_status() -> dict:
     }
 
 
+def _normalise_provider_selector(provider: object) -> str:
+    """Fold a legacy provider selector onto its canonical setup key.
+
+    #6894 renamed the Mistral setup key ``mistralai`` → ``mistral``, so an
+    existing client (or a config written by an earlier build) still posts the
+    legacy spelling. Canonicalise BEFORE any ``_SUPPORTED_PROVIDER_SETUPS``
+    membership test: a legacy selector must take the same setup path as its
+    canonical twin instead of falling through to the unsupported-provider
+    early completion, which marks onboarding done and leaves ``model: {}``
+    untouched (#8664).
+
+    Only a selector whose canonical form is itself a supported setup is
+    folded — every other value passes through unchanged, so genuinely
+    unsupported providers (openai-codex, copilot, …) keep their existing
+    early-completion behaviour.
+    """
+    raw = str(provider or "").strip().lower()
+    if not raw or raw in _SUPPORTED_PROVIDER_SETUPS:
+        return raw
+    canonical = _canonicalise_provider_id(raw)
+    return canonical if canonical in _SUPPORTED_PROVIDER_SETUPS else raw
+
+
 def apply_onboarding_setup(body: dict) -> dict:
     # Hard guard: if the operator set SKIP_ONBOARDING, the wizard should never
     # have appeared.  Even if the frontend somehow calls this endpoint anyway
@@ -992,7 +1091,11 @@ def apply_onboarding_setup(body: dict) -> dict:
         save_settings({"onboarding_completed": True})
         return get_onboarding_status()
 
-    provider = str(body.get("provider") or "").strip().lower()
+    # Normalise the selector first (#8664): a legacy ``mistralai`` request
+    # must reach the Mistral setup below, not the unsupported early
+    # completion — the membership test and the early completion both run on
+    # the normalised value.
+    provider = _normalise_provider_selector(body.get("provider"))
     model = str(body.get("model") or "").strip()
     api_key = str(body.get("api_key") or "").strip()
     base_url = _normalize_base_url(str(body.get("base_url") or ""))
