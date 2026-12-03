@@ -30,6 +30,7 @@ const SHELL_ASSETS = [
   './static/a11y-helpers.js' + VQ,
   './static/ui.js' + VQ,
   './static/messages.js' + VQ,
+  './static/delegates.js' + VQ,
   './static/sessions.js' + VQ,
   './static/panels.js' + VQ,
   './static/commands.js' + VQ,

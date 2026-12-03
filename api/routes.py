@@ -601,6 +601,34 @@ def _session_visible_to_active_profile(session_profile, handler=None) -> bool:
     return _profiles_match(session_profile, active_profile)
 
 
+def _handle_session_delegates(handler, parsed):
+    """``GET /api/session/delegates``: read-only live view of a session's delegates.
+
+    Ownership fails closed: an unknown or unverifiable session is 404, one that
+    belongs to another profile is 409 ``session_profile_mismatch``. The logs are
+    read from the owning (= the request's) profile home only.
+    """
+    sid = parse_qs(parsed.query).get("session_id", [""])[0].strip()
+    if not sid:
+        return bad(handler, "Missing session_id")
+    try:
+        owner = get_session_profile_readonly(sid)
+    except (KeyError, ValueError):
+        return bad(handler, "Session not found", 404)
+    if not _session_visible_to_active_profile(owner, handler):
+        return _session_profile_mismatch_response(handler, sid, owner)
+    from api.delegation_live import session_delegates
+    from api.models import _get_profile_home
+
+    try:
+        session = get_session(sid)
+        messages = list(getattr(session, "messages", None) or [])
+    except KeyError:
+        return bad(handler, "Session not found", 404)
+    home = _get_profile_home(owner or _get_active_profile_name())
+    return j(handler, session_delegates(sid, home=home, messages=messages))
+
+
 def _project_workspaces(proj) -> list:
     """Return a project's bound workspace paths (multi-value canonical form).
 
@@ -19138,6 +19166,9 @@ def handle_get(handler, parsed) -> bool:
             # result stays advisory either way.
             profile = None
         return j(handler, session_delegation_status(sid, profile=profile))
+
+    if parsed.path == "/api/session/delegates":
+        return _handle_session_delegates(handler, parsed)
 
     if parsed.path == "/api/session/yolo":
         sid = parse_qs(parsed.query).get("session_id", [""])[0]

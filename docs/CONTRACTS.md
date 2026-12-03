@@ -165,6 +165,11 @@ contributor guidance; it does not change runtime behavior or CI gates.
 - [`docs/architecture/async-delegation-ledger-owner.md`](architecture/async-delegation-ledger-owner.md):
   owner-ledger resolution and the claim-bound ACK/release/retry/replay scope for
   async-delegation completions (#7214).
+- [`docs/architecture/delegate-visibility.md`](architecture/delegate-visibility.md):
+  read-only live view of a session's delegated subagents
+  (`GET /api/session/delegates`): exact linking sources, the parent-profile
+  live-log root, fail-closed ownership and paths, bounds, and the strip's
+  polling rules. Start here before changing that endpoint or `static/delegates.js`.
 
 When a change touches streaming, recovery, replay, compression, context
 reconstruction, cancellation, approval/clarify, session metadata, or run state,
