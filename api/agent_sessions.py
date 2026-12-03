@@ -88,10 +88,41 @@ def open_state_db_readonly(db_path: Path, log: logging.Logger | None = None) -> 
     if not db_path.exists():
         raise FileNotFoundError(f"agent state.db not found: {db_path}")
     conn = sqlite3.connect(state_db_readonly_uri(db_path.resolve()), uri=True)
-    # Aggregates over a multi-GiB messages table must not spill SQLite temp
-    # files (etilqs_*). A spill here wrote ~90 MB per sidebar projection and
-    # filled swap until the Mac watchdog panicked.
-    conn.execute("PRAGMA temp_store=MEMORY")
+    # Keep SQLite's default temp-store policy until drained maintenance has
+    # installed the covering index. Otherwise a large disk spill could simply
+    # become a large in-memory temporary structure.
+    try:
+        indexes = conn.execute("PRAGMA index_list(messages)").fetchall()
+        if any(row[1] == "idx_messages_session_ts_role"
+               and not row[2] and not row[4] for row in indexes):
+            keys = tuple(
+                (row[2], row[4])
+                for row in conn.execute(
+                    "PRAGMA index_xinfo(idx_messages_session_ts_role)"
+                ).fetchall()
+                if row[5]
+            )
+            # COUNT(m.id) is covered on the native INTEGER PRIMARY KEY
+            # (rowid alias). A separate PK index, including on WITHOUT ROWID
+            # tables, is not that alias. Keep the default on such legacy DBs.
+            id_column = next(
+                (row for row in conn.execute("PRAGMA table_info(messages)").fetchall()
+                 if row[1] == "id"), None,
+            )
+            id_covered = id_column is None or (
+                id_column[2].upper() == "INTEGER" and id_column[5] == 1
+                and not any(row[3] == "pk" for row in indexes)
+            )
+            if keys == (("session_id", "BINARY"), ("timestamp", "BINARY"),
+                        ("role", "BINARY")) and id_covered:
+                conn.execute("PRAGMA temp_store=MEMORY")
+    except sqlite3.Error:
+        # This is an optional optimisation, not a prerequisite for reading
+        # an old schema or a database whose metadata probe is temporarily busy.
+        (log or logger).debug("Could not enable SQLite memory temp store", exc_info=True)
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 

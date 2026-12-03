@@ -75,11 +75,54 @@ def test_helper_opens_read_only_uri(tmp_path, monkeypatch):
 def test_helper_connection_rejects_writes(tmp_path):
     db = tmp_path / "state.db"
     _make_lineage_db(db)
+    with closing(sqlite3.connect(str(db))) as baseline:
+        default_temp_store = baseline.execute("PRAGMA temp_store").fetchone()[0]
     with closing(open_state_db_readonly(db)) as conn:
-        # 2 == MEMORY. Keeps sidebar aggregates from spilling etilqs temp files.
-        assert conn.execute("PRAGMA temp_store").fetchone()[0] == 2
+        # A lineage-only schema has no messages index: leave the default.
+        assert conn.execute("PRAGMA temp_store").fetchone()[0] == default_temp_store
         with pytest.raises(sqlite3.OperationalError):
             conn.execute("INSERT INTO sessions (id) VALUES ('x')")
+
+
+@pytest.mark.parametrize(
+    ("id_decl", "index_sql", "enable_memory"),
+    [
+        ("INTEGER PRIMARY KEY", "", False),
+        ("INTEGER PRIMARY KEY",
+         "CREATE INDEX idx_messages_session ON messages(session_id, timestamp)", False),
+        ("INTEGER PRIMARY KEY",
+         "CREATE INDEX idx_messages_session_ts_role ON messages(session_id, timestamp, role)", True),
+        ("INTEGER PRIMARY KEY",
+         "CREATE INDEX idx_messages_session_ts_role ON messages(session_id, timestamp)", False),
+        ("INTEGER PRIMARY KEY",
+         "CREATE INDEX idx_messages_session_ts_role ON messages(session_id, timestamp, role) "
+         "WHERE role IS NOT NULL", False),
+        ("TEXT PRIMARY KEY",
+         "CREATE INDEX idx_messages_session_ts_role ON messages(session_id, timestamp, role)", False),
+        ("INTEGER PRIMARY KEY DESC",
+         "CREATE INDEX idx_messages_session_ts_role ON messages(session_id, timestamp, role)", False),
+    ],
+)
+def test_helper_enables_memory_temp_store_only_with_covering_index(
+    tmp_path, id_decl, index_sql, enable_memory,
+):
+    db = tmp_path / "state.db"
+    with closing(sqlite3.connect(str(db))) as conn:
+        conn.execute(
+            f"CREATE TABLE messages(id {id_decl}, session_id TEXT, timestamp REAL, role TEXT)"
+        )
+        if index_sql:
+            conn.execute(index_sql)
+        conn.commit()
+        default_temp_store = conn.execute("PRAGMA temp_store").fetchone()[0]
+        before = conn.execute("PRAGMA index_list(messages)").fetchall()
+
+    with closing(open_state_db_readonly(db)) as conn:
+        expected = 2 if enable_memory else default_temp_store
+        assert conn.execute("PRAGMA temp_store").fetchone()[0] == expected
+        assert conn.execute("PRAGMA index_list(messages)").fetchall() == before
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("INSERT INTO messages(session_id) VALUES ('x')")
 
 
 def test_helper_encodes_special_path_chars(tmp_path, monkeypatch):
