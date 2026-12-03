@@ -44,10 +44,10 @@ _C_INT_MAX = 2**31 - 1
 _DISABLED = frozenset({"0", "off", "false"})
 _EXEC_ENVIRON = "/proc/self/environ"  # exec-time env block; only the arena keys are read
 _TUNABLE = "glibc.malloc.arena_max"
-# Item names that make a GLIBC_TUNABLES string an arena setting: the tunable's
-# own name and its environment alias (which glibc reads only as a variable of
-# its own, so an item written that way is reported as malformed).
-_TUNABLE_ITEM_NAMES = frozenset({_TUNABLE, "MALLOC_ARENA_MAX"})
+# The tunable's environment alias. glibc reads it only as a variable of its
+# own; written as a GLIBC_TUNABLES item it is ignored (no cap), so such an item
+# is no arena setting: WebUI warns about it and still applies its own cap.
+_ALIAS = "MALLOC_ARENA_MAX"
 _PLAIN_POSITIVE = re.compile(r"[1-9][0-9]*")  # ASCII digits, no sign, blank or leading zero
 _NOT_PLAIN = "not a plain positive integer"
 _UNSET: Any = object()
@@ -70,24 +70,28 @@ def _tunable_setting(tunables: str) -> tuple[str, str, str | None] | None:
     """The arena setting in a ``GLIBC_TUNABLES`` string, or ``None`` when it has
     none: ``(name, value, problem)`` as ``_arena_settings`` describes.
 
-    An arena item is one named ``glibc.malloc.arena_max`` or
-    ``MALLOC_ARENA_MAX`` with a non-blank value. The string is well-formed
-    when every ``:``-separated item is ``name=value`` with a non-empty name and
-    a single ``=``; a trailing colon, a bare name or a second ``=`` is not.
+    An arena item is one named ``glibc.malloc.arena_max`` with a non-blank
+    value. The string is well-formed when every ``:``-separated item is
+    ``name=value`` with a non-empty name and a single ``=``; a trailing colon,
+    a bare name or a second ``=`` is not.
     """
     items = [item.partition("=") for item in tunables.split(":")]
-    arena = [(name, value) for name, sep, value in items if sep and name in _TUNABLE_ITEM_NAMES and value.strip()]
+    arena = [(name, value) for name, sep, value in items if sep and name == _TUNABLE and value.strip()]
     if not arena:
         return None
     for name, value in arena:
-        if name != _TUNABLE:
-            return f"GLIBC_TUNABLES {name}", value, f"not a {_TUNABLE} item"
         if not _PLAIN_POSITIVE.fullmatch(value):
             return f"GLIBC_TUNABLES {name}", value, _NOT_PLAIN
     name, value = arena[-1]
     if not all(key and sep and "=" not in rest for key, sep, rest in items):
         return f"GLIBC_TUNABLES {name}", value, "in a malformed GLIBC_TUNABLES string"
     return f"GLIBC_TUNABLES {name}", value, None
+
+
+def _ignored_alias_items(tunables: str) -> list[str]:
+    """Non-blank values of ``MALLOC_ARENA_MAX`` items in a ``GLIBC_TUNABLES`` string (glibc ignores them)."""
+    items = [item.partition("=") for item in tunables.split(":")]
+    return [value for name, sep, value in items if sep and name == _ALIAS and value.strip()]
 
 
 def _arena_settings(env: Mapping[str, str]) -> list[tuple[str, str, str | None]]:
@@ -119,8 +123,9 @@ def _launch_environ() -> dict[str, str] | None:
     POSIX) also holds values set in-process later, which glibc never saw.
     Only ``MALLOC_ARENA_MAX`` and ``GLIBC_TUNABLES`` are kept; nothing else
     from the block is retained or logged. A raw ``execve`` can pass a variable
-    twice; the first non-blank entry is kept, so a blank duplicate cannot hide
-    a setting.
+    twice; the first entry that is an arena setting is kept, so a duplicate
+    without one (blank, or a ``GLIBC_TUNABLES`` string with no arena item)
+    cannot hide a setting.
     """
     try:
         with open(_EXEC_ENVIRON, "rb") as fh:
@@ -132,7 +137,7 @@ def _launch_environ() -> dict[str, str] | None:
     for entry in raw.split(b"\0"):
         name, sep, value = entry.partition(b"=")
         key = os.fsdecode(name)
-        if sep and name in wanted and not found.get(key, "").strip():
+        if sep and name in wanted and not _arena_settings({key: found.get(key, "")}):
             found[key] = os.fsdecode(value)
     return found
 
@@ -154,8 +159,12 @@ def _shown(value: str) -> str:
 
 def _decide(environ: Mapping[str, str], launch_environ: Mapping[str, str] | None) -> tuple[int | None, str]:
     """``(cap, source)`` to apply, or ``(None, reason)`` when nothing should be applied."""
-    launched = _arena_settings(environ if launch_environ is None else launch_environ)
+    source = environ if launch_environ is None else launch_environ
+    launched = _arena_settings(source)
     settings = launched or _arena_settings(environ)
+    for value in _ignored_alias_items(source.get("GLIBC_TUNABLES") or ""):
+        _log(logging.WARNING, f"malloc arena cap: GLIBC_TUNABLES item {_ALIAS}={_shown(value)} is not a glibc "
+                              f"tunable, so glibc ignores it; set {_ALIAS} as its own variable or use {_TUNABLE}")
     for name, value, problem in settings:
         if problem is not None:
             _log(logging.WARNING, f"malloc arena cap: {name}={_shown(value)} is {problem} and may set no cap; "

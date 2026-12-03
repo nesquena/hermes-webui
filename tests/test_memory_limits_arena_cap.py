@@ -69,11 +69,14 @@ def _warning_lines(caplog):
 
 # ── decision logic ─────────────────────────────────────────────────────────
 #
-# The contract (#9382 review, "shape 2"): any non-blank arena setting in the
-# launch environment is the operator's, and WebUI never applies a cap over it,
+# The contract: any non-blank arena setting that glibc reads from the launch
+# environment (MALLOC_ARENA_MAX, or a glibc.malloc.arena_max item in
+# GLIBC_TUNABLES) is the operator's, and WebUI never applies a cap over it,
 # whatever the value. The module does not work out what glibc made of the
 # value; it only warns, once, when the value does not read as a plain positive
 # integer in a well-formed setting, because glibc may then have set no cap.
+# An item glibc ignores (MALLOC_ARENA_MAX written inside GLIBC_TUNABLES) is no
+# setting: WebUI warns and applies its own cap.
 
 
 def test_default_cap_is_two(info_log):
@@ -254,16 +257,29 @@ def test_malformed_arena_item_steps_aside_with_one_warning(tunables, shown, prob
     assert warning.startswith(f"malloc arena cap: GLIBC_TUNABLES glibc.malloc.arena_max={shown} is {problem} ")
 
 
-def test_alias_written_inside_glibc_tunables_steps_aside_with_one_warning(info_log):
+def test_alias_written_inside_glibc_tunables_warns_and_the_default_still_applies(info_log):
     # MALLOC_ARENA_MAX is the tunable's environment alias; glibc does not read
-    # it as a GLIBC_TUNABLES item (ld.so --list-tunables shows arena_max 0x0),
-    # but it is plainly an operator's arena setting, so WebUI steps aside and
-    # says the item may set no cap.
+    # it as a GLIBC_TUNABLES item (ld.so --list-tunables shows arena_max 0x0;
+    # 32 arenas measured on glibc 2.39), so the string sets no cap. WebUI says
+    # so and applies its own default, as master did.
     env = {"GLIBC_TUNABLES": "glibc.malloc.tcache_count=0:MALLOC_ARENA_MAX=4"}
     applied, libc = _apply(env, launch_environ=dict(env))
-    assert (applied, libc.calls) == (False, [])
+    assert (applied, libc.calls) == (True, [(M_ARENA_MAX, 2)])
     assert _warning_lines(info_log) == [
-        _WARNING.format("GLIBC_TUNABLES MALLOC_ARENA_MAX", "4", "not a glibc.malloc.arena_max item")
+        "malloc arena cap: GLIBC_TUNABLES item MALLOC_ARENA_MAX='4' is not a glibc tunable, so glibc "
+        "ignores it; set MALLOC_ARENA_MAX as its own variable or use glibc.malloc.arena_max"
+    ]
+    assert _info_lines(info_log) == ["malloc arena cap applied: M_ARENA_MAX=2 (default)"]
+
+
+def test_alias_item_beside_a_real_tunable_item_leaves_the_real_one_in_charge(info_log):
+    env = {"GLIBC_TUNABLES": "MALLOC_ARENA_MAX=4:glibc.malloc.arena_max=3"}
+    applied, libc = _apply(env, launch_environ=dict(env))
+    assert (applied, libc.calls) == (False, [])
+    assert len(_warning_lines(info_log)) == 1  # the ignored alias item only
+    assert _info_lines(info_log) == [
+        "malloc arena cap not applied: operator set GLIBC_TUNABLES glibc.malloc.arena_max='3' at launch; "
+        "left to glibc"
     ]
 
 
@@ -395,6 +411,29 @@ def test_duplicate_exec_time_entries_cannot_hide_a_setting(tmp_path, monkeypatch
     # operator's setting into "unset", or WebUI would cap over it.
     _write_exec_environ(tmp_path, monkeypatch, b"PATH=/usr/bin", *entries, b"SOME_SECRET=x")
     assert memory_limits._launch_environ() == {"MALLOC_ARENA_MAX": "4"}
+    libc = FakeLibc()
+    assert apply_startup_arena_cap(environ={}, libc=libc) is False
+    assert libc.calls == []
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        pytest.param((b"GLIBC_TUNABLES=glibc.malloc.tcache_count=0", b"GLIBC_TUNABLES=glibc.malloc.arena_max=5"),
+                     id="arena-item-only-in-second"),
+        pytest.param((b"GLIBC_TUNABLES=glibc.malloc.arena_max=", b"GLIBC_TUNABLES=glibc.malloc.arena_max=5"),
+                     id="blank-arena-item-first"),
+        pytest.param((b"GLIBC_TUNABLES=glibc.malloc.arena_max=5", b"GLIBC_TUNABLES=glibc.malloc.tcache_count=0"),
+                     id="arena-item-first"),
+        pytest.param((b"GLIBC_TUNABLES=MALLOC_ARENA_MAX=4", b"GLIBC_TUNABLES=glibc.malloc.arena_max=5"),
+                     id="ignored-alias-item-first"),
+    ],
+)
+def test_duplicate_glibc_tunables_entries_cannot_hide_an_arena_item(tmp_path, monkeypatch, entries):
+    # glibc finds an arena item in either GLIBC_TUNABLES entry (5 arenas measured
+    # for the second-entry case), so the entry without one must not hide it.
+    _write_exec_environ(tmp_path, monkeypatch, b"PATH=/usr/bin", *entries, b"SOME_SECRET=x")
+    assert memory_limits._launch_environ() == {"GLIBC_TUNABLES": "glibc.malloc.arena_max=5"}
     libc = FakeLibc()
     assert apply_startup_arena_cap(environ={}, libc=libc) is False
     assert libc.calls == []
