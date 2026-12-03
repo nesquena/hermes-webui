@@ -30,7 +30,10 @@ mid-send, a draft's staged attachments (never uploaded with a suggestion,
 restored with the draft text, and kept when the user types or switches chats
 while the send is in flight), the shared radius tokens, a file staged mid-send
 (still in the saved draft), a failed send (its retry text survives), and a late
-save for one chat not cancelling another chat's pending debounced autosave.
+save for one chat not cancelling another chat's pending debounced autosave,
+and the two keyboard guards around the Ctrl/Cmd+Enter shortcut (a Shift-modified
+chord stays newline input, and the composer's stateful IME flag blocks the
+shortcut during composition).
 
 A final phase repeats the important parts in a 390x844 touch context (labels
 wrap, nothing overflows, no clipped labels, the keyboard hint is hidden, and a
@@ -702,6 +705,55 @@ def _review_checks(page, check):
     posts19 = page.evaluate("() => window.__draftPosts.slice()")
     check(sorted(posts19) == [['sid-J', 'Entwurf J'], ['sid-K', 'Entwurf K']],
           f"check19: a save for one chat does not drop another chat's pending autosave (got {posts19!r})")
+
+    # ── Check 20: a Shift-modified chord is newline input, never the shortcut ──
+    # boot.js's send decision is `!e.shiftKey` under the default preference, so
+    # Shift+Enter is a newline and Ctrl/⌘+Shift+Enter must not accept a
+    # suggestion either.
+    page.evaluate(INJECT_ROW_JS, ["row20", _json(["Shift must not fire"]), True])
+    _wait(page, "(rowId) => { const r = document.querySelector('[data-test-row=\\\"' + rowId + '\\\"]'); "
+                "return r && r.querySelectorAll('.inline-suggestion-btn').length === 1; }", arg="row20")
+    sends_before = page.evaluate(SEND_CALLS_JS)
+    page.evaluate(SET_COMPOSER_JS, "")
+    page.evaluate(FOCUS_MSG_JS)
+    shift_chord = "Meta+Shift+Enter" if sys.platform == "darwin" else "Control+Shift+Enter"
+    page.keyboard.press(shift_chord)
+    page.wait_for_timeout(250)
+    sends_after = page.evaluate(SEND_CALLS_JS)
+    check(sends_after == sends_before,
+          f"check20: {shift_chord} with an empty composer sends nothing (got {sends_after[len(sends_before):]!r})")
+    state20 = page.evaluate(GROUP_STATE_JS, "row20")
+    check(not any(state20["disabledStates"]),
+          f"check20: {shift_chord} leaves the newest group live (got {state20['disabledStates']!r})")
+
+    # ── Check 21: the shortcut honours the composer's stateful IME guard ──
+    # After compositionstart the shared boot.js guard (_imeComposing) rejects
+    # Enter; the shortcut must not slip past it. A synthetic compositionstart
+    # keeps the flag set exactly like a real IME session does.
+    page.evaluate(INJECT_ROW_JS, ["row21", _json(["IME must not fire"]), True])
+    _wait(page, "(rowId) => { const r = document.querySelector('[data-test-row=\\\"' + rowId + '\\\"]'); "
+                "return r && r.querySelectorAll('.inline-suggestion-btn').length === 1; }", arg="row21")
+    page.evaluate(SET_COMPOSER_JS, "")
+    page.evaluate(FOCUS_MSG_JS)
+    page.evaluate("""() => {
+      const msg = document.getElementById('msg');
+      msg.dispatchEvent(new CompositionEvent('compositionstart', {bubbles: true}));
+    }""")
+    sends_before = page.evaluate(SEND_CALLS_JS)
+    chord = "Meta+Enter" if sys.platform == "darwin" else "Control+Enter"
+    page.keyboard.press(chord)
+    page.wait_for_timeout(250)
+    sends_after = page.evaluate(SEND_CALLS_JS)
+    check(sends_after == sends_before,
+          f"check21: {chord} during composition sends nothing (got {sends_after[len(sends_before):]!r})")
+    state21 = page.evaluate(GROUP_STATE_JS, "row21")
+    check(not any(state21["disabledStates"]),
+          f"check21: {chord} during composition leaves the group live (got {state21['disabledStates']!r})")
+    page.evaluate("""() => {
+      const msg = document.getElementById('msg');
+      msg.dispatchEvent(new CompositionEvent('compositionend', {bubbles: true}));
+    }""")
+    page.wait_for_timeout(50)
 
 
 def _narrow_checks(browser, base, check):
