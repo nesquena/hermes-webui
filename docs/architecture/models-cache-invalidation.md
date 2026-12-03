@@ -33,7 +33,7 @@ the fingerprint captured at publish time.
 
 | Axis | Identity | Why it is fingerprinted this way |
 | --- | --- | --- |
-| `config_yaml` | stat identity: `mtime_ns` + size (`_models_cache_file_fingerprint`) | The file is rewritten only on deliberate user edits, and any edit can change the provider/model set, so the cheap conservative identity wins. |
+| `config_yaml` | stat identity: `mtime_ns` + size (`_models_cache_file_fingerprint`) | The file is rewritten only on deliberate user edits, and any edit can change the provider/model set, so the cheap conservative identity wins. When the managed overlay defines `providers`, the axis pins the profile's own `config.yaml` — the file the managed view reads — instead of a `HERMES_CONFIG_PATH` override, which the Agent never reads. |
 | `managed_config` (when present) | Managed file path, mtime/ctime in nanoseconds, size and inode; no file contents | The catalog also reads administrator-pinned provider leaves. Edits, creation and removal must invalidate the catalog even when the profile file is untouched. With no managed file, the legacy fingerprint is unchanged. |
 | `auth_json` | content hash with a volatile-key deny-list (`_auth_store_semantic_fingerprint`, `_AUTH_FINGERPRINT_VOLATILE_KEYS`) | The credential store is rewritten roughly every 14 minutes by credential-pool / OAuth refresh; none of those rotating fields feed `detected_providers` or the returned catalog, and stat identity made the 24h cache churn on every refresh (RCA `t_d127953d` / `t_16551f61`). |
 | `env` | `[key, HMAC-SHA256(signing key, value)]` per non-empty `.env` entry, parsed by `providers._load_env_file` (`_models_cache_env_fingerprint`); plaintext values are never recorded | Env keys decide `detected_providers` and values such as `LM_BASE_URL` decide which endpoint is probed, so both key and value changes invalidate. |
@@ -45,9 +45,15 @@ The over-budget stale fallback (`_load_stale_models_cache_from_disk`) tolerates 
 
 The managed `providers` overlay is request-owned. Catalog and chat expand references
 and resolve `key_env` using the consuming profile; they do not write the overlay
-back through Settings. A literal administrator key is usable server-side across
-profiles only with an endpoint pinned in the same managed record. Use `key_env`
-when profiles supply their own endpoint or credential.
+back through Settings. The destination pin is consulted at
+`raise_for_custom_provider_route` and the two catalog probes; call sites that build
+clients outside the scope (the `resolve_model_provider` and Agent
+`resolve_runtime_provider` paths in `api/routes.py`) get the Agent's merge with no
+pins. A literal administrator key is therefore routable across profiles only when
+the same managed record also pins a literal endpoint. Use `key_env` when profiles
+supply their own endpoint or credential. Only the managed `providers` mapping is
+merged — a managed `custom_providers:` list or `model:` block is not applied by the
+scope.
 
 ## Codex catalog and routing
 
