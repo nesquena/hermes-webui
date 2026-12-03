@@ -617,6 +617,36 @@ def test_launcher_reading_matches_ctl_sh_decoding(tmp_path):
     assert profiles._launcher_dotenv_values(env_file) == expected
 
 
+# 5b ── WebUI's shell reading must match what `set -a; . file` exports (no Agent involved) ──
+
+SHELL_CASES = [
+    'S1="plain"', 'S2="tab\\there"', 'S3="nl\\n"', 'S4="q\\"x"', 'S5="bs\\\\"', 'S6="other\\zesc"', 'S7="v" # c',
+    "S8='lit\\n'", "S9='s' # c", 'T1=unq # c', 'T2=unq#nocomment', 'T3=  spaced  ', 'export T4="exp"',
+    'export   T5=e2', 'T6=', 'T7=""', '  T8="lead"', 'T9="a"b', 'U1="tab\\t"', 'U2="x\\\\n"', 'U3="nl\\n" # c',
+    'U4=a b c', 'U5=un\\ quoted\\ esc', 'U6="multi\nline"', "U7='multi\nsingle'", 'U8=a\\\nb', 'U9=one V1=two',
+    'V2="a"\'b\'c', 'V3=x#y # z', 'V4="DUMMY_ROOT\\tKEY" # provider key', 'V5=abc~def', 'V6="~/x"', 'V7=\\#x',
+    'V8="\\$HOME"', "V9='$HOME'", 'W1=val\t# tab comment',
+]
+SHELL_EXPANDING = ['X1=$HOME/x', 'X2="${HOME}"', 'X3=~/x', 'X4=a:~/b', 'X5=`echo hi`', 'X6=$(echo hi)']
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_shell_reading_matches_set_a_sourcing(tmp_path):
+    env_file = tmp_path / "s.env"
+    env_file.write_text("\n".join(SHELL_CASES + SHELL_EXPANDING) + "\n", encoding="utf-8")
+    cp = subprocess.run(["bash", "-c", 'set -a; . "$1" 2>/dev/null; set +a; exec "$2" -c '
+                         '"import json, os; print(json.dumps(dict(os.environ)))"', "_", str(env_file), sys.executable],
+                        env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path / "home")},
+                        capture_output=True, text=True, timeout=60)
+    exported = json.loads(cp.stdout)
+    case = re.compile(r"[STUVWX][0-9]")
+    expected = {k: v for k, v in exported.items() if case.fullmatch(k) and not k.startswith("X")}
+    assert set(expected) >= {"S2", "V4", "U6", "U9", "V1"}, "precondition: bash exported the cases"
+    reading = profiles._shell_sourced_dotenv_values(env_file)
+    assert {k: v for k, v in reading.items() if not k.startswith("X")} == expected
+    assert not any(k.startswith("X") for k in reading), "a value the shell expanded is left out, not guessed"
+
+
 # 6 ── the private Agent attribute the startup install replaces ──
 
 
@@ -680,13 +710,13 @@ def test_install_keeps_the_operator_env_when_the_root_env_file_cannot_be_read(mo
     assert any(".env" in record.getMessage() for record in caplog.records if record.levelno == logging.DEBUG)
 
 
-def _install_with_root_env(monkeypatch, tmp_path, root_env_text, *, launch_home):
+def _install_with_root_env(monkeypatch, tmp_path, root_env_text, *, launch_home, startup=None):
     """Startup install for a launcher that sourced the root ``.env`` (HERMES_HOME unset)."""
     from types import MappingProxyType
 
     import api.paths as paths
 
-    startup = {"OPENROUTER_API_KEY": "DUMMY_ROOT_KEY", "OPERATOR_ONLY_TOKEN": "DUMMY_OPERATOR_TOKEN"}
+    startup = startup or {"OPENROUTER_API_KEY": "DUMMY_ROOT_KEY", "OPERATOR_ONLY_TOKEN": "DUMMY_OPERATOR_TOKEN"}
     (tmp_path / ".env").write_text(root_env_text, encoding="utf-8")
     module = _fake_launch_policy(monkeypatch, _launch_env=lambda: {"LIVE": "live"})
     monkeypatch.setattr(paths, "STARTUP_ENV", MappingProxyType(startup))
@@ -713,6 +743,43 @@ def test_install_gives_a_named_launch_profile_the_current_root_env_values(monkey
 def test_install_leaves_the_root_env_to_a_root_launch_profiles_own_read(monkeypatch, tmp_path):
     module = _install_with_root_env(monkeypatch, tmp_path, "OPENROUTER_API_KEY=DUMMY_ROOT_KEY\n", launch_home=tmp_path)
     assert module._launch_env() == {"OPERATOR_ONLY_TOKEN": "DUMMY_OPERATOR_TOKEN"}
+
+
+# The Agent's .env reader decodes a double-quoted \t / \n since v0.23.6 (python-dotenv) and kept it literal before.
+# The launcher's export is recognised either way, and re-read the way the launcher read it.
+AGENT_READINGS = pytest.mark.parametrize("agent_reading", ["decoded", "literal"],
+                                         ids=["agent-v0.23.6", "agent-v0.23.5"])
+
+
+def _agent_reader_stand_in(monkeypatch, agent_reading):
+    def read(path):
+        values = profiles._shell_sourced_dotenv_values(path)  # literal escapes, comment dropped (<= v0.23.5)
+        if agent_reading == "decoded":  # python-dotenv (v0.23.6)
+            values = {k: v.replace("\\t", "\t").replace("\\n", "\n") for k, v in values.items()}
+        return values
+
+    monkeypatch.setattr(profiles, "_agent_env_file_reader", lambda: read)
+
+
+@AGENT_READINGS
+def test_install_leaves_out_a_shell_sourced_root_value_whichever_way_the_agent_reads_it(monkeypatch, tmp_path,
+                                                                                       agent_reading):
+    _agent_reader_stand_in(monkeypatch, agent_reading)
+    startup = {"OPENROUTER_API_KEY": "DUMMY_ROOT\\tKEY", "OPERATOR_ONLY_TOKEN": "DUMMY_OPERATOR_TOKEN"}
+    module = _install_with_root_env(monkeypatch, tmp_path, 'OPENROUTER_API_KEY="DUMMY_ROOT\\tKEY" # provider key\n',
+                                    launch_home=tmp_path, startup=startup)
+    assert module._launch_env() == {"OPERATOR_ONLY_TOKEN": "DUMMY_OPERATOR_TOKEN"}, \
+        "a value the shell sourced from the root .env is frozen as operator configuration"
+
+
+@AGENT_READINGS
+def test_install_rereads_a_trailing_escaped_newline_as_the_launcher_exported_it(monkeypatch, tmp_path, agent_reading):
+    _agent_reader_stand_in(monkeypatch, agent_reading)
+    module = _install_with_root_env(monkeypatch, tmp_path, 'OPENROUTER_API_KEY="DUMMY_ROOT_KEY\\n"\n',
+                                    launch_home=tmp_path / "profiles" / "alpha")
+    assert module._launch_env()["OPENROUTER_API_KEY"] == "DUMMY_ROOT_KEY", "ctl.sh exported it without the newline"
+    (tmp_path / ".env").write_text("ROOT_ADDED_KEY=DUMMY_ROOT_KEY\n", encoding="utf-8")
+    assert "OPENROUTER_API_KEY" not in module._launch_env(), "a key removed from the root .env stays in the launch env"
 
 
 @pytest.mark.parametrize("agent_reader", ["no_load_env_file", "no_secret_scope_module"])
