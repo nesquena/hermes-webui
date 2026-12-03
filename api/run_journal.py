@@ -830,10 +830,57 @@ _AFTER_SEQ_INDEX_MALFORMED_ENTRY_OVERHEAD = 200
 _AFTER_SEQ_INDEX_MAX_MALFORMED_BYTES = 1024 * 1024
 _after_seq_index: "OrderedDict[str, dict]" = OrderedDict()
 _after_seq_index_lock = threading.Lock()
-# Per-path delete generation. ``delete_run_journal`` increments this for every
+class _AfterSeqFence:
+    """Delete-generation fence for one indexed path, with a reader lifetime.
+
+    ``generation`` is bumped by every confirmed ``delete_run_journal`` covering
+    the path; ``readers`` counts the in-flight indexed reads that captured it.
+
+    A fence may only be retired once NO reader can still publish through it
+    (``readers == 0``) and no cached entry still needs it (the key is absent
+    from ``_after_seq_index``). Popping a live fence — during a delete, during
+    an LRU eviction, or from a reader's own exit path — would let an older
+    reader compare equal again and republish its stale entry, so every retire
+    site goes through ``_retire_after_seq_fence_if_idle``.
+    """
+
+    __slots__ = ("generation", "readers")
+
+    def __init__(self) -> None:
+        self.generation = 0
+        self.readers = 0
+
+
+# Per-path delete fences. ``delete_run_journal`` bumps the generation for every
 # removed path; an in-flight indexed read that started before the delete must
-# not store its (now stale) entry afterwards.
-_after_seq_delete_gen: dict[str, int] = {}
+# not store its (now stale) entry afterwards. Records are retired when no
+# reader can publish through them, so repeated read/delete lifecycles and
+# paths evicted by the LRU do not accumulate process state.
+_after_seq_delete_gen: "dict[str, _AfterSeqFence]" = {}
+
+
+def _retire_after_seq_fence_if_idle(key: str) -> None:
+    """Drop ``key``'s fence once no reader and no cached entry needs it.
+
+    Caller MUST hold ``_after_seq_index_lock``.
+    """
+    fence = _after_seq_delete_gen.get(key)
+    if fence is None:
+        return
+    if fence.readers <= 0 and key not in _after_seq_index:
+        del _after_seq_delete_gen[key]
+
+
+def _release_after_seq_fence(key: str) -> None:
+    """End one indexed read's claim on ``key``'s fence.
+
+    Caller MUST hold ``_after_seq_index_lock``.
+    """
+    fence = _after_seq_delete_gen.get(key)
+    if fence is None:
+        return
+    fence.readers -= 1
+    _retire_after_seq_fence_if_idle(key)
 
 
 def _read_jsonl_after_seq_indexed(path: Path, after_seq) -> tuple[list[dict], list[dict]] | None:
@@ -844,6 +891,11 @@ def _read_jsonl_after_seq_indexed(path: Path, after_seq) -> tuple[list[dict], li
     the caller filters anyway. Returns None whenever equivalence cannot be
     guaranteed (archive/gz, CR bytes, identity change, shrink, bad seq);
     the caller then takes the full-parse path.
+
+    Holds this path's delete fence for the whole read: the claim is taken
+    before the file is opened and released in ``finally``, so an in-flight
+    reader keeps its fence alive (a delete may bump it but must never retire
+    it) on every exit and exception path.
     """
     if path.suffix == ".gz":
         return None
@@ -851,17 +903,34 @@ def _read_jsonl_after_seq_indexed(path: Path, after_seq) -> tuple[list[dict], li
     if archived is not None and os.path.lexists(archived):
         return None
     key = str(path)
+    # Claim the fence BEFORE opening: any delete that lands from here until the
+    # store-time check must be observable through this same fence object, and
+    # the claim keeps the fence from being retired underneath us.
+    with _after_seq_index_lock:
+        fence = _after_seq_delete_gen.get(key)
+        if fence is None:
+            fence = _AfterSeqFence()
+            _after_seq_delete_gen[key] = fence
+        fence.readers += 1
+        delete_gen_at_start = fence.generation
+    try:
+        return _indexed_tail_read(path, key, after_seq, fence, delete_gen_at_start)
+    finally:
+        with _after_seq_index_lock:
+            _release_after_seq_fence(key)
+
+
+def _indexed_tail_read(
+    path: Path, key: str, after_seq, fence: "_AfterSeqFence", delete_gen_at_start: int,
+) -> tuple[list[dict], list[dict]] | None:
+    """Body of :func:`_read_jsonl_after_seq_indexed` under an already-claimed fence."""
+    archived = _archive_path_for(path)
     try:
         threshold = int(after_seq)
         with open(path, "rb") as fh:
             st = os.fstat(fh.fileno())
             with _after_seq_index_lock:
                 idx = _after_seq_index.pop(key, None)
-                # Capture the delete generation BEFORE parsing. If a delete
-                # bumps it while we parse, we must not store our stale entry.
-                # Register the key so a delete can find and bump it even when
-                # the entry was popped (in-flight) and not yet in delete_gen.
-                delete_gen_at_start = _after_seq_delete_gen.setdefault(key, 0)
             if idx is not None and (
                 idx["id"] != (st.st_dev, st.st_ino)
                 or st.st_size < idx["size"]
@@ -985,15 +1054,21 @@ def _read_jsonl_after_seq_indexed(path: Path, after_seq) -> tuple[list[dict], li
     with _after_seq_index_lock:
         # If a delete ran while we were parsing, our entry is stale: the file
         # may have been removed and re-created at the same path on a reused
-        # inode. Drop it rather than publish a stale entry.
-        if _after_seq_delete_gen.get(key, 0) != delete_gen_at_start:
+        # inode. Drop it rather than publish a stale entry. Compare through the
+        # SAME fence object we claimed — a delete bumps this fence in place, so
+        # an older reader can never compare equal again.
+        if _after_seq_delete_gen.get(key) is not fence or fence.generation != delete_gen_at_start:
             return events, malformed
         if idx["malformed_bytes"] > _AFTER_SEQ_INDEX_MAX_MALFORMED_BYTES:
             _after_seq_index.pop(key, None)
         else:
             _after_seq_index[key] = idx
             while len(_after_seq_index) > _AFTER_SEQ_INDEX_MAX_PATHS:
-                _after_seq_index.popitem(last=False)
+                evicted_key, _ = _after_seq_index.popitem(last=False)
+                # An LRU-evicted path may retire its fence only when no reader
+                # still publishes through it; the outer ``finally`` releases
+                # this reader's own claim and retires then.
+                _retire_after_seq_fence_if_idle(evicted_key)
     return events, malformed
 
 
@@ -2433,15 +2508,26 @@ def delete_run_journal(session_id: str, *, session_dir: Path | None = None) -> b
                 if str(Path(entry).parent) == dir_key
             ]:
                 del _after_seq_index[cache_key]
-            # Bump the generation for every key that could belong to this
-            # session, including keys currently in-flight (popped by a reader
-            # but not yet stored back). An in-flight reader checks its captured
-            # generation against this dict before storing its entry.
+            # Bump the fence for every key that could belong to this session,
+            # including keys currently in-flight (popped by a reader but not yet
+            # stored back). An in-flight reader checks its captured generation
+            # against this same fence object before storing its entry. Bump in
+            # place — never pop an ACTIVE fence: popping a live token lets an
+            # older reader compare equal again and republish its stale entry.
             for gen_key in [
                 k for k in _after_seq_delete_gen
                 if str(Path(k).parent) == dir_key
             ]:
-                _after_seq_delete_gen[gen_key] += 1
+                _after_seq_delete_gen[gen_key].generation += 1
+            # Only fences no reader can publish through may be retired now.
+            # The index entries for this session are already gone, so an idle
+            # fence here has no further use and would otherwise accumulate for
+            # the process lifetime across repeated read/delete lifecycles.
+            for gen_key in [
+                k for k in _after_seq_delete_gen
+                if str(Path(k).parent) == dir_key
+            ]:
+                _retire_after_seq_fence_if_idle(gen_key)
     return removed
 
 

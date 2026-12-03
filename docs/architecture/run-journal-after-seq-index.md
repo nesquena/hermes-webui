@@ -63,3 +63,25 @@ fallback read supplies the response from current journal bytes; a later request
 may build a fresh index. `ctime_ns` is only a cheap same-size invalidation check,
 not the sole generation authority—the segment digest covers larger regrowth and
 coarse timestamp cases as well.
+
+## Delete fences and their lifetime
+
+A read that starts before `delete_run_journal` must not publish its entry
+afterwards: the path may have been removed and re-created on a reused inode, so
+a stale entry would answer for a different journal. Each indexed path therefore
+carries a fence holding a delete generation plus a count of the in-flight reads
+that claimed it.
+
+An indexed read claims its fence before opening the file and releases it in a
+`finally`, so every exit and exception path releases the claim. A confirmed
+deletion bumps the generation **in place** — it never pops a fence a reader still
+holds, because an older reader whose token was popped would compare equal again
+and republish its stale entry.
+
+A fence is retired only once no reader can publish through it (no claims) and no
+cached entry still needs it. Three sites retire: the reader's own release, an LRU
+eviction of that path, and a confirmed deletion of the session directory. A
+fence whose reader is still in flight survives both eviction and deletion, so
+overlapping readers stay protected while repeated read/delete lifecycles and
+paths beyond the LRU capacity do not accumulate records for the process
+lifetime.
