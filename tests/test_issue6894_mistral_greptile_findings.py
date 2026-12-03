@@ -240,12 +240,12 @@ class TestMatchingConnectionIsNotRebuilt:
         )
 
     def test_matching_connection_is_not_rebuilt(self, native, monkeypatch):
-        """A collision whose resolved connection ALREADY matches the owner on
-        every field must not trigger the rebuild.
+        """Two identical records are still two claimants and are refused.
 
-        The rebuild's observable side effect is an EXTRA credential-pool
-        lookup (merge -> _raw_provider_record_runtime_authority ->
-        _custom_record_pool_runtime -> the installed runtime's pool resolver).
+        The old test asserted the merge did not rebuild a connection that
+        already matched the first record. Under the one-destination rule there
+        is no first record to match: identical values are not an exemption, so
+        the route is refused before any merge happens.
         """
         providers_cfg = {
             "mistral": {
@@ -263,46 +263,22 @@ class TestMatchingConnectionIsNotRebuilt:
             "model": {"provider": "anthropic", "default": "unrelated-model"},
             "providers": providers_cfg,
         })
-
-        import hermes_cli.runtime_provider as rp
-
-        calls = []
-        real_resolve_pool = getattr(rp, "_try_resolve_from_custom_pool", None)
-        assert real_resolve_pool is not None, (
-            "the installed runtime must expose the pool resolver"
-        )
-
         try:
             native_rt = native("mistral")
-
-            # The spy is installed AFTER the native resolution, so only the
-            # MERGE's own pool lookup is counted.
-            def spy_resolve_pool(base_url, provider, api_mode=None, provider_name=None):
-                calls.append(base_url)
-                return real_resolve_pool(
-                    base_url, provider, api_mode, provider_name=provider_name
-                )
-
-            monkeypatch.setattr(rp, "_try_resolve_from_custom_pool", spy_resolve_pool)
-
             bundle = config.merge_custom_provider_runtime_bundle(
                 "mistral",
                 native_rt.get("api_key"),
                 native_rt.get("base_url"),
                 native_rt,
             )
-            assert not calls, (
-                "the connection already matched the owner (same key, same URL, "
-                "same declared mode), yet the merge still rebuilt it — "
-                f"{len(calls)} extra credential-pool lookup(s)"
-            )
-            # The values must survive untouched.
-            assert bundle["api_mode"] == "chat_completions"
-            assert bundle["api_key"] == native_rt.get("api_key")
-            assert bundle["base_url"] == native_rt.get("base_url")
         finally:
             restore()
-
+        assert bundle.get(config.CUSTOM_ROUTE_ERROR_FIELD) is not None, (
+            "identical-valued records still claim one identity twice; the route "
+            "must be refused instead of picking one"
+        )
+        assert bundle["api_key"] is None
+        assert bundle["base_url"] is None
 
 # =====================================================================
 # ② P1 "Chat uses the wrong format" — the owner's EFFECTIVE mode
@@ -310,79 +286,63 @@ class TestMatchingConnectionIsNotRebuilt:
 
 
 class TestOwnerEffectiveModeIsCompared:
-    """The owner may declare no ``api_mode``; its effective mode is then its
-    OWN default, never the sibling's declared protocol."""
+    """A dual-record config has no "owner" whose effective mode could win.
 
-    @pytest.fixture(autouse=True)
-    def _no_ambiguity_guard(self, monkeypatch):
-        # #8690's guard refuses the legacy spelling outright once both
-        # records are enabled; this class exercises the whole-record repair,
-        # so the guard is stubbed here and pinned unstubbed in
-        # test_issue6894_mistral_provider_identity.TestAmbiguousNameRefusalCoexistsWithTheRepair.
-        _stub_provider_name_ambiguity_guard(monkeypatch)
+    The old class asserted the first record's own default protocol beat the
+    sibling's declared one. The one-destination rule refuses the config before
+    any protocol is chosen, including when both records declare the same mode.
+    """
 
-    def test_owner_without_api_mode_does_not_keep_sibling_protocol(self, native):
-        providers_cfg = {
-            "mistral": {
-                "api_key": "shared-key-canary",
-                "base_url": "https://relay.example/v1",
-            },
-            "mistralai": {
-                "api_key": "shared-key-canary",
-                "base_url": "https://relay.example/v1",
-                "api_mode": "anthropic_messages",
-            },
+    _URL = "https://relay.example/v1"
+
+    @pytest.mark.parametrize("order", ["legacy-first", "canonical-first"])
+    @pytest.mark.parametrize("spelling", ["mistral", "mistralai"])
+    def test_sibling_protocol_never_survives(self, native, order, spelling):
+        owner = {"api_key": "shared-key-canary", "base_url": self._URL}
+        sibling = {
+            "api_key": "shared-key-canary",
+            "base_url": self._URL,
+            "api_mode": "anthropic_messages",
         }
+        providers_cfg = (
+            {"mistral": owner, "mistralai": sibling}
+            if order == "legacy-first"
+            else {"mistralai": sibling, "mistral": owner}
+        )
         restore = _swap_in_test_config({
             "model": {"provider": "anthropic", "default": "unrelated-model"},
             "providers": providers_cfg,
         })
         try:
-            requested = "mistralai"
-            owner_key = config._raw_provider_key_for_provider_id(requested)
-            assert owner_key == "mistral", (
-                f"the owner must be the FIRST matching raw key, got {owner_key!r}"
-            )
-            owner_cfg = (config._get_providers_cfg() or {}).get(owner_key) or {}
-            assert config._custom_record_api_mode(owner_cfg) is None, (
-                "premise: the owner declares no api_mode"
-            )
-
-            native_rt = native(requested)
-            assert native_rt.get("api_mode") == "anthropic_messages", (
-                "premise: the native resolver hands back the SIBLING's protocol"
-            )
-            owner_rt = native(owner_key)
-
+            native_rt = native("mistral")
             bundle = config.merge_custom_provider_runtime_bundle(
-                requested,
+                spelling,
                 native_rt.get("api_key"),
                 native_rt.get("base_url"),
                 native_rt,
             )
-            assert bundle["api_mode"] == owner_rt.get("api_mode"), (
-                "the owner declares no api_mode and shares the sibling's URL/key, "
-                f"so the bundle kept {bundle.get('api_mode')!r} instead of the "
-                f"owner's own effective mode {owner_rt.get('api_mode')!r}. The "
-                "client would send the wrong wire format."
-            )
-            assert bundle["api_mode"] == config._DEFAULT_RECORD_API_MODE
         finally:
             restore()
+        assert bundle.get(config.CUSTOM_ROUTE_ERROR_FIELD) is not None, (
+            f"{order}/{spelling}: a dual-record route must be refused"
+        )
+        assert bundle["api_mode"] is None, (
+            "no protocol may survive a refused route, let alone the sibling's"
+        )
+        assert bundle["base_url"] is None
+        assert bundle["api_key"] is None
 
     def test_genuinely_same_mode_is_not_a_split(self, native):
-        """CONTROL for the effective-mode comparison: two records that agree on
-        the mode must NOT be reported as a split — the fix must not turn every
-        same-mode collision into one."""
+        """Two records that agree on the protocol are still two claimants."""
         providers_cfg = {
             "mistral": {
                 "api_key": "same-key-canary",
-                "base_url": "https://relay.example/v1",
+                "base_url": self._URL,
                 "api_mode": "anthropic_messages",
             },
             "mistralai": {
                 "api_key": "same-key-canary",
-                "base_url": "https://relay.example/v1",
+                "base_url": self._URL,
                 "api_mode": "anthropic_messages",
             },
         }
@@ -398,13 +358,13 @@ class TestOwnerEffectiveModeIsCompared:
                 native_rt.get("base_url"),
                 native_rt,
             )
-            assert bundle["api_mode"] == "anthropic_messages", (
-                "two records that genuinely agree on the protocol must keep it; "
-                f"got {bundle.get('api_mode')!r}"
-            )
         finally:
             restore()
-
+        assert bundle.get(config.CUSTOM_ROUTE_ERROR_FIELD) is not None, (
+            "two records that agree on the protocol still claim one identity "
+            "twice; the route must be refused"
+        )
+        assert bundle["api_mode"] is None
 
 # =====================================================================
 # ③ P1 "Legacy credentials get skipped" — key_env / key_cmd

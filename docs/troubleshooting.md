@@ -711,6 +711,55 @@ python3 -c "import agent.memory_manager as m; print('claim_instance:', callable(
 
 ---
 
+## "Two providers claim 'mistral'" — a chat or onboarding refuses to start
+
+**Symptom.** Sending a chat, opening the model picker's Mistral group, or finishing onboarding shows an error like:
+
+> Providers 'mistralai', 'mistral' all claim the 'mistral' provider identity. Two or more enabled records cannot share one canonical provider, so routing, the model picker and onboarding cannot choose one of them. Remove the duplicate record, set 'enabled: false' on it, or give a separate custom endpoint its own distinct provider key and name.
+
+**Why.** `mistral`, `mistralai` and `mistral-ai` are three spellings of one provider identity. WebUI now gives that identity exactly one destination: when exactly one enabled `providers:` record canonicalises to `mistral`, every spelling resolves to it. When two or more **enabled** records claim it — in either config order, even if their values are identical — there is no unambiguous destination, so every spelling is refused rather than silently picking the first record. A disabled duplicate (`enabled: false`) claims nothing and does not trigger this.
+
+**Diagnostic command.** List the records that claim the identity (run with the WebUI's interpreter):
+
+```bash
+python3 -c "
+from api.config import _enabled_raw_keys_for_provider_identity, _get_providers_cfg
+print(_enabled_raw_keys_for_provider_identity(_get_providers_cfg(), 'mistral'))
+"
+```
+
+Two or more keys in that list is the cause.
+
+**Fix.** Edit `config.yaml` and keep one record:
+
+```yaml
+providers:
+  mistral:
+    api_key: ...
+    base_url: https://api.mistral.ai/v1
+  # mistralai:            # remove this duplicate, or:
+  #   enabled: false      # keep it but switch it off
+  #   api_key: ...
+```
+
+If the second entry is a genuinely separate custom endpoint (a relay), do not spell it as a Mistral alias. Give it its own provider key and `name` so it is a distinct identity:
+
+```yaml
+providers:
+  mistral:
+    api_key: ...
+  my-mistral-relay:
+    name: my-mistral-relay
+    base_url: https://relay.example/v1
+    api_key: ...
+```
+
+A keyless Mistral relay stays keyless: the vendor `MISTRAL_API_KEY` is not used for a record that declares no credential of its own.
+
+**When to file a bug.** File a WebUI bug if the diagnostic list has one key (or none) and the refusal still appears, or if a single enabled record beside an `enabled: false` duplicate is reported as ambiguous.
+
+---
+
 ## Other troubleshooting
 
 This document grows over time. If a recurring failure mode isn't covered here yet, add it via PR. The format for each entry: **Symptom → Why → Diagnostic commands → Fix → When to file a bug**.

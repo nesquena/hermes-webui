@@ -1601,6 +1601,12 @@ _PROVIDER_ALIASES = {
     "local": "custom",
 }
 
+# #8664: the canonical identity the Mistral family folds onto. The alias table
+# above accepts ``mistralai`` / ``mistral-ai`` as read-only spellings; this is
+# the single slug every surface routes, catalogs and onboards under.
+_MISTRAL_CANONICAL_IDENTITY = "mistral"
+
+
 
 def _get_anthropic_fallback_env_vars() -> tuple[str, ...]:
     """Read Anthropic auth env vars from the shared agent registry when available."""
@@ -2209,26 +2215,69 @@ def _canonicalise_provider_id(name: object) -> str:
     return raw
 
 
+def _is_mistral_provider_identity(provider_id: object) -> bool:
+    """True when *provider_id* is one of the accepted Mistral spellings.
+
+    ``mistral`` is the only provider identity where the raw ``providers:`` key
+    an earlier WebUI build wrote (``mistralai`` / ``mistral-ai``) differs from
+    the canonical slug. Every canonical-form lookup added for #8664 is scoped to
+    this family so all other providers keep master's exact-key behaviour — no
+    new lookup path, and no new refusal, can change their routing or credentials.
+    """
+    return _canonicalise_provider_id(provider_id) == _MISTRAL_CANONICAL_IDENTITY
+
+
+def _enabled_raw_keys_for_provider_identity(providers_cfg: object, canonical: str) -> list[str]:
+    """Raw ``providers:`` keys that are ENABLED and canonicalise to *canonical*.
+
+    The ONE rule routing, onboarding, the picker/catalogs and the #8690
+    ambiguity guard share: an identity is claimed by every enabled record whose
+    key canonicalises to it, in config order. ``enabled: false`` records claim
+    nothing, so a disabled duplicate never competes with the live record.
+    """
+    if not isinstance(providers_cfg, dict) or not canonical:
+        return []
+    keys: list[str] = []
+    for raw_key, record in providers_cfg.items():
+        if _canonicalise_provider_id(raw_key) != canonical:
+            continue
+        if not _raw_provider_record_enabled(record):
+            continue
+        keys.append(str(raw_key))
+    return keys
+
+
+def _ambiguous_provider_identity_message(canonical: str, keys: list[str]) -> str:
+    """Actionable text for one identity claimed by two+ enabled records."""
+    listed = ", ".join(f"'{key}'" for key in keys)
+    return (
+        f"Providers {listed} all claim the '{canonical}' provider identity. "
+        "Two or more enabled records cannot share one canonical provider, so "
+        "routing, the model picker and onboarding cannot choose one of them. "
+        "Remove the duplicate record, set 'enabled: false' on it, or give a "
+        "separate custom endpoint its own distinct provider key and name."
+    )
+
+
 def _raw_provider_key_for_provider_id(provider_id: object) -> str:
     """Return the ``providers:`` config key that owns *provider_id*'s record.
 
-    Every WebUI surface speaks CANONICAL provider slugs (#6894 folded
-    Mistral onto ``mistral``), while ``config.yaml`` may still carry the raw
-    key an earlier build wrote — ``providers.mistralai`` for the canonical
-    ``mistral``. Resolve the requested id to the record the picker/catalog
-    already selected: the FIRST raw key, in config order, whose canonical
-    form matches. That is the same ``setdefault`` rule the two catalog
-    builders use for their ``canonical_to_raw_provider_key`` map, and
-    mirroring it is what keeps every stage on ONE record — the group's
-    models, its endpoint and its credential provenance all come from the
-    same ``providers:`` entry whether the caller spells the id canonically
-    (``mistral``) or legacy (``mistralai``).
+    Scoped to the Mistral family (#8664). ``mistral`` is the canonical slug,
+    while ``config.yaml`` may still carry the raw key an earlier build wrote
+    (``providers.mistralai``). Resolve the requested id to the ONE enabled
+    record whose canonical form matches, so the group's models, endpoint and
+    credential provenance all come from the same ``providers:`` entry whether
+    the caller spells the id ``mistral``, ``mistralai`` or ``mistral-ai``.
 
-    Deterministic under collision: when both ``providers.mistral`` and
-    ``providers.mistralai`` exist, config order alone decides (first entry
-    wins), and the answer does NOT depend on which spelling was requested —
-    so a canonical picker hint and a legacy session hint can never resolve
-    to different records.
+    A single enabled record always wins, regardless of spelling. When two or
+    more enabled records claim the identity, EVERY spelling is refused:
+    :class:`AmbiguousCustomProviderError` names the conflicting records and how
+    to repair them. There is deliberately no order-based winner and no
+    identical-value exemption — one canonical identity has one destination, and
+    neither spelling nor config order may change it.
+
+    Every other provider returns the requested id unchanged (master's exact-key
+    behaviour), so this canonical-form lookup cannot affect them.
 
     Returns the requested id unchanged when no ``providers:`` record matches
     (the caller then treats the provider as unconfigured, exactly as before).
@@ -2237,19 +2286,15 @@ def _raw_provider_key_for_provider_id(provider_id: object) -> str:
     if not requested:
         return requested
     canonical = _canonicalise_provider_id(requested)
-    if not canonical:
+    if not canonical or canonical != _MISTRAL_CANONICAL_IDENTITY:
         return requested
-    for raw_key, raw_record in _get_providers_cfg().items():
-        if _canonicalise_provider_id(raw_key) != canonical:
-            continue
-        # A disabled record must not own the route: ``enabled: false`` makes
-        # the entry invisible to the Agent's resolver, so a legacy alias that
-        # was switched off must not shadow a live canonical record that comes
-        # later in config order (#8664 review, 2026-11-23).
-        if not _raw_provider_record_enabled(raw_record):
-            continue
-        return raw_key
-    return requested
+    keys = _enabled_raw_keys_for_provider_identity(_get_providers_cfg(), canonical)
+    if len(keys) > 1:
+        raise AmbiguousCustomProviderError(
+            _ambiguous_provider_identity_message(canonical, keys)
+        )
+    return keys[0] if keys else requested
+
 
 
 def _normalize_base_url_for_match(value: object) -> str:
@@ -3406,7 +3451,15 @@ def _get_provider_base_url(provider_id):
 
     Returns the URL stripped of trailing ``/`` if configured, otherwise None.
     """
-    prov_cfg = _get_provider_cfg(_raw_provider_key_for_provider_id(provider_id))
+    try:
+        owner_key = _raw_provider_key_for_provider_id(provider_id)
+    except AmbiguousCustomProviderError:
+        # Two enabled records claim this identity: there is no single record
+        # whose endpoint this read-only lookup may return. Routing refuses the
+        # request upstream with the conflict message, so report "no configured
+        # endpoint" here instead of silently picking one of the records.
+        return None
+    prov_cfg = _get_provider_cfg(owner_key)
     explicit = (prov_cfg.get("base_url") or "").strip().rstrip("/")
     if explicit:
         return explicit
@@ -3414,11 +3467,16 @@ def _get_provider_base_url(provider_id):
     if isinstance(model_cfg, dict):
         model_provider = str(model_cfg.get("provider") or "").strip().lower()
         requested = str(provider_id or "").strip().lower()
-        if (
-            requested
-            and model_provider
-            and _canonicalise_provider_id(model_provider) == _canonicalise_provider_id(requested)
-        ):
+        # The canonical comparison is part of the Mistral-only lookup: every
+        # other provider keeps master's exact-string match.
+        if _is_mistral_provider_identity(provider_id):
+            same_provider = bool(
+                _canonicalise_provider_id(model_provider)
+                == _canonicalise_provider_id(requested)
+            )
+        else:
+            same_provider = model_provider == requested
+        if requested and model_provider and same_provider:
             model_base = (model_cfg.get("base_url") or "").strip().rstrip("/")
             if model_base:
                 return model_base
@@ -4585,6 +4643,35 @@ def _with_managed_scope(view: object) -> object:
         return view
 
 
+def _mistral_identity_ambiguity_verdict(route: str, config: object = None) -> dict | None:
+    """Refuse EVERY Mistral spelling when two+ enabled records claim the identity.
+
+    The generic name check below is spelling-asymmetric for aliases: it only
+    sees the alias the request itself spells, so bare ``mistral`` was allowed
+    while ``mistralai`` was refused, and ``mistral-ai`` was allowed again. One
+    canonical identity needs one unambiguous destination, so the Mistral family
+    is decided by canonical identity and enabled state instead — identical for
+    all three spellings, both config orders, and identical-valued records.
+    """
+    for source in _provider_identity_sources(config):
+        if not isinstance(source, dict):
+            continue
+        keys = _enabled_raw_keys_for_provider_identity(
+            source.get("providers"), _MISTRAL_CANONICAL_IDENTITY
+        )
+        if len(keys) < 2:
+            continue
+        return {
+            "reason": PROVIDER_NAME_AMBIGUOUS,
+            "provider": route,
+            "message": _ambiguous_provider_identity_message(
+                _MISTRAL_CANONICAL_IDENTITY, keys
+            ),
+            "hint": "Edit the provider under Settings -> Providers or in config.yaml.",
+        }
+    return None
+
+
 def provider_name_ambiguity_verdict(provider: object, config: object = None) -> dict | None:
     """Terminal verdict when one built-in provider name has two claimants (#8690).
 
@@ -4621,6 +4708,13 @@ def provider_name_ambiguity_verdict(provider: object, config: object = None) -> 
         or _is_native_custom_provider_key(builtin)
     ):
         return None
+    if builtin == _MISTRAL_CANONICAL_IDENTITY:
+        # Same canonical-identity + enabled-record rule the route selection,
+        # the picker/catalogs and onboarding use. Checked before the generic
+        # name scan so all three spellings get the identical verdict.
+        verdict = _mistral_identity_ambiguity_verdict(route, config)
+        if verdict is not None:
+            return verdict
     names = {route, route.replace("_", "-"), f"custom:{builtin}" if explicit else builtin}
     for source in _provider_identity_sources(config):
         if isinstance(source, dict):
@@ -5249,11 +5343,36 @@ def _raw_provider_record_runtime_authority(
     if pool_runtime:
         api_key = pool_runtime.get("api_key") or None
     if not api_key:
+        # #8664: the vendor ``MISTRAL_API_KEY`` is NOT a credential for a
+        # relay record — only the custom-provider convention
+        # ``CUSTOM_MISTRAL_API_KEY`` is. Passing no provider hint keeps
+        # ``_resolve_custom_record_key`` from reading the vendor variable
+        # through its legacy ``<SLUG>_API_KEY`` fallback.
         api_key = _resolve_custom_record_key(
-            record.get("api_key"), record.get("key_env"), provider_key
+            record.get("api_key"),
+            record.get("key_env"),
+            None if _is_mistral_provider_identity(provider_key) else provider_key,
+        )
+    if not api_key and _is_mistral_provider_identity(provider_key):
+        api_key = (
+            _thread_local_env_value(_api_key_env_name(provider_key)).strip()
+            or _thread_local_env_value(
+                _api_key_env_name(_MISTRAL_CANONICAL_IDENTITY)
+            ).strip()
+            or None
         )
     if not api_key:
-        api_key = _host_gated_env_key(base_url)
+        # #8664: a Mistral-family record that declares NO credential source is
+        # keyless by its own statement. An ambient MISTRAL_API_KEY belongs to
+        # the vendor endpoint, not to a relay this record names, so it must not
+        # be lent to the record. Every other provider keeps the host-gated env
+        # lookup unchanged.
+        _mistral_keyless = (
+            _is_mistral_provider_identity(provider_key)
+            and not _custom_record_declares_credential(record, base_url, pool_runtime)
+        )
+        if not _mistral_keyless:
+            api_key = _host_gated_env_key(base_url)
     if not pool_runtime:
         token_provider = _custom_record_key_cmd_provider(base_url, record, provider_key)
         if token_provider is not None:
@@ -6056,6 +6175,20 @@ def _custom_provider_runtime_bundle_with_provenance(
                         owner_declares_credential
                         and not str(resolved_api_key or "").strip()
                     )
+                    # #8664: a keyless Mistral relay must stay keyless even when
+                    # an ambient MISTRAL_API_KEY is present. That variable
+                    # belongs to the vendor endpoint, not to a relay the record
+                    # names, so handing it to a record that declares NO
+                    # credential would silently point the vendor key at a third
+                    # party. Scoped to the Mistral family: every other provider
+                    # keeps the resolver's ambient authority.
+                    if (
+                        not split
+                        and _is_mistral_provider_identity(lookup)
+                        and not owner_declares_credential
+                        and str(resolved_api_key or "").strip()
+                    ):
+                        split = True
                 if not split:
                     return bundle, None
                 # #8664 review P2-1 (nesquena-hermes 2026-11-03): resolve the
@@ -9323,6 +9456,12 @@ def _static_models_catalog_without_live_probes() -> dict:
                 # skips (#8664 review, 2026-11-23).
                 if not _raw_provider_record_enabled(provider_cfg):
                     continue
+                # #8664: two+ enabled records claiming one identity have no
+                # single raw key the picker may bind it to. Routing refuses
+                # every spelling and names the conflict, so the catalog must
+                # not silently bind the identity to one of them.
+                if len(_enabled_raw_keys_for_provider_identity(providers_cfg, canonical)) > 1:
+                    continue
                 is_known_provider = (
                     canonical in _PROVIDER_MODELS
                     or canonical in _PROVIDER_DISPLAY
@@ -9379,6 +9518,19 @@ def _static_models_catalog_without_live_probes() -> dict:
         for entry in _custom_provider_entries(cfg, for_catalog=True):
             provider_name = str(entry.get("name") or "").strip()
             provider_slug = _custom_provider_slug_from_name(provider_name) or "custom"
+            # #8664: a dual-record Mistral identity has no single record the
+            # picker may bind. Routing refuses every spelling, so the catalog
+            # must not surface either record's models under that slug.
+            if (
+                _is_mistral_provider_identity(provider_name)
+                and len(
+                    _enabled_raw_keys_for_provider_identity(
+                        cfg.get("providers") if isinstance(cfg, dict) else None,
+                        _MISTRAL_CANONICAL_IDENTITY,
+                    )
+                ) > 1
+            ):
+                continue
             if provider_slug != "custom":
                 named_custom_groups.setdefault(
                     provider_slug,
@@ -9465,8 +9617,22 @@ def _static_models_catalog_without_live_probes() -> dict:
             raw_key = canonical_to_raw_provider_key.get(pid, pid)
             provider_cfg = _get_provider_cfg(raw_key)
             raw_models = []
+            # #8664: a dual-record Mistral identity has no single record the
+            # picker may read models from. Routing refuses every spelling, so
+            # this group must not surface one record's models as if it were
+            # the identity's catalog.
+            _mistral_conflict = (
+                _is_mistral_provider_identity(pid)
+                and len(
+                    _enabled_raw_keys_for_provider_identity(
+                        cfg.get("providers") if isinstance(cfg, dict) else None,
+                        _MISTRAL_CANONICAL_IDENTITY,
+                    )
+                ) > 1
+            )
             if (
-                isinstance(provider_cfg, dict)
+                not _mistral_conflict
+                and isinstance(provider_cfg, dict)
                 and "models" in provider_cfg
                 and not _provider_models_are_discovered_catalog(provider_cfg)
             ):
@@ -12014,6 +12180,12 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                 # sorted first must not shadow a live canonical record
                 # (#8664 review, 2026-11-23).
                 if not _raw_provider_record_enabled(_provider_cfg):
+                    continue
+
+                # #8664: same rule as the static builder — two+ enabled
+                # records claiming one identity have no single raw key to bind,
+                # and routing refuses every spelling with the conflict message.
+                if len(_enabled_raw_keys_for_provider_identity(_cfg_providers, _canonical)) > 1:
                     continue
 
                 # See the gating comment on the block above. ``_PROVIDER_MODELS``

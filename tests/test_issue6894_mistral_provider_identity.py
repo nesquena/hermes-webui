@@ -661,65 +661,68 @@ _COLLISION_CFG_CANONICAL_FIRST = {
 }
 
 
-class TestCanonicalLegacyRecordCollision:
-    """Both records present, different endpoints — behaviour must be defined,
-    deterministic, and identical at every stage."""
+class TestCanonicalLegacyRecordRefusal:
+    """Both records enabled — EVERY spelling is refused (#8664 review, 2026-12-03).
 
-    def test_first_config_record_wins_for_both_spellings(self):
-        restore = _swap_in_test_config(_COLLISION_CFG_LEGACY_FIRST)
+    One canonical identity needs one unambiguous configured destination. A
+    dual-record config is therefore not resolved by config order, by the
+    requested spelling, or by identical values: routing, onboarding and the
+    ambiguity guard all refuse ``mistral`` / ``mistralai`` / ``mistral-ai`` with
+    the same actionable conflict message.
+    """
+
+    def test_every_spelling_is_refused_in_both_orders(self):
+        for label, cfg_extra in (
+            ("legacy-first", _COLLISION_CFG_LEGACY_FIRST),
+            ("canonical-first", _COLLISION_CFG_CANONICAL_FIRST),
+        ):
+            restore = _swap_in_test_config(cfg_extra)
+            try:
+                for spelling in ("mistral", "mistralai", "mistral-ai"):
+                    with pytest.raises(config.AmbiguousCustomProviderError) as excinfo:
+                        config._raw_provider_key_for_provider_id(spelling)
+                    message = excinfo.value.message
+                    assert "'mistral'" in message and "'mistralai'" in message, (
+                        f"{label}/{spelling}: the refusal must NAME both records; "
+                        f"got {message!r}"
+                    )
+                    assert "enabled: false" in message, (
+                        f"{label}/{spelling}: the refusal must say how to repair it"
+                    )
+            finally:
+                restore()
+
+    def test_identical_records_are_not_exempt(self):
+        identical = {
+            "model": {},
+            "providers": {
+                "mistral": {"api_key": "same-canary", "base_url": "https://same.example/v1"},
+                "mistralai": {"api_key": "same-canary", "base_url": "https://same.example/v1"},
+            },
+        }
+        restore = _swap_in_test_config(identical)
         try:
-            for spelling in ("mistral", "mistralai"):
-                assert config._raw_provider_key_for_provider_id(spelling) == "mistralai", (
-                    f"{spelling!r} must resolve to the first config record"
+            for spelling in ("mistral", "mistralai", "mistral-ai"):
+                with pytest.raises(config.AmbiguousCustomProviderError):
+                    config._raw_provider_key_for_provider_id(spelling)
+                verdict = config.provider_name_ambiguity_verdict(spelling)
+                assert (
+                    verdict is not None
+                    and verdict["reason"] == config.PROVIDER_NAME_AMBIGUOUS
+                ), (
+                    f"{spelling}: identical-valued records are still two enabled "
+                    f"claimants; got {verdict!r}"
                 )
-                assert config._get_provider_base_url(spelling) == (
-                    "https://legacy-relay.example/v1"
-                ), f"{spelling!r} resolved to a different record's endpoint"
         finally:
             restore()
 
-    def test_every_stage_selects_the_same_record(self, monkeypatch, tmp_path):
-        """Catalog record identity, endpoint lookup and routing all land on
-        the first config record — never a mix of the two.
-
-        The catalog MERGES both records' model lists (pre-existing behaviour
-        for two keys that canonicalise to one id), but the record IDENTITY —
-        the raw key the catalog's ``canonical_to_raw_provider_key`` map
-        selects — is the first config entry, and so is the endpoint below.
-        """
-        catalog = _static_catalog(monkeypatch, tmp_path, _COLLISION_CFG_LEGACY_FIRST)
-        groups = _mistral_groups(catalog)
-        assert len(groups) == 1
-        model_ids = [m["id"] for m in groups[0]["models"]]
-        assert model_ids[0] == "@mistral:mistral-small-latest", (
-            "the catalog's record identity must be the first config record "
-            f"(its model leads the group), got {model_ids}"
-        )
-        assert "@mistral:mistral-large-latest" in model_ids
-
+    def test_endpoint_lookup_reports_no_configured_endpoint(self):
+        """A read-only endpoint lookup must not pick one of the two records."""
         restore = _swap_in_test_config(_COLLISION_CFG_LEGACY_FIRST)
         try:
-            resolved = config.resolve_model_provider("@mistral:mistral-small-latest")
-        finally:
-            restore()
-        assert resolved == (
-            "mistral-small-latest",
-            "mistral",
-            "https://legacy-relay.example/v1",
-        ), (
-            "routing must use the SAME record the catalog selected, "
-            f"got {resolved!r}"
-        )
-
-    def test_config_order_decides_not_the_requested_spelling(self):
-        """Reversing config order flips the winner for BOTH spellings —
-        proof the rule is config-order-based and spelling-independent."""
-        restore = _swap_in_test_config(_COLLISION_CFG_CANONICAL_FIRST)
-        try:
-            for spelling in ("mistral", "mistralai"):
-                assert config._raw_provider_key_for_provider_id(spelling) == "mistral"
-                assert config._get_provider_base_url(spelling) == (
-                    "https://api.mistral.ai/v1"
+            for spelling in ("mistral", "mistralai", "mistral-ai"):
+                assert config._get_provider_base_url(spelling) is None, (
+                    f"{spelling}: a dual-record config has no unambiguous endpoint"
                 )
         finally:
             restore()
@@ -1061,15 +1064,11 @@ def _final_bundle_for(cfg_extra: dict, option: str):
 
 
 class TestFinalBundleRecordOwnership:
-    """P2-1: endpoint and credential must come from the SAME record."""
+    """P2-1 is enforced by refusal (#8664 review, 2026-12-03).
 
-    @pytest.fixture(autouse=True)
-    def _no_ambiguity_guard(self, monkeypatch):
-        # #8690's guard refuses the legacy spelling outright once both
-        # records are enabled; this class exercises the whole-record repair,
-        # so the guard is stubbed here and pinned in
-        # TestAmbiguousNameRefusalCoexistsWithTheRepair.
-        _stub_provider_name_ambiguity_guard(monkeypatch)
+    Two enabled records claiming the identity never reach a merge: the bundle
+    is terminal, so endpoint and credential cannot come from different records.
+    """
 
     def test_bundle_never_mixes_two_records(self):
         for label, cfg_extra in (
@@ -1079,31 +1078,25 @@ class TestFinalBundleRecordOwnership:
             for option in (
                 "@mistral:mistral-small-latest",
                 "@mistralai:mistral-small-latest",
+                "@mistral-ai:mistral-small-latest",
             ):
                 restore = _swap_in_test_config(cfg_extra)
                 try:
                     bundle = config.merge_custom_provider_runtime_bundle(
                         *_final_bundle_inputs(option)
                     )
-                    # The owner is resolved from the SAME config the bundle
-                    # read, so the two cannot disagree about ordering.
-                    owner = config._raw_provider_key_for_provider_id(
-                        bundle["provider"]
-                    )
-                    owner_record = cfg_extra["providers"].get(owner) or {}
                 finally:
                     restore()
-                assert bundle["api_key"] == owner_record.get("api_key"), (
-                    f"{label} {option}: the bundle's credential came from a "
-                    f"different record than the endpoint owner {owner!r} "
-                    f"(bundle key {bundle['api_key']!r}, owner key "
-                    f"{owner_record.get('api_key')!r})"
+                verdict = bundle.get(config.CUSTOM_ROUTE_ERROR_FIELD)
+                assert (
+                    verdict is not None
+                    and verdict.get("reason") == config.PROVIDER_NAME_AMBIGUOUS
+                ), f"{label} {option}: a dual-record bundle must be refused"
+                assert bundle["api_key"] is None, (
+                    f"{label} {option}: a refused bundle must not carry a key"
                 )
-                assert bundle["base_url"] == owner_record.get("base_url"), (
-                    f"{label} {option}: the bundle's endpoint came from a "
-                    f"different record than its owner {owner!r} "
-                    f"(bundle url {bundle['base_url']!r}, owner url "
-                    f"{owner_record.get('base_url')!r})"
+                assert bundle["base_url"] is None, (
+                    f"{label} {option}: a refused bundle must not carry an endpoint"
                 )
 
     def test_single_record_config_is_untouched(self):
@@ -1122,19 +1115,16 @@ class TestFinalBundleRecordOwnership:
         assert bundle["base_url"] == "https://legacy-relay.example/v1"
 
     def test_truly_keyless_owner_never_borrows_the_sibling_key(self):
-        """The FIRST (owning) record declares NO credential source at all.
-        #8664 review P2-1 (2026-11-03) called out that the earlier version of
-        "this test gave the OWNING record a key ("legacy-record-canary") and
-        "only left the sibling keyless — it never tested a keyless owner. This
-        "version makes the owner genuinely keyless and verifies the final",
-        "bundle carries the owner's OWN keyless authority, never the",
-        "sibling's inline key."""
+        """A keyless record beside a keyed sibling is refused, not merged.
+
+        The old repair attached the owner's keyless authority; the current rule
+        refuses the dual-record config outright, so the sibling's inline key can
+        never reach a bundle built for this identity.
+        """
         cfg_extra = {
             "model": {"provider": "anthropic", "default": "unrelated-model"},
             "providers": {
-                "mistralai": {
-                    "base_url": "https://legacy-relay.example/v1",
-                },
+                "mistralai": {"base_url": "https://legacy-relay.example/v1"},
                 "mistral": {
                     "api_key": "sibling-record-canary",
                     "base_url": "https://canonical-relay.example/v1",
@@ -1143,10 +1133,6 @@ class TestFinalBundleRecordOwnership:
         }
         restore = _swap_in_test_config(cfg_extra)
         try:
-            # Production shape: the native result for the non-owning spelling
-            # is the SIBLING's complete authority (its URL, its key, its
-            # protocol) — the very input the finding's protocol/pool cases are
-            # about. The owner is the FIRST config record and is keyless.
             bundle = config.merge_custom_provider_runtime_bundle(
                 "mistral",
                 "sibling-record-canary",
@@ -1159,47 +1145,29 @@ class TestFinalBundleRecordOwnership:
             )
         finally:
             restore()
-        assert bundle["base_url"] == "https://legacy-relay.example/v1", (
-            "the endpoint owner is the FIRST config record (the documented ",
-            "collision rule), which declares this URL"
+        assert bundle.get(config.CUSTOM_ROUTE_ERROR_FIELD) is not None, (
+            "a dual-record config must be refused, not merged"
         )
-        assert bundle["api_key"] != "sibling-record-canary", (
-            "a truly keyless owner must never borrow the sibling's inline key; ",
-            f"got {bundle['api_key']!r}"
+        assert bundle["api_key"] is None, (
+            "a refused route must never carry the sibling's inline key"
         )
-        assert bundle["api_key"] == "no-key-required", (
-            "the record declares NO credential source, so by its own statement ",
-            "it is keyless — the same answer the installed runtime gives for ",
-            f"this record; got {bundle['api_key']!r}"
+        assert bundle["base_url"] is None, (
+            "a refused route must never carry an endpoint"
         )
-
 
 class TestOwnerWithoutEndpointNeverBorrowsTheSiblingURL:
-    """#8664 review P1 "Key reaches another endpoint" (Greptile, 2026-11-13).
+    """P1 "key reaches another endpoint" is now enforced by refusal.
 
-    The FIRST matching provider record declares an ``api_key`` but no
-    ``base_url``; the sibling record points at a relay. The collision repair
-    used to pass the caller's ``resolved_base_url`` into
-    ``_raw_provider_record_runtime_authority`` as a fallback, so the owner's
-    key was paired with the sibling's relay URL — the record's own secret
-    sent to an endpoint that record never named.
-
-    The authority is now resolved from the owning record's OWN declarations
-    alone. When that record names no endpoint the repair cannot establish
-    one, so it STOPS: the bundle keeps the resolver's own single-record
-    authority (endpoint and credential from ONE record) rather than a mix of
-    two. The canonical spelling is driven here because it is the one the
-    native resolver answers with the sibling's complete authority (exact
-    spelling pickup) — the very input the finding describes.
+    The old repair could pair the first record's key with the sibling's relay
+    URL. The current rule refuses the dual-record config before any record is
+    chosen, so a key can never reach an endpoint its record did not name.
     """
 
     def test_keyed_owner_without_endpoint_keeps_one_coherent_authority(self):
         cfg_extra = {
             "model": {"provider": "anthropic", "default": "unrelated-model"},
             "providers": {
-                # The OWNER (first matching raw key): a credential, no endpoint.
                 "mistralai": {"api_key": "owner-key-canary"},
-                # The SIBLING: a different credential and its own relay.
                 "mistral": {
                     "api_key": "sibling-key-canary",
                     "base_url": "https://sibling-relay.example/v1",
@@ -1220,95 +1188,65 @@ class TestOwnerWithoutEndpointNeverBorrowsTheSiblingURL:
             )
         finally:
             restore()
-        assert bundle["api_key"] != "owner-key-canary", (
-            "the owning record's key must never be paired with the sibling's "
-            f"relay URL; the bundle carried {bundle['api_key']!r}"
+        verdict = bundle.get(config.CUSTOM_ROUTE_ERROR_FIELD)
+        assert verdict is not None, "a dual-record route must be refused"
+        assert verdict.get("reason") == config.PROVIDER_NAME_AMBIGUOUS
+        assert bundle["api_key"] is None, (
+            "no credential may survive a refused route, let alone the owner's "
+            f"key on the sibling's relay; got {bundle['api_key']!r}"
         )
-        assert bundle["base_url"] == "https://sibling-relay.example/v1", (
-            "the repair must stop when the owner names no endpoint, leaving "
-            f"the resolver's own endpoint; got {bundle['base_url']!r}"
+        assert bundle["base_url"] is None, (
+            f"a refused route must carry no endpoint; got {bundle['base_url']!r}"
         )
-        assert bundle["api_key"] == "sibling-key-canary", (
-            "what goes out must be ONE record's authority — the endpoint and "
-            "the credential that belong together — never the owner's key on "
-            f"the sibling's relay; got {bundle['api_key']!r}"
-        )
-
 
 class TestAmbiguousNameRefusalCoexistsWithTheRepair:
-    """#8690's fail-closed name-ambiguity guard vs #8664's whole-record repair.
+    """The #8690 guard and #8664 selection now share ONE rule.
 
-    #8690 landed on master after this branch forked. When two ``providers:``
-    records claim one built-in name — exactly the #6894 collision shape — it
-    refuses the route BEFORE any record is chosen: the bundle is terminal
-    with the ambiguity verdict and carries no endpoint, no credential and no
-    side fields. This PR's repair targets the same collision for the spelling
-    the guard does not refuse, so the two must coexist. Whatever tree is
-    installed, the bundle must EITHER be the owning record's complete
-    authority OR a terminal refusal that sends nothing — never a mix of the
-    two records. That invariant is asserted here UNSTUBBED, on both config
-    orders.
+    Two enabled records claiming the Mistral identity are refused for every
+    spelling, in both config orders. The bundle is terminal: it carries no
+    endpoint, no credential and no side fields, so no consumer can send a mix
+    of the two records — and the same rule governs routing, the picker and
+    onboarding.
     """
 
-    def test_legacy_spelling_never_mixes_two_records(self):
-        for label, cfg_extra in (
+    @pytest.mark.parametrize(
+        "label,cfg_extra",
+        [
             ("legacy-first", _COLLISION_LEGACY_FIRST_PAIR),
             ("canonical-first", _COLLISION_CANONICAL_FIRST_PAIR),
-        ):
-            restore = _swap_in_test_config(cfg_extra)
-            try:
-                bundle = config.merge_custom_provider_runtime_bundle(
-                    *_final_bundle_inputs("@mistralai:mistral-small-latest")
-                )
-                # The owner is resolved from the SAME config the bundle read,
-                # so the two cannot disagree about ordering.
-                owner = config._raw_provider_key_for_provider_id(
-                    bundle["provider"]
-                )
-                owner_record = cfg_extra["providers"].get(owner) or {}
-            finally:
-                restore()
-            verdict = bundle.get(config.CUSTOM_ROUTE_ERROR_FIELD)
-            if verdict is not None:
-                # #8690's guard: fail closed. Nothing to send, so nothing
-                # can be mixed — and a consumer that reads the fields
-                # without checking the verdict still has nothing to send.
-                assert bundle["base_url"] is None, (
-                    f"{label}: a refused route must not keep an endpoint; got "
-                    f"{bundle['base_url']!r}"
-                )
-                assert bundle["api_key"] is None, (
-                    f"{label}: a refused route must not keep a credential; got "
-                    f"{bundle['api_key']!r}"
-                )
-                for field in config.CUSTOM_CONNECTION_SIDE_FIELDS:
-                    assert bundle[field] is None, (
-                        f"{label}: a refused route must not keep {field}; got "
-                        f"{bundle[field]!r}"
-                    )
-                expected_reason = getattr(
-                    config, "PROVIDER_NAME_AMBIGUOUS", None
-                )
-                if expected_reason is not None:
-                    assert verdict.get("reason") == expected_reason, (
-                        f"{label}: the refusal must be the name-ambiguity "
-                        f"verdict; got {verdict.get('reason')!r}"
-                    )
-            else:
-                # A tree without #8690's guard: the whole-record repair owns
-                # this shape and must attach the OWNER's complete authority.
-                assert bundle["api_key"] == owner_record.get("api_key"), (
-                    f"{label}: the bundle's credential came from a different "
-                    f"record than the endpoint owner {owner!r} (bundle key "
-                    f"{bundle['api_key']!r}, owner key "
-                    f"{owner_record.get('api_key')!r})"
-                )
-                assert bundle["base_url"] == owner_record.get("base_url"), (
-                    f"{label}: the bundle's endpoint came from a different "
-                    f"record than its owner {owner!r} (bundle url "
-                    f"{bundle['base_url']!r}, owner url "
-                    f"{owner_record.get('base_url')!r})"
-                )
+        ],
+    )
+    @pytest.mark.parametrize("spelling", ["mistral", "mistralai", "mistral-ai"])
+    def test_every_spelling_is_terminal(self, label, cfg_extra, spelling):
+        restore = _swap_in_test_config(cfg_extra)
+        try:
+            bundle = config.merge_custom_provider_runtime_bundle(
+                *_final_bundle_inputs(f"@{spelling}:mistral-small-latest")
+            )
+        finally:
+            restore()
+        verdict = bundle.get(config.CUSTOM_ROUTE_ERROR_FIELD)
+        assert verdict is not None, (
+            f"{label}/{spelling}: a dual-record route must be refused, "
+            f"got bundle {bundle!r}"
+        )
+        assert verdict.get("reason") == config.PROVIDER_NAME_AMBIGUOUS, (
+            f"{label}/{spelling}: expected the name-ambiguity verdict; "
+            f"got {verdict.get('reason')!r}"
+        )
+        assert bundle["base_url"] is None, (
+            f"{label}/{spelling}: a refused route must not keep an endpoint; "
+            f"got {bundle['base_url']!r}"
+        )
+        assert bundle["api_key"] is None, (
+            f"{label}/{spelling}: a refused route must not keep a credential; "
+            f"got {bundle['api_key']!r}"
+        )
+        for field in config.CUSTOM_CONNECTION_SIDE_FIELDS:
+            assert bundle[field] is None, (
+                f"{label}/{spelling}: a refused route must not keep {field}; "
+                f"got {bundle[field]!r}"
+            )
 
 
 class TestLegacyOnboardingReusesStoredKey:
@@ -1348,24 +1286,13 @@ class TestLegacyOnboardingReusesStoredKey:
         ), "a different provider's key must not satisfy this selector"
 
 
-class TestWholeRuntimeBundleOwnership:
-    """P2-1 (review 2026-11-03): endpoint, key, PROTOCOL and pool must all come
-    from ONE record.
+class TestDualRecordBundleIsRefused:
+    """P2-1 is now enforced by refusal, not by repair (#8664 review, 2026-12-03).
 
-    The earlier repair replaced only ``base_url`` and ``api_key``, leaving
-    ``api_mode`` and ``credential_pool`` from the native result — which under a
-    canonical+legacy collision can belong to the SIBLING. A caller then ran the
-    owner's endpoint with the sibling's wire protocol. Both config orders and
-    both requested spellings are covered.
+    A dual-record config no longer has an "owning record": every spelling is
+    terminal, so endpoint, key, protocol and pool can never come from two
+    records because nothing is sent at all.
     """
-
-    @pytest.fixture(autouse=True)
-    def _no_ambiguity_guard(self, monkeypatch):
-        # #8690's guard refuses the legacy spelling outright once both
-        # records are enabled; this class exercises the whole-record repair,
-        # so the guard is stubbed here and pinned in
-        # TestAmbiguousNameRefusalCoexistsWithTheRepair.
-        _stub_provider_name_ambiguity_guard(monkeypatch)
 
     _LEGACY = {
         "base_url": "https://legacy-relay.example/v1",
@@ -1398,28 +1325,32 @@ class TestWholeRuntimeBundleOwnership:
             restore()
 
     @pytest.mark.parametrize("order", ["legacy-first", "canonical-first"])
-    @pytest.mark.parametrize("spelling", ["mistral", "mistralai"])
-    def test_endpoint_key_and_protocol_share_one_owner(self, order, spelling):
+    @pytest.mark.parametrize("spelling", ["mistral", "mistralai", "mistral-ai"])
+    def test_no_field_comes_from_either_record(self, order, spelling):
         providers = (
             {"mistralai": self._LEGACY, "mistral": self._CANONICAL}
             if order == "legacy-first"
             else {"mistral": self._CANONICAL, "mistralai": self._LEGACY}
         )
-        owner = next(iter(providers.values()))  # config order decides
         bundle = self._bundle(providers, spelling)
-        assert bundle["base_url"] == owner["base_url"], (
-            f"{order}/{spelling}: endpoint came from the sibling "
-            f"(got {bundle['base_url']!r}, owner {owner['base_url']!r})"
+        verdict = bundle.get(config.CUSTOM_ROUTE_ERROR_FIELD)
+        assert (
+            verdict is not None
+            and verdict.get("reason") == config.PROVIDER_NAME_AMBIGUOUS
+        ), (
+            f"{order}/{spelling}: a dual-record bundle must be a terminal "
+            f"refusal; got {verdict!r}"
         )
-        assert bundle["api_key"] == owner["api_key"], (
-            f"{order}/{spelling}: credential came from the sibling "
-            f"(got {bundle['api_key']!r}, owner {owner['api_key']!r})"
-        )
-        assert bundle["api_mode"] == owner["api_mode"], (
-            f"{order}/{spelling}: PROTOCOL came from the sibling "
-            f"(got {bundle['api_mode']!r}, owner {owner['api_mode']!r}) — "
-            "the owner's endpoint must never run on the sibling's wire format"
-        )
+        for field in (
+            "base_url",
+            "api_key",
+            "api_mode",
+            *config.CUSTOM_CONNECTION_SIDE_FIELDS,
+        ):
+            assert bundle.get(field) is None, (
+                f"{order}/{spelling}: a refused bundle must not carry {field}; "
+                f"got {bundle.get(field)!r}"
+            )
 
 
 class TestNonCollidingCredentialAuthority:
@@ -1509,3 +1440,105 @@ class TestNonCollidingCredentialAuthority:
             "the single record that owns this canonical slug declares a key, so "
             f"the bundle must carry it; got {bundle['api_key']!r}"
         )
+
+
+class TestMistralIdentityRefusalAcrossSurfaces:
+    """The one-destination rule holds on every surface (#8664, 2026-12-03).
+
+    Routing, onboarding and the picker must agree: two enabled records claiming
+    the Mistral identity are refused, while single-record, disabled-duplicate
+    and environment-key-only configurations keep working.
+    """
+
+    _URL_A = "https://legacy-relay.example/v1"
+    _URL_B = "https://canonical-relay.example/v1"
+
+    def _pair(self, order):
+        legacy = {
+            "api_key": "legacy-record-canary",
+            "base_url": self._URL_A,
+            "models": ["relay-only-model-a"],
+        }
+        canonical = {
+            "api_key": "canonical-record-canary",
+            "base_url": self._URL_B,
+            "models": ["relay-only-model-b"],
+        }
+        return (
+            {"mistralai": legacy, "mistral": canonical}
+            if order == "legacy-first"
+            else {"mistral": canonical, "mistralai": legacy}
+        )
+
+    @pytest.mark.parametrize("order", ["legacy-first", "canonical-first"])
+    @pytest.mark.parametrize("spelling", ["mistral", "mistralai", "mistral-ai"])
+    def test_onboarding_refuses_every_spelling(self, order, spelling):
+        cfg = {"model": {}, "providers": self._pair(order)}
+        with pytest.raises(onboarding.AmbiguousCustomProviderError) as excinfo:
+            onboarding._provider_api_key_present(spelling, cfg, {})
+        assert "'mistral'" in excinfo.value.message
+
+    def test_picker_does_not_bind_either_record(self, monkeypatch, tmp_path):
+        cfg_extra = {"model": {}, "providers": self._pair("legacy-first")}
+        catalog = _static_catalog(monkeypatch, tmp_path, cfg_extra)
+        groups = _mistral_groups(catalog)
+        model_ids = [
+            m.get("id", "")
+            for group in groups
+            for m in group.get("models", [])
+        ]
+        assert not any("relay-only-model" in model_id for model_id in model_ids), (
+            "a dual-record identity must not bind the picker to either record; "
+            f"got {model_ids}"
+        )
+
+    def test_keyless_relay_stays_keyless_with_ambient_vendor_key(self, monkeypatch):
+        """The vendor MISTRAL_API_KEY belongs to api.mistral.ai, not a relay."""
+        monkeypatch.setenv("MISTRAL_API_KEY", "ambient-vendor-canary")
+        restore = _swap_in_test_config({
+            "model": {},
+            "providers": {
+                "mistral": {"base_url": "https://keyless-relay.example/v1"},
+            },
+        })
+        try:
+            bundle = config.merge_custom_provider_runtime_bundle(
+                "mistral",
+                "ambient-vendor-canary",
+                "https://keyless-relay.example/v1",
+                {
+                    "provider": "mistral",
+                    "api_key": "ambient-vendor-canary",
+                    "base_url": "https://keyless-relay.example/v1",
+                },
+            )
+        finally:
+            restore()
+        assert bundle["api_key"] == config._CUSTOM_NO_AUTH_PLACEHOLDER, (
+            "a keyless Mistral relay must keep its own keyless signal even when "
+            f"an ambient MISTRAL_API_KEY is present; got {bundle['api_key']!r}"
+        )
+        assert bundle["base_url"] == "https://keyless-relay.example/v1"
+
+    def test_environment_key_only_provider_still_works(self):
+        """No providers record at all: the ambient key alone is still valid."""
+        assert onboarding._provider_api_key_present(
+            "mistral", {"providers": {}}, {"MISTRAL_API_KEY": "ambient-canary"}
+        )
+
+    def test_disabled_duplicate_keeps_the_live_record(self):
+        providers_cfg = {
+            "mistralai": {"enabled": False, "api_key": "old-canary"},
+            "mistral": {"api_key": "live-canary", "base_url": self._URL_B},
+        }
+        restore = _swap_in_test_config({"model": {}, "providers": providers_cfg})
+        try:
+            for spelling in ("mistral", "mistralai", "mistral-ai"):
+                assert (
+                    config._raw_provider_key_for_provider_id(spelling) == "mistral"
+                ), f"{spelling}: the enabled record must own the identity"
+            assert onboarding._provider_api_key_present(
+                "mistral", {"providers": providers_cfg}, {}
+            )
+        finally:
+            restore()

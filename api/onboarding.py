@@ -17,7 +17,11 @@ from api.config import (
     DEFAULT_WORKSPACE,
     _FALLBACK_MODELS,
     _HERMES_FOUND,
+    AmbiguousCustomProviderError,
+    _ambiguous_provider_identity_message,
     _canonicalise_provider_id,
+    _enabled_raw_keys_for_provider_identity,
+    _is_mistral_provider_identity,
     invalidate_models_cache,
     _PROVIDER_DISPLAY,
     _PROVIDER_MODELS,
@@ -27,7 +31,6 @@ from api.config import (
     load_settings,
     reload_config,
     save_settings,
-    _raw_provider_record_enabled,
     verify_hermes_imports,
 )
 from api.paths import _atomic_write_text
@@ -591,12 +594,15 @@ def _canonical_equivalent_provider_key(
 ) -> str | None:
     """The ``providers:`` key that canonically matches *provider*, if any.
 
-    Mirrors ``api.config._raw_provider_key_for_provider_id`` so onboarding's
-    stored-key detection and the catalog/endpoint lookup resolve ONE record:
-    the FIRST raw key in config order whose canonical form matches, which is
-    the same ``setdefault`` rule the catalog builders use. Config order alone
-    decides under a canonical+legacy collision, so the answer never depends on
-    which spelling was requested.
+    Scoped to the Mistral family (#8664), the only identity whose raw config key
+    may differ from the canonical slug. Every other provider keeps onboarding's
+    exact-key behaviour — this lookup cannot change how it reads a stored key.
+
+    A single enabled record always matches, regardless of spelling. When two or
+    more enabled records claim the identity, onboarding refuses exactly like
+    routing does: :class:`AmbiguousCustomProviderError` names the conflicting
+    records and how to repair them, so a dual-record config cannot be onboarded
+    as if one of them were the destination.
 
     Returns ``None`` when no record matches — the caller then keeps its
     existing exact-key result (an unconfigured provider stays unconfigured).
@@ -604,21 +610,17 @@ def _canonical_equivalent_provider_key(
     requested = str(provider or "").strip().lower()
     if not requested:
         return None
+    if not _is_mistral_provider_identity(requested):
+        return None
     canonical = _canonicalise_provider_id(requested)
     if not canonical:
         return None
-    for raw_key, raw_record in providers_cfg.items():
-        if _canonicalise_provider_id(raw_key) != canonical:
-            continue
-        # Mirror api.config._raw_provider_key_for_provider_id: a disabled
-        # record must not own onboarding's stored-key detection either, or a
-        # disabled legacy alias sorted first would shadow the live canonical
-        # record and onboarding would keep reading the switched-off row
-        # (#8664 review, 2026-11-23).
-        if not _raw_provider_record_enabled(raw_record):
-            continue
-        return raw_key
-    return None
+    keys = _enabled_raw_keys_for_provider_identity(providers_cfg, canonical)
+    if len(keys) > 1:
+        raise AmbiguousCustomProviderError(
+            _ambiguous_provider_identity_message(canonical, keys)
+        )
+    return keys[0] if keys else None
 
 
 def _provider_api_key_present(
@@ -660,12 +662,16 @@ def _provider_api_key_present(
         # connection ownership agree on ONE record. A genuinely absent key must
         # still be rejected, so this only widens WHICH records are inspected —
         # it never treats a missing value as present.
+        # #8664: refuse a dual-record Mistral identity BEFORE the exact-key
+        # shortcut below, or one record's stored key would make an ambiguous
+        # config look usable. Non-Mistral providers return ``None`` here and
+        # keep their exact-key behaviour.
+        canonical_key = _canonical_equivalent_provider_key(provider, providers_cfg)
         provider_cfg = providers_cfg.get(provider, {})
         if not (
             isinstance(provider_cfg, dict)
             and str(provider_cfg.get("api_key") or "").strip()
         ):
-            canonical_key = _canonical_equivalent_provider_key(provider, providers_cfg)
             if canonical_key and canonical_key != provider:
                 sibling_cfg = providers_cfg.get(canonical_key)
                 if isinstance(sibling_cfg, dict):
@@ -782,45 +788,53 @@ def _status_from_runtime(cfg: dict, imports_ok: bool) -> dict:
 
     provider_configured = bool(provider and model)
     provider_ready = False
+    ambiguity_message = ""
 
     if provider_configured:
-        meta = _SUPPORTED_PROVIDER_SETUPS.get(provider, {})
-        if provider in _SUPPORTED_PROVIDER_SETUPS:
-            # key_optional providers (lmstudio, ollama, custom) are ready as
-            # soon as the user has saved a provider+model+base_url; an api_key
-            # is allowed but not required.  The agent runtime substitutes a
-            # placeholder for keyless local servers (LMSTUDIO_NOAUTH_PLACEHOLDER
-            # for lmstudio, equivalent paths for ollama / custom).  See #1499
-            # third sub-bug from #1420.
-            if meta.get("key_optional"):
-                if meta.get("requires_base_url"):
-                    provider_ready = bool(base_url)
+        try:
+            meta = _SUPPORTED_PROVIDER_SETUPS.get(provider, {})
+            if provider in _SUPPORTED_PROVIDER_SETUPS:
+                # key_optional providers (lmstudio, ollama, custom) are ready as
+                # soon as the user has saved a provider+model+base_url; an api_key
+                # is allowed but not required.  The agent runtime substitutes a
+                # placeholder for keyless local servers (LMSTUDIO_NOAUTH_PLACEHOLDER
+                # for lmstudio, equivalent paths for ollama / custom).  See #1499
+                # third sub-bug from #1420.
+                if meta.get("key_optional"):
+                    if meta.get("requires_base_url"):
+                        provider_ready = bool(base_url)
+                    else:
+                        provider_ready = True
                 else:
-                    provider_ready = True
+                    # Standard wizard provider (openrouter, anthropic, openai, gemini,
+                    # deepseek, zai, …) — needs an api_key.  Custom historically also
+                    # took this branch, but is now key_optional via the meta flag.
+                    if meta.get("requires_base_url"):
+                        provider_ready = bool(
+                            base_url
+                            and _provider_api_key_present(provider, cfg, env_values)
+                        )
+                    else:
+                        provider_ready = _provider_api_key_present(provider, cfg, env_values)
+                    if not provider_ready and meta.get("oauth_provider"):
+                        provider_ready = _provider_oauth_authenticated(
+                            str(meta.get("oauth_provider")), _get_active_hermes_home()
+                        )
             else:
-                # Standard wizard provider (openrouter, anthropic, openai, gemini,
-                # deepseek, zai, …) — needs an api_key.  Custom historically also
-                # took this branch, but is now key_optional via the meta flag.
-                if meta.get("requires_base_url"):
-                    provider_ready = bool(
-                        base_url
-                        and _provider_api_key_present(provider, cfg, env_values)
-                    )
-                else:
-                    provider_ready = _provider_api_key_present(provider, cfg, env_values)
-                if not provider_ready and meta.get("oauth_provider"):
-                    provider_ready = _provider_oauth_authenticated(
-                        str(meta.get("oauth_provider")), _get_active_hermes_home()
-                    )
-        else:
-            # Unknown provider — may be an OAuth flow (openai-codex, copilot, etc.)
-            # OR an API-key provider not in the quick-setup list (minimax-cn, deepseek,
-            # xai, etc.).  Check both: api key presence first (covers the majority of
-            # third-party providers), then OAuth auth.json.
-            provider_ready = (
-                _provider_api_key_present(provider, cfg, env_values)
-                or _provider_oauth_authenticated(provider, _get_active_hermes_home())
-            )
+                # Unknown provider — may be an OAuth flow (openai-codex, copilot, etc.)
+                # OR an API-key provider not in the quick-setup list (minimax-cn, deepseek,
+                # xai, etc.).  Check both: api key presence first (covers the majority of
+                # third-party providers), then OAuth auth.json.
+                provider_ready = (
+                    _provider_api_key_present(provider, cfg, env_values)
+                    or _provider_oauth_authenticated(provider, _get_active_hermes_home())
+                )
+        except AmbiguousCustomProviderError as exc:
+            # Two enabled records claim this provider identity: onboarding cannot
+            # treat either one as the destination. Surface the actionable conflict
+            # instead of failing the whole status request.
+            provider_ready = False
+            ambiguity_message = exc.message
 
     chat_ready = bool(_HERMES_FOUND and imports_ok and provider_ready)
     note_args: list[str] = []
@@ -839,6 +853,10 @@ def _status_from_runtime(cfg: dict, imports_ok: bool) -> dict:
             provider, provider.title() if provider else "Hermes"
         )
         note = f"Hermes is minimally configured and ready to chat via {provider_name}."
+    elif ambiguity_message:
+        state = "provider_incomplete"
+        note_key = "onboarding_notice_provider_identity_ambiguous"
+        note = ambiguity_message
     elif provider_configured:
         state = "provider_incomplete"
         if provider == "custom" and not base_url:
