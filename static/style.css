@@ -5632,6 +5632,9 @@ main.main > #mainPlugin{display:none;}
 .mcp-toggle-enabled{background:rgba(34,197,94,.15);color:#4ade80;border-color:rgba(34,197,94,.3);}
 .mcp-toggle-disabled{background:rgba(161,161,170,.12);color:#a1a1aa;border-color:rgba(161,161,170,.25);}
 .mcp-readonly-note,.mcp-restart-hint{margin-top:8px;color:var(--muted);font-size:11px;line-height:1.45;background:var(--code-bg);border:1px solid var(--border2);border-radius:6px;padding:8px 10px;}
+#matrixChannelSection input,#matrixChannelSection select,#matrixChannelSection textarea{display:block;width:100%;box-sizing:border-box;padding:8px 12px;margin:3px 0 8px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:8px;font-size:13px;font-family:inherit;resize:vertical;}
+#matrixChannelForm label{display:block;font-size:11px;color:var(--muted);}
+@media (max-width:700px),(pointer:coarse){#matrixChannelSection .sm-btn{flex:1 1 auto;white-space:nowrap;}#matrixChannelSection input,#matrixChannelSection select,#matrixChannelSection .sm-btn{min-height:44px;}}
 .mcp-tool-search{width:100%;margin:0 0 8px 0;padding:8px 10px;background:var(--code-bg);color:var(--text);border:1px solid var(--border2);border-radius:8px;font-size:12px;outline:none;}
 .mcp-tool-search:focus{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-bg-soft);}
 .mcp-tool-toolbar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 8px;color:var(--muted);font-size:11px;line-height:1.35;flex-wrap:wrap;}

@@ -1701,6 +1701,28 @@
               <div style="font-size:11px;color:var(--muted);margin-bottom:8px" data-i18n="settings_desc_gateway_status">Status of the Hermes gateway (Telegram, Discord, Slack, etc.)</div>
               <div id="gatewayStatusCard"><span style="color:var(--muted);font-size:12px">Loading…</span></div>
             </div>
+            <!-- Matrix channel: active profile's .env; start/restart via the Gateway Status controls above (#6660) -->
+            <div class="settings-field" id="matrixChannelSection" style="margin-top:18px;padding-top:16px;border-top:1px solid var(--border)">
+              <label>Matrix Channel</label>
+              <div style="font-size:11px;color:var(--muted);margin-bottom:8px">Connect this profile's gateway to Matrix. Saved to the active profile's <code>.env</code>; secrets are write-only. Restart the gateway to apply. If the gateway reports missing Matrix packages, run <code>hermes gateway setup</code>.</div>
+              <div id="matrixChannelStatus" aria-live="polite" style="font-size:12px;color:var(--muted);margin-bottom:8px"></div>
+              <!-- Own <form> owner for the secret inputs, for the same reason as settingsPasswordForm above. -->
+              <form id="matrixChannelForm" style="display:contents" autocomplete="off" onsubmit="return false">
+              <label>Homeserver<input type="url" id="matrixHomeserver" placeholder="https://matrix.example.org" autocomplete="off"></label>
+              <label>Login method<select id="matrixAuthMethod" onchange="_syncMatrixAuth()"><option value="access_token">Access token</option><option value="password">User ID + password</option></select></label>
+              <label>Access token<input type="password" id="matrixAccessToken" autocomplete="new-password"></label>
+              <label>Bot user ID<input type="text" id="matrixUserId" placeholder="@bot:example.org" autocomplete="off"></label>
+              <label>Password<input type="password" id="matrixPassword" autocomplete="new-password"></label>
+              <label>Allowed users (one per line)<textarea id="matrixAllowedUsers" rows="2" placeholder="@you:example.org"></textarea></label>
+              <label>Home room for cron delivery (optional)<input type="text" id="matrixHomeRoom" placeholder="!abc:example.org" autocomplete="off"></label>
+              <label>Encryption<select id="matrixE2eeMode"><option value="off">Off</option><option value="optional">Optional</option><option value="required">Required</option></select></label>
+              </form>
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                <button type="button" class="sm-btn" onclick="saveMatrixChannel(false)" style="padding:5px 10px;font-size:12px">Save</button>
+                <button type="button" class="sm-btn" onclick="saveMatrixChannel(true)" style="padding:5px 10px;font-size:12px">Save &amp; restart gateway</button>
+                <button type="button" class="sm-btn" id="matrixRemoveBtn" onclick="removeMatrixChannel()" style="padding:5px 10px;font-size:12px">Remove</button>
+              </div>
+            </div>
             <!-- MCP Servers Section -->
             <div class="settings-field" style="margin-top:18px;padding-top:16px;border-top:1px solid var(--border)">
               <label data-i18n="mcp_servers_title">MCP Servers</label>

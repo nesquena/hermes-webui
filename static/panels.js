@@ -14976,12 +14976,48 @@ async function _gatewayAction(action){
     await loadGatewayStatus();
   }
 }
+// Matrix channel setup (#6660): the active profile's .env, write-only secrets.
+// Start/restart reuses the Gateway Status card's existing _gatewayAction owner.
+let _matrixFormProfile=null;
+function _syncMatrixAuth(){const pw=$('matrixAuthMethod').value==='password';$('matrixAccessToken').parentElement.style.display=pw?'none':'';$('matrixPassword').parentElement.style.display=pw?'':'none';}
+function _renderMatrixChannel(d){
+  _matrixFormProfile=d.profile;
+  $('matrixHomeserver').value=d.homeserver||'';$('matrixAuthMethod').value=d.auth_method||'access_token';$('matrixUserId').value=d.user_id||'';
+  $('matrixAccessToken').value='';$('matrixAccessToken').placeholder=d.has_access_token?'Saved (leave blank to keep)':'';
+  $('matrixPassword').value='';$('matrixPassword').placeholder=d.has_password?'Saved (leave blank to keep)':'';
+  $('matrixAllowedUsers').value=(d.allowed_users||[]).join('\n');$('matrixHomeRoom').value=d.home_room||'';$('matrixE2eeMode').value=d.e2ee_mode||'off';
+  $('matrixChannelStatus').textContent=`Profile ${d.profile}: ${d.configured?'configured':'not configured'}`;
+  $('matrixRemoveBtn').disabled=!d.configured;_syncMatrixAuth();
+}
+function loadMatrixChannel(){
+  if(!$('matrixChannelSection')) return;
+  return api('/api/channels/matrix').then(_renderMatrixChannel).catch(e=>{$('matrixChannelStatus').textContent='Could not load Matrix settings: '+(e&&e.message||e);});
+}
+function _matrixFailed(e){
+  if(typeof showToast==='function') showToast('Matrix: '+(e&&e.message||e),5000,'error');
+  if(e&&e.status===409) loadMatrixChannel();  // active profile changed: reload, never write across profiles
+}
+async function saveMatrixChannel(restart){
+  const v=id=>$(id).value;
+  const body={profile:_matrixFormProfile,homeserver:v('matrixHomeserver'),auth_method:v('matrixAuthMethod'),access_token:v('matrixAccessToken'),user_id:v('matrixUserId'),password:v('matrixPassword'),allowed_users:v('matrixAllowedUsers').split(/[\n,]/).map(s=>s.trim()).filter(Boolean),home_room:v('matrixHomeRoom'),e2ee_mode:v('matrixE2eeMode')};
+  try{_renderMatrixChannel(await api('/api/channels/matrix',{method:'POST',body:JSON.stringify(body)}));}catch(e){return _matrixFailed(e);}
+  showToast('Matrix settings saved',3000,'success');
+  if(!restart) return;
+  await loadGatewayStatus();
+  const btn=document.querySelector('.gateway-action-btn[data-gateway-action="restart"],.gateway-action-btn[data-gateway-action="start"]');
+  if(btn) return _gatewayAction(btn.dataset.gatewayAction);
+  showToast('Saved. This gateway is managed outside WebUI; restart it there to apply.',5000);
+}
+async function removeMatrixChannel(){
+  if(!(await showConfirmDialog({title:'Remove Matrix?',message:`Remove the Matrix settings and secrets from profile ${_matrixFormProfile}? Other profiles are not affected.`,confirmLabel:'Remove',danger:true,focusCancel:true}))) return;
+  try{_renderMatrixChannel(await api('/api/channels/matrix/delete',{method:'POST',body:JSON.stringify({profile:_matrixFormProfile})}));showToast('Matrix settings removed',3000,'success');}catch(e){_matrixFailed(e);}
+}
 // Load MCP servers when system settings tab opens
 const _origSwitchSettings=switchSettingsSection;
 switchSettingsSection=function(name, opts){
   _origSwitchSettings(name, opts);
   if(name==='preferences') updateNotificationPermissionStatus();
-  if(name==='system'){loadMcpServers();loadMcpTools();loadGatewayStatus();}
+  if(name==='system'){loadMcpServers();loadMcpTools();loadGatewayStatus();loadMatrixChannel();}
 };
 
 // ── Checkpoints / Rollback ──────────────────────────────────────────────────
