@@ -250,6 +250,37 @@ def test_providers_less_managed_file_keeps_outer_config_fingerprint(
         profiles.clear_request_profile()
 
 
+def test_named_profile_edit_refreshes_catalog_with_managed_providers(
+    installation, monkeypatch, tmp_path
+):
+    def provider_config(model_id):
+        return {
+            **SELECTION,
+            "providers": {"example-relay": {**PROVIDER, "models": [model_id]}},
+        }
+
+    outer = tmp_path / "outside-profile.yaml"
+    write_yaml(outer, provider_config("outer-only"))
+    monkeypatch.setenv("HERMES_CONFIG_PATH", str(outer))
+    named = installation.home / "profiles" / "named"
+    named.mkdir(parents=True)
+    profile_path = named / "config.yaml"
+    write_yaml(profile_path, provider_config("named-one"))
+    write_yaml(installation.managed, {"providers": {"example-relay": {"api": URL}}})
+
+    profiles.set_request_profile("named")
+    try:
+        before = catalog().get(PID, [])
+        assert "named-one" in before and "outer-only" not in before
+        # Different serialized size: detection must not depend on timestamp precision.
+        write_yaml(profile_path, provider_config("named-two-updated"))
+        # No config reload or explicit cache invalidation between requests.
+        after = catalog().get(PID, [])
+        assert "named-two-updated" in after and "named-one" not in after
+    finally:
+        profiles.clear_request_profile()
+
+
 @pytest.mark.parametrize(
     "credential",
     [{"key_env": "FIXTURE_RELAY_KEY"}, {"api_key": "${FIXTURE_RELAY_KEY}"}],
@@ -359,6 +390,24 @@ def test_managed_literal_requires_its_own_endpoint(installation, monkeypatch, tm
     assert chat(monkeypatch, tmp_path) == (400, "custom_provider_unroutable", [])
 
 
+@pytest.mark.parametrize(
+    "api_key", ["314159", 314159, 3.25, True, False, 0],
+    ids=["quoted", "integer", "float", "true", "false", "zero"],
+)
+def test_managed_scalar_keys_respect_the_endpoint_pin(installation, api_key):
+    write_yaml(
+        installation.managed,
+        {"providers": {"example-relay": {"api": URL, "api_key": api_key}}},
+    )
+    # Exercise the resolved key and the pin without constructing a client.
+    with config.managed_provider_read_scope():
+        connection = config.resolve_custom_provider_connection(PID)
+        key, base_url = connection[0], connection[1]
+        assert (key, base_url) == (str(api_key), URL)
+        assert config._managed_key_allows_destination(key, base_url)
+        assert not config._managed_key_allows_destination(key, None)
+
+
 def test_managed_only_live_discovery(installation, monkeypatch):
     from io import BytesIO
     from urllib import request
@@ -379,6 +428,33 @@ def test_managed_only_live_discovery(installation, monkeypatch):
     monkeypatch.setattr(request, "urlopen", fake_open)
     assert "discovered-live" in catalog().get(PID, [])
     assert seen == [True]
+
+
+def test_managed_catalog_enforces_destination_verdict(installation, monkeypatch):
+    from io import BytesIO
+    from urllib import request
+
+    write_yaml(installation.profile, SELECTION)
+    write_yaml(installation.managed, {"providers": {"example-relay": {"api": URL}}})
+    checks = []
+    attempts = []
+    allows_destination = config._managed_key_allows_destination
+
+    def deny_fixture_destination(key, base_url):
+        if base_url == URL:
+            checks.append(base_url)
+            return False
+        return allows_destination(key, base_url)
+
+    def fake_open(req, **kwargs):
+        attempts.append(req.full_url)
+        return BytesIO(b'{"data": [{"id": "discovered-offline"}]}')
+
+    monkeypatch.setattr(config, "_managed_key_allows_destination", deny_fixture_destination)
+    monkeypatch.setattr(request, "urlopen", fake_open)
+    assert "discovered-offline" not in catalog().get(PID, [])
+    assert checks == [URL]
+    assert attempts == []
 
 
 def test_cyclic_profile_alias_keeps_catalog_and_chat_serving(

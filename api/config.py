@@ -3392,11 +3392,13 @@ def managed_provider_read_scope(profile=None):
     for record in managed.values():
         if not isinstance(record, dict):
             continue
-        key = record.get("api_key")
-        if isinstance(key, str) and key.strip() and not _has_env_ref(key):
+        raw_key = record.get("api_key")
+        # The resolver uses the string form of scalar values parsed by YAML.
+        key = "" if raw_key is None or isinstance(raw_key, (dict, list)) else str(raw_key).strip()
+        if key and not _has_env_ref(key):
             # An operator-owned literal must not follow a profile-owned URL.
             # Keep only destinations declared by the same administrator record.
-            urls = destinations.setdefault(key.strip(), set())
+            urls = destinations.setdefault(key, set())
             for field in _RAW_PROVIDER_URL_FIELDS:
                 url = record.get(field)
                 if isinstance(url, str) and url.strip() and not _has_env_ref(url):

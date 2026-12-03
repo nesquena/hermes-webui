@@ -2278,9 +2278,8 @@ def test_self_heal_retry_resolves_managed_only_provider_through_real_scope(
 
     The two tests above fake ``managed_provider_read_scope`` and prove only that
     the retry calls it. This one lets ``api.config`` build the real view from a
-    profile file plus a managed overlay on disk, so a retry that entered the
-    scope with the wrong profile name — or a scope that stopped merging the
-    managed providers — fails here instead of passing on the fake.
+    profile file plus a managed overlay on disk. A retry that does not read the
+    merged providers fails here instead of passing on the fake.
     """
     import yaml
 
