@@ -1095,6 +1095,15 @@ class ShareLinkOwnedElsewhere(Exception):
     """The share link a session names was published by another conversation (#8734)."""
 
 
+class ShareSnapshotSuperseded(Exception):
+    """A newer snapshot is already published for this conversation (#8797 follow-up).
+
+    The publish is monotonic per conversation: a build that started under an
+    older share generation must not replace a snapshot published under a newer
+    one, so the write is refused and the newer snapshot stays live.
+    """
+
+
 SHARE_OWNED_ELSEWHERE_MESSAGE = "This share link belongs to another conversation, so nothing was changed."
 _COMPRESSION_MARKERS = ("pre_compression_snapshot", "pre_compression_continuation_session_id")
 
@@ -1147,6 +1156,36 @@ def _link_owned_by_other_conversation(payload, session_id: str) -> bool:
     return not (any(acting.get(k) for k in _COMPRESSION_MARKERS) or _chain_parent(acting) == owner)
 
 
+def _share_generation_of(payload) -> int:
+    """The generation recorded in a stored snapshot, or 0 when it carries none.
+
+    A snapshot written before the generation existed reads as 0, so it never
+    blocks a first generationized publish and never lets an old build win a
+    comparison against a newer one.
+    """
+    if not isinstance(payload, dict):
+        return 0
+    raw = payload.get("share_generation")
+    if raw is None:
+        return 0
+    try:
+        parsed = int(raw)
+    except (TypeError, ValueError):
+        return 0
+    return parsed if parsed > 0 else 0
+
+
+def _normalized_share_generation(value) -> int:
+    """``value`` as a non-negative generation, or 0 when it is not one."""
+    if value is None:
+        return 0
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return parsed if parsed > 0 else 0
+
+
 def write_share_snapshot(snapshot: dict, *, token: str = "", source_session_id: str = "") -> dict:
     """Persist a prebuilt share snapshot under ``token`` (or a fresh one).
 
@@ -1154,7 +1193,17 @@ def write_share_snapshot(snapshot: dict, *, token: str = "", source_session_id: 
     snapshot outside a lock (redaction and media embedding can take seconds on a
     large session) and take the lock only around token resolution, this write and
     the token persist (#8255 review).
+
+    The snapshot carries its own share generation under
+    ``snapshot["share_generation"]`` (#8797 follow-up): the per-conversation
+    ordering key of the publish. The caller reserves that generation before
+    the build starts, so the write compares it against the generation the
+    stored snapshot already carries. A snapshot published under a NEWER
+    generation is never replaced by one built under an older one, so the
+    publish is monotonic per conversation and an older, slower build cannot
+    overwrite a newer published snapshot.
     """
+    share_generation = _normalized_share_generation(snapshot.get("share_generation"))
     with _SHARE_LOCK:
         _ensure_share_dir()
         token = str(token or "").strip()
@@ -1174,8 +1223,21 @@ def write_share_snapshot(snapshot: dict, *, token: str = "", source_session_id: 
                 token = ""
                 path = None
                 existing = None
-            if _link_owned_by_other_conversation(existing, str(source_session_id or "")):
-                raise ShareLinkOwnedElsewhere(SHARE_OWNED_ELSEWHERE_MESSAGE)
+            else:
+                # The ownership check comes first (#8734): a link that belongs
+                # to another conversation is refused as such, whatever the
+                # generations are. The generation comparison only decides
+                # whether THIS conversation may replace its own newer
+                # snapshot.
+                if _link_owned_by_other_conversation(existing, str(source_session_id or "")):
+                    raise ShareLinkOwnedElsewhere(SHARE_OWNED_ELSEWHERE_MESSAGE)
+                if _share_generation_of(existing) > share_generation:
+                    # A newer snapshot is already published under this token.
+                    # This build is older, so it must not replace the newer
+                    # one.
+                    raise ShareSnapshotSuperseded(
+                        "a newer share snapshot is already published for this conversation"
+                    )
         if path is None:
             token = secrets.token_urlsafe(18)
             path = _share_path(token)
@@ -1189,6 +1251,7 @@ def write_share_snapshot(snapshot: dict, *, token: str = "", source_session_id: 
             "created_at": now,
             "updated_at": now,
             "revoked_at": None,
+            "share_generation": share_generation,
         }
         if isinstance(existing, dict):
             payload["created_at"] = existing.get("created_at") or now
@@ -1199,6 +1262,7 @@ def write_share_snapshot(snapshot: dict, *, token: str = "", source_session_id: 
         "share_message_count": payload["message_count"],
         "share_created_at": payload["created_at"],
         "share_updated_at": payload["updated_at"],
+        "share_generation": payload["share_generation"],
     }
 
 

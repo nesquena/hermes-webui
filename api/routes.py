@@ -74,6 +74,9 @@ from api.session_events import (
 from api.gateway_restart import restart_active_profile_gateway
 from api.shares import (
     ShareLinkOwnedElsewhere,
+    ShareSnapshotSuperseded,
+    SHARE_OWNED_ELSEWHERE_MESSAGE,
+    _link_owned_by_other_conversation,
     build_share_snapshot,
     load_share,
     revoke_share,
@@ -7527,6 +7530,74 @@ def _share_snapshot_source_for_session(sid: str, snapshot_session, *, cli_meta: 
         )
         return source
     return snapshot_session
+
+
+def _share_generation_for_session(sid: str) -> int:
+    """The conversation's current share generation, or 0 when it has none.
+
+    The generation is the per-conversation ordering key of the share
+    lifecycle (#8797 follow-up). It is durable: it lives in the session's
+    sidecar, so a restart cannot hand an in-flight build a generation it may
+    still publish under, and a delete-and-recreate of the same id cannot make
+    an obsolete build eligible again (the generation only ever moves forward).
+
+    The read is the durable one, never a resident cache copy: the cache's
+    freshness check compares conversation state, not share fields, so a cached
+    copy can carry an older generation (#8255 review, same rule as the token).
+
+    The generations of two conversations are independent: this returns one
+    conversation's own value, never another one's.
+
+    The highest generation this conversation ever published under is the
+    floor, so a conversation whose sidecar is gone (a delete, a cleanup)
+    never falls back to a generation it already used and an obsolete
+    in-flight build cannot become eligible to publish again.
+    """
+    from api.models import persisted_share_generation, reached_share_generation
+
+    try:
+        durable = persisted_share_generation(sid)
+    except Exception:
+        logger.debug("Failed to read the share generation of %s", sid, exc_info=True)
+        durable = 0
+    return max(durable, reached_share_generation(sid))
+
+
+def _advance_share_generation(sid: str) -> int:
+    """Advance the conversation's share generation and return the new value.
+
+    Called under the owning per-session share lock by every publish and every
+    revoke (#8797 follow-up). The generation only ever moves forward: the
+    durable value is read, the next one is computed and written, so two
+    operations of one conversation never share a value and a later one always
+    supersedes an earlier one.
+
+    A conversation with no sidecar yet (a pure external conversation that has
+    never been shared) has no durable generation to advance, so the value
+    comes from the process-wide sequence. That sequence never reuses a value,
+    so an obsolete build cannot become eligible again.
+
+    The reached value is also remembered for the conversation, so the
+    generation never falls back to an earlier value even when the sidecar
+    that carried it is gone.
+    """
+    from api.models import advance_persisted_share_generation, note_reached_share_generation
+
+    advanced = advance_persisted_share_generation(sid)
+    return note_reached_share_generation(sid, advanced)
+
+
+def _share_generation_is_current(sid: str, reserved: int) -> bool:
+    """True while ``reserved`` is still the conversation's newest generation.
+
+    A publish may only write under the generation it read before its build
+    started (#8797 follow-up). A revoke or a newer publish that advanced the
+    generation while this build ran makes that generation stale, and a stale
+    build must not replace a newer published snapshot nor resurrect a revoked
+    link.
+    """
+    current = _share_generation_for_session(sid)
+    return current <= int(reserved)
 
 
 def _reload_session_for_share(sid: str):
@@ -20406,6 +20477,16 @@ def handle_post(handler, parsed) -> bool:
         # revoked-token check are resolved against the state under the lock, so
         # a revoked token is never republished and a create never orphans the
         # link it is refreshing.
+        # #8797 follow-up: the publish is monotonic per conversation. The
+        # generation this build belongs to is read BEFORE the slow build, so a
+        # revoke that advances the generation while the build runs makes this
+        # build stale, and the publish step below refuses it.
+        #
+        # The read needs no lock: the generation only ever moves forward, so
+        # reading it early can only make this build MORE likely to be refused,
+        # never less. That keeps the share lock taken exactly once, which is
+        # the #8797 property (a revoke must not wait for a slow build).
+        build_generation = _share_generation_for_session(sid)
         snapshot_source = _share_snapshot_source_for_session(
             sid,
             snapshot_session,
@@ -20453,6 +20534,34 @@ def handle_post(handler, parsed) -> bool:
             # it is live before the snapshot writer may keep it.
             if durable_token and load_share(durable_token) is None:
                 durable_token = ""
+            # #8734: a link that belongs to another conversation is refused as
+            # such. The ownership answer must come before the generation fence:
+            # both refuse with 409, but the caller is told the reason that
+            # actually applies to its link.
+            existing_share = load_share(durable_token) if durable_token else None
+            if existing_share is not None and _link_owned_by_other_conversation(
+                existing_share, sid
+            ):
+                return bad(handler, SHARE_OWNED_ELSEWHERE_MESSAGE, 409)
+            # #8797 follow-up: the publish is monotonic per conversation. This
+            # build read ``build_generation`` before it started, so it may only
+            # publish while that generation is still the newest one. A revoke
+            # or a newer publish that advanced the generation while this build
+            # ran made it stale: the write is refused, the revoked link stays
+            # dead and the newer published snapshot stays untouched.
+            if not _share_generation_is_current(sid, build_generation):
+                return bad(
+                    handler,
+                    "A newer share was published for this conversation; please retry",
+                    409,
+                )
+            # #8797 follow-up: the generation is created and advanced here,
+            # under the owning lock and atomically with this publication, so
+            # the snapshot carries the real value it was published under (the
+            # first publish is 1, never 0) and the writer's own monotonic
+            # comparison is load-bearing rather than comparing 0 against 0.
+            publish_generation = _advance_share_generation(sid)
+            snapshot["share_generation"] = publish_generation
             try:
                 share_meta = write_share_snapshot(
                     snapshot,
@@ -20461,8 +20570,20 @@ def handle_post(handler, parsed) -> bool:
                 )
             except ShareLinkOwnedElsewhere as exc:
                 return bad(handler, str(exc), 409)  # #8734: nothing was written
+            except ShareSnapshotSuperseded:
+                # A newer snapshot is already published under this token. This
+                # build is older, so it must not replace the newer one, and it
+                # must not answer with a link it did not publish either.
+                return bad(
+                    handler,
+                    "A newer share was published for this conversation; please retry",
+                    409,
+                )
             persisted_session.share_token = share_meta["share_token"]
             persisted_session.share_created_at = share_meta["share_created_at"]
+            # The generation was created and advanced before this write, so
+            # every build that read an older value is already stale (#8797
+            # follow-up); nothing to advance after a successful publish.
             # Update the live cached copy BEFORE the durable save (#8255 review,
             # second round): a streaming checkpoint that serializes the live
             # session between the save and the mirror would write
@@ -20577,6 +20698,12 @@ def handle_post(handler, parsed) -> bool:
                     return bad(handler, str(exc), 409)  # #8734: the link and both pairs are untouched
                 if load_share(token) is not None:
                     return bad(handler, "Share link could not be revoked", 500)
+            # #8797 follow-up: a revoke invalidates every build that is still
+            # in flight for this conversation. Advancing the generation under
+            # this lock makes those builds stale, so a build that read an older
+            # generation cannot publish over the revoked link when it reaches
+            # its own publish step.
+            _advance_share_generation(sid)
             # A writer may have saved while the revoke was reading the snapshot
             # store. Re-read so the state we persist is the newest one, not the
             # copy that was current when the token was resolved (#8255 review,
