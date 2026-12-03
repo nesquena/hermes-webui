@@ -13,6 +13,7 @@ let _delegatesSid='';
 let _delegatesTimer=null;
 let _delegatesWatchUntil=0;
 let _delegatesInflightSid='';
+let _delegatesRefreshQueued=false;
 let _delegatesData=null;
 let _delegatesCollapsed=false;
 let _delegatesOpenTails=Object.create(null);
@@ -29,6 +30,7 @@ function _delegatesReset(sid){
   _delegatesStop();
   _delegatesSid=sid||'';
   _delegatesWatchUntil=0;
+  _delegatesRefreshQueued=false;
   _delegatesData=null;
   _delegatesOpenTails=Object.create(null);
   _renderDelegatesStrip();
@@ -60,9 +62,12 @@ async function refreshDelegatesStrip(sid,opts={}){
   if(opts.watch) _delegatesWatchUntil=Date.now()+DELEGATES_WATCH_MS;
   if(opts.stopWatch) _delegatesWatchUntil=0;
   // One request per session at a time. A request still running for a session
-  // the window has left must not block the fetch for the one it opened.
-  if(_delegatesInflightSid===sid) return;
+  // the window has left must not block the fetch for the one it opened. A
+  // refresh that arrives while one runs (e.g. the turn ending) queues exactly
+  // one follow-up, so the in-flight request's older snapshot is never final.
+  if(_delegatesInflightSid===sid){ _delegatesRefreshQueued=true; return; }
   _delegatesInflightSid=sid;
+  _delegatesRefreshQueued=false;
   let data=null;
   try{
     data=await api('/api/session/delegates?session_id='+encodeURIComponent(sid),{timeoutToast:false,retries:0,redirect401:false});
@@ -71,9 +76,13 @@ async function refreshDelegatesStrip(sid,opts={}){
   }finally{
     if(_delegatesInflightSid===sid) _delegatesInflightSid='';
   }
-  if(sid!==_delegatesSid||sid!==_delegatesCurrentSid()) return;
+  if(sid!==_delegatesSid||sid!==_delegatesCurrentSid()){ _delegatesRefreshQueued=false; return; }
   if(data&&Array.isArray(data.delegations)) _delegatesData=data;
   _renderDelegatesStrip();
+  if(_delegatesRefreshQueued){
+    _delegatesRefreshQueued=false;
+    return refreshDelegatesStrip(sid);
+  }
   _delegatesSchedule(_delegatesData);
 }
 
@@ -134,6 +143,7 @@ function _delegatesTaskRow(task,delegation){
   if(hasTail){
     const toggle=_delegatesEl('button','delegate-tail-toggle',open?t('delegates_hide_log'):t('delegates_show_log'));
     toggle.type='button';
+    toggle.dataset.focusKey='tail:'+key;
     toggle.setAttribute('aria-expanded',open?'true':'false');
     toggle.onclick=()=>{_delegatesOpenTails[key]=!open;_renderDelegatesStrip();};
     head.appendChild(toggle);
@@ -141,7 +151,10 @@ function _delegatesTaskRow(task,delegation){
   if(task.child_session_id){
     const link=_delegatesEl('button','delegate-open',t('delegates_open_transcript'));
     link.type='button';
-    link.onclick=()=>{if(typeof loadSession==='function') loadSession(task.child_session_id);};
+    link.dataset.focusKey='open:'+key;
+    // Exact target: a child of a compressed conversation must open itself, not
+    // fold into the parent's lineage (the sidebar's child links do the same).
+    link.onclick=()=>{if(typeof loadSession==='function') loadSession(task.child_session_id,{skipLineageResolve:true});};
     head.appendChild(link);
   }
   row.appendChild(head);
@@ -165,15 +178,21 @@ function _renderDelegatesStrip(){
   }
   const running=Number(data.running)||0;
   const taskCount=delegations.reduce((n,d)=>n+((d.tasks||[]).length),0);
-  // Keep a tail the user scrolled up in place across refreshes.
+  // Keep a tail the user scrolled up in place across refreshes, and the list's
+  // own scroll position and keyboard focus (the rows are rebuilt each refresh).
   const scrollTops={};
   strip.querySelectorAll('pre.delegate-tail[data-key]').forEach(pre=>{
     if(pre.scrollTop+pre.clientHeight<pre.scrollHeight-4) scrollTops[pre.dataset.key]=pre.scrollTop;
   });
+  const oldBody=strip.querySelector('.delegates-body');
+  const bodyScrollTop=oldBody?oldBody.scrollTop:0;
+  const active=(typeof document!=='undefined')?document.activeElement:null;
+  const focusKey=(active&&strip.contains(active)&&active.dataset)?(active.dataset.focusKey||''):'';
   strip.hidden=false;
   strip.classList.toggle('is-running',running>0);
   const header=_delegatesEl('button','delegates-header');
   header.type='button';
+  header.dataset.focusKey='header';
   header.setAttribute('aria-expanded',_delegatesCollapsed?'false':'true');
   header.appendChild(_delegatesEl('span','delegates-title',t('delegates_title')));
   header.appendChild(_delegatesEl('span','delegates-summary',
@@ -202,6 +221,11 @@ function _renderDelegatesStrip(){
     const key=pre.dataset.key;
     pre.scrollTop=(key in scrollTops)?scrollTops[key]:pre.scrollHeight;
   });
+  if(bodyScrollTop) body.scrollTop=bodyScrollTop;
+  if(focusKey){
+    const target=Array.from(strip.querySelectorAll('[data-focus-key]')).find(el=>el.dataset.focusKey===focusKey);
+    if(target&&typeof target.focus==='function'){ try{ target.focus({preventScroll:true}); }catch(_){ target.focus(); } }
+  }
 }
 
 // Called from syncTopbar() on every session change (including leaving a

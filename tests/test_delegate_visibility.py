@@ -512,6 +512,8 @@ function mkEl(tag){
     querySelectorAll(sel){const out=[];const want=sel.split('[')[0].split('.');const tag=want[0],cls=want[1];
       (function walk(n){for(const c of n.children){if((!tag||c.tagName===tag)&&(!cls||String(c.className).split(' ').includes(cls))&&(!sel.includes('[data-key]')||c.dataset.key))out.push(c);walk(c);}})(this);return out;},
     querySelector(sel){return this.querySelectorAll(sel)[0]||null;},
+    contains(n){if(n===this)return true;return this.children.some(c=>c.contains&&c.contains(n));},
+    focus(){ctx.document.activeElement=this;},
   };
   return el;
 }
@@ -520,11 +522,11 @@ const timers=[];
 const ctx={
   S:{session:{session_id:'p1'}},
   calls:[],responses:[],
-  document:{getElementById:id=>id==='delegatesStrip'?strip:null,createElement:mkEl},
+  document:{getElementById:id=>id==='delegatesStrip'?strip:null,createElement:mkEl,activeElement:null},
   setTimeout:(fn,ms)=>{timers.push({fn,ms});return timers.length;},
   clearTimeout:()=>{},
   t:(k,...a)=>k+(a.length?':'+a.join(','):''),
-  loadSession:sid=>ctx.calls.push('load:'+sid),
+  loadSession:(sid,opts)=>ctx.calls.push('load:'+sid+(opts&&opts.skipLineageResolve?':exact':'')),
   Date, Math, Number, String, Object, Array, encodeURIComponent, Promise, console,
 };
 ctx.api=async(path,opts)=>{ctx.calls.push(path);const r=ctx.responses.shift();if(r instanceof Error)throw r;return r;};
@@ -577,6 +579,37 @@ function find(n,cls){const out=[];(function w(x){for(const c of x.children){if(S
     pending[0](running);await first;
     pending[1]({...running,session_id:'p2'});await new Promise(r=>setImmediate(r));
     out.shown=!strip.hidden;out.timers=timers.length;
+  }else if(scenario==='queued'){
+    // The turn ends while a poll that captured an empty snapshot is in flight:
+    // one follow-up fetch must run, and its result is what the strip shows.
+    const pending=[];ctx.api=(path)=>{ctx.calls.push(path);return new Promise(r=>pending.push(r));};
+    const first=d.refreshDelegatesStrip('p1',{watch:true});
+    const second=d.refreshDelegatesStrip('p1',{stopWatch:true});
+    const third=d.refreshDelegatesStrip('p1');
+    out.callsDuring=ctx.calls.length;
+    await second;await third;
+    pending[0](empty);
+    for(let i=0;i<5;i++) await new Promise(r=>setImmediate(r));
+    out.callsAfterFirst=ctx.calls.length;
+    out.hiddenAfterFirst=strip.hidden;
+    if(pending[1]) pending[1](idle);
+    await first;
+    out.calls=ctx.calls.length;out.shown=!strip.hidden;out.texts=texts(strip);out.timers=timers.length;
+  }else if(scenario==='keep-place'){
+    ctx.responses.push(running,running);
+    await d.refreshDelegatesStrip('p1');
+    const body=find(strip,'delegates-body')[0];body.scrollTop=57;
+    const link=find(strip,'delegate-open')[0];link.focus();
+    await d.refreshDelegatesStrip('p1');
+    const body2=find(strip,'delegates-body')[0];const link2=find(strip,'delegate-open')[0];
+    out.rebuilt=body2!==body&&link2!==link;
+    out.scroll=body2.scrollTop;
+    out.focusIsNewLink=ctx.document.activeElement===link2;
+    out.focusKey=link2.dataset.focusKey;
+    // Focus outside the strip is left alone.
+    const outside=mkEl('input');ctx.document.activeElement=outside;
+    ctx.responses.push(running);await d.refreshDelegatesStrip('p1');
+    out.outsideKept=ctx.document.activeElement===outside;
   }else if(scenario==='error'){
     ctx.responses.push(new Error('offline'));
     await d.refreshDelegatesStrip('p1');out.hidden=strip.hidden;out.timers=timers.length;
@@ -610,7 +643,7 @@ def test_client_renders_status_profile_route_tail_and_open_link(tmp_path):
     # Running tasks show their tail; finished ones keep it collapsed.
     assert out["tails"] == ["l1\nl2\nlast line"]
     assert out["timers"] == [3000]                    # polls while running
-    assert out["afterOpen"] == "load:child_1"
+    assert out["afterOpen"] == "load:child_1:exact"
 
 
 def test_client_stops_polling_when_nothing_runs(tmp_path):
@@ -678,3 +711,26 @@ def test_i18n_keys_in_every_locale():
     locales = src.count("sessions_profile_all:")
     for key in used:
         assert src.count(f"{key}:") == locales, key
+
+
+def test_client_open_transcript_targets_the_child_exactly(tmp_path):
+    # A child of a compressed conversation must not fold into the parent lineage.
+    out = _run_client(tmp_path, "render")
+    assert out["afterOpen"] == "load:child_1:exact"
+
+
+def test_client_refresh_during_inflight_request_queues_one_followup(tmp_path):
+    out = _run_client(tmp_path, "queued")
+    assert out["callsDuring"] == 1          # one request at a time
+    assert out["callsAfterFirst"] == 2      # the turn-end refresh is not dropped...
+    assert out["calls"] == 2                # ...and is queued once, not per caller
+    assert out["shown"] is True and "Build report" in out["texts"]
+    assert out["timers"] == 0               # idle and watch stopped: polling ends
+
+
+def test_client_refresh_keeps_scroll_and_focus(tmp_path):
+    out = _run_client(tmp_path, "keep-place")
+    assert out["rebuilt"] is True
+    assert out["scroll"] == 57
+    assert out["focusIsNewLink"] is True and out["focusKey"] == "open:deleg_1:0"
+    assert out["outsideKept"] is True
