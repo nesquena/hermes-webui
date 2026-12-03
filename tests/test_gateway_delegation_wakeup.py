@@ -166,7 +166,13 @@ def test_wake_uses_fixed_prompt_and_result_reaches_parent_once(env):
 # the real poller, so the delivered content is exactly what a Gateway delivery carries.
 
 def _producer_text(evt):
-    return pytest.importorskip("tools.process_registry_notifications")._format_async_delegation(evt)
+    from api.agent_compat import agent_attr
+    # Agent v0.23.6 moved the formatter to agent.completion_notices.rendering, with no compat name.
+    fmt = agent_attr("tools.process_registry_notifications", "_format_async_delegation",
+                     "agent.completion_notices.rendering", None)
+    if fmt is None:
+        pytest.skip("the installed Agent has no async-delegation notice formatter")
+    return fmt(evt)
 
 
 def _batch(*results, **extra):

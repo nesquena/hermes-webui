@@ -1053,7 +1053,10 @@ _SUBPROCESS_TIMEOUT_S = 60
 def _agent_checkout(module) -> Path:
     """The Agent checkout holding ``module`` (Agent v0.23.6 moved it a level deeper)."""
     here = Path(module.__file__).resolve()
-    return next((p for p in here.parents if (p / "run_agent.py").is_file()), here.parents[1])
+    checkout = next((p for p in here.parents if (p / "run_agent.py").is_file()), None)
+    if checkout is None:
+        pytest.skip(f"no Agent checkout (run_agent.py) above {here}")
+    return checkout
 
 
 def test_real_core_restart_delivers_async_completion_exactly_once(tmp_path):

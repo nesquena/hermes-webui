@@ -262,9 +262,9 @@ print(json.dumps({
 def _fresh_process(tmp_path: Path, agent_dir: Path, script: str) -> dict:
     home = tmp_path / "home"
     home.mkdir()
-    env = dict(os.environ)
-    for key in ("PYTHONPATH", "HERMES_WEBUI_PYTHON"):
-        env.pop(key, None)
+    # A minimal explicit env: nothing inherited from the test runner can steer which Agent the child imports.
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8", "HOME": str(home),
+           "TMPDIR": str(tmp_path)}
     env.update(
         HERMES_HOME=str(home),
         HERMES_BASE_HOME=str(home),
