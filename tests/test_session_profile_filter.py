@@ -344,3 +344,115 @@ def test_session_urls_keep_the_filter_parameter():
 def test_profile_tabs_sit_next_to_the_source_tabs():
     render = _extract_block("if(window._showCliSessions || cliSessionCount>0){", "// Show/hide archived toggle")
     assert render.index("session-source-tabs") < render.index("_renderSessionProfileTabs()")
+
+
+# ── Review fixes: stale filter after a deleted profile; cache scope per tab ──
+
+def _extract_async_function(name: str) -> str:
+    m = re.search(r"\nasync function " + re.escape(name) + r"\(", SESSIONS_JS)
+    assert m, name
+    start = m.start() + 1
+    depth = 0
+    i = SESSIONS_JS.index("{", start)
+    while True:
+        ch = SESSIONS_JS[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return SESSIONS_JS[start:i + 1]
+        i += 1
+
+
+def _refresh_harness(url: str, failure: dict, cached_scope=None) -> dict:
+    """Run _runRenderSessionListRefresh with the list request failing."""
+    refresh = _extract_async_function("_runRenderSessionListRefresh")
+    return _client_harness(url, body=f"""
+let _pendingSessionListPayload=null, _contentSearchResults=[], _sessionListHasLoadedOnce=true;
+const _SESSION_LIST_BOOT_TIMEOUT_MS=1000;
+let _renderSessionListGen=1, _profileSwitchListEmbargo=false, _sessionListSkeletonActive=true;
+let _allSessions=[{{session_id:'cached'}}], _sidebarReferenceSessions=[];
+let _allSessionsScope={json.dumps(cached_scope)};
+const calls={{errors:0, repaint:0, cleared:0, rerender:[], requested:[]}};
+const $=()=>({{value:''}});
+const _requestedSessionSidebarSource=()=>'webui';
+const _sessionListExcludeHiddenEnabled=()=>false;
+const _isSessionListUserInteracting=()=>false;
+const _applySessionListPayload=()=>{{ calls.applied=true; }};
+const _showSessionListLoadError=()=>{{ calls.errors++; }};
+const _repaintSidebarForBackgroundChurn=()=>{{ calls.repaint++; }};
+const _repaintSidebarKeepingProjectPicker=()=>{{ calls.repaint++; }};
+const _clearSessionSourceTabCounts=()=>{{ calls.cleared++; }};
+const _loadSidebarSessionListPayload=async(qs)=>{{
+  calls.requested.push(qs);
+  const err=new Error({json.dumps(failure['message'])}); err.status={failure['status']}; throw err;
+}};
+renderSessionList=(opts)=>{{ calls.rerender.push(opts); return Promise.resolve(); }};
+{refresh}
+(async()=>{{
+  await _runRenderSessionListRefresh({{deferWhileInteracting:true}}, 1);
+  out.calls=calls; out.filter=_sessionProfileFilter; out.showAll=_showAllProfiles;
+  out.allSessions=_allSessions.map(s=>s.session_id); out.scope=_allSessionsScope;
+  out.query=_sessionListQueryString(); out.href=window.location.href;
+  console.log(JSON.stringify(out));
+}})();
+""")
+
+
+UNKNOWN_PROFILE = {"status": 400, "message": "Unknown sessions_profile"}
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+def test_deleted_profile_filter_is_dropped_and_default_list_loaded():
+    out = _refresh_harness("http://h/session/abc?x=1&sessions_profile=ghost", UNKNOWN_PROFILE)
+    assert "sessions_profile=ghost" in out["calls"]["requested"][0]
+    assert out["filter"] == "" and out["showAll"] is False
+    assert out["href"] == "http://h/session/abc?x=1"  # removed from this window's URL
+    assert "sessions_profile=ghost" not in out["query"]
+    assert out["calls"]["rerender"] == [{"deferWhileInteracting": False}]
+    assert out["calls"]["errors"] == 0
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.parametrize("url,failure", [
+    ("http://h/?sessions_profile=all", UNKNOWN_PROFILE),          # All is never "unknown"
+    ("http://h/", UNKNOWN_PROFILE),                               # no filter to drop: no loop
+    ("http://h/?sessions_profile=beta", {"status": 400, "message": "Bad request"}),
+    ("http://h/?sessions_profile=beta", {"status": 500, "message": "Unknown sessions_profile"}),
+])
+def test_other_failures_keep_the_filter_and_show_the_error(url, failure):
+    before = _client_harness(url, body="out.filter=_sessionProfileFilter;")["filter"]
+    out = _refresh_harness(url, failure)
+    assert out["filter"] == before
+    assert out["calls"]["rerender"] == []
+    assert out["calls"]["errors"] == 1
+
+
+def _scope(profile_filter):
+    return {"profile": "alpha", "allProfiles": True, "profileFilter": profile_filter,
+            "sidebarSource": "webui", "excludeHidden": False}
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+def test_failed_tab_does_not_show_another_tabs_cached_rows():
+    # Rows of tab "beta" are cached; tab "gamma" is selected and its request fails.
+    out = _refresh_harness("http://h/?sessions_profile=gamma", {"status": 503, "message": "down"},
+                           cached_scope=_scope("beta"))
+    assert out["allSessions"] == []
+    assert out["scope"]["profileFilter"] == "gamma"
+    assert out["calls"]["cleared"] == 1
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+def test_failed_refresh_of_the_same_tab_keeps_its_cached_rows():
+    out = _refresh_harness("http://h/?sessions_profile=beta", {"status": 503, "message": "down"},
+                           cached_scope=_scope("beta"))
+    assert out["allSessions"] == ["cached"]
+    assert out["calls"]["cleared"] == 0 and out["calls"]["repaint"] == 1
+
+
+def test_loaded_cache_scope_records_the_profile_filter():
+    block = SESSIONS_JS[SESSIONS_JS.index("  _allSessionsScope = {"):]
+    block = block[:block.index("};")]
+    assert "profileFilter: _sessionProfileFilter," in block

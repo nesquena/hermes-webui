@@ -7945,6 +7945,9 @@ function _applySessionListPayload(sessData, projData, opts){
       ? sessData.active_profile
       : (S.activeProfile || 'default'),
     allProfiles: !!_showAllProfiles,
+    // The window's profile filter tab: two tabs can share every other field
+    // (e.g. two other profiles while All is off), so the cache records it too.
+    profileFilter: _sessionProfileFilter,
     sidebarSource: _requestedSessionSidebarSource(),
     excludeHidden: _sessionListExcludeHiddenEnabled(),
   };
@@ -8182,6 +8185,16 @@ async function _runRenderSessionListRefresh(opts, _gen){
     // switch-owned render (after the embargo lifts) is the only one allowed to resolve the
     // skeleton; if the switch itself fails, its catch clears the skeleton + embargo.
     if (_profileSwitchListEmbargo) return;
+    // A saved ?sessions_profile= naming a profile that no longer exists is
+    // refused with 400. Drop it from this window (and its URL) and load the
+    // default list instead of retrying the same filter forever. Clearing it
+    // makes the retry a plain fetch, so this cannot loop.
+    if (e && e.status === 400 && _sessionProfileFilter && _sessionProfileFilter !== 'all'
+        && /sessions_profile/.test(String(e.message || ''))) {
+      _setSessionProfileFilter('');
+      void renderSessionList(Object.assign({}, opts || {}, {deferWhileInteracting:false}));
+      return;
+    }
     _showSessionListLoadError(e);
     // Only fall back to the cached rows if they were loaded under the SAME
     // scope we're requesting now. After a profile switch the cache holds the
@@ -8191,12 +8204,14 @@ async function _runRenderSessionListRefresh(opts, _gen){
     const _curScope = {
       profile: S.activeProfile || 'default',
       allProfiles: !!_showAllProfiles,
+      profileFilter: _sessionProfileFilter,
       sidebarSource: _requestedSessionSidebarSource(),
       excludeHidden: _sessionListExcludeHiddenEnabled(),
     };
     const _scopeMatches = _allSessionsScope
       && _allSessionsScope.profile === _curScope.profile
       && _allSessionsScope.allProfiles === _curScope.allProfiles
+      && _allSessionsScope.profileFilter === _curScope.profileFilter
       && _allSessionsScope.sidebarSource === _curScope.sidebarSource
       && _allSessionsScope.excludeHidden === _curScope.excludeHidden;
     // #4671: the /api/sessions fetch failed — clear the skeleton flag so this error
