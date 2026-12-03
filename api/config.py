@@ -11021,13 +11021,25 @@ class _OriginBoundRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 _CUSTOM_PROBE_OPENER = urllib.request.build_opener(_OriginBoundRedirectHandler())
-# Installed as this process's default opener so EVERY urllib request the WebUI
-# makes — the credential-bearing model-catalog probe included — refuses a
-# cross-origin 3xx instead of replaying its Authorization header to a host no
-# record declared (#9225). Same-origin redirects are followed unchanged.
-# Callers that patch ``urllib.request.urlopen`` (the test suite's seam) bypass
-# the opener entirely and are unaffected.
-urllib.request.install_opener(_CUSTOM_PROBE_OPENER)
+
+
+def _open_catalog_probe(req, timeout):
+    """Open ONE credential-bearing catalog probe under the origin-bound policy.
+
+    The redirect policy belongs to this transport and nothing else. Installing
+    the opener process-wide (``urllib.request.install_opener``) also rewrote
+    unrelated requests: an unauthenticated gateway-capability or
+    gateway-health read then refused its own cross-origin redirect and read
+    as unreachable (#9225 review). Keeping the opener local leaves every
+    other urllib caller on the default handler policy while a catalog probe
+    still cannot carry its record's credential off the declared origin.
+
+    Tests replace THIS seam to observe catalog traffic. Patching
+    ``urllib.request.urlopen`` instead bypasses the opener, so the policy
+    under test would never execute and the suite would read green while the
+    protection was gone.
+    """
+    return _CUSTOM_PROBE_OPENER.open(req, timeout=timeout)
 
 
 def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = False) -> dict:
@@ -11116,14 +11128,12 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
     _pending_probes: dict[tuple[str, str], tuple[threading.Event, dict]] = {}
 
     def _read_probe_payload(req, probe_key, timeout):
-        import urllib.request
-
         pending = _pending_probes.get(probe_key)
         if pending is None:
             # Keep synchronous/full-cap continuation semantics. A bounded
             # attempt gets the remaining caller window, not just its fair slice.
             if _models_rebuild_deadline is None or _models_rebuild_abandoned.is_set():
-                with urllib.request.urlopen(req, timeout=timeout) as response:  # nosec B310
+                with _open_catalog_probe(req, timeout=timeout) as response:  # nosec B310
                     return json.loads(response.read().decode("utf-8"))
             remaining = max(timeout, _models_rebuild_deadline - time.monotonic() - 0.05)
             request_timeout = min(CUSTOM_MODELS_ENDPOINT_TIMEOUT_SECONDS, remaining)
@@ -11131,7 +11141,7 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
 
             def read():
                 try:
-                    with urllib.request.urlopen(req, timeout=request_timeout) as response:  # nosec B310
+                    with _open_catalog_probe(req, timeout=request_timeout) as response:  # nosec B310
                         outcome["data"] = json.loads(response.read().decode("utf-8"))
                 except Exception as exc:
                     outcome["error"] = exc

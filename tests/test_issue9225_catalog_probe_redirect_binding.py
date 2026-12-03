@@ -33,27 +33,32 @@ SHARED_KEY = "***"
 class _Endpoint:
     """One loopback endpoint; records every Authorization header it receives.
 
-    ``redirect_to`` makes it answer 302 to another endpoint's /models path,
-    modelling a record whose endpoint bounces the probe elsewhere.
+    ``redirect_to`` makes it answer 302 to another endpoint, modelling a record
+    (or an unrelated reader) whose endpoint bounces the request elsewhere.
+    ``redirect_match`` decides which paths bounce — default is the catalog
+    probe's ``/models`` path; ``payload`` is the JSON body served on a
+    non-redirecting request.
     """
 
-    def __init__(self, redirect_to=None):
+    def __init__(self, redirect_to=None, payload=None, redirect_match=None):
         self.requests = []
         outer = self
         self.redirect_to = redirect_to
+        self.redirect_match = redirect_match or (lambda path: path.endswith("/models"))
+        self.payload = payload if payload is not None else {"data": [{"id": "probe-model"}]}
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802
                 outer.requests.append(
                     {"path": self.path, "auth": self.headers.get("Authorization")}
                 )
-                if outer.redirect_to and self.path.endswith("/models"):
+                if outer.redirect_to and outer.redirect_match(self.path):
                     self.send_response(302)
                     self.send_header("Location", outer.redirect_to)
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
-                body = json.dumps({"data": [{"id": "probe-model"}]}).encode()
+                body = json.dumps(outer.payload).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -68,6 +73,10 @@ class _Endpoint:
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
         self.base_url = f"http://127.0.0.1:{self._server.server_address[1]}/v1"
+
+    @property
+    def origin(self):
+        return f"http://127.0.0.1:{self._server.server_address[1]}"
 
     def auth_headers(self):
         return [r["auth"] for r in self.requests if r["auth"]]
@@ -251,3 +260,95 @@ def test_same_origin_redirect_still_serves_the_probe(tmp_path, monkeypatch):
         "the same-origin redirect stopped serving the /v1/models probe: "
         f"{probe_models!r}"
     )
+
+
+def test_unauthenticated_capability_probe_follows_cross_origin_redirect(monkeypatch):
+    """An UNAUTHENTICATED capability read must keep the default redirect policy.
+
+    This reader sends no credential, so there is nothing to bind to an origin.
+    Installing the catalog probe's opener as the process default made it
+    refuse its own cross-origin 302 and report the gateway as lacking
+    approval support (#9225 review). The catalog policy must stay local to
+    the catalog transport.
+    """
+    target = _Endpoint(
+        payload={
+            "features": {
+                "approval_events": True,
+                "run_approval_response": True,
+                "approval_identity_v1": True,
+            }
+        }
+    )
+    front = _Endpoint(
+        redirect_to=f"{target.origin}/v1/capabilities",
+        redirect_match=lambda path: path.endswith("/capabilities"),
+    )
+    try:
+        config.invalidate_gateway_caps()
+        caps = config.get_gateway_caps(front.origin, "")
+    finally:
+        front.close()
+        target.close()
+        config.invalidate_gateway_caps()
+
+    assert caps["capabilities_reachable"] is True, (
+        f"the unauthenticated capability probe failed instead of following a "
+        f"cross-origin redirect: {caps.get('probe_error')!r}"
+    )
+    assert caps["approval_events"] is True
+    assert caps["run_approval_response"] is True
+    assert caps["approval_identity_v1"] is True
+    # No credential exists on this path, so none can be replayed anywhere.
+    assert front.auth_headers() == []
+    assert target.auth_headers() == []
+
+
+def test_unauthenticated_gateway_health_probe_follows_cross_origin_redirect(monkeypatch):
+    """An UNAUTHENTICATED gateway-health read must keep the default policy.
+
+    Version detection sends no credential and follows a 302 to another origin
+    normally. With the catalog opener installed process-wide it read the
+    redirect as a failure and reported no version (#9225 review).
+    """
+    from api import updates as updates_mod
+
+    target = _Endpoint(payload={"version": "9.9.9-redirect"})
+    front = _Endpoint(
+        redirect_to=f"{target.origin}/health",
+        redirect_match=lambda path: path.startswith("/health"),
+    )
+    try:
+        monkeypatch.setenv("GATEWAY_HEALTH_URL", front.origin)
+        version = updates_mod._detect_agent_version_from_gateway_health(timeout=3.0)
+    finally:
+        front.close()
+        target.close()
+
+    assert version == "9.9.9-redirect", (
+        "the unauthenticated health probe stopped following its cross-origin "
+        f"redirect and lost the version: {version!r}"
+    )
+    assert front.auth_headers() == []
+    assert target.auth_headers() == []
+
+
+def test_catalog_probe_transport_is_a_local_seam_not_the_process_default():
+    """The redirect policy is applied by the catalog transport alone.
+
+    Guards the mechanism: a regression that reinstalls a process-wide opener
+    (or drops the seam and calls the default ``urlopen``) is what produced
+    the two failures above, so assert both halves directly.
+    """
+    import inspect
+    import urllib.request
+
+    # A process-wide install would make the catalog opener the default one.
+    assert getattr(urllib.request, "_opener", None) is not config._CUSTOM_PROBE_OPENER
+
+    # The catalog path resolves the policy through the explicit seam.
+    assert "_CUSTOM_PROBE_OPENER.open(" in inspect.getsource(config._open_catalog_probe)
+    read_probe_source = inspect.getsource(config.get_available_models)
+    assert "_open_catalog_probe(" in read_probe_source
+    assert "urllib.request.urlopen(req" not in read_probe_source
+
