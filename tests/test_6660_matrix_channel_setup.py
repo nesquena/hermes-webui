@@ -517,12 +517,76 @@ def test_inline_comment_on_e2ee_survives_a_save_that_does_not_touch_it(homes, mo
                                         "home_room", "e2ee_mode")}
     status, data = _post(monkeypatch, "/api/channels/matrix", {**body, "access_token": "", "password": ""})
     assert status == 200, data
-    assert _env(homes["alpha"])["MATRIX_E2EE_MODE"] == "required"
+    # The E2EE line was not part of the change, so it is left byte-for-byte, comment included.
+    assert _env(homes["alpha"])["MATRIX_E2EE_MODE"] == "required # pinned"
     assert shown["e2ee_mode"] == data["e2ee_mode"] == "required"
+
+
+def _unchanged_body(shown, **over):
+    """What the UI posts when nothing was changed: the shown values, secrets left blank."""
+    body = {key: shown[key] for key in ("profile", "homeserver", "auth_method", "user_id", "allowed_users",
+                                        "home_room", "e2ee_mode")}
+    return {**body, "access_token": "", "password": "", **over}
+
+
+def test_legacy_encryption_on_reads_as_required_and_an_unchanged_save_keeps_it(homes, monkeypatch):
+    """The Agent's env bridge treats MATRIX_ENCRYPTION=on as true (is_truthy_value)."""
+    homes, _active = homes
+    (homes["alpha"] / ".env").write_text(
+        "MATRIX_HOMESERVER=https://matrix.example.org\nMATRIX_ACCESS_TOKEN=DUMMY_TOKEN\n"
+        "MATRIX_ENCRYPTION=on\nMATRIX_ALLOWED_USERS=@me:example.org\n",
+        encoding="utf-8",
+    )
+    _status, shown = _get("/api/channels/matrix")
+    assert shown["e2ee_mode"] == "required"
+    status, data = _post(monkeypatch, "/api/channels/matrix", _unchanged_body(shown, allowed_users=["@me:example.org",
+                                                                                                    "@ops:example.org"]))
+    assert status == 200, data
+    env = _env(homes["alpha"])
+    assert env["MATRIX_ENCRYPTION"] == "on" and "MATRIX_E2EE_MODE" not in env
+    assert env["MATRIX_ALLOWED_USERS"] == "@me:example.org,@ops:example.org"
+
+
+def test_a_save_that_keeps_the_shown_mode_writes_no_e2ee_keys(homes, monkeypatch):
+    """With no E2EE line in .env the form shows off, but config.yaml may set
+    platforms.matrix.e2ee_mode, which the form cannot see. An unchanged save must not
+    write MATRIX_E2EE_MODE=off over it; a real change still writes the mode."""
+    homes, _active = homes
+    (homes["alpha"] / ".env").write_text(
+        "MATRIX_HOMESERVER=https://matrix.example.org\nMATRIX_ACCESS_TOKEN=DUMMY_TOKEN\n"
+        "MATRIX_ALLOWED_USERS=@me:example.org\n",
+        encoding="utf-8",
+    )
+    _status, shown = _get("/api/channels/matrix")
+    assert shown["e2ee_mode"] == "off"
+    status, data = _post(monkeypatch, "/api/channels/matrix", _unchanged_body(shown, home_room="!Abc123_-xyz"))
+    assert status == 200, data
+    env = _env(homes["alpha"])
+    assert "MATRIX_E2EE_MODE" not in env and "MATRIX_ENCRYPTION" not in env
+    assert env["MATRIX_HOME_ROOM"] == "!Abc123_-xyz"
+    status, data = _post(monkeypatch, "/api/channels/matrix", _unchanged_body(shown, e2ee_mode="required"))
+    assert status == 200, data
+    assert _env(homes["alpha"])["MATRIX_E2EE_MODE"] == "required"
+
+
+def test_a_token_written_as_blank_then_a_comment_is_not_a_saved_token(homes, monkeypatch):
+    """python-dotenv 1.2.4 reads ``KEY= # note`` as empty, so the Agent has no token."""
+    homes, _active = homes
+    (homes["alpha"] / ".env").write_text(
+        "MATRIX_HOMESERVER=https://matrix.example.org\nMATRIX_ACCESS_TOKEN= # todo\n"
+        "MATRIX_ALLOWED_USERS=@me:example.org\n",
+        encoding="utf-8",
+    )
+    _status, shown = _get("/api/channels/matrix")
+    assert shown["has_access_token"] is False and shown["configured"] is False
+    status, data = _post(monkeypatch, "/api/channels/matrix", _unchanged_body(shown))
+    assert status == 400 and "required" in data["error"]
 
 
 # Single editable lines and the value python-dotenv reads for them (checked against
 # python-dotenv itself below when it is installed).
+# python-dotenv 1.2.4 reads blanks-then-# as empty; 1.2.2 reads the comment as the value.
+_BLANKS_THEN_COMMENT = "MATRIX_USER_ID= # after the blanks this is a comment"
 _DOTENV_VALUES = [
     ("MATRIX_E2EE_MODE=required # pinned", "MATRIX_E2EE_MODE", "required"),
     ("MATRIX_HOMESERVER=https://hs.example.org\t# tab before the comment", "MATRIX_HOMESERVER", "https://hs.example.org"),
@@ -535,7 +599,7 @@ _DOTENV_VALUES = [
     ("MATRIX_ENCRYPTION=true#no-blank-so-not-a-comment", "MATRIX_ENCRYPTION", "true#no-blank-so-not-a-comment"),
     ("MATRIX_E2EE_MODE=   optional   ", "MATRIX_E2EE_MODE", "optional"),
     ("MATRIX_HOMESERVER=", "MATRIX_HOMESERVER", ""),
-    ("MATRIX_USER_ID= # after the blanks this is the value", "MATRIX_USER_ID", "# after the blanks this is the value"),
+    (_BLANKS_THEN_COMMENT, "MATRIX_USER_ID", ""),
 ]
 
 
@@ -551,9 +615,14 @@ def test_form_reads_values_like_python_dotenv(tmp_path, line, key, expected):
 
 @pytest.mark.parametrize("line, key, expected", _DOTENV_VALUES)
 def test_expected_values_are_what_python_dotenv_reads(line, key, expected):
+    import importlib.metadata
     import io
 
     dotenv = pytest.importorskip("dotenv")
+    if line == _BLANKS_THEN_COMMENT:
+        version = tuple(int(part) for part in importlib.metadata.version("python-dotenv").split(".")[:3])
+        if version < (1, 2, 4):
+            pytest.skip("python-dotenv < 1.2.4 reads the comment as the value; the form uses the 1.2.4 reading")
     assert dotenv.dotenv_values(stream=io.StringIO(line + "\n"), interpolate=False)[key] == expected
 
 

@@ -79,7 +79,15 @@ def _load(env_path):
 
 
 def _dotenv_value(raw: str) -> str:
-    """The value python-dotenv reads from the text after ``KEY=``."""
+    """The value python-dotenv reads from the text after ``KEY=``.
+
+    ``KEY= # note`` is read as empty: python-dotenv 1.2.4 (what CI installs, and what
+    the Agent pins on Python 3.14+) reads it that way, while 1.2.2 reads "# note".
+    Empty is the conservative reading for both: a secret written like that does not
+    count as saved, and an E2EE mode written like that falls back to the legacy flag.
+    """
+    if raw[:1] in (" ", "\t") and raw.lstrip().startswith("#"):
+        return ""
     raw = raw.lstrip()
     quoted = _QUOTED.match(raw)
     if quoted:
@@ -97,7 +105,8 @@ def _values(lines, matches) -> dict:
     for line, match in zip(lines, matches, strict=True):  # matches holds one entry per line
         match = match or _LOOSE.match(line)
         if match and match.group("key"):
-            values[match.group("key")] = _dotenv_value(match.group("value"))
+            # Everything after the first "=", blanks included (keys never contain "=").
+            values[match.group("key")] = _dotenv_value(line.rstrip("\r\n").split("=", 1)[1])
     return values
 
 
@@ -110,7 +119,8 @@ def _read_env(env_path) -> tuple[dict, bool]:
     return _values(lines, matches), all(matches)
 
 
-def _write_owned(env_path, updates: dict, require: tuple[str, str] | None = None) -> None:
+def _write_owned(env_path, updates: dict, require: tuple[str, str] | None = None,
+                 e2ee_mode: str | None = None) -> None:
     """Apply ``updates`` (``None`` removes) to form-owned keys in one atomic 0600 replace.
 
     Refuses (ValueError, nothing written) unless every line is blank, a comment or
@@ -122,6 +132,11 @@ def _write_owned(env_path, updates: dict, require: tuple[str, str] | None = None
     drops the rest, and a missing key is appended. All other lines, and a leading
     BOM while any line remains, are kept byte-for-byte. Unlike ``_write_env_file``
     this never sets or pops ``os.environ``, which every gateway launch inherits.
+
+    When ``e2ee_mode`` is given and equals the mode the file already resolves to, the
+    two E2EE keys are left exactly as they are. The form can only show what this
+    file says (not config.yaml's ``platforms.matrix.e2ee_mode``, nor ``${VAR}``
+    values), so a save that did not change the mode must not rewrite it.
     """
     from api.streaming import _ENV_LOCK  # the lock _write_env_file holds for these files
 
@@ -132,8 +147,11 @@ def _write_owned(env_path, updates: dict, require: tuple[str, str] | None = None
             raise ValueError(_UNSUPPORTED) from None
         if not all(matches):
             raise ValueError(_UNSUPPORTED)
-        if require and not _values(lines, matches).get(require[0]):
+        current = _values(lines, matches)
+        if require and not current.get(require[0]):
             raise ValueError(require[1])
+        if e2ee_mode is not None and _e2ee_mode(current) == e2ee_mode:
+            updates = {k: v for k, v in updates.items() if k not in ("MATRIX_E2EE_MODE", "MATRIX_ENCRYPTION")}
         out, placed = [], set()
         for line, match in zip(lines, matches, strict=True):  # matches holds one entry per line
             key = match.group("key") if match else None
@@ -173,7 +191,8 @@ def _e2ee_mode(env: dict) -> str:
     """The adapter's resolution: explicit MATRIX_E2EE_MODE, else legacy MATRIX_ENCRYPTION."""
     raw = (env.get("MATRIX_E2EE_MODE") or "").strip().lower()
     if not raw:
-        return "required" if (env.get("MATRIX_ENCRYPTION") or "").strip().lower() in ("true", "1", "yes") else "off"
+        # The Agent's env bridge uses is_truthy_value (utils/env.py TRUTHY_STRINGS).
+        return "required" if (env.get("MATRIX_ENCRYPTION") or "").strip().lower() in ("true", "1", "yes", "on") else "off"
     return next((mode for mode, aliases in _E2EE_ALIASES.items() if raw in aliases), "off")
 
 
@@ -274,7 +293,8 @@ def save_matrix(payload) -> dict:
         updates[secret_key] = secret
     # A blank secret keeps the saved one, judged under the lock against the file as it
     # is then: another tab may have switched the login method and removed it meanwhile.
-    _write_owned(env_path, updates, require=None if secret else (secret_key, f"{label} is required"))
+    _write_owned(env_path, updates, require=None if secret else (secret_key, f"{label} is required"),
+                 e2ee_mode=mode)
     return matrix_status()
 
 
