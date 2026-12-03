@@ -83,12 +83,16 @@ so it is scoped to the browser tab and to one session id.
 `/api/chat/start` can still reconcile its `effective_model` into the session,
 persisted model state, and dropdown when the browser's selection state has not
 advanced since the request was posted. A newer picker selection is
-authoritative over that older response: when the picker's model-update sequence
-advanced during the request and the session still matches the one-shot
-`_pendingSessionModel` pick for the same session, the response must not rewrite
-the session model/provider, `hermes-webui-model`, persisted model state, or the
-dropdown. This ordering guard preserves normal effective-model reconciliation
-when no intervening pick occurred (#9502).
+authoritative over that older response: the picker records a session-scoped
+selection revision with the picked model/provider and the picker sequence. When
+that revision advanced during the request and the reloaded session still matches
+it, the response must not rewrite the session model/provider,
+`hermes-webui-model`, persisted model state, or the dropdown. The revision is
+separate from the one-shot `_pendingSessionModel` marker, so an accepted
+navigation reload may consume that marker without losing selection ordering. A
+one-shot pending-pick match remains additional evidence for the direct
+no-navigation case. This ordering guard preserves normal effective-model
+reconciliation when no intervening pick occurred (#9502).
 
 ## States that must hold
 
@@ -111,8 +115,9 @@ when no intervening pick occurred (#9502).
 - `tests/test_chat_start_provider_fallback.py` — payload contract plus the
   pick-evidence gate from the `_chatPayloadModelState` seam.
 - `tests/test_issue9502_model_pick_start_race.py` — delayed-start ordering:
-  a newer picker selection survives the older effective-model response, while
-  reconciliation still runs without an intervening pick.
+  a newer picker selection survives the older effective-model response both
+  directly and after an A→B→A reload consumes the one-shot pending marker,
+  while reconciliation still runs without an intervening pick.
 - `tests/test_issue7860_model_picker_split_qualified_id.py` — how a qualified
   id is split into model + provider by `_modelStateForSelect`.
 - `tests/test_7865_settings_default_provider_survives_qualified_save.py` —

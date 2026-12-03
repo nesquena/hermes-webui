@@ -61,6 +61,8 @@ UI_HELPERS_SRC = "\n".join(
         "_readPendingSessionModel",
         "_clearPendingSessionModel",
         "_applyPendingSessionModelForSession",
+        "_rememberSessionModelSelectionRevision",
+        "_readSessionModelSelectionRevision",
     )
 )
 PICKER_START = BOOT_JS.index("$('modelSelect').onchange=async()=>{")
@@ -444,6 +446,12 @@ def test_delayed_start_response_keeps_pick_after_navigation_roundtrip_consumes_p
     assert after_start["storage"]["legacy"] == "model-new"
     assert after_start["storage"]["persisted"] == {"model": "model-new", "model_provider": "prov-new"}
 
+    final = result["final"]
+    assert final["session"]["model"] == "model-new"
+    assert final["session"]["model_provider"] == "prov-new"
+    assert final["selectValue"] == "model-new"
+    assert final["storage"]["legacy"] == "model-new"
+    assert final["storage"]["persisted"] == {"model": "model-new", "model_provider": "prov-new"}
     assert result["startCalls"][1]["body"]["model"] == "model-new"
     assert result["startCalls"][1]["body"]["model_provider"] == "prov-new"
 
