@@ -80,6 +80,7 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(routes, "SESSIONS", sessions)
     monkeypatch.setattr(shares, "SHARES_DIR", tmp_path / "shares")
     yield tmp_path
+    assert not shares._SHARE_BUILDS, "an in-flight share ticket leaked after its request exited"
 
 
 def _make_session(sid=None, *, title="old title", messages=None):
@@ -133,10 +134,11 @@ class _SnapshotBarrier:
     interleaving.
     """
 
-    def __init__(self):
+    def __init__(self, *, only_first=False):
         self.entered = threading.Event()
         self.resume = threading.Event()
         self.builds = 0
+        self.only_first = only_first
 
     def install(self, monkeypatch, *, module="routes"):
         import api.routes as routes
@@ -150,8 +152,9 @@ class _SnapshotBarrier:
 
         def build(session):
             self.builds += 1
-            self.entered.set()
-            assert self.resume.wait(30), "the snapshot barrier was never released"
+            if not self.only_first or self.builds == 1:
+                self.entered.set()
+                assert self.resume.wait(30), "the snapshot barrier was never released"
             return original(session)
 
         monkeypatch.setattr(target, "build_share_snapshot", build)

@@ -1109,28 +1109,43 @@ _COMPRESSION_MARKERS = ("pre_compression_snapshot", "pre_compression_continuatio
 
 #: The process-local share fence (#8797 follow-up).
 #:
-#: One monotonic integer for the whole process, not one entry per conversation.
-#: A build reserves its generation before the slow snapshot work starts, so a
+#: One monotonic integer orders every publish and revoke in the process. A
+#: build reserves its generation before the slow snapshot work starts, so a
 #: build that started later always carries a larger value and wins the writer's
-#: comparison, whichever order the two reach the publish step in. A revoke
-#: reserves a newer value too and writes it into the snapshot, so an in-flight
-#: build that started before the revoke loses against it.
+#: comparison, whichever order the two reach the publish step in.
 #:
-#: The state is deliberately O(1): an integer and a lock, with no per
-#: conversation map to prune and nothing to leak. Its lifetime is the process
-#: lifetime, and that is enough for both properties the fence needs:
+#: The integer alone cannot invalidate a build that began without a live
+#: token: there is no snapshot under that empty token to re-read at publish
+#: time. Each in-flight build therefore also owns a short-lived ticket, keyed
+#: by its conversation. A successful revoke marks that conversation's active
+#: tickets cancelled. Tickets are unregistered when their request finishes, so
+#: this state is bounded by the builds currently in flight, not by history.
 #:
-#: * After a restart no stale value can be reused: every in-flight build died
-#:   with the old process, and the first reservation of the new process seeds
-#:   itself from the stored snapshot, so it is strictly above every value that
-#:   snapshot has ever carried.
-#: * After a conversation is torn down and set up again under the same id, an
-#:   old in-flight build still carries a value this process handed out earlier,
-#:   so it is strictly below any value reserved after the teardown -- the old
-#:   build cannot become eligible again even when its sidecar and snapshot are
-#:   both gone.
+#: Both structures live only in this process. After a restart every in-flight
+#: build died with the old process, and the first reservation seeds itself from
+#: the stored snapshot. After a teardown, an old build still carries a value
+#: this process handed out earlier, strictly below any later reservation.
 _SHARE_FENCE_LOCK = threading.Lock()
 _SHARE_FENCE_VALUE = 0
+_SHARE_BUILDS: dict[str, set["_ShareBuild"]] = {}
+
+
+class _ShareBuild:
+    """One in-flight snapshot build and its revocation state."""
+
+    __slots__ = ("session_id", "generation", "cancelled")
+
+    def __init__(self, session_id: str, generation: int):
+        self.session_id = session_id
+        self.generation = generation
+        self.cancelled = False
+
+
+def _reserve_share_generation_locked(stored_generation: int = 0) -> int:
+    """Reserve while the caller holds ``_SHARE_FENCE_LOCK``."""
+    global _SHARE_FENCE_VALUE
+    _SHARE_FENCE_VALUE = max(_SHARE_FENCE_VALUE, int(stored_generation or 0)) + 1
+    return _SHARE_FENCE_VALUE
 
 
 def reserve_share_generation(stored_generation: int = 0) -> int:
@@ -1146,10 +1161,49 @@ def reserve_share_generation(stored_generation: int = 0) -> int:
     snapshot's own generation and starts above it, so a published snapshot is
     never "ahead" of the process that is about to replace it.
     """
-    global _SHARE_FENCE_VALUE
     with _SHARE_FENCE_LOCK:
-        _SHARE_FENCE_VALUE = max(_SHARE_FENCE_VALUE, int(stored_generation or 0)) + 1
-        return _SHARE_FENCE_VALUE
+        return _reserve_share_generation_locked(stored_generation)
+
+
+def begin_share_build(session_id: str, stored_generation: int = 0) -> _ShareBuild:
+    """Reserve a generation and register an in-flight build atomically.
+
+    Registration shares the counter's lock so a revoke cannot slip between
+    reservation and registration and miss a build that was already starting.
+    """
+    sid = str(session_id or "").strip()
+    with _SHARE_FENCE_LOCK:
+        build = _ShareBuild(sid, _reserve_share_generation_locked(stored_generation))
+        if sid:
+            _SHARE_BUILDS.setdefault(sid, set()).add(build)
+        return build
+
+
+def end_share_build(build: _ShareBuild) -> None:
+    """Unregister a build on every exit path, including refusal and failure."""
+    with _SHARE_FENCE_LOCK:
+        active = _SHARE_BUILDS.get(build.session_id)
+        if active is not None:
+            active.discard(build)
+            if not active:
+                _SHARE_BUILDS.pop(build.session_id, None)
+
+
+def share_build_is_current(build: _ShareBuild) -> bool:
+    """Whether no successful revoke has cancelled this in-flight build."""
+    with _SHARE_FENCE_LOCK:
+        if build.cancelled:
+            return False
+        active = _SHARE_BUILDS.get(build.session_id)
+        return active is not None and build in active
+
+
+def invalidate_share_builds(session_id: str) -> None:
+    """Cancel builds already in flight for one conversation, not future ones."""
+    sid = str(session_id or "").strip()
+    with _SHARE_FENCE_LOCK:
+        for build in tuple(_SHARE_BUILDS.get(sid, ())):
+            build.cancelled = True
 
 
 def stored_share_generation(token: str) -> int:
@@ -1274,8 +1328,9 @@ def write_share_snapshot(snapshot: dict, *, token: str = "", source_session_id: 
     that reaches this writer without going through the route (or with a token
     the route resolved differently) still cannot replace a snapshot published
     under a newer generation. A revoked snapshot is a separate rule (#8399):
-    the tombstone is kept and a fresh token is minted, and the route refuses
-    an in-flight build whose token was revoked before it ever gets here.
+    the tombstone is kept and a fresh token is minted. The route refuses an
+    in-flight build whose live token was revoked, or whose active build ticket
+    was cancelled by a successful revoke, before it ever gets here.
     """
     share_generation = _normalized_share_generation(snapshot.get("share_generation"))
     with _SHARE_LOCK:
@@ -1458,6 +1513,7 @@ def revoke_share_owned_by(token: str, session_id: str) -> bool:
         except Exception:
             logger.warning("Failed to revoke share snapshot %s", path, exc_info=True)
             return False
+        invalidate_share_builds(session_id)
     return True
 
 
@@ -1465,6 +1521,7 @@ def revoke_share(session) -> bool:
     token = str(getattr(session, "share_token", "") or "").strip()
     if not token:
         return False
+    session_id = str(getattr(session, "session_id", "") or "").strip()
     with _SHARE_LOCK:
         try:
             path = _share_path(token)
@@ -1487,4 +1544,5 @@ def revoke_share(session) -> bool:
                 _share_generation_of(payload)
             )
             _write_json_atomic(path, payload)
+            invalidate_share_builds(session_id)
     return True

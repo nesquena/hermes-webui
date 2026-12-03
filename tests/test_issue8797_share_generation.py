@@ -7,12 +7,14 @@ flight at the same time, and they can finish in the wrong order. The older,
 slower build must never replace the newer published snapshot, and a revoke
 must invalidate every build that was already in flight when it ran.
 
-The fence is process-local and bounded. It is a single monotonic counter --
-O(1) state with the process lifetime, no per-conversation registry to prune and no
-per-conversation floor map -- plus the generation each snapshot carries. A build
-reserves its generation before the slow work starts, so a build that started
-later always carries a larger value and wins the writer's comparison whichever
-order the two reach the publish step in.
+The fence is process-local and bounded. It is a monotonic counter plus one
+short-lived ticket per in-flight build -- no historical registry to prune and
+no per-conversation floor map -- alongside the generation each snapshot carries. A
+build reserves its generation and registers its ticket before the slow work
+starts, so a build that started later always carries a larger value and wins
+the writer's comparison whichever order the two reach the publish step in. A
+successful revoke cancels the conversation's active tickets, which covers
+builds that began without a live token as well as live-link refreshes.
 
 This file pins both the ordering guarantees and the fence's lifetime:
 
@@ -23,7 +25,8 @@ This file pins both the ordering guarantees and the fence's lifetime:
     reused,
   * a teardown invalidates the in-flight build and a rebuilt conversation
     shares above the value the teardown reached,
-  * the fence's state is O(1), not a growing registry.
+  * the fence's state is bounded by the builds currently in flight, and every
+    ticket is unregistered when its request exits.
 
 The barrier pauses the snapshot work deterministically (events, no sleep), so
 the interleaving is carried by the test, not by timing.
@@ -63,6 +66,24 @@ def _load_session(sid: str):
     session = Session.load(sid)
     assert session is not None, sid
     return session
+
+
+def _live_share_tokens() -> list[str]:
+    """Every currently readable token in the isolated share store."""
+    import api.shares as shares
+
+    if not shares.SHARES_DIR.exists():
+        return []
+    live = []
+    for path in shares.SHARES_DIR.glob("*.json"):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        token = str((payload or {}).get("token") or path.stem)
+        if shares.load_share(token) is not None:
+            live.append(token)
+    return sorted(live)
 
 
 # ── The writer's own ordering guard ─────────────────────────────────────────
@@ -194,6 +215,104 @@ def test_a_revoke_wins_against_an_in_flight_create(monkeypatch):
     assert load_share(token) is None
 
 
+# ── A revoke covers builds that began without a live link ──────────────────
+
+
+@pytest.mark.usefixtures("isolated_state")
+@pytest.mark.parametrize("starting_state", ["never-shared", "shared-then-revoked"])
+def test_a_revoke_invalidates_an_in_flight_build_that_began_without_a_live_link(
+    monkeypatch, starting_state
+):
+    """Publish → revoke must also cancel an older build that started tokenless.
+
+    The first build begins while the conversation has no live link. A second
+    create publishes while the first is paused, and that live link is then
+    revoked. The old build must not mint a fresh link after the revocation.
+    """
+    from api.shares import load_share
+    import api.shares as shares
+
+    sid = _make_session(title="TOKENLESS BUILD")
+    if starting_state == "shared-then-revoked":
+        status, payload = _post("/api/share/create", {"session_id": sid})
+        assert status == 200, payload
+        old_token = payload["share"]["token"]
+        status, payload = _post("/api/share/revoke", {"session_id": sid})
+        assert status == 200, payload
+        assert load_share(old_token) is None
+    assert _live_share_tokens() == []
+
+    barrier = _SnapshotBarrier(only_first=True)
+    barrier.install(monkeypatch)
+
+    old_thread, old_box = _run_concurrently(
+        _post, "/api/share/create", {"session_id": sid}
+    )
+    assert barrier.entered.wait(10), "the tokenless create never reached its build"
+
+    # A later create publishes the link that the revoke below takes down.
+    status, payload = _post("/api/share/create", {"session_id": sid})
+    assert status == 200, payload
+    published_token = payload["share"]["token"]
+    assert load_share(published_token) is not None
+
+    status, payload = _post("/api/share/revoke", {"session_id": sid})
+    assert status == 200, payload
+    assert load_share(published_token) is None
+    assert _live_share_tokens() == []
+
+    # The old build resumes after the successful revoke. It must be refused,
+    # and it must not leave a fresh readable link behind.
+    paths_before_resume = set(shares.SHARES_DIR.glob("*.json"))
+    barrier.resume.set()
+    _wait_for(old_thread)
+    assert "error" not in old_box, old_box.get("error")
+    old_status, old_payload = old_box["result"]
+    assert old_status == 409, old_payload
+    assert not (old_payload.get("share") or {}).get("token"), old_payload
+    assert _live_share_tokens() == []
+    paths_after_resume = set(shares.SHARES_DIR.glob("*.json"))
+    assert paths_after_resume == paths_before_resume
+
+    # Control: a share requested after the revoke is genuinely new and works.
+    status, payload = _post("/api/share/create", {"session_id": sid})
+    assert status == 200, payload
+    new_token = payload["share"]["token"]
+    assert new_token != published_token
+    assert load_share(new_token) is not None
+    assert _live_share_tokens() == [new_token]
+
+
+@pytest.mark.usefixtures("isolated_state")
+def test_a_revoke_does_not_invalidate_another_conversations_in_flight_build(monkeypatch):
+    """The cancellation is scoped to the conversation whose link was revoked."""
+    from api.shares import load_share
+
+    revoked_sid = _make_session(title="REVOKED")
+    building_sid = _make_session(title="STILL BUILDING")
+    barrier = _SnapshotBarrier(only_first=True)
+    barrier.install(monkeypatch)
+
+    build_thread, build_box = _run_concurrently(
+        _post, "/api/share/create", {"session_id": building_sid}
+    )
+    assert barrier.entered.wait(10), "the independent create never reached its build"
+
+    status, payload = _post("/api/share/create", {"session_id": revoked_sid})
+    assert status == 200, payload
+    revoked_token = payload["share"]["token"]
+    status, payload = _post("/api/share/revoke", {"session_id": revoked_sid})
+    assert status == 200, payload
+    assert load_share(revoked_token) is None
+
+    barrier.resume.set()
+    _wait_for(build_thread)
+    assert "error" not in build_box, build_box.get("error")
+    status, payload = build_box["result"]
+    assert status == 200, payload
+    assert load_share(payload["share"]["token"]) is not None
+
+
 # ── The fence's lifetime ────────────────────────────────────────────────────
 
 
@@ -281,16 +400,17 @@ def test_a_teardown_invalidates_an_in_flight_build_and_a_new_share_works(monkeyp
 
 @pytest.mark.usefixtures("isolated_state")
 def test_the_fence_state_is_bounded(monkeypatch):
-    """The fence is O(1) state, not a registry that grows per conversation.
+    """The fence is bounded by active builds, not by conversation history.
 
-    The maintainer's constraint: process-local state must have a bounded
-    lifetime. A single monotonic integer plus its lock has that by
-    construction; a used-value set or a per-conversation floor map would not.
+    The counter is process-wide, while tickets exist only from build start to
+    request exit. Completed, refused and cancelled builds all unregister, so
+    the per-conversation container cannot become a never-pruned registry.
     """
     import api.shares as shares
 
     original = shares._SHARE_FENCE_VALUE
     monkeypatch.setattr(shares, "_SHARE_FENCE_VALUE", original)
+    assert shares._SHARE_BUILDS == {}
 
     assert isinstance(shares._SHARE_FENCE_VALUE, int)
     for name in (
@@ -299,13 +419,22 @@ def test_the_fence_state_is_bounded(monkeypatch):
         "_SHARE_GENERATION_SEQUENCE",
         "_SHARE_GENERATION_REACHED",
     ):
-        assert not hasattr(shares, name), f"the fence grew a registry: {name}"
+        assert not hasattr(shares, name), f"the fence grew a historical registry: {name}"
 
-    # Reserving for many conversations does not grow any container: the state
-    # stays one integer.
     for index in range(1000):
-        shares.reserve_share_generation(index % 7)
-    assert isinstance(shares._SHARE_FENCE_VALUE, int)
+        build = shares.begin_share_build(f"bounded-{index}")
+        assert shares.share_build_is_current(build)
+        shares.end_share_build(build)
+    assert shares._SHARE_BUILDS == {}
+
+    # Cancellation does not itself retain history: the ticket stays only until
+    # its owning request exits, then its conversation entry is removed.
+    build = shares.begin_share_build("cancelled")
+    shares.invalidate_share_builds("cancelled")
+    assert not shares.share_build_is_current(build)
+    assert "cancelled" in shares._SHARE_BUILDS
+    shares.end_share_build(build)
+    assert shares._SHARE_BUILDS == {}
     assert shares._SHARE_FENCE_VALUE > original
 
 
