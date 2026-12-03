@@ -166,6 +166,9 @@ class TestNoRenameDuringCompression:
             "visible_message_count": len(parent_messages),
             "last_message_at": 999.0,
             "parent_updated_at": parent.updated_at,
+            "parent_messages_digest": models._compression_parent_messages_digest(
+                parent_messages
+            ),
             "child_message_count": len(disjoint_child.messages),
             "child_messages_digest": models._compression_child_messages_digest(
                 disjoint_child.messages

@@ -96,7 +96,10 @@ def _append_state_db_rows(path: Path, sid: str, rows):
 
 
 def _disjoint_parent_boundary(parent, child_messages):
-    from api.models import _compression_child_messages_digest
+    from api.models import (
+        _compression_child_messages_digest,
+        _compression_parent_messages_digest,
+    )
     from api.process_event_utils import is_hidden_transcript_row
 
     return {
@@ -115,6 +118,7 @@ def _disjoint_parent_boundary(parent, child_messages):
             default=0.0,
         ),
         "parent_updated_at": parent.updated_at,
+        "parent_messages_digest": _compression_parent_messages_digest(parent.messages),
         "child_message_count": len(child_messages),
         "child_messages_digest": _compression_child_messages_digest(child_messages),
         "canonical_parent_proof": True,
@@ -216,11 +220,15 @@ def test_sidebar_state_db_overlay_reclassifies_authoritative_subagent_rows():
             )
         return row
 
+    fork_like_subagent = sidebar_row(
+        "row-02", "fork", session_source="fork", source_label="Fork"
+    )
+    fork_like_subagent["parent_session_id"] = "row-parent"
     sessions = [
         sidebar_row(
             "row-01", "webui", session_source="webui", source_label="WebUI", is_cli_session=False
         ),
-        sidebar_row("row-02", "fork", session_source="other", source_label="Fork"),
+        fork_like_subagent,
         sidebar_row("row-03"),
         sidebar_row("row-04", "tui", session_source="cli", source_label="TUI"),
     ]
@@ -634,6 +642,127 @@ def test_api_sessions_overlays_webui_state_db_summary_after_desktop_append(monke
     assert row["message_count"] == 4
     assert row["last_message_at"] == 1003.0
     assert row["updated_at"] == 1003.0
+
+
+def test_api_sessions_reconciles_a_committed_append_under_transient_fingerprint_locks(monkeypatch, tmp_path):
+    """Lock -> real producer -> committed append -> immediate handler/consumer.
+
+    Two UNREADABLE content fingerprints compare equal, so the file-stat movement
+    of an append that was really committed (a Desktop/CLI continuation) is what
+    must reconcile the cached sidebar. ``tests/test_session_sidebar_cache.py``
+    proves the real locked producer on its own; this test joins it to the
+    handler and the cache consumer end to end.
+
+    A real rollback-journal EXCLUSIVE lock is held around the real
+    ``_sqlite_content_fingerprint`` read and released before the rebuild runs. Two
+    rows are then committed, and the IMMEDIATE next
+    ``/api/sessions?sidebar_source=webui`` request must show them.
+    """
+    import sqlite3
+
+    import api.models as models
+    import api.routes as routes
+
+    sid = "webui_transient_lock_reconcile"
+    sidecar_messages = [
+        {"role": "user", "content": "cached user", "timestamp": 1000.0},
+        {"role": "assistant", "content": "cached assistant", "timestamp": 1001.0},
+    ]
+    _install_test_session(monkeypatch, tmp_path, sid, sidecar_messages)
+    db_path = tmp_path / "state.db"
+    _make_state_db(db_path, sid, list(sidecar_messages))
+    monkeypatch.setattr(routes, "load_settings", lambda: {"show_cli_sessions": False})
+    routes._clear_session_list_cache()
+
+    real_fingerprint = models._sqlite_content_fingerprint
+    state = {"lock_open": False, "locked_reads": 0}
+    produced_under_lock = []
+    builder_saw_open_lock = []
+
+    def _fingerprint_under_writer_lock(path):
+        """Run the real producer while a real writer lock is held.
+
+        The wrapper is a scheduling device only: it returns the production value
+        unchanged, so readability is judged on what production actually returned.
+        """
+        writer = sqlite3.connect(path, isolation_level=None)
+        try:
+            writer.execute("PRAGMA journal_mode=DELETE")
+            writer.execute("BEGIN EXCLUSIVE")
+            state["lock_open"] = True
+            state["locked_reads"] += 1
+            try:
+                value = real_fingerprint(path)
+            finally:
+                writer.execute("ROLLBACK")
+                state["lock_open"] = False
+        finally:
+            writer.close()
+        produced_under_lock.append(value)
+        return value
+
+    monkeypatch.setattr(models, "_sqlite_content_fingerprint", _fingerprint_under_writer_lock)
+
+    real_builder = routes._build_session_list_cache_payload
+
+    def _tracked_builder(*args, **kwargs):
+        # A lock still open here would serialize the expensive rebuild behind the
+        # external writer; the request path must never do that.
+        builder_saw_open_lock.append(state["lock_open"])
+        return real_builder(*args, **kwargs)
+
+    monkeypatch.setattr(routes, "_build_session_list_cache_payload", _tracked_builder)
+
+    first = _GetHandler("/api/sessions?sidebar_source=webui")
+    routes.handle_get(first, urlparse(first.path))
+    assert first.status == 200
+    first_row = next(row for row in first.response_json["sessions"] if row["session_id"] == sid)
+    assert first_row["message_count"] == 2
+
+    assert state["locked_reads"] >= 1, "the schedule must really hold a writer lock during the read"
+    assert produced_under_lock, "the real fingerprint producer must have run under the lock"
+    # Readability of the producer's own return value, checked outside the
+    # consumer's catch boundaries: a locked read is UNREADABLE, never an equal
+    # "unchanged" pair of Nones.
+    assert all(
+        models._content_fingerprint_readable(value) is False for value in produced_under_lock
+    ), f"a locked fingerprint read must be unreadable, got {produced_under_lock!r}"
+
+    before = db_path.stat()
+    _append_state_db_rows(
+        db_path,
+        sid,
+        [
+            {"role": "user", "content": "desktop user", "timestamp": 1002.0},
+            {"role": "assistant", "content": "desktop assistant", "timestamp": 1003.0},
+        ],
+    )
+    after = db_path.stat()
+    assert (after.st_mtime_ns, after.st_size) != (before.st_mtime_ns, before.st_size), (
+        "the committed append must have changed the state.db file stat the stamp reads"
+    )
+
+    # Immediate next request: the same transient-lock schedule repeats on its
+    # fingerprint read, so only the state.db stat movement (asserted above) can
+    # reconcile it.
+    second = _GetHandler("/api/sessions?sidebar_source=webui")
+    routes.handle_get(second, urlparse(second.path))
+    assert second.status == 200
+    row = next(row for row in second.response_json["sessions"] if row["session_id"] == sid)
+
+    conn = sqlite3.connect(db_path)
+    try:
+        direct_count, direct_tail = conn.execute(
+            "SELECT COUNT(*), MAX(timestamp) FROM messages WHERE session_id = ?", (sid,)
+        ).fetchone()
+    finally:
+        conn.close()
+
+    assert row["message_count"] == direct_count == 4
+    assert row["last_message_at"] == direct_tail == 1003.0
+    assert row["updated_at"] == 1003.0
+    assert len(builder_saw_open_lock) >= 2, "the append must have been rebuilt, not served from the cache"
+    assert not any(builder_saw_open_lock), "rebuilds must run with the writer lock released"
 
 
 def test_api_session_full_load_does_not_duplicate_state_db_prefix(monkeypatch, tmp_path):
@@ -1143,6 +1272,105 @@ def test_msg_limit_state_enrichment_does_not_mutate_cached_compression_child(
     assert first_payload["messages"] == second_payload["messages"]
 
 
+def test_msg_limit_compression_child_fuzzy_state_replay_falls_back_to_full_lineage(
+    monkeypatch,
+    tmp_path,
+):
+    """A child-only fuzzy replay proof must not hide a row in full coordinates."""
+    import api.models as models
+    import api.routes as routes
+
+    parent_sid = "parent_compression_snapshot_fuzzy_state_replay"
+    child_sid = "continuation_child_fuzzy_state_replay"
+    parent_messages = [
+        {"role": "assistant", "content": f"parent {idx}", "timestamp": float(idx)}
+        for idx in range(1000)
+    ]
+    child_messages = [
+        {
+            "role": "assistant",
+            "content": f"child {idx}",
+            "timestamp": 1000.0 + idx,
+        }
+        for idx in range(500)
+    ]
+    state_messages = [
+        {
+            "role": "assistant",
+            "content": "child 499 extended",
+            "timestamp": 1500.0,
+        }
+    ]
+
+    parent = _install_test_session(monkeypatch, tmp_path, parent_sid, parent_messages)
+    parent.pre_compression_snapshot = True
+    parent.updated_at = 900.0
+    parent.save(touch_updated_at=False)
+    child = models.Session(
+        session_id=child_sid,
+        title="Reconcile",
+        workspace=str(tmp_path),
+        model="test-model",
+        messages=child_messages,
+        parent_session_id=parent_sid,
+        compression_disjoint_parent_boundary=_disjoint_parent_boundary(
+            parent,
+            child_messages,
+        ),
+        created_at=1000.0,
+        updated_at=1600.0,
+    )
+    child.save(touch_updated_at=False)
+    _make_state_db(tmp_path / "state.db", child_sid, state_messages)
+
+    child_only = routes._limited_webui_messages_for_display_with_sidecar(
+        child,
+        child_messages,
+        state_messages,
+        allow_cache=False,
+    )
+    full_lineage = routes.merge_session_messages_append_only(
+        [*parent_messages, *child_messages],
+        state_messages,
+        incoming_provenance="state_db",
+    )
+    assert child_only == child_messages
+    assert full_lineage[-1]["content"] == "child 499 extended"
+
+    real_lineage_loader = routes._webui_sidecar_lineage_messages_for_display
+    real_session_load = models.Session.load.__func__
+    captured = {"lineage_loads": 0, "parent_full_loads": 0}
+
+    def wrapped_lineage_loader(*args, **kwargs):
+        captured["lineage_loads"] += 1
+        return real_lineage_loader(*args, **kwargs)
+
+    def wrapped_session_load(cls, sid):
+        if sid == parent_sid:
+            captured["parent_full_loads"] += 1
+        return real_session_load(cls, sid)
+
+    monkeypatch.setattr(
+        routes,
+        "_webui_sidecar_lineage_messages_for_display",
+        wrapped_lineage_loader,
+    )
+    monkeypatch.setattr(models.Session, "load", classmethod(wrapped_session_load))
+
+    handler = _GetHandler(
+        f"/api/session?session_id={child_sid}&messages=1&resolve_model=0&msg_limit=30"
+    )
+    routes.handle_get(handler, urlparse(handler.path))
+
+    assert handler.status == 200
+    assert captured["lineage_loads"] >= 1
+    assert captured["parent_full_loads"] >= 1
+    payload = handler.response_json["session"]
+    assert payload["message_count"] == len(parent_messages) + len(child_messages) + 1
+    assert payload["_messages_offset"] == payload["message_count"] - 30
+    assert payload["messages"][-1]["content"] == "child 499 extended"
+
+
 def test_cancelled_successor_enrichment_uses_isolated_owner_projection():
     import api.models as models
     import api.routes as routes
@@ -1327,6 +1555,7 @@ def test_limited_compression_projection_rejects_hidden_coordinate_changes():
     assert not routes._limited_compression_child_projection_unchanged(
         [hidden, *child],
         child,
+        [],
     )
 
 
@@ -1440,6 +1669,36 @@ def test_msg_limit_compression_child_fast_path_filters_tool_calls_in_child_coord
     assert older_payload["tool_calls"] == [
         {"name": "visible-older-child-tool", "assistant_msg_idx": 5}
     ]
+
+
+@pytest.mark.parametrize(
+    "todo_state",
+    [
+        pytest.param(None, id="null"),
+        pytest.param({"todos": []}, id="small-object"),
+    ],
+)
+def test_metadata_prefix_small_todo_keeps_unrelated_fields_on_ordinary_budget(
+    tmp_path,
+    todo_state,
+):
+    """A small todo value must not widen unrelated metadata reads."""
+    import api.models as models
+
+    path = tmp_path / "small-todo-oversized-unrelated.json"
+    payload = {
+        "session_id": "small-todo-oversized-unrelated",
+        "todo_state": todo_state,
+        "compression_anchor_summary": "x" * (models._METADATA_PREFIX_MAX_BYTES + 4096),
+        "messages": [],
+    }
+    raw = json.dumps(payload, ensure_ascii=False)
+    messages_offset = raw.index('"messages"')
+    assert models._METADATA_PREFIX_MAX_BYTES < messages_offset
+    assert messages_offset < models._TODO_STATE_METADATA_PREFIX_MAX_BYTES
+    path.write_text(raw, encoding="utf-8")
+
+    assert models._read_metadata_json_prefix(path) is None
 
 
 def test_msg_limit_compression_child_prefix_miss_falls_back_before_parent_full_load(
@@ -1940,7 +2199,14 @@ def test_msg_limit_partial_parent_suffix_replay_falls_back_with_contiguous_pagin
 
 @pytest.mark.parametrize(
     "mutation",
-    ["content", "api_content", "tool_calls", "timestamp", "hidden_source"],
+    [
+        "content",
+        "api_content",
+        "tool_calls",
+        "timestamp",
+        "hidden_source",
+        "lone_surrogate",
+    ],
 )
 def test_msg_limit_same_id_child_rewrite_invalidates_disjoint_boundary(
     monkeypatch,
@@ -2001,8 +2267,13 @@ def test_msg_limit_same_id_child_rewrite_invalidates_disjoint_boundary(
         ]
     elif mutation == "timestamp":
         mutated_child_messages[0]["timestamp"] = 300.25
-    else:
+    elif mutation == "hidden_source":
         mutated_child_messages[0]["_source"] = "delegation_wakeup"
+    else:
+        # Session.save() losslessly escapes lone provider surrogates. Digest
+        # validation must likewise reject this stale marker without turning a
+        # bounded GET into a UnicodeEncodeError.
+        mutated_child_messages[0]["content"] = "rewritten \ud800 child content"
     child.messages = mutated_child_messages
     child.save(touch_updated_at=False)
 
@@ -2018,6 +2289,127 @@ def test_msg_limit_same_id_child_rewrite_invalidates_disjoint_boundary(
     assert base_offset == 0
     assert selected_sidecar == full_lineage
     assert full_lineage == parent_messages + mutated_child_messages
+
+
+def test_archived_parent_digest_supports_losslessly_escaped_lone_surrogates(
+    monkeypatch,
+    tmp_path,
+):
+    """The archived-parent proof must support every string Session.save persists."""
+    import api.models as models
+
+    parent_sid = "parent_compression_snapshot_lone_surrogate"
+    parent_messages = [
+        {
+            "role": "assistant",
+            "content": "provider fragment \ud800 retained",
+            "timestamp": 1.0,
+        }
+    ]
+    parent = _install_test_session(monkeypatch, tmp_path, parent_sid, parent_messages)
+    parent.pre_compression_snapshot = True
+    parent.save(touch_updated_at=False)
+
+    metadata = models.Session.load_metadata_only(
+        parent_sid,
+        allow_full_load_fallback=False,
+    )
+
+    assert metadata is not None
+    assert metadata._metadata_messages_digest == (
+        models._compression_parent_messages_digest(parent_messages)
+    )
+
+
+def test_msg_limit_same_metadata_parent_rewrite_invalidates_disjoint_boundary(
+    monkeypatch,
+    tmp_path,
+):
+    """Parent content identity, not timestamps/counts alone, owns omission safety."""
+    import api.models as models
+    import api.routes as routes
+
+    parent_sid = "parent_compression_snapshot_same_metadata_rewrite"
+    child_sid = "continuation_child_same_metadata_rewrite"
+    parent_messages = [
+        {"role": "assistant", "content": f"parent {idx}", "timestamp": float(idx)}
+        for idx in range(1000)
+    ]
+    child_messages = [
+        {
+            "role": "assistant",
+            "content": f"child {idx}",
+            "timestamp": 1000.0 + idx,
+        }
+        for idx in range(500)
+    ]
+    parent = _install_test_session(monkeypatch, tmp_path, parent_sid, parent_messages)
+    parent.pre_compression_snapshot = True
+    parent.updated_at = 900.0
+    parent.save(touch_updated_at=False)
+    boundary = _disjoint_parent_boundary(parent, child_messages)
+    child = models.Session(
+        session_id=child_sid,
+        title="Reconcile",
+        workspace=str(tmp_path),
+        model="test-model",
+        messages=child_messages,
+        parent_session_id=parent_sid,
+        compression_disjoint_parent_boundary=boundary,
+        created_at=1000.0,
+        updated_at=1600.0,
+    )
+    child.save(touch_updated_at=False)
+    _make_state_db(tmp_path / "state.db", child_sid, child_messages)
+
+    # Keep every timestamp/count/updated_at marker unchanged while replacing an
+    # interior parent row with a visible identity that overlaps the child. The
+    # canonical full lineage now has one fewer row than the once-valid marker.
+    rewritten_parent_messages = [dict(message) for message in parent_messages]
+    rewritten_parent_messages[400]["content"] = "child 0"
+    parent.messages = rewritten_parent_messages
+    parent.updated_at = boundary["parent_updated_at"]
+    parent.save(touch_updated_at=False)
+    expected_lineage = routes.merge_session_messages_append_only(
+        rewritten_parent_messages,
+        child_messages,
+    )
+    assert len(expected_lineage) == len(parent_messages) + len(child_messages) - 1
+
+    real_lineage_loader = routes._webui_sidecar_lineage_messages_for_display
+    real_session_load = models.Session.load.__func__
+    captured = {"lineage_loads": 0, "parent_full_loads": 0}
+
+    def wrapped_lineage_loader(*args, **kwargs):
+        captured["lineage_loads"] += 1
+        return real_lineage_loader(*args, **kwargs)
+
+    def wrapped_session_load(cls, sid):
+        if sid == parent_sid:
+            captured["parent_full_loads"] += 1
+        return real_session_load(cls, sid)
+
+    monkeypatch.setattr(
+        routes,
+        "_webui_sidecar_lineage_messages_for_display",
+        wrapped_lineage_loader,
+    )
+    monkeypatch.setattr(models.Session, "load", classmethod(wrapped_session_load))
+
+    handler = _GetHandler(
+        f"/api/session?session_id={child_sid}&messages=1&resolve_model=0&msg_limit=30"
+    )
+    routes.handle_get(handler, urlparse(handler.path))
+
+    assert handler.status == 200
+    assert captured["lineage_loads"] >= 1
+    assert captured["parent_full_loads"] >= 1
+    payload = handler.response_json["session"]
+    assert payload["message_count"] == len(expected_lineage)
+    assert payload["_messages_offset"] == len(expected_lineage) - 30
+    assert [message["content"] for message in payload["messages"]] == [
+        f"child {idx}" for idx in range(470, 500)
+    ]
 
 
 @pytest.mark.parametrize(

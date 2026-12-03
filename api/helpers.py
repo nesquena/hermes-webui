@@ -39,6 +39,32 @@ _PUBLIC_MESSAGE_INTERNAL_FIELDS = frozenset({
 })
 
 
+# Storage full (#9167): a write that hits ENOSPC/EDQUOT is not an internal bug, and the
+# user can fix it by freeing space. Report it instead of the generic 500.
+_STORAGE_FULL_ERRNOS = frozenset(
+    code for code in (errno.ENOSPC, getattr(errno, "EDQUOT", None)) if code is not None)
+STORAGE_FULL_MESSAGE = "Storage on the server is full. Free up space and try again."
+
+
+def is_storage_full(exc: BaseException | None) -> bool:
+    """True when ``exc`` or an exception it was raised from is ENOSPC/EDQUOT."""
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, OSError) and exc.errno in _STORAGE_FULL_ERRNOS:
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+def send_server_error(handler, exc: BaseException | None) -> None:
+    """The last-resort error response: 507 for storage full, generic 500 otherwise."""
+    if is_storage_full(exc):
+        j(handler, {'error': STORAGE_FULL_MESSAGE}, status=507)
+    else:
+        j(handler, {'error': 'Internal server error'}, status=500)
+
+
 # Treat stalled/closed HTTP clients as normal disconnects.  Long-lived SSE
 # connections often end this way when a browser tab sleeps, a phone switches
 # networks, or Tailscale leaves the socket half-closed.
@@ -767,6 +793,7 @@ MAX_BODY_BYTES = 20 * 1024 * 1024  # 20MB limit for non-upload POST bodies
 # part of the policy the small-string memo depends on (#8844).
 _REDACTION_POLICY_KEYS = ("_PREFIX_RE", "_PREFIX_SUBSTRINGS")
 _NO_REDACTION_POLICY = MappingProxyType({})
+_REDACTION_POLICY_MISSING = object()  # tells an absent policy name from an empty one (#8847)
 
 
 def _redaction_policy_namespace(redact_sensitive_text, module):
@@ -782,6 +809,26 @@ def _redaction_policy_namespace(redact_sensitive_text, module):
         if isinstance(ns, dict) and any(key in ns for key in _REDACTION_POLICY_KEYS):
             return ns
     return _NO_REDACTION_POLICY
+
+
+# A private-key block runs from a BEGIN line to the first END line after it;
+# the empty group marks that the END line was reached. The second branch
+# matters only when a BEGIN line has no END after it: then no later BEGIN line
+# has one either, so it takes the rest of the text in one step and the text is
+# kept. With the first branch alone, a search retried every later BEGIN line
+# and scanned to the end of the text from each one (quadratic in the number
+# of unterminated BEGIN lines).
+_PRIVATE_KEY_BLOCK_RE = _re.compile(
+    r"-----BEGIN[A-Z ]*PRIVATE KEY-----(?:[\s\S]*?-----END[A-Z ]*PRIVATE KEY-----()|[\s\S]*)"
+)
+
+
+def _private_key_block_replacement(match) -> str:
+    return "[REDACTED PRIVATE KEY]" if match.group(1) is not None else match.group(0)
+
+
+def _redact_private_key_blocks(text: str) -> str:
+    return _PRIVATE_KEY_BLOCK_RE.sub(_private_key_block_replacement, text)
 
 
 def _build_redact_fn():
@@ -843,10 +890,6 @@ def _build_redact_fn():
     _ENV_RE = _re.compile(
         r"([A-Z0-9_]{0,50}(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)[A-Z0-9_]{0,50})"
         r"\s*=\s*(['\"]?)(\S+)\2"
-    )
-
-    _PRIVKEY_RE = _re.compile(
-        r"-----BEGIN[A-Z ]*PRIVATE KEY-----[\s\S]*?-----END[A-Z ]*PRIVATE KEY-----"
     )
 
     def _mask(token: str) -> str:
@@ -915,7 +958,7 @@ def _build_redact_fn():
         # Earlier passes may remove delimiters; test the text actually scanned.
         if "=" in text:
             text = _ENV_RE.sub(_env_replacement, text)
-        text = _PRIVKEY_RE.sub("[REDACTED PRIVATE KEY]", text)
+        text = _redact_private_key_blocks(text)
         return text
 
     try:
@@ -988,13 +1031,30 @@ def _redaction_policy_namespace_of(lru):
 
 
 def _redaction_policy_state_for(lru):
-    """``(lru, policy_ns.get, _PREFIX_RE, _PREFIX_SUBSTRINGS)`` as seen now.
+    """``(lru, policy_ns.get, _PREFIX_RE, _PREFIX_SUBSTRINGS, has_plugin_patterns)`` as seen now.
 
     The state holds strong references to the fingerprint objects, so their
     identities cannot be recycled while they are compared with ``is``.
+
+    ``has_plugin_patterns`` (#8847) is recomputed only when the fingerprint
+    moves, so it needs no invalidation of its own. It is read AFTER the
+    fingerprint: every registry shape (a list, later a per-source dict) is
+    mutated before ``_rebuild_prefix_matcher()`` rebinds the fingerprint, so a
+    state holding the new fingerprint has seen the new registry. If the
+    registry name is absent but plugins can still register patterns (the
+    Agent renamed its private registry), WebUI can't tell, so it reports True
+    and fails closed. Without either name (an Agent that predates the
+    registry, or no policy namespace) it reports False: today's prefilter.
     """
     get = _redaction_policy_namespace_of(lru).get
-    return (lru, get, get("_PREFIX_RE"), get("_PREFIX_SUBSTRINGS"))
+    prefix_re, prefix_substrings = get("_PREFIX_RE"), get("_PREFIX_SUBSTRINGS")
+    registry = get("_PLUGIN_PREFIX_PATTERNS", _REDACTION_POLICY_MISSING)
+    if registry is not _REDACTION_POLICY_MISSING:
+        has_plugin_patterns = bool(registry)
+    else:  # the registry can't be read: fail closed if plugins can register
+        register = get("register_redaction_patterns", _REDACTION_POLICY_MISSING)
+        has_plugin_patterns = register is not _REDACTION_POLICY_MISSING
+    return (lru, get, prefix_re, prefix_substrings, has_plugin_patterns)
 
 
 _redaction_policy_lock = threading.Lock()
@@ -1018,7 +1078,7 @@ def _sync_redaction_policy():
         current = _redaction_policy_state_for(lru)
         if lru is state[0]:
             if current[2] is state[2] and current[3] is state[3]:
-                return lru  # another thread already synced this policy
+                return state  # another thread already synced this policy
             try:
                 maxsize = lru.cache_info().maxsize
             except Exception:
@@ -1034,21 +1094,23 @@ def _sync_redaction_policy():
         if callable(clear):
             clear()
         _redaction_policy_state = current
-        return lru
+        return current
+
+
+def _current_redaction_policy():
+    """The policy state for the memo and Agent policy in force now (#8844)."""
+    lru = _redact_fn_lru
+    state = _redaction_policy_state
+    policy_get = state[1]
+    if lru is state[0] and policy_get("_PREFIX_RE") is state[2] and policy_get("_PREFIX_SUBSTRINGS") is state[3]:
+        return state
+    return _sync_redaction_policy()
 
 
 def _redact_fn_cached(text):
     if len(text) > _REDACT_CACHE_MAX_TEXT_LEN:
         return _redact_fn_uncached(text)
-    lru = _redact_fn_lru
-    seen_lru, policy_get, prefix_re, prefix_substrings = _redaction_policy_state
-    if (
-        lru is seen_lru
-        and policy_get("_PREFIX_RE") is prefix_re
-        and policy_get("_PREFIX_SUBSTRINGS") is prefix_substrings
-    ):
-        return lru(text)
-    return _sync_redaction_policy()(text)
+    return _current_redaction_policy()[0](text)
 
 
 _SENSITIVE_CASE_MARKERS = (
@@ -1126,7 +1188,11 @@ _SENSITIVE_LOWER_MARKERS = (
     '"password"',
     '"bearer"',
 )
-_SENSITIVE_TELEGRAM_MARKER_RE = _re.compile(r"(?:bot)?\d{8,}:[-A-Za-z0-9_]{30,}")
+# ``(?<!\d)`` starts the digit run only at its first digit. Without it a
+# search retried the run from every digit, each try scanning to the run's end
+# (quadratic in the run length). A match that starts inside a run also starts
+# at its first digit, so the verdict and the leftmost match are unchanged.
+_SENSITIVE_TELEGRAM_MARKER_RE = _re.compile(r"(?:bot)?(?<!\d)\d{8,}:[-A-Za-z0-9_]{30,}")
 _SENSITIVE_DISCORD_MARKER_RE = _re.compile(r"<@!?\d{17,20}>")
 _SENSITIVE_PHONE_MARKER_RE = _re.compile(r"(?<![A-Za-z0-9])\+[1-9]\d{6,14}(?![A-Za-z0-9])")
 
@@ -1213,7 +1279,11 @@ def _redact_text(text: str, *, _enabled: bool | None = None) -> str:
         _enabled = bool(load_settings().get("api_redact_enabled", True))
     if not _enabled:
         return text
-    if not _might_contain_sensitive_text(text):
+    # The prefilter knows only WebUI's fixed markers, not the token shapes a
+    # plugin registered with the Agent at runtime. While any exist, every
+    # string goes to the Agent (fail closed, #8847); without them the shortcut
+    # and its cost are unchanged.
+    if not _might_contain_sensitive_text(text) and not _current_redaction_policy()[4]:
         return text
     return _redact_fn_cached(text)
 
@@ -1965,7 +2035,23 @@ def public_session_projection(session_dict: dict) -> dict:
     Callers use this for every response/export/SSE session payload.  It never
     mutates the in-memory session or the caller's dictionary.
     """
-    return redact_session_data(session_dict)
+    result = redact_session_data(session_dict)
+    from api.gateway_chat import gateway_session_chat_read_only_reason
+
+    result.pop("chat_read_only_reason", None)
+    result.pop("chat_read_only_can_connect", None)
+    result.pop("chat_via_gateway_session", None)
+    from api.gateway_sessions import configured, config_for_session, external_session
+    from api.gateway_chat import webui_gateway_chat_enabled
+    config = config_for_session(result) if external_session(result) else None
+    if config is not None and webui_gateway_chat_enabled(config) and configured(result, config):
+        result["chat_via_gateway_session"] = True
+    reason = gateway_session_chat_read_only_reason(result, config_data=config)
+    if reason:
+        result["chat_read_only_reason"] = reason
+        if external_session(result):
+            result["chat_read_only_can_connect"] = True
+    return result
 
 
 def strip_public_internal_fields(value, *, message_records: bool = False):
