@@ -187,6 +187,13 @@ a client identity WebUI then trusts.
 The same allowlist governs the trusted identity-header SSO setup
 (`HERMES_WEBUI_TRUSTED_AUTH_HEADER`) described in `.env.example`.
 
+Profiles organise work. They aren't an access-control boundary between
+signed-in users. `HERMES_WEBUI_GROUP_PROFILE_MAP` picks the profile each user
+starts in, but a signed-in user can still see some session metadata from other
+profiles, such as titles in the all-profiles session list. If people must not
+see each other's work, give each of them a separate WebUI instance with its own
+`HERMES_HOME`.
+
 > **Note:** nginx relays client-supplied request headers through by default
 > (`proxy_pass_request_headers on`), which includes `X-Real-IP`. The request
 > log therefore never trusts `X-Real-IP` for its `forwarded_for` field (only
