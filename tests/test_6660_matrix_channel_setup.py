@@ -490,6 +490,8 @@ def test_an_unrelated_multiline_value_makes_the_form_refuse_every_write(homes, m
         ("export =1\n", False),
         ("my.key=1\n", False),
         ("A=1\n\ufeffB=2\n", False),  # a BOM is only allowed at the very start
+        ("A=\x00'x\nB=1'\n", False),  # the Agent drops NULs first, so this is a multi-line value
+        ("A=1\x00\n", False),
     ],
 )
 def test_get_reports_whether_the_form_can_edit_the_file(homes, content, editable):
@@ -498,6 +500,17 @@ def test_get_reports_whether_the_form_can_edit_the_file(homes, content, editable
     (homes["alpha"] / ".env").write_text(content, encoding="utf-8", newline="")
     status, data = _get("/api/channels/matrix")
     assert status == 200 and data["editable"] is editable
+
+
+def test_line_check_stays_fast_on_long_runs_of_blanks():
+    import time
+
+    from api import matrix_channel
+
+    line = "KEY=" + " " * 20000 + "'"
+    start = time.perf_counter()
+    assert matrix_channel._SIMPLE.fullmatch(line) is None
+    assert time.perf_counter() - start < 0.5
 
 
 def test_channel_routes_are_behind_the_global_csrf_gate():

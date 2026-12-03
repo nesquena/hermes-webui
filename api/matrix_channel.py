@@ -39,7 +39,7 @@ _LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
 # close one, and a value is quoted when its first non-blank character is a quote.
 _SIMPLE = re.compile(
     r"[ \t]*(?:#.*)?"                                             # blank or full-line comment
-    r"|[ \t]*(?>(?P<export>export[ \t]+)?)(?P<key>[A-Za-z_][A-Za-z0-9_]*)[ \t]*=[^\S\r\n]*"
+    r"|[ \t]*(?>(?P<export>export[ \t]+)?)(?P<key>[A-Za-z_][A-Za-z0-9_]*)[ \t]*=[^\S\r\n]*+"
     r"(?P<value>'(?:[^'\\]|\\'|\\(?!'))*'|\"(?:[^\"\\]|\\\"|\\(?!\"))*\"|(?![^\S\r\n]*['\"]).*)"
     r"(?:[^\S\r\n]*#.*)?[^\S\r\n]*"                               # optional inline comment
 )
@@ -66,7 +66,10 @@ def _load(env_path):
         text = ""
     bom = "\ufeff" if text.startswith("\ufeff") else ""
     lines = _LINE.findall(text[len(bom):])
-    return bom, lines, [_SIMPLE.fullmatch(line.rstrip("\r\n")) for line in lines]
+    # The Agent strips every NUL from the file before parsing it, which can turn a
+    # line that looks single-line here into a multi-line value there: never edit one.
+    return bom, lines, [None if "\x00" in line else _SIMPLE.fullmatch(line.rstrip("\r\n"))
+                        for line in lines]
 
 
 def _read_env(env_path) -> tuple[dict, bool]:
