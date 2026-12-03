@@ -7219,16 +7219,14 @@ def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False,
                 # tell a display that was just refreshed from state.db from a
                 # display that only LOOKS longer because a stopped/failed turn
                 # appended its prompt/carrier. When this refresh replaced the
-                # transcript, stamp the exact tail merge key of the freshly
-                # stitched clone. The reconcile branch then keys on this marker
-                # (plus the current display still ending at that same tail)
-                # instead of the bare length/prefix relation, so a Stop/error
-                # turn that extended the display without a state.db refresh can
-                # no longer masquerade as the refreshed transcript and swallow
-                # the Agent's persisted answer for that turn.
+                # transcript, stamp an opaque fingerprint of the freshly
+                # stitched tail. The fingerprint is a digest, not the merge key
+                # itself, so this session-level marker cannot carry
+                # transcript-derived internal data into a public payload (the
+                # public projection also drops the field).
                 _cli_refresh_tail = latest_messages[-1] if latest_messages else None
-                s._cli_refreshed_messages_tail_key = (
-                    _session_message_merge_key(_cli_refresh_tail)
+                s._cli_refreshed_messages_tail_fingerprint = (
+                    _session_message_tail_fingerprint(_cli_refresh_tail)
                     if isinstance(_cli_refresh_tail, dict)
                     else None
                 )
@@ -14568,6 +14566,7 @@ from api.models import (
     _evict_sessions_over_cap,
     _merge_session_display_metadata,
     _session_message_merge_key,
+    _session_message_tail_fingerprint,
     _session_messages_have_prefix,
     _session_message_visible_key,
     _message_timestamp_as_float,

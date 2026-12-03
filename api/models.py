@@ -2002,6 +2002,11 @@ class Session:
                 self, kwargs.get('_webui_pending_user_timestamp_identity')
             )
         )
+        # #9370: opaque fingerprint of the tail a chat-start refresh adopted.
+        # Process-local only (``_``-prefixed, so save() never persists it) and
+        # dropped from public projections; see
+        # ``reconciled_state_db_messages_for_session``.
+        self._cli_refreshed_messages_tail_fingerprint: str | None = None
         self.context_messages = context_messages if isinstance(context_messages, list) else []
         self.compression_anchor_visible_idx = compression_anchor_visible_idx
         self.compression_anchor_message_key = compression_anchor_message_key
@@ -14592,6 +14597,65 @@ def _session_messages_have_prefix(messages, prefix) -> bool:
     return True
 
 
+def _session_message_tail_fingerprint(msg: dict):
+    """Return an opaque fingerprint of one message's merge identity.
+
+    The chat-start refresh records this fingerprint so the reconcile branch can
+    tell the transcript it adopted from a display that a stopped/failed turn
+    extended. Hashing the merge key keeps provider sidecar bytes (`api_content`)
+    out of the stored value, so the marker can never carry transcript-derived
+    internal data into a public payload.
+    """
+    key = _session_message_merge_key(msg)
+    payload = json.dumps(key, sort_keys=True, default=str, ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _display_is_state_db_transcript(session, display, state_messages) -> bool:
+    """Whether every display row is also a row that state.db already stores.
+
+    A chat-start refresh replaces the display with the stitched CLI transcript,
+    so each row it adopted is a state.db row (the current segment or an earlier
+    stitched segment). A stopped/failed turn appends a prompt/partial/carrier
+    that state.db never stored, so the display stops being a pure state.db
+    transcript and must not stand in for the model context.
+
+    The current-segment read is checked first; only when a row is missing does a
+    CLI session pay for the stitched read that also covers earlier segments.
+    """
+    display = list(display or [])
+    if not display:
+        return False
+
+    def _missing_rows(rows):
+        known = collections.Counter(
+            _session_message_merge_key(row) for row in (rows or [])
+        )
+        missing = []
+        for row in display:
+            key = _session_message_merge_key(row)
+            if known[key] > 0:
+                known[key] -= 1
+            else:
+                missing.append(key)
+        return missing
+
+    if not _missing_rows(state_messages):
+        return True
+    if not getattr(session, 'is_cli_session', False):
+        return False
+    session_id = getattr(session, 'session_id', None)
+    if not session_id:
+        return False
+    try:
+        stitched = get_cli_session_messages(
+            session_id, profile=getattr(session, 'profile', None)
+        )
+    except Exception:
+        return False
+    return not _missing_rows(stitched)
+
+
 _SESSION_MESSAGE_DISPLAY_METADATA_KEYS = (
     "_turnDuration",
     "_turnTps",
@@ -17347,18 +17411,28 @@ def reconciled_state_db_messages_for_session(
             # chat-start refresh just adopted from state.db (the #5270
             # continuity path) from a display that merely grew past the
             # context because a Stop/error turn appended its prompt, partial
-            # text and/or the terminal carrier. The refresh stamps
-            # `_cli_refreshed_messages_tail_key` with the exact tail merge key
-            # it adopted; the display may stand in for the model context only
-            # when its current tail still IS that refreshed tail. A stopped or
-            # failed turn that extended the display changes the tail, so the
-            # branch stays inert and the Agent's already-persisted answer for
-            # that turn is admitted from state.db by the normal merge instead
-            # of being treated as owned by the display. A missing marker means
-            # this display was not refreshed in this flow, so it is not
-            # authoritative either.
-            _refreshed_tail_key = getattr(
-                session, '_cli_refreshed_messages_tail_key', None
+            # text and/or the terminal carrier. Two independent signals say
+            # the display is a state.db transcript rather than a locally
+            # extended one:
+            #
+            #   * the refresh stamped `_cli_refreshed_messages_tail_fingerprint`
+            #     with the opaque fingerprint of the tail it adopted, and the
+            #     current tail still is that refreshed tail; or
+            #   * every display row also exists in state.db (including the
+            #     stitched earlier segments of a CLI continuation chain), which
+            #     is what a refreshed display IS even after the process that
+            #     performed the refresh has gone away.
+            #
+            # A stopped/failed turn extended the display with a prompt, partial
+            # row and/or terminal carrier that state.db never stored, so both
+            # signals stay false and the branch stays inert: the Agent's
+            # already-persisted answer for that turn is then admitted from
+            # state.db by the normal merge instead of being treated as owned by
+            # the display. The fingerprint is a digest, never the merge key
+            # itself, so this marker cannot carry transcript-derived internal
+            # data (`api_content`) into a public payload.
+            _refreshed_tail_fingerprint = getattr(
+                session, '_cli_refreshed_messages_tail_fingerprint', None
             )
             if (
                 getattr(session, 'is_cli_session', False)
@@ -17366,8 +17440,16 @@ def reconciled_state_db_messages_for_session(
                 and sidecar_messages
                 and len(sidecar_messages) > len(local_messages)
                 and _session_messages_have_prefix(sidecar_messages, local_messages)
-                and _refreshed_tail_key is not None
-                and _session_message_merge_key(sidecar_messages[-1]) == _refreshed_tail_key
+                and (
+                    (
+                        _refreshed_tail_fingerprint is not None
+                        and _session_message_tail_fingerprint(sidecar_messages[-1])
+                        == _refreshed_tail_fingerprint
+                    )
+                    or _display_is_state_db_transcript(
+                        session, sidecar_messages, state_messages
+                    )
+                )
             ):
                 # A claimed CLI sidecar can carry a stale context prefix while the
                 # stitched CLI transcript already landed in session.messages. On the
