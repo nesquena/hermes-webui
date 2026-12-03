@@ -14978,28 +14978,44 @@ async function _gatewayAction(action){
 }
 // Matrix channel setup (#6660): the active profile's .env, write-only secrets.
 // Start/restart reuses the Gateway Status card's existing _gatewayAction owner.
-let _matrixFormProfile=null;
-function _syncMatrixAuth(){const pw=$('matrixAuthMethod').value==='password';$('matrixAccessToken').parentElement.style.display=pw?'none':'';$('matrixPassword').parentElement.style.display=pw?'':'none';}
+let _matrixFormProfile=null;  // null until a load succeeds; nothing can be saved or removed before that
+function _syncMatrixAuth(){const pw=$('matrixAuthMethod').value==='password';$('matrixAccessToken').parentElement.style.display=pw?'none':'';$('matrixPassword').parentElement.style.display=pw?'':'none';$('matrixUserId').parentElement.firstChild.nodeValue=pw?'Bot user ID':'Bot user ID (optional)';}
+function _setMatrixDisabled(off){document.querySelectorAll('#matrixChannelSection input,#matrixChannelSection select,#matrixChannelSection textarea,#matrixChannelSection .sm-btn').forEach(el=>{el.disabled=off;});}
+function _matrixStatus(text,isError){const s=$('matrixChannelStatus');s.textContent=text;s.style.color=isError?'#ef4444':'var(--muted)';}
+function _matrixCode(text){const c=document.createElement('code');c.textContent=text;return c;}
 function _renderMatrixChannel(d){
   _matrixFormProfile=d.profile;
+  const locked=d.editable===false;  // the form won't rewrite this .env: read-only, and its content is never shown
+  const saved=locked?'Saved':'Saved (leave blank to keep)';
   $('matrixHomeserver').value=d.homeserver||'';$('matrixAuthMethod').value=d.auth_method||'access_token';$('matrixUserId').value=d.user_id||'';
-  $('matrixAccessToken').value='';$('matrixAccessToken').placeholder=d.has_access_token?'Saved (leave blank to keep)':'';
-  $('matrixPassword').value='';$('matrixPassword').placeholder=d.has_password?'Saved (leave blank to keep)':'';
+  $('matrixAccessToken').value='';$('matrixAccessToken').placeholder=d.has_access_token?saved:'';
+  $('matrixPassword').value='';$('matrixPassword').placeholder=d.has_password?saved:'';
   $('matrixAllowedUsers').value=(d.allowed_users||[]).join('\n');$('matrixHomeRoom').value=d.home_room||'';$('matrixE2eeMode').value=d.e2ee_mode||'off';
-  const locked=d.editable===false;  // the form won't write this .env; say so, never show its content
-  $('matrixChannelStatus').textContent=`Profile ${d.profile}: ${d.configured?'configured':'not configured'}`+(locked?". Its .env has lines this form can't safely edit; change its Matrix settings by hand.":'');
-  document.querySelectorAll('#matrixChannelSection .sm-btn').forEach(b=>{b.disabled=locked;});
+  _matrixStatus(`Profile ${d.profile}: ${d.configured?'configured':'not configured'}`,false);
+  const note=$('matrixChannelLockNote');note.textContent='';note.style.display=locked?'':'none';
+  // Text nodes only: the profile name is never parsed as HTML.
+  if(locked) note.append(`This form is read-only for profile ${d.profile}. Its `,_matrixCode('.env'),` file has a line the form can't rewrite safely, such as a multi-line or quoted value. Matrix keeps working as configured. To change it, edit the `,_matrixCode('MATRIX_*'),' lines in that file or run ',_matrixCode('hermes gateway setup'),'.');
+  _setMatrixDisabled(locked);
   $('matrixRemoveBtn').disabled=locked||!d.configured;_syncMatrixAuth();
 }
 function loadMatrixChannel(){
   if(!$('matrixChannelSection')) return;
-  return api('/api/channels/matrix').then(_renderMatrixChannel).catch(e=>{$('matrixChannelStatus').textContent='Could not load Matrix settings: '+(e&&e.message||e);});
+  _syncMatrixAuth();
+  if(!_matrixFormProfile) _setMatrixDisabled(true);  // not loaded yet: no profile to save into
+  return api('/api/channels/matrix').then(_renderMatrixChannel).catch(e=>{
+    _matrixFormProfile=null;_setMatrixDisabled(true);$('matrixChannelLockNote').style.display='none';
+    _matrixStatus('Could not load Matrix settings: '+(e&&e.message||e),true);
+  });
 }
-function _matrixFailed(e){
+async function _matrixFailed(e){
+  if(e&&e.status===409){  // active profile changed: reload, never write across profiles
+    await loadMatrixChannel();
+    if(_matrixFormProfile) return showToast(`The active profile changed, so the form reloaded for profile ${_matrixFormProfile}. Nothing was saved; re-enter your changes.`,6000,'error');
+  }
   if(typeof showToast==='function') showToast('Matrix: '+(e&&e.message||e),5000,'error');
-  if(e&&e.status===409) loadMatrixChannel();  // active profile changed: reload, never write across profiles
 }
 async function saveMatrixChannel(restart){
+  if(!_matrixFormProfile) return;
   const v=id=>$(id).value;
   const body={profile:_matrixFormProfile,homeserver:v('matrixHomeserver'),auth_method:v('matrixAuthMethod'),access_token:v('matrixAccessToken'),user_id:v('matrixUserId'),password:v('matrixPassword'),allowed_users:v('matrixAllowedUsers').split(/[\n,]/).map(s=>s.trim()).filter(Boolean),home_room:v('matrixHomeRoom'),e2ee_mode:v('matrixE2eeMode')};
   try{_renderMatrixChannel(await api('/api/channels/matrix',{method:'POST',body:JSON.stringify(body)}));}catch(e){return _matrixFailed(e);}
@@ -15011,6 +15027,7 @@ async function saveMatrixChannel(restart){
   showToast('Saved. This gateway is managed outside WebUI; restart it there to apply.',5000);
 }
 async function removeMatrixChannel(){
+  if(!_matrixFormProfile) return;
   if(!(await showConfirmDialog({title:'Remove Matrix?',message:`Remove the Matrix settings this form manages, including the saved access token or password, from profile ${_matrixFormProfile}? Other MATRIX_* keys, such as MATRIX_RECOVERY_KEY and MATRIX_ALLOW_ALL_USERS, are kept. Other profiles are not affected.`,confirmLabel:'Remove',danger:true,focusCancel:true}))) return;
   try{_renderMatrixChannel(await api('/api/channels/matrix/delete',{method:'POST',body:JSON.stringify({profile:_matrixFormProfile})}));showToast('Matrix settings removed',3000,'success');}catch(e){_matrixFailed(e);}
 }
