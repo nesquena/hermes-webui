@@ -97,6 +97,15 @@ def _env(home):
     return dict(_env_lines(home))
 
 
+def _identity(home):
+    """Changes whenever the file is rewritten (the writer always replaces the inode)."""
+    st = (home / ".env").stat()
+    return st.st_ino, st.st_mtime_ns, st.st_size
+
+
+_BY_HAND = "Edit its Matrix settings by hand"
+
+
 def _valid(**over):
     body = {
         "profile": "alpha",
@@ -263,9 +272,9 @@ def test_delete_removes_every_copy_of_form_owned_keys_and_keeps_other_lines_byte
 
 
 def test_matrix_writes_leave_the_shared_process_env_alone(homes, monkeypatch):
-    """The WebUI process env comes from the launch profile and is inherited by every
-    ``hermes --profile <x> gateway ...`` the WebUI starts: editing this profile's
-    settings must neither add those values nor delete the launch profile's."""
+    """The WebUI process env is shared: it holds the launcher's values and whatever
+    profile .env was loaded into it, and every gateway the WebUI starts inherits it.
+    Editing this profile's settings must neither add values to it nor delete any."""
     launch = {"MATRIX_ACCESS_TOKEN": "DUMMY_LAUNCH_TOKEN", "MATRIX_PASSWORD": "DUMMY_LAUNCH_PW",
               "MATRIX_HOMESERVER": "https://launch.example.org", "MATRIX_ENCRYPTION": "true",
               "MATRIX_HOME_ROOM": "!launch:example.org"}
@@ -388,6 +397,107 @@ def test_allowed_users_are_capped_by_count_and_total_size(homes, monkeypatch):
         status, data = _post(monkeypatch, "/api/channels/matrix", _valid(allowed_users=too_big))
         assert status == 400 and "at most 256" in data["error"], data
     assert _get("/api/channels/matrix")[1]["allowed_users"] == users  # the rejected saves wrote nothing
+
+
+def test_lines_inside_a_multiline_value_are_never_edited(homes, monkeypatch):
+    """A form-owned line inside another key's quoted multi-line value is not an
+    assignment. Editing it would break that value and drop the real token below."""
+    homes, _active = homes
+    (homes["alpha"] / ".env").write_text(
+        'EXISTING_SCRIPT="echo before\nMATRIX_ACCESS_TOKEN=DUMMY_TOKEN_IN_SCRIPT\necho after"\n'
+        "MATRIX_HOMESERVER=https://matrix.example.org\nMATRIX_ACCESS_TOKEN=DUMMY_ACTUAL_TOKEN\n",
+        encoding="utf-8",
+    )
+    before, lines = _identity(homes["alpha"]), _env_lines(homes["alpha"])
+    for path, body in (
+        ("/api/channels/matrix", _valid(access_token="syt_dummy_replacement")),
+        ("/api/channels/matrix", _valid(auth_method="password", access_token="", password=PW_A)),
+        ("/api/channels/matrix/delete", {"profile": "alpha"}),
+    ):
+        status, data = _post(monkeypatch, path, body)
+        assert status == 400 and _BY_HAND in data["error"], (path, data)
+    assert _identity(homes["alpha"]) == before and _env_lines(homes["alpha"]) == lines
+    _status, data = _get("/api/channels/matrix")
+    assert data["editable"] is False and data["has_access_token"] is True
+    assert "DUMMY_ACTUAL_TOKEN" not in json.dumps(data) and "DUMMY_TOKEN_IN_SCRIPT" not in json.dumps(data)
+
+
+def test_remove_drops_a_bom_prefixed_first_line_and_keeps_the_bom(homes, monkeypatch):
+    homes, _active = homes
+    path = homes["alpha"] / ".env"
+    path.write_bytes(b"\xef\xbb\xbfMATRIX_ACCESS_TOKEN=DUMMY_BOM_TOKEN\nMATRIX_HOMESERVER=https://hs.example.org\nOTHER=1\n")
+    _status, data = _get("/api/channels/matrix")
+    assert data["editable"] is True and data["has_access_token"] is True and data["configured"] is True
+    status, data = _post(monkeypatch, "/api/channels/matrix/delete", {"profile": "alpha"})
+    assert status == 200, data
+    assert data["has_access_token"] is False and data["configured"] is False
+    assert _env_lines(homes["alpha"]) == [("\ufeffOTHER", "1")]  # token gone, the BOM still leads the file
+    path.write_bytes(b"\xef\xbb\xbfexport MATRIX_ACCESS_TOKEN=DUMMY_BOM_TOKEN\n")
+    status, data = _post(monkeypatch, "/api/channels/matrix/delete", {"profile": "alpha"})
+    assert status == 200, data
+    assert path.stat().st_size == 0  # nothing left, so no BOM either
+
+
+def test_a_quoted_key_file_is_refused_and_left_unchanged(homes, monkeypatch):
+    homes, _active = homes
+    (homes["alpha"] / ".env").write_text(
+        "'MATRIX_ACCESS_TOKEN'=DUMMY_QUOTED_KEY_TOKEN\nMATRIX_HOMESERVER=https://hs.example.org\n", encoding="utf-8"
+    )
+    before = _identity(homes["alpha"])
+    _status, data = _get("/api/channels/matrix")
+    assert data["editable"] is False and data["has_access_token"] is True  # best effort: the Agent reads it
+    assert "DUMMY_QUOTED_KEY_TOKEN" not in json.dumps(data)
+    for path, body in (
+        ("/api/channels/matrix/delete", {"profile": "alpha"}),
+        ("/api/channels/matrix", _valid(auth_method="password", access_token="", password=PW_A)),
+    ):
+        status, data = _post(monkeypatch, path, body)
+        assert status == 400 and _BY_HAND in data["error"], (path, data)
+    assert _identity(homes["alpha"]) == before
+
+
+def test_an_unrelated_multiline_value_makes_the_form_refuse_every_write(homes, monkeypatch):
+    homes, _active = homes
+    (homes["alpha"] / ".env").write_text(
+        "MATRIX_HOMESERVER=https://hs.example.org\nMATRIX_ACCESS_TOKEN=DUMMY_TOKEN\nNOTES=\"line one\nMORE=line two\"\n",
+        encoding="utf-8",
+    )
+    before, lines = _identity(homes["alpha"]), _env_lines(homes["alpha"])
+    for path, body in (
+        ("/api/channels/matrix", _valid()),
+        # The file problem is reported first, not "password is required".
+        ("/api/channels/matrix", _valid(auth_method="password", access_token="", password="")),
+        ("/api/channels/matrix/delete", {"profile": "alpha"}),
+    ):
+        status, data = _post(monkeypatch, path, body)
+        assert status == 400 and _BY_HAND in data["error"], (path, data)
+    assert _identity(homes["alpha"]) == before and _env_lines(homes["alpha"]) == lines
+
+
+@pytest.mark.parametrize(
+    "content, editable",
+    [
+        ("# comment\n\n  export MATRIX_HOMESERVER = https://hs.example.org # inline\r\n", True),
+        ("A='it\\'s' # c\nB=\"say \\\"hi\\\"\"\nC=\nD=unquoted 'with\" quotes\n", True),
+        ("\ufeffA=1\nB=2", True),
+        ('NOTES="line one\nMORE=line two"\n', False),  # multi-line value (its second line alone looks fine)
+        ("'MATRIX_ACCESS_TOKEN'=x\n", False),  # quoted key
+        ('A= "x\nB="y"\n', False),  # blanks, then a quote that does not close on its line
+        ("A='a\\' # note\nB='x'\n", False),  # \' does not close a single-quoted value
+        ('A="a\\" # note\nB="x"\n', False),  # \" does not close a double-quoted value
+        ('A="x" trailing\n', False),
+        ("JUST_A_KEY\n", False),
+        ("export =1\n", False),
+        ("my.key=1\n", False),
+        ("A=1\n\ufeffB=2\n", False),  # a BOM is only allowed at the very start
+    ],
+)
+def test_get_reports_whether_the_form_can_edit_the_file(homes, content, editable):
+    homes, _active = homes
+    assert _get("/api/channels/matrix")[1]["editable"] is True  # no file yet
+    (homes["alpha"] / ".env").write_text(content, encoding="utf-8", newline="")
+    status, data = _get("/api/channels/matrix")
+    assert status == 200 and data["editable"] is editable
 
 
 def test_channel_routes_are_behind_the_global_csrf_gate():

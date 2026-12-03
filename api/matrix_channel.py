@@ -34,8 +34,19 @@ _E2EE_ALIASES = {"required": ("required", "require", "true", "1", "yes", "on"),
 # Lines split like the Agent's dotenv parser (\r\n, \r or \n), endings kept so a
 # rewrite can reproduce every other line byte-for-byte.
 _LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
-# An assignment as that parser reads it: optional ``export``, spaces around ``=``.
-_ASSIGN = re.compile(r"[ \t]*(export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=([^\r\n]*)")
+# The only lines the form edits (fail closed: one other line and it writes nothing).
+# A quoted value must close on its own line; as in python-dotenv, \' and \" never
+# close one, and a value is quoted when its first non-blank character is a quote.
+_SIMPLE = re.compile(
+    r"[ \t]*(?:#.*)?"                                             # blank or full-line comment
+    r"|[ \t]*(?>(?P<export>export[ \t]+)?)(?P<key>[A-Za-z_][A-Za-z0-9_]*)[ \t]*=[^\S\r\n]*"
+    r"(?P<value>'(?:[^'\\]|\\'|\\(?!'))*'|\"(?:[^\"\\]|\\\"|\\(?!\"))*\"|(?![^\S\r\n]*['\"]).*)"
+    r"(?:[^\S\r\n]*#.*)?[^\S\r\n]*"                               # optional inline comment
+)
+# Best-effort reading of lines outside that grammar, for status only.
+_LOOSE = re.compile(r"[ \t]*(?:export[ \t]+)?'?(?P<key>[A-Za-z_][A-Za-z0-9_]*)'?[ \t]*=(?P<value>.*)")
+_UNSUPPORTED = ("This profile's .env has lines this form can't safely edit, such as a multi-line "
+                "value or a quoted key. Edit its Matrix settings by hand.")
 
 
 class ProfileChanged(ValueError):
@@ -46,51 +57,62 @@ def _active():
     return str(profiles.get_active_profile_name() or "default"), profiles.get_active_hermes_home() / ".env"
 
 
-def _lines(env_path) -> list[str]:
+def _load(env_path):
+    """(bom, lines, matches): the file split into lines (endings kept, one leading
+    UTF-8 BOM set aside) and each line's ``_SIMPLE`` match, None where it has none."""
     try:
-        return _LINE.findall(env_path.read_bytes().decode("utf-8"))
+        text = env_path.read_bytes().decode("utf-8")
     except FileNotFoundError:
-        return []
+        text = ""
+    bom = "\ufeff" if text.startswith("\ufeff") else ""
+    lines = _LINE.findall(text[len(bom):])
+    return bom, lines, [_SIMPLE.fullmatch(line.rstrip("\r\n")) for line in lines]
 
 
-def _read_env(env_path) -> dict:
-    """KEY -> value as the Agent sees it: ``export KEY=`` lines count and the last copy wins."""
+def _read_env(env_path) -> tuple[dict, bool]:
+    """(values, editable): KEY -> value as the Agent sees it (``export KEY=`` lines
+    count, the last copy wins); best effort when the file is not editable."""
     try:
-        lines = _lines(env_path)
+        _bom, lines, matches = _load(env_path)
     except (OSError, UnicodeError):
-        return {}
+        return {}, False
     values = {}
-    for line in lines:
-        match = _ASSIGN.match(line)
-        if match:
-            values[match.group(2)] = match.group(3).strip().strip('"').strip("'")
-    return values
+    for line, match in zip(lines, matches):
+        match = match or _LOOSE.match(line)
+        if match and match.group("key"):
+            values[match.group("key")] = match.group("value").strip().strip('"').strip("'")
+    return values, all(matches)
 
 
 def _write_owned(env_path, updates: dict) -> None:
     """Apply ``updates`` (``None`` removes) to form-owned keys in one atomic 0600 replace.
 
-    Every copy of an updated key counts, ``export KEY=`` lines included, because
-    the Agent reads them all and the last one wins: a removal drops every copy,
-    a new value replaces the first copy and drops the rest, and a missing key is
-    appended. All other lines are kept byte-for-byte. Unlike ``_write_env_file``
-    this never sets or pops ``os.environ``: the WebUI process env comes from the
-    launch profile and is inherited by ``hermes --profile <other> gateway ...``.
+    Refuses (ValueError, nothing written) unless every line is blank, a comment or
+    a ``_SIMPLE`` single-line assignment. Every copy of an updated key counts,
+    ``export KEY=`` lines included, because the Agent reads them all and the last
+    one wins: a removal drops every copy, a new value replaces the first copy and
+    drops the rest, and a missing key is appended. All other lines, and a leading
+    BOM while any line remains, are kept byte-for-byte. Unlike ``_write_env_file``
+    this never sets or pops ``os.environ``, which every gateway launch inherits.
     """
     from api.streaming import _ENV_LOCK  # the lock _write_env_file holds for these files
 
     with _ENV_LOCK:
-        lines = _lines(env_path)
+        try:
+            bom, lines, matches = _load(env_path)
+        except UnicodeDecodeError:
+            raise ValueError(_UNSUPPORTED) from None
+        if not all(matches):
+            raise ValueError(_UNSUPPORTED)
         out, placed = [], set()
-        for line in lines:
-            match = _ASSIGN.match(line)
-            key = match.group(2) if match else None
+        for line, match in zip(lines, matches):
+            key = match.group("key") if match else None
             if match is None or key not in updates:
                 out.append(line)
             elif updates[key] is not None and key not in placed:
                 placed.add(key)
                 eol = "\r\n" if line.endswith("\r\n") else "\n"
-                out.append(f"{'export ' if match.group(1) else ''}{key}={updates[key]}{eol}")
+                out.append(f"{match.group('export') and 'export ' or ''}{key}={updates[key]}{eol}")
         added = [f"{key}={value}\n" for key, value in updates.items() if value is not None and key not in placed]
         if added:
             if out and not out[-1].endswith(("\n", "\r")):
@@ -100,7 +122,8 @@ def _write_owned(env_path, updates: dict) -> None:
             out += added
         if out == lines:
             return
-        data = "".join(out).encode("utf-8")
+        body = "".join(out)
+        data = (bom + body if body else "").encode("utf-8")
         env_path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=str(env_path.parent), prefix=".env_", suffix=".tmp")
         try:
@@ -126,10 +149,11 @@ def _e2ee_mode(env: dict) -> str:
 
 def matrix_status() -> dict:
     profile, env_path = _active()
-    env = _read_env(env_path)
+    env, editable = _read_env(env_path)
     token, password = bool(env.get("MATRIX_ACCESS_TOKEN")), bool(env.get("MATRIX_PASSWORD"))
     return {
         "profile": profile,
+        "editable": editable,  # False: the form refuses to write this file (best-effort values)
         "configured": bool(env.get("MATRIX_HOMESERVER") and (token or password)),  # adapter _is_connected
         "homeserver": env.get("MATRIX_HOMESERVER", ""),
         "user_id": env.get("MATRIX_USER_ID", ""),
@@ -178,6 +202,9 @@ def _allowed_users(raw) -> list[str]:
 
 def save_matrix(payload) -> dict:
     env_path = _env_path_for(payload)
+    saved, editable = _read_env(env_path)
+    if not editable:  # say so before any field error; _write_owned re-checks under the lock
+        raise ValueError(_UNSUPPORTED)
     text = {}
     for field, label in _FIELDS.items():
         value = str(payload.get(field) or "").strip()
@@ -200,7 +227,7 @@ def save_matrix(payload) -> dict:
                              else ("MATRIX_PASSWORD", "MATRIX_ACCESS_TOKEN"))
     if _ENV_UNSAFE.search(secret):
         raise ValueError(f"{label} contains whitespace, quotes, #, $ or a backslash, which a .env line cannot store safely")
-    if not secret and not _read_env(env_path).get(secret_key):
+    if not secret and not saved.get(secret_key):
         raise ValueError(f"{label} is required")
     if (text["user_id"] and not _USER_RE.fullmatch(text["user_id"])) or (method == "password" and not text["user_id"]):
         raise ValueError("user ID must look like @bot:example.org (required for password login)")

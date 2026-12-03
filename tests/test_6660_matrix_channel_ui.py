@@ -80,3 +80,13 @@ def test_remove_confirm_names_the_matrix_keys_it_keeps():
     assert {"MATRIX_RECOVERY_KEY", "MATRIX_ALLOW_ALL_USERS"} <= named
     assert not named & set(_KEYS)
     assert "settings and secrets" not in remove_fn
+
+
+def test_a_file_the_form_cannot_edit_locks_save_and_remove():
+    render = PANELS_JS[PANELS_JS.index("function _renderMatrixChannel("):]
+    render = render[: render.index("\n}\n")]
+    assert "const locked=d.editable===false;" in render
+    assert "querySelectorAll('#matrixChannelSection .sm-btn').forEach(b=>{b.disabled=locked;})" in render
+    assert "$('matrixRemoveBtn').disabled=locked||!d.configured" in render
+    status_line = next(line for line in render.splitlines() if "matrixChannelStatus" in line)
+    assert "can't safely edit" in status_line and "innerHTML" not in render

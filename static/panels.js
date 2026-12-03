@@ -14986,8 +14986,10 @@ function _renderMatrixChannel(d){
   $('matrixAccessToken').value='';$('matrixAccessToken').placeholder=d.has_access_token?'Saved (leave blank to keep)':'';
   $('matrixPassword').value='';$('matrixPassword').placeholder=d.has_password?'Saved (leave blank to keep)':'';
   $('matrixAllowedUsers').value=(d.allowed_users||[]).join('\n');$('matrixHomeRoom').value=d.home_room||'';$('matrixE2eeMode').value=d.e2ee_mode||'off';
-  $('matrixChannelStatus').textContent=`Profile ${d.profile}: ${d.configured?'configured':'not configured'}`;
-  $('matrixRemoveBtn').disabled=!d.configured;_syncMatrixAuth();
+  const locked=d.editable===false;  // the form won't write this .env; say so, never show its content
+  $('matrixChannelStatus').textContent=`Profile ${d.profile}: ${d.configured?'configured':'not configured'}`+(locked?". Its .env has lines this form can't safely edit; change its Matrix settings by hand.":'');
+  document.querySelectorAll('#matrixChannelSection .sm-btn').forEach(b=>{b.disabled=locked;});
+  $('matrixRemoveBtn').disabled=locked||!d.configured;_syncMatrixAuth();
 }
 function loadMatrixChannel(){
   if(!$('matrixChannelSection')) return;
