@@ -1098,14 +1098,81 @@ class ShareLinkOwnedElsewhere(Exception):
 class ShareSnapshotSuperseded(Exception):
     """A newer snapshot is already published for this conversation (#8797 follow-up).
 
-    The publish is monotonic per conversation: a build that started under an
-    older share generation must not replace a snapshot published under a newer
-    one, so the write is refused and the newer snapshot stays live.
+    The publish is monotonic per conversation: a build that reserved an older
+    share generation must not replace a snapshot published under a newer one,
+    so the write is refused and the newer snapshot stays live.
     """
 
 
 SHARE_OWNED_ELSEWHERE_MESSAGE = "This share link belongs to another conversation, so nothing was changed."
 _COMPRESSION_MARKERS = ("pre_compression_snapshot", "pre_compression_continuation_session_id")
+
+#: The process-local share fence (#8797 follow-up).
+#:
+#: One monotonic integer for the whole process, not one entry per conversation.
+#: A build reserves its generation before the slow snapshot work starts, so a
+#: build that started later always carries a larger value and wins the writer's
+#: comparison, whichever order the two reach the publish step in. A revoke
+#: reserves a newer value too and writes it into the snapshot, so an in-flight
+#: build that started before the revoke loses against it.
+#:
+#: The state is deliberately O(1): an integer and a lock, with no per
+#: conversation map to prune and nothing to leak. Its lifetime is the process
+#: lifetime, and that is enough for both properties the fence needs:
+#:
+#: * After a restart no stale value can be reused: every in-flight build died
+#:   with the old process, and the first reservation of the new process seeds
+#:   itself from the stored snapshot, so it is strictly above every value that
+#:   snapshot has ever carried.
+#: * After a conversation is torn down and set up again under the same id, an
+#:   old in-flight build still carries a value this process handed out earlier,
+#:   so it is strictly below any value reserved after the teardown -- the old
+#:   build cannot become eligible again even when its sidecar and snapshot are
+#:   both gone.
+_SHARE_FENCE_LOCK = threading.Lock()
+_SHARE_FENCE_VALUE = 0
+
+
+def reserve_share_generation(stored_generation: int = 0) -> int:
+    """Reserve the next share generation, seeded above ``stored_generation``.
+
+    Called by every publish and every revoke. The returned value is strictly
+    greater than ``stored_generation`` and strictly greater than every value
+    this process has handed out before, so two operations never share a value
+    and a later reservation always supersedes an earlier one.
+
+    Seeding from the stored snapshot is what makes a restart safe: the counter
+    starts at zero in a fresh process, but the first reservation reads the
+    snapshot's own generation and starts above it, so a published snapshot is
+    never "ahead" of the process that is about to replace it.
+    """
+    global _SHARE_FENCE_VALUE
+    with _SHARE_FENCE_LOCK:
+        _SHARE_FENCE_VALUE = max(_SHARE_FENCE_VALUE, int(stored_generation or 0)) + 1
+        return _SHARE_FENCE_VALUE
+
+
+def stored_share_generation(token: str) -> int:
+    """The generation recorded in the snapshot under ``token``, or 0.
+
+    Read without the share lock: the caller pins this before a slow build and
+    re-reads it at the publish step, so a revoke or a newer publish that lands
+    in between is visible as a higher stored value. A missing, unreadable or
+    malformed snapshot reads as 0 -- it carries no generation, so it cannot
+    make a build stale.
+    """
+    token = str(token or "").strip()
+    if not token:
+        return 0
+    try:
+        path = _share_path(token)
+    except ValueError:
+        return 0
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return 0
+    return _share_generation_of(payload)
 
 
 def _session_record(sid) -> dict | None:
@@ -1197,11 +1264,18 @@ def write_share_snapshot(snapshot: dict, *, token: str = "", source_session_id: 
     The snapshot carries its own share generation under
     ``snapshot["share_generation"]`` (#8797 follow-up): the per-conversation
     ordering key of the publish. The caller reserves that generation before
-    the build starts, so the write compares it against the generation the
+    the slow work starts, so the write compares it against the generation the
     stored snapshot already carries. A snapshot published under a NEWER
     generation is never replaced by one built under an older one, so the
     publish is monotonic per conversation and an older, slower build cannot
     overwrite a newer published snapshot.
+
+    The comparison also covers the case the route's fence cannot see: a build
+    that reaches this writer without going through the route (or with a token
+    the route resolved differently) still cannot replace a snapshot published
+    under a newer generation. A revoked snapshot is a separate rule (#8399):
+    the tombstone is kept and a fresh token is minted, and the route refuses
+    an in-flight build whose token was revoked before it ever gets here.
     """
     share_generation = _normalized_share_generation(snapshot.get("share_generation"))
     with _SHARE_LOCK:
@@ -1215,23 +1289,27 @@ def write_share_snapshot(snapshot: dict, *, token: str = "", source_session_id: 
             except Exception:
                 logger.debug("Ignoring malformed share snapshot at %s", path, exc_info=True)
                 existing = None
-            if isinstance(existing, dict) and existing.get("revoked_at"):
-                # The link was revoked: republishing this token would bring the
-                # old URL back to life for anyone who kept it, without issuing a
-                # new one. Keep the tombstone and mint a fresh token instead
-                # (#8399 review).
-                token = ""
-                path = None
-                existing = None
-            else:
+            if isinstance(existing, dict):
                 # The ownership check comes first (#8734): a link that belongs
                 # to another conversation is refused as such, whatever the
-                # generations are. The generation comparison only decides
-                # whether THIS conversation may replace its own newer
-                # snapshot.
+                # generations are.
                 if _link_owned_by_other_conversation(existing, str(source_session_id or "")):
                     raise ShareLinkOwnedElsewhere(SHARE_OWNED_ELSEWHERE_MESSAGE)
-                if _share_generation_of(existing) > share_generation:
+                if existing.get("revoked_at"):
+                    # The link was revoked: republishing this token would bring
+                    # the old URL back to life for anyone who kept it, without
+                    # issuing a new one. Keep the tombstone and mint a fresh
+                    # token instead (#8399 review).
+                    #
+                    # An in-flight build whose token was revoked while it ran
+                    # never reaches this branch: the route re-reads the stored
+                    # generation before it publishes and refuses the build
+                    # there. Reaching here means a genuinely new share, which
+                    # is allowed to replace the tombstone with a new token.
+                    token = ""
+                    path = None
+                    existing = None
+                elif _share_generation_of(existing) > share_generation:
                     # A newer snapshot is already published under this token.
                     # This build is older, so it must not replace the newer
                     # one.
@@ -1367,6 +1445,14 @@ def revoke_share_owned_by(token: str, session_id: str) -> bool:
         if str(payload.get("source_session_id") or "") != session_id:
             return True
         payload["revoked_at"] = time.time()
+        # #8797 follow-up: a revoke bumps the snapshot's own generation, under
+        # the share lock that serializes every publish and revoke of this
+        # snapshot. An in-flight build that reserved an older generation is
+        # then refused at its publish step instead of minting a replacement
+        # over the revocation.
+        payload["share_generation"] = reserve_share_generation(
+            _share_generation_of(payload)
+        )
         try:
             _write_json_atomic(path, payload)
         except Exception:
@@ -1394,5 +1480,11 @@ def revoke_share(session) -> bool:
             if _link_owned_by_other_conversation(payload, str(getattr(session, "session_id", "") or "")):
                 raise ShareLinkOwnedElsewhere(SHARE_OWNED_ELSEWHERE_MESSAGE)
             payload["revoked_at"] = time.time()
+            # #8797 follow-up: bump the snapshot's own generation under the
+            # share lock, so an in-flight build that reserved an older value
+            # cannot publish over this revocation.
+            payload["share_generation"] = reserve_share_generation(
+                _share_generation_of(payload)
+            )
             _write_json_atomic(path, payload)
     return True

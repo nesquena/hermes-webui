@@ -5,7 +5,6 @@ import copy
 import datetime
 import hashlib
 import inspect
-import itertools
 import json
 import logging
 import math
@@ -2081,17 +2080,6 @@ class Session:
         # tell an own change from a stale snapshot (#8399).
         self._share_token_saved = self.share_token
         self._share_created_at_saved = self.share_created_at
-        # The per-conversation share generation (#8797 follow-up). It is
-        # advanced by every publish and every revoke, under the owning
-        # per-session share lock, and it never moves backwards: an older
-        # in-flight build that compares against it finds a newer generation
-        # and loses. The value is durable, so a restart cannot hand an old
-        # build a generation it may still publish under.
-        self.share_generation = max(
-            0,
-            _parse_nonnegative_int(kwargs.get('share_generation')) or 0,
-        )
-        self._share_generation_saved = self.share_generation
         self.skill_provenance_generation = max(
             0,
             _parse_nonnegative_int(kwargs.get('skill_provenance_generation')) or 0,
@@ -2223,18 +2211,6 @@ class Session:
                 self.share_token, self.share_created_at = on_disk_share
                 self._share_token_saved = self.share_token
                 self._share_created_at_saved = self.share_created_at
-        # #8797 follow-up: the share generation only ever moves forward. A
-        # writer that resolved its copy before a publish or a revoke advanced
-        # the generation must not put the older value back, or an in-flight
-        # build could compare against a generation it already lost and
-        # publish over a newer snapshot. The durable generation is owned by
-        # the share lifecycle, so it wins whenever this object did not move
-        # it itself; the same stale-copy rule as the share pair applies.
-        on_disk_generation = _persisted_share_generation(self.path)
-        generation_baseline = getattr(self, '_share_generation_saved', self.share_generation)
-        if self.share_generation != generation_baseline or on_disk_generation != generation_baseline:
-            self.share_generation = max(on_disk_generation, generation_baseline)
-            self._share_generation_saved = self.share_generation
         self._webui_pending_user_timestamp_identity = (
             _validated_webui_pending_user_timestamp_identity(
                 self, getattr(self, '_webui_pending_user_timestamp_identity', None)
@@ -2284,7 +2260,6 @@ class Session:
             'enabled_toolsets', 'composer_draft',
             'process_wakeup_pause',
             'share_token', 'share_created_at',
-            'share_generation',
             'gateway_run', 'delegation_reservation', 'delegation_cutoff_ts',
             'skill_provenance',
             'skill_provenance_generation',
@@ -3044,7 +3019,6 @@ class Session:
             'process_wakeup_pause': self.process_wakeup_pause if isinstance(self.process_wakeup_pause, dict) else {},
             'share_token': self.share_token,
             'share_created_at': self.share_created_at,
-            'share_generation': self.share_generation,
             'skill_provenance': dict(self.skill_provenance),
             'is_streaming': _is_streaming_session(
                 self.active_stream_id, active_stream_ids
@@ -6552,125 +6526,6 @@ def _persisted_reasoning_effort(path):
 _SHARE_FIELDS_ABSENT = object()
 
 
-def _normalize_persisted_share_generation(value):
-    """The sidecar's persisted share generation, or 0 when it carries none."""
-    parsed = _parse_nonnegative_int(value)
-    return parsed if parsed is not None else 0
-
-
-#: The share generations this process has handed out (#8797 follow-up).
-#:
-#: The durable generation lives in the session's sidecar and is per
-#: conversation: one conversation's publish never moves another
-#: conversation's generation. This set exists for a different reason: a
-#: generation is never handed out twice. A conversation without a sidecar (a
-#: pure external conversation that has never been shared) has nothing to
-#: write its value to, and a conversation that was torn down and set up
-#: again must not start below a value an obsolete in-flight build already
-#: carries. The set is what makes both true without coupling the
-#: conversations to each other.
-_SHARE_GENERATIONS_USED: set[int] = set()
-_SHARE_GENERATIONS_LOCK = threading.Lock()
-_SHARE_GENERATION_SEQUENCE = itertools.count(1)
-
-
-def _note_share_generation(value) -> int:
-    """Record ``value`` as handed out and return it."""
-    with _SHARE_GENERATIONS_LOCK:
-        _SHARE_GENERATIONS_USED.add(int(value))
-    return int(value)
-
-
-def _next_share_generation() -> int:
-    """A share generation that was never handed out before.
-
-    Monotonic for the lifetime of the process and never reused, so a fence
-    value carried by an in-flight build stays comparable with every later
-    value.
-    """
-    with _SHARE_GENERATIONS_LOCK:
-        value = next(_SHARE_GENERATION_SEQUENCE)
-        while value in _SHARE_GENERATIONS_USED:
-            value = next(_SHARE_GENERATION_SEQUENCE)
-        _SHARE_GENERATIONS_USED.add(value)
-        return value
-
-
-#: The highest generation each conversation has reached (#8797 follow-up).
-#:
-#: A conversation keeps that fact here even when its sidecar is gone (a
-#: delete, a cleanup), so the conversation's generation never falls back to a
-#: value it already used and an obsolete in-flight build cannot become
-#: eligible to publish again. Both a publish and a revoke advance it: a
-#: revoke invalidates the builds that were in flight, so the value it
-#: reaches is a fence those builds are measured against. Only a conversation
-#: that really shared is recorded, so a conversation that merely names
-#: another conversation's link is not affected by this. Never pruned, like
-#: the delete-generation counters in the routes module.
-_SHARE_GENERATION_REACHED: dict[str, int] = {}
-
-
-def note_reached_share_generation(session_id: str, generation: int) -> int:
-    """Record the generation a conversation reached and return the new floor.
-
-    The recorded value is the floor for the conversation's next generation,
-    so the generation never moves back, even when the sidecar that carried
-    it is gone.
-    """
-    sid = str(session_id or "").strip()
-    if not sid:
-        return int(generation or 0)
-    value = int(generation or 0)
-    previous = _SHARE_GENERATION_REACHED.get(sid, 0)
-    if value > previous:
-        _SHARE_GENERATION_REACHED[sid] = value
-        return value
-    return previous
-
-
-def reached_share_generation(session_id: str) -> int:
-    """The highest generation a conversation has reached, or 0."""
-    sid = str(session_id or "").strip()
-    if not sid:
-        return 0
-    return _SHARE_GENERATION_REACHED.get(sid, 0)
-
-
-def _persisted_share_generation(path):
-    """The share generation stored in ``path``'s sidecar, or 0.
-
-    Mirrors :func:`_persisted_share_fields`: the bounded metadata prefix
-    answers the common case, a prefix miss parses the whole sidecar, and a
-    missing file reports 0. A sidecar that exists but cannot be read raises
-    OSError, so the caller fails closed instead of publishing under a
-    generation it could not read.
-    """
-    try:
-        raw = _read_metadata_json_prefix(path)
-        parsed = json.loads(raw) if raw else None
-    except FileNotFoundError:
-        return 0
-    except (OSError, ValueError):
-        parsed = None
-    if isinstance(parsed, dict) and 'share_generation' in parsed:
-        return _normalize_persisted_share_generation(parsed.get('share_generation'))
-    try:
-        text = Path(path).read_text(encoding='utf-8')
-    except FileNotFoundError:
-        return 0
-    except UnicodeDecodeError:
-        text = None
-    if text is None:
-        return 0
-    try:
-        data = json.loads(text)
-    except ValueError:
-        return 0
-    if not isinstance(data, dict):
-        return 0
-    return _normalize_persisted_share_generation(data.get('share_generation'))
-
-
 def _normalize_persisted_share_token(value):
     text = str(value).strip() if value else ''
     return text or None
@@ -8842,104 +8697,6 @@ def update_session_share_fields(
     return _patch_session_sidecar(
         sid,
         lambda _payload: {"share_token": share_token, "share_created_at": share_created_at},
-    ) is not False
-
-
-def persisted_share_generation(session_id: str) -> int:
-    """The share generation stored in ``session_id``'s sidecar, or 0.
-
-    The session id is resolved to the sidecar the way ``Session.load`` does,
-    so the generation is read from the same file the rest of the share
-    lifecycle reads. A missing sidecar reports 0. An unreadable sidecar
-    raises, so the caller fails closed instead of publishing under a
-    generation it could not read.
-    """
-    sid = str(session_id or "").strip()
-    if not sid or not is_safe_session_id(sid):
-        return 0
-    return _persisted_share_generation(SESSION_DIR / f"{sid}.json")
-
-
-def advance_persisted_share_generation(session_id: str) -> int:
-    """Advance ``session_id``'s share generation and return the new value.
-
-    The durable value is read and the next one is written, so the generation
-    only ever moves forward (#8797 follow-up). The generations of two
-    conversations are independent: advancing one never moves the other.
-
-    A value that was already handed out is never handed out again, so a
-    conversation that was torn down and set up again under the same id cannot
-    start below a generation an obsolete in-flight build already carries. A
-    conversation without a sidecar (a pure external conversation that has
-    never been shared) has nothing to write its value to, so its generation
-    comes from the process-wide sequence.
-    """
-    sid = str(session_id or "").strip()
-    if not sid or not is_safe_session_id(sid):
-        return 0
-    current = max(
-        _persisted_share_generation(SESSION_DIR / f"{sid}.json"),
-        reached_share_generation(sid),
-    )
-    if current <= 0:
-        # No durable generation to advance: the sequence hands out a value
-        # that was never used before.
-        advanced = _next_share_generation()
-        try:
-            update_session_share_generation(sid, advanced)
-        except Exception:
-            logger.warning(
-                "Failed to record the share generation of %s", sid, exc_info=True
-            )
-        return advanced
-    advanced = current + 1
-    with _SHARE_GENERATIONS_LOCK:
-        while advanced in _SHARE_GENERATIONS_USED:
-            advanced += 1
-    try:
-        written_ok = update_session_share_generation(sid, advanced)
-    except Exception:
-        logger.warning(
-            "Failed to advance the share generation of %s", sid, exc_info=True
-        )
-        return _note_share_generation(advanced)
-    if not written_ok:
-        # There is no sidecar to write (a conversation whose sidecar is gone,
-        # a pure external one). The value stays in the process-wide memory,
-        # so the generation still moves forward.
-        return _note_share_generation(advanced)
-    # The write is what makes the value durable; read it back so a concurrent
-    # advance that landed first is the value this call reports.
-    written = _persisted_share_generation(SESSION_DIR / f"{sid}.json")
-    return _note_share_generation(written)
-
-
-def update_session_share_generation(session_id: str, generation: int) -> bool:
-    """Atomically replace only the share generation of a session sidecar.
-
-    The generation is the per-conversation share ordering key (#8797
-    follow-up). It advances on every publish and every revoke, under the
-    owning per-session share lock, so an older in-flight build compares
-    against a newer generation and loses instead of replacing a newer
-    published snapshot.
-
-    Only the generation is written: the conversation state is never part of
-    this write, so a share operation cannot revert a writer that finished
-    while the snapshot was built (#8255 review, third round).
-
-    The patch runs under ``_session_persist_lock(sid)``, the same reentrant
-    lock every ``Session.save()`` of this session holds, so the value cannot
-    be read stale between the read and the replacement. Returns False when
-    the sidecar does not exist, so the caller can materialize one from its
-    own copy. Unreadable sidecars and I/O errors raise.
-    """
-    sid = str(session_id or "").strip()
-    if not sid or not is_safe_session_id(sid):
-        return False
-    value = _normalize_persisted_share_generation(generation)
-    return _patch_session_sidecar(
-        sid,
-        lambda _payload: {"share_generation": value},
     ) is not False
 
 

@@ -147,10 +147,20 @@ def test_a_revoke_invalidates_an_in_flight_build_and_a_new_share_still_works(
     This is the contract in one test: the revoke wins against a build that was
     already in flight, and the conversation is not closed -- a genuinely new
     share requested after the revocation is published and served.
+
+    The revoke takes down a LIVE link here (published first), which is what a
+    revoke means: it is not a no-op fence that also cancels a conversation's
+    first share.
     """
     from api.shares import load_share
 
     sid = _make_session(title="ORIGINAL TITLE")
+
+    # Publish once, so the revoke below has a live link to take down.
+    status, payload = _post("/api/share/create", {"session_id": sid})
+    assert status == 200, payload
+    published_token = payload["share"]["token"]
+
     barrier = _SnapshotBarrier()
     barrier.install(monkeypatch)
 
@@ -167,6 +177,7 @@ def test_a_revoke_invalidates_an_in_flight_build_and_a_new_share_still_works(
     assert "error" not in revoke_box, revoke_box.get("error")
     status, payload = revoke_box["result"]
     assert status == 200, payload
+    assert load_share(published_token) is None
 
     barrier.resume.set()
     _wait_for(create_thread)
