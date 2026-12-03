@@ -33,10 +33,15 @@ Contract verified here:
  10. a retained marker prefix may only REDUCE the cut the secret-start
      loop pinned, never drag it forward past a protected secret start;
  11. the ``interim_assistant`` boundary frame honors the same effective
-     ``api_redact_enabled`` setting as the owning stream, and withholds
-     ``reasoning_echo`` when redaction changed the text — the client
-     matches that text against the reasoning it rendered, and a masked
-     text can never match the raw one.
+     ``api_redact_enabled`` setting as the owning stream, and the
+     ``reasoning_echo`` flag is compared against that same masked text:
+     the reasoning channel now carries the identical redaction contract,
+     so the client's strip search matches what the browser rendered;
+ 12. reasoning deltas are streamed live and journaled for replay, so they
+     pass their own ``StreamDeltaRedactor`` before anything is stored or
+     emitted — a secret printed while the model thinks cannot reach the
+     browser or the journal raw, and a secret split across reasoning
+     deltas is held at the seam exactly like the token path.
 """
 import queue
 import sys
@@ -447,6 +452,136 @@ def test_failed_run_still_redacts_a_split_secret():
         {"event": "run.failed", "error": "boom"},
     ])
     assert secret not in text, "the failure path must not release a secret in the clear"
+
+
+# ── Gateway reasoning frames carry the same redaction contract ────────────
+#
+# The relay emits ``reasoning`` frames from two sources (OpenAI-style
+# ``choices[].delta.reasoning_content`` and tool-progress
+# ``reasoning.available`` / ``_thinking`` payloads). Both reach the browser
+# live and land in the run journal a reconnect replays, so both must be masked
+# before they leave the relay — and a marker prefix split across frames must be
+# held, exactly like the token path.
+
+
+def _relay_gateway_reasoning_frames(frames, *, reasoning_redactor=None):
+    """Relay *frames*; return the concatenated reasoning the relay emitted."""
+    import json
+    import threading
+
+    from api import gateway_chat
+
+    red = reasoning_redactor or _redactor()
+    emitted = []
+
+    def put_gateway_event(event_name, data):
+        if event_name == "reasoning" and isinstance(data, dict):
+            emitted.append(str(data.get("text") or ""))
+
+    lines = ["data: " + json.dumps(frame) for frame in frames]
+    # End with a terminal run frame, not a bare [DONE]: the relay treats a
+    # plain EOF as "this connection ended, the run may continue", so the
+    # redactor keeps its tail for the reconnect. Only a terminal outcome
+    # releases it — that is the contract these cases assert.
+    lines.append("data: " + json.dumps({"event": "run.completed", "output": ""}))
+    try:
+        gateway_chat._relay_gateway_run_events(
+            _FakeSseResponse(lines),
+            "same-session",
+            "stream-1",
+            "run-1",
+            "http://gateway.invalid",
+            "",
+            put_gateway_event=put_gateway_event,
+            cancel_event=threading.Event(),
+            delta_redactor=_redactor(),
+            reasoning_redactor=red,
+        )
+    except RuntimeError:
+        # Terminal error frames unwind the relay loop by design; the frames
+        # emitted before the unwind are what this helper reports.
+        pass
+    return "".join(emitted), red
+
+
+def _reasoning_chunk(text):
+    """One OpenAI-compatible streaming chunk carrying reasoning text.
+
+    No ``event`` key: the real gateway sends bare ``choices`` chunks, and the
+    relay routes those through ``_gateway_sse_reasoning_delta`` (an explicit
+    ``message.delta`` event takes the token branch and never reaches it).
+    """
+    return {
+        "choices": [{"delta": {"reasoning_content": text}}],
+    }
+
+
+def test_gateway_reasoning_delta_is_redacted():
+    """A secret inside one reasoning chunk must never be relayed raw."""
+    text, _red = _relay_gateway_reasoning_frames([
+        _reasoning_chunk("the key is " + _FAKE_SK + " in the note"),
+    ])
+    assert text, "the reasoning channel must have relayed"
+    assert _FAKE_SK not in text, (
+        "gateway reasoning frames are streamed live and journaled — they must "
+        "be redacted like token deltas"
+    )
+    assert "the key is" in text
+    assert "in the note" in text
+
+
+def test_gateway_reasoning_split_across_frames_is_redacted():
+    """A secret split across two reasoning chunks must not leak at the seam."""
+    head = "the key is " + _FAKE_SK[:2]
+    tail = _FAKE_SK[2:] + " in the note"
+    text, _red = _relay_gateway_reasoning_frames([
+        _reasoning_chunk(head),
+        _reasoning_chunk(tail),
+    ])
+    assert _FAKE_SK not in text, (
+        "the held marker prefix must survive the frame seam: neither half may "
+        "be relayed unmasked"
+    )
+    assert "the key is" in text
+    assert "in the note" in text
+
+
+def test_gateway_reasoning_tool_progress_frame_is_redacted():
+    """The tool-progress reasoning path obeys the same contract."""
+    text, _red = _relay_gateway_reasoning_frames([
+        {
+            "event": "reasoning.available",
+            "text": "checking " + _FAKE_SK + " now",
+        },
+    ])
+    assert text, "the tool-progress reasoning path must have relayed"
+    assert _FAKE_SK not in text
+    assert "checking" in text
+
+
+def test_gateway_reasoning_tail_is_released_masked_on_terminal():
+    """A held marker prefix is released at the terminal, and masked."""
+    text, red = _relay_gateway_reasoning_frames([
+        _reasoning_chunk("the key is " + _FAKE_SK),
+    ])
+    assert _FAKE_SK not in text, (
+        "the terminal flush released the held reasoning tail unmasked"
+    )
+    assert red._tail == "", "the reasoning tail window must be empty after the run ends"
+
+
+def test_gateway_reasoning_redaction_opt_out_streams_verbatim(monkeypatch):
+    """Control: with redaction off the reasoning relay is a pass-through."""
+    monkeypatch.setattr(
+        "api.config.load_settings", lambda: {"api_redact_enabled": False}
+    )
+    text, _red = _relay_gateway_reasoning_frames([
+        _reasoning_chunk("the key is " + _FAKE_SK + " in the note"),
+    ])
+    assert text == "the key is " + _FAKE_SK + " in the note", (
+        "with api_redact_enabled off the reasoning relay must pass text "
+        "through, matching the token path's opt-out"
+    )
 
 
 # ── Ordinary text must not be LOST; the frame edge may split ──────────────
@@ -1006,13 +1141,25 @@ def test_interim_boundary_text_accepts_the_stream_snapshot(monkeypatch):
 # ── 12. The real interim callback: setting parity and echo-flag safety ─────
 
 
-def _drive_interim_stream(monkeypatch, text, *, with_reasoning):
+def _drive_interim_stream(
+    monkeypatch,
+    text,
+    *,
+    with_reasoning,
+    reasoning_chunks=None,
+    all_events=None,
+):
     """Drive one interim boundary through the real streaming bridge.
 
     Returns the interim_assistant payloads the SSE bridge queued. Mirrors
     the fake-agent wiring of test_issue_progress_echo_dedupe.py so the
     regression exercises the production on_interim_assistant closure, not
     a re-implementation.
+
+    ``reasoning_chunks`` streams reasoning in several deltas (default: one
+    delta carrying ``text``) so a secret can be split across reasoning
+    callbacks. ``all_events`` receives every (event, payload) the bridge
+    queued — the run journal stores the same frames a replay re-sends.
     """
     import api.streaming as streaming
 
@@ -1086,8 +1233,10 @@ def _drive_interim_stream(monkeypatch, text, *, with_reasoning):
             self._last_error = None
 
         def run_conversation(self, **kwargs):
+            chunks = reasoning_chunks if reasoning_chunks is not None else [text]
             if with_reasoning and self.reasoning_callback is not None:
-                self.reasoning_callback(text)
+                for chunk in chunks:
+                    self.reasoning_callback(chunk)
             self.stream_delta_callback(text)
             self.interim_assistant_callback(text)
             history = kwargs.get("conversation_history", [])
@@ -1155,9 +1304,12 @@ def _drive_interim_stream(monkeypatch, text, *, with_reasoning):
             else:
                 sys.modules[k] = prev
 
+    queued = list(fake_queue.queue)
+    if all_events is not None:
+        all_events.extend(queued)
     return [
         payload
-        for event, payload in list(fake_queue.queue)
+        for event, payload in queued
         if event == "interim_assistant"
     ]
 
@@ -1196,29 +1348,44 @@ def test_interim_callback_masks_the_boundary_frame_when_enabled(
     assert "in the prose" in payloads[0]["text"]
 
 
-def test_interim_echo_flag_is_withheld_when_redaction_changes_the_text(
+def test_interim_echo_flag_is_sent_and_matches_the_masked_reasoning(
     monkeypatch, cleanup_test_sessions
 ):
-    """A masked boundary text must not carry reasoning_echo.
+    """The echo flag stays useful once both sides carry the same masked text.
 
-    The client strips the echoed paragraph out of the live Thinking card
-    by matching the payload text against the reasoning it rendered (and
-    journal replay repeats the search). When redaction changed the text
-    that match is guaranteed to fail, so the flag would only send the
-    client on a search that cannot succeed.
+    The client strips the echoed paragraph out of the live Thinking card by
+    matching the payload text against the reasoning it rendered (and journal
+    replay repeats the search). Reasoning deltas now pass the same redaction
+    contract, so the masked boundary text matches the masked reasoning — the
+    flag must be sent, not withheld.
     """
     monkeypatch.setattr(
         "api.config.load_settings", lambda: {"api_redact_enabled": True}
     )
     text = "checking " + _FAKE_SK + " now"
+    events = []
 
-    payloads = _drive_interim_stream(monkeypatch, text, with_reasoning=True)
+    payloads = _drive_interim_stream(
+        monkeypatch, text, with_reasoning=True, all_events=events
+    )
 
     assert payloads, "the run must emit an interim_assistant frame"
     assert _FAKE_SK not in payloads[0]["text"]
-    assert "reasoning_echo" not in payloads[0], (
-        "a masked boundary text can never match the raw reasoning — the flag "
-        "would only trigger a doomed client-side search"
+    reasoning_text = "".join(
+        str(p.get("text") or "") for event, p in events if event == "reasoning"
+    )
+    assert reasoning_text, "the reasoning channel must have streamed"
+    assert _FAKE_SK not in reasoning_text, (
+        "reasoning deltas are streamed and journaled — they carry the same "
+        "redaction contract as token deltas"
+    )
+    assert payloads[0].get("reasoning_echo") is True, (
+        "the masked boundary text matches the masked reasoning, so the echo "
+        "flag must reach the client instead of being withheld"
+    )
+    assert payloads[0]["text"] in reasoning_text, (
+        "the client's strip search must succeed: the boundary text has to be "
+        "a substring of the reasoning the browser rendered"
     )
 
 
@@ -1238,6 +1405,96 @@ def test_interim_echo_flag_survives_when_redaction_is_off(
     assert payloads[0].get("reasoning_echo") is True, (
         "without redaction the payload text matches the raw reasoning, so the "
         "echo flag must still reach the client"
+    )
+
+
+# ── 12b. The reasoning channel carries the same redaction contract ────────
+#
+# ``put('reasoning', ...)`` reaches the browser live AND lands in the run
+# journal a reconnect replays. A secret printed while the model is thinking
+# therefore leaked through a channel the token redactor never saw, and the
+# masked boundary text could never match it. These tests pin the fix: every
+# reasoning delta passes its own ``StreamDeltaRedactor`` before anything is
+# stored or emitted, so live, journal and boundary carry ONE text.
+
+
+def test_reasoning_deltas_are_redacted_before_they_are_streamed(
+    monkeypatch, cleanup_test_sessions
+):
+    """A secret inside one reasoning delta must never reach the browser."""
+    monkeypatch.setattr(
+        "api.config.load_settings", lambda: {"api_redact_enabled": True}
+    )
+    text = "the key is " + _FAKE_SK + " in the note"
+    events = []
+
+    _drive_interim_stream(
+        monkeypatch, text, with_reasoning=True, all_events=events
+    )
+
+    reasoning_text = "".join(
+        str(p.get("text") or "") for event, p in events if event == "reasoning"
+    )
+    assert reasoning_text, "the reasoning channel must have streamed"
+    assert _FAKE_SK not in reasoning_text, (
+        "a reasoning delta is streamed live and journaled for replay — it must "
+        "be redacted like a token delta"
+    )
+    assert "the key is" in reasoning_text
+    assert "in the note" in reasoning_text
+
+
+def test_reasoning_secret_split_across_deltas_is_redacted(
+    monkeypatch, cleanup_test_sessions
+):
+    """A secret split across reasoning deltas must not leak through the seam."""
+    monkeypatch.setattr(
+        "api.config.load_settings", lambda: {"api_redact_enabled": True}
+    )
+    head = "the key is " + _FAKE_SK[:2]
+    middle = _FAKE_SK[2:20]
+    tail = _FAKE_SK[20:] + " in the note"
+    events = []
+
+    _drive_interim_stream(
+        monkeypatch,
+        "the key is " + _FAKE_SK + " in the note",
+        with_reasoning=True,
+        reasoning_chunks=[head, middle, tail],
+        all_events=events,
+    )
+
+    reasoning_text = "".join(
+        str(p.get("text") or "") for event, p in events if event == "reasoning"
+    )
+    assert _FAKE_SK not in reasoning_text, (
+        "the held marker prefix must survive the delta seam: a split secret "
+        "cannot be emitted unmasked by either half"
+    )
+    assert "the key is" in reasoning_text
+    assert "in the note" in reasoning_text
+
+
+def test_reasoning_redaction_opt_out_streams_verbatim(
+    monkeypatch, cleanup_test_sessions
+):
+    """Control: with redaction off the reasoning channel is a pass-through."""
+    monkeypatch.setattr(
+        "api.config.load_settings", lambda: {"api_redact_enabled": False}
+    )
+    text = "the key is " + _FAKE_SK + " in the note"
+    events = []
+
+    _drive_interim_stream(
+        monkeypatch, text, with_reasoning=True, all_events=events
+    )
+
+    reasoning_text = "".join(
+        str(p.get("text") or "") for event, p in events if event == "reasoning"
+    )
+    assert reasoning_text == text, (
+        "with api_redact_enabled off the reasoning channel must stream the "
+        "text verbatim, matching the token path's opt-out"
     )
 
 
