@@ -26,6 +26,10 @@ const $=id=>document.getElementById(id);
 let _composerOwnershipTransition=null;
 let _composerOwnershipGeneration=0;
 let _composerProducerSequence=0;
+// One slot for the live textarea's own value: the blank-page seed and every
+// native keystroke that rewrites it. They must replace each other, never
+// compose (greptile re-gate 2026-12-03: "hello" + "replacement" concatenated).
+const _COMPOSER_NATIVE_TEXT_TOKEN='native-input';
 const _composerOwnerStateByKey=new Map();
 const _composerSettledOwnersByGeneration=new Map();
 const _COMPOSER_OWNER_STATE_LIMIT=128;
@@ -145,12 +149,17 @@ function _composerRecordNativeText(){
   const previous=String(tx.lastNativeValue==null?'':tx.lastNativeValue);
   if(value===previous)return false;
   const baseline=String(tx.nativeBaseline==null?'':tx.nativeBaseline);
-  const delta=baseline&&value.startsWith(baseline)
-    ?value.slice(baseline.length)
+  // With a source chat, the textarea still shows that chat's draft; only the
+  // addition typed over it belongs to the destination. A source-less (blank
+  // page) transition has no other owner: the textarea value IS the
+  // destination's text, so the snapshot replaces the seeded value instead of
+  // being appended after it.
+  const delta=tx.sourceSid
+    ?(baseline&&value.startsWith(baseline)?value.slice(baseline.length):value)
     :value;
   tx.lastNativeValue=value;
   _composerTransitionRecord('text-set',delta,null,value,{
-    semantics:'replace-all',producerToken:'native-input',
+    semantics:'replace-all',producerToken:_COMPOSER_NATIVE_TEXT_TOKEN,
   });
   // A native edit is a whole-text snapshot of the live textarea. Remember its
   // revision so abort rendering knows which painted appends this snapshot
@@ -158,6 +167,24 @@ function _composerRecordNativeText(){
   // abort text with the previous boundary; re-render once with this revision.
   tx.abortNativeRevision=tx.revision;
   _composerRenderAbortText(tx);
+  return true;
+}
+// A blank-page New Chat has no source draft: the text already in the composer
+// belongs to the destination being created. Seed it into the native slot so the
+// first keystroke/paste snapshot replaces that seed instead of composing with
+// it — typing "replacement" over "hello" must settle as "replacement", and
+// clearing the field must stay empty instead of resurrecting "hello".
+function _composerSeedBlankPageText(value){
+  const tx=_composerOwnershipTransition;
+  if(!tx||tx.sourceSid)return false;
+  const text=String(value||'');
+  if(!tx.destinationSlots.has(_COMPOSER_NATIVE_TEXT_TOKEN)){
+    tx.destinationOrder.push(_COMPOSER_NATIVE_TEXT_TOKEN);
+  }
+  tx.destinationSlots.set(_COMPOSER_NATIVE_TEXT_TOKEN,{
+    semantics:'replace-all',value:text,
+  });
+  _composerRenderDestinationText(tx);
   return true;
 }
 function _rememberComposerOwnerState(sid,profile,state,generation){

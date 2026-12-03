@@ -618,6 +618,7 @@ def _run_new_session_harness(
     *,
     fail_create: bool,
     late_text: str | None = None,
+    late_native_text: str | None = None,
     late_file: bool = False,
     late_file_batches: list[list[dict]] | None = None,
     has_session: bool = True,
@@ -717,6 +718,11 @@ def _run_new_session_harness(
           if(lateText !== null) {{
             const destinationText = lateText.replace('draft owned by the old session', '');
             _composerSetText(lateText, destinationText);
+          }}
+          const lateNativeText = {json.dumps(late_native_text)};
+          if(lateNativeText !== null) {{
+            msg.value = lateNativeText;
+            _composerRecordNativeText();
           }}
           if({str(late_file).lower()}) addFiles([lateFile]);
           const lateBatches = {json.dumps(late_file_batches or [])};
@@ -1731,6 +1737,45 @@ def test_first_send_without_previous_session_transfers_entire_composer():
             ],
         }
     ]
+
+
+def test_blank_page_native_edit_replaces_the_seeded_composer_text():
+    # greptile re-gate 2026-12-03: with no open session, typing over the
+    # blank-page seed must replace it, not concatenate ("hello" + "replacement").
+    result = _run_new_session_harness(
+        fail_create=False,
+        has_session=False,
+        late_native_text="replacement",
+    )
+
+    assert result["error"] is None
+    assert result["activeSid"] == "new-session"
+    assert result["value"] == "replacement"
+
+
+def test_blank_page_native_append_keeps_the_seeded_prefix():
+    result = _run_new_session_harness(
+        fail_create=False,
+        has_session=False,
+        late_native_text="draft owned by the old session plus",
+    )
+
+    assert result["error"] is None
+    assert result["value"] == "draft owned by the old session plus"
+
+
+def test_blank_page_native_clear_does_not_resurrect_the_seeded_text():
+    # greptile re-gate 2026-12-03: clearing the composer before creation
+    # finishes must settle empty; the seed must not come back on its own.
+    result = _run_new_session_harness(
+        fail_create=False,
+        has_session=False,
+        late_native_text="",
+    )
+
+    assert result["error"] is None
+    assert result["activeSid"] == "new-session"
+    assert result["value"] == ""
 
 
 def test_programmatic_input_arriving_in_flight_moves_only_the_delta_to_new_session():

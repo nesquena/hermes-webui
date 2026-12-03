@@ -2923,9 +2923,14 @@ async function newSession(flash, options={}){
         })
       : null;
     // With no previous owner (the first Send on an empty app), the existing
-    // composer already belongs to the destination that is being created.
+    // composer already belongs to the destination that is being created. Seed
+    // its text in the native-input slot so a later keystroke replaces that seed
+    // instead of being appended after it (greptile re-gate 2026-12-03).
     if(composerTransition&&!previousSid){
-      if(sourceComposerText&&typeof _composerSetText==='function')_composerSetText(sourceComposerText);
+      if(sourceComposerText){
+        if(typeof _composerSeedBlankPageText==='function')_composerSeedBlankPageText(sourceComposerText);
+        else if(typeof _composerSetText==='function')_composerSetText(sourceComposerText);
+      }
       if(sourceComposerFiles.length&&typeof _composerAddFiles==='function')_composerAddFiles(sourceComposerFiles);
     }
     try{
