@@ -3368,7 +3368,12 @@ def managed_provider_read_scope(profile=None):
         yield
         return
 
-    from api.profiles import get_hermes_home_for_profile, load_profile_config, profile_env_binding
+    from api.profiles import (
+        expand_profile_config,
+        get_hermes_home_for_profile,
+        load_profile_config,
+        profile_env_binding,
+    )
     from hermes_cli.config import _deep_merge
 
     home = get_hermes_home_for_profile(profile) if profile else _active_profile_home()
@@ -3400,7 +3405,14 @@ def managed_provider_read_scope(profile=None):
         _thread_ctx.literal_key_destinations = destinations
         _thread_ctx.env = env
         _thread_ctx.block_process_env_fallback = True
-        view = _expand_env_vars(_deep_merge(raw, {"providers": managed}))
+        # Expand through the profile loader's own helper: it keeps the same
+        # RecursionError guard as the loader, so a recursive YAML alias
+        # elsewhere in the profile document cannot escape this scope and take
+        # down the catalog or chat with a 500. A cyclic document is served
+        # unexpanded, exactly as the profile loader serves it.
+        view = expand_profile_config(
+            home, _deep_merge(raw, {"providers": managed}), env=env
+        )
         assert isinstance(view, dict)  # a mapping merged and expanded as a mapping
         _apply_config_defaults(view)
         _thread_ctx.provider_read_config = view

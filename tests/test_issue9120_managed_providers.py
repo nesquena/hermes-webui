@@ -379,3 +379,28 @@ def test_managed_only_live_discovery(installation, monkeypatch):
     monkeypatch.setattr(request, "urlopen", fake_open)
     assert "discovered-live" in catalog().get(PID, [])
     assert seen == [True]
+
+
+def test_cyclic_profile_alias_keeps_catalog_and_chat_serving(
+    installation, monkeypatch, tmp_path
+):
+    """A recursive YAML alias in the profile must not escape the managed scope.
+
+    ``load_profile_config``/``expand_profile_config`` tolerate a cyclic document
+    by serving it unexpanded. The catalog and chat entry points enter the same
+    managed scope, so they must tolerate it the same way instead of raising
+    ``RecursionError`` (a 500 on the model picker and on chat start).
+    """
+    installation.profile.write_text(
+        installation.profile.read_text(encoding="utf-8") + "\nloop: &x\n  self: *x\n",
+        encoding="utf-8",
+    )
+    config.invalidate_models_cache()
+    config.reload_config()
+
+    assert MODEL in catalog().get(PID, [])
+    status, _result_type, _constructed = chat(monkeypatch, tmp_path)
+    # Controlled answer either way: 200 when the profile record is still
+    # routable in the unexpanded view, 400 custom_provider_unroutable when the
+    # cycle leaves it unresolvable. Never a raise.
+    assert status in (200, 400)
