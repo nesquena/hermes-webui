@@ -42,6 +42,7 @@ def _production_api_harness() -> str:
 let plan = [];
 const fetchCalls = [];
 const admissions = [];
+const serverSession = {messages: [], activeStreamId: null};
 const MODE = __MODE__;
 function jsonResponse(status, payload){
   return {
@@ -58,10 +59,15 @@ async function fetch(url, opts){
   const body = JSON.parse(opts.body);
   fetchCalls.push({session_id: body.session_id, message: body.message});
   if(fetchCalls.length === 1){
-    admissions.push({session_id: body.session_id, message: body.message});
+    if(MODE !== 'missing'){
+      admissions.push({session_id: body.session_id, message: body.message});
+      serverSession.messages.push({role: 'user', content: body.message});
+      serverSession.activeStreamId = MODE === 'active' ? 'stream-1' : null;
+    }
     if(MODE === 'success') return jsonResponse(200, {stream_id: 'stream-' + fetchCalls.length});
-    // The server admitted POST 1, but the connection reset before its response
-    // reached the browser. Fetch surfaces that uncertainty as a TypeError.
+    // In the admitted modes the server accepted POST 1, but the connection reset
+    // before its response reached the browser. In the missing mode admission never
+    // happened. Fetch surfaces both possibilities as the same TypeError.
     throw new TypeError('network connection lost');
   }
   if(MODE === 'active'){
@@ -69,6 +75,16 @@ async function fetch(url, opts){
   }
   admissions.push({session_id: body.session_id, message: body.message});
   return jsonResponse(200, {stream_id: 'stream-' + fetchCalls.length});
+}
+
+async function loadSession(sid, opts){
+  rec('loadSession', sid, !!(opts && opts.force));
+  openChat(sid);
+  S.messages = serverSession.messages.map(row => ({...row}));
+  S.session = {...SESSIONS[sid], active_stream_id: serverSession.activeStreamId};
+  S.activeStreamId = serverSession.activeStreamId;
+  S.busy = !!serverSession.activeStreamId;
+  if(serverSession.activeStreamId) attachLiveStream(sid, serverSession.activeStreamId, [], {reconnecting:true});
 }
 
 """ + _workspace_api_src()
@@ -89,7 +105,7 @@ def _run_browser_send(mode, *steps):
     # Include the transport observations in the harness result.
     script = script.replace(
         "console.log(JSON.stringify({calls, starts, drafts: DRAFTS, composer: input.value, snaps: SNAPS,\n                              session: S.session && S.session.session_id}));",
-        "console.log(JSON.stringify({calls, starts, drafts: DRAFTS, composer: input.value, snaps: SNAPS,\n                              session: S.session && S.session.session_id, fetchCalls, admissions}));",
+        "console.log(JSON.stringify({calls, starts, drafts: DRAFTS, composer: input.value, snaps: SNAPS,\n                              session: S.session && S.session.session_id, fetchCalls, admissions, messages: S.messages}));",
     )
     proc = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, f"node harness failed:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}"
@@ -106,7 +122,10 @@ def test_lost_response_while_original_run_is_active_does_not_queue_a_duplicate()
     assert len(result["admissions"]) == 1
     assert len(result["fetchCalls"]) == 1
     assert _queue_texts(result) == []
-    assert result["composer"] == "hello"
+    assert result["composer"] == ""
+    assert [call["args"] for call in result["calls"] if call["name"] == "loadSession"] == [["A", True]]
+    assert [call["args"] for call in result["calls"] if call["name"] == "attachLiveStream"] == [["A", "stream-1"]]
+    assert not any(row.get("role") == "assistant" and "Error:" in row.get("content", "") for row in result["messages"])
 
 
 def test_lost_response_after_original_run_finished_does_not_admit_a_second_turn():
@@ -115,7 +134,20 @@ def test_lost_response_after_original_run_finished_does_not_admit_a_second_turn(
     assert len(result["admissions"]) == 1
     assert len(result["fetchCalls"]) == 1
     assert _queue_texts(result) == []
+    assert result["composer"] == ""
+    assert [call["args"] for call in result["calls"] if call["name"] == "loadSession"] == [["A", True]]
+    assert not any(row.get("role") == "assistant" and "Error:" in row.get("content", "") for row in result["messages"])
+
+
+def test_lost_response_without_server_admission_restores_error_and_draft():
+    result = _run_browser_send("missing", {"type": "hello"}, {"send": True})
+
+    assert result["admissions"] == []
+    assert len(result["fetchCalls"]) == 1
+    assert _queue_texts(result) == []
     assert result["composer"] == "hello"
+    assert [call["args"] for call in result["calls"] if call["name"] == "loadSession"] == [["A", True]]
+    assert any(row.get("role") == "assistant" and "Error:" in row.get("content", "") for row in result["messages"])
 
 
 def test_two_deliberate_sends_remain_distinct_user_intents():

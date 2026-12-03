@@ -2272,6 +2272,35 @@ async function send(){
     postStartData = startData;
   }catch(e){
     const errMsg=String((e&&e.message)||'');
+    const startResponseLost=e instanceof TypeError&&(e.status===undefined||e.status===null);
+    if(startResponseLost){
+      // A TypeError leaves admission uncertain; only server state can settle it.
+      // Force the reload because a plain same-session loadSession() is a no-op.
+      delete INFLIGHT[activeSid];
+      if(typeof clearInflightState==='function') clearInflightState(activeSid);
+      if(typeof clearOptimisticSessionStreaming==='function') clearOptimisticSessionStreaming(activeSid);
+      setComposerStatus('Checking whether your message went through…');
+      try{
+        await loadSession(activeSid,{force:true});
+      }catch(_){ }
+      if(S.session&&S.session.session_id===activeSid){
+        const activeStream=S.session.active_stream_id||S.activeStreamId||null;
+        const sentText=String(msgText||'').split(/\s+/).join(' ').trim();
+        let lastUser=null;
+        for(let i=(S.messages||[]).length-1;i>=0;i--){
+          const row=S.messages[i];
+          if(row&&row.role==='user'&&!row._pending){lastUser=row;break;}
+        }
+        const lastUserText=lastUser?String(lastUser.content||'').split(/\s+/).join(' ').trim():'';
+        if(activeStream||(sentText&&lastUserText===sentText)){
+          const inp=$('msg');
+          if(inp&&(!inp.value||inp.value===_submittedDraftTextForClear)) inp.value='';
+          if(typeof _clearRestoredGoalContinuationDraft==='function') _clearRestoredGoalContinuationDraft();
+          setComposerStatus('');
+          return;
+        }
+      }
+    }
     // #9237: the user switched chats while /api/chat/start was in flight. The
     // failure belongs to activeSid: settle its optimistic state by id and keep
     // the text as its draft, as master does (none for a deleted chat). Never clear, navigate or annotate the chat now
