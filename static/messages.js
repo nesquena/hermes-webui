@@ -1277,6 +1277,22 @@ if(typeof document!=='undefined'){
 // setBusy(true) is only called after the first await inside send().
 let _sendInProgress = false;
 let _sendInProgressSid = null;  // session_id of the in-flight send
+// #9498: admission is per chat. The pair above is the lock of the chat sending
+// now. A send from another chat moves a lock already bound to chat A (A's
+// /api/chat/start still pending) into this set and takes the pair itself, so
+// text typed in B is never queued into A. A lock that is not bound yet (the
+// send is still creating its chat or resolving a slash command) never moves
+// and keeps blocking every chat, as before.
+const _parkedSendSids = new Set();
+function _sendInProgressFor(sid){
+  return !!sid&&((_sendInProgress&&sid===_sendInProgressSid)||_parkedSendSids.has(sid));
+}
+function _focusSendLockOn(sid){
+  if(_sendInProgress&&_sendInProgressSid&&_sendInProgressSid!==sid){
+    _parkedSendSids.add(_sendInProgressSid);_sendInProgress=false;_sendInProgressSid=null;
+  }
+  if(!_sendInProgress&&sid&&_parkedSendSids.delete(sid)){_sendInProgress=true;_sendInProgressSid=sid;}
+}
 // #7855 (round 6): there is deliberately NO shared continuation-ID slot here.
 // Round 5 kept one for the lock holder so a concurrent requeue could carry the
 // goal forward, and that is exactly how a genuine user turn stole the goal: it
@@ -1607,6 +1623,10 @@ async function send(){
   // Reject concurrent invocations early — before any await yields control.
   // If a send is already in-flight (e.g. queue drain), re-queue the message
   // instead of silently dropping it.
+  // #9498: only a send of the chat on screen (or one still creating its chat)
+  // holds this lock here; a send bound to another chat steps aside first.
+  if(typeof _focusSendLockOn==='function') _focusSendLockOn(S.session&&S.session.session_id||null);
+  let _sendLockSid=null;  // the chat this invocation's lock is bound to, once known
   if (_sendInProgress) {
     const _text=_composerTextWithPendingSelections().trim();
     // Use the in-flight session's sid, not the currently viewed session,
@@ -2030,6 +2050,7 @@ async function send(){
 
   const activeSid=S.session.session_id;
   _sendInProgressSid=activeSid;
+  _sendLockSid=activeSid;
   // #9237: the uploads and forced-skill directive below can await while the
   // user switches chats. Keep the issuing chat's transcript and payload
   // context so its turn neither lands in nor borrows from the chat on screen.
@@ -2469,7 +2490,12 @@ async function send(){
   if(_ownerOnScreenAfterStart) attachLiveStream(activeSid, streamId, uploadedNames);
   else if(INFLIGHT[activeSid]){ INFLIGHT[activeSid].streamId=streamId; INFLIGHT[activeSid].reattach=true; }
 
-  }finally{ _sendInProgress=false; _sendInProgressSid=null; }
+  }finally{
+    // #9498: release only this invocation's lock. If it stepped aside for
+    // another chat it is parked, and the pair belongs to that chat's send.
+    if(_sendLockSid&&_sendInProgressSid!==_sendLockSid) _parkedSendSids.delete(_sendLockSid);
+    else{ _sendInProgress=false; _sendInProgressSid=null; }
+  }
 }
 
 async function startRegeneration(sessionId, regenerationRevision){
@@ -6506,7 +6532,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         LIVE_STREAMS[activeSid]===live&&live.source.readyState===1&&
         S.session&&S.session.session_id===activeSid&&S.activeStreamId===streamId&&
         INFLIGHT[activeSid]===request.inflight&&
-        !(typeof _sendInProgress!=='undefined'&&_sendInProgress&&activeSid===_sendInProgressSid);
+        !(typeof _sendInProgressFor==='function'&&_sendInProgressFor(activeSid));
       pending=request;
       // Give the independently delivered terminal frame a short handoff window,
       // then use canonical session recovery even if the transport stays OPEN.

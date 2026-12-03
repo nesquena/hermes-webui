@@ -1,0 +1,407 @@
+"""A send from another chat never joins a pending chat start (#9498).
+
+send() takes a re-entry lock before its first await and holds it until
+POST /api/chat/start settles. The lock used to be one global: a send issued in
+chat B while chat A's start was still pending took the re-entry branch, queued
+B's text into A (SESSION_QUEUES.A / hermes-queue-A), cleared B's composer and
+never posted to B. The queued text was later sent into A.
+
+Admission is now per chat. These tests run the real send(), the real lock
+declarations and the real sidebar reader from static/ in node, with
+/api/chat/start held open by deferred promises, and switch the visible chat
+between sends the way a click lands during the await:
+
+* B's text is posted to B, nothing is queued, and A's start still completes.
+* Each send releases only its own lock, in either settlement order, so a second
+  send in the same chat during its own start is still queued in that chat.
+* A send from an empty pane starts its own chat instead of joining A.
+* Controls that also pass on master: a second send in A itself is still queued
+  in A, and a send that is still creating its chat still blocks a second one.
+"""
+
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+MESSAGES_JS = (ROOT / "static" / "messages.js").read_text(encoding="utf-8")
+SESSIONS_JS = (ROOT / "static" / "sessions.js").read_text(encoding="utf-8")
+NODE = shutil.which("node")
+
+pytestmark = pytest.mark.skipif(NODE is None, reason="node not available")
+
+
+def _cut(src: str, start_marker: str, end_marker: str) -> str:
+    start = src.index(start_marker)
+    end = src.index(end_marker, start)
+    return src[start:end]
+
+
+SEND_SRC = _cut(MESSAGES_JS, "async function send(){", "\nasync function startRegeneration(")
+# The real module-level lock declarations (and any helpers declared with them).
+LOCK_SRC = _cut(MESSAGES_JS, "let _sendInProgress = false;", "\nconst _sessionTitleProvisionalBySid")
+CURRENT_PANE_SRC = _cut(MESSAGES_JS, "function _isSessionCurrentPane(sid) {", "\nfunction _isSessionActivelyViewed(")
+# A real reader of the lock: the sidebar keeps a chat's local-only row while its
+# own start is pending.
+KEEP_ROW_SRC = _cut(
+    SESSIONS_JS,
+    "function _shouldKeepLocalOnlyOptimisticSessionRow(local){",
+    "\nfunction _dropStaleOptimisticSessionRow(",
+)
+
+
+HARNESS = r"""
+const calls = [];
+const out = {};
+const plain = value => JSON.parse(JSON.stringify(value, (k, v) => v === undefined ? null : v));
+const rec = (name, ...args) => calls.push({name, args: plain(args)});
+const input = {value: ''};
+const SESSIONS = {
+  A: {session_id:'A', workspace:'/a', profile:'pa', model:'model-a', model_provider:'prov-a', title:'Chat A'},
+  B: {session_id:'B', workspace:'/b', profile:'pb', model:'model-b', model_provider:'prov-b', title:'Chat B'},
+};
+const S = {
+  session: SESSIONS.A, messages: [{role:'user', content:'a-row'}], pendingFiles: [],
+  toolCalls: [], activeProfile: null, busy: false, activeStreamId: null,
+};
+const INFLIGHT = {};
+const _pendingSelections = [];
+let _loadingSessionId = null;
+let _queueDrainSid = null;
+let _approvalSessionId = null;
+let _clarifySessionId = null;
+let _projectPickerOpenEpoch = 0;
+let _forcedSkillDirectivePending = null;
+const COMMANDS = [];
+const _AGENT_COMMANDS_RUN_ON_WEBUI = new Set();
+const localStorage = {setItem(){}, removeItem(){}};
+const history = {replaceState(){}};
+const window = {_defaultModel:'model-a', _activeProvider:'prov-a', location:{pathname:'/', search:''}};
+const document = {querySelector(){ return null; }};
+const $ = id => id === 'msg' ? input : null;
+
+function _normalizeGoalContinuationId(id){ return String(id||'').trim(); }
+function _takeRestoredDraftGoalContinuationId(){ return ''; }
+function _composerTextWithPendingSelections(){ return input.value; }
+function _chatPayloadModelState(){
+  return {model:S.session && S.session.model || '', model_provider:S.session && S.session.model_provider || null};
+}
+function _flushSelectionBlocksToComposer(){}
+function shouldInterceptCompressionRecoveryContinuation(){ return false; }
+function _dismissHandoffHint(){}
+function _clearStaleBusyStateBeforeSend(){}
+function parseCommand(){ return null; }
+function hideCmdDropdown(){}
+function renderTray(){}
+function autoResize(){}
+function _clearComposerDraft(sid, text){ rec('_clearComposerDraft', sid, text); return Promise.resolve(); }
+function _clearComposerAfterQueuedSelectionSend(){
+  rec('_clearComposerAfterQueuedSelectionSend', S.session && S.session.session_id, input.value);
+  input.value = '';
+}
+function setComposerStatus(){}
+function clearLiveToolCards(){}
+function renderMessages(){}
+function setBusy(value){ S.busy = value; }
+function ensureLiveWorklogShell(){}
+function appendThinking(){}
+function _runOptionalPreStartUiStep(_label, fn){ if(fn) fn(); }
+function _runOptionalPostStartUiStep(_label, fn){ if(fn) fn(); }
+function upsertActiveSessionForLocalTurn(){}
+function renderSessionListFromCache(){}
+function startApprovalPolling(){}
+function startClarifyPolling(){}
+function _fetchYoloState(){}
+function updateSendBtn(){}
+function applySessionTitleUpdate(){}
+function _readPendingSessionModel(){ return null; }
+function _clearPendingSessionModel(){}
+function _writePersistedModelState(){}
+function _applyModelToDropdown(){}
+function syncTopbar(){}
+function syncModelChip(){}
+function showLiveRunStatus(){}
+function renderSessionList(){}
+function markInflight(sid, streamId){ rec('markInflight', sid, streamId); }
+function saveInflightState(){}
+function clearInflightState(){}
+function queueSessionMessage(sid, payload){ rec('queueSessionMessage', sid, payload && payload.text); }
+function updateQueueBadge(){}
+function showToast(msg){ rec('showToast', String(msg)); }
+function attachLiveStream(sid, streamId){ rec('attachLiveStream', sid, streamId); }
+async function uploadPendingFiles(opts){ return []; }
+
+// /api/chat/start stays open until the test settles it.
+const pendingStarts = [];
+async function api(url, opts){
+  if(url !== '/api/chat/start') throw new Error('unexpected api ' + url);
+  const body = JSON.parse(opts.body);
+  rec('api.start', body.session_id, body.message);
+  return new Promise((resolve, reject) => pendingStarts.push({sid:body.session_id, resolve, reject}));
+}
+function resolveStart(sid){
+  const i = pendingStarts.findIndex(p => p.sid === sid);
+  if(i < 0){ rec('resolveStart.missing', sid); return; }
+  pendingStarts.splice(i, 1)[0].resolve({stream_id:'stream-' + sid});
+}
+
+// newSession() can be held open to model a send that is still creating its chat.
+let newSessionGate = null;
+function holdNewSession(){
+  let release;
+  const promise = new Promise(r => { release = r; });
+  newSessionGate = {promise, release};
+}
+async function newSession(){
+  rec('newSession');
+  if(newSessionGate) await newSessionGate.promise;
+  S.session = {session_id:'N', workspace:'/n', profile:'pn', model:'model-n', model_provider:'prov-n', title:'Untitled'};
+  S.messages = [];
+}
+
+// What loadSession() leaves behind for an idle chat (or an empty pane).
+function switchTo(sid, text){
+  S.session = sid ? SESSIONS[sid] : null;
+  S.messages = sid ? [{role:'user', content:sid + '-row'}] : [];
+  S.busy = false;
+  S.activeStreamId = null;
+  input.value = text || '';
+  rec('switch', sid);
+}
+function type(text){ input.value = text; }
+async function flush(){ for(let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); }
+function keepsRow(sid){ return _shouldKeepLocalOnlyOptimisticSessionRow({session_id:sid}); }
+function _isOptimisticFirstTurnSessionRow(){ return true; }
+function lockState(){
+  return {sendInProgress:_sendInProgress, sendInProgressSid:_sendInProgressSid,
+          parked: typeof _parkedSendSids !== 'undefined' ? [..._parkedSendSids] : null};
+}
+
+__LOCK__
+__CURRENT_PANE__
+__KEEP_ROW__
+__SEND__
+
+(async () => {
+__STEPS__
+  console.log(JSON.stringify({calls, out, composer: input.value, lock: lockState(), pending: pendingStarts.map(p => p.sid)}));
+})().catch(error => { console.error(error && error.stack || error); process.exit(1); });
+"""
+
+
+def _run(steps: str) -> dict:
+    script = (
+        HARNESS.replace("__LOCK__", LOCK_SRC)
+        .replace("__CURRENT_PANE__", CURRENT_PANE_SRC)
+        .replace("__KEEP_ROW__", KEEP_ROW_SRC)
+        .replace("__SEND__", SEND_SRC)
+        .replace("__STEPS__", steps)
+    )
+    proc = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, f"node harness failed:\n{proc.stderr}"
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def _named(result: dict, name: str) -> list:
+    return [c["args"] for c in result["calls"] if c["name"] == name]
+
+
+def _assert_lock_released(result: dict) -> None:
+    assert result["pending"] == [], "every held /api/chat/start must have been settled"
+    assert result["lock"]["sendInProgress"] is False
+    assert result["lock"]["sendInProgressSid"] is None
+    assert result["lock"]["parked"] in (None, []), "no send may keep a chat locked after it settled"
+
+
+# A is sent and its start is left pending; the user opens idle chat B and sends.
+A_PENDING_THEN_B_SENDS = """
+  type('first in A');
+  const pA = send();
+  await flush();
+  switchTo('B', 'message intended only for B');
+  const pB = send();
+  await flush();
+"""
+
+
+def test_send_from_idle_chat_while_another_start_is_pending_posts_to_its_own_chat():
+    result = _run(
+        A_PENDING_THEN_B_SENDS
+        + """
+  out.whileBothPending = {A: keepsRow('A'), B: keepsRow('B')};
+  resolveStart('A');
+  await pA;
+  resolveStart('B');
+  await pB;
+"""
+    )
+    assert _named(result, "api.start") == [
+        ["A", "first in A"],
+        ["B", "message intended only for B"],
+    ], "B's text must be posted to B, not held back by A's pending start"
+    assert _named(result, "queueSessionMessage") == [], "nothing may be queued, least of all into A"
+    assert not [args for args in _named(result, "_clearComposerDraft") if args == ["A", "message intended only for B"]], (
+        "B's text must never be treated as a draft of A"
+    )
+    assert not [c for c in _named(result, "showToast") if c[0].startswith("Queued:")]
+    assert _named(result, "attachLiveStream") == [["B", "stream-B"]], (
+        "A finished off screen (reattached on return); B is on screen and attaches its own stream"
+    )
+    # Both chats are mid-start at once; the sidebar keeps each one's row.
+    assert result["out"]["whileBothPending"] == {"A": True, "B": True}
+    _assert_lock_released(result)
+
+
+def test_a_settling_first_keeps_b_protected_against_its_own_second_send():
+    result = _run(
+        A_PENDING_THEN_B_SENDS
+        + """
+  resolveStart('A');
+  await pA;
+  await flush();
+  out.afterA = {A: keepsRow('A'), B: keepsRow('B')};
+  type('second in B');
+  send();  // not awaited: a wrong admission would hold its own start open
+  await flush();
+  resolveStart('B');
+  await pB;
+"""
+    )
+    assert [args[0] for args in _named(result, "api.start")] == ["A", "B"], (
+        "A's cleanup must not release B's lock: a second send in B during B's start is not a new start"
+    )
+    assert _named(result, "queueSessionMessage") == [["B", "second in B"]]
+    assert result["out"]["afterA"] == {"A": False, "B": True}
+    _assert_lock_released(result)
+
+
+def test_b_settling_first_keeps_a_protected_against_its_own_second_send():
+    result = _run(
+        A_PENDING_THEN_B_SENDS
+        + """
+  resolveStart('B');
+  await pB;
+  await flush();
+  out.afterB = {A: keepsRow('A'), B: keepsRow('B')};
+  switchTo('A', 'second in A');
+  send();  // not awaited: a wrong admission would hold its own start open
+  await flush();
+  resolveStart('A');
+  await pA;
+"""
+    )
+    assert [args[0] for args in _named(result, "api.start")] == ["A", "B"], (
+        "B's cleanup must not release A's lock: a second send in A during A's start is not a new start"
+    )
+    assert _named(result, "queueSessionMessage") == [["A", "second in A"]]
+    assert result["out"]["afterB"] == {"A": True, "B": False}
+    _assert_lock_released(result)
+
+
+def test_send_from_an_empty_pane_while_another_start_is_pending_starts_its_own_chat():
+    result = _run(
+        """
+  type('first in A');
+  const pA = send();
+  await flush();
+  switchTo(null, 'text for a new chat');
+  const pN = send();
+  await flush();
+  resolveStart('A');
+  await pA;
+  resolveStart('N');
+  await pN;
+"""
+    )
+    assert _named(result, "newSession") == [[]]
+    assert _named(result, "api.start") == [["A", "first in A"], ["N", "text for a new chat"]]
+    assert _named(result, "queueSessionMessage") == []
+    _assert_lock_released(result)
+
+
+def test_control_a_second_send_in_the_same_chat_during_its_start_is_still_queued_there():
+    result = _run(
+        """
+  type('first in A');
+  const pA = send();
+  await flush();
+  type('second in A');
+  send();  // not awaited: a wrong admission would hold its own start open
+  await flush();
+  resolveStart('A');
+  await pA;
+"""
+    )
+    assert _named(result, "api.start") == [["A", "first in A"]]
+    assert _named(result, "queueSessionMessage") == [["A", "second in A"]]
+    assert result["composer"] == ""
+    _assert_lock_released(result)
+
+
+def test_control_a_send_still_creating_its_chat_blocks_a_second_send():
+    result = _run(
+        """
+  switchTo(null, 'first message');
+  holdNewSession();
+  const p1 = send();
+  await flush();
+  out.whileCreating = lockState();
+  send();  // not awaited: a wrong admission would hold its own start open
+  await flush();
+  newSessionGate.release();
+  await flush();
+  resolveStart('N');
+  await p1;
+"""
+    )
+    assert _named(result, "newSession") == [[]], "a double send during the create must not create a second chat"
+    assert _named(result, "api.start") == [["N", "first message"]]
+    assert _named(result, "queueSessionMessage") == []
+    assert result["out"]["whileCreating"]["sendInProgress"] is True
+    _assert_lock_released(result)
+
+
+def test_control_a_send_still_creating_its_chat_keeps_blocking_other_chats():
+    """Only a lock bound to its chat steps aside. While a send is still creating
+    its chat it cannot tell which chat it will start in, so it keeps blocking a
+    send from another chat exactly as before (no second start meanwhile)."""
+    result = _run(
+        """
+  switchTo(null, 'first message');
+  holdNewSession();
+  const p1 = send();
+  await flush();
+  switchTo('B', 'text typed in B');
+  send();  // not awaited: a wrong admission would hold its own start open
+  await flush();
+  newSessionGate.release();
+  await flush();
+  resolveStart('N');
+  await p1;
+"""
+    )
+    assert _named(result, "newSession") == [[]]
+    assert _named(result, "api.start") == [["N", "first message"]]
+    assert not [args for args in _named(result, "queueSessionMessage") if args[0] == "N"]
+    _assert_lock_released(result)
+
+
+def test_every_lock_reader_asks_about_its_own_chat():
+    """The four readers used to compare against the one global sid, so a second
+    chat's send would have taken the first chat's start-window protection away."""
+    readers = {
+        "messages.js idle recovery": _cut(MESSAGES_JS, "function _bindSidebarIdleRecovery(live){", "pending=request;"),
+        "sessions.js idle reconcile": _cut(
+            SESSIONS_JS, "function _reconcileActiveSessionIdleStateFromList(serverRows) {", "const serverRow="
+        ),
+        "sessions.js inflight purge": _cut(SESSIONS_JS, "for (const sid of Object.keys(INFLIGHT)) {", "if (!sessionsById.has(sid))"),
+        "sessions.js optimistic row": KEEP_ROW_SRC,
+    }
+    for name, src in readers.items():
+        assert "_sendInProgressFor(" in src, f"{name} must ask whether ITS chat has a send in flight"
+        assert not re.search(r"===\s*_sendInProgressSid", src), f"{name} still compares against the single global sid"
