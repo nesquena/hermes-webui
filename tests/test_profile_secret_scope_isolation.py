@@ -631,11 +631,14 @@ SHELL_CASES = [
 ]
 
 
-def _bash_exports(tmp_path, env_file):
-    cp = subprocess.run(["bash", "-c", 'set -a; . "$1" 2>/dev/null; set +a; exec "$2" -c '
-                         '"import json, os; print(json.dumps(dict(os.environ)))"', "_", str(env_file), sys.executable],
+def _bash_exports(tmp_path, env_file, names):
+    """What `set -a; . file` exports for the named keys; the child prints only those, never its whole env."""
+    cp = subprocess.run(["bash", "-c", 'set -a; . "$1" 2>/dev/null; set +a; exec "$2" -c "import json, os, sys; '
+                         'print(json.dumps({k: os.environ[k] for k in sys.argv[1:] if k in os.environ}))" "${@:3}"',
+                         "_", str(env_file), sys.executable, *names],
                         env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path / "home")},
                         capture_output=True, text=True, errors="surrogateescape", timeout=60)
+    assert cp.returncode == 0, cp.stderr
     return json.loads(cp.stdout)
 
 
@@ -643,9 +646,8 @@ def _bash_exports(tmp_path, env_file):
 def test_shell_reading_matches_set_a_sourcing(tmp_path):
     env_file = tmp_path / "s.env"
     env_file.write_text("\n".join(SHELL_CASES) + "\n", encoding="utf-8")
-    exported = _bash_exports(tmp_path, env_file)
-    case = re.compile(r"[STUVW][0-9]")
-    expected = {k: v for k, v in exported.items() if case.fullmatch(k)}
+    # Every case-shaped name the file mentions, so a key bash exports and the reading misses (or the reverse) fails.
+    expected = _bash_exports(tmp_path, env_file, sorted(set(re.findall(r"[STUVW][0-9]", "\n".join(SHELL_CASES)))))
     assert set(expected) >= {"S2", "V4", "U1", "T4"}, "precondition: bash exported the cases"
     assert profiles._shell_sourced_dotenv_values(env_file) == expected
 
@@ -655,7 +657,7 @@ def test_shell_reading_survives_crlf_a_bom_and_non_utf8_bytes(tmp_path):
     env_file = tmp_path / "b.env"
     env_file.write_bytes(b'# caf\xe9 note\r\nB1="DUMMY_KEY\\tPROFILE_A" # provider key\r\nB2=a\xe9b\n')
     reading = profiles._shell_sourced_dotenv_values(env_file)
-    exported = _bash_exports(tmp_path, env_file)
+    exported = _bash_exports(tmp_path, env_file, ["B1", "B2"])
     # A non-UTF-8 byte elsewhere in the file doesn't turn the reading off; CRLF matches once stripped, as
     # every by-value check compares; an invalid byte decodes the way os.environ decodes the export.
     assert reading["B1"] == "DUMMY_KEY\\tPROFILE_A" == exported["B1"].strip()
