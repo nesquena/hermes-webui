@@ -364,3 +364,16 @@ def test_control_during_compression_migration_reaches_the_child(tmp_path, monkey
     session.session_id = "c1"
     loops.run_due_loops()
     assert started == [] and _loop(agent, loops, "c1").status == status
+
+
+@requires_agent_modules
+def test_loop_pauses_when_chat_lost_write_access(tmp_path, monkeypatch):
+    """A loop created while the chat's transport was allowed must not keep firing once it is disabled."""
+    import api.gateway_chat as gc
+    session = NS(session_id="s1", profile=None, messages=[], archived=False, source_tag="telegram")
+    agent, loops, started = _setup(tmp_path, monkeypatch, session)
+    monkeypatch.setattr(gc, "gateway_session_chat_read_only_reason",
+                        lambda fields, *_a, **_kw: "Read-only in WebUI." if fields.get("source_tag") == "telegram" else "")
+    loops.run_due_loops()
+    s = _loop(agent, loops)
+    assert started == [] and s.status == "paused" and s.paused_reason == "chat is read-only in the WebUI"

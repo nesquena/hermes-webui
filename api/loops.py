@@ -355,6 +355,9 @@ def _run_one(profile, sid):
         if getattr(meta, "archived", False):
             mgr.pause(reason="session archived")  # a hidden chat must not keep spending provider calls
             return
+        if not _chat_writable(meta):  # write access is re-checked at use: e.g. its transport was disabled since
+            mgr.pause(reason="chat is read-only in the WebUI")
+            return
         sealed, tip = _sealed(meta)
         if sealed:  # never write into a sealed parent: follow a resumable WebUI continuation, else pause
             if tip and _sidecar_exists(tip) and cli.migrate_loop_to_session(sid, tip, reason="compression"):
