@@ -377,3 +377,21 @@ def test_loop_pauses_when_chat_lost_write_access(tmp_path, monkeypatch):
     loops.run_due_loops()
     s = _loop(agent, loops)
     assert started == [] and s.status == "paused" and s.paused_reason == "chat is read-only in the WebUI"
+
+
+@requires_agent_modules
+def test_writable_messaging_loop_reads_the_chat_profile_gateway_setting(tmp_path, monkeypatch):
+    """The scheduler has no request profile: Gateway chat enabled only in the chat's profile still runs the loop."""
+    import api.config as config
+    import api.gateway_chat as gc
+    import api.gateway_sessions as gs
+    session = NS(session_id="s1", profile=None, messages=[], archived=False, source_tag="telegram", read_only=True)
+    monkeypatch.setattr(gc, "gateway_session_chat_read_only_reason", lambda *_a, **_kw: "")
+    monkeypatch.delenv("HERMES_WEBUI_CHAT_BACKEND", raising=False)
+    enabled = {"webui_chat_backend": "gateway", "webui_gateway_session_transport": "local"}
+    monkeypatch.setattr(gs, "config_for_session", lambda _s: enabled)  # the chat's own profile enables it
+    monkeypatch.setattr(config, "get_config", lambda *_a, **_kw: enabled)  # /loop request runs in that profile
+    agent, loops, started = _setup(tmp_path, monkeypatch, session)
+    monkeypatch.setattr(config, "get_config", lambda *_a, **_kw: {})  # scheduler: server default, Gateway chat off
+    loops.run_due_loops()
+    assert started and _loop(agent, loops).status == "active"

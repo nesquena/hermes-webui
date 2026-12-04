@@ -163,13 +163,14 @@ def archive_guard(session_id):
 
 def _chat_writable(session):
     """chat/start's write admission for a stored session (read-only, subagent, foreign file, gateway)."""
-    from api.config import get_config
     from api.gateway_chat import gateway_session_chat_read_only_reason, webui_gateway_chat_enabled
-    from api.gateway_sessions import configured
+    from api.gateway_sessions import config_for_session, configured
     from api.routes import _is_subagent_child_session_id
     fields = dict(vars(session))
     source = str(fields.get("source_tag") or fields.get("raw_source") or "").strip().lower()
-    canonical = webui_gateway_chat_enabled(get_config()) and configured(fields)
+    # The scheduler has no request profile: read the chat's own profile config, as the transport check does.
+    cfg = config_for_session(fields)
+    canonical = webui_gateway_chat_enabled(cfg) and configured(fields, cfg)
     return not (getattr(session, "_sidecar_names_other_session", None) or gateway_session_chat_read_only_reason(fields)
                 or (getattr(session, "read_only", False) and not canonical)
                 or source == "subagent" or _is_subagent_child_session_id(session.session_id))
