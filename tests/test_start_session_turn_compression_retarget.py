@@ -17,6 +17,7 @@ second migration is attempted.
 from __future__ import annotations
 
 import collections
+import json
 import sqlite3
 from pathlib import Path
 
@@ -24,11 +25,21 @@ import pytest
 
 
 class _FakeSession:
-    def __init__(self, sid, *, parent=None, snap=False, profile="work", updated=100.0):
+    def __init__(
+        self,
+        sid,
+        *,
+        parent=None,
+        snap=False,
+        continuation=None,
+        profile="work",
+        updated=100.0,
+    ):
         self.session_id = sid
         self.profile = profile
         self.parent_session_id = parent
         self.pre_compression_snapshot = snap
+        self.pre_compression_continuation_session_id = continuation
         self.updated_at = updated
         self.created_at = updated
         self.model = "test-model"
@@ -36,12 +47,35 @@ class _FakeSession:
         self.workspace = "/tmp/ws-test"
 
 
+def _write_sidecar(session_dir, sid, **meta):
+    """Persist the bounded metadata prefix the authority checks read.
+
+    ``_persisted_session_meta_prefix`` stops at the top-level ``messages`` key,
+    so a fixture sidecar must carry it; detection of a continuation edge is
+    deliberately disk-first (a cached session can miss a metadata-only edit).
+    """
+    payload = {
+        "session_id": sid,
+        "title": "fixture",
+        "profile": meta.pop("profile", "work"),
+    }
+    payload.update(meta)
+    # ``messages`` must stay LAST: the prefix reader stops at that key.
+    payload["messages"] = []
+    (Path(session_dir) / f"{sid}.json").write_text(
+        json.dumps(payload), encoding="utf-8"
+    )
+
+
 @pytest.fixture
 def _stub_routes(monkeypatch, tmp_path):
     from api import routes as routes_mod
     from api import config as config_mod
+    from api import models as models_mod
 
-    parent = _FakeSession("parent000001", snap=True, updated=100.0)
+    parent = _FakeSession(
+        "parent000001", snap=True, continuation="child0000001", updated=100.0
+    )
     child = _FakeSession("child0000001", parent="parent000001", updated=200.0)
     live = _FakeSession("live00000001", updated=300.0)
 
@@ -54,9 +88,22 @@ def _stub_routes(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(routes_mod, "SESSION_DIR", tmp_path, raising=False)
     monkeypatch.setattr(config_mod, "SESSION_DIR", tmp_path, raising=False)
+    # Edge authority reads the metadata prefix through api.models.
+    monkeypatch.setattr(models_mod, "SESSION_DIR", tmp_path, raising=False)
     monkeypatch.setattr(
         routes_mod, "SESSION_INDEX_FILE", tmp_path / "_index.json", raising=False
     )
+
+    # The real post-compression shape: the snapshot names its continuation and
+    # the continuation's parent link points back. Admission follows only that.
+    _write_sidecar(
+        tmp_path,
+        "parent000001",
+        pre_compression_snapshot=True,
+        pre_compression_continuation_session_id="child0000001",
+    )
+    _write_sidecar(tmp_path, "child0000001", parent_session_id="parent000001")
+    _write_sidecar(tmp_path, "live00000001")
 
     # Short-circuit everything between the retarget seam and _start_run.
     monkeypatch.setattr(
@@ -97,6 +144,81 @@ def test_wakeup_on_archived_snapshot_retargets_to_continuation(_stub_routes):
     # Before the fix this recorded "parent000001" and the turn later died in
     # the post-turn ownership migration.
     assert started == [("child0000001", "process_wakeup")]
+
+
+def test_wakeup_admission_never_lands_on_a_non_owning_fork_sibling(
+    _stub_routes, monkeypatch
+):
+    """#9380 certification: a snapshot's fork sibling is NOT its continuation.
+
+    A snapshot can have several children. Admission used the "newest visible
+    descendant" hunt, which cannot tell the compression continuation from an
+    ordinary fork, so a wakeup keyed to the snapshot could launch on a
+    conversation that does not own the queued prompt (the certification's
+    "unexpected conversation selected for admission"). With no recorded
+    continuation edge the snapshot itself is the owner — the turn stays there,
+    exactly as frozen master does.
+    """
+    routes_mod, started = _stub_routes
+
+    snapshot = _FakeSession("snapfork0001", snap=True, updated=100.0)
+    fork = _FakeSession(
+        "forkchild001", parent="snapfork0001", updated=400.0
+    )
+    sessions = {s.session_id: s for s in (snapshot, fork)}
+    routes_mod.get_session = lambda sid: sessions[sid]
+    routes_mod.SESSIONS = collections.OrderedDict(sessions)
+    _write_sidecar(routes_mod.SESSION_DIR, "snapfork0001", pre_compression_snapshot=True)
+    _write_sidecar(
+        routes_mod.SESSION_DIR, "forkchild001", parent_session_id="snapfork0001"
+    )
+
+    resp = routes_mod.start_session_turn(
+        "snapfork0001", "background process finished", source="process_wakeup"
+    )
+
+    assert resp["_status"] == 200
+    assert started == [("snapfork0001", "process_wakeup")], (
+        "the newer fork is a different conversation; it must never receive "
+        "this snapshot's queued wakeup"
+    )
+
+
+def test_wakeup_admission_prefers_the_recorded_continuation_over_a_newer_fork(
+    _stub_routes,
+):
+    """Verified identity beats recency: the recorded continuation is the owner."""
+    routes_mod, started = _stub_routes
+
+    snapshot = _FakeSession(
+        "snapfork0002", snap=True, continuation="continuation1", updated=100.0
+    )
+    continuation = _FakeSession("continuation1", parent="snapfork0002", updated=200.0)
+    fork = _FakeSession("forkchild002", parent="snapfork0002", updated=400.0)
+    sessions = {s.session_id: s for s in (snapshot, continuation, fork)}
+    routes_mod.get_session = lambda sid: sessions[sid]
+    routes_mod.SESSIONS = collections.OrderedDict(sessions)
+    _write_sidecar(
+        routes_mod.SESSION_DIR,
+        "snapfork0002",
+        pre_compression_snapshot=True,
+        pre_compression_continuation_session_id="continuation1",
+    )
+    _write_sidecar(
+        routes_mod.SESSION_DIR, "continuation1", parent_session_id="snapfork0002"
+    )
+    _write_sidecar(
+        routes_mod.SESSION_DIR, "forkchild002", parent_session_id="snapfork0002"
+    )
+
+    resp = routes_mod.start_session_turn(
+        "snapfork0002", "background process finished", source="process_wakeup"
+    )
+
+    assert resp["_status"] == 200
+    assert started == [("continuation1", "process_wakeup")], (
+        "admission must bind to the verified continuation, not the newest child"
+    )
 
 
 def test_wakeup_on_live_session_is_untouched(_stub_routes):
@@ -259,10 +381,26 @@ def test_multi_completion_drain_rekeys_survivors_to_continuation(_stub_routes):
 
 
 def _three_generation_graph(routes_mod):
-    """sealedparent -> child-one -> child-two (mid-drain rotation fixture)."""
-    parent = _FakeSession("sealedparent", snap=True, profile="default", updated=100.0)
+    """sealedparent -> child-one -> child-two (mid-drain rotation fixture).
+
+    Every edge is written the way a real rotation leaves it: the snapshot's
+    sidecar names its continuation and the continuation's parent link points
+    back, so admission follows authority rather than "newest descendant".
+    """
+    parent = _FakeSession(
+        "sealedparent",
+        snap=True,
+        continuation="childone00001",
+        profile="default",
+        updated=100.0,
+    )
     child_one = _FakeSession(
-        "childone00001", parent="sealedparent", profile="default", updated=200.0
+        "childone00001",
+        parent="sealedparent",
+        snap=True,
+        continuation="childtwo00001",
+        profile="default",
+        updated=200.0,
     )
     child_two = _FakeSession(
         "childtwo00001", parent="childone00001", profile="default", updated=300.0
@@ -270,6 +408,29 @@ def _three_generation_graph(routes_mod):
     sessions = {s.session_id: s for s in (parent, child_one, child_two)}
     routes_mod.get_session = lambda sid: sessions[sid]
     routes_mod.SESSIONS = collections.OrderedDict(sessions)
+
+    session_dir = routes_mod.SESSION_DIR
+    _write_sidecar(
+        session_dir,
+        "sealedparent",
+        profile="default",
+        pre_compression_snapshot=True,
+        pre_compression_continuation_session_id="childone00001",
+    )
+    _write_sidecar(
+        session_dir,
+        "childone00001",
+        profile="default",
+        parent_session_id="sealedparent",
+        pre_compression_snapshot=True,
+        pre_compression_continuation_session_id="childtwo00001",
+    )
+    _write_sidecar(
+        session_dir,
+        "childtwo00001",
+        profile="default",
+        parent_session_id="childone00001",
+    )
 
 
 def test_multi_completion_drain_rotation_published_before_first_resolve(
@@ -827,3 +988,4 @@ def test_busy_requeue_follows_admission_target_after_late_rotation(
         assert not config_mod.DEFERRED_PROCESS_WAKEUPS.get("parent000001")
         config_mod.DEFERRED_PROCESS_WAKEUPS.clear()
     assert scheduled == [], "a busy 409 must not arm the unconfirmed retry timer"
+

@@ -14760,23 +14760,112 @@ def _pre_compression_continuation_session_id(session) -> str | None:
 
 
 def resolve_wakeup_session_id(session_id: str) -> str:
-    """Follow durable compression lineage for a wakeup-keyed session id.
+    """Follow VERIFIED compression lineage for a wakeup-keyed session id.
 
     Deferred wakeups are keyed by the session id that was live when the
     background event was recorded. If that session has since been archived by
     context compression, the turn AND the retry-queue key must follow the live
     continuation: a prompt re-deferred under the sealed parent's key waits on
-    a drain the continuation's teardown never performs. Returns the original
-    id when there is no archived-snapshot lineage to follow.
+    a drain the continuation's teardown never performs.
+
+    Only a continuation whose ownership is provable is followed — durable
+    session-DB lineage, or a sidecar-recorded edge the child's parent link
+    confirms. A snapshot's other children (forks, branches, delegated
+    sub-conversations) are NOT continuations; parking a wakeup under one of
+    them hands the prompt to a conversation that does not own it. Returns the
+    original id when no continuation can be verified.
     """
     try:
         session = get_session(session_id)
     except KeyError:
         return session_id
-    continuation_sid = _pre_compression_continuation_session_id(session)
+    try:
+        _verified_session, continuation_sid = _verified_wakeup_continuation_session(session)
+    except Exception:
+        continuation_sid = None
     if continuation_sid and continuation_sid != session_id:
         return continuation_sid
     return session_id
+
+
+_WAKEUP_LINEAGE_MAX_HOPS = 4
+
+
+def _verified_wakeup_continuation_session(session):
+    """Resolve the live continuation of *session* along verified edges only.
+
+    A pre-compression snapshot can have several children: the compression
+    continuation, ordinary forks, branches, delegated sub-conversations. The
+    heuristic "newest visible descendant" cannot distinguish them, so using it
+    for wakeup admission can select a conversation that does not own the
+    queued prompt (#9380 certification, conversation-target ownership).
+
+    Follow only authority that names *this* snapshot's continuation:
+
+      * durable session-DB lineage (``durable_compression_continuation``), and
+      * otherwise a sidecar-recorded edge in which the snapshot names the
+        continuation AND the continuation's ``parent_session_id`` and profile
+        confirm it (``_draft_pre_compression_continuation_session_authority``).
+
+    Returns ``(session, sid)`` of the deepest verified continuation. A verified
+    edge whose continuation cannot be loaded returns ``(None, sid)`` so
+    admission fails closed instead of resurrecting the sealed parent.
+    ``(None, None)`` means no edge verified; callers then keep the requested
+    session, which preserves the conversation's recorded ownership.
+    """
+    current = session
+    current_sid = _safe_first(getattr(session, "session_id", None))
+    if not current_sid or not is_safe_session_id(current_sid):
+        return None, None
+    seen: set[str] = {current_sid}
+    verified_session = None
+    verified_sid = None
+    for _ in range(_WAKEUP_LINEAGE_MAX_HOPS):
+        from api.compression_continuation import durable_compression_continuation
+
+        try:
+            sealed, durable_tip = durable_compression_continuation(current)
+        except Exception:
+            sealed, durable_tip = False, None
+        next_session = None
+        next_sid = None
+        if sealed and durable_tip and is_safe_session_id(durable_tip) and durable_tip not in seen:
+            try:
+                next_session = get_session(durable_tip)
+            except KeyError:
+                return None, durable_tip
+            next_sid = durable_tip
+        elif getattr(current, "pre_compression_snapshot", False):
+            current_profile = getattr(current, "profile", None)
+            candidate_session, candidate_sid = _draft_pre_compression_continuation_session_authority(
+                current,
+                request_profile=current_profile,
+                seen_authority_sids=seen,
+            )
+            if candidate_session is not None and candidate_sid and candidate_sid not in seen:
+                next_session = candidate_session
+                next_sid = candidate_sid
+            elif (
+                candidate_sid
+                and candidate_sid not in seen
+                and _draft_compression_edge_is_authorized(
+                    current_sid, candidate_sid, current_profile
+                )
+            ):
+                # The edge is proven on disk but the continuation cannot serve
+                # as a target (unloadable or inconsistent) — refuse, never fall
+                # back to the sealed parent.
+                return None, candidate_sid
+            else:
+                break
+        if not next_session or not next_sid:
+            break
+        seen.add(next_sid)
+        verified_session = next_session
+        verified_sid = next_sid
+        current = next_session
+        current_sid = next_sid
+    return verified_session, verified_sid
 
 
 def _draft_compression_edge_is_authorized(snapshot_sid, continuation_sid, request_profile) -> bool:
@@ -31846,13 +31935,20 @@ def start_session_turn(
     # When admission already established durable sealing authority, carry it
     # through instead of re-deriving it (#9380 round-4, finding 2): a second
     # durable read can transiently fail and silently fall through to the
-    # sealed row we just proved is not a legal target. The legacy bounded
-    # child hunt stays only for snapshots WITHOUT durable sealing authority.
+    # sealed row we just proved is not a legal target. Without durable sealing
+    # authority, follow only a sidecar-verified continuation edge (#9380
+    # certification, conversation-target ownership): a snapshot's newest
+    # visible child may be a fork or branch that does not own the queued
+    # prompt, so the legacy newest-descendant hunt is not an admission source.
+    # When no edge verifies, the turn stays on the requested session, which is
+    # exactly frozen master's behaviour and preserves recorded ownership.
     if _sealed_parent:
         _continuation_sid = _durable_tip
     else:
         try:
-            _continuation_sid = _pre_compression_continuation_session_id(s)
+            _verified_continuation_session, _continuation_sid = (
+                _verified_wakeup_continuation_session(s)
+            )
         except Exception:
             _continuation_sid = None
     if _continuation_sid and _continuation_sid != session_id:
