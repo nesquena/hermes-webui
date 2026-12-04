@@ -86,8 +86,8 @@ async function fetch(url, opts){
       admissions.push({session_id: body.session_id, message: body.message});
       serverSession.messages.push({role: 'user', content: body.message, timestamp:100 + serverSession.messageCount});
       serverSession.messageCount += 1;
-      serverSession.activeStreamId = MODE === 'active' ? 'stream-1' : null;
-      serverSession.pendingUserMessage = MODE === 'active' ? body.message : '';
+      serverSession.activeStreamId = MODE.startsWith('active') ? 'stream-1' : null;
+      serverSession.pendingUserMessage = MODE.startsWith('active') ? body.message : '';
     }
     if(MODE === 'success') return jsonResponse(200, {stream_id: 'stream-' + fetchCalls.length});
     // In the admitted modes the server accepted POST 1, but the connection reset
@@ -103,6 +103,7 @@ async function fetch(url, opts){
 }
 
 function setComposerStatus(msg){ rec('setComposerStatus', String(msg)); }
+function _clearRestoredGoalContinuationDraft(){ rec('_clearRestoredGoalContinuationDraft'); }
 
 async function uploadPendingFiles(){
   const step = plan[0] || {};
@@ -112,6 +113,11 @@ async function uploadPendingFiles(){
 
 async function loadSession(sid, opts){
   rec('loadSession', sid, !!(opts && opts.force));
+  if(MODE === 'active-switch-during-recovery'){
+    openChat('B');
+    input.value = 'hello';
+    return;
+  }
   openChat(sid);
   S.messages = serverSession.messages.map(row => ({...row}));
   S.session = {...SESSIONS[sid], active_stream_id: serverSession.activeStreamId, message_count: serverSession.messageCount};
@@ -225,6 +231,16 @@ def test_unadmitted_offscreen_send_restores_issuing_chat_draft_without_navigatin
     assert result["session"] == "B"
     assert result["drafts"].get("A", {}).get("text") == "hello"
     assert [call["args"] for call in result["calls"] if call["name"] == "loadSession"] == []
+
+
+def test_switching_chats_during_recovery_does_not_touch_visible_composer_or_continuation():
+    result = _run_browser_send("active-switch-during-recovery", {"type": "hello"}, {"send": True})
+
+    assert len(result["admissions"]) == 1
+    assert result["session"] == "B"
+    assert result["composer"] == "hello"
+    assert [call["args"] for call in result["calls"] if call["name"] == "loadSession"] == [["A", True]]
+    assert not any(call["name"] == "_clearRestoredGoalContinuationDraft" for call in result["calls"])
 
 
 def test_unadmitted_offscreen_switch_before_start_uses_issuing_chat_baseline():

@@ -2331,6 +2331,7 @@ async function send(){
           try{
             await loadSession(activeSid,{force:true});
           }catch(_){ }
+          if(!_isSessionCurrentPane(activeSid)) return;
           const inp=$('msg');
           if(inp&&(!inp.value||inp.value===_submittedDraftTextForClear)) inp.value='';
           if(typeof _clearRestoredGoalContinuationDraft==='function') _clearRestoredGoalContinuationDraft();
