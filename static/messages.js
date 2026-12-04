@@ -2116,6 +2116,20 @@ async function send(){
   // upload window. _composerDraftClearPromise / _submittedDraftFilesForClear are
   // set there; nothing to re-declare here.
   const displayText=_slashDisplayTextOverride||text||(uploaded.length?`Uploaded: ${uploadedNames.join(', ')}`:'(file upload)');
+  // Acceptance evidence after an uncertain start failure must postdate this
+  // baseline; an older equal-text row is not proof that this Send was admitted.
+  const _preSendMessageCount=S.session&&Number.isFinite(Number(S.session.message_count))?Number(S.session.message_count):null;
+  const _preSendActiveStreamId=(S.session&&S.session.active_stream_id)||S.activeStreamId||null;
+  let _preSendLastUserKey='';
+  let _preSendLastUserIdentity='';
+  for(let i=(S.messages||[]).length-1;i>=0;i--){
+    const row=S.messages[i];
+    if(row&&row.role==='user'&&!row._pending){
+      _preSendLastUserIdentity=String(row.id||row.message_id||row.timestamp||row._ts||'');
+      _preSendLastUserKey=JSON.stringify([row.id||row.message_id||'',row.timestamp||row._ts||'',String(row.content||'')]);
+      break;
+    }
+  }
   const userMsg={role:'user',content:displayText,attachments:uploaded.length?uploadedNames:undefined,_ts:Date.now()/1000,_pending:true};
   // #7882 (greptile round-4 P2): visible-length of the transcript BEFORE the
   // optimistic push — the local tail the server could already know. Passed to
@@ -2292,7 +2306,16 @@ async function send(){
           if(row&&row.role==='user'&&!row._pending){lastUser=row;break;}
         }
         const lastUserText=lastUser?String(lastUser.content||'').split(/\s+/).join(' ').trim():'';
-        if(activeStream||(sentText&&lastUserText===sentText)){
+        const reloadedMessageCount=Number.isFinite(Number(S.session.message_count))?Number(S.session.message_count):null;
+        const freshActiveStream=!!activeStream&&activeStream!==_preSendActiveStreamId;
+        const lastUserKey=lastUser?JSON.stringify([lastUser.id||lastUser.message_id||'',lastUser.timestamp||lastUser._ts||'',String(lastUser.content||'')]):'';
+        const lastUserIdentity=lastUser?String(lastUser.id||lastUser.message_id||lastUser.timestamp||lastUser._ts||''):'';
+        const freshRowIdentity=!!lastUserIdentity&&lastUserIdentity!==_preSendLastUserIdentity;
+        const countAdvanced=_preSendMessageCount!==null&&reloadedMessageCount!==null&&reloadedMessageCount>_preSendMessageCount;
+        const identityComparable=!!_preSendLastUserIdentity&&!!lastUserIdentity;
+        const freshMatchingUser=(identityComparable?freshRowIdentity:(freshRowIdentity||countAdvanced))
+          &&sentText&&lastUserText===sentText&&lastUserKey!==_preSendLastUserKey;
+        if(freshActiveStream||freshMatchingUser){
           const inp=$('msg');
           if(inp&&(!inp.value||inp.value===_submittedDraftTextForClear)) inp.value='';
           if(typeof _clearRestoredGoalContinuationDraft==='function') _clearRestoredGoalContinuationDraft();

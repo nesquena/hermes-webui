@@ -42,8 +42,19 @@ def _production_api_harness() -> str:
 let plan = [];
 const fetchCalls = [];
 const admissions = [];
-const serverSession = {messages: [], activeStreamId: null};
+const serverSession = {messages: [], activeStreamId: null, messageCount: 0};
 const MODE = __MODE__;
+if(['repeat-missing','normalized-missing','repeat-success'].includes(MODE)){
+  const priorText = MODE === 'normalized-missing' ? 'go on' : 'continue';
+  serverSession.messages.push(
+    {role:'user', content:priorText, timestamp:1},
+    {role:'assistant', content:'done', timestamp:2},
+  );
+  serverSession.messageCount = serverSession.messages.length;
+  S.session.message_count = serverSession.messageCount;
+  S.messages = serverSession.messages.map(row => ({...row}));
+}
+if(typeof S.session.message_count !== 'number') S.session.message_count = serverSession.messageCount;
 function jsonResponse(status, payload){
   return {
     ok: status >= 200 && status < 300,
@@ -59,9 +70,10 @@ async function fetch(url, opts){
   const body = JSON.parse(opts.body);
   fetchCalls.push({session_id: body.session_id, message: body.message});
   if(fetchCalls.length === 1){
-    if(MODE !== 'missing'){
+    if(!MODE.endsWith('missing')){
       admissions.push({session_id: body.session_id, message: body.message});
-      serverSession.messages.push({role: 'user', content: body.message});
+      serverSession.messages.push({role: 'user', content: body.message, timestamp:100 + serverSession.messageCount});
+      serverSession.messageCount += 1;
       serverSession.activeStreamId = MODE === 'active' ? 'stream-1' : null;
     }
     if(MODE === 'success') return jsonResponse(200, {stream_id: 'stream-' + fetchCalls.length});
@@ -81,7 +93,7 @@ async function loadSession(sid, opts){
   rec('loadSession', sid, !!(opts && opts.force));
   openChat(sid);
   S.messages = serverSession.messages.map(row => ({...row}));
-  S.session = {...SESSIONS[sid], active_stream_id: serverSession.activeStreamId};
+  S.session = {...SESSIONS[sid], active_stream_id: serverSession.activeStreamId, message_count: serverSession.messageCount};
   S.activeStreamId = serverSession.activeStreamId;
   S.busy = !!serverSession.activeStreamId;
   if(serverSession.activeStreamId) attachLiveStream(sid, serverSession.activeStreamId, [], {reconnecting:true});
@@ -148,6 +160,33 @@ def test_lost_response_without_server_admission_restores_error_and_draft():
     assert result["composer"] == "hello"
     assert [call["args"] for call in result["calls"] if call["name"] == "loadSession"] == [["A", True]]
     assert any(row.get("role") == "assistant" and "Error:" in row.get("content", "") for row in result["messages"])
+
+
+def test_unadmitted_repeated_text_does_not_count_older_exchange_as_acceptance():
+    result = _run_browser_send("repeat-missing", {"type": "continue"}, {"send": True})
+
+    assert result["admissions"] == []
+    assert result["composer"] == "continue"
+    assert any(row.get("role") == "assistant" and "Error:" in row.get("content", "") for row in result["messages"])
+
+
+def test_unadmitted_normalized_text_collision_does_not_count_older_exchange():
+    result = _run_browser_send("normalized-missing", {"type": "go   on"}, {"send": True})
+
+    assert result["admissions"] == []
+    assert result["composer"] == "go   on"
+    assert any(row.get("role") == "assistant" and "Error:" in row.get("content", "") for row in result["messages"])
+
+
+def test_deliberate_admitted_repeat_remains_a_distinct_user_intent():
+    result = _run_browser_send(
+        "repeat-success",
+        {"type": "continue"}, {"send": True},
+        {"type": "continue"}, {"send": True},
+    )
+
+    assert [call["message"] for call in result["admissions"]] == ["continue", "continue"]
+    assert len(result["fetchCalls"]) == 2
 
 
 def test_two_deliberate_sends_remain_distinct_user_intents():
