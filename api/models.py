@@ -1,4 +1,5 @@
 """Hermes Web UI -- Session model and in-memory session store."""
+import codecs
 import collections
 import contextvars
 import copy
@@ -17,7 +18,7 @@ import uuid
 import weakref
 from collections.abc import Mapping
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, NamedTuple, cast, overload
 
@@ -1430,6 +1431,68 @@ def _top_level_json_object_value_span(text, key_pos):
     return value_start, None
 
 
+_JSON_VALUE_STRUCTURAL_TOKENS = re.compile(r'\\[\s\S]|["{}\[\]]')
+
+
+@dataclass
+class _IncrementalJsonObjectSpan:
+    """Track one JSON object value without rescanning previously read text."""
+
+    value_start: int
+    end: int | None = None
+    invalid: bool = False
+    _expected_closers: list[str] = field(default_factory=list)
+    _in_string: bool = False
+    _escape_next: bool = False
+    _started: bool = False
+
+    def feed(self, text, text_start):
+        if self.end is not None or self.invalid or not text:
+            return
+
+        scan_start = 0
+        if self._escape_next:
+            # A backslash at the end of the previous decoded chunk escapes this
+            # first character, even when it is a quote or structural delimiter.
+            scan_start = 1
+            self._escape_next = False
+
+        for token in _JSON_VALUE_STRUCTURAL_TOKENS.finditer(text, scan_start):
+            value = token.group(0)
+            if self._in_string:
+                if value.startswith('\\'):
+                    continue
+                if value == '"':
+                    self._in_string = False
+                continue
+
+            if value.startswith('\\'):
+                self.invalid = True
+                return
+            if value == '"':
+                self._in_string = True
+                continue
+            if not self._started:
+                self._started = True
+                if text_start + token.start() != self.value_start or value != '{':
+                    self.invalid = True
+                    return
+            if value in '{[':
+                self._expected_closers.append('}' if value == '{' else ']')
+                continue
+            if not self._expected_closers or value != self._expected_closers.pop():
+                self.invalid = True
+                return
+            if not self._expected_closers:
+                self.end = text_start + token.end()
+                return
+
+        remaining = text[scan_start:]
+        if self._in_string and remaining:
+            trailing_backslashes = len(remaining) - len(remaining.rstrip('\\'))
+            self._escape_next = bool(trailing_backslashes % 2)
+
+
 def _read_file_head(path: Path, max_prefix_bytes: int = 4096) -> str:
     """Read at most ``max_prefix_bytes`` bytes from ``path`` and decode UTF-8."""
     if not isinstance(path, Path):
@@ -1490,9 +1553,10 @@ def _read_metadata_json_prefix(path, max_prefix_bytes=_METADATA_PREFIX_MAX_BYTES
     and forces a full multi-MB parse on every poll (the #4633 churn).
 
     Compression snapshots may carry a bounded ``todo_state`` before ``messages``.
-    After that top-level key is detected, the reader uses a larger todo-specific
-    ceiling so a valid list does not fall back to parsing the parent transcript.
-    Other oversized metadata remains subject to ``max_prefix_bytes``.
+    After that top-level key is detected, the reader may spend the ordinary
+    budget plus bytes actually attributable to that value, up to the absolute
+    Todo ceiling. Other oversized metadata remains subject to
+    ``max_prefix_bytes``.
     """
     if max_prefix_bytes <= 0:
         return None
@@ -1517,59 +1581,109 @@ def _read_metadata_json_prefix(path, max_prefix_bytes=_METADATA_PREFIX_MAX_BYTES
     # sizes form a bounded geometric series (total work < 2x the bytes actually
     # read, worst case). `_find_top_level_json_key` returns AT the key, so the
     # final scan costs O(offset of the stop key), not O(stage).
+    #
+    # The Todo-specific allowance can clamp later reads below the geometric
+    # stage size. Once such an object is unfinished, track only newly decoded
+    # text so those smaller reads cannot reintroduce whole-prefix O(n²) scans.
     read_limit = max_prefix_bytes
     stage = min(_METADATA_PREFIX_FIRST_STAGE_BYTES, read_limit)
-    raw = b''
-    buf = ''
+    decoder = codecs.getincrementaldecoder('utf-8')(errors='ignore')
+    decoded_parts = []
+    decoded_length = 0
+    bytes_read = 0
     stop_pos = None
+    todo_complete = False
+    todo_start = 0
+    todo_start_bytes = 0
+    todo_bytes = 0
+    todo_tracker = None
     with open(path, 'rb') as f:
-        while len(raw) < read_limit:
-            chunk = f.read(min(stage, read_limit - len(raw)))
+        while bytes_read < read_limit:
+            chunk = f.read(min(stage, read_limit - bytes_read))
             if not chunk:
                 # EOF before the stop key: no metadata prefix to serve, so the
                 # caller falls back to a full parse (same answer as a budget miss).
                 return None
-            raw += chunk
-            # A byte budget can truncate a multi-byte character at the boundary;
-            # dropping it is safe because a stop key straddling the cap is a miss
-            # either way.
-            buf = raw.decode('utf-8', errors='ignore')
+            bytes_read += len(chunk)
+            decoded = decoder.decode(chunk)
+            decoded_start = decoded_length
+            decoded_length += len(decoded)
+            decoded_parts.append(decoded)
+
+            if todo_tracker is not None:
+                todo_tracker.feed(decoded, decoded_start)
+                if todo_tracker.invalid:
+                    # A malformed/non-object value cannot spend the Todo budget.
+                    todo_tracker = None
+                    read_limit = max_prefix_bytes
+                elif todo_tracker.end is None:
+                    # Until the object closes, every byte after its opening brace
+                    # is attributable to Todo. The next read may spend only the
+                    # ordinary budget plus those bytes, never the full 8 MiB cap.
+                    todo_bytes_seen = max(0, bytes_read - todo_start_bytes)
+                    read_limit = min(
+                        _TODO_STATE_METADATA_PREFIX_MAX_BYTES,
+                        max_prefix_bytes + todo_bytes_seen,
+                    )
+                    stage = min(
+                        stage * 2,
+                        _TODO_STATE_METADATA_PREFIX_MAX_BYTES,
+                    )
+                    continue
+                else:
+                    buf = ''.join(decoded_parts)
+                    todo_bytes = len(
+                        buf[todo_start:todo_tracker.end].encode('utf-8')
+                    )
+                    read_limit = min(
+                        _TODO_STATE_METADATA_PREFIX_MAX_BYTES,
+                        max_prefix_bytes + todo_bytes,
+                    )
+                    todo_tracker = None
+                    todo_complete = True
+            buf = ''.join(decoded_parts)
+
             stop_pos = _find_top_level_json_key(buf, 'messages')
             scenes_pos = _find_top_level_json_key(buf, 'anchor_activity_scenes')
             if scenes_pos is not None and (stop_pos is None or scenes_pos < stop_pos):
                 stop_pos = scenes_pos
-            todo_pos = _find_top_level_json_key(buf, 'todo_state')
-            if todo_pos is not None and (stop_pos is None or todo_pos < stop_pos):
-                todo_span = _top_level_json_object_value_span(buf, todo_pos)
-                if todo_span is None:
-                    read_limit = max_prefix_bytes
-                elif todo_span[1] is None:
-                    read_limit = max(
-                        max_prefix_bytes,
-                        _TODO_STATE_METADATA_PREFIX_MAX_BYTES,
-                    )
-                else:
-                    todo_start, todo_end = todo_span
-                    todo_bytes = len(buf[todo_start:todo_end].encode('utf-8'))
-                    extended_cap = max(
-                        max_prefix_bytes,
-                        _TODO_STATE_METADATA_PREFIX_MAX_BYTES,
-                    )
-                    read_limit = min(
-                        extended_cap,
-                        max_prefix_bytes + todo_bytes,
-                    )
-                    if stop_pos is not None:
-                        prefix_bytes = len(buf[:stop_pos].encode('utf-8'))
-                        if prefix_bytes - todo_bytes > max_prefix_bytes:
-                            return None
-                    elif len(raw) >= read_limit:
-                        return None
-            else:
-                read_limit = max_prefix_bytes
             if stop_pos is not None:
+                if todo_complete:
+                    prefix_bytes = len(buf[:stop_pos].encode('utf-8'))
+                    if prefix_bytes - todo_bytes > max_prefix_bytes:
+                        return None
                 break
-            stage *= 2
+
+            if not todo_complete:
+                todo_pos = _find_top_level_json_key(buf, 'todo_state')
+                if todo_pos is not None:
+                    todo_span = _top_level_json_object_value_span(buf, todo_pos)
+                    if todo_span is not None:
+                        todo_start, todo_end = todo_span
+                        if todo_end is None:
+                            todo_start_bytes = len(buf[:todo_start].encode('utf-8'))
+                            todo_tracker = _IncrementalJsonObjectSpan(todo_start)
+                            todo_tracker.feed(buf[todo_start:], todo_start)
+                            if todo_tracker.invalid:
+                                todo_tracker = None
+                            else:
+                                todo_bytes_seen = max(
+                                    0, bytes_read - todo_start_bytes
+                                )
+                                read_limit = min(
+                                    _TODO_STATE_METADATA_PREFIX_MAX_BYTES,
+                                    max_prefix_bytes + todo_bytes_seen,
+                                )
+                        else:
+                            todo_bytes = len(
+                                buf[todo_start:todo_end].encode('utf-8')
+                            )
+                            read_limit = min(
+                                _TODO_STATE_METADATA_PREFIX_MAX_BYTES,
+                                max_prefix_bytes + todo_bytes,
+                            )
+                            todo_complete = True
+            stage = min(stage * 2, _TODO_STATE_METADATA_PREFIX_MAX_BYTES)
     if stop_pos is None:
         return None
     prefix = buf[:stop_pos].rstrip()

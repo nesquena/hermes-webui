@@ -1701,6 +1701,137 @@ def test_metadata_prefix_small_todo_keeps_unrelated_fields_on_ordinary_budget(
     assert models._read_metadata_json_prefix(path) is None
 
 
+@pytest.mark.parametrize(
+    ("alignment", "boundary_delta"),
+    [
+        pytest.param("end", -1, id="todo-ends-before-stage-boundary"),
+        pytest.param("end", 1, id="todo-crosses-stage-boundary"),
+        pytest.param("start", -1, id="todo-starts-before-ordinary-budget"),
+    ],
+)
+def test_metadata_prefix_small_todo_never_spends_extended_budget_on_following_field(
+    monkeypatch,
+    tmp_path,
+    alignment,
+    boundary_delta,
+):
+    """A tiny Todo can extend physical reads only by its own serialized bytes."""
+    import builtins
+    import api.models as models
+
+    message = {
+        "role": "tool",
+        "content": json.dumps({
+            "todos": [
+                {"id": "t", "content": "", "status": "pending"},
+            ],
+        }),
+    }
+    session = _install_test_session(
+        monkeypatch,
+        tmp_path,
+        f"todo-prefix-physical-read-{alignment}-{boundary_delta}",
+        [message],
+    )
+    session.pre_compression_snapshot = True
+    session.context_engine_state = {
+        "unrelated": "u" * (2 * models._METADATA_PREFIX_MAX_BYTES),
+    }
+
+    def todo_span():
+        text = session.path.read_text(encoding="utf-8")
+        todo_pos = models._find_top_level_json_key(text, "todo_state")
+        assert todo_pos is not None
+        span = models._top_level_json_object_value_span(text, todo_pos)
+        assert span is not None and span[1] is not None
+        start, end = span
+        return (
+            len(text[start:end].encode("utf-8")),
+            len(text[:start].encode("utf-8")),
+            len(text[:end].encode("utf-8")),
+            text,
+        )
+
+    session.save(touch_updated_at=False)
+    todo_bytes, _, _, _ = todo_span()
+    target_todo_bytes = 186
+    assert todo_bytes <= target_todo_bytes
+    message["content"] = json.dumps({
+        "todos": [
+            {
+                "id": "t",
+                "content": "x" * (target_todo_bytes - todo_bytes),
+                "status": "pending",
+            },
+        ],
+    })
+    session.messages = [message]
+    session.save(touch_updated_at=False)
+    todo_bytes, todo_start, todo_end, _ = todo_span()
+    assert todo_bytes == target_todo_bytes
+
+    stage_boundary = sum(
+        models._METADATA_PREFIX_FIRST_STAGE_BYTES * (2**power)
+        for power in range(4)
+    )
+    target_position = (
+        stage_boundary + boundary_delta
+        if alignment == "end"
+        else models._METADATA_PREFIX_MAX_BYTES + boundary_delta
+    )
+    current_position = todo_end if alignment == "end" else todo_start
+    assert current_position < target_position
+    session.compression_anchor_summary = "a" * (target_position - current_position)
+    session.save(touch_updated_at=False)
+    todo_bytes, todo_start, todo_end, _ = todo_span()
+    current_position = todo_end if alignment == "end" else todo_start
+    adjustment = target_position - current_position
+    if adjustment > 0:
+        session.compression_anchor_summary += "a" * adjustment
+    elif adjustment < 0:
+        session.compression_anchor_summary = session.compression_anchor_summary[:adjustment]
+    if adjustment:
+        session.save(touch_updated_at=False)
+    todo_bytes, todo_start, todo_end, text = todo_span()
+    assert todo_bytes == target_todo_bytes
+    assert (todo_end if alignment == "end" else todo_start) == target_position
+    assert len(text[: text.index('"messages"')].encode("utf-8")) > (
+        models._METADATA_PREFIX_MAX_BYTES + todo_bytes
+    )
+
+    metrics = {"bytes_read": 0, "open_count": 0, "read_count": 0}
+    real_open = builtins.open
+
+    class _MeteredFile:
+        def __init__(self, handle):
+            self._handle = handle
+
+        def read(self, size=-1):
+            chunk = self._handle.read(size)
+            metrics["read_count"] += 1
+            metrics["bytes_read"] += len(chunk)
+            return chunk
+
+        def __enter__(self):
+            self._handle.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._handle.__exit__(*exc)
+
+    def metered_open(*args, **kwargs):
+        metrics["open_count"] += 1
+        return _MeteredFile(real_open(*args, **kwargs))
+
+    monkeypatch.setattr(models, "open", metered_open, raising=False)
+
+    assert models._read_metadata_json_prefix(session.path) is None
+    assert metrics["open_count"] == 1
+    assert metrics["bytes_read"] <= models._METADATA_PREFIX_MAX_BYTES + todo_bytes
+    if alignment == "start":
+        assert metrics["read_count"] <= todo_bytes + 8
+
+
 def test_msg_limit_compression_child_prefix_miss_falls_back_before_parent_full_load(
     monkeypatch,
     tmp_path,
