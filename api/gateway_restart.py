@@ -90,21 +90,38 @@ def _record_updated_at_epoch(runtime_status: dict) -> float | None:
     return updated_at.timestamp()
 
 
-def _read_canonical_gateway_pid(pid_file: Path) -> int | None:
-    """Return the canonical gateway PID from a ``gateway.pid`` file, or None.
+def _live_process_start_fingerprint(pid: int) -> int | None:
+    """Return the live process's OS start-time fingerprint, or None.
+
+    Reads ``_get_process_start_time(pid)`` from ``gateway.status`` via
+    ``api.agent_health._gateway_status_module()``.  Returns ``None`` on any
+    failure or when the value is not a real ``int``, and never raises.
+    """
+    if type(pid) is not int or pid <= 0:
+        return None
+    try:
+        from api import agent_health
+
+        gateway_status = agent_health._gateway_status_module()
+        getter = getattr(gateway_status, "_get_process_start_time", None)
+        if not callable(getter):
+            return None
+        value = getter(pid)
+    except Exception:
+        return None
+    return value if type(value) is int else None
+
+
+def _read_canonical_gateway_record(pid_file: Path) -> tuple[int, int | None, bool] | None:
+    """Return ``(pid, start_time, has_start_time)`` from ``gateway.pid``, or None.
 
     Hermes writes ``gateway.pid`` as a JSON object (``{"pid": 4242, ...}``),
     so the file must be JSON-decoded and its ``pid`` member extracted.  A
     legacy top-level bare integer (``"4242"``) is still accepted.  Anything
-    else — missing/invalid ``pid`` member, string/float/bool value, unreadable
-    content, non-UTF-8 bytes, or unparseable JSON (including the Python 3.11+
-    integer-string conversion limit on oversized digit strings) — returns
-    None so callers fail closed.  The read/parse is deliberately
-    non-throwing: an escaping exception would propagate out of the
-    background restart thread and skip the timed-out child's terminate/kill
-    cleanup, leaking a genuinely hung restart child.  ``int()`` is never used
-    to coerce, because it would accept ``"4242"`` and truncate ``4242.9``,
-    misclassifying a stuck child as the healthy gateway.
+    else — missing/invalid ``pid`` member, non-integer ``start_time`` when
+    present, string/float/bool value, unreadable content, non-UTF-8 bytes, or
+    unparseable JSON (including the Python 3.11+ integer-string conversion
+    limit on oversized digit strings) — returns None so callers fail closed.
     """
     try:
         raw = pid_file.read_text(encoding="utf-8").strip()
@@ -125,14 +142,42 @@ def _read_canonical_gateway_pid(pid_file: Path) -> int | None:
             value = int(raw)
         except ValueError:
             return None
-        return value if type(value) is int else None
+        if type(value) is not int:
+            return None
+        return value, None, False
     if isinstance(payload, dict):
         pid = payload.get("pid")
-    else:
-        pid = payload
-    if type(pid) is not int:
+        if type(pid) is not int:
+            return None
+        if "start_time" in payload:
+            start_time = payload.get("start_time")
+            if type(start_time) is not int:
+                return None
+            return pid, start_time, True
+        return pid, None, False
+    if type(payload) is not int:
         return None
-    return pid
+    return payload, None, False
+
+
+def _read_canonical_gateway_pid(pid_file: Path) -> int | None:
+    """Return the canonical gateway PID from a ``gateway.pid`` file, or None.
+
+    Hermes writes ``gateway.pid`` as a JSON object (``{"pid": 4242, ...}``),
+    so the file must be JSON-decoded and its ``pid`` member extracted.  A
+    legacy top-level bare integer (``"4242"``) is still accepted.  Anything
+    else — missing/invalid ``pid`` member, string/float/bool value, unreadable
+    content, non-UTF-8 bytes, or unparseable JSON (including the Python 3.11+
+    integer-string conversion limit on oversized digit strings) — returns
+    None so callers fail closed.  The read/parse is deliberately
+    non-throwing: an escaping exception would propagate out of the
+    background restart thread and skip the timed-out child's terminate/kill
+    cleanup, leaking a genuinely hung restart child.  ``int()`` is never used
+    to coerce, because it would accept ``"4242"`` and truncate ``4242.9``,
+    misclassifying a stuck child as the healthy gateway.
+    """
+    record = _read_canonical_gateway_record(pid_file)
+    return record[0] if record is not None else None
 
 
 def _subprocess_became_gateway(
@@ -200,14 +245,42 @@ def _subprocess_became_gateway(
         record_time = _record_updated_at_epoch(runtime_status)
         if record_time is None or record_time < proc_started_at:
             return False
-    # Cross-check the recorded PID against the canonical ``gateway.pid`` file
-    # when present.  A mismatching, unreadable, or non-integer pid file means
-    # the record is not the current gateway generation -> fail closed.
+    # Live process-start fingerprint: the runtime record's ``start_time`` must
+    # be a real int matching the live child's OS start time.
+    live_start = _live_process_start_fingerprint(proc_pid)
+    if type(live_start) is not int:
+        return False
+    runtime_start = runtime_status.get("start_time")
+    if type(runtime_start) is not int or runtime_start != live_start:
+        return False
+    # Cross-check against the canonical ``gateway.pid`` file (required).  Check
+    # ``hermes_home`` first, then fall back to the root pid path when
+    # ``hermes_home`` is a profile directory.  A missing, mismatching,
+    # unreadable, or non-integer pid file fails closed.
     pid_file = hermes_home / _GATEWAY_PID_FILE
-    if pid_file.exists():
-        canonical_pid = _read_canonical_gateway_pid(pid_file)
-        if canonical_pid is None or canonical_pid != recorded_pid:
+    try:
+        pid_exists = pid_file.exists()
+    except OSError:
+        return False
+    if not pid_exists:
+        try:
+            from api import agent_health
+
+            root_pid = agent_health._gateway_root_pid_path()
+            pid_exists = root_pid is not None and root_pid.exists()
+        except Exception:
             return False
+        if not pid_exists:
+            return False
+        pid_file = root_pid
+    canonical = _read_canonical_gateway_record(pid_file)
+    if canonical is None:
+        return False
+    canonical_pid, canonical_start, has_canonical_start = canonical
+    if canonical_pid != recorded_pid:
+        return False
+    if has_canonical_start and canonical_start != live_start:
+        return False
     return True
 
 

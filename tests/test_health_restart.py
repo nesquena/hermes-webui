@@ -278,9 +278,15 @@ def test_restart_timeout_does_not_terminate_when_subprocess_became_gateway(monke
         tmp_path,
         gateway_state="running",
         pid=proc.pid,
+        start_time=990001,
         updated_at=_future_timestamp(),
     )
+    (tmp_path / "gateway.pid").write_text(
+        json.dumps({"pid": proc.pid, "start_time": 990001}),
+        encoding="utf-8",
+    )
 
+    monkeypatch.setattr(gateway_restart, "_live_process_start_fingerprint", lambda pid: 990001)
     monkeypatch.setattr(gateway_restart, "get_active_hermes_home", lambda: str(tmp_path))
     monkeypatch.setattr(gateway_restart.shutil, "which", lambda cmd: "/mock/bin/hermes")
     monkeypatch.setattr(gateway_restart.subprocess, "Popen", lambda *args, **kwargs: proc)
@@ -388,9 +394,12 @@ def test_restart_timeout_still_terminates_when_canonical_pid_file_unreadable(mon
         tmp_path,
         gateway_state="running",
         pid=proc.pid,
+        start_time=990001,
         updated_at=_future_timestamp(),
     )
     (tmp_path / "gateway.pid").write_bytes(bytes([0xFF, 0xFE, 0x00, 0x01]) + b"binary-pid")
+
+    monkeypatch.setattr(gateway_restart, "_live_process_start_fingerprint", lambda pid: 990001)
 
     monkeypatch.setattr(gateway_restart, "get_active_hermes_home", lambda: str(tmp_path))
     monkeypatch.setattr(gateway_restart.shutil, "which", lambda cmd: "/mock/bin/hermes")
@@ -428,8 +437,13 @@ def test_restart_timeout_still_terminates_when_identity_verification_raises(monk
     assert gateway_restart._GATEWAY_RESTART_LOCK.locked() is False
 
 
-def test_subprocess_became_gateway_true_for_matching_running_record(tmp_path):
-    _write_gateway_state(tmp_path, gateway_state="running", pid=4242)
+def test_subprocess_became_gateway_true_for_matching_running_record(monkeypatch, tmp_path):
+    _write_gateway_state(tmp_path, gateway_state="running", pid=4242, start_time=990001)
+    (tmp_path / "gateway.pid").write_text(
+        json.dumps({"pid": 4242, "start_time": 990001}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(gateway_restart, "_live_process_start_fingerprint", lambda pid: 990001)
     proc = MockPopen(["/mock/bin/hermes", "gateway", "restart"], pid=4242)
     assert gateway_restart._subprocess_became_gateway(proc, tmp_path) is True
 
@@ -464,7 +478,7 @@ def test_subprocess_became_gateway_false_when_canonical_pid_file_mismatches(tmp_
     )
 
 
-def test_subprocess_became_gateway_true_when_canonical_pid_file_matches(tmp_path):
+def test_subprocess_became_gateway_true_when_canonical_pid_file_matches(monkeypatch, tmp_path):
     """A ``running`` record that postdates the subprocess AND agrees with the
     canonical ``gateway.pid`` file is the current generation — exempt.  Uses
     the real JSON-object shape Hermes writes (``{"pid": 4242, ...}``)."""
@@ -472,12 +486,14 @@ def test_subprocess_became_gateway_true_when_canonical_pid_file_matches(tmp_path
         tmp_path,
         gateway_state="running",
         pid=4242,
+        start_time=990001,
         updated_at=_future_timestamp(),
     )
     (tmp_path / "gateway.pid").write_text(
         json.dumps({"pid": 4242, "started_at": "2026-08-03T20:00:00+00:00"}),
         encoding="utf-8",
     )
+    monkeypatch.setattr(gateway_restart, "_live_process_start_fingerprint", lambda pid: 990001)
     proc = MockPopen(["/mock/bin/hermes", "gateway", "restart"], pid=4242)
     assert (
         gateway_restart._subprocess_became_gateway(
@@ -487,15 +503,17 @@ def test_subprocess_became_gateway_true_when_canonical_pid_file_matches(tmp_path
     )
 
 
-def test_subprocess_became_gateway_true_with_legacy_plain_integer_pid_file(tmp_path):
+def test_subprocess_became_gateway_true_with_legacy_plain_integer_pid_file(monkeypatch, tmp_path):
     """A legacy plain-integer ``gateway.pid`` (``"4242"``) is still accepted."""
     _write_gateway_state(
         tmp_path,
         gateway_state="running",
         pid=4242,
+        start_time=990001,
         updated_at=_future_timestamp(),
     )
     (tmp_path / "gateway.pid").write_text("4242", encoding="utf-8")
+    monkeypatch.setattr(gateway_restart, "_live_process_start_fingerprint", lambda pid: 990001)
     proc = MockPopen(["/mock/bin/hermes", "gateway", "restart"], pid=4242)
     assert (
         gateway_restart._subprocess_became_gateway(
@@ -609,6 +627,16 @@ def test_restart_timeout_exempts_child_that_wrote_state_during_popen(monkeypatch
     gateway_restart._GATEWAY_RESTART_LOCK = threading.Lock()
     proc = _became_gateway_proc(tmp_path)
 
+    # Deterministic clock: the child writes its record while the parent is
+    # still inside ``Popen`` and ``Popen`` then costs a bit of time.  A
+    # pre-Popen capture equals the record instant (exempt); a post-Popen
+    # capture lands after it and would terminate the healthy child.  The wall
+    # clock made this case flaky at microsecond resolution.
+    clock = {"now": 1_700_000_000.0}
+
+    def _fake_time():
+        return clock["now"]
+
     def _popen_writes_state(*args, **kwargs):
         # The child writes its running record before Popen returns control to
         # the parent (i.e. before any post-Popen proc_started_at capture).
@@ -616,10 +644,18 @@ def test_restart_timeout_exempts_child_that_wrote_state_during_popen(monkeypatch
             tmp_path,
             gateway_state="running",
             pid=proc.pid,
-            updated_at=datetime.now(timezone.utc).isoformat(),
+            start_time=990001,
+            updated_at=datetime.fromtimestamp(clock["now"], timezone.utc).isoformat(),
         )
+        (tmp_path / "gateway.pid").write_text(
+            json.dumps({"pid": proc.pid, "start_time": 990001}),
+            encoding="utf-8",
+        )
+        clock["now"] += 0.25
         return proc
 
+    monkeypatch.setattr(gateway_restart.time, "time", _fake_time)
+    monkeypatch.setattr(gateway_restart, "_live_process_start_fingerprint", lambda pid: 990001)
     monkeypatch.setattr(gateway_restart, "get_active_hermes_home", lambda: str(tmp_path))
     monkeypatch.setattr(gateway_restart.shutil, "which", lambda cmd: "/mock/bin/hermes")
     monkeypatch.setattr(gateway_restart.subprocess, "Popen", _popen_writes_state)
