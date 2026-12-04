@@ -157,12 +157,20 @@ Environment variables controlling behavior:
     HERMES_WEBUI_DEFAULT_MODEL     Optional model override; unset means provider default
     HERMES_WEBUI_PASSWORD          Optional: enable password auth (off by default)
     HERMES_WEBUI_SKIP_ONBOARDING   Optional: bypass the first-run onboarding wizard
-    HERMES_WEBUI_INSTANCE_NAME     Optional deployment label (e.g. "Production") decorated onto the browser/desktop window title and shown in the app titlebar; unset = unchanged default (#7611)
+    HERMES_WEBUI_INSTANCE_NAME     Optional installation-wide label in the browser/desktop window title and the app titlebar (#7611)
     HERMES_PREFILL_MESSAGES_FILE   Optional JSON message list for browser-turn prefill context
     HERMES_WEBUI_PREFILL_MESSAGES_SCRIPT Optional command that prints JSON messages or plain-text user prefill context
     HERMES_WEBUI_PREFILL_MESSAGES_SCRIPT_TIMEOUT Optional script timeout in seconds (default 5, max 30)
     HERMES_WEBUI_PREFILL_CONTEXT_MAX_CHARS Optional parsed prefill budget in characters (default 12000, 0 disables)
     HERMES_HOME                    Base directory for Hermes state (~/.hermes by default)
+
+`HERMES_WEBUI_INSTANCE_NAME` supplies the label when `instance_name` is absent
+from WebUI's `settings.json`. Set `instance_name` there or through
+`POST /api/settings` to override the default. An empty string hides the label,
+even when the environment variable is set. Remove the key to use the environment
+default again. Names must be plain UTF-8 text with no ASCII control characters.
+Leading and trailing whitespace is trimmed and the name is capped at 80 Unicode
+code points. The label is separate from the assistant and profile names.
 
 Test isolation environment variables (set by conftest.py):
 

@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import ast
 import json
+import os
+import sys
 import shutil
 import subprocess
 from pathlib import Path
@@ -35,7 +37,7 @@ INDEX_HTML = ROOT / "static" / "index.html"
 CONFIG_PY = ROOT / "api" / "config.py"
 
 NODE = shutil.which("node")
-pytestmark = pytest.mark.skipif(NODE is None, reason="node not on PATH")
+requires_node = pytest.mark.skipif(NODE is None, reason="node not on PATH")
 
 
 # --- backend -----------------------------------------------------------------
@@ -51,10 +53,6 @@ def _settings_default_in_subprocess(env_value):
     subprocess gives a pristine interpreter, so this asserts the real import
     behaviour without any cross-test side effect.
     """
-    import os
-    import subprocess
-    import sys
-
     env = dict(os.environ)
     if env_value is None:
         env.pop("HERMES_WEBUI_INSTANCE_NAME", None)
@@ -111,24 +109,38 @@ def test_instance_name_is_settable_and_persisted(config):
     assert reloaded["instance_name"] == "Dev"
 
 
-def test_instance_name_rejects_non_string_values(config):
-    for bad in (123, ["Prod"], {"a": 1}, None, True):
-        saved = config.save_settings({"instance_name": bad})
-        assert saved["instance_name"] == "", f"accepted {bad!r}"
+@pytest.mark.parametrize("bad", [123, [], {}, None, True, "Pro\x00d", "Pro\t d", "Pro\x7fd", "\ud800", "\udfff"])
+def test_invalid_instance_name_preserves_saved_value(config, bad):
+    config.save_settings({"instance_name": "Préproduction 🚀"})
+    saved = config.save_settings({"instance_name": bad, "sound_enabled": True})
+
+    assert saved["instance_name"] == "Préproduction 🚀"
+    assert config.load_settings()["instance_name"] == "Préproduction 🚀"
+    assert config.load_settings()["sound_enabled"] is True
 
 
-def test_instance_name_rejects_nul_and_control_chars(config):
-    """NUL would truncate the value in C-level consumers and corrupt the title."""
-    config.save_settings({"instance_name": "Pro\x00duction"})
-    stored = str(config.load_settings().get("instance_name", ""))
+def test_instance_name_env_default_and_explicit_empty_override(config, monkeypatch):
+    monkeypatch.setitem(config._SETTINGS_DEFAULTS, "instance_name", "Env default")
 
-    assert "\x00" not in stored
+    saved = config.save_settings({"sound_enabled": True})
+    assert saved["instance_name"] == "Env default"
+    assert "instance_name" not in json.loads(config.SETTINGS_FILE.read_text(encoding="utf-8"))
+
+    assert config.save_settings({"instance_name": "   "})["instance_name"] == ""
+    assert config.load_settings()["instance_name"] == ""
+    assert config.save_settings({"sound_enabled": False})["instance_name"] == ""
+    assert json.loads(config.SETTINGS_FILE.read_text(encoding="utf-8"))["instance_name"] == ""
 
 
-def test_instance_name_respects_max_length(config):
-    saved = config.save_settings({"instance_name": "X" * 500})
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [("X" * 500, "X" * 80), ("X" * 79 + " Y", "X" * 79)],
+)
+def test_instance_name_respects_max_length(config, name, expected):
+    saved = config.save_settings({"instance_name": name})
 
-    assert len(saved["instance_name"]) <= 80
+    assert saved["instance_name"] == expected
+    assert config.load_settings()["instance_name"] == expected
 
 
 # --- frontend decorator (real behaviour, via node) ---------------------------
@@ -157,7 +169,7 @@ global.window = {};
 // Pre-declare the decorator's remembered bindings so the eval'd bodies (each
 // extracted separately) close over one shared set of bindings.
 let _lastInstanceTitleBase = null;
-let _lastInstanceTitleSuffix = '';
+let _lastInstanceTitle = null;
 
 eval(extractFunc('instanceDisplayName'));
 eval(extractFunc('_instanceTitleSuffix'));
@@ -169,7 +181,7 @@ const payload = JSON.parse(process.argv[3]);
 // shared decorator run. This is the real call order in syncTopbar().
 function ownerWrite(base) {
   document.title = base;
-  _applyInstanceTitle();
+  _applyInstanceTitle(document.title);
   return document.title;
 }
 
@@ -193,6 +205,9 @@ out.decoratedOther = ownerWrite(payload.other_base);
 //    already on screen has to be withdrawn and re-applied once. An append-only
 //    decorator would show up here as a doubled label.
 out.redecorated = reapply();
+window._instanceName = 'Updated';
+out.renamed = reapply();
+window._instanceName = payload.instance_name;
 // 4. clearing the setting with NO owner write must remove the suffix from the
 //    title that is actually on screen, restoring the owner's base title.
 window._instanceName = '';
@@ -207,12 +222,24 @@ out.matchingRedecorated = reapply();
 window._instanceName = '';
 out.matchingWithdrawn = reapply();
 
+// A new owner writes a real title that exactly matches the last decorated
+// title. The new base must survive clearing and changing the instance name.
+window._instanceName = payload.matching_instance;
+ownerWrite('Hermes');
+out.collision = ownerWrite(document.title);
+window._instanceName = 'Updated';
+out.collisionRenamed = reapply();
+window._instanceName = '';
+out.collisionCleared = reapply();
+
 process.stdout.write(JSON.stringify(out));
 """
 
 
 @pytest.fixture(scope="module")
 def driver(tmp_path_factory):
+    if NODE is None:
+        pytest.skip("node not on PATH")
     path = tmp_path_factory.mktemp("instance_name_driver") / "driver.js"
     path.write_text(_DRIVER, encoding="utf-8")
     return str(path)
@@ -274,6 +301,7 @@ def test_repeated_application_is_idempotent(driver):
     out = _run_decorator(driver, "Staging")
 
     assert out["redecorated"] == out["decoratedOther"]
+    assert out["renamed"] == "Settings — Hermes • Updated"
 
 
 def test_clearing_the_instance_name_withdraws_the_suffix(driver):
@@ -307,6 +335,19 @@ def test_base_title_ending_with_the_label_is_not_corrupted(driver):
     assert out["matchingWithdrawn"] == "Hermes \u2022 Production"
 
 
+def test_new_base_can_equal_the_previous_decorated_title(driver):
+    out = _run_decorator(driver, "Production")
+
+    assert out["collision"] == "Hermes • Production"
+    assert out["collisionRenamed"] == "Hermes • Production • Updated"
+    assert out["collisionCleared"] == "Hermes • Production"
+
+
+def test_title_limit_does_not_split_an_emoji(driver):
+    name = "X" * 79 + "🚀"
+    assert _run_decorator(driver, name)["decorated"] == f"Hermes • {name}"
+
+
 def test_instance_name_sanitizes_control_chars_and_whitespace(driver):
     out = _run_decorator(driver, "  US\x00-East\n  ")
 
@@ -329,18 +370,18 @@ def test_attention_prefix_stays_leading(driver):
     assert out["decorated"].endswith(" \u2022 Prod")
 
 
-# --- settings save round-trip (real saveSettings(), via node) ----------------
+# --- settings save round-trip (real handlers with a simulated HTTP response) ---
 
 _SAVE_DRIVER = r"""
 const fs = require('fs');
-const src = fs.readFileSync(process.argv[2], 'utf8');
 
-function extractFunc(name) {
+function loadFunction(file, name) {
+  const src = fs.readFileSync(file, 'utf8');
   const re = new RegExp('(?:async\\s+)?function\\s+' + name + '\\s*\\(');
   const start = src.search(re);
   if (start < 0) throw new Error(name + ' not found');
-  let i = src.indexOf('{', start);
-  let depth = 1; i++;
+  let i = src.indexOf('{', start) + 1;
+  let depth = 1;
   while (depth > 0 && i < src.length) {
     if (src[i] === '{') depth++;
     else if (src[i] === '}') depth--;
@@ -349,112 +390,120 @@ function extractFunc(name) {
   return src.slice(start, i);
 }
 
-// saveSettings() reads every control through $('settingsX') with an
-// `||{}` fallback, so a uniform element stub is enough to drive the real
-// function end to end.
-const elStub = () => ({
-  value: '', checked: false, dataset: {}, style: {}, textContent: '',
-  innerHTML: '', hidden: false, children: [],
-  classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
-  appendChild() {}, removeChild() {}, setAttribute() {}, removeAttribute() {},
-  getAttribute() { return null; }, focus() {}, blur() {}, click() {},
-  append() {}, remove() {}, addEventListener() {}, removeEventListener() {},
-  querySelector() { return null; }, querySelectorAll() { return []; },
-  insertAdjacentHTML() {},
-  getBoundingClientRect() { return { top: 0, left: 0, width: 0, height: 0 }; },
-});
-
+const [panels, ui, boot, payload] = process.argv.slice(2);
+const {canonicalName, password} = JSON.parse(payload);
+const elements = new Map([
+  ['appTitlebarInstance', {textContent: '', hidden: true}],
+  ['appTitlebarTitle', {}],
+  ['settingsPassword', {value: password}],
+  ['settingsBotName', {value: 'Hermes'}],
+]);
+const $ = id => elements.get(id) || null;
 global.document = {
-  getElementById: () => elStub(), querySelector: () => null,
-  querySelectorAll: () => [], addEventListener() {}, body: elStub(),
+  title: 'Hermes', documentElement: {dataset: {}}, getElementById: $,
+  querySelector: () => null,
 };
-global.window = { _instanceName: process.argv[3] };
-global.localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
-global.navigator = { language: 'en' };
+global.window = {_instanceName: ''};
+global.localStorage = {getItem: () => null, setItem() {}, removeItem() {}};
 
-const $ = (id) => document.getElementById(id);
+const S = {session: null};
+let _currentPanel = 'chat';
+let _renamingAppTitlebar = false;
+const APP_TITLEBAR_KEYS = {chat: 'Chat'};
+let _lastInstanceTitleBase = null;
+let _lastInstanceTitle = null;
+eval(loadFunction(ui, 'assistantDisplayName'));
+eval(loadFunction(ui, '_normalizeQuotaChipWindow'));
+eval(loadFunction(ui, 'instanceDisplayName'));
+eval(loadFunction(ui, '_instanceTitleSuffix'));
+eval(loadFunction(ui, '_applyInstanceTitle'));
+eval(loadFunction(boot, 'applyBotName'));
+eval(loadFunction(panels, '_syncInstanceNameBadge'));
+eval(loadFunction(panels, 'syncAppTitlebar'));
+eval(loadFunction(panels, '_applySavedSettingsUi'));
 
 const _speechPreferencesPayloadFromUi = () => ({});
 const _structuredCodeViewFromUi = () => ({});
 const _composerControlVisibilityPayload = () => ({});
 const _getComposerControlOrder = () => [];
+const _setComposerControlOrder = order => order;
 const _resetSettingsPanelState = () => {};
-const _hideSettingsPanel = () => {};
 const _updateCurrentPasswordVisibility = () => {};
-const _applySavedSettingsUi = () => {};
-const showToast = () => {};
-const t = (k) => k;
+const _syncChatActivityDisplayModeControl = () => {};
+const _syncTransparentEventTimestampsControl = () => {};
+const setScreenReaderMode = () => {};
+const _ensureComposerControlVisibilityState = () => {};
+const _renderComposerControlChips = () => {};
+const _renderComposerSituationalControlChips = () => {};
+const _setSettingsAuthButtonsVisible = () => {};
+const renderMessages = () => {};
+const syncTopbar = syncAppTitlebar;
+const showToast = message => {
+  if (message.startsWith('settings_save_failed')) throw new Error(message);
+};
+const t = key => key;
 const api = async () => ({});
 
 let _settingsPasswordAuthEnabled = false;
 let _settingsHermesDefaultModelOnOpen = '';
 let _settingsHermesDefaultModelProviderOnOpen = null;
+let _settingsThemeOnOpen, _settingsSkinOnOpen, _settingsFontSizeOnOpen;
 let _settingsDirty = false;
 let _pendingSettingsTargetPanel = null;
 
-let captured = null;
-const _enqueueSettingsPost = async ({ method, body }) => {
-  captured = JSON.parse(body);
-  return captured;
+let posted;
+const _enqueueSettingsPost = async ({body}) => {
+  posted = JSON.parse(body);
+  return {instance_name: canonicalName, auth_just_enabled: !!password};
 };
-
-// Parens matter: a bare `async function f(){}` declaration evaluates to
-// undefined as the eval completion value.
-const _saveSettingsFn = eval('(' + extractFunc('saveSettings') + ')');
+const saveSettings = eval('(' + loadFunction(panels, 'saveSettings') + ')');
+const badge = $('appTitlebarInstance');
 
 (async () => {
-  await _saveSettingsFn(false);
-  if (!captured) { process.stdout.write(JSON.stringify({ posted: false })); return; }
+  const initial = {...badge};
+  window._instanceName = 'Old label';
+  syncAppTitlebar();
+  const defined = {...badge};
+  await saveSettings(false);
   process.stdout.write(JSON.stringify({
-    posted: true,
-    has_key: Object.prototype.hasOwnProperty.call(captured, 'instance_name'),
-    instance_name: captured.instance_name,
+    postedName: Object.hasOwn(posted, 'instance_name'),
+    postedPassword: Object.hasOwn(posted, '_set_password'),
+    title: document.title,
+    mirror: window._instanceName,
+    initial,
+    defined,
+    updated: {...badge},
   }));
-})();
+})().catch(error => {
+  console.error(error);
+  process.exitCode = 1;
+});
 """
 
 
-@pytest.fixture(scope="module")
-def save_driver(tmp_path_factory):
-    path = tmp_path_factory.mktemp("instance_name_save_driver") / "save_driver.js"
-    path.write_text(_SAVE_DRIVER, encoding="utf-8")
-    return str(path)
-
-
-def _run_save(save_driver, loaded_instance_name):
+@requires_node
+@pytest.mark.parametrize("canonical_name", ["New label", ""])
+@pytest.mark.parametrize("password", ["", "local-test-password"], ids=["preferences", "password"])
+def test_unrelated_save_uses_canonical_name_for_title_and_badge(tmp_path, canonical_name, password):
+    driver = tmp_path / "save.cjs"
+    driver.write_text(_SAVE_DRIVER, encoding="utf-8")
     proc = subprocess.run(
-        [NODE, save_driver, str(PANELS_JS), loaded_instance_name],
+        [NODE, str(driver), str(PANELS_JS), str(UI_JS), str(BOOT_JS),
+         json.dumps({"canonicalName": canonical_name, "password": password})],
         capture_output=True,
         text=True,
-        timeout=60,
-        cwd=str(ROOT),
+        timeout=30,
+        cwd=ROOT,
     )
     assert proc.returncode == 0, proc.stderr
-    return json.loads(proc.stdout)
-
-
-@pytest.mark.parametrize("loaded", ["Production", "US-East", ""])
-def test_save_settings_round_trips_the_instance_name(save_driver, loaded):
-    """Saving settings must not wipe the loaded deployment label.
-
-    The label is operator/env-supplied, so it has no control in the settings
-    modal. saveSettings() therefore has to echo the loaded mirror back on the
-    payload: _applySavedSettingsUi() re-reads `body.instance_name` after every
-    save, so an omitted key reset the loaded name to '' each time.
-    """
-    out = _run_save(save_driver, loaded)
-
-    assert out["posted"] is True
-    assert out["has_key"] is True
-    assert out["instance_name"] == loaded
-
-
-def test_instance_name_survives_a_settings_save_end_to_end(save_driver):
-    """The value on the wire is what the post-save UI read would restore."""
-    out = _run_save(save_driver, "Production")
-
-    # _applySavedSettingsUi does `window._instanceName = body.instance_name || ''`.
-    assert (out["instance_name"] or "") == "Production"
+    out = json.loads(proc.stdout)
+    assert out["postedName"] is False
+    assert out["postedPassword"] == bool(password)
+    assert out["mirror"] == canonical_name
+    assert out["title"] == (f"Hermes • {canonical_name}" if canonical_name else "Hermes")
+    assert out["initial"] == {"textContent": "", "hidden": True}
+    assert out["defined"] == {"textContent": "Old label", "hidden": False}
+    assert out["updated"] == {"textContent": canonical_name, "hidden": not canonical_name}
 
 
 # --- wiring guards: every document.title owner routes through the chokepoint --
@@ -486,37 +535,27 @@ def test_apply_bot_name_routes_through_instance_decorator():
     body = _extract_function(_src(BOOT_JS), "function applyBotName(){")
 
     assert "if(!S.session) document.title=name;" in body
-    assert "_applyInstanceTitle()" in body
+    assert "_applyInstanceTitle(S.session?undefined:document.title)" in body
 
 
 def test_sync_topbar_routes_through_instance_decorator():
     body = _extract_function(_src(UI_JS), "function syncTopbar(){")
 
     assert "document.title=sessionTitle+' \\u2014 '+assistantDisplayName();" in body
-    assert "_applyInstanceTitle()" in body
+    assert "_applyInstanceTitle(document.title)" in body
 
 
 def test_sync_app_titlebar_routes_through_instance_decorator():
     body = _extract_function(_src(PANELS_JS), "function syncAppTitlebar()")
 
     assert "document.title = bot ? mainText + ' \\u2014 ' + bot : mainText;" in body
-    assert "_applyInstanceTitle()" in body
+    assert "_applyInstanceTitle(panel === 'chat' ? undefined : document.title)" in body
 
 
 def test_bootstrap_settings_paths_set_the_instance_mirror():
     boot = _src(BOOT_JS)
-    panels = _src(PANELS_JS)
-
-    # settings-apply + offline fallback in boot.js, settings-save round-trip in
-    # panels.js — all three refresh the mirror beside the existing bot_name write.
     assert boot.count("window._instanceName=") >= 2
-    assert "window._instanceName=body.instance_name||'';" in panels
 
 
 def test_index_html_has_an_instance_name_slot():
     assert 'id="appTitlebarInstance"' in _src(INDEX_HTML)
-
-
-def test_instance_name_is_surfaced_in_the_app_titlebar():
-    """A visible identifier, not just the tab title (#7611 asks for both)."""
-    assert "appTitlebarInstance" in _src(PANELS_JS)

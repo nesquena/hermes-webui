@@ -17,11 +17,10 @@ function assistantDisplayName(){
 // their tabs apart, because every instance rendered the same generic title.
 // Empty by default, so a single-instance deployment is byte-identical to before.
 //
-// Every document.title owner calls _applyInstanceTitle() after writing its own
-// base title; it owns the decoration for all of them. The Tauri desktop wrapper
-// mirrors document.title, so the window title follows for free.
+// Each document.title owner passes its freshly written base to the decorator.
+// Calls without a base refresh the existing decoration.
 let _lastInstanceTitleBase=null;
-let _lastInstanceTitleSuffix='';
+let _lastInstanceTitle=null;
 function instanceDisplayName(){
   let raw=(typeof window!=='undefined'&&window._instanceName!=null)?String(window._instanceName):'';
   // Whitespace-ish controls (\t \n \v \f \r) become spaces so words don't run
@@ -30,31 +29,22 @@ function instanceDisplayName(){
   raw=raw.replace(/[\t\n\v\f\r]+/g,' ');
   raw=raw.replace(/[\u0000-\u0008\u000e-\u001f\u007f]/g,'');
   raw=raw.replace(/\s+/g,' ').trim();
-  return raw.length>80?raw.slice(0,80).trim():raw;
+  return raw.length>80?Array.from(raw).slice(0,80).join('').trim():raw;
 }
 function _instanceTitleSuffix(){
   const name=instanceDisplayName();
   return name?' \u2022 '+name:'';
 }
-function _applyInstanceTitle(){
+function _applyInstanceTitle(baseTitle){
   const suffix=_instanceTitleSuffix();
-  let title=String(document.title||'');
-  // Recover the base this function last decorated only when the title is still
-  // byte-identical to what it wrote, and recover it from the remembered base
-  // rather than by stripping the old suffix off the end. Stripping is
-  // ambiguous: a base title can legitimately already end with the label
-  // (bot_name 'Hermes • Production' with instance 'Production'), and cutting
-  // the suffix there doubled that title on first paint and truncated the
-  // operator's own text whenever the label was renamed or cleared. Keying on
-  // the remembered base keeps repeated calls idempotent without touching text
-  // the decorator did not write.
-  if(_lastInstanceTitleBase!==null&&title===_lastInstanceTitleBase+_lastInstanceTitleSuffix)
-    title=_lastInstanceTitleBase;
-  const base=title;
-  // Never stack the label onto a base that already ends with it.
-  document.title=(suffix&&title.slice(-suffix.length)===suffix)?title:title+suffix;
+  const current=document.title||'';
+  // A fresh title can be identical to our previous output. An explicit base
+  // takes precedence, so a later clear still preserves that owner's text.
+  const base=baseTitle??(current===_lastInstanceTitle?_lastInstanceTitleBase:current);
+  const title=base.endsWith(suffix)?base:base+suffix;
+  if(current!==title) document.title=title;
   _lastInstanceTitleBase=base;
-  _lastInstanceTitleSuffix=suffix;
+  _lastInstanceTitle=document.title;
 }
 const INFLIGHT={};  // keyed by session_id while request in-flight
 const SESSION_QUEUES={};  // keyed by session_id for queued follow-up turns
@@ -15951,7 +15941,7 @@ function _topbarMessageMetaText(){
 function syncTopbar(){
   if(!S.session){
     document.title=assistantDisplayName();
-    if(typeof _applyInstanceTitle==='function') _applyInstanceTitle();  // #7611
+    if(typeof _applyInstanceTitle==='function') _applyInstanceTitle(document.title);
     if(typeof syncWorkspaceDisplays==='function') syncWorkspaceDisplays();
     if(typeof _syncWorkspaceHeadingState==='function') _syncWorkspaceHeadingState();
     if(typeof syncModelChip==='function') syncModelChip();
@@ -15980,7 +15970,7 @@ function syncTopbar(){
   }
   // #7611: decorate AFTER the attention dot so the dot stays leading and the
   // instance label stays last (most scannable at the right edge of a tab).
-  if(typeof _applyInstanceTitle==='function') _applyInstanceTitle();
+  if(typeof _applyInstanceTitle==='function') _applyInstanceTitle(document.title);
   const _topbarMeta=$('topbarMeta');
   if(_topbarMeta){
     let sourceLabel=(S.session&&(S.session.source_label||S.session.source_tag||S.session.raw_source))||'';

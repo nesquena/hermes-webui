@@ -83,6 +83,7 @@ function syncAppTitlebar() {
     mainText = key && typeof t === 'function' ? t(key) : (panel.charAt(0).toUpperCase() + panel.slice(1));
   }
 
+  _syncInstanceNameBadge();
   // Don't touch the element while an inline rename is in progress — replacing
   // the span with an input would fire a MutationObserver that calls
   // syncAppTitlebar again, destroying the input before the user finishes.
@@ -93,11 +94,7 @@ function syncAppTitlebar() {
     const bot = typeof assistantDisplayName === 'function' ? assistantDisplayName() : '';
     document.title = bot ? mainText + ' \u2014 ' + bot : mainText;
   }
-  // #7611: decorate the window title with the configured instance label and
-  // show the label in the titlebar. Safe on the chat panel too — syncTopbar
-  // owns that title and the decorator is idempotent.
-  if (typeof _applyInstanceTitle === 'function') _applyInstanceTitle();
-  _syncInstanceNameBadge();
+  if (typeof _applyInstanceTitle === 'function') _applyInstanceTitle(panel === 'chat' ? undefined : document.title);
   if (subEl) {
     if (subText) {
       subEl.textContent = subText;
@@ -13536,7 +13533,9 @@ function _applySavedSettingsUi(saved, body, opts){
     _applyStructuredCodeViewSettings(body.structured_code_default_view,body.structured_code_auto_tree_lines,false);
   }
   window._botName=body.bot_name||'Hermes';
-  window._instanceName=body.instance_name||'';  // #7611
+  // The preferences form doesn't edit the deployment label. Refresh it from
+  // the canonical response, including an explicit clear in another tab.
+  if(typeof saved.instance_name==='string') window._instanceName=saved.instance_name;
   if(typeof applyBotName==='function') applyBotName();
   else if(typeof _applyBusyComposerPlaceholder==='function') _applyBusyComposerPlaceholder();
   if(typeof setLocale==='function') setLocale(language);
@@ -14283,11 +14282,6 @@ async function saveSettings(andClose){
   body.auto_title_refresh_every=(($('settingsAutoTitleRefresh')||{}).value||'0');
   const botName=(($('settingsBotName')||{}).value||'').trim();
   body.bot_name=botName||'Hermes';
-  // #7611: the instance label is operator/env-supplied (there is no settings
-  // field for it), so echo the loaded mirror back on the payload. Without this
-  // key _applySavedSettingsUi() below read `body.instance_name||''` and wiped
-  // the loaded name to '' after every successful save.
-  body.instance_name=String(window._instanceName||'').trim();
   // Password: only act if the field has content; blank = leave auth unchanged
   if(pw && pw.trim()){
     const currentPwField=$('settingsCurrentPassword');

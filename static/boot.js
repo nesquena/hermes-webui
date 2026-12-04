@@ -3843,7 +3843,7 @@ function applyBotName(){
   // Non-default profiles use their own profile names.
   const name=assistantDisplayName();
   if(!S.session) document.title=name;
-  if(typeof _applyInstanceTitle==='function') _applyInstanceTitle();  // #7611
+  if(typeof _applyInstanceTitle==='function') _applyInstanceTitle(S.session?undefined:document.title);
   const sidebarH1=document.querySelector('.sidebar-header h1');
   if(sidebarH1) sidebarH1.textContent=name;
   const logo=document.querySelector('.sidebar-header .logo');
