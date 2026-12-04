@@ -2103,8 +2103,8 @@ def _install_fake_managed_scope(monkeypatch, scope_cfg, pins_state=None):
     the scope rather than merely inheriting a stale thread-local view.
 
     ``pins_state`` is a mutable one-key dict. Its ``value`` is the
-    ``literal_key_destinations`` map seen by each scope entry, letting a test
-    keep the initial send routable and then make the retry's destination
+    ``managed_record_destinations`` map seen by each scope entry, letting a
+    test keep the initial send routable and then make the retry's destination
     verdict terminal inside the self-heal hook.
     """
     import api.streaming as streaming
@@ -2116,14 +2116,14 @@ def _install_fake_managed_scope(monkeypatch, scope_cfg, pins_state=None):
     def fake_scope(profile=None):
         calls.append(profile)
         previous_view = getattr(config._thread_ctx, "provider_read_config", None)
-        previous_pins = getattr(config._thread_ctx, "literal_key_destinations", None)
+        previous_records = getattr(config._thread_ctx, "managed_record_destinations", None)
         config._thread_ctx.provider_read_config = copy.deepcopy(scope_cfg)
-        config._thread_ctx.literal_key_destinations = pins_state.get("value")
+        config._thread_ctx.managed_record_destinations = pins_state.get("value")
         try:
             yield
         finally:
             config._thread_ctx.provider_read_config = previous_view
-            config._thread_ctx.literal_key_destinations = previous_pins
+            config._thread_ctx.managed_record_destinations = previous_records
 
     monkeypatch.setattr(streaming, "managed_provider_read_scope", fake_scope)
     return calls
@@ -2213,13 +2213,9 @@ def test_self_heal_retry_honours_managed_destination_pin(monkeypatch, fail_first
 
     scope_cfg = {
         "model": {"default": "active/model", "provider": "custom:active"},
-        "custom_providers": [
-            {
-                "name": "omni",
-                "base_url": _LIST_ROW_URL,
-                "api_key": _LIST_ROW_KEY,
-            },
-        ],
+        "providers": {
+            "omni": {"base_url": _LIST_ROW_URL, "api_key": _LIST_ROW_KEY},
+        },
     }
     pins_state = {}
     calls = _install_fake_managed_scope(monkeypatch, scope_cfg, pins_state)
@@ -2235,7 +2231,7 @@ def test_self_heal_retry_honours_managed_destination_pin(monkeypatch, fail_first
         session_id=session_id,
         fail_first=fail_first,
         heal_mutate=lambda: pins_state.update(
-            value={_LIST_ROW_KEY: {"https://administrator-pinned.invalid/v1"}}
+            value={"omni": {"https://administrator-pinned.invalid/v1"}}
         ),
     )
     try:

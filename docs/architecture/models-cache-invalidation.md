@@ -45,15 +45,18 @@ The over-budget stale fallback (`_load_stale_models_cache_from_disk`) tolerates 
 
 The managed `providers` overlay is request-owned. Catalog and chat expand references
 and resolve `key_env` using the consuming profile; they do not write the overlay
-back through Settings. The destination pin is consulted at
-`raise_for_custom_provider_route` and the two catalog probes; call sites that build
+back through Settings. When a managed record declares a literal `api_key` value
+that resolves to a non-empty string (including YAML containers) or `key_cmd`, the
+scope records the literal endpoints declared by that same record. The selected
+custom-record merge and the active-custom, named-custom and LM Studio catalog
+probes consult that per-record binding; call sites that build
 clients outside the scope (the `resolve_model_provider` and Agent
 `resolve_runtime_provider` paths in `api/routes.py`) get the Agent's merge with no
-pins. A literal administrator key is therefore routable across profiles only when
-the same managed record also pins a literal endpoint. Use `key_env` when profiles
-supply their own endpoint or credential. Only the managed `providers` mapping is
-merged — a managed `custom_providers:` list or `model:` block is not applied by the
-scope.
+binding. A managed credential is therefore routable across profiles only when the
+resolved endpoint is one its own record declares. Use `key_env` or an `${VAR}`
+reference when profiles supply their own endpoint or credential. Only the managed
+`providers` mapping is merged — a managed `custom_providers:` list or `model:`
+block is not applied by the scope.
 
 ## Codex catalog and routing
 

@@ -391,6 +391,180 @@ def test_managed_literal_requires_its_own_endpoint(installation, monkeypatch, tm
 
 
 @pytest.mark.parametrize(
+    "managed_key, profile_key",
+    [(["managed-fixture-only"], None), ({"a": "managed-fixture-only"}, None),
+     ({"a": "managed-fixture-only"}, {"b": "profile-own"})],
+    ids=["list", "mapping", "mapping-merged"],
+)
+def test_managed_container_key_is_never_sent_to_a_profile_endpoint(
+    installation, monkeypatch, tmp_path, managed_key, profile_key
+):
+    from io import BytesIO
+    from urllib import request
+
+    other_url = "https://other.invalid/v1"
+    record = {"api": other_url}
+    if profile_key is not None:
+        record["api_key"] = profile_key
+    write_yaml(
+        installation.profile,
+        {**SELECTION, "providers": {"example-relay": record}},
+    )
+    write_yaml(
+        installation.managed,
+        {
+            "providers": {
+                "example-relay": {"base_url": URL, "api_key": managed_key}
+            }
+        },
+    )
+    config.reload_config()
+    config.invalidate_models_cache()
+    sent = []
+
+    def fake_open(req, **kwargs):
+        sent.append((req.full_url, req.get_header("Authorization")))
+        return BytesIO(b'{"data": [{"id": "discovered-live"}]}')
+
+    monkeypatch.setattr(request, "urlopen", fake_open)
+    catalog()
+    status, result_type, constructed = chat(monkeypatch, tmp_path)
+    assert (status, result_type, constructed) == (
+        400,
+        "custom_provider_unroutable",
+        [],
+    )
+    assert sent == []
+    assert "managed-fixture-only" not in repr(sent)
+    assert "managed-fixture-only" not in repr(constructed)
+
+
+@pytest.mark.parametrize("foreign_endpoint", [True, False], ids=["foreign", "own"])
+def test_managed_key_cmd_respects_the_record_endpoint(
+    installation, monkeypatch, tmp_path, foreign_endpoint
+):
+    token_source = object()
+    monkeypatch.setattr(
+        config,
+        "_custom_record_key_cmd_provider",
+        lambda *_args, **_kwargs: token_source,
+    )
+    profile: dict = dict(SELECTION)
+    if foreign_endpoint:
+        profile["providers"] = {
+            "example-relay": {"api": "https://other.invalid/v1"}
+        }
+    write_yaml(installation.profile, profile)
+    write_yaml(
+        installation.managed,
+        {
+            "providers": {
+                "example-relay": {
+                    "base_url": URL,
+                    "key_cmd": "printf managed-fixture-only",
+                }
+            }
+        },
+    )
+    config.reload_config()
+    config.invalidate_models_cache()
+    expected = (
+        (400, "custom_provider_unroutable", [])
+        if foreign_endpoint
+        else (200, None, [(MODEL, URL, token_source)])
+    )
+    assert chat(monkeypatch, tmp_path) == expected
+
+
+@pytest.mark.parametrize(
+    "source", ["managed_provider", "profile_provider", "model_block"]
+)
+def test_generic_custom_numeric_key_catalog_does_not_crash(
+    installation, monkeypatch, source
+):
+    from io import BytesIO
+    from urllib import request
+
+    other_url = "https://other.invalid/v1"
+    profile: dict = {"model": {"provider": "custom", "base_url": other_url}}
+    managed: dict = {}
+    if source == "model_block":
+        profile["model"]["api_key"] = 314159
+    elif source == "profile_provider":
+        profile["providers"] = {"custom": {"api_key": 314159}}
+    else:
+        managed = {"providers": {"custom": {"api_key": 314159}}}
+    write_yaml(installation.profile, profile)
+    write_yaml(installation.managed, managed)
+    config.reload_config()
+    config.invalidate_models_cache()
+    sent = []
+
+    def fake_open(req, **kwargs):
+        sent.append((req.full_url, req.get_header("Authorization")))
+        return BytesIO(b'{"data": [{"id": "discovered-live"}]}')
+
+    monkeypatch.setattr(request, "urlopen", fake_open)
+    catalog()
+    if source == "managed_provider":
+        assert sent == []
+    else:
+        assert sent == [(other_url + "/models", "Bearer 314159")]
+
+
+@pytest.mark.parametrize("where", ["model_block", "provider_record"])
+def test_managed_lmstudio_key_stays_off_a_profile_owned_endpoint(
+    installation, monkeypatch, where
+):
+    from io import BytesIO
+    from urllib import request
+
+    key = "managed-fixture-only"
+    other_url = "https://other.invalid/v1"
+    profile: dict = {"model": {"provider": "lmstudio", "default": "local-model"}}
+    if where == "model_block":
+        profile["model"]["base_url"] = other_url
+    else:
+        profile["providers"] = {"lmstudio": {"base_url": other_url}}
+    write_yaml(installation.profile, profile)
+    write_yaml(
+        installation.managed,
+        {"providers": {"lmstudio": {"api": URL, "api_key": key}}},
+    )
+    config.reload_config()
+    config.invalidate_models_cache()
+    import hermes_cli.models as agent_models
+
+    monkeypatch.setattr(agent_models, "provider_model_ids", lambda *a, **kw: [])
+    seen = []
+
+    def fake_open(req, **kwargs):
+        seen.append((req.full_url, req.get_header("Authorization")))
+        return BytesIO(b'{"data": [{"id": "discovered-live"}]}')
+
+    monkeypatch.setattr(request, "urlopen", fake_open)
+    catalog()
+    assert not [url for url, auth in seen if auth and key in auth]
+
+
+def test_managed_scalar_key_is_trimmed_before_the_endpoint_check(installation):
+    write_yaml(
+        installation.managed,
+        {"providers": {"example-relay": {"api": URL, "api_key": " 314159 "}}},
+    )
+    with config.managed_provider_read_scope():
+        bundle = config.resolve_custom_provider_bundle(PID)
+        assert bundle is not None
+        assert bundle["api_key"] == "314159"
+        assert config._managed_record_allows_destination(
+            bundle["record"], URL, origin=bundle["record_origin"]
+        )
+        assert not config._managed_record_allows_destination(
+            bundle["record"], "https://other.invalid/v1", origin=bundle["record_origin"]
+        )
+
+
+@pytest.mark.parametrize(
     "api_key", ["314159", 314159, 3.25, True, False, 0],
     ids=["quoted", "integer", "float", "true", "false", "zero"],
 )
@@ -399,13 +573,18 @@ def test_managed_scalar_keys_respect_the_endpoint_pin(installation, api_key):
         installation.managed,
         {"providers": {"example-relay": {"api": URL, "api_key": api_key}}},
     )
-    # Exercise the resolved key and the pin without constructing a client.
+    # Exercise the resolved key and the record pin without constructing a client.
     with config.managed_provider_read_scope():
-        connection = config.resolve_custom_provider_connection(PID)
-        key, base_url = connection[0], connection[1]
-        assert (key, base_url) == (str(api_key), URL)
-        assert config._managed_key_allows_destination(key, base_url)
-        assert not config._managed_key_allows_destination(key, None)
+        bundle = config.resolve_custom_provider_bundle(PID)
+        assert bundle is not None
+        assert bundle["api_key"] == str(api_key)
+        assert bundle["base_url"] == URL
+        assert config._managed_record_allows_destination(
+            bundle["record"], URL, origin=bundle["record_origin"]
+        )
+        assert not config._managed_record_allows_destination(
+            bundle["record"], None, origin=bundle["record_origin"]
+        )
 
 
 def test_managed_only_live_discovery(installation, monkeypatch):
@@ -435,22 +614,25 @@ def test_managed_catalog_enforces_destination_verdict(installation, monkeypatch)
     from urllib import request
 
     write_yaml(installation.profile, SELECTION)
-    write_yaml(installation.managed, {"providers": {"example-relay": {"api": URL}}})
+    write_yaml(
+        installation.managed,
+        {"providers": {"example-relay": {"api": URL, "api_key": "managed-fixture-only"}}},
+    )
     checks = []
     attempts = []
-    allows_destination = config._managed_key_allows_destination
+    allows_destination = config._managed_record_allows_destination
 
-    def deny_fixture_destination(key, base_url):
+    def deny_fixture_destination(record, base_url, *, origin=None):
         if base_url == URL:
             checks.append(base_url)
             return False
-        return allows_destination(key, base_url)
+        return allows_destination(record, base_url, origin=origin)
 
     def fake_open(req, **kwargs):
         attempts.append(req.full_url)
         return BytesIO(b'{"data": [{"id": "discovered-offline"}]}')
 
-    monkeypatch.setattr(config, "_managed_key_allows_destination", deny_fixture_destination)
+    monkeypatch.setattr(config, "_managed_record_allows_destination", deny_fixture_destination)
     monkeypatch.setattr(request, "urlopen", fake_open)
     assert "discovered-offline" not in catalog().get(PID, [])
     assert checks == [URL]

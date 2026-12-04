@@ -3387,24 +3387,31 @@ def managed_provider_read_scope(profile=None):
     previous_env = getattr(_thread_ctx, "env", {})
     previous_block = getattr(_thread_ctx, "block_process_env_fallback", False)
     previous_view = getattr(_thread_ctx, "provider_read_config", None)
-    previous_pins = getattr(_thread_ctx, "literal_key_destinations", None)
-    destinations: dict[str, set[str]] = {}
-    for record in managed.values():
+    previous_records = getattr(_thread_ctx, "managed_record_destinations", None)
+    destinations: dict[str, frozenset[str]] = {}
+    for name, record in managed.items():
         if not isinstance(record, dict):
             continue
         raw_key = record.get("api_key")
-        # The resolver uses the string form of scalar values parsed by YAML.
-        key = "" if raw_key is None or isinstance(raw_key, (dict, list)) else str(raw_key).strip()
-        if key and not _has_env_ref(key):
-            # An operator-owned literal must not follow a profile-owned URL.
-            # Keep only destinations declared by the same administrator record.
-            urls = destinations.setdefault(key, set())
-            for field in _RAW_PROVIDER_URL_FIELDS:
-                url = record.get(field)
-                if isinstance(url, str) and url.strip() and not _has_env_ref(url):
-                    urls.add(url.strip().rstrip("/"))
+        key_text = "" if raw_key is None else str(raw_key).strip()
+        # A ${VAR} value belongs to the profile environment, as does key_env.
+        # Literal api_key values (including YAML containers) and key_cmd are
+        # administrator-owned credentials and stay bound to THIS record.
+        managed_credential = bool(key_text and not _has_env_ref(key_text)) or bool(
+            str(record.get("key_cmd") or "").strip()
+        )
+        if not managed_credential:
+            continue
+        urls: set[str] = set()
+        for field in _RAW_PROVIDER_URL_FIELDS:
+            url = record.get(field)
+            if isinstance(url, str) and url.strip() and not _has_env_ref(url):
+                urls.add(url.strip().rstrip("/"))
+        # Keep an empty set too: a managed credential with no literal endpoint
+        # declaration must fail closed rather than follow a profile-owned URL.
+        destinations[str(name)] = frozenset(urls)
     try:
-        _thread_ctx.literal_key_destinations = destinations
+        _thread_ctx.managed_record_destinations = destinations
         _thread_ctx.env = env
         _thread_ctx.block_process_env_fallback = True
         # Expand through the profile loader's own helper: it keeps the same
@@ -3420,19 +3427,33 @@ def managed_provider_read_scope(profile=None):
         _thread_ctx.provider_read_config = view
         yield
     finally:
-        _thread_ctx.literal_key_destinations = previous_pins
+        _thread_ctx.managed_record_destinations = previous_records
         _thread_ctx.provider_read_config = previous_view
         _thread_ctx.env = previous_env
         _thread_ctx.block_process_env_fallback = previous_block
 
 
-def _managed_key_allows_destination(key, base_url):
-    pins = getattr(_thread_ctx, "literal_key_destinations", None)
+def _managed_record_allows_destination(record, base_url, *, origin=None):
+    """Bind an administrator-owned credential to its own provider record.
+
+    ``origin`` is the selected record's key under ``providers:``. The managed
+    scope records endpoints per record, not per resolved key string, so YAML
+    containers, merged mappings and callable ``key_cmd`` credentials all follow
+    the same rule. Records without a managed credential are unconstrained.
+    """
+    pins = getattr(_thread_ctx, "managed_record_destinations", None)
     if pins is None:
         return True
-    if _has_env_ref(key) or _has_env_ref(base_url):
-        return False  # a reference absent from this profile cannot authorize a send
-    return not isinstance(key, str) or key not in pins or str(base_url or "").rstrip("/") in pins[key]
+    if origin is None and isinstance(record, dict):
+        origin = record.get("provider_key")
+    if origin is None:
+        return True
+    destinations = pins.get(str(origin))
+    if destinations is None:
+        return True
+    if _has_env_ref(base_url):
+        return False
+    return str(base_url or "").strip().rstrip("/") in destinations
 
 
 def _provider_read_config(*, refresh=False):
@@ -4300,12 +4321,6 @@ def raise_for_custom_provider_route(bundle: dict) -> dict:
     at the constructor.
     """
     verdict = custom_provider_route_error(bundle)
-    if verdict is None and not _managed_key_allows_destination(bundle.get("api_key"), bundle.get("base_url")):
-        raise CustomProviderRouteError(
-            "The managed credential has no matching administrator-configured endpoint.",
-            reason=CUSTOM_ROUTE_NO_CREDENTIAL, provider=bundle.get("provider"),
-            hint="Pin the provider endpoint alongside its literal key, or use a profile-scoped key_env.",
-        )
     if verdict is None:
         return bundle
     raise CustomProviderRouteError(
@@ -5047,6 +5062,27 @@ def _select_custom_provider_record(
     return None, "", False, CUSTOM_SELECTION_MISSING
 
 
+def _custom_provider_record_origin(record, source, cfg_data):
+    """Return the ``providers:`` key a selected record came from, if any.
+
+    Native selection normalizes a copy of the raw record, so object identity
+    alone is not enough. Compare against the same normalized view the selector
+    used; the selection rules have already rejected genuine collisions.
+    """
+    if source != "providers" or not isinstance(record, dict):
+        return None
+    providers = cfg_data.get("providers") if isinstance(cfg_data, dict) else None
+    if not isinstance(providers, dict):
+        return None
+    for key, candidate in providers.items():
+        if candidate is record:
+            return str(key)
+    for key, candidate in providers.items():
+        if isinstance(candidate, dict) and _normalized_raw_provider_record(candidate, key) == record:
+            return str(key)
+    return None
+
+
 def resolve_custom_provider_connection(
     provider_id: str,
     *,
@@ -5421,9 +5457,11 @@ def resolve_custom_provider_bundle(
             "owned": {},
         }
 
-    record, source, is_exact, status = _select_custom_provider_record(pid, slug, _provider_read_config(refresh=True))
+    cfg_data = _provider_read_config(refresh=True)
+    record, source, is_exact, status = _select_custom_provider_record(pid, slug, cfg_data)
     if record is None:
         return _unowned_custom_provider_bundle(pid, slug, status)
+    record_origin = _custom_provider_record_origin(record, source, cfg_data)
 
     base_url = _custom_record_base_url(record)
     owned: dict = {}
@@ -5465,6 +5503,7 @@ def resolve_custom_provider_bundle(
         "status": status,
         "is_exact": is_exact,
         "record": record,
+        "record_origin": record_origin,
         "base_url": base_url,
         "api_key": api_key,
         # POSITIVE endpoint provenance, resolved from the selected record and
@@ -5940,6 +5979,25 @@ def _custom_provider_runtime_bundle_with_provenance(
             "build an agent that would re-enter provider routing",
             custom["provider_id"],
             bundle[CUSTOM_ROUTE_ERROR_FIELD]["reason"],
+        )
+
+    if not _managed_record_allows_destination(
+        custom.get("record"), bundle.get("base_url"), origin=custom.get("record_origin")
+    ):
+        # The selected record's credential came from the managed file. Its
+        # endpoint must be declared by that same record, regardless of whether
+        # the resolver produced a string, a YAML container's string form, or a
+        # callable key_cmd token source.
+        bundle["api_key"] = None
+        bundle[CUSTOM_ROUTE_ERROR_FIELD] = {
+            "reason": CUSTOM_ROUTE_NO_CREDENTIAL,
+            "provider": custom["provider_id"],
+            "message": "The managed credential has no matching administrator-configured endpoint.",
+            "hint": "Pin the provider endpoint alongside its managed credential, or use a profile-scoped key_env.",
+        }
+        _route_log(
+            "custom provider %s took a managed credential to an endpoint its record does not declare; refusing to route it",
+            custom["provider_id"],
         )
 
     return bundle, custom
@@ -11798,6 +11856,8 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
             provider: str,
             *,
             api_key: object = "",
+            record: object = None,
+            record_origin: object = None,
             trusted_base_urls: tuple[object, ...] = (),
             timeout_seconds: float | None = None,
         ) -> tuple[list[dict], dict | None]:
@@ -11820,7 +11880,9 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                 endpoint_url = _models_endpoint_for_base_url(base)
                 headers = {}
                 key = str(api_key or "").strip()
-                if not _managed_key_allows_destination(key, base):
+                if not _managed_record_allows_destination(
+                    record, base, origin=record_origin
+                ):
                     return [], _custom_endpoint_error(provider)
                 if key:
                     headers["Authorization"] = f"Bearer {key}"
@@ -12004,16 +12066,22 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                     pass
 
             api_key = ""
+            active_record = None
+            active_record_origin = None
             if isinstance(model_cfg, dict):
-                api_key = (model_cfg.get("api_key") or "").strip()
+                api_key = str(model_cfg.get("api_key") or "").strip()
+                if api_key:
+                    active_record = model_cfg
             if not api_key:
                 providers_cfg = cfg.get("providers", {})
                 if isinstance(providers_cfg, dict):
                     for provider_key in filter(None, [active_provider, "custom"]):
                         provider_cfg = providers_cfg.get(provider_key, {})
                         if isinstance(provider_cfg, dict):
-                            api_key = (provider_cfg.get("api_key") or "").strip()
+                            api_key = str(provider_cfg.get("api_key") or "").strip()
                             if api_key:
+                                active_record = provider_cfg
+                                active_record_origin = provider_key
                                 break
             if not api_key:
                 api_key_vars = (
@@ -12041,6 +12109,8 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                 base_url,
                 provider,
                 api_key=api_key,
+                record=active_record,
+                record_origin=active_record_origin,
                 trusted_base_urls=tuple(_trusted_custom_bases),
                 timeout_seconds=custom_probe_schedule.next_timeout(),
             )
@@ -12123,6 +12193,8 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                             _cp_base_url,
                             _slug,
                             api_key=_cp_api_key,
+                            record=_cp,
+                            record_origin=_cp.get("provider_key"),
                             trusted_base_urls=(_cp_base_url,),
                             timeout_seconds=custom_probe_schedule.next_timeout(),
                         )
@@ -12584,7 +12656,9 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                         lm_cfg = _get_provider_cfg("lmstudio")
                         lm_base_url = _get_provider_base_url("lmstudio") or ""
                         lm_api_key = str(lm_cfg.get("api_key") or "").strip()
-                        if lm_base_url and _managed_key_allows_destination(lm_api_key, lm_base_url):
+                        if lm_base_url and _managed_record_allows_destination(
+                            lm_cfg, lm_base_url, origin="lmstudio"
+                        ):
                             headers = {"User-Agent": "OpenAI/Python 1.0"}
                             if lm_api_key:
                                 headers["Authorization"] = f"Bearer {lm_api_key}"
