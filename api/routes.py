@@ -10822,6 +10822,14 @@ def _resolve_compatible_session_model_state(
 
             if _named_custom_provider_slug_for_provider(requested_provider, profile_config):
                 return model, requested_provider, False
+        if (
+            requested_provider == "custom"
+            and _split_provider_qualified_model(
+                model, session_provider=requested_provider, config_obj=profile_config
+            )[1]
+            == "custom"
+        ):
+            return model, requested_provider, False
         try:
             from api.config import cfg as _active_cfg
 

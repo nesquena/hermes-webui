@@ -887,14 +887,24 @@ def _load_yaml_config_file_raw(config_path: Path, *, _copy: bool = True) -> dict
     return _detached_copy(raw) if _copy else raw
 
 
-def _load_yaml_config_file(config_path: Path) -> dict:
-    # _copy=False: _expand_env_vars returns a fresh structure and never mutates
-    # its input, so the env-expanded result is already cache-safe — no need to
-    # deep-copy the raw dict first (keeps the /api/reasoning hot path cheap).
+def _load_yaml_config_file(
+    config_path: Path,
+    *,
+    profile_home: "Path | str | None" = None,
+) -> dict:
+    # _copy=False: _expand_env_vars / expand_profile_config return a fresh
+    # structure and never mutate their input, so the env-expanded result is
+    # already cache-safe — no need to deep-copy the raw dict first (keeps the
+    # /api/reasoning hot path cheap).
     raw = _load_yaml_config_file_raw(config_path, _copy=False)
     if not raw:
         return {}
-    expanded = _expand_env_vars(raw)
+    if profile_home is not None:
+        from api.profiles import expand_profile_config
+
+        expanded = expand_profile_config(profile_home, raw)
+    else:
+        expanded = _expand_env_vars(raw)
     return expanded if isinstance(expanded, dict) else {}
 
 
@@ -1048,8 +1058,17 @@ def get_config_for_profile_home(
             and _is_ambient_config_named_owner(profile_home)
         ):
             from api.profiles import load_profile_config
+            from api.workspace import _safe_resolve as _cfg_safe_resolve
 
-            profile_cfg = load_profile_config(profile_home)
+            selected_path = _get_config_path()
+            own_config_path = Path(profile_home).expanduser() / "config.yaml"
+            if (
+                _cfg_safe_resolve(selected_path.parent) / selected_path.name
+                == _cfg_safe_resolve(own_config_path.parent) / own_config_path.name
+            ):
+                profile_cfg = load_profile_config(profile_home)
+            else:
+                profile_cfg = _load_yaml_config_file(selected_path, profile_home=profile_home)
             _apply_config_defaults(profile_cfg)
             return profile_cfg
         return get_config()
