@@ -66,7 +66,18 @@ function jsonResponse(status, payload){
   };
 }
 async function fetch(url, opts){
+  if(String(url).includes('/api/session?')){
+    if(MODE === 'reload-failure') throw new TypeError('network connection lost');
+    return jsonResponse(200, {session: {
+      ...SESSIONS.A,
+      active_stream_id: serverSession.activeStreamId,
+      message_count: serverSession.messageCount,
+      messages: serverSession.messages.map(row => ({...row})),
+    }});
+  }
   if(!String(url).includes('/api/chat/start')) throw new Error('unexpected fetch ' + url);
+  const step = plan.shift() || {};
+  if(step.switchTo) openChat(step.switchTo);
   const body = JSON.parse(opts.body);
   fetchCalls.push({session_id: body.session_id, message: body.message});
   if(fetchCalls.length === 1){
@@ -88,6 +99,8 @@ async function fetch(url, opts){
   admissions.push({session_id: body.session_id, message: body.message});
   return jsonResponse(200, {stream_id: 'stream-' + fetchCalls.length});
 }
+
+function setComposerStatus(msg){ rec('setComposerStatus', String(msg)); }
 
 async function loadSession(sid, opts){
   rec('loadSession', sid, !!(opts && opts.force));
@@ -158,7 +171,7 @@ def test_lost_response_without_server_admission_restores_error_and_draft():
     assert len(result["fetchCalls"]) == 1
     assert _queue_texts(result) == []
     assert result["composer"] == "hello"
-    assert [call["args"] for call in result["calls"] if call["name"] == "loadSession"] == [["A", True]]
+    assert [call["args"] for call in result["calls"] if call["name"] == "loadSession"] == []
     assert any(row.get("role") == "assistant" and "Error:" in row.get("content", "") for row in result["messages"])
 
 
@@ -176,6 +189,34 @@ def test_unadmitted_normalized_text_collision_does_not_count_older_exchange():
     assert result["admissions"] == []
     assert result["composer"] == "go   on"
     assert any(row.get("role") == "assistant" and "Error:" in row.get("content", "") for row in result["messages"])
+
+
+def test_reload_failure_keeps_uncertain_send_out_of_the_composer():
+    result = _run_browser_send("reload-failure", {"type": "hello"}, {"send": True})
+
+    assert len(result["admissions"]) == 1
+    assert result["composer"] == ""
+    assert [call["args"] for call in result["calls"] if call["name"] == "loadSession"] == []
+    assert any(call["args"] == ["Checking whether your message went through…"] for call in result["calls"] if call["name"] == "setComposerStatus")
+    assert not any(row.get("role") == "assistant" and "Error:" in row.get("content", "") for row in result["messages"])
+
+
+def test_accepted_offscreen_send_does_not_navigate_back_to_issuing_chat():
+    result = _run_browser_send("active", {"type": "hello"}, {"send": True, "switchTo": "B"})
+
+    assert len(result["admissions"]) == 1
+    assert result["session"] == "B"
+    assert [call["args"] for call in result["calls"] if call["name"] == "loadSession"] == []
+    assert result["drafts"].get("A", {}).get("text") != "hello"
+
+
+def test_unadmitted_offscreen_send_restores_issuing_chat_draft_without_navigating():
+    result = _run_browser_send("missing", {"type": "hello"}, {"send": True, "switchTo": "B"})
+
+    assert result["admissions"] == []
+    assert result["session"] == "B"
+    assert result["drafts"].get("A", {}).get("text") == "hello"
+    assert [call["args"] for call in result["calls"] if call["name"] == "loadSession"] == []
 
 
 def test_deliberate_admitted_repeat_remains_a_distinct_user_intent():

@@ -2288,40 +2288,47 @@ async function send(){
     const errMsg=String((e&&e.message)||'');
     const startResponseLost=e instanceof TypeError&&(e.status===undefined||e.status===null);
     if(startResponseLost){
-      // A TypeError leaves admission uncertain; only server state can settle it.
-      // Force the reload because a plain same-session loadSession() is a no-op.
-      delete INFLIGHT[activeSid];
-      if(typeof clearInflightState==='function') clearInflightState(activeSid);
-      if(typeof clearOptimisticSessionStreaming==='function') clearOptimisticSessionStreaming(activeSid);
-      setComposerStatus('Checking whether your message went through…');
+      // A TypeError leaves admission uncertain; only a successful server read
+      // can settle it. Read by id without navigating away from the visible chat.
+      if(_isSessionCurrentPane(activeSid)) setComposerStatus('Checking whether your message went through…');
+      let recoverySession=null;
       try{
-        await loadSession(activeSid,{force:true});
+        const recoveryData=await api(`/api/session?session_id=${encodeURIComponent(activeSid)}&messages=1&resolve_model=0&msg_limit=all`,{timeoutMs:120000});
+        if(recoveryData&&recoveryData.session) recoverySession=recoveryData.session;
       }catch(_){ }
-      if(S.session&&S.session.session_id===activeSid){
-        const activeStream=S.session.active_stream_id||S.activeStreamId||null;
-        const sentText=String(msgText||'').split(/\s+/).join(' ').trim();
-        let lastUser=null;
-        for(let i=(S.messages||[]).length-1;i>=0;i--){
-          const row=S.messages[i];
-          if(row&&row.role==='user'&&!row._pending){lastUser=row;break;}
-        }
-        const lastUserText=lastUser?String(lastUser.content||'').split(/\s+/).join(' ').trim():'';
-        const reloadedMessageCount=Number.isFinite(Number(S.session.message_count))?Number(S.session.message_count):null;
-        const freshActiveStream=!!activeStream&&activeStream!==_preSendActiveStreamId;
-        const lastUserKey=lastUser?JSON.stringify([lastUser.id||lastUser.message_id||'',lastUser.timestamp||lastUser._ts||'',String(lastUser.content||'')]):'';
-        const lastUserIdentity=lastUser?String(lastUser.id||lastUser.message_id||lastUser.timestamp||lastUser._ts||''):'';
-        const freshRowIdentity=!!lastUserIdentity&&lastUserIdentity!==_preSendLastUserIdentity;
-        const countAdvanced=_preSendMessageCount!==null&&reloadedMessageCount!==null&&reloadedMessageCount>_preSendMessageCount;
-        const identityComparable=!!_preSendLastUserIdentity&&!!lastUserIdentity;
-        const freshMatchingUser=(identityComparable?freshRowIdentity:(freshRowIdentity||countAdvanced))
-          &&sentText&&lastUserText===sentText&&lastUserKey!==_preSendLastUserKey;
-        if(freshActiveStream||freshMatchingUser){
+      if(!recoverySession) return;
+      const activeStream=(recoverySession&&recoverySession.active_stream_id)||null;
+      const sentText=String(msgText||'').split(/\s+/).join(' ').trim();
+      const recoveryMessages=recoverySession&&Array.isArray(recoverySession.messages)?recoverySession.messages:[];
+      let lastUser=null;
+      for(let i=recoveryMessages.length-1;i>=0;i--){
+        const row=recoveryMessages[i];
+        if(row&&row.role==='user'&&!row._pending){lastUser=row;break;}
+      }
+      const lastUserText=lastUser?String(lastUser.content||'').split(/\s+/).join(' ').trim():'';
+      const reloadedMessageCount=recoverySession&&Number.isFinite(Number(recoverySession.message_count))?Number(recoverySession.message_count):null;
+      const freshActiveStream=!!activeStream&&activeStream!==_preSendActiveStreamId;
+      const lastUserKey=lastUser?JSON.stringify([lastUser.id||lastUser.message_id||'',lastUser.timestamp||lastUser._ts||'',String(lastUser.content||'')]):'';
+      const lastUserIdentity=lastUser?String(lastUser.id||lastUser.message_id||lastUser.timestamp||lastUser._ts||''):'';
+      const freshRowIdentity=!!lastUserIdentity&&lastUserIdentity!==_preSendLastUserIdentity;
+      const countAdvanced=_preSendMessageCount!==null&&reloadedMessageCount!==null&&reloadedMessageCount>_preSendMessageCount;
+      const identityComparable=!!_preSendLastUserIdentity&&!!lastUserIdentity;
+      const freshMatchingUser=(identityComparable?freshRowIdentity:(freshRowIdentity||countAdvanced))
+        &&sentText&&lastUserText===sentText&&lastUserKey!==_preSendLastUserKey;
+      if(freshActiveStream||freshMatchingUser){
+        delete INFLIGHT[activeSid];
+        if(typeof clearInflightState==='function') clearInflightState(activeSid);
+        if(typeof clearOptimisticSessionStreaming==='function') clearOptimisticSessionStreaming(activeSid);
+        if(_isSessionCurrentPane(activeSid)){
+          try{
+            await loadSession(activeSid,{force:true});
+          }catch(_){ }
           const inp=$('msg');
           if(inp&&(!inp.value||inp.value===_submittedDraftTextForClear)) inp.value='';
           if(typeof _clearRestoredGoalContinuationDraft==='function') _clearRestoredGoalContinuationDraft();
           setComposerStatus('');
-          return;
         }
+        return;
       }
     }
     // #9237: the user switched chats while /api/chat/start was in flight. The
