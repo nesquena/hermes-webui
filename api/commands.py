@@ -291,7 +291,11 @@ def _run_reload_mcp_command() -> str:
             )
 
             shutdown_mcp_servers = agent_attr(
-                "tools.mcp_tool", "shutdown_mcp_servers", "tools.mcp_tool_lifecycle"
+                "tools.mcp_tool",
+                "shutdown_mcp_servers",
+                # Agent v0.23.6 folded tools/mcp_tool_lifecycle.py into
+                # tools/mcp/lifecycle.py with no compat name for the old module.
+                ("tools.mcp_tool_lifecycle", "tools.mcp.lifecycle"),
             )
             discover_mcp_tools = agent_attr(
                 "tools.mcp_tool", "discover_mcp_tools", "tools.mcp_tool_discovery"
