@@ -49,12 +49,18 @@ def test_delivery_options_structure():
 
 
 def test_delivery_options_includes_common_platforms():
-    """Well-known platforms from _KNOWN_DELIVERY_PLATFORMS appear."""
+    """Platforms that ship with every supported Agent appear.
+
+    Messaging platforms reach the picker through the Agent's platform registry, so the list follows
+    what is installed: Feishu/Lark, QQ Bot and Weixin left Agent core for separate plugins on
+    2026-11-28 and only appear when their plugin is installed. Keep this floor to platforms that are
+    core in every supported Agent; the endpoint-vs-Agent contract itself is pinned by
+    test_delivery_options_survives_the_authority_module_move.
+    """
     result, status = get("/api/crons/delivery-options")
     assert status == 200
     values = [p["value"] for p in result["platforms"]]
-    # These are from the hardcoded _KNOWN_DELIVERY_PLATFORMS in hermes-agent
-    for expected in ("local", "telegram", "discord", "slack", "feishu"):
+    for expected in ("local", "telegram", "discord", "slack"):
         assert expected in values, f"Expected platform '{expected}' not found in: {values}"
 
 
