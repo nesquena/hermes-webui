@@ -109,14 +109,91 @@ def _launcher_dotenv_values(env_path) -> dict[str, str]:
     return values
 
 
+def _strip_literal_inline_comment(value: str) -> str:
+    """Drop a ``# ...`` comment after a value: a quoted value ends at its closing quote (backslash-aware
+    inside double quotes), an unquoted one at its first whitespace-then-``#``."""
+    value = value.strip()
+    if not value:
+        return value
+    quote = value[0]
+    if quote in ("'", '"'):
+        i = 1
+        while i < len(value):
+            ch = value[i]
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                return value[:i + 1] if value[i + 1:].lstrip().startswith("#") else value
+            i += 1
+        return value  # unterminated quote: left as written
+    return re.split(r"\s+#", value, maxsplit=1)[0].strip()
+
+
+def _parse_literal_env_value(raw_value: str) -> str:
+    """A bare, ``'single'`` or ``"double"`` value; inside double quotes only ``\\"`` and ``\\\\`` are
+    unescaped, so ``\\t`` and ``\\n`` stay two characters, as a shell keeps them."""
+    value = raw_value.strip()
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        quoted = value[1:-1]
+        parsed: list[str] = []
+        i = 0
+        while i < len(quoted):
+            escaped = quoted[i] == "\\" and quoted[i + 1:i + 2] in ('"', "\\")
+            parsed.append(quoted[i + 1] if escaped else quoted[i])
+            i += 2 if escaped else 1
+        return "".join(parsed)
+    if len(value) >= 2 and value[0] == value[-1] == "'":
+        return value[1:-1]
+    return value
+
+
+def _shell_sourced_dotenv_values(env_path) -> dict[str, str]:
+    """A .env file's values with double-quoted escapes kept literal, the way a shell's ``set -a; . file``
+    exports the lines Hermes writes; {} when the file can't be read.
+
+    Up to v0.23.5 the Agent's ``load_env_file`` read files exactly this way, and WebUI's launch-env provenance
+    (``operator_env()``, the root launch env) was built and tested against it. Since v0.23.6 that reader decodes
+    ``\\t``/``\\n`` inside double quotes like python-dotenv, which a shell does not, so a shell-sourced value
+    stopped matching. This is a frozen copy of the earlier tokenizer, so the check no longer depends on the
+    installed Agent: ``export`` prefix, full-line and inline ``#`` comments, ``'single'`` literal,
+    ``"double"`` with only ``\\"`` and ``\\\\`` unescaped. It is deliberately not a shell parser:
+    multi-line quotes, ``;`` lists, expansions and commands read as they always did. Bytes decode the way
+    ``os.environ`` does (``os.fsdecode``), so a value with an invalid UTF-8 byte still matches its export."""
+    try:
+        raw = Path(env_path).expanduser().read_bytes()
+    except Exception:
+        return {}
+    raw = raw[3:] if raw.startswith(b"\xef\xbb\xbf") else raw
+    try:
+        text = os.fsdecode(raw)
+    except Exception:
+        text = raw.decode("latin-1")
+    values: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        if sep and key:
+            values[key] = _parse_literal_env_value(_strip_literal_inline_comment(value))
+    return values
+
+
 # The launch home's .env as it was at startup. Shell launchers (ctl.sh) source $HERMES_HOME/.env before Python
 # starts, so for a NAMED profile home those values sit in os.environ looking like launcher exports; this snapshot
 # is the provenance record that tells them apart (#8432).
 _INITIAL_HERMES_HOME_DOTENV = _read_dotenv_values(Path(_INITIAL_HERMES_HOME) / '.env') if _INITIAL_HERMES_HOME else {}
-# The same file as ctl.sh exported it (escapes decoded, inline comment dropped); the Agent's reading is recorded
+# The same file as ctl.sh exported it (escapes decoded, inline comment dropped), and as a shell exported it after
+# `set -a; . file` (inline comment dropped, double-quoted \t \n \r kept literal); the Agent's reading is recorded
 # at startup by _named_launch_home_readings().
 _INITIAL_HERMES_HOME_LAUNCHER_DOTENV = (
     _launcher_dotenv_values(Path(_INITIAL_HERMES_HOME) / '.env') if _INITIAL_HERMES_HOME else {})
+_INITIAL_HERMES_HOME_SHELL_DOTENV = (
+    _shell_sourced_dotenv_values(Path(_INITIAL_HERMES_HOME) / '.env') if _INITIAL_HERMES_HOME else {})
 _NAMED_LAUNCH_HOME_AGENT_READINGS: dict[str, dict[str, str]] = {}
 _INITIAL_ISOLATED_PROFILE_OPT_IN = os.getenv('HERMES_WEBUI_ISOLATED_PROFILE', '').strip().lower()
 _ISOLATED_SYMLINK_WARNING_EMITTED = False
@@ -1071,6 +1148,300 @@ def get_hermes_home_for_profile(name: str) -> Path:
     return _resolve_profile_home_for_name(name)
 
 
+# Mirrors of the modern marker/tombstone rule, applied ONLY when no Agent is
+# importable at all (a WebUI-only deployment): there is no installed producer
+# to match, so an identity-marked and non-tombstoned named home is admitted and
+# everything else is denied as the fail-closed proxy. An installed core that
+# merely predates the helpers is NOT governed by this mirror — those cores
+# decide named-profile existence by directory existence, and
+# _named_profile_is_live_without_helper applies that rule instead.
+_PROFILE_IDENTITY_MARKERS = ('config.yaml', '.env', 'SOUL.md', 'profile.yaml', 'auth.json', 'state.db')
+_DELETED_PROFILES_DIRNAME = '.deleted'
+
+
+def _named_profile_home_shape(path) -> Path | None:
+    """Return the ``<root>/profiles/<id>`` component of *path*, using path shape only.
+
+    Import-independent fallback used when the installed Agent's classifier
+    (``hermes_constants.named_profile_home``) is unavailable, and as the
+    fail-closed proxy when that classifier raises. It preserves the same
+    ``.hermes`` stop boundary the classifier uses: a default home that merely
+    lives under a coincidental ``profiles/`` ancestor (for example
+    ``<root>/profiles/operator/.hermes``) is NOT called a named home, and only
+    the deepest matching component is authoritative.
+
+    It is deliberately looser than ``hermes_constants.named_profile_home`` in
+    provenance (it cannot prove the ``profiles`` parent is a real Hermes
+    root), so on Agent-absent deployments a custom home such as
+    ``<root>/profiles/project/custom-root`` may still be over-restrictively
+    treated as named and denied — the safe direction for a ghost shell.
+    """
+    try:
+        current = Path(path).expanduser()
+    except Exception:
+        return None
+    for candidate in (current, *current.parents):
+        # Default-home boundary: a `.hermes` component ends the walk, exactly
+        # like the installed classifier, so an unrelated `profiles/` ancestor
+        # above it is never treated as a profiles root.
+        if candidate.name == ".hermes":
+            return None
+        if candidate.parent.name == "profiles" and not candidate.name.startswith("."):
+            if _PROFILE_ID_RE.fullmatch(candidate.name):
+                return candidate
+    return None
+
+
+def _named_home_under_resolved_profiles_root(path: Path) -> Path | None:
+    """Return the logical ``<root>/profiles/<id>`` home for a path under the RESOLVED profiles root.
+
+    ``get_hermes_home_for_profile()`` resolves the final path, so when
+    ``profiles`` itself is a symlink the home arrives as ``<resolved>/<id>`` —
+    the ``profiles`` component is gone and neither the shape grammar nor the
+    installed classifier can see it. The resolved root still identifies the
+    home, and the LOGICAL path keeps the identity the liveness checks need (the
+    ``.deleted`` tombstone lives beside ``profiles/<id>``, reachable through
+    the symlink). Only the first component under the root is a profile id;
+    deeper components are inside the home, not a second home.
+    """
+    try:
+        resolved_root = _profiles_root()
+        resolved = Path(path).resolve(strict=False)
+        if resolved == resolved_root or resolved_root not in resolved.parents:
+            return None
+        name = resolved.relative_to(resolved_root).parts[0]
+        if not _PROFILE_ID_RE.fullmatch(name):
+            return None
+    except Exception:
+        return None
+    return _DEFAULT_HERMES_HOME / "profiles" / name
+
+
+def _is_configured_default_home(path) -> bool:
+    """Whether *path* is this process's configured default (root) Hermes home.
+
+    ``_DEFAULT_HERMES_HOME`` is resolved at import from ``HERMES_BASE_HOME`` /
+    ``HERMES_HOME`` by the same rule the Agent's ``get_default_hermes_root()``
+    applies, so the two agree on every layout either side accepts — including a
+    custom root that lives *under* a ``profiles/`` ancestor.
+    """
+    try:
+        default_home = Path(_DEFAULT_HERMES_HOME).expanduser()
+        candidate = Path(path).expanduser()
+        if candidate == default_home:
+            return True
+        return candidate.resolve(strict=False) == default_home.resolve(strict=False)
+    except Exception:
+        return False
+
+
+def _logical_named_profile_home(owner_profile, path) -> Path | None:
+    """Return the logical ``<root>/profiles/<owner_profile>`` home for *path*.
+
+    A profile directory may itself be a symlink (``profiles/worker`` ->
+    ``profiles/storage/worker-home``). Both the Agent and WebUI list it, but
+    ``get_hermes_home_for_profile()`` returns the RESOLVED path, whose own
+    ``profiles`` ancestor is a different — often marker-less — profile. Checking
+    the resolved path therefore validates the wrong home's identity/tombstone
+    and the live profile's jobs vanish from Tasks.
+
+    The route passes the LOGICAL name, so the guard can check that home's
+    identity and tombstone while the resolved path stays authoritative for
+    containment and cron I/O. Returns ``None`` when *owner_profile* does not
+    name a distinct named profile (root alias, invalid id) or when *path* is not
+    that home's resolved form, so the caller falls back to path-only
+    classification instead of trusting a mismatched name.
+    """
+    name = str(owner_profile or '').strip()
+    if not name or not _PROFILE_ID_RE.fullmatch(name):
+        return None
+    try:
+        if _is_root_profile(name):
+            return None
+        logical = _DEFAULT_HERMES_HOME / 'profiles' / name
+        if logical.resolve(strict=False) != Path(path).expanduser().resolve(strict=False):
+            return None
+    except Exception:
+        return None
+    return logical
+
+
+def _named_profile_home_for_reads(path, owner_profile: str | None = None) -> Path | None:
+    """Classify *path* as a named profile home; the caller checks its liveness.
+
+    Returns the canonical ``<root>/profiles/<id>`` home, or ``None`` for a
+    provably non-named (default/custom) home.
+
+    Classification order:
+
+    1. The configured default home is admitted outright, before any ancestor
+       classifier runs. A legal custom ``HERMES_HOME`` such as
+       ``<root>/.hermes/profiles/storage/custom-root`` is the default root for
+       both the Agent and WebUI, yet every ancestor classifier maps it to the
+       marker-less ``storage`` profile — which silently dropped the default
+       profile's own jobs. Isolated-profile handling is untouched: the pinned
+       startup home is a named home, not this root.
+    2. The LOGICAL *owner_profile* the route resolved the home from wins over
+       path shape: a symlinked profile dir resolves into another profile's
+       home, and only the logical home's identity/tombstone describes the row
+       (see :func:`_logical_named_profile_home`).
+    3. A path under the RESOLVED profiles root is owned by that root's logical
+       ``<root>/profiles/<id>`` home, and that confirmed mapping comes next.
+       When ``profiles`` is a symlink whose target itself sits under another
+       ``profiles`` root, the resolved path the readers pass carries a second
+       ``profiles`` ancestor — every ancestor classifier then answers with that
+       (possibly live) ancestor instead of the requested child, so the guard
+       would validate the wrong home. The logical child keeps the
+       identity/tombstone checks meaningful through the symlink.
+    4. Outside that root the installed Agent's ``named_profile_home`` is
+       authoritative: it stops at a ``.hermes`` component and proves the
+       ``profiles`` parent is a real Hermes root, so a legitimate
+       default/custom home that merely sits under a coincidental ``profiles/``
+       ancestor is not a named home.
+    5. When the classifier is unavailable (Agent-absent deployment) or raises,
+       the import-independent shape grammar decides, with the same ``.hermes``
+       stop boundary — a path that still *looks* named is denied rather than
+       admitted while classification cannot be confirmed.
+    """
+    try:
+        current = Path(path).expanduser()
+    except Exception:
+        return None
+
+    # The configured default home is never a named profile, whatever ancestors
+    # it happens to live under.
+    if _is_configured_default_home(current):
+        return None
+
+    # The logical owner_profile names the row; the resolved path only proves it.
+    logical_home = _logical_named_profile_home(owner_profile, current)
+    if logical_home is not None:
+        return logical_home
+
+    # Confirmed configured-root ownership outranks every ancestor classifier:
+    # the resolved root maps the path back to its logical home, which is the
+    # home whose identity/tombstone must be checked.
+    resolved_home = _named_home_under_resolved_profiles_root(current)
+    if resolved_home is not None:
+        return resolved_home
+
+    try:
+        from hermes_constants import named_profile_home
+    except Exception:
+        named_profile_home = None
+    if named_profile_home is None:
+        return _named_profile_home_shape(current)
+    try:
+        return named_profile_home(current)
+    except Exception:
+        # Classifier failed: fall back to the shape grammar (fail closed).
+        return _named_profile_home_shape(current)
+
+
+def _named_profile_is_live_without_helper(home) -> bool:
+    """Apply the installed core's own liveness rule when ``named_profile_is_live`` is absent.
+
+    Agent cores that predate the helper still import ``hermes_constants`` and
+    still serve ``cron.jobs``, so a missing helper must not read as "not live":
+    denying there fired the deny branch for every live named profile on every
+    ``/api/crons`` call and blanked Tasks on those deployments.
+
+    The rule applied is the one the *installed producer itself* uses, decided by
+    the marker helpers it exports:
+
+    * both ``named_profile_has_identity`` and ``named_profile_is_deleted`` —
+      that core's own identity/tombstone rule (its marker set stays
+      authoritative);
+    * only one of them — check the half that core checks, and nothing more;
+    * neither one, but ``hermes_constants`` imports — a pre-marker core
+      (the ``e5b4cf7bea`` shape): its ``profile_exists`` is plain directory
+      existence and it has no tombstone concept, so a live directory must
+      stay readable rather than be judged by a rule that core never applied;
+    * ``hermes_constants`` itself is unimportable (no Agent at all) — mirror
+      the modern rule as a fail-closed proxy: an identity marker must be
+      present and no tombstone may exist, or deny.
+
+    A raising check still denies, exactly like the helper path.
+    """
+    try:
+        home = Path(home)
+        if not home.is_dir():
+            return False
+        try:
+            import hermes_constants as installed
+        except Exception:
+            installed = None
+        if installed is not None:
+            named_profile_has_identity = getattr(installed, 'named_profile_has_identity', None)
+            named_profile_is_deleted = getattr(installed, 'named_profile_is_deleted', None)
+            if named_profile_has_identity is None and named_profile_is_deleted is None:
+                # Pre-marker core: directory existence is its own profile rule.
+                return True
+            if named_profile_has_identity is not None and not bool(named_profile_has_identity(home)):
+                return False
+            if named_profile_is_deleted is not None and bool(named_profile_is_deleted(home)):
+                return False
+            return True
+        if not any(
+            (home / marker).is_file() or (home / marker).is_symlink()
+            for marker in _PROFILE_IDENTITY_MARKERS
+        ):
+            return False
+        return not (home.parent / _DELETED_PROFILES_DIRNAME / home.name).exists()
+    except Exception:
+        return False
+
+
+def is_live_profile_home_for_reads(home, owner_profile: str | None = None) -> bool:
+    """Whether a cross-profile reader may touch *home*.
+
+    A named profile home must still be live — identity marker present and no
+    delete tombstone — or reading it would call ``ensure_dirs()`` and create
+    ``cron/`` + ``cron/output/`` inside a ghost shell. The default/custom homes
+    are not under ``profiles/`` and stay readable.
+
+    Classification first admits the configured default home, then honours the
+    logical *owner_profile* the route resolved *home* from (a symlinked profile
+    dir resolves into another profile's home, so only the logical home's
+    identity/tombstone describes the row), then the configured RESOLVED
+    profiles root (the logical home owned by that root, see
+    :func:`_named_profile_home_for_reads`), and finally falls back to the
+    installed Agent's ``named_profile_home(actual_home)`` classifier, which
+    preserves the ``.hermes`` boundary and profiles-root provenance; named homes
+    are then liveness-checked on their canonical home. The import-independent
+    fallback keeps Agent-absent deployments working: provably non-named homes
+    are admitted, uncertain named homes are denied.
+
+    Fails CLOSED for named homes: when the liveness check raises, a named home
+    is treated as NOT readable. AGENTS.md requires identity checks to deny
+    access when safety cannot be confirmed — returning ``True`` there let a
+    stale profile name reach ``list_jobs()`` on any helper failure, which is
+    exactly the ghost-shell write this predicate exists to prevent. A helper
+    that is merely MISSING (older Agent cores) is not a failure: those cores
+    serve cron jobs with their own liveness rule, which is applied instead.
+    """
+    named = _named_profile_home_for_reads(home, owner_profile=owner_profile)
+    if named is None:
+        # Provably not under a profiles/ root: the default/custom home is readable.
+        return True
+    try:
+        from hermes_constants import named_profile_is_live
+    except Exception:
+        # Older Agent cores never shipped the helper but still load and serve
+        # cron jobs, so their own liveness rule decides — denying here would
+        # blank Tasks for every named profile on those deployments.
+        return _named_profile_is_live_without_helper(named)
+    try:
+        return bool(named_profile_is_live(named))
+    except Exception as exc:
+        logger.warning(
+            "profile liveness check failed for %s (%s) — denying cross-profile read",
+            named,
+            exc,
+        )
+        return False
+
+
 _TERMINAL_ENV_MAPPINGS = {
     'backend': 'TERMINAL_ENV',
     'env_type': 'TERMINAL_ENV',
@@ -1190,6 +1561,23 @@ def _value_from_dotenv(key, value, dotenv: dict[str, str]) -> bool:
     return bool(value) and key in dotenv and str(dotenv[key] or "").strip() == value
 
 
+def _matching_reading(key, value, readings) -> Optional[int]:
+    """Index of the reading *value* for *key* came from: the first whose value is exactly *value*, else the
+    first equal to it stripped (``_value_from_dotenv``); None when none is. An exact match wins so a key is
+    re-read the way the launcher read it: a stripped match alone can pick a reader whose value carries
+    whitespace the launcher never exported (``"KEY\\n"``: ctl.sh drops the trailing newline, python-dotenv
+    keeps it)."""
+    if not str(value or "").strip():
+        return None
+    for index, dotenv in enumerate(readings):
+        if dotenv.get(key) == value:
+            return index
+    for index, dotenv in enumerate(readings):
+        if _value_from_dotenv(key, value, dotenv):
+            return index
+    return None
+
+
 def _agent_env_file_reader():
     """The Agent's ``.env`` reader (``agent.secret_scope.load_env_file``); WebUI's on an older Agent."""
     try:
@@ -1201,19 +1589,22 @@ def _agent_env_file_reader():
 
 
 def _named_launch_home_readings() -> tuple[dict[str, str], ...]:
-    """The launch home's ``.env`` as it was at startup, by each reading a launcher's export can equal: WebUI's
-    and ctl.sh's (recorded at import) and the Agent's (``load_env_file``; what ``set -a; . file`` exports),
-    recorded by ``init_profile_state()``. A reading through WebUI's fallback reader (Agent not importable yet,
+    """The launch home's ``.env`` as it was at startup, by each reading a launcher's export can equal: WebUI's,
+    ctl.sh's and a shell's ``set -a; . file`` (recorded at import), and the Agent's (``load_env_file``; what a
+    launcher that loads the file through the Agent exports), recorded by ``init_profile_state()``. The shell
+    reading is WebUI's own: up to v0.23.5 the Agent's reader read the file that way too, since v0.23.6 it
+    decodes escapes like python-dotenv. A reading through WebUI's fallback reader (Agent not importable yet,
     or without ``load_env_file``) is not recorded, so a later call takes the Agent's; WebUI's is already here."""
     if not _INITIAL_HERMES_HOME:
         return ()
     home = str(_INITIAL_HERMES_HOME)
+    webui = (_INITIAL_HERMES_HOME_DOTENV, _INITIAL_HERMES_HOME_LAUNCHER_DOTENV, _INITIAL_HERMES_HOME_SHELL_DOTENV)
     if home not in _NAMED_LAUNCH_HOME_AGENT_READINGS:
         reader = _agent_env_file_reader()
         if reader is _read_dotenv_values:
-            return _INITIAL_HERMES_HOME_DOTENV, _INITIAL_HERMES_HOME_LAUNCHER_DOTENV
+            return webui
         _NAMED_LAUNCH_HOME_AGENT_READINGS[home] = reader(Path(home).expanduser() / '.env')
-    return _INITIAL_HERMES_HOME_DOTENV, _INITIAL_HERMES_HOME_LAUNCHER_DOTENV, _NAMED_LAUNCH_HOME_AGENT_READINGS[home]
+    return (*webui, _NAMED_LAUNCH_HOME_AGENT_READINGS[home])
 
 
 def _matches_launch_home_env(key, value, readings=None) -> bool:
@@ -1320,8 +1711,10 @@ def load_profile_config(home, *, env: Optional[dict] = None) -> dict:
     config_path = Path(home).expanduser() / 'config.yaml'
     try:
         raw = yaml.safe_load(config_path.read_text(encoding='utf-8')) if config_path.exists() else {}
-    except Exception:
-        logger.debug("Failed to load profile config from %s", config_path, exc_info=True)
+    except Exception as exc:
+        # #9322: no traceback/snippet — the parser's message quotes the bad line,
+        # which may hold a value the operator does not want in a log file.
+        logger.debug("Failed to load profile config %s: %s", config_path, type(exc).__name__)
         return {}
     if not isinstance(raw, dict) or not raw:
         return {}
@@ -2182,10 +2575,11 @@ def _install_operator_env_as_agent_launch_env() -> None:
 
     When the launcher sourced the root ``.env`` (``HERMES_HOME`` unset or the root; ctl.sh sources
     ``${HERMES_HOME:-$HOME/.hermes}/.env``) it also leaves out the values equal to that file (read
-    as the Agent reads it), by value as ``operator_env()`` does for a named launch home. Root's
-    scope reads the file itself; a named launch profile (a saved active profile) gets exactly
-    those keys from the current file each time its launch env is built, under its own ``.env``.
-    Either way a key changed or removed in Settings applies without a restart."""
+    as the Agent reads it, as ctl.sh decodes it, or as a shell's ``set -a; . file`` exports it), by
+    value as ``operator_env()`` does for a named launch home. Root's scope reads the file itself; a
+    named launch profile (a saved active profile) gets exactly those keys from the current file each
+    time its launch env is built, under its own ``.env``. Either way a key changed or removed in
+    Settings applies without a restart."""
     try:
         from tui_gateway import launch_profile_policy as _lpp
     except Exception:
@@ -2194,32 +2588,33 @@ def _install_operator_env_as_agent_launch_env() -> None:
         logger.warning("Hermes Agent has no launch_profile_policy._launch_env; "
                        "launch-profile secret scopes keep reading the live process env")
         return
-    load_env_file = _agent_env_file_reader()
     root_env = Path(_DEFAULT_HERMES_HOME) / '.env'
-    root_dotenv: dict[str, str] = {}
-    root_launcher: dict[str, str] = {}
+    # In order of preference when several match: the Agent's reading, ctl.sh's (double-quoted \n \r \t decoded),
+    # a shell's (escapes kept literal; the Agent's reader read that way up to v0.23.5, not since v0.23.6).
+    readers = (_agent_env_file_reader(), _launcher_dotenv_values, _shell_sourced_dotenv_values)
+    root_readings: list[dict[str, str]] = []
     if not _INITIAL_HERMES_HOME or _is_root_profile_home(_INITIAL_HERMES_HOME):
-        root_dotenv = load_env_file(root_env)
-        root_launcher = _launcher_dotenv_values(root_env)
-        if not root_dotenv:
+        root_readings = [reader(root_env) for reader in readers]
+        if not any(root_readings):
             logger.debug("No readable root .env values to leave out of the frozen launch env")
     launch_env = operator_env()
-    # A key matches the root .env as the Agent reads it or as ctl.sh decoded it (double-quoted \n \r \t);
-    # each is re-read the way it matched, so a saved active named profile keeps the value base gave it.
-    agent_keys = {k for k, v in launch_env.items() if _value_from_dotenv(k, v, root_dotenv)}
-    launcher_keys = {k for k, v in launch_env.items()
-                     if k not in agent_keys and _value_from_dotenv(k, v, root_launcher)}
-    root_keys = agent_keys | launcher_keys
+    # Each key is re-read the way it matched, so a saved active named profile keeps the value base gave it.
+    root_keys: dict[str, int] = {}
+    for k, v in launch_env.items():
+        index = _matching_reading(k, v, root_readings)
+        if index is not None:
+            root_keys[k] = index
     frozen = {k: v for k, v in launch_env.items() if k not in root_keys}
     if not root_keys or _is_root_profile_home(get_process_profile_home()):
         _lpp._launch_env = lambda: dict(frozen)
         return
 
     def _launch_env_with_current_root_values() -> dict[str, str]:
-        current = load_env_file(root_env)
-        decoded = _launcher_dotenv_values(root_env) if launcher_keys else {}
-        return {**frozen, **{k: current[k] for k in agent_keys if k in current},
-                **{k: decoded[k] for k in launcher_keys if k in decoded}}
+        env = dict(frozen)
+        for index in sorted(set(root_keys.values())):
+            current = readers[index](root_env)
+            env.update({k: current[k] for k, i in root_keys.items() if i == index and k in current})
+        return env
 
     _lpp._launch_env = _launch_env_with_current_root_values
 
@@ -2809,6 +3204,16 @@ def _build_profile_rows_fast() -> list | None:
         )
     except Exception:
         return None
+    # Optional exports: cores that predate the marker/tombstone helpers list
+    # named profiles by directory existence and would still build correct rows
+    # here. Their absence must degrade the row FILTER, not disable the whole
+    # fast path (a None return drops the listing to the slow alias-scanning
+    # path on every request). When a helper is absent, skip only the check it
+    # would have performed — matching the producer that is actually installed.
+    try:
+        from hermes_cli.profiles import named_profile_has_identity, named_profile_is_deleted
+    except Exception:
+        named_profile_has_identity = named_profile_is_deleted = None
 
     def _row(home: Path, name: str, is_default: bool) -> dict:
         try:
@@ -2844,12 +3249,40 @@ def _build_profile_rows_fast() -> list | None:
 
     profiles_root = _get_profiles_root()
     if profiles_root.is_dir():
-        for entry in sorted(profiles_root.iterdir()):
-            if not entry.is_dir():
+        try:
+            entries = sorted(profiles_root.iterdir())
+        except OSError:
+            # An unreadable profiles root cannot contribute named homes, but it
+            # must not erase the default row above.
+            entries = []
+        for entry in entries:
+            # Per-entry isolation: the native liveness helpers read sibling
+            # paths, notably ``profiles/.deleted``. An unreadable entry — a
+            # directory the operator cannot stat, or an unreadable tombstone
+            # store that makes ``named_profile_is_deleted`` raise — must skip
+            # only THAT profile. Letting the error escape takes down the whole
+            # listing, including the default home that the cron aggregator
+            # needs before it can return any job at all.
+            try:
+                if not entry.is_dir():
+                    continue
+                if not _UPSTREAM_PROFILE_ID_RE.match(entry.name):
+                    continue
+                # Upstream `_iter_named_profile_dirs()` lists a dir as a profile only when it
+                # carries an identity marker and is not tombstoned. This fast path used to
+                # stop at "is a dir + valid id", so a marker-less shell left behind by a
+                # delete (or by a recovery-artifact mkdir) showed up in the dropdown and was
+                # then read by /api/crons. Match upstream here or the two lists disagree.
+                # Each check runs only when the installed core exports it: a pre-marker
+                # core applies neither, and filtering by a rule it does not have would
+                # hide live rows it lists.
+                if named_profile_has_identity is not None and not named_profile_has_identity(entry):
+                    continue
+                if named_profile_is_deleted is not None and named_profile_is_deleted(entry):
+                    continue
+                rows.append(_row(entry, entry.name, False))
+            except OSError:
                 continue
-            if not _UPSTREAM_PROFILE_ID_RE.match(entry.name):
-                continue
-            rows.append(_row(entry, entry.name, False))
 
     return rows
 
