@@ -2211,7 +2211,8 @@ def _env_value_is_profile_sourced(profiles_mod, key, value) -> bool:
         return True
     launch_home = str(getattr(profiles_mod, "_INITIAL_HERMES_HOME", "") or "").strip()
     try:
-        # The launch home's .env as WebUI, ctl.sh (escapes decoded, inline comment dropped) and the Agent read it.
+        # The launch home's .env as WebUI, ctl.sh (escapes decoded, inline comment dropped), a shell's `set -a; .`
+        # (escapes literal, inline comment dropped) and the Agent read it.
         if not profiles_mod._matches_launch_home_env(key, value):
             return False
         return not _same_profile_home(launch_home, profiles_mod.get_hermes_home_for_profile(""))
