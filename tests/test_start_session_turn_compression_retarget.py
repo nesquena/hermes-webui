@@ -19,6 +19,7 @@ from __future__ import annotations
 import collections
 import json
 import sqlite3
+import time
 from pathlib import Path
 
 import pytest
@@ -567,6 +568,82 @@ def test_multi_completion_drain_rotation_published_mid_drain(
     with config_mod.DEFERRED_PROCESS_WAKEUPS_LOCK:
         assert not config_mod.DEFERRED_PROCESS_WAKEUPS.get("childtwo00001")
         config_mod.DEFERRED_PROCESS_WAKEUPS.clear()
+
+
+def test_sealed_parent_with_no_resumable_tip_never_redirects_to_closed_child(
+    _stub_routes, monkeypatch, tmp_path
+):
+    """Greptile P1 on be0aa8b13: a sidecar link must not resurrect a closed tip.
+
+    A compressed into B and the sidecar records that edge; B then ended with
+    ``session_reset``, so the durable read is ``(True, None)``. The sidecar
+    fallback still selected B, and the process-wakeup caller started a turn on
+    the closed conversation — B is classified ``unsealed`` because its end
+    reason is not ``compression``. Sealing authority, once established, stops
+    every sidecar redirect so A's own terminal refusal runs.
+    """
+    state = pytest.importorskip("hermes_state")
+    from api import profiles, background_process as bp_mod
+
+    monkeypatch.syspath_prepend(str(Path(state.__file__).parent))
+    db = state.SessionDB(tmp_path / "state.db")
+    db.create_session("sealedparent", source="webui")
+    db.create_session("closedchild", source="tui", parent_session_id="sealedparent")
+    db.end_session("sealedparent", "compression")
+    db.end_session("closedchild", "idle_timeout")
+    conn = sqlite3.connect(tmp_path / "state.db")
+    conn.execute(
+        "UPDATE sessions SET end_reason='session_reset' WHERE id='closedchild'"
+    )
+    conn.commit()
+    monkeypatch.setattr(
+        profiles, "_resolve_profile_home_for_name", lambda name: str(tmp_path)
+    )
+
+    routes_mod, started = _stub_routes
+    parent = _FakeSession(
+        "sealedparent",
+        snap=True,
+        continuation="closedchild",
+        profile="default",
+        updated=100.0,
+    )
+    closed = _FakeSession(
+        "closedchild", parent="sealedparent", profile="default", updated=200.0
+    )
+    sessions = {parent.session_id: parent, closed.session_id: closed}
+    routes_mod.get_session = lambda sid: sessions[sid]
+    routes_mod.SESSIONS = collections.OrderedDict(sessions)
+    _write_sidecar(
+        tmp_path,
+        "sealedparent",
+        profile="default",
+        pre_compression_snapshot=True,
+        pre_compression_continuation_session_id="closedchild",
+    )
+    _write_sidecar(
+        tmp_path, "closedchild", profile="default", parent_session_id="sealedparent"
+    )
+
+    # The queue key must stay on the sealed parent, not move to the closed id.
+    assert routes_mod.resolve_wakeup_session_id("sealedparent") == "sealedparent"
+
+    bp_mod._start_server_side_wakeup_turn(
+        "sealedparent",
+        "[IMPORTANT: Background process proc-closed completed (exit_code=0).]",
+        process_id="proc-closed",
+    )
+
+    deadline = time.time() + 5
+    while time.time() < deadline and not started:
+        time.sleep(0.05)
+    assert started == [], (
+        "the closed continuation is not a legal wakeup target; the turn must "
+        "be refused on the sealed parent instead"
+    )
+
+    conn.close()
+    db.close()
 
 
 def test_sealed_parent_with_closed_continuation_is_refused(_stub_routes, monkeypatch, tmp_path):

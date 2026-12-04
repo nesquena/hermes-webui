@@ -14829,7 +14829,20 @@ def _verified_wakeup_continuation_session(session):
             sealed, durable_tip = False, None
         next_session = None
         next_sid = None
-        if sealed and durable_tip and is_safe_session_id(durable_tip) and durable_tip not in seen:
+        if sealed:
+            if (
+                not durable_tip
+                or not is_safe_session_id(durable_tip)
+                or durable_tip in seen
+            ):
+                # Durable sealing authority exists but names no resumable
+                # continuation: the lineage is explicitly closed (or could not
+                # be confirmed). A sidecar link must NOT redirect the wakeup
+                # onto a closed conversation — "explicit closures and unknown
+                # terminal reasons do not authorize a redirect" (AGENTS.md).
+                # Leaving the caller on the sealed session lets its own
+                # terminal refusal run (404 confirmed-closed / 409 unconfirmed).
+                return None, None
             try:
                 next_session = get_session(durable_tip)
             except KeyError:
