@@ -783,23 +783,25 @@ ensure_hindsight_client_docker_dependency() {
 }
 
 # Keep this outside the .deps_installed fast-restart guard so a cached
-# two-container venv re-converges on a HERMES_WEBUI_AGENT_EXTRAS change and
-# self-heals when a selected extra is missing (e.g. after a container was
-# recreated from an image built before the selection existed) (#8849).
+# two-container venv re-converges when HERMES_WEBUI_AGENT_EXTRAS or the staged
+# dependency inputs change, or when no successful install identity exists yet
+# (for example, a venv from an image built before the selection existed) (#8849).
 #
-# The probe is the venv's own `uv pip show` for each selected extra's
-# distribution: uv answers for the active VIRTUAL_ENV, so a cached venv that
-# already has the selection is untouched. Only when one is missing does the
-# whole selection get reinstalled (editable, together with [all], carrying the
-# same [tool.uv] overrides as a fresh install); a stale extra that is no longer
-# selected is deliberately left alone — it stays importable but unused, and
-# removing it would add a reparsing decision to every cached start.
+# Convergence evidence is the identity recorded by the last successful install:
+# the normalised selection plus a digest of the staged pyproject.toml. A matching
+# stamp is trusted without probing package presence, so manually removed packages
+# are not self-healed while the recorded inputs are unchanged. A changed
+# selection, changed staged inputs, or a missing stamp reinstalls the selection
+# (editable, together with [all], carrying the same [tool.uv] overrides as a fresh
+# install); a stale extra that is no longer selected is deliberately left alone
+# — it stays importable but unused, and removing it would add a reparsing decision
+# to every cached start.
 #
 # Failure semantics match the rest of the script: the normal startup path runs
 # with no argument and treats a failure as fatal (error_exit); a venv rebuild
 # calls `soft` and a failure returns non-zero so the rebuild rolls back to the
 # previous venv instead of committing an incomplete one. Returns 0 when there
-# is no selection or the selection is fully installed, without touching uv.
+# is no selection or the recorded identity matches, without touching uv.
 #
 # $1 = "soft" (rebuild rollback) or empty (startup). The staged copy is the
 # same writable stage the [all] install uses ($_stage_src), never the

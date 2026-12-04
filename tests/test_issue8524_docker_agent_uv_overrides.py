@@ -221,6 +221,7 @@ def _install(tmp_path: Path, pyproject_text: str | None, *, helper: Path = HELPE
     script = "\n".join([
         f'_venv_helper="{helper}"',
         _bash_function(INIT_SH, "agent_extras_selection"),
+        _bash_function(INIT_SH, "write_agent_extras_stamp"),
         _bash_function(INIT_SH, "install_staged_agent"),
         f'rc=0; install_staged_agent "{stage}" || rc=$?; echo "rc=$rc"',
     ])
@@ -238,6 +239,7 @@ def _install(tmp_path: Path, pyproject_text: str | None, *, helper: Path = HELPE
     finally:
         app.chmod(0o755)
     assert out.returncode == 0, out.stdout + out.stderr
+    assert "command not found" not in out.stderr, out.stderr
     rc = int(out.stdout.strip().splitlines()[-1].split("=", 1)[1])
     return rc, out.stdout, log.read_text(encoding="utf-8") if log.exists() else ""
 
