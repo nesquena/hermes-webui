@@ -715,3 +715,105 @@ def test_watchdog_ordinary_event_delivery_surfaces_same_prompt(_wd_session):
     cards = [d for e, d in h["events"] if e == "clarify"]
     assert [c["clarify_id"] for c in cards] == [clarify.gateway_run_clarify_id(run, "clar-a", 3)]
     assert seen == []
+
+
+# ── Stop races and no-id answers ─────────────────────────────────────────
+
+
+def _stop(cancel_event, session_id=SID):
+    """What cancel_stream does: set the run's flag, then clear the clarify queue."""
+    cancel_event.set()
+    clarify.clear_pending(session_id)
+
+
+def test_stop_after_per_line_check_publishes_no_clarify_card(monkeypatch):
+    """Stop landing between the relay's per-line cancel check and the queue insert."""
+    cancel_event = threading.Event()
+    real = gateway_chat._gateway_runs_clarify_event
+
+    def stop_mid_relay(payload, run_id):
+        _stop(cancel_event)
+        return real(payload, run_id)
+
+    monkeypatch.setattr(gateway_chat, "_gateway_runs_clarify_event", stop_mid_relay)
+    q = _subscribe()
+    events = []
+    gateway_chat._relay_gateway_run_events(
+        _Sse([_request()]), SID, "stream-clar", RUN, "http://gw:8642", "k",
+        put_gateway_event=lambda ev, data: events.append((ev, data)),
+        cancel_event=cancel_event,
+    )
+    assert clarify.get_pending(SID) is None
+    assert not [e for e, _d in events if e == "clarify"]
+    assert all(item.get("pending") is None for item in _drain(q) if isinstance(item, dict))
+
+
+def test_stop_during_status_probe_publishes_no_clarify_card():
+    """Stop landing while a run-status request is in flight: the status sync must not insert."""
+    cancel_event = threading.Event()
+    _stop(cancel_event)
+    events = []
+    gateway_chat._sync_gateway_run_clarify_from_status(
+        SID, RUN, {"status": "running", "pending_controls": [_parked()]}, "http://gw:8642", "k",
+        put_gateway_event=lambda e, d: events.append((e, d)), cancel_event=cancel_event,
+    )
+    assert clarify.get_pending(SID) is None and events == []
+
+
+def test_reattach_status_sync_honours_stop(monkeypatch):
+    cancel_event = threading.Event()
+    events = []
+
+    def status(*_a):
+        _stop(cancel_event)  # Stop lands while this status request is in flight
+        return {"status": "running", "pending_controls": [_parked()]}
+
+    monkeypatch.setattr(gateway_chat, "_get_gateway_run_status", status)
+    monkeypatch.setattr(gateway_chat, "update_active_run", lambda *a, **k: None)
+    monkeypatch.setattr(gateway_chat, "GATEWAY_REATTACH_POLL_INTERVAL", 0)
+    monkeypatch.setattr("api.route_approvals.settle_gateway_pending_run", lambda *a, **k: None)
+    try:
+        gateway_chat._await_gateway_run_result(
+            SID, "stream-reattach", RUN, "http://gw", "k",
+            put_gateway_event=lambda e, d: events.append((e, d)), cancel_event=cancel_event)
+    finally:
+        gateway_chat._STREAM_RUN_IDS.pop("stream-reattach", None)
+        gateway_chat._STREAM_RUN_LIFECYCLE.pop("stream-reattach", None)
+    assert clarify.get_pending(SID) is None
+    assert not [e for e, _d in events if e == "clarify"]
+
+
+def test_respond_without_id_forwards_oldest_gateway_prompt(_endpoint):
+    _surface()
+    calls, ctx = _gateway_post({"run_id": RUN, "status": "resolved", "prompt_id": "clar-a"})
+    with ctx:
+        out = _respond({"session_id": SID, "response": "blue"})
+    assert out["status"] == 200 and out["payload"]["ok"] is True
+    assert calls == [(
+        f"http://gw:8642/v1/runs/{RUN}/clarify",
+        {"request_id": "clar-a", "execution_generation": 3, "answer": "blue"},
+    )]
+    assert clarify.get_pending(SID) is None
+
+
+def test_respond_without_id_transient_error_keeps_gateway_card(_endpoint):
+    _surface()
+    _calls, ctx = _gateway_post(OSError("down"))
+    with ctx:
+        out = _respond({"session_id": SID, "response": "blue"})
+    assert out["status"] == 503 and out["payload"]["retryable"] is True
+    assert clarify.pending_count(SID) == 1
+
+
+def test_resolve_clarify_never_settles_gateway_run_mirror_locally():
+    _surface()
+    assert clarify.resolve_clarify(SID, "blue") == 0
+    assert clarify.pending_count(SID) == 1
+
+
+def test_respond_without_id_local_clarify_unchanged():
+    entry = clarify.submit_pending(SID, {"question": "local?"})
+    with patch.object(HttpRunnerClient, "_post", side_effect=AssertionError("no gateway post")):
+        out = _respond({"session_id": SID, "response": "yes"})
+    assert out["status"] == 200
+    assert entry.event.is_set() and entry.result == "yes"

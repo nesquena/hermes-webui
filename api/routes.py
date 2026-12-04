@@ -36015,6 +36015,11 @@ def _resolve_gateway_run_clarify(sid: str, clarify_id: str, response: str) -> bo
 
 def _resolve_clarify_legacy(sid: str, clarify_id: str, response: str) -> bool:
     """Resolve clarify through its owning transport without a local fallback."""
+    if not clarify_id:
+        # A no-id answer targets the oldest card; when that card is a Gateway
+        # run prompt it must be answered at its Gateway, not settled locally.
+        from api.clarify import oldest_gateway_run_clarify_id
+        clarify_id = oldest_gateway_run_clarify_id(sid) or clarify_id
     gateway_run = _resolve_gateway_run_clarify(sid, clarify_id, response)
     if gateway_run is not None:
         return gateway_run

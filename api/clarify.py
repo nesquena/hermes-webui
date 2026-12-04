@@ -135,10 +135,18 @@ def sse_unsubscribe(session_id: str, q: queue.Queue) -> None:
 
 def submit_pending(
     session_key: str, data: dict, gateway_owner: tuple[str, str] | None = None,
-) -> _ClarifyEntry:
-    """Queue a pending clarify request and notify the UI callback if registered."""
+    cancel_event: threading.Event | None = None,
+) -> _ClarifyEntry | None:
+    """Queue a pending clarify request and notify the UI callback if registered.
+
+    ``cancel_event`` is the owning run's Stop signal. It is checked under
+    ``_lock``: Stop sets it before ``clear_pending`` takes the lock, so a card
+    either lands before the clear (and is cleared) or is refused here (None).
+    """
     data = _with_timeout_metadata(data)
     with _lock:
+        if cancel_event is not None and cancel_event.is_set():
+            return None
         gw_queue = _gateway_queues.setdefault(session_key, [])
         # De-duplicate while unresolved: if the most recent pending clarify is
         # semantically identical, reuse it instead of stacking duplicates.
@@ -221,6 +229,10 @@ def resolve_clarify(session_key: str, response: str, resolve_all: bool = False) 
         if not q:
             _pending.pop(session_key, None)
             return 0
+        if any(entry.data.get("_gateway_run_id") for entry in (q if resolve_all else q[:1])):
+            # A Gateway run prompt is answered only at its Gateway, never by
+            # settling the local mirror (the agent would keep waiting).
+            return 0
         entries = list(q) if resolve_all else [q.pop(0)]
         if q:
             _pending[session_key] = q[0].data
@@ -282,12 +294,14 @@ def gateway_run_clarify_id(run_id: str, prompt_id: str, execution_generation: in
 
 def submit_gateway_run_pending(
     session_key: str, data: dict, owner: tuple[str, str] | None = None,
-) -> tuple[dict | None, int]:
+    cancel_event: threading.Event | None = None,
+) -> tuple[dict | None, int] | None:
     """Mirror one Gateway run clarify prompt; a replay of a mirrored id is a no-op.
 
     ``owner`` is the (base_url, api_key) of the Gateway the prompt was read
     from. It is kept on the server-side entry only, so an answer can be
-    delivered to exactly that Gateway. Returns ``(head, total)``.
+    delivered to exactly that Gateway. Returns ``(head, total)``, or None when
+    the run was stopped (``cancel_event`` set) and nothing was published.
     """
     clarify_id = str(data.get("clarify_id") or "")
     with _lock:
@@ -297,7 +311,8 @@ def submit_gateway_run_pending(
     gateway_owner = None
     if owner and str(owner[0] or "").strip():
         gateway_owner = (str(owner[0]), str(owner[1] or ""))
-    submit_pending(session_key, data, gateway_owner=gateway_owner)
+    if submit_pending(session_key, data, gateway_owner=gateway_owner, cancel_event=cancel_event) is None:
+        return None
     with _lock:
         q = _gateway_queues.get(session_key) or []
         return (dict(q[0].data) if q else None), len(q)
@@ -312,6 +327,15 @@ def gateway_run_pending(session_key: str, clarify_id: str) -> dict | None:
             if entry.clarify_id == clarify_id and entry.data.get("_gateway_run_id"):
                 return dict(entry.data)
     return None
+
+
+def oldest_gateway_run_clarify_id(session_key: str) -> str:
+    """The oldest queued clarify's id when it is a Gateway run prompt, else ""."""
+    with _lock:
+        q = _gateway_queues.get(session_key) or []
+        if q and q[0].data.get("_gateway_run_id"):
+            return q[0].clarify_id
+    return ""
 
 
 def gateway_run_owner(session_key: str, clarify_id: str) -> tuple[str, str] | None:

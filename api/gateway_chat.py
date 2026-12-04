@@ -994,7 +994,9 @@ def _gateway_runs_clarify_event(payload: dict, run_id: str) -> dict | None:
     }
 
 
-def _relay_gateway_run_clarify(session_id, run_id, payload, base_url, api_key, *, put_gateway_event) -> bool:
+def _relay_gateway_run_clarify(
+    session_id, run_id, payload, base_url, api_key, *, put_gateway_event, cancel_event=None,
+) -> bool:
     """Surface one Runs API clarify prompt as a WebUI clarify card.
 
     ``base_url``/``api_key`` identify the Gateway this prompt was read from; the
@@ -1006,12 +1008,20 @@ def _relay_gateway_run_clarify(session_id, run_id, payload, base_url, api_key, *
         return False
     from api.clarify import submit_gateway_run_pending
 
-    head, total = submit_gateway_run_pending(session_id, clarify_data, owner=(base_url, api_key))
+    # Stop is checked under the queue lock: a stopped run never publishes a card.
+    published = submit_gateway_run_pending(
+        session_id, clarify_data, owner=(base_url, api_key), cancel_event=cancel_event,
+    )
+    if published is None:
+        return False
+    head, total = published
     put_gateway_event("clarify", {**(head or clarify_data), "pending_count": total})
     return True
 
 
-def _sync_gateway_run_clarify_from_status(session_id, run_id, status, base_url, api_key, *, put_gateway_event) -> None:
+def _sync_gateway_run_clarify_from_status(
+    session_id, run_id, status, base_url, api_key, *, put_gateway_event, cancel_event=None,
+) -> None:
     """Mirror exactly the clarify prompts a durable run status still has parked.
 
     The Gateway's ``pending_controls`` is the only authority for which clarify
@@ -1035,7 +1045,8 @@ def _sync_gateway_run_clarify_from_status(session_id, run_id, status, base_url, 
     for control in parked:
         if (_gateway_prompt_identity(control), control.get("execution_generation")) not in queued:
             _relay_gateway_run_clarify(
-                session_id, run_id, control, base_url, api_key, put_gateway_event=put_gateway_event,
+                session_id, run_id, control, base_url, api_key,
+                put_gateway_event=put_gateway_event, cancel_event=cancel_event,
             )
 
 
@@ -1279,7 +1290,9 @@ def _relay_gateway_run_events(
             sse_event = "message"
             continue
         if payload_event in _GATEWAY_CLARIFY_REQUEST_EVENTS:
-            _relay_gateway_run_clarify(session_id, run_id, payload, base_url, api_key, put_gateway_event=emit)
+            _relay_gateway_run_clarify(
+                session_id, run_id, payload, base_url, api_key, put_gateway_event=emit, cancel_event=cancel_event,
+            )
             commit()
             sse_event = "message"
             continue
@@ -1853,7 +1866,8 @@ def _run_gateway_runs_api_streaming(
         # Same clarify reconciliation as cold reattach: the status's pending_controls
         # is the live authority when /events cannot deliver the clarify.request.
         _sync_gateway_run_clarify_from_status(
-            session_id, run_id, status, base_url, api_key, put_gateway_event=put_gateway_event,
+            session_id, run_id, status, base_url, api_key,
+            put_gateway_event=put_gateway_event, cancel_event=cancel_event,
         )
         action, value = _settle_by_status(status)
         if action == "continue":
@@ -2218,7 +2232,8 @@ def _await_gateway_run_result(
         # Clarify prompts relayed before the restart sit behind the replay cursor and the
         # new process's queue is empty; the status projection is their only live record.
         _sync_gateway_run_clarify_from_status(
-            session_id, run_id, status, base_url, api_key, put_gateway_event=put_gateway_event,
+            session_id, run_id, status, base_url, api_key,
+            put_gateway_event=put_gateway_event, cancel_event=cancel_event,
         )
         if state in _GATEWAY_RUN_TERMINAL_STATUSES:
             _relay_gateway_pending_steer(session_id, status, put_gateway_event)
