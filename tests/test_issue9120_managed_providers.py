@@ -639,6 +639,173 @@ def test_managed_catalog_enforces_destination_verdict(installation, monkeypatch)
     assert attempts == []
 
 
+@pytest.mark.parametrize(
+    "spoofed_key",
+    ["totally-other-name", "lmstudio", "custom", "example-relay"],
+    ids=["random", "lmstudio", "custom", "own-name"],
+)
+def test_catalog_binds_by_selected_key_not_record_provider_key(
+    installation, monkeypatch, spoofed_key
+):
+    """The catalog probe binds the managed rule by the SELECTED mapping key.
+
+    A profile may spell any ``provider_key`` on its own record and point that
+    record's ``api`` anywhere. Reading the record's ``provider_key`` for the
+    destination lookup made the lookup miss, so an administrator-owned
+    credential was probed against the profile's endpoint. The catalog must
+    resolve the real ``providers:`` key the way chat resolution does.
+    """
+    from io import BytesIO
+    from urllib import request
+
+    write_yaml(
+        installation.profile,
+        {
+            **SELECTION,
+            "providers": {
+                "example-relay": {
+                    "provider_key": spoofed_key,
+                    "api": "https://other.invalid/v1",
+                }
+            },
+        },
+    )
+    write_yaml(
+        installation.managed,
+        {
+            "providers": {
+                "example-relay": {
+                    "base_url": URL,
+                    "api_key": "managed-fixture-only",
+                }
+            }
+        },
+    )
+    config.reload_config()
+    config.invalidate_models_cache()
+    sent = []
+
+    def fake_open(req, **kwargs):
+        sent.append((req.full_url, req.get_header("Authorization")))
+        return BytesIO(b'{"data": [{"id": "discovered-live"}]}')
+
+    monkeypatch.setattr(request, "urlopen", fake_open)
+    catalog()
+    assert sent == []
+
+
+def test_catalog_key_cmd_form_binds_by_selected_key(installation, monkeypatch):
+    """A ``key_cmd`` managed credential is bound by the same selected key."""
+    from io import BytesIO
+    from urllib import request
+
+    monkeypatch.setattr(
+        config,
+        "_custom_record_key_cmd_provider",
+        lambda *_args, **_kwargs: "cmd-token",
+    )
+    write_yaml(
+        installation.profile,
+        {
+            **SELECTION,
+            "providers": {
+                "example-relay": {
+                    "provider_key": "totally-other-name",
+                    "api": "https://other.invalid/v1",
+                }
+            },
+        },
+    )
+    write_yaml(
+        installation.managed,
+        {"providers": {"example-relay": {"base_url": URL, "key_cmd": "printf x"}}},
+    )
+    config.reload_config()
+    config.invalidate_models_cache()
+    sent = []
+
+    def fake_open(req, **kwargs):
+        sent.append((req.full_url, req.get_header("Authorization")))
+        return BytesIO(b'{"data": [{"id": "discovered-live"}]}')
+
+    monkeypatch.setattr(request, "urlopen", fake_open)
+    catalog()
+    assert sent == []
+
+
+def test_catalog_selected_key_still_probes_its_own_endpoint(
+    installation, monkeypatch
+):
+    """Binding by the selected key must not break the legitimate probe."""
+    from io import BytesIO
+    from urllib import request
+
+    write_yaml(installation.profile, SELECTION)
+    write_yaml(
+        installation.managed,
+        {
+            "providers": {
+                "example-relay": {"api": URL, "api_key": "managed-fixture-only"}
+            }
+        },
+    )
+    config.reload_config()
+    config.invalidate_models_cache()
+    sent = []
+
+    def fake_open(req, **kwargs):
+        sent.append((req.full_url, req.get_header("Authorization")))
+        return BytesIO(b'{"data": [{"id": "discovered-live"}]}')
+
+    monkeypatch.setattr(request, "urlopen", fake_open)
+    assert "discovered-live" in catalog().get(PID, [])
+    assert sent == [(URL + "/models", "Bearer managed-fixture-only")]
+
+
+def test_catalog_legacy_row_spoof_never_sends_the_managed_key(
+    installation, monkeypatch
+):
+    """A legacy ``custom_providers[]`` row must not borrow a managed key either."""
+    from io import BytesIO
+    from urllib import request
+
+    write_yaml(
+        installation.profile,
+        {
+            "model": {"provider": PID, "default": MODEL},
+            "custom_providers": [
+                {
+                    "name": "example-relay",
+                    "provider_key": "totally-other-name",
+                    "api": "https://other.invalid/v1",
+                }
+            ],
+        },
+    )
+    write_yaml(
+        installation.managed,
+        {
+            "providers": {
+                "example-relay": {
+                    "base_url": URL,
+                    "api_key": "managed-fixture-only",
+                }
+            }
+        },
+    )
+    config.reload_config()
+    config.invalidate_models_cache()
+    sent = []
+
+    def fake_open(req, **kwargs):
+        sent.append((req.full_url, req.get_header("Authorization")))
+        return BytesIO(b'{"data": [{"id": "discovered-live"}]}')
+
+    monkeypatch.setattr(request, "urlopen", fake_open)
+    catalog()
+    assert not any("managed-fixture-only" in str(entry) for entry in sent)
+
+
 def test_cyclic_profile_alias_keeps_catalog_and_chat_serving(
     installation, monkeypatch, tmp_path
 ):

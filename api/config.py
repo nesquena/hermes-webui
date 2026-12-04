@@ -12138,6 +12138,22 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                 _cp_api_key = _resolve_custom_record_key(
                     _cp.get("api_key"), _cp.get("key_env"), _slug,
                 ) or ""
+                # The managed destination rule is keyed by the ``providers:``
+                # mapping key the record was SELECTED from, exactly as chat
+                # resolution binds it (:func:`_custom_provider_record_origin`).
+                # Reading ``_cp["provider_key"]`` here let a profile rename that
+                # field and have the lookup miss, so an administrator-owned
+                # credential was probed against the profile's own endpoint.
+                _cp_origin = None
+                if _slug:
+                    try:
+                        _selected, _source, _exact, _status = _select_custom_provider_record(
+                            _slug, _custom_provider_slug_key(_slug), cfg,
+                        )
+                        if _selected is not None:
+                            _cp_origin = _custom_provider_record_origin(_selected, _source, cfg)
+                    except AmbiguousCustomProviderError:
+                        _cp_origin = None
                 # Fallback: check credential pool for both api_key and base_url
                 if (not _cp_api_key or not _cp_base_url) and _slug:
                     try:
@@ -12194,7 +12210,7 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                             _slug,
                             api_key=_cp_api_key,
                             record=_cp,
-                            record_origin=_cp.get("provider_key"),
+                            record_origin=_cp_origin,
                             trusted_base_urls=(_cp_base_url,),
                             timeout_seconds=custom_probe_schedule.next_timeout(),
                         )
