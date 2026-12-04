@@ -360,12 +360,12 @@ def complete_authorization_code_flow(
     }
 
 
-def _resolve_oidc_config() -> dict[str, Any]:
+def _resolve_oidc_config(config_loader=None) -> dict[str, Any]:
     from api import profiles
 
     raw = {}
     try:
-        cfg = get_config()
+        cfg = (config_loader or get_config)()
         value = cfg.get("webui_oidc") if isinstance(cfg, dict) else None
         if isinstance(value, dict):
             raw.update(value)
