@@ -2034,6 +2034,8 @@ async function send(){
   // user switches chats. Keep the issuing chat's transcript and payload
   // context so its turn neither lands in nor borrows from the chat on screen.
   const _ownerMessages=Array.isArray(S.messages)?S.messages:[];
+  const _ownerMessageCount=Number.isFinite(Number(S.session.message_count))?Number(S.session.message_count):null;
+  const _ownerActiveStreamId=(S.session&&S.session.active_stream_id)||S.activeStreamId||null;
   const _ownerModelState=_chatPayloadModelState();
   const _ownerWorkspace=S.session.workspace;
   const _ownerTitle=S.session.title;
@@ -2118,12 +2120,18 @@ async function send(){
   const displayText=_slashDisplayTextOverride||text||(uploaded.length?`Uploaded: ${uploadedNames.join(', ')}`:'(file upload)');
   // Acceptance evidence after an uncertain start failure must postdate this
   // baseline; an older equal-text row is not proof that this Send was admitted.
-  const _preSendMessageCount=S.session&&Number.isFinite(Number(S.session.message_count))?Number(S.session.message_count):null;
-  const _preSendActiveStreamId=(S.session&&S.session.active_stream_id)||S.activeStreamId||null;
+  const _ownerOnScreenBeforeStart=_isSessionCurrentPane(activeSid);
+  const _preSendMessages=_ownerOnScreenBeforeStart?(Array.isArray(S.messages)?S.messages:[]):_ownerMessages;
+  const _preSendMessageCount=_ownerOnScreenBeforeStart
+    ?(S.session&&Number.isFinite(Number(S.session.message_count))?Number(S.session.message_count):null)
+    :_ownerMessageCount;
+  const _preSendActiveStreamId=_ownerOnScreenBeforeStart
+    ?((S.session&&S.session.active_stream_id)||S.activeStreamId||null)
+    :_ownerActiveStreamId;
   let _preSendLastUserKey='';
   let _preSendLastUserIdentity='';
-  for(let i=(S.messages||[]).length-1;i>=0;i--){
-    const row=S.messages[i];
+  for(let i=_preSendMessages.length-1;i>=0;i--){
+    const row=_preSendMessages[i];
     if(row&&row.role==='user'&&!row._pending){
       _preSendLastUserIdentity=String(row.id||row.message_id||row.timestamp||row._ts||'');
       _preSendLastUserKey=JSON.stringify([row.id||row.message_id||'',row.timestamp||row._ts||'',String(row.content||'')]);
@@ -2142,7 +2150,6 @@ async function send(){
   // #9237: only the issuing chat may show its optimistic turn. If the user
   // switched chats during the awaits above, the else branch below keeps the
   // turn in that chat's INFLIGHT state and leaves the pane alone.
-  const _ownerOnScreenBeforeStart=_isSessionCurrentPane(activeSid);
   if(_ownerOnScreenBeforeStart){
   _localVisibleBeforePush=(Array.isArray(S.messages)?S.messages:[]).filter(m=>m&&m.role&&m._source!=='delegation_wakeup').length;
   S.toolCalls=[];  // clear tool calls from previous turn
@@ -2307,7 +2314,8 @@ async function send(){
       }
       const lastUserText=lastUser?String(lastUser.content||'').split(/\s+/).join(' ').trim():'';
       const reloadedMessageCount=recoverySession&&Number.isFinite(Number(recoverySession.message_count))?Number(recoverySession.message_count):null;
-      const freshActiveStream=!!activeStream&&activeStream!==_preSendActiveStreamId;
+      const pendingUserText=recoverySession?String(recoverySession.pending_user_message||'').split(/\s+/).join(' ').trim():'';
+      const freshActiveStream=!!activeStream&&activeStream!==_preSendActiveStreamId&&!!sentText&&pendingUserText===sentText;
       const lastUserKey=lastUser?JSON.stringify([lastUser.id||lastUser.message_id||'',lastUser.timestamp||lastUser._ts||'',String(lastUser.content||'')]):'';
       const lastUserIdentity=lastUser?String(lastUser.id||lastUser.message_id||lastUser.timestamp||lastUser._ts||''):'';
       const freshRowIdentity=!!lastUserIdentity&&lastUserIdentity!==_preSendLastUserIdentity;

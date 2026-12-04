@@ -42,7 +42,7 @@ def _production_api_harness() -> str:
 let plan = [];
 const fetchCalls = [];
 const admissions = [];
-const serverSession = {messages: [], activeStreamId: null, messageCount: 0};
+const serverSession = {messages: [], activeStreamId: null, messageCount: 0, pendingUserMessage: ''};
 const MODE = __MODE__;
 if(['repeat-missing','normalized-missing','repeat-success'].includes(MODE)){
   const priorText = MODE === 'normalized-missing' ? 'go on' : 'continue';
@@ -72,6 +72,7 @@ async function fetch(url, opts){
       ...SESSIONS.A,
       active_stream_id: serverSession.activeStreamId,
       message_count: serverSession.messageCount,
+      pending_user_message: serverSession.pendingUserMessage,
       messages: serverSession.messages.map(row => ({...row})),
     }});
   }
@@ -86,6 +87,7 @@ async function fetch(url, opts){
       serverSession.messages.push({role: 'user', content: body.message, timestamp:100 + serverSession.messageCount});
       serverSession.messageCount += 1;
       serverSession.activeStreamId = MODE === 'active' ? 'stream-1' : null;
+      serverSession.pendingUserMessage = MODE === 'active' ? body.message : '';
     }
     if(MODE === 'success') return jsonResponse(200, {stream_id: 'stream-' + fetchCalls.length});
     // In the admitted modes the server accepted POST 1, but the connection reset
@@ -101,6 +103,12 @@ async function fetch(url, opts){
 }
 
 function setComposerStatus(msg){ rec('setComposerStatus', String(msg)); }
+
+async function uploadPendingFiles(){
+  const step = plan[0] || {};
+  if(step.switchBeforeStart) openChat(step.switchBeforeStart);
+  return [];
+}
 
 async function loadSession(sid, opts){
   rec('loadSession', sid, !!(opts && opts.force));
@@ -217,6 +225,14 @@ def test_unadmitted_offscreen_send_restores_issuing_chat_draft_without_navigatin
     assert result["session"] == "B"
     assert result["drafts"].get("A", {}).get("text") == "hello"
     assert [call["args"] for call in result["calls"] if call["name"] == "loadSession"] == []
+
+
+def test_unadmitted_offscreen_switch_before_start_uses_issuing_chat_baseline():
+    result = _run_browser_send("repeat-missing", {"type": "continue"}, {"send": True, "switchBeforeStart": "B"})
+
+    assert result["admissions"] == []
+    assert result["session"] == "B"
+    assert result["drafts"].get("A", {}).get("text") == "continue"
 
 
 def test_deliberate_admitted_repeat_remains_a_distinct_user_intent():
