@@ -2328,6 +2328,79 @@ def test_native_keystrokes_are_restored_when_the_create_fails():
     assert source_saves and source_saves[-1]["text"] == "source draft typed"
 
 
+def _run_hidden_destination_drain_harness(visible: str) -> dict:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is required for the browser behavior harness")
+    authority = _composer_authority_helpers()
+    script = textwrap.dedent(
+        f"""
+        const ta={{value:'source draft'}};
+        const sourceFile={{name:'source.txt'}};
+        const S={{
+          session:{{session_id:'old-session',profile:'default'}},
+          pendingFiles:[sourceFile],activeProfile:'default'
+        }};
+        const $=id=>id==='msg'?ta:null;
+        {authority}
+        let trayPaints=0;
+        function renderTray(){{trayPaints+=1;}}
+        function autoResize(){{}}
+        function updateSendBtn(){{}}
+        const saves=[];
+        function _saveComposerDraftNow(sid,text,files,cont,opts){{
+          saves.push({{sid,text,files:files.map(f=>f.name)}});return Promise.resolve();
+        }}
+        const tx=_beginComposerOwnershipTransition('old-session','default',{{persistSourceDraft:false}});
+        _bindComposerOwnershipDestination(tx,'new-session','default');
+        // Words typed into the source textarea while the create waits belong to
+        // the destination, but they stay painted over the source form.
+        ta.value='source draft typed';
+        const recorded=_composerRecordNativeText();
+        const visibleOwner={json.dumps(visible)};
+        if(visibleOwner==='destination'){{
+          S.session={{session_id:'new-session',profile:'default'}};
+        }}
+        _drainComposerOwnershipTransition(tx,false,{{hiddenDestination:true,destinationState:{{}}}});
+        const destination=_composerRememberedOwnerSnapshot('new-session','default');
+        // What loadSession() saves for the departing chat once the queued
+        // navigation resumes.
+        const departing={{text:ta.value,files:S.pendingFiles.map(f=>f.name)}};
+        process.stdout.write(JSON.stringify({{
+          recorded,visible:ta.value,visibleFiles:S.pendingFiles.map(f=>f.name),
+          destination:destination&&destination.text,
+          destinationFiles:destination?destination.files.map(f=>f.name):null,
+          departing,trayPaints
+        }}));
+        """
+    )
+    proc = _run_node_script(script, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)
+
+
+def test_hidden_destination_drain_restores_the_source_form():
+    result = _run_hidden_destination_drain_harness("source")
+
+    assert result["recorded"] is True
+    # The created chat keeps the typed addition; the source chat must not keep a
+    # copy that the queued navigation would save as its draft.
+    assert result["destination"] == " typed"
+    assert result["visible"] == "source draft"
+    assert result["visibleFiles"] == ["source.txt"]
+    assert result["departing"] == {"text": "source draft", "files": ["source.txt"]}
+
+
+def test_hidden_destination_drain_leaves_another_visible_owner_alone():
+    result = _run_hidden_destination_drain_harness("destination")
+
+    # The pane already belongs to the created chat: the live value is that
+    # owner's own input and must not be rewritten from the source snapshot.
+    assert result["visible"] == "source draft typed"
+    assert result["departing"]["text"] == "source draft typed"
+    assert result["destination"] == " typed"
+
+
 def test_dictation_and_voice_mode_writes_route_through_the_composer_transaction():
     commit = _dictation_production_helpers()
     assert "_composerCommitProducerText(committed,'dictation')" in commit

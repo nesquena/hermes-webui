@@ -741,3 +741,95 @@ def test_late_navigation_supersedes_created_session(
     else:
         assert observed["remembered"] is None
     assert errors == []
+
+
+def test_late_native_typing_during_pending_create_stays_out_of_the_source_draft(
+    production_page,
+):
+    page, errors = production_page
+    page.evaluate(
+        r"""() => {
+          S.session = {
+            session_id: 'session-home', profile: 'default', workspace: '/workspace-home',
+            title: 'Home', message_count: 1, updated_at: 1, last_message_at: 1,
+            composer_draft: {text: 'source draft', files: []}, active_stream_id: null,
+            model: 'test-model'
+          };
+          S.messages = [{role: 'assistant', content: 'home transcript'}];
+          document.getElementById('msg').value = 'source draft';
+          window.__actionDone = newSession(false, {})
+            .then(result => { window.__result = result; })
+            .catch(error => { window.__actionError = String(error && error.stack || error); });
+        }"""
+    )
+    page.wait_for_function("() => !!window.__pendingRequest('new')")
+    # A real keystroke lands in the source textarea while the create waits.
+    page.evaluate(
+        """() => {
+          document.getElementById('msg').value = 'source draft typed';
+          _composerRecordNativeText();
+        }"""
+    )
+    # The user picks another conversation before the create resolves.
+    page.evaluate(
+        """() => {
+          window.__navigationDone = loadSession('session-b', {force: true})
+            .catch(error => { window.__navigationError = String(error && error.stack || error); });
+        }"""
+    )
+    page.evaluate(
+        """() => window.__resolveRequest('new', null, {session: {
+          session_id: 'session-created', profile: 'default', workspace: '/workspace-home',
+          title: 'Untitled', message_count: 0, messages: [],
+          composer_draft: {text: '', files: []}, model: 'test-model'
+        }})"""
+    )
+    page.wait_for_function(
+        "() => !!window.__pendingRequest('metadata', 'session-b') || !!window.__navigationError"
+    )
+    assert page.evaluate("() => window.__navigationError") is None
+    page.evaluate(
+        """() => window.__resolveRequest('metadata', 'session-b', {session: {
+          session_id: 'session-b', profile: 'default', workspace: '/workspace-b', title: 'B',
+          message_count: 1, messages: [], composer_draft: {text: 'draft B', files: []},
+          active_stream_id: null
+        }})"""
+    )
+    page.wait_for_function("() => !!window.__pendingRequest('messages', 'session-b')")
+    page.evaluate(
+        """() => window.__resolveRequest('messages', 'session-b', {session: {
+          session_id: 'session-b', profile: 'default', workspace: '/workspace-b', title: 'B',
+          message_count: 1, messages: [{role: 'assistant', content: 'B transcript'}],
+          tool_calls: [], _messages_truncated: false, _messages_offset: 0
+        }})"""
+    )
+    page.evaluate("() => Promise.all([window.__actionDone, window.__navigationDone])")
+    page.evaluate("() => Promise.resolve().then(() => Promise.resolve())")
+
+    observed = page.evaluate(
+        r"""() => ({
+          result: window.__result, actionError: window.__actionError,
+          navigationError: window.__navigationError,
+          finalSid: S.session && S.session.session_id,
+          text: document.getElementById('msg').value,
+          sourceWrites: window.__apiLog.filter(
+            call => call.kind === 'draft' && call.sid === 'session-home'
+          ).map(call => call.body),
+          createdWrites: window.__apiLog.filter(
+            call => call.kind === 'draft' && call.sid === 'session-created'
+          ).map(call => call.body),
+        })"""
+    )
+
+    assert observed["actionError"] is None, observed
+    assert observed["navigationError"] is None, observed
+    assert observed["result"]["status"] == "superseded", observed
+    assert observed["result"]["session"]["session_id"] == "session-created"
+    assert observed["finalSid"] == "session-b"
+    assert observed["text"] == "draft B"
+    # The words typed while the create waited belong to the created chat only.
+    # The departing chat's draft is written when the queued navigation resumes,
+    # so it must hold the source form, not the destination's buffered tail.
+    assert observed["createdWrites"][-1]["text"] == " typed", observed
+    assert observed["sourceWrites"][-1]["text"] == "source draft", observed
+    assert errors == []

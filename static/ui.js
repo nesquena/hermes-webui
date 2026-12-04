@@ -713,6 +713,39 @@ function _persistComposerTransitionAbort(token){
     }catch(_){}
   }
 }
+function _composerTransitionOwnsVisibleSource(token){
+  if(!token||!token.sourceSid)return false;
+  const visibleSid=(S.session&&S.session.session_id)||null;
+  if(visibleSid!==token.sourceSid)return false;
+  const visibleProfile=String(
+    (S.session&&S.session.profile)||S.activeProfile||'default'
+  ).trim()||'default';
+  return _composerProfilesMatch(visibleProfile,token.sourceProfile);
+}
+// A hidden drain leaves the pane on the source chat, and the navigation that
+// superseded the create saves that textarea as the source's own draft. Words
+// typed while the create waited were buffered for the destination (they are in
+// `destinationSlots`), but they are also painted over the source form. Put the
+// source form back before the waiting navigation resumes, or returning to the
+// source chat restores words that already belong to the created chat.
+function _restoreComposerVisibleSourceForm(token){
+  if(!_composerTransitionOwnsVisibleSource(token))return false;
+  const state=token.sourceState||{};
+  const text=String(state.text==null?'':state.text);
+  const input=$('msg');
+  if(input&&String(input.value||'')!==text){
+    input.value=text;
+    if(typeof autoResize==='function')autoResize();
+  }
+  const files=Array.isArray(state.files)?[...state.files]:[];
+  const current=Array.isArray(S.pendingFiles)?S.pendingFiles:[];
+  if(current.length!==files.length||current.some((file,index)=>file!==files[index])){
+    S.pendingFiles=files;
+    if(typeof renderTray==='function')renderTray();
+  }
+  if(typeof updateSendBtn==='function')updateSendBtn();
+  return true;
+}
 function _drainComposerOwnershipTransition(token,aborted=false,options={}){
   if(!token||_composerOwnershipTransition!==token)return false;
   _rememberComposerSettledOwners(token.generation,{
@@ -759,6 +792,10 @@ function _drainComposerOwnershipTransition(token,aborted=false,options={}){
     }
     if(destinationMutated)state.revision=token.revision;
     _rememberComposerOwnerState(token.destinationSid,token.destinationProfile,state,token.generation);
+    // The created chat keeps the buffered draft above; the source chat must not
+    // also keep the words that were typed into its textarea while the create
+    // waited. Restore the source form before the queued navigation saves it.
+    _restoreComposerVisibleSourceForm(token);
   }else{
     if(token.destinationSlots.size)_composerSetText(token.destinationText);
     for(const mutation of token.mutations){
