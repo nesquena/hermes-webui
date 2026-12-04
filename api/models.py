@@ -9933,6 +9933,34 @@ def _diag_stage(diag, name: str) -> None:
             pass
 
 
+def _can_hold_archived_index_row_aside(row: dict) -> bool:
+    """Return True when an archived index row is self-contained enough to skip refresh.
+
+    Holding an archived row out of backfill, sidecar refresh, and recovery is
+    only safe when the base pipeline would have returned it unchanged: not a
+    runtime row, no lineage/snapshot shape, ``last_message_at`` present, and
+    ``_row_may_need_sidecar_metadata_refresh`` returns False.
+    """
+    if not row.get('archived'):
+        return False
+    if (
+        row.get('active_stream_id')
+        or row.get('has_pending_user_message')
+        or row.get('pending_user_message')
+    ):
+        return False
+    if (
+        row.get('pre_compression_snapshot')
+        or row.get('parent_session_id')
+        or row.get('_lineage_root_id')
+        or row.get('_compression_segment_count')
+    ):
+        return False
+    if 'last_message_at' not in row or row.get('last_message_at') is None:
+        return False
+    return not _row_may_need_sidecar_metadata_refresh(row)
+
+
 def all_sessions(
     diag=None,
     *,
@@ -9986,8 +10014,12 @@ def all_sessions(
             # legitimate empty sidebar rather than a fault.
             if not include_archived and rows_before_archive_filter:
                 _diag_stage(diag, "all_sessions.hold_archived")
-                archived_index_rows = [s for s in index if s.get('archived')]
-                index = [s for s in index if not s.get('archived')]
+                archived_index_rows = [
+                    s for s in index if _can_hold_archived_index_row_aside(s)
+                ]
+                if archived_index_rows:
+                    held_ids = {id(s) for s in archived_index_rows}
+                    index = [s for s in index if id(s) not in held_ids]
             backfilled = []
             for i, s in enumerate(index):
                 if 'last_message_at' not in s:
@@ -10004,6 +10036,11 @@ def all_sessions(
                     logger.debug("Failed to persist last_message_at backfill")
             _diag_stage(diag, "all_sessions.mark_streaming")
             for s in index:
+                s['is_streaming'] = _is_streaming_session(
+                    s.get('active_stream_id'),
+                    active_stream_ids,
+                )
+            for s in archived_index_rows:
                 s['is_streaming'] = _is_streaming_session(
                     s.get('active_stream_id'),
                     active_stream_ids,
