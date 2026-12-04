@@ -4460,6 +4460,45 @@ def _agent_expanded_text(value: object) -> str | None:
     return expanded if isinstance(expanded, str) else None
 
 
+def _runtime_profile_expanded_text(value: object) -> str | None:
+    """``value`` expanded by the SAME owning-profile authority runtime resolution reads.
+
+    :func:`_agent_expanded_text` returns None when no Agent profile secret scope is
+    bound — a known live path: the chat route's bundle resolution for the root
+    profile (or with no profile name). That is NOT a reason to keep an ``enabled``
+    flag literal: the runtime resolves this very config through
+    :func:`_thread_local_env_value` (:func:`_resolve_custom_record_key` reads
+    credentials the same way), and the Agent's own ``_env_ref_lookup`` falls back
+    to ``os.environ`` exactly when no scope is bound. Judging the flag through this
+    channel keeps availability and ambiguity validation consistent with what the
+    route actually resolves; reading the reference literally made a sibling the
+    Agent skips a claimant and refused a valid route (#9255 gate, 2026-12-02).
+
+    Grammar is the Agent's (``_env_expand_match``): ``${VAR}`` / ``${env:VAR}``
+    with inner whitespace trimmed; other SecretRef sources (``${file:...}``) stay
+    verbatim. A reference the binding cannot resolve stays verbatim too — the same
+    fail-closed shape as the Agent's unset-reference contract.
+    """
+    if not isinstance(value, str):
+        return None
+
+    def _replace(match: "re.Match") -> str:
+        inner = match.group(1).strip()
+        if inner.startswith("env:"):
+            name = inner[len("env:"):].strip()
+        elif re.match(r"^[a-z][a-z0-9_-]*:", inner):
+            return match.group(0)
+        else:
+            name = inner
+        if not name:
+            return match.group(0)
+        # Unresolved references come back as their own literal spelling, so the
+        # caller's _raw_provider_record_enabled keeps its fail-closed reading.
+        return _thread_local_env_value(name, match.group(0))
+
+    return _AGENT_ENV_REF_RE.sub(_replace, value)
+
+
 def _claiming_value(keys: tuple, values: tuple, names: set) -> str | None:
     """The first identity in ``keys`` / ``values`` whose spellings include one of ``names``.
 
@@ -4697,6 +4736,12 @@ def _agent_provider_record_enabled(record: object) -> bool:
     flag = record.get("enabled", True)
     if _agent_expands_env_ref(flag):
         expanded = _agent_expanded_text(flag)
+        if expanded is None:
+            # No Agent scope bound (the root-profile chat route / no profile name):
+            # fall back to the owning-profile channel runtime resolution reads, so
+            # a sibling the Agent skips stops claiming here too. Leaving the flag
+            # literal refused a valid exact-key route (#9255 gate, 2026-12-02).
+            expanded = _runtime_profile_expanded_text(flag)
         flag = flag if expanded is None else expanded
     return _raw_provider_record_enabled({"enabled": flag})
 

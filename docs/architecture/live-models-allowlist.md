@@ -68,7 +68,14 @@ Three cases are deliberately NOT collisions:
   disabled flag may be templated: an `enabled` reference the Agent env-expands
   (``${VAR}`` or ``${env:VAR}``, inner whitespace included) is judged with the
   same owning-profile, Agent-compatible expansion the built-in ambiguity guard
-  uses, so a sibling the actual Agent skips is not treated as a claimant;
+  uses, so a sibling the actual Agent skips is not treated as a claimant. When
+  no Agent profile secret scope is bound (the root-profile chat route, or a
+  request with no profile name), the flag is resolved through the same
+  owning-profile channel runtime resolution reads (the thread-local profile env
+  with its documented process-env fallback — the channel
+  `_resolve_custom_record_key` uses for credentials), never left literal; a
+  reference that channel cannot resolve keeps the record claiming (fail
+  closed);
 - a record that names the identity but declares no connection field of its own
   (metadata only). Such a record owns nothing, so it is neither a claimant nor
   a blocker.

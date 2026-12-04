@@ -237,11 +237,27 @@ def test_unset_env_reference_stays_unknown_and_keeps_claiming(monkeypatch, tmp_p
     assert "'custom:x_ai'" in exc.value.message and "'myproxy'" in exc.value.message
 
 
-def test_no_agent_expander_keeps_the_templated_sibling_claiming(monkeypatch, tmp_path):
-    """Without the Agent's expander the flag's value is unknown, so the sibling
-    keeps claiming (fail closed) — never a silent acceptance of the route."""
+def test_no_agent_expander_falls_back_to_the_runtime_profile_env(monkeypatch, tmp_path):
+    """Without the Agent's expander the flag is judged by the owning-profile
+    authority runtime resolution reads (``_thread_local_env_value`` -> process
+    env here), so a sibling disabled that way stops claiming (#9255 gate 12-02).
+    """
     monkeypatch.setenv(FLAG_ENV, "false")
     # Drop the stand-in: the stub has no ``_expand_env_vars`` -> ImportError path.
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", types.ModuleType("hermes_cli.config"))
+    data = _load_through_webui(monkeypatch, tmp_path, _doc("${env:X_AI_SIBLING_ENABLED}"))
+    pid = "custom:x_ai"
+    slug = config._custom_provider_slug_key(pid)
+    record, _source, _exact, _status = config._select_custom_provider_record(pid, slug, data)
+    assert record is not None
+    assert record.get("base_url") == URL_EXACT
+    assert record.get("api_key") == KEY_EXACT
+
+
+def test_no_agent_expander_with_unset_env_keeps_the_sibling_claiming(monkeypatch, tmp_path):
+    """When the runtime channel cannot resolve the reference either, the flag
+    stays unknown and the sibling keeps claiming (fail closed)."""
+    monkeypatch.delenv(FLAG_ENV, raising=False)
     monkeypatch.setitem(sys.modules, "hermes_cli.config", types.ModuleType("hermes_cli.config"))
     data = _load_through_webui(monkeypatch, tmp_path, _doc("${env:X_AI_SIBLING_ENABLED}"))
     pid = "custom:x_ai"
