@@ -48,13 +48,17 @@ and resolve `key_env` using the consuming profile; they do not write the overlay
 back through Settings. When a managed record declares a literal `api_key` value
 that resolves to a non-empty string (including YAML containers) or `key_cmd`, the
 scope records the literal endpoints declared by that same record. The selected
-custom-record merge and the active-custom, named-custom and LM Studio catalog
-probes consult that per-record binding; call sites that build
+custom-record merge, the route chokepoint every chat bundle passes
+(`raise_for_custom_provider_route`, which finds the record from the resolved
+provider's `providers:` key) and the active-custom, named-custom and LM Studio
+catalog probes consult that per-record binding; call sites that build
 clients outside the scope (the `resolve_model_provider` and Agent
 `resolve_runtime_provider` paths in `api/routes.py`) get the Agent's merge with no
 binding. A managed credential is therefore routable across profiles only when the
 resolved endpoint is one its own record declares. Use `key_env` or an `${VAR}`
-reference when profiles supply their own endpoint or credential. Only the managed
+reference when profiles supply their own endpoint or credential — a reference
+INSIDE a longer managed value does not make the rest of it profile-owned; only a
+value that is one whole `${VAR}` reference does. Only the managed
 `providers` mapping is merged — a managed `custom_providers:` list or `model:`
 block is not applied by the scope.
 

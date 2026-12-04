@@ -3397,9 +3397,13 @@ def managed_provider_read_scope(profile=None):
         # A ${VAR} value belongs to the profile environment, as does key_env.
         # Literal api_key values (including YAML containers) and key_cmd are
         # administrator-owned credentials and stay bound to THIS record.
-        managed_credential = bool(key_text and not _has_env_ref(key_text)) or bool(
-            str(record.get("key_cmd") or "").strip()
-        )
+        # A value that is ONE whole ${VAR} reference belongs to the profile
+        # environment, as does key_env. A reference INSIDE a longer value (or
+        # inside a YAML container's string form) leaves an administrator-owned
+        # literal in the rest of it, so the value as a whole stays managed.
+        managed_credential = bool(
+            key_text and not re.fullmatch(r"\$\{[^{}]+\}", key_text)
+        ) or bool(str(record.get("key_cmd") or "").strip())
         if not managed_credential:
             continue
         urls: set[str] = set()
@@ -3444,8 +3448,11 @@ def _managed_record_allows_destination(record, base_url, *, origin=None):
     pins = getattr(_thread_ctx, "managed_record_destinations", None)
     if pins is None:
         return True
-    if origin is None and isinstance(record, dict):
-        origin = record.get("provider_key")
+    # No origin means the selected record did not come from ``providers:``, so
+    # nothing in the managed file supplied its credential. A record's own
+    # ``provider_key`` field only NAMES a managed record; it does not make this
+    # row's credential administrator-owned, and reading it here refused a profile
+    # row that carries its own key and its own endpoint.
     if origin is None:
         return True
     destinations = pins.get(str(origin))
@@ -4313,6 +4320,44 @@ def custom_provider_route_error(bundle: object) -> dict | None:
     return verdict if isinstance(verdict, dict) else None
 
 
+def _managed_route_refusal(bundle: dict) -> dict | None:
+    """Return a refusal verdict when a managed credential left its own record.
+
+    Every chat bundle passes here, including routes whose provider is not
+    spelled ``custom:<name>`` (the generic ``custom``, LM Studio, Ollama,
+    OpenRouter …). Those never reach
+    :func:`_custom_provider_runtime_bundle_with_provenance`, whose named-record
+    verdict sits below its ``custom:`` early return, so the record-level check
+    there cannot see them. Consult the rule from this chokepoint as well, with
+    the record found from the resolved provider's ``providers:`` key.
+
+    A provider absent from ``providers:`` has no managed record, so
+    :func:`_managed_record_allows_destination` answers ``True`` and the route
+    keeps whatever its own resolution produced.
+    """
+    if not isinstance(bundle, dict):
+        return None
+    provider = bundle.get("provider")
+    if not isinstance(provider, str) or not provider.strip():
+        return None
+    origin = provider.strip()
+    if origin.startswith("custom:"):
+        # The named-record path already judged this route with the record it
+        # selected; re-reading ``providers:`` here could judge a different one.
+        return None
+    record = _get_providers_cfg().get(origin)
+    if not isinstance(record, dict):
+        return None
+    if _managed_record_allows_destination(record, bundle.get("base_url"), origin=origin):
+        return None
+    return {
+        "reason": CUSTOM_ROUTE_NO_CREDENTIAL,
+        "provider": provider,
+        "message": "The managed credential has no matching administrator-configured endpoint.",
+        "hint": "Pin the provider endpoint alongside its managed credential, or use a profile-scoped key_env.",
+    }
+
+
 def raise_for_custom_provider_route(bundle: dict) -> dict:
     """Return ``bundle`` when routable; raise :class:`CustomProviderRouteError` otherwise.
 
@@ -4320,7 +4365,7 @@ def raise_for_custom_provider_route(bundle: dict) -> dict:
     "this route is unresolvable" cannot degrade into "resolve it some other way"
     at the constructor.
     """
-    verdict = custom_provider_route_error(bundle)
+    verdict = custom_provider_route_error(bundle) or _managed_route_refusal(bundle)
     if verdict is None:
         return bundle
     raise CustomProviderRouteError(

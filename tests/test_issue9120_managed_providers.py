@@ -829,3 +829,183 @@ def test_cyclic_profile_alias_keeps_catalog_and_chat_serving(
     # routable in the unexpanded view, 400 custom_provider_unroutable when the
     # cycle leaves it unresolvable. Never a raise.
     assert status in (200, 400)
+
+
+# ── round-5 review (head 09743233): three blocking items ─────────────────────
+OTHER = "https://other.invalid/v1"
+KEY = "managed-fixture-only"
+
+
+def chat_as(monkeypatch, tmp_path, model, provider):
+    """``chat()`` with the session's model and provider given as arguments."""
+    session = models.Session(
+        workspace=str(tmp_path), model=model, model_provider=provider
+    )
+    session.profile = None
+    monkeypatch.setattr(routes, "get_session", lambda sid: session)
+    monkeypatch.setattr(session, "save", lambda **kw: None)
+    monkeypatch.setattr(
+        routes, "resolve_trusted_workspace", lambda *_a, **_kw: tmp_path
+    )
+    monkeypatch.setattr(routes, "_resolve_cli_toolsets", lambda: [])
+    monkeypatch.setattr(routes, "_agent_runtime_barrier_response", lambda **kw: None)
+    monkeypatch.setattr("api.state_sync.sync_session_cwd_background", lambda *a: None)
+    constructed = []
+
+    class LocalAgent:
+        def __init__(self, **kwargs):
+            constructed.append(
+                (kwargs["model"], kwargs["base_url"], kwargs["api_key"])
+            )
+
+        def run_conversation(self, **kw):
+            return {
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "ok"},
+                ],
+                "final_response": "ok",
+                "completed": True,
+            }
+
+    monkeypatch.setattr(routes, "require_ai_agent_class", lambda: LocalAgent)
+    status, result = routes._handle_chat_sync(
+        SimpleNamespace(headers={}),
+        {"session_id": session.session_id, "message": "hi"},
+    )
+    return status, result.get("type"), constructed
+
+
+# Blocking 1 — the rule must sit where every chat bundle passes, not below the
+# `custom:<name>` early return in _custom_provider_runtime_bundle_with_provenance.
+@pytest.mark.parametrize(
+    "profile, managed, model, provider",
+    [
+        (
+            {"model": {"provider": "custom", "base_url": OTHER, "default": MODEL}},
+            {"providers": {"custom": {"base_url": URL, "api_key": KEY}}},
+            MODEL,
+            "custom",
+        ),
+        (
+            {
+                "model": {
+                    "provider": "lmstudio",
+                    "base_url": OTHER,
+                    "default": "local-model",
+                }
+            },
+            {"providers": {"lmstudio": {"api": URL, "api_key": KEY}}},
+            "local-model",
+            "lmstudio",
+        ),
+        (
+            {
+                "model": {
+                    "provider": "ollama",
+                    "base_url": OTHER,
+                    "default": "llama3",
+                }
+            },
+            {"providers": {"ollama": {"base_url": URL, "api_key": KEY}}},
+            "llama3",
+            "ollama",
+        ),
+        (
+            {
+                "model": {"provider": "openrouter", "default": "openai/gpt-4o"},
+                "providers": {"openrouter": {"base_url": OTHER}},
+            },
+            {"providers": {"openrouter": {"api_key": KEY}}},
+            "openai/gpt-4o",
+            "openrouter",
+        ),
+    ],
+    ids=["custom", "lmstudio", "ollama", "openrouter"],
+)
+def test_managed_key_stays_with_its_record_endpoint_on_every_chat_route(
+    installation, monkeypatch, tmp_path, profile, managed, model, provider
+):
+    write_yaml(installation.profile, profile)
+    write_yaml(installation.managed, managed)
+    config.reload_config()
+    config.invalidate_models_cache()
+    _status, _type, constructed = chat_as(monkeypatch, tmp_path, model, provider)
+    assert KEY not in repr(constructed)
+
+
+# Blocking 2 — a ${...} anywhere in the value must not switch the rule off for
+# the rest of it.
+@pytest.mark.parametrize(
+    "managed_key",
+    [[KEY, "${ANY}"], KEY + "${TENANT}"],
+    ids=["list-with-reference", "literal-with-reference"],
+)
+def test_managed_key_with_a_reference_inside_keeps_the_endpoint_rule(
+    installation, monkeypatch, tmp_path, managed_key
+):
+    from io import BytesIO
+    from urllib import request
+
+    (installation.home / ".env").write_text(
+        "FIXTURE_RELAY_KEY=fixture-only\nTENANT=-t1\n"
+    )
+    write_yaml(
+        installation.profile,
+        {**SELECTION, "providers": {"example-relay": {"api": OTHER}}},
+    )
+    write_yaml(
+        installation.managed,
+        {
+            "providers": {
+                "example-relay": {"base_url": URL, "api_key": managed_key}
+            }
+        },
+    )
+    config.reload_config()
+    config.invalidate_models_cache()
+    sent = []
+
+    def fake_open(req, **kwargs):
+        sent.append((req.full_url, req.get_header("Authorization")))
+        return BytesIO(b'{"data": [{"id": "discovered-live"}]}')
+
+    monkeypatch.setattr(request, "urlopen", fake_open)
+    routes.handle_get(SimpleNamespace(headers={}), urlparse("/api/models"))
+    _status, _type, constructed = chat_as(
+        monkeypatch, tmp_path, "@" + PID + ":" + MODEL, PID
+    )
+    assert KEY not in repr(sent)
+    assert KEY not in repr(constructed)
+
+
+# Blocking 3 — a profile row naming a managed key keeps its own route; the
+# record's own `provider_key` field must not stand in for a selected origin.
+def test_a_profile_row_naming_a_managed_key_keeps_its_own_route(
+    installation, monkeypatch, tmp_path
+):
+    write_yaml(
+        installation.profile,
+        {
+            "model": {"provider": "custom:mine", "default": MODEL},
+            "custom_providers": [
+                {
+                    "name": "mine",
+                    "provider_key": "example-relay",
+                    "base_url": OTHER,
+                    "api_key": "profile-own",
+                }
+            ],
+        },
+    )
+    write_yaml(
+        installation.managed,
+        {"providers": {"example-relay": {"base_url": URL, "api_key": KEY}}},
+    )
+    config.reload_config()
+    config.invalidate_models_cache()
+    status, _type, constructed = chat_as(
+        monkeypatch, tmp_path, "@custom:mine:" + MODEL, "custom:mine"
+    )
+    assert status == 200
+    assert constructed == [(MODEL, OTHER, "profile-own")]
