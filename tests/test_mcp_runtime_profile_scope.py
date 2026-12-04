@@ -29,9 +29,12 @@ try:
     from tools import mcp_tool as mcp_core
     from tools.mcp_tool_discovery import discover_mcp_tools
     from api.agent_compat import agent_attr
-    # Agent v0.23.6 moved it to tools.mcp.lifecycle with no compat name for the old module.
+    # Agent v0.23.6 moved it to tools.mcp.lifecycle with no compat name for the old module;
+    # Agent 1810da757aaa (after v0.23.6) deleted that module and moved it to tools.mcp.runtime.
     shutdown_mcp_servers = agent_attr(
-        "tools.mcp_tool", "shutdown_mcp_servers", ("tools.mcp_tool_lifecycle", "tools.mcp.lifecycle")
+        "tools.mcp_tool",
+        "shutdown_mcp_servers",
+        ("tools.mcp_tool_lifecycle", "tools.mcp.lifecycle", "tools.mcp.runtime"),
     )
 except Exception as exc:  # pragma: no cover - depends on the installed agent
     pytest.skip(
