@@ -1647,13 +1647,22 @@ def _restore_hermes_cli_submodules(snapshot: dict) -> None:
     original objects, and the parent-package attributes that point at them, keeps one
     copy per module for the rest of the run.
 
-    Not covered: a submodule first imported while a test has the originals removed. It
-    is not in the snapshot and keeps the copies it bound, so such a test has to block
-    the import (a meta-path finder with find_spec) or remove what it imported.
+    Only modules present before the test are restored. Two cases that are therefore not
+    covered:
+    - a submodule first imported while a test has the originals removed is not in the
+      snapshot and keeps the copies it bound, so such a test has to block the import
+      (a meta-path finder with find_spec) or remove what it imported;
+    - a submodule first imported inside a ``patch.dict(sys.modules, ...)`` block leaves
+      sys.modules when the block exits but stays bound as an attribute on the real
+      hermes_cli package.
     """
     for name, mod in snapshot.items():
         if sys.modules.get(name) is not mod:
             sys.modules[name] = mod
+    # Parent attributes only once every entry is back: a child can be listed before its
+    # package (the Agent's hermes_cli.left_core_migration.* are), and must be bound on the
+    # restored package, not on whatever held the package's name at that point.
+    for name, mod in snapshot.items():
         parent_name, _, attr = name.rpartition(".")
         parent = sys.modules.get(parent_name)
         if parent is not None and getattr(parent, attr, None) is not mod:

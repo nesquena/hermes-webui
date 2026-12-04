@@ -224,7 +224,7 @@ def test_reasoning_probe_falls_back_without_hermes_cli(
 
     class _Blocker:
         # find_spec, not find_module: Python 3.12+ ignores find_module, so the import
-        # went through and left a second copy of every hermes_cli module behind.
+        # went through and left a second copy of several hermes_cli modules behind.
         def find_spec(self, name, path=None, target=None):
             if name == "hermes_cli" or name.startswith("hermes_cli."):
                 raise ImportError(f"hermes_cli blocked for test: {name}")

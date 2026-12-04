@@ -91,6 +91,24 @@ def test_a_deleted_submodule_that_was_not_reimported_is_put_back(probe_package):
     assert sys.modules[f"{_PROBE}.auth"] is child
 
 
+def test_the_restore_does_not_depend_on_snapshot_order(probe_package):
+    parent, child = probe_package
+    # A child listed before its package, as the Agent lists hermes_cli.left_core_migration.*.
+    snapshot = {f"{_PROBE}.auth": child, _PROBE: parent}
+    second_parent = _fake_module(_PROBE, package=True)
+    second_child = _fake_module(f"{_PROBE}.auth")
+    second_parent.auth = second_child
+    parent.auth = second_child
+    sys.modules[_PROBE] = second_parent
+    sys.modules[f"{_PROBE}.auth"] = second_child
+
+    conftest._restore_hermes_cli_submodules(snapshot)
+
+    assert sys.modules[_PROBE] is parent
+    assert sys.modules[f"{_PROBE}.auth"] is child
+    assert parent.auth is child
+
+
 def test_submodules_first_imported_during_a_test_are_left_alone(probe_package, monkeypatch):
     snapshot = conftest._hermes_cli_submodules_snapshot()
     later = _fake_module(f"{_PROBE}.later")
@@ -126,8 +144,12 @@ def test_the_agent_credential_pool_and_a_fresh_import_agree_after_the_restore():
     the same object agent/credential_pool.py bound at import time."""
     credential_pool = pytest.importorskip("agent.credential_pool")
     auth_mod = getattr(credential_pool, "auth_mod", None)
-    if auth_mod is None or sys.modules.get("hermes_cli.auth") is not auth_mod:
+    if auth_mod is None:
         pytest.skip("this Agent's credential_pool does not bind hermes_cli.auth as auth_mod")
+    # Not a skip: a split here is the state this test exists to catch.
+    assert sys.modules.get("hermes_cli.auth") is auth_mod, (
+        "hermes_cli.auth is already a second copy before this test; an earlier test split it"
+    )
 
     snapshot = conftest._hermes_cli_submodules_snapshot()
     real = {name: mod for name, mod in sys.modules.items() if name.startswith("hermes_cli.")}
