@@ -109,14 +109,91 @@ def _launcher_dotenv_values(env_path) -> dict[str, str]:
     return values
 
 
+def _strip_literal_inline_comment(value: str) -> str:
+    """Drop a ``# ...`` comment after a value: a quoted value ends at its closing quote (backslash-aware
+    inside double quotes), an unquoted one at its first whitespace-then-``#``."""
+    value = value.strip()
+    if not value:
+        return value
+    quote = value[0]
+    if quote in ("'", '"'):
+        i = 1
+        while i < len(value):
+            ch = value[i]
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                return value[:i + 1] if value[i + 1:].lstrip().startswith("#") else value
+            i += 1
+        return value  # unterminated quote: left as written
+    return re.split(r"\s+#", value, maxsplit=1)[0].strip()
+
+
+def _parse_literal_env_value(raw_value: str) -> str:
+    """A bare, ``'single'`` or ``"double"`` value; inside double quotes only ``\\"`` and ``\\\\`` are
+    unescaped, so ``\\t`` and ``\\n`` stay two characters, as a shell keeps them."""
+    value = raw_value.strip()
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        quoted = value[1:-1]
+        parsed: list[str] = []
+        i = 0
+        while i < len(quoted):
+            escaped = quoted[i] == "\\" and quoted[i + 1:i + 2] in ('"', "\\")
+            parsed.append(quoted[i + 1] if escaped else quoted[i])
+            i += 2 if escaped else 1
+        return "".join(parsed)
+    if len(value) >= 2 and value[0] == value[-1] == "'":
+        return value[1:-1]
+    return value
+
+
+def _shell_sourced_dotenv_values(env_path) -> dict[str, str]:
+    """A .env file's values with double-quoted escapes kept literal, the way a shell's ``set -a; . file``
+    exports the lines Hermes writes; {} when the file can't be read.
+
+    Up to v0.23.5 the Agent's ``load_env_file`` read files exactly this way, and WebUI's launch-env provenance
+    (``operator_env()``, the root launch env) was built and tested against it. Since v0.23.6 that reader decodes
+    ``\\t``/``\\n`` inside double quotes like python-dotenv, which a shell does not, so a shell-sourced value
+    stopped matching. This is a frozen copy of the earlier tokenizer, so the check no longer depends on the
+    installed Agent: ``export`` prefix, full-line and inline ``#`` comments, ``'single'`` literal,
+    ``"double"`` with only ``\\"`` and ``\\\\`` unescaped. It is deliberately not a shell parser:
+    multi-line quotes, ``;`` lists, expansions and commands read as they always did. Bytes decode the way
+    ``os.environ`` does (``os.fsdecode``), so a value with an invalid UTF-8 byte still matches its export."""
+    try:
+        raw = Path(env_path).expanduser().read_bytes()
+    except Exception:
+        return {}
+    raw = raw[3:] if raw.startswith(b"\xef\xbb\xbf") else raw
+    try:
+        text = os.fsdecode(raw)
+    except Exception:
+        text = raw.decode("latin-1")
+    values: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        if sep and key:
+            values[key] = _parse_literal_env_value(_strip_literal_inline_comment(value))
+    return values
+
+
 # The launch home's .env as it was at startup. Shell launchers (ctl.sh) source $HERMES_HOME/.env before Python
 # starts, so for a NAMED profile home those values sit in os.environ looking like launcher exports; this snapshot
 # is the provenance record that tells them apart (#8432).
 _INITIAL_HERMES_HOME_DOTENV = _read_dotenv_values(Path(_INITIAL_HERMES_HOME) / '.env') if _INITIAL_HERMES_HOME else {}
-# The same file as ctl.sh exported it (escapes decoded, inline comment dropped); the Agent's reading is recorded
+# The same file as ctl.sh exported it (escapes decoded, inline comment dropped), and as a shell exported it after
+# `set -a; . file` (inline comment dropped, double-quoted \t \n \r kept literal); the Agent's reading is recorded
 # at startup by _named_launch_home_readings().
 _INITIAL_HERMES_HOME_LAUNCHER_DOTENV = (
     _launcher_dotenv_values(Path(_INITIAL_HERMES_HOME) / '.env') if _INITIAL_HERMES_HOME else {})
+_INITIAL_HERMES_HOME_SHELL_DOTENV = (
+    _shell_sourced_dotenv_values(Path(_INITIAL_HERMES_HOME) / '.env') if _INITIAL_HERMES_HOME else {})
 _NAMED_LAUNCH_HOME_AGENT_READINGS: dict[str, dict[str, str]] = {}
 _INITIAL_ISOLATED_PROFILE_OPT_IN = os.getenv('HERMES_WEBUI_ISOLATED_PROFILE', '').strip().lower()
 _ISOLATED_SYMLINK_WARNING_EMITTED = False
@@ -1484,6 +1561,23 @@ def _value_from_dotenv(key, value, dotenv: dict[str, str]) -> bool:
     return bool(value) and key in dotenv and str(dotenv[key] or "").strip() == value
 
 
+def _matching_reading(key, value, readings) -> Optional[int]:
+    """Index of the reading *value* for *key* came from: the first whose value is exactly *value*, else the
+    first equal to it stripped (``_value_from_dotenv``); None when none is. An exact match wins so a key is
+    re-read the way the launcher read it: a stripped match alone can pick a reader whose value carries
+    whitespace the launcher never exported (``"KEY\\n"``: ctl.sh drops the trailing newline, python-dotenv
+    keeps it)."""
+    if not str(value or "").strip():
+        return None
+    for index, dotenv in enumerate(readings):
+        if dotenv.get(key) == value:
+            return index
+    for index, dotenv in enumerate(readings):
+        if _value_from_dotenv(key, value, dotenv):
+            return index
+    return None
+
+
 def _agent_env_file_reader():
     """The Agent's ``.env`` reader (``agent.secret_scope.load_env_file``); WebUI's on an older Agent."""
     try:
@@ -1495,19 +1589,22 @@ def _agent_env_file_reader():
 
 
 def _named_launch_home_readings() -> tuple[dict[str, str], ...]:
-    """The launch home's ``.env`` as it was at startup, by each reading a launcher's export can equal: WebUI's
-    and ctl.sh's (recorded at import) and the Agent's (``load_env_file``; what ``set -a; . file`` exports),
-    recorded by ``init_profile_state()``. A reading through WebUI's fallback reader (Agent not importable yet,
+    """The launch home's ``.env`` as it was at startup, by each reading a launcher's export can equal: WebUI's,
+    ctl.sh's and a shell's ``set -a; . file`` (recorded at import), and the Agent's (``load_env_file``; what a
+    launcher that loads the file through the Agent exports), recorded by ``init_profile_state()``. The shell
+    reading is WebUI's own: up to v0.23.5 the Agent's reader read the file that way too, since v0.23.6 it
+    decodes escapes like python-dotenv. A reading through WebUI's fallback reader (Agent not importable yet,
     or without ``load_env_file``) is not recorded, so a later call takes the Agent's; WebUI's is already here."""
     if not _INITIAL_HERMES_HOME:
         return ()
     home = str(_INITIAL_HERMES_HOME)
+    webui = (_INITIAL_HERMES_HOME_DOTENV, _INITIAL_HERMES_HOME_LAUNCHER_DOTENV, _INITIAL_HERMES_HOME_SHELL_DOTENV)
     if home not in _NAMED_LAUNCH_HOME_AGENT_READINGS:
         reader = _agent_env_file_reader()
         if reader is _read_dotenv_values:
-            return _INITIAL_HERMES_HOME_DOTENV, _INITIAL_HERMES_HOME_LAUNCHER_DOTENV
+            return webui
         _NAMED_LAUNCH_HOME_AGENT_READINGS[home] = reader(Path(home).expanduser() / '.env')
-    return _INITIAL_HERMES_HOME_DOTENV, _INITIAL_HERMES_HOME_LAUNCHER_DOTENV, _NAMED_LAUNCH_HOME_AGENT_READINGS[home]
+    return (*webui, _NAMED_LAUNCH_HOME_AGENT_READINGS[home])
 
 
 def _matches_launch_home_env(key, value, readings=None) -> bool:
@@ -2478,10 +2575,11 @@ def _install_operator_env_as_agent_launch_env() -> None:
 
     When the launcher sourced the root ``.env`` (``HERMES_HOME`` unset or the root; ctl.sh sources
     ``${HERMES_HOME:-$HOME/.hermes}/.env``) it also leaves out the values equal to that file (read
-    as the Agent reads it), by value as ``operator_env()`` does for a named launch home. Root's
-    scope reads the file itself; a named launch profile (a saved active profile) gets exactly
-    those keys from the current file each time its launch env is built, under its own ``.env``.
-    Either way a key changed or removed in Settings applies without a restart."""
+    as the Agent reads it, as ctl.sh decodes it, or as a shell's ``set -a; . file`` exports it), by
+    value as ``operator_env()`` does for a named launch home. Root's scope reads the file itself; a
+    named launch profile (a saved active profile) gets exactly those keys from the current file each
+    time its launch env is built, under its own ``.env``. Either way a key changed or removed in
+    Settings applies without a restart."""
     try:
         from tui_gateway import launch_profile_policy as _lpp
     except Exception:
@@ -2490,32 +2588,33 @@ def _install_operator_env_as_agent_launch_env() -> None:
         logger.warning("Hermes Agent has no launch_profile_policy._launch_env; "
                        "launch-profile secret scopes keep reading the live process env")
         return
-    load_env_file = _agent_env_file_reader()
     root_env = Path(_DEFAULT_HERMES_HOME) / '.env'
-    root_dotenv: dict[str, str] = {}
-    root_launcher: dict[str, str] = {}
+    # In order of preference when several match: the Agent's reading, ctl.sh's (double-quoted \n \r \t decoded),
+    # a shell's (escapes kept literal; the Agent's reader read that way up to v0.23.5, not since v0.23.6).
+    readers = (_agent_env_file_reader(), _launcher_dotenv_values, _shell_sourced_dotenv_values)
+    root_readings: list[dict[str, str]] = []
     if not _INITIAL_HERMES_HOME or _is_root_profile_home(_INITIAL_HERMES_HOME):
-        root_dotenv = load_env_file(root_env)
-        root_launcher = _launcher_dotenv_values(root_env)
-        if not root_dotenv:
+        root_readings = [reader(root_env) for reader in readers]
+        if not any(root_readings):
             logger.debug("No readable root .env values to leave out of the frozen launch env")
     launch_env = operator_env()
-    # A key matches the root .env as the Agent reads it or as ctl.sh decoded it (double-quoted \n \r \t);
-    # each is re-read the way it matched, so a saved active named profile keeps the value base gave it.
-    agent_keys = {k for k, v in launch_env.items() if _value_from_dotenv(k, v, root_dotenv)}
-    launcher_keys = {k for k, v in launch_env.items()
-                     if k not in agent_keys and _value_from_dotenv(k, v, root_launcher)}
-    root_keys = agent_keys | launcher_keys
+    # Each key is re-read the way it matched, so a saved active named profile keeps the value base gave it.
+    root_keys: dict[str, int] = {}
+    for k, v in launch_env.items():
+        index = _matching_reading(k, v, root_readings)
+        if index is not None:
+            root_keys[k] = index
     frozen = {k: v for k, v in launch_env.items() if k not in root_keys}
     if not root_keys or _is_root_profile_home(get_process_profile_home()):
         _lpp._launch_env = lambda: dict(frozen)
         return
 
     def _launch_env_with_current_root_values() -> dict[str, str]:
-        current = load_env_file(root_env)
-        decoded = _launcher_dotenv_values(root_env) if launcher_keys else {}
-        return {**frozen, **{k: current[k] for k in agent_keys if k in current},
-                **{k: decoded[k] for k in launcher_keys if k in decoded}}
+        env = dict(frozen)
+        for index in sorted(set(root_keys.values())):
+            current = readers[index](root_env)
+            env.update({k: current[k] for k, i in root_keys.items() if i == index and k in current})
+        return env
 
     _lpp._launch_env = _launch_env_with_current_root_values
 
