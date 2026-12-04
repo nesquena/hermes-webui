@@ -28,7 +28,11 @@ try:
     from agent.secret_scope import current_secret_scope, serves_routed_profile  # noqa: F401
     from tools import mcp_tool as mcp_core
     from tools.mcp_tool_discovery import discover_mcp_tools
-    from tools.mcp_tool_lifecycle import shutdown_mcp_servers
+    from api.agent_compat import agent_attr
+    # Agent v0.23.6 moved it to tools.mcp.lifecycle with no compat name for the old module.
+    shutdown_mcp_servers = agent_attr(
+        "tools.mcp_tool", "shutdown_mcp_servers", ("tools.mcp_tool_lifecycle", "tools.mcp.lifecycle")
+    )
 except Exception as exc:  # pragma: no cover - depends on the installed agent
     pytest.skip(
         f"requires hermes-agent with profile-scoped MCP (serves_routed_profile) and the mcp SDK: {exc}",
