@@ -9462,7 +9462,7 @@ function _resolveSessionIdFromSidebarLineage(sid){
     const isExternal=typeof _isExternalSession==='function'
       ? _isExternalSession(row)
       : !!(row&&(row.is_cli_session||row.session_source==='messaging'));
-    const allowsParentAlias=!isReset||(!!(rootId&&rootId!==row.session_id)&&!isExternal);
+    const allowsParentAlias=!isReset||(!!(rootId&&rootId!==row.session_id)&&(!isExternal||row.sidebar_has_webui_copy===true));
     if(key===sid||(allowsParentAlias&&row.parent_session_id===sid)||row._lineage_root_id===sid||row.lineage_root_id===sid||_sessionLineageContainsSession(row,sid)){
       candidates.push(row);
     }
