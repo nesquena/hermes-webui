@@ -14284,6 +14284,7 @@ _TERMINAL_BACKEND_IDENTITY_FIELDS: tuple[str, ...] = (
 )
 _TERMINAL_BACKEND_IDENTITY_DEFAULTS: dict[str, str] = {
     'TERMINAL_SSH_PORT': '22',
+    'TERMINAL_SSH_KEY': '',
 }
 
 _TERMINAL_ENV_IDENTITY_BY_KEY: dict[
@@ -14374,9 +14375,8 @@ def _terminal_environment_creator_state(
         has_unknown = False
         for field, c_val, r_val in zip(_TERMINAL_BACKEND_IDENTITY_FIELDS, creator_id, req_id, strict=True):
             if r_val == '':
-                effective_default = _TERMINAL_BACKEND_IDENTITY_DEFAULTS.get(field, '')
-                if effective_default != '' and c_val != '':
-                    if c_val != effective_default:
+                if field in _TERMINAL_BACKEND_IDENTITY_DEFAULTS and c_val != '':
+                    if c_val != _TERMINAL_BACKEND_IDENTITY_DEFAULTS[field]:
                         return 'mismatch'
                 continue
             if c_val != '':
@@ -14407,7 +14407,93 @@ def _terminal_tool_module():
     return None
 
 
-def _invalidate_stale_terminal_environments(identity: tuple[str, ...] | dict | None) -> list[str]:
+def _file_ops_module():
+    """Resolve the Agent file-tools module, or None if unavailable."""
+    try:
+        import tools.file_tools as _mod
+        return _mod
+    except Exception:
+        pass
+    try:
+        import hermes_cli.tools.file_tools as _mod
+        return _mod
+    except Exception:
+        pass
+    return None
+
+
+_THREAD_LOCK_TYPES = (type(threading.Lock()), type(threading.RLock()))
+
+
+def _terminal_env_visit_keys(
+    tool_mod: object,
+    active_envs: dict,
+    env_lock: object,
+    session_id: str | None,
+) -> list[str]:
+    """Build the deterministic, de-duplicated list of cache keys to inspect."""
+    visit_keys: list[str] = []
+    seen: set[str] = set()
+
+    def _add_key(key: object) -> None:
+        if isinstance(key, str) and key and key not in seen:
+            seen.add(key)
+            visit_keys.append(key)
+
+    for key in _TERMINAL_ENV_CACHE_KEYS:
+        _add_key(key)
+
+    if isinstance(session_id, str) and session_id:
+        raw_session_key = f'session:{session_id}'
+        _add_key(raw_session_key)
+
+        qualify_fn = getattr(tool_mod, '_qualify_task_key', None)
+        if callable(qualify_fn):
+            try:
+                qualified = qualify_fn(raw_session_key)
+            except Exception:
+                qualified = None
+            _add_key(qualified)
+
+        suffix = f':session:{session_id}'
+        with env_lock:
+            active_keys = sorted(k for k in active_envs.keys() if isinstance(k, str))
+        for key in active_keys:
+            if key in seen or key.endswith(suffix):
+                _add_key(key)
+
+    return visit_keys
+
+
+def _retire_stale_file_ops_wrappers(
+    removed_objects: list[object],
+    live_by_key: dict[str, object],
+) -> None:
+    """Pop cached file-ops wrappers bound to retired or non-live terminal environments."""
+    file_ops_mod = _file_ops_module()
+    if file_ops_mod is None:
+        return
+    file_ops_cache = getattr(file_ops_mod, '_file_ops_cache', None)
+    file_ops_lock = getattr(file_ops_mod, '_file_ops_lock', None)
+    if not isinstance(file_ops_cache, dict) or not isinstance(file_ops_lock, _THREAD_LOCK_TYPES):
+        return
+
+    with file_ops_lock:
+        for cache_key, wrapper in list(file_ops_cache.items()):
+            wrapper_env = getattr(wrapper, 'env', None)
+            live_env = live_by_key.get(cache_key)
+            if live_env is not None and wrapper_env is live_env:
+                continue
+            if any(wrapper_env is obj for obj in removed_objects):
+                file_ops_cache.pop(cache_key, None)
+            elif cache_key in live_by_key and wrapper_env is not live_env:
+                file_ops_cache.pop(cache_key, None)
+
+
+def _invalidate_stale_terminal_environments(
+    identity: tuple[str, ...] | dict | None,
+    session_id: str | None = None,
+) -> list[str]:
     """Evict cached terminal environments when the backend identity changes."""
     if identity is None:
         return []
@@ -14424,8 +14510,10 @@ def _invalidate_stale_terminal_environments(identity: tuple[str, ...] | dict | N
         if not isinstance(active_envs, dict) or env_lock is None:
             return []
 
+        visit_keys = _terminal_env_visit_keys(tool_mod, active_envs, env_lock, session_id)
         candidates: list[tuple[str, object]] = []
-        for key in _TERMINAL_ENV_CACHE_KEYS:
+        live_by_key: dict[str, object] = {}
+        for key in visit_keys:
             inspected = active_envs.get(key)
             if inspected is None:
                 # An absent cache entry leaves a pending expectation for the requesting backend
@@ -14448,50 +14536,53 @@ def _invalidate_stale_terminal_environments(identity: tuple[str, ...] | dict | N
                     _TERMINAL_ENV_IDENTITY_BY_KEY[key] = (None, identity, claims)
                 continue
 
+            retained = False
             with _TERMINAL_ENV_IDENTITY_LOCK:
                 if key not in _TERMINAL_ENV_IDENTITY_BY_KEY:
                     # Adopting the current identity on first sight preserves any pre-existing
                     # environment already running for the active backend while establishing a baseline.
                     _TERMINAL_ENV_IDENTITY_BY_KEY[key] = (inspected, identity, ())
-                    continue
-                entry = _TERMINAL_ENV_IDENTITY_BY_KEY[key]
-                if isinstance(entry, tuple) and len(entry) >= 2:
-                    recorded_env = entry[0]
-                    recorded_identity = entry[1]
-                    if len(entry) >= 3 and isinstance(entry[2], (tuple, list)):
-                        claims = tuple(entry[2])
-                    elif recorded_identity is not None:
-                        claims = (recorded_identity,)
-                    else:
-                        claims = ()
+                    retained = True
                 else:
-                    recorded_env, recorded_identity, claims = None, None, ()
+                    entry = _TERMINAL_ENV_IDENTITY_BY_KEY[key]
+                    if isinstance(entry, tuple) and len(entry) >= 2:
+                        recorded_env = entry[0]
+                        recorded_identity = entry[1]
+                        if len(entry) >= 3 and isinstance(entry[2], (tuple, list)):
+                            claims = tuple(entry[2])
+                        elif recorded_identity is not None:
+                            claims = (recorded_identity,)
+                        else:
+                            claims = ()
+                    else:
+                        recorded_env, recorded_identity, claims = None, None, ()
 
-                if recorded_env is None:
-                    # Decide ownership from creator evidence rather than request expectation (#9386 round 3 & 4).
-                    creator_state = _terminal_environment_creator_state(inspected, identity)
-                    if creator_state == 'match':
-                        if active_envs.get(key) is inspected:
-                            _TERMINAL_ENV_IDENTITY_BY_KEY[key] = (inspected, identity, ())
-                            continue
-                    elif creator_state == 'mismatch':
-                        pass
-                    elif creator_state == 'unknown':
-                        if (
-                            len(claims) == 1
-                            and claims[0] == identity
-                            and active_envs.get(key) is inspected
-                        ):
-                            _TERMINAL_ENV_IDENTITY_BY_KEY[key] = (inspected, identity, ())
-                            continue
-                    # Otherwise the object belongs to another backend or remains unverified; evict it.
-                elif recorded_env is inspected and recorded_identity == identity:
-                    continue
+                    if recorded_env is None:
+                        # Decide ownership from creator evidence rather than request expectation (#9386 round 3 & 4).
+                        creator_state = _terminal_environment_creator_state(inspected, identity)
+                        if creator_state == 'match':
+                            if active_envs.get(key) is inspected:
+                                _TERMINAL_ENV_IDENTITY_BY_KEY[key] = (inspected, identity, ())
+                                retained = True
+                        elif creator_state == 'mismatch':
+                            pass
+                        elif creator_state == 'unknown':
+                            if (
+                                len(claims) == 1
+                                and claims[0] == identity
+                                and active_envs.get(key) is inspected
+                            ):
+                                _TERMINAL_ENV_IDENTITY_BY_KEY[key] = (inspected, identity, ())
+                                retained = True
+                        # Otherwise the object belongs to another backend or remains unverified; evict it.
+                    elif recorded_env is inspected and recorded_identity == identity:
+                        retained = True
+
+            if retained:
+                live_by_key[key] = inspected
+                continue
 
             candidates.append((key, inspected))
-
-        if not candidates:
-            return []
 
         evicted_keys: list[str] = []
         removed_objects: list[object] = []
@@ -14506,11 +14597,16 @@ def _invalidate_stale_terminal_environments(identity: tuple[str, ...] | dict | N
                     with _TERMINAL_ENV_IDENTITY_LOCK:
                         _TERMINAL_ENV_IDENTITY_BY_KEY[key] = (None, identity, (identity,))
                 else:
+                    if current is not None:
+                        live_by_key[key] = current
                     with _TERMINAL_ENV_IDENTITY_LOCK:
                         if current is None:
                             _TERMINAL_ENV_IDENTITY_BY_KEY[key] = (None, identity, (identity,))
                         else:
                             _TERMINAL_ENV_IDENTITY_BY_KEY[key] = (current, None, ())
+
+        if removed_objects or live_by_key:
+            _retire_stale_file_ops_wrappers(removed_objects, live_by_key)
 
         # Cleanup runs outside all locks to prevent blocking concurrent turns or deadlocking with teardown.
         cleaned_ids: set[int] = set()
@@ -16862,7 +16958,8 @@ def _run_agent_streaming(
             _cache_new_agent = False
             if ephemeral:
                 _invalidate_stale_terminal_environments(
-                    _terminal_backend_identity(_safe_profile_runtime_env) if _safe_profile_runtime_env else None
+                    _terminal_backend_identity(_safe_profile_runtime_env) if _safe_profile_runtime_env else None,
+                    session_id=session_id,
                 )
                 agent, _ = construct_profile_scoped_agent(
                     _AIAgent, _agent_kwargs, profile_home=_profile_home,
@@ -16995,7 +17092,8 @@ def _run_agent_streaming(
                 else:
                     # #8517: memory bound to this session's profile, else not cached.
                     _invalidate_stale_terminal_environments(
-                        _terminal_backend_identity(_safe_profile_runtime_env) if _safe_profile_runtime_env else None
+                        _terminal_backend_identity(_safe_profile_runtime_env) if _safe_profile_runtime_env else None,
+                        session_id=session_id,
                     )
                     agent, _cache_new_agent = construct_profile_scoped_agent(
                         _AIAgent, _agent_kwargs, profile_home=_profile_home,
