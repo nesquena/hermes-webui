@@ -17,6 +17,12 @@ rule is restated here: the guards under test are the production ones.
 
 Cases: two failures that must restore, plus three controls that must not
 clobber (newer typed input, a different visible session, and the success path).
+
+Re-review 2026-12-03T04:32:11Z: the offscreen restore persisted the captured
+question even after the asking session's saved draft advanced during the
+request, so a late failure replaced newer saved text and attachments. The
+restore is now bound to the draft revision captured before the request and
+must refuse when that revision has advanced; the last two cases cover it.
 """
 from __future__ import annotations
 
@@ -49,6 +55,7 @@ const SCENARIOS = __SCENARIOS__;
 
 async function runScenario(sc) {
   const rec = {toasts: [], drafts: [], attached: [], composerAfter: null};
+  const revs = {};
   const composer = {value: sc.composer};
   const S = {
     busy: false,
@@ -61,6 +68,13 @@ async function runScenario(sc) {
     S: S,
     $: function (sel) { return sel === 'msg' ? composer : null; },
     api: async function () {
+      // A newer draft saved in the asking session while its request was in
+      // flight advances that session's draft revision (the session-switch save
+      // and the keystroke autosave both do this in production).
+      if (sc.advanceDraftRev) {
+        const adv = sc.advanceDraftRev;
+        revs[adv.sid] = (revs[adv.sid] || 0) + 1;
+      }
       // The user can switch chats while the request is in flight: the composer
       // then belongs to the session they moved to, not to the one that asked.
       if (sc.switchTo) {
@@ -83,6 +97,7 @@ async function runScenario(sc) {
       rec.attached.push([parentSid, streamId, question]);
     },
     _normalizeGoalContinuationId: function (v) { return String(v || '').trim(); },
+    _composerDraftRevision: function (sid) { return revs[sid] || 0; },
     _setRestoredGoalContinuationDraft: function () {},
     _clearRestoredGoalContinuationDraft: function () {},
     _saveComposerDraftNow: function (sid, text, files) {
@@ -123,6 +138,17 @@ def _scenarios() -> list[dict]:
         # the session they moved to; the asking session keeps its own draft.
         dict(common, id="another_visible_session_is_not_touched", fail="reject", status=409,
              message=BUSY_MESSAGE, switchTo="sid-2"),
+        # Defect (re-review 2026-12-03): a newer saved draft in the ASKING session
+        # (text plus an attachment) followed by navigation and a late failure must
+        # not be replaced by the captured question.
+        dict(common, id="newer_saved_draft_survives_late_rejection", fail="reject", status=409,
+             message=BUSY_MESSAGE, switchTo="sid-2",
+             advanceDraftRev={"sid": "sid-1", "text": "a newer saved draft",
+                              "files": ["note.txt"]}),
+        dict(common, id="newer_saved_draft_survives_late_error_body", fail="result",
+             result={"error": "gateway backend"}, switchTo="sid-2",
+             advanceDraftRev={"sid": "sid-1", "text": "a newer saved draft",
+                              "files": ["note.txt"]}),
         # Control: success keeps the composer clear and streams the answer.
         dict(common, id="success_does_not_restore", fail="result",
              result={"stream_id": "stream-9", "parent_session_id": "sid-1"}),
@@ -186,6 +212,18 @@ def test_a_different_visible_session_is_never_given_the_question(harness):
     assert rec["attached"] == []
     # The owning session still keeps its copy: the draft is persisted for sid-1.
     assert rec["drafts"] == [["sid-1", COMMAND_TEXT, []]]
+
+
+@pytest.mark.parametrize("case", ["newer_saved_draft_survives_late_rejection",
+                                   "newer_saved_draft_survives_late_error_body"])
+def test_a_stale_restore_never_replaces_a_newer_saved_draft(harness, case):
+    rec = harness[case]
+    assert rec["attached"] == [], f"{case}: a failed request must not attach a stream"
+    assert rec["toasts"], f"{case}: the failure must still be reported"
+    assert rec["composerAfter"] == "", "the visible session's composer was polluted"
+    assert rec["drafts"] == [], (
+        f"{case}: the captured question replaced the asking session's newer saved draft"
+    )
 
 
 def test_a_successful_btw_still_streams_and_leaves_the_composer_empty(harness):

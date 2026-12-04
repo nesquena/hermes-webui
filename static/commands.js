@@ -2405,10 +2405,13 @@ async function undoLastExchange(){await cmdUndo();}
 // under the production guards: only for the session that asked, and only while the
 // composer is still empty, so a newer draft or another session's draft is never
 // overwritten.
-function _restoreBtwQuestionAfterFailure(question, sid){
+function _restoreBtwQuestionAfterFailure(question, sid, draftRevision){
   const restore=String(question||'').trim();
   if(!restore) return false;
   if(typeof _restoreComposerDraftAfterFailedSend!=='function') return false;
+  const currentRevision=typeof _composerDraftRevision==='function'?_composerDraftRevision(sid):0;
+  const expectedRevision=draftRevision===undefined?currentRevision:draftRevision;
+  if(currentRevision!==expectedRevision) return false;
   return _restoreComposerDraftAfterFailedSend('/btw '+restore, [], sid, null, null);
 }
 async function cmdBtw(args){
@@ -2417,14 +2420,15 @@ async function cmdBtw(args){
   if(!question){showToast(t('cmd_btw_usage'));return;}
   showToast(t('btw_asking'));
   const activeSid=S.session.session_id;
+  const draftRevision=typeof _composerDraftRevision==='function'?_composerDraftRevision(activeSid):0;
   try{
     const r=await api('/api/btw',{method:'POST',body:JSON.stringify({session_id:activeSid,question})});
-    if(r&&r.error){_restoreBtwQuestionAfterFailure(question, activeSid);showToast(r.error);return;}
+    if(r&&r.error){_restoreBtwQuestionAfterFailure(question, activeSid, draftRevision);showToast(r.error);return;}
     // Connect to the ephemeral SSE stream
     const streamId=r.stream_id;
     const parentSid=r.parent_session_id;
     if(typeof attachBtwStream==='function') attachBtwStream(parentSid,streamId,question);
-  }catch(e){_restoreBtwQuestionAfterFailure(question, activeSid);showToast(t('btw_failed')+e.message);}
+  }catch(e){_restoreBtwQuestionAfterFailure(question, activeSid, draftRevision);showToast(t('btw_failed')+e.message);}
 }
 async function cmdBackground(args){
   if(!S.session){showToast(t('no_active_session'));return;}
