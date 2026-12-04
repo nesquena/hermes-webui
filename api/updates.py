@@ -1716,6 +1716,78 @@ def _can_fast_forward_to(path, ref):
     return bool(ok)
 
 
+def _shallow_repository_state(path):
+    """Report whether ``path`` is a shallow checkout: True, False or None.
+
+    Reads the marker git itself consults -- the ``shallow`` file in the
+    repository's git directory -- instead of spawning a git process: callers of
+    the force-update path record every invocation, and asking this question must
+    not add one. An unresolvable git directory is reported as None so callers
+    stay fail-closed.
+    """
+    marker = path / '.git'
+    try:
+        if marker.is_dir():
+            git_dir = marker
+        elif marker.is_file():
+            text = marker.read_text(encoding='utf-8', errors='replace').strip()
+            match = re.match(r'gitdir:\s*(.+)$', text)
+            if not match:
+                return None
+            git_dir = Path(match.group(1).strip())
+            if not git_dir.is_absolute():
+                git_dir = path / git_dir
+        else:
+            return None
+        # A linked worktree keeps the marker in the repository it belongs to.
+        common = git_dir / 'commondir'
+        if common.is_file():
+            common_target = common.read_text(encoding='utf-8', errors='replace').strip()
+            if common_target:
+                common_dir = Path(common_target)
+                if not common_dir.is_absolute():
+                    common_dir = git_dir / common_dir
+                git_dir = common_dir
+        return (git_dir / 'shallow').exists()
+    except OSError:
+        return None
+
+
+def _ancestry_relation(path, ref):
+    """Classify HEAD against ``ref``: same, contains, past, diverged or unknown.
+
+    ``git merge-base --is-ancestor`` proves only the positive direction. A
+    depth-limited graph can hold both commits while hiding the edge that joins
+    them, so a negative answer is conclusive only on a complete repository; a
+    shallow one is deepened with a bounded, tagged fetch and re-asked. Anything
+    still unanswered is ``unknown`` so the caller can fail closed instead of
+    reading "could not decide" as "is not an ancestor".
+    """
+    if _head_contains_ref(path, ref):
+        return 'same' if _can_fast_forward_to(path, ref) else 'contains'
+    shallow = _shallow_repository_state(path)
+    if shallow is False:
+        return 'diverged'
+    if shallow is True:
+        # Bounded ladder: three rounds of fifty commits each, then give up
+        # rather than unshallowing an arbitrarily large history.
+        for _ in range(3):
+            _, deepen_ok = _run_git(
+                ['fetch', '--deepen=50', '--quiet', '--tags', 'origin'],
+                path,
+                timeout=_GIT_NETWORK_TIMEOUT,
+            )
+            if _head_contains_ref(path, ref):
+                return 'same' if _can_fast_forward_to(path, ref) else 'contains'
+            if _can_fast_forward_to(path, ref):
+                return 'past'
+            if _shallow_repository_state(path) is False:
+                return 'diverged'
+            if not deepen_ok:
+                break
+    return 'unknown'
+
+
 def _select_apply_compare_ref(path, channel=DEFAULT_UPDATE_CHANNEL, target=None):
     """Return the same remote ref family that the update check reports.
 
@@ -3042,7 +3114,28 @@ def _apply_force_update_inner(target: str, channel) -> dict:
     # allowed. Refs on a divergent line (neither ancestor nor descendant) are
     # the legitimate force-update case (conflict/diverged recovery) and are
     # also allowed — the guard fires ONLY on a pure-ancestor rewind.
-    if _head_contains_ref(path, compare_ref) and not _can_fast_forward_to(path, compare_ref):
+    #
+    # Only a positive `git merge-base --is-ancestor` answer is proof. A
+    # depth-limited checkout can hold both the installed commit and the release
+    # while hiding the edge between them, so a negative answer there is not
+    # evidence of divergence -- and letting it authorize the reset below rewound
+    # a stable install whose HEAD already contained the release. The relation
+    # probe deepens the graph when it can and reports `unknown` when it cannot;
+    # unknown must never authorize a destructive reset.
+    relation = _ancestry_relation(path, compare_ref)
+    if relation == 'unknown':
+        return {
+            'ok': False,
+            'message': (
+                f'Cannot prove how HEAD relates to {compare_ref} for {target}: '
+                'the repository history is shallow or incomplete. Refusing to '
+                'reset and risk rewinding the checkout.'
+            ),
+            'target': target,
+            'channel': channel,
+            'indeterminate_ancestry': True,
+        }
+    if relation == 'contains':
         return {
             'ok': False,
             'message': (
