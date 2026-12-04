@@ -14,7 +14,12 @@ pre-fix head.
 The repair reads the flag through :func:`_agent_provider_record_enabled`, the
 SAME owning-profile, Agent-compatible expansion the built-in ambiguity guard
 (:func:`_provider_name_ambiguity_in`) already used, so the two audits cannot
-drift apart again.
+drift apart again. The 2026-12-02 gate then reproduced the no-scope case: with
+no Agent profile secret scope bound (the root-profile chat route), the flag was
+left literal and a valid route was refused. ``_agent_provider_record_enabled``
+now falls back to :func:`_runtime_profile_expanded_text` — the owning-profile
+channel runtime resolution reads — and the no-expander cases below assert that
+fallback (disabled -> route preserved; unresolved -> still refused).
 
 These tests drive the real WebUI config loader/cache with a real YAML file on
 disk (the "YAML-backed controls" the gate asks for) plus a stand-in for the

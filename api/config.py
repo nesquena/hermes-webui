@@ -4726,8 +4726,11 @@ def _agent_provider_record_enabled(record: object) -> bool:
     Agent env-expands (``${VAR}`` / ``${env:VAR}``, inner whitespace included) is
     judged by the Agent's own expansion while a profile secret scope is bound
     (:func:`_agent_expanded_text`), so a sibling disabled that way is skipped here
-    too. With no expansion available the flag stays unknown and the record keeps
-    claiming (fail closed) — the reading the built-in guard has always used.
+    too. With no scope bound (the root-profile chat route / no profile name) the
+    flag is judged through :func:`_runtime_profile_expanded_text` — the same
+    owning-profile channel runtime resolution reads — instead of staying literal,
+    which refused a valid exact-key route (#9255 gate, 2026-12-02). A reference
+    neither channel can resolve keeps the record claiming (fail closed).
 
     Non-templated flags (bool, quoted string, plain words) are untouched.
     """
