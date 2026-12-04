@@ -1671,7 +1671,9 @@ def _restore_hermes_cli_module():
 # re-exports — including the module-level ``tools.approval._ApprovalEntry`` alias.
 # The class itself still exists, unchanged, at ``tools.approval_gateway_wait._ApprovalEntry``
 # (identical ``__init__(self, data)`` contract: threading.Event + data dict + an
-# auto-stamped request_id). Several webui gateway-approval tests reference
+# auto-stamped request_id); Agent v0.23.6 moved that module to
+# ``approval.gateway_wait`` with no compat name for the old path, so both are tried.
+# Several webui gateway-approval tests reference
 # ``_ApprovalEntry`` through ``tools.approval`` (its pre-split public location):
 # on a box with the NEW agent installed the attribute is gone (AttributeError via
 # the module's PEP-562 ``__getattr__``); on an OLD agent it is still present. No
@@ -1694,7 +1696,11 @@ def _backfill_approval_entry_facade():
         return  # agent not importable here → agent-dependent tests skip anyway
     if getattr(_approval_mod, "_ApprovalEntry", None) is None:
         try:
-            from tools.approval_gateway_wait import _ApprovalEntry as _entry_cls
+            from api.agent_compat import agent_attr
+
+            _entry_cls = agent_attr(
+                "tools.approval_gateway_wait", "_ApprovalEntry", "approval.gateway_wait"
+            )
         except Exception:
             return  # unexpected layout → let tests skip/fail loudly, don't fake it
         _approval_mod._ApprovalEntry = _entry_cls
