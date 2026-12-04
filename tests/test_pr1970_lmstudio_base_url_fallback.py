@@ -275,6 +275,8 @@ providers:
                 ).encode()
 
         monkeypatch.setattr(_urlreq, "urlopen", lambda *_a, **_kw: _ModelsResponse())
+        # Catalog probes resolve through the origin-bound seam (#9225).
+        monkeypatch.setattr(config, "_open_catalog_probe", lambda *_a, **_kw: _ModelsResponse())
         monkeypatch.setattr(
             _socket,
             "getaddrinfo",
@@ -351,6 +353,8 @@ providers:
                 ).encode()
 
         monkeypatch.setattr(_urlreq, "urlopen", lambda *_a, **_kw: _ModelsResponse())
+        # Catalog probes resolve through the origin-bound seam (#9225).
+        monkeypatch.setattr(config, "_open_catalog_probe", lambda *_a, **_kw: _ModelsResponse())
         monkeypatch.setattr(
             _socket,
             "getaddrinfo",

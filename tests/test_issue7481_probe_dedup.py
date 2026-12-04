@@ -257,6 +257,7 @@ def test_full_request_url_keeps_tenant_catalogs_distinct(
         return _FakeResponse({"data": [{"id": model}]})
 
     monkeypatch.setattr(urllib.request, "urlopen", probe)
+    monkeypatch.setattr(cfg, "_open_catalog_probe", probe)
     models = _models_by_provider(cfg.get_available_models())
     assert models["custom:tenant-one"] == ["one"]
     assert models["custom:tenant-two"] == ["two"]
