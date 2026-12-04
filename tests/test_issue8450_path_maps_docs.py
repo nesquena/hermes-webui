@@ -59,6 +59,15 @@ def test_the_doc_describes_the_trust_rules_it_cannot_omit():
         assert needle in lowered, f"the doc must mention {needle!r}"
 
 
+def test_the_doc_states_mapped_root_confinement():
+    """The maintainer ruling must be visible to operators reading the doc."""
+    doc = MAPS_DOC.read_text(encoding="utf-8")
+    lowered = doc.lower()
+    assert "confinement boundary" in lowered
+    assert "fails closed" in lowered
+    assert "shared-home" in lowered
+
+
 def test_the_doc_states_the_profile_authority_limits():
     """#8450 re-gate round 5: the documented trust-rule limits must name the
     isolated session-owner authority the repair implements.

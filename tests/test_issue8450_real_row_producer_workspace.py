@@ -266,6 +266,24 @@ def test_row_without_agent_cwd_keeps_the_host_local_fallback(
     assert projected["workspace"] != str(mapped_profile["alice_ws"])
 
 
+def test_unmatched_shared_home_agent_path_keeps_the_host_fallback(
+    mapped_profile, monkeypatch
+):
+    """The producer must not adopt an unmapped path merely because it is trusted."""
+    unmatched = mapped_profile["home"] / "unmapped-shared-home"
+    unmatched.mkdir()
+
+    rows = _produce_rows(
+        mapped_profile, monkeypatch, session_id="cli-unmatched", cwd=str(unmatched)
+    )
+
+    projected = rows["cli-unmatched"]
+    assert projected["workspace"] != str(unmatched)
+    assert projected["workspace"] == str(
+        workspace_mod.get_last_workspace(profile="alice")
+    )
+
+
 def test_unmapped_agent_path_does_not_widen_the_trust_boundary(
     mapped_profile, monkeypatch
 ):

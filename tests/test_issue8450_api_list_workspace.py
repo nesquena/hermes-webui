@@ -205,6 +205,30 @@ def test_api_list_serves_the_owner_mapped_root(mapped_cli_world, monkeypatch):
     assert "secret.txt" in names, names
 
 
+def test_api_list_rejects_a_mapped_owners_unmatched_shared_home_path(
+    mapped_cli_world, monkeypatch
+):
+    """A mapped owner's local root is confined to its declared map.
+
+    The path exists under the shared home, so the generic trust resolver
+    would accept it. The real row producer and the real listing handler must
+    nevertheless fail closed because the owner profile declared a map and
+    this path matches none of its entries.
+    """
+    unmatched = mapped_cli_world["home"] / "unmapped-shared-home"
+    unmatched.mkdir()
+    (unmatched / "secret.txt").write_text("MUST-NOT-LEAK", encoding="utf-8")
+
+    handler, row = _produce_and_list(
+        mapped_cli_world, monkeypatch, cwd=str(unmatched)
+    )
+
+    assert handler.status == 404, bytes(handler.body).decode("utf-8", "replace")
+    # The producer must not launder the unmatched path into an adopted row
+    # merely because the generic trust rule accepts the shared home.
+    assert row["workspace"] != str(unmatched)
+
+
 def test_api_list_reads_the_owner_bytes_not_the_fallback_bytes(
     mapped_cli_world, monkeypatch
 ):

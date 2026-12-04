@@ -1291,26 +1291,29 @@ def _translate_agent_workspace_parts(
 def workspace_translation_applies(
     workspace: str | Path | None, profile: str | Path | None
 ) -> bool:
-    """True when a declared per-profile map actually translates *workspace*.
+    """True when *profile*'s declared map governs local workspace resolution.
 
-    Consumers that ask a host-local existence question about a session's
-    workspace must NOT stat a translated session's agent-visible name: in a
-    multi-container deployment that path is absent on the WebUI host by
-    design, and recovery tiers would mistake it for a deleted directory —
-    overwriting the agent-visible binding with a WebUI-local fallback. For
-    such sessions the WebUI-local view (resolved fail-closed by
-    :func:`resolve_webui_workspace`) answers the existence question instead.
+    A declared map is a confinement boundary: every non-empty workspace for
+    that profile must go through :func:`resolve_webui_workspace`, which
+    translates a matching agent path and fails closed when no entry matches.
+    Returning False merely because a particular path did not match would let
+    callers fall back to the generic shared-home / saved-workspace trust
+    branches and escape the profile's mapped roots.
+
+    Consumers that ask a host-local existence question therefore use this
+    helper to decide whether the translation tier is authoritative. A
+    translated session's agent-visible name may be absent on the WebUI host
+    by design, so recovery must use the fail-closed local view instead of
+    stat'ing that name and overwriting the agent-visible binding.
 
     Returns False for profile-less sessions, profiles with no declared map,
-    and agent paths outside every mapped prefix — those keep the pre-existing
-    direct-path semantics byte-for-byte.
+    and empty workspaces. Those keep the pre-existing direct-path semantics.
+    Remote/SSH profiles with a declared map still return True; the resolver's
+    remote bypass preserves their target-side path.
     """
     if profile in (None, "") or workspace in (None, ""):
         return False
-    maps = _workspace_path_map(profile)
-    if maps is None:
-        return False
-    return _translate_agent_workspace(workspace, maps) is not None
+    return _workspace_path_map(profile) is not None
 
 
 def resolve_webui_workspace(
@@ -1414,11 +1417,14 @@ def resolve_webui_workspace(
         root = trusted_root
         return (root, safe_resolve_ws(root, str(rel))) if rel not in (None, "") else root
 
-    # (5) Mapped profile, unmapped path: fail closed on untrusted paths — a
-    #     sibling mount named directly must not pass just because this process
-    #     can see it (the reviewer's load-bearing invariant).
-    root = resolve_trusted_workspace(workspace, profile)
-    return (root, safe_resolve_ws(root, str(rel))) if rel not in (None, "") else root
+    # (5) Mapped profile, unmapped path: a declared map is a confinement
+    #     boundary, not a translation hint. The generic shared-home / saved /
+    #     boot-default trust branches must never become a fallback here: an
+    #     existing path outside every mapped prefix is still outside this
+    #     profile's allowed local roots and therefore fails closed.
+    raise ValueError(
+        f"Path is outside every workspace map declared by profile {profile!r}: {workspace}"
+    )
 
 
 def resolve_implicit_workspace_with_recovery(

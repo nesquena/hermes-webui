@@ -463,6 +463,32 @@ def test_external_mapped_missing_local_root_fails_closed(
     assert delete_status == 404
 
 
+def test_external_mapped_owner_unmatched_shared_home_fails_closed(
+    profile_world, active_profile, monkeypatch
+):
+    """Every external file surface refuses an unmapped shared-home path."""
+    unmatched = profile_world["home"] / "unmapped-shared-home"
+    unmatched.mkdir()
+    (unmatched / "secret.txt").write_text("MUST-NOT-LEAK", encoding="utf-8")
+
+    active_profile("default")
+    _patch_external_session(
+        monkeypatch,
+        row={"session_id": "ext-unmatched", "workspace": str(unmatched), "profile": "alice"},
+        ambient_ws=profile_world["ambient_ws"],
+    )
+    import api.routes as routes
+
+    list_status, _payload, read_status, _content, delete_status = _drive_three_surfaces(
+        routes, "ext-unmatched", "secret.txt"
+    )
+
+    assert list_status == 404
+    assert read_status == 404
+    assert delete_status == 404
+    assert (unmatched / "secret.txt").exists()
+
+
 def test_external_session_without_cli_row_keeps_ambient_view(
     profile_world, active_profile, monkeypatch
 ):

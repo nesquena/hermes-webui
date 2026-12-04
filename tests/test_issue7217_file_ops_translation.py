@@ -1234,6 +1234,20 @@ class TestUploadTrustValidationRestored:
         assert (webui_ws / "hello.txt").read_text(encoding="utf-8") == "hi"
         assert not (trust_world["alice_only"] / "hello.txt").exists()
 
+    def test_mapped_profile_unmatched_shared_home_upload_is_rejected(
+        self, trust_world, monkeypatch
+    ):
+        """A mapped owner cannot upload into an unmapped shared-home path."""
+        unmatched = trust_world["fake_home"] / "unmapped-shared-home"
+        unmatched.mkdir()
+        handler = _drive_workspace_upload(
+            monkeypatch,
+            SimpleNamespace(workspace=str(unmatched), profile="alice"),
+            "alice",
+        )
+        assert handler.status == 400
+        assert not (unmatched / "hello.txt").exists()
+
     def test_nomap_profile_saved_workspace_upload_still_allowed(
         self, trust_world, monkeypatch
     ):

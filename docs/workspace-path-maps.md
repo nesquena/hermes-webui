@@ -77,8 +77,9 @@ local paths into target-side candidates.
   allows.
 - A mapped profile that names a path **outside** every mapped prefix is *not*
   passed through just because the WebUI process happens to be able to see it:
-  it is still resolved through the trust rules, and it fails closed when it is
-  not trusted.
+  it **fails closed**, even when the generic shared-home, saved-workspace or
+  boot-default trust rules would otherwise accept that path. A declared map
+  is a confinement boundary, not a translation hint.
 - `session.workspace` itself is **never rewritten**. The gateway keeps
   receiving the agent-visible path; only local file and Git operations use the
   translated root.
@@ -100,10 +101,13 @@ A `webui` value of `/` or of a blocked system root is rejected when the map is
 read, so such an entry is simply not part of the table.
 
 Because the trust rules still run, a **CLI session** (a session that only
-exists in the state database, e.g. one started from a terminal) whose workspace
-is outside the home and no longer in the saved workspace list is refused: the
-Git badge shows no repository rather than inspecting a directory the operator
-has removed.
+exists in the state database, e.g. one started from a terminal) owned by a
+profile **with a map** is refused whenever its workspace matches none of that
+profile's mapped prefixes — even if the path is under the shared home. A CLI
+session owned by a profile **without a map** keeps the pre-existing trusted
+resolution: a workspace outside the home and no longer in the saved workspace
+list is refused, so the Git badge shows no repository rather than inspecting a
+directory the operator has removed.
 
 ## 5. Where it applies
 
@@ -115,12 +119,13 @@ The map is consulted by the local, host-side readers:
 
 For **every** session origin those readers resolve **one** local root:
 a WebUI session through its own profile, and an external
-(state.db-only, e.g. CLI/Telegram) session through its **owner**
-profile's translation tier when a declared map applies, else through
-that profile's trusted resolution. A listing and the file actions it
-feeds therefore never disagree about the root, and the agent-visible
-workspace is preserved in stored and forwarded session data — only the
-local operation root is translated.
+(state.db-only, e.g. CLI/Telegram) session through its **owner** profile.
+When that owner declares a map, the translation tier is authoritative and an
+unmatched path fails closed; when it declares no map, the owner's trusted
+resolution keeps the pre-existing single-container behavior. A listing and
+the file actions it feeds therefore never disagree about the root, and the
+agent-visible workspace is preserved in stored and forwarded session data —
+only the local operation root is translated.
 
 Server-side execution is unaffected: the agent keeps working in the
 agent-visible path.

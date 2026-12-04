@@ -79,6 +79,37 @@ def mapped_world(tmp_path, monkeypatch):
     }
 
 
+@pytest.fixture
+def two_mapped_world(tmp_path, monkeypatch):
+    """Two mapped profiles share one home but own different mapped roots."""
+    fake_home = tmp_path / "home"
+    alice_ws = fake_home / "alice-ws"
+    bob_ws = fake_home / "bob-ws"
+    alice_ws.mkdir(parents=True)
+    bob_ws.mkdir(parents=True)
+    profiles_root = tmp_path / "profiles"
+    for name, root in (("alice", alice_ws), ("bob", bob_ws)):
+        _write_profile(
+            profiles_root / name,
+            "webui:\n"
+            "  workspace_path_maps:\n"
+            "    - agent: /workspace\n"
+            f"      webui: {root}\n",
+        )
+    _write_profile(profiles_root / "charlie", "terminal:\n  backend: local\n")
+    monkeypatch.setattr(workspace, "_home_path", lambda: fake_home)
+    monkeypatch.setattr(
+        profiles, "get_hermes_home_for_profile",
+        lambda name: profiles_root / (name or "alice"),
+    )
+    monkeypatch.setattr(workspace, "load_workspaces", lambda profile=None: [])
+    return {
+        "fake_home": fake_home,
+        "alice_ws": alice_ws,
+        "bob_ws": bob_ws,
+    }
+
+
 class TestMappedTranslation:
     def test_exact_root_translates(self, mapped_world):
         got = workspace.resolve_webui_workspace("/workspace", profile="alice")
@@ -102,6 +133,52 @@ class TestMappedTranslation:
         # for a path that does not exist locally.
         got = workspace.resolve_webui_workspace("/workspace", profile="bravo")
         assert got == Path("/workspace")
+
+    def test_mapped_profile_rejects_unmatched_shared_home_path(self, mapped_world):
+        """A declared map confines local resolution to its mapped roots.
+
+        The generic shared-home trust rule must not become a fallback for a
+        mapped profile: an existing directory under home is still outside the
+        profile's declared map and therefore must fail closed.
+        """
+        unmatched = mapped_world["webui_ws"].parent / "unmapped-shared-home"
+        unmatched.mkdir()
+
+        with pytest.raises(ValueError):
+            workspace.resolve_webui_workspace(str(unmatched), profile="alice")
+
+    def test_two_mapped_profiles_resolve_the_same_agent_path_to_their_own_roots(
+        self, two_mapped_world
+    ):
+        assert workspace.resolve_webui_workspace("/workspace", profile="alice") == (
+            two_mapped_world["alice_ws"].resolve()
+        )
+        assert workspace.resolve_webui_workspace("/workspace", profile="bob") == (
+            two_mapped_world["bob_ws"].resolve()
+        )
+
+    @pytest.mark.parametrize("owner,other_root", [("alice", "bob_ws"), ("bob", "alice_ws")])
+    def test_mapped_profile_rejects_the_other_profiles_shared_home_root(
+        self, two_mapped_world, owner, other_root
+    ):
+        with pytest.raises(ValueError):
+            workspace.resolve_webui_workspace(
+                str(two_mapped_world[other_root]), profile=owner
+            )
+
+    def test_no_map_profile_keeps_the_shared_home_direct_path(self, two_mapped_world):
+        got = workspace.resolve_webui_workspace(
+            str(two_mapped_world["alice_ws"]), profile="charlie"
+        )
+        assert got == two_mapped_world["alice_ws"].resolve()
+
+    def test_translation_policy_applies_to_unmatched_paths_for_mapped_profiles(
+        self, two_mapped_world
+    ):
+        unmatched = two_mapped_world["fake_home"] / "unmapped"
+        unmatched.mkdir()
+        assert workspace.workspace_translation_applies(str(unmatched), "alice") is True
+        assert workspace.workspace_translation_applies(str(unmatched), "charlie") is False
 
     def test_sibling_root_named_directly_is_rejected(self, mapped_world):
         # The core Dragonk invariant: a caller naming ANOTHER profile's
@@ -140,6 +217,30 @@ class TestMappedTranslation:
 
 
 class TestRemoteBypass:
+    def test_remote_profile_with_a_map_keeps_target_side_path(self, tmp_path, monkeypatch):
+        """A declared map does not turn a remote target path into a local one."""
+        profiles_root = tmp_path / "profiles"
+        remote_root = tmp_path / "remote-local-root"
+        remote_root.mkdir()
+        _write_profile(
+            profiles_root / "sshalice",
+            "terminal:\n"
+            "  backend: ssh\n"
+            "  cwd: /remote/ws\n"
+            "webui:\n"
+            "  workspace_path_maps:\n"
+            "    - agent: /workspace\n"
+            f"      webui: {remote_root}\n",
+        )
+        monkeypatch.setattr(
+            profiles, "get_hermes_home_for_profile",
+            lambda name: profiles_root / (name or "sshalice"),
+        )
+        monkeypatch.setattr(workspace, "load_workspaces", lambda profile=None: [])
+        got = workspace.resolve_webui_workspace("/remote/ws/project", profile="sshalice")
+        assert got == Path("/remote/ws/project")
+        assert workspace.workspace_translation_applies("/remote/ws/project", "sshalice") is True
+
     def test_remote_profile_keeps_target_side_path(self, tmp_path, monkeypatch):
         profiles_root = tmp_path / "profiles"
         _write_profile(

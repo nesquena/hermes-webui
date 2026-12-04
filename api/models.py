@@ -9008,12 +9008,11 @@ def attach_local_workspace_view(session):
 
     Returns ``(session, translated)``:
 
-    * *translated* is True when a declared per-profile map actually
-      translated the agent-visible workspace. Callers that ask a host-local
-      existence question (recovery tiers) must then use the attached
-      ``local_workspace`` — validated fail-closed inside
-      :func:`_attach_local_workspace` — instead of stat'ing the agent-side
-      name, which is absent on the WebUI host by design.
+    * *translated* is True when the session's profile declares a map. The
+      attached ``local_workspace`` has then already been validated fail-closed
+      by :func:`_attach_local_workspace`; callers that ask a host-local
+      existence question must use it instead of stat'ing the agent-side name,
+      which is absent on the WebUI host by design.
     * The agent-visible ``workspace`` field is never rewritten and nothing
       is persisted.
 
@@ -9080,13 +9079,12 @@ def _attach_external_session_workspace(sid: str):
     from the session's OWNER profile, exactly as ``/api/list`` and
     ``/api/git-info`` resolve it:
 
-      * the owner profile's declared map translates the agent-visible
-        workspace onto its WebUI-local root (re-validated fail-closed
-        inside :func:`api.workspace.resolve_webui_workspace`);
-      * otherwise the owner profile's trusted resolution answers (a CLI
-        session's workspace is a host path unless the owner declares a
-        map, so a path outside the owner's trust fails closed instead of
-        being inspected).
+      * the owner profile's declared map governs local resolution:
+        :func:`api.workspace.resolve_webui_workspace` translates a matching
+        agent-visible workspace and fails closed when no entry matches;
+      * a profile with no map keeps the owner profile's pre-existing trusted
+        resolution (a CLI session's workspace is then a host path, so a path
+        outside the owner's trust fails closed instead of being inspected).
 
     The agent-visible workspace stays on the view; only
     ``local_workspace`` carries the WebUI-local root. Resolution failures
@@ -11983,13 +11981,14 @@ def _load_cli_sessions_uncached(
     # host-local fallback, so the file-ops view later resolved (and read, and
     # deleted) inside an unrelated project directory.
     #
-    # The agent's own choice is preserved instead, but ONLY when it names a
-    # path this host can honour: an unmapped or untrusted agent path falls
-    # back to the previous behaviour rather than widening the trust boundary.
-    # The AGENT-VISIBLE name is what the row carries (the file-ops view
-    # translates it under the owner profile's authority, exactly like every
-    # other agent-visible workspace), so this tier only decides WHICH name
-    # the row shows — never where the bytes live.
+    # The agent's own choice is preserved only when this host can honour it
+    # under the owner profile's declared policy. For a mapped profile every
+    # non-empty path goes through resolve_webui_workspace: a match is kept,
+    # while an unmatched path fails closed and keeps the previous host-local
+    # fallback. A no-map profile keeps the pre-existing trusted resolution.
+    # The AGENT-VISIBLE name is what a preserved row carries (the file-ops
+    # view translates it under the owner profile's authority), so this tier
+    # only decides WHICH name the row shows — never where the bytes live.
     _agent_workspace_cache: dict = {}
     def _row_workspace(row: dict) -> str:
         """The agent-visible workspace of *row*, or the host-local fallback."""

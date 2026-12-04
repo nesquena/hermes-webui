@@ -326,6 +326,28 @@ class TestGitInfoCliSessionTrust:
         )
 
 
+    def test_a_mapped_cli_unmatched_shared_home_repo_is_not_inspected(
+        self, cli_world, monkeypatch
+    ):
+        """A mapped owner's unmatched path fails closed before git runs."""
+        repo = _init_git_repo(cli_world["home"] / "unmapped-shared-home-repo")
+        _cli_session(monkeypatch, "cli_mapped_unmatched", repo, "alice")
+
+        calls = []
+        import api.workspace_git as workspace_git
+
+        monkeypatch.setattr(
+            workspace_git, "git_status",
+            lambda ws: calls.append(ws) or {"is_git": True, "branch": "main"},
+        )
+
+        handler = _git_info_call("cli_mapped_unmatched")
+
+        assert handler.status == 200
+        assert b'"git"' in handler.wfile.getvalue() and b"null" in handler.wfile.getvalue()
+        assert calls == [], f"git ran outside the owner's mapped roots: {calls}"
+
+
 class TestGitCommitMessageTranslates:
     """The commit-message handlers are local git readers.
 

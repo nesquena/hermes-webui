@@ -19280,12 +19280,13 @@ def handle_get(handler, parsed) -> bool:
                         cli_meta["workspace"], profile=cli_profile
                     )
                 else:
-                    # No declared map translates this workspace: keep the
-                    # TRUSTED resolution. A CLI session's workspace is a host
-                    # path unless the owner profile declares a map, so a repo
-                    # outside the home (or revoked from the saved list) has to
-                    # be refused instead of inspected -- master resolved it
-                    # here too, and the profile-only arm answered it.
+                    # No declared map governs this owner profile: keep the
+                    # TRUSTED resolution. A no-map CLI session's workspace is
+                    # a host path, so a repo outside the home (or revoked from
+                    # the saved list) has to be refused instead of inspected.
+                    # A mapped profile never reaches this branch merely
+                    # because its path did not match: the helper is True for
+                    # every non-empty path once that profile declares a map.
                     try:
                         workspace = resolve_trusted_workspace(
                             cli_meta["workspace"], profile=cli_profile
@@ -24800,11 +24801,10 @@ def _handle_list_dir(handler, parsed):
         if webui_session is None and cli_owner_profile:
             _list_profile = cli_owner_profile
         if webui_session is None:
-            # CLI session: when the OWNER profile's map actually translates
-            # the agent-visible workspace, list through the WebUI-local root
-            # (the same local-root contract as the file-manager handlers,
-            # #7217); otherwise keep the pre-existing trusted resolution,
-            # which also keeps trust validation for map-less profiles.
+            # CLI session: when the OWNER profile declares a map, the
+            # translation tier is authoritative for every non-empty path and
+            # fails closed if no entry matches. Only a no-map owner keeps the
+            # pre-existing trusted resolution.
             try:
                 if _list_profile and workspace_translation_applies(
                     workspace, _list_profile

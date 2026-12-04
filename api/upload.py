@@ -854,18 +854,12 @@ def handle_workspace_upload(handler):
         # handlers). Profile-less legacy sessions keep the pre-existing
         # ambient trusted resolution.
         #
-        # Re-gate round 3 (reviewer finding 1, 2026-10-22): the tier is only
-        # authoritative when a declared map ACTUALLY translates the path.
-        # Its no-map branch returns the direct path WITHOUT the
-        # resolve_trusted_workspace validation this consumer previously
-        # required, so routing every profiled session through it silently
-        # dropped the upload trust check (a workspace removed from the
-        # profile's saved list still returned 200 + write instead of 400).
-        # Gate on workspace_translation_applies — exactly the file-manager
-        # handlers' pattern — and keep the consumer's original trusted
-        # resolution when translation does not apply. The helper itself is
-        # deliberately NOT tightened: its other consumers have different
-        # contracts.
+        # Re-gate round 3 (reviewer finding 1, 2026-10-22): a no-map profile
+        # must keep this consumer's original trust validation. The gate helper
+        # therefore means "this profile declares a map", not "this particular
+        # path matched": every non-empty path for a mapped profile goes through
+        # resolve_webui_workspace, which fails closed when no entry matches.
+        # A no-map profile keeps the ORIGINAL profile-scoped trusted resolution.
         session_profile = getattr(session, "profile", None)
         try:
             if session_profile and workspace_translation_applies(
