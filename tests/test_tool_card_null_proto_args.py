@@ -433,3 +433,30 @@ def test_nested_multiline_env_assignment_redacted_in_card_and_snapshot(surface):
     assert "example-workflow-skill" in data["cardHtml"]
     assert "example-workflow-skill" in data["snapOps"]
     assert data["unmutated"] is True
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.parametrize("surface", ["targetLabel", "fullCommandLabel"])
+def test_structured_target_labels_redact_nested_multiline_env_assignment(surface):
+    """Structured targets in _toolTargetLabel/_toolFullCommandLabel must be
+    redacted leaf-by-leaf before JSON escaping hides the newline boundary."""
+    data = _run_node_harness(
+        """
+        const CANARY = %s;
+        const nested = 'echo ready\\nDEMO_API_KEY=' + CANARY;
+        const task = Object.create(null);
+        task.script = nested;
+        const customArgs = { task };
+        const shellArgs = { command: { script: nested } };
+        process.stdout.write(JSON.stringify({
+          targetLabel: _toolTargetLabel({ name: 'custom_tool', args: customArgs }),
+          fullCommandLabel: _toolFullCommandLabel({ name: 'terminal', args: shellArgs }),
+          unmutated: task.script === nested && shellArgs.command.script === nested,
+        }));
+        """
+        % json.dumps(_NESTED_ENV_CANARY)
+    )
+    assert _NESTED_ENV_CANARY not in data[surface]
+    assert "[redacted]" in data[surface]
+    assert "echo ready" in data[surface]
+    assert data["unmutated"] is True

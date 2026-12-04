@@ -24578,7 +24578,7 @@ function _toolTargetLabel(tc){
   else if(kind==='search'||kind==='web') raw=a.query||a.pattern||a.url||a.uri||'';
   else if(kind==='delegate') raw=_toolDelegateTargetLabel(tc,a);
   else raw=a.cmd||a.command||a.path||a.file_path||a.file||a.uri||a.url||a.query||a.pattern||a.dir||a.task||a.name||'';
-  const rawText=typeof _stringifyToolValue==='function'?_stringifyToolValue(raw):String(raw);
+  const rawText=typeof _stringifyToolValue==='function'?_stringifyToolValue(raw,{redact:true}):String(raw);
   return _redactToolTargetLabel(_decodeToolLabelEntities(rawText.split('\n')[0].trim()));
 }
 // delegate_task names its work in goal or a tasks batch; saved args may be a truncated string, so the result's count wins.
@@ -24615,7 +24615,7 @@ function _toolFullCommandLabel(tc){
   // is expanded (#4926). Redaction + entity-decode still applied to the whole.
   const a=tc&&tc.args||{};
   const raw=a.cmd||a.command||tc.command||tc.raw_command||tc.original_command||tc.display_command||'';
-  const rawText=typeof _stringifyToolValue==='function'?_stringifyToolValue(raw):String(raw);
+  const rawText=typeof _stringifyToolValue==='function'?_stringifyToolValue(raw,{redact:true}):String(raw);
   return _redactToolTargetLabel(_decodeToolLabelEntities(rawText.replace(/\s+$/,'')));
 }
 function _toolVisibleTargetLabel(tc, opts){
