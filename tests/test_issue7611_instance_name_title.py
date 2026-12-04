@@ -391,13 +391,14 @@ function loadFunction(file, name) {
 }
 
 const [panels, ui, boot, payload] = process.argv.slice(2);
-const {canonicalName, password} = JSON.parse(payload);
+const {canonicalName, password, modelError} = JSON.parse(payload);
 const elements = new Map([
   ['appTitlebarInstance', {textContent: '', hidden: true}],
   ['appTitlebarTitle', {}],
   ['settingsPassword', {value: password}],
   ['settingsBotName', {value: 'Hermes'}],
 ]);
+if (modelError) elements.set('settingsModel', {value: 'new-model'});
 const $ = id => elements.get(id) || null;
 global.document = {
   title: 'Hermes', documentElement: {dataset: {}}, getElementById: $,
@@ -438,24 +439,35 @@ const _renderComposerSituationalControlChips = () => {};
 const _setSettingsAuthButtonsVisible = () => {};
 const renderMessages = () => {};
 const syncTopbar = syncAppTitlebar;
-const showToast = message => {
+const toasts = [];
+const showToast = (message, duration, kind) => {
   if (message.startsWith('settings_save_failed')) throw new Error(message);
+  toasts.push({message, kind});
 };
 const t = key => key;
-const api = async () => ({});
 
 let _settingsPasswordAuthEnabled = false;
 let _settingsHermesDefaultModelOnOpen = '';
 let _settingsHermesDefaultModelProviderOnOpen = null;
 let _settingsThemeOnOpen, _settingsSkinOnOpen, _settingsFontSizeOnOpen;
-let _settingsDirty = false;
+let _settingsDirty = true;
 let _pendingSettingsTargetPanel = null;
 
 let posted;
-const _enqueueSettingsPost = async ({body}) => {
-  posted = JSON.parse(body);
-  return {instance_name: canonicalName, auth_just_enabled: !!password};
+let nameAtModelRequest;
+const api = async (path, options) => {
+  if (path === '/api/settings') {
+    posted = JSON.parse(options.body);
+    return {instance_name: canonicalName, auth_just_enabled: !!password};
+  }
+  if (path === '/api/default-model') {
+    nameAtModelRequest = window._instanceName;
+    throw new Error('Model rejected');
+  }
+  return {};
 };
+let _settingsPanelPostQueue = Promise.resolve();
+eval(loadFunction(panels, '_enqueueSettingsPost'));
 const saveSettings = eval('(' + loadFunction(panels, 'saveSettings') + ')');
 const badge = $('appTitlebarInstance');
 
@@ -473,6 +485,9 @@ const badge = $('appTitlebarInstance');
     initial,
     defined,
     updated: {...badge},
+    nameAtModelRequest,
+    toasts,
+    dirty: _settingsDirty,
   }));
 })().catch(error => {
   console.error(error);
@@ -484,12 +499,15 @@ const badge = $('appTitlebarInstance');
 @requires_node
 @pytest.mark.parametrize("canonical_name", ["New label", ""])
 @pytest.mark.parametrize("password", ["", "local-test-password"], ids=["preferences", "password"])
-def test_unrelated_save_uses_canonical_name_for_title_and_badge(tmp_path, canonical_name, password):
+@pytest.mark.parametrize("model_error", [False, True], ids=["success", "model-error"])
+def test_unrelated_save_uses_canonical_name_for_title_and_badge(
+    tmp_path, canonical_name, password, model_error
+):
     driver = tmp_path / "save.cjs"
     driver.write_text(_SAVE_DRIVER, encoding="utf-8")
     proc = subprocess.run(
         [NODE, str(driver), str(PANELS_JS), str(UI_JS), str(BOOT_JS),
-         json.dumps({"canonicalName": canonical_name, "password": password})],
+         json.dumps({"canonicalName": canonical_name, "password": password, "modelError": model_error})],
         capture_output=True,
         text=True,
         timeout=30,
@@ -504,6 +522,14 @@ def test_unrelated_save_uses_canonical_name_for_title_and_badge(tmp_path, canoni
     assert out["initial"] == {"textContent": "", "hidden": True}
     assert out["defined"] == {"textContent": "Old label", "hidden": False}
     assert out["updated"] == {"textContent": canonical_name, "hidden": not canonical_name}
+    assert out["dirty"] is model_error
+    if model_error:
+        assert out["nameAtModelRequest"] == canonical_name
+        assert out["toasts"] == [
+            {"message": "Failed to update default model: Model rejected", "kind": "error"}
+        ]
+    else:
+        assert out["toasts"] == [{"message": "settings_saved_pw" if password else "settings_saved"}]
 
 
 # --- wiring guards: every document.title owner routes through the chokepoint --

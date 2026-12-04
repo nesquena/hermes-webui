@@ -9971,6 +9971,13 @@ function _enqueueSettingsPost(options){
     if(!saved||typeof saved!=='object'||Array.isArray(saved)){
       throw new Error('Invalid settings response');
     }
+    // Apply the canonical deployment label while the settings write is still
+    // in the queue. A follow-up model save can fail after settings are saved.
+    if(typeof saved.instance_name==='string'){
+      window._instanceName=saved.instance_name;
+      if(typeof _applyInstanceTitle==='function') _applyInstanceTitle();
+      _syncInstanceNameBadge();
+    }
     return saved;
   });
   _settingsPanelPostQueue=run.catch(()=>{});
@@ -13533,9 +13540,6 @@ function _applySavedSettingsUi(saved, body, opts){
     _applyStructuredCodeViewSettings(body.structured_code_default_view,body.structured_code_auto_tree_lines,false);
   }
   window._botName=body.bot_name||'Hermes';
-  // The preferences form doesn't edit the deployment label. Refresh it from
-  // the canonical response, including an explicit clear in another tab.
-  if(typeof saved.instance_name==='string') window._instanceName=saved.instance_name;
   if(typeof applyBotName==='function') applyBotName();
   else if(typeof _applyBusyComposerPlaceholder==='function') _applyBusyComposerPlaceholder();
   if(typeof setLocale==='function') setLocale(language);
@@ -14308,10 +14312,7 @@ async function saveSettings(andClose){
         // (#7865 re-gate).
         body.default_model_provider=modelState.model_provider||null;
         }catch(_modelErr){
-          // A 400 here (e.g. an ambiguous custom-provider slug collision: rename
-          // one provider) is user-fixable, not a partial success. Surface the
-          // message, abort before "settings saved", and retain dirty state so the
-          // user can fix and retry instead of the error being swallowed.
+          // Keep the form dirty and report the model error so the user can retry.
           const _msg=(_modelErr&&_modelErr.message)?_modelErr.message:'';
           if(typeof showToast==='function') showToast('Failed to update default model'+(_msg?(': '+_msg):''),6000,'error');
           return;
@@ -14351,10 +14352,7 @@ async function saveSettings(andClose){
         // (#7865 re-gate).
         body.default_model_provider=modelState.model_provider||null;
         }catch(_modelErr){
-          // A 400 here (e.g. an ambiguous custom-provider slug collision: rename
-          // one provider) is user-fixable, not a partial success. Surface the
-          // message, abort before "settings saved", and retain dirty state so the
-          // user can fix and retry instead of the error being swallowed.
+          // Keep the form dirty and report the model error so the user can retry.
           const _msg=(_modelErr&&_modelErr.message)?_modelErr.message:'';
           if(typeof showToast==='function') showToast('Failed to update default model'+(_msg?(': '+_msg):''),6000,'error');
           return;
