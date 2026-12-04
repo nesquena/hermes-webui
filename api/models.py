@@ -9535,34 +9535,63 @@ _SIDEBAR_RECONCILE_BUDGET_SECONDS_DEFAULT = 1.0
 # claims and retries them first inside its own budget so tail rows make
 # bounded progress without another state.db append.
 _SIDEBAR_RECONCILE_DEFERRED_LOCK = threading.Lock()
-_SIDEBAR_RECONCILE_DEFERRED: "collections.OrderedDict[str, None]" = collections.OrderedDict()
+_SIDEBAR_RECONCILE_DEFERRED: "collections.OrderedDict[tuple[str, str], None]" = collections.OrderedDict()
 _SIDEBAR_RECONCILE_DEFERRED_MAX = 4096
+_SIDEBAR_RECONCILE_DEFERRED_FALLBACK_SCOPE = "__default__"
 
 
-def _claim_deferred_sidebar_reconciles(present_sids: set[str]) -> list[str]:
-    """Return and clear retained deferred session IDs present in this build.
+def _sidebar_reconcile_store_scope() -> str:
+    """Return a stable store key for the active profile's state.db."""
+    try:
+        path = _active_state_db_path()
+    except Exception:
+        return _SIDEBAR_RECONCILE_DEFERRED_FALLBACK_SCOPE
+    if path is None:
+        return _SIDEBAR_RECONCILE_DEFERRED_FALLBACK_SCOPE
+    text = str(path)
+    return text or _SIDEBAR_RECONCILE_DEFERRED_FALLBACK_SCOPE
 
-    Stale entries whose session ID is absent from ``present_sids`` are dropped
-    so deleted or out-of-scope sessions do not accumulate.
+
+def _claim_deferred_sidebar_reconciles(
+    present_sids: set[str],
+    store_scope: str,
+) -> list[str]:
+    """Return and clear retained deferred session IDs for *store_scope* present in this build.
+
+    Stale entries for *store_scope* whose session ID is absent from
+    ``present_sids`` are dropped so deleted or out-of-scope sessions do not
+    accumulate. Entries belonging to other stores are left untouched.
     """
     with _SIDEBAR_RECONCILE_DEFERRED_LOCK:
         if not _SIDEBAR_RECONCILE_DEFERRED:
             return []
-        claimed = [sid for sid in _SIDEBAR_RECONCILE_DEFERRED if sid in present_sids]
-        _SIDEBAR_RECONCILE_DEFERRED.clear()
+        claimed: list[str] = []
+        to_delete: list[tuple[str, str]] = []
+        for key in _SIDEBAR_RECONCILE_DEFERRED:
+            scope, sid = key
+            if scope == store_scope:
+                if sid in present_sids:
+                    claimed.append(sid)
+                to_delete.append(key)
+        for key in to_delete:
+            del _SIDEBAR_RECONCILE_DEFERRED[key]
         return claimed
 
 
-def _record_deferred_sidebar_reconciles(session_ids: list[str]) -> None:
-    """Record budget-deferred session IDs in FIFO order, bounded to max size."""
+def _record_deferred_sidebar_reconciles(
+    session_ids: list[str],
+    store_scope: str,
+) -> None:
+    """Record budget-deferred session IDs for *store_scope* in FIFO order, bounded to max size."""
     if not session_ids:
         return
     with _SIDEBAR_RECONCILE_DEFERRED_LOCK:
         for sid in session_ids:
-            if sid in _SIDEBAR_RECONCILE_DEFERRED:
-                _SIDEBAR_RECONCILE_DEFERRED.move_to_end(sid)
+            key = (store_scope, sid)
+            if key in _SIDEBAR_RECONCILE_DEFERRED:
+                _SIDEBAR_RECONCILE_DEFERRED.move_to_end(key)
             else:
-                _SIDEBAR_RECONCILE_DEFERRED[sid] = None
+                _SIDEBAR_RECONCILE_DEFERRED[key] = None
         while len(_SIDEBAR_RECONCILE_DEFERRED) > _SIDEBAR_RECONCILE_DEFERRED_MAX:
             _SIDEBAR_RECONCILE_DEFERRED.popitem(last=False)
 
@@ -9599,11 +9628,12 @@ def _apply_sidebar_state_db_override_rows(
     # rows -- is never credited as visible growth) and are retained for priority
     # retry on the next build. The overlay's other tiers stay unbudgeted: they
     # are cheap sessions-table reads and they decide row visibility.
+    store_scope = _sidebar_reconcile_store_scope()
     reconcile_deadline = time.monotonic() + _sidebar_reconcile_budget_seconds()
     reconcile_skipped = 0
     deferred_this_build: list[str] = []
     present_sids = {str(s.get('session_id')) for s in sessions if s.get('session_id')}
-    claimed_deferred = _claim_deferred_sidebar_reconciles(present_sids)
+    claimed_deferred = _claim_deferred_sidebar_reconciles(present_sids, store_scope)
     if claimed_deferred:
         deferred_rank = {sid: idx for idx, sid in enumerate(claimed_deferred)}
         deferred_sessions: list[dict] = []
@@ -9911,7 +9941,7 @@ def _apply_sidebar_state_db_override_rows(
             and ' '.join(str(title or '').split()) == 'Subagent Session'
         ):
             session['display_title'] = state_db_display_title
-    _record_deferred_sidebar_reconciles(deferred_this_build)
+    _record_deferred_sidebar_reconciles(deferred_this_build, store_scope)
     if reconcile_skipped:
         logger.debug(
             "sidebar reconcile walk budget spent; %d grown row(s) deferred to a later build",
