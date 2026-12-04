@@ -426,10 +426,29 @@ def test_title_clash_or_missing_row_never_raises_and_is_not_recorded(tmp_path, m
         conn.execute("CREATE UNIQUE INDEX t ON sessions(title) WHERE title IS NOT NULL")
         conn.execute("INSERT INTO sessions (id, title) VALUES ('s2', 'Taken')")
         conn.commit()
+    from api import state_sync
+
+    attempts = []
+    real_sync = state_sync.sync_session_field
+
+    def spy(*args, **kwargs):
+        attempts.append((args, kwargs, real_sync(*args, **kwargs)))
+        return attempts[-1][2]
+
+    monkeypatch.setattr(state_sync, "sync_session_field", spy)
+    sessions = {}
+    monkeypatch.setattr(routes, "SESSIONS", sessions)
     for sid, title in (("s1", "Taken"), ("ghost", "Anything")):
         session = _PinSession(sid)
+        session.title, session.manual_title = title, True  # the route saved the manual rename first
+        sessions[sid] = session
+        attempts.clear()
         routes._mirror_to_state_db(session, "title", title)
+        assert [(args[:3], landed) for args, _kw, landed in attempts] == [((sid, "title", title), False)]
         assert session.state_db_mirror == {}
+    with closing(sqlite3.connect(str(db))) as conn:
+        rows = dict(conn.execute("SELECT id, title FROM sessions"))
+    assert rows == {"s1": None, "s2": "Taken"}
 
 
 def _real_session_pin_endpoint(tmp_path, monkeypatch, sid="s1"):
