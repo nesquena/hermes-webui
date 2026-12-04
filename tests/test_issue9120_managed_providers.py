@@ -1009,3 +1009,37 @@ def test_a_profile_row_naming_a_managed_key_keeps_its_own_route(
     )
     assert status == 200
     assert constructed == [(MODEL, OTHER, "profile-own")]
+
+
+# Greptile P1 on bb94c4eb3 — the chokepoint check must judge the record the route
+# actually selected, not one re-derived from the rewritten provider name.
+def test_independent_custom_row_is_not_judged_by_an_unrelated_managed_record(
+    installation, monkeypatch, tmp_path
+):
+    """A profile ``custom_providers[]`` row keeps its own route.
+
+    The merge selects that row's own key and endpoint but rewrites its provider
+    to the generic ``custom``. Re-deriving the record from ``bundle["provider"]``
+    would judge an unrelated managed ``providers['custom']`` record and refuse a
+    route that uses no managed credential at all.
+    """
+    write_yaml(
+        installation.profile,
+        {
+            "model": {"provider": "custom:mine", "default": MODEL},
+            "custom_providers": [
+                {"name": "mine", "base_url": OTHER, "api_key": "profile-own"}
+            ],
+        },
+    )
+    write_yaml(
+        installation.managed,
+        {"providers": {"custom": {"base_url": URL, "api_key": KEY}}},
+    )
+    config.reload_config()
+    config.invalidate_models_cache()
+    status, _type, constructed = chat_as(
+        monkeypatch, tmp_path, "@custom:mine:" + MODEL, "custom:mine"
+    )
+    assert status == 200
+    assert constructed == [(MODEL, OTHER, "profile-own")]

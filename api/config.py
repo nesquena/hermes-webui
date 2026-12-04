@@ -4249,6 +4249,12 @@ PROVIDER_NAME_AMBIGUOUS = "provider_name_ambiguous"
 # Key the verdict travels under on a merged bundle. ``None`` == routable.
 CUSTOM_ROUTE_ERROR_FIELD = "route_error"
 
+# The ``providers:`` key the record a route actually selected came from, carried
+# on the bundle so a later check judges THAT record. ``None`` when the selected
+# record did not come from ``providers:`` — which is itself the answer: no managed
+# record supplied this route's credential.
+_MANAGED_ORIGIN_FIELD = "managed_record_origin"
+
 
 class CustomProviderRouteError(ValueError):
     """Raised when a named ``custom:<slug>`` route must not reach a provider client.
@@ -4328,12 +4334,13 @@ def _managed_route_refusal(bundle: dict) -> dict | None:
     OpenRouter …). Those never reach
     :func:`_custom_provider_runtime_bundle_with_provenance`, whose named-record
     verdict sits below its ``custom:`` early return, so the record-level check
-    there cannot see them. Consult the rule from this chokepoint as well, with
-    the record found from the resolved provider's ``providers:`` key.
+    there cannot see them.
 
-    A provider absent from ``providers:`` has no managed record, so
-    :func:`_managed_record_allows_destination` answers ``True`` and the route
-    keeps whatever its own resolution produced.
+    The record is taken from the origin the merge recorded on the bundle
+    (:data:`_MANAGED_ORIGIN_FIELD`) whenever it carries one, so the check judges
+    the record this route actually selected. Only a bundle that never went
+    through the merge — a caller that assembled it itself — falls back to the
+    resolved provider's ``providers:`` key.
     """
     if not isinstance(bundle, dict):
         return None
@@ -4345,6 +4352,16 @@ def _managed_route_refusal(bundle: dict) -> dict | None:
         # The named-record path already judged this route with the record it
         # selected; re-reading ``providers:`` here could judge a different one.
         return None
+    if _MANAGED_ORIGIN_FIELD in bundle:
+        # The merge recorded the selected record's origin. ``None`` means the
+        # route selected a record that is not under ``providers:`` (a
+        # ``custom_providers[]`` row or a ``model:`` block), so no managed record
+        # supplied its credential — even when the rewritten provider name happens
+        # to match an unrelated managed ``providers['custom']`` record.
+        selected = bundle[_MANAGED_ORIGIN_FIELD]
+        if selected is None:
+            return None
+        origin = str(selected)
     record = _get_providers_cfg().get(origin)
     if not isinstance(record, dict):
         return None
@@ -6044,6 +6061,13 @@ def _custom_provider_runtime_bundle_with_provenance(
             "custom provider %s took a managed credential to an endpoint its record does not declare; refusing to route it",
             custom["provider_id"],
         )
+
+    # Carry the origin of the record this route actually selected. The merge
+    # rewrites a named route's provider to the generic ``custom``, so a later
+    # reader that re-derived the record from ``bundle["provider"]`` would judge
+    # an unrelated ``providers['custom']`` record — and refuse a profile row that
+    # uses no managed credential at all.
+    bundle[_MANAGED_ORIGIN_FIELD] = custom.get("record_origin")
 
     return bundle, custom
 
