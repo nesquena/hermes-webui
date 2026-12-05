@@ -9831,6 +9831,28 @@ function _speechValuesEqual(a,b){
   return String(a)===String(b);
 }
 
+// The storage note has one wording per direction — "you turned it on, but it
+// cannot be stored here" and the mirror. A single "this preference was not
+// changed" line described neither case, and it was shown inside the panel
+// before the user had touched anything. `wantedOn` is the direction the user
+// asked for (the durable preference at hydration, the switch they flipped on a
+// refused toggle), `effectiveOn` the value the meter will actually honour; only
+// a disagreement is worth a note. Neither toggle nor hydration persists
+// anything in the blocked case, so the wording must not claim a save.
+// Lives in the speech helper block: the hydration region calls it, and that
+// region is exercised standalone (tests/test_issue8708_*), so a definition
+// further down the file reads as an undefined helper there.
+function _setMicAutoStopStorageNote(wantedOn,effectiveOn){
+  const note=$('settingsMicAutoStopNote');
+  if(!note) return;
+  const blocked=!!wantedOn!==!!effectiveOn;
+  note.hidden=!blocked;
+  const wantedOnEl=$('settingsMicAutoStopNoteSavedOn');
+  const wantedOffEl=$('settingsMicAutoStopNoteSavedOff');
+  if(wantedOnEl) wantedOnEl.hidden=!(blocked&&wantedOn);
+  if(wantedOffEl) wantedOffEl.hidden=!(blocked&&!wantedOn);
+}
+
 function _setOwnedSpeechPayload(payload,settingKey,value){
   // An unapplied hydration means the control no longer mirrors the durable
   // value: omit the field rather than persist the fallback it displays.
@@ -9844,25 +9866,6 @@ function _setOwnedSpeechPayload(payload,settingKey,value){
     return;
   }
   payload[settingKey]=value;
-}
-
-// The storage note has one wording per direction — "you turned it on, but it
-// cannot be stored here" and the mirror. A single "this preference was not
-// changed" line described neither case, and it was shown inside the panel
-// before the user had touched anything. `wantedOn` is the direction the user
-// asked for (the durable preference at hydration, the switch they flipped on a
-// refused toggle), `effectiveOn` the value the meter will actually honour; only
-// a disagreement is worth a note. Neither toggle nor hydration persists
-// anything in the blocked case, so the wording must not claim a save.
-function _setMicAutoStopStorageNote(wantedOn,effectiveOn){
-  const note=$('settingsMicAutoStopNote');
-  if(!note) return;
-  const blocked=!!wantedOn!==!!effectiveOn;
-  note.hidden=!blocked;
-  const wantedOnEl=$('settingsMicAutoStopNoteSavedOn');
-  const wantedOffEl=$('settingsMicAutoStopNoteSavedOff');
-  if(wantedOnEl) wantedOnEl.hidden=!(blocked&&wantedOn);
-  if(wantedOffEl) wantedOffEl.hidden=!(blocked&&!wantedOn);
 }
 
 function _preferencesPayloadFromUi(){
@@ -10910,9 +10913,10 @@ async function loadSettingsPanel(){
         // leave the checkbox showing a preference that is not applied, and must not
         // abort the handler on its way to the autosave below.
         const desired=!!this.checked;
-        let cached=true;
-        try{localStorage.setItem('hermes-mic-auto-stop',desired?'true':'false');}
-        catch(_){cached=false;}
+        // Same single write path as every other mirror in this panel: the guard
+        // returns false on a refused write instead of throwing, so the handler
+        // still reaches its autosave.
+        const cached=_writeSettingsStorageMirror('hermes-mic-auto-stop',desired?'true':'false');
         if(!cached){
           // Explicit rejection instead of a silently forked control: the box goes
           // back to the value that is actually in force (and stays the one the

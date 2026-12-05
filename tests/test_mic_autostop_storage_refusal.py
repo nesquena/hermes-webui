@@ -74,6 +74,10 @@ globalThis._syncSpeechPreferenceCache = (k, v) => { localStorage.setItem(KEY, St
 globalThis._markSpeechPreferenceChanged = (k) => { changed.push(k); };
 globalThis._settingsSpeechUnappliedKeys = new Set();
 globalThis._schedulePreferencesAutosave = () => { saves += 1; };
+let _settingsLastStorageWriteRefused = false;
+let _settingsStorageWriteRefusedWarned = false;
+
+__MIRROR_GUARD__
 
 __MIC_PREDICATE__
 
@@ -130,6 +134,7 @@ def _run(fail_init=False, server_value=False, cache=None):
         .replace("__FAIL_INIT__", "true" if fail_init else "false")
         .replace("__SEED_CACHE__", seed)
         .replace("__SERVER_VALUE__", "true" if server_value else "false")
+        .replace("__MIRROR_GUARD__", _extract_function(PANELS_JS, "_writeSettingsStorageMirror"))
         .replace("__MIC_PREDICATE__", _extract_function(BOOT_JS, "_micAutoStopEnabled"))
         .replace("__MIC_NOTE__", _extract_function(PANELS_JS, "_setMicAutoStopStorageNote"))
         .replace("__MIC_BLOCK__", _extract_mic_autostop_block(PANELS_JS))
