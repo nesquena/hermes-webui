@@ -129,3 +129,39 @@ def test_reload_mcp_works_on_a_store_only_agent(monkeypatch):
     assert output.splitlines()[0] == 'Reloaded MCP servers from configuration.'
     assert 'beta' in output and 'alpha' in output
     assert '1 tool(s) available across 1 server(s)' in output
+
+
+def test_manager_homes_serve_an_agent_without_the_discovery_alias(monkeypatch):
+    """Agent main maps tools.mcp_tool_discovery to tools.mcp.manager in its compat table today. When that alias goes,
+    /reload-mcp and the status read still find discover_mcp_tools and get_mcp_status in tools.mcp.manager."""
+    import api.routes as routes
+
+    store = _store(servers={'alpha': SimpleNamespace(session=object())})
+    calls = []
+
+    def shutdown():
+        calls.append('shutdown')
+        store.servers.clear()
+
+    def discover():
+        calls.append('discover')
+        store.servers['beta'] = SimpleNamespace(session=object())
+        return ['beta_tool']
+
+    _install_agent(monkeypatch, store=store)
+    for gone in ('tools.mcp_tool_discovery', 'tools.mcp_tool_lifecycle', 'tools.mcp.lifecycle'):
+        monkeypatch.setitem(sys.modules, gone, None)  # import raises ImportError
+    manager = ModuleType('tools.mcp.manager')
+    manager.discover_mcp_tools = discover
+    manager.get_mcp_status = lambda: [{'name': 'beta', 'connected': True}]
+    runtime = ModuleType('tools.mcp.runtime')
+    runtime.shutdown_mcp_servers = shutdown
+    monkeypatch.setitem(sys.modules, 'tools.mcp.manager', manager)
+    monkeypatch.setitem(sys.modules, 'tools.mcp.runtime', runtime)
+    from api.commands import execute_agent_command
+
+    output = execute_agent_command('/reload-mcp')
+
+    assert calls == ['shutdown', 'discover']
+    assert output.splitlines()[0] == 'Reloaded MCP servers from configuration.'
+    assert routes._mcp_runtime_status_by_name() == {'beta': {'name': 'beta', 'connected': True}}
