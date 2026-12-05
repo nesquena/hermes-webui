@@ -1180,13 +1180,20 @@ async function loadScriptsList(animate, silent){
     _scriptsLastDir=null;
     return;
   }
+  const skippedHardlinked=Math.max(0,Number(data.skipped_hardlinked)||0);
+  const listingNoticeParts=[];
+  if(data.truncated) listingNoticeParts.push(`<span>${esc(t('scripts_listing_incomplete')||'Listing incomplete — some scripts may be missing.')}</span>`);
+  if(skippedHardlinked>0) listingNoticeParts.push(`<span>${esc(t('scripts_listing_hardlinked_skipped',skippedHardlinked)||`Hardlinked files skipped: ${skippedHardlinked}`)}</span>`);
+  const listingNotice=listingNoticeParts.length
+    ?`<div class="scripts-listing-notice" role="status">${listingNoticeParts.join('')}</div>`
+    :'';
   if(!data.scripts.length){
-    box.innerHTML=dirCaption+`<div style="padding:12px;color:var(--muted);font-size:12px">${esc(t('scripts_empty')||'No scripts in this profile yet.')}</div>`;
+    box.innerHTML=dirCaption+listingNotice+`<div style="padding:12px;color:var(--muted);font-size:12px">${esc(t('scripts_empty')||'No scripts in this profile yet.')}</div>`;
     _scriptsLastDir=data.directory||null;
     return;
   }
   _scriptsLastDir=data.directory||null;
-  box.innerHTML=dirCaption+data.scripts.map(s=>_renderScriptItem(s)).join('');
+  box.innerHTML=dirCaption+listingNotice+data.scripts.map(s=>_renderScriptItem(s)).join('');
 }
 
 function _renderScriptItem(s){
