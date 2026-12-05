@@ -7214,6 +7214,22 @@ def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False,
                 # WebUI continuation path without clobbering later divergent
                 # WebUI-owned turns.
                 s.messages = list(latest_messages)
+                # #9370: the reconcile path (api.models
+                # `reconciled_state_db_messages_for_session`) must be able to
+                # tell a display that was just refreshed from state.db from a
+                # display that only LOOKS longer because a stopped/failed turn
+                # appended its prompt/carrier. When this refresh replaced the
+                # transcript, stamp an opaque fingerprint of the freshly
+                # stitched tail. The fingerprint is a digest, not the merge key
+                # itself, so this session-level marker cannot carry
+                # transcript-derived internal data into a public payload (the
+                # public projection also drops the field).
+                _cli_refresh_tail = latest_messages[-1] if latest_messages else None
+                s._cli_refreshed_messages_tail_fingerprint = (
+                    _session_message_tail_fingerprint(_cli_refresh_tail)
+                    if isinstance(_cli_refresh_tail, dict)
+                    else None
+                )
         return s
     except SessionFileNamesOtherSession:
         raise  # #9019: sid's file exists; never materialize over it
@@ -14550,6 +14566,7 @@ from api.models import (
     _evict_sessions_over_cap,
     _merge_session_display_metadata,
     _session_message_merge_key,
+    _session_message_tail_fingerprint,
     _session_messages_have_prefix,
     _session_message_visible_key,
     _message_timestamp_as_float,
