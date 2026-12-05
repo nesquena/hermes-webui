@@ -189,7 +189,16 @@ def _publish(producer, session_id, data, *, generation=7):
     frames the real Gateway publishes for this prompt.
     """
     from tools.approval import _gateway_queues, _lock as agent_lock
-    from tools.approval_gateway_wait import _ApprovalEntry
+    from api.agent_compat import agent_attr
+
+    # ``_ApprovalEntry`` moved out of ``tools.approval`` in the September 2026
+    # decomposition and the module itself moved again to
+    # ``approval.gateway_wait`` in Agent v0.23.6, with no compat name for the
+    # old dotted path. Resolve it through the repo's own compat helper so the
+    # test runs on pre-split, split and post-move Agents alike.
+    _ApprovalEntry = agent_attr(
+        "tools.approval", "_ApprovalEntry", "approval.gateway_wait"
+    )
 
     controls, published = producer
 
