@@ -5631,7 +5631,7 @@ def test_profile_switch_buffers_composer_input_until_it_settles():
         _function(
             PANELS_JS,
             "_flushComposerInputBufferForProfileSwitch",
-            "\ndocument.addEventListener('dragover'",
+            "\n\n// ── Settings panel",
         ),
     ])
     script = textwrap.dedent(

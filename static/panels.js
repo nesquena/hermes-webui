@@ -8671,6 +8671,41 @@ const wrap=$('composerWrap');let dragCounter=0;
 // textarea here writes content that snapshot never sees — and the hand-off
 // then clears it. Buffer those drops instead; switchToProfile() flushes them
 // into whichever composer the switch settles on.
+document.addEventListener('dragover',e=>e.preventDefault());
+document.addEventListener('dragenter',e=>{e.preventDefault();
+  const isWsPath=e.dataTransfer.types.includes('application/ws-path');
+  const isFiles=e.dataTransfer.types.includes('Files');
+  if(isFiles||isWsPath){
+    dragCounter++;
+    // Context-aware hint: a workspace-file drag inserts an @path reference;
+    // an OS-file drag attaches the file to the message.
+    const hint=$('dropHintText');
+    if(hint) hint.textContent=isWsPath?'Drop to insert workspace reference':'Drop files to attach';
+    wrap.classList.add('drag-over');
+  }
+});
+document.addEventListener('dragleave',e=>{dragCounter--;if(dragCounter<=0){dragCounter=0;wrap.classList.remove('drag-over');}});
+document.addEventListener('drop',e=>{
+  e.preventDefault();dragCounter=0;wrap.classList.remove('drag-over');
+  // Workspace file/folder drag → insert @path reference into composer
+  const wsPath=e.dataTransfer.getData('application/ws-path');
+  if(_profileSwitchComposerHoldActive()){
+    // A switch owns the composer and has already saved the source draft it
+    // hands to newSession(); writing here would be cleared with the visible
+    // tray. Hold the input for the switch's settlement (see switchToProfile).
+    _bufferComposerInputForProfileSwitch(
+      wsPath?[]:Array.from(e.dataTransfer.files||[]),wsPath);
+    return;
+  }
+  if(wsPath){
+    if(_insertWorkspaceReferenceAtCaret(wsPath))$('msg').focus();
+    return;
+  }
+  // OS file drag → attach files
+  const files=Array.from(e.dataTransfer.files);
+  if(files.length){addFiles(files);$('msg').focus();}
+});
+// Buffered drops/references are attached once the profile switch settles.
 let _profileSwitchComposerInputBuffer=null;
 function _profileSwitchComposerHoldActive(){
   const msg=$('msg');
@@ -8714,40 +8749,6 @@ function _flushComposerInputBufferForProfileSwitch(){
   }
   return files.length+inserted;
 }
-document.addEventListener('dragover',e=>e.preventDefault());
-document.addEventListener('dragenter',e=>{e.preventDefault();
-  const isWsPath=e.dataTransfer.types.includes('application/ws-path');
-  const isFiles=e.dataTransfer.types.includes('Files');
-  if(isFiles||isWsPath){
-    dragCounter++;
-    // Context-aware hint: a workspace-file drag inserts an @path reference;
-    // an OS-file drag attaches the file to the message.
-    const hint=$('dropHintText');
-    if(hint) hint.textContent=isWsPath?'Drop to insert workspace reference':'Drop files to attach';
-    wrap.classList.add('drag-over');
-  }
-});
-document.addEventListener('dragleave',e=>{dragCounter--;if(dragCounter<=0){dragCounter=0;wrap.classList.remove('drag-over');}});
-document.addEventListener('drop',e=>{
-  e.preventDefault();dragCounter=0;wrap.classList.remove('drag-over');
-  // Workspace file/folder drag → insert @path reference into composer
-  const wsPath=e.dataTransfer.getData('application/ws-path');
-  if(_profileSwitchComposerHoldActive()){
-    // A switch owns the composer and has already saved the source draft it
-    // hands to newSession(); writing here would be cleared with the visible
-    // tray. Hold the input for the switch's settlement (see switchToProfile).
-    _bufferComposerInputForProfileSwitch(
-      wsPath?[]:Array.from(e.dataTransfer.files||[]),wsPath);
-    return;
-  }
-  if(wsPath){
-    if(_insertWorkspaceReferenceAtCaret(wsPath))$('msg').focus();
-    return;
-  }
-  // OS file drag → attach files
-  const files=Array.from(e.dataTransfer.files);
-  if(files.length){addFiles(files);$('msg').focus();}
-});
 
 // ── Settings panel ───────────────────────────────────────────────────────────
 
