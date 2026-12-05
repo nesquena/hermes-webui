@@ -1165,6 +1165,28 @@ function _clearComposerAfterQueuedSelectionSend(){
   if(typeof autoResize==='function') autoResize();
 }
 
+// #6597 (gate): an action-only command taken by the busy intercept consumes the
+// composer here and never reaches the queue/steer branches below, which are what
+// clear a consumed draft. The debounced keystroke autosave has already stored
+// the command text as this session's draft, so without this clear a reload
+// restored "/background …" and the user re-ran a command that had already been
+// dispatched. Compare-and-clear, never a blind wipe: the stored draft is only
+// retired while it still is exactly the consumed command text, so a draft typed
+// after this point (or saved by another path meanwhile) keeps winning, and a
+// still-pending debounced write of that same command is cancelled instead of
+// resurrecting it (#6597 newer-draft rule).
+function _clearConsumedBusyCommandDraft(sid, text, files){
+  if(!sid||!text) return Promise.resolve(false);
+  if(typeof _clearComposerDraftIfUnchanged!=='function') return Promise.resolve(false);
+  const rev=typeof _composerDraftRevision==='function'?_composerDraftRevision(sid):0;
+  const consumedFiles=Array.isArray(files)?files.filter(Boolean).slice():[];
+  try{
+    return Promise.resolve(_clearComposerDraftIfUnchanged(sid,String(text),consumedFiles,rev));
+  }catch(_){
+    return Promise.resolve(false);
+  }
+}
+
 function _flushSelectionBlocksToComposer(){
   if(!_pendingSelections.length)return;
   const composer=(typeof $==='function'&&$('msg'))||document.getElementById('msg');
@@ -1699,19 +1721,30 @@ async function send(){
       if(!S.session){await newSession();}
       // Busy-control slash commands must be intercepted HERE, before the
       // defaultMessageMode routing block, so the user can always type /steer, /interrupt,
-      // /queue, /terminal, /goal, /yolo, or /stop while the agent is running and have
-      // them execute immediately.
+      // /queue, /terminal, /goal, /yolo, /stop, or /background while the agent is
+      // running and have them execute immediately.
       // Without this intercept they fall through to the queue and execute after
       // the current turn ends — by which point there is no active stream and
       // cmdSteer / cmdInterrupt say "No active task to stop."
       // /stop must cancel the active run immediately instead of being steered
-      // or queued as the literal text "/stop" (#6951).
+      // or queued as the literal text "/stop" (#6951). /background is an
+      // action-only command too: queued, it would reach the agent as the
+      // literal "/background …" text instead of running its own path (#6597).
+      // /btw is deliberately not intercepted while busy, because the side question
+      // cannot own its own stream while the parent stream is live (the route answers
+      // 409), so it keeps normal routing until the server supports it.
       if(text.startsWith('/')&&!literalSlash){
         const _pc=typeof parseCommand==='function'&&parseCommand(text);
-        if(_pc&&['steer','interrupt','queue','terminal','goal','yolo','stop'].includes(_pc.name)){
+        if(_pc&&['steer','interrupt','queue','terminal','goal','yolo','stop','background'].includes(_pc.name)){
           const _bc=COMMANDS.find(c=>c.name===_pc.name);
           if(_bc){
+            // #6597 (gate): remember what this command consumed before the
+            // composer is cleared, then retire that draft under the
+            // compare-and-clear rule (see _clearConsumedBusyCommandDraft).
+            const _consumedSid=S.session&&S.session.session_id;
+            const _consumedFiles=Array.isArray(S.pendingFiles)?[...S.pendingFiles]:[];
             $('msg').value='';autoResize();
+            if(typeof _clearConsumedBusyCommandDraft==='function') _clearConsumedBusyCommandDraft(_consumedSid,text,_consumedFiles);
             await _bc.fn(_pc.args);
             return;
           }
