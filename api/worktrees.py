@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+import os
+import stat
 import subprocess
 import time
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
+from typing import Callable
 
 import logging
 
 from api.subprocess_utils import windows_hide_flags
+from api.worktree_placement import (
+    PLACEMENT_MAIN,
+    PLACEMENT_MOVE_FAILED,
+    PLACEMENT_UNRECORDED,
+    WORKTREES_DIRNAME,
+    primary_worktree,
+    relocate_worktree,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -313,10 +325,13 @@ def remove_worktree_for_session(session, *, force: bool = False) -> dict:
 
 
 def find_git_repo_root(workspace: str | Path) -> Path:
-    """Return the enclosing git repo root for *workspace*.
+    """Return the checkout *workspace* is in, according to git.
 
-    Use git itself instead of checking ``workspace/.git`` so nested workspaces
-    and linked git worktrees are both handled correctly.
+    This answers "which checkout", not "which repository": inside a linked
+    worktree git correctly names the worktree itself. The repository's *main*
+    root — the only directory whose ``.worktrees/`` a new session may use, and
+    the one git records first in ``git worktree list`` — is
+    :func:`api.worktree_placement.primary_worktree`'s job.
     """
     ws = Path(workspace).expanduser().resolve()
     if not ws.is_dir():
@@ -377,16 +392,342 @@ def _setup_agent_worktree(repo_root: str) -> dict:
     return info
 
 
-def create_worktree_for_workspace(workspace: str | Path) -> dict:
-    repo_root = find_git_repo_root(workspace)
-    info = _setup_agent_worktree(str(repo_root))
+#: ``<root>/.gitignore`` as it was before the Agent ran: provably absent,
+#: provably present (with its bytes), or unreadable — three facts, not two.
+GITIGNORE_ABSENT = "absent"
+GITIGNORE_PRESENT = "present"
+GITIGNORE_UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class _GitignoreSnapshot:
+    """``<root>/.gitignore`` *before* the Agent's helper ran.
+
+    ``unknown`` is a first-class outcome on purpose: an unreadable snapshot is
+    not an absent file, and treating it as one authorises deleting a
+    ``.gitignore`` this code never created. Same rule as the lock state in
+    :mod:`api.worktree_placement` — a fact that could not be established never
+    authorises the action it guards.
+    """
+
+    state: str
+    content: bytes | None = None
+
+
+def _gitignore_snapshot(root: Path) -> _GitignoreSnapshot:
+    """Snapshot ``<root>/.gitignore`` without confusing "absent" with "unread"."""
+    path = root / ".gitignore"
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return _GitignoreSnapshot(GITIGNORE_ABSENT)
+    except OSError:
+        return _GitignoreSnapshot(GITIGNORE_UNKNOWN)
+    try:
+        return _GitignoreSnapshot(GITIGNORE_PRESENT, path.read_bytes())
+    except FileNotFoundError:
+        # A dangling symlink: the path exists and has no content we could have
+        # produced, so neither "absent" nor a known prior state.
+        return _GitignoreSnapshot(GITIGNORE_UNKNOWN)
+    except OSError:
+        return _GitignoreSnapshot(GITIGNORE_UNKNOWN)
+
+
+#: What the installed helper appends, byte for byte: the entry and the newline
+#: it always writes. When the prior file did not end with a newline it writes
+#: one first, so that separator is the only other byte attributable to it.
+_WORKTREES_ENTRY_LINE = f"{WORKTREES_DIRNAME}/\n".encode()
+
+
+@dataclass(frozen=True)
+class _EntryRemoval:
+    """The text to write back after removing the Agent's entry — or a refusal.
+
+    ``content is None`` means the file must be left exactly as it is; ``reason``
+    says why, and ``warn`` distinguishes an unexpected state (worth a warning)
+    from a benign no-op (the entry was never added here).
+    """
+
+    content: bytes | None
+    reason: str
+    warn: bool = False
+
+
+def _plan_entry_removal(after: bytes, before: _GitignoreSnapshot) -> _EntryRemoval:
+    """Remove the Agent's appended entry from *after*, at text level.
+
+    The helper's edit is one complete line, so ownership is established from
+    the line alone: it must appear exactly once, exactly as the helper writes it
+    (``.worktrees/`` with its newline — a bare ``.worktrees`` is a user's edit),
+    and must not be in the prior snapshot (in which case the helper found it and
+    wrote nothing). Everything else on disk — a line another writer added before
+    or after the entry — is kept byte for byte: only the entry's own line, plus
+    the separator newline the helper inserted when the prior file ended without
+    one, is removed.
+    """
+    if before.state == GITIGNORE_UNKNOWN:
+        return _EntryRemoval(None, "its prior content could not be read", warn=True)
+    lines = after.splitlines(keepends=True)
+    positions = [i for i, line in enumerate(lines) if line == _WORKTREES_ENTRY_LINE]
+    if not positions:
+        return _EntryRemoval(None, f"it holds no {WORKTREES_DIRNAME}/ entry")
+    if len(positions) > 1:
+        return _EntryRemoval(
+            None,
+            f"its {WORKTREES_DIRNAME}/ entry appears {len(positions)} times",
+            warn=True,
+        )
+    prior = before.content or b""
+    if (
+        before.state == GITIGNORE_PRESENT
+        and _WORKTREES_ENTRY_LINE in prior.splitlines(keepends=True)
+    ):
+        # The helper found the entry already listed and wrote nothing.
+        return _EntryRemoval(None, f"{WORKTREES_DIRNAME}/ was already ignored")
+    index = positions[0]
+    remaining = b"".join(lines[:index] + lines[index + 1 :])
+    if before.state == GITIGNORE_ABSENT and remaining:
+        return _EntryRemoval(
+            None,
+            "the file was absent before the Agent ran and now holds another writer's content",
+            warn=True,
+        )
+    if (
+        before.state == GITIGNORE_PRESENT
+        and not prior.endswith(b"\n")
+        and remaining == prior + b"\n"
+    ):
+        # The helper's own separator newline, not a byte of the prior file.
+        remaining = prior
+    return _EntryRemoval(remaining, "removed")
+
+
+def _read_all(fd: int) -> bytes:
+    """Read *fd* from the start to EOF."""
+    os.lseek(fd, 0, os.SEEK_SET)
+    chunks: list[bytes] = []
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+
+
+def _path_still_names_fd(path: Path, fd: int) -> bool:
+    """True only when *path* still names the file *fd* was opened on.
+
+    A rename-save carries identical bytes, so bytes alone cannot tell the two
+    files apart: rewriting through the descriptor would truncate a file the path
+    no longer names, and unlinking by path would delete the user's new file.
+    """
+    held = os.fstat(fd)
+    try:
+        at_path = os.stat(path)
+    except OSError:
+        logger.warning("leaving %s alone: the path no longer names a file", path)
+        return False
+    if (at_path.st_dev, at_path.st_ino) != (held.st_dev, held.st_ino):
+        logger.warning(
+            "leaving %s alone: it was replaced while the Agent's entry was being removed",
+            path,
+        )
+        return False
+    return True
+
+
+def _log_removal_refusal(path: Path, plan: _EntryRemoval) -> None:
+    if plan.warn:
+        logger.warning("leaving %s alone: %s", path, plan.reason)
+    else:
+        logger.debug("leaving %s alone: %s", path, plan.reason)
+
+
+def _restore_gitignore(root: Path, before: _GitignoreSnapshot) -> None:
+    """Remove the Agent's own ``.worktrees/`` line where the helper ran.
+
+    The Agent appends the entry to the root it was given. When the WebUI hands
+    it a session's checkout instead of the repository root, that edit would land
+    in another session's tree, so the entry is removed again — but only that
+    entry: the file is rewritten from its *current* bytes with the line the
+    helper appended taken out, never from the snapshot. A line another writer
+    added between the snapshot and this call therefore survives untouched.
+
+    Ownership is re-established from the bytes as they are immediately before
+    the write, and the path must still name the file the descriptor was opened
+    on. When the entry cannot be attributed — it is missing or duplicated, the
+    file is not a regular file, another writer created the whole file, or the
+    path was repointed — nothing is rewritten or unlinked: the entry is left in
+    place and the refusal is logged at warning level.
+    """
+    path = root / ".gitignore"
+    if before.state == GITIGNORE_UNKNOWN:
+        logger.warning("leaving %s alone: its prior content could not be read", path)
+        return
+    try:
+        fd = os.open(path, os.O_RDWR)
+    except FileNotFoundError:
+        # Gone (or a dangling symlink): there is nothing to put back.
+        return
+    except OSError:
+        logger.warning("leaving %s alone: it could not be opened", path, exc_info=True)
+        return
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            logger.warning("leaving %s alone: it is not a regular file", path)
+            return
+        after = _read_all(fd)
+        plan = _plan_entry_removal(after, before)
+        if plan.content is None:
+            _log_removal_refusal(path, plan)
+            return
+        # Re-read after planning: a save that landed in that window is folded
+        # into a fresh plan instead of being overwritten by the older one.
+        latest = _read_all(fd)
+        if latest != after:
+            after = latest
+            plan = _plan_entry_removal(after, before)
+            if plan.content is None:
+                _log_removal_refusal(path, plan)
+                return
+        if not _path_still_names_fd(path, fd):
+            return
+        if before.state == GITIGNORE_ABSENT and plan.content == b"":
+            os.unlink(path)
+        else:
+            # ftruncate does not move the offset, and the reads above left it at
+            # EOF: without the seek the write would land after a run of NULs.
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.ftruncate(fd, 0)
+            os.write(fd, plan.content)
+    except OSError:
+        logger.warning("leaving %s alone: it could not be rewritten", path, exc_info=True)
+    finally:
+        os.close(fd)
+
+
+def _ensure_worktrees_ignored(root: Path) -> None:
+    """Make sure ``.worktrees/`` is ignored at *root* (idempotent, fail-soft)."""
+    entry = f"{WORKTREES_DIRNAME}/"
+    path = root / ".gitignore"
+    try:
+        # utf-8-sig: a BOM or a cp1251/GBK default would hide the entry from the
+        # membership check and append a duplicate.
+        existing = (
+            path.read_text(encoding="utf-8-sig", errors="replace")
+            if path.exists()
+            else ""
+        )
+        if entry in existing.splitlines():
+            return
+        with open(path, "a", encoding="utf-8") as handle:
+            if existing and not existing.endswith("\n"):
+                handle.write("\n")
+            handle.write(f"{entry}\n")
+    except OSError:
+        logger.debug("could not update %s", path, exc_info=True)
+
+
+def _record_landing_root(root: Path) -> None:
+    """Record *root* as a repo with Hermes-made worktrees (native registry, fail-soft).
+
+    The Agent registers the checkout it ran in; a tree moved under the primary is
+    only discoverable by the maintenance sweep if the *landing* root is registered
+    too — the named sweep enumerates ``<registered root>/.worktrees/``. Uses the
+    installed Agent's own registry contract so one profile's sweep sees the tree.
+    """
+    try:
+        from hermes_cli.worktree_registry import record_worktree_repo
+    except Exception:
+        logger.debug("worktree registry unavailable; landing root not recorded", exc_info=True)
+        return
+    try:
+        record_worktree_repo(str(root))
+    except Exception:
+        logger.debug("could not record landing root %s", root, exc_info=True)
+
+
+def create_worktree_for_workspace(
+    workspace: str | Path,
+    *,
+    setup: Callable[[str], dict] | None = None,
+) -> dict:
+    """Create a new session worktree for *workspace*, at the repository's main root.
+
+    Placement is a git question, not a filesystem guess:
+
+    * **which checkout** the workspace is in — ``find_git_repo_root`` asks git;
+    * **which root owns the repository's worktrees** — ``primary_worktree``
+      asks git for the recorded main worktree and accepts it only when git
+      corroborates it. No claim means the placement is recorded as
+      ``selected-unrecorded`` and the tree stays where the Agent created it.
+
+    The Agent's own ``_setup_worktree`` runs against the **selected** checkout,
+    so its branch/base policy, ``.worktreeinclude`` handling and lock are
+    exactly what an installed Agent would do for a session started there. The
+    tree it creates is then *moved* to ``<primary>/.worktrees/<name>``, which
+    is the only step the WebUI adds — it never assembles, copies, restores or
+    re-derives the tree's content.
+
+    ``setup`` exists for tests to observe which directory the Agent helper is
+    given; production always uses the installed Agent's helper.
+    """
+    selected = find_git_repo_root(workspace)
+    placement = primary_worktree(selected)
+    producer = setup if setup is not None else _setup_agent_worktree
+
+    # The Agent appends ``.worktrees/`` to the root it runs against. When that
+    # root is a session's checkout, the edit is undone below so a session never
+    # dirties another session's tree. The snapshot keeps "absent" and
+    # "unreadable" apart: only the first one can authorise removing the file.
+    gitignore_before = _gitignore_snapshot(selected)
+
+    info = producer(str(selected))
     path = info.get("path")
     branch = info.get("branch")
     if not path or not branch:
         raise RuntimeError("Hermes Agent returned incomplete worktree metadata")
+
+    created = Path(path).expanduser()
+    if not created.is_absolute():
+        created = selected / created
+    landing = created
+    primary = placement.primary
+    placement_reason = placement.reason
+    if primary is None:
+        note = PLACEMENT_UNRECORDED
+    elif primary == selected:
+        note = PLACEMENT_MAIN
+    else:
+        _restore_gitignore(selected, gitignore_before)
+        moved, error = relocate_worktree(created, primary)
+        if moved is None:
+            logger.warning(
+                "worktree created at %s was not moved under %s: %s",
+                created,
+                primary,
+                error,
+            )
+            note = PLACEMENT_MOVE_FAILED
+            # The move error is what actually decided the placement; the
+            # classifier's token would blame the wrong step.
+            placement_reason = error or PLACEMENT_MOVE_FAILED
+        else:
+            landing = moved
+            note = PLACEMENT_MAIN
+
+    root = (
+        landing.parent.parent
+        if landing.parent.name == WORKTREES_DIRNAME
+        else selected
+    )
+    _ensure_worktrees_ignored(root)
+    _record_landing_root(root)
     return {
-        "path": str(Path(path).expanduser().resolve()),
+        "path": str(_resolve_path(landing) or landing),
         "branch": str(branch),
-        "repo_root": str(Path(info.get("repo_root") or repo_root).expanduser().resolve()),
+        "repo_root": str(_resolve_path(root) or root),
+        "placement": note,
+        "placement_reason": placement_reason,
         "created_at": time.time(),
     }
+
