@@ -163,6 +163,14 @@ async function newSession(){
   S.session = {session_id:'N', workspace:'/n', profile:'pn', model:'model-n', model_provider:'prov-n', title:'Untitled'};
   S.messages = [];
 }
+// This branch funnels send()'s chat creation through
+// _ensureSessionForComposerAction(); master calls newSession() directly. The
+// harness delegates so it records the same zero-argument newSession() call.
+async function _ensureSessionForComposerAction(options){
+  if(S.session) return true;
+  await newSession();
+  return !!S.session;
+}
 
 // What loadSession() leaves behind for an idle chat (or an empty pane).
 function switchTo(sid, text){
