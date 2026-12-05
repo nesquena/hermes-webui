@@ -21,6 +21,7 @@ import pytest
 
 from api import background_process as bp
 from api import config as cfg
+from api import delegation_ledger_owner
 from api import process_event_utils as peu
 from api import streaming
 
@@ -484,7 +485,7 @@ def test_formatting_failure_stays_bounded_not_keep_legacy_retrying(monkeypatch):
     _install_fake_legacy_delivery_api(monkeypatch)
     calls = {"n": 0}
 
-    def _spy(process_registry, evt, *, keep_legacy_retrying=False):
+    def _spy(process_registry, evt, *, keep_legacy_retrying=False, claim=None):
         calls["n"] += 1
         calls["keep_legacy_retrying"] = keep_legacy_retrying
 
@@ -940,6 +941,12 @@ def test_delivered_or_legacy_event_is_not_scheduled_for_lease_retry(monkeypatch)
 def test_async_delivery_retry_uses_one_lossless_restore_sweep(monkeypatch):
     _reset_wakeup_state()
     delivery = _install_fake_durable_delivery_api(monkeypatch)
+    # Coalescing is under test, not ownership: per-call owner lookup I/O can make
+    # this loop outlast the 0.2s sweep on slow runners, and this fake restore
+    # (unlike the Agent's) re-offers every pending id on each sweep.
+    monkeypatch.setattr(
+        peu, "resolve_ledger_owner", lambda _evt: delegation_ledger_owner.LedgerOwner("missing")
+    )
     retry_queue = queue.Queue()
     cap = peu.LEGACY_ASYNC_DELIVERY_DEDUPE_MAX
     try:
@@ -1036,6 +1043,22 @@ def test_legacy_async_delivery_dedupe_is_bounded(monkeypatch):
     assert peu.legacy_async_delivery_dedupe_size() == cap
 
 
+# The real-core subprocesses build the Agent's state.db schema from scratch on a
+# fresh HERMES_HOME. Agent v0.23.6's storage layer takes ~9s for that first
+# build on slower disks (later opens of the same db take <1s), so 20s was too
+# tight under suite load. Match the ack-retry tests' 60s.
+_SUBPROCESS_TIMEOUT_S = 60
+
+
+def _agent_checkout(module) -> Path:
+    """The Agent checkout holding ``module`` (Agent v0.23.6 moved it a level deeper)."""
+    here = Path(module.__file__).resolve()
+    checkout = next((p for p in here.parents if (p / "run_agent.py").is_file()), None)
+    if checkout is None:
+        pytest.skip(f"no Agent checkout (run_agent.py) above {here}")
+    return checkout
+
+
 def test_real_core_restart_delivers_async_completion_exactly_once(tmp_path):
     """A real durable core record must not be restored after WebUI accepts it."""
     try:
@@ -1049,7 +1072,7 @@ def test_real_core_restart_delivers_async_completion_exactly_once(tmp_path):
         pytest.skip("installed hermes-agent predates durable completion claims")
 
     webui_repo = Path(__file__).resolve().parents[1]
-    agent_repo = Path(ad.__file__).resolve().parents[1]
+    agent_repo = _agent_checkout(ad)
     env = dict(os.environ)
     env["HERMES_HOME"] = str(tmp_path)
     env["HERMES_BASE_HOME"] = str(tmp_path)
@@ -1091,7 +1114,7 @@ print(json.dumps({
         env=env,
         text=True,
         capture_output=True,
-        timeout=20,
+        timeout=_SUBPROCESS_TIMEOUT_S,
         check=False,
     )
     assert first.returncode == 0, first.stderr
@@ -1109,7 +1132,7 @@ print(process_registry.completion_queue.qsize())
         env=env,
         text=True,
         capture_output=True,
-        timeout=20,
+        timeout=_SUBPROCESS_TIMEOUT_S,
         check=False,
     )
     assert second.returncode == 0, second.stderr
@@ -1133,7 +1156,7 @@ def test_real_core_active_claim_survives_restart_and_retries_after_lease(tmp_pat
         pytest.skip("installed hermes-agent predates durable completion claims")
 
     webui_repo = Path(__file__).resolve().parents[1]
-    agent_repo = Path(ad.__file__).resolve().parents[1]
+    agent_repo = _agent_checkout(ad)
     env = dict(os.environ)
     env["HERMES_HOME"] = str(tmp_path)
     env["HERMES_BASE_HOME"] = str(tmp_path)
@@ -1149,6 +1172,7 @@ def test_real_core_active_claim_survives_restart_and_retries_after_lease(tmp_pat
 
     producer = """
 import time
+import api.config  # first, like the server: it installs the Agent's module-move aliases
 from tools import async_delegation as ad
 from tools.process_registry import process_registry
 record = ad.dispatch_async_delegation(
@@ -1171,7 +1195,7 @@ print(record["delegation_id"])
         env=env,
         text=True,
         capture_output=True,
-        timeout=20,
+        timeout=_SUBPROCESS_TIMEOUT_S,
         check=False,
     )
     assert first.returncode == 0, first.stderr
@@ -1184,17 +1208,24 @@ print(record["delegation_id"])
     consumer = f"""
 import json
 import time
+import api.config  # first, like the server: it installs the Agent's module-move aliases
 from tools import async_delegation as ad
 from api import process_event_utils as peu, streaming
 from tools.process_registry import process_registry
 peu.ASYNC_DELIVERY_CLAIM_RETRY_SECONDS = 0.05
 first_notes = streaming._drain_webui_process_notifications("webui-session-1")
 first_timers = peu.async_delivery_retry_timer_count()
-with ad._DB_LOCK, ad._connect() as conn:
-    conn.execute(
-        "UPDATE async_delegations SET delivery_claimed_at=? WHERE delegation_id=?",
-        (time.time() - 301, {delegation_id!r}),
-    )
+# Age the claim in the ledger file itself: newer Agent cores no longer expose a
+# connection helper (the ledger sits behind their storage interface).
+import sqlite3
+with ad._DB_LOCK:
+    ledger = sqlite3.connect({str(tmp_path / 'state.db')!r}, timeout=10)
+    with ledger:
+        ledger.execute(
+            "UPDATE async_delegations SET delivery_claimed_at=? WHERE delegation_id=?",
+            (time.time() - 301, {delegation_id!r}),
+        )
+    ledger.close()
 deadline = time.time() + 3
 while process_registry.completion_queue.empty() and time.time() < deadline:
     time.sleep(.01)
@@ -1213,7 +1244,7 @@ print(json.dumps({{
         env=env,
         text=True,
         capture_output=True,
-        timeout=20,
+        timeout=_SUBPROCESS_TIMEOUT_S,
         check=False,
     )
     assert second.returncode == 0, second.stderr
@@ -1235,7 +1266,7 @@ print(json.dumps({{
         env=env,
         text=True,
         capture_output=True,
-        timeout=20,
+        timeout=_SUBPROCESS_TIMEOUT_S,
         check=False,
     )
     assert probe.returncode == 0, probe.stderr
