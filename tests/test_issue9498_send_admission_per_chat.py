@@ -175,6 +175,9 @@ function switchTo(sid, text){
 }
 function type(text){ input.value = text; }
 async function flush(){ for(let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); }
+// Whether chat `sid` still holds a send lock. Master has only the global pair, so
+// ask it there too: these cases then fail on the bug, not on a missing helper.
+function protectedNow(sid){ return typeof _sendInProgressFor === 'function' ? _sendInProgressFor(sid) : (_sendInProgress && _sendInProgressSid === sid); }
 function keepsRow(sid){ return _shouldKeepLocalOnlyOptimisticSessionRow({session_id:sid}); }
 function _isOptimisticFirstTurnSessionRow(){ return true; }
 function lockState(){
@@ -436,7 +439,7 @@ def test_slash_command_whose_lookup_outlasts_a_chat_switch_is_not_posted_anywher
   await pB;
   await flush();
   out.pendingA = pendingStarts.some(p => p.sid === 'A');
-  out.protectedA = _sendInProgressFor('A');
+  out.protectedA = protectedNow('A');
   out.hasInflightA = !!INFLIGHT.A;
   resolveStart('A');
   await pA;
@@ -450,6 +453,48 @@ def test_slash_command_whose_lookup_outlasts_a_chat_switch_is_not_posted_anywher
     assert result["out"]["pendingA"] is True
     assert result["out"]["protectedA"] is True, "A is still pending, so its send must still be protected"
     assert result["out"]["hasInflightA"] is True, "A's optimistic turn must survive B's send"
+    _assert_lock_released(result)
+
+
+def test_slash_command_whose_lookup_outlasts_a_switch_to_an_idle_chat_is_not_posted_there():
+    """No other start is pending. In B the user sends a slash command whose
+    metadata lookup is slow and switches to C, an idle chat, before it resolves.
+    B's command must not be posted into C, a chat the user never typed it in.
+    Nothing is posted, the send writes no draft of its own, and a later send in
+    C still goes to C."""
+    result = _run(
+        """
+  SESSIONS.C = {session_id:'C', workspace:'/c', profile:'pc', model:'model-c', model_provider:'prov-c', title:'Chat C'};
+  globalThis._restoreComposerDraftIfUnchanged = (sid, text, files, cont) => rec('restoreIfUnchanged', sid, text, files, cont);
+  globalThis._restoreComposerDraftAfterFailedSend = (text, files, sid) => rec('restoreAfterFailedSend', sid, text, files);
+  globalThis._sendOwnerLabel = title => title;
+  globalThis._sendOwnerIsNewChat = () => false;
+  globalThis.t = key => key;
+  let releaseMeta;
+  const metadata = new Promise(r => { releaseMeta = r; });
+  parseCommand = text => text.startsWith('/') ? {name:'deep-research', args:'task in B'} : null;
+  globalThis.getAgentCommandMetadata = () => metadata;
+  switchTo('B', '/deep-research task in B');
+  const pB = send();
+  await flush();
+  switchTo('C', '');
+  releaseMeta({available:true, command:null});
+  await flush();
+  for(const p of pendingStarts.slice()) if(p.sid === 'C') resolveStart('C');
+  await pB;
+  await flush();
+  out.startsAfterB = pendingStarts.map(p => p.sid);
+  switchTo('C', 'first in C');
+  const pC = send();
+  await flush();
+  resolveStart('C');
+  await pC;
+"""
+    )
+    assert _named(result, "api.start") == [["C", "first in C"]], "B's command must not be posted into C"
+    assert result["out"]["startsAfterB"] == []
+    assert _named(result, "restoreIfUnchanged") == [], "the send must not write B's draft itself"
+    assert _named(result, "restoreAfterFailedSend") == [], "the send must not write B's draft itself"
     _assert_lock_released(result)
 
 
@@ -485,7 +530,7 @@ def test_slash_command_sent_with_no_chat_open_does_not_bind_to_a_pending_chat():
   await pE;
   await flush();
   out.pendingA = pendingStarts.some(p => p.sid === 'A');
-  out.protectedA = _sendInProgressFor('A');
+  out.protectedA = protectedNow('A');
   out.hasInflightA = !!INFLIGHT.A;
   resolveStart('A');
   await pA;
