@@ -7164,6 +7164,107 @@ def _handle_session_anchor_scene(handler, body):
     return j(handler, {"ok": True, "message_index": idx, "message_ref": ref})
 
 
+def _without_state_db_row_ids(messages):
+    """Drop private durable row ids before a row enters the public transcript."""
+    result = []
+    for message in messages or []:
+        if isinstance(message, dict) and "_state_db_row_id" in message:
+            message = {
+                key: value
+                for key, value in message.items()
+                if key != "_state_db_row_id"
+            }
+        result.append(message)
+    return result
+
+
+def _refresh_truncated_cli_messages(session):
+    """Refresh a truncated claimed CLI/TUI copy without restoring removed rows.
+
+    #9369: truncating a claimed copy leaves it a prefix of the state.db
+    transcript, so the historical prefix refresh replaced it with the full
+    origin and brought the removed rows back.  ``truncation_refresh_mark``
+    records the durable origin frontier the copy has already consumed; this
+    helper validates that the copy is still an ordered subsequence of the
+    origin transcript and appends ONLY the origin rows past that frontier
+    (including turns the origin added later), advancing the frontier so a
+    repeated refresh stays idempotent.
+
+    Returns the refreshed message list, or None when the mark cannot prove a
+    coherent truncated-copy shape -- the caller then keeps its legacy prefix
+    replacement (no new behaviour for untruncated copies).
+    """
+    mark = getattr(session, "truncation_refresh_mark", None)
+    if not mark:
+        return None
+    sid = getattr(session, "session_id", None)
+    if not sid or str(sid).startswith(f"{CLAUDE_CODE_SOURCE}_"):
+        return None
+    try:
+        frontier = int(mark)
+    except (TypeError, ValueError):
+        return None
+
+    rows = get_state_db_session_messages(
+        sid,
+        stitch_continuations=True,
+        profile=getattr(session, "profile", None),
+        include_row_identity=True,
+    )
+    if not rows:
+        return None
+    current = list(getattr(session, "messages", None) or [])
+    if not current:
+        return None
+
+    # The copy must be an ordered subsequence of the origin transcript (its
+    # rows all appear in origin, in order).  Origin rows the copy skipped are
+    # the removed/truncated ones; a divergent WebUI turn makes the copy NOT a
+    # subsequence and the legacy path keeps it untouched.
+    try:
+        from api.session_ops import _matches_claimed_copy_rows_to_origin
+    except Exception:
+        return None
+    matched_ids = _matches_claimed_copy_rows_to_origin(current, rows)
+    if matched_ids is None:
+        return None
+
+    # The copy itself re-proves any consumption the persisted mark may have
+    # missed (a refresh that advanced the mark but was not saved before a
+    # cold reload).  Taking the max keeps a stale on-disk mark from replaying
+    # rows the copy already holds, while a cut inside the absorbed tail (where
+    # the copy's highest match sits BELOW the durable frontier) keeps the
+    # frontier authority instead.
+    frontier = max(frontier, max(matched_ids))
+
+    # Only origin rows past the consumed frontier are genuinely new to the
+    # copy.  Rows below the frontier were either cut away (and must stay gone)
+    # or already absorbed by an earlier cut/refresh (and are already present).
+    tail_rows = []
+    for row in rows:
+        row_id = row.get("_state_db_row_id") if isinstance(row, dict) else None
+        if row_id is None:
+            return None
+        try:
+            if int(row_id) > frontier:
+                tail_rows.append(row)
+        except (TypeError, ValueError):
+            return None
+    if not tail_rows:
+        return current
+
+    result = list(current) + _without_state_db_row_ids(tail_rows)
+    # Advance the durable frontier to the origin tail so the next refresh
+    # appends only rows added after this one (idempotence across repeats).
+    last_id = rows[-1].get("_state_db_row_id") if isinstance(rows[-1], dict) else None
+    if last_id is not None:
+        try:
+            session.truncation_refresh_mark = str(int(last_id))
+        except (TypeError, ValueError):
+            pass
+    return result
+
+
 def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False, for_chat: bool = False):
     """Get a session, materializing from CLI/agent metadata if not in WebUI store.
 
@@ -7200,20 +7301,27 @@ def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False,
         ):
             raise PermissionError("read-only subagent child session")
         if refresh_cli_messages and getattr(s, "is_cli_session", False):
-            latest_messages = get_cli_session_messages(
-                sid,
-                profile=getattr(s, "profile", None),
-            )
             current_messages = list(getattr(s, "messages", None) or [])
-            if (
-                latest_messages
-                and len(latest_messages) >= len(current_messages)
-                and _session_messages_have_prefix(latest_messages, current_messages)
-            ):
-                # Keep the stitched CLI transcript authoritative on the first
-                # WebUI continuation path without clobbering later divergent
-                # WebUI-owned turns.
-                s.messages = list(latest_messages)
+            truncated_messages = _refresh_truncated_cli_messages(s)
+            if truncated_messages is not None:
+                # #9369: a claimed copy that WebUI truncated resumes AFTER its
+                # durable pre-shrink origin mark.  Only newer origin rows are
+                # appended, so the removed rows stay removed.
+                s.messages = truncated_messages
+            else:
+                latest_messages = get_cli_session_messages(
+                    sid,
+                    profile=getattr(s, "profile", None),
+                )
+                if (
+                    latest_messages
+                    and len(latest_messages) >= len(current_messages)
+                    and _session_messages_have_prefix(latest_messages, current_messages)
+                ):
+                    # Keep the stitched CLI transcript authoritative on the first
+                    # WebUI continuation path without clobbering later divergent
+                    # WebUI-owned turns.
+                    s.messages = list(latest_messages)
         return s
     except SessionFileNamesOtherSession:
         raise  # #9019: sid's file exists; never materialize over it

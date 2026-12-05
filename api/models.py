@@ -1895,6 +1895,7 @@ class Session:
                  compression_recovery_action=None,
                  truncation_watermark=None,
                  truncation_boundary=None,
+                 truncation_refresh_mark=None,
                  clear_generation=None,
                  intentional_shrink_generation=None,
                  transcript_generation: int=0,
@@ -2038,6 +2039,15 @@ class Session:
         )
         self.truncation_watermark = truncation_watermark
         self.truncation_boundary = truncation_boundary
+        # #9369: durable state.db row id the claimed CLI/TUI copy had consumed
+        # immediately BEFORE WebUI truncated it.  Refresh appends only rows
+        # after this mark, so the truncation is not reversed while genuinely
+        # newer origin rows still reach the next model turn.
+        self.truncation_refresh_mark = (
+            str(truncation_refresh_mark).strip()
+            if truncation_refresh_mark not in (None, '')
+            else None
+        )
         # Validate the fact only now: the check reads ``truncation_boundary``,
         # which is fresh from this call's argument, and a truncated transcript
         # means the checkpointed row may already be gone.
@@ -2249,6 +2259,7 @@ class Session:
             'compression_recovery_source_session_id', 'compression_recovery_action',
             'truncation_watermark',
             'truncation_boundary',
+            'truncation_refresh_mark',
             'clear_generation',
             'intentional_shrink_generation',
             'transcript_generation',
