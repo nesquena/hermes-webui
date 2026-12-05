@@ -276,19 +276,20 @@ def _run_reload_mcp_command() -> str:
     """
     with _RELOAD_MCP_LOCK:
         try:
-            import importlib
-            from tools.mcp_tool import _servers, _lock
-            # Resolved by full name (like the ``from`` import above) so a stubbed
-            # ``tools.mcp_tool`` without a ``tools`` package still works.
-            _core = importlib.import_module("tools.mcp_tool")
             from api.agent_compat import agent_attr
             from api.mcp_runtime import (
                 accepts_keywords,
                 clear_profile_connect_cooldowns,
                 ledger_key_serves_view,
                 mcp_key_name,
+                mcp_ledger,
                 mcp_runtime_scope,
             )
+
+            # The module globals (agents up to v0.23.6) or the MCPRuntimeStore
+            # (Agent 61765a9684b6 and later), read under the same names.
+            _core = mcp_ledger()
+            _servers, _lock = _core._servers, _core._lock
 
             shutdown_mcp_servers = agent_attr(
                 "tools.mcp_tool",
@@ -299,12 +300,14 @@ def _run_reload_mcp_command() -> str:
                 # and moved the function to tools/mcp/runtime.py.
                 ("tools.mcp_tool_lifecycle", "tools.mcp.lifecycle", "tools.mcp.runtime"),
             )
+            # Agent 61765a9684b6 maps tools.mcp_tool to tools.mcp.connection,
+            # which has neither; they live in tools.mcp.manager.
             discover_mcp_tools = agent_attr(
-                "tools.mcp_tool", "discover_mcp_tools", "tools.mcp_tool_discovery"
+                "tools.mcp_tool", "discover_mcp_tools", ("tools.mcp_tool_discovery", "tools.mcp.manager")
             )
             try:
                 register_mcp_servers = agent_attr(
-                    "tools.mcp_tool", "register_mcp_servers", "tools.mcp_tool_discovery"
+                    "tools.mcp_tool", "register_mcp_servers", ("tools.mcp_tool_discovery", "tools.mcp.manager")
                 )
             except Exception:
                 register_mcp_servers = None  # older agent: no overlay reconciliation
