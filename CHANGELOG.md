@@ -35,7 +35,7 @@
 
 ### Fixed
 
-- **`/reload-mcp` works again on Agent builds after v0.23.6 (#9537, fixes #9536).** On those builds the Agent moved its MCP shutdown function into `tools.mcp.runtime`, and the command answered "MCP runtime unavailable" (500) before doing anything. WebUI now looks there too, after the places older Agents use, so v0.23.5, v0.23.6 and the installed Agent resolve exactly as before.
+- **`/reload-mcp` works again on Agent builds that moved the MCP shutdown function to `tools.mcp.runtime` (#9537, fixes #9536).** Those builds (hermes-agent `1810da757aaa` onward, including the current canary) answered "MCP runtime unavailable" (500) before doing anything. WebUI now looks there too, after the places older Agents use, so v0.23.5, v0.23.6 and the installed Agent resolve exactly as before. Agent `main`'s newer MCP runtime store still isn't supported: there the command fails earlier, as it does without this change (#9538).
 
 - **External skill folders with environment variables in their paths now expand the way Python's own `os.path.expandvars` does (#9336, closes #9321).** `skills.external_dirs` entries using `%NAME%`, hyphenated `$NAME`, `$$`/`%%` escapes or single-quoted runs (Windows), or numeric names such as `$1abc` (POSIX), now resolve to the folders the Agent itself finds. An unmatched `${` stays literal and no longer swallows a later `$NAME` in the same entry. Expansion still reads only the profile's own environment binding, never the server's live environment. Thanks @webtecnica.
 
