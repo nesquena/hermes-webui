@@ -1277,6 +1277,22 @@ if(typeof document!=='undefined'){
 // setBusy(true) is only called after the first await inside send().
 let _sendInProgress = false;
 let _sendInProgressSid = null;  // session_id of the in-flight send
+// #9498: admission is per chat. The pair above is the lock of the chat sending
+// now. A send from another chat moves a lock already bound to chat A (A's
+// /api/chat/start still pending) into this set and takes the pair itself, so
+// text typed in B is never queued into A. A lock that is not bound yet (the
+// send is still creating its chat or resolving a slash command) never moves
+// and keeps blocking every chat, as before.
+const _parkedSendSids = new Set();
+function _sendInProgressFor(sid){
+  return !!sid&&((_sendInProgress&&sid===_sendInProgressSid)||_parkedSendSids.has(sid));
+}
+function _focusSendLockOn(sid){
+  if(_sendInProgress&&_sendInProgressSid&&_sendInProgressSid!==sid){
+    _parkedSendSids.add(_sendInProgressSid);_sendInProgress=false;_sendInProgressSid=null;
+  }
+  if(!_sendInProgress&&sid&&_parkedSendSids.delete(sid)){_sendInProgress=true;_sendInProgressSid=sid;}
+}
 // #7855 (round 6): there is deliberately NO shared continuation-ID slot here.
 // Round 5 kept one for the lock holder so a concurrent requeue could carry the
 // goal forward, and that is exactly how a genuine user turn stole the goal: it
@@ -1418,6 +1434,22 @@ async function _recoverCompressedSend(error,sid,draftText,filesSnapshot,clearPro
     showToast('Session resumed after compression. Your draft is preserved.',4000);
     return true;
   }catch(_){ return false; }
+}
+
+// #9237: how an off-screen send notice names the chat that issued it: the
+// title in the locale's quotes, cut at 40 characters, or a generic phrase for
+// a chat that has no title of its own yet.
+function _sendOwnerLabel(title){
+  if(_sessionTitleLooksDefaultOrProvisional(title)) return t('send_offscreen_chat_fallback');
+  const chars=Array.from(String(title).replace(/\s+/g,' ').trim());
+  return t('send_offscreen_chat_title',chars.length>40?chars.slice(0,40).join('').trimEnd()+'\u2026':chars.join(''));
+}
+
+// #9237: a chat with a default title and no messages before this send is not
+// in the chat list (server and sidebar both hide it), so a notice must not
+// point the user to a draft saved there.
+function _sendOwnerIsNewChat(title, hadMessages){
+  return !hadMessages&&_sessionTitleLooksDefaultOrProvisional(title);
 }
 
 function _restoreComposerDraftAfterFailedSend(draftText, filesSnapshot, sid, clearPromise, goalContinuationId){
@@ -1591,6 +1623,10 @@ async function send(){
   // Reject concurrent invocations early — before any await yields control.
   // If a send is already in-flight (e.g. queue drain), re-queue the message
   // instead of silently dropping it.
+  // #9498: only a send of the chat on screen (or one still creating its chat)
+  // holds this lock here; a send bound to another chat steps aside first.
+  if(typeof _focusSendLockOn==='function') _focusSendLockOn(S.session&&S.session.session_id||null);
+  let _sendLockSid=null;  // the chat this invocation's lock is bound to, once known
   if (_sendInProgress) {
     const _text=_composerTextWithPendingSelections().trim();
     // Use the in-flight session's sid, not the currently viewed session,
@@ -2012,8 +2048,66 @@ async function send(){
   }
   if(!S.session){await newSession(false,{pickerClaimEpoch:_sendProjectPickerClaim});}
 
+  // #9498: the slash-command metadata lookups above can outlast a switch to
+  // another chat. This send must not then bind to the chat on screen: that chat
+  // may have a parked lock of its own, which this invocation's error path and
+  // `finally` would release while its start is still pending. So stop here,
+  // posting nothing. The lock this invocation took is still unbound, so the
+  // `finally` releases only that. The issuing chat's composer text is left to
+  // the normal draft saves; a restored continuation token this send took is not
+  // re-bound.
+  if(_slashOwner.sid&&S.session.session_id!==_slashOwner.sid) return;
+  // A send that began with no chat open has no issuing chat to compare, but it
+  // must not bind to a chat whose own start is still pending either. Queue its
+  // text into that chat instead, as a send entering now would be: the user has
+  // opened it, and with no issuing chat no draft save keeps the text. Opening
+  // the chat may have put its own draft in the composer, so clear the composer
+  // only while it still shows this text. (Slash sends carry no files.)
+  if(typeof _sendInProgressFor==='function'&&_sendInProgressFor(S.session.session_id)){
+    const _heldSid=S.session.session_id;
+    const _heldModel=_chatPayloadModelState();
+    // /moa and bundle commands have replaced `text` by now. Queue the command
+    // as typed (the snapshot taken before any rewrite), so the drain runs it as
+    // a command and the comparison below matches what the composer shows. Keep
+    // this send's continuation token on the entry, as the entry queue does, so
+    // the drain re-posts it as a continuation.
+    const _heldText=_failedSendDraftText;
+    const _heldEntry={text:_heldText,files:[],model:_heldModel.model,model_provider:_heldModel.model_provider,profile:S.activeProfile||'default'};
+    if(_goalContinuationId) _heldEntry.goal_continuation_id=_goalContinuationId;
+    queueSessionMessage(_heldSid,_heldEntry);
+    const _msgEl=$('msg');
+    if(_msgEl&&_msgEl.value.trim()===_heldText){
+      // The chat's saved draft may hold this same text, and it is in the queue
+      // now, so retire that copy too: otherwise removing the entry and reloading
+      // brings it back. Clear it only if the server draft still equals this text
+      // (compare-and-clear), never unconditionally: while the chat is still
+      // loading, the textarea can show this text before the chat's own,
+      // different draft is restored, and that draft must be kept.
+      const _heldDraftText=_msgEl.value;
+      if(typeof _clearComposerDraftIfUnchanged==='function'){
+        const _heldDraftRev=typeof _composerDraftRevision==='function'?_composerDraftRevision(_heldSid):0;
+        void _clearComposerDraftIfUnchanged(_heldSid,_heldDraftText,[],_heldDraftRev);
+      }
+      _msgEl.value=''; autoResize(); hideCmdDropdown();
+    }
+    updateQueueBadge(_heldSid);
+    showToast(`Queued: "${_heldText.slice(0,40)}${_heldText.length>40?'…':''}"`,2000);
+    return;
+  }
+
   const activeSid=S.session.session_id;
   _sendInProgressSid=activeSid;
+  _sendLockSid=activeSid;
+  // #9237: the uploads and forced-skill directive below can await while the
+  // user switches chats. Keep the issuing chat's transcript and payload
+  // context so its turn neither lands in nor borrows from the chat on screen.
+  const _ownerMessages=Array.isArray(S.messages)?S.messages:[];
+  const _ownerModelState=_chatPayloadModelState();
+  const _ownerWorkspace=S.session.workspace;
+  const _ownerTitle=S.session.title;
+  const _ownerHadMessages=!!(_ownerMessages.length||Number(S.session.message_count)>0
+    ||Number(S.session.visible_message_count)>0);
+  const _ownerProfile=S.activeProfile||S.session.profile||'default';
 
   // Salvage of #4750 (@harryazj): capture the composer text and clear the
   // textarea NOW — immediately after capture and BEFORE the uploadPendingFiles()
@@ -2097,10 +2191,16 @@ async function send(){
   // bump is exactly the rows this send added (idempotent across the updater's
   // multiple passes, and correct when only a paginated tail is loaded). Same
   // hidden-row rule as the updater in sessions.js.
-  const _localVisibleBeforePush=(Array.isArray(S.messages)?S.messages:[]).filter(m=>m&&m.role&&m._source!=='delegation_wakeup').length;
+  let _localVisibleBeforePush=null;
+  let optimisticMessages;
+  // #9237: only the issuing chat may show its optimistic turn. If the user
+  // switched chats during the awaits above, the else branch below keeps the
+  // turn in that chat's INFLIGHT state and leaves the pane alone.
+  const _ownerOnScreenBeforeStart=_isSessionCurrentPane(activeSid);
+  if(_ownerOnScreenBeforeStart){
+  _localVisibleBeforePush=(Array.isArray(S.messages)?S.messages:[]).filter(m=>m&&m.role&&m._source!=='delegation_wakeup').length;
   S.toolCalls=[];  // clear tool calls from previous turn
   clearLiveToolCards();  // clear any leftover live cards from last turn
-  let optimisticMessages;
   try{
     S.messages.push(userMsg);renderMessages();setBusy(true);
     if(S.session&&!S.session.pending_started_at) S.session.pending_started_at=Date.now()/1000;
@@ -2168,6 +2268,14 @@ async function send(){
     S.activeStreamId=null;
     if(typeof ensureLiveWorklogShell==='function') ensureLiveWorklogShell();
   }
+  }else{
+    // Off screen: loadSession() shows this turn from INFLIGHT on return.
+    optimisticMessages=[..._ownerMessages,userMsg];
+    INFLIGHT[activeSid]={messages:optimisticMessages,uploaded:uploadedNames,toolCalls:[]};
+    _runOptionalPreStartUiStep('saveInflightState.offscreen', ()=>{
+      if(typeof saveInflightState==='function') saveInflightState(activeSid,{streamId:null,messages:optimisticMessages,uploaded:uploadedNames,toolCalls:[]});
+    });
+  }
 
   // Start the agent via POST, get a stream_id back
   let streamId;
@@ -2175,7 +2283,7 @@ async function send(){
   let modelStateForPostStart;
   let explicitPickForPostStart;
   try{
-    const _modelState=_chatPayloadModelState();
+    const _modelState=_ownerOnScreenBeforeStart?_chatPayloadModelState():_ownerModelState;
     modelStateForPostStart=_modelState;
     const _pendingPick=(typeof _readPendingSessionModel==='function')
       ? _readPendingSessionModel(activeSid)
@@ -2209,9 +2317,9 @@ async function send(){
       session_id:activeSid,message:msgText,
       // S.session.model remains authoritative; the helper only resolves a
       // matching provider fallback for the same outgoing model.
-      model:_modelState.model,workspace:S.session.workspace,
+      model:_modelState.model,workspace:_ownerOnScreenBeforeStart?S.session.workspace:_ownerWorkspace,
       model_provider:_modelState.model_provider,
-      profile:S.activeProfile||S.session.profile||'default',
+      profile:_ownerOnScreenBeforeStart?(S.activeProfile||S.session.profile||'default'):_ownerProfile,
       explicit_model_pick:_explicitPick||undefined,
       attachments:uploaded.length?uploaded:undefined,
       moa_config:_pendingMoaConfig?true:undefined,
@@ -2232,6 +2340,36 @@ async function send(){
     postStartData = startData;
   }catch(e){
     const errMsg=String((e&&e.message)||'');
+    // #9237: the user switched chats while /api/chat/start was in flight. The
+    // failure belongs to activeSid: settle its optimistic state by id and keep
+    // the text as its draft, as master does (none for a deleted chat). Never clear, navigate or annotate the chat now
+    // on screen. A chat that is still running takes master's queue-and-reload
+    // branch below instead, on screen or not.
+    if(!_isSessionCurrentPane(activeSid)&&!/session already has an active stream/i.test(errMsg)){
+      delete INFLIGHT[activeSid];
+      if(typeof clearInflightState==='function') clearInflightState(activeSid);
+      if(typeof clearOptimisticSessionStreaming==='function') clearOptimisticSessionStreaming(activeSid);
+      const deleted=!!(e&&e.status===404);
+      // A compression rotation is no exception: the text is restored for
+      // activeSid exactly as on master (the server keeps a compressed chat's
+      // draft with its continuation). Its notice does not claim where the text
+      // was saved, because that continuation may already hold a draft.
+      let rotated=false;
+      try{
+        const body=e&&e.status===409?JSON.parse(e.body||'{}'):null;
+        rotated=!!(body&&body.code==='session_rotated');
+      }catch(_){ }
+      if(!deleted) _restoreComposerDraftAfterFailedSend(_failedSendDraftText, _failedSendFilesSnapshot, activeSid, _composerDraftClearPromise, _goalContinuationId);
+      const owner=_sendOwnerLabel(_ownerTitle);
+      if(_sendOwnerIsNewChat(_ownerTitle,_ownerHadMessages)) showToast(t('send_offscreen_new_chat'),null,'error');
+      else{
+        const reason=(errMsg||'request failed').replace(/[\s.]+$/,'');
+        showToast(deleted?t('send_offscreen_deleted',owner)
+          :t(rotated?'send_offscreen_failed_rotated':'send_offscreen_failed',owner,reason),null,'error');
+      }
+      if(typeof renderSessionList==='function') void renderSessionList();
+      return;
+    }
     // If /api/chat/start returns 404, the session was deleted server-side
     // (its sidecar is gone) while GET kept returning a CLI stub (#2782). Strip
     // the stale /session/<id> URL and clear localStorage so a reload does not
@@ -2320,7 +2458,10 @@ async function send(){
 
   const startData = postStartData || {};
   streamId = postStartData ? postStartData.stream_id : null;
-  S.activeStreamId = streamId;
+  // #9237: pane writes only while the issuing chat is still on screen. The
+  // title, INFLIGHT and session-list bookkeeping below stay keyed by activeSid.
+  const _ownerOnScreenAfterStart=_isSessionCurrentPane(activeSid);
+  if(_ownerOnScreenAfterStart) S.activeStreamId = streamId;
   // setBusy(true) already ran with activeStreamId=null; refresh now that we
   // have a stream id so the primary button can switch to Stop (see
   // getComposerPrimaryAction).
@@ -2330,6 +2471,7 @@ async function send(){
     const _explicitPick=explicitPickForPostStart;
     if(startData&&startData.title) applySessionTitleUpdate(activeSid, startData.title, {provisionalText:displayText.slice(0,64), rememberProvisional:true});
 
+    if(_ownerOnScreenAfterStart){
     if(startData&&startData.effective_model && S.session){
       const _sentModel=_modelState&&_modelState.model;
       if(_explicitPick && _sentModel && startData.effective_model!==_sentModel && typeof showToast==='function'){
@@ -2372,6 +2514,7 @@ async function send(){
       // against real active-stream metadata before the background refresh lands.
       upsertActiveSessionForLocalTurn({title:S.session&&S.session.title||displayText.slice(0,64),messageCount:S.messages.length,timestampMs:Date.now(),localVisibleBeforePush:_localVisibleBeforePush});
     }
+    }
     if(!INFLIGHT[activeSid]){
       INFLIGHT[activeSid]={messages:optimisticMessages,uploaded:uploadedNames,toolCalls:[]};
     }
@@ -2387,10 +2530,19 @@ async function send(){
     }
   });
 
-  // Open SSE stream and render tokens live
-  attachLiveStream(activeSid, streamId, uploadedNames);
+  // Open SSE stream and render tokens live. #9237: only for the chat on
+  // screen; attachLiveStream() closes every other live stream (#2313), so an
+  // off-screen sender would cut the viewed chat's SSE. Mark it instead so
+  // loadSession() reattaches when the user returns.
+  if(_ownerOnScreenAfterStart) attachLiveStream(activeSid, streamId, uploadedNames);
+  else if(INFLIGHT[activeSid]){ INFLIGHT[activeSid].streamId=streamId; INFLIGHT[activeSid].reattach=true; }
 
-  }finally{ _sendInProgress=false; _sendInProgressSid=null; }
+  }finally{
+    // #9498: release only this invocation's lock. If it stepped aside for
+    // another chat it is parked, and the pair belongs to that chat's send.
+    if(_sendLockSid&&_sendInProgressSid!==_sendLockSid) _parkedSendSids.delete(_sendLockSid);
+    else{ _sendInProgress=false; _sendInProgressSid=null; }
+  }
 }
 
 async function startRegeneration(sessionId, regenerationRevision){
@@ -6427,7 +6579,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         LIVE_STREAMS[activeSid]===live&&live.source.readyState===1&&
         S.session&&S.session.session_id===activeSid&&S.activeStreamId===streamId&&
         INFLIGHT[activeSid]===request.inflight&&
-        !(typeof _sendInProgress!=='undefined'&&_sendInProgress&&activeSid===_sendInProgressSid);
+        !(typeof _sendInProgressFor==='function'&&_sendInProgressFor(activeSid));
       pending=request;
       // Give the independently delivered terminal frame a short handoff window,
       // then use canonical session recovery even if the transport stays OPEN.
@@ -11013,6 +11165,14 @@ function attachBtwStream(parentSid, streamId, question){
   let btwRow=null;
   let _streamDone=false;
   function _ensureBtwRow(){
+    // The bubble is appended to #msgInner, which belongs to whichever session
+    // is on screen. A /btw answer is ephemeral and belongs only to the session
+    // that asked the question, so every caller (token, done) has to refuse to
+    // paint into a different chat. Switching back while the stream is still
+    // live re-creates the bubble on the next token from the accumulated
+    // `answer`; `done` closes the stream, so a completed answer does not come
+    // back when the chat is revisited.
+    if(!(S.session&&S.session.session_id===parentSid)) return;
     if(btwRow&&btwRow.isConnected) return;
     const inner=$('msgInner');
     if(!inner) return;
