@@ -14759,6 +14759,128 @@ def _pre_compression_continuation_session_id(session) -> str | None:
     return _resolve_from_rows(rows)
 
 
+def resolve_wakeup_session_id(session_id: str) -> str:
+    """Follow VERIFIED compression lineage for a wakeup-keyed session id.
+
+    Deferred wakeups are keyed by the session id that was live when the
+    background event was recorded. If that session has since been archived by
+    context compression, the turn AND the retry-queue key must follow the live
+    continuation: a prompt re-deferred under the sealed parent's key waits on
+    a drain the continuation's teardown never performs.
+
+    Only a continuation whose ownership is provable is followed — durable
+    session-DB lineage, or a sidecar-recorded edge the child's parent link
+    confirms. A snapshot's other children (forks, branches, delegated
+    sub-conversations) are NOT continuations; parking a wakeup under one of
+    them hands the prompt to a conversation that does not own it. Returns the
+    original id when no continuation can be verified.
+    """
+    try:
+        session = get_session(session_id)
+    except KeyError:
+        return session_id
+    try:
+        _verified_session, continuation_sid = _verified_wakeup_continuation_session(session)
+    except Exception:
+        continuation_sid = None
+    if continuation_sid and continuation_sid != session_id:
+        return continuation_sid
+    return session_id
+
+
+_WAKEUP_LINEAGE_MAX_HOPS = 4
+
+
+def _verified_wakeup_continuation_session(session):
+    """Resolve the live continuation of *session* along verified edges only.
+
+    A pre-compression snapshot can have several children: the compression
+    continuation, ordinary forks, branches, delegated sub-conversations. The
+    heuristic "newest visible descendant" cannot distinguish them, so using it
+    for wakeup admission can select a conversation that does not own the
+    queued prompt (#9380 certification, conversation-target ownership).
+
+    Follow only authority that names *this* snapshot's continuation:
+
+      * durable session-DB lineage (``durable_compression_continuation``), and
+      * otherwise a sidecar-recorded edge in which the snapshot names the
+        continuation AND the continuation's ``parent_session_id`` and profile
+        confirm it (``_draft_pre_compression_continuation_session_authority``).
+
+    Returns ``(session, sid)`` of the deepest verified continuation. A verified
+    edge whose continuation cannot be loaded returns ``(None, sid)`` so
+    admission fails closed instead of resurrecting the sealed parent.
+    ``(None, None)`` means no edge verified; callers then keep the requested
+    session, which preserves the conversation's recorded ownership.
+    """
+    current = session
+    current_sid = _safe_first(getattr(session, "session_id", None))
+    if not current_sid or not is_safe_session_id(current_sid):
+        return None, None
+    seen: set[str] = {current_sid}
+    verified_session = None
+    verified_sid = None
+    for _ in range(_WAKEUP_LINEAGE_MAX_HOPS):
+        from api.compression_continuation import durable_compression_continuation
+
+        try:
+            sealed, durable_tip = durable_compression_continuation(current)
+        except Exception:
+            sealed, durable_tip = False, None
+        next_session = None
+        next_sid = None
+        if sealed:
+            if (
+                not durable_tip
+                or not is_safe_session_id(durable_tip)
+                or durable_tip in seen
+            ):
+                # Durable sealing authority exists but names no resumable
+                # continuation: the lineage is explicitly closed (or could not
+                # be confirmed). A sidecar link must NOT redirect the wakeup
+                # onto a closed conversation — "explicit closures and unknown
+                # terminal reasons do not authorize a redirect" (AGENTS.md).
+                # Leaving the caller on the sealed session lets its own
+                # terminal refusal run (404 confirmed-closed / 409 unconfirmed).
+                return None, None
+            try:
+                next_session = get_session(durable_tip)
+            except KeyError:
+                return None, durable_tip
+            next_sid = durable_tip
+        elif getattr(current, "pre_compression_snapshot", False):
+            current_profile = getattr(current, "profile", None)
+            candidate_session, candidate_sid = _draft_pre_compression_continuation_session_authority(
+                current,
+                request_profile=current_profile,
+                seen_authority_sids=seen,
+            )
+            if candidate_session is not None and candidate_sid and candidate_sid not in seen:
+                next_session = candidate_session
+                next_sid = candidate_sid
+            elif (
+                candidate_sid
+                and candidate_sid not in seen
+                and _draft_compression_edge_is_authorized(
+                    current_sid, candidate_sid, current_profile
+                )
+            ):
+                # The edge is proven on disk but the continuation cannot serve
+                # as a target (unloadable or inconsistent) — refuse, never fall
+                # back to the sealed parent.
+                return None, candidate_sid
+            else:
+                break
+        if not next_session or not next_sid:
+            break
+        seen.add(next_sid)
+        verified_session = next_session
+        verified_sid = next_sid
+        current = next_session
+        current_sid = next_sid
+    return verified_session, verified_sid
+
+
 def _draft_compression_edge_is_authorized(snapshot_sid, continuation_sid, request_profile) -> bool:
     """Confirm one bounded compression edge from current on-disk metadata."""
     snapshot_meta = _persisted_session_meta_prefix(snapshot_sid)
@@ -31765,6 +31887,118 @@ def start_session_turn(
         # session this file's body names. The wakeup callers drop a 404.
         return {"error": "Session not found", "_status": 404}
 
+    # A durably sealed parent with no safe continuation tip is not a legal
+    # turn target: the retarget helper below cannot name a tip, and starting
+    # on the sealed snapshot would resurrect archived history and re-trigger
+    # the ownership collision this admission exists to prevent. Refuse before
+    # constructing a turn. Legacy orphan snapshots without durable sealing
+    # authority keep the existing bounded child hunt.
+    #
+    # The refusal splits by CONFIRMATION, not just by a null tip
+    # (#9380 review, greptile P1): a 404 here is terminal for the wakeup
+    # callers — they drop the prompt AND clear every queued wakeup for the
+    # session. Only a tip that was read cleanly and is confirmed closed or
+    # deleted earns that. When the tip merely could not be confirmed on this
+    # pass (rotation mid-write, tip churn, failed read) the refusal is a 409:
+    # the wakeup caller re-defers the prompt and schedules one bounded retry
+    # drain, so a transient read never strands or destroys a real wakeup.
+    try:
+        from api.compression_continuation import compression_seal_state
+        _sealed_parent, _durable_tip, _seal_state = compression_seal_state(s)
+    except Exception:
+        _sealed_parent, _durable_tip, _seal_state = False, None, "unsealed"
+    if _sealed_parent and not _durable_tip:
+        if _seal_state == "unconfirmed":
+            logger.info(
+                "start_session_turn: %s is durably sealed but its continuation "
+                "could not be confirmed on this read; refusing retryably",
+                session_id,
+            )
+            # ``retryable: True`` is part of this refusal's contract, not
+            # decoration (#9380 review, greptile P1 round 5): the async
+            # delegation wakeup classifies refusals through
+            # ``_wakeup_refusal_is_transient`` and only refunds the bounded
+            # delivery-attempt budget for transient ones. Without the flag a
+            # temporary continuation-read failure would consume attempts and
+            # could terminally drop an already-completed delegation while its
+            # session is still alive.
+            return {
+                "error": "compression_continuation_unconfirmed",
+                "_status": 409,
+                "retryable": True,
+            }
+        logger.warning(
+            "start_session_turn: %s is durably sealed with a confirmed-closed "
+            "continuation; refusing to start a server-side turn on it",
+            session_id,
+        )
+        return {"error": "Session not found", "_status": 404}
+
+    # Compression-rotation retarget: server-side wakeups (process completion,
+    # deferred-wakeup drains, retry timers, gateway delegation) are keyed by the
+    # session id that was live when the event was recorded. If that session has
+    # since been archived as a pre-compression snapshot, the live chat is its
+    # continuation. Starting the turn on the sealed parent instead lets the
+    # cached agent (already bound to the continuation id) rotate ownership a
+    # second time at turn end; that migration fails closed against the already
+    # published continuation and the whole wakeup turn dies with
+    # "Failed to migrate compressed-session ownership". Retarget to the durable
+    # continuation so the turn runs on the live session from the start.
+    #
+    # When admission already established durable sealing authority, carry it
+    # through instead of re-deriving it (#9380 round-4, finding 2): a second
+    # durable read can transiently fail and silently fall through to the
+    # sealed row we just proved is not a legal target. Without durable sealing
+    # authority, follow only a sidecar-verified continuation edge (#9380
+    # certification, conversation-target ownership): a snapshot's newest
+    # visible child may be a fork or branch that does not own the queued
+    # prompt, so the legacy newest-descendant hunt is not an admission source.
+    # When no edge verifies, the turn stays on the requested session, which is
+    # exactly frozen master's behaviour and preserves recorded ownership.
+    if _sealed_parent:
+        _continuation_sid = _durable_tip
+    else:
+        try:
+            _verified_continuation_session, _continuation_sid = (
+                _verified_wakeup_continuation_session(s)
+            )
+        except Exception:
+            _continuation_sid = None
+    if _continuation_sid and _continuation_sid != session_id:
+        try:
+            _continuation_session = get_session(_continuation_sid)
+        except KeyError:
+            # The lineage names a continuation that cannot be loaded. The
+            # parent is a sealed snapshot — starting a turn on it would
+            # resurrect archived history and re-trigger the ownership
+            # collision this retarget exists to prevent. Fail closed; the
+            # wakeup callers' 404 branch clears the queued state.
+            logger.warning(
+                "start_session_turn: %s names continuation %s that cannot "
+                "load; refusing to start on the sealed parent",
+                session_id,
+                _continuation_sid,
+            )
+            return {"error": "Session not found", "_status": 404}
+        if getattr(_continuation_session, "_sidecar_names_other_session", None):
+            # #8852: the continuation's own sidecar is corrupt — same
+            # fail-closed rule; neither sealed row is a safe write target.
+            logger.warning(
+                "start_session_turn: continuation %s of %s has a mismatched "
+                "sidecar; refusing to start",
+                _continuation_sid,
+                session_id,
+            )
+            return {"error": "Session not found", "_status": 404}
+        logger.info(
+            "start_session_turn: %s is an archived compression snapshot; "
+            "retargeting server-side turn to continuation %s",
+            session_id,
+            _continuation_sid,
+        )
+        session_id = _continuation_sid
+        s = _continuation_session
+
     try:
         workspace = _resolve_chat_workspace_with_recovery(s, None)
     except WorkspaceBindingPersistenceError as e:
@@ -31934,7 +32168,17 @@ def start_session_turn(
         # journal closed as start_compensated); report the retryable refusal.
         refusal = dict(exc.payload)
         refusal["_status"] = exc.status
+        refusal["session_id"] = session_id
         return refusal
+
+    # Carry the admission's FINAL validated target into every response
+    # (#9380 round-4, finding 3): the wakeup caller may have resolved the
+    # lineage earlier (parent -> child-one) while admission resolved further
+    # (child-one -> child-two). A busy 409 requeued under the caller's older
+    # id strands the prompt on an intermediate sealed row. The stamped id is
+    # what the caller must requeue and retry under.
+    if isinstance(resp, dict):
+        resp["session_id"] = session_id
 
     # ── Defect B: live-view of server-initiated turns ──────────────────────
     # Option Z starts this turn server-side, so NO browser EventSource is
