@@ -156,6 +156,10 @@ jobs:
         if: needs.changes.outputs.docs_only != 'true'
         run: python tests/browser_clarify_enter_submit.py
 
+      - name: Run model-picker IME gate
+        if: needs.changes.outputs.docs_only != 'true'
+        run: python tests/browser_model_picker_ime.py
+
       - name: Run session-row activation gate
         if: needs.changes.outputs.docs_only != 'true'
         run: python tests/browser_session_row_activation.py

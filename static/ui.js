@@ -6679,8 +6679,8 @@ function renderModelDropdown(){
   if(!dd.hasAttribute('role')) dd.setAttribute('role','group');
   const _pickerLabel=opts.label||'Model picker';
   if(!dd.hasAttribute('aria-label')) dd.setAttribute('aria-label',_pickerLabel);
-  // Capture who held focus BEFORE this render tears the children down
-  // (dd.innerHTML='' below). Without autofocus, a re-render triggered by a late
+  // Capture who held focus BEFORE this render replaces the picker chrome.
+  // Without autofocus, a re-render triggered by a late
   // live-model fetch or a preferences refresh would silently drop a user who is
   // mid-word in the search box — the input node is replaced, so
   // document.activeElement is already <body> by the time _filterModels runs.
@@ -7269,11 +7269,26 @@ function renderModelDropdown(){
       && m.hiddenByDefault
       && !configuredWireKeys.has(_configuredWireKey(m))
     ).length;
-    dd.innerHTML='';
-    dd.appendChild(_scopeNote);
-    dd.appendChild(_searchRow);
-    dd.appendChild(_custSep);
-    dd.appendChild(_custRow);
+    // Rebuild only the dynamic result rows. The picker chrome nodes must stay
+    // connected across this render: replacing the search input on every `input`
+    // event detaches the node that owns an active IME composition, so Chromium
+    // commits the preedit and then commits the final text again (#8530).
+    const _pickerChrome=[_scopeNote,_searchRow,_custSep,_custRow];
+    const _removeDynamicPickerChild=(child)=>{
+      if(!child)return;
+      if(typeof child.remove==='function'){ child.remove(); return; }
+      if(typeof dd.removeChild==='function'){ dd.removeChild(child); return; }
+      // Minimal-DOM extraction harnesses model children as a plain array and
+      // omit remove()/removeChild; keep the same ownership semantics there.
+      const idx=dd.children&&typeof dd.children.indexOf==='function'?dd.children.indexOf(child):-1;
+      if(idx>=0) dd.children.splice(idx,1);
+      child.parentElement=null;
+    };
+    for(const child of Array.from(dd.children||[])){
+      if(!_pickerChrome.includes(child)) _removeDynamicPickerChild(child);
+    }
+    // The chrome nodes stay in their initial positions; dynamic rows are
+    // always appended after them, so filtering never moves the composing input.
     if(configuredModels.length){
       const configuredHeading=document.createElement('div');
       configuredHeading.className='model-group';
@@ -7485,9 +7500,9 @@ function renderModelDropdown(){
       noResult.style.textAlign='center';
       dd.appendChild(noResult);
     }
-    // Rebuilding replaced every child, so focus must be handed to the nodes that
-    // exist NOW: `_si` is the pre-render input, and focusing a detached node is a
-    // no-op in a browser. Restore the search input for a user who was typing in
+    // Dynamic filtering preserves the picker chrome, while a full render replaces
+    // it. Focus must be handed to the nodes that exist NOW: focusing a detached
+    // node is a no-op in a browser. Restore the search input for a user who was typing in
     // it (`_hadFocus`) or whose input a top-level re-render replaced
     // (`_searchHadFocusBefore`); otherwise hand the container back so arrow-key
     // navigation survives a background refresh.
