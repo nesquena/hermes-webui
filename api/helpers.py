@@ -1113,6 +1113,25 @@ def _redact_fn_cached(text):
     return _current_redaction_policy()[0](text)
 
 
+def redact_log_text(text: str) -> str:
+    """Redact credential shapes in text destined for a LOG STREAM.
+
+    Unlike :func:`_redact_text` this is unconditional: it ignores the
+    ``api_redact_enabled`` setting, because a log line is a persistence
+    boundary and the caller (the server-log handler) owns the guarantee.
+    It also skips the prefilter, so every record is scanned — a prefilter
+    that does not know a shape would let it through.
+
+    The mask is the Agent's policy when the Agent is importable and the
+    local fallback patterns otherwise, chained (the fallback runs over the
+    Agent's output), so the result does not depend on the Agent's version
+    or on its presence at all.
+    """
+    if not isinstance(text, str) or not text:
+        return text
+    return _redact_fn_cached(text)
+
+
 _SENSITIVE_CASE_MARKERS = (
     "sk-",
     "ghp_",
