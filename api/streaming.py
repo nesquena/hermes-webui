@@ -74,6 +74,9 @@ from api.helpers import (
     redact_session_data,
     scrub_internal_replay_fields,
     _redact_text,
+    StreamDeltaRedactor,
+    flush_stream_delta_tail,
+    redact_stream_boundary_text,
     _is_client_disconnect_error,
     _as_client_disconnect,
 )
@@ -15017,8 +15020,17 @@ def _run_agent_streaming(
                 'session_id': session_id, 'text': '\n'.join(leftovers),
             })
 
+    # #8901: per-stream redactor for live and replayed token deltas. Created
+    # before put() so even an early terminal event can flush it.
+    _delta_redactor = StreamDeltaRedactor()
+
     def put(event, data):
         nonlocal _stream_end_published
+        # #8901: release any held-back delta tail before the stream settles,
+        # so a secret-shaped prefix is never swallowed at end of turn. The
+        # released text is redacted and journaled like any other delta.
+        if event in ('done', 'stream_end', 'apperror'):
+            flush_stream_delta_tail(_delta_redactor, put)
         if event in ('done', 'apperror', 'stream_end'):
             _settle_pending_steer()
         # If cancelled, drop all further events except the cancel event itself
@@ -15635,6 +15647,12 @@ def _run_agent_streaming(
             _reasoning_segment_indexes: dict = {}
             _stream_reasoning_index = _CompactEchoIndex()
             _reasoning_buffer_index = _CompactEchoIndex()
+            # #8901: the reasoning channel is streamed and journaled exactly
+            # like token deltas, so it carries the same redaction contract.
+            # The instance is separate from the token redactor on purpose:
+            # the two channels are independent streams, and sharing one tail
+            # window would splice a held token prefix onto a reasoning delta.
+            _reasoning_redactor = StreamDeltaRedactor()
             _current_reasoning_idx = 0
             _tool_boundary_advanced = False
             # Segment ownership: tool_call_id -> segment streamed before each start
@@ -15663,6 +15681,25 @@ def _run_agent_streaming(
                 # to tool calls / visible output, so we must flush at every boundary that
                 # closes or reorders the live reasoning stream — otherwise the tail is
                 # silently lost from the live Thinking view (the frontend appends deltas).
+                #
+                # #8901: the redactor's held tail belongs to this reasoning stream
+                # too. Release it first and mirror it into every buffer the ordinary
+                # deltas fed — a held marker prefix must not lose its head when the
+                # stream closes, and a held ordinary letter must not lose its
+                # character from the persisted reasoning.
+                held = _reasoning_redactor.flush()
+                if held:
+                    _reasoning_buffer[0] += held
+                    _reasoning_buffer_index.append(held)
+                    _reasoning_segments[_current_reasoning_idx] = (
+                        _reasoning_segments.get(_current_reasoning_idx, '') + held
+                    )
+                    _reasoning_segment_indexes.setdefault(
+                        _current_reasoning_idx, _CompactEchoIndex()
+                    ).append(held)
+                    if stream_id in STREAM_REASONING_TEXT:
+                        STREAM_REASONING_TEXT[stream_id] += held
+                    _stream_reasoning_index.append(held)
                 if _reasoning_buffer[0]:
                     put('reasoning', {'text': _reasoning_buffer[0]})
                     _reasoning_buffer[0] = ''
@@ -15778,7 +15815,14 @@ def _run_agent_streaming(
                 # worth it for a recoverable staleness window.
                 if stream_id in STREAM_PARTIAL_TEXT:
                     STREAM_PARTIAL_TEXT[stream_id] += str(text)
-                put('token', {'text': text})
+                # #8901: redact the delta before it reaches SSE or the run
+                # journal (a replay after reconnect re-sends the journaled
+                # event). Text that could still grow into a secret with the
+                # next delta is held back and released by a later delta or
+                # by the flush in put().
+                _safe_delta = _delta_redactor.feed(str(text))
+                if _safe_delta:
+                    put('token', {'text': _safe_delta})
                 # Update live throughput from stream delta callbacks, not from
                 # byte/character length. If a backend cannot provide live deltas,
                 # the frontend hides TPS rather than showing an estimate.
@@ -15801,8 +15845,18 @@ def _run_agent_streaming(
                 # reasoning channel after it already streamed as normal assistant
                 # output. Treat that as an echo, otherwise the UI renders the
                 # same sentence again inside a Thinking card.
+                # #8901: this probe compares the RAW delta against the raw
+                # STREAM_PARTIAL_TEXT, so it has to run before redaction.
                 if _is_visible_output_echo(reasoning_delta):
                     return
+                # #8901: reasoning is streamed and journaled exactly like token
+                # deltas, so it passes its own redactor before anything is
+                # stored or emitted. Masking here (not at put()) keeps the
+                # accumulated buffers, the folded indexes and the journal on
+                # ONE text — the same text the interim boundary frame carries,
+                # which is what lets reasoning_echo matching succeed again
+                # instead of searching raw reasoning for a masked paragraph.
+                reasoning_delta = _reasoning_redactor.feed(reasoning_delta)
                 # Accumulate into the current message's segment (#3587)
                 _reasoning_segments[_current_reasoning_idx] = (
                     _reasoning_segments.get(_current_reasoning_idx, '') + reasoning_delta
@@ -15844,11 +15898,22 @@ def _run_agent_streaming(
 
             def on_interim_assistant(text, **cb_kwargs):
                 nonlocal _current_reasoning_idx
+                # #8901: release the reasoning redactor's held tail BEFORE the
+                # index advances. It belongs to the segment that is closing;
+                # flushing after the advance would attribute its characters to
+                # the next message's reasoning.
+                _flush_reasoning_buffer()
                 # Advance the per-message reasoning index unconditionally (#3587):
                 # even if this callback fires with empty text, a new assistant
                 # segment is starting and subsequent reasoning must be attributed
                 # to the next message.
                 _current_reasoning_idx += 1
+                # #8901: the delta redactor's held tail belongs to the segment
+                # that just ended. Release it BEFORE the boundary frame — both
+                # here and in put() — so its last characters stay in this
+                # paragraph instead of starting the next one (a replay rebuilds
+                # the same split from the frame order).
+                flush_stream_delta_tail(_delta_redactor, put)
                 if text is None:
                     return
                 visible = str(text).strip()
@@ -15860,13 +15925,31 @@ def _run_agent_streaming(
                 if 'tool_start_callback' in _agent_params:
                     _interim_reasoning_idx.append((_compact_for_echo_compare(visible), _unbound_reasoning_idx[0]))
                     _unbound_reasoning_idx[0] = None
-                reasoning_echo = _strip_reasoning_output_echo(visible)
                 already_streamed = bool(cb_kwargs.get('already_streamed', False)) or _is_visible_output_echo(visible)
+                # #8901: the boundary frame re-sends the segment text, so
+                # it obeys the same redaction contract as the deltas that
+                # streamed it (and stays consistent with them) — including
+                # the api_redact_enabled opt-out, whose snapshot the owning
+                # redactor carries.
+                boundary_text = redact_stream_boundary_text(
+                    visible, enabled=_delta_redactor.enabled
+                )
+                # #8901: the reasoning buffers hold the redacted text now, so
+                # the echo probe compares the boundary payload's text — the
+                # same text the client rendered — instead of the raw segment.
+                # Comparing raw here could never match a masked transcript.
+                reasoning_echo = _strip_reasoning_output_echo(boundary_text)
                 payload = {
-                    'text': visible,
+                    'text': boundary_text,
                     'already_streamed': already_streamed,
                 }
                 if reasoning_echo:
+                    # The client strips the echoed paragraph out of the live
+                    # Thinking card by matching this payload's text against
+                    # the reasoning it rendered (journal replay repeats the
+                    # search). Both sides are redacted now, so the client's
+                    # search matches in exactly the cases the server-side
+                    # strip above just matched.
                     payload['reasoning_echo'] = True
                 put('interim_assistant', payload)
 
@@ -15919,6 +16002,9 @@ def _run_agent_streaming(
 
             def on_tool(*cb_args, **cb_kwargs):
                 nonlocal _reasoning_segments, _current_reasoning_idx, _tool_boundary_advanced
+                # #8901: the delta redactor's held tail belongs to the prose that
+                # produced it — release it before this tool frame opens a new group.
+                flush_stream_delta_tail(_delta_redactor, put)
                 # #4729: a tool boundary closes/reorders the live reasoning stream — flush
                 # any buffered reasoning tail first so it isn't stranded behind the tool event.
                 _flush_reasoning_buffer()
@@ -15945,7 +16031,19 @@ def _run_agent_streaming(
                         # Older tool-progress paths can mirror the same visible
                         # progress text already emitted through stream_delta_callback.
                         # Suppress those echoes like the dedicated reasoning callback.
+                        # #8901: probe the RAW text before redaction (see on_reasoning).
                         if _is_visible_output_echo(reason_delta):
+                            return
+                        # #8901: same redaction contract as on_reasoning — this
+                        # path streams and persists reasoning too.
+                        reason_delta = _reasoning_redactor.feed(reason_delta)
+                        if not reason_delta:
+                            # Everything in this delta is a held marker prefix;
+                            # _flush_reasoning_buffer releases it at the next
+                            # boundary and mirrors it into the same buffers.
+                            # Still mark the open segment so the released tail
+                            # keeps its settlement owner.
+                            _unbound_reasoning_idx[0] = _current_reasoning_idx
                             return
                         # Accumulate into the current message's segment (#3587)
                         _reasoning_segments[_current_reasoning_idx] = (
