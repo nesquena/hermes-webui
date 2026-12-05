@@ -36,7 +36,11 @@ NODE = shutil.which("node")
 pytestmark = pytest.mark.skipif(NODE is None, reason="node not on PATH")
 
 MESSAGES_JS_FUNCTIONS = [
+    "_recordStreamTurnStartedAt",
+    "_resolveStreamServerTurnStartedAt",
     "_anchorSceneMessageRef",
+    "_anchorSceneNormalizedTimestamp",
+    "_anchorSceneTimestampKey",
     "_anchorSceneMessageTimestampKey",
     "_anchorSceneTurnStartHints",
     "_anchorSceneTurnFinalAssistantIndex",
@@ -111,6 +115,7 @@ def _extract_js_function(js: str, name: str) -> str:
 
 
 def _run_node(source: str) -> dict:
+    assert NODE is not None
     with tempfile.NamedTemporaryFile(
         "w", suffix=".cjs", encoding="utf-8", dir=ROOT, delete=False
     ) as script:
@@ -139,6 +144,8 @@ def _settle_harness(body: str) -> dict:
         production
         + """
 const STREAM_ID = 'stream-live';
+const _STREAM_SERVER_TURN_STARTED_AT = new Map();
+var S = {session: null};
 var streamId = STREAM_ID;
 var _anchorRegistry = {anchor: {}};
 var _persisted = [];
@@ -202,7 +209,7 @@ def test_settled_target_matches_rewritten_user_content_by_timestamp() -> None:
         """
 const preUser = {role: 'user', content: '그렇게 하자', _ts: 1000.1};
 const preFinal = {role: 'assistant', content: '진행 중', _ts: 1000.9};
-const settledUser = {role: 'user', content: '[Workspace::v1: /home/ahn/workspace]\\n그렇게 하자', _ts: 1000.1};
+const settledUser = {role: 'user', content: '[Workspace::v1: /workspace]\\n그렇게 하자', _ts: 1000.1};
 const settledFinal = {role: 'assistant', content: '구성 완료했습니다', _ts: 1000.9};
 const wakeupUser = {role: 'user', content: 'wakeup', _ts: 1010.1};
 const wakeupFinal = {role: 'assistant', content: 'wakeup answer', _ts: 1010.9};
@@ -291,12 +298,151 @@ results.totalPersisted = _persisted.length;
     assert result["totalPersisted"] == 2
 
 
+def test_normal_send_binds_across_browser_and_server_timestamp_skew() -> None:
+    """Normal send(): optimistic row uses browser clock, server saves pending_started_at.
+
+    The live assistant stays in INFLIGHT (not S.messages), so preSettle ends on
+    the optimistic user row and preferredRef is empty. Passing the server-owned
+    pending_started_at captured at stream start must bind to the saved user row
+    even when browser and server timestamps differ.
+    """
+    result = _settle_harness(
+        """
+const prevUser = {role: 'user', content: '이전 질문', timestamp: 900.1};
+const prevFinal = {role: 'assistant', content: '이전 답변', timestamp: 900.9};
+const optimisticUser = {role: 'user', content: '새 질문', _ts: 1000.123, _pending: true};
+const serverStartedAt = 1000.678;
+const savedUser = {role: 'user', content: '새 질문', timestamp: serverStartedAt};
+const savedFinal = {role: 'assistant', content: '새 답변', timestamp: 1002.4};
+const preSettle = [prevUser, prevFinal, optimisticUser];
+const settled = [prevUser, prevFinal, savedUser, savedFinal];
+const hints = _anchorSceneTurnStartHints(preSettle, serverStartedAt);
+results.preferredRefIsEmpty = hints.preferredRef === '';
+results.optimisticRefDiffers = hints.turnStartRef !== _anchorSceneMessageRef(savedUser);
+results.index = _anchorSceneSettledTargetIndex(settled, hints);
+results.attached = _attachProjectedAnchorSceneToLastAssistant(settled, settled[results.index], results.index);
+results.persisted = _persisted.length;
+"""
+    )
+    assert result["preferredRefIsEmpty"] is True
+    assert result["optimisticRefDiffers"] is True
+    assert result["index"] == 3
+    assert result["attached"] is True
+    assert result["persisted"] == 1
+
+
+def test_normal_send_with_clock_skew_and_intervening_wakeup_stays_on_own_turn() -> None:
+    """Clock skew + rewritten prompt + wakeup committed before done still binds own turn."""
+    result = _settle_harness(
+        r"""
+const optimisticUser = {role: 'user', content: '그렇게 하자', _ts: 1000.123, _pending: true};
+const serverStartedAt = 1000.789;
+const savedUser = {role: 'user', content: '[Workspace::v1: /workspace]\n그렇게 하자', timestamp: serverStartedAt};
+const savedFinal = {role: 'assistant', content: '구성 완료', timestamp: 1005.0};
+const wakeupUser = {role: 'user', content: 'wakeup: proc_1', timestamp: 1010.2};
+const wakeupFinal = {role: 'assistant', content: 'wakeup answer', timestamp: 1010.9};
+const hints = _anchorSceneTurnStartHints([optimisticUser], serverStartedAt);
+results.index = _anchorSceneSettledTargetIndex([savedUser, savedFinal, wakeupUser, wakeupFinal], hints);
+"""
+    )
+    assert result["index"] == 1
+
+
+def test_server_initiated_turn_binds_new_turn_and_never_stamps_prior_turn() -> None:
+    """When preSettle ends on an earlier turn (wakeup, /goal, another tab),
+    serverTurnStartTs must select the new turn and never fall back to the prior turn."""
+    result = _settle_harness(
+        """
+const prevUser = {role: 'user', content: '이전 질문', timestamp: 900.1};
+const prevFinal = {role: 'assistant', content: '이전 답변', timestamp: 900.9};
+const newTurnStartedAt = 1010.5;
+const newUser = {role: 'user', content: 'wakeup prompt', timestamp: newTurnStartedAt};
+const newFinal = {role: 'assistant', content: 'wakeup answer', timestamp: 1012.0};
+const hints = _anchorSceneTurnStartHints([prevUser, prevFinal], newTurnStartedAt);
+results.presentIndex = _anchorSceneSettledTargetIndex([prevUser, prevFinal, newUser, newFinal], hints);
+results.absentIndex = _anchorSceneSettledTargetIndex([prevUser, prevFinal], hints);
+"""
+    )
+    assert result["presentIndex"] == 3
+    assert result["absentIndex"] == -1
+
+
+def test_resolve_stream_server_turn_started_at_ignores_client_fallback() -> None:
+    """Client Date.now()/1000 fallbacks must not be treated as server-owned timestamps."""
+    result = _settle_harness(
+        """
+S.session = {session_id: 'sid-1', pending_started_at: 1000.111, _pendingStartedAtClientValue: 1000.111};
+results.clientOnly = _resolveStreamServerTurnStartedAt('sid-1', 'stream-a', {});
+
+_recordStreamTurnStartedAt('stream-a', 1000.555);
+results.recordedOverridesClient = _resolveStreamServerTurnStartedAt('sid-1', 'stream-a', {});
+
+S.session = {session_id: 'sid-1', pending_started_at: 1000.777};
+results.serverFromSession = _resolveStreamServerTurnStartedAt('sid-1', 'stream-b', {});
+
+S.session = {session_id: 'sid-other', pending_started_at: 1000.999};
+results.otherSessionIgnored = _resolveStreamServerTurnStartedAt('sid-1', 'stream-c', {});
+"""
+    )
+    assert result["clientOnly"] is None
+    assert result["recordedOverridesClient"] == 1000.555
+    assert result["serverFromSession"] == 1000.777
+    assert result["otherSessionIgnored"] is None
+
+
+def test_session_status_exposes_pending_started_at_only_while_live() -> None:
+    """Hidden-tab poll needs server pending_started_at only when the stream is live."""
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    sys.path.insert(0, str(ROOT))
+    from api import config as cfg
+    from api.session_ops import session_status
+
+    fake_session = SimpleNamespace(
+        session_id="sid-live",
+        title="Test",
+        model="m",
+        profile="default",
+        workspace="/tmp",
+        personality=None,
+        messages=[],
+        created_at=1.0,
+        updated_at=2.0,
+        active_stream_id="stream-live-status",
+        pending_started_at=1234.567,
+        input_tokens=0,
+        output_tokens=0,
+        estimated_cost=0.0,
+    )
+    with patch("api.session_ops.get_session", return_value=fake_session):
+        dead = session_status("sid-live")
+        assert dead["active_stream_id"] is None
+        assert dead["pending_started_at"] is None
+
+        with cfg.STREAMS_LOCK:
+            cfg.STREAMS["stream-live-status"] = object()
+        try:
+            live = session_status("sid-live")
+        finally:
+            with cfg.STREAMS_LOCK:
+                cfg.STREAMS.pop("stream-live-status", None)
+        assert live["active_stream_id"] == "stream-live-status"
+        assert live["pending_started_at"] == 1234.567
+
+
 def test_done_handler_resolves_the_scene_target_from_the_pre_settle_turn() -> None:
-    """Wiring guard: the done path must pass an ownership-resolved target."""
+    """Wiring guard: stream start captures server turn timestamp and done uses it."""
     js = _messages_js()
+    assert "userMsg._ts=startData.pending_started_at;" in js
+    assert "_recordStreamTurnStartedAt(streamId, startData.pending_started_at);" in js
+    assert "_recordStreamTurnStartedAt(streamId, response.pending_started_at);" in js
+    assert "const _streamTurnStartedAt=(typeof _resolveStreamServerTurnStartedAt==='function')" in js
     assert (
-        "_preSettleTurnHints=_anchorSceneTurnStartHints(_preSettle)" in js
-    ), "done handler must capture the pre-settle turn boundary before adopting the snapshot"
+        "_preSettleTurnHints=_anchorSceneTurnStartHints(Array.isArray(S.messages)?S.messages:[],_doneTurnStartedAt)"
+        in js
+    ), "done handler must capture the pre-settle turn boundary with the server turn timestamp"
     assert "_anchorSceneSettledTargetIndex(S.messages,_preSettleTurnHints)" in js
     assert (
         "_attachProjectedAnchorSceneToLastAssistant(S.messages,S.messages[_settledAnchorTargetIndex],_settledAnchorTargetIndex)"

@@ -1267,6 +1267,7 @@ def session_status(session_id: str) -> dict[str, Any]:
         hermes_home = str(get_hermes_home_for_profile(profile))
     except Exception:
         hermes_home = ''
+    live_stream_id = _live_active_stream_id(s)
     return {
         'session_id': s.session_id,
         'title': s.title,
@@ -1301,7 +1302,12 @@ def session_status(session_id: str) -> dict[str, Any]:
         # only if it's in STREAMS (SSE channel open) or ACTIVE_RUNS (worker
         # bookkeeping). Otherwise report None so the poller waits for a REAL
         # server_turn_started instead of latching a ghost.
-        'active_stream_id': _live_active_stream_id(s),
+        'active_stream_id': live_stream_id,
+        'pending_started_at': (
+            getattr(s, 'pending_started_at', None)
+            if live_stream_id
+            else None
+        ),
         'input_tokens': inp,
         'output_tokens': out,
         'total_tokens': inp + out,

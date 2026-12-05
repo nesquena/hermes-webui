@@ -2135,7 +2135,9 @@ async function send(){
   clearLiveToolCards();  // clear any leftover live cards from last turn
   try{
     S.messages.push(userMsg);renderMessages();setBusy(true);
+    const _hadPendingStartedAtPre=!!(S.session&&S.session.pending_started_at);
     if(S.session&&!S.session.pending_started_at) S.session.pending_started_at=Date.now()/1000;
+    if(!_hadPendingStartedAtPre&&S.session) S.session._pendingStartedAtClientValue=S.session.pending_started_at;
     if(typeof ensureLiveWorklogShell==='function') ensureLiveWorklogShell();
     else appendThinking('',{pending:true});
     // First optimistic pass: make the local user turn visible before /api/chat/start
@@ -2196,7 +2198,9 @@ async function send(){
     optimisticMessages=[...S.messages];
     INFLIGHT[activeSid]={messages:optimisticMessages,uploaded:uploadedNames,toolCalls:[]};
     try{setBusy(true);}catch(_){S.busy=true;}
+    const _hadPendingStartedAtCatch=!!(S.session&&S.session.pending_started_at);
     if(S.session&&!S.session.pending_started_at) S.session.pending_started_at=Date.now()/1000;
+    if(!_hadPendingStartedAtCatch&&S.session) S.session._pendingStartedAtClientValue=S.session.pending_started_at;
     S.activeStreamId=null;
     if(typeof ensureLiveWorklogShell==='function') ensureLiveWorklogShell();
   }
@@ -2390,6 +2394,10 @@ async function send(){
 
   const startData = postStartData || {};
   streamId = postStartData ? postStartData.stream_id : null;
+  if(typeof startData.pending_started_at==='number'&&Number.isFinite(startData.pending_started_at)){
+    userMsg._ts=startData.pending_started_at;
+    if(streamId&&typeof _recordStreamTurnStartedAt==='function') _recordStreamTurnStartedAt(streamId, startData.pending_started_at);
+  }
   // #9237: pane writes only while the issuing chat is still on screen. The
   // title, INFLIGHT and session-list bookkeeping below stay keyed by activeSid.
   const _ownerOnScreenAfterStart=_isSessionCurrentPane(activeSid);
@@ -2425,6 +2433,7 @@ async function send(){
 
     if(S.session&&typeof startData.pending_started_at==='number'){
       S.session.pending_started_at=startData.pending_started_at;
+      delete S.session._pendingStartedAtClientValue;
     }
     if(typeof ensureLiveWorklogShell==='function') ensureLiveWorklogShell();
     else if(typeof appendThinking==='function') appendThinking('',{pending:true});
@@ -2499,7 +2508,15 @@ async function startRegeneration(sessionId, regenerationRevision){
     S.activeStreamId=streamId;
     S.session.active_stream_id=streamId;
     S.session.regeneration_revision=null;
-    if(typeof response.pending_started_at==='number')S.session.pending_started_at=response.pending_started_at;
+    if(typeof response.pending_started_at==='number'){
+      S.session.pending_started_at=response.pending_started_at;
+      delete S.session._pendingStartedAtClientValue;
+      if(Number.isFinite(response.pending_started_at)){
+        retained._ts=response.pending_started_at;
+        retained.timestamp=response.pending_started_at;
+        if(typeof _recordStreamTurnStartedAt==='function') _recordStreamTurnStartedAt(streamId, response.pending_started_at);
+      }
+    }
     if(response.title&&typeof applySessionTitleUpdate==='function')applySessionTitleUpdate(sid,response.title);
     if(!INFLIGHT[sid])INFLIGHT[sid]={messages:S.messages.slice(),uploaded:[],toolCalls:[]};
     markInflight(sid,streamId);
@@ -2520,6 +2537,33 @@ async function startRegeneration(sessionId, regenerationRevision){
 
 const LIVE_STREAMS={};
 const _STREAM_NOTIFICATION_BACKGROUND={};
+// Server-owned pending_started_at keyed by stream_id so each attached stream
+// keeps the exact server turn timestamp even when browser/server clocks differ
+// or another turn commits before `done` arrives.
+const _STREAM_SERVER_TURN_STARTED_AT=new Map();
+function _recordStreamTurnStartedAt(streamId, startedAt){
+  if(!streamId||typeof startedAt!=='number'||!Number.isFinite(startedAt)||startedAt<=0) return;
+  _STREAM_SERVER_TURN_STARTED_AT.set(String(streamId), startedAt);
+  if(_STREAM_SERVER_TURN_STARTED_AT.size>64){
+    const oldest=_STREAM_SERVER_TURN_STARTED_AT.keys().next().value;
+    if(oldest!==undefined) _STREAM_SERVER_TURN_STARTED_AT.delete(oldest);
+  }
+}
+function _resolveStreamServerTurnStartedAt(activeSid, streamId, options){
+  const fromOpt=options&&typeof options.turnStartedAt==='number'?options.turnStartedAt:null;
+  if(typeof fromOpt==='number'&&Number.isFinite(fromOpt)&&fromOpt>0) return fromOpt;
+  const fromMap=(streamId&&typeof _STREAM_SERVER_TURN_STARTED_AT!=='undefined')
+    ? _STREAM_SERVER_TURN_STARTED_AT.get(String(streamId))
+    : null;
+  if(typeof fromMap==='number'&&Number.isFinite(fromMap)&&fromMap>0) return fromMap;
+  const sess=(typeof S!=='undefined'&&S&&S.session&&S.session.session_id===activeSid)?S.session:null;
+  const fromSess=(sess&&typeof sess.pending_started_at==='number')?sess.pending_started_at:null;
+  if(
+    typeof fromSess==='number'&&Number.isFinite(fromSess)&&fromSess>0&&
+    sess._pendingStartedAtClientValue!==fromSess
+  ) return fromSess;
+  return null;
+}
 
 // #4416: track whether the tab was hidden at ANY point during a live stream, so
 // the response-complete notification fires for a backgrounded tab even when
@@ -2650,6 +2694,9 @@ function _dispatchExtensionTurnLifecycle(type,sessionId,streamId,details={}){
 function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   if(!activeSid||!streamId) return;
   const reconnecting=!!options.reconnecting;
+  const _streamTurnStartedAt=(typeof _resolveStreamServerTurnStartedAt==='function')
+    ? _resolveStreamServerTurnStartedAt(activeSid, streamId, options)
+    : null;
   const _extensionTurnStartedAt=(S.session&&S.session.session_id===activeSid&&Number.isFinite(S.session.pending_started_at))
     ?S.session.pending_started_at
     :Date.now()/1000;
@@ -4498,14 +4545,31 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   // between the stream's final chunk and its `done` event; position-based
   // selection then stamps the finished turn's scene onto the newer turn's answer,
   // so the older turn's worklog reappears under the newer one after reload.
+  function _anchorSceneNormalizedTimestamp(raw){
+    if(raw===undefined||raw===null||raw==='') return '';
+    if(typeof raw==='number') return Number.isFinite(raw)?String(raw):'';
+    const text=String(raw).trim();
+    if(!text) return '';
+    const parsed=Number(text);
+    return Number.isFinite(parsed)?String(parsed):text;
+  }
+  function _anchorSceneTimestampKey(role, raw){
+    const normalized=_anchorSceneNormalizedTimestamp(raw);
+    if(!normalized) return '';
+    return `${String(role||'')}\u0000${normalized}`;
+  }
   function _anchorSceneMessageTimestampKey(message){
     if(!message||typeof message!=='object') return '';
     const raw=(message._ts!==undefined&&message._ts!==null)?message._ts:message.timestamp;
-    if(raw===undefined||raw===null||raw==='') return '';
-    return `${String(message.role||'')}\u0000${String(raw)}`;
+    return _anchorSceneTimestampKey(message.role, raw);
   }
-  function _anchorSceneTurnStartHints(messages){
-    const hints={turnStartRef:'',turnStartTs:'',preferredRef:''};
+  function _anchorSceneTurnStartHints(messages, turnStartedAt=null){
+    const hints={
+      serverTurnStartTs:_anchorSceneTimestampKey('user', turnStartedAt),
+      turnStartRef:'',
+      turnStartTs:'',
+      preferredRef:'',
+    };
     if(!Array.isArray(messages)) return hints;
     for(let idx=messages.length-1;idx>=0;idx-=1){
       const message=messages[idx];
@@ -4520,17 +4584,27 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   }
   function _anchorSceneTurnFinalAssistantIndex(messages, hints){
     if(!Array.isArray(messages)||!hints) return -1;
+    const serverTurnStartTs=typeof hints.serverTurnStartTs==='string'?hints.serverTurnStartTs:'';
     const turnStartRef=typeof hints.turnStartRef==='string'?hints.turnStartRef:'';
     const turnStartTs=typeof hints.turnStartTs==='string'?hints.turnStartTs:'';
-    if(!turnStartRef&&!turnStartTs) return -1;
+    if(!serverTurnStartTs&&!turnStartRef&&!turnStartTs) return -1;
     let turnStart=-1;
-    for(let idx=messages.length-1;idx>=0;idx-=1){
-      const message=messages[idx];
-      if(!message||message.role!=='user') continue;
-      // Exact content identity first; the settled copy may have been rewritten
-      // (workspace prefix, whitespace), so fall back to the stable timestamp.
-      if(turnStartRef&&_anchorSceneMessageRef(message)===turnStartRef){ turnStart=idx; break; }
-      if(turnStartTs&&_anchorSceneMessageTimestampKey(message)===turnStartTs){ turnStart=idx; break; }
+    if(serverTurnStartTs){
+      for(let idx=messages.length-1;idx>=0;idx-=1){
+        const message=messages[idx];
+        if(!message||message.role!=='user') continue;
+        if(_anchorSceneMessageTimestampKey(message)===serverTurnStartTs){ turnStart=idx; break; }
+      }
+    }
+    if(turnStart<0&&!serverTurnStartTs){
+      for(let idx=messages.length-1;idx>=0;idx-=1){
+        const message=messages[idx];
+        if(!message||message.role!=='user') continue;
+        // Exact content identity first; the settled copy may have been rewritten
+        // (workspace prefix, whitespace), so fall back to the stable timestamp.
+        if(turnStartRef&&_anchorSceneMessageRef(message)===turnStartRef){ turnStart=idx; break; }
+        if(turnStartTs&&_anchorSceneMessageTimestampKey(message)===turnStartTs){ turnStart=idx; break; }
+      }
     }
     if(turnStart<0) return -1;
     let target=-1;
@@ -4546,6 +4620,11 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     if(!Array.isArray(messages)) return -1;
     const byTurn=_anchorSceneTurnFinalAssistantIndex(messages,hints);
     if(byTurn>=0) return byTurn;
+    // When the server issued an authoritative turn-start timestamp for this
+    // stream and that turn is absent from the settled snapshot, never fall
+    // back to a pre-settle assistant row — on server-initiated turns (wakeup,
+    // /goal, another tab) pre-settle's last assistant belongs to an older turn.
+    if(hints&&typeof hints.serverTurnStartTs==='string'&&hints.serverTurnStartTs) return -1;
     const preferredRef=(hints&&typeof hints.preferredRef==='string')?hints.preferredRef:'';
     if(!preferredRef) return -1;
     // The stream's own assistant survived as the newest row (no newer turn was
@@ -7150,6 +7229,18 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           const _prevCost=(S.session&&S.session.estimated_cost)||0;
           const _prevCacheRead=(S.session&&S.session.cache_read_tokens)||0;
           const _prevCacheWrite=(S.session&&S.session.cache_write_tokens)||0;
+          // The settled scene belongs to the turn the stream was rendering into,
+          // captured before the `done` snapshot replaces S.messages.
+          const _doneTurnStartedAt=_streamTurnStartedAt!==null
+            ? _streamTurnStartedAt
+            : ((typeof _resolveStreamServerTurnStartedAt==='function')
+              ? _resolveStreamServerTurnStartedAt(activeSid, _settledStreamId||streamId)
+              : null);
+          const _preSettleTurnHints=_anchorSceneTurnStartHints(Array.isArray(S.messages)?S.messages:[],_doneTurnStartedAt);
+          if(typeof _STREAM_SERVER_TURN_STARTED_AT!=='undefined'){
+            if(streamId) _STREAM_SERVER_TURN_STARTED_AT.delete(String(streamId));
+            if(_settledStreamId) _STREAM_SERVER_TURN_STARTED_AT.delete(String(_settledStreamId));
+          }
           // #6112: capture the pre-settle transcript so the guard after the carry-forward can
           // put it back. `_carryForwardEphemeralTurnFields` returns the NEW list whenever
           // either side is empty, so a `done` payload with no messages blanked the whole
@@ -7165,9 +7256,6 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           const _preSettleOldestIdx=(typeof _oldestIdx!=='undefined')?_oldestIdx:null;
           const _preSettleMessagesTruncated=(typeof _messagesTruncated!=='undefined')&&!!_messagesTruncated;
           const _preSettle=Array.isArray(S.messages)?S.messages:[];
-          // The settled scene belongs to the turn the stream was rendering into,
-          // captured before the `done` snapshot replaces S.messages.
-          const _preSettleTurnHints=_anchorSceneTurnStartHints(_preSettle);
           S.session=d.session;S.messages=_carryForwardEphemeralTurnFields(S.messages||[], d.session.messages||[]);if(typeof _adoptRegenerationRevision==='function')_adoptRegenerationRevision(d.session);if(typeof _messagesTruncated!=='undefined')_messagesTruncated=!!d.session._messages_truncated;
           if(_pendingTitleUpdates.has(completedSid)){
             applySessionTitleUpdate(completedSid, _pendingTitleUpdates.get(completedSid), {expectedCurrent:_pendingTitleExpectedCurrent.get(completedSid)});
@@ -9699,7 +9787,10 @@ function _attachServerInitiatedStream(sid, streamId, recovered) {
     S.activeStreamId = streamId;
     if (S.session && S.session.session_id === sid) {
       S.session.active_stream_id = streamId;
-      if (!S.session.pending_started_at) S.session.pending_started_at = Date.now()/1000;
+      if (!S.session.pending_started_at) {
+        S.session.pending_started_at = Date.now()/1000;
+        S.session._pendingStartedAtClientValue = S.session.pending_started_at;
+      }
     }
     if (typeof ensureLiveWorklogShell === 'function') ensureLiveWorklogShell();
     else if (typeof appendThinking === 'function') appendThinking();
@@ -9804,6 +9895,10 @@ function _startHiddenActiveStreamPoll(sid) {
             if (_sessionStreamHiddenPollFalseStreamId !== streamKey) {
               _sessionStreamHiddenPollFalseStreamId = streamKey;
               _sessionStreamHiddenPollFalseCount = 0;
+            }
+            if (typeof d.pending_started_at === 'number' && Number.isFinite(d.pending_started_at) && S.session && S.session.session_id === sid) {
+              S.session.pending_started_at = d.pending_started_at;
+              delete S.session._pendingStartedAtClientValue;
             }
             const attached = _attachServerInitiatedStream(sid, streamId, true);
             if (attached) {
@@ -10036,8 +10131,16 @@ function startSessionStream(sid) {
         S.activeStreamId = streamId;
         if (S.session && S.session.session_id === sid) {
           S.session.active_stream_id = streamId;
-          if (typeof d.pending_started_at === 'number') S.session.pending_started_at = d.pending_started_at;
+          const _hadPendingBeforeServerTurn = !!S.session.pending_started_at;
+          if (typeof d.pending_started_at === 'number') {
+            S.session.pending_started_at = d.pending_started_at;
+            delete S.session._pendingStartedAtClientValue;
+            if (typeof _recordStreamTurnStartedAt === 'function') _recordStreamTurnStartedAt(streamId, d.pending_started_at);
+          }
           else if (!S.session.pending_started_at) S.session.pending_started_at = Date.now()/1000;
+          if (typeof d.pending_started_at !== 'number' && !_hadPendingBeforeServerTurn) {
+            S.session._pendingStartedAtClientValue = S.session.pending_started_at;
+          }
         }
         if (typeof ensureLiveWorklogShell === 'function') ensureLiveWorklogShell();
         else if (typeof appendThinking === 'function') appendThinking();
