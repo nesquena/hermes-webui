@@ -298,6 +298,52 @@ class _LegacyProfileGoalManager:
         self._save(self._state)
         self._state = None
 
+    # --- /subgoal user controls (parity with native GoalManager) ---------
+
+    def _require_goal(self):
+        if self._state is None or not self.has_goal():
+            raise RuntimeError("no active goal")
+        return self._state
+
+    def add_subgoal(self, text: str) -> str:
+        state = self._require_goal()
+        text = (text or "").strip()
+        if not text:
+            raise ValueError("subgoal text is empty")
+        if not hasattr(state, "subgoals"):
+            raise RuntimeError("installed Agent does not support subgoals")
+        state.subgoals.append(text)
+        self._save(state)
+        return text
+
+    def remove_subgoal(self, index_1based: int) -> str:
+        state = self._require_goal()
+        if not hasattr(state, "subgoals"):
+            raise RuntimeError("installed Agent does not support subgoals")
+        idx = int(index_1based) - 1
+        if idx < 0 or idx >= len(state.subgoals):
+            raise IndexError(f"index out of range (1..{len(state.subgoals)})")
+        removed = state.subgoals.pop(idx)
+        self._save(state)
+        return removed
+
+    def clear_subgoals(self) -> int:
+        state = self._require_goal()
+        if not hasattr(state, "subgoals"):
+            raise RuntimeError("installed Agent does not support subgoals")
+        prev = len(state.subgoals)
+        state.subgoals = []
+        self._save(state)
+        return prev
+
+    def render_subgoals(self) -> str:
+        if self._state is None:
+            return "(no active goal)"
+        subgoals = getattr(self._state, "subgoals", None)
+        if not subgoals:
+            return "(no subgoals — use /subgoal <text> to add criteria)"
+        return "\n".join(f"- {i}. {text}" for i, text in enumerate(subgoals, start=1))
+
     def evaluate_after_turn(self, last_response: str, *, user_initiated: bool = True) -> Dict[str, Any]:
         state = self._state
         if state is None or state.status != "active":
@@ -710,6 +756,190 @@ def goal_command_payload(
         state=state,
         # The first turn gets the whole text so it starts under the contract too.
         kickoff_prompt=text if set_kwargs else state.goal,
+    )
+
+
+def _manager_has_subgoal_support(mgr: Any) -> bool:
+    """True when the manager exposes the /subgoal mutation surface."""
+    return all(
+        callable(getattr(mgr, name, None))
+        for name in ("add_subgoal", "remove_subgoal", "clear_subgoals", "render_subgoals")
+    )
+
+
+def subgoal_command_payload(
+    session_id: str,
+    args: str = "",
+    *,
+    profile_home: str | Path | None = None,
+) -> Dict[str, Any]:
+    """Return the WebUI response payload for a /subgoal command.
+
+    Mirrors the gateway /subgoal semantics (``gateway/slash_commands_goals.py``):
+    - /subgoal (no args) lists the active goal's criteria
+    - /subgoal <text> appends a criterion to the active goal
+    - /subgoal remove <index> removes a criterion by 1-based index
+    - /subgoal clear removes all criteria (parent goal stays)
+
+    Subgoals are criteria appended to an EXISTING goal; they never replace the
+    parent goal, never change the turn budget, and never kick off a model turn.
+    The agent reads them at the next turn boundary.
+    """
+    sid = str(session_id or "").strip()
+    if not sid:
+        return _payload(ok=False, action="error", error="missing_session", message="session_id required")
+
+    mgr = _manager(sid, profile_home=profile_home)
+    if mgr is None:
+        return _payload(ok=False, action="error", error="unavailable", message="Goals unavailable on this session.")
+
+    if not mgr.has_goal():
+        return _payload(
+            ok=False,
+            action="error",
+            error="no_goal",
+            message="No active goal. Set one with /goal <text>.",
+            message_key="goal_no_goal",
+        )
+
+    if not _manager_has_subgoal_support(mgr):
+        return _payload(
+            ok=False,
+            action="error",
+            error="unsupported",
+            message="Subgoals are not supported by the installed Agent version.",
+        )
+
+    text = str(args or "").strip()
+
+    # Bare /subgoal: list criteria (never raises).
+    if not text:
+        try:
+            status_line = str(mgr.status_line() or "")
+        except Exception:
+            status_line = ""
+        try:
+            subgoals_block = str(mgr.render_subgoals() or "")
+        except Exception:
+            subgoals_block = "(subgoals unavailable)"
+        message = f"{status_line}\n{subgoals_block}" if status_line else subgoals_block
+        return _payload(action="list", message=message, state=getattr(mgr, "state", None))
+
+    tokens = text.split(None, 1)
+    verb = tokens[0].lower()
+    rest = tokens[1].strip() if len(tokens) > 1 else ""
+
+    if verb == "remove":
+        if not rest:
+            return _payload(
+                ok=False,
+                action="remove",
+                error="usage",
+                message="Usage: /subgoal remove <index>",
+                message_key="subgoal_usage_remove",
+                state=getattr(mgr, "state", None),
+            )
+        try:
+            idx = int(rest.split()[0])
+        except ValueError:
+            return _payload(
+                ok=False,
+                action="remove",
+                error="invalid_index",
+                message="Subgoal index must be an integer.",
+                message_key="subgoal_remove_not_int",
+                state=getattr(mgr, "state", None),
+            )
+        try:
+            removed = mgr.remove_subgoal(idx)
+        except IndexError:
+            count = len(getattr(getattr(mgr, "state", None), "subgoals", []) or [])
+            return _payload(
+                ok=False,
+                action="remove",
+                error="invalid_index",
+                message=f"Subgoal index out of range (1..{count}).",
+                message_key="subgoal_remove_out_of_range",
+                message_args=[count],
+                state=getattr(mgr, "state", None),
+            )
+        except RuntimeError:
+            return _payload(
+                ok=False,
+                action="remove",
+                error="no_goal",
+                message="No active goal.",
+                message_key="goal_no_goal",
+            )
+        return _payload(
+            action="remove",
+            message=f"Removed subgoal {idx}: {removed}",
+            message_key="subgoal_removed",
+            message_args=[idx, removed],
+            state=getattr(mgr, "state", None),
+        )
+
+    if verb == "clear":
+        try:
+            prev = mgr.clear_subgoals()
+        except RuntimeError:
+            return _payload(
+                ok=False,
+                action="clear",
+                error="no_goal",
+                message="No active goal.",
+                message_key="goal_no_goal",
+            )
+        if not prev:
+            return _payload(
+                action="clear",
+                message="No subgoals to clear.",
+                message_key="subgoal_none_to_clear",
+                state=getattr(mgr, "state", None),
+            )
+        noun = "subgoal" if prev == 1 else "subgoals"
+        return _payload(
+            action="clear",
+            message=f"Cleared {prev} {noun}.",
+            message_key="subgoal_cleared",
+            message_args=[prev, noun],
+            state=getattr(mgr, "state", None),
+        )
+
+    # /subgoal <text>: append a criterion.
+    try:
+        added = mgr.add_subgoal(text)
+    except ValueError as exc:
+        return _payload(
+            ok=False,
+            action="add",
+            error="invalid_subgoal",
+            message=f"Invalid subgoal: {exc}",
+            state=getattr(mgr, "state", None),
+        )
+    except RuntimeError as exc:
+        if "no active goal" in str(exc):
+            return _payload(
+                ok=False,
+                action="add",
+                error="no_goal",
+                message="No active goal. Set one with /goal <text>.",
+                message_key="goal_no_goal",
+            )
+        return _payload(
+            ok=False,
+            action="add",
+            error="unsupported",
+            message="Subgoals are not supported by the installed Agent version.",
+        )
+    state = getattr(mgr, "state", None)
+    idx = len(getattr(state, "subgoals", []) or []) if state is not None else 0
+    return _payload(
+        action="add",
+        message=f"Added subgoal {idx}: {added}",
+        message_key="subgoal_added",
+        message_args=[idx, added],
+        state=state,
     )
 
 
