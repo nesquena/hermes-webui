@@ -309,7 +309,10 @@ def filter_runtime_status_to_view(statuses: Iterable[Any], view: McpRuntimeView)
     try:
         core = mcp_ledger()
     except Exception:
-        return rows
+        # Ownership can't be read: hide runtime state rather than show the
+        # agent's process-wide rows as this profile's (fail closed).
+        logger.debug("MCP runtime ledger unavailable for %s", view.profile_home, exc_info=True)
+        return []
     lock = getattr(core, "_lock", None)
     try:
         if lock is not None:

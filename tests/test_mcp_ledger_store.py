@@ -165,3 +165,11 @@ def test_manager_homes_serve_an_agent_without_the_discovery_alias(monkeypatch):
     assert calls == ['shutdown', 'discover']
     assert output.splitlines()[0] == 'Reloaded MCP servers from configuration.'
     assert routes._mcp_runtime_status_by_name() == {'beta': {'name': 'beta', 'connected': True}}
+
+
+def test_status_hides_runtime_state_when_no_ledger_is_found(monkeypatch):
+    """An Agent with neither the module globals nor a store fails closed."""
+    _install_agent(monkeypatch, store=None)
+    view = McpRuntimeView(Path("/profile"), trusted=True, legacy=False, registry_scope=None)
+    rows = [{"name": "srv", "connected": True, "tools": 7, "status": "connected"}]
+    assert filter_runtime_status_to_view(rows, view) == []
