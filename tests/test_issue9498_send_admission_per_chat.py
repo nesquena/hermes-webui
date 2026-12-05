@@ -657,6 +657,59 @@ __SETUP__
     assert result["out"]["composerAfterSend"] == "", "the queued command must not stay in the composer"
     _assert_lock_released(result)
 
+@pytest.mark.parametrize(
+    ("typed", "parsed"),
+    [
+        ("/deep-research task", "{name:'deep-research', args:'task'}"),
+        ("/moa compare the plans", "{name:'moa', args:'compare the plans'}"),
+    ],
+)
+def test_queued_slash_send_keeps_its_continuation_token(typed, parsed):
+    """A send carrying a goal-continuation token that is queued into the pending
+    chat it lands on must keep the token on the queue entry, as the entry queue
+    does (`_busyEntry`), so the drain re-posts it as a continuation rather than
+    as a user turn. Covers a plain slash command and `/moa`, which rewrites the
+    send's text before the guard."""
+    result = _run(
+        """
+  globalThis._sendOwnerLabel = title => title;
+  globalThis._sendOwnerIsNewChat = () => false;
+  globalThis.t = key => key;
+  const _startApi = api;
+  api = async (url, opts) => url === '/api/commands/moa/resolve' ? {} : _startApi(url, opts);
+  queueSessionMessage = (sid, payload) => {
+    rec('queueSessionMessage', sid, payload && payload.text);
+    rec('queueSessionMessage.continuation', sid, payload && payload.goal_continuation_id || null);
+  };
+  type('first in A');
+  const pA = send();
+  await flush();
+  let releaseMeta;
+  const metadata = new Promise(r => { releaseMeta = r; });
+  parseCommand = text => text.startsWith('/') ? __PARSED__ : null;
+  globalThis.getAgentCommandMetadata = () => metadata;
+  switchTo(null, '__TYPED__');
+  const pE = send({goalContinuationId:'goal-7'});
+  await flush();
+  switchTo('A', '__TYPED__');
+  S.busy = true;
+  releaseMeta({available:true, command:null});
+  await flush();
+  const stray = pendingStarts.findIndex((p, index) => p.sid === 'A' && index !== 0);
+  if(stray >= 0) pendingStarts.splice(stray, 1)[0].resolve({stream_id:'stream-stray'});
+  await pE;
+  await flush();
+  out.composerAfterSend = input.value;
+  resolveStart('A');
+  await pA;
+""".replace("__PARSED__", parsed).replace("__TYPED__", typed)
+    )
+    assert _named(result, "api.start") == [["A", "first in A"]], "the command must not be posted as a second start"
+    assert _named(result, "queueSessionMessage") == [["A", typed]], "the entry must be the command as typed"
+    assert _named(result, "queueSessionMessage.continuation") == [["A", "goal-7"]], "the continuation token must ride with the queued entry"
+    assert result["out"]["composerAfterSend"] == ""
+    _assert_lock_released(result)
+
 def test_every_lock_reader_asks_about_its_own_chat():
     """The four readers used to compare against the one global sid, so a second
     chat's send would have taken the first chat's start-window protection away."""

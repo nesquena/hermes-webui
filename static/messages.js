@@ -2067,10 +2067,14 @@ async function send(){
     const _heldSid=S.session.session_id;
     const _heldModel=_chatPayloadModelState();
     // /moa and bundle commands have replaced `text` by now. Queue the command
-    // as typed, so the drain runs it as a command and the comparison below
-    // matches what the composer shows.
-    const _heldText=_slashDisplayTextOverride||text;
-    queueSessionMessage(_heldSid,{text:_heldText,files:[],model:_heldModel.model,model_provider:_heldModel.model_provider,profile:S.activeProfile||'default'});
+    // as typed (the snapshot taken before any rewrite), so the drain runs it as
+    // a command and the comparison below matches what the composer shows. Keep
+    // this send's continuation token on the entry, as the entry queue does, so
+    // the drain re-posts it as a continuation.
+    const _heldText=_failedSendDraftText;
+    const _heldEntry={text:_heldText,files:[],model:_heldModel.model,model_provider:_heldModel.model_provider,profile:S.activeProfile||'default'};
+    if(_goalContinuationId) _heldEntry.goal_continuation_id=_goalContinuationId;
+    queueSessionMessage(_heldSid,_heldEntry);
     const _msgEl=$('msg');
     if(_msgEl&&_msgEl.value.trim()===_heldText){ _msgEl.value=''; autoResize(); hideCmdDropdown(); }
     updateQueueBadge(_heldSid);
