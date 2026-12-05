@@ -35,12 +35,18 @@
 
 ### Fixed
 
+- **`/reload-mcp` and MCP server status work again on Agents that keep their MCP state in one store (#9554, fixes #9538).**
+  - **What broke:** newer Hermes Agent builds (main and canary after v0.23.6) moved the MCP connection ledger off module globals onto a typed `MCPRuntimeStore`, and moved discovery and status into `tools.mcp.manager`. On those Agents, `/reload-mcp` failed with "MCP runtime unavailable" and left connections as they were, and MCP status showed connected servers as configured with 0 tools.
+  - **The fix:** WebUI now finds the ledger on either layout. It reads the module globals where they still exist, and otherwise reads the store's fields under the same names. It also looks up discovery, registration and status in `tools.mcp.manager` as a further fallback.
+  - **Fails closed:** if a future Agent has neither layout, MCP status falls back to config-only rows instead of showing the Agent's process-wide connections.
+  - **Unchanged:** behaviour on v0.23.6 and earlier.
+
 - **The profile dropdown no longer lists `default` twice, and the fast profile listing keeps its filters on more Agent builds (#9367, part of #9358, thanks @Le0wang06).**
   - When a `profiles/default` directory with a `config.yaml` existed, the dropdown showed a second `default` row under the real one. The fast listing now skips that directory, since the base home is already listed as `default`.
   - Some Agent builds export only one of the two optional profile helpers (the identity check and the deleted-profile check). The listing used to import both together, so on those builds it lost both filters. Each is now imported on its own, so whichever one exists still applies.
   - One profile directory that makes a helper raise is now skipped, with a debug log, instead of failing the whole listing.
 
-- **`/reload-mcp` works again on Agent builds that moved the MCP shutdown function to `tools.mcp.runtime` (#9537, fixes #9536).** Those builds (hermes-agent `1810da757aaa` onward, including the current canary) answered "MCP runtime unavailable" (500) before doing anything. WebUI now looks there too, after the places older Agents use, so v0.23.5, v0.23.6 and the installed Agent resolve exactly as before. Agent `main`'s newer MCP runtime store still isn't supported: there the command fails earlier, as it does without this change (#9538).
+- **`/reload-mcp` works again on Agent builds that moved the MCP shutdown function to `tools.mcp.runtime` (#9537, fixes #9536).** Those builds (hermes-agent `1810da757aaa` onward, including the current canary) answered "MCP runtime unavailable" (500) before doing anything. WebUI now looks there too, after the places older Agents use, so v0.23.5, v0.23.6 and the installed Agent resolve exactly as before. Agent builds that keep MCP state in the newer runtime store (`main`, and canaries after v0.23.6) are covered by #9554 (#9538).
 
 - **External skill folders with environment variables in their paths now expand the way Python's own `os.path.expandvars` does (#9336, closes #9321).** `skills.external_dirs` entries using `%NAME%`, hyphenated `$NAME`, `$$`/`%%` escapes or single-quoted runs (Windows), or numeric names such as `$1abc` (POSIX), now resolve to the folders the Agent itself finds. An unmatched `${` stays literal and no longer swallows a later `$NAME` in the same entry. Expansion still reads only the profile's own environment binding, never the server's live environment. Thanks @webtecnica.
 
