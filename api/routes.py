@@ -29043,6 +29043,18 @@ def _handle_cron_recent(handler, parsed):
         since = float(qs.get("since", ["0"])[0])
     except (ValueError, TypeError):
         since = 0.0
+    # #9358: a stale client cookie can still name a profile whose home was
+    # deleted. Reading its cron jobs would call ensure_dirs() and mkdir
+    # `cron/` + `cron/output/` inside the ghost, making a tombstoned shell
+    # look alive — the same gate `/api/crons` applies before list_jobs().
+    # The default/custom homes (not under profiles/) are unaffected.
+    from api.profiles import get_active_hermes_home, is_live_profile_home_for_reads
+
+    if not is_live_profile_home_for_reads(
+        get_active_hermes_home(),
+        owner_profile=_get_active_profile_name() or "default",
+    ):
+        return j(handler, {"completions": [], "since": since})
     try:
         from cron.jobs import list_jobs
 

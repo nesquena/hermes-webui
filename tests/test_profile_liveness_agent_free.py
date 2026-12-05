@@ -849,3 +849,82 @@ def test_build_profile_rows_fast_tolerates_missing_optional_helpers(pre_marker_a
 
     assert rows is not None, "missing optional helpers must not disable the fast path"
     assert [row["name"] for row in rows] == ["default", "worker"], rows
+
+
+# ── #9358 item 3: /api/crons/recent must not mkdir cron/ inside a hidden home ─
+
+class _JSONHandler:
+    """Minimal BaseHTTPRequestHandler stand-in for route-level handlers."""
+
+    def __init__(self):
+        self.status = None
+        self.response_headers = []
+        self.wfile = __import__("io").BytesIO()
+
+    def send_response(self, status):
+        self.status = status
+
+    def send_header(self, key, value):
+        self.response_headers.append((key, value))
+
+    def end_headers(self):
+        pass
+
+
+def _recent_body(handler):
+    return json.loads(handler.wfile.getvalue().decode("utf-8"))
+
+
+def test_crons_recent_denies_a_tombstoned_active_home_without_creating_cron_dir(
+    stub_cron_reader, monkeypatch, tmp_path,
+):
+    """`GET /api/crons/recent` resolved the request's active profile home with no
+    liveness check (#9358 item 3). A stale ``hermes_profile`` cookie naming a
+    tombstoned named profile let ``list_jobs()`` recreate ``cron/`` +
+    ``cron/output/`` inside the ghost shell — the same write ``/api/crons``
+    already blocks via ``is_live_profile_home_for_reads``. The reader now
+    applies the same gate and answers empty completions."""
+    from types import SimpleNamespace
+
+    from api import profiles as webui_profiles
+    from api import routes as webui_routes
+
+    home, profiles, live, ghost, shell = _make_homes(tmp_path)
+    _point_aggregator_at_base(monkeypatch, home, profiles)
+
+    # The stale client cookie pins the deleted profile as the active home.
+    monkeypatch.setattr(webui_profiles._tls, "profile", "ghostprof", raising=False)
+
+    handler = _JSONHandler()
+    with webui_profiles.cron_store_scope():
+        webui_routes._handle_cron_recent(handler, SimpleNamespace(query="since=0"))
+
+    assert handler.status == 200
+    assert _recent_body(handler)["completions"] == []
+    # The proof: no cron store was materialized inside the ghost shell.
+    assert not (ghost / "cron").exists()
+
+
+def test_crons_recent_still_serves_a_live_active_home(
+    stub_cron_reader, monkeypatch, tmp_path,
+):
+    """Control: the new gate must not over-deny — a live named profile's saved
+    job still reaches ``/api/crons/recent`` unchanged."""
+    from types import SimpleNamespace
+
+    from api import profiles as webui_profiles
+    from api import routes as webui_routes
+
+    home, profiles, live, ghost, shell = _make_homes(tmp_path)
+    _write_saved_job(live, "live")
+    _point_aggregator_at_base(monkeypatch, home, profiles)
+
+    monkeypatch.setattr(webui_profiles._tls, "profile", "liveprof", raising=False)
+
+    handler = _JSONHandler()
+    with webui_profiles.cron_store_scope():
+        webui_routes._handle_cron_recent(handler, SimpleNamespace(query="since=0"))
+
+    assert handler.status == 200
+    body = _recent_body(handler)
+    assert [c["name"] for c in body["completions"]] == ["live-job"], body
