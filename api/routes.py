@@ -3478,14 +3478,21 @@ def _build_session_list_cache_payload(
             # two profiles' state.db rows share would hide both of them.
             sid = s.get("session_id")
             meta = cli_by_id.get(sid)
-            if not meta or cli_id_counts[sid] != 1 or not is_cli_session_row_visible(meta):
+            # #8777: the copy may only borrow visibility from a row that is
+            # still CLI-family. is_cli_session_row_visible() returns True for
+            # every NON-CLI row (cron/webhook/kanban/subagent/api), so without
+            # this guard a copy stamped cli/desktop at import could keep a
+            # background row visible after the row's source changed.
+            if (
+                not meta
+                or cli_id_counts[sid] != 1
+                or not is_cli_session_row(meta)
+                or not is_cli_session_row_visible(meta)
+            ):
                 return False
             if not _profiles_match(meta.get("profile"), s.get("profile")):
                 return False
-            try:
-                return int(s.get("message_count") or 0) > 0
-            except (TypeError, ValueError):
-                return False
+            return _numeric_count(s.get("message_count")) > 0
 
         webui_sessions = [s for s in webui_sessions if _imported_copy_is_visible(s)]
         represented_webui_ids = set()
