@@ -6193,6 +6193,10 @@ def _anchor_scene_tool_row(tool, order_index, message_index, stream_id=""):
         "signature": f"{name}|{tid}|{json.dumps(args, sort_keys=True, default=str)}",
     }
     row["payload"].update({"tid": tid, "id": tid, "name": name, "args": args, "preview": preview, "snippet": snippet})
+    display_command = (tool or {}).get("display_command") if isinstance(tool, dict) else None
+    if isinstance(display_command, str) and display_command.strip():
+        row["tool"]["display_command"] = display_command
+        row["payload"]["display_command"] = display_command
     return row
 
 
@@ -6732,7 +6736,7 @@ def _complete_hydrated_anchor_scene(messages, scene, message_index, *, message_o
                 )
             ):
                 merged_payload[key] = copy.deepcopy(incoming_value)
-        for key in ("preview", "command", "duration", "started_at"):
+        for key in ("preview", "command", "display_command", "duration", "started_at"):
             incoming_value = incoming_tool.get(key)
             if not empty(incoming_value) and empty(merged_tool.get(key)):
                 merged_tool[key] = copy.deepcopy(incoming_value)
