@@ -67,14 +67,6 @@ COMPACTION_HANDOFF_HEADER_PREFIX = "[prior context"
 COMPACTION_HANDOFF_DELIMITER_PREFIX = "[end of prior context"
 COMPACTION_PROMPT_CARD_PREFIX = "[context compaction"
 
-_COMPACTION_CARD_OR_DELIMITER_PREFIXES = (
-    COMPACTION_PROMPT_CARD_PREFIX,
-    "context compaction",
-    COMPACTION_HANDOFF_DELIMITER_PREFIX,
-    "[session arc summary",
-    "[your active task list was preserved across context compression]",
-)
-
 _SUPPORTED_TEXT_PART_TYPES = frozenset({"text", "input_text", "output_text"})
 
 
@@ -312,13 +304,12 @@ def _folded_carrier_retains_authentic_text(message) -> bool:
             decision, _ = _compaction_carrier_envelope_decision(block)
             if decision == _CARRIER_AUTHENTIC_REMAINDER:
                 return True
+            if decision == _CARRIER_PROVEN_SYNTHETIC:
+                continue
             stripped = block.strip()
             if not stripped:
                 continue
-            low = stripped.lower()
-            if low.startswith(COMPACTION_HANDOFF_HEADER_PREFIX):
-                continue
-            if low.startswith(_COMPACTION_CARD_OR_DELIMITER_PREFIXES):
+            if stripped.lower().startswith(COMPACTION_PROMPT_CARD_PREFIX):
                 continue
             return True
 
