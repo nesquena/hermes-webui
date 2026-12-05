@@ -754,7 +754,10 @@ def _resolve_profile_home_for_name(name: str) -> Path:
         return isolated_home
     if not name or _is_root_profile(name):
         return _DEFAULT_HERMES_HOME
-    if not _PROFILE_ID_RE.fullmatch(name):
+    # A malformed owner (an int, a list, a dict) is not a profile name: the
+    # regex would raise TypeError on a non-string. Fall back to the base home
+    # exactly like a traversal-shaped name, so no caller can 500 on it.
+    if not isinstance(name, str) or not _PROFILE_ID_RE.fullmatch(name):
         return _DEFAULT_HERMES_HOME
     return _resolve_named_profile_home(name)
 

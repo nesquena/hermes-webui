@@ -273,6 +273,14 @@ _GATEWAY_CHAT_BACKENDS = {"gateway", "api_server", "api-server"}
 # Backend tag of the in-process WebUI runtime. Local workers register their
 # active run with it; cache-only Steer only enqueues on this explicit value.
 WEBUI_LOCAL_CHAT_BACKEND = "legacy"
+# Why a conversation the in-process backend created cannot be continued under
+# the Gateway backend. The Gateway's admission refuses to continue a row that
+# is not ``api_server``-owned, so there is no client that could continue it --
+# the composer offers no "How to connect" link for this case.
+IN_PROCESS_GATEWAY_READ_ONLY_REASON = (
+    "Read-only in WebUI. This conversation was created before Gateway mode; "
+    "start a new conversation to continue in Gateway mode."
+)
 
 
 def _gateway_model_field(model: str | None) -> str:
@@ -403,28 +411,74 @@ class GatewayExternalSessionReadOnly(PermissionError):
     pass
 
 
+def _webui_native_chat_source(source: str, session: dict) -> bool:
+    """Return True when the sidecar describes a WebUI-native conversation.
+
+    A WebUI-native conversation is one the WebUI itself owns: a conversation
+    it created, or a sidecar that records no source at all. Its sidecar never
+    names the backend that created it, so the owning ``state.db`` row is the
+    only authority on its origin.
+
+    ``source`` here is the sidecar's own source marker (``raw_source`` /
+    ``source_tag``), NOT the normalized ``session_source`` category: a fork of
+    a Desktop conversation carries ``session_source == "fork"`` and
+    ``raw_source == "desktop"``, and that is an external session's fork, not
+    a WebUI-native one.
+    """
+    if source == "webui":
+        return True
+    return not source and not session.get("is_cli_session")
+
+
 def gateway_session_chat_read_only_reason(session: dict, config_data=None) -> str:
     """Transport eligibility only; never an Agent authorization grant or saved flag.
 
     Importing a WebUI sidecar does not change the Agent's source/API binding.
     Keep in-process continuation and newly created WebUI/fork sessions unchanged.
     Resolve the owning profile even on workers without request context.
+
+    #9125: a conversation the IN-PROCESS backend created cannot be continued
+    through the Gateway -- the Agent's REST admission refuses a row whose
+    source is not ``api_server`` -- so under the Gateway backend it is
+    read-only here, explained before sending instead of refused after it.
+    A WebUI sidecar records no source for its own conversations, so the
+    authoritative origin is the owning profile's ``state.db`` row, the same
+    fact the Agent checks. An UNKNOWN origin stays writable: a brand-new
+    conversation has no row until its first turn, and guessing would refuse a
+    conversation the Gateway would admit.
     """
-    if session.get("session_source") == "fork":
+    from api.gateway_sessions import (
+        GATEWAY_OWNED_SOURCE,
+        IN_PROCESS_SOURCE,
+        configured,
+        config_for_session,
+        external_session,
+        state_db_session_origin,
+    )
+    raw_source = str(session.get("raw_source") or session.get("source_tag") or "").strip().lower()
+    if raw_source in {GATEWAY_OWNED_SOURCE, "api", "bot_room"}:
         return ""
-    source = str(session.get("raw_source") or session.get("source_tag")
-                 or session.get("session_source") or "").strip().lower()
-    if source in {"webui", "api_server", "api", "bot_room", "fork"} or (
-        not source and not session.get("is_cli_session")
-    ):
-        return ""
-    from api.gateway_sessions import configured, config_for_session, external_session
+    is_fork = str(session.get("session_source") or "").strip().lower() == "fork"
     if config_data is None:
         config_data = config_for_session(session)
     if not webui_gateway_chat_enabled(config_data):
         return ""
     if configured(session, config_data):
         return ""
+    if is_fork:
+        # A fork keeps its parent's identity and stays writable here unless the
+        # owning row proves the in-process backend created it.
+        if state_db_session_origin(session) == IN_PROCESS_SOURCE:
+            return IN_PROCESS_GATEWAY_READ_ONLY_REASON
+        return ""
+    if _webui_native_chat_source(raw_source, session):
+        # The sidecar cannot say which backend created this conversation; the
+        # owning state.db row can. Only a proven in-process origin is refused.
+        if state_db_session_origin(session) == IN_PROCESS_SOURCE:
+            return IN_PROCESS_GATEWAY_READ_ONLY_REASON
+        return ""
+    source = str(session.get("raw_source") or session.get("source_tag")
+                 or session.get("session_source") or "").strip().lower()
     if not external_session(session):
         return "Read-only in WebUI."
     client = {
