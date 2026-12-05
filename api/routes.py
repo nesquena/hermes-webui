@@ -14974,6 +14974,7 @@ from api.route_approvals import (  # noqa: F401 — re-exports for backward comp
     finish_session_yolo_transition,
     gateway_pending_mirror,
     gateway_pending_mirrors,
+    pending_approvals_snapshot,
     release_gateway_approval_relay_owner,
     retire_gateway_pending_mirror,
     settle_gateway_pending_run,
@@ -19470,6 +19471,9 @@ def handle_get(handler, parsed) -> bool:
 
     if parsed.path == "/api/approval/pending":
         return _handle_approval_pending(handler, parsed)
+
+    if parsed.path == "/api/approval/pending/all":
+        return _handle_approval_pending_all(handler, parsed)
 
     if parsed.path == "/api/approval/stream":
         return _handle_approval_sse_stream(handler, parsed)
@@ -28006,6 +28010,41 @@ def _handle_approval_pending(handler, parsed):
     if p:
         return j(handler, {"pending": dict(p), "pending_count": total})
     return j(handler, {"pending": None, "pending_count": 0})
+
+
+def _approval_session_visible_to_request(handler, sid) -> bool:
+    """Fail-closed profile check for a session whose approval is listed across sessions.
+
+    Unlike ``_session_id_visible_to_request_profile`` (which lets an unknown
+    session through so the owning route can 404 it), a session whose owner
+    cannot be read is hidden: the aggregate would otherwise show its command
+    text to every profile.
+    """
+    if not is_safe_session_id(sid):
+        return False
+    try:
+        session_profile = get_session_profile_readonly(sid) or None
+    except (KeyError, OSError, ValueError, TypeError):
+        return False
+    return _session_visible_to_active_profile(session_profile, handler)
+
+
+def _handle_approval_pending_all(handler, parsed):
+    """List every pending approval in the request profile's sessions (#9111).
+
+    Read-only: answer a row by POSTing its ``respond`` object plus ``choice``
+    to ``/api/approval/respond``. ``mirror_token`` is the pending entry's
+    ``_gateway_mirror_token``.
+    """
+    visibility: dict[str, bool] = {}
+    approvals = []
+    for row in pending_approvals_snapshot():
+        sid = row["session_id"]
+        if sid not in visibility:
+            visibility[sid] = _approval_session_visible_to_request(handler, sid)
+        if visibility[sid]:
+            approvals.append(row)
+    return j(handler, {"approvals": approvals, "count": len(approvals)})
 
 
 def _handle_approval_sse_stream(handler, parsed):
