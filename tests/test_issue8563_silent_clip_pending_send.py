@@ -109,7 +109,11 @@ eval(extractFunc('_transcribeBlob'));
 const blob = { type: 'audio/webm', size: 1024 };
 
 (async () => {
-  await _transcribeBlob(blob, input.prefixSnapshot === undefined ? '' : input.prefixSnapshot);
+  await _transcribeBlob(
+    blob,
+    input.prefixSnapshot === undefined ? '' : input.prefixSnapshot,
+    input.currentCapture === undefined ? true : input.currentCapture
+  );
   const out = {
     sendCalls: sendCalls,
     toasts: toasts,
@@ -240,13 +244,14 @@ def gesture_driver_path(tmp_path_factory):
 
 
 def _run(driver_path, *, composer_text="", pending_send=False, prefix_snapshot="",
-         pending_files=0, has_selection=False):
+         pending_files=0, has_selection=False, current_capture=True):
     payload = {
         "composerText": composer_text,
         "pendingSend": pending_send,
         "prefixSnapshot": prefix_snapshot,
         "pendingFiles": pending_files,
         "hasSelection": has_selection,
+        "currentCapture": current_capture,
     }
     result = subprocess.run(
         [NODE, driver_path, str(BOOT_JS_PATH), json.dumps(payload)],
@@ -346,6 +351,46 @@ class TestSilentClipWithQueuedSendAndNoText:
         assert out["sendCalls"] == 0
         assert out["toasts"] == []
         assert out["paints"] == ["think", "empty"]
+
+
+class TestSupersededSilentClip:
+    """Greptile: an older empty response must not settle a newer capture.
+
+    Request A is pending; the user starts capture B and clicks Send. A comes
+    back empty. A does not own the strip and did not receive the Send intent, so
+    it must leave both alone: B's "Transcribing…" stays and B's clip settles the
+    queued send exactly once.
+    """
+
+    def test_superseded_empty_clip_leaves_strip_and_intent_untouched(self, driver_path):
+        out = _run(
+            driver_path,
+            composer_text="Deploy it",
+            pending_send=True,
+            current_capture=False,
+        )
+        assert out["sendCalls"] == 0, (
+            "a superseded empty response consumed the newer capture's Send intent"
+        )
+        assert out["pendingSendAfter"] is True, (
+            "the pending intent belongs to the capture that owns the button"
+        )
+        assert out["paints"] == [], (
+            "a superseded request must not clear the newer capture's strip"
+        )
+        assert out["toasts"] == [], "it must not toast over the newer capture either"
+        assert out["taValue"] == "Deploy it"
+
+    def test_owner_still_sends_the_queued_intent_once(self, driver_path):
+        out = _run(
+            driver_path,
+            composer_text="Deploy it",
+            pending_send=True,
+            current_capture=True,
+        )
+        assert out["sendCalls"] == 1
+        assert out["paints"] == ["think", None]
+        assert out["pendingSendAfter"] is False
 
 
 class TestSendGestureWhileRecording:

@@ -178,8 +178,8 @@ def test_state_colours_come_from_theme_tokens():
 def test_level_meter_uses_the_capture_stream_not_a_second_capture():
     # A second getUserMedia would prompt a second permission and open two input
     # streams for one dictation.
-    assert "_micStartMeter(captureStream)" in BOOT_JS
-    meter = BOOT_JS.split("function _micStartMeter(stream){", 1)[1].split(
+    assert "_micStartMeter(captureStream," in BOOT_JS
+    meter = BOOT_JS.split("function _micStartMeter(stream, autoStop){", 1)[1].split(
         "function _micWordCount", 1)[0]
     assert "getUserMedia" not in meter
     assert "createMediaStreamSource(stream)" in meter
@@ -191,11 +191,19 @@ def test_silence_auto_stop_is_opt_in_and_bounded():
     assert "_MIC_AUTOSTOP_KEY='hermes-mic-auto-stop'" in BOOT_JS
     assert "localStorage.getItem(_MIC_AUTOSTOP_KEY)==='true'" in BOOT_JS
     assert "_MIC_SILENCE_MS=1600" in BOOT_JS
-    auto_stop = BOOT_JS.split("function _micStartMeter(stream){", 1)[1].split(
+    auto_stop = BOOT_JS.split("function _micStartMeter(stream, autoStop){", 1)[1].split(
         "function _micWordCount", 1)[0]
     # It may only fire after speech was actually heard, never on a quiet room.
     assert "if(!_micSpokeAt) return;" in auto_stop
-    assert "_micAutoStopEnabled()" in auto_stop
+    # The mode decision is made at the call site and captured in the closure:
+    # only the dictation recorder may auto-stop, so raw audio is never cut off
+    # and sent on a pause, and a mid-recording Settings toggle cannot flip the
+    # rule under a running meter.
+    assert "_micAutoStopEnabled()" not in auto_stop
+    assert (
+        "_micStartMeter(captureStream, captureMode==='media-transcribe'&&_micAutoStopEnabled())"
+        in BOOT_JS
+    )
 
 
 def test_auto_stop_preference_is_wired_through_settings():
@@ -223,7 +231,11 @@ def test_settings_note_names_the_direction_and_the_description_is_short():
     assert "_setMicAutoStopStorageNote(micAutoStop,micAutoStopCb.checked)" in PANELS_JS
     assert "_setMicAutoStopStorageNote(desired,this.checked)" in PANELS_JS
     desc = INDEX_HTML.split('data-i18n="settings_desc_mic_autostop">', 1)[1].split("<", 1)[0]
-    assert desc == "When on, dictation stops 1.6 s after you finish speaking."
+    assert desc == (
+        "When on, dictation stops 1.6 s after you finish speaking. The level bar "
+        "and auto-stop need the recorder path; they are unavailable when your "
+        "browser handles dictation itself."
+    ), "the help text must state that the bar and auto-stop need the recorder path"
     # A refused toggle returns before the autosave and the key stays unapplied,
     # so the note may not claim the setting was saved.
     assert "Saved as on" not in INDEX_HTML and "Saved as off" not in INDEX_HTML
@@ -519,6 +531,7 @@ const _micForceMediaRecorderKey = 'mic_force_mediarecorder';
 const _micForceMediaRecorderExpiryKey = 'mic_force_mediarecorder_expires';
 const _MIC_FORCE_MR_TTL_MS = 24 * 60 * 60 * 1000;
 let _micTranscribeSeq = 0;
+let _micLevelAvailable = false;
 const _MIC_READY_MS = 3000;
 const _MIC_EMPTY_MS = 2500;
 const _MIC_FAILED_MS = 4000;
@@ -776,6 +789,7 @@ let _micPaintGen = 0;
 let _micMeterCtx = null;
 let _micMeterRaf = 0;
 let _micSpokeAt = 0;
+let _micLevelAvailable = false;
 const _MIC_READY_MS = 3000;
 const _MIC_EMPTY_MS = 2500;
 const _MIC_FAILED_MS = 4000;
@@ -872,6 +886,7 @@ function _acquireMicWakeLock() {}
 function _stopMic() {}
 function _stopTracks() {}
 function _micStartMeter() {}
+function _micAutoStopEnabled() { return false; }
 function _applyDeferredServerSttFlip() {}
 function _micToastKeyForRecognitionError() { return 'mic_denied'; }
 async function _sendRawAudio() {}
@@ -1178,6 +1193,7 @@ const status = stub(), micTextEl = stub(), micTimerEl = stub(), micLevelEl = stu
 function t(k, ...a) { return a.length ? k + '(' + a.join(',') + ')' : k; }
 let _micElapsedTimer = null, _micStateTimer = null;
 let _micShown = false, _micPaintGen = 0;
+let _micLevelAvailable = false;
 const _MIC_THINK_MAX_MS = 180000, _MIC_EMPTY_MS = 2500;
 __FUNCS__
 const out = {};
@@ -1290,6 +1306,7 @@ let _rawAudioMode = false;
 let _micTranscribeSeq = 0, _micSpokeAt = 0;
 let _micElapsedTimer = null, _micStateTimer = null;
 let _micShown = false, _micPaintGen = 0;
+let _micLevelAvailable = false;
 let _finalText = '', _prefix = '';
 let _speechStopRequested = false, _micHeardNothing = false;
 let _micRestartCount = 0;
@@ -1450,3 +1467,135 @@ def test_the_no_speech_outcome_has_exactly_one_routing():
         "expected the definition plus three callers (upload empty result, "
         "commit's empty case, browser onend)"
     )
+
+
+# --- the browser dictation path has no stream to meter ----------------------
+#
+# Greptile: with `recognition` available the capture starts and the strip shows
+# "Listening…", but nothing ever feeds the level bar — it sat at zero, and the
+# auto-stop preference silently did nothing. Opening a second getUserMedia just
+# for cosmetics is a privacy/battery regression, so the bar is hidden and the
+# Settings row says the bar and auto-stop need the recorder path.
+
+_SPEECH_PATH_PROBE = r"""
+const _MIC_READY_MS=3000,_MIC_EMPTY_MS=2500,_MIC_FAILED_MS=4000,_MIC_THINK_MAX_MS=180000;
+const _MIC_SILENCE_MS=1600,_MIC_LEVEL_GAIN=6,_MIC_AUTOSTOP_KEY='hermes-mic-auto-stop';
+globalThis.localStorage={getItem(){return null;},setItem(){}};
+globalThis.requestAnimationFrame=(cb)=>{cb();return 1;};
+globalThis.cancelAnimationFrame=()=>{};
+
+function mkEl(){
+  const classes=new Set();
+  const attrs={};
+  return {
+    style:{display:'',setProperty(){}},
+    textContent:'',
+    classList:{toggle:(c,on)=>{if(on)classes.add(c);else classes.delete(c);},contains:(c)=>classes.has(c)},
+    setAttribute:(k,v)=>{attrs[k]=v;},
+    removeAttribute:(k)=>{delete attrs[k];},
+    getAttribute:(k)=>(k in attrs?attrs[k]:null),
+  };
+}
+const status=mkEl(), micTextEl=mkEl(), micTimerEl=mkEl(), micLevelEl=mkEl();
+let _micElapsedTimer=null,_micStateTimer=null,_micShown=false,_micPaintGen=0,_micTranscribeSeq=0;
+let _micLevelAvailable=false;
+function _micStopMeter(){}
+function _micStartMeter(){return true;}
+function _micAutoStopEnabled(){return true;}
+function _stopTracks(){}
+globalThis.window={_micActive:false,_micPendingSend:false};
+const btn={classList:{toggle(){}},setAttribute(){},removeAttribute(){},hasAttribute(){return false;}};
+function _setButtonTooltipAndKey(){}
+function t(k){return k;}
+function showToast(){}
+function _micButtonAvailable(){return true;}
+function _micOriginNeedsSecureContext(){return false;}
+function _micDictationContinuous(){return false;}
+function _acquireMicWakeLock(){}
+const _locale={_speech:'en-US'};
+let _forceMediaRecorder=false,_rawAudioMode=false,_isRecording=false,_micStartSeq=0;
+let _prefix='',_finalText='',_micHoldActive=false;
+let mediaStream=null,mediaRecorder=null,audioChunks=[];
+const ta={value:''};
+let _canRecordAudio=true;
+const sr={start(){this.started=true;},continuous:false,lang:''};
+let recognition=sr;
+class FakeRecorder{
+  static isTypeSupported(){return true;}
+  constructor(s,o){this.mimeType=(o&&o.mimeType)||'';this.onstop=null;this.ondataavailable=null;this.onerror=null;}
+  start(){}
+  stop(){}
+}
+globalThis.MediaRecorder=FakeRecorder;
+window.MediaRecorder=FakeRecorder;
+Object.defineProperty(globalThis,'navigator',{configurable:true,writable:true,value:{mediaDevices:{getUserMedia:async()=>({getTracks:()=>[{stop(){}}]})}}});
+
+__FUNCSIF__
+
+const out={};
+(async()=>{
+  await _startMicCapture();
+  out.speech={
+    level:micLevelEl.style.display,
+    label:micTextEl.textContent,
+    state:status.getAttribute('data-state'),
+    shown:status.style.display,
+  };
+  window._micActive=false; _isRecording=false;
+  recognition=null;
+  await _startMicCapture();
+  out.recorder={
+    level:micLevelEl.style.display,
+    label:micTextEl.textContent,
+    state:status.getAttribute('data-state'),
+  };
+  console.log(JSON.stringify(out));
+  process.exit(0);
+})().catch((e)=>{console.error((e&&e.stack)||e);process.exit(1);});
+"""
+
+
+def _run_speech_path_probe():
+    funcs = "\n".join([
+        _extract_function(BOOT_JS, "_micStateClear"),
+        _extract_function(BOOT_JS, "_micPaint"),
+        _extract_function(BOOT_JS, "_micStateLabel"),
+        _extract_function(BOOT_JS, "_micStartElapsed"),
+        _extract_function(BOOT_JS, "_micStopElapsed"),
+        _extract_function(BOOT_JS, "_setRecording"),
+        _extract_function(BOOT_JS, "_startMicCapture"),
+    ])
+    js = _SPEECH_PATH_PROBE.replace("__FUNCSIF__", funcs)
+    proc = subprocess.run(
+        [NODE, "-e", js], capture_output=True, text=True, cwd=ROOT, timeout=60
+    )
+    assert proc.returncode == 0, "node harness failed:\n%s" % proc.stderr
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+@pytest.fixture(scope="module")
+def speech_path_runs():
+    if NODE is None:
+        pytest.skip("node not on path")
+    return _run_speech_path_probe()
+
+
+def test_browser_dictation_hides_the_level_bar_but_keeps_the_strip(speech_path_runs):
+    speech = speech_path_runs["speech"]
+    assert speech["level"] == "none", (
+        "the browser SpeechRecognition path feeds no analyser, so its level "
+        "bar sat at zero forever; the DOM must not render it (display:none), "
+        "not merely stop updating a flag"
+    )
+    assert speech["label"] == "voice_listening"
+    assert speech["state"] == "rec", "the strip keeps its state text and timer"
+    assert speech["shown"] == "", "the strip itself must still be visible"
+
+
+def test_recorder_capture_still_shows_the_level_bar(speech_path_runs):
+    recorder = speech_path_runs["recorder"]
+    assert recorder["level"] == "", (
+        "hiding the bar must be scoped to the browser path: a recorder capture "
+        "owns a stream and shows the bar"
+    )
+    assert recorder["state"] == "rec"

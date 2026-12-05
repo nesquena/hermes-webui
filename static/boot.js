@@ -1313,6 +1313,11 @@ function _micToastKeyForRecognitionError(error){
   let _micMeterCtx=null;
   let _micMeterRaf=0;
   let _micSpokeAt=0;
+  // Whether the current capture feeds the level bar. Only the MediaRecorder
+  // path owns a stream to analyse; the browser SpeechRecognition path has no
+  // stream of its own and must not open a second one for cosmetics, so its
+  // strip shows the dot, timer and label but no bar.
+  let _micLevelAvailable=false;
   // Bumped by every server-STT request and by every capture that starts. A
   // settling paint is only allowed while it still owns the strip: a newer
   // capture (or a newer request) may have repainted it already.
@@ -1334,6 +1339,10 @@ function _micToastKeyForRecognitionError(error){
     for(const cls of ['is-rec','is-think','is-done','is-empty','is-failed']){
       status.classList.toggle(cls,cls==='is-'+state);
     }
+    // The bar renders only where an analyser is actually feeding it. Hiding it
+    // inline beats the `.is-rec .mic-level{display:block}` rule, and the reset
+    // keeps a later stream-backed capture from inheriting the hidden state.
+    if(micLevelEl) micLevelEl.style.display=(state==='rec'&&_micLevelAvailable)?'':'none';
     if(!state){
       _micShown=false;
       status.style.display='none';
@@ -1434,18 +1443,26 @@ function _micToastKeyForRecognitionError(error){
   // getUserMedia). Peak is a bar under the icon; the analyser also ends the
   // capture after _MIC_SILENCE_MS of silence once speech was heard, because a
   // dictation that keeps recording into an empty room is the failure this fixes.
-  function _micStartMeter(stream){
+  //
+  // `autoStop` is decided by the caller for THIS capture: only the dictation
+  // recorder path may auto-stop, and the value is captured before the meter
+  // starts so a Settings toggle mid-recording cannot change the decision under
+  // a running meter. Raw audio keeps the level bar but must never be cut short
+  // and sent on a pause — the user has not pressed Send.
+  //
+  // Returns true when the analyser loop is feeding the bar.
+  function _micStartMeter(stream, autoStop){
     _micStopMeter();
     const Ctx=window.AudioContext||window.webkitAudioContext;
-    if(!Ctx) return;
-    try{ _micMeterCtx=new Ctx(); }catch(err){ return; }
+    if(!Ctx) return false;
+    try{ _micMeterCtx=new Ctx(); }catch(err){ return false; }
     let analyser;
     try{
       const source=_micMeterCtx.createMediaStreamSource(stream);
       analyser=_micMeterCtx.createAnalyser();
       analyser.fftSize=1024;
       source.connect(analyser);
-    }catch(err){ _micStopMeter(); return; }
+    }catch(err){ _micStopMeter(); return false; }
     const buf=new Uint8Array(analyser.fftSize);
     let noiseFloor=0.01;
     let silenceSince=0;
@@ -1465,15 +1482,16 @@ function _micToastKeyForRecognitionError(error){
         noiseFloor=noiseFloor*0.98+rms*0.02;
         if(!_micSpokeAt) return;
         if(!silenceSince) silenceSince=Date.now();
-        else if(Date.now()-silenceSince>_MIC_SILENCE_MS
-                &&Date.now()-_micSpokeAt>_MIC_SILENCE_MS
-                &&_micAutoStopEnabled()){
+        else if(autoStop
+                &&Date.now()-silenceSince>_MIC_SILENCE_MS
+                &&Date.now()-_micSpokeAt>_MIC_SILENCE_MS){
           silenceSince=0;
           _stopMic();
         }
       }
     };
     _micMeterRaf=requestAnimationFrame(tick);
+    return true;
   }
 
   function _micWordCount(text){
@@ -1567,12 +1585,18 @@ function _micToastKeyForRecognitionError(error){
       // so painting "no speech" — or toasting it — would contradict the
       // cleared composer and invite a retry of a message that was already
       // submitted. Consume the intent once, clear the in-flight strip and send.
-      if(window._micPendingSend&&_composerHasContent()){
+      //
+      // Only the capture that owns the button may consume it. A request left
+      // over from an earlier take can return empty while a newer capture is
+      // recording; its Send intent and "Transcribing…" strip belong to that
+      // newer capture, which will settle them when its own clip comes back.
+      if(window._micPendingSend&&_composerHasContent()&&(!ownsButton||ownsButton())){
         window._micPendingSend=false;
         _micPaint(null);
         send();
         return;
       }
+      if(window._micPendingSend&&_composerHasContent()) return;
       // An empty take is the one outcome a superseded request still has to
       // report: it must not touch the strip, and with no strip of its own
       // nothing else would say it came back empty — _micSignalNoSpeech picks
@@ -1962,6 +1986,9 @@ function _micToastKeyForRecognitionError(error){
     _isRecording=true;
     _finalText='';
     _prefix=ta.value;
+    // Reset per capture: the browser dictation path below never feeds a level
+    // bar, and this is the one place that knows which path runs.
+    _micLevelAvailable=false;
     if(_micOriginNeedsSecureContext()){
       _isRecording=false;
       window._micPendingSend=false;
@@ -2039,7 +2066,10 @@ function _micToastKeyForRecognitionError(error){
       mediaRecorder=recorder;
       recorder.start();
       // Same stream the recorder owns — the meter never opens a second capture.
-      _micStartMeter(captureStream);
+      // Auto-stop is a dictation-only rule: in raw-audio mode a pause would
+      // call _stopMic() and _sendRawAudio() would ship an unfinished clip with
+      // no Send click. The decision is made once, here, for this capture.
+      _micLevelAvailable=_micStartMeter(captureStream, captureMode==='media-transcribe'&&_micAutoStopEnabled());
       _setRecording(true);
     }catch(err){
       if(startSeq!==_micStartSeq) return;
