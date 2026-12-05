@@ -542,7 +542,10 @@ def _assistant_message_has_final_visible_text(message) -> bool:
     return _has_final_text(message)
 
 
-def _live_active_stream_id(session) -> str | None:
+_STREAM_ID_UNSET = object()
+
+
+def _live_active_stream_id(session, *, stream_id: Any = _STREAM_ID_UNSET) -> str | None:
     """Return session.active_stream_id ONLY if that stream is live in THIS
     process; else None.
 
@@ -557,7 +560,8 @@ def _live_active_stream_id(session) -> str | None:
     still be unwinding while the client already reached a terminal state for
     that stream.
     """
-    stream_id = getattr(session, 'active_stream_id', None)
+    if stream_id is _STREAM_ID_UNSET:
+        stream_id = getattr(session, 'active_stream_id', None)
     if not stream_id:
         return None
     try:
@@ -1258,35 +1262,52 @@ def session_status(session_id: str) -> dict[str, Any]:
     webui equivalent is whether the session has an active stream
     (active_stream_id is set).
     """
-    s = get_session(session_id)
-    inp = int(s.input_tokens or 0)
-    out = int(s.output_tokens or 0)
-    profile = getattr(s, 'profile', None) or 'default'
+    # Read active_stream_id and pending_started_at together under the same
+    # per-session lock used by turn starts and settlement so a concurrent
+    # turn boundary can never pair the old stream id with the next turn's
+    # timestamp. Keep liveness checks (ACTIVE_RUNS_LOCK / STREAMS_LOCK)
+    # outside this lock to preserve lock ordering.
+    with _get_session_agent_lock(session_id):
+        s = get_session(session_id)
+        sid = s.session_id
+        title = s.title
+        model = s.model
+        profile = getattr(s, 'profile', None) or 'default'
+        workspace = s.workspace
+        personality = s.personality
+        messages = list(s.messages or [])
+        created_at = s.created_at
+        updated_at = s.updated_at
+        raw_stream_id = getattr(s, 'active_stream_id', None)
+        raw_pending_started_at = getattr(s, 'pending_started_at', None)
+        inp = int(s.input_tokens or 0)
+        out = int(s.output_tokens or 0)
+        estimated_cost = s.estimated_cost
     try:
         from api.profiles import get_hermes_home_for_profile
         hermes_home = str(get_hermes_home_for_profile(profile))
     except Exception:
         hermes_home = ''
-    live_stream_id = _live_active_stream_id(s)
+    live_stream_id = _live_active_stream_id(s, stream_id=raw_stream_id)
     return {
-        'session_id': s.session_id,
-        'title': s.title,
-        'model': s.model,
+        'session_id': sid,
+        'title': title,
+        'model': model,
         'profile': profile,
         'hermes_home': hermes_home,
-        'workspace': s.workspace,
-        'personality': s.personality,
-        'message_count': len(s.messages or []),
+        'workspace': workspace,
+        'personality': personality,
+        'message_count': len(messages),
         # #quiet-delegation: /status "messages" must not count hidden internal
         # rows (delegation_wakeup handoffs). The client (static/commands.js)
         # prefers this visible count and falls back to message_count.
         'visible_message_count': sum(
-            1 for m in (s.messages or [])
+            1 for m in messages
             if not is_hidden_transcript_row(m)
         ),
-        'created_at': s.created_at,
-        'updated_at': s.updated_at,
-        'agent_running': bool(getattr(s, 'active_stream_id', None)),
+        'created_at': created_at,
+        'updated_at': updated_at,
+        'agent_running': bool(raw_stream_id),
         # Expose the stream id itself (not just the agent_running bool) so a
         # hidden-tab poller can attach the live renderer to a server-initiated
         # turn (self-wake / cron / restart hook) without opening the persistent
@@ -1304,14 +1325,14 @@ def session_status(session_id: str) -> dict[str, Any]:
         # server_turn_started instead of latching a ghost.
         'active_stream_id': live_stream_id,
         'pending_started_at': (
-            getattr(s, 'pending_started_at', None)
+            raw_pending_started_at
             if live_stream_id
             else None
         ),
         'input_tokens': inp,
         'output_tokens': out,
         'total_tokens': inp + out,
-        'estimated_cost': s.estimated_cost,
+        'estimated_cost': estimated_cost,
     }
 
 

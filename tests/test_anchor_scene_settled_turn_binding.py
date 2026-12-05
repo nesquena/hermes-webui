@@ -432,6 +432,90 @@ def test_session_status_exposes_pending_started_at_only_while_live() -> None:
         assert live["pending_started_at"] == 1234.567
 
 
+def test_session_status_reads_stream_id_and_pending_started_at_atomically() -> None:
+    """Turn transition under the session lock must never mix stream_A with ts_B."""
+    import sys
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    sys.path.insert(0, str(ROOT))
+    from api import config as cfg
+    from api import session_ops
+
+    sid = "sid-atomic-status"
+    fake_session = SimpleNamespace(
+        session_id=sid,
+        title="Test",
+        model="m",
+        profile="default",
+        workspace="/tmp",
+        personality=None,
+        messages=[],
+        created_at=1.0,
+        updated_at=2.0,
+        active_stream_id="stream-a",
+        pending_started_at=1000.1,
+        input_tokens=0,
+        output_tokens=0,
+        estimated_cost=0.0,
+    )
+    with cfg.STREAMS_LOCK:
+        cfg.STREAMS["stream-a"] = object()
+        cfg.STREAMS["stream-b"] = object()
+    try:
+        # 1. A turn transition that fires after the locked snapshot (during
+        # liveness validation) must not overwrite the snapshotted timestamp.
+        real_live_check = session_ops._live_active_stream_id
+
+        def _transition_during_liveness(session, *, stream_id=session_ops._STREAM_ID_UNSET):
+            res = real_live_check(session, stream_id=stream_id)
+            with cfg._get_session_agent_lock(sid):
+                session.active_stream_id = "stream-b"
+                session.pending_started_at = 2000.2
+            return res
+
+        with (
+            patch("api.session_ops.get_session", return_value=fake_session),
+            patch("api.session_ops._live_active_stream_id", side_effect=_transition_during_liveness),
+        ):
+            snap = session_ops.session_status(sid)
+        assert snap["active_stream_id"] == "stream-a"
+        assert snap["pending_started_at"] == 1000.1
+
+        # 2. A concurrent reader blocks behind _get_session_agent_lock while a
+        # writer clears Turn B and starts Turn C, so it never observes a half-
+        # updated pair.
+        result_box: dict = {}
+        reader_started = threading.Event()
+
+        def _reader():
+            reader_started.set()
+            result_box["status"] = session_ops.session_status(sid)
+
+        with cfg.STREAMS_LOCK:
+            cfg.STREAMS["stream-c"] = object()
+        with patch("api.session_ops.get_session", return_value=fake_session):
+            lock = cfg._get_session_agent_lock(sid)
+            with lock:
+                t = threading.Thread(target=_reader)
+                t.start()
+                assert reader_started.wait(timeout=2.0)
+                fake_session.active_stream_id = None
+                fake_session.pending_started_at = None
+                fake_session.active_stream_id = "stream-c"
+                fake_session.pending_started_at = 3000.3
+            t.join(timeout=2.0)
+            assert not t.is_alive()
+        assert result_box["status"]["active_stream_id"] == "stream-c"
+        assert result_box["status"]["pending_started_at"] == 3000.3
+    finally:
+        with cfg.STREAMS_LOCK:
+            cfg.STREAMS.pop("stream-a", None)
+            cfg.STREAMS.pop("stream-b", None)
+            cfg.STREAMS.pop("stream-c", None)
+
+
 def test_done_handler_resolves_the_scene_target_from_the_pre_settle_turn() -> None:
     """Wiring guard: stream start captures server turn timestamp and done uses it."""
     js = _messages_js()
