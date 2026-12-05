@@ -9258,6 +9258,7 @@ if(typeof document!=='undefined'){
 function _resetScrollDirectionTracker(){
   _cancelMessageJumpScroll();
   _clearNewMessageScrollCue();
+  _attachKeyboardShrinkRepinObserver($('messages'));
   _lastScrollTop=null;
   _lastMessageClientHeight=null;
   _lastMessageScrollHeight=null;
@@ -9375,6 +9376,71 @@ if(typeof window!=='undefined'){
   },{passive:true});
   el.addEventListener('touchcancel',_ptrReset,{passive:true});
 })();
+// ── Messages-pane shrink re-pin ───────────────────────────────────
+// The trigger is any loss of messages-pane height, whether the soft keyboard,
+// composer growth or a window resize moved the box; no focus state is required.
+let _keyboardShrinkRepinObserver=null;
+// Bound outside the attach path so a pane re-attach cannot stack listeners; raises the baseline a missed grow left low.
+window.addEventListener('resize',function(){
+  try{
+    const ro=_keyboardShrinkRepinObserver;
+    const cur=$('messages');
+    if(!ro||!cur||cur!==ro._messagesEl) return;
+    if(cur.clientHeight>(typeof ro._lastHeight==='number'?ro._lastHeight:0)){ ro._lastHeight=cur.clientHeight; ro._lastScrollHeight=cur.scrollHeight; }
+  }catch(_){}
+});
+function _attachKeyboardShrinkRepinObserver(el){
+  if(!el||typeof ResizeObserver!=='function') return;
+  const prior=_keyboardShrinkRepinObserver;
+  // Re-attaching the live pane (session reset) only needs a fresh baseline.
+  if(prior&&prior._messagesEl===el){ prior._lastHeight=el.clientHeight; prior._lastScrollHeight=el.scrollHeight; return; }
+  if(prior&&prior.disconnect) prior.disconnect();
+  _keyboardShrinkRepinObserver=null;
+  try{
+    const ro=new ResizeObserver(function(){
+      const cur=$('messages');
+      if(!cur) return;
+      // A re-rendered pane replaces the node; the observer follows it and re-baselines, because the pair in hand belongs to the detached element.
+      if(cur!==ro._messagesEl){
+        ro.disconnect(); ro.observe(cur); ro._messagesEl=cur;
+        ro._lastHeight=cur.clientHeight; ro._lastScrollHeight=cur.scrollHeight;
+        return;
+      }
+      const after=cur.clientHeight;
+      // The two halves are one snapshot, so the tail check cannot mix pre- and post-reflow layout.
+      const before=typeof ro._lastHeight==='number'?ro._lastHeight:after;
+      const beforeScrollHeight=typeof ro._lastScrollHeight==='number'?ro._lastScrollHeight:cur.scrollHeight;
+      ro._lastHeight=after;
+      ro._lastScrollHeight=cur.scrollHeight;
+      // The engine's own clamp on close already lands a bottom reader at the bottom.
+      if(after>=before) return;
+      if(!window._autoScrollFollow) return;
+      // The jump owner holds the pane mid-smooth-scroll; writing would interrupt it (#6621).
+      if(typeof _messageJumpScrollOwnsViewport==='function'&&_messageJumpScrollOwnsViewport()) return;
+      // Grown content is allowed through and the live tail test decides; a net content loss beyond the true-bottom band is not attributable to the viewport.
+      if(beforeScrollHeight-cur.scrollHeight>80) return;
+      // Narrower than the scroll listener's version so a composer tap outside the pane cannot suppress the re-pin.
+      const readerScrollIntentAbsent=(typeof _scrollbarDragActive==='undefined'||!_scrollbarDragActive)
+        &&(typeof _messageTouchScrollActive==='undefined'||!_messageTouchScrollActive)
+        &&typeof _recentMessageWheelIntent==='function'&&!_recentMessageWheelIntent()
+        &&typeof _recentMessageKeyScrollIntent==='function'&&!_recentMessageKeyScrollIntent();
+      if(!readerScrollIntentAbsent) return;
+      // Tail distance is measured against the pre-shrink viewport.
+      if(cur.scrollHeight-cur.scrollTop-before>80) return;
+      // Latched programmatic so this write is not read back as a reader scroll-up.
+      _programmaticScroll=true;_programmaticScrollSetAt=performance.now();
+      cur.scrollTop=Math.min(cur.scrollHeight-cur.clientHeight,cur.scrollTop+(before-after));
+      _lastScrollTop=cur.scrollTop;_lastMessageClientHeight=cur.clientHeight;
+      _deferClearProgrammaticScroll();
+    });
+    ro._lastHeight=el.clientHeight;
+    ro._lastScrollHeight=el.scrollHeight;
+    ro._messagesEl=el;
+    ro.observe(el);
+    _keyboardShrinkRepinObserver=ro;
+  }catch(_){ _keyboardShrinkRepinObserver=null; }
+}
+_attachKeyboardShrinkRepinObserver($('messages'));
 (function(){
   const el=document.getElementById('messages');
   if(!el) return;
@@ -9477,6 +9543,8 @@ if(typeof window!=='undefined'){
       // desktop/landscape the scroller height is stable, so `grew` is always
       // false and behavior is byte-identical.
       const grew=_lastMessageClientHeight!==null&&el.clientHeight>_lastMessageClientHeight+1;
+      // A viewport-height loss clamps scrollTop into a scroll-up-shaped event.
+      const clientShrank=_lastMessageClientHeight!==null&&el.clientHeight<_lastMessageClientHeight-1;
       _lastMessageClientHeight=el.clientHeight;
       // Fast-stream shrink-clamp: scrollHeight shrank since the last scroll
       // event AND there is no recent user scroll input of any kind (wheel,
@@ -9484,17 +9552,19 @@ if(typeof window!=='undefined'){
       // content above the tail re-rendered shorter — NOT a user scroll. Treat
       // like `grew`: never read it as movedUp. Real user scrolls keep their
       // 2px trigger because any actual input stamps one of the intent trackers.
-      const shrankNoIntent=typeof _lastMessageScrollHeight!=='undefined'
-        &&_lastScrollTop!==null
-        &&_lastMessageScrollHeight!==null
-        &&el.scrollHeight<_lastMessageScrollHeight-1
-        &&(typeof _scrollbarDragActive==='undefined'||!_scrollbarDragActive)
+      const readerScrollIntentAbsent=(typeof _scrollbarDragActive==='undefined'||!_scrollbarDragActive)
         &&typeof _recentMessageTouchScrollIntent==='function'&&!_recentMessageTouchScrollIntent()
         &&typeof _recentMessageWheelIntent==='function'&&!_recentMessageWheelIntent()
         &&typeof _recentMessageKeyScrollIntent==='function'&&!_recentMessageKeyScrollIntent()
         &&typeof _recentNonMessageScrollIntent==='function'&&!_recentNonMessageScrollIntent();
+      const shrankNoIntent=typeof _lastMessageScrollHeight!=='undefined'
+        &&_lastScrollTop!==null
+        &&_lastMessageScrollHeight!==null
+        &&el.scrollHeight<_lastMessageScrollHeight-1
+        &&readerScrollIntentAbsent;
+      const clientShrankWithoutReaderIntent=clientShrank&&readerScrollIntentAbsent;
       if(typeof _lastMessageScrollHeight!=='undefined') _lastMessageScrollHeight=el.scrollHeight;
-      const movedUp=!grew&&!shrankNoIntent&&_lastScrollTop!==null&&top<_lastScrollTop-2;
+      const movedUp=!grew&&!shrankNoIntent&&!clientShrankWithoutReaderIntent&&_lastScrollTop!==null&&top<_lastScrollTop-2;
       const movedDown=_lastScrollTop!==null&&top>_lastScrollTop+2;
       // Fast-stream re-pin race: bind the target tail to the actual reader
       // input, not to the prior scroll callback. Streaming can add arbitrary
