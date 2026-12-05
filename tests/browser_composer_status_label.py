@@ -13,9 +13,10 @@ WHY THIS EXISTS
   recover it. The reviewer reproduced it by hand; this file makes it a gate.
 
 WHAT IT CHECKS
-  Part 1 — portrait matrix. Three viewports (390x844, 360x740, 320x700) x two
-  labels (a ~55-char spaced name and an unbroken one) x two focus paths (a real
-  tap, and Tab from the composer), so twelve cases. For every case:
+  Part 1 — portrait matrix. Three viewports (390x844, 360x740, 320x700) x four
+  labels (a short one, a medium one, a ~55-char spaced name and an unbroken one)
+  x two focus paths (a real tap, and Tab from the composer), so twenty-four
+  cases. For every case:
   - the status row is reachable and focusable while it carries a label;
   - the disclosure actually reveals the label: it is an out-of-flow bubble that
     carries the whole value, wraps, and is bounded by the composer row;

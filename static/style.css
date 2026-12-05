@@ -3538,11 +3538,12 @@
     .composer-status{flex:0 1 auto;min-width:0;max-width:96px;font-size:10px;text-align:right;}
     /* Phone disclosure offsets. The reveal itself is the shared bubble above —
        it must NOT grow this row in place: at 320x700 the in-flow expansion
-       raised the footer by 26px, so blurring the row on pointer-down moved the
-       primary button from y=635 back to y=609 between pointer-up and click and
-       the press was dropped (0 of 3 Steer taps delivered). Only the bubble's
-       offsets change here, to match this block's 8px footer padding. The row
-       keeps its ellipsized 96px box at every focus state. */
+       raised the footer by 26px, so revealing moved the primary button from
+       y=635 up to y=609, and blurring the row on pointer-down put it back at
+       y=635 between pointer-up and click — the press was dropped (0 of 3 Steer
+       taps delivered). Only the bubble's offsets change here, to match this
+       block's 8px footer padding. The row keeps its ellipsized 96px box at
+       every focus state. */
     .composer-footer:has(.composer-status:focus)::after{right:8px;max-width:calc(100cqw - 16px);}
     .send-btn{width:44px;height:44px;}
     .ctx-indicator-wrap{display:none!important;}
