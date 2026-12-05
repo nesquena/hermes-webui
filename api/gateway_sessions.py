@@ -48,6 +48,143 @@ def display_history(snapshot):
     return rows
 
 
+def restore_raw_display_turn(messages, agent_message, raw_text):
+    """Rewrite THIS turn's display user row back to the raw slash command.
+
+    The Gateway stores ``prompt.submit.text``, which is the model-facing skill
+    expansion. Its canonical display history therefore shows the expansion as
+    the user's message; the WebUI transcript must keep the raw ``/skill ...``
+    command it persisted (#5896 re-gate).
+    """
+    if not agent_message or not raw_text:
+        return messages
+    from api.streaming import (
+        _message_text,
+        _replace_user_text_content,
+        _strip_workspace_prefix,
+    )
+
+    needle = " ".join(
+        _strip_workspace_prefix(str(agent_message or ""), include_legacy=True).split()
+    )
+    for row in reversed(messages):
+        if isinstance(row, dict) and row.get("role") == "user":
+            content = row.get("content")
+            text = " ".join(_message_text(content).split())
+            text = " ".join(
+                _strip_workspace_prefix(text, include_legacy=True).split()
+            )
+            if text == needle:
+                # Preserve native multimodal parts (images) and replace only
+                # the text part with the raw command.
+                row["content"] = _replace_user_text_content(content, str(raw_text))
+                if "text" in row:
+                    row["text"] = str(raw_text)
+            break
+    return messages
+
+
+def _skill_row_text(value):
+    """Normalized row text used to line recorded skill turns up with history."""
+    from api.streaming import _message_text
+
+    return " ".join(_message_text(value).split())
+
+
+def _skill_row_identity(row):
+    """Native identity of a canonical row, when the transport carries one."""
+    if not isinstance(row, dict):
+        return None
+    for key in ("row_id", "_state_db_row_id"):
+        value = row.get(key)
+        if value is not None and value != "":
+            return (key, str(value))
+    return None
+
+
+def raw_skill_pairs(context_messages):
+    """Ordered skill turns recorded on the model-context rows.
+
+    Each entry carries the row's native identity when it has one, plus the
+    normalized expansion and the raw command the user actually sent.
+    ``_rewrite_context_user_turn()`` records the raw text on the expanded
+    model-context row; two spellings of one skill (``/my_skill x`` then
+    ``/my-skill x``) resolve to an identical expansion, so text alone cannot
+    tell them apart.
+    """
+    pairs = []
+    for row in context_messages or []:
+        if not isinstance(row, dict) or row.get("role") != "user":
+            continue
+        raw = row.get("_skill_raw_user_text")
+        if not isinstance(raw, str) or not raw:
+            continue
+        expansion = _skill_row_text(row.get("content"))
+        if expansion:
+            pairs.append(
+                {
+                    "identity": _skill_row_identity(row),
+                    "expansion": expansion,
+                    "raw": raw,
+                }
+            )
+    return pairs
+
+
+def occurrence_aligned_raw_texts(rows, pairs):
+    """Match every recorded raw command to the row that actually owns it.
+
+    Native row identity decides the match. Rows without an identity only get a
+    raw command when the text correspondence is genuinely unambiguous, meaning
+    exactly one remaining row and exactly one remaining pair share that text;
+    anything else is left unchanged. Consuming pairs in order alone is not
+    enough, because an ordinary earlier message can carry the same text as a
+    later skill expansion and would steal that turn's command.
+    """
+    candidates = [
+        (index, row)
+        for index, row in enumerate(rows or [])
+        if isinstance(row, dict) and row.get("role") == "user"
+    ]
+    assignments = {}
+    used = set()
+
+    for index, row in candidates:
+        identity = _skill_row_identity(row)
+        if not identity:
+            continue
+        for position, pair in enumerate(pairs or []):
+            if position in used or pair.get("identity") != identity:
+                continue
+            assignments[index] = pair["raw"]
+            used.add(position)
+            break
+
+    remaining_pairs = [
+        pair for position, pair in enumerate(pairs or []) if position not in used
+    ]
+    remaining_rows = [(index, row) for index, row in candidates if index not in assignments]
+    pair_counts = {}
+    for pair in remaining_pairs:
+        pair_counts[pair["expansion"]] = pair_counts.get(pair["expansion"], 0) + 1
+    row_counts = {}
+    for _index, row in remaining_rows:
+        text = _skill_row_text(row.get("content"))
+        if text:
+            row_counts[text] = row_counts.get(text, 0) + 1
+
+    for index, row in remaining_rows:
+        text = _skill_row_text(row.get("content"))
+        if not text or row_counts.get(text) != 1 or pair_counts.get(text) != 1:
+            continue
+        for pair in remaining_pairs:
+            if pair["expansion"] == text:
+                assignments[index] = pair["raw"]
+                break
+
+    return assignments
+
+
 def config_for_session(session):
     """Use the owning profile on workers without request-local profile context.
 
@@ -522,7 +659,7 @@ class SessionRelay:
             await asyncio.sleep(min(failures * 0.5, 5))
 
 
-def run_session(session, stream_id, text, *, emit, cancel, record, saved=None):
+def run_session(session, stream_id, text, *, emit, cancel, record, saved=None, model_text=None):
     from api.profiles import get_hermes_home_for_profile, _is_root_profile
     home = str(Path(get_hermes_home_for_profile(session.profile)).resolve())
     if saved and saved.get("profile_home") != home:
@@ -543,8 +680,12 @@ def run_session(session, stream_id, text, *, emit, cancel, record, saved=None):
         raise SessionTransportError("Gateway session transport is not configured.")
     if saved and saved.get("session_connection", {"mode": "local"}) != binding:
         raise SessionTransportError("Gateway connection changed; refusing to replay this turn.")
+    # #5896 re-gate: the Gateway session RPC must receive the same model-facing
+    # text as the runs API (the resolved skill expansion when present), not the
+    # raw `/skill …` command; the raw stays the display/persisted turn.
     request = (saved or {}).get("session_request") or {
-        "session_id": session.session_id, "input_id": "webui:" + stream_id, "text": text,
+        "session_id": session.session_id, "input_id": "webui:" + stream_id,
+        "text": str(model_text or text),
     }
     def persist(run_id, request):
         record(run_id, request, transport="session", session_request=request, profile_home=home,
