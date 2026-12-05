@@ -14602,8 +14602,6 @@ def _evict_session_agent(session_id: str) -> None:
         entry = SESSION_AGENT_CACHE.pop(session_id, None)
         if entry is not None:
             agent = entry[0] if isinstance(entry, tuple) else None
-    if agent is None:
-        return
     # A live run for this session may still hold this agent's _session_db (the
     # worker assigns agent._session_db at run start). Never close it out from
     # under an in-flight turn — ACTIVE_RUNS is the authoritative liveness signal
@@ -14622,6 +14620,15 @@ def _evict_session_agent(session_id: str) -> None:
     except Exception:
         _run_active = False
     if _run_active:
+        return
+    # #9365: WebUI is releasing this session, so end a claimed Desktop/TUI/CLI
+    # row its first turn reopened (the over-cap LRU loop does the same).
+    try:
+        from api.state_sync import end_reopened_session
+        end_reopened_session(session_id)
+    except Exception:
+        logger.debug("Failed to end reopened claimed session %s", session_id, exc_info=True)
+    if agent is None:
         return
     should_close = True
     try:
