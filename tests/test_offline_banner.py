@@ -34,7 +34,7 @@ def test_offline_banner_markup_styles_and_copy_exist():
 
 
 def test_offline_monitor_patches_fetch_and_auto_reloads_after_health_probe():
-    assert "const OFFLINE_RECHECK_MS=2500" in UI_JS
+    assert "const OFFLINE_RECHECK_MS=15000" in UI_JS
     assert "const OFFLINE_HEALTH_TIMEOUT_MS=10000" in UI_JS
     assert "const OFFLINE_FETCH_FAILURES_BEFORE_BANNER=2" in UI_JS
     assert "window.fetch=async function(...args)" in UI_JS
