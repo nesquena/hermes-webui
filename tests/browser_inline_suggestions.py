@@ -795,6 +795,34 @@ def _review_checks(page, check):
           f"check22: the staged context block is restored with the draft (chips={chips22}, pending={pending22})")
     page.evaluate("() => { if (typeof window._clearPendingSelections === 'function') window._clearPendingSelections(); }")
 
+    # ── Check 23: restored context IDs stay unique after a counter reset ──
+    # While a suggestion send is pending the user may add and remove a temporary
+    # block; removing the last one zeroes _selectionIdCounter. The parked ctx-N is
+    # restored afterwards, so the counter has to be advanced past it — otherwise
+    # the next block reuses ctx-N and removing either chip deletes both.
+    ids23 = page.evaluate("""() => {
+      if (typeof window._clearPendingSelections === 'function') window._clearPendingSelections();
+      const first = _addNamedContextBlock('Original');
+      const parked = window._parkPendingSelections();
+      const tmp = _addNamedContextBlock('Temporaer');
+      _removeNamedContextBlock(tmp);
+      window._restoreParkedSelections(parked);
+      const next = _addNamedContextBlock('Neu');
+      const chips = Array.from(document.querySelectorAll('#composerSelectionChips .selection-context-card'))
+        .map(c => c.dataset.selectionId);
+      return { first, next, chips };
+    }""")
+    check(ids23["first"] != ids23["next"] and len(set(ids23["chips"])) == len(ids23["chips"]),
+          f"check23: restored context IDs stay unique after the counter reset (got {ids23!r})")
+    removed23 = page.evaluate("""(first) => {
+      _removeNamedContextBlock(first);
+      return Array.from(document.querySelectorAll('#composerSelectionChips .selection-context-card'))
+        .map(c => c.dataset.selectionId);
+    }""", ids23["first"])
+    check(len(removed23) == 1,
+          f"check23: removing one restored chip leaves the other one (got {removed23!r})")
+    page.evaluate("() => { if (typeof window._clearPendingSelections === 'function') window._clearPendingSelections(); }")
+
 
 def _narrow_checks(browser, base, check):
     """Narrow-viewport gate: AGENTS.md asks for desktop *and* narrow evidence and

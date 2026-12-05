@@ -1069,7 +1069,17 @@ function _restoreParkedSelections(parked){
   if(!Array.isArray(parked)||!parked.length)return;
   const ids=new Set(_pendingSelections.map(s=>s.id));
   parked.forEach(s=>{
-    if(!ids.has(s.id)) _pendingSelections.push({id:s.id,name:s.name,text:s.text});
+    if(ids.has(s.id))return;
+    _pendingSelections.push({id:s.id,name:s.name,text:s.text});
+    // Während des Sendens kann _selectionIdCounter zurückgesetzt worden sein
+    // (letzter temporärer Block entfernt). Die zurückgeholte ID bleibt trotzdem
+    // vergeben, sonst bekommt der nächste Block dieselbe und ein Entfernen
+    // löscht beide Chips.
+    const m=/^ctx-(\d+)$/.exec(s.id);
+    if(m){
+      const n=parseInt(m[1],10);
+      if(n>_selectionIdCounter)_selectionIdCounter=n;
+    }
   });
   _renderSelectionChips();
 }
