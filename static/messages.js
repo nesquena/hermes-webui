@@ -2048,6 +2048,18 @@ async function send(){
   }
   if(!S.session){await newSession(false,{pickerClaimEpoch:_sendProjectPickerClaim});}
 
+  // #9498: the slash-command metadata lookups above can outlast a switch to
+  // another chat. This send must not then bind to the chat on screen: that chat
+  // may have a parked lock of its own, which this invocation's error path and
+  // `finally` would release while its start is still pending. Give the typed
+  // text (and any staged files) back to the chat that issued it, as that chat's
+  // draft with its continuation token, and stop. The lock this invocation took
+  // is still unbound, so the `finally` releases only that.
+  if(_slashOwner.sid&&S.session.session_id!==_slashOwner.sid){
+    _restoreComposerDraftAfterFailedSend(_failedSendDraftText,_failedSendFilesSnapshot,_slashOwner.sid,null,_goalContinuationId);
+    return;
+  }
+
   const activeSid=S.session.session_id;
   _sendInProgressSid=activeSid;
   _sendLockSid=activeSid;

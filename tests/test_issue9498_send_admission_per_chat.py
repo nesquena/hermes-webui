@@ -391,6 +391,60 @@ def test_control_a_send_still_creating_its_chat_keeps_blocking_other_chats():
     _assert_lock_released(result)
 
 
+def test_slash_command_whose_lookup_outlasts_a_chat_switch_goes_back_to_its_own_chat():
+    """A's start is pending. In B the user sends a slash command whose metadata
+    lookup is slow, goes back to A, and the lookup resolves. B's send must not
+    bind to A: A's lock is parked, so B's failure handling and `finally` would
+    take A's protection and in-flight state away while A's start is still
+    pending. The command goes back to B as B's draft and nothing is posted for
+    it; a later send in C, and A's own start, still settle normally."""
+    result = _run(
+        """
+  SESSIONS.C = {session_id:'C', workspace:'/c', profile:'pc', model:'model-c', model_provider:'prov-c', title:'Chat C'};
+  globalThis._restoreComposerDraftAfterFailedSend = (text, files, sid) => rec('restoreDraft', sid, text, files);
+  globalThis._sendOwnerLabel = title => title;
+  globalThis._sendOwnerIsNewChat = () => false;
+  globalThis.t = key => key;
+  type('first in A');
+  const pA = send();
+  await flush();
+  let releaseMeta;
+  const metadata = new Promise(r => { releaseMeta = r; });
+  parseCommand = text => text.startsWith('/') ? {name:'deep-research', args:'task in B'} : null;
+  globalThis.getAgentCommandMetadata = () => metadata;
+  switchTo('B', '/deep-research task in B');
+  const pB = send();
+  await flush();
+  switchTo('A', '');
+  S.busy = true;
+  releaseMeta({available:true, command:null});
+  await flush();
+  switchTo('C', 'first in C');
+  const pC = send();
+  await flush();
+  // Without the fix B's command started in A: fail that start, as a dropped
+  // request would, so B's error path and `finally` run while A is pending.
+  const stray = pendingStarts.findIndex((p, index) => p.sid === 'A' && index !== 0);
+  if(stray >= 0) pendingStarts.splice(stray, 1)[0].reject(new Error('Network request failed'));
+  await pB;
+  await flush();
+  out.pendingA = pendingStarts.some(p => p.sid === 'A');
+  out.protectedA = _sendInProgressFor('A');
+  out.hasInflightA = !!INFLIGHT.A;
+  resolveStart('A');
+  await pA;
+  resolveStart('C');
+  await pC;
+"""
+    )
+    assert _named(result, "api.start") == [["A", "first in A"], ["C", "first in C"]], "B's command must not be posted"
+    assert _named(result, "restoreDraft") == [["B", "/deep-research task in B", []]]
+    assert result["out"]["pendingA"] is True
+    assert result["out"]["protectedA"] is True, "A is still pending, so its send must still be protected"
+    assert result["out"]["hasInflightA"] is True, "A's optimistic turn must survive B's send"
+    _assert_lock_released(result)
+
+
 def test_every_lock_reader_asks_about_its_own_chat():
     """The four readers used to compare against the one global sid, so a second
     chat's send would have taken the first chat's start-window protection away."""
