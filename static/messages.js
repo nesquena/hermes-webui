@@ -2214,9 +2214,11 @@ async function send(){
   let postStartData;
   let modelStateForPostStart;
   let explicitPickForPostStart;
+  let modelUpdateSeqForPostStart=0;
   try{
     const _modelState=_ownerOnScreenBeforeStart?_chatPayloadModelState():_ownerModelState;
     modelStateForPostStart=_modelState;
+    modelUpdateSeqForPostStart=typeof S._modelUpdateSeq==='number'?S._modelUpdateSeq:0;
     const _pendingPick=(typeof _readPendingSessionModel==='function')
       ? _readPendingSessionModel(activeSid)
       : null;
@@ -2404,6 +2406,33 @@ async function send(){
     if(startData&&startData.title) applySessionTitleUpdate(activeSid, startData.title, {provisionalText:displayText.slice(0,64), rememberProvisional:true});
 
     if(_ownerOnScreenAfterStart){
+    // #9502: the picker increments _modelUpdateSeq synchronously when the user
+    // changes this session's model and records a session-scoped selection
+    // revision. If that revision advanced while this start request was in
+    // flight and the session still matches it, the newer user-selected route is
+    // authoritative even after an accepted reload consumes the one-shot pending
+    // pick; the older effective-model response must not rewrite session,
+    // persisted, or dropdown state.
+    const _pendingPickAfterStart=(typeof _readPendingSessionModel==='function')
+      ? _readPendingSessionModel(activeSid)
+      : null;
+    const _modelUpdateSeqAfterStart=typeof S._modelUpdateSeq==='number'?S._modelUpdateSeq:0;
+    const _selectionRevisionAfterStart=(typeof _readSessionModelSelectionRevision==='function')
+      ? _readSessionModelSelectionRevision(activeSid)
+      : null;
+    const _matchesSelectionRevision=!!(_selectionRevisionAfterStart
+      && _selectionRevisionAfterStart.revision>modelUpdateSeqForPostStart
+      && S.session
+      && S.session.session_id===activeSid
+      && String(S.session.model||'')===String(_selectionRevisionAfterStart.model||'')
+      && String(S.session.model_provider||'')===String(_selectionRevisionAfterStart.model_provider||''));
+    const _matchesPendingPick=!!(_pendingPickAfterStart
+      && _modelUpdateSeqAfterStart!==modelUpdateSeqForPostStart
+      && S.session
+      && String(S.session.model||'')===String(_pendingPickAfterStart.model||'')
+      && String(S.session.model_provider||'')===String(_pendingPickAfterStart.model_provider||''));
+    const _hasNewerExplicitPick=_matchesSelectionRevision||_matchesPendingPick;
+    if(!_hasNewerExplicitPick){
     if(startData&&startData.effective_model && S.session){
       const _sentModel=_modelState&&_modelState.model;
       if(_explicitPick && _sentModel && startData.effective_model!==_sentModel && typeof showToast==='function'){
@@ -2421,6 +2450,7 @@ async function send(){
       if($('modelSelect')&&typeof _applyModelToDropdown==='function') _applyModelToDropdown(S.session.model||'', $('modelSelect'), S.session.model_provider||null);
       if(typeof syncModelChip==='function') syncModelChip();
       if(typeof syncTopbar==='function') syncTopbar();
+    }
     }
 
     if(S.session&&typeof startData.pending_started_at==='number'){
