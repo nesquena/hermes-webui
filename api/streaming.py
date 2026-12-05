@@ -14588,6 +14588,109 @@ def _refresh_cached_agent_primary_runtime_snapshot(agent) -> None:
             rt['is_anthropic_oauth'] = getattr(agent, '_is_anthropic_oauth')
 
 
+def _start_turn_start_watchdog(*, stream_id, session_id, channel, journal_writer=None):
+    """Surface a worker that never starts its agent call.
+
+    A worker can block for a long time before it publishes its first SSE
+    frame: profile setup, MCP discovery, model/credential resolution, agent
+    construction, a catalog rebuild, or another turn's session lock all run
+    before ``run_conversation()``. Without this, the browser keeps showing its
+    processing placeholder forever and nothing records why: the turn journal
+    only ever holds ``worker_started``.
+
+    The watchdog logs once and pushes a ``warning`` frame so the tab can say
+    what happened. When a ``journal_writer`` is supplied the frame is appended
+    to the run journal first and its event id rides along on the queued frame,
+    so a browser that reconnects after the alert replays the warning from the
+    journal instead of losing it with the in-memory queue. It deliberately
+    does NOT kill the worker (Python cannot interrupt a thread parked on a
+    lock) and does NOT release locks it does not own — releasing another
+    thread's lock would corrupt the very invariant the lock protects. Recovery
+    still requires a process restart; this only makes the stall visible and
+    attributable.
+
+    ``HERMES_WEBUI_TURN_START_TIMEOUT`` overrides the 120s default; ``0`` or a
+    negative value disables the watchdog.
+    """
+    try:
+        timeout = float(os.getenv("HERMES_WEBUI_TURN_START_TIMEOUT", "120"))
+    except (TypeError, ValueError):
+        timeout = 120.0
+    if timeout <= 0:
+        return None
+    done = threading.Event()
+
+    def _watch():
+        if done.wait(timeout):
+            return
+        logger.warning(
+            "turn start watchdog: stream=%s session=%s has not started the "
+            "agent call after %.0fs — the worker is blocked before "
+            "run_conversation() (profile setup, MCP discovery, model/credential "
+            "resolution, agent construction, or a process-wide lock)",
+            stream_id,
+            session_id,
+            timeout,
+        )
+        if channel is None:
+            return
+        payload = {
+            'type': 'turn_start_timeout',
+            'message': (
+                'This turn has not started after %.0f seconds: the worker is '
+                'blocked before the agent call. Restart the WebUI process to '
+                'recover.' % timeout
+            ),
+            'stream_id': stream_id,
+            'session_id': session_id,
+            'timeout_seconds': timeout,
+        }
+        # Journal the warning BEFORE queueing it. A put_nowait-only frame dies
+        # with the in-memory queue, so a browser that reconnects after the
+        # alert (refresh, dropped SSE) replays a journal that never held the
+        # warning while the worker is still blocked. The journal row's event id
+        # rides along on the queued frame and the stream's last-event cursor so
+        # replay recovers this warning exactly like any other SSE frame.
+        event_id = None
+        if journal_writer is not None:
+            try:
+                journaled = journal_writer.append_sse_event('warning', payload)
+                event_id = (
+                    journaled.get('event_id')
+                    if isinstance(journaled, dict) else None
+                )
+                if event_id:
+                    STREAM_LAST_EVENT_ID[stream_id] = event_id
+            except Exception:
+                logger.debug(
+                    "turn start watchdog could not journal its warning for %s",
+                    stream_id,
+                    exc_info=True,
+                )
+        try:
+            if event_id and hasattr(channel, "note_last_event_id"):
+                channel.note_last_event_id(event_id)
+            item = (
+                ('warning', payload, event_id)
+                if hasattr(channel, "subscribe_with_snapshot")
+                else ('warning', payload)
+            )
+            channel.put_nowait(item)
+        except Exception:
+            logger.debug(
+                "turn start watchdog could not queue its warning for %s",
+                stream_id,
+                exc_info=True,
+            )
+
+    threading.Thread(
+        target=_watch,
+        daemon=True,
+        name=f"turn-start-watchdog-{str(stream_id)[:8]}",
+    ).start()
+    return done
+
+
 def _run_agent_streaming(
     session_id,
     msg_text,
@@ -15050,6 +15153,13 @@ def _run_agent_streaming(
                 _stream_end_published = True
         except Exception:
             logger.debug("Failed to put event to queue")
+
+    _turn_start_watchdog_done = _start_turn_start_watchdog(
+        stream_id=stream_id,
+        session_id=session_id,
+        channel=q,
+        journal_writer=run_journal,
+    )
 
     _last_runtime_model_identity = None
     _runtime_model_session_id = session_id
@@ -17091,6 +17201,14 @@ def _run_agent_streaming(
             _run_conversation_projected_history = _agent_replay_settle_projection(
                 _run_conversation_kwargs.get("conversation_history") or []
             )
+            # #9221 round 3: disarm only here, immediately before the agent call.
+            # Everything above — profile setup, MCP discovery, model/credential
+            # resolution and agent construction — runs before run_conversation()
+            # and can park silently; phase="running" is published earlier still,
+            # so neither is evidence that the turn actually started. From this
+            # point the turn is observable through its SSE stream.
+            if _turn_start_watchdog_done is not None:
+                _turn_start_watchdog_done.set()
             result = agent.run_conversation(**_run_conversation_kwargs)
             _remember_pending_steer_result(result)
             # #7237 review round-N+1 residual (nesquena-hermes, 2026-09-28):
@@ -19561,7 +19679,37 @@ def _run_agent_streaming(
             _error_payload['old_session_id'] = session_id
         put('apperror', _error_payload)
     finally:
-        _settle_pending_steer()
+        # #9221 round 3: disarm BEFORE any other teardown. _settle_pending_steer()
+        # can raise (update_active_run / queued leftover), and a raise here would
+        # skip the rest of this block; disarm first so a turn that dies while
+        # unwinding can never leave the timer armed to fire a false "worker is
+        # blocked" warning. Event.set() is idempotent, and this also covers the
+        # normal path that disarmed just before run_conversation().
+        if _turn_start_watchdog_done is not None:
+            _turn_start_watchdog_done.set()
+        # #9221 round 4: the settle must not be able to skip the rest of this
+        # teardown. A raise here used to escape the `finally` and skip every
+        # later step — including _SKILL_HOME_MODULE_PATCH_LOCK.release() — so
+        # the process-wide skill-home lock stayed held by the dying worker
+        # forever. Every later worker that needed the same lock parked on it
+        # (the models-catalog rebuild thread waited >120 s and the turn-start
+        # watchdog fired on it), which is exactly how PR #9221's own
+        # "settle raises" test turned into a CI-only mass failure in
+        # test_profile_switch_models_disk_cache.py / test_self_heal_worker_
+        # cancellation.py. The settle error is recorded and re-raised AFTER
+        # the teardown completes, so the original failure is still visible to
+        # the caller while no resource can be leaked.
+        _settle_error = None
+        try:
+            _settle_pending_steer()
+        except BaseException as _exc:  # noqa: BLE001 - re-raised after teardown
+            _settle_error = _exc
+            logger.warning(
+                "settle_pending_steer failed for stream %s; continuing teardown "
+                "so no resource is leaked (raised after teardown)",
+                stream_id,
+                exc_info=True,
+            )
         # #4633/#2476: symmetric metering teardown. begin_session() (top of the
         # outer try) had no paired end_session(), so zero-token turns leaked a
         # _sessions[stream_id] entry that get_stats() pruning never reclaims (its
@@ -19585,7 +19733,20 @@ def _run_agent_streaming(
         if _checkpoint_stop is not None:
             _checkpoint_stop.set()
         if _ckpt_thread is not None:
-            _ckpt_thread.join(timeout=15)
+            # #9221 round 4: join() raises RuntimeError on a thread that was
+            # created but never started (Thread.start() itself failed). That
+            # raise would skip the rest of this teardown — including
+            # _SKILL_HOME_MODULE_PATCH_LOCK.release() — and leak the
+            # process-wide lock exactly like a raising settle did. A failed
+            # join must never abort the teardown.
+            try:
+                _ckpt_thread.join(timeout=15)
+            except RuntimeError:
+                logger.debug(
+                    "checkpoint thread was never started; skipping join for stream %s",
+                    stream_id,
+                    exc_info=True,
+                )
         if (s is not None
                 and getattr(s, 'active_stream_id', None) == stream_id
                 and getattr(s, 'pending_user_message', None)):
@@ -19702,6 +19863,12 @@ def _run_agent_streaming(
                 session_id,
                 exc_info=True,
             )
+        # #9221 round 4: every resource is released by this point, so the
+        # recorded settle failure can be re-raised without leaking anything.
+        # The original exception is preserved (not chained into a new one) so
+        # the caller's traceback still names the real failure.
+        if _settle_error is not None:
+            raise _settle_error
 
 # ============================================================
 # SECTION: HTTP Request Handler
