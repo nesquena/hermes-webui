@@ -28018,8 +28018,13 @@ async function promptNewFolder(targetDir = S.currentDir || '.'){
   }catch(e){setStatus(t('folder_create_failed')+e.message);}
 }
 
+// renderTray() mints fresh preview URLs on every call; release the ones owned
+// by the chips it is about to discard so staged files are not pinned in memory.
+function _revokeTrayPreviewUrls(tray){
+  tray.querySelectorAll('[data-blob-url]').forEach(c=>URL.revokeObjectURL(c.dataset.blobUrl));
+}
 function renderTray(){ // non-media files use paperclip chip
-  const tray=$('attachTray');tray.innerHTML='';
+  const tray=$('attachTray');_revokeTrayPreviewUrls(tray);tray.innerHTML='';
   if(!S.pendingFiles.length){tray.classList.remove('has-files');updateSendBtn();return;}
   tray.classList.add('has-files');
   updateSendBtn();
