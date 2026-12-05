@@ -13840,14 +13840,36 @@ def _build_session_db_for_stream(state_db_path):
         return None
 
 
-def _replace_session_db_in_kwargs(agent_kwargs, state_db_path):
+def _own_session_db_for_replacement(agent_kwargs, state_db_path):
+    """Give a replacement agent a SessionDB handle of its own.
+
+    Used when the agent being displaced is still live: that predecessor — or the
+    eviction that retires it — owns ``agent_kwargs['session_db']``. Adopting the
+    handle would hand the replacement a connection the predecessor's close takes
+    away mid-turn, and closing it here would kill the predecessor, so ownership
+    never transfers: a handle that cannot be built degrades to None so the
+    replacement lazily initialises its own.
+    """
+    _next_session_db = _build_session_db_for_stream(state_db_path)
+    if _next_session_db is None or _next_session_db is agent_kwargs.get("session_db"):
+        agent_kwargs["session_db"] = None
+        return None
+    agent_kwargs["session_db"] = _next_session_db
+    return _next_session_db
+
+
+def _replace_session_db_in_kwargs(agent_kwargs, state_db_path, *, disown_previous=False):
     """Build a fresh SessionDB and replace ``agent_kwargs['session_db']`` safely.
 
     Does not close an existing open handle that may still be shared with live
     subagents; only replaces when the prior handle is missing or already closed.
+
+    ``disown_previous`` keeps the prior handle with its owner (see above).
     """
     if not isinstance(agent_kwargs, dict):
         return None
+    if disown_previous:
+        return _own_session_db_for_replacement(agent_kwargs, state_db_path)
 
     _old_session_db = agent_kwargs.get("session_db")
     _next_session_db = _build_session_db_for_stream(state_db_path)
@@ -17691,7 +17713,13 @@ def _run_agent_streaming(
                             _agent_kwargs['base_url'] = resolved_base_url
                             _agent_kwargs['model'] = resolved_model
                             _agent_kwargs['provider'] = resolved_provider
-                            _replace_session_db_in_kwargs(_agent_kwargs, _state_db_path)
+                            _replace_session_db_in_kwargs(
+                                _agent_kwargs, _state_db_path,
+                                # The silent retry closes the agent it replaces
+                                # right below; the replacement must not be handed
+                                # (or later lose) that agent's handle.
+                                disown_previous=_is_silent_no_response,
+                            )
                             if 'api_mode' in _agent_params:
                                 _agent_kwargs['api_mode'] = _runtime_bundle['api_mode']
                             if 'acp_command' in _agent_params:
