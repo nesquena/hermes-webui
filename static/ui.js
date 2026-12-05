@@ -22458,8 +22458,16 @@ function _parseAsyncDelegationBody(s){
   const head=s.match(_ASYNC_DELEGATION_HEADER_RE);
   if(!head) return null;
   const isFailure=head[2]!=null;
+  const isBatch=!isFailure&&/\bBATCH\b/.test(head[0]);
   const delegId=String(isFailure?head[2]:head[1]||'').trim();
   if(!delegId) return null;
+  // The formatter writes the structural status evidence (task wall, batch-level
+  // "--- ERROR ---", single-completion "Status:"/"Error:" lines) BEFORE the
+  // "--- RESULT ---" line; everything after it is the model's answer and must
+  // never be read for status, or ordinary quoted output could forge a chip.
+  // No separator means no answer section, so the whole body is formatter-owned.
+  const resultIdx=s.indexOf('--- RESULT ---');
+  const own=resultIdx>=0?s.slice(0,resultIdx):s;
   // Formatter-owned per-task markers: "--- ✓ TASK 1/3: <goal>  (status=completed, ...) ---".
   // Match the MARKER alone, never the "(status=…" tail: the formatter writes the
   // goal unmodified (tools/process_registry_notifications.py:240) and a delegate_task
@@ -22468,7 +22476,7 @@ function _parseAsyncDelegationBody(s){
   const taskRe=/^---\s*(✓|✗|⚠)\s*TASK\s+(\d+)\/(\d+)(?=\s|:|$)/gm;
   const tasks=[];
   let tm;
-  while((tm=taskRe.exec(s))!==null){
+  while((tm=taskRe.exec(own))!==null){
     tasks.push({icon:tm[1],index:Number(tm[2]),total:Number(tm[3])});
   }
   // Fail closed: the wall is trusted only when it is COMPLETE — exactly one marker
@@ -22483,23 +22491,29 @@ function _parseAsyncDelegationBody(s){
     seen.add(x.index);
   }
   if(complete&&seen.size!==total) complete=false;
+  // Each signal belongs to one envelope kind: the task wall and the batch-level
+  // "--- ERROR ---" mean nothing for a single completion or a TASK FAILED notice,
+  // so a quoted lookalike in either can never move that chip.
   let status;
-  if(isFailure) status='fail';
-  else if(complete){
-    if(tasks.every(x=>x.icon==='✓')) status='ok';
-    else if(tasks.every(x=>x.icon==='✗')) status='fail';
-    else status='partial';
+  if(isFailure){
+    // The early per-task failure notice is fail by construction.
+    status='fail';
+  }else if(isBatch){
+    if(complete){
+      if(tasks.every(x=>x.icon==='✓')) status='ok';
+      else if(tasks.every(x=>x.icon==='✗')) status='fail';
+      else status='partial';
+    }else{
+      // A batch that died before any task ran writes a batch-level
+      // "--- ERROR ---" (process_registry_notifications.py:230) and no wall.
+      status=/^--- ERROR ---\s*$/m.test(own)?'fail':'neutral';
+    }
   }else{
-    // No usable wall: two formatter-authored lines may still prove a failure.
-    // The single completion writes "Status: <status>   API calls: …" before
-    // "--- RESULT ---" (process_registry_notifications.py:300) and a batch that
-    // died before any task ran writes a batch-level "--- ERROR ---" (line 230).
-    // Only those lines count — goal/summary prose never does.
-    const resultIdx=s.indexOf('--- RESULT ---');
-    const preamble=resultIdx>=0?s.slice(0,resultIdx):s;
-    const stm=preamble.match(/^Status:\s*([A-Za-z_]+)/m);
-    const batchError=/(?:^|\n)--- ERROR ---(?:\r?\n|$)/.test(s);
-    status=(batchError||(stm&&!['completed','success'].includes(stm[1])))?'fail':'neutral';
+    // A single completion has no wall; its own "Status:"/"Error:" lines
+    // (process_registry_notifications.py:300) are the only evidence it carries.
+    const stm=own.match(/^Status:\s*([A-Za-z_]+)/m);
+    const err=!!own.match(/^Error:\s*\S/m);
+    status=(err||(stm&&!['completed','success'].includes(stm[1])))?'fail':'neutral';
   }
   return {
     type:'async_delegation',

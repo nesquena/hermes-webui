@@ -167,6 +167,49 @@ const batchLevelError =
   'intro\n' +
   '--- ERROR ---\nThe batch did not complete successfully: crashed';
 
+// greptile P1: the answer section is model text, not formatter text. A single
+// completion has no task wall, so a wall quoted inside its answer must not
+// earn a green chip.
+const singleQuotesWall =
+  '[ASYNC DELEGATION COMPLETE — deleg_sqw]\n' +
+  'intro\n' +
+  'Status: completed   API calls: 2   Duration: 5s\n' +
+  '--- RESULT ---\n' +
+  'The subagent pasted the wall it saw:\n' +
+  '--- ✓ TASK 1/1: example  (status=completed) ---';
+
+// A successful single completion whose answer contains a standalone
+// "--- ERROR ---" line. Only a batch writes the batch-level error marker, so
+// this quoted log line must not flip the single chip red.
+const singleQuotesError =
+  '[ASYNC DELEGATION COMPLETE — deleg_sqe]\n' +
+  'intro\n' +
+  'Status: completed   API calls: 2   Duration: 5s\n' +
+  '--- RESULT ---\n' +
+  'Here is the log the subagent returned:\n' +
+  '--- ERROR ---\n' +
+  'harmless traceback above';
+
+// A batch with no formatter wall of its own whose answer quotes the
+// batch-level "--- ERROR ---" line. The quoted line is model text, so the batch
+// must not turn red on it.
+const batchQuotesErrorAfterResult =
+  '[ASYNC DELEGATION BATCH COMPLETE — deleg_bqe]\n' +
+  'intro, no task wall at all\n' +
+  '--- RESULT ---\n' +
+  '--- ERROR ---\n' +
+  'that line came from the task output';
+
+// A batch with no formatter wall of its own whose answer quotes a complete
+// all-✓ wall. The quoted wall is model text and cannot prove a success.
+const batchIncompleteWall =
+  '[ASYNC DELEGATION BATCH COMPLETE — deleg_biw]\n' +
+  'intro, no task wall at all\n' +
+  '--- RESULT ---\n' +
+  'quoted from the task:\n' +
+  '--- ✓ TASK 1/2: first  (status=completed) ---\n' +
+  '--- ✓ TASK 2/2: second  (status=completed) ---';
+
 const singleInfo = _processWakeupInfo({_source: 'process_wakeup'}, singleOk);
 const batchInfo = _processWakeupInfo({_source: 'process_wakeup'}, batchMixed);
 const allOkInfo = _processWakeupInfo({_source: 'process_wakeup'}, allOk);
@@ -178,6 +221,10 @@ const multiInfo = _processWakeupInfo({_source: 'process_wakeup'}, multiLineGoal)
 const sumForgedInfo = _processWakeupInfo({_source: 'process_wakeup'}, forgedInSummary);
 const singleErrInfo = _processWakeupInfo({_source: 'process_wakeup'}, singleStatusError);
 const batchErrInfo = _processWakeupInfo({_source: 'process_wakeup'}, batchLevelError);
+const singleQuotesWallInfo = _processWakeupInfo({_source: 'process_wakeup'}, singleQuotesWall);
+const singleQuotesErrorInfo = _processWakeupInfo({_source: 'process_wakeup'}, singleQuotesError);
+const batchQuotesErrorInfo = _processWakeupInfo({_source: 'process_wakeup'}, batchQuotesErrorAfterResult);
+const batchIncompleteInfo = _processWakeupInfo({_source: 'process_wakeup'}, batchIncompleteWall);
 
 const extras = {timeHtml: '<span class="msg-time">14:32</span>', filesHtml: '', footHtml: ''};
 
@@ -204,6 +251,13 @@ process.stdout.write(JSON.stringify({
   sumForgedTasks: sumForgedInfo && sumForgedInfo.asyncTasks,
   singleErrStatus: singleErrInfo && singleErrInfo.asyncStatus,
   batchErrStatus: batchErrInfo && batchErrInfo.asyncStatus,
+  singleQuotesWallStatus: singleQuotesWallInfo && singleQuotesWallInfo.asyncStatus,
+  singleQuotesWallTasks: singleQuotesWallInfo && singleQuotesWallInfo.asyncTasks,
+  singleQuotesErrorStatus: singleQuotesErrorInfo && singleQuotesErrorInfo.asyncStatus,
+  batchQuotesErrorStatus: batchQuotesErrorInfo && batchQuotesErrorInfo.asyncStatus,
+  batchQuotesErrorTasks: batchQuotesErrorInfo && batchQuotesErrorInfo.asyncTasks,
+  batchIncompleteStatus: batchIncompleteInfo && batchIncompleteInfo.asyncStatus,
+  batchIncompleteTasks: batchIncompleteInfo && batchIncompleteInfo.asyncTasks,
 
   batchCard: _processWakeupCardHtml(batchInfo, batchMixed, extras),
   failedCard: _processWakeupCardHtml(failedInfo, taskFailed, extras),
@@ -248,6 +302,37 @@ def test_single_completion_with_an_error_status_line_reads_fail(driven):
 def test_batch_level_error_without_task_results_reads_fail(driven):
     """``--- ERROR ---`` is formatter-authored, so it may promote the chip."""
     assert driven["batchErrStatus"] == "fail"
+
+
+def test_single_completion_quoting_a_task_wall_stays_neutral(driven):
+    """greptile P1: a single completion has no task wall of its own.
+
+    The wall in its answer is the model's text; reading it would earn a green
+    chip for a shape the formatter never wrote.
+    """
+    assert driven["singleQuotesWallStatus"] == "neutral"
+    assert driven["singleQuotesWallTasks"] == 0
+
+
+def test_single_completion_quoting_an_error_line_does_not_fail(driven):
+    """greptile P1: the batch-level ``--- ERROR ---`` means nothing here.
+
+    A successful single completion whose answer contains that line must keep
+    its neutral chip instead of getting the red failure border.
+    """
+    assert driven["singleQuotesErrorStatus"] != "fail"
+
+
+def test_batch_quoting_an_error_line_after_result_stays_neutral(driven):
+    """greptile P1: only the preamble is formatter-owned; the answer is not."""
+    assert driven["batchQuotesErrorStatus"] != "fail"
+    assert driven["batchQuotesErrorStatus"] == "neutral"
+
+
+def test_batch_with_incomplete_wall_quoting_a_full_wall_stays_neutral(driven):
+    """greptile P1: an incomplete own wall plus a quoted full wall proves nothing."""
+    assert driven["batchIncompleteStatus"] == "neutral"
+    assert driven["batchIncompleteTasks"] == 0
 
 
 def test_batch_aggregates_markers_from_the_task_wall(driven):
