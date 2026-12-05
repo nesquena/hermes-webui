@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 import time
 from contextlib import redirect_stderr, redirect_stdout
@@ -432,28 +433,73 @@ def _gitignore_snapshot(root: Path) -> _GitignoreSnapshot:
         return _GitignoreSnapshot(GITIGNORE_UNKNOWN)
 
 
-#: What the installed helper appends, byte for byte, when the file did not end
-#: with a newline: the entry alone. With a missing trailing newline it writes
-#: one first, so the appended run is ``\n`` + this entry.
+#: What the installed helper appends, byte for byte: the entry and the newline
+#: it always writes. When the prior file did not end with a newline it writes
+#: one first, so that separator is the only other byte attributable to it.
 _WORKTREES_ENTRY_LINE = f"{WORKTREES_DIRNAME}/\n".encode()
 
 
-def _is_the_agents_entry(after: bytes, before: bytes | None) -> bool:
-    """True only when *after* is *before* plus the exact bytes the Agent appends.
+@dataclass(frozen=True)
+class _EntryRemoval:
+    """The text to write back after removing the Agent's entry — or a refusal.
 
-    The installed helper writes ``.worktrees/\\n`` (prefixed by ``\\n`` when the
-    file did not end with one), so the only change attributable to it is that
-    run of bytes. The suffix is compared verbatim, never normalised: a user who
-    edits the appended rule to a bare ``.worktrees`` has made an edit of their
-    own, and a ``strip()`` here would read it as the Agent's authority to delete
-    or rewrite it. Anything else — another writer's line, a wholesale rewrite, a
-    mangled join — is not ours to undo.
+    ``content is None`` means the file must be left exactly as it is; ``reason``
+    says why, and ``warn`` distinguishes an unexpected state (worth a warning)
+    from a benign no-op (the entry was never added here).
     """
-    prior = before or b""
-    if not after.startswith(prior):
-        return False
-    separator = b"" if not prior or prior.endswith(b"\n") else b"\n"
-    return after[len(prior) :] == separator + _WORKTREES_ENTRY_LINE
+
+    content: bytes | None
+    reason: str
+    warn: bool = False
+
+
+def _plan_entry_removal(after: bytes, before: _GitignoreSnapshot) -> _EntryRemoval:
+    """Remove the Agent's appended entry from *after*, at text level.
+
+    The helper's edit is one complete line, so ownership is established from
+    the line alone: it must appear exactly once, exactly as the helper writes it
+    (``.worktrees/`` with its newline — a bare ``.worktrees`` is a user's edit),
+    and must not be in the prior snapshot (in which case the helper found it and
+    wrote nothing). Everything else on disk — a line another writer added before
+    or after the entry — is kept byte for byte: only the entry's own line, plus
+    the separator newline the helper inserted when the prior file ended without
+    one, is removed.
+    """
+    if before.state == GITIGNORE_UNKNOWN:
+        return _EntryRemoval(None, "its prior content could not be read", warn=True)
+    lines = after.splitlines(keepends=True)
+    positions = [i for i, line in enumerate(lines) if line == _WORKTREES_ENTRY_LINE]
+    if not positions:
+        return _EntryRemoval(None, f"it holds no {WORKTREES_DIRNAME}/ entry")
+    if len(positions) > 1:
+        return _EntryRemoval(
+            None,
+            f"its {WORKTREES_DIRNAME}/ entry appears {len(positions)} times",
+            warn=True,
+        )
+    prior = before.content or b""
+    if (
+        before.state == GITIGNORE_PRESENT
+        and _WORKTREES_ENTRY_LINE in prior.splitlines(keepends=True)
+    ):
+        # The helper found the entry already listed and wrote nothing.
+        return _EntryRemoval(None, f"{WORKTREES_DIRNAME}/ was already ignored")
+    index = positions[0]
+    remaining = b"".join(lines[:index] + lines[index + 1 :])
+    if before.state == GITIGNORE_ABSENT and remaining:
+        return _EntryRemoval(
+            None,
+            "the file was absent before the Agent ran and now holds another writer's content",
+            warn=True,
+        )
+    if (
+        before.state == GITIGNORE_PRESENT
+        and not prior.endswith(b"\n")
+        and remaining == prior + b"\n"
+    ):
+        # The helper's own separator newline, not a byte of the prior file.
+        remaining = prior
+    return _EntryRemoval(remaining, "removed")
 
 
 def _read_all(fd: int) -> bytes:
@@ -467,24 +513,13 @@ def _read_all(fd: int) -> bytes:
         chunks.append(chunk)
 
 
-def _still_the_file_we_attributed(path: Path, fd: int, attributed: bytes) -> bool:
-    """Re-establish ownership from the held descriptor, immediately before destroying.
+def _path_still_names_fd(path: Path, fd: int) -> bool:
+    """True only when *path* still names the file *fd* was opened on.
 
-    The attribution verdict describes the bytes as they were read; by the time
-    the destructive call runs, an editor may have saved in place (same inode,
-    different bytes) or a rename-save may have repointed the path (different
-    inode). Ownership is a claim about the file *now*, so it is decided here —
-    fresh bytes from the descriptor we hold plus the inode the path names at
-    this instant — and an earlier read never authorises the write. When either
-    fact has moved, the entry is left alone and logged: a stray ignore line is
-    recoverable, a destroyed edit is not.
+    A rename-save carries identical bytes, so bytes alone cannot tell the two
+    files apart: rewriting through the descriptor would truncate a file the path
+    no longer names, and unlinking by path would delete the user's new file.
     """
-    if _read_all(fd) != attributed:
-        logger.warning(
-            "leaving %s alone: its content changed after the Agent's entry was attributed",
-            path,
-        )
-        return False
     held = os.fstat(fd)
     try:
         at_path = os.stat(path)
@@ -493,73 +528,79 @@ def _still_the_file_we_attributed(path: Path, fd: int, attributed: bytes) -> boo
         return False
     if (at_path.st_dev, at_path.st_ino) != (held.st_dev, held.st_ino):
         logger.warning(
-            "leaving %s alone: it was replaced while its change was being attributed",
+            "leaving %s alone: it was replaced while the Agent's entry was being removed",
             path,
         )
         return False
     return True
 
 
+def _log_removal_refusal(path: Path, plan: _EntryRemoval) -> None:
+    if plan.warn:
+        logger.warning("leaving %s alone: %s", path, plan.reason)
+    else:
+        logger.debug("leaving %s alone: %s", path, plan.reason)
+
+
 def _restore_gitignore(root: Path, before: _GitignoreSnapshot) -> None:
-    """Undo the Agent's own ``.worktrees/`` edit where the helper ran.
+    """Remove the Agent's own ``.worktrees/`` line where the helper ran.
 
     The Agent appends the entry to the root it was given. When the WebUI hands
     it a session's checkout instead of the repository root, that edit would land
-    in another session's tree, so the prior state is put back — but only when
-    the file's change is exactly that entry. An unreadable snapshot, a
-    concurrent edit or a file another writer created is left alone: this
-    function can undo only what it can attribute, and deleting or rewriting
-    someone else's ``.gitignore`` is worse than a stray ignore line.
+    in another session's tree, so the entry is removed again — but only that
+    entry: the file is rewritten from its *current* bytes with the line the
+    helper appended taken out, never from the snapshot. A line another writer
+    added between the snapshot and this call therefore survives untouched.
 
-    The file is opened once and every step — the attribution read, the ownership
-    re-check, the truncate-and-write — happens on that descriptor. Ownership is
-    re-established immediately before anything is destroyed (:func:`_still_the_file_we_attributed`
-    re-reads the bytes and re-checks the inode the path names), so a save that
-    lands anywhere after the attribution read is seen before the write, and the
-    entry is then left in place and logged rather than the edit being lost.
-    There is no path-based ownership heuristic to get wrong: if the bytes are not
-    still ours, nothing is written and nothing is unlinked.
+    Ownership is re-established from the bytes as they are immediately before
+    the write, and the path must still name the file the descriptor was opened
+    on. When the entry cannot be attributed — it is missing or duplicated, the
+    file is not a regular file, another writer created the whole file, or the
+    path was repointed — nothing is rewritten or unlinked: the entry is left in
+    place and the refusal is logged at warning level.
     """
-    if before.state == GITIGNORE_UNKNOWN:
-        logger.debug("leaving %s alone: its prior content could not be read", root / ".gitignore")
-        return
     path = root / ".gitignore"
+    if before.state == GITIGNORE_UNKNOWN:
+        logger.warning("leaving %s alone: its prior content could not be read", path)
+        return
     try:
         fd = os.open(path, os.O_RDWR)
     except FileNotFoundError:
         # Gone (or a dangling symlink): there is nothing to put back.
         return
     except OSError:
-        logger.debug("leaving %s alone: it could not be opened", path, exc_info=True)
+        logger.warning("leaving %s alone: it could not be opened", path, exc_info=True)
         return
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            logger.warning("leaving %s alone: it is not a regular file", path)
+            return
         after = _read_all(fd)
-        if not _is_the_agents_entry(after, before.content):
-            logger.debug(
-                "leaving %s alone: its change is not the Agent's %s entry",
-                path,
-                WORKTREES_DIRNAME,
-            )
+        plan = _plan_entry_removal(after, before)
+        if plan.content is None:
+            _log_removal_refusal(path, plan)
             return
-        if after == (before.content or b""):
-            # The helper found the entry already there and wrote nothing.
+        # Re-read after planning: a save that landed in that window is folded
+        # into a fresh plan instead of being overwritten by the older one.
+        latest = _read_all(fd)
+        if latest != after:
+            after = latest
+            plan = _plan_entry_removal(after, before)
+            if plan.content is None:
+                _log_removal_refusal(path, plan)
+                return
+        if not _path_still_names_fd(path, fd):
             return
-        if not _still_the_file_we_attributed(path, fd, after):
-            # The check above is the destructive step's own precondition, taken
-            # as late as the syscalls allow: an editor that saved in place, or a
-            # rename-save that repointed the path, is seen here and the entry is
-            # left rather than the edit being destroyed.
-            return
-        if before.state == GITIGNORE_ABSENT:
+        if before.state == GITIGNORE_ABSENT and plan.content == b"":
             os.unlink(path)
         else:
             # ftruncate does not move the offset, and the reads above left it at
             # EOF: without the seek the write would land after a run of NULs.
             os.lseek(fd, 0, os.SEEK_SET)
             os.ftruncate(fd, 0)
-            os.write(fd, before.content or b"")
+            os.write(fd, plan.content)
     except OSError:
-        logger.debug("could not restore %s", path, exc_info=True)
+        logger.warning("leaving %s alone: it could not be rewritten", path, exc_info=True)
     finally:
         os.close(fd)
 

@@ -39,7 +39,8 @@ CREATION_PATH_FUNCTIONS = (
     "_setup_agent_worktree",
     "create_worktree_for_workspace",
     "_gitignore_snapshot",
-    "_is_the_agents_entry",
+    "_plan_entry_removal",
+    "_path_still_names_fd",
     "_restore_gitignore",
     "_ensure_worktrees_ignored",
 )

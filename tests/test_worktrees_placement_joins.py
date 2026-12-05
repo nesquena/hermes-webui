@@ -273,7 +273,7 @@ def test_the_gitignore_file_the_agent_created_is_removed(tmp_path):
     assert not (session / ".gitignore").exists()
 
 
-def test_a_gitignore_another_writer_created_is_not_deleted(tmp_path):
+def test_a_gitignore_another_writer_created_is_not_deleted(tmp_path, caplog):
     """A ``.gitignore`` that was absent before the call and carries a line we
     did not write is not ours to delete — the old restore removed the whole
     file because the snapshot could not tell "absent" from "not ours"."""
@@ -284,17 +284,25 @@ def test_a_gitignore_another_writer_created_is_not_deleted(tmp_path):
         # entry and (because the Agent's entry is now present) never adds one.
         wt.write(root / ".gitignore", "dist/\n.worktrees/\n")
 
+    caplog.set_level("WARNING", logger="api.worktrees")
     info = create_worktree_for_workspace(
         session, setup=_producer_then("hermes-shared", shared_file)
     )
 
     assert Path(info["path"]).parent == primary.resolve() / ".worktrees"
     assert (session / ".gitignore").read_text(encoding="utf-8") == "dist/\n.worktrees/\n"
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "WARNING" and record.name == "api.worktrees"
+    ]
+    assert any("was absent before the Agent ran" in message for message in warnings), warnings
 
 
 def test_a_concurrent_gitignore_edit_is_not_clobbered(tmp_path):
-    """Rewriting the snapshot over the file silently discarded an entry another
-    writer added in the same window; only our own appended line is undone."""
+    """A line another writer added in the same window survives the removal,
+    and the Agent's own entry is the only line taken out: the file is rewritten
+    from its current bytes, never from the snapshot."""
     primary, session = _session_checkout(tmp_path, "node_modules/\n")
 
     def user_edit(root: Path, info: dict) -> None:
@@ -309,8 +317,31 @@ def test_a_concurrent_gitignore_edit_is_not_clobbered(tmp_path):
 
     assert Path(info["path"]).parent == primary.resolve() / ".worktrees"
     assert (session / ".gitignore").read_text(encoding="utf-8") == (
-        "node_modules/\n.worktrees/\ndist/\n"
+        "node_modules/\ndist/\n"
     )
+
+
+def test_the_concurrent_edit_case_has_teeth_against_the_wholesale_restore(tmp_path):
+    """The old restore wrote the snapshot back verbatim, which is exactly the
+    concurrent line's loss. Asserting the line is gone *and* the concurrent one
+    is present fails on that behaviour in either direction: the snapshot restore
+    loses ``dist/``, the conservative leave keeps ``.worktrees/``."""
+    primary, session = _session_checkout(tmp_path, "node_modules/\n")
+    snapshot = "node_modules/\n"
+
+    def user_edit(root: Path, info: dict) -> None:
+        wt.write(root / ".gitignore", snapshot + ".worktrees/\ndist/\n")
+
+    info = create_worktree_for_workspace(
+        session, setup=_producer_then("hermes-teeth", user_edit)
+    )
+
+    content = (session / ".gitignore").read_text(encoding="utf-8")
+    assert Path(info["path"]).parent == primary.resolve() / ".worktrees"
+    assert content == "node_modules/\ndist/\n"
+    assert content != snapshot, "the snapshot was written back wholesale"
+    assert ".worktrees/\n" not in content
+    assert "dist/\n" in content
 
 
 @pytest.mark.parametrize("gitignore", [None, "node_modules/\n"])
@@ -332,6 +363,50 @@ def test_a_bare_worktrees_rule_is_not_ours_to_delete(tmp_path, gitignore):
 
     assert Path(info["path"]).parent == primary.resolve() / ".worktrees"
     assert (session / ".gitignore").read_text(encoding="utf-8") == edited
+
+
+def test_an_entry_absent_at_restore_time_leaves_the_file_untouched(tmp_path):
+    """The entry was removed again by another writer before the restore ran:
+    there is nothing attributable left to take out, so the file is not rewritten
+    at all and the writer's version — which has no Agent entry — survives."""
+    primary, session = _session_checkout(tmp_path, "node_modules/\n")
+
+    def user_edit(root: Path, info: dict) -> None:
+        wt.write(root / ".gitignore", "node_modules/\ndist/\n")
+
+    info = create_worktree_for_workspace(
+        session, setup=_producer_then("hermes-entry-gone", user_edit)
+    )
+
+    assert Path(info["path"]).parent == primary.resolve() / ".worktrees"
+    assert (session / ".gitignore").read_text(encoding="utf-8") == (
+        "node_modules/\ndist/\n"
+    )
+
+
+def test_a_duplicated_entry_is_left_in_place_and_warned_about(tmp_path, caplog):
+    """Two ``.worktrees/`` lines: one may be ours and one the writer's, and the
+    text cannot say which. Removing "the" entry would risk deleting the user's
+    line, so the file is left byte-identical and the refusal is logged."""
+    primary, session = _session_checkout(tmp_path, "node_modules/\n")
+    duplicated = "node_modules/\n.worktrees/\n.worktrees/\n"
+
+    def user_edit(root: Path, info: dict) -> None:
+        wt.write(root / ".gitignore", duplicated)
+
+    caplog.set_level("WARNING", logger="api.worktrees")
+    info = create_worktree_for_workspace(
+        session, setup=_producer_then("hermes-duplicate", user_edit)
+    )
+
+    assert Path(info["path"]).parent == primary.resolve() / ".worktrees"
+    assert (session / ".gitignore").read_text(encoding="utf-8") == duplicated
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "WARNING" and record.name == "api.worktrees"
+    ]
+    assert any("appears 2 times" in message for message in warnings), warnings
 
 
 def test_a_gitignore_that_already_ignored_the_trees_is_untouched(tmp_path):
@@ -364,127 +439,131 @@ def test_the_agents_entry_after_a_file_without_a_trailing_newline_is_undone(tmp_
     assert (session / ".gitignore").read_text(encoding="utf-8") == "node_modules/"
 
 
-def test_a_save_after_the_attribution_read_is_not_overwritten(tmp_path, monkeypatch):
-    """An editor that saves between the attribution read and the destructive
-    write must win. The replacement here still ends with the native entry, so
-    the suffix verdict taken before it was written authorises the restore: only
-    the second read of the same descriptor, immediately before writing, notices
-    the file is no longer the one the change was attributed to.
+def test_a_save_after_the_plan_is_not_overwritten(tmp_path, monkeypatch):
+    """An editor that saves between the removal plan and the write must win.
+
+    The saved version still ends with the Agent's entry, so the plan taken
+    before the save would have removed it and written the older prefix back —
+    losing ``dist/``. The re-read before the write replans from the saved bytes,
+    so the entry is removed from *that* version and the concurrent line stays.
     """
     primary, session = _session_checkout(tmp_path, "node_modules/\n")
     saved = "node_modules/\ndist/\n.worktrees/\n"
 
-    def save_after_the_verdict(root: Path, info: dict) -> None:
-        real = api_worktrees._is_the_agents_entry
+    def save_after_the_plan(root: Path, info: dict) -> None:
+        real = api_worktrees._plan_entry_removal
 
-        def attributing_then_saved(after: bytes, before: bytes | None) -> bool:
-            ours = real(after, before)
-            if ours:
+        def planning_then_saved(after: bytes, before) -> api_worktrees._EntryRemoval:
+            plan = real(after, before)
+            if plan.content is not None:
                 wt.write(root / ".gitignore", saved)
-            return ours
+            return plan
 
-        monkeypatch.setattr(api_worktrees, "_is_the_agents_entry", attributing_then_saved)
+        monkeypatch.setattr(api_worktrees, "_plan_entry_removal", planning_then_saved)
 
     info = create_worktree_for_workspace(
-        session, setup=_producer_then("hermes-raced", save_after_the_verdict)
+        session, setup=_producer_then("hermes-raced", save_after_the_plan)
     )
 
     assert Path(info["path"]).parent == primary.resolve() / ".worktrees"
-    assert (session / ".gitignore").read_text(encoding="utf-8") == saved
+    assert (session / ".gitignore").read_text(encoding="utf-8") == (
+        "node_modules/\ndist/\n"
+    )
 
 
 def test_the_agent_created_file_survives_a_rename_save(tmp_path, monkeypatch):
     """An editor that saves by renaming a new file over the path leaves the
-    bytes identical, so the second read cannot tell and only the inode says the
-    file is not the one the change was attributed to. Unlinking by path would
-    delete the user's file anyway.
+    bytes identical, so the bytes cannot tell and only the inode says the file
+    is not the one the descriptor was opened on. Unlinking by path would delete
+    the user's file anyway, so the entry is left and the refusal logged.
     """
     primary, session = _session_checkout(tmp_path, None)
 
-    def rename_after_the_verdict(root: Path, info: dict) -> None:
-        real = api_worktrees._is_the_agents_entry
+    def rename_after_the_plan(root: Path, info: dict) -> None:
+        real = api_worktrees._plan_entry_removal
 
-        def attributing_then_renamed(after: bytes, before: bytes | None) -> bool:
-            ours = real(after, before)
-            if ours:
+        def planning_then_renamed(after: bytes, before) -> api_worktrees._EntryRemoval:
+            plan = real(after, before)
+            if plan.content is not None:
                 ignore = root / ".gitignore"
                 replacement = root / ".gitignore.saved"
                 replacement.write_bytes(ignore.read_bytes())
                 os.replace(replacement, ignore)
-            return ours
+            return plan
 
-        monkeypatch.setattr(api_worktrees, "_is_the_agents_entry", attributing_then_renamed)
+        monkeypatch.setattr(api_worktrees, "_plan_entry_removal", planning_then_renamed)
 
     info = create_worktree_for_workspace(
-        session, setup=_producer_then("hermes-rename-save", rename_after_the_verdict)
+        session, setup=_producer_then("hermes-rename-save", rename_after_the_plan)
     )
 
     assert Path(info["path"]).parent == primary.resolve() / ".worktrees"
     assert (session / ".gitignore").read_text(encoding="utf-8") == ".worktrees/\n"
 
 
-def test_a_save_in_place_after_attribution_leaves_the_entry_and_logs(tmp_path, monkeypatch, caplog):
+def test_a_save_in_place_after_planning_keeps_the_entry_removed_and_the_line(tmp_path, monkeypatch, caplog):
     """An editor appending its own rule in place keeps the inode and changes the
-    bytes. The attribution verdict was taken on the older content, so the entry
-    must be left where it is — byte-identical to the writer's version — and the
-    refusal must be logged, not swallowed into a debug line nobody reads.
+    bytes. The save lands after the first plan, so the re-read replans from the
+    appended version: the Agent's entry still goes, the writer's line stays, and
+    no refusal is logged because ownership was never in doubt.
     """
     primary, session = _session_checkout(tmp_path, "node_modules/\n")
-    saved = "node_modules/\n.worktrees/\ndist/\n"
 
-    def save_after_the_verdict(root: Path, info: dict) -> None:
-        real = api_worktrees._is_the_agents_entry
+    def save_after_the_plan(root: Path, info: dict) -> None:
+        real = api_worktrees._plan_entry_removal
 
-        def attributing_then_appended(after: bytes, before: bytes | None) -> bool:
-            ours = real(after, before)
-            if ours:
+        def planning_then_appended(after: bytes, before) -> api_worktrees._EntryRemoval:
+            plan = real(after, before)
+            if plan.content is not None:
                 # Same inode: an append, exactly what an editor or a user in a
                 # shell does. No rename, no new file.
                 with open(root / ".gitignore", "a", encoding="utf-8") as handle:
                     handle.write("dist/\n")
-            return ours
+            return plan
 
-        monkeypatch.setattr(api_worktrees, "_is_the_agents_entry", attributing_then_appended)
+        monkeypatch.setattr(api_worktrees, "_plan_entry_removal", planning_then_appended)
 
     caplog.set_level("WARNING", logger="api.worktrees")
     info = create_worktree_for_workspace(
-        session, setup=_producer_then("hermes-inplace", save_after_the_verdict)
+        session, setup=_producer_then("hermes-inplace", save_after_the_plan)
     )
 
     assert Path(info["path"]).parent == primary.resolve() / ".worktrees"
-    assert (session / ".gitignore").read_text(encoding="utf-8") == saved
+    assert (session / ".gitignore").read_text(encoding="utf-8") == (
+        "node_modules/\ndist/\n"
+    )
     warnings = [
         record.getMessage()
         for record in caplog.records
         if record.levelname == "WARNING" and record.name == "api.worktrees"
     ]
-    assert any("content changed" in message for message in warnings), warnings
+    assert warnings == [], warnings
 
 
-def test_a_path_repointed_after_attribution_is_not_touched(tmp_path, monkeypatch, caplog):
+def test_a_path_repointed_after_planning_is_not_touched(tmp_path, monkeypatch, caplog):
     """A rename-save carries identical bytes, so only the inode tells the two
     files apart. Rewriting through the descriptor would then truncate a file the
     path no longer names; the entry must be left and the refusal logged.
     """
     primary, session = _session_checkout(tmp_path, "node_modules/\n")
 
-    def replace_after_the_verdict(root: Path, info: dict) -> None:
-        real = api_worktrees._is_the_agents_entry
+    def replace_after_the_plan(root: Path, info: dict) -> None:
+        real = api_worktrees._plan_entry_removal
 
-        def attributing_then_replaced(after: bytes, before: bytes | None) -> bool:
-            ours = real(after, before)
-            if ours:
+        def planning_then_replaced(after: bytes, before) -> api_worktrees._EntryRemoval:
+            plan = real(after, before)
+            if plan.content is not None:
                 ignore = root / ".gitignore"
                 replacement = root / ".gitignore.saved"
                 replacement.write_bytes(ignore.read_bytes())
                 os.replace(replacement, ignore)
-            return ours
+            return plan
 
-        monkeypatch.setattr(api_worktrees, "_is_the_agents_entry", attributing_then_replaced)
+        monkeypatch.setattr(api_worktrees, "_plan_entry_removal", planning_then_replaced)
 
     caplog.set_level("WARNING", logger="api.worktrees")
     info = create_worktree_for_workspace(
-        session, setup=_producer_then("hermes-repointed", replace_after_the_verdict)
+        session, setup=_producer_then("hermes-repointed", replace_after_the_plan)
     )
 
     ignore = session / ".gitignore"
@@ -496,6 +575,38 @@ def test_a_path_repointed_after_attribution_is_not_touched(tmp_path, monkeypatch
         if record.levelname == "WARNING" and record.name == "api.worktrees"
     ]
     assert any("replaced" in message for message in warnings), warnings
+
+
+@pytest.mark.skipif(
+    not _MODE_BITS_DENY_READS,
+    reason="needs a non-root POSIX user: root can write through a read-only mode",
+)
+def test_a_read_only_gitignore_is_left_in_place_and_warned_about(tmp_path, caplog):
+    """A mode that forbids the rewrite is not permission to fall back to the
+    snapshot: the file is left byte-identical (entry included) and the refusal
+    is logged at warning level."""
+    primary, session = _session_checkout(tmp_path, "node_modules/\n")
+    ignore = session / ".gitignore"
+
+    def user_edit(root: Path, info: dict) -> None:
+        ignore.chmod(0o444)
+
+    caplog.set_level("WARNING", logger="api.worktrees")
+    try:
+        info = create_worktree_for_workspace(
+            session, setup=_producer_then("hermes-read-only", user_edit)
+        )
+    finally:
+        ignore.chmod(0o644)
+
+    assert Path(info["path"]).parent == primary.resolve() / ".worktrees"
+    assert ignore.read_text(encoding="utf-8") == "node_modules/\n.worktrees/\n"
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelname == "WARNING" and record.name == "api.worktrees"
+    ]
+    assert any("could not be opened" in message for message in warnings), warnings
 
 
 def test_the_clean_restore_still_happens_and_logs_no_warning(tmp_path, caplog):
