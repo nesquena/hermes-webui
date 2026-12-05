@@ -594,6 +594,69 @@ def test_slash_command_sent_with_no_chat_open_is_queued_into_the_pending_chat_it
     assert result["out"]["protectedA"] is True, "A is still pending, so its send must still be protected"
     _assert_lock_released(result)
 
+
+@pytest.mark.parametrize(
+    "typed, setup",
+    [
+        (
+            "/moa compare the plans",
+            """
+  parseCommand = text => text.startsWith('/') ? {name:'moa', args:'compare the plans'} : null;
+  globalThis.getAgentCommandMetadata = async () => ({available:true, command:null});
+  const realApi = api;
+  api = async (url, opts) => { if(url === '/api/commands/moa/resolve'){ await gate; return {}; } return realApi(url, opts); };
+""",
+        ),
+        (
+            "/mybundle arg",
+            """
+  parseCommand = text => text.startsWith('/') ? {name:'mybundle', args:'arg'} : null;
+  globalThis.getAgentCommandMetadata = async () => ({available:true, command:null});
+  globalThis.getBundleCommandMetadata = async () => ({name:'mybundle'});
+  globalThis.resolveBundleCommand = async () => { await gate; return {message:'expanded bundle prompt for arg'}; };
+""",
+        ),
+    ],
+)
+def test_rewritten_slash_command_is_queued_as_typed_into_the_pending_chat(typed, setup):
+    """/moa and bundle commands replace the send's text before it binds (the
+    prompt without the command, or the bundle's expanded prompt). When such a
+    send is queued into the pending chat it lands on, the entry must be the
+    command as typed, so the drain runs it as a command again, and the composer
+    still showing that command must be cleared, so a second Enter cannot queue
+    it twice."""
+    result = _run(
+        """
+  globalThis._sendOwnerLabel = title => title;
+  globalThis._sendOwnerIsNewChat = () => false;
+  globalThis.t = key => key;
+  type('first in A');
+  const pA = send();
+  await flush();
+  let release;
+  const gate = new Promise(r => { release = r; });
+__SETUP__
+  switchTo(null, '__TYPED__');
+  const pE = send();
+  await flush();
+  switchTo('A', '__TYPED__');
+  S.busy = true;
+  release();
+  await flush();
+  const stray = pendingStarts.findIndex((p, index) => p.sid === 'A' && index !== 0);
+  if(stray >= 0) pendingStarts.splice(stray, 1)[0].resolve({stream_id:'stream-stray'});
+  await pE;
+  await flush();
+  out.composerAfterSend = input.value;
+  resolveStart('A');
+  await pA;
+""".replace("__SETUP__", setup).replace("__TYPED__", typed)
+    )
+    assert _named(result, "api.start") == [["A", "first in A"]], "the command must not be posted as a second start"
+    assert _named(result, "queueSessionMessage") == [["A", typed]], "the entry must be the command as typed"
+    assert result["out"]["composerAfterSend"] == "", "the queued command must not stay in the composer"
+    _assert_lock_released(result)
+
 def test_every_lock_reader_asks_about_its_own_chat():
     """The four readers used to compare against the one global sid, so a second
     chat's send would have taken the first chat's start-window protection away."""

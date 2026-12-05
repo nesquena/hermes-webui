@@ -2066,11 +2066,15 @@ async function send(){
   if(typeof _sendInProgressFor==='function'&&_sendInProgressFor(S.session.session_id)){
     const _heldSid=S.session.session_id;
     const _heldModel=_chatPayloadModelState();
-    queueSessionMessage(_heldSid,{text,files:[],model:_heldModel.model,model_provider:_heldModel.model_provider,profile:S.activeProfile||'default'});
+    // /moa and bundle commands have replaced `text` by now. Queue the command
+    // as typed, so the drain runs it as a command and the comparison below
+    // matches what the composer shows.
+    const _heldText=_slashDisplayTextOverride||text;
+    queueSessionMessage(_heldSid,{text:_heldText,files:[],model:_heldModel.model,model_provider:_heldModel.model_provider,profile:S.activeProfile||'default'});
     const _msgEl=$('msg');
-    if(_msgEl&&_msgEl.value.trim()===text){ _msgEl.value=''; autoResize(); hideCmdDropdown(); }
+    if(_msgEl&&_msgEl.value.trim()===_heldText){ _msgEl.value=''; autoResize(); hideCmdDropdown(); }
     updateQueueBadge(_heldSid);
-    showToast(`Queued: "${text.slice(0,40)}${text.length>40?'…':''}"`,2000);
+    showToast(`Queued: "${_heldText.slice(0,40)}${_heldText.length>40?'…':''}"`,2000);
     return;
   }
 
