@@ -2034,6 +2034,8 @@ async function send(){
   // user switches chats. Keep the issuing chat's transcript and payload
   // context so its turn neither lands in nor borrows from the chat on screen.
   const _ownerMessages=Array.isArray(S.messages)?S.messages:[];
+  const _ownerMessageCount=Number.isFinite(Number(S.session.message_count))?Number(S.session.message_count):null;
+  const _ownerActiveStreamId=(S.session&&S.session.active_stream_id)||S.activeStreamId||null;
   const _ownerModelState=_chatPayloadModelState();
   const _ownerWorkspace=S.session.workspace;
   const _ownerTitle=S.session.title;
@@ -2116,6 +2118,26 @@ async function send(){
   // upload window. _composerDraftClearPromise / _submittedDraftFilesForClear are
   // set there; nothing to re-declare here.
   const displayText=_slashDisplayTextOverride||text||(uploaded.length?`Uploaded: ${uploadedNames.join(', ')}`:'(file upload)');
+  // Acceptance evidence after an uncertain start failure must postdate this
+  // baseline; an older equal-text row is not proof that this Send was admitted.
+  const _ownerOnScreenBeforeStart=_isSessionCurrentPane(activeSid);
+  const _preSendMessages=_ownerOnScreenBeforeStart?(Array.isArray(S.messages)?S.messages:[]):_ownerMessages;
+  const _preSendMessageCount=_ownerOnScreenBeforeStart
+    ?(S.session&&Number.isFinite(Number(S.session.message_count))?Number(S.session.message_count):null)
+    :_ownerMessageCount;
+  const _preSendActiveStreamId=_ownerOnScreenBeforeStart
+    ?((S.session&&S.session.active_stream_id)||S.activeStreamId||null)
+    :_ownerActiveStreamId;
+  let _preSendLastUserKey='';
+  let _preSendLastUserIdentity='';
+  for(let i=_preSendMessages.length-1;i>=0;i--){
+    const row=_preSendMessages[i];
+    if(row&&row.role==='user'&&!row._pending){
+      _preSendLastUserIdentity=String(row.id||row.message_id||row.timestamp||row._ts||'');
+      _preSendLastUserKey=JSON.stringify([row.id||row.message_id||'',row.timestamp||row._ts||'',String(row.content||'')]);
+      break;
+    }
+  }
   const userMsg={role:'user',content:displayText,attachments:uploaded.length?uploadedNames:undefined,_ts:Date.now()/1000,_pending:true};
   // #7882 (greptile round-4 P2): visible-length of the transcript BEFORE the
   // optimistic push — the local tail the server could already know. Passed to
@@ -2128,7 +2150,6 @@ async function send(){
   // #9237: only the issuing chat may show its optimistic turn. If the user
   // switched chats during the awaits above, the else branch below keeps the
   // turn in that chat's INFLIGHT state and leaves the pane alone.
-  const _ownerOnScreenBeforeStart=_isSessionCurrentPane(activeSid);
   if(_ownerOnScreenBeforeStart){
   _localVisibleBeforePush=(Array.isArray(S.messages)?S.messages:[]).filter(m=>m&&m.role&&m._source!=='delegation_wakeup').length;
   S.toolCalls=[];  // clear tool calls from previous turn
@@ -2245,7 +2266,7 @@ async function send(){
     // pick. (#3739/#3737, Codex catch)
     if(_pendingPickMatch && typeof _clearPendingSessionModel==='function') _clearPendingSessionModel(activeSid);
     explicitPickForPostStart=_explicitPick;
-    const startData=await api('/api/chat/start',{method:'POST',body:JSON.stringify({
+    const startData=await api('/api/chat/start',{method:'POST',retries:0,body:JSON.stringify({
       session_id:activeSid,message:msgText,
       // S.session.model remains authoritative; the helper only resolves a
       // matching provider fallback for the same outgoing model.
@@ -2272,6 +2293,53 @@ async function send(){
     postStartData = startData;
   }catch(e){
     const errMsg=String((e&&e.message)||'');
+    const startResponseLost=e instanceof TypeError&&(e.status===undefined||e.status===null);
+    if(startResponseLost){
+      // A TypeError leaves admission uncertain; only a successful server read
+      // can settle it. Read by id without navigating away from the visible chat.
+      if(_isSessionCurrentPane(activeSid)) setComposerStatus('Checking whether your message went through…');
+      let recoverySession=null;
+      try{
+        const recoveryData=await api(`/api/session?session_id=${encodeURIComponent(activeSid)}&messages=1&resolve_model=0&msg_limit=all`,{timeoutMs:120000});
+        if(recoveryData&&recoveryData.session) recoverySession=recoveryData.session;
+      }catch(_){ }
+      if(!recoverySession) return;
+      const activeStream=(recoverySession&&recoverySession.active_stream_id)||null;
+      const sentText=String(msgText||'').split(/\s+/).join(' ').trim();
+      const recoveryMessages=recoverySession&&Array.isArray(recoverySession.messages)?recoverySession.messages:[];
+      let lastUser=null;
+      for(let i=recoveryMessages.length-1;i>=0;i--){
+        const row=recoveryMessages[i];
+        if(row&&row.role==='user'&&!row._pending){lastUser=row;break;}
+      }
+      const lastUserText=lastUser?String(lastUser.content||'').split(/\s+/).join(' ').trim():'';
+      const reloadedMessageCount=recoverySession&&Number.isFinite(Number(recoverySession.message_count))?Number(recoverySession.message_count):null;
+      const pendingUserText=recoverySession?String(recoverySession.pending_user_message||'').split(/\s+/).join(' ').trim():'';
+      const freshActiveStream=!!activeStream&&activeStream!==_preSendActiveStreamId&&!!sentText&&pendingUserText===sentText;
+      const lastUserKey=lastUser?JSON.stringify([lastUser.id||lastUser.message_id||'',lastUser.timestamp||lastUser._ts||'',String(lastUser.content||'')]):'';
+      const lastUserIdentity=lastUser?String(lastUser.id||lastUser.message_id||lastUser.timestamp||lastUser._ts||''):'';
+      const freshRowIdentity=!!lastUserIdentity&&lastUserIdentity!==_preSendLastUserIdentity;
+      const countAdvanced=_preSendMessageCount!==null&&reloadedMessageCount!==null&&reloadedMessageCount>_preSendMessageCount;
+      const identityComparable=!!_preSendLastUserIdentity&&!!lastUserIdentity;
+      const freshMatchingUser=(identityComparable?freshRowIdentity:(freshRowIdentity||countAdvanced))
+        &&sentText&&lastUserText===sentText&&lastUserKey!==_preSendLastUserKey;
+      if(freshActiveStream||freshMatchingUser){
+        delete INFLIGHT[activeSid];
+        if(typeof clearInflightState==='function') clearInflightState(activeSid);
+        if(typeof clearOptimisticSessionStreaming==='function') clearOptimisticSessionStreaming(activeSid);
+        if(_isSessionCurrentPane(activeSid)){
+          try{
+            await loadSession(activeSid,{force:true});
+          }catch(_){ }
+          if(!_isSessionCurrentPane(activeSid)) return;
+          const inp=$('msg');
+          if(inp&&(!inp.value||inp.value===_submittedDraftTextForClear)) inp.value='';
+          if(typeof _clearRestoredGoalContinuationDraft==='function') _clearRestoredGoalContinuationDraft();
+          setComposerStatus('');
+        }
+        return;
+      }
+    }
     // #9237: the user switched chats while /api/chat/start was in flight. The
     // failure belongs to activeSid: settle its optimistic state by id and keep
     // the text as its draft, as master does (none for a deleted chat). Never clear, navigate or annotate the chat now
