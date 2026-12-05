@@ -5280,7 +5280,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       // The backend gates the drive-letter conversion on the server OS:
       // on a POSIX server '/C:/...' stays absolute and can never alias a
       // cwd-relative drive-shaped path inside an allowed workspace.
-      return 'api/media?path='+encodeURIComponent(path)+'&inline=1';
+      return 'api/media?path='+encodeURIComponent(path)+'&inline=1'+(typeof hermesWindowProfileQuery==='function'?hermesWindowProfileQuery():'');
     }catch(_){
       // Fail-closed on a parse failure (AGENTS.md): a file URI we cannot
       // parse may hide a non-local authority, and the raw string still
@@ -5288,7 +5288,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       // 'file://<authority>/...' with a non-empty authority instead of
       // silently building a local media URL from it.
       if(/^file:\/\/[^/?#]+/i.test(href)) return href;
-      return 'api/media?path='+encodeURIComponent(href.replace(/^file:\/\//i,''))+'&inline=1';
+      return 'api/media?path='+encodeURIComponent(href.replace(/^file:\/\//i,''))+'&inline=1'+(typeof hermesWindowProfileQuery==='function'?hermesWindowProfileQuery():'');
     }
   }
   function _smdFileHref(raw){
