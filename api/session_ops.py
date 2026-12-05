@@ -759,6 +759,70 @@ def _truncation_watermark_for(messages):
         return 0.0
 
 
+def _max_state_db_row_id(messages):
+    """Return the highest ``_state_db_row_id`` present in *messages*, or None.
+
+    WebUI-native turns have no durable row id; only rows projected from
+    state.db carry one.  The value is used by the chat-start refresh to tell
+    "rows the user truncated away" from "rows the origin client added later".
+    """
+    highest = None
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
+        raw = msg.get('_state_db_row_id')
+        if raw is None:
+            continue
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if highest is None or value > highest:
+            highest = value
+    return highest
+
+
+def _state_db_row_count_for_session(sid, *, profile=None):
+    """Return the number of state.db rows for *sid* at truncation time.
+
+    The count is recorded as ``truncation_state_db_row_count`` so the next
+    chat-start refresh can append only rows after that position.  Returns
+    ``None`` when the count cannot be determined.
+    """
+    try:
+        import api.models as models
+        rows = models.get_cli_session_messages(sid, profile=profile)
+    except Exception:
+        return None
+    return len(rows)
+
+
+def _truncation_state_db_row_frontier(messages):
+    """Return the durable state.db row id the copy had reached before the cut.
+
+    #9369: the frontier is the boundary the COPY had reached in the origin
+    transcript — the last origin row the copy held before the user truncated
+    it.  It must be read from the copy's OWN rows before the truncation, not
+    from the origin transcript: the origin may already have moved further
+    ahead than the copy (the origin client keeps adding rows), and reading the
+    origin's tail would push the frontier past genuinely new rows and swallow
+    them.
+
+    The rows the user removed sit at or below this frontier, so they are never
+    re-admitted; the rows the origin added afterwards sit above it, so they
+    are admitted exactly once.
+
+    Reading the frontier as a row ID — rather than a row COUNT — is what
+    makes the refresh repeatable: the origin transcript keeps growing, so a
+    COUNT keeps pointing at rows the previous refresh had already appended,
+    while a row id keeps naming the same boundary.
+
+    Returns ``None`` when no origin row identity can be proven, in which case
+    the caller falls back to the legacy count-based marker.
+    """
+    return _max_state_db_row_id(messages)
+
+
 def _stamp_intentional_shrink_generation(session, old_message_count: int, new_message_count: int) -> bool:
     """Stamp a new generation only when the visible message list shrinks."""
     if new_message_count >= old_message_count:
@@ -1097,6 +1161,22 @@ def truncate_session_at_keep(session, keep: int) -> tuple[int, int]:
         )
     session.truncation_watermark = _truncation_watermark_for(session.messages)
     session.truncation_boundary = session.truncation_watermark
+    # #9369: record the state.db row count at truncation time, so the next
+    # chat-start refresh can append only genuinely newer state.db rows instead
+    # of resurrecting the truncated ones.
+    session.truncation_state_db_row_count = _state_db_row_count_for_session(
+        session.session_id, profile=getattr(session, "profile", None),
+    )
+    # #9369: the durable row id of the last origin row this copy had reached
+    # BEFORE the cut.  The REFRESHED copy is no longer a contiguous prefix of
+    # the origin transcript, so the prefix check cannot decide what is new;
+    # the row frontier can.  It is read from the copy's own rows as they stood
+    # before the truncation, so the rows the user removed are exactly the ones
+    # the refresh must not re-admit — and the rows the origin added afterwards
+    # are not swallowed by a frontier read from the origin's own tail.
+    session.truncation_state_db_row_frontier = _truncation_state_db_row_frontier(
+        full_messages,
+    )
     # Gateway delegation results delivered before this point are cleared away with the transcript.
     session.delegation_cutoff_ts = time.time()
     return old_msg_count, old_ctx_count
