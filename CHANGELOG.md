@@ -35,6 +35,12 @@
 
 ### Fixed
 
+- **A message sent in one chat while another chat's reply is still starting now goes to the chat it was typed in (#9526, fixes #9498).**
+  - **What broke:** `send()` held one re-entry lock for every chat until `POST /api/chat/start` settled. If you switched to chat B while chat A's start was pending and sent, B's text was queued into A, B's composer was cleared, and the text later ran in A. Nothing was posted to B.
+  - **The fix:** admission is now per chat. A lock bound to another chat's pending start is set aside, and the send for the chat on screen takes its normal path. Each send releases only its own lock, and the four places that read the lock (live-stream attach, idle reconcile, the in-flight purge and the optimistic-row keep) now ask about their own chat.
+  - **Slash commands:** a slash command whose metadata lookup outlasts a switch to another chat now stops without posting, so it can't bind to that chat or release its pending lock. A slash send begun with no chat open that finishes on a chat with a pending start is queued into that chat as typed (so `/moa` stays `/moa`) and with its continuation token, as before, and that chat's own draft is kept.
+  - **Unchanged:** a second send in the same chat is still queued, and a send that is still creating its chat still holds every other chat back.
+
 - **`/reload-mcp` and MCP server status work again on Agents that keep their MCP state in one store (#9554, fixes #9538).**
   - **What broke:** newer Hermes Agent builds (main and canary after v0.23.6) moved the MCP connection ledger off module globals onto a typed `MCPRuntimeStore`, and moved discovery and status into `tools.mcp.manager`. On those Agents, `/reload-mcp` failed with "MCP runtime unavailable" and left connections as they were, and MCP status showed connected servers as configured with 0 tools.
   - **The fix:** WebUI now finds the ledger on either layout. It reads the module globals where they still exist, and otherwise reads the store's fields under the same names. It also looks up discovery, registration and status in `tools.mcp.manager` as a further fallback.
