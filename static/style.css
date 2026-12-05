@@ -2841,6 +2841,9 @@
   textarea#msg{width:100%;background:transparent;border:none;outline:none;color:var(--text);font-size:16px;line-height:1.65;padding:12px 16px 6px;resize:none;min-height:44px;max-height:200px;overflow-y:auto;field-sizing:content;font-family:inherit;}
   textarea#msg:placeholder-shown{field-sizing:fixed;}
   textarea#msg::placeholder{color:var(--muted);}
+  /* Short viewports (landscape phones, keyboard-shrunk layouts): cap growth at 30% of the
+     visible height so Send and the transcript stay on screen; 200px still caps tall ones. */
+  @supports (height:100dvh){textarea#msg{max-height:min(200px,calc((100dvh - var(--keyboard-bottom-inset,0px)) * .3));}}
   .composer-footer{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 10px 10px;position:relative;container-type:inline-size;container-name:composer-footer;}
   .composer-left{display:flex;align-items:center;gap:4px;min-width:0;flex:1;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;}
   .composer-left::-webkit-scrollbar{display:none;}
