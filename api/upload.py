@@ -19,6 +19,8 @@ from api.profiles import _profiles_match, get_active_profile_name as _get_active
 from api.workspace import (
     safe_resolve_ws,
     resolve_trusted_workspace,
+    resolve_webui_workspace,
+    workspace_translation_applies,
     open_anchored_create_fd,
     make_anchored_dir,
     rmtree_anchored,
@@ -860,11 +862,35 @@ def handle_workspace_upload(handler):
         if _reject_invisible_session(handler, session):
             return True
 
-        # Resolve workspace root using the session profile, not the ambient request profile.
+        # Resolve workspace root using the session profile, not the ambient
+        # request profile — through the #7217 translation tier, so the
+        # agent-visible path maps onto its WebUI-local root before trust
+        # validation (the same local-root contract as the file-manager
+        # handlers). Profile-less legacy sessions keep the pre-existing
+        # ambient trusted resolution.
+        #
+        # Re-gate round 3 (reviewer finding 1, 2026-10-22): a no-map profile
+        # must keep this consumer's original trust validation. The gate helper
+        # therefore means "this profile declares a map", not "this particular
+        # path matched": every non-empty path for a mapped profile goes through
+        # resolve_webui_workspace, which fails closed when no entry matches.
+        # A no-map profile keeps the ORIGINAL profile-scoped trusted resolution.
+        session_profile = getattr(session, "profile", None)
         try:
-            workspace = resolve_trusted_workspace(
-                session.workspace, profile=getattr(session, "profile", None)
-            )
+            if session_profile and workspace_translation_applies(
+                session.workspace, session_profile
+            ):
+                workspace = resolve_webui_workspace(
+                    session.workspace, profile=session_profile
+                )
+            else:
+                # Translation does not apply: preserve the consumer's
+                # ORIGINAL profile-scoped trusted resolution — the
+                # pre-#7217 call shape (profile-scoped, never the ambient
+                # request profile).
+                workspace = resolve_trusted_workspace(
+                    session.workspace, profile=session_profile
+                )
         except TypeError:
             workspace = resolve_trusted_workspace(session.workspace)
 
