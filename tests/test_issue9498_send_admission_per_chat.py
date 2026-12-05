@@ -392,15 +392,15 @@ def test_control_a_send_still_creating_its_chat_keeps_blocking_other_chats():
 
 
 @pytest.mark.parametrize("token", ["", "cont-B"])
-def test_slash_command_whose_lookup_outlasts_a_chat_switch_goes_back_to_its_own_chat(token):
+def test_slash_command_whose_lookup_outlasts_a_chat_switch_is_not_posted_anywhere(token):
     """A's start is pending. In B the user sends a slash command whose metadata
     lookup is slow, goes back to A, and the lookup resolves. B's send must not
     bind to A: A's lock is parked, so B's failure handling and `finally` would
     take A's protection and in-flight state away while A's start is still
-    pending. Nothing is posted for B's command. The switch already saved B's
-    composer as B's draft; only a continuation token the send took goes back,
-    through the compare-and-set restore, so a newer draft is never overwritten.
-    A later send in C, and A's own start, still settle normally."""
+    pending. Nothing is posted for B's command, and the send writes no draft of
+    its own (the normal draft saves own B's composer), with or without a
+    continuation token. A later send in C, and A's own start, still settle
+    normally."""
     result = _run(
         """
   SESSIONS.C = {session_id:'C', workspace:'/c', profile:'pc', model:'model-c', model_provider:'prov-c', title:'Chat C'};
@@ -445,60 +445,12 @@ def test_slash_command_whose_lookup_outlasts_a_chat_switch_goes_back_to_its_own_
 """.replace("__TOKEN__", token)
     )
     assert _named(result, "api.start") == [["A", "first in A"], ["C", "first in C"]], "B's command must not be posted"
-    expected_restore = [["B", "/deep-research task in B", [], token]] if token else []
-    assert _named(result, "restoreIfUnchanged") == expected_restore
+    assert _named(result, "restoreIfUnchanged") == [], "the send must not write B's draft itself"
+    assert _named(result, "restoreAfterFailedSend") == [], "the send must not write B's draft itself"
     assert result["out"]["pendingA"] is True
     assert result["out"]["protectedA"] is True, "A is still pending, so its send must still be protected"
     assert result["out"]["hasInflightA"] is True, "A's optimistic turn must survive B's send"
     _assert_lock_released(result)
-
-
-def test_draft_restore_writes_only_while_the_saved_draft_is_unchanged():
-    """The token hand-back is a server-side compare-and-set: the request carries
-    if_text/if_files equal to what it writes, waits behind an earlier queued
-    draft write for the same chat, and reports a mismatch as not written."""
-    helper = _cut(SESSIONS_JS, "function _restoreComposerDraftIfUnchanged(", "\nconst SESSION_VIEWED_COUNTS_KEY")
-    script = r"""
-const posts = [];
-const _composerDraftPostPromisesBySid = new Map();
-function _composerDraftFilesForPersist(files){ return Array.isArray(files) ? files.filter(Boolean) : []; }
-function _normalizeGoalContinuationId(id){ return String(id || '').trim(); }
-let stored = {text: 'kept text', files: []};
-async function api(url, opts){
-  const body = JSON.parse(opts.body);
-  posts.push({url, body});
-  if(body.if_text !== stored.text || JSON.stringify(body.if_files) !== JSON.stringify(stored.files)){
-    return {ok: true, unchanged: true, mismatch: true};
-  }
-  stored = {text: body.text, files: body.files, goal_continuation_id: body.goal_continuation_id};
-  return {ok: true};
-}
-__HELPER__
-(async () => {
-  let releaseEarlier;
-  const earlier = new Promise(r => { releaseEarlier = r; });
-  _composerDraftPostPromisesBySid.set('B', earlier);
-  const matched = _restoreComposerDraftIfUnchanged('B', 'kept text', [], ' cont-B ');
-  await new Promise(r => setImmediate(r));
-  const postedBeforeEarlierSettled = posts.length;
-  releaseEarlier();
-  const wrote = await matched;
-  stored = {text: 'newer text', files: []};
-  const notWritten = await _restoreComposerDraftIfUnchanged('B', 'kept text', [], 'cont-B');
-  console.log(JSON.stringify({posts, wrote, notWritten, postedBeforeEarlierSettled, stored}));
-})().catch(e => { console.error(e && e.stack || e); process.exit(1); });
-""".replace("__HELPER__", helper)
-    proc = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
-    assert proc.returncode == 0, proc.stderr
-    result = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert result["postedBeforeEarlierSettled"] == 0, "it must wait for the earlier draft write"
-    assert result["posts"][0] == {"url": "/api/session/draft", "body": {
-        "session_id": "B", "text": "kept text", "files": [], "goal_continuation_id": "cont-B",
-        "if_text": "kept text", "if_files": [],
-    }}
-    assert result["wrote"] is True
-    assert result["notWritten"] is False, "a newer saved draft must be reported as not written"
-    assert result["stored"] == {"text": "newer text", "files": []}, "a newer saved draft must be kept"
 
 
 def test_every_lock_reader_asks_about_its_own_chat():
