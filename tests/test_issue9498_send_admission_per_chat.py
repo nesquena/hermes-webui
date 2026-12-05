@@ -543,6 +543,57 @@ def test_slash_command_sent_with_no_chat_open_does_not_bind_to_a_pending_chat():
     _assert_lock_released(result)
 
 
+
+@pytest.mark.parametrize(
+    "a_composer, expected_composer",
+    [
+        ("", ""),  # A's saved draft is empty: opening A clears the textarea
+        ("note typed in A", "note typed in A"),  # A's own draft replaces the text
+        ("/deep-research task", ""),  # A has no draft record: the text is still showing
+    ],
+)
+def test_slash_command_sent_with_no_chat_open_is_queued_into_the_pending_chat_it_lands_on(a_composer, expected_composer):
+    """A's start is pending. With no chat open the user sends a slash command
+    whose lookup is slow, then opens A. No chat issued the text, so no draft save
+    keeps it, and opening A may replace the textarea with A's own draft. The text
+    is queued into A, as master queued it, instead of being dropped: never posted
+    as a second start, A's own draft is left alone, and the composer is cleared
+    only while it still shows the queued text."""
+    result = _run(
+        """
+  globalThis._sendOwnerLabel = title => title;
+  globalThis._sendOwnerIsNewChat = () => false;
+  globalThis.t = key => key;
+  type('first in A');
+  const pA = send();
+  await flush();
+  let releaseMeta;
+  const metadata = new Promise(r => { releaseMeta = r; });
+  parseCommand = text => text.startsWith('/') ? {name:'deep-research', args:'task'} : null;
+  globalThis.getAgentCommandMetadata = () => metadata;
+  switchTo(null, '/deep-research task');
+  const pE = send();
+  await flush();
+  switchTo('A', '__A_COMPOSER__');
+  S.busy = true;
+  releaseMeta({available:true, command:null});
+  await flush();
+  const stray = pendingStarts.findIndex((p, index) => p.sid === 'A' && index !== 0);
+  if(stray >= 0) pendingStarts.splice(stray, 1)[0].resolve({stream_id:'stream-stray'});
+  await pE;
+  await flush();
+  out.composerAfterSend = input.value;
+  out.protectedA = protectedNow('A');
+  resolveStart('A');
+  await pA;
+""".replace("__A_COMPOSER__", a_composer)
+    )
+    assert _named(result, "api.start") == [["A", "first in A"]], "the command must not be posted as a second start"
+    assert _named(result, "queueSessionMessage") == [["A", "/deep-research task"]], "the command's text must not be lost"
+    assert result["out"]["composerAfterSend"] == expected_composer
+    assert result["out"]["protectedA"] is True, "A is still pending, so its send must still be protected"
+    _assert_lock_released(result)
+
 def test_every_lock_reader_asks_about_its_own_chat():
     """The four readers used to compare against the one global sid, so a second
     chat's send would have taken the first chat's start-window protection away."""

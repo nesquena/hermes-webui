@@ -2058,8 +2058,21 @@ async function send(){
   // re-bound.
   if(_slashOwner.sid&&S.session.session_id!==_slashOwner.sid) return;
   // A send that began with no chat open has no issuing chat to compare, but it
-  // must not bind to a chat whose own start is still pending either.
-  if(typeof _sendInProgressFor==='function'&&_sendInProgressFor(S.session.session_id)) return;
+  // must not bind to a chat whose own start is still pending either. Queue its
+  // text into that chat instead, as a send entering now would be: the user has
+  // opened it, and with no issuing chat no draft save keeps the text. Opening
+  // the chat may have put its own draft in the composer, so clear the composer
+  // only while it still shows this text. (Slash sends carry no files.)
+  if(typeof _sendInProgressFor==='function'&&_sendInProgressFor(S.session.session_id)){
+    const _heldSid=S.session.session_id;
+    const _heldModel=_chatPayloadModelState();
+    queueSessionMessage(_heldSid,{text,files:[],model:_heldModel.model,model_provider:_heldModel.model_provider,profile:S.activeProfile||'default'});
+    const _msgEl=$('msg');
+    if(_msgEl&&_msgEl.value.trim()===text){ _msgEl.value=''; autoResize(); hideCmdDropdown(); }
+    updateQueueBadge(_heldSid);
+    showToast(`Queued: "${text.slice(0,40)}${text.length>40?'…':''}"`,2000);
+    return;
+  }
 
   const activeSid=S.session.session_id;
   _sendInProgressSid=activeSid;
