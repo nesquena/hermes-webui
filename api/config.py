@@ -11143,6 +11143,28 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
             return s.replace("-", ".")
 
         def _build_configured_model_badges() -> dict[str, dict[str, str]]:
+            def _norm_model_identity_for_provider(model_id: str, provider_id: str) -> str:
+                """Normalize only the owning provider wrapper out of a badge identity.
+
+                Vendor namespaces in the remaining model id are significant: within a
+                custom provider, ``any/gpt-x`` and ``codex/gpt-x`` are siblings, not
+                aliases.  Unlike _norm_model_id's legacy picker-wide normalization,
+                this helper therefore strips only ``@provider:`` or ``provider/``
+                when that wrapper matches the group/configured provider.
+                """
+                s = str(model_id or "").strip().lower()
+                provider = str(provider_id or "").strip().lower()
+                if provider:
+                    at_prefix = f"@{provider}:"
+                    slash_prefix = f"{provider}/"
+                    if s.startswith(at_prefix):
+                        stripped = s[len(at_prefix):]
+                        s = stripped or s
+                    if s.startswith(slash_prefix):
+                        stripped = s[len(slash_prefix):]
+                        s = stripped or s
+                return s.replace("-", ".")
+
             configured_entries: list[dict[str, str]] = []
             if active_provider and default_model:
                 configured_entries.append(
@@ -11158,7 +11180,7 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                 for idx, entry in enumerate(fallback_cfg, start=1):
                     if not isinstance(entry, dict):
                         continue
-                    provider = _resolve_provider_alias(entry.get("provider"))
+                    provider = _resolve_configured_provider_id(entry.get("provider"), cfg)
                     model = str(entry.get("model") or "").strip()
                     if not provider or not model:
                         continue
@@ -11171,17 +11193,19 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                         }
                     )
 
-            option_ids = [m.get("id", "") for g in groups for m in g.get("models", []) if m.get("id")]
-            option_lookup = {str(opt_id): str(opt_id) for opt_id in option_ids}
-            option_provider_lookup = {
-                str(m.get("id")): str(g.get("provider_id") or "")
+            option_refs = [
+                (str(m.get("id")), str(g.get("provider_id") or ""))
                 for g in groups
-                for m in g.get("models", [])
+                for bucket_name in ("models", "extra_models")
+                for m in g.get(bucket_name, [])
                 if m.get("id")
-            }
+            ]
+            option_ids = [opt_id for opt_id, _provider_id in option_refs]
+            option_lookup = {opt_id: opt_id for opt_id in option_ids}
+            option_provider_lookup = {opt_id: provider_id for opt_id, provider_id in option_refs}
             norm_lookup: dict[str, list[str]] = {}
-            for opt_id in option_ids:
-                norm_lookup.setdefault(_norm_model_id(opt_id), []).append(opt_id)
+            for opt_id, opt_provider in option_refs:
+                norm_lookup.setdefault(_norm_model_identity_for_provider(opt_id, opt_provider), []).append(opt_id)
 
             badges: dict[str, dict[str, str]] = {}
             for entry in configured_entries:
@@ -11203,7 +11227,7 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                         break
                 if match_id is None:
                     for candidate in raw_candidates:
-                        normalized = _norm_model_id(candidate)
+                        normalized = _norm_model_identity_for_provider(candidate, provider)
                         matches = norm_lookup.get(normalized, [])
                         if not matches:
                             continue
