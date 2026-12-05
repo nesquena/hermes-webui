@@ -112,6 +112,9 @@ function boot(sessionId) {
   let es;
   const ctx = {
     S: { session: { session_id: sessionId } },
+    // loadSession() sets this to the destination session while its metadata
+    // resolves; null means nothing is in flight.
+    _loadingSessionId: null,
     $: (id) => (id === 'msgInner' ? msgInner : null),
     t: (k) => k,
     renderMd: (s) => s,
@@ -130,6 +133,10 @@ function boot(sessionId) {
   };
 
   vm.createContext(ctx);
+  // Inject the real pane-freshness helper. The guard under test delegates to
+  // it, so the harness has to drive the shipped implementation rather than a
+  // mock that could agree with a broken call site.
+  vm.runInContext(extractFn(raw, '_isSessionCurrentPane'), ctx);
   vm.runInContext(src + '\nattachBtwStream("A","s1","what is 2+2?");', ctx);
 
   const btwRows = () => msgInner.children.filter((c) => c.dataset.btw === '1');
@@ -143,7 +150,17 @@ function boot(sessionId) {
     ctx.S.session = { session_id: sid };
     msgInner.innerHTML = '';
   };
-  return { btwRows, emit, switchTo, get closed() { return es.closed; } };
+  // loadSession() swaps #msgInner for the loading placeholder before the
+  // destination's metadata resolves, while S.session still points at the
+  // session being left.
+  const clearPane = () => { msgInner.innerHTML = ''; };
+  const setLoading = (sid) => {
+    vm.runInContext('_loadingSessionId = ' + JSON.stringify(sid) + ';', ctx);
+  };
+  return {
+    btwRows, emit, switchTo, clearPane, setLoading,
+    get closed() { return es.closed; },
+  };
 }
 
 const out = {};
@@ -178,6 +195,36 @@ away.emit('done', { answer: 'Hello world' });
 out.doneAwayRowsAfterDone = away.btwRows().length;
 out.doneAwayStreamClosed = away.closed;
 out.tokenAfterCloseDelivered = away.emit('token', { text: '!' });
+
+// Arm 3: the destination chat is still loading. loadSession() has already
+// swapped #msgInner for the placeholder, but S.session still points at the
+// chat that asked, so a bare session-id comparison lets the token through and
+// paints A's bubble over B's placeholder.
+const loading = boot('A');
+loading.emit('token', { text: 'Hello ' });
+out.loadingWindowAskingRows = loading.btwRows().length;
+
+loading.clearPane();
+loading.setLoading('B');
+loading.emit('token', { text: 'world' });
+out.loadingWindowRowsAfterToken = loading.btwRows().length;
+
+// The destination finished loading and the reader comes back to A while the
+// stream is still live: the next token has to rebuild the bubble.
+loading.setLoading(null);
+loading.emit('token', { text: '!' });
+const restored = loading.btwRows();
+out.loadingWindowRowsAfterReturn = restored.length;
+const restoredAns = restored.length ? restored[0].querySelector('.msg-btw-answer') : null;
+out.loadingWindowAnswerAfterReturn = restoredAns ? restoredAns.innerHTML : null;
+
+// Arm 4: the stream completes inside that same window.
+const doneLoading = boot('A');
+doneLoading.emit('token', { text: 'Hello ' });
+doneLoading.clearPane();
+doneLoading.setLoading('B');
+doneLoading.emit('done', { answer: 'Hello world' });
+out.doneLoadingRows = doneLoading.btwRows().length;
 
 console.log(JSON.stringify(out));
 """
@@ -243,6 +290,34 @@ def test_switching_back_mid_stream_restores_the_answer(observed):
     assert observed["askingChatAnswerAfterReturn"] == "Hello world!", (
         "the rebuilt bubble must carry the whole accumulated answer, "
         f"observed {observed['askingChatAnswerAfterReturn']!r}"
+    )
+
+
+def test_loading_destination_does_not_let_the_answer_bleed(observed):
+    assert observed["loadingWindowAskingRows"] == 1, (
+        "arm setup: the asking chat must render its own bubble before the switch"
+    )
+    assert observed["loadingWindowRowsAfterToken"] == 0, (
+        "while the destination chat is still loading, S.session still points at "
+        "the chat that asked, so a bare session-id comparison passes and the "
+        "/btw bubble is appended over the loading placeholder. The guard must "
+        "use `_isSessionCurrentPane()`, which also rejects a pane whose "
+        "destination session is loading (#9390)."
+    )
+    assert observed["doneLoadingRows"] == 0, (
+        "the `done` handler has the same loading-window hole as the token path; "
+        "it must use `_isSessionCurrentPane()` too (#9390)"
+    )
+
+
+def test_loading_window_does_not_break_the_return_path(observed):
+    assert observed["loadingWindowRowsAfterReturn"] == 1, (
+        "once the destination finishes loading and the reader is back on the "
+        "asking chat, the next live token must rebuild the ephemeral bubble"
+    )
+    assert observed["loadingWindowAnswerAfterReturn"] == "Hello world!", (
+        "the rebuilt bubble must carry the whole accumulated answer, "
+        f"observed {observed['loadingWindowAnswerAfterReturn']!r}"
     )
 
 
