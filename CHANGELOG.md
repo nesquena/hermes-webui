@@ -35,6 +35,13 @@
 
 ### Fixed
 
+- **The startup malloc arena cap now handles malformed operator settings safely and says so (#9382, follow-ups to #9359 from #9052).** This refines the #9359 rule.
+  - Any non-blank arena setting in the launch environment is the operator's and wins whatever its value: a `MALLOC_ARENA_MAX` variable, or a `glibc.malloc.arena_max` item in `GLIBC_TUNABLES`. WebUI applies nothing on top of it.
+  - When that value isn't a plain positive integer (for example `0`, `-1`, `abc`, `010`), or the `GLIBC_TUNABLES` string is malformed, glibc may have set no cap. WebUI now logs one warning per such setting instead of staying silent.
+  - A `MALLOC_ARENA_MAX=…` item written inside `GLIBC_TUNABLES` is ignored by glibc. It now gets a warning, and WebUI applies its default cap of 2.
+  - Warnings reach the WebUI log even though WebUI configures no logging handlers.
+  - `managed_agent_startup.py` and `startup_memory_limits.py` are now listed as installed modules and syntax-checked in CI.
+
 - **`/reload-mcp` works again on Agent builds that moved the MCP shutdown function to `tools.mcp.runtime` (#9537, fixes #9536).** Those builds (hermes-agent `1810da757aaa` onward, including the current canary) answered "MCP runtime unavailable" (500) before doing anything. WebUI now looks there too, after the places older Agents use, so v0.23.5, v0.23.6 and the installed Agent resolve exactly as before. Agent `main`'s newer MCP runtime store still isn't supported: there the command fails earlier, as it does without this change (#9538).
 
 - **External skill folders with environment variables in their paths now expand the way Python's own `os.path.expandvars` does (#9336, closes #9321).** `skills.external_dirs` entries using `%NAME%`, hyphenated `$NAME`, `$$`/`%%` escapes or single-quoted runs (Windows), or numeric names such as `$1abc` (POSIX), now resolve to the folders the Agent itself finds. An unmatched `${` stays literal and no longer swallows a later `$NAME` in the same entry. Expansion still reads only the profile's own environment binding, never the server's live environment. Thanks @webtecnica.
