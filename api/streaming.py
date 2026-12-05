@@ -6737,7 +6737,7 @@ def _aux_title_configured() -> bool:
     provider = tg.get('provider', '') or ''
     model = tg.get('model', '') or ''
     base_url = tg.get('base_url', '') or ''
-    return bool(model or base_url or (provider and provider.lower() != 'auto'))
+    return bool(tg.get('use_session_model') is True or model or base_url or (provider and provider.lower() != 'auto'))
 
 def _aux_title_timeout(default: float = 15.0) -> float:
     """Return the configured timeout (seconds) for auxiliary title generation.
@@ -6993,12 +6993,15 @@ def generate_title_raw_via_aux(
     base_url: str = '',
     *,
     pinned_language: Optional[str] = None,
+    main_runtime: Optional[dict] = None,
 ) -> tuple[Optional[str], str]:
     """Return (raw_text, status) via auxiliary LLM route."""
     if not user_text or not assistant_text:
         return None, 'missing_exchange'
     qa, prompts = _title_prompts(user_text, assistant_text, pinned_language)
     configured = _get_aux_title_config()
+    if configured.get('use_session_model') is True:
+        configured = {}
     caller_supplied_route = bool(provider or model or base_url)
     provider = provider or configured.get('provider', '') or ''
     if str(provider).strip().lower() == 'auto':
@@ -7016,16 +7019,19 @@ def generate_title_raw_via_aux(
         provider = normalized_provider or ''
     except ValueError:
         pass
-    if _title_provider_name_ambiguous(provider, base_url):
+    target_provider = (main_runtime or {}).get('provider') or provider
+    target_model = (main_runtime or {}).get('model') or model
+    target_url = (main_runtime or {}).get('base_url') or base_url
+    if _title_provider_name_ambiguous(target_provider, target_url):
         return None, 'provider_name_ambiguous_aux'
     api_key = ''
     if not caller_supplied_route:
         api_key = str(configured.get('api_key', '') or '').strip()
-    base_max_tokens = _title_completion_budget(provider, model, base_url)
+    base_max_tokens = _title_completion_budget(target_provider, target_model, target_url)
     reasoning_extra = {}
-    if not _route_rejects_reasoning_extra(provider, model, base_url):
+    if not _route_rejects_reasoning_extra(target_provider, target_model, target_url):
         reasoning_extra["reasoning"] = {"enabled": False}
-    if _is_minimax_route(provider, model, base_url):
+    if _is_minimax_route(target_provider, target_model, target_url):
         reasoning_extra["reasoning_split"] = True
     try:
         _timeout = _aux_title_timeout()
@@ -7054,6 +7060,7 @@ def generate_title_raw_via_aux(
                             temperature=0.2,
                             timeout=_timeout,
                             extra_body=extra or None,
+                            **({'main_runtime': main_runtime} if main_runtime else {}),
                         )
                     resp = _send_title_request(_send)
                     raw, empty_status = _extract_title_response(resp, aux=True)
@@ -7224,7 +7231,7 @@ def _generate_llm_session_title_for_agent(agent, user_text: str, assistant_text:
     return None, 'llm_invalid', str(raw)[:120]
 
 
-def _generate_llm_session_title_via_aux(user_text: str, assistant_text: str, agent=None, *, use_agent_model: bool = False, conversation_id: str = '') -> tuple[Optional[str], str, str]:
+def _generate_llm_session_title_via_aux(user_text: str, assistant_text: str, agent=None, *, use_agent_model: bool = False, conversation_id: str = '', session=None) -> tuple[Optional[str], str, str]:
     """Generate a title via dedicated auxiliary LLM route, then sanitize/validate result.
 
     When use_agent_model is False (default), the auxiliary client resolves
@@ -7246,6 +7253,30 @@ def _generate_llm_session_title_via_aux(user_text: str, assistant_text: str, age
         provider = ''
         model = ''
         base_url = ''
+    runtime_kwargs = {}
+    if (agent is not None or session is not None) and _get_aux_title_config().get('use_session_model') is True:
+        live_runtime = getattr(agent, '_current_main_runtime', None)
+        if callable(live_runtime):
+            runtime_kwargs['main_runtime'] = live_runtime()
+        elif session is not None and getattr(session, 'model', ''):
+            picked_model = session.model
+            picked_provider = getattr(session, 'model_provider', None)
+            try:
+                alias = resolve_model_alias_runtime(picked_provider, picked_model)
+                if alias:
+                    bundle = _resolve_model_alias_connection_bundle(alias, None, getattr(session, 'profile', None))
+                    runtime_model = alias['model']
+                else:
+                    raise_for_unresolved_model_alias_route(picked_provider)
+                    runtime_model, runtime_provider, runtime_url = resolve_model_provider(
+                        model_with_provider_context(picked_model, picked_provider), explicitly_picked=bool(picked_provider),
+                    )
+                    bundle = _resolve_runtime_connection_bundle(
+                        runtime_provider, None, runtime_url, None, getattr(session, 'profile', None),
+                    )
+                runtime_kwargs['main_runtime'] = dict(bundle, model=runtime_model, session_id=conversation_id)
+            except (ValueError, CustomProviderRouteError):
+                return None, 'provider_unroutable_aux', ''
     # Same snapshot-once contract as _generate_llm_session_title_for_agent:
     # a resolvable pin retargets language validation at the pinned script.
     # Snapshot before the context token, since the validation below runs
@@ -7268,6 +7299,7 @@ def _generate_llm_session_title_via_aux(user_text: str, assistant_text: str, age
             model=model,
             base_url=base_url,
             pinned_language=pinned_language,
+            **runtime_kwargs,
         )
     finally:
         if ctx_token is not None:
@@ -7496,7 +7528,7 @@ def _run_background_title_update(session_id: str, user_text: str, assistant_text
                     next_title, llm_status, raw_preview = _generate_llm_session_title_via_aux(user_text, assistant_text, agent=agent, use_agent_model=True, conversation_id=session_id)
                     rejected_model_output = rejected_model_output or llm_status in ('llm_invalid_aux', 'llm_language_mismatch_aux')
             else:
-                next_title, llm_status, raw_preview = _generate_llm_session_title_via_aux(user_text, assistant_text, conversation_id=session_id)
+                next_title, llm_status, raw_preview = _generate_llm_session_title_via_aux(user_text, assistant_text, agent=agent, conversation_id=session_id, session=s)
                 rejected_model_output = llm_status in ('llm_invalid_aux', 'llm_language_mismatch_aux')
                 if not next_title and agent and llm_status in ('llm_error_aux', 'llm_invalid_aux'):
                     next_title, llm_status, raw_preview = _generate_llm_session_title_for_agent(agent, user_text, assistant_text)
@@ -7642,7 +7674,7 @@ def _run_background_title_refresh(session_id: str, user_text: str, assistant_tex
                 if not next_title and llm_status in ('llm_error', 'llm_invalid'):
                     next_title, llm_status, raw_preview = _generate_llm_session_title_via_aux(user_text, assistant_text, agent=agent, use_agent_model=True, conversation_id=session_id)
             else:
-                next_title, llm_status, raw_preview = _generate_llm_session_title_via_aux(user_text, assistant_text, conversation_id=session_id)
+                next_title, llm_status, raw_preview = _generate_llm_session_title_via_aux(user_text, assistant_text, agent=agent, conversation_id=session_id, session=s)
                 if not next_title and agent and llm_status in ('llm_error_aux', 'llm_invalid_aux'):
                     next_title, llm_status, raw_preview = _generate_llm_session_title_for_agent(agent, user_text, assistant_text)
         if not next_title:
@@ -7710,7 +7742,7 @@ def generate_session_title_for_session(session, *, prefer_latest: bool = False, 
     with profiles_api.profile_env_for_background_worker(session, "manual title regeneration", logger_override=logger):
         if not _aux_title_generation_enabled():
             return None, 'title_generation_disabled', ''
-        next_title, llm_status, raw_preview = _generate_llm_session_title_via_aux(user_text, assistant_text, agent=agent, conversation_id=getattr(session, 'session_id', '') or '')
+        next_title, llm_status, raw_preview = _generate_llm_session_title_via_aux(user_text, assistant_text, agent=agent, conversation_id=getattr(session, 'session_id', '') or '', session=session)
     if next_title:
         return next_title, llm_status, raw_preview
     fallback_title = _fallback_title_from_exchange(user_text, assistant_text)

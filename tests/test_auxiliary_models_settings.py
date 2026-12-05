@@ -555,6 +555,7 @@ global.api = async (path, opts) => { posted.push(JSON.parse(opts.body)); return 
 
 // _applyAuxModels is async: extract() slices from the `function` keyword, so
 // re-add the modifier before evaluating the declaration.
+const AUX_SESSION_MODEL = '__session_model__';
 eval('async ' + extract('_applyAuxModels'));
 
 _applyAuxModels().then(() => {
@@ -580,6 +581,7 @@ _applyAuxModels().then(() => {
                 "task": "complex",
                 "provider": "openai",
                 "model": "gpt-5-mini",
+                "use_session_model": False,
             }
         ], f"only the edited row may be saved, got {result['posted']}"
         assert not any(p.get("provider") == "auto" for p in result["posted"]), (
@@ -723,6 +725,65 @@ class TestAuxiliaryModelsBackend:
 
     ROUTES_PY = (ROOT / "api" / "routes.py").read_text(encoding="utf-8")
     CONFIG_PY = (ROOT / "api" / "config.py").read_text(encoding="utf-8")
+
+    def test_compression_session_model_switch_preserves_advanced_settings(self, monkeypatch, tmp_path):
+        import yaml
+        from api import config, routes
+
+        path = tmp_path / "config.yaml"
+        vision = {"provider": "openai", "model": "vision-model"}
+        path.write_text(yaml.safe_dump({"auxiliary": {
+            "vision": vision,
+            "compression": {
+                "provider": "custom:old", "model": "old-model",
+                "base_url": "https://example.invalid/v1", "api_key": "${OLD_KEY}",
+                "api_mode": "anthropic", "key_env": "OLD_KEY",
+                "extra_body": {"thinking": {"type": "enabled"}}, "timeout": 180,
+            },
+        }}), encoding="utf-8")
+        monkeypatch.setattr(config, "_get_config_path", lambda: path)
+        monkeypatch.setattr(config, "reload_config", lambda: None)
+        monkeypatch.setattr(routes, "_csrf_exempt_path", lambda _path: True)
+        monkeypatch.setattr(config, "_supports_auxiliary_session_model", lambda: True)
+        monkeypatch.setattr(routes, "j", lambda _handler, payload, **_kwargs: payload)
+        monkeypatch.setattr(routes, "read_body", lambda _handler: {
+            "scope": "auxiliary", "task": "compression", "provider": "auto",
+            "model": "", "use_session_model": True,
+        })
+
+        response = routes.handle_post(object(), SimpleNamespace(path="/api/model/set", query=""))
+        assert response["ok"]
+        saved = yaml.safe_load(path.read_text(encoding="utf-8"))["auxiliary"]
+        assert saved["vision"] == vision
+        assert saved["compression"] == {
+            "provider": "auto", "model": "", "timeout": 180, "use_session_model": True,
+            "base_url": "https://example.invalid/v1", "api_key": "${OLD_KEY}",
+            "api_mode": "anthropic", "key_env": "OLD_KEY",
+            "extra_body": {"thinking": {"type": "enabled"}},
+        }
+        assert config._aux_task_payload("compression", saved["compression"])["uses_session_model"]
+        assert not config._aux_task_payload("compression", {"key_env": "OLD_KEY"})["uses_session_model"]
+
+    def test_each_auxiliary_task_can_switch_between_session_model_and_auto(self, monkeypatch, tmp_path):
+        import yaml
+        from api import config
+
+        path = tmp_path / "config.yaml"
+        path.write_text("auxiliary: {}\n", encoding="utf-8")
+        monkeypatch.setattr(config, "_get_config_path", lambda: path)
+        monkeypatch.setattr(config, "reload_config", lambda: None)
+        monkeypatch.setattr(config, "_supports_auxiliary_session_model", lambda: True)
+        for task in config.AUX_TASK_SLOTS:
+            config.set_auxiliary_model(task, "auto", "", use_session_model=True)
+            entry = yaml.safe_load(path.read_text(encoding="utf-8"))["auxiliary"][task]
+            assert config._aux_task_payload(task, entry)["uses_session_model"]
+            config.set_auxiliary_model(task, "auto", "", {"timeout": 180})
+            entry = yaml.safe_load(path.read_text(encoding="utf-8"))["auxiliary"][task]
+            assert entry["use_session_model"] is True and entry["timeout"] == 180
+            config.set_auxiliary_model(task, "auto", "", use_session_model=False)
+            entry = yaml.safe_load(path.read_text(encoding="utf-8"))["auxiliary"][task]
+            assert entry == {"provider": "auto", "model": "", "timeout": 180}
+            assert not config._aux_task_payload(task, entry)["uses_session_model"]
 
     def test_model_auxiliary_route_exists(self):
         """/api/model/auxiliary route must be registered in routes.py."""

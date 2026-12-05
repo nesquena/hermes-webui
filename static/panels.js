@@ -13685,6 +13685,7 @@ async function checkUpdatesNow(channelOverride){
 let _auxProviders=[];       // cached provider list from /api/models
 let _auxTasks=[];           // sanitized auxiliary task configs from /api/model/auxiliary
 let _auxOriginalConfig=null; // snapshot of initial config for dirty detection
+const AUX_SESSION_MODEL='__session_model__';
 let _mainAdvancedConfig=null; // current advanced config for the default chat model
 
 function _auxSelectStyle(){
@@ -13727,6 +13728,7 @@ function _normalizeAuxiliaryTasks(rawTasks){
       max_concurrency:rawTask.max_concurrency,
       extra_body:rawTask.extra_body&&typeof rawTask.extra_body==='object'?rawTask.extra_body:{},
       api_key_set:!!rawTask.api_key_set,
+      uses_session_model:rawTask.uses_session_model===true,
       label:meta.label,
       description:meta.description,
     };
@@ -13817,7 +13819,10 @@ function _onAuxProviderChange(taskKey,providers){
  const modelSel=$('aux-model-'+taskKey);
  if(!provSel||!modelSel) return;
  const provider=provSel.value;
- _buildAuxModelOptions(modelSel,provider,providers,'');
+ _buildAuxModelOptions(modelSel,provider===AUX_SESSION_MODEL?'auto':provider,providers,'');
+ modelSel.disabled=provider===AUX_SESSION_MODEL;
+ const advancedBtn=$('aux-advanced-'+taskKey);
+ if(advancedBtn) advancedBtn.disabled=provider===AUX_SESSION_MODEL&&!_auxOriginalConfig?.[taskKey]?.uses_session_model;
  _markAuxDirty();
 }
 
@@ -13904,6 +13909,7 @@ function _mainModelSupportsServiceTier(cfg){
 function _openAuxAdvancedOptions(taskCfg,cfg){
  const isMain=taskCfg==='__main__';
  const taskKey=isMain?'__main__':(taskCfg&&typeof taskCfg==='object'&&typeof taskCfg.task==='string'?taskCfg.task:typeof taskCfg==='string'?taskCfg:'');
+ const useSessionModel=!isMain&&$('aux-prov-'+taskKey)?.value===AUX_SESSION_MODEL;
  const slot=isMain?{task:taskKey,label:(t('settings_label_model')||'Default model')}:_auxTaskLabelFromMeta(taskKey,taskCfg);
  const overlay=_ensureAuxAdvancedModal();
  overlay.dataset.task=taskKey;
@@ -13929,6 +13935,9 @@ function _openAuxAdvancedOptions(taskCfg,cfg){
     `<label style="display:grid;gap:4px;font-size:12px;color:var(--text)"><span style="font-weight:600">${esc(t('settings_aux_advanced_extra_body')||'Extra body JSON')}</span><textarea id="auxAdvancedExtraBody" rows="6" style="width:100%;box-sizing:border-box;padding:7px 8px;background:var(--code-bg);color:var(--text);border:1px solid var(--border2);border-radius:6px;font-size:12px;font-family:var(--font-mono)">${esc(extraBody)}</textarea><span style="font-size:10px;color:var(--muted);line-height:1.35">${esc(t('settings_aux_advanced_extra_body_desc')||'Optional JSON object merged into the model request body.')}</span></label>`+
    _auxAdvancedInputHtml('auxAdvancedApiKey',t('settings_aux_advanced_api_key')||'API key override','',apiKeyHint,'text','autocomplete="one-time-code" inputmode="text" readonly onfocus="this.removeAttribute(&quot;readonly&quot;)"',';-webkit-text-security:disc')+
    `<label style="display:${cfg&&cfg.api_key_set?'flex':'none'};align-items:center;gap:8px;font-size:12px;color:var(--text)"><input id="auxAdvancedApiKeyClear" type="checkbox" style="width:15px;height:15px;accent-color:var(--accent)"><span>${esc(t('settings_aux_advanced_api_key_clear')||'Clear existing API key override')}</span></label>`;
+  if(useSessionModel){
+   for(const id of ['auxAdvancedBaseUrl','auxAdvancedExtraBody','auxAdvancedApiKey','auxAdvancedApiKeyClear']) $(id).disabled=true;
+  }
  }
  const save=$('auxAdvancedSave');
  if(save){
@@ -13940,7 +13949,7 @@ function _openAuxAdvancedOptions(taskCfg,cfg){
     if(!extra||Array.isArray(extra)||typeof extra!=='object'){if(typeof showToast==='function') showToast(t('settings_aux_advanced_extra_body_object_required')||'Extra body must be a JSON object');return;}
    }
    const provSel=isMain?null:$('aux-prov-'+taskKey),modelSel=isMain?$('settingsModel'):$('aux-model-'+taskKey);
-   const provider=isMain?((cfg&&cfg.provider)||''):(provSel?provSel.value:((cfg&&cfg.provider)||'auto'));
+   const provider=isMain?((cfg&&cfg.provider)||''):(provSel&&provSel.value!==AUX_SESSION_MODEL?provSel.value:((cfg&&cfg.provider)||'auto'));
    const model=modelSel&&modelSel.value!=='__custom__'?(modelSel.value||''):((cfg&&cfg.model)||'');
    const advanced={
     base_url:$('auxAdvancedBaseUrl')?.value||'',
@@ -13957,7 +13966,9 @@ function _openAuxAdvancedOptions(taskCfg,cfg){
     advanced.max_concurrency=$('auxAdvancedMaxConcurrency')?.value||'';
    }
    try{
-    await api('/api/model/set',{method:'POST',body:JSON.stringify({scope:isMain?'main':'auxiliary',task:isMain?'':taskKey,provider,model,advanced})});
+    const assignment={scope:isMain?'main':'auxiliary',task:isMain?'':taskKey,provider,model,advanced};
+    if(!isMain&&provSel) assignment.use_session_model=useSessionModel;
+    await api('/api/model/set',{method:'POST',body:JSON.stringify(assignment)});
     if(typeof showToast==='function') showToast(isMain?(t('settings_main_advanced_saved')||'Main model options saved'):(t('settings_aux_advanced_saved')||'Auxiliary options saved'));
     overlay.style.display='none';
     _loadAuxiliaryModels();
@@ -14087,6 +14098,13 @@ async function _loadAuxiliaryModels(){
    provSel.id='aux-prov-'+task.task;
    provSel.style.cssText=_auxSelectStyle();
    _buildAuxProviderOptions(provSel,_auxProviders,cfg.provider);
+   if(auxData?.supports_session_model||cfg.uses_session_model){
+    const sessionOpt=document.createElement('option');
+    sessionOpt.value=AUX_SESSION_MODEL;
+    sessionOpt.textContent=t('settings_aux_use_session_model');
+    provSel.appendChild(sessionOpt);
+    if(cfg.uses_session_model) provSel.value=AUX_SESSION_MODEL;
+   }
    provSel.addEventListener('change',()=>_onAuxProviderChange(task.task,_auxProviders));
    row.appendChild(provSel);
 
@@ -14095,11 +14113,13 @@ async function _loadAuxiliaryModels(){
    modelSel.id='aux-model-'+task.task;
    modelSel.style.cssText=_auxSelectStyle();
    const canonicalModel=_buildAuxModelOptions(modelSel,cfg.provider,_auxProviders,cfg.model);
+   modelSel.disabled=cfg.uses_session_model;
    if(canonicalModel!==cfg.model) needsCanonicalSave=true;
    modelSel.addEventListener('change',()=>_onAuxModelChange(task.task));
    row.appendChild(modelSel);
 
    const advancedBtn=document.createElement('button');
+   advancedBtn.id='aux-advanced-'+task.task;
    advancedBtn.type='button';
    advancedBtn.className='aux-advanced-btn model-advanced-btn';
    const advTitle=t('settings_aux_advanced_button_title')||'Advanced options';
@@ -14149,13 +14169,15 @@ async function _applyAuxModels(){
   const provSel=$('aux-prov-'+task.task);
   const modelSel=$('aux-model-'+task.task);
   if(!provSel) continue;
-  const provider=provSel.value;
+  const useSessionModel=provSel.value===AUX_SESSION_MODEL;
+  const provider=useSessionModel?'auto':provSel.value;
   const model=(modelSel&&modelSel.value!=='__custom__')?(modelSel.value||''):'';
   const orig=_auxOriginalConfig?.[task.task]||{provider:'auto',model:''};
   // Only save if changed
-  if(provider!==orig.provider||model!==orig.model){
+  if(useSessionModel!==!!orig.uses_session_model||provider!==orig.provider||model!==orig.model){
    try{
-    await api('/api/model/set',{method:'POST',body:JSON.stringify({scope:'auxiliary',task:task.task,provider,model})});
+    const assignment={scope:'auxiliary',task:task.task,provider,model,use_session_model:useSessionModel};
+    await api('/api/model/set',{method:'POST',body:JSON.stringify(assignment)});
     saved++;
    }catch(e){
     console.warn('[settings] failed to save aux task',task.task,e);

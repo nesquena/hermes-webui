@@ -7866,6 +7866,14 @@ AUX_TASK_SLOTS: tuple[str, ...] = tuple(item["key"] for item in AUXILIARY_TASK_C
 RETIRED_AUX_TASK_SLOTS: tuple[str, ...] = ("session_search",)
 
 
+def _supports_auxiliary_session_model() -> bool:
+    try:
+        from agent.auxiliary_task_config import SUPPORTS_AUXILIARY_SESSION_MODEL
+    except ImportError:
+        return False
+    return SUPPORTS_AUXILIARY_SESSION_MODEL
+
+
 def _aux_task_payload(task_key: str, entry: dict, fallback_label: str = "", fallback_description: str = "") -> dict:
     """Build the API payload row for a single auxiliary task."""
     if not isinstance(entry, dict):
@@ -7880,6 +7888,7 @@ def _aux_task_payload(task_key: str, entry: dict, fallback_label: str = "", fall
         "max_concurrency": entry.get("max_concurrency", ""),
         "extra_body": entry.get("extra_body") if isinstance(entry.get("extra_body"), dict) else {},
         "api_key_set": bool(str(entry.get("api_key") or "").strip()),
+        "uses_session_model": entry.get("use_session_model") is True,
         "label": fallback_label,
         "description": fallback_description,
     }
@@ -7926,6 +7935,7 @@ def get_auxiliary_models() -> dict:
 
     return {
         "tasks": tasks,
+        "supports_session_model": _supports_auxiliary_session_model(),
         "main": {
             "provider": main_provider,
             "model": main_model,
@@ -7977,7 +7987,10 @@ def _provider_native_auxiliary_model(provider: str, model: str) -> str:
     )
 
 
-def set_auxiliary_model(task: str, provider: str, model: str, advanced: dict | None = None) -> dict:
+def set_auxiliary_model(
+    task: str, provider: str, model: str, advanced: dict | None = None,
+    *, use_session_model: bool | None = None,
+) -> dict:
     """Persist an auxiliary model assignment in config.yaml.
 
     Special case: task='__reset__' clears all auxiliary slots.
@@ -7987,6 +8000,10 @@ def set_auxiliary_model(task: str, provider: str, model: str, advanced: dict | N
     """
     provider = str(provider or "").strip() or "auto"
     model = str(model or "").strip()
+    if use_session_model and (task == "__reset__" or provider != "auto" or model):
+        raise ValueError("Use session model cannot be combined with a fixed provider or model")
+    if use_session_model and not _supports_auxiliary_session_model():
+        raise ValueError("The installed Hermes Agent does not support auxiliary session models")
     config_path = _get_config_path()
     with _cfg_lock:
         # RAW load (#8032 write rule): untouched slots/fields keep their
@@ -8008,6 +8025,7 @@ def set_auxiliary_model(task: str, provider: str, model: str, advanced: dict | N
                     slot_cfg = {}
                 slot_cfg["provider"] = "auto"
                 slot_cfg["model"] = ""
+                slot_cfg.pop("use_session_model", None)
                 aux_cfg[slot] = slot_cfg
             config_data["auxiliary"] = aux_cfg
         else:
@@ -8018,6 +8036,10 @@ def set_auxiliary_model(task: str, provider: str, model: str, advanced: dict | N
             slot_cfg = aux_cfg.get(task, {})
             if not isinstance(slot_cfg, dict):
                 slot_cfg = {}
+            session_mode = use_session_model if use_session_model is not None else (
+                advanced is not None and provider == "auto" and not model
+                and slot_cfg.get("use_session_model") is True
+            )
             # Keep a ${VAR} that already resolves to the submitted value: the
             # advanced dialog re-posts the provider/model it displayed (#8032).
             slot_cfg["provider"] = _preserve_env_ref(slot_cfg.get("provider"), provider, normalize=str.strip)
@@ -8093,11 +8115,17 @@ def set_auxiliary_model(task: str, provider: str, model: str, advanced: dict | N
                         normalize=_normalize_base_url_for_compare,
                     )
             if advanced is not None:
+                if session_mode and isinstance(advanced, dict):
+                    advanced = {key: advanced[key] for key in ("timeout", "download_timeout", "max_concurrency") if key in advanced}
                 try:
                     _apply_advanced_model_options(slot_cfg, advanced)
                 except ValueError as exc:
                     msg = str(exc).replace("advanced model options", "advanced auxiliary options")
                     raise ValueError(msg) from exc
+            if session_mode:
+                slot_cfg["use_session_model"] = True
+            else:
+                slot_cfg.pop("use_session_model", None)
             aux_cfg[task] = slot_cfg
             config_data["auxiliary"] = aux_cfg
 
