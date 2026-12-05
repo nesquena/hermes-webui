@@ -2277,7 +2277,10 @@ async function send(){
     // the text as its draft, as master does (none for a deleted chat). Never clear, navigate or annotate the chat now
     // on screen. A chat that is still running takes master's queue-and-reload
     // branch below instead, on screen or not.
-    if(!_isSessionCurrentPane(activeSid)&&!/session already has an active stream/i.test(errMsg)){
+    // A refused continuation token is handled below, on screen or not, so the
+    // saved draft never keeps the dead token.
+    if(!_isSessionCurrentPane(activeSid)&&!/session already has an active stream/i.test(errMsg)
+      &&!(e&&e.status===409&&/goal_continuation_(stale|already_dispatched)/.test(errMsg))){
       delete INFLIGHT[activeSid];
       if(typeof clearInflightState==='function') clearInflightState(activeSid);
       if(typeof clearOptimisticSessionStreaming==='function') clearOptimisticSessionStreaming(activeSid);

@@ -3872,6 +3872,7 @@ def _run_gateway_chat_streaming(
                     profile_home=profile_home,
                     min_evaluated_at=_turn_started_at if _gateway_evaluated else None,
                     owner=stream_id,
+                    webui_owns_continuation=_webui_owns_goal,
                 ) or {}
                 goal_message = str(decision.get("message") or "").strip()
                 if goal_message:

@@ -141,3 +141,64 @@ def test_held_goal_resumes_when_last_completion_lands_inside_an_ordinary_turn(tm
         assert sid not in goals._HELD_GOAL_CONTINUATIONS
     finally:
         goals.clear_pending_goal_continuation(sid)
+
+
+class _AdoptedState:
+    goal = "go"
+    created_at = 1.0
+    status = "active"
+    turns_used = 1
+    max_turns = 20
+    last_verdict = "continue"
+    last_reason = "more"
+    paused_reason = None
+    last_turn_at = 50.0
+    gates: list = []
+
+
+class _AdoptedMgr:
+    state = _AdoptedState()
+
+    def is_active(self):
+        return True
+
+    def is_waiting(self):
+        return False
+
+    def next_continuation_prompt(self):
+        return "go on"
+
+    def evaluate_after_turn(self, *_a, **_kw):
+        raise AssertionError("an adopted in-turn decision must not be re-judged")
+
+
+@pytest.mark.parametrize("webui_owns", [True, False], ids=["webui_owned", "native_owned"])
+def test_adopted_gateway_wait_saves_a_hold_only_when_webui_owns_the_turn(tmp_path, monkeypatch, webui_owns):
+    """An adopted CONTINUE held for subagents keeps a turn-owned hold; a native-owned turn saves none."""
+    sid = f"sid-adopted-{webui_owns}"
+    _real_schema_db(tmp_path, [("d1", sid, sid, sid, "running")])
+    monkeypatch.setattr(goals, "_manager", lambda *_a, **_kw: _AdoptedMgr())
+    try:
+        out = goals.evaluate_goal_after_turn(
+            sid, "status", profile_home=tmp_path, min_evaluated_at=10.0,
+            owner="stream-adopt", webui_owns_continuation=webui_owns,
+        )
+        assert out["verdict"] == "wait" and out["should_continue"] is False
+        held = goals._HELD_GOAL_CONTINUATIONS.get(sid)
+        if not webui_owns:
+            assert held is None, "a native-owned turn must not gain a second dispatcher"
+            return
+        assert held and held["owner"] == "stream-adopt" and held["goal_identity"] == ("go", 1.0)
+        started = []
+        monkeypatch.setattr(goals, "start_detached_goal_continuation", lambda *a, **k: started.append(a))
+        conn = sqlite3.connect(tmp_path / "state.db")
+        conn.execute("UPDATE async_delegations SET state='completed'")
+        conn.commit()
+        conn.close()
+        # The ordinary turn that folds the last completion releases it once.
+        goals.settle_goal_continuation_after_turn(sid, "", "", cancelled=False)
+        cid = goals.peek_pending_goal_continuation_id(sid)
+        assert cid and started == [(sid, "go on", cid)]
+    finally:
+        goals._HELD_GOAL_CONTINUATIONS.pop(sid, None)
+        goals.clear_pending_goal_continuation(sid)

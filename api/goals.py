@@ -1626,10 +1626,13 @@ def evaluate_goal_after_turn(
     profile_home: str | Path | None = None,
     min_evaluated_at: float | None = None,
     owner: str = "",
+    webui_owns_continuation: bool = False,
 ) -> Dict[str, Any]:
     """Evaluate a completed turn against the standing goal, if any.
 
     *owner* (the judging turn's stream ID) owns any delegation hold it leaves.
+    An adopted in-turn Gateway decision saves that hold only when
+    *webui_owns_continuation*; a native-owned turn is dispatched by the Agent.
     """
     sid = str(session_id or "").strip()
     if not sid:
@@ -1660,7 +1663,14 @@ def evaluate_goal_after_turn(
         ):
             decision = _decision_from_evaluated_state(mgr, state)
             if decision is not None:
-                return _hold_while_delegations_run(_goal_decision_payload(decision, state), sid, profile_home)
+                return _hold_while_delegations_run(
+                    _goal_decision_payload(decision, state),
+                    sid,
+                    profile_home,
+                    remember=bool(webui_owns_continuation),
+                    owner=owner,
+                    goal_identity=(getattr(state, "goal", None), getattr(state, "created_at", None)),
+                )
         if not mgr.is_active():
             return {
                 "status": getattr(state, "status", None),

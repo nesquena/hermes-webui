@@ -2523,3 +2523,42 @@ def test_cleared_goal_prompt_never_launches_under_a_new_goal(monkeypatch, tmp_pa
     assert started == []
     assert webui_goals.peek_pending_goal_continuation_id(sid) is None
     assert sid not in webui_goals._HELD_GOAL_CONTINUATIONS
+
+
+@pytest.mark.parametrize("label", ["goal_continuation_stale", "goal_continuation_already_dispatched"])
+def test_off_pane_refused_continuation_saves_draft_without_its_token(label):
+    """A refusal after the user switched chats drops the dead token from the saved draft."""
+    import json, shutil, subprocess
+    from pathlib import Path
+
+    if not shutil.which("node"):
+        pytest.skip("node not available")
+    src = Path(__file__).parents[1].joinpath("static", "messages.js").read_text(encoding="utf-8")
+    start = src.index("    // #9237: the user switched chats while /api/chat/start was in flight.")
+    refused = src.index("    // Refused continuation token:", start)
+    body = src[start : src.index("      return;\n    }", refused)] + "      return;\n    }"
+    script = """
+const calls=[];const INFLIGHT={s1:1};const activeSid='s1';const _goalContinuationId='dead-token';
+const visible={session_id:'s2'};const S={session:visible,messages:['visible']};const userMsg={};
+const e={status:409,body:'{}'};const errMsg=%s;
+const _failedSendDraftText='continue';const _failedSendFilesSnapshot=[];const _composerDraftClearPromise=null;
+const _ownerTitle='',_ownerHadMessages=true;
+function _isSessionCurrentPane(sid){return sid==='s2'}
+function clearInflightState(){}function clearOptimisticSessionStreaming(){}
+function removeThinking(){calls.push('paneThinking')}function setBusy(){calls.push('paneBusy')}
+function setComposerStatus(){calls.push('paneStatus')}function renderMessages(){calls.push('paneRender')}
+function stopApprovalPollingForSession(sid){calls.push(['stopApproval',sid])}
+function stopClarifyPollingForSession(sid){calls.push(['stopClarify',sid])}
+function showToast(){}function renderSessionList(){}function t(k){return k}
+function _sendOwnerLabel(){return 'x'}function _sendOwnerIsNewChat(){return false}
+function _restoreComposerDraftAfterFailedSend(t,f,sid,p,id){calls.push(['restore',sid,id])}
+function $(){return null}
+(function(){%s})();
+console.log(JSON.stringify({calls,inflight:'s1' in INFLIGHT,msgs:S.messages}));
+""" % (json.dumps(label), body)
+    out = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+    assert ["restore", "s1", ""] in out["calls"], out["calls"]
+    assert ["restore", "s1", "dead-token"] not in out["calls"]
+    assert ["stopApproval", "s1"] in out["calls"] and ["stopClarify", "s1"] in out["calls"]
+    assert not {"paneThinking", "paneBusy", "paneStatus", "paneRender"} & {c for c in out["calls"] if isinstance(c, str)}
+    assert out["msgs"] == ["visible"] and out["inflight"] is False
