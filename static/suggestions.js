@@ -95,6 +95,14 @@
       S.pendingFiles=[];
       if(typeof window.renderTray==='function'){ try{ window.renderTray(); }catch(_){} }
     }
+    // Dieselbe Logik für gestagte Kontextblöcke: send() ruft
+    // _flushSelectionBlocksToComposer() und würde den Text der Auswahl an das
+    // Vorschlags-Label hängen. Also vor dem Senden abkoppeln und im finally
+    // zusammen mit dem Entwurf zurücklegen.
+    let parkedSelections=null;
+    if(typeof window._parkPendingSelections==='function'){
+      try{ parkedSelections=window._parkPendingSelections(); }catch(_){ parkedSelections=null; }
+    }
     msg.value=label;
     try{
       const fn=window.send;
@@ -126,6 +134,13 @@
         if(typeof window.autoResize==='function'){
           try{ window.autoResize(); }catch(_){}
         }
+      }
+      // Geparkte Kontextblöcke kommen im selben Chat zurück — auch wenn der
+      // Nutzer während des Sendens getippt hat; sie gehören dem Entwurf wie die
+      // Anhänge. Nach einem Chatwechsel bleiben sie draußen: die Chips dort
+      // gehören dem anderen Chat.
+      if(parkedSelections&&_sameChat&&typeof window._restoreParkedSelections==='function'){
+        try{ window._restoreParkedSelections(parkedSelections); }catch(_){}
       }
       // send() hat den Server-Draft dieses Chats geleert (text:""). Neu hinterlegen:
       //  - mit geparkten Anhängen immer (der Tipp-Autosave bzw. send() hat sie
