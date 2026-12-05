@@ -278,3 +278,395 @@ def test_aux_route_refuses_a_url_shaped_model_reply(monkeypatch):
 
     assert title is None
     assert status == "llm_invalid_aux"
+
+
+# ── review round 3: the host policy covers every suffix, not a fixed list ──
+#
+# The refusal policy for a generated title used a fixed suffix list, so a bare
+# host outside that list (`cs.stanford.edu`, `example.company`) became a
+# settled title: the regenerate route persisted it, a reload returned it, and
+# both automatic routes saved it with llm_title_generated=True. The host rule
+# is now the same complete-host rule the user-side stripper uses, so a suffix
+# is not a whitelist question.
+
+# Suffixes outside the old fixed list, plus the ones that were already listed.
+OUTSIDE_OLD_SUFFIX_LIST = [
+    "cs.stanford.edu",
+    "example.company",
+]
+
+# Hosts that were already refused by the old fixed list.
+ALREADY_REFUSED_SUFFIXES = [
+    "example.com",
+    "docs.example.org",
+]
+
+# A dotted title that is NOT a host and must stay usable.
+LEGITIMATE_DOTTED_TITLES = [
+    "Node.js",
+    "config.yaml",
+    "README.md",
+    "iPhone 15 Pro",
+    "v1.2.3",
+    "SearXNG 이슈",
+]
+
+
+@pytest.mark.parametrize("host", OUTSIDE_OLD_SUFFIX_LIST + ALREADY_REFUSED_SUFFIXES)
+def test_bare_host_outside_the_old_suffix_list_is_refused(host):
+    """The suffix policy is a host rule, not a whitelist."""
+    from api.streaming import _is_generic_fallback_title, _is_url_shaped_title
+
+    assert _is_url_shaped_title(host) is True, (
+        f"{host!r} is a bare host; it names nothing"
+    )
+    assert _is_generic_fallback_title(host) is True
+
+
+@pytest.mark.parametrize("title", LEGITIMATE_DOTTED_TITLES)
+def test_legitimate_dotted_titles_are_not_refused(title):
+    """A filename or product name that only looks like a host stays usable."""
+    from api.streaming import _is_generic_fallback_title, _is_url_shaped_title
+
+    assert _is_url_shaped_title(title) is False, (
+        f"{title!r} is not a host and must not be refused"
+    )
+    assert _is_generic_fallback_title(title) is False
+
+
+@pytest.mark.parametrize("host", OUTSIDE_OLD_SUFFIX_LIST)
+def test_regenerate_refuses_a_bare_host_outside_the_old_suffix_list(monkeypatch, host):
+    """The manual regenerate route must not persist a bare host.
+
+    The opener is a link with no word-like segment, so the local fallback has
+    no topic to offer either: the model reply is the only candidate, and a
+    bare host must not become the title.
+    """
+    from api import streaming
+
+    class _ProfileEnv:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    import api.profiles as profiles_api
+
+    monkeypatch.setattr(
+        profiles_api, "profile_env_for_background_worker", lambda *a, **k: _ProfileEnv()
+    )
+    monkeypatch.setattr(
+        streaming, "_aux_title_generation_enabled", lambda: True
+    )
+    # The model answers with the bare host.
+    monkeypatch.setattr(
+        streaming, "generate_title_raw_via_aux", lambda *a, **k: (host, "llm_stub")
+    )
+
+    class _Session:
+        session_id = "sid-9389"
+        title = "Untitled"
+        messages = [
+            {"role": "user", "content": "cs.stanford.edu/projects/foo"},
+            {"role": "assistant", "content": ""},
+        ]
+
+    title, status, _raw = streaming.generate_session_title_for_session(_Session())
+
+    assert title is None, f"{host!r} must not become the title"
+    assert status in ("llm_invalid_aux", "llm_empty_title", "empty_title"), status
+
+
+@pytest.mark.parametrize("host", OUTSIDE_OLD_SUFFIX_LIST)
+def test_regenerate_refuses_a_bare_host_and_the_session_keeps_its_title(
+    monkeypatch, tmp_path, host
+):
+    """A refused host must not overwrite the stored title, on disk either.
+
+    The regenerate path persists through the same helper the sidebar uses, so
+    this drives the real route, the real persistence helper and a real
+    save/reload: the session that comes back from disk must still carry the
+    previous title, not the bare host.
+    """
+    from api import models, routes, streaming
+
+    class _ProfileEnv:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    import api.profiles as profiles_api
+
+    monkeypatch.setattr(
+        profiles_api, "profile_env_for_background_worker", lambda *a, **k: _ProfileEnv()
+    )
+    monkeypatch.setattr(streaming, "_aux_title_generation_enabled", lambda: True)
+    monkeypatch.setattr(
+        streaming, "generate_title_raw_via_aux", lambda *a, **k: (host, "llm_stub")
+    )
+
+    # Real save/reload against a scratch session store.
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    monkeypatch.setattr(models, "SESSION_DIR", session_dir)
+
+    from api.models import Session
+
+    sid = "sid-9389-reload"
+    session = Session(sid)
+    session.messages = [
+        {"role": "user", "content": "cs.stanford.edu/projects/foo"},
+        {"role": "assistant", "content": ""},
+    ]
+    session.title = "Previous title"
+    session.save(touch_updated_at=False)
+
+    monkeypatch.setattr(
+        routes, "_get_or_materialize_session", lambda s: session
+    )
+
+    # Drive the real route so the persistence helper is exercised.
+    import io as _io
+    import json as _json
+    from urllib.parse import urlparse
+
+    class _Handler:
+        def __init__(self, raw: bytes):
+            self.status = None
+            self.sent_headers = []
+            self.body = bytearray()
+            self.wfile = self
+            self.rfile = _io.BytesIO(raw)
+            self.headers = {"Content-Length": str(len(raw))}
+            self.request = None
+
+        def send_response(self, status):
+            self.status = status
+
+        def send_header(self, name, value):
+            self.sent_headers.append((name, value))
+
+        def end_headers(self):
+            pass
+
+        def write(self, data):
+            self.body.extend(data)
+
+        def header(self, name):
+            for key, value in self.sent_headers:
+                if key.lower() == name.lower():
+                    return value
+            return None
+
+        def json_body(self):
+            return _json.loads(bytes(self.body).decode("utf-8"))
+
+    raw = _json.dumps({"session_id": sid}).encode("utf-8")
+    handler = _Handler(raw)
+    routes.handle_post(
+        handler, urlparse("http://localhost/api/session/title/regenerate")
+    )
+
+    assert handler.status == 422, (
+        f"a bare host must not be persisted, got {handler.status}"
+    )
+
+    reloaded = Session.load(sid)
+    assert reloaded is not None
+    assert reloaded.title == "Previous title", (
+        f"the stored title changed to {reloaded.title!r}"
+    )
+    assert not getattr(reloaded, "llm_title_generated", False), (
+        "a refused host must not mark the title as successfully generated"
+    )
+
+
+@pytest.mark.parametrize("host", OUTSIDE_OLD_SUFFIX_LIST)
+def test_agent_route_refuses_a_bare_host_outside_the_old_suffix_list(monkeypatch, host):
+    """The agent route must refuse a bare host just like the aux route."""
+    from api import streaming
+
+    monkeypatch.setattr(streaming, "_get_aux_title_config", lambda: {})
+    monkeypatch.setattr(
+        streaming,
+        "generate_title_raw_via_agent",
+        lambda *a, **k: (host, "llm_stub"),
+    )
+
+    title, status, _ = streaming._generate_llm_session_title_for_agent(
+        object(), "hello", "hi"
+    )
+
+    assert title is None
+    assert status == "llm_invalid"
+
+
+@pytest.mark.parametrize("host", OUTSIDE_OLD_SUFFIX_LIST)
+def test_aux_route_refuses_a_bare_host_outside_the_old_suffix_list(monkeypatch, host):
+    """The aux route must refuse a bare host just like the agent route."""
+    from api import streaming
+
+    monkeypatch.setattr(streaming, "_get_aux_title_config", lambda: {})
+    monkeypatch.setattr(
+        streaming,
+        "generate_title_raw_via_aux",
+        lambda *a, **k: (host, "llm_stub"),
+    )
+
+    title, status, _ = streaming._generate_llm_session_title_via_aux("hello", "hi")
+
+    assert title is None
+    assert status == "llm_invalid_aux"
+
+
+@pytest.mark.parametrize("host", OUTSIDE_OLD_SUFFIX_LIST)
+def test_both_automatic_routes_never_save_a_bare_host(monkeypatch, tmp_path, host):
+    """End to end through the automatic title worker: the session that lands
+    on disk must not carry the bare host, and must not be marked as a
+    successfully generated title."""
+    from api import models, streaming
+
+    # Real save/reload: the session is written to a scratch store and read
+    # back, so the assertion is about what a reload returns, not about an
+    # in-memory attribute.
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    monkeypatch.setattr(models, "SESSION_DIR", session_dir)
+
+    from api.models import Session
+
+    sid = "sid-9389-auto"
+    session = Session(sid)
+    session.messages = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "hi"},
+    ]
+    session.title = "Untitled"
+    session.save(touch_updated_at=False)
+
+    monkeypatch.setattr(streaming, "_get_aux_title_config", lambda: {})
+    monkeypatch.setattr(
+        streaming,
+        "generate_title_raw_via_agent",
+        lambda *a, **k: (host, "llm_stub"),
+    )
+    monkeypatch.setattr(
+        streaming,
+        "generate_title_raw_via_aux",
+        lambda *a, **k: (host, "llm_stub"),
+    )
+    monkeypatch.setattr(
+        streaming, "_aux_title_generation_enabled", lambda: True
+    )
+
+    class _ProfileEnv:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    import api.profiles as profiles_api
+
+    monkeypatch.setattr(
+        profiles_api, "profile_env_for_background_worker", lambda *a, **k: _ProfileEnv()
+    )
+
+    events = []
+    streaming._run_background_title_update(
+        session_id=sid,
+        user_text="hello",
+        assistant_text="hi",
+        placeholder_title="Untitled",
+        put_event=lambda kind, data: events.append((kind, data)),
+        agent=object(),
+    )
+
+    reloaded = Session.load(sid)
+    assert reloaded is not None
+    assert reloaded.title != host, (
+        f"the bare host {host!r} was persisted as the session title"
+    )
+    assert not getattr(reloaded, "llm_title_generated", False), (
+        "a refused host must not mark the title as successfully generated"
+    )
+
+
+# ── review round 3: the link topic uses the same complete-host rule ────────
+
+
+def test_bare_host_link_topic_matches_its_https_form():
+    """`example.company/how-to-merge-two-dicts` names the same topic as its
+    `https://` form — the old fixed suffix list gave the bare form nothing."""
+    from api.streaming import _first_link_topic
+
+    bare = _first_link_topic("example.company/how-to-merge-two-dicts")
+    full = _first_link_topic("https://example.company/how-to-merge-two-dicts")
+
+    assert bare == full == "how to merge two dicts"
+
+
+def test_bare_host_link_topic_outside_the_old_suffix_list():
+    """A suffix outside the old list is still a host with a topic."""
+    from api.streaming import _first_link_topic
+
+    assert (
+        _first_link_topic("example.company/how-to-merge-two-dicts")
+        == "how to merge two dicts"
+    )
+    assert _first_link_topic("cs.stanford.edu/how-to-merge-two-dicts") == (
+        "how to merge two dicts"
+    )
+
+
+def test_opaque_link_ids_still_refuse_a_topic():
+    """The complete-host rule must not weaken the opaque-id refusal."""
+    from api.streaming import _first_link_topic
+
+    assert _first_link_topic("https://youtu.be/dQw4w9WgXcQ") == ""
+    assert _first_link_topic("https://x.com/someuser/status/1862345678901234567") == ""
+
+
+def test_repository_and_subreddit_link_topics_are_kept():
+    """The repository and subreddit shapes keep their own rules."""
+    from api.streaming import _first_link_topic
+
+    assert _first_link_topic("github.com/owner/phonetrack") == "phonetrack"
+    assert _first_link_topic("reddit.com/r/SomeSub/comments/abc") == "SomeSub"
+
+
+def test_fallback_topic_from_a_bare_host_outside_the_old_suffix_list():
+    """The local fallback names the link's topic for a bare host too."""
+    from api.streaming import _fallback_title_from_exchange
+
+    assert (
+        _fallback_title_from_exchange(
+            "example.company/how-to-merge-two-dicts", ""
+        )
+        == "how to merge two dicts"
+    )
+
+
+def test_a_filename_does_not_claim_the_first_links_topic():
+    """A filename that only looks like a host is not a link.
+
+    `README.md` before a real link must not take the link's topic: the
+    complete-host rule has to skip the filename exceptions, or the bare-host
+    branch swallows the topic the user actually pasted.
+    """
+    from api.streaming import _first_link_topic
+
+    assert (
+        _first_link_topic("README.md 然后 github.com/owner/phonetrack")
+        == "phonetrack"
+    )
+    assert (
+        _first_link_topic("config.yaml 打开 https://github.com/owner/phonetrack")
+        == "phonetrack"
+    )
+    assert _first_link_topic("Node.js 教程 github.com/owner/phonetrack") == (
+        "phonetrack"
+    )

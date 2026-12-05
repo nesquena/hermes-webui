@@ -5981,6 +5981,17 @@ _BARE_HOST_RE = re.compile(
     re.IGNORECASE,
 )
 
+# The same complete-host rule, anchored to the whole string. A title that is
+# exactly a bare host (`cs.stanford.edu`, `example.company`) names nothing, so
+# it must be refused the same way a full URL is — the host policy is one rule,
+# not a per-call-site suffix list (#9389).
+_BARE_HOST_ONLY_RE = re.compile(
+    r'\A(?P<host>(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)+'
+    r'(?P<suffix>[a-zA-Z]{2,}))(?![a-zA-Z0-9-])'
+    r'(?::\d+)?(?P<path>/[^' + _LINK_STOP_CHARS + r']*)?\Z',
+    re.IGNORECASE,
+)
+
 
 def _strip_bare_host(match: 're.Match[str]') -> str:
     """Replace a bare host, keeping a filename that only looks like one."""
@@ -5990,6 +6001,22 @@ def _strip_bare_host(match: 're.Match[str]') -> str:
     ):
         return match.group(0)
     return ' '
+
+
+def _is_bare_host_name(text: str) -> bool:
+    """True when *text* is exactly a bare host, filename exceptions aside.
+
+    The complete-host boundary is the same one the user-side stripper uses:
+    `example.company` is a host, and `example.com` inside `example.company` is
+    not a complete host. A filename that only looks like a host (`Node.js`,
+    `config.yaml`) is not a host, so a legitimate product title survives (#9389).
+    """
+    m = _BARE_HOST_ONLY_RE.match(str(text or '').strip())
+    if not m:
+        return False
+    if not m.group('path') and m.group('suffix').lower() in _LINK_FILE_SUFFIXES:
+        return False
+    return True
 
 
 def _strip_links_for_script_tally(text: str) -> str:
@@ -6040,12 +6067,6 @@ def _strip_links_for_script_tally(text: str) -> str:
     s = re.sub(r'(?<!\w)/(?:[\w.~-]+/)+[\w.~-]*', _strip_bare_path, s)
     return re.sub(r'\s+', ' ', s).strip()
 
-
-# Host suffixes recognised when a link's topic has to be named (#9389).
-_LINK_HOST_SUFFIXES = (
-    'com', 'org', 'net', 'io', 'dev', 'ai', 'co', 'me', 'app', 'sh', 'gg',
-    'so', 'xyz', 'info', 'cn', 'kr', 'jp', 'ru', 'de', 'uk', 'fr',
-)
 
 # Path segments that carry no topic: platform scaffolding and opaque ids.
 _LINK_NOISE_SEGMENTS = {
@@ -6157,12 +6178,19 @@ def _first_link_topic(text: str) -> str:
     if not m:
         m = re.search(r'\bwww\.\S+', s)
     if not m:
-        m = re.search(
-            r'\b(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)+'
-            r'(?:' + '|'.join(_LINK_HOST_SUFFIXES) + r')(?::\d+)?(?:/\S*)?',
-            s,
-            flags=re.IGNORECASE,
-        )
+        # A bare host, matched with the same complete-host rule as the
+        # user-side stripper: `example.company/how-to-merge-two-dicts` is a
+        # link, and its topic is the same one its `https://` form gives. The
+        # old fixed suffix list missed `.edu` and `.company`, so those hosts
+        # produced no topic at all.
+        #
+        # A filename that only looks like a host (`README.md`, `config.yaml`)
+        # is not a link, so it must not claim the first link's topic.
+        for cand in _BARE_HOST_RE.finditer(s):
+            if not cand.group('path') and cand.group('suffix').lower() in _LINK_FILE_SUFFIXES:
+                continue
+            m = cand
+            break
     if not m:
         return ''
     return _link_topic_from_url(m.group(0))
@@ -6173,9 +6201,6 @@ _URL_SHAPED_TITLE_RE = re.compile(
     r'https?://\S*'          # full URL
     r'|www\.\S+'             # bare www host
     r'|https?\s+\S+'         # a scheme and one fragment: "https www"
-    r'|(?:[a-zA-Z0-9-]+\.)+'
-    r'(?:com|org|net|io|dev|ai|co|me|app|sh|gg|so|xyz|info|cn|kr|jp|ru|de|uk|fr)'
-    r'(?:/\S*)?'             # bare domain
     r')\s*$',
     flags=re.IGNORECASE,
 )
@@ -6187,11 +6212,18 @@ def _is_url_shaped_title(title) -> bool:
     A chat named ``https www`` describes nothing. Leaving the title unsettled is
     better than persisting a fragment, so every place that decides what to save
     refuses these.
+
+    A bare host is judged by the same complete-host rule as the user-side
+    stripper, so every real suffix is covered — ``cs.stanford.edu`` and
+    ``example.company`` are hosts just like ``example.com`` — while a filename
+    that only looks like a host (``Node.js``) stays a usable title.
     """
     s = str(title or '').strip()
     if not s:
         return False
-    return bool(_URL_SHAPED_TITLE_RE.match(s))
+    if _URL_SHAPED_TITLE_RE.match(s):
+        return True
+    return _is_bare_host_name(s)
 
 
 def _dominant_script(text: str) -> str:
