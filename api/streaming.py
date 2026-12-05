@@ -13039,6 +13039,37 @@ def _decode_tool_result_payload(function_result):
     return decoded
 
 
+def _is_json_object_shaped_text(function_result) -> bool:
+    """#7653 round 19: is this input JSON-**object**-shaped text?
+
+    ``_decode_tool_result_payload`` returns ``None`` for two very different
+    kinds of input:
+
+    * genuinely non-JSON text (plain prose, list text, an ``Error: …``
+      line) — the Agent's own generic marker heuristic at
+      ``agent/display.py:740-742`` still applies to these, so
+      ``_tool_result_is_error`` mirrors it on the raw text;
+    * JSON-object-shaped text that simply fails to decode (a truncated
+      payload, or a valid object followed by trailing garbage) — the
+      decoder deliberately rejects these conservatively and promises
+      never to substring-scan them, because a truncated payload can
+      still contain the literal ``"error"`` key text.
+
+    The caller must be able to tell the two apart; before this helper
+    existed every ``None`` fell through to the substring scan, so the
+    reviewer's ``'{"exit_code": 0, "error": null} trailing'`` was
+    classified failed purely on the ``"error"`` key name.
+    """
+    if isinstance(function_result, (bytes, bytearray)):
+        try:
+            function_result = function_result.decode('utf-8', errors='replace')
+        except Exception:
+            return False
+    if not isinstance(function_result, str):
+        return False
+    return function_result.strip().startswith('{')
+
+
 def _tool_result_is_error(name, function_result) -> bool:
     """#7358: the structured tool_complete callback signature is
     ``(tool_call_id, name, args, function_result)`` and does not
@@ -13079,10 +13110,19 @@ def _tool_result_is_error(name, function_result) -> bool:
     """
     payload = _decode_tool_result_payload(function_result)
     if payload is None:
-        # Not decodable as a JSON object. The Agent's generic heuristic
-        # (agent/display.py:740-742) still inspects the raw text for
-        # ``"error"`` / ``"failed"`` markers and an ``Error`` prefix on
-        # non-JSON results, so mirror that on the raw text only.
+        if _is_json_object_shaped_text(function_result):
+            # #7653 round 19: JSON-object-shaped text that failed to decode
+            # (truncated payload, or a valid object plus trailing garbage).
+            # _decode_tool_result_payload rejects these conservatively and
+            # promises never to substring-scan them, because a truncated
+            # payload can still carry the literal ``"error"`` key text.
+            # Honour that contract: unclassified, so never failed.
+            return False
+        # Not decodable as a JSON object and not JSON-object-shaped either.
+        # The Agent's generic heuristic (agent/display.py:740-742) still
+        # inspects the raw text for ``"error"`` / ``"failed"`` markers and
+        # an ``Error`` prefix on non-JSON results, so mirror that on the
+        # raw text only.
         if isinstance(function_result, str):
             head = function_result[:500].lower()
             if '"error"' in head or '"failed"' in head or function_result.startswith('Error'):
