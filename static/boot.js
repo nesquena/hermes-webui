@@ -2482,7 +2482,10 @@ window.renderTranscript=function(container, messages, opts){
   function _voiceModeSend(){
     if(!_voiceModeActive) return;
     const producerHandle=_voiceComposerProducerToken;
-    const resolveOwner=()=>_composerProducerOwnerState(producerHandle);
+    // Follow a handle that a blank-page transition re-issued after this send
+    // captured the original: the adopted handle is the one that can resolve the
+    // destination session (greptile P1, 2026-12-05).
+    const resolveOwner=()=>_composerProducerOwnerState(_voiceComposerProducerToken||producerHandle);
     const retireStaleSend=()=>{
       _voiceModeThinkingSid=null;
       try{if(_recognition)_recognition.abort();}catch(_){}
@@ -2960,6 +2963,18 @@ window.renderTranscript=function(container, messages, opts){
     _installAutoReadHook();
   }
 
+  // #6423 (greptile P1): a handle minted on the blank page has neither a
+  // transition generation nor an owner session, so a New Chat started later can
+  // never attach it: the buffered speech drains into the new composer, but the
+  // waiting _voiceModeSend() resolves no owner and retires unsent. Re-issue the
+  // handle for the transition that is creating the first session.
+  function _adoptForBlankPageTransition(){
+    const handle=_voiceComposerProducerToken;
+    if(!handle||handle.generation!=null||handle.ownerSid!=null)return;
+    if(typeof _newComposerProducerHandle!=='function')return;
+    _voiceComposerProducerToken=_newComposerProducerHandle('voice-mode');
+  }
+
   modeBtn.onclick=()=>{
     if(_voiceModeActive){
       _deactivate();
@@ -2974,6 +2989,7 @@ window.renderTranscript=function(container, messages, opts){
   window._voiceModeDeactivate=_deactivate;
   window._voiceModeSuspendForContextSwitch=_suspendForContextSwitch;
   window._voiceModeImmediateSend=_voiceModeSend;
+  window._adoptBlankPageComposerProducers=_adoptForBlankPageTransition;
 })();
 function _currentSessionIsReusableEmptyChat(){
   if(!S.session) return false;

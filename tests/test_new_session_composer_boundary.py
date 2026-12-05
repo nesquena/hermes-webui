@@ -5602,3 +5602,148 @@ def test_staged_files_survive_a_chat_switch_repaint():
     )
     assert result["restored"] == ["A.txt"]
     assert result["sameObject"] is True
+
+
+def test_profile_switch_buffers_composer_input_until_it_settles():
+    """#6423 (greptile P1): the profile switch persists the source draft before
+    its awaits, so a file or workspace reference dropped while the composer is
+    frozen must not mutate the tray/textarea that the hand-off later clears.
+    It is held and attached once the switch releases the lock."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is required for the browser behavior harness")
+    helpers = "\n".join([
+        _function(
+            PANELS_JS,
+            "_profileSwitchComposerHoldActive",
+            "\nfunction _bufferComposerInputForProfileSwitch",
+        ),
+        _function(
+            PANELS_JS,
+            "_bufferComposerInputForProfileSwitch",
+            "\nfunction _insertWorkspaceReferenceAtCaret",
+        ),
+        _function(
+            PANELS_JS,
+            "_insertWorkspaceReferenceAtCaret",
+            "\nfunction _flushComposerInputBufferForProfileSwitch",
+        ),
+        _function(
+            PANELS_JS,
+            "_flushComposerInputBufferForProfileSwitch",
+            "\ndocument.addEventListener('dragover'",
+        ),
+    ])
+    script = textwrap.dedent(
+        f"""
+        let _profileSwitchComposerInputBuffer=null;
+        const msg={{
+          value:'existing',selectionStart:8,selectionEnd:8,
+          _composerDisabledReasons:new Set(['profile-switch']),
+        }};
+        function $(id){{return id==='msg'?msg:null;}}
+        const attached=[];
+        function addFiles(files){{attached.push(...files.map(file=>file.name));}}
+        function autoResize(){{}}
+        {helpers}
+        const bufferedFile=_bufferComposerInputForProfileSwitch([{{name:'late.pdf'}}],'/ws/late.py');
+        const whileHeld=_flushComposerInputBufferForProfileSwitch();
+        const heldState={{attached:[...attached],text:msg.value}};
+        msg._composerDisabledReasons.delete('profile-switch');
+        const afterRelease=_flushComposerInputBufferForProfileSwitch();
+        process.stdout.write(JSON.stringify({{
+          bufferedFile,whileHeld,heldState,afterRelease,
+          attached,text:msg.value,
+        }}));
+        """
+    )
+    proc = _run_node_script(script, timeout=30)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    result = json.loads(proc.stdout)
+    assert result["bufferedFile"] is True
+    assert result["whileHeld"] == 0, "a held composer must not flush mid-switch"
+    assert result["heldState"] == {"attached": [], "text": "existing"}, (
+        "a drop during the switch must not mutate the source tray or textarea"
+    )
+    assert result["afterRelease"] == 2
+    assert result["attached"] == ["late.pdf"]
+    assert result["text"] == "existing @/ws/late.py ", (
+        "a buffered workspace reference must land at the settled caret"
+    )
+
+    # The drop listener must consult the hold before either mutation path, and
+    # switchToProfile must flush only after it releases the composer lock.
+    drop_start = PANELS_JS.index("document.addEventListener('drop'")
+    drop_end = PANELS_JS.index("\n\n// ── Settings panel", drop_start)
+    drop_handler = PANELS_JS[drop_start:drop_end]
+    assert drop_handler.index("_profileSwitchComposerHoldActive()") < drop_handler.index(
+        "addFiles("
+    )
+    assert "_insertWorkspaceReferenceAtCaret(wsPath)" in drop_handler
+    switch = _function(PANELS_JS, "switchToProfile", "\n\nfunction openProfileCreate")
+    release = switch.index("setProfileSwitchComposerPending(false)")
+    flush = switch.index("_flushComposerInputBufferForProfileSwitch()")
+    assert release < flush
+
+
+def test_blank_page_voice_handle_is_adopted_by_the_first_transition():
+    """#6423 (greptile P1): a Voice Mode handle minted on the blank page carries
+    generation:null and ownerSid:null, so the first New Chat can never attach it
+    and the buffered utterance is left unsent. The transition must re-issue the
+    handle for its destination."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is required for the browser behavior harness")
+    adopt = _function(
+        BOOT_JS, "_adoptForBlankPageTransition", "\n\n  modeBtn.onclick"
+    )
+    script = textwrap.dedent(
+        f"""
+        let _voiceComposerProducerToken={{
+          producerToken:'voice-mode',generation:null,ownerRole:'owner',ownerSid:null,
+        }};
+        let minted=0;
+        function _newComposerProducerHandle(prefix){{
+          minted++;
+          return {{
+            producerToken:prefix+':1',generation:7,
+            ownerRole:'destination',ownerSid:null,
+          }};
+        }}
+        {adopt}
+        _adoptForBlankPageTransition();
+        const adopted=_voiceComposerProducerToken;
+        _adoptForBlankPageTransition();
+        const stable=_voiceComposerProducerToken;
+        const sessionHandle={{
+          producerToken:'voice-mode',generation:null,ownerRole:'owner',ownerSid:'s1',
+        }};
+        _voiceComposerProducerToken=sessionHandle;
+        _adoptForBlankPageTransition();
+        process.stdout.write(JSON.stringify({{
+          minted,adoptedGeneration:adopted.generation,adoptedRole:adopted.ownerRole,
+          stable:stable===adopted,sessionHandleUntouched:_voiceComposerProducerToken===sessionHandle,
+        }}));
+        """
+    )
+    proc = _run_node_script(script, timeout=30)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    result = json.loads(proc.stdout)
+    assert result["minted"] == 1, "only the blank-page handle gets re-issued"
+    assert result["adoptedGeneration"] == 7
+    assert result["adoptedRole"] == "destination"
+    assert result["stable"] is True, "an already adopted handle stays stable"
+    assert result["sessionHandleUntouched"] is True, (
+        "a handle that owns a session must never be re-issued"
+    )
+
+    begin = _function(
+        UI_JS, "_beginComposerOwnershipTransition", "\nfunction _bindComposerOwnershipDestination"
+    )
+    assert "!sourceSid" in begin
+    assert "_adoptBlankPageComposerProducers" in begin
+    assert "window._adoptBlankPageComposerProducers=_adoptForBlankPageTransition;" in BOOT_JS
+    voice_send = _function(BOOT_JS, "_voiceModeSend", "\n\n  function _speakResponse")
+    assert "_voiceComposerProducerToken||producerHandle" in voice_send, (
+        "a send that started before the adoption must resolve the adopted handle"
+    )

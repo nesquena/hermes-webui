@@ -310,6 +310,15 @@ function _beginComposerOwnershipTransition(sourceSid,sourceProfile,options={}){
   };
   _composerOwnershipTransition=token;
   _rememberComposerOwnerState(token.sourceSid,token.sourceProfile,token.sourceState,token.generation);
+  // A producer minted on the blank page carries generation:null and ownerSid:null,
+  // so once this transition creates the first session it can never resolve an
+  // owner again: its buffered speech drains into the destination composer, but
+  // the waiting send resolves nothing and retires unsent (greptile P1,
+  // 2026-12-05). Let those producers re-issue themselves for this transition.
+  if(!sourceSid&&typeof window!=='undefined'
+    &&typeof window._adoptBlankPageComposerProducers==='function'){
+    try{window._adoptBlankPageComposerProducers();}catch(_){}
+  }
   return token;
 }
 function _bindComposerOwnershipDestination(token,sid,profile){

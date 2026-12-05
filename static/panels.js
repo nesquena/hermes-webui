@@ -8429,6 +8429,13 @@ async function switchToProfile(name) {
     if(_switchGen===_profileSwitchGeneration){
       setProfileSwitchComposerPending(false);
       if(typeof updateSendBtn==='function')updateSendBtn();
+      // A drop/reference that arrived while the lock was held was buffered
+      // instead of mutating the source tray the switch had already saved. Now
+      // that the composer settled (fresh session, or the rolled-back source),
+      // attach it before the queue drain looks at the composer.
+      if(typeof _flushComposerInputBufferForProfileSwitch==='function'){
+        _flushComposerInputBufferForProfileSwitch();
+      }
       // The composer lock was also pausing the queued-turn drain: a queued
       // prompt must not start while the source draft save or the profile POST
       // is pending. Now that the lock is released, resume for whatever session
@@ -8658,6 +8665,55 @@ async function loadMemory(force) {
 
 // Drag and drop
 const wrap=$('composerWrap');let dragCounter=0;
+// #6423 (greptile P1): a profile switch freezes the composer controls, but
+// document-level drops still reach this handler. The switch has already saved
+// the source draft it will hand to newSession(), so mutating the tray or the
+// textarea here writes content that snapshot never sees — and the hand-off
+// then clears it. Buffer those drops instead; switchToProfile() flushes them
+// into whichever composer the switch settles on.
+let _profileSwitchComposerInputBuffer=null;
+function _profileSwitchComposerHoldActive(){
+  const msg=$('msg');
+  return !!(msg&&msg._composerDisabledReasons
+    &&typeof msg._composerDisabledReasons.has==='function'
+    &&msg._composerDisabledReasons.has('profile-switch'));
+}
+function _bufferComposerInputForProfileSwitch(files,wsPath){
+  const buffer=_profileSwitchComposerInputBuffer
+    ||(_profileSwitchComposerInputBuffer={files:[],paths:[]});
+  if(files&&files.length)buffer.files.push(...files);
+  if(wsPath)buffer.paths.push(wsPath);
+  return true;
+}
+function _insertWorkspaceReferenceAtCaret(wsPath){
+  const msgEl=$('msg');
+  if(!msgEl)return false;
+  const start=msgEl.selectionStart;const end=msgEl.selectionEnd;
+  const val=msgEl.value;
+  const prefix=start>0&&!val[start-1].match(/\s/)?' ':'';
+  const insert=prefix+'@'+wsPath+' ';
+  msgEl.value=val.slice(0,start)+insert+val.slice(end);
+  msgEl.selectionStart=msgEl.selectionEnd=start+insert.length;
+  return true;
+}
+function _flushComposerInputBufferForProfileSwitch(){
+  const buffer=_profileSwitchComposerInputBuffer;
+  if(!buffer||_profileSwitchComposerHoldActive())return 0;
+  _profileSwitchComposerInputBuffer=null;
+  const files=buffer.files||[];
+  const paths=buffer.paths||[];
+  if(files.length&&typeof addFiles==='function')addFiles(files);
+  let inserted=0;
+  for(const wsPath of paths){
+    if(_insertWorkspaceReferenceAtCaret(wsPath))inserted++;
+  }
+  if(files.length||inserted){
+    if(typeof autoResize==='function')autoResize();
+    const msg=$('msg');
+    if(msg&&typeof msg.focus==='function')msg.focus();
+  }
+  return files.length+inserted;
+}
 document.addEventListener('dragover',e=>e.preventDefault());
 document.addEventListener('dragenter',e=>{e.preventDefault();
   const isWsPath=e.dataTransfer.types.includes('application/ws-path');
@@ -8676,17 +8732,16 @@ document.addEventListener('drop',e=>{
   e.preventDefault();dragCounter=0;wrap.classList.remove('drag-over');
   // Workspace file/folder drag → insert @path reference into composer
   const wsPath=e.dataTransfer.getData('application/ws-path');
+  if(_profileSwitchComposerHoldActive()){
+    // A switch owns the composer and has already saved the source draft it
+    // hands to newSession(); writing here would be cleared with the visible
+    // tray. Hold the input for the switch's settlement (see switchToProfile).
+    _bufferComposerInputForProfileSwitch(
+      wsPath?[]:Array.from(e.dataTransfer.files||[]),wsPath);
+    return;
+  }
   if(wsPath){
-    const msgEl=$('msg');
-    if(msgEl){
-      const start=msgEl.selectionStart;const end=msgEl.selectionEnd;
-      const val=msgEl.value;
-      const prefix=start>0&&!val[start-1].match(/\s/)?' ':'';
-      const insert=prefix+'@'+wsPath+' ';
-      msgEl.value=val.slice(0,start)+insert+val.slice(end);
-      msgEl.selectionStart=msgEl.selectionEnd=start+insert.length;
-      msgEl.focus();
-    }
+    if(_insertWorkspaceReferenceAtCaret(wsPath))$('msg').focus();
     return;
   }
   // OS file drag → attach files
