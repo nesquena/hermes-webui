@@ -139,6 +139,12 @@ _OVERRIDES = r"""
     'saveInflightState', 'attachLiveStream', '_dismissHandoffHint', 'hideCmdDropdown',
   ];
   for (const name of noops) window[name] = () => {};
+  // #9498 (master): a send that lands on a chat whose own start is still
+  // pending queues its text into that chat. ui.js owns the real function; this
+  // page loads messages.js without ui.js, so record the call instead.
+  window.queueSessionMessage = (sid, entry) => {
+    (window.__queuedMessages = window.__queuedMessages || []).push({sid, entry});
+  };
   const rememberNewChatDraftSession = window._rememberNewChatDraftSession;
   window._rememberNewChatDraftSession = session => {
     window.__rememberedNewChatDraft = JSON.parse(JSON.stringify(session));

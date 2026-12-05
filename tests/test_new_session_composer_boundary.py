@@ -4164,13 +4164,18 @@ def test_removing_last_context_card_rechecks_paused_queue():
 
 def test_send_finally_releases_guard_before_resuming_owned_queue():
     send = _function(MESSAGES_JS, "send", "\n\nasync function startRegeneration")
-    capture = send.index("const _completedSendSid=_sendInProgressSid;")
+    capture = send.index("const _completedSendSid=_sendLockSid;")
     release = send.index("_sendInProgress=false;", capture)
     clear_owner = send.index("_sendInProgressSid=null;", release)
     owner_guard = send.index("S.session.session_id===_completedSendSid", clear_owner)
     resume = send.index("_resumeQueuedSessionMessageIfComposerEmpty();", owner_guard)
 
-    assert "_sendInProgressSid=S.session&&S.session.session_id||null;" in send
+    # #9498: the lock stays unbound until its chat is known (_sendLockSid). If
+    # it were bound to the on-screen chat here, that same chat's own start would
+    # read as another chat's pending lock and every send would queue instead of
+    # post.
+    assert "_sendInProgressSid=S.session&&S.session.session_id||null;" not in send
+    assert "_sendLockSid=activeSid;" in send
     assert capture < release < clear_owner < owner_guard < resume
 
 
