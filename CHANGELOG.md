@@ -35,6 +35,12 @@
 
 ### Fixed
 
+- **A message sent in one chat while another chat's reply is still starting now goes to the chat it was typed in (#9526, fixes #9498).**
+  - **What broke:** `send()` held one re-entry lock for every chat until `POST /api/chat/start` settled. If you switched to chat B while chat A's start was pending and sent, B's text was queued into A, B's composer was cleared, and the text later ran in A. Nothing was posted to B.
+  - **The fix:** admission is now per chat. A lock bound to another chat's pending start is set aside, and the send for the chat on screen takes its normal path. Each send releases only its own lock, and the four places that read the lock (live-stream attach, idle reconcile, the in-flight purge and the optimistic-row keep) now ask about their own chat.
+  - **Slash commands:** a slash command whose metadata lookup outlasts a switch to another chat now stops without posting, so it can't bind to that chat or release its pending lock. A slash send begun with no chat open that finishes on a chat with a pending start is queued into that chat as typed (so `/moa` stays `/moa`) and with its continuation token, as before, and that chat's own draft is kept.
+  - **Unchanged:** a second send in the same chat is still queued, and a send that is still creating its chat still holds every other chat back.
+
 - **The profile dropdown no longer lists `default` twice, and the fast profile listing keeps its filters on more Agent builds (#9367, part of #9358, thanks @Le0wang06).**
   - When a `profiles/default` directory with a `config.yaml` existed, the dropdown showed a second `default` row under the real one. The fast listing now skips that directory, since the base home is already listed as `default`.
   - Some Agent builds export only one of the two optional profile helpers (the identity check and the deleted-profile check). The listing used to import both together, so on those builds it lost both filters. Each is now imported on its own, so whichever one exists still applies.
