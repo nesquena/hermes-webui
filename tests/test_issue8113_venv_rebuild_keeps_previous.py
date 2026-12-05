@@ -14,14 +14,18 @@ directory this script did not create is never trusted or deleted.
 
 These tests run the real bash functions from ``docker_init.bash`` with a fake
 ``uv`` on ``PATH``, the real ``scripts/docker_venv_python.py --admits`` check,
-and stand-ins for the dependency installers.
+and stand-ins for the dependency installers. Those functions rename with GNU
+``mv -T`` (the container's coreutils), so the tests that run them skip on a host
+whose ``mv`` has no ``-T``, such as macOS's BSD ``mv`` (#8931).
 """
 
 from __future__ import annotations
 
+import functools
 import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -118,7 +122,18 @@ def _layout(root: Path) -> dict[str, Path]:
     }
 
 
+@functools.lru_cache(maxsize=None)
+def _mv_supports_no_target_directory() -> bool:
+    with tempfile.TemporaryDirectory() as tmp:
+        src, dst = Path(tmp) / "src", Path(tmp) / "dst"
+        src.mkdir()
+        result = subprocess.run(["mv", "-T", str(src), str(dst)], capture_output=True, timeout=20, check=False)
+        return result.returncode == 0 and dst.is_dir() and not src.exists()
+
+
 def _run(tmp_path: Path, paths: dict[str, Path], call: str, **fake: str) -> tuple[str, str]:
+    if not _mv_supports_no_target_directory():
+        pytest.skip("docker_init.bash renames with GNU `mv -T`; this host's mv has no -T (#8931)")
     bindir = tmp_path / "fakebin"
     bindir.mkdir(exist_ok=True)
     uv = bindir / "uv"
