@@ -363,8 +363,21 @@ class TestFrontendWiring:
         idx = cmds.find("async function _trySteer(")
         assert idx >= 0
         body = _source_between(cmds, "async function _trySteer(", "\nasync function cmdTitle")
-        assert "const ownerSid=(typeof S!=='undefined'&&S.session&&S.session.session_id)||null;" in body
-        assert "const pendingFilesSnapshot=typeof S!=='undefined'&&Array.isArray(S.pendingFiles)?[...S.pendingFiles]:[];" in body
+        # #7781 review 2026-12-04: _trySteer accepts the owner the CALLER
+        # captured before its own network await (opts.owner). The captured
+        # session/run/files are authoritative when present; without opts.owner
+        # the pre-existing live-state behaviour is unchanged. The intent of
+        # this test is unchanged — the steer must use a CAPTURED owner and
+        # CAPTURED files, never whatever is live at upload time — so the
+        # assertion tracks the new contract instead of the old literal.
+        assert "const _owner=opts&&opts.owner?opts.owner:null;" in body
+        # The captured owner is authoritative when the caller supplies one …
+        assert "const ownerSid=(_owner&&_owner.sid)" in body
+        assert "const ownerStreamId=(_owner&&_owner.streamId!=null)" in body
+        assert "const pendingFilesSnapshot=(_owner&&Array.isArray(_owner.files))" in body
+        # … and the live state is the fallback for callers that do not.
+        assert "S.session&&S.session.session_id)||null);" in body
+        assert "Array.isArray(S.pendingFiles)?[...S.pendingFiles]:[]);" in body
         assert "steerText=await _steerTextWithPendingFiles(originalMsg,ownerSid,pendingFilesSnapshot)" in body
         assert "body:JSON.stringify({session_id:ownerSid,text:steerText})" in body, (
             "steer endpoint must receive the captured owner session id and attachment-enriched text"

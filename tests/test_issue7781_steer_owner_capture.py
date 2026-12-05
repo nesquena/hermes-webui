@@ -159,6 +159,10 @@ const ctx = {
   setComposerStatus(){},
   uploadPendingFiles: async (opts) => {
     apiCalls.push({ path: '/api/upload', opts: opts || null });
+    const _files = (opts && opts.files) || [];
+    // Record WHICH files were uploaded (by tag) so a test can tell the
+    // steer-time capture from files staged later.
+    apiCalls.push({ path: '__upload_files__', tags: _files.map((f) => (f && f.__tag) || f && f.name || null) });
     return [];
   },
   clearLiveToolCards(){},
@@ -998,6 +1002,8 @@ vm.runInContext(__MESSAGES_JS__, ctx);
           steerBody: steerCall ? JSON.parse(steerCall.opts.body) : null,
           uploadCalls: uploadCalls.length,
           uploadBodies: uploadCalls.map((c) => JSON.stringify(c.opts && c.opts.body || {})),
+          uploadTags: __apiCalls().filter((c) => c && c.path === '__upload_files__')
+            .map((c) => c.tags),
           contentFetches: __apiCalls()
             .filter((c) => c && c.path.indexOf('/api/skills/content?name=') === 0)
             .map((c) => c.path),
@@ -1123,6 +1129,63 @@ vm.runInContext(__MESSAGES_JS__, ctx);
         replacementStreamId: 'run-B',
       });
 
+
+      // The skill content request FAILS: the busy send() path has already
+      // cleared the composer, so the command must be handed back to the chat
+      // that issued it — otherwise the user loses the command and its
+      // instructions (greptile P1, 2026-12-05).
+      const runExplicitSteerLoadFailure = async (opts) => {
+        setupExplicit(opts);
+        __deferFetch('content');
+        let thrown = null;
+        const steerPromise = send(opts.composerText || '/steer /demo:skill do X').catch((e) => { thrown = String((e && e.message) || e); });
+        for (let i = 0; i < 200; i++) {
+          const reached = __apiCalls().some((c) => c && c.path.indexOf('/api/skills/content?name=') === 0);
+          if (reached) break;
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        __settleFetch('error', opts.errorMessage || 'skill content unavailable');
+        await steerPromise;
+        const out = Object.assign(explicitSteerOutcome(), { thrown });
+        resetExplicitState();
+        return out;
+      };
+      // Files staged for the user's NEXT message while the skill loaded must
+      // not ride the steer (greptile P1, 2026-12-05): the steer carries the
+      // files captured at issue time, and the later ones stay in the tray.
+      const runExplicitSteerLaterFiles = async (opts) => {
+        setupExplicit(opts);
+        __deferFetch('content');
+        let thrown = null;
+        const steerPromise = send(opts.composerText || '/steer /demo:skill do X').catch((e) => { thrown = String((e && e.message) || e); });
+        for (let i = 0; i < 200; i++) {
+          const reached = __apiCalls().some((c) => c && c.path.indexOf('/api/skills/content?name=') === 0);
+          if (reached) break;
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        // The user stages another file for their next message while the skill
+        // content is in flight.
+        __setPendingFilesReal((opts.laterFiles || []).slice());
+        __settleFetch('success');
+        await steerPromise;
+        const out = Object.assign(explicitSteerOutcome(), { thrown });
+        resetExplicitState();
+        return out;
+      };
+
+
+      const _loadFailure = await runExplicitSteerLoadFailure({
+        ownerSid: 'sess-A', ownerStreamId: 'run-A',
+        composerText: '/steer /demo:skill do X',
+        errorMessage: 'skill content unavailable',
+      });
+      const _laterFiles = await runExplicitSteerLaterFiles({
+        ownerSid: 'sess-A', ownerStreamId: 'run-A',
+        composerText: '/steer /demo:skill do X',
+        pendingFiles: [makeLiveFile('owner-a.pdf', 'application/pdf', 'owner-a')],
+        laterFiles: [makeLiveFile('later.pdf', 'application/pdf', 'later')],
+      });
+
       const _deferredOwnerSwitch = await runExplicitSteerDeferredSwitch({
         ownerSid: 'sess-A', ownerStreamId: 'run-A',
         composerText: '/steer /demo:skill do X',
@@ -1155,6 +1218,8 @@ vm.runInContext(__MESSAGES_JS__, ctx);
         deadRunBusyProducer: _deadRunBusyProducer,
         deadRunExplicitSteer: _deadRunExplicitSteer,
         ordinaryRunReplacement: _ordinaryRunReplacement,
+        loadFailure: _loadFailure,
+        laterFiles: _laterFiles,
       };
     })()`, ctx);
     process.stdout.write(JSON.stringify(result), () => process.exit(0));
@@ -1309,4 +1374,37 @@ def test_ordinary_busy_producer_run_replacement_characterisation():
     # It went to the same (still-current) session, carrying the resolved body.
     assert body["session_id"] == "sess-A", result
     assert "UNDERSCORE SKILL BODY" in body["text"], result
+    assert result["thrown"] is None, result
+
+
+def test_explicit_steer_failed_skill_load_returns_the_command_to_the_issuing_chat():
+    """A failed skill load must not swallow the command (greptile P1).
+
+    The busy send() path has already cleared the composer, so a failed
+    content fetch that only showed a toast would lose the command and its
+    instructions.
+    """
+    result = _run_harness()["loadFailure"]
+    # Nothing may be steered.
+    assert result["steerCalls"] == 0, result
+    # The command goes back to the chat that issued it.
+    owner_saves = [s for s in result["draftSaves"] if s["sid"] == "sess-A"]
+    assert owner_saves, result
+    assert owner_saves[-1]["text"] == "/steer /demo:skill do X", result
+    assert result["thrown"] is None, result
+
+
+def test_explicit_steer_does_not_take_files_staged_after_the_issue():
+    """Files staged for the user's NEXT message must not ride this steer.
+
+    The steer carries the files captured at issue time; a file staged while
+    the skill content loaded stays in the tray (greptile P1).
+    """
+    result = _run_harness()["laterFiles"]
+    assert result["steerCalls"] == 1, result
+    # The upload carried only the file that belonged to the steer.
+    uploaded = [tag for batch in result["uploadTags"] for tag in batch]
+    assert uploaded == ["owner-a"], result
+    # The later file stays staged for the user's next message.
+    assert [f["tag"] for f in result["pendingFilesAfter"]] == ["later"], result
     assert result["thrown"] is None, result

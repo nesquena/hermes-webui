@@ -1789,6 +1789,11 @@ async function cmdSteer(args){
       }
       if(_error){
         showToast(`Plugin skill error: ${_error&&_error.message||_error}`,3500);
+        // #7781 review 2026-12-04 (greptile P1): the busy send() path already
+        // cleared the composer, so a failed skill load would lose the command
+        // and its instructions. Hand it back to the chat that issued it —
+        // the owner-aware restore keeps any newer draft the user typed.
+        _steerRestoreToOwner(_steerOwner,_steerRestoreText(msg,true));
         return;
       }
       if(_resolved){
@@ -1803,7 +1808,12 @@ async function cmdSteer(args){
     _steerRestoreToOwner(_steerOwner,_steerRestoreText(msg,true));
     return;
   }
-  await _trySteer(steerText, /*explicitSteer=*/true, {restoreText:msg, resolvedPayload:resolvedPayload});
+  // #7781 review 2026-12-04 (greptile P1): hand the captured owner to
+  // _trySteer. It would otherwise read the session/run/files that are current
+  // NOW — after the await those may be a different chat's, and files staged
+  // for the user's NEXT message would ride this steer (and be removed from
+  // the tray on acceptance).
+  await _trySteer(steerText, /*explicitSteer=*/true, {restoreText:msg, resolvedPayload:resolvedPayload, owner:_steerOwner});
 }
 
 function _steerFailureMessageKey(fallback) {
@@ -2300,9 +2310,25 @@ async function _trySteer(msg, explicitSteer, opts){
   // the SHORT command the user typed. Callers pass it as opts.restoreText;
   // callers without opts keep the pre-existing behaviour unchanged.
   const restoreMsg=String(opts&&opts.restoreText!=null?opts.restoreText:originalMsg).trim();
-  const ownerSid=(typeof S!=='undefined'&&S.session&&S.session.session_id)||null;
-  const ownerStreamId=(typeof S!=='undefined'&&(S.activeStreamId||(S.session&&S.session.active_stream_id)))||null;
-  const pendingFilesSnapshot=typeof S!=='undefined'&&Array.isArray(S.pendingFiles)?[...S.pendingFiles]:[];
+  // #7781 review 2026-12-04: a caller that already resolved a payload over
+  // the network passes the owner it captured BEFORE that await (opts.owner).
+  // Without it this helper would read the session/run/files that are current
+  // NOW — which, after a chat switch, belong to a DIFFERENT chat. The
+  // snapshot is the caller's authority; callers without opts keep the
+  // pre-existing behaviour (read the live state).
+  const _owner=opts&&opts.owner?opts.owner:null;
+  const ownerSid=(_owner&&_owner.sid)
+    ?_owner.sid
+    :((typeof S!=='undefined'&&S.session&&S.session.session_id)||null);
+  const ownerStreamId=(_owner&&_owner.streamId!=null)
+    ?_owner.streamId
+    :((typeof S!=='undefined'&&(S.activeStreamId||(S.session&&S.session.active_stream_id)))||null);
+  // The files that belong to THIS steer. A caller that captured them earlier
+  // keeps its own list: files the user staged for their NEXT message while
+  // the skill loaded must not ride this steer (and must stay in the tray).
+  const pendingFilesSnapshot=(_owner&&Array.isArray(_owner.files))
+    ?[..._owner.files]
+    :(typeof S!=='undefined'&&Array.isArray(S.pendingFiles)?[...S.pendingFiles]:[]);
   const ownerProfile=typeof S!=='undefined'&&(S.activeProfile||'default');
   const ownerModelState=typeof _chatPayloadModelState==='function'
     ? _chatPayloadModelState()
