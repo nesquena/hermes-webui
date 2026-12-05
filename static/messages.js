@@ -4490,6 +4490,72 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       || (Array.isArray(scene&&scene.side_effects)&&scene.side_effects.length)
     );
   }
+  // One settled Worklog scene belongs to exactly one assistant turn. The stream
+  // that produces a scene renders into the PRE-SETTLE transcript, so at `done`
+  // time the scene's owner must be resolved from that turn's own user boundary —
+  // never from "the last assistant row in the settled snapshot". A server-side
+  // turn (background-process wakeup, cron delivery, another tab) can be committed
+  // between the stream's final chunk and its `done` event; position-based
+  // selection then stamps the finished turn's scene onto the newer turn's answer,
+  // so the older turn's worklog reappears under the newer one after reload.
+  function _anchorSceneMessageTimestampKey(message){
+    if(!message||typeof message!=='object') return '';
+    const raw=(message._ts!==undefined&&message._ts!==null)?message._ts:message.timestamp;
+    if(raw===undefined||raw===null||raw==='') return '';
+    return `${String(message.role||'')}\u0000${String(raw)}`;
+  }
+  function _anchorSceneTurnStartHints(messages){
+    const hints={turnStartRef:'',turnStartTs:'',preferredRef:''};
+    if(!Array.isArray(messages)) return hints;
+    for(let idx=messages.length-1;idx>=0;idx-=1){
+      const message=messages[idx];
+      if(!message) continue;
+      if(!hints.preferredRef&&message.role==='assistant') hints.preferredRef=_anchorSceneMessageRef(message);
+      if(message.role!=='user') continue;
+      hints.turnStartRef=_anchorSceneMessageRef(message);
+      hints.turnStartTs=_anchorSceneMessageTimestampKey(message);
+      break;
+    }
+    return hints;
+  }
+  function _anchorSceneTurnFinalAssistantIndex(messages, hints){
+    if(!Array.isArray(messages)||!hints) return -1;
+    const turnStartRef=typeof hints.turnStartRef==='string'?hints.turnStartRef:'';
+    const turnStartTs=typeof hints.turnStartTs==='string'?hints.turnStartTs:'';
+    if(!turnStartRef&&!turnStartTs) return -1;
+    let turnStart=-1;
+    for(let idx=messages.length-1;idx>=0;idx-=1){
+      const message=messages[idx];
+      if(!message||message.role!=='user') continue;
+      // Exact content identity first; the settled copy may have been rewritten
+      // (workspace prefix, whitespace), so fall back to the stable timestamp.
+      if(turnStartRef&&_anchorSceneMessageRef(message)===turnStartRef){ turnStart=idx; break; }
+      if(turnStartTs&&_anchorSceneMessageTimestampKey(message)===turnStartTs){ turnStart=idx; break; }
+    }
+    if(turnStart<0) return -1;
+    let target=-1;
+    for(let idx=turnStart+1;idx<messages.length;idx+=1){
+      const message=messages[idx];
+      if(!message) continue;
+      if(message.role==='user') break;
+      if(message.role==='assistant') target=idx;
+    }
+    return target;
+  }
+  function _anchorSceneSettledTargetIndex(messages, hints){
+    if(!Array.isArray(messages)) return -1;
+    const byTurn=_anchorSceneTurnFinalAssistantIndex(messages,hints);
+    if(byTurn>=0) return byTurn;
+    const preferredRef=(hints&&typeof hints.preferredRef==='string')?hints.preferredRef:'';
+    if(!preferredRef) return -1;
+    // The stream's own assistant survived as the newest row (no newer turn was
+    // committed under it): safe to use positionally.
+    for(let idx=messages.length-1;idx>=0;idx-=1){
+      const message=messages[idx];
+      if(message&&message.role==='assistant'&&_anchorSceneMessageRef(message)===preferredRef) return idx;
+    }
+    return -1;
+  }
   function _attachProjectedAnchorSceneToLastAssistant(messages, targetMessage=null, targetIndex=null){
     if(!_anchorRegistry||!Array.isArray(messages)) return false;
     let lastAsst=targetMessage;
@@ -4507,6 +4573,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       }
     }
     if(!lastAsst) return false;
+    // A row already owned by another stream settled with THAT stream's scene.
+    // Overwriting it moves the other turn's Worklog onto this one.
+    const ownedStreamId=String(lastAsst._anchor_stream_id||'');
+    if(ownedStreamId&&streamId&&ownedStreamId!==streamId) return false;
     const projectedScene=_projectLiveAnchorActivityScene();
     const scene=_completeSettledAnchorSceneForTurn(messages,lastAsstIndex,projectedScene);
     const hasOwnedOutcomes=_anchorSceneHasOwnedOutcomes(scene);
@@ -7095,6 +7165,9 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           const _preSettleOldestIdx=(typeof _oldestIdx!=='undefined')?_oldestIdx:null;
           const _preSettleMessagesTruncated=(typeof _messagesTruncated!=='undefined')&&!!_messagesTruncated;
           const _preSettle=Array.isArray(S.messages)?S.messages:[];
+          // The settled scene belongs to the turn the stream was rendering into,
+          // captured before the `done` snapshot replaces S.messages.
+          const _preSettleTurnHints=_anchorSceneTurnStartHints(_preSettle);
           S.session=d.session;S.messages=_carryForwardEphemeralTurnFields(S.messages||[], d.session.messages||[]);if(typeof _adoptRegenerationRevision==='function')_adoptRegenerationRevision(d.session);if(typeof _messagesTruncated!=='undefined')_messagesTruncated=!!d.session._messages_truncated;
           if(_pendingTitleUpdates.has(completedSid)){
             applySessionTitleUpdate(completedSid, _pendingTitleUpdates.get(completedSid), {expectedCurrent:_pendingTitleExpectedCurrent.get(completedSid)});
@@ -7223,7 +7296,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
               }
             }
           }
-          _attachProjectedAnchorSceneToLastAssistant(S.messages);
+          const _settledAnchorTargetIndex=_anchorSceneSettledTargetIndex(S.messages,_preSettleTurnHints);
+          if(_settledAnchorTargetIndex>=0){
+            _attachProjectedAnchorSceneToLastAssistant(S.messages,S.messages[_settledAnchorTargetIndex],_settledAnchorTargetIndex);
+          }
           const hasMessageToolMetadata=S.messages.some(m=>{
             if(!m||m.role!=='assistant') return false;
             const hasTc=Array.isArray(m.tool_calls)&&m.tool_calls.length>0;
