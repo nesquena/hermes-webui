@@ -1250,7 +1250,7 @@ def undo_last(session_id: str) -> dict[str, Any]:
     }
 
 
-def session_status(session_id: str) -> dict[str, Any]:
+def session_status(session_id: str, session=None) -> dict[str, Any]:
     """Return a snapshot of session state for /status.
 
     Webui equivalent of gateway/run.py:_handle_status_command. The agent's
@@ -1258,7 +1258,7 @@ def session_status(session_id: str) -> dict[str, Any]:
     webui equivalent is whether the session has an active stream
     (active_stream_id is set).
     """
-    s = get_session(session_id)
+    s = session if session is not None else get_session(session_id)
     inp = int(s.input_tokens or 0)
     out = int(s.output_tokens or 0)
     profile = getattr(s, 'profile', None) or 'default'
