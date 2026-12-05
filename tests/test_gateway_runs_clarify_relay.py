@@ -330,6 +330,32 @@ def test_respond_empty_answer_still_rejected_for_local_clarify():
     assert clarify.pending_count(SID) == 1
 
 
+def test_respond_empty_answer_without_id_skips_oldest_gateway_prompt(_endpoint):
+    cid = _surface()
+    calls, ctx = _gateway_post({"run_id": RUN, "status": "resolved", "prompt_id": "clar-a"})
+    with ctx:
+        out = _respond({"session_id": SID, "response": ""})
+    assert out["status"] == 200 and out["payload"]["ok"] is True
+    assert calls == [(
+        f"http://gw:8642/v1/runs/{RUN}/clarify",
+        {"request_id": "clar-a", "execution_generation": 3, "answer": ""},
+    )]
+    assert clarify.get_pending(SID) is None
+    assert cid.startswith(clarify.GATEWAY_RUN_CLARIFY_PREFIX)
+
+
+def test_respond_empty_answer_without_id_still_rejected_for_local_oldest(_endpoint):
+    entry = clarify.submit_pending(SID, {"question": "local?"})
+    _surface()  # A Gateway card queued behind the local one must not unlock the skip.
+    calls, ctx = _gateway_post({"status": "resolved"})
+    with ctx:
+        out = _respond({"session_id": SID, "response": ""})
+    assert out["status"] == 400
+    assert calls == []
+    assert clarify.pending_count(SID) == 2
+    assert clarify.get_pending(SID)["clarify_id"] == entry.clarify_id
+
+
 def test_respond_already_resolved_is_stale_and_retires_card(_endpoint):
     cid = _surface()
     _calls, ctx = _gateway_post({"run_id": RUN, "status": "already_resolved", "prompt_id": "clar-a"})

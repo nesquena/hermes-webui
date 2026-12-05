@@ -36065,7 +36065,11 @@ def _handle_clarify_respond_inner(handler, body):
     clarify_id = body.get("clarify_id", "")
     # An empty answer is the Gateway Runs API's documented skip; every other
     # clarify transport still requires a response.
-    from api.clarify import gateway_run_pending
+    from api.clarify import gateway_run_pending, oldest_gateway_run_clarify_id
+    if not clarify_id:
+        # A no-id answer targets the oldest card: pin its Gateway run id now so
+        # the skip check and the settlement below address the same prompt.
+        clarify_id = oldest_gateway_run_clarify_id(sid)
     if not response and not gateway_run_pending(sid, clarify_id):
         return bad(handler, "response is required")
 
