@@ -1049,6 +1049,32 @@ function _clearPendingSelections(){
 }
 if(typeof window!=='undefined') window._clearPendingSelections=_clearPendingSelections;
 
+// Die gestagten Kontextblöcke eines Entwurfs gehören wie seine Anhänge zum
+// Entwurf, nicht zu einer Vorschlags-Antwort: send() ruft
+// _flushSelectionBlocksToComposer() und hängt sie an den Vorschlagstext, statt
+// sie im Entwurf zu lassen. Der Suggestion-Klick koppelt sie deshalb vor dem
+// Senden ab und legt sie zusammen mit Text und Dateien zurück.
+function _parkPendingSelections(){
+  if(!_pendingSelections.length)return null;
+  const parked=_pendingSelections.map(s=>({id:s.id,name:s.name,text:s.text}));
+  // Den Zähler NICHT zurücksetzen: Blöcke, die der Nutzer während des Sendens
+  // hinzufügt, brauchen frische IDs, auch wenn die geparkten später zurückkommen.
+  _pendingSelections=[];
+  _renderSelectionChips();
+  return parked;
+}
+if(typeof window!=='undefined') window._parkPendingSelections=_parkPendingSelections;
+
+function _restoreParkedSelections(parked){
+  if(!Array.isArray(parked)||!parked.length)return;
+  const ids=new Set(_pendingSelections.map(s=>s.id));
+  parked.forEach(s=>{
+    if(!ids.has(s.id)) _pendingSelections.push({id:s.id,name:s.name,text:s.text});
+  });
+  _renderSelectionChips();
+}
+if(typeof window!=='undefined') window._restoreParkedSelections=_restoreParkedSelections;
+
 function _selectedContextPreview(text){
   const normalized=String(text||'').replace(/\r\n?/g,'\n').replace(/\n{3,}/g,'\n\n').trim();
   if(!normalized)return '';

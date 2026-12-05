@@ -755,6 +755,46 @@ def _review_checks(page, check):
     }""")
     page.wait_for_timeout(50)
 
+    # ── Check 22: staged context blocks stay out of the suggestion send ──
+    # send() flushes _pendingSelections into the composer; a suggestion click must
+    # not turn the draft's selected context into part of the chosen label, and the
+    # chips must come back with the restored draft.
+    page.evaluate(INJECT_ROW_JS, ["row22", _json(["Kontext behalten"]), True])
+    _wait(page, "(rowId) => { const r = document.querySelector('[data-test-row=\\\"' + rowId + '\\\"]'); "
+                "return r && r.querySelectorAll('.inline-suggestion-btn').length === 1; }", arg="row22")
+    page.evaluate("""() => {
+      window.__draftSaves = [];
+      window.__sentTexts = [];
+      S.session = { session_id: 'sid-L' };
+      window._saveComposerDraft = function(sid, text, files){
+        window.__draftSaves.push([sid, text, (files || []).map(f => f && f.name)]);
+      };
+      document.getElementById('msg').value = 'Entwurf mit Kontext';
+      S.pendingFiles = [];
+      renderTray();
+      // Stage a named context block exactly like the selection reply does.
+      _addNamedContextBlock('Ausgewaehlter Vertragstext');
+      window.send = function(){
+        // Same order as the real send(): snapshot the label, then flush blocks.
+        window.__sentTexts.push(document.getElementById('msg').value);
+        if (typeof _flushSelectionBlocksToComposer === 'function') _flushSelectionBlocksToComposer();
+        return Promise.resolve();
+      };
+    }""")
+    page.evaluate(CLICK_BUTTON_JS, ["row22", 0])
+    page.wait_for_timeout(300)
+    sent22 = page.evaluate("() => window.__sentTexts.slice()")
+    text22 = page.evaluate(COMPOSER_VALUE_JS)
+    chips22 = page.evaluate("() => document.querySelectorAll('#composerSelectionChips .selection-context-card').length")
+    pending22 = page.evaluate("() => !!(typeof window._hasPendingSelections === 'function' && window._hasPendingSelections())")
+    check(sent22 == ["Kontext behalten"],
+          f"check22: the suggestion send carries the label only, not the staged context (got {sent22!r})")
+    check(text22 == 'Entwurf mit Kontext',
+          f"check22: the draft text is restored (got {text22!r})")
+    check(chips22 == 1 and pending22 is True,
+          f"check22: the staged context block is restored with the draft (chips={chips22}, pending={pending22})")
+    page.evaluate("() => { if (typeof window._clearPendingSelections === 'function') window._clearPendingSelections(); }")
+
 
 def _narrow_checks(browser, base, check):
     """Narrow-viewport gate: AGENTS.md asks for desktop *and* narrow evidence and
