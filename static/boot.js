@@ -1562,6 +1562,17 @@ function _micToastKeyForRecognitionError(error){
     // evidence, this is only the "it worked" tick. Gated on ownership: a capture
     // that started while this request was pending owns the readout and the clock.
     if(!clean){
+      // A queued Send with something sendable is the one empty outcome that
+      // must stay silent: the draft the user asked to send is about to go out,
+      // so painting "no speech" — or toasting it — would contradict the
+      // cleared composer and invite a retry of a message that was already
+      // submitted. Consume the intent once, clear the in-flight strip and send.
+      if(window._micPendingSend&&_composerHasContent()){
+        window._micPendingSend=false;
+        _micPaint(null);
+        send();
+        return;
+      }
       // An empty take is the one outcome a superseded request still has to
       // report: it must not touch the strip, and with no strip of its own
       // nothing else would say it came back empty — _micSignalNoSpeech picks
