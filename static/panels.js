@@ -3051,7 +3051,40 @@ function _kanbanRenderBoard(){
     board.innerHTML = unfilteredTotal > 0 ? _kanbanHiddenByFiltersHtml() : _kanbanEmptyBoardHtml();
     return;
   }
+  const scroll = _kanbanScrollSnapshot(board);
   board.innerHTML = _kanbanLanesByProfile ? _kanbanRenderProfileLanes(columns) : columns.map(_kanbanRenderColumn).join('');
+  _kanbanRestoreScroll(board, scroll);
+}
+
+// A re-render replaces every lane board and column body, so carry each
+// scroller's position across the swap: a live update must not move the reader (#9446).
+function _kanbanScrollKey(el){
+  const lane = el.closest('[data-kanban-lane]');
+  const col = el.closest('[data-kanban-status]');
+  return [el.classList.contains('kanban-column-body') ? 'col' : 'lane', lane ? lane.dataset.kanbanLane : '', col ? col.dataset.kanbanStatus : ''].join('\u0000');
+}
+
+// Offsets belong to one profile's board; another profile or board starts at the origin.
+function _kanbanScrollScope(){
+  return [(typeof S !== 'undefined' && S && S.activeProfile) || 'default', _kanbanCurrentBoard || 'default'].join('\u0000');
+}
+
+function _kanbanScrollSnapshot(board){
+  const scope = _kanbanScrollScope();
+  if (board.dataset.kanbanScrollScope !== scope) return {scope, pos: new Map([['', [0, 0]]])};
+  const pos = new Map([['', [board.scrollLeft, board.scrollTop]]]);
+  board.querySelectorAll('.kanban-board-in-lane, .kanban-column-body').forEach(el => {
+    if (el.scrollLeft || el.scrollTop) pos.set(_kanbanScrollKey(el), [el.scrollLeft, el.scrollTop]);
+  });
+  return {scope, pos};
+}
+
+function _kanbanRestoreScroll(board, snap){
+  board.dataset.kanbanScrollScope = snap.scope;
+  [board, ...board.querySelectorAll('.kanban-board-in-lane, .kanban-column-body')].forEach(el => {
+    const pos = snap.pos.get(el === board ? '' : _kanbanScrollKey(el));
+    if (pos) { el.scrollLeft = pos[0]; el.scrollTop = pos[1]; }
+  });
 }
 
 function _kanbanCard(task, status){
@@ -3257,7 +3290,7 @@ async function refreshKanbanEvents(){
     const events = await api(eventsEndpoint + _kanbanBoardQuery({since: _kanbanLatestEventId}));
     if (events && Array.isArray(events.events) && events.events.length) {
       _kanbanLatestEventId = Number(events.latest_event_id || events.cursor || _kanbanLatestEventId);
-      await loadKanban(true);
+      await loadKanban();
       if (_kanbanCurrentTaskId && events.events.some(ev => ev.task_id === _kanbanCurrentTaskId)) await loadKanbanTask(_kanbanCurrentTaskId);
     }
   } catch(e) { /* polling should not spam toasts */ }
@@ -3338,7 +3371,7 @@ function _scheduleKanbanRefresh(events){
     _kanbanRefreshPendingTaskIds.clear();
     if (_currentPanel !== 'kanban') return;
     try {
-      await loadKanban(true);
+      await loadKanban();
       if (_kanbanCurrentTaskId && taskIds.includes(_kanbanCurrentTaskId)) {
         await loadKanbanTask(_kanbanCurrentTaskId);
       }
