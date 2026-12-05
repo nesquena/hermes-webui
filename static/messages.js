@@ -2051,12 +2051,16 @@ async function send(){
   // #9498: the slash-command metadata lookups above can outlast a switch to
   // another chat. This send must not then bind to the chat on screen: that chat
   // may have a parked lock of its own, which this invocation's error path and
-  // `finally` would release while its start is still pending. Give the typed
-  // text (and any staged files) back to the chat that issued it, as that chat's
-  // draft with its continuation token, and stop. The lock this invocation took
-  // is still unbound, so the `finally` releases only that.
+  // `finally` would release while its start is still pending. So stop here.
+  // The lock this invocation took is still unbound, so the `finally` releases
+  // only that. The switch already saved the issuing chat's composer as its
+  // draft, including any newer edit. The one thing this send took that the
+  // draft lacks is its continuation token: give it back, but only while that
+  // draft is still exactly the text and files this send submitted.
   if(_slashOwner.sid&&S.session.session_id!==_slashOwner.sid){
-    _restoreComposerDraftAfterFailedSend(_failedSendDraftText,_failedSendFilesSnapshot,_slashOwner.sid,null,_goalContinuationId);
+    if(_goalContinuationId&&typeof _restoreComposerDraftIfUnchanged==='function'){
+      _restoreComposerDraftIfUnchanged(_slashOwner.sid,_failedSendDraftText,_failedSendFilesSnapshot,_goalContinuationId);
+    }
     return;
   }
 

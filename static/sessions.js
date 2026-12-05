@@ -654,6 +654,34 @@ function _clearComposerDraftIfUnchanged(sid, text, files, maxRev) {
   }).catch(() => false);
 }
 
+// #9498: write text/files and the continuation token to sid's saved draft only
+// if the stored draft still equals text/files (server-side compare-and-set), so
+// a newer draft saved meanwhile is kept and the token goes back only with the
+// exact text it belongs to. Joins the per-session draft write chain like the
+// compare-and-clear above. Resolves true when written, false otherwise.
+function _restoreComposerDraftIfUnchanged(sid, text, files, goalContinuationId) {
+  if (!sid) return Promise.resolve(false);
+  const draftText = String(text || '');
+  const draftFiles = _composerDraftFilesForPersist(files);
+  const contId = (typeof _normalizeGoalContinuationId === 'function')
+    ? _normalizeGoalContinuationId(goalContinuationId)
+    : String(goalContinuationId || '').trim();
+  const previous = _composerDraftPostPromisesBySid.get(sid);
+  const dispatch = () => api('/api/session/draft', {
+    method: 'POST',
+    body: JSON.stringify({
+      session_id: sid, text: draftText, files: draftFiles, goal_continuation_id: contId,
+      if_text: draftText, if_files: draftFiles,
+    }),
+  });
+  const write = previous ? Promise.resolve(previous).then(dispatch, dispatch) : dispatch();
+  const pending = write.finally(() => {
+    if (_composerDraftPostPromisesBySid.get(sid) === pending) _composerDraftPostPromisesBySid.delete(sid);
+  });
+  _composerDraftPostPromisesBySid.set(sid, pending);
+  return pending.then((r) => !(r && r.mismatch)).catch(() => false);
+}
+
 const SESSION_VIEWED_COUNTS_KEY = 'hermes-session-viewed-counts';
 // A deleted session's acknowledgement must not return from a stale client's
 // cache. Membership in the rendered list cannot decide this: the sidebar filters
