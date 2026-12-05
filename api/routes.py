@@ -7960,7 +7960,9 @@ def _check_csrf(handler) -> bool:
         # pipelined `GET /api/health/agent` was never served.
         arm_connection_close_if_body_pending(handler)
         return False
-    if not _is_browser_unsafe_request(handler):
+    from api.client_admission import has_client_grant
+
+    if has_client_grant(handler) or not _is_browser_unsafe_request(handler):
         return True  # non-browser clients (curl, MCP, agent) have no Origin/Referer
 
     from api.auth import CSRF_HEADER_NAME, is_auth_enabled, parse_cookie, verify_csrf_token

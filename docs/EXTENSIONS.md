@@ -48,6 +48,33 @@ Extensions cannot, by themselves:
 - change Hermes Agent permissions, models, memory, or tools unless they call
   existing authenticated APIs that already allow those changes
 
+## Embedded native API clients
+
+A trusted application that embeds WebUI can call `server.main(client_admission=...)`
+to mount its own bearer-grant policy at `/client/api/...`. The stock launcher
+leaves the mount disabled. The callback is Python code supplied by the embedding
+application, with the same trust as that application. Extension manifests,
+gallery entries, environment variables and HTTP requests cannot install it.
+
+Once core has checked the URL, method, bearer shape, absence of cookies and origin,
+the callback is a context manager called as `client_admission(handler, parsed)` for
+the original request under `/client`. It must authenticate the bearer and bind its
+member, workspace, scope, expiry, exact method, path, query and origin before
+yielding an approved query string. It can remove credential-only query fields.
+To refuse, it sends its HTTP error, closes the connection if a request body remains,
+and yields `None`. A refusal never tries browser authentication. On exit it must
+release request-specific state, including any response writer it installed to
+enforce revocation on long-lived or upgraded connections.
+
+Core dispatches only GET and POST, checks the origin, requires one explicit bearer
+and no cookies, and strips only the fixed `/client` prefix. The callback cannot
+select another API path. For an existing non-API streaming handler, an embedder may
+pass exact GET paths in `client_get_paths`. This accepts no wildcard or write method
+and defaults to empty. Every matching request still requires the admission callback.
+Cookie-free writes with an admitted grant retain origin
+checks. Ordinary browser requests retain their browser authentication and CSRF
+checks, including on a reused connection. No session cookie is created by the mount.
+
 ## Configuration
 
 ### One-click install (no configuration required)
