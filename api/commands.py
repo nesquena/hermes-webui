@@ -278,6 +278,7 @@ def _run_reload_mcp_command() -> str:
         try:
             from api.agent_compat import agent_attr
             from api.mcp_runtime import (
+                MCP_FUNCTION_HOMES,
                 accepts_keywords,
                 clear_profile_connect_cooldowns,
                 ledger_key_serves_view,
@@ -300,15 +301,12 @@ def _run_reload_mcp_command() -> str:
                 # and moved the function to tools/mcp/runtime.py.
                 ("tools.mcp_tool_lifecycle", "tools.mcp.lifecycle", "tools.mcp.runtime"),
             )
-            # Agent 61765a9684b6 maps tools.mcp_tool to tools.mcp.connection,
-            # which has neither; they live in tools.mcp.manager.
-            discover_mcp_tools = agent_attr(
-                "tools.mcp_tool", "discover_mcp_tools", ("tools.mcp_tool_discovery", "tools.mcp.manager")
-            )
+            # On Agent main tools.mcp_tool maps to tools.mcp.connection, which
+            # has neither (at 61765a9684b6 it mapped to the deleted
+            # tools.mcp.client); they live in tools.mcp.manager.
+            discover_mcp_tools = agent_attr("tools.mcp_tool", "discover_mcp_tools", MCP_FUNCTION_HOMES)
             try:
-                register_mcp_servers = agent_attr(
-                    "tools.mcp_tool", "register_mcp_servers", ("tools.mcp_tool_discovery", "tools.mcp.manager")
-                )
+                register_mcp_servers = agent_attr("tools.mcp_tool", "register_mcp_servers", MCP_FUNCTION_HOMES)
             except Exception:
                 register_mcp_servers = None  # older agent: no overlay reconciliation
         except Exception as exc:
