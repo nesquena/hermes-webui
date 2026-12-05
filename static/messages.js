@@ -5280,7 +5280,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       // The backend gates the drive-letter conversion on the server OS:
       // on a POSIX server '/C:/...' stays absolute and can never alias a
       // cwd-relative drive-shaped path inside an allowed workspace.
-      return 'api/media?path='+encodeURIComponent(path)+'&inline=1';
+      return 'api/media?path='+encodeURIComponent(path)+'&inline=1'+(typeof hermesWindowProfileQuery==='function'?hermesWindowProfileQuery():'');
     }catch(_){
       // Fail-closed on a parse failure (AGENTS.md): a file URI we cannot
       // parse may hide a non-local authority, and the raw string still
@@ -5288,7 +5288,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       // 'file://<authority>/...' with a non-empty authority instead of
       // silently building a local media URL from it.
       if(/^file:\/\/[^/?#]+/i.test(href)) return href;
-      return 'api/media?path='+encodeURIComponent(href.replace(/^file:\/\//i,''))+'&inline=1';
+      return 'api/media?path='+encodeURIComponent(href.replace(/^file:\/\//i,''))+'&inline=1'+(typeof hermesWindowProfileQuery==='function'?hermesWindowProfileQuery():'');
     }
   }
   function _smdFileHref(raw){
@@ -6719,6 +6719,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       if(!S.session||S.session.session_id!==activeSid||S.activeStreamId!==streamId) return;
       const d=JSON.parse(e.data);
       if(d.name==='clarify') return;
+      if(d.name==='delegate_task'&&typeof delegatesWatchStarted==='function') delegatesWatchStarted(activeSid);
       _completeAutomaticCompressionOnLiveProgress(activeSid);
       const tc=upsertLiveToolCall(d,'start');
       if(!tc) return;
@@ -6757,6 +6758,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       if(!S.session||S.session.session_id!==activeSid||S.activeStreamId!==streamId) return;
       const d=JSON.parse(e.data);
       if(d.name==='clarify') return;
+      if(d.name==='delegate_task'&&typeof refreshDelegatesStrip==='function') refreshDelegatesStrip(activeSid);
       _completeAutomaticCompressionOnLiveProgress(activeSid);
       const tc=upsertLiveToolCall(d,'complete');
       if(!tc) return;
@@ -6996,6 +6998,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       if(_streamFinalized) return;
       _clearStreamEndRecovery();
       if(_bailOutOfTerminalEventsFromStaleStream(source)) return;
+      if(typeof delegatesTurnEnded==='function') delegatesTurnEnded(activeSid);
       if(typeof _steerSettleTerminal==='function') _steerSettleTerminal(activeSid);
       // Set _streamFinalized IMMEDIATELY — before any fade delay. Without this,
       // a stream_end event arriving during the fade window sees
