@@ -1756,6 +1756,13 @@ async function cmdSteer(args){
     return;
   }
   if(!S.session){showToast(t('no_active_session'));return;}
+  // #7781 review 2026-12-04 (owner capture): snapshot the issuing chat, run
+  // and staged files BEFORE the resolver await below. _trySteer captures
+  // its own owner when it is CALLED, so a chat switch while the skill
+  // content is loading would make it adopt the other chat's session id
+  // and hand it this chat's skill body and files. The snapshot is what
+  // lets us detect that switch and stop instead.
+  const _steerOwner=_steerCaptureOwner();
   // #7781 review 2026-11-30: an EXPLICIT /steer of a plugin-qualified command
   // is a skill invocation too. Resolve it the same way the busy Send branch
   // does, so the steered text carries the skill body and the dead-run
@@ -1768,8 +1775,18 @@ async function cmdSteer(args){
       let _resolved=null;
       let _error=null;
       try{
-        _resolved=await _loadPluginSkillForCommand(_cmd.name,S.session.session_id);
+        _resolved=await _loadPluginSkillForCommand(_cmd.name,_steerOwner.sid);
       }catch(e){_error=e;}
+      // #7781 review 2026-12-04 (owner capture): the chat that issued this
+      // The chat may have been replaced while the content loaded. Its skill
+      // body and its staged files belong to THAT chat — delivering them under
+      // the chat now on screen would put one chat's content into another
+      // chat's run. Stop here, and hand the command back to the chat that
+      // issued it (its newer draft text and files are kept).
+      if(!_steerOwnerStillHolds(_steerOwner)){
+        _steerRestoreToOwner(_steerOwner,_steerRestoreText(msg,true));
+        return;
+      }
       if(_error){
         showToast(`Plugin skill error: ${_error&&_error.message||_error}`,3500);
         return;
@@ -1779,6 +1796,12 @@ async function cmdSteer(args){
         resolvedPayload=true;
       }
     }
+  }
+  // The chat may have been replaced between the resolver await and here.
+  // Check once more: _trySteer would otherwise capture the NEW chat.
+  if(!_steerOwnerStillHolds(_steerOwner)){
+    _steerRestoreToOwner(_steerOwner,_steerRestoreText(msg,true));
+    return;
   }
   await _trySteer(steerText, /*explicitSteer=*/true, {restoreText:msg, resolvedPayload:resolvedPayload});
 }
@@ -1911,6 +1934,76 @@ function _steerUploadedAttachmentPaths(uploaded){
 
 function _steerOwnerIsCurrent(ownerSid){
   return !!(ownerSid&&typeof S!=='undefined'&&S.session&&S.session.session_id===ownerSid);
+}
+
+// #7781 review 2026-12-04 (owner capture): a steer whose payload is resolved
+// over the network must snapshot its owner BEFORE the first await. _trySteer
+// captures the session/run/files when it is called, so without a snapshot
+// taken by the caller the steer adopts whichever chat happens to be active
+// after the resolver answered — another chat's session id would then carry
+// this chat's skill body and staged files.
+function _steerOwnerDraftSignature(ownerSid){
+  try{
+    if(typeof _composerDraftLastPayloadBySid==='undefined'||!_composerDraftLastPayloadBySid
+      ||typeof _composerDraftLastPayloadBySid.get!=='function')return null;
+    const sig=_composerDraftLastPayloadBySid.get(ownerSid);
+    return (typeof sig==='string'&&sig)?sig:null;
+  }catch(_error){ return null; }
+}
+
+function _steerCaptureOwner(){
+  const sid=(typeof S!=='undefined'&&S.session&&S.session.session_id)||null;
+  return {
+    sid,
+    // The run this steer belongs to. Same expression _trySteer uses, so the
+    // comparison below is exact.
+    streamId:(typeof S!=='undefined'&&(S.activeStreamId||(S.session&&S.session.active_stream_id)))||null,
+    // The files staged at issue time: the ownership they belong to.
+    files:(typeof S!=='undefined'&&Array.isArray(S.pendingFiles))?[...S.pendingFiles]:[],
+    draftSignature:_steerOwnerDraftSignature(sid),
+  };
+}
+
+function _steerCurrentStreamId(){
+  return (typeof S!=='undefined'&&(S.activeStreamId||(S.session&&S.session.active_stream_id)))||null;
+}
+
+// True while the captured owner is still the chat on screen AND still owns
+// the captured run.
+//
+// A chat that switched away is a different owner: stop.
+// A run that was REPLACED (the captured turn ended and another one started)
+// is a different run: the skill body was resolved for the old turn, so it
+// must not ride the new one — stop.
+// A run that merely ENDED (no replacement) is the dead-run case _trySteer
+// already owns: it must still be allowed to try, so the approved recovery
+// strip appears.
+//
+// NOTE: the ORDINARY busy producer (messages.js) fences the SESSION only —
+// a replaced run in the same chat is not caught there. This producer fences
+// the run as well. The asymmetry is deliberate for this round: the
+// maintainer's finding is about the EXPLICIT producer's missing owner
+// capture, and asked to keep the ordinary producer's existing repairs.
+function _steerOwnerStillHolds(owner){
+  if(!owner||!owner.sid)return false;
+  if(!_steerOwnerIsCurrent(owner.sid))return false;
+  if(owner.streamId){
+    const current=_steerCurrentStreamId();
+    if(current&&current!==owner.streamId)return false;
+  }
+  return true;
+}
+
+// Hand the command back to the chat that issued it. messages.js's
+// _restoreCommandToOwnerChat keeps that chat's newer draft text and its
+// staged files, and never rewrites the chat now on screen.
+function _steerRestoreToOwner(owner, restoreText){
+  if(!owner||!owner.sid||!restoreText)return false;
+  if(typeof _restoreCommandToOwnerChat!=='function')return false;
+  try{
+    _restoreCommandToOwnerChat(owner.sid,restoreText,owner.files,owner.draftSignature);
+    return true;
+  }catch(_error){ return false; }
 }
 
 function _steerFallbackIsDeadRun(fallback){
