@@ -74,6 +74,19 @@ def test_the_retry_never_closes_the_session_db_its_agent_uses(
     monkeypatch.setattr(
         streaming, "_build_session_db_for_stream", lambda _path: make_db(),
     )
+    # The boundary closes the superseded handle only when its lifecycle commit
+    # succeeds; on any commit failure it deliberately returns without closing,
+    # because uncommitted work may still need the connection. Whether that
+    # commit succeeds depends on the installed Agent (an Agent older than
+    # v0.18.0 has no context-local home override, so the commit raises and the
+    # handle is kept open by design). Drive the commit-success path explicitly
+    # so the assertion below tests the retry's ownership, not the environment.
+    monkeypatch.setattr(
+        streaming, "_lifecycle_commit_session_memory", lambda *a, **k: True,
+    )
+    monkeypatch.setattr(
+        streaming, "_lifecycle_has_uncommitted_work", lambda _sid: False,
+    )
 
     scene.run()
 
