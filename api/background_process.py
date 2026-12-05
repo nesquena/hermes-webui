@@ -63,6 +63,62 @@ from api.process_event_utils import (
 
 logger = logging.getLogger(__name__)
 
+# ── display.background_process_notifications gate (local patch, 2026-11-05;
+#    session-owned profile + resolved-config repair, 2026-12-05) ──
+# Honour the hermes-agent profile setting so a profile that opted out of
+# process-driven agent wakes (``off``) is respected in WebUI sessions too.
+# Mirrors tui_gateway/session_notifications._background_notifications_off: the
+# SSE completion card stays (display layer), only the agent wake is suppressed.
+#
+# Two repairs over the first form, both from review:
+#   * The setting is resolved for the profile that OWNS the completed job's
+#     session, not the process-launch profile. WebUI profile switches are
+#     per-browser and never move ``get_process_profile_home()``, so a launch
+#     profile with ``off`` used to silence other profiles' wakeups while a
+#     named profile's own opt-out was ignored.
+#   * Reading goes through ``api.config.get_config_for_profile_home`` — the
+#     per-profile resolved-config reader used everywhere else — so ``${VAR}``
+#     bindings and an authoritative ``HERMES_CONFIG_PATH`` are honoured, and
+#     its mtime-keyed cache replaces the private mtime cache here (and still
+#     honours in-memory test/runtime overrides through the ambient path).
+# Fail-open on any resolution or read error.
+
+
+def _background_notifications_off(session_id: Optional[str] = None) -> bool:
+    """Whether the session's owning profile set ``display.background_process_notifications: off``.
+
+    Without a session (or for a session whose owner cannot be resolved) this
+    falls back to the ambient/process profile, matching every other
+    server-default config reader.
+    """
+    try:
+        from api.config import get_config_for_profile_home
+
+        profile_home = None
+        if session_id:
+            try:
+                from api.models import get_session
+
+                session = get_session(session_id, metadata_only=True)
+                profile = getattr(session, "profile", None) if session is not None else None
+                if profile:
+                    from api.profiles import get_hermes_home_for_profile
+
+                    profile_home = get_hermes_home_for_profile(profile)
+            except Exception:
+                # Unknown session / legacy row without a profile column:
+                # keep the ambient resolver rather than guessing.
+                profile_home = None
+        cfg = get_config_for_profile_home(profile_home, isolate_config_override=True) or {}
+        raw = (cfg.get("display") or {}).get("background_process_notifications")
+        return raw is False or str(raw or "").strip().lower() == "off"
+    except Exception:
+        logger.debug(
+            "background_process_notifications unreadable; assuming on", exc_info=True
+        )
+        return False
+
+
 _DRAIN_THREAD: Optional[threading.Thread] = None
 _DRAIN_STOP = threading.Event()
 _PROCESS_RECOVERY_DONE = False
@@ -2011,6 +2067,32 @@ def _resolve_completion_target(
     return owner
 
 
+def emit_completion_card_for_dropped_wakeup(session_id: str, evt: dict) -> None:
+    """Display half of a completion whose agent wake is suppressed by
+    ``display.background_process_notifications: off`` but which a delivery path
+    OTHER than ``_process_one`` consumed (the next-turn drain in api/streaming).
+
+    ``_process_one`` emits the SSE completion card before its off-gate, so a
+    completion claimed by the next-turn drain must still get that card:
+    ``off`` suppresses the agent wake, never the result UI. Shares the
+    ``BG_TASK_COMPLETE_EVENTS_SEEN`` gate with ``_process_one`` so a completion
+    already carded by the B-drain is never emitted twice. Best-effort by
+    contract — the caller consumes the event regardless of the card outcome.
+    """
+    if not session_id:
+        return
+    from api import config as _cfg
+
+    process_id = completion_delivery_id(evt)
+    if process_id:
+        with _cfg.BG_TASK_COMPLETE_EVENTS_SEEN_LOCK:
+            seen = _cfg.BG_TASK_COMPLETE_EVENTS_SEEN.setdefault(session_id, set())
+            if process_id in seen:
+                return
+            seen.add(process_id)
+    _emit_bg_task_complete_events_coalesced(session_id, _build_payload(evt, session_id))
+
+
 def _process_one(evt: dict) -> None:
     """Route a single completion_queue event to the matching WebUI session."""
     from api import config as _cfg
@@ -2150,7 +2232,12 @@ def _process_one(evt: dict) -> None:
             seen.add(process_id)
     payload = _build_payload(evt, session_id)
     _emit_bg_task_complete_events_coalesced(session_id, payload)
-    _cfg.PENDING_BG_TASK_COMPLETIONS.add(session_id)
+    # ``off`` = the SSE card above is the whole delivery (mirrors the TUI
+    # poller, where the status row precedes the off-gate): skip the PENDING
+    # marker and the Option Z wakeup below (local patch, 2026-11-05).
+    _wake_suppressed = _background_notifications_off(session_id)
+    if not _wake_suppressed:
+        _cfg.PENDING_BG_TASK_COMPLETIONS.add(session_id)
     # NOTE: the registry consumed-marker is NOT set here any more. Whether the
     # completion is delivered NOW (idle branch) or later (defer branch) is
     # decided below, and only the branch that actually delivers may set the
@@ -2158,6 +2245,8 @@ def _process_one(evt: dict) -> None:
     # indistinguishable from the drain's own bookkeeping, so a completion the
     # agent had already read still woke it again at turn teardown (#8363).
     # See _mark_registry_completion_consumed for the coupling contract.
+    # Under ``off`` the early-return below takes the delivering role, so the
+    # suppressed branch does the marking itself (see off-gate further down).
 
     # ── Option Z (PRIMARY): server-side wakeup, NO browser round-trip ──────
     # The SSE emit above is now demoted to a pure live-view layer (an open tab
@@ -2180,6 +2269,23 @@ def _process_one(evt: dict) -> None:
     # Idempotency is already guaranteed above: BG_TASK_COMPLETE_EVENTS_SEEN +
     # the registry _completion_consumed marker mean this process_id reached
     # here at most once, so the wakeup turn starts at most once.
+    if _wake_suppressed:
+        # ``off``: this branch is the consumer, so claim the shared registry
+        # key here (the delivering-branch contract above); the next-turn drain
+        # and the agent-side poller then both stay silent for this process_id.
+        if process_id:
+            try:
+                _mark_registry_completion_consumed(process_id)
+            except Exception:
+                logger.debug(
+                    "off-gate registry mark failed for %s", process_id, exc_info=True
+                )
+        logger.info(
+            "server-side wakeup suppressed for session %s "
+            "(display.background_process_notifications: off)",
+            session_id,
+        )
+        return
     wakeup_prompt = ""
     consumed_claimed_by_dispatch = False
     try:
@@ -2454,6 +2560,19 @@ def drain_deferred_wakeups_for_session(
     if not session_id:
         return 0
     from api import config as _cfg
+
+    if _background_notifications_off(session_id):
+        # ``off``: drop anything deferred before the opt-out took effect —
+        # those completions were already registry-consumed on the B-drain, so
+        # no other consumer can re-fire them.
+        try:
+            claim_deferred_wakeups(session_id)
+            _cfg.PENDING_BG_TASK_COMPLETIONS.discard(session_id)
+        except Exception:
+            logger.debug(
+                "deferred-wakeup drop under off failed", exc_info=True
+            )
+        return 0
 
     try:
         # Multi-stream guard: only fire when the session is TRULY idle.
