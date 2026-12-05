@@ -298,6 +298,8 @@
 
 ### Documentation
 
+- **The remote-access docs now say what the profile map enforces, and what it takes to keep users apart (#9524).** With trusted-header SSO, `HERMES_WEBUI_GROUP_PROFILE_MAP` binds each session's active profile on every request and refuses switching away. Profiles still aren't an access-control boundary between signed-in users: cross-profile views reach other profiles' sessions, including their titles, workspace paths and conversation content. For users who must not see each other's work, the docs now call for separate instances in separate OS accounts or isolated containers, each with its own `HERMES_HOME`, state, attachment storage and workspaces, and distinct cookie names on one hostname. A separate `HERMES_HOME` under one OS account doesn't isolate users, and the agent's own tools run as that account. The note is in `docs/remote-access.md` and beside the variable in `.env.example`.
+
 - **Documented the reverse-proxy basic-auth caveat for installed PWAs.** README, onboarding, and troubleshooting now explain that proxy basic auth can block the same-origin service-worker/shell update fetches an installed PWA needs (leaving it on a blank screen after an update), and give recovery steps — prefer WebUI's built-in password, or scope proxy auth so `sw.js`/manifest/shell requests complete. Thanks @rodboev. (#5673, #2781)
 
 - **Documented the `HERMES_WEBUI_*` environment variables and refreshed stale version/test/locale references.** README, ARCHITECTURE, TESTING, ROADMAP, SPRINTS, and the `.env` example files now describe the supported runtime env vars (host/port/state-dir/agent-dir/home) and no longer carry stale hardcoded version/test-count/locale figures. Thanks @mo7al876any. (#5536)
