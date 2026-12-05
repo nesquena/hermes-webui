@@ -38,9 +38,9 @@
 - **The startup malloc arena cap now handles malformed operator settings safely and says so (#9382, follow-ups to #9359 from #9052).** This refines the #9359 rule.
   - Any non-blank arena setting in the launch environment is the operator's and wins whatever its value: a `MALLOC_ARENA_MAX` variable, or a `glibc.malloc.arena_max` item in `GLIBC_TUNABLES`. WebUI applies nothing on top of it.
   - When that value isn't a plain positive integer (for example `0`, `-1`, `abc`, `010`), or the `GLIBC_TUNABLES` string is malformed, glibc may have set no cap. WebUI now logs one warning per such setting instead of staying silent.
-  - A `MALLOC_ARENA_MAX=…` item written inside `GLIBC_TUNABLES` is ignored by glibc. It now gets a warning, and WebUI applies its default cap of 2.
+  - A `MALLOC_ARENA_MAX=…` item written inside `GLIBC_TUNABLES` is ignored by glibc. It now gets a warning and is otherwise treated as absent, so WebUI's usual choice applies: its default cap of 2, unless `HERMES_WEBUI_MALLOC_ARENA_MAX` or a real arena setting says otherwise.
   - Warnings reach the WebUI log even though WebUI configures no logging handlers.
-  - `managed_agent_startup.py` and `startup_memory_limits.py` are now listed as installed modules and syntax-checked in CI.
+  - A wheel or non-editable `pip install` no longer fails at startup with `ModuleNotFoundError: managed_agent_startup`: the module is now packaged. CI also syntax-checks it and `startup_memory_limits.py`.
 
 - **`/reload-mcp` works again on Agent builds that moved the MCP shutdown function to `tools.mcp.runtime` (#9537, fixes #9536).** Those builds (hermes-agent `1810da757aaa` onward, including the current canary) answered "MCP runtime unavailable" (500) before doing anything. WebUI now looks there too, after the places older Agents use, so v0.23.5, v0.23.6 and the installed Agent resolve exactly as before. Agent `main`'s newer MCP runtime store still isn't supported: there the command fails earlier, as it does without this change (#9538).
 
