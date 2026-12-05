@@ -27,11 +27,18 @@ try:
     import hermes_constants
     from agent.secret_scope import current_secret_scope, serves_routed_profile  # noqa: F401
     from tools import mcp_tool as mcp_core
+    # /reload-mcp (api/commands.py) and these tests read the Agent's MCP ledger globals. Agent main replaced them
+    # with a typed MCPRuntimeStore (hermes-agent 61765a9684b6), where /reload-mcp refuses before any teardown, so
+    # skip there rather than run these tests against globals that no longer exist.
+    from tools.mcp_tool import _lock, _servers  # noqa: F401
     from tools.mcp_tool_discovery import discover_mcp_tools
     from api.agent_compat import agent_attr
-    # Agent v0.23.6 moved it to tools.mcp.lifecycle with no compat name for the old module.
+    # Agent v0.23.6 moved it to tools.mcp.lifecycle with no compat name for the old module;
+    # Agent 1810da757aaa (after v0.23.6) deleted that module and moved it to tools.mcp.runtime.
     shutdown_mcp_servers = agent_attr(
-        "tools.mcp_tool", "shutdown_mcp_servers", ("tools.mcp_tool_lifecycle", "tools.mcp.lifecycle")
+        "tools.mcp_tool",
+        "shutdown_mcp_servers",
+        ("tools.mcp_tool_lifecycle", "tools.mcp.lifecycle", "tools.mcp.runtime"),
     )
 except Exception as exc:  # pragma: no cover - depends on the installed agent
     pytest.skip(
