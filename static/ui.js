@@ -9258,6 +9258,7 @@ if(typeof document!=='undefined'){
 function _resetScrollDirectionTracker(){
   _cancelMessageJumpScroll();
   _clearNewMessageScrollCue();
+  _attachKeyboardShrinkRepinObserver($('messages'));
   _lastScrollTop=null;
   _lastMessageClientHeight=null;
   _lastMessageScrollHeight=null;
@@ -9375,6 +9376,56 @@ if(typeof window!=='undefined'){
   },{passive:true});
   el.addEventListener('touchcancel',_ptrReset,{passive:true});
 })();
+// ── Keyboard-shrink re-pin ────────────────────────────────────────
+let _keyboardShrinkRepinObserver=null;
+// Bound outside the attach path so a pane re-attach cannot stack listeners; raises the baseline a missed grow left low.
+window.addEventListener('resize',function(){
+  try{
+    const ro=_keyboardShrinkRepinObserver;
+    const cur=$('messages');
+    if(!ro||!cur) return;
+    if(cur.clientHeight>(typeof ro._lastHeight==='number'?ro._lastHeight:0)) ro._lastHeight=cur.clientHeight;
+  }catch(_){}
+});
+function _attachKeyboardShrinkRepinObserver(el){
+  if(!el||typeof ResizeObserver!=='function') return;
+  const prior=_keyboardShrinkRepinObserver;
+  // Re-attaching the live pane (session reset) only needs a fresh baseline.
+  if(prior&&prior._messagesEl===el){ prior._lastHeight=el.clientHeight; return; }
+  if(prior&&prior.disconnect) prior.disconnect();
+  _keyboardShrinkRepinObserver=null;
+  try{
+    const ro=new ResizeObserver(function(){
+      const cur=$('messages');
+      if(!cur) return;
+      // A re-rendered pane replaces the node; the observer must follow it.
+      if(cur!==ro._messagesEl){ ro.disconnect(); ro.observe(cur); ro._messagesEl=cur; }
+      const after=cur.clientHeight;
+      const before=typeof ro._lastHeight==='number'?ro._lastHeight:after;
+      ro._lastHeight=after;
+      // The engine's own clamp on close already lands a bottom reader at the bottom.
+      if(after>=before) return;
+      if(!window._autoScrollFollow) return;
+      // Narrower than the scroll listener's version so a composer tap outside the pane cannot suppress the re-pin.
+      const readerScrollIntentAbsent=(typeof _scrollbarDragActive==='undefined'||!_scrollbarDragActive)
+        &&(typeof _messageTouchScrollActive==='undefined'||!_messageTouchScrollActive)
+        &&typeof _recentMessageWheelIntent==='function'&&!_recentMessageWheelIntent()
+        &&typeof _recentMessageKeyScrollIntent==='function'&&!_recentMessageKeyScrollIntent();
+      if(!readerScrollIntentAbsent) return;
+      // Tail distance is measured against the pre-shrink viewport.
+      if(cur.scrollHeight-cur.scrollTop-before>80) return;
+      // Latched programmatic so this write is not read back as a reader scroll-up.
+      _programmaticScroll=true;_programmaticScrollSetAt=performance.now();
+      cur.scrollTop=Math.min(cur.scrollHeight-cur.clientHeight,cur.scrollTop+(before-after));
+      _lastScrollTop=cur.scrollTop;_lastMessageClientHeight=cur.clientHeight;
+      _deferClearProgrammaticScroll();
+    });
+    ro._lastHeight=el.clientHeight;
+    ro._messagesEl=el;
+    ro.observe(el);
+    _keyboardShrinkRepinObserver=ro;
+  }catch(_){ _keyboardShrinkRepinObserver=null; }
+}
 (function(){
   const el=document.getElementById('messages');
   if(!el) return;
@@ -9477,6 +9528,8 @@ if(typeof window!=='undefined'){
       // desktop/landscape the scroller height is stable, so `grew` is always
       // false and behavior is byte-identical.
       const grew=_lastMessageClientHeight!==null&&el.clientHeight>_lastMessageClientHeight+1;
+      // A viewport-height loss clamps scrollTop into a scroll-up-shaped event.
+      const clientShrank=_lastMessageClientHeight!==null&&el.clientHeight<_lastMessageClientHeight-1;
       _lastMessageClientHeight=el.clientHeight;
       // Fast-stream shrink-clamp: scrollHeight shrank since the last scroll
       // event AND there is no recent user scroll input of any kind (wheel,
@@ -9484,17 +9537,19 @@ if(typeof window!=='undefined'){
       // content above the tail re-rendered shorter — NOT a user scroll. Treat
       // like `grew`: never read it as movedUp. Real user scrolls keep their
       // 2px trigger because any actual input stamps one of the intent trackers.
-      const shrankNoIntent=typeof _lastMessageScrollHeight!=='undefined'
-        &&_lastScrollTop!==null
-        &&_lastMessageScrollHeight!==null
-        &&el.scrollHeight<_lastMessageScrollHeight-1
-        &&(typeof _scrollbarDragActive==='undefined'||!_scrollbarDragActive)
+      const readerScrollIntentAbsent=(typeof _scrollbarDragActive==='undefined'||!_scrollbarDragActive)
         &&typeof _recentMessageTouchScrollIntent==='function'&&!_recentMessageTouchScrollIntent()
         &&typeof _recentMessageWheelIntent==='function'&&!_recentMessageWheelIntent()
         &&typeof _recentMessageKeyScrollIntent==='function'&&!_recentMessageKeyScrollIntent()
         &&typeof _recentNonMessageScrollIntent==='function'&&!_recentNonMessageScrollIntent();
+      const shrankNoIntent=typeof _lastMessageScrollHeight!=='undefined'
+        &&_lastScrollTop!==null
+        &&_lastMessageScrollHeight!==null
+        &&el.scrollHeight<_lastMessageScrollHeight-1
+        &&readerScrollIntentAbsent;
+      const clientShrankWithoutReaderIntent=clientShrank&&readerScrollIntentAbsent;
       if(typeof _lastMessageScrollHeight!=='undefined') _lastMessageScrollHeight=el.scrollHeight;
-      const movedUp=!grew&&!shrankNoIntent&&_lastScrollTop!==null&&top<_lastScrollTop-2;
+      const movedUp=!grew&&!shrankNoIntent&&!clientShrankWithoutReaderIntent&&_lastScrollTop!==null&&top<_lastScrollTop-2;
       const movedDown=_lastScrollTop!==null&&top>_lastScrollTop+2;
       // Fast-stream re-pin race: bind the target tail to the actual reader
       // input, not to the prior scroll callback. Streaming can add arbitrary
@@ -9613,6 +9668,7 @@ if(typeof window!=='undefined'){
       }
     });
   });
+  _attachKeyboardShrinkRepinObserver(el);
 })();
 function _fmtTokens(n){if(!n||n<0)return'0';if(n>=1e6)return(n/1e6).toFixed(1)+'M';if(n>=1e3)return(n/1e3).toFixed(1)+'k';return String(n);}
 function _formatTurnDuration(seconds){
