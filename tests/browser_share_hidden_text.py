@@ -64,7 +64,6 @@ HIDING = [
     f"\\( see `{MARK}` \\)",
     f"a $b $${MARK}$$ c$ d",
     f"<pre>a `{MARK}` b</pre>",
-    f"- see\u2028{MARK} here",
     f"visible word {MARK} and a hidden copy <!-- {MARK} -->",
     # A bare link shows its address once; a hidden copy of an address word still counts.
     f"see https://example.com/{MARK} <!-- {MARK} -->",
@@ -168,6 +167,10 @@ ORDINARY = [
     "HTML: `<span>Hello</span><span>world</span>`. See [documentation](https://example.org/html).",
     "```html\n<b>bold</b><i>it</i>\n```",
     "2023. Launched\n2024. Grew",
+    # A list item containing U+2028 or U+2029 renders (it used to be dropped, which hid its words), so it
+    # keeps its formatting, and the page's word check confirms every word is shown.
+    "- see\u2028zqword here",
+    "1. first\u2029item\n2. second",
     # Markers, task boxes, a mermaid fence and links written inside code are shown as written; a
     # link labelled with a code span of its own address shows the address once.
     "Use `MEDIA: path/to/file.png` in a reply to attach a file.",
