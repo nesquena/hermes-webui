@@ -453,6 +453,51 @@ def test_slash_command_whose_lookup_outlasts_a_chat_switch_is_not_posted_anywher
     _assert_lock_released(result)
 
 
+def test_slash_command_sent_with_no_chat_open_does_not_bind_to_a_pending_chat():
+    """A's start is pending. With no chat open (for example right after a
+    delete), the user sends a slash command whose metadata lookup is slow, then
+    opens A, and the lookup resolves. There is no issuing chat to compare, but
+    the send must still not bind to A: nothing is posted for it, and A keeps its
+    protection and in-flight state until its own start settles."""
+    result = _run(
+        """
+  globalThis._sendOwnerLabel = title => title;
+  globalThis._sendOwnerIsNewChat = () => false;
+  globalThis.t = key => key;
+  type('first in A');
+  const pA = send();
+  await flush();
+  let releaseMeta;
+  const metadata = new Promise(r => { releaseMeta = r; });
+  parseCommand = text => text.startsWith('/') ? {name:'deep-research', args:'task'} : null;
+  globalThis.getAgentCommandMetadata = () => metadata;
+  switchTo(null, '/deep-research task');
+  const pE = send();
+  await flush();
+  switchTo('A', '');
+  S.busy = true;
+  releaseMeta({available:true, command:null});
+  await flush();
+  // Without the fix the command started in A as a second, duplicate start:
+  // settle it so this send finishes and the assertions below can report it.
+  const stray = pendingStarts.findIndex((p, index) => p.sid === 'A' && index !== 0);
+  if(stray >= 0) pendingStarts.splice(stray, 1)[0].resolve({stream_id:'stream-stray'});
+  await pE;
+  await flush();
+  out.pendingA = pendingStarts.some(p => p.sid === 'A');
+  out.protectedA = _sendInProgressFor('A');
+  out.hasInflightA = !!INFLIGHT.A;
+  resolveStart('A');
+  await pA;
+"""
+    )
+    assert _named(result, "api.start") == [["A", "first in A"]], "the command must not be posted into A"
+    assert result["out"]["pendingA"] is True
+    assert result["out"]["protectedA"] is True, "A is still pending, so its send must still be protected"
+    assert result["out"]["hasInflightA"] is True, "A's optimistic turn must survive the stray send"
+    _assert_lock_released(result)
+
+
 def test_every_lock_reader_asks_about_its_own_chat():
     """The four readers used to compare against the one global sid, so a second
     chat's send would have taken the first chat's start-window protection away."""

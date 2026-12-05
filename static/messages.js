@@ -2057,6 +2057,9 @@ async function send(){
   // the normal draft saves; a restored continuation token this send took is not
   // re-bound.
   if(_slashOwner.sid&&S.session.session_id!==_slashOwner.sid) return;
+  // A send that began with no chat open has no issuing chat to compare, but it
+  // must not bind to a chat whose own start is still pending either.
+  if(typeof _sendInProgressFor==='function'&&_sendInProgressFor(S.session.session_id)) return;
 
   const activeSid=S.session.session_id;
   _sendInProgressSid=activeSid;
