@@ -710,6 +710,66 @@ def test_queued_slash_send_keeps_its_continuation_token(typed, parsed):
     assert result["out"]["composerAfterSend"] == ""
     _assert_lock_released(result)
 
+@pytest.mark.parametrize(
+    ("a_composer", "expect_retire"),
+    [
+        ("/moa compare the plans", True),
+        ("note typed in A", False),
+    ],
+)
+def test_queued_slash_send_retires_a_saved_draft_only_if_it_is_that_text(a_composer, expect_retire):
+    """When the composer still shows the queued text after the chat opens, that
+    text may also be the chat's saved draft; left there, removing the entry from
+    the queue and reloading brings it back. The branch retires it with the
+    server-side compare-and-clear, never the unconditional clear: while the chat
+    is still loading, the textarea can show this text before the chat's own,
+    different draft is restored, and that draft must survive. When the composer
+    shows something else (the chat's own draft), no draft is touched."""
+    result = _run(
+        """
+  globalThis._sendOwnerLabel = title => title;
+  globalThis._sendOwnerIsNewChat = () => false;
+  globalThis.t = key => key;
+  globalThis._composerDraftRevision = sid => 3;
+  globalThis._clearComposerDraftIfUnchanged = (sid, text, files, rev) => { rec('_clearComposerDraftIfUnchanged', sid, text, files, rev); return Promise.resolve(true); };
+  const _startApi = api;
+  api = async (url, opts) => url === '/api/commands/moa/resolve' ? {} : _startApi(url, opts);
+  type('first in A');
+  const pA = send();
+  await flush();
+  let releaseMeta;
+  const metadata = new Promise(r => { releaseMeta = r; });
+  parseCommand = text => text.startsWith('/') ? {name:'moa', args:'compare the plans'} : null;
+  globalThis.getAgentCommandMetadata = () => metadata;
+  switchTo(null, '/moa compare the plans');
+  const pE = send();
+  await flush();
+  switchTo('A', '__A_COMPOSER__');
+  S.busy = true;
+  releaseMeta({available:true, command:null});
+  await flush();
+  const stray = pendingStarts.findIndex((p, index) => p.sid === 'A' && index !== 0);
+  if(stray >= 0) pendingStarts.splice(stray, 1)[0].resolve({stream_id:'stream-stray'});
+  await pE;
+  await flush();
+  out.composerAfterSend = input.value;
+  resolveStart('A');
+  await pA;
+""".replace("__A_COMPOSER__", a_composer)
+    )
+    assert _named(result, "queueSessionMessage") == [["A", "/moa compare the plans"]]
+    retired = _named(result, "_clearComposerDraftIfUnchanged")
+    if expect_retire:
+        assert retired == [["A", "/moa compare the plans", [], 3]], "the saved copy of the queued text must be compare-and-cleared"
+        assert result["out"]["composerAfterSend"] == ""
+    else:
+        assert retired == [], "the chat's own draft must not be touched"
+        assert result["out"]["composerAfterSend"] == "note typed in A"
+    assert not [args for args in _named(result, "_clearComposerDraft") if args == ["A", "/moa compare the plans"]], (
+        "never the unconditional clear: it would wipe a different draft not restored yet"
+    )
+    _assert_lock_released(result)
+
 def test_every_lock_reader_asks_about_its_own_chat():
     """The four readers used to compare against the one global sid, so a second
     chat's send would have taken the first chat's start-window protection away."""

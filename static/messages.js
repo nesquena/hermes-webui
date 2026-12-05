@@ -2076,7 +2076,20 @@ async function send(){
     if(_goalContinuationId) _heldEntry.goal_continuation_id=_goalContinuationId;
     queueSessionMessage(_heldSid,_heldEntry);
     const _msgEl=$('msg');
-    if(_msgEl&&_msgEl.value.trim()===_heldText){ _msgEl.value=''; autoResize(); hideCmdDropdown(); }
+    if(_msgEl&&_msgEl.value.trim()===_heldText){
+      // The chat's saved draft may hold this same text, and it is in the queue
+      // now, so retire that copy too: otherwise removing the entry and reloading
+      // brings it back. Clear it only if the server draft still equals this text
+      // (compare-and-clear), never unconditionally: while the chat is still
+      // loading, the textarea can show this text before the chat's own,
+      // different draft is restored, and that draft must be kept.
+      const _heldDraftText=_msgEl.value;
+      if(typeof _clearComposerDraftIfUnchanged==='function'){
+        const _heldDraftRev=typeof _composerDraftRevision==='function'?_composerDraftRevision(_heldSid):0;
+        void _clearComposerDraftIfUnchanged(_heldSid,_heldDraftText,[],_heldDraftRev);
+      }
+      _msgEl.value=''; autoResize(); hideCmdDropdown();
+    }
     updateQueueBadge(_heldSid);
     showToast(`Queued: "${_heldText.slice(0,40)}${_heldText.length>40?'…':''}"`,2000);
     return;
