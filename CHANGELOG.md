@@ -27,6 +27,8 @@
 
 ### Security
 
+- **`/api/auth/status` reports the trusted session during the signed-out window (#9565).** After Sign Out on a trusted-header or hybrid install, opening an app page during the 10-minute signed-out window signs you back in from the header, but status still answered `logged_in: false` with no user. It now reports that session when it matches the user and profile the trusted proxy asserts for the same request. Status still never creates or changes a session, never sets a cookie and leaves the signed-out marker alone, so `/login` keeps showing the form.
+
 - **Opening `/login` while already signed in takes you to the app, and Sign Out still sticks (#9509).** A signed-in client that opens `/login` (for example, an installed web app relaunched at its last URL) is now redirected to the app's root instead of a login form it can't use. That includes a session from a trusted proxy header. Sign Out sets a short-lived signed marker. For 10 minutes, or until you sign in again, the login page then shows the form, and no trusted proxy header can sign you straight back in. A missing, forged or expired marker changes nothing and never grants access.
 
 - **A malformed passkey response is refused with 400/401, never a server error.** Registering or signing in with a
