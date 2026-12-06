@@ -156,12 +156,54 @@ def _replace_md_file_refs(seg: str, *, image: bool) -> str:
             scan = j + 1
             continue
 
+        label = seg[k + len(opener) : j]
         out.append(seg[pos:k])
+        if label:
+            out.append(label)
+            out.append(" ")
         out.append(_PLACEHOLDER)
         pos = scan = m.end()
         last_close = -1
         bracket_cursor = max(bracket_cursor, pos)
         opener_cursor = max(opener_cursor, pos)
+    out.append(seg[pos:])
+    return "".join(out)
+
+
+_RAW_PRE_START_RE = re.compile(r"<pre\b", re.IGNORECASE)
+_RAW_PRE_GT_RE = re.compile(r">")
+_RAW_PRE_CLOSER_RE = re.compile(r"</pre>", re.IGNORECASE)
+_ENTITY_PRE_START_RE = re.compile(r"&lt;pre\b", re.IGNORECASE)
+_ENTITY_PRE_GT_RE = re.compile(r"&gt;", re.IGNORECASE)
+_ENTITY_PRE_CLOSER_RE = re.compile(r"&lt;/pre&gt;", re.IGNORECASE)
+
+
+def _stash_pre_blocks(
+    seg: str,
+    start_re: re.Pattern[str],
+    gt_re: re.Pattern[str],
+    closer_re: re.Pattern[str],
+    acc: list[str],
+) -> str:
+    """Stash closed ``<pre>`` blocks in a single forward-only pass."""
+    out: list[str] = []
+    pos = 0
+    while True:
+        start = start_re.search(seg, pos)
+        if start is None:
+            break
+        gt = gt_re.search(seg, start.end())
+        if gt is None:
+            break
+        closer = closer_re.search(seg, gt.end())
+        if closer is None:
+            break
+        out.append(seg[pos : start.start()])
+        acc.append(seg[start.start() : closer.end()])
+        out.append(f"\x00R{len(acc) - 1}\x00")
+        pos = closer.end()
+    if pos == 0:
+        return seg
     out.append(seg[pos:])
     return "".join(out)
 
@@ -433,11 +475,11 @@ def _strip_media_references(text: str) -> str:
 
         # (4c) Stash raw and entity-encoded <pre> blocks
         _raw_pre: list[str] = []
-        seg = re.sub(
-            r"(<pre\b[^>]*>[\s\S]*?</pre>|&lt;pre\b(?:(?!&gt;)[\s\S])*&gt;[\s\S]*?&lt;/pre&gt;)",
-            lambda m, _acc=_raw_pre: _acc.append(m.group(0)) or f"\x00R{len(_acc) - 1}\x00",
-            seg,
-            flags=re.IGNORECASE,
+        seg = _stash_pre_blocks(
+            seg, _RAW_PRE_START_RE, _RAW_PRE_GT_RE, _RAW_PRE_CLOSER_RE, _raw_pre
+        )
+        seg = _stash_pre_blocks(
+            seg, _ENTITY_PRE_START_RE, _ENTITY_PRE_GT_RE, _ENTITY_PRE_CLOSER_RE, _raw_pre
         )
 
         # (5) file:// URL replacement

@@ -155,7 +155,9 @@ def split_media_token_ref(text: str, match) -> tuple[str, str] | None:
     """Split a MEDIA regex match into its clean ref and detached prose suffix."""
     ref = str(match.group(1) or "")
     suffix = ""
-    before = str(text or "")[: match.start()]
+    raw_text = str(text or "")
+    start = match.start()
+    before = raw_text[max(0, start - 6) : start]
     for value, forms in (
         ('"', ('"', "&quot;")),
         ("'", ("'", "&#39;")),
