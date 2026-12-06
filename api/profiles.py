@@ -196,6 +196,21 @@ _INITIAL_HERMES_HOME_SHELL_DOTENV = (
     _shell_sourced_dotenv_values(Path(_INITIAL_HERMES_HOME) / '.env') if _INITIAL_HERMES_HOME else {})
 _NAMED_LAUNCH_HOME_AGENT_READINGS: dict[str, dict[str, str]] = {}
 _INITIAL_ISOLATED_PROFILE_OPT_IN = os.getenv('HERMES_WEBUI_ISOLATED_PROFILE', '').strip().lower()
+_OIDC_GRANT_KEYS = (
+    'HERMES_WEBUI_OIDC_ALLOW_PRIVATE_ENDPOINTS',
+    'HERMES_WEBUI_OIDC_ISSUER',
+)
+# Operator-only OIDC SSRF grant captured together at import time from
+# _INITIAL_PROCESS_ENV (and seeded from the root home's .env during
+# init_profile_state for keys not already in _INITIAL_PROCESS_ENV) so a
+# profile .env loaded later (by _reload_dotenv or the Agent's own dotenv
+# reader) cannot enable private endpoints or move the granted issuer origin
+# (#6286).
+_INITIAL_OIDC_GRANT: dict[str, str] = {
+    k: _INITIAL_PROCESS_ENV[k]
+    for k in _OIDC_GRANT_KEYS
+    if k in _INITIAL_PROCESS_ENV
+}
 _ISOLATED_SYMLINK_WARNING_EMITTED = False
 _ISOLATED_PROFILE_SHAPE_WITHOUT_OPT_IN_WARNING_EMITTED = False
 _ISOLATED_PROFILE_TRUTHY_VALUES = frozenset({'1', 'true', 'yes', 'on'})
@@ -426,6 +441,10 @@ _PROTECTED_ENV_KEYS = frozenset({
     # .env must never redirect it for every thread through a worker or turn mirror
     # or a reload (the Agent's own .env readers drop it too).
     'HERMES_MANAGED_DIR',
+    # #6286: operator-only OIDC SSRF grant — must not be overridden by a
+    # profile's .env.
+    'HERMES_WEBUI_OIDC_ALLOW_PRIVATE_ENDPOINTS',
+    'HERMES_WEBUI_OIDC_ISSUER',
 })
 
 
@@ -1748,6 +1767,9 @@ _BLOCKED_RUNTIME_ENV_KEYS = {
     # switches rather than re-sizing to whatever the first-loaded
     # profile env set.
     'HERMES_WEBUI_MAX_SESSION_RESOLVE',
+    # #6286: operator-only OIDC SSRF grant — never project from profile env.
+    'HERMES_WEBUI_OIDC_ALLOW_PRIVATE_ENDPOINTS',
+    'HERMES_WEBUI_OIDC_ISSUER',
 }
 
 
@@ -2546,6 +2568,35 @@ def _reload_dotenv(home: Path):
         logger.debug("Failed to reload dotenv from %s", env_path)
 
 
+def _seed_operator_oidc_grant() -> None:
+    """Seed _INITIAL_OIDC_GRANT from the root home's .env for keys not already
+    present in the import-time process env snapshot (#6286 round 2).
+    """
+    root_env = Path(_DEFAULT_HERMES_HOME) / '.env'
+    if not root_env.exists():
+        return
+    readers = (
+        _agent_env_file_reader(),
+        _launcher_dotenv_values,
+        _shell_sourced_dotenv_values,
+        _read_dotenv_values,
+    )
+    for reader in readers:
+        try:
+            values = reader(root_env)
+        except Exception:
+            logger.debug("Failed to read root .env for OIDC grant with %s", reader, exc_info=True)
+            continue
+        if not isinstance(values, dict):
+            continue
+        for key in _OIDC_GRANT_KEYS:
+            if key in _INITIAL_OIDC_GRANT:
+                continue
+            val = values.get(key)
+            if isinstance(val, str) and val.strip():
+                _INITIAL_OIDC_GRANT[key] = val.strip()
+
+
 def init_profile_state() -> None:
     """Initialize profile state at server startup.
 
@@ -2562,6 +2613,7 @@ def init_profile_state() -> None:
     _set_hermes_home(home)  # also pins the process-profile home (MCP routing anchor)
     install_cron_scheduler_profile_isolation()
     _reload_dotenv(home)
+    _seed_operator_oidc_grant()
     _named_launch_home_readings()  # the Agent's reading of the launch home's .env, recorded now (Agent on sys.path)
     _install_operator_env_as_agent_launch_env()
 

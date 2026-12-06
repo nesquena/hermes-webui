@@ -27,6 +27,10 @@
 
 ### Security
 
+- **OIDC discovery, JWKS and token requests no longer honour an ambient `HTTPS_PROXY` (#6286).** Native OIDC outbound calls connect directly instead of inheriting a proxy from the environment, so a configured issuer is reached only through the operator's own settings.
+
+- **OIDC providers resolving into `100.64.0.0/10` are blocked by default (#6286).** Shared-address providers are refused unless the exact configured-origin opt-in (`HERMES_WEBUI_OIDC_ALLOW_PRIVATE_ENDPOINTS` / `webui_oidc.allow_private_endpoints`) permits them, the same way the existing private-network ranges are handled.
+
 - **A malformed passkey response is refused with 400/401, never a server error.** Registering or signing in with a
   crafted passkey response, for example one whose declared credential ID is longer than the real one, could make the
   CBOR reader raise an unexpected error and answer `500 Internal server error`. Every malformed registration or login
