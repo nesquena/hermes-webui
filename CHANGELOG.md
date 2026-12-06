@@ -27,6 +27,8 @@
 
 ### Security
 
+- **Opening `/login` while already signed in takes you to the app, and Sign Out still sticks (#9509).** A signed-in client that opens `/login` (for example, an installed web app relaunched at its last URL) is now redirected to the app's root instead of a login form it can't use. That includes a session from a trusted proxy header. Sign Out sets a short-lived signed marker. For 10 minutes, or until you sign in again, the login page then shows the form, and no trusted proxy header can sign you straight back in. A missing, forged or expired marker changes nothing and never grants access.
+
 - **A malformed passkey response is refused with 400/401, never a server error.** Registering or signing in with a
   crafted passkey response, for example one whose declared credential ID is longer than the real one, could make the
   CBOR reader raise an unexpected error and answer `500 Internal server error`. Every malformed registration or login
