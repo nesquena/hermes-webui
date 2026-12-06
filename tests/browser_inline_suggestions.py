@@ -854,6 +854,61 @@ def _review_checks(page, check):
     }""", restored24["newer"])
     check([c["text"] for c in removed24] == ["Erster Vertragstext"],
           f"check24: removing the mid-send block leaves the restored original (got {removed24!r})")
+
+    # Equal text, different names: two independently named contexts must stay
+    # two blocks. Names are set through the real rename controls, and a second
+    # restore with the same parked array must stay idempotent.
+    named24 = page.evaluate("""() => {
+      if (typeof window._clearPendingSelections === 'function') window._clearPendingSelections();
+      const rename = (id, name) => {
+        const card = document.querySelector('[data-selection-id="' + id + '"]');
+        card.querySelector('.selection-chip-name').click();
+        const inp = card.querySelector('.selection-chip-edit');
+        inp.value = name;
+        inp.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
+      };
+      const readChips = () => Array.from(document.querySelectorAll('#composerSelectionChips .selection-context-card'))
+        .map(c => ({
+          id: c.dataset.selectionId,
+          name: c.querySelector('.selection-chip-name').textContent,
+          text: c.querySelector('.selection-context-quote').title,
+        }));
+      const original = _addNamedContextBlock('Gleicher Vertragstext');
+      rename(original, 'Original named context');
+      const parked = window._parkPendingSelections();
+      const tmp = _addNamedContextBlock('Temporaer');
+      _removeNamedContextBlock(tmp);
+      const newer = _addNamedContextBlock('Gleicher Vertragstext');
+      rename(newer, 'New named context');
+      window._restoreParkedSelections(parked);
+      const chips = readChips();
+      const payload = _composerTextWithPendingSelections();
+      window._restoreParkedSelections(parked);
+      const afterSecondRestore = readChips();
+      return {original, newer, chips, afterSecondRestore, payload};
+    }""")
+    named24_chips = named24["chips"]
+    check(len(named24_chips) == 2 and len({c["id"] for c in named24_chips}) == 2,
+          f"check24: equal text with distinct names keeps both context blocks (got {named24!r})")
+    check(sorted(c["name"] for c in named24_chips) == ["New named context", "Original named context"],
+          f"check24: both independently set context names survive (got {named24!r})")
+    check(len(named24["afterSecondRestore"]) == 2,
+          f"check24: restoring the same parked array twice stays idempotent (got {named24!r})")
+    check(named24["newer"] in {c["id"] for c in named24_chips},
+          f"check24: the equal-text block staged mid-send keeps its id (got {named24!r})")
+    removed24b = page.evaluate("""(newer) => {
+      _removeNamedContextBlock(newer);
+      return {
+        chips: Array.from(document.querySelectorAll('#composerSelectionChips .selection-context-card'))
+          .map(c => ({name: c.querySelector('.selection-chip-name').textContent,
+                      text: c.querySelector('.selection-context-quote').title})),
+        payload: _composerTextWithPendingSelections(),
+      };
+    }""", named24["newer"])
+    check([c["name"] for c in removed24b["chips"]] == ["Original named context"],
+          f"check24: removing the newer equal-text block leaves the original name (got {removed24b!r})")
+    check("**Original named context:**" in removed24b["payload"],
+          f"check24: the next composed payload keeps the original name and block (got {removed24b!r})")
     page.evaluate("() => { if (typeof window._clearPendingSelections === 'function') window._clearPendingSelections(); }")
 
 
