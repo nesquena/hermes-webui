@@ -121,7 +121,6 @@ def _evict_in_gap(models, routes, sessions, directory, *, evict):
 
 def test_recovery_clear_survives_eviction_in_the_gap(store, monkeypatch):
     """The accepted start must persist the CLEARED recovery record."""
-    import api.config as config
     import api.models as models
     import api.routes as routes
 
