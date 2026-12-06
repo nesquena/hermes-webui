@@ -20,15 +20,12 @@ from __future__ import annotations
 import copy
 import json
 import queue
-import threading
 
 import pytest
 
 import api.models as models
 from api.models import Session
 from api.session_ops import plan_regeneration
-
-WAIT = 10.0
 
 ROWS = [
     {"role": "user", "content": "prompt", "id": "u1", "timestamp": 1.0},
