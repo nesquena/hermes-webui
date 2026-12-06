@@ -3155,14 +3155,12 @@ def _gateway_done_anchor_target(session_payload, active_turn_identity, stream_id
     payload as built. Row order and count survive projection, so the index stays
     addressable for the client.
     """
-    from api.streaming import _settled_anchor_scene_target
+    from api.streaming import _settled_anchor_scene_target_or_none
 
     messages = session_payload.get('messages') if isinstance(session_payload, dict) else None
-    try:
-        return _settled_anchor_scene_target(messages or [], active_turn_identity, stream_id)
-    except Exception:
-        logger.warning("gateway settled anchor target resolve failed", exc_info=True)
-        return None
+    return _settled_anchor_scene_target_or_none(
+        messages or [], active_turn_identity, stream_id
+    )
 
 
 def _run_gateway_chat_streaming(

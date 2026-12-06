@@ -4039,6 +4039,25 @@ def _is_in_turn_user_control_row(message) -> bool:
     return bool(_replay_user_row_is_compaction_carrier(message))
 
 
+def _settled_anchor_scene_target_or_none(
+    messages, active_turn_identity, stream_id, *, session_id=None
+) -> dict | None:
+    """``_settled_anchor_scene_target`` with failure isolation.
+
+    Every ``done`` producer needs the target, but none of them may lose the turn
+    over it: a resolve error must degrade to "no target" (the browser then skips
+    the attach) instead of suppressing the terminal event — and on the self-heal
+    path the turn is already saved when this runs.
+    """
+    try:
+        return _settled_anchor_scene_target(messages, active_turn_identity, stream_id)
+    except Exception:
+        logger.warning(
+            "settled anchor target resolve failed for %s", session_id, exc_info=True
+        )
+        return None
+
+
 def _settled_anchor_scene_target(messages, active_turn_identity, stream_id) -> dict | None:
     """Authoritative owner of this turn's settled Worklog scene.
 
@@ -18962,20 +18981,12 @@ def _run_agent_streaming(
                 # payload-relative. None means "no proof" — the browser then
                 # leaves the turn on the plain-prose fallback instead of
                 # guessing a target.
-                try:
-                    _anchor_target = _settled_anchor_scene_target(
-                        raw_session.get('messages') or [],
-                        _active_turn_identity,
-                        stream_id,
-                    )
-                except Exception:
-                    _anchor_target = None
-                    logger.warning(
-                        "settled anchor target resolve failed for %s",
-                        session_id,
-                        exc_info=True,
-                    )
-                _done_payload['anchor_target'] = _anchor_target
+                _done_payload['anchor_target'] = _settled_anchor_scene_target_or_none(
+                    raw_session.get('messages') or [],
+                    _active_turn_identity,
+                    stream_id,
+                    session_id=session_id,
+                )
                 if _tool_limit_reached:
                     _done_payload['terminal_state'] = 'tool_limit_reached'
                     _done_payload['terminal_reason'] = 'max_iterations'
@@ -19463,19 +19474,12 @@ def _run_agent_streaming(
                                     # proof of which user row opened this turn. Guarded
                                     # so a resolve failure cannot suppress the healed
                                     # turn's `done` after `s.save()` already committed.
-                                    try:
-                                        _heal_anchor_target = _settled_anchor_scene_target(
-                                            (_raw_done_session_payload or {}).get('messages') or [],
-                                            _active_turn_identity,
-                                            stream_id,
-                                        )
-                                    except Exception:
-                                        _heal_anchor_target = None
-                                        logger.warning(
-                                            "settled anchor target resolve failed on self-heal for %s",
-                                            session_id,
-                                            exc_info=True,
-                                        )
+                                    _heal_anchor_target = _settled_anchor_scene_target_or_none(
+                                        (_raw_done_session_payload or {}).get('messages') or [],
+                                        _active_turn_identity,
+                                        stream_id,
+                                        session_id=session_id,
+                                    )
                             _observe_runtime_model()
                             if _done_session_payload is not None:
                                 put('done', {

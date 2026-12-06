@@ -1005,26 +1005,27 @@ console.log(JSON.stringify({{
         "thirdResult": True,
         "persistedAfterInitial": 1,
         "persistedAfterRefresh": 1,
-        "persistedAfterLateRow": 2,
+        # The retry is render-only now: a late row must not add a POST.
+        "persistedAfterLateRow": 1,
         "refreshedHasScene": True,
-        "persisted": 2,
+        "persisted": 1,
     }
     assert data["ambiguousState"] == {
         "result": False,
         "bHasScene": False,
         "bStreamId": None,
-        "persisted": 2,
+        "persisted": 1,
     }
     assert data["ownerlessState"] == {
         "ownerKey": "",
         "exactResult": True,
         "replacementResult": False,
         "bHasScene": False,
-        "persisted": 3,
+        "persisted": 1,
     }
-    assert data["streamState"] == {"result": False, "persisted": 3}
-    assert data["registryState"] == {"result": False, "persisted": 3}
-    assert data["sessionState"] == {"result": False, "persisted": 3}
+    assert data["streamState"] == {"result": False, "persisted": 1}
+    assert data["registryState"] == {"result": False, "persisted": 1}
+    assert data["sessionState"] == {"result": False, "persisted": 1}
 
 
 def test_connection_error_terminal_message_attaches_projected_anchor_scene_before_render():

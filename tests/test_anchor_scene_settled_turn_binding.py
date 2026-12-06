@@ -225,15 +225,27 @@ delete noTs[3].timestamp;
 const noTsHint = {stream_id: STREAM_ID, assistant_message_index: 3, message_count: noTs.length};
 results.missingTs = _anchorSceneServerTargetIndex(noTs, noTsHint, STREAM_ID);
 
-// Non-numeric hint fields are not addressable (Number(null) === 0 is a trap).
-const nullIndexHint = {stream_id: STREAM_ID, assistant_message_index: null, message_count: messages.length};
-results.nullIndex = _anchorSceneServerTargetIndex(messages, nullIndexHint, STREAM_ID);
+// Non-numeric hint fields are not addressable (Number(null) === 0 is a trap),
+// exercised with an ASSISTANT at index 0 so a broken typeof check would pass.
+const assistantFirst = [{role: 'assistant', content: 'first', timestamp: 20.0},
+                        {role: 'user', content: 'later', timestamp: 21.0}];
+results.nullIndex = _anchorSceneServerTargetIndex(
+  assistantFirst, {stream_id: STREAM_ID, assistant_message_index: null, message_count: 2}, STREAM_ID);
+results.stringIndex = _anchorSceneServerTargetIndex(
+  assistantFirst, {stream_id: STREAM_ID, assistant_message_index: '0', message_count: 2}, STREAM_ID);
+results.nullCount = _anchorSceneServerTargetIndex(
+  assistantFirst, {stream_id: STREAM_ID, assistant_message_index: 0, message_count: null}, STREAM_ID);
+results.realIndex = _anchorSceneServerTargetIndex(
+  assistantFirst, {stream_id: STREAM_ID, assistant_message_index: 0, message_count: 2}, STREAM_ID);
 """
     )
     assert result["conflict"] == -1
     assert result["mergedPayload"] == -1
     assert result["missingTs"] == 3
     assert result["nullIndex"] == -1
+    assert result["stringIndex"] == -1
+    assert result["nullCount"] == -1
+    assert result["realIndex"] == 0
 
 
 def test_hint_pointing_at_a_non_assistant_row_is_refused() -> None:
@@ -601,12 +613,33 @@ results.persisted = _persisted.length;
 
 
 def test_only_the_done_path_persists_the_scene() -> None:
-    """Every other settle call site is render-only: another turn can own its row."""
+    """Every settle call site but the `done` one must be render-only."""
     js = _messages_js()
-    assert js.count("{persist:false}") == 7
+    marker = "_attachProjectedAnchorSceneToLastAssistant("
+    offenders = []
+    done_calls = []
+    sites = 0
+    start = 0
+    while True:
+        idx = js.find(marker, start)
+        if idx < 0:
+            break
+        if js[:idx].rstrip().endswith("function"):
+            start = idx + len(marker)
+            continue
+        end = js.index(");", idx)
+        call = js[idx : end + 2]
+        sites += 1
+        if "_settledAnchorTargetIndex" in call:
+            done_calls.append(call)
+        elif "{persist:false}" not in call:
+            offenders.append(call[:120])
+        start = end + 2
+    assert sites == 9, sites  # 1 done + 7 direct render-only + the apperror retry
+    assert offenders == [], offenders
+    assert len(done_calls) == 1, done_calls
+    assert "{persist:false}" not in done_calls[0]
     assert "_attachProjectedAnchorSceneToLastAssistant(S.messages,S.messages[_settledAnchorTargetIndex]" in js
-    done_body = js[js.index("S.activeStreamId=null;") : js.index("const hasMessageToolMetadata=")]
-    assert "persist:false" not in done_body
 
 
 def test_client_turn_start_scan_skips_control_rows() -> None:
@@ -640,6 +673,9 @@ results.turnStart = (function(){
     assert result["asstOpens"] is False
     assert result["userOpens"] is True
     assert result["turnStart"] == 0
+    js = _messages_js()
+    for fn in ("_completeSettledAnchorSceneForTurn", "_settledAnchorRetryOwnerKey"):
+        assert "_anchorSceneUserRowOpensTurn(" in _extract_js_function(js, fn), fn
 
 
 def test_routes_refuse_an_unprovable_anchor_scene_target() -> None:
@@ -659,10 +695,95 @@ def test_routes_refuse_an_unprovable_anchor_scene_target() -> None:
     )
 
 
-def test_routes_refuse_to_replace_another_streams_scene() -> None:
-    routes_path = ROOT / "api" / "routes.py"
-    source = routes_path.read_text(encoding="utf-8")
-    assert "Assistant message already owns another stream's scene" in source
-    guard = source[source.index("existing_stream_id = (") :]
-    guard = guard[: guard.index("records[record_key] = {")]
-    assert "return bad(handler" in guard
+def test_routes_refuse_to_replace_another_streams_scene(tmp_path, monkeypatch) -> None:
+    """Cross-stream overwrite is refused on disk; a same-stream retry is allowed."""
+    import copy
+    from collections import OrderedDict
+    from types import SimpleNamespace
+
+    pytest.importorskip("api.routes")
+    import api.models as models
+    import api.routes as routes
+    from api.models import Session
+
+    directory = tmp_path / "sessions"
+    directory.mkdir()
+    monkeypatch.setattr(models, "SESSION_DIR", directory)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", directory / "_index.json")
+    monkeypatch.setattr(models, "SESSIONS", OrderedDict())
+    monkeypatch.setattr(routes, "SESSION_DIR", directory)
+    monkeypatch.setattr(routes, "SESSIONS", models.SESSIONS)
+    captured = {}
+    monkeypatch.setattr(
+        routes, "j",
+        lambda handler, payload, status=200, **kw: captured.update(status=status, payload=payload) or True,
+    )
+    monkeypatch.setattr(
+        routes, "bad",
+        lambda handler, error, status=400, **kw: captured.update(status=status, error=error) or True,
+    )
+
+    messages = [
+        {"role": "user", "content": "question", "timestamp": 1.0},
+        {"role": "assistant", "content": "final answer", "timestamp": 2.0},
+    ]
+    session = Session(
+        session_id="sid-cross-stream",
+        messages=copy.deepcopy(messages),
+        context_messages=copy.deepcopy(messages),
+    )
+    session.save(skip_index=True)
+    scene = {
+        "version": "activity_scene_v1",
+        "mode": "compact_worklog",
+        "activity_rows": [{"role": "tool", "text": "ran a tool"}],
+        "final_answer": "final answer",
+    }
+    body = {
+        "session_id": "sid-cross-stream",
+        "stream_id": "stream-A",
+        "message_index": 1,
+        "scene": scene,
+    }
+
+    assert routes._handle_session_anchor_scene(SimpleNamespace(), dict(body)) is True
+    assert captured["status"] == 200
+    # Same stream re-posts (persist-key reset, reload) keep working.
+    assert routes._handle_session_anchor_scene(SimpleNamespace(), dict(body)) is True
+    assert captured["status"] == 200
+    stored = Session.load("sid-cross-stream")
+    before = dict(getattr(stored, "anchor_activity_scenes", {}) or {})
+    # Another stream cannot capture this row.
+    assert routes._handle_session_anchor_scene(
+        SimpleNamespace(), dict(body, stream_id="stream-B")
+    ) is True
+    assert captured["status"] == 409
+    after = dict(getattr(Session.load("sid-cross-stream"), "anchor_activity_scenes", {}) or {})
+    assert after == before
+    assert all((record or {}).get("stream_id") == "stream-A" for record in after.values())
+
+
+def test_anchor_target_resolution_failure_degrades_to_none(monkeypatch) -> None:
+    """A resolve error must not take the terminal event down with it."""
+    streaming = _streaming_module()
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("resolver exploded")
+
+    monkeypatch.setattr(streaming, "_settled_anchor_scene_target", _boom)
+    assert streaming._settled_anchor_scene_target_or_none(
+        [{"role": "user", "content": "q", "timestamp": 1.0}], {"token": "s:1"}, "s"
+    ) is None
+
+
+def test_server_target_ignores_an_empty_string_ts() -> None:
+    streaming = _streaming_module()
+    messages = [
+        _turn_row("prompt", 1000.1, "stream-e:1000.1"),
+        {"role": "assistant", "content": "final answer", "_ts": "", "timestamp": 1002.5},
+    ]
+    target = streaming._settled_anchor_scene_target(
+        messages, {"token": "stream-e:1000.1"}, "stream-e"
+    )
+    assert target is not None
+    assert target["assistant_timestamp"] == 1002.5

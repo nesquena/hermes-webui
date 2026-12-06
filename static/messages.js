@@ -4749,7 +4749,9 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         }
       }
     }
-    return _attachProjectedAnchorSceneToLastAssistant(S.messages,currentTarget,targetIndex);
+    // Render-only: this retry is scheduled from the apperror handler, whose target
+    // is picked positionally. Another turn can own that row, so it must never POST.
+    return _attachProjectedAnchorSceneToLastAssistant(S.messages,currentTarget,targetIndex,{persist:false});
   }
   function _upsertAnchorProcessProse(displayText, options={}){
     const text=String(displayText||'').trim();
