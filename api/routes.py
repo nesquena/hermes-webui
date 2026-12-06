@@ -4193,6 +4193,7 @@ from api.helpers import (
     read_body,
     MAX_BODY_BYTES,
     _security_headers,
+    flush_pending_auth_cookies,
     _sanitize_error,
     redact_session_data,
     public_session_projection,
@@ -18429,6 +18430,31 @@ def handle_get(handler, parsed) -> bool:
         )
 
     if parsed.path == "/login":
+        from api.auth import ensure_trusted_auth_session, has_signed_out_marker, is_auth_enabled
+
+        # Already signed in (session cookie or trusted proxy header): send the
+        # client to the app instead of a form it cannot use, e.g. an installed
+        # web app relaunched at its last URL, /login. `/login` is public, so
+        # check_auth() never reconciled the identity; do it here. Right after an
+        # explicit Sign Out, skip both the reconciliation and the redirect so a
+        # still-present proxy header cannot sign the user straight back in.
+        # The target is always `./`, the mount root from `<mount>/login`.
+        # `next` is deliberately not echoed: a server-generated `next` is
+        # prefix-stripped behind a subpath proxy, and only login.js knows the
+        # mount to remap it, so echoing it here could leave the mount.
+        if (
+            is_auth_enabled()
+            and not has_signed_out_marker(handler)
+            and ensure_trusted_auth_session(handler)
+        ):
+            handler.send_response(302)
+            handler.send_header("Location", "./")
+            handler.send_header("Cache-Control", "no-store")
+            handler.send_header("Content-Length", "0")
+            _security_headers(handler)
+            flush_pending_auth_cookies(handler)
+            handler.end_headers()
+            return True
         _settings = load_settings()
         _bn = _html.escape(_settings.get("bot_name") or "Hermes")
         # `settings.language` is None until the user explicitly picks a locale
@@ -18555,7 +18581,9 @@ def handle_get(handler, parsed) -> bool:
         from api.auth import (
             _passkey_feature_flag_enabled,
             ensure_trusted_auth_session,
+            existing_session_info,
             get_password_hash,
+            has_signed_out_marker,
             is_auth_enabled,
             is_oidc_auth_enabled,
             is_trusted_auth_enabled,
@@ -18567,7 +18595,14 @@ def handle_get(handler, parsed) -> bool:
         auth_enabled = is_auth_enabled()
         oidc_enabled = is_oidc_auth_enabled()
         if auth_enabled:
-            session_info = ensure_trusted_auth_session(handler)
+            # The login page Sign Out lands on fetches this route. While the
+            # signed-out marker is valid, report only an existing session and
+            # never mint one from a trusted proxy header, or the page itself
+            # would undo Sign Out.
+            if has_signed_out_marker(handler):
+                session_info = existing_session_info(handler)
+            else:
+                session_info = ensure_trusted_auth_session(handler)
             logged_in = bool(session_info)
         passkey_flag = _passkey_feature_flag_enabled()
         passkeys = registered_credentials() if passkey_flag else []
@@ -24222,7 +24257,7 @@ def handle_post(handler, parsed) -> bool:
         return j(handler, {"credentials": registered_credentials()})
 
     if parsed.path == "/api/auth/logout":
-        from api.auth import clear_auth_cookie, ensure_trusted_auth_session, get_trusted_auth_logout_url, invalidate_session, parse_cookie
+        from api.auth import clear_auth_cookie, ensure_trusted_auth_session, get_trusted_auth_logout_url, invalidate_session, parse_cookie, set_signed_out_marker
         from api.helpers import clear_profile_cookie
 
         session_info = ensure_trusted_auth_session(handler)
@@ -24242,6 +24277,7 @@ def handle_post(handler, parsed) -> bool:
         _security_headers(handler)
         clear_auth_cookie(handler)
         clear_profile_cookie(handler)
+        set_signed_out_marker(handler)
         handler.end_headers()
         handler.wfile.write(body)
         return True
@@ -38218,7 +38254,9 @@ def _mcp_runtime_status_by_name(servers=None, view=None) -> dict[str, dict]:
     try:
         from api.agent_compat import agent_attr
         from api.mcp_runtime import accepts_keywords, filter_runtime_status_to_view
-        get_mcp_status = agent_attr("tools.mcp_tool", "get_mcp_status", "tools.mcp_tool_discovery")
+        get_mcp_status = agent_attr(
+            "tools.mcp_tool", "get_mcp_status", ("tools.mcp_tool_discovery", "tools.mcp.manager")
+        )
         if isinstance(servers, dict) and accepts_keywords(get_mcp_status, "configured"):
             # Invalid entries are summarized as invalid_config by WebUI; keep them
             # out of the agent call so one bad entry cannot blank every status.
