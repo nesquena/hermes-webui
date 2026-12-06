@@ -16,7 +16,6 @@ nested-wrap the same function.
 """
 
 import importlib
-import os
 import sys
 import tempfile
 import threading
