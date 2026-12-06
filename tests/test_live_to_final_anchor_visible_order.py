@@ -1040,7 +1040,11 @@ def test_settled_final_answer_gets_anchor_activity_above_it():
     group = _function_body(UI_JS, "_anchorSceneWorklogGroup")
     attach = _function_body(MESSAGES_JS, "_attachProjectedAnchorSceneToLastAssistant")
 
-    assert "_attachProjectedAnchorSceneToLastAssistant(S.messages);" in done
+    assert "_anchorSceneServerTargetIndex(S.messages,d.anchor_target," in done
+    assert (
+        "_attachProjectedAnchorSceneToLastAssistant(S.messages,S.messages[_settledAnchorTargetIndex],_settledAnchorTargetIndex)"
+        in done
+    )
     assert "lastAsst._anchor_activity_scene=scene" in attach
     assert "beforeAnchor:true" in settled
     assert "collapsed:true" in settled or "live:false" in settled
@@ -1052,7 +1056,7 @@ def test_done_sets_turn_duration_before_persisting_anchor_scene():
     done = _event_listener_body(MESSAGES_JS, "done")
 
     duration_idx = done.index("lastAsst._turnDuration=d.usage.duration_seconds;")
-    attach_idx = done.index("_attachProjectedAnchorSceneToLastAssistant(S.messages);")
+    attach_idx = done.index("_attachProjectedAnchorSceneToLastAssistant(S.messages,")
     assert duration_idx < attach_idx
 
 

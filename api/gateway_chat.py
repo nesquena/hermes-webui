@@ -3878,10 +3878,30 @@ def _run_gateway_chat_streaming(
                 session_id,
                 goal_exc,
             )
-        from api.streaming import _session_payload_with_full_messages
+        from api.streaming import _session_payload_with_full_messages, _settled_anchor_scene_target
         gateway_session_payload = _session_payload_with_full_messages(s, tool_calls=[])
         from api.helpers import public_session_projection
-        put_gateway_event("done", {"session": public_session_projection(gateway_session_payload), "usage": usage})
+        gateway_public_session = public_session_projection(gateway_session_payload)
+        # Same authoritative Worklog owner as the WebUI streaming settle; the
+        # browser consumes it instead of guessing a target from list position.
+        try:
+            gateway_anchor_target = _settled_anchor_scene_target(
+                (gateway_public_session or {}).get('messages') or [],
+                active_turn_identity,
+                stream_id,
+            )
+        except Exception:
+            gateway_anchor_target = None
+            logger.debug(
+                "gateway settled anchor target resolve failed for %s",
+                session_id,
+                exc_info=True,
+            )
+        put_gateway_event("done", {
+            "session": gateway_public_session,
+            "usage": usage,
+            "anchor_target": gateway_anchor_target,
+        })
         put_gateway_event("stream_end", {"session_id": session_id})
     except urllib.error.HTTPError as exc:
         error_payload = _settle_gateway_terminal_error(

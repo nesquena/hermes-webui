@@ -3994,6 +3994,47 @@ def _active_turn_checkpoint_index(messages, identity) -> int | None:
     return found
 
 
+def _settled_anchor_scene_target(messages, active_turn_identity, stream_id) -> dict | None:
+    """Authoritative owner of this turn's settled Worklog scene.
+
+    The scene belongs to the last assistant row between this turn's checkpoint
+    user row (the one settlement stamped with ``_active_turn_token``) and the
+    next user row. Emitted in the ``done`` payload so the browser never has to
+    infer turn ownership from list position: a background wakeup, a cron
+    delivery or another tab can commit a turn between the stream's last chunk
+    and ``done``, and the live answer is not in the browser transcript yet.
+
+    Returns ``None`` when ownership cannot be proved. The browser then skips
+    the attach and the turn renders through the plain-prose fallback, which is
+    strictly safer than stamping another turn's scene.
+    """
+    checkpoint_at = _active_turn_checkpoint_index(messages, active_turn_identity)
+    if checkpoint_at is None:
+        return None
+    target_index = None
+    for idx in range(checkpoint_at + 1, len(messages or [])):
+        message = messages[idx]
+        if not isinstance(message, dict):
+            continue
+        if message.get('role') == 'user':
+            # A mid-turn compression marker is not a turn boundary.
+            if _is_context_compression_marker(message):
+                continue
+            break
+        if message.get('role') == 'assistant':
+            target_index = idx
+    if target_index is None:
+        return None
+    target = messages[target_index]
+    return {
+        'stream_id': str(stream_id or ''),
+        'user_message_index': checkpoint_at,
+        'assistant_message_index': target_index,
+        'assistant_timestamp': target.get('timestamp'),
+        'message_count': len(messages or []),
+    }
+
+
 def _turn_prior_assistant_count(messages, previous_messages, active_turn_identity) -> int:
     """Assistant messages that belong to turns earlier than the active one.
 
@@ -18856,6 +18897,25 @@ def _run_agent_streaming(
             with _stream_writeback_stage(_writeback_timings, "done_payload"):
                 raw_session = _session_payload_with_full_messages(s, tool_calls=tool_calls)
                 _done_payload = {'session': redact_session_data(raw_session), 'usage': usage}
+                # Authoritative Worklog scene owner for THIS stream, resolved
+                # against the transcript embedded above so the index stays
+                # payload-relative. None means "no proof" — the browser then
+                # leaves the turn on the plain-prose fallback instead of
+                # guessing a target.
+                try:
+                    _anchor_target = _settled_anchor_scene_target(
+                        raw_session.get('messages') or [],
+                        _active_turn_identity,
+                        stream_id,
+                    )
+                except Exception:
+                    _anchor_target = None
+                    logger.debug(
+                        "settled anchor target resolve failed for %s",
+                        session_id,
+                        exc_info=True,
+                    )
+                _done_payload['anchor_target'] = _anchor_target
                 if _tool_limit_reached:
                     _done_payload['terminal_state'] = 'tool_limit_reached'
                     _done_payload['terminal_reason'] = 'max_iterations'

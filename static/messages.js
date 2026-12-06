@@ -4563,6 +4563,44 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       || (Array.isArray(scene&&scene.side_effects)&&scene.side_effects.length)
     );
   }
+  // The settled Worklog scene belongs to exactly one assistant turn, and only
+  // the server knows which one. `done` carries `anchor_target`, resolved from
+  // this turn's checkpoint row, so the browser must never infer ownership from
+  // list position: a background wakeup, a cron delivery or another tab can
+  // commit a turn between the stream's last chunk and `done`, and the live
+  // answer is not in the transcript yet. Both "last assistant" and any
+  // pre-settle scan therefore land on a different turn.
+  function _anchorSceneServerTargetIndex(messages, hint, streamId){
+    if(!Array.isArray(messages)||!hint||typeof hint!=='object') return -1;
+    const hintStream=typeof hint.stream_id==='string'?hint.stream_id:'';
+    if(!hintStream||!streamId||hintStream!==String(streamId)) return -1;
+    const wantedTs=hint.assistant_timestamp;
+    if(wantedTs!==undefined&&wantedTs!==null&&wantedTs!==''){
+      const wanted=String(wantedTs);
+      let match=-1;
+      let matches=0;
+      for(let idx=0;idx<messages.length;idx+=1){
+        const message=messages[idx];
+        if(!message||message.role!=='assistant') continue;
+        const raw=(message._ts!==undefined&&message._ts!==null)?message._ts:message.timestamp;
+        if(raw===undefined||raw===null||raw==='') continue;
+        if(String(raw)!==wanted) continue;
+        match=idx;
+        matches+=1;
+      }
+      if(matches===1) return match;
+      if(matches>1) return -1;
+    }
+    // Timestamp rewritten or absent: the payload index is only addressable when
+    // the rendered list is exactly the payload (no prefix merge, no offset).
+    const index=Number(hint.assistant_message_index);
+    const hintCount=Number(hint.message_count);
+    if(!Number.isInteger(index)||index<0||index>=messages.length) return -1;
+    if(!Number.isInteger(hintCount)||hintCount!==messages.length) return -1;
+    const candidate=messages[index];
+    if(!candidate||candidate.role!=='assistant') return -1;
+    return index;
+  }
   function _attachProjectedAnchorSceneToLastAssistant(messages, targetMessage=null, targetIndex=null){
     if(!_anchorRegistry||!Array.isArray(messages)) return false;
     let lastAsst=targetMessage;
@@ -4580,6 +4618,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       }
     }
     if(!lastAsst) return false;
+    // A row already owned by another stream settled with THAT stream's scene.
+    // Overwriting it moves the other turn's Worklog onto this one.
+    const ownedStreamId=String(lastAsst._anchor_stream_id||'');
+    if(ownedStreamId&&streamId&&ownedStreamId!==streamId) return false;
     const projectedScene=_projectLiveAnchorActivityScene();
     const scene=_completeSettledAnchorSceneForTurn(messages,lastAsstIndex,projectedScene);
     const hasOwnedOutcomes=_anchorSceneHasOwnedOutcomes(scene);
@@ -7296,7 +7338,13 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
               }
             }
           }
-          _attachProjectedAnchorSceneToLastAssistant(S.messages);
+          // Server-authoritative scene owner for THIS stream (see
+          // _anchorSceneServerTargetIndex). No provable target means no attach:
+          // the turn falls back to plain prose instead of stamping another one.
+          const _settledAnchorTargetIndex=_anchorSceneServerTargetIndex(S.messages,d.anchor_target,_settledStreamId||streamId);
+          if(_settledAnchorTargetIndex>=0){
+            _attachProjectedAnchorSceneToLastAssistant(S.messages,S.messages[_settledAnchorTargetIndex],_settledAnchorTargetIndex);
+          }
           const hasMessageToolMetadata=S.messages.some(m=>{
             if(!m||m.role!=='assistant') return false;
             const hasTc=Array.isArray(m.tool_calls)&&m.tool_calls.length>0;
