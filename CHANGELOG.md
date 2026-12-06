@@ -39,6 +39,8 @@
 
 ### Fixed
 
+- **The "Agent runtime changed, restart" refusal now logs why the Agent revision couldn't be read (#9378).** `_read_agent_revision` returned nothing, silently, in nine different unreadable states, and the admission guard turns that into the same fail-closed 409 as a genuinely updated Agent. Operators couldn't tell "the Agent checkout moved" from "Git couldn't be read for a moment". Each unreadable exit now logs one bounded, single-line warning naming the failing step, Git's return code and a short excerpt of its output. Before raising, the guard says whether the revision was unreadable or really changed. It's logging only: no verdict, return value or response changes. Thanks @chhxbchhxb.
+
 - **The startup malloc arena cap now handles malformed operator settings safely and says so (#9382, follow-ups to #9359 from #9052).** This refines the #9359 rule.
   - Any non-blank arena setting in the launch environment is the operator's and wins whatever its value: a `MALLOC_ARENA_MAX` variable, or a `glibc.malloc.arena_max` item in `GLIBC_TUNABLES`. WebUI applies nothing on top of it.
   - When that value isn't a plain positive integer (for example `0`, `-1`, `abc`, `010`), or the `GLIBC_TUNABLES` string is malformed, glibc may have set no cap. WebUI now logs one warning per such setting instead of staying silent.
@@ -343,6 +345,8 @@
 - **The busy-time send behavior is now called "Default message mode," and new installs default to Steer.** The Settings → Preferences control formerly labeled "Busy input mode" is renamed to "Default message mode," and a fresh install now defaults to **Steer** (inject a mid-turn correction without interrupting) instead of Queue. Your existing choice is preserved — if you ever saved settings, your current mode (Queue/Interrupt/Steer) is migrated as-is and unchanged; only never-configured installs pick up the new Steer default. The saved preference still survives a reload or a brief server outage (the localStorage mirror from the previous release is intact). Thanks @rodboev. (#5162, #5145)
 
 ### Internal
+
+- **The context-lookup host tests skip, instead of erroring, when the test interpreter is missing `requests` or `httpx` (#9576, refs #8822).** The `recorded_agent_requests` fixture in `tests/test_issue8822_context_lookup_key_host.py` imported both libraries directly. An interpreter that has the Agent directory but is missing either library, or has a `requests` whose own dependency is missing, therefore failed all 37 lookup tests at setup. They now skip with a reason. Any other import failure still errors. With both libraries installed nothing changes. Test-only.
 
 - **The gateway-bridge roundtrip test passes when pytest's temp directory has a long name (#9566).** `test_private_unix_roundtrip_and_cleanup` created its Unix socket inside pytest's temp directory. A long basetemp, such as one named after a long worktree directory, pushed the socket path past the roughly 108-byte limit, so the server couldn't bind and the test failed with a misleading `FileNotFoundError`. When the path would be over 100 bytes, the test now puts the socket in a short private directory. If the listener stops early, its real error is reported.
 
