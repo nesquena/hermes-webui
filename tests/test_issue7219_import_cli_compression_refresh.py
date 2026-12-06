@@ -25,6 +25,10 @@ Behaviour pinned here:
 * a plain truncation with no compaction marker is refused (a shorter transcript
   alone is not proof of compression);
 * the growth and equal-length-enrichment paths keep working.
+
+A later compression of an already-compressed session decays ``protect_first_n``
+to zero, leaving a head of only the system row instead of the system row plus
+protected first turns.
 """
 
 from __future__ import annotations
@@ -230,3 +234,60 @@ def test_equal_length_tool_metadata_enrichment_still_applies(monkeypatch):
 
     assert existing.messages == fresh
     assert saved == [{"touch_updated_at": False}]
+
+
+def test_later_compression_with_a_decayed_head_refreshes(monkeypatch):
+    """A second compression decays the protected head to the system row only and still refreshes."""
+    stored = _compressed_assembly(_transcript(), head=3, tail=4)
+    fresh = _compressed_assembly(stored, head=1, tail=4)
+
+    existing, saved, payload = _run_refresh(monkeypatch, stored, fresh)
+
+    assert existing.messages == fresh
+    assert saved == [{"touch_updated_at": False}]
+
+
+def test_later_compression_merged_into_a_tail_carrier_refreshes(monkeypatch):
+    """A second compression with merge_into_tail and a decayed head still refreshes."""
+    stored = _compressed_assembly(_transcript(), head=3, tail=4)
+    fresh = _compressed_assembly(stored, head=1, tail=4, merge_into_tail=True)
+
+    existing, saved, payload = _run_refresh(monkeypatch, stored, fresh)
+
+    assert existing.messages == fresh
+    assert saved == [{"touch_updated_at": False}]
+
+
+def test_first_compression_with_a_protected_head_still_refreshes(monkeypatch):
+    """Control: the non-decayed first compression (head=3, tail=4) continues to refresh."""
+    stored = _transcript()
+    fresh = _compressed_assembly(stored, head=3, tail=4)
+
+    existing, saved, payload = _run_refresh(monkeypatch, stored, fresh)
+
+    assert existing.messages == fresh
+    assert saved == [{"touch_updated_at": False}]
+
+
+def test_later_compression_that_would_drop_a_webui_turn_is_refused(monkeypatch):
+    """A second compression must still be refused if it would drop a WebUI-authored turn."""
+    first = _compressed_assembly(_transcript(), head=3, tail=4)
+    stored = first + [{"role": "user", "content": "sent from the WebUI", "timestamp": 99.0}]
+    fresh = _compressed_assembly(first, head=1, tail=4)
+
+    existing, saved, payload = _run_refresh(monkeypatch, stored, fresh)
+
+    assert existing.messages == stored
+    assert saved == []
+
+
+def test_later_compression_with_a_rewritten_decayed_head_is_refused(monkeypatch):
+    """A second compression whose decayed system-row head was rewritten is refused."""
+    stored = _compressed_assembly(_transcript(), head=3, tail=4)
+    fresh = _compressed_assembly(stored, head=1, tail=4)
+    fresh[0] = dict(fresh[0], content="rewritten system prompt")
+
+    existing, saved, payload = _run_refresh(monkeypatch, stored, fresh)
+
+    assert existing.messages == stored
+    assert saved == []
