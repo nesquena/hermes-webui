@@ -689,8 +689,9 @@ def recorded_agent_requests(monkeypatch, tmp_path):
     import urllib.error
     import urllib.request
 
-    import httpx
-    import requests
+    # An Agent directory can be present while its HTTP libraries aren't installed here; the lookup needs both.
+    httpx = pytest.importorskip("httpx", reason="the installed Agent's metadata lookup needs httpx")
+    requests = pytest.importorskip("requests", reason="the installed Agent's metadata lookup needs requests")
 
     agent_home = (tmp_path / "agent-home").resolve()
     agent_home.mkdir()
