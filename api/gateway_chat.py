@@ -1214,10 +1214,16 @@ def _relay_gateway_run_events(
             # interim_assistant. Without it a held character run lands after
             # the tool row (or is dropped at the terminal), and the live
             # snapshot no longer matches the settled one.
+            #
+            # #9226 (Greptile): this set also carries ``reasoning.available``,
+            # which translates to a REASONING frame. Flushing the reasoning
+            # tail before feeding the next reasoning delta defeats the split
+            # window: a held ``sk-`` is released in the clear and the key body
+            # that follows has no marker left for _redact_text to key on, so
+            # the browser and the replay journal reconstruct the whole key.
+            # The reasoning flush therefore runs only for a REAL tool frame,
+            # after translation proves which kind of frame this is.
             flush_stream_delta_tail(delta_redactor, emit)
-            # #8901: same rule for the reasoning stream — a tool frame opens a
-            # new activity group, so a held reasoning prefix is released here.
-            flush_reasoning_tail()
             translated = _gateway_tool_progress_event(payload)
             if translated:
                 event_name, event_payload = translated
@@ -1225,6 +1231,9 @@ def _relay_gateway_run_events(
                     # #8901: reasoning frames reach the browser live and land
                     # in the run journal a reconnect replays — mask before the
                     # frame leaves the relay, and hold a split marker prefix.
+                    # #9226: NO flush before this feed — consecutive reasoning
+                    # frames must keep one tail window so a secret split across
+                    # them stays masked.
                     safe_reason = reasoning_redactor.feed(
                         str(event_payload.get("text") or "")
                     )
@@ -1232,6 +1241,10 @@ def _relay_gateway_run_events(
                         event_payload = {**event_payload, "text": safe_reason}
                         emit(event_name, event_payload)
                 else:
+                    # A real tool frame opens a new activity group, so the
+                    # reasoning that produced it ends here: release the held
+                    # reasoning tail BEFORE the tool frame.
+                    flush_reasoning_tail()
                     _note_live_gateway_event(stream_id, event_name, event_payload)
                     emit(event_name, event_payload)
                     update_active_run(stream_id, phase="gateway-tool", latest_tool=event_payload.get("name"))
@@ -3615,6 +3628,16 @@ def _run_gateway_chat_streaming(
                 put_gateway_event("apperror", error_payload)
                 return
             if final_text is None:
+                # #9226 (Greptile): a cancelled turn persists the streamed
+                # partial from the live buffers, so a held reasoning tail must
+                # reach them BEFORE that read — otherwise an interruption after
+                # "Let me think" saves "Let me thin" and the teardown discards
+                # the rest. A longer held chunk loses proportionally more.
+                # The released text is already redacted (it comes out of
+                # flush()) and goes straight to the sink, so cancellation keeps
+                # the COMPLETE reasoning without exposing anything.
+                flush_stream_delta_tail(_delta_redactor, put_gateway_event)
+                release_reasoning_tail()
                 _settle_gateway_cancelled_turn(session_id, stream_id)
                 return
         else:
@@ -3738,6 +3761,10 @@ def _run_gateway_chat_streaming(
                                 # snapshot mirror happens inside
                                 # put_gateway_event, so this must not also
                                 # append the delta (that doubles it).
+                                # #9226: NO flush before this feed — a
+                                # reasoning delta continues the same prose, so
+                                # consecutive reasoning frames must keep one
+                                # tail window or a split secret reassembles.
                                 _safe_reason = _reasoning_redactor.feed(
                                     str(event_payload.get("text") or "")
                                 )
@@ -3746,6 +3773,13 @@ def _run_gateway_chat_streaming(
                                     continue
                                 event_payload = {**event_payload, "text": _safe_reason}
                             elif stream_id in STREAM_LIVE_TOOL_CALLS:
+                                # #9226: a REAL tool frame opens a new activity
+                                # group, so the reasoning that produced it ends
+                                # here. Release the held tail BEFORE the tool
+                                # row, or reasoning ending in "think" reaches
+                                # the page as "thin" and the missing "k" lands
+                                # after the tool row (replay keeps that order).
+                                release_reasoning_tail()
                                 if event_name == "tool":
                                     STREAM_LIVE_TOOL_CALLS[stream_id].append({
                                         "name": event_payload.get("name"),

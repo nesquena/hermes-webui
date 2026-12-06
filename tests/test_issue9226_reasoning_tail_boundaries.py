@@ -29,6 +29,12 @@ from api import gateway_chat, gateway_sessions
 from api.helpers import StreamDeltaRedactor
 
 
+def _repo_path(*parts):
+    import pathlib
+
+    return pathlib.Path(__file__).resolve().parent.parent.joinpath(*parts)
+
+
 REASONING = "Let me think"
 SECRET_HEAD = "Authorization: Bearer sk-"
 
@@ -276,7 +282,7 @@ def outer_worker(monkeypatch):
 
     monkeypatch.setattr(queue, "put_nowait", _capture)
 
-    def run(frames, *, fail):
+    def run(frames, *, fail, cancelled=False):
         def fake_run_session(s, sid, text, *, emit, cancel, record, saved=None):
             relay = gateway_sessions.SessionRelay(
                 s.session_id, sid, "/tmp/fake-home", {"session_id": s.session_id},
@@ -285,6 +291,10 @@ def outer_worker(monkeypatch):
             relay.receipt = {"admission_id": "adm-1"}
             for index, frame in enumerate(frames, start=1):
                 relay.event({**frame, "session_id": s.session_id, "seq": index})
+            if cancelled:
+                # A cancelled run resolves with no final text; the worker then
+                # settles through _settle_gateway_cancelled_turn.
+                return None, {}, None
             if fail:
                 raise gateway_sessions.SessionTransportError("boom")
             return "done", {}, None
@@ -357,4 +367,169 @@ def test_successful_turn_orders_reasoning_before_the_tool(outer_worker):
     assert _persisted_reasoning(session) == REASONING, (
         f"successful tool ordering must keep the reasoning whole, got "
         f"{_persisted_reasoning(session)!r}"
+    )
+
+
+# ── 3. Greptile round: split reasoning keys, cancellation, direct path ─────
+#
+# A tool boundary closes the reasoning stream; a reasoning delta CONTINUES it.
+# Flushing before another reasoning delta releases a held marker prefix in the
+# clear, and the key body that follows has no marker left to key on, so the
+# browser and the replay journal reconstruct the whole key.
+
+SPLIT_HEAD = "the key is sk-"
+SPLIT_BODY = "ABCDEF1234567890abcdef"
+
+
+class _FakeSseResponse:
+    def __init__(self, lines):
+        self._lines = list(lines)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def __iter__(self):
+        return iter([line.encode() for line in self._lines])
+
+
+def _relay_frames(frames, emitted):
+    import json
+
+    def put(event_name, data):
+        emitted.append(
+            (event_name, (data or {}).get("text", "") if isinstance(data, dict) else "")
+        )
+
+    lines = ["data: " + json.dumps(frame) for frame in frames]
+    gateway_chat._relay_gateway_run_events(
+        _FakeSseResponse(lines),
+        "same-session",
+        "stream-1",
+        "run-1",
+        "http://gw.invalid",
+        "",
+        put_gateway_event=put,
+        cancel_event=threading.Event(),
+    )
+
+
+def test_consecutive_reasoning_frames_never_reassemble_a_split_key():
+    """Two reasoning.available frames keep ONE tail window."""
+    emitted = []
+    _relay_frames(
+        [
+            {"event": "reasoning.available", "text": SPLIT_HEAD},
+            {"event": "reasoning.available", "text": SPLIT_BODY},
+            {"event": "run.completed", "output": "done"},
+        ],
+        emitted,
+    )
+
+    joined = "".join(text for name, text in emitted if name == "reasoning")
+    assert SPLIT_BODY not in joined, (
+        f"the key body must stay masked behind its marker, got {joined!r}"
+    )
+    assert not (SPLIT_HEAD.split()[-1] in joined and SPLIT_BODY in joined), (
+        f"the split key must not be reconstructable, got {joined!r}"
+    )
+
+
+def test_real_tool_frame_still_releases_the_reasoning_tail():
+    """The tool boundary must keep closing the reasoning stream."""
+    emitted = []
+    _relay_frames(
+        [
+            {"event": "reasoning.available", "text": REASONING},
+            {
+                "event": "tool.started",
+                "tool": "read_file",
+                "tool_call_id": "t1",
+                "status": "running",
+                "args": {"path": "README.md"},
+            },
+            {"event": "run.completed", "output": "done"},
+        ],
+        emitted,
+    )
+
+    names = [name for name, _ in emitted]
+    assert "tool" in names, f"the relay must surface the tool frame, got {emitted!r}"
+    idx = names.index("tool")
+    before_tool = "".join(
+        text for name, text in emitted[:idx] if name == "reasoning"
+    )
+    assert before_tool == REASONING, (
+        f"reasoning must be complete before the tool row, got {before_tool!r}"
+    )
+
+
+def test_cancelled_turn_persists_the_complete_reasoning(outer_worker):
+    """An interruption after a held tail must not truncate the saved reasoning."""
+    session, run, _emitted = outer_worker
+    run([_frame("reasoning.delta", text=REASONING)], fail=False, cancelled=True)
+    assert _persisted_reasoning(session) == REASONING, (
+        "a cancelled turn must persist the complete reasoning, got "
+        f"{_persisted_reasoning(session)!r}"
+    )
+
+
+def test_cancelled_turn_keeps_a_split_key_masked(outer_worker):
+    """Releasing for cancellation must not expose a secret body.
+
+    A bare marker prefix ("sk-") has no key body, so releasing it is not a
+    disclosure; what must never happen is the body leaving the stream, or the
+    prefix and body being reassembled into the whole key.
+    """
+    session, run, emitted = outer_worker
+    run(
+        [
+            _frame("reasoning.delta", text=SPLIT_HEAD),
+            _frame("reasoning.delta", text=SPLIT_BODY),
+        ],
+        fail=False,
+        cancelled=True,
+    )
+    joined = "".join(
+        data.get("text", "")
+        for name, data in emitted
+        if name == "reasoning" and isinstance(data, dict)
+    )
+    assert SPLIT_BODY not in joined, (
+        f"the cancellation release leaked the key body: {joined!r}"
+    )
+    assert not (SPLIT_HEAD.split()[-1] in joined and SPLIT_BODY in joined), (
+        f"the split key must not be reconstructable after cancellation: {joined!r}"
+    )
+
+
+def test_direct_path_releases_the_reasoning_tail_before_a_real_tool_frame():
+    """The direct chat-completions path has the same boundary contract.
+
+    Its ``hermes.tool.progress`` branch emits REAL tool frames; without a
+    release the reasoning that produced the tool reaches the page truncated
+    and the missing characters land after the tool row (replay keeps that
+    order). A reasoning frame translated out of that branch must NOT flush —
+    it continues the same prose.
+    """
+    src = _repo_path("api", "gateway_chat.py").read_text(encoding="utf-8")
+    branch = src.split('if sse_event == "hermes.tool.progress":', 1)
+    assert len(branch) == 2, "the direct tool-progress branch must exist"
+    body = branch[1].split('if sse_event == "reasoning.available":', 1)[0]
+
+    assert "release_reasoning_tail()" in body, (
+        "the direct path must release the held reasoning tail before a real "
+        "tool frame, as the session and runs paths do"
+    )
+    # The release must sit in the REAL-tool arm, after the reasoning arm's
+    # early `continue`, so a reasoning delta never flushes its own window.
+    reasoning_arm, tool_arm = body.split("elif stream_id in STREAM_LIVE_TOOL_CALLS:", 1)
+    assert "release_reasoning_tail()" not in reasoning_arm, (
+        "a reasoning delta must not flush the tail before feeding the next "
+        "delta — that reassembles a split key"
+    )
+    assert "release_reasoning_tail()" in tool_arm, (
+        "the real tool arm must release the tail before the tool row"
     )
