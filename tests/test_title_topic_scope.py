@@ -93,8 +93,6 @@ INJECTED_TEXTS = (
     '[IMPORTANT: Background process proc_1 completed (exit code 0).\nCommand: x\nOutput:\ny]',
     # ... watch_match
     '[IMPORTANT: Background process proc_1 matched watch pattern "boom".\nCommand: x\nMatched output:\ny]',
-    # ... watch_disabled / watch_overflow_*
-    '[IMPORTANT: Watch for proc_1 was disabled: too many matches.]',
     # process_registry_notifications.ProcessNotificationBatch.render header
     '[IMPORTANT: 3 background processes completed. Treat these results as one batch]',
     # ... heartbeat
@@ -107,12 +105,37 @@ INJECTED_TEXTS = (
     '[OUT-OF-BAND USER MESSAGE — steer]\nuse the local branch',
 )
 
+# ``watch_disabled`` / ``watch_overflow_*`` render ``"[IMPORTANT: {free-text
+# message}]"`` — no fixed skeleton, so the text is indistinguishable from a human
+# writing a bracketed instruction. Matching it by prefix swallowed genuine
+# requests (#9398 review), so these rows are excluded by their structured
+# ``_source`` stamp alone.
+STAMP_ONLY_INJECTED_TEXTS = (
+    '[IMPORTANT: Watch for proc_1 was disabled: too many matches.]',
+    '[IMPORTANT: Watch overflow tripped for proc_1: too many matches.]',
+)
+
 
 def test_every_real_injected_shape_is_recognised_as_text():
     # Guards the prefix table against drift: each entry here is a shape a real
-    # formatter emits, so a missing prefix is a live bug, not a nit.
+    # formatter emits with a FIXED skeleton, so a missing prefix is a live bug,
+    # not a nit.
     for row in INJECTED_TEXTS:
         assert streaming._title_is_internal_user_text(row) is True, row
+
+
+def test_free_text_notifications_are_excluded_by_stamp_only():
+    # ``watch_disabled`` / ``watch_overflow_*`` carry free text, so an unstamped
+    # copy must stay a human request (that is the #9398 regression) while the
+    # stamped row the drain path persists is still excluded.
+    for row in STAMP_ONLY_INJECTED_TEXTS:
+        assert streaming._title_is_internal_user_text(row) is False, row
+        unstamped = {'role': 'user', 'content': row}
+        assert streaming._title_user_request_text(unstamped) == row, row
+        stamped = {'role': 'user', 'content': row, '_source': 'process_wakeup'}
+        assert streaming._title_user_request_text(stamped) == '', row
+        messages = [stamped, {'role': 'assistant', 'content': 'ok'}]
+        assert streaming._title_exchange_for_unresolved_title(messages) == ('', ''), row
 
 
 def test_injected_rows_never_become_the_opening_request():
@@ -493,3 +516,99 @@ def test_manual_regeneration_on_prefer_latest_does_not_repeat_its_source(monkeyp
     assert (title, status) == ('Generated Title', 'llm_aux')
     assert captured['user_text'] == 'Latest request'
     assert 'Latest request' not in (captured['recent_user_texts'] or [])
+
+
+# --- unstamped human text must survive the marker fallback -------------------
+# Review on #9398: ``_title_is_internal_user_text`` treated ANY text opening
+# with ``[IMPORTANT: `` as an injected notification, and
+# ``_title_strip_control_head`` returned '' for a body with no blank-line
+# separator — so an ordinary bracketed instruction from a human was dropped
+# whole and title generation returned ``empty_user_message``. Normal WebUI
+# messages carry no ``_source`` stamp, so allowing an explicit ``webui`` stamp
+# would not protect them. A text prefix alone is not notification provenance.
+
+HUMAN_BRACKETED_REQUEST = '[IMPORTANT: Fix the certificate renewal failure before deploying.]'
+
+
+def test_a_human_bracketed_instruction_is_not_treated_as_a_notification():
+    assert streaming._title_is_internal_user_text(HUMAN_BRACKETED_REQUEST) is False
+
+
+def test_a_human_bracketed_instruction_survives_the_selector():
+    messages = [
+        {'role': 'user', 'content': HUMAN_BRACKETED_REQUEST},
+        {'role': 'assistant', 'content': 'Renewing the certificate now.'},
+    ]
+    assert streaming._title_exchange_for_unresolved_title(messages) == (
+        HUMAN_BRACKETED_REQUEST,
+        'Renewing the certificate now.',
+    )
+
+
+def test_a_marker_led_human_question_is_kept_whole():
+    # A parser question that opens by quoting a real marker shape: the leading
+    # marker must not cost the human their request. The block is peeled by its
+    # skeleton and the human's own words survive (whitespace is normalised by
+    # ``_title_user_request_text``, as for every other request).
+    question = (
+        '[IMPORTANT: Background process proc_1 completed (exit_code=0).\n'
+        'Command: x\nOutput:\ny] why does this show up twice?'
+    )
+    messages = [
+        {'role': 'user', 'content': question},
+        {'role': 'assistant', 'content': 'Because two completions drained.'},
+    ]
+    user_text, assistant_text = streaming._title_exchange_for_unresolved_title(messages)
+    assert user_text == 'why does this show up twice?'
+    assert assistant_text == 'Because two completions drained.'
+
+
+def test_a_two_paragraph_human_request_keeps_its_first_paragraph():
+    request = '[IMPORTANT: Fix the cert renewal.]\n\nAlso check the nginx config afterwards.'
+    messages = [
+        {'role': 'user', 'content': request},
+        {'role': 'assistant', 'content': 'On it.'},
+    ]
+    user_text, _assistant = streaming._title_exchange_for_unresolved_title(messages)
+    assert user_text == (
+        '[IMPORTANT: Fix the cert renewal.] Also check the nginx config afterwards.'
+    )
+
+
+def test_a_human_bracketed_instruction_survives_manual_regeneration(monkeypatch):
+    """The real manual caller must reach the title route, not empty_user_message."""
+    captured = {}
+
+    def _fake_aux(user_text, assistant_text, **kwargs):
+        captured['user_text'] = user_text
+        captured['recent_user_texts'] = kwargs.get('recent_user_texts')
+        return 'Certificate Renewal Fix', 'llm_aux', ''
+
+    monkeypatch.setattr(profiles_api, 'profile_env_for_background_worker', lambda *a, **k: _ProfileEnv())
+    monkeypatch.setattr(streaming, '_aux_title_generation_enabled', lambda: True)
+    monkeypatch.setattr(streaming, '_generate_llm_session_title_via_aux', _fake_aux)
+
+    session = MagicMock()
+    session.session_id = 'title-human-bracket'
+    session.messages = [
+        {'role': 'user', 'content': HUMAN_BRACKETED_REQUEST},
+        {'role': 'assistant', 'content': 'Renewing the certificate now.'},
+    ]
+
+    title, status, _raw = streaming.generate_session_title_for_session(session)
+    assert status != 'empty_user_message'
+    assert (title, status) == ('Certificate Renewal Fix', 'llm_aux')
+    assert captured['user_text'] == HUMAN_BRACKETED_REQUEST
+
+
+def test_a_stamped_notification_is_still_excluded_as_a_positive_control():
+    """The fix must not weaken the structured-stamp exclusion."""
+    for row in (
+        {'_source': 'process_wakeup', 'content': HUMAN_BRACKETED_REQUEST},
+        {'_source': 'delegation_wakeup', 'content': HUMAN_BRACKETED_REQUEST},
+        {'display_kind': 'steer', 'content': HUMAN_BRACKETED_REQUEST},
+        {'display_kind': 'hidden', 'content': HUMAN_BRACKETED_REQUEST},
+    ):
+        msg = {'role': 'user', **row}
+        assert streaming._title_row_is_internal_user(msg) is True, row
+        assert streaming._title_user_request_text(msg) == '', row

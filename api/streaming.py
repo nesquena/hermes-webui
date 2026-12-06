@@ -5742,12 +5742,23 @@ def _latest_exchange_snippets(messages):
 #     persist. These are authoritative: they survive content edits.
 #   * the rendered text prefixes — the fallback for rows that reach the
 #     selector without a stamp (replayed or hand-built history).
-# Every prefix here is one a real formatter emits: see
-# ``api/background_process.format_wakeup_prompt`` (completion, watch_match,
-# watch_disabled, watch_overflow_*), the agent-side
+# Every prefix here is one a real formatter emits with a FIXED opening phrase:
+# see ``api/background_process.format_wakeup_prompt`` (completion, watch_match),
+# ``api/gateway_delegation_wakeup.WAKE_PROMPT`` (delegation), the agent-side
 # ``tools.process_registry_notifications.format_process_notification``
 # (heartbeat, async delegation single/batch/task-failed, the multi-process
 # batch header), and the ``[OUT-OF-BAND USER MESSAGE]`` steer frame.
+#
+# The bare ``[IMPORTANT: `` marker is deliberately NOT a prefix. The
+# ``watch_disabled`` / ``watch_overflow_*`` branches render
+# ``"[IMPORTANT: {free-text message}]"``, which is textually indistinguishable
+# from a human writing a bracketed instruction, so matching the bare marker
+# swallowed genuine requests: with no blank-line separator,
+# ``_title_strip_control_head`` returned '' and title generation failed with
+# ``empty_user_message``. Normal WebUI messages carry no ``_source`` stamp, so
+# an explicit ``webui`` stamp would not protect them either. Free-text
+# ``[IMPORTANT: …]`` bodies are left to the authoritative structured stamps
+# (``_source`` / ``display_kind``), which survive content edits.
 _TITLE_INTERNAL_SOURCES = frozenset({
     'process_wakeup',
     'delegation_wakeup',
@@ -5763,7 +5774,8 @@ _TITLE_INTERNAL_DISPLAY_KINDS = frozenset({
 })
 
 _TITLE_INTERNAL_USER_PREFIXES = (
-    '[IMPORTANT: ',
+    '[IMPORTANT: Background process ',
+    '[IMPORTANT: A delegated subagent ',
     '[Background process ',
     '[ASYNC DELEGATION ',
     '[OUT-OF-BAND USER MESSAGE',
@@ -5780,6 +5792,24 @@ _TITLE_INTERNAL_USER_PREFIXES = (
 # a whole notification (and dropped) rather than having its body mistaken for a
 # request — the body is full of lines like "Status: completed".
 _TITLE_BLOCK_SEPARATOR_RE = re.compile(r'\n[ \t]*\n')
+
+# The ``[IMPORTANT: …]`` formatters emit a FIXED skeleton that closes with ``]``,
+# so a block can be matched — and peeled off — structurally instead of by prefix.
+# This is what separates a real notification from a human who opens their request
+# with a bracketed instruction or quotes a marker shape and then asks something:
+# the human's text simply is not a block, so nothing is stripped and nothing is
+# dropped. ``watch_disabled`` / ``watch_overflow_*`` render
+# ``"[IMPORTANT: {free-text message}]"`` with no fixed skeleton, so they are not
+# matched here and fall back to the authoritative ``_source`` / ``display_kind``
+# stamps.
+_TITLE_NOTIFICATION_BLOCK_RE = re.compile(
+    r'\[IMPORTANT: Background process [^\n]*?'
+    r'(?: completed \(exit[_ ]code[^)\n]*\)| matched watch pattern ".*?")\.'
+    r'\nCommand:[^\n]*\n(?:Output|Matched output):\n.*?\]'
+    r'|\[IMPORTANT: A delegated subagent is reporting back\..*?\]'
+    r'|\[IMPORTANT: \d+ background processes completed\..*?\]',
+    re.S,
+)
 
 
 def _title_row_is_internal_user(msg) -> bool:
@@ -5805,6 +5835,8 @@ def _title_is_internal_user_text(text) -> bool:
     stripped = str(text or '').lstrip()
     if not stripped:
         return False
+    if _TITLE_NOTIFICATION_BLOCK_RE.match(stripped):
+        return True
     return any(stripped.startswith(prefix) for prefix in _TITLE_INTERNAL_USER_PREFIXES)
 
 
@@ -5812,15 +5844,26 @@ def _title_strip_control_head(text) -> str:
     """Return the human request glued after leading control blocks, else ''.
 
     The drain path prepends process/delegation notifications to the user's own
-    message, so discarding such a row outright would lose the request. Blocks
-    are separated from each other and from the request by a blank line; a
-    control block with no blank-line separator is a whole notification, and its
-    body ("Status: completed", "Output: ...") is not a request. Repeated blocks
-    are peeled off (a wakeup turn can carry a batch header plus per-process
-    blocks).
+    message, so discarding such a row outright would lose the request. A
+    structured ``[IMPORTANT: …]`` block is peeled off by its skeleton, so what
+    follows it is human text whether or not a blank line separates them — a
+    request that merely quotes a marker shape and then asks something keeps its
+    own words. For the remaining prefix shapes, blocks are separated from each
+    other and from the request by a blank line; a control block with no
+    blank-line separator is a whole notification, and its body ("Status:
+    completed", "Output: ...") is not a request. Repeated blocks are peeled off
+    (a wakeup turn can carry a batch header plus per-process blocks).
     """
     value = str(text or '').strip()
     for _ in range(8):
+        block = _TITLE_NOTIFICATION_BLOCK_RE.match(value)
+        if block:
+            value = value[block.end():].strip()
+            if not value:
+                return ''
+            if not _title_is_internal_user_text(value):
+                return value
+            continue
         parts = _TITLE_BLOCK_SEPARATOR_RE.split(value, maxsplit=1)
         if len(parts) < 2:
             return ''
