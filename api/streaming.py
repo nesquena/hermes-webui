@@ -3994,6 +3994,20 @@ def _active_turn_checkpoint_index(messages, identity) -> int | None:
     return found
 
 
+_MERGED_COMPACTION_CARRIER_MARKER = '[END OF PRIOR CONTEXT \u2014 COMPACTION SUMMARY BELOW]'
+
+
+def _user_row_has_foreign_turn_token(message, active_turn_identity) -> bool:
+    """True when a user row carries a turn token that is not this turn's."""
+    if not isinstance(message, dict) or message.get('role') != 'user':
+        return False
+    row_token = str(message.get('_active_turn_token') or '')
+    if not row_token:
+        return False
+    own_token = active_turn_identity.get('token') if isinstance(active_turn_identity, dict) else None
+    return row_token != str(own_token or '')
+
+
 def _is_in_turn_user_control_row(message) -> bool:
     """True when a USER row continues this turn instead of opening a new one.
 
@@ -4015,12 +4029,14 @@ def _is_in_turn_user_control_row(message) -> bool:
     ):
         return True
     # A compaction handoff carrier belongs to this turn only while it carries no
-    # turn token of its own; a merged carrier stamped with a FOREIGN token wraps
-    # a LATER real prompt and must still end the turn.
-    return bool(
-        not message.get('_active_turn_token')
-        and _replay_user_row_is_compaction_carrier(message)
-    )
+    # turn token of its own AND does not wrap a later prompt: the merged shape
+    # ("[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]\n<next prompt>") opens
+    # the NEXT turn, so skipping it would walk the scan into that turn's answer.
+    if message.get('_active_turn_token'):
+        return False
+    if _MERGED_COMPACTION_CARRIER_MARKER in str(message.get('content') or ''):
+        return False
+    return bool(_replay_user_row_is_compaction_carrier(message))
 
 
 def _settled_anchor_scene_target(messages, active_turn_identity, stream_id) -> dict | None:
@@ -4045,15 +4061,22 @@ def _settled_anchor_scene_target(messages, active_turn_identity, stream_id) -> d
         message = messages[idx]
         if not isinstance(message, dict):
             continue
-        if _is_synthetic_control_message(message) or _is_context_compression_marker(message):
-            continue
         role = message.get('role')
         if role == 'user':
+            # A row stamped with ANOTHER turn's token opens a later turn no matter
+            # what it looks like (a merged carrier, a marker-prefixed prompt), so
+            # check it before any in-turn skip rule.
+            if _user_row_has_foreign_turn_token(message, active_turn_identity):
+                break
+            if _is_synthetic_control_message(message) or _is_context_compression_marker(message):
+                continue
             # Only a row that OPENS a turn ends this one; mid-turn instructions
-            # (a /steer row, a compaction carrier, a scaffolding prompt) stay inside.
+            # (a /steer row, a standalone carrier, a scaffolding prompt) stay inside.
             if _is_in_turn_user_control_row(message):
                 continue
             break
+        if _is_synthetic_control_message(message) or _is_context_compression_marker(message):
+            continue
         if role == 'assistant':
             target_index = idx
     if target_index is None:
@@ -4061,7 +4084,7 @@ def _settled_anchor_scene_target(messages, active_turn_identity, stream_id) -> d
     target = messages[target_index]
     # The client matches `_ts` first, so prefer it when settlement stamped only that.
     target_timestamp = target.get('_ts')
-    if target_timestamp is None:
+    if target_timestamp is None or target_timestamp == '':
         target_timestamp = target.get('timestamp')
     return {
         'stream_id': str(stream_id or ''),
@@ -18947,7 +18970,7 @@ def _run_agent_streaming(
                     )
                 except Exception:
                     _anchor_target = None
-                    logger.debug(
+                    logger.warning(
                         "settled anchor target resolve failed for %s",
                         session_id,
                         exc_info=True,
@@ -19437,12 +19460,22 @@ def _run_agent_streaming(
                                     )
                                     # Resolve the Worklog owner from the RAW payload:
                                     # redaction strips `_active_turn_token`, the only
-                                    # proof of which user row opened this turn.
-                                    _heal_anchor_target = _settled_anchor_scene_target(
-                                        (_raw_done_session_payload or {}).get('messages') or [],
-                                        _active_turn_identity,
-                                        stream_id,
-                                    )
+                                    # proof of which user row opened this turn. Guarded
+                                    # so a resolve failure cannot suppress the healed
+                                    # turn's `done` after `s.save()` already committed.
+                                    try:
+                                        _heal_anchor_target = _settled_anchor_scene_target(
+                                            (_raw_done_session_payload or {}).get('messages') or [],
+                                            _active_turn_identity,
+                                            stream_id,
+                                        )
+                                    except Exception:
+                                        _heal_anchor_target = None
+                                        logger.warning(
+                                            "settled anchor target resolve failed on self-heal for %s",
+                                            session_id,
+                                            exc_info=True,
+                                        )
                             _observe_runtime_model()
                             if _done_session_payload is not None:
                                 put('done', {

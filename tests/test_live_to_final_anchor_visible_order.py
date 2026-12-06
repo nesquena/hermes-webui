@@ -133,6 +133,7 @@ function _anchorSceneFinalAnswerText(message){{ return message && (message.final
 function _anchorSceneRowsByMessageIndex(){{ return new Map(); }}
 function _anchorSceneMessageRef(message){{ return String(message && message.id || ''); }}
 function _anchorSceneTurnDurationForSettlement(_lastAsst, base){{ return base && base.turn_duration ? base.turn_duration : 0; }}
+eval(extractFunc('_anchorSceneUserRowOpensTurn'));
 eval(extractFunc('_completeSettledAnchorSceneForTurn'));
 const messages = [
   {{role:'user', content:'Prompt', id:'user-1'}},
@@ -814,7 +815,7 @@ def test_stream_end_restore_attaches_projected_anchor_scene_before_render():
     assert "function _attachProjectedAnchorSceneToLastAssistant" in MESSAGES_JS
     carry_idx = restore.index("const _stagedMessages=_carryForwardEphemeralTurnFields(_currentMessages, _nextMsgs3018);")
     filter_idx = restore.index("S.messages=_filterRecoveryControlMessages(_resolvedMessages || []);")
-    attach_idx = restore.index("_attachProjectedAnchorSceneToLastAssistant(S.messages);")
+    attach_idx = restore.index("_attachProjectedAnchorSceneToLastAssistant(S.messages,null,null,{persist:false});")
     render_idx = restore.index("syncTopbar();renderMessages({preserveScroll:true})")
     offset_idx = restore.index("_oldestIdx=session._messages_offset||0")
     assert offset_idx < carry_idx < filter_idx < attach_idx < render_idx
@@ -826,7 +827,7 @@ def test_cancel_settlement_attaches_projected_anchor_scene_before_render():
 
     fetch_idx = cancel.index("const _nextMsgs3018=(sessionPayload.messages||[]).filter(m=>m&&m.role);")
     offset_idx = cancel.index("_oldestIdx=sessionPayload._messages_offset||0")
-    attach_idx = cancel.index("_attachProjectedAnchorSceneToLastAssistant(_nextMsgs3018);")
+    attach_idx = cancel.index("_attachProjectedAnchorSceneToLastAssistant(_nextMsgs3018,null,null,{persist:false});")
     carry_idx = cancel.index("S.messages=_carryForwardEphemeralTurnFields(S.messages||[], _nextMsgs3018);")
     render_idx = cancel.index("renderMessages({preserveScroll:true});")
     assert fetch_idx < offset_idx < attach_idx < carry_idx < render_idx
@@ -840,7 +841,7 @@ def test_cancel_settlement_attaches_projected_anchor_scene_before_render():
     assert embedded_idx < fallback_get_idx < fallback_apply_idx
 
     fallback_push_idx = cancel.index("S.messages.push({role:'assistant',content:`**Task cancelled:**")
-    fallback_attach_idx = cancel.index("_attachProjectedAnchorSceneToLastAssistant(S.messages);", fallback_push_idx)
+    fallback_attach_idx = cancel.index("_attachProjectedAnchorSceneToLastAssistant(S.messages,null,null,{persist:false});", fallback_push_idx)
     fallback_render_idx = cancel.index("renderMessages({preserveScroll:true});", fallback_attach_idx)
     assert fallback_push_idx < fallback_attach_idx < fallback_render_idx
 
@@ -850,13 +851,13 @@ def test_application_error_settlement_attaches_projected_anchor_scene_before_ren
 
     assert "_applyToAnchor('apperror'" in apperror
     session_idx = apperror.index("const _nextMsgs3018=(d.session.messages||[]).filter(m=>m&&m.role);")
-    attach_idx = apperror.index("_attachProjectedAnchorSceneToLastAssistant(_nextMsgs3018);")
+    attach_idx = apperror.index("_attachProjectedAnchorSceneToLastAssistant(_nextMsgs3018,null,null,{persist:false});")
     carry_idx = apperror.index("S.messages=_carryForwardEphemeralTurnFields(S.messages||[], _nextMsgs3018);")
     render_idx = apperror.index("renderMessages({preserveScroll:true});")
     assert session_idx < attach_idx < carry_idx < render_idx
 
     synthetic_push_idx = apperror.index("S.messages.push({role:'assistant',content:`**${label}:**")
-    synthetic_attach_idx = apperror.index("_attachProjectedAnchorSceneToLastAssistant(S.messages);", synthetic_push_idx)
+    synthetic_attach_idx = apperror.index("_attachProjectedAnchorSceneToLastAssistant(S.messages,null,null,{persist:false});", synthetic_push_idx)
     assert synthetic_push_idx < synthetic_attach_idx < render_idx
 
 
@@ -864,6 +865,7 @@ def test_deferred_application_error_retry_is_owner_fenced_and_idempotent():
     attach = _function_body(MESSAGES_JS, "_attachProjectedAnchorSceneToLastAssistant")
     message_ref = _function_body(MESSAGES_JS, "_anchorSceneMessageRef")
     owner_key = _function_body(MESSAGES_JS, "_settledAnchorRetryOwnerKey")
+    opens_turn = _function_body(MESSAGES_JS, "_anchorSceneUserRowOpensTurn")
     retry = _function_body(MESSAGES_JS, "_retrySettledAnchorScene")
     script = f"""
 const activeSid='sid-A';
@@ -881,6 +883,7 @@ function _anchorSceneHasWorklogWorthyRows(){{ return true; }}
 function _persistSettledAnchorScene(message,nextScene,index){{ persisted.push({{message,index,nextScene}}); }}
 function _attachProjectedAnchorSceneToLastAssistant(messages,targetMessage=null,targetIndex=null){{{attach}}}
 function _anchorSceneMessageRef(message){{{message_ref}}}
+function _anchorSceneUserRowOpensTurn(message){{{opens_turn}}}
 function _settledAnchorRetryOwnerKey(messages,targetIndex,retryStreamId){{{owner_key}}}
 function _retrySettledAnchorScene(targetMessage,targetIndex,retryStreamId,retryRegistry,retryOwnerKey){{{retry}}}
 function scheduleRetry(targetMessage,targetIndex,retryStreamId,retryRegistry,retryOwnerKey){{
@@ -1029,7 +1032,7 @@ def test_connection_error_terminal_message_attaches_projected_anchor_scene_befor
 
     assert "_applyToAnchor('error'" in error
     push_idx = error.index("_ensureSingleTerminalStreamErrorMarker(S.messages);")
-    attach_idx = error.index("_attachProjectedAnchorSceneToLastAssistant(S.messages);")
+    attach_idx = error.index("_attachProjectedAnchorSceneToLastAssistant(S.messages,null,null,{persist:false});")
     render_idx = error.index("renderMessages({preserveScroll:true});")
     assert push_idx < attach_idx < render_idx
 
@@ -1065,7 +1068,7 @@ def test_settled_anchor_scene_is_persisted_as_ui_metadata():
     persist = _function_body(MESSAGES_JS, "_persistSettledAnchorScene")
     msg_ref = _function_body(MESSAGES_JS, "_anchorSceneMessageRef")
 
-    assert "_persistSettledAnchorScene(lastAsst, scene, lastAsstIndex);" in attach
+    assert "if(persist) _persistSettledAnchorScene(lastAsst, scene, lastAsstIndex);" in attach
     assert "api('/api/session/anchor-scene'" in persist
     assert "session_id:activeSid" in persist
     assert "stream_id:streamId" in persist

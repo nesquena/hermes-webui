@@ -3161,7 +3161,7 @@ def _gateway_done_anchor_target(session_payload, active_turn_identity, stream_id
     try:
         return _settled_anchor_scene_target(messages or [], active_turn_identity, stream_id)
     except Exception:
-        logger.debug("gateway settled anchor target resolve failed", exc_info=True)
+        logger.warning("gateway settled anchor target resolve failed", exc_info=True)
         return None
 
 

@@ -37,6 +37,8 @@ NODE = shutil.which("node")
 pytestmark = pytest.mark.skipif(NODE is None, reason="node not on PATH")
 
 MESSAGES_JS_FUNCTIONS = [
+    "_anchorSceneMessageTimestampValue",
+    "_anchorSceneUserRowOpensTurn",
     "_anchorSceneServerTargetIndex",
     "_anchorSceneHasOwnedOutcomes",
     "_attachProjectedAnchorSceneToLastAssistant",
@@ -203,23 +205,35 @@ results.noHint = _anchorSceneServerTargetIndex(messages, null, STREAM_ID);
     assert result["noHint"] == -1
 
 
-def test_index_fallback_requires_the_identical_payload() -> None:
-    """A merged/offset list cannot reuse payload indices blindly."""
+def test_index_fallback_refuses_a_conflicting_timestamp() -> None:
+    """A candidate carrying another timestamp belongs to another turn."""
     result = _settle_harness(
         TWO_TURNS_JS
         + """
 const rewritten = messages.map(m => ({...m}));
-rewritten[3].timestamp = 9999.0;   // settled copy re-stamped: timestamp lookup misses
-const exact = {stream_id: STREAM_ID, assistant_message_index: 3, assistant_timestamp: 1012.0,
-               message_count: messages.length};
-results.exactPayload = _anchorSceneServerTargetIndex(rewritten, exact, STREAM_ID);
+rewritten[3].timestamp = 9999.0;   // timestamp lookup misses: conflicting row at that index
+const hint = {stream_id: STREAM_ID, assistant_message_index: 3, assistant_timestamp: 1012.0,
+              message_count: messages.length};
+results.conflict = _anchorSceneServerTargetIndex(rewritten, hint, STREAM_ID);
 
 const merged = [{role: 'user', content: 'older', timestamp: 900.1}, ...rewritten];
-results.mergedPayload = _anchorSceneServerTargetIndex(merged, exact, STREAM_ID);
+results.mergedPayload = _anchorSceneServerTargetIndex(merged, hint, STREAM_ID);
+
+// A rewritten/absent timestamp on BOTH sides may still use the exact payload index.
+const noTs = messages.map(m => ({...m}));
+delete noTs[3].timestamp;
+const noTsHint = {stream_id: STREAM_ID, assistant_message_index: 3, message_count: noTs.length};
+results.missingTs = _anchorSceneServerTargetIndex(noTs, noTsHint, STREAM_ID);
+
+// Non-numeric hint fields are not addressable (Number(null) === 0 is a trap).
+const nullIndexHint = {stream_id: STREAM_ID, assistant_message_index: null, message_count: messages.length};
+results.nullIndex = _anchorSceneServerTargetIndex(messages, nullIndexHint, STREAM_ID);
 """
     )
-    assert result["exactPayload"] == 3
+    assert result["conflict"] == -1
     assert result["mergedPayload"] == -1
+    assert result["missingTs"] == 3
+    assert result["nullIndex"] == -1
 
 
 def test_hint_pointing_at_a_non_assistant_row_is_refused() -> None:
@@ -424,19 +438,61 @@ def test_server_target_skips_an_untokened_compaction_carrier() -> None:
 def test_server_target_breaks_on_a_merged_carrier_with_a_foreign_token() -> None:
     """A carrier stamped with another turn's token wraps a LATER real prompt."""
     streaming = _streaming_module()
+    carrier = {
+        "role": "user",
+        "content": "[END OF PRIOR CONTEXT \u2014 COMPACTION SUMMARY BELOW]\n[next prompt]",
+        "timestamp": 1010.0,
+        "_active_turn_token": "stream-next:1010.0",
+    }
     messages = [
         _turn_row("prompt", 1000.1, "stream-m:1000.1"),
         _assistant_row("final answer", 1001.0),
-        {
-            "role": "user",
-            "content": "[END OF PRIOR CONTEXT - COMPACTION SUMMARY BELOW]\n[next prompt]",
-            "timestamp": 1010.0,
-            "_active_turn_token": "stream-next:1010.0",
-        },
+        carrier,
         _assistant_row("next turn answer", 1011.0),
     ]
     target = streaming._settled_anchor_scene_target(
         messages, {"token": "stream-m:1000.1"}, "stream-m"
+    )
+    assert target is not None
+    assert target["assistant_message_index"] == 1
+
+
+def test_server_target_breaks_on_an_untokened_merged_carrier() -> None:
+    """The merged carrier opens the NEXT turn even without a token (old sessions)."""
+    streaming = _streaming_module()
+    messages = [
+        _turn_row("prompt", 1000.1, "stream-u2:1000.1"),
+        _assistant_row("my answer", 1001.0),
+        {
+            "role": "user",
+            "content": "[END OF PRIOR CONTEXT \u2014 COMPACTION SUMMARY BELOW]\n[next prompt]",
+            "timestamp": 1010.0,
+        },
+        _assistant_row("next turn answer", 1011.0),
+    ]
+    target = streaming._settled_anchor_scene_target(
+        messages, {"token": "stream-u2:1000.1"}, "stream-u2"
+    )
+    assert target is not None
+    assert target["assistant_message_index"] == 1
+
+
+def test_server_target_breaks_on_a_foreign_token_even_behind_a_marker_prefix() -> None:
+    """A later turn whose prompt starts with a marker prefix is still a boundary."""
+    streaming = _streaming_module()
+    messages = [
+        _turn_row("prompt", 1000.1, "stream-v:1000.1"),
+        _assistant_row("my answer", 1001.0),
+        {
+            "role": "user",
+            "content": "[CONTEXT COMPACTION] but this is actually the next prompt",
+            "timestamp": 1010.0,
+            "_active_turn_token": "stream-w:1010.0",
+        },
+        _assistant_row("next turn answer", 1011.0),
+    ]
+    target = streaming._settled_anchor_scene_target(
+        messages, {"token": "stream-v:1000.1"}, "stream-v"
     )
     assert target is not None
     assert target["assistant_message_index"] == 1
@@ -525,3 +581,88 @@ def test_server_target_survives_a_steer_before_any_answer() -> None:
     )
     assert target is not None
     assert target["assistant_message_index"] == 2
+
+
+def test_attach_with_persist_false_stamps_but_does_not_save() -> None:
+    """Error/cancel/recovery paths keep the live fold but must not POST."""
+    result = _settle_harness(
+        """
+const user = {role: 'user', content: 'prompt', timestamp: 1000.1};
+const asst = {role: 'assistant', content: 'partial answer', timestamp: 1000.9};
+const messages = [user, asst];
+results.attached = _attachProjectedAnchorSceneToLastAssistant(messages, asst, 1, {persist:false});
+results.stamped = asst._anchor_activity_scene !== undefined;
+results.persisted = _persisted.length;
+"""
+    )
+    assert result["attached"] is True
+    assert result["stamped"] is True
+    assert result["persisted"] == 0
+
+
+def test_only_the_done_path_persists_the_scene() -> None:
+    """Every other settle call site is render-only: another turn can own its row."""
+    js = _messages_js()
+    assert js.count("{persist:false}") == 7
+    assert "_attachProjectedAnchorSceneToLastAssistant(S.messages,S.messages[_settledAnchorTargetIndex]" in js
+    done_body = js[js.index("S.activeStreamId=null;") : js.index("const hasMessageToolMetadata=")]
+    assert "persist:false" not in done_body
+
+
+def test_client_turn_start_scan_skips_control_rows() -> None:
+    result = _settle_harness(
+        """
+const u1 = {role: 'user', content: 'first prompt', timestamp: 900.0};
+const a1 = {role: 'assistant', content: 'first answer', timestamp: 900.5};
+const steer = {role: 'user', content: 'use staging', timestamp: 1000.5, display_kind: 'steer'};
+const synthetic = {role: 'user', content: 'verify', timestamp: 1001.0, _verification_stop_synthetic: true};
+const marker = {role: 'user', content: '[CONTEXT COMPACTION] summarized', timestamp: 1001.5};
+const final = {role: 'assistant', content: 'final answer', timestamp: 1002.0};
+results.steerOpens = _anchorSceneUserRowOpensTurn(steer);
+results.syntheticOpens = _anchorSceneUserRowOpensTurn(synthetic);
+results.markerOpens = _anchorSceneUserRowOpensTurn(marker);
+results.asstOpens = _anchorSceneUserRowOpensTurn(final);
+results.userOpens = _anchorSceneUserRowOpensTurn(u1);
+// The settled-scene turn start must reach past all three control rows.
+results.turnStart = (function(){
+  let turnStart = -1;
+  for (let idx = 4; idx >= 0; idx -= 1) {
+    if (!_anchorSceneUserRowOpensTurn([u1, a1, steer, synthetic, marker, final][idx])) continue;
+    turnStart = idx; break;
+  }
+  return turnStart;
+})();
+"""
+    )
+    assert result["steerOpens"] is False
+    assert result["syntheticOpens"] is False
+    assert result["markerOpens"] is False
+    assert result["asstOpens"] is False
+    assert result["userOpens"] is True
+    assert result["turnStart"] == 0
+
+
+def test_routes_refuse_an_unprovable_anchor_scene_target() -> None:
+    """An index-only hit with no final answer is a guess, not ownership."""
+    pytest.importorskip("api.routes")
+    from api.routes import _anchor_scene_candidate_matches_scene
+
+    candidate = {"role": "assistant", "content": "some other turn's answer", "timestamp": 1.0}
+    assert _anchor_scene_candidate_matches_scene(candidate, {"final_answer": ""}) is False
+    assert _anchor_scene_candidate_matches_scene(candidate, {}) is False
+    assert (
+        _anchor_scene_candidate_matches_scene(
+            {"role": "assistant", "content": "the same answer", "timestamp": 2.0},
+            {"final_answer": "the same answer"},
+        )
+        is True
+    )
+
+
+def test_routes_refuse_to_replace_another_streams_scene() -> None:
+    routes_path = ROOT / "api" / "routes.py"
+    source = routes_path.read_text(encoding="utf-8")
+    assert "Assistant message already owns another stream's scene" in source
+    guard = source[source.index("existing_stream_id = (") :]
+    guard = guard[: guard.index("records[record_key] = {")]
+    assert "return bad(handler" in guard
