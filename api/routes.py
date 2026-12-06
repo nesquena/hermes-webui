@@ -32524,7 +32524,15 @@ def _is_silent_control_message(message) -> bool:
 
 
 def _restore_chat_start_compression_recovery(session, recovery, cleanup_result=None):
-    """Restore recovery metadata without replacing an unreadable backup."""
+    """Restore recovery metadata without replacing an unreadable backup.
+
+    #9404: only the two recovery fields are written, and they are written onto
+    the CURRENT authoritative object under the session lock. Saving the caller's
+    object instead re-publishes everything it still carries, so a rename or
+    draft a concurrent writer saved while this turn was being admitted is lost
+    on a failed launch -- the launch-failure cleanup has already restored that
+    object, and this restore would overwrite it.
+    """
     session.compression_recovery = recovery
     session.recommended_recovery_action = recovery.get("recommended_action")
     if cleanup_result and cleanup_result.get("backup_provenance") is not None:
@@ -32539,7 +32547,7 @@ def _restore_chat_start_compression_recovery(session, recovery, cleanup_result=N
                     exc_info=True,
                 )
                 return None
-        return _save_chat_start_compression_recovery(session)
+        return _save_chat_start_compression_recovery(session, recovery=recovery)
     backup_path = Path(session.path).with_suffix(".json.bak")
     try:
         backup_path.read_bytes()
@@ -32552,10 +32560,49 @@ def _restore_chat_start_compression_recovery(session, recovery, cleanup_result=N
             exc_info=True,
         )
         return None
-    return _save_chat_start_compression_recovery(session)
+    return _save_chat_start_compression_recovery(session, recovery=recovery)
 
 
-def _save_chat_start_compression_recovery(session):
+def _save_chat_start_compression_recovery(session, *, recovery=None):
+    """Persist the restored recovery fields on the object the lock resolves.
+
+    The caller's object is only a fallback for a session that no longer resolves
+    (deleted, or an unreadable metadata-only stub): saving it then is the
+    pre-existing behaviour and is not reached for a live session.
+    """
+    sid = str(getattr(session, "session_id", "") or "").strip()
+    target = session
+    if sid:
+        try:
+            with _get_session_agent_lock(sid):
+                try:
+                    canonical = get_session(sid)
+                except KeyError:
+                    canonical = None
+                if canonical is not None:
+                    if recovery is not None:
+                        canonical.compression_recovery = recovery
+                        canonical.recommended_recovery_action = recovery.get(
+                            "recommended_action"
+                        )
+                    target = canonical
+                try:
+                    target.save()
+                except Exception as restore_err:
+                    logger.exception(
+                        "failed to restore compression recovery after chat start rejection for %s",
+                        sid,
+                    )
+                    return restore_err
+                return None
+        except Exception as lock_err:
+            logger.debug(
+                "Falling back to the caller object for compression recovery restore of %s",
+                sid,
+                exc_info=True,
+            )
+            if isinstance(lock_err, Exception) and target is not session:
+                return lock_err
     try:
         session.save()
     except Exception as restore_err:

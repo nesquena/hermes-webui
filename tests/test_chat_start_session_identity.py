@@ -21,6 +21,7 @@ after chat/start returns, in the test thread.
 import io
 import json
 import sys
+import time
 import types
 import urllib.parse
 from collections import OrderedDict
@@ -153,11 +154,19 @@ def _disk(directory):
 
 
 def _start(routes, config, calls, message="next message"):
-    """Run the production chat/start caller and return its stream channel."""
+    """Run the production chat/start caller and return its stream channel.
+
+    ``Thread.start()`` does not wait for the target, so the captured launch is
+    awaited before it is read; reading ``calls[0]`` immediately races the worker.
+    """
     h = _Handler()
     routes._handle_chat_start(h, {"session_id": SID, "message": message, "profile": "default"})
     assert h.status == 200, bytes(h.body)
     channel = config.STREAMS[json.loads(bytes(h.body))["stream_id"]]
+    deadline = time.monotonic() + 5.0
+    while not calls and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert calls, "the worker launch was never captured"
     return channel, calls[0]
 
 

@@ -12,6 +12,7 @@ webui.sessions_cache_max = 1.
 import copy
 import io
 import json
+import time
 import urllib.parse
 from collections import OrderedDict
 
@@ -103,8 +104,26 @@ def _start(routes, calls, message="a substantive new task"):
     return h
 
 
-def _evict_in_gap(models, routes, sessions, directory, *, evict):
-    """Resolve SID, then optionally evict it before the admission lock."""
+def _await_launch(calls, timeout=5.0):
+    """Block until the captured worker launch has actually run.
+
+    ``Thread.start()`` does not wait for the target, so reading ``calls``
+    immediately races the worker. Waiting here keeps the assertions about the
+    launch deterministic instead of timing-dependent.
+    """
+    deadline = time.monotonic() + timeout
+    while not calls and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return bool(calls)
+
+
+def _evict_in_gap(models, routes, monkeypatch, *, evict):
+    """Resolve SID, then optionally evict it before the admission lock.
+
+    Installed through ``monkeypatch`` so each test restores the real resolver;
+    assigning the module attribute directly would leave this wrapper installed
+    for the rest of the process and wrap every later test's wrapper.
+    """
     real_resolve = routes._get_or_materialize_session
     seen = {}
 
@@ -115,7 +134,7 @@ def _evict_in_gap(models, routes, sessions, directory, *, evict):
             if evict:
                 models.get_session(OTHER)  # another conversation is opened: cache miss, cap 1
         return s
-    routes._get_or_materialize_session = resolve_then_gap
+    monkeypatch.setattr(routes, "_get_or_materialize_session", resolve_then_gap)
     return seen
 
 
@@ -128,11 +147,12 @@ def test_recovery_clear_survives_eviction_in_the_gap(store, monkeypatch):
     payload = _stamp_recovery(models, directory)
     calls = []
     monkeypatch.setattr(routes, "_run_agent_streaming", lambda *a, **k: calls.append((a, k)))
-    _evict_in_gap(models, routes, sessions, directory, evict=True)
+    _evict_in_gap(models, routes, monkeypatch, evict=True)
 
     h = _start(routes, calls)
 
     assert h.status == 200, bytes(h.body)
+    _await_launch(calls)
     assert len(calls) == 1, "chat/start must launch exactly one worker"
     recovery, action, pending = _disk_recovery(directory)
     assert pending == "a substantive new task", pending
@@ -161,11 +181,12 @@ def test_recovery_clear_without_eviction_is_unchanged(store, monkeypatch):
     _stamp_recovery(models, directory)
     calls = []
     monkeypatch.setattr(routes, "_run_agent_streaming", lambda *a, **k: calls.append((a, k)))
-    _evict_in_gap(models, routes, sessions, directory, evict=False)
+    _evict_in_gap(models, routes, monkeypatch, evict=False)
 
     h = _start(routes, calls)
 
     assert h.status == 200, bytes(h.body)
+    _await_launch(calls)
     assert len(calls) == 1
     recovery, action, pending = _disk_recovery(directory)
     assert pending == "a substantive new task", pending
@@ -217,7 +238,7 @@ def test_rejected_start_restores_recovery_on_the_canonical_object(store, monkeyp
     payload = _stamp_recovery(models, directory)
     calls = []
     monkeypatch.setattr(routes, "_run_agent_streaming", lambda *a, **k: calls.append((a, k)))
-    _evict_in_gap(models, routes, sessions, directory, evict=True)
+    _evict_in_gap(models, routes, monkeypatch, evict=True)
 
     # A second stream is already active, so the admission refuses with 409.
     def refuse(s, stream_id):
@@ -277,6 +298,7 @@ def test_recovery_clear_reaches_a_materialized_session(store, monkeypatch):
     h = _start(routes, calls)
 
     assert h.status == 200, bytes(h.body)
+    _await_launch(calls)
     assert len(calls) == 1
     # The outside object was cleared; the canonical one is the one saved.
     assert getattr(seen["outside"], "compression_recovery", None) in ({}, None)
@@ -351,7 +373,7 @@ def test_recovery_payload_is_not_mutated_by_the_clear(store, monkeypatch):
     before = copy.deepcopy(payload)
     calls = []
     monkeypatch.setattr(routes, "_run_agent_streaming", lambda *a, **k: calls.append((a, k)))
-    _evict_in_gap(models, routes, sessions, directory, evict=True)
+    _evict_in_gap(models, routes, monkeypatch, evict=True)
 
     h = _start(routes, calls)
 
@@ -391,7 +413,7 @@ def test_failed_launch_restores_recovery_on_the_canonical_object(store, monkeypa
             super().__init__(*a, **k)
 
     monkeypatch.setattr(routes.threading, "Thread", _BoomThread)
-    _evict_in_gap(models, routes, sessions, directory, evict=True)
+    _evict_in_gap(models, routes, monkeypatch, evict=True)
 
     # A launch failure propagates out of the handler (the route has no 500
     # mapping for it); what matters is the state it leaves behind.
@@ -410,3 +432,55 @@ def test_failed_launch_restores_recovery_on_the_canonical_object(store, monkeypa
     assert resident is not None
     assert isinstance(getattr(resident, "compression_recovery", None), dict)
     assert getattr(resident, "recommended_recovery_action", None) == payload["recommended_action"]
+
+
+def test_greptile_p1_failed_launch_with_rename_keeps_the_rename(store, monkeypatch):
+    """P1 repro: eviction + rename in the gap, then the launch fails.
+
+    The launch-failure cleanup restores the renamed canonical object; the
+    handler's recovery restore must not then save the handler's stale object
+    over it and drop the rename.
+    """
+    import api.models as models
+    import api.routes as routes
+
+    directory, sessions = store
+    _stamp_recovery(models, directory)
+    calls = []
+    monkeypatch.setattr(routes, "_run_agent_streaming", lambda *a, **k: calls.append((a, k)))
+
+    real_thread = routes.threading.Thread
+
+    class _BoomThread(real_thread):
+        def __init__(self, *a, **k):
+            if k.get("target") is routes._run_agent_streaming:
+                raise RuntimeError("worker launch failed")
+            super().__init__(*a, **k)
+
+    monkeypatch.setattr(routes.threading, "Thread", _BoomThread)
+
+    real_resolve = routes._get_or_materialize_session
+    seen = {}
+
+    def resolve_then_gap(sid, **kw):
+        s = real_resolve(sid, **kw)
+        if sid == SID and "held" not in seen:
+            seen["held"] = True
+            with models.LOCK:
+                sessions.pop(SID, None)
+            h = _Handler({"session_id": SID, "title": "New title"})
+            routes.handle_post(h, urllib.parse.urlparse("/api/session/rename"))
+            assert h.status == 200, bytes(h.body)
+        return s
+    monkeypatch.setattr(routes, "_get_or_materialize_session", resolve_then_gap)
+
+    with pytest.raises(RuntimeError, match="worker launch failed"):
+        _start(routes, calls)
+
+    d = json.loads((directory / f"{SID}.json").read_text(encoding="utf-8"))
+    assert d["title"] == "New title", (
+        f"the failed launch's recovery restore dropped the concurrent rename: {d['title']!r}"
+    )
+    assert isinstance(d.get("compression_recovery"), dict) and d["compression_recovery"], (
+        f"the failed launch dropped the recovery record: {d.get('compression_recovery')!r}"
+    )
