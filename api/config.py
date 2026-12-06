@@ -6130,7 +6130,8 @@ def _reasoning_name_candidates(model_id: str) -> list[str]:
 # xAI / Grok reasoning ladder: parity with the installed Agent
 # (_GROK_EFFORT_CAPABLE_PREFIXES from agent/model_metadata.py:369 and
 # XAI_GROK46_EFFORTS / XAI_LEGACY_EFFORTS from agent/reasoning_effort.py:48).
-# Grok 4.5/4.6 reject "none", unlike grok-4.3 (agent/model_metadata.py:377).
+# Neither ladder carries "none", so every supported prefix (including grok-4.3,
+# grok-3-mini, and grok-4.20-multi-agent) has no Off switch (can_disable=False).
 _GROK_EFFORT_CAPABLE_PREFIXES = (
     "grok-3-mini",
     "grok-4.20-multi-agent",
@@ -7093,9 +7094,9 @@ def coerce_reasoning_effort_for_model(
         return ""
     # Grok reasoning coercion mirrors the Agent clamp_effort contract:
     # no-dial Grok ids coerce to "" (nothing sent on wire);
-    # grok-4.5* and 4.6 family reject "none" and coerce to "";
-    # grok-4.3 accepts "none"; other levels clamp to nearest weaker supported level,
-    # or weakest supported level when below the floor.
+    # no supported Grok route sends a disable field, so "none" coerces to ""
+    # (provider default); other levels clamp down to the nearest weaker
+    # supported level, or the weakest supported level when below the floor.
     grok_id = _grok_model_identity(model_id, provider_id)
     if grok_id:
         grok_profile = _grok_reasoning_profile(grok_id)

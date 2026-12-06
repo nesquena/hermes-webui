@@ -4,10 +4,13 @@ Covers the review findings on PR #6497:
 
 * one strict version parse drives every Grok decision (no drifting regexes),
 * the ladder cap holds on BOTH xAI credential lanes (`xai`, `xai-oauth`),
-* unversioned `grok-4`/`grok4`/`grok-4-fast` are capped, `grok-4.6+` is not,
-* lookalikes (`grok-45`, `grok-4.5x`) never masquerade as grok-4.5,
-* Grok 4.x cannot disable reasoning, so the "None" option must be hidden in the
-  composer and a stored 'none' must coerce to the provider default.
+* unversioned `grok-4`/`grok4`/`grok-4-fast` (and `grok-4.7`/`grok-5`) get no
+  dial (`profile is None`, `efforts == []`), while `grok-4.6` keeps `low..xhigh`
+  and the other supported prefixes cap at `high`,
+* lookalikes (`grok-45`, `grok45`, `grok4x`, `notgrok-4.5`) never masquerade as
+  `grok-4.5` (whereas `grok-4.5x` is a supported 4.5 prefix),
+* no supported Grok route can disable reasoning, so the "None" option must be
+  hidden in the composer and a stored 'none' must coerce to the provider default.
 
 The last one is exercised behaviourally against the real `static/ui.js` through
 node (same driver style as test_reasoning_chip_js_behaviour.py) — no source
@@ -93,7 +96,7 @@ def test_resolved_ladder_matches_profile_ceiling_on_both_lanes():
             assert efforts == FAMILY_46, f"{model}@{provider}: {efforts}"
 
 
-def test_unversioned_grok4_ids_are_capped():
+def test_unversioned_grok4_ids_get_no_dial():
     """`grok-4` / `grok4` / `grok-4-fast` get no dial from the Agent (#6497)."""
     for model in ("grok-4", "grok4", "grok-4-fast"):
         assert cfg._grok_reasoning_profile(model) is None, model
@@ -109,7 +112,7 @@ def test_release_stamp_is_not_read_as_minor_version():
     assert cfg.resolve_model_reasoning_efforts("grok-4.6-0712", provider_id="xai") == FAMILY_46
 
 
-def test_grok_46_and_later_keep_full_ladder():
+def test_grok_46_family_keeps_xhigh():
     assert cfg._grok_reasoning_profile("grok-4.6")["max_effort"] == "xhigh"
     assert cfg.resolve_model_reasoning_efforts("grok-4.6", provider_id="xai") == FAMILY_46
     # grok-5 is not in the Agent allowlist and gets no dial (#6497)

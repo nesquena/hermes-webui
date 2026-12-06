@@ -131,11 +131,11 @@ def test_coerce_lands_inside_the_agent_ladder(model, lane, requested, expected):
 @pytest.mark.parametrize("model", ["grok-4.5", "grok-4.6", "grok-4.5x"])
 @pytest.mark.parametrize("lane", LANES)
 def test_stored_none_becomes_provider_default_where_xai_rejects_it(model, lane):
-    """`grok-4.5/4.6 ... REJECT "none", unlike grok-4.3` (agent/model_metadata.py:377)."""
+    """All supported Grok routes omit 'none' from their effort vocabulary, so 'none' coerces to ''."""
     assert cfg.coerce_reasoning_effort_for_model("none", model, provider_id=lane) == ""
 
 
-def test_grok_43_keeps_the_real_off_switch():
+def test_grok_43_has_no_off_switch():
     """Grok 4.3 route on the Agent wire accepts only low, medium, high, so 'none' coerces to ''."""
     assert cfg.coerce_reasoning_effort_for_model("none", "grok-4.3", provider_id="xai") == ""
 
