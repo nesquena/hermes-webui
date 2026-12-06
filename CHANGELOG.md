@@ -37,6 +37,8 @@
 
 ### Fixed
 
+- **A Gateway chat on a named profile keeps its custom provider identity when that profile's own `.env` supplies the name (#7905, fixes #7904).** The Gateway request body's `model` field resolved a `custom:<name>` provider from the session profile's `config.yaml`, but expanded its `${VAR}` references with the server process's environment. On a detached worker thread that environment belongs to whichever profile ran last, so a name only the session profile's `.env` binds expanded to a foreign one (or not at all), the provider slug was peeled off, and a colon-tagged model such as `omni:latest` went to the generic custom endpoint. Identity evidence now resolves under the profile's own file **and** environment, while the root profile's external `HERMES_CONFIG_PATH` override and named-profile isolation keep their contracts. Session creation and model switches also keep the generic lane when a `@custom:<seg>:<tag>` pick arrives with the stored `custom` provider, instead of persisting a provider identity that exists nowhere.
+
 - **The startup malloc arena cap now handles malformed operator settings safely and says so (#9382, follow-ups to #9359 from #9052).** This refines the #9359 rule.
   - Any non-blank arena setting in the launch environment is the operator's and wins whatever its value: a `MALLOC_ARENA_MAX` variable, or a `glibc.malloc.arena_max` item in `GLIBC_TUNABLES`. WebUI applies nothing on top of it.
   - When that value isn't a plain positive integer (for example `0`, `-1`, `abc`, `010`), or the `GLIBC_TUNABLES` string is malformed, glibc may have set no cap. WebUI now logs one warning per such setting instead of staying silent.
