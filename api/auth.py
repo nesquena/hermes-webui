@@ -663,9 +663,20 @@ def get_oidc_startup_warning() -> str | None:
         logger.debug("Failed to read webui_oidc config", exc_info=True)
         raw = {}
 
-    from api import auth_oidc
+    try:
+        from api import auth_oidc
 
-    resolved = auth_oidc._resolve_oidc_config(config_loader=get_config)
+        resolved = auth_oidc._resolve_oidc_config(config_loader=get_config)
+    except Exception:
+        logger.debug("Failed to resolve OIDC configuration", exc_info=True)
+        if _has_configured_oidc_intent():
+            return (
+                "Native OIDC login is configured but its settings could not be resolved; "
+                "the optional OIDC dependencies may be missing, so OIDC login will not be "
+                "enabled and the authentication gate stays closed until they are available."
+            )
+        return None
+
     issuer = bool(resolved.get("issuer"))
     client_id = bool(resolved.get("client_id"))
     allow_claim = bool(resolved.get("allow_claim"))
