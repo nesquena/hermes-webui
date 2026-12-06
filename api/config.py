@@ -6879,12 +6879,58 @@ def resolve_model_reasoning_efforts(
         [e for e in raw if e != "none"], str(model_id or ""), str(provider_id or "")
     )
     if had_none:
-        grok_prof = _grok_reasoning_profile(model_id, provider_id)
-        if grok_prof is not None and not grok_prof.get("can_disable", True):
-            return filtered
+        grok_id = _grok_model_identity(model_id, provider_id)
+        if grok_id:
+            grok_prof = _grok_reasoning_profile(grok_id)
+            if grok_prof is None or not grok_prof.get("can_disable", True):
+                return filtered
         # Keep 'none' in its original leading position if it was there.
         return ["none", *filtered] if raw and raw[0] == "none" else [*filtered, "none"]
     return filtered
+
+
+def _explicit_configured_reasoning_efforts(
+    model_id: str | None = None,
+    provider_id: str | None = None,
+) -> list[str] | None:
+    """Return explicitly configured reasoning_efforts from config, or None if unset."""
+    model = str(model_id or "").strip()
+    if not model:
+        return None
+    provider = str(provider_id or "").strip().lower() if provider_id else ""
+    if not provider:
+        try:
+            _, provider, _ = resolve_model_provider(model)
+        except Exception:
+            provider = str((cfg.get("model") or {}).get("provider") or "").strip().lower()
+    provider = _resolve_provider_alias(provider)
+    if not provider:
+        return None
+    hinted_model = _strip_provider_hint_for_reasoning(model, provider)
+    re_lists = []
+    try:
+        if provider.startswith("custom:"):
+            for entry in _custom_provider_entries():
+                if _custom_provider_slug_from_name(entry.get("name")) == provider:
+                    re_lists = _configured_reasoning_effort_lists(entry, hinted_model)
+                    break
+        else:
+            prov_entry = (cfg.get("providers") or {}).get(provider, {})
+            if isinstance(prov_entry, dict):
+                re_lists = _configured_reasoning_effort_lists(prov_entry, hinted_model)
+        for re_list in re_lists:
+            if isinstance(re_list, list) and re_list:
+                filtered = [
+                    str(x).strip().lower()
+                    for x in re_list
+                    if str(x).strip().lower() in {*VALID_REASONING_EFFORTS, "none"}
+                ]
+                filtered = list(dict.fromkeys(filtered))
+                if filtered:
+                    return filtered
+    except Exception:
+        pass
+    return None
 
 
 def _configured_reasoning_effort_lists(provider_entry, model_id: str) -> list:
@@ -7070,6 +7116,8 @@ def coerce_reasoning_effort_for_model(
             supported = [eff for eff in grok_efforts if eff in resolved_efforts]
             if not supported:
                 supported = resolved_efforts
+        elif _explicit_configured_reasoning_efforts(model_id, provider_id) is not None:
+            return ""
         else:
             supported = grok_efforts
         if raw in supported:
