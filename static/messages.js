@@ -8978,12 +8978,14 @@ function _setApprovalControlsDisabled(choice, disabled) {
 // The scopes an approval offered, as the backend's _scope_offered_by_entry reads
 // them (#9128). A missing flag means an older producer: keep the scope.
 //   session:   offered unless allow_session is false or the smart gate denied.
-//   permanent: offered unless allow_permanent is false.
+//   permanent: offered only when the effective session scope is available and
+//              allow_permanent is not false.
 function _approvalOfferedScopes(pending) {
   const entry = (pending && typeof pending === "object") ? pending : {};
+  const session = entry.allow_session !== false && !entry.smart_denied;
   return {
-    session: entry.allow_session !== false && !entry.smart_denied,
-    permanent: entry.allow_permanent !== false,
+    session,
+    permanent: session && entry.allow_permanent !== false,
   };
 }
 

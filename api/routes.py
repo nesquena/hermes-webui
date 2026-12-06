@@ -35108,13 +35108,22 @@ def _resolve_approval_legacy(sid: str, approval_id: str, choice: str, run_id: st
                 # path (#9128). The Agent's save reconciles with the file and only
                 # ADDS (`on_disk | (patterns - baseline)`), so an entry the operator
                 # removed from command_allowlist by hand stays removed — the same
-                # guarantee its own "always" answers give.
-                persist_grant_choice(sid, scope, all_keys)
+                # guarantee its own "always" answers give. Content-scanner keys
+                # remain session-only, as in the agent-less path below.
+                if scope == "always":
+                    scanner_keys = [k for k in all_keys if str(k).startswith("tirith:")]
+                    permanent_keys = [k for k in all_keys if not str(k).startswith("tirith:")]
+                    for k in scanner_keys:
+                        approve_session(sid, k)
+                    if permanent_keys:
+                        persist_grant_choice(sid, scope, permanent_keys)
+                else:
+                    persist_grant_choice(sid, scope, all_keys)
             elif in_profile and APPROVAL_BRIDGE["agent"]:
-                # An Agent without a keys-shaped save path (v2026.9.24 takes
-                # ``(key, description, is_tirith)`` tuples): WebUI cannot drive its
-                # save, so a WebUI-held "always" is granted for this session only.
-                # It is asked again in a later session.
+                # An Agent without a reconciling keys-shaped save path (v2026.9.24
+                # takes tuples and lacks live disk sync) cannot safely own this
+                # save. Keep a WebUI-held "always" as a session grant; it is asked
+                # again in a later session.
                 for k in all_keys:
                     approve_session(sid, k)
             elif in_profile:

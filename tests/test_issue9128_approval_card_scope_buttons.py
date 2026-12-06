@@ -8,7 +8,7 @@ never offered a permanent scope, and the click quietly became "Allow session".
 The card now hides a choice the approval did not offer:
 
 * ``allow_permanent: false``  -> no "Always allow"
-* ``allow_session: false`` or ``smart_denied`` -> no "Allow session"
+* ``allow_session: false`` or ``smart_denied`` -> no "Allow session" and no "Always allow"
 
 Entries from older producers that omit the flags keep the existing behaviour
 (all four buttons). The backend keeps enforcing the same restrictions.
@@ -76,8 +76,8 @@ def _run_node(script: str) -> dict:
         Path(script_path).unlink(missing_ok=True)
 
 
-def _card_driver(flags: dict) -> dict:
-    """Render one approval card and report which answer buttons are visible."""
+def _card_driver(flags: dict, updates: tuple[dict, ...] = ()) -> dict:
+    """Render approval cards in sequence and report the final visible buttons."""
     card_fn = _extract_fn(MESSAGES_JS, "showApprovalCard")
     scopes_fn = _extract_fn(MESSAGES_JS, "_approvalOfferedScopes")
     sync_fn = _extract_fn(MESSAGES_JS, "_syncApprovalScopeButtons")
@@ -171,15 +171,20 @@ const t = (key) => key;
 
 {card_fn}
 
-const pending = Object.assign({{
+const basePending = {{
   command: 'rm -rf /tmp/issue-9128',
   pattern_key: 'recursive delete',
   pattern_keys: ['recursive delete'],
   description: 'recursive delete',
-  approval_id: 'appr-1',
-}}, {json.dumps(flags)});
-
-showApprovalCard(pending, 1);
+}};
+const render = (flags, index) => {{
+  const pending = Object.assign({{}}, basePending, {{
+    approval_id: 'appr-' + (index + 1),
+  }}, flags);
+  showApprovalCard(pending, 1);
+}};
+render({json.dumps(flags)}, 0);
+{json.dumps(list(updates))}.forEach((flags, index) => render(flags, index + 1));
 
 const visible = (btn) => btn && !btn.hidden && btn.style.display !== 'none';
 output.once = visible(elements.approvalBtnOnce);
@@ -213,7 +218,25 @@ def test_always_is_hidden_when_no_permanent_scope_was_offered():
 def test_session_is_hidden_when_no_session_scope_was_offered():
     out = _card_driver({"allow_session": False, "allow_permanent": True})
     assert out["session"] is False
-    assert out["always"] is True
+    assert out["always"] is False
+    assert out["once"] is True and out["deny"] is True
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        {"allow_session": False, "allow_permanent": True},
+        {"allow_session": False},
+        {"smart_denied": True},
+        {"smart_denied": True, "allow_permanent": True},
+    ],
+    ids=["no-session", "no-session-legacy-permanent", "smart-denied-legacy", "smart-denied-permanent"],
+)
+def test_always_is_hidden_when_the_effective_session_scope_is_once(flags):
+    """The backend narrows both session and always to once for these entries."""
+    out = _card_driver(flags)
+    assert out["session"] is False
+    assert out["always"] is False
     assert out["once"] is True and out["deny"] is True
 
 
@@ -245,3 +268,12 @@ def test_the_once_and_deny_buttons_are_never_hidden():
         out = _card_driver(flags)
         assert out["once"] is True, flags
         assert out["deny"] is True, flags
+
+
+def test_a_restrictive_card_update_restores_hidden_scope_buttons():
+    """A later ordinary approval must make both scope buttons visible again."""
+    out = _card_driver(
+        {"allow_session": False, "allow_permanent": False},
+        updates=({"allow_session": True, "allow_permanent": True},),
+    )
+    assert out == {"once": True, "session": True, "always": True, "deny": True}

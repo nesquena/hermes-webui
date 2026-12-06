@@ -7,12 +7,11 @@ one profile was written into another profile's ``command_allowlist``.
 ``_resolve_approval_legacy`` now binds the Agent's context-local Hermes home to
 the session's own profile around those calls, saves nothing when that profile
 can't be established, and saves nothing for a gateway mirror whose producer is
-gone. A "session" answer uses the Agent's own ``_persist_choice`` when it takes
-plain keys. With an Agent bound, a WebUI-held "always" answer is granted for the
-session only: no permanent grant and no save, so it can never write back an entry
-removed from ``command_allowlist`` by hand, and it is asked again in a later
-session. The Agent's own "always" saves are unchanged and serialized, so two of
-them in one profile can't overwrite each other.
+gone. A "session" answer uses the Agent's own reconciling ``_persist_choice``
+when it takes plain keys. With a supported Agent, a WebUI-held "always" answer
+uses that same save path; older tuple-shaped or non-reconciling Agents keep it
+session-only. The Agent's own "always" saves are unchanged and serialized, so
+two of them in one profile can't overwrite each other.
 
 These tests use the real Agent ``tools.approval`` in process and read each
 profile's ``config.yaml``.
@@ -150,19 +149,20 @@ def _permanent_in_memory(home):
 
 
 def test_always_in_one_profile_is_persisted_in_that_profile_only(homes, sessions):
-    """An "always" answer for a WebUI-held approval is persisted, and only in the
-    session's own profile (#9128)."""
+    """An "always" answer uses the Agent's reconciling save path when supported,
+    and never writes outside the session's own profile (#9128)."""
+    persists = _agent_supports_webui_persist()
     alpha, beta = sessions("alpha"), sessions("beta")
     alpha_id = _queue(alpha)
     _queue(beta)
 
     assert routes._resolve_approval_legacy(alpha, alpha_id, "always") is True
 
-    assert _allowlist(homes["alpha"]) == [KEY]  # persisted in its own profile
+    assert (_allowlist(homes["alpha"]) == [KEY]) is persists
     assert _allowlist(homes["beta"]) == []
     assert _allowlist(homes["default"]) == []
     assert _approved_in(homes["alpha"], alpha)
-    assert _approved_in(homes["alpha"], LATER, KEY)  # asked no more in a later session
+    assert (_approved_in(homes["alpha"], LATER, KEY)) is persists
     assert not _approved_in(homes["beta"], beta)
     with routes._lock:
         assert routes._pending.get(beta)  # beta's card is still waiting for its own answer
@@ -170,6 +170,7 @@ def test_always_in_one_profile_is_persisted_in_that_profile_only(homes, sessions
 
 def test_session_outside_the_launch_profile_is_granted_in_its_own_profile(homes, sessions, monkeypatch):
     # The server runs as alpha (launch home and active profile); the session belongs to beta.
+    persists = _agent_supports_webui_persist()
     monkeypatch.setenv("HERMES_HOME", str(homes["alpha"]))
     monkeypatch.setattr(profiles, "_active_profile", "alpha")
     beta = sessions("beta")
@@ -177,13 +178,14 @@ def test_session_outside_the_launch_profile_is_granted_in_its_own_profile(homes,
     assert routes._resolve_approval_legacy(beta, _queue(beta), "always") is True
 
     assert _approved_in(homes["beta"], beta)
-    assert _allowlist(homes["beta"]) == [KEY]  # written to beta's own config
-    assert _allowlist(homes["alpha"]) == []  # never to the launch profile
+    assert (_allowlist(homes["beta"]) == [KEY]) is persists  # never the launch profile
+    assert _allowlist(homes["alpha"]) == []
     assert not _approved_in(homes["alpha"], LATER, KEY)
 
 
 def test_always_writes_no_unsaved_grant_from_elsewhere(homes, sessions):
     """An unsaved in-memory grant from elsewhere is not written into this profile."""
+    persists = _agent_supports_webui_persist()
     other = f"other key {uuid.uuid4().hex[:6]}"
     with agent_approval._lock:
         agent_approval._permanent_approved.add(other)
@@ -194,7 +196,7 @@ def test_always_writes_no_unsaved_grant_from_elsewhere(homes, sessions):
         with agent_approval._lock:
             agent_approval._permanent_approved.discard(other)
 
-    assert _allowlist(homes["default"]) == [KEY]  # only the key granted now
+    assert (_allowlist(homes["default"]) == [KEY]) is persists  # only the key granted now
     assert other not in _allowlist(homes["default"])
     assert _approved_in(homes["default"], root_session)
     assert not _approved_in(homes["default"], LATER, other)
@@ -252,8 +254,13 @@ def _agent_takes_keys():
         return False
 
 
-def test_webui_binds_the_agents_persist_choice_only_for_its_keys_shape():
-    expected = agent_approval._persist_choice if _agent_takes_keys() else None
+def _agent_supports_webui_persist():
+    """Whether WebUI may delegate a raw entry to this Agent's reconciling save path."""
+    return route_approvals._keys_persist_choice(agent_approval) is not None
+
+
+def test_webui_binds_the_agents_persist_choice_only_when_its_save_reconciles():
+    expected = agent_approval._persist_choice if _agent_supports_webui_persist() else None
     assert route_approvals.persist_grant_choice is expected
     assert routes.persist_grant_choice is expected
 
@@ -279,8 +286,9 @@ def _spy_permanent_grants(monkeypatch):
 def test_session_answer_uses_the_agents_grant_and_always_is_persisted_by_the_agent(
     homes, sessions, monkeypatch
 ):
-    """Runs on every Agent. "session" goes through a keys-shaped ``_persist_choice`` (WebUI's
-    own grant on v2026.9.24); "always" uses the same Agent save path and is persisted (#9128)."""
+    """Runs on every Agent. "session" always reaches the Agent's grant path;
+    "always" persists only when that path also reconciles with disk (#9128)."""
+    persists = _agent_supports_webui_persist()
     persisted, saved = _spy_grant_paths(monkeypatch)
     granted = _spy_permanent_grants(monkeypatch)
     by_session, by_always = sessions("alpha"), sessions("alpha")
@@ -289,24 +297,25 @@ def test_session_answer_uses_the_agents_grant_and_always_is_persisted_by_the_age
     assert _approved_in(homes["alpha"], by_session)
     assert not _approved_in(homes["alpha"], LATER)
     assert _allowlist(homes["alpha"]) == []
-    assert persisted == ([(by_session, "session", [KEY])] if _agent_takes_keys() else [])
+    assert persisted == ([(by_session, "session", [KEY])] if persists else [])
     # WebUI grants nothing itself: the Agent's own path does it.
     assert granted == [] and saved == []
 
     assert routes._resolve_approval_legacy(by_always, _queue(by_always, KEY_2), "always") is True
     assert _approved_in(homes["alpha"], by_always, KEY_2)
-    assert _approved_in(homes["alpha"], LATER, KEY_2)  # persisted: asked no more
-    # The Agent's own save path carries it, on every Agent that has one.
+    assert (_approved_in(homes["alpha"], LATER, KEY_2)) is persists
+    # The Agent's own save path carries it only when its reconciliation capability is present.
     assert persisted == (
-        [(by_session, "session", [KEY]), (by_always, "always", [KEY_2])] if _agent_takes_keys() else []
+        [(by_session, "session", [KEY]), (by_always, "always", [KEY_2])] if persists else []
     )
-    # On an Agent without a keys-shaped save path the answer stays a session grant.
-    assert (_allowlist(homes["alpha"]) == [KEY_2]) == _agent_takes_keys()
+    # On an unsupported Agent the answer stays a session grant.
+    assert (_allowlist(homes["alpha"]) == [KEY_2]) is persists
 
 
 def test_always_keeps_a_content_scanner_key_session_only(homes, sessions):
-    """A raw entry (v2026.9.24's no-notifier ``_pending``) carries no tirith flag. Every
-    key, ``tirith:`` or not, is granted for the session only."""
+    """A raw entry may mix a content-scanner key with an ordinary key. The
+    scanner key stays session-only; only the ordinary key may be persisted."""
+    persists = _agent_supports_webui_persist()
     tirith = "tirith:some_rule"
     sid = sessions("alpha")
     entry_id = _queue(sid, tirith, pattern_keys=[tirith, KEY])
@@ -314,12 +323,16 @@ def test_always_keeps_a_content_scanner_key_session_only(homes, sessions):
     assert routes._resolve_approval_legacy(sid, entry_id, "always") is True
 
     assert _approved_in(homes["alpha"], sid, tirith) and _approved_in(homes["alpha"], sid, KEY)
+    assert (_allowlist(homes["alpha"]) == [KEY]) is persists
+    assert not _approved_in(homes["alpha"], LATER, tirith)
+    assert (_approved_in(homes["alpha"], LATER, KEY)) is persists
     assert _allowlist(homes["beta"]) == [] and _allowlist(homes["default"]) == []
 
 
-def test_always_saves_nothing_and_grants_no_other_profiles_key(homes, sessions, monkeypatch):
-    """A WebUI-held "always" reaches the Agent's own save path, and the in-memory
-    grants of other profiles are not granted here."""
+def test_always_grants_no_other_profiles_key(homes, sessions, monkeypatch):
+    """A WebUI-held "always" reaches the Agent's own save path when supported,
+    and the in-memory grants of other profiles are not granted here."""
+    persists = _agent_supports_webui_persist()
     beta_only, root_only = f"beta key {uuid.uuid4().hex[:6]}", f"root key {uuid.uuid4().hex[:6]}"
     with _in_home(homes["beta"]):
         agent_approval.approve_permanent(beta_only)
@@ -329,14 +342,30 @@ def test_always_saves_nothing_and_grants_no_other_profiles_key(homes, sessions, 
     assert routes._resolve_approval_legacy(first, _queue(first), "always") is True
     assert routes._resolve_approval_legacy(second, _queue(second, KEY_2), "always") is True
 
-    assert _allowlist(homes["alpha"]) == sorted([KEY, KEY_2])  # only the keys granted now
+    expected = sorted([KEY, KEY_2]) if persists else []
+    assert _allowlist(homes["alpha"]) == expected  # only the keys granted now
     for key in (beta_only, root_only):
         assert key not in _allowlist(homes["alpha"])
         assert not _approved_in(homes["alpha"], LATER, key)
     assert _approved_in(homes["alpha"], first, KEY) and _approved_in(homes["alpha"], second, KEY_2)
+    assert (_approved_in(homes["alpha"], LATER, KEY)) is persists
+    assert (_approved_in(homes["alpha"], LATER, KEY_2)) is persists
     assert _allowlist(homes["beta"]) == []
     assert _allowlist(homes["default"]) == []
     assert not _approved_in(homes["beta"], LATER, KEY)
+
+
+def test_agent_save_failure_is_contained(homes, sessions, monkeypatch):
+    """A failed Agent save does not fail the approval response or claim a disk write."""
+    persists = _agent_supports_webui_persist()
+    sid = sessions("alpha")
+    saves = _fail_first_save(monkeypatch)
+
+    assert routes._resolve_approval_legacy(sid, _queue(sid), "always") is True
+
+    assert _approved_in(homes["alpha"], sid)
+    assert _allowlist(homes["alpha"]) == []
+    assert len(saves) == (1 if persists else 0)
 
 
 def _agent_answer(home, sid, key):
@@ -369,11 +398,12 @@ def test_always_does_not_restore_an_entry_removed_by_hand(homes, sessions, monke
     # X is NOT written back: the removal stands.
     assert KEY not in _allowlist(homes["alpha"])
     assert not _fresh_session_approved(homes["alpha"], KEY)
-    # Y is persisted through the Agent's own save path (or stays a session grant
-    # on an Agent without one).
-    assert (_allowlist(homes["alpha"]) == [KEY_2]) == (path == "persist_choice")
+    # Y is persisted through the Agent's own save path only when that path is
+    # actually supported; otherwise it stays a session grant.
+    persists = path == "persist_choice" and _agent_supports_webui_persist()
+    assert (_allowlist(homes["alpha"]) == [KEY_2]) is persists
     assert _approved_in(homes["alpha"], second, KEY_2)
-    assert persisted == ([(second, "always", [KEY_2])] if path == "persist_choice" else [])
+    assert persisted == ([(second, "always", [KEY_2])] if persists else [])
 
 
 def test_overlapping_always_answers_do_not_restore_an_entry_removed_by_hand(homes, sessions, monkeypatch):
@@ -383,7 +413,9 @@ def test_overlapping_always_answers_do_not_restore_an_entry_removed_by_hand(home
 
     B now saves through the Agent's save path too, but A's save lands after the
     operator's removal and writes what it read back (the Agent's save reconciles
-    with the file), so the file ends up empty: X is not restored, and neither is Y."""
+    with the file), so the file ends up empty: X is not restored, and neither is Y.
+    On an Agent without that path B stays session-only and never reaches the save."""
+    persists = _agent_supports_webui_persist()
     serialized_save = agent_approval.save_permanent_allowlist
     reached, resume = threading.Event(), threading.Event()
     passed = {}
@@ -420,7 +452,7 @@ def test_overlapping_always_answers_do_not_restore_an_entry_removed_by_hand(home
         # This harness replaces the Agent's save outright, so it bypasses the
         # serialization lock: B finishes on its own (#9128).
         assert not b.is_alive()
-        assert "answer-B" in passed  # B saved through the Agent's save path
+        assert ("answer-B" in passed) is persists  # only a supported path saves B
         resume.set()
         a.join(10)
         assert not a.is_alive()
@@ -443,13 +475,17 @@ def test_overlapping_always_answers_do_not_restore_an_entry_removed_by_hand(home
 
 
 def _hold_webui_session_grant(monkeypatch):
-    """Hold WebUI's session grant (called on every version of the WebUI-held path) right
-    after it runs; returns (granted, resume).
+    """Hold WebUI's session grant right after it runs; returns (granted, resume).
 
-    The grant now runs through the Agent's own ``_persist_choice`` (#9128), which
-    calls the Agent's ``approve_session`` — so the hold is placed there."""
+    A supported Agent path calls ``agent_approval.approve_session`` from inside
+    ``_persist_choice``. The fallback calls the function bound on ``routes``.
+    Patch the seam the actual path uses, or the hook never fires on old Agents.
+    """
     granted, resume = threading.Event(), threading.Event()
-    real_approve_session = agent_approval.approve_session
+    if _agent_supports_webui_persist():
+        target, real_approve_session = agent_approval, agent_approval.approve_session
+    else:
+        target, real_approve_session = routes, routes.approve_session
 
     def held_approve_session(sid, key):
         real_approve_session(sid, key)
@@ -457,7 +493,7 @@ def _hold_webui_session_grant(monkeypatch):
             granted.set()
             assert resume.wait(15)
 
-    monkeypatch.setattr(agent_approval, "approve_session", held_approve_session)
+    monkeypatch.setattr(target, "approve_session", held_approve_session)
     return granted, resume
 
 
@@ -465,10 +501,12 @@ def test_always_for_a_key_removed_by_hand_while_it_is_granted_saves_like_the_age
     """The Agent saved X. A WebUI-held "always" for X is held right after its session grant
     while the operator removes X from command_allowlist and a check reads that.
 
-    WebUI now saves through the Agent's own save path (#9128), so this race ends the
-    way the Agent's own "always" ends it: the in-flight answer writes X back. The
+    WebUI saves through the Agent's own path when supported, so this race ends
+    the way the Agent's own "always" ends it: the in-flight answer writes X back.
+    On an older Agent the WebUI answer is session-only and X stays removed. The
     removal still governs every LATER answer (see
     test_always_does_not_restore_an_entry_removed_by_hand)."""
+    persists = _agent_supports_webui_persist()
     first, second = sessions("alpha"), sessions("alpha")
     _agent_answer(homes["alpha"], first, KEY)
     assert _allowlist(homes["alpha"]) == [KEY]
@@ -495,8 +533,8 @@ def test_always_for_a_key_removed_by_hand_while_it_is_granted_saves_like_the_age
     thread.join(10)
 
     assert not thread.is_alive() and errors == []
-    # The in-flight answer writes X back, exactly as the Agent's own "always" does.
-    assert _allowlist(homes["alpha"]) == [KEY]
+    # Only a supported in-flight answer writes X back; the fallback never saves.
+    assert (_allowlist(homes["alpha"]) == [KEY]) is persists
     assert _approved_in(homes["alpha"], second, KEY)  # this session
     assert _allowlist(homes["beta"]) == [] and _allowlist(homes["default"]) == []
 
@@ -504,7 +542,8 @@ def test_always_for_a_key_removed_by_hand_while_it_is_granted_saves_like_the_age
 def test_a_key_removed_by_hand_while_it_is_granted_is_dropped_from_memory_too(homes, sessions, monkeypatch):
     """As above, but nothing re-reads command_allowlist before the answer finishes, and
     the answer is for a DIFFERENT key: the removal of X must stand and X must not come
-    back into the file or into a later session (#9128)."""
+    back into the file or into a later session (#9128). Y persists only when supported."""
+    persists = _agent_supports_webui_persist()
     first, second = sessions("alpha"), sessions("alpha")
     _agent_answer(homes["alpha"], first, KEY)
     assert _allowlist(homes["alpha"]) == [KEY]
@@ -533,8 +572,8 @@ def test_a_key_removed_by_hand_while_it_is_granted_is_dropped_from_memory_too(ho
     assert not thread.is_alive() and errors == []
     # X is not written back into the file: the removal stands.
     assert KEY not in _allowlist(homes["alpha"])
-    # Y — the key this answer was for — is persisted by the Agent's save path.
-    assert KEY_2 in _allowlist(homes["alpha"])
+    # Y — the key this answer was for — persists only on a supported Agent path.
+    assert (KEY_2 in _allowlist(homes["alpha"])) is persists
     data = yaml.safe_load((homes["alpha"] / "config.yaml").read_text(encoding="utf-8"))
     assert data["approvals"] == {"mode": "manual"}  # the rest of the file is kept
     assert not _fresh_session_approved(homes["alpha"], KEY)
@@ -550,10 +589,12 @@ def test_webui_always_racing_an_agent_always_never_restores_an_entry_removed_by_
     in-memory set) is held at its grant or its save. The operator then removes X and adds
     an entry by hand, and both answers finish.
 
-    Both answers now save through the Agent's own save path (#9128), so X — whose
+    Both answers save through the Agent's own path when supported, so X — whose
     removal landed between the grant and the save — comes back, exactly as it would
-    for the Agent's own in-flight "always". A removal that lands BEFORE a later answer
+    for the Agent's own in-flight "always". On an older Agent the WebUI answer is
+    session-only, so X stays removed. A removal that lands BEFORE a later answer
     still stands (test_always_does_not_restore_an_entry_removed_by_hand)."""
+    persists = _agent_supports_webui_persist()
     seed = sessions("alpha")
     _agent_answer(homes["alpha"], seed, KEY)
     assert _allowlist(homes["alpha"]) == [KEY]
@@ -633,10 +674,11 @@ def test_webui_always_racing_an_agent_always_never_restores_an_entry_removed_by_
     finally:
         agent_approval.unregister_gateway_notify(fresh)
     detail = {"disk": _allowlist(homes["alpha"]), "saves": saves, "guard": guard}
-    # The in-flight WebUI answer writes X back, exactly as the Agent's own "always"
-    # does when the removal lands between the grant and the save (#9128).
-    assert set(_allowlist(homes["alpha"])) == {"operator-added", KEY, KEY_2}, detail
-    assert guard["approved"] is True, detail  # X is back on disk, so the guard approves it
+    # A supported in-flight WebUI answer writes X back; the session-only fallback does not.
+    expected = {"operator-added", KEY, KEY_2} if persists else {"operator-added", KEY_2}
+    assert set(_allowlist(homes["alpha"])) == expected, detail
+    assert guard["approved"] is persists, detail
+    assert any(name == "webui-answer" for name, _keys in saves) is persists, detail
     assert _approved_in(homes["alpha"], LATER, KEY_2)
     assert _allowlist(homes["beta"]) == [] and _allowlist(homes["default"]) == []
 
@@ -661,7 +703,8 @@ def test_concurrent_always_answers_in_one_profile_keep_both_grants(homes, sessio
     """A (the Agent's own "always") reads config.yaml in its save and is held there; B saves
     meanwhile (or waits for A, once saves are serialized); then A writes. Without
     serialization A writes what it read before B's write, and both grants are lost. A
-    WebUI-held B is granted for its session only and never waits for A's save."""
+    WebUI-held B waits for A only when its reconciling Agent path is supported."""
+    persists = _agent_supports_webui_persist()
     config = pytest.importorskip("hermes_cli.config")
     original_load = config.load_config
     a_read, a_resume = threading.Event(), threading.Event()
@@ -696,11 +739,11 @@ def test_concurrent_always_answers_in_one_profile_keep_both_grants(homes, sessio
         a.start()
         assert a_read.wait(10)
         b.start()
-        b.join(1.5)  # waits for A's save with it (both answers save through the Agent)
+        b.join(1.5)  # waits for A's save only on a supported WebUI persist path
         if second_by == "webui":
-            # B now reaches the Agent's save path too, so it waits for A's save lock
-            # instead of finishing on its own (#9128).
-            assert b.is_alive()
+            # A supported B reaches the Agent's save path and waits for A's lock;
+            # the session-only fallback finishes without saving.
+            assert b.is_alive() is persists
     finally:
         a_resume.set()
     a.join(10)
@@ -709,7 +752,8 @@ def test_concurrent_always_answers_in_one_profile_keep_both_grants(homes, sessio
     assert not a.is_alive() and not b.is_alive()
     assert errors == []
     assert _approved_in(homes["alpha"], LATER, KEY)
-    # Both answers now reach the Agent's save path, so both grants survive (#9128).
-    assert _allowlist(homes["alpha"]) == sorted([KEY, KEY_2])
-    assert _approved_in(homes["alpha"], LATER, KEY_2)
+    # The Agent's own answer always saves; a WebUI answer saves only when supported.
+    both_persist = second_by == "agent" or persists
+    assert _allowlist(homes["alpha"]) == (sorted([KEY, KEY_2]) if both_persist else [KEY])
+    assert (_approved_in(homes["alpha"], LATER, KEY_2)) is both_persist
     assert _allowlist(homes["beta"]) == [] and _allowlist(homes["default"]) == []

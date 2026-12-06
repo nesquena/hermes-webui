@@ -144,15 +144,15 @@ def test_a_smart_denied_entry_is_never_persisted(sid, monkeypatch):
     assert persisted == []
 
 
-def test_an_agent_without_a_keys_shaped_save_path_keeps_the_session_only_grant(sid, monkeypatch):
-    """An Agent older than the keys-shaped ``_persist_choice`` (v2026.9.24 takes
-    ``(key, description, is_tirith)``) has no save path WebUI can drive: the
+def test_an_agent_without_a_reconciling_save_path_keeps_the_session_only_grant(sid, monkeypatch):
+    """An Agent older than the reconciling keys-shaped ``_persist_choice`` (v2026.9.24
+    takes ``(key, description, is_tirith)``) has no save path WebUI can drive: the
     answer stays a session grant instead of being written to the config."""
     persisted = []
     granted = []
     monkeypatch.setitem(route_approvals.APPROVAL_BRIDGE, "agent", True)
     monkeypatch.setattr(routes, "_session_profile_grant_scope", _bound_profile)
-    monkeypatch.setattr(routes, "persist_grant_choice", None)  # no keys-shaped save path
+    monkeypatch.setattr(routes, "persist_grant_choice", None)  # no reconciling save path
     monkeypatch.setattr(routes, "approve_session", lambda *a: granted.append(a))
     aid = _queue(sid, _card(KEY, allow_session=True, allow_permanent=True))
 
