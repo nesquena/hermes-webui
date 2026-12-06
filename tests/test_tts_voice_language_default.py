@@ -102,13 +102,17 @@ _WEAK_PAIR_ITALIAN_REPLIES = [
 ]
 
 
-# Italian replies opening with a quotation mark ('...' and ‘...’).
+# Italian replies opening with a quotation mark ('...', ‘...’ and ’...’),
+# at the start of the text, after a line break or in the middle of a sentence.
 _QUOTED_ITALIAN_REPLIES = [
     "'La build non passa.'",
     "'Il file non passa.'",
     "‘La build non passa.’",
     "‘Il file non passa.’",
+    "’La build non passa.’",
     "Ho scritto 'la build non passa' nel ticket.",
+    "Risposta:\n'La build non passa.'",
+    "Errore: 'la build non passa'.",
 ]
 
 
@@ -568,6 +572,18 @@ def test_unsupported_per_language_voice_falls_back_to_the_configured_voice(monke
     cfg = {"tts": {"edge": {"voice": "fr-FR-DeniseNeural", "voices": {"it": "it-IT-GianniNeural"}}}}
     _patch_profile_config(monkeypatch, cfg)
     assert routes._default_edge_voice("Questo è un test con abbastanza parole.") == "fr-FR-DeniseNeural"
+
+
+def test_skipped_configured_voice_is_named_in_a_debug_log(monkeypatch, caplog):
+    cfg = {"tts": {"edge": {"voice": "de-DE-KatjaNeural", "voices": {"it": "it-IT-ElsaNeural"}}}}
+    _patch_profile_config(monkeypatch, cfg)
+    with caplog.at_level("DEBUG", logger=routes.logger.name):
+        assert routes._default_edge_voice("Ok") == "en-US-AvaMultilingualNeural"
+        assert routes._default_edge_voice("Questo è un test con abbastanza parole.") == "it-IT-ElsaNeural"
+    skipped = [r.getMessage() for r in caplog.records if "allowlist" in r.getMessage()]
+    # Only the voice that was skipped is logged, once per lookup that reached it.
+    assert len(skipped) == 1
+    assert "de-DE-KatjaNeural" in skipped[0]
 
 
 def test_explicit_unsupported_voice_is_still_rejected(monkeypatch):

@@ -26555,6 +26555,9 @@ def _default_edge_voice(text: str = "") -> str:
             voice = value.strip()
             if voice in _EDGE_TTS_ALLOWED_VOICES:
                 return voice
+            logger.debug(
+                "Skipping configured Edge TTS voice %r: not on the /api/tts allowlist", voice
+            )
         return ""
 
     builtins = {"it": "it-IT-ElsaNeural", "en": "en-US-AvaNeural"}
