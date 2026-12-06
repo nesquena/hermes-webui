@@ -6279,8 +6279,14 @@ def _message_content_text(message) -> str:
     return ''
 
 
-def _pending_intentional_shrink_snapshot(cached) -> tuple[int, str, int] | None:
-    """Return (pending, generation, cached_count) if cached owns an in-flight shrink.
+def _pending_intentional_shrink_snapshot(cached) -> tuple[int | None, str | None, int] | None:
+    """Return (pending, generation, cached_count) from one LOCK acquisition.
+
+    Returns None only when ``cached is None``. For every non-None cached
+    object, ``cached_count`` is read under the same ``LOCK`` as the marker so
+    the freshness check never pairs a pre-shrink marker observation with a
+    post-shrink count (or the reverse). When no valid marker is pending,
+    ``pending`` and ``generation`` are both ``None``.
 
     A cached object owns a valid in-flight intentional shrink only when:
     1. pending parses as a non-negative int;
@@ -6299,12 +6305,13 @@ def _pending_intentional_shrink_snapshot(cached) -> tuple[int, str, int] | None:
             getattr(cached, '_intentional_shrink_pending_count', None)
         )
         generation = getattr(cached, 'intentional_shrink_generation', None)
-        if pending is None:
-            return None
-        if not isinstance(generation, str) or not generation.strip():
-            return None
-        if pending < cached_count:
-            return None
+        if (
+            pending is None
+            or not isinstance(generation, str)
+            or not generation.strip()
+            or pending < cached_count
+        ):
+            return (None, None, cached_count)
         return (pending, generation, cached_count)
 
 
@@ -6319,7 +6326,7 @@ def _inactive_cache_tail_needs_disk_check(cached) -> bool:
 def _cache_has_stale_unsaved_user_tail(
     cached,
     disk_session,
-    pending_shrink_snapshot: tuple[int, str, int] | None = None,
+    pending_shrink_snapshot: tuple[int | None, str | None, int] | None = None,
 ) -> bool:
     """Return True when an inactive cached session has an unsaved user tail.
 
@@ -6348,7 +6355,7 @@ def _cache_has_stale_unsaved_user_tail(
         )
         if snapshot is not None:
             pending, _gen, _count = snapshot
-            if len(disk_messages) <= pending:
+            if pending is not None and len(disk_messages) <= pending:
                 return False
         return True
     if len(cached_messages) == len(disk_messages):
@@ -7082,16 +7089,13 @@ def _cached_session_lags_disk(cached) -> bool:
     # (Greptile P1 on PR #9273). The generation is the token that lets a clear
     # prove it still refers to the shrink this snapshot observed.
     shrink_snapshot = _pending_intentional_shrink_snapshot(cached)
-    if shrink_snapshot is not None:
-        pending_shrink, pending_generation, cached_count = shrink_snapshot
-    else:
-        pending_shrink = pending_generation = None
-        with LOCK:
-            cached_count = len(getattr(cached, 'messages', None) or [])
+    if shrink_snapshot is None:
+        return False
+    pending_shrink, pending_generation, cached_count = shrink_snapshot
     # Fast path: prefix read of just the metadata header.
     disk_count = _persisted_message_count(sid)
     if disk_count is not None:
-        if pending_shrink is not None:
+        if pending_shrink is not None and pending_generation is not None:
             if disk_count == cached_count:
                 # The shrink's save landed (or disk otherwise reached parity):
                 # the window is over, drop the marker so it cannot outlive it.

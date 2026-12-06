@@ -261,6 +261,94 @@ def test_get_parked_after_count_snapshot_does_not_drop_new_marker(
     assert [row["content"] for row in _load_disk(session_dir, sid)] == SHRUNK
 
 
+@pytest.mark.parametrize("operation", [retry_last, undo_last], ids=["retry", "undo"])
+def test_resolution_parked_between_marker_and_count_keeps_the_shrink(
+    tmp_path, monkeypatch, operation
+):
+    """Maintainer request on #9273: marker and count from ONE locked snapshot.
+
+    ``_pending_intentional_shrink_snapshot()`` read the count under ``LOCK`` and
+    then threw it away when no marker was pending, so the freshness check took a
+    SECOND locked count afterwards. A retry/undo that shrank the cache in that
+    gap made the older sidecar look ahead of the cache: the resolver reloaded
+    the pre-truncation file, the removed reply came back, and the next save
+    could write it to disk again.
+
+    Driven through the canonical resolver with ``allow_full_load=True``: that
+    is the pass that reloads immediately (a nested resolution, or the leader
+    after ``_FullSessionResolveRequired``), with no second evaluation that could
+    see the marker the shrink just stamped.
+    """
+    session_dir = tmp_path / "sessions"
+    sid = f"issue9029-second-read-{operation.__name__}"
+    _seed_and_cache(session_dir, sid)
+
+    parked = threading.Event()
+    resume = threading.Event()
+    real_snapshot = models._pending_intentional_shrink_snapshot
+
+    def snapshot(cached):
+        result = real_snapshot(cached)
+        # Park AFTER the snapshot and BEFORE anything that reads a count
+        # again: the shrink lands in this gap while the sidecar still holds
+        # the longer file.
+        if threading.current_thread().name == "get-9029-second-read" and not parked.is_set():
+            parked.set()
+            assert resume.wait(WAIT), "the parked resolver was never resumed"
+        return result
+
+    monkeypatch.setattr(models, "_pending_intentional_shrink_snapshot", snapshot)
+
+    first = {}
+
+    def _first_get():
+        try:
+            first["session"] = models._resolve_session_once(
+                sid,
+                metadata_only=False,
+                promote_cache=False,
+                cache_on_miss=True,
+                allow_full_load=True,
+            )
+        except BaseException as exc:  # surfaced on the main thread below
+            first["error"] = exc
+
+    resolver = threading.Thread(target=_first_get, name="get-9029-second-read", daemon=True)
+    resolver.start()
+    assert parked.wait(WAIT), "the resolver never reached the count snapshot"
+
+    real_save = Session.save
+    state = {"armed": True}
+
+    def save(self, *args, **kwargs):
+        # Resume the parked resolver from inside the shrink's own save: the
+        # cache is already shorter, the write has not landed yet.
+        if state["armed"] and self.session_id == sid:
+            state["armed"] = False
+            resume.set()
+            resolver.join(WAIT)
+            assert not resolver.is_alive(), "the interleaved resolver never returned"
+            assert "error" not in first, first.get("error")
+        return real_save(self, *args, **kwargs)
+
+    monkeypatch.setattr(Session, "save", save)
+    try:
+        operation(sid)
+    finally:
+        state["armed"] = False
+        resume.set()
+        resolver.join(WAIT)
+
+    # The resolver resumed inside the truncated-not-yet-saved window and must
+    # serve the shorter in-memory transcript, not the pre-shrink sidecar.
+    assert [row["content"] for row in first["session"].messages] == SHRUNK
+
+    after = models.get_session(sid)
+    assert [row["content"] for row in after.messages] == SHRUNK
+    after.save()
+    assert [row["content"] for row in _load_disk(session_dir, sid)] == SHRUNK
+
+
 def test_checkpointed_disk_ahead_of_cache_still_reloads(tmp_path, monkeypatch):
     """Guard: a genuinely newer sidecar must still replace the cache.
 
