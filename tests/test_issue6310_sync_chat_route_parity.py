@@ -2399,3 +2399,144 @@ def test_reconcile_stamps_history_when_the_current_row_is_not_in_the_list():
         "the complete retained history must survive the identity dedup; got "
         f"{_contents(deduped)}"
     )
+
+
+# ────────────────────────────────────────────────────────────────────────
+# #8574 gate certification RED (nesquena-hermes 2026-12-04): "historical user
+# turns disappear from persisted model context".
+#
+# The model-facing dedup compared the DISPLAY identity (``_message_identity``
+# normalizes whitespace and truncates the text at 500 characters). Two genuine
+# historical turns whose prompts agree on the first 500 characters but differ
+# afterwards are two different instructions to the model, and the dedup deleted
+# one of them from ``context_messages`` while the display transcript kept both.
+#
+# These cases pass on frozen master (whose sync route never applies the dedup)
+# and failed on the pre-repair head. They drive the REAL route over HTTP and a
+# cold load, then assert the complete ordered historical inputs on BOTH
+# surfaces.
+# ────────────────────────────────────────────────────────────────────────
+
+# A prompt whose first 500 characters are identical and whose tails differ.
+_LONG_PROMPT_PREFIX = "MARK" + "X" * 496
+
+
+def _long_history(tail, *, second_id=None, second_ts=100.0):
+    """Two same-clock historical turns differing only past character 500."""
+    first = {
+        "role": "user",
+        "content": _LONG_PROMPT_PREFIX + "AAA",
+        "timestamp": 100.0,
+        "id": 1,
+        "_source": "webui",
+    }
+    second = {
+        "role": "user",
+        "content": _LONG_PROMPT_PREFIX + tail,
+        "timestamp": second_ts,
+        "_source": "webui",
+    }
+    if second_id is not None:
+        second["id"] = second_id
+    return [
+        first,
+        {"role": "assistant", "content": "A1", "timestamp": 101.0, "id": 2},
+        second,
+        {"role": "assistant", "content": "A2", "timestamp": 103.0, "id": 4},
+    ]
+
+
+def _historical_user_contents(rows):
+    """The ordered contents of the long historical user inputs."""
+    return [
+        r.get("content")
+        for r in rows
+        if isinstance(r, dict)
+        and r.get("role") == "user"
+        and str(r.get("content", "")).startswith("MARK")
+    ]
+
+
+@pytest.mark.parametrize(
+    "history",
+    [
+        pytest.param(_long_history("BBB"), id="id-less-second-turn"),
+        pytest.param(_long_history("BBB", second_id=3), id="owned-second-turn"),
+        pytest.param(_long_history("BBB", second_ts=200.0), id="distinct-clock"),
+    ],
+)
+def test_sync_chat_keeps_historical_inputs_that_differ_past_500_chars(
+    tmp_path, monkeypatch, history
+):
+    """Both historical inputs must reach the model context and survive a reload.
+
+    Real ``POST /api/chat`` plus a cold follow-up with no re-seed: the model
+    context must carry BOTH distinct historical prompts in order, exactly as the
+    display transcript does. Content that differs only past character 500 is
+    still two different instructions to the model.
+    """
+    sid = "i8574-long-history-" + str(abs(hash(repr(history))) % 100000)
+    reloaded = _sync_http_send(
+        tmp_path, monkeypatch, sid, copy.deepcopy(history), "newq", "newa"
+    )
+    assert reloaded is not None
+    assert _historical_user_contents(reloaded.context_messages) == [
+        _LONG_PROMPT_PREFIX + "AAA",
+        _LONG_PROMPT_PREFIX + "BBB",
+    ], (
+        "both historical inputs must reach the model context; got "
+        f"{_historical_user_contents(reloaded.context_messages)}"
+    )
+
+    # A cold follow-up reads the persisted context back from disk and settles
+    # on top of it: the loss reproduced on this second request.
+    follow_up = _sync_http_send(
+        tmp_path,
+        monkeypatch,
+        sid,
+        copy.deepcopy(reloaded.context_messages),
+        "q2",
+        "a2",
+        reseed=False,
+    )
+    assert follow_up is not None
+    for label, rows in (
+        ("model context", follow_up.context_messages),
+        ("display transcript", follow_up.messages),
+    ):
+        assert _historical_user_contents(rows) == [
+            _LONG_PROMPT_PREFIX + "AAA",
+            _LONG_PROMPT_PREFIX + "BBB",
+        ], (
+            f"the cold follow-up must retain both distinct historical inputs in "
+            f"the {label}; got {_historical_user_contents(rows)}"
+        )
+
+
+def test_dedup_keeps_distinct_model_content_that_shares_the_first_500_chars():
+    """The dedup's own comparison must see the complete model-visible content."""
+    from api.streaming import _deduplicate_context_messages
+
+    history = _long_history("BBB")
+    out = _deduplicate_context_messages(copy.deepcopy(history))
+    assert _contents(out) == [
+        _LONG_PROMPT_PREFIX + "AAA",
+        "A1",
+        _LONG_PROMPT_PREFIX + "BBB",
+        "A2",
+    ], (
+        "two rows whose model-visible content differs past character 500 are "
+        f"distinct turns; got {_contents(out)}"
+    )
+
+
+def test_dedup_still_collapses_a_genuine_long_replay():
+    """Control: an identical long row is still one occurrence."""
+    from api.streaming import _deduplicate_context_messages
+
+    history = _long_history("AAA")
+    out = _deduplicate_context_messages(copy.deepcopy(history))
+    assert _contents(out) == [_LONG_PROMPT_PREFIX + "AAA", "A1", "A2"], (
+        "an id-less replay carrying byte-identical content must still collapse; "
+        f"got {_contents(out)}"
+    )

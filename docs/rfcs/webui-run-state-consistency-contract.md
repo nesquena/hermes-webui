@@ -256,6 +256,15 @@ adjacent assistant pair look like a cancelled-history splice to the
 Agent-replay projection - the sent projection kept the pair apart while the
 settle proof merged it, the strict prefix proof failed, and the settle dropped
 the current exchange from the persisted context.
+Duplicate decisions for the model-facing context compare the COMPLETE
+model-visible content. The display identity normalizes whitespace and truncates
+text at 500 characters so a workspace-prefixed optimistic bubble and its
+persisted row read as one visible turn; that identity must not decide what the
+model is sent. Two historical turns whose prompts agree on the first 500
+characters but differ afterwards are two different instructions to the model,
+so neither the identity dedup nor the prefix-ownership reconcile may treat them
+as one occurrence. A byte-identical replay is still one occurrence and still
+collapses.
 Consume each saved successor only with shared valid message/positive row identity
 or an exact non-null timestamp, plus compatible provider content. Cancelled
 consumers opt into private SQLite row IDs so newly accepted successors retain

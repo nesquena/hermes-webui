@@ -9289,11 +9289,18 @@ def _user_exact_key(msg, key=None):
     differs in none of them is the same occurrence replayed. Factored out so
     the dedup, the retire helper and the ownership reconcile all agree on one
     tuple shape.
+
+    #8574 gate certification RED (nesquena-hermes 2026-12-04): the content
+    component MUST be the same COMPLETE model-visible key the dedup publishes
+    (``_model_context_replay_key``). This helper is called both with an explicit
+    ``key`` and with ``None``; falling back to the display identity here made the
+    two sides compare different content components, so an occupant lookup could
+    never match the key the dedup had published.
     """
     if not isinstance(msg, dict):
         return None
     if key is None:
-        key = _message_replay_key(msg)
+        key = _model_context_replay_key(msg)
     if key is None:
         return None
     return (
@@ -9397,7 +9404,17 @@ def _deduplicate_context_messages(messages, protected_rows=None):
         # text but different durable ``api_content`` sidecars are distinct turns.
         # Keep the display identity unchanged so ordinary transcript dedup still
         # collapses the same visible row.
-        key = _message_replay_key(msg)
+        #
+        # #8574 gate certification RED (nesquena-hermes 2026-12-04): this
+        # model-facing dedup must compare the COMPLETE model-visible content.
+        # ``_message_replay_key`` truncates the text at 500 characters and
+        # normalizes whitespace (the DISPLAY identity), so two historical turns
+        # that agree on the first 500 characters were judged one occurrence and
+        # one was deleted from the persisted model context while the display
+        # transcript kept both. ``_model_context_replay_key`` keeps every other
+        # component and compares the full text, so a genuine replay still
+        # collapses and two distinct instructions to the model never do.
+        key = _model_context_replay_key(msg)
         # #6310 bookkeeping (PR #8519 round 1): the exact-key index may only
         # ever name a row that was actually RETAINED, and it is published
         # after retention is decided. The historical code published the
@@ -10509,6 +10526,55 @@ def _message_replay_key(msg):
     return (*key, sidecar) if sidecar is not None else key
 
 
+def _model_context_replay_key(msg):
+    """Model-context comparison key over the COMPLETE model-visible content.
+
+    ``_message_identity`` (and therefore ``_message_replay_key``) normalizes
+    whitespace and truncates the text at 500 characters. That is the right
+    identity for the DISPLAY merge, where a workspace-prefixed optimistic bubble
+    and its persisted row must read as one visible turn. It is the WRONG
+    identity for the model-facing context dedup: two historical turns whose
+    prompts agree on the first 500 characters but differ afterwards are two
+    different instructions to the model, and collapsing one of them deletes a
+    turn the display transcript still shows (#8574 gate certification RED,
+    nesquena-hermes 2026-12-04: "historical user turns disappear from persisted
+    model context").
+
+    This key keeps every other component of ``_message_replay_key`` — role,
+    tool-call id, tool calls and the provider-facing ``api_content`` sidecar —
+    and only replaces the truncated text with the complete model-visible text,
+    so a genuine replay still collapses while two distinct turns never do.
+    """
+    if not isinstance(msg, dict):
+        return None
+    raw_sidecar = None if msg.get("_partial") else msg.get("api_content")
+    sidecar = raw_sidecar if isinstance(raw_sidecar, str) and raw_sidecar else None
+    text = _message_text(msg.get('content', ''))
+    if str(msg.get('role') or '') == 'user':
+        text = _strip_workspace_prefix(text, include_legacy=True)
+    # Mirror ``_message_identity``'s empty-row handling so a synthetic partial
+    # keeps its stable synthetic identity instead of becoming a new key.
+    if not text and not msg.get('tool_call_id') and not msg.get('tool_calls'):
+        if msg.get('_partial'):
+            reasoning_key = " ".join(str(msg.get('reasoning') or '').split())[:200]
+            return (
+                str(msg.get('role') or ''),
+                '',
+                '',
+                '__partial__' + reasoning_key,
+            )
+        return None
+    key = (
+        str(msg.get('role') or ''),
+        # No ``split()`` normalization and no 500-character truncation: the
+        # model sees these bytes, so the comparison must see them too.
+        str(text or ''),
+        str(msg.get('tool_call_id') or ''),
+        json.dumps(msg.get('tool_calls') or [], sort_keys=True, ensure_ascii=False),
+    )
+    return (*key, sidecar) if sidecar is not None else key
+
+
 def _strip_replayed_prefix(existing_messages, candidates):
     """Drop a candidate prefix that is already the suffix of existing_messages.
 
@@ -11031,7 +11097,12 @@ def _reconcile_prefix_occurrence_ownership(
     def _exact_clock_key(row):
         # The same content+clock+source+attachments tuple the dedup's exact
         # index uses; two rows sharing it are one turn replayed.
-        key = _message_replay_key(row)
+        #
+        # #8574 gate certification RED (nesquena-hermes 2026-12-04): this must
+        # use the SAME complete model-visible content key the dedup publishes,
+        # or the reconcile groups occurrences by a truncated identity the dedup
+        # no longer uses and the two disagree about what one occurrence is.
+        key = _model_context_replay_key(row)
         if key is None:
             return None
         return (
