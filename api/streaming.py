@@ -5771,6 +5771,21 @@ def _install_terminal_env_generation_guard() -> None:
                 _wrapped_get_sandbox_dir._is_webui_guard = True
                 env_base.get_sandbox_dir = _wrapped_get_sandbox_dir
 
+                # Rebind already-imported consumers that retained get_sandbox_dir
+                # at import time (e.g. Docker backend/ownership). Cannot use the
+                # native scope contract as a substitute: the installed accessor
+                # reads os.environ directly, does not consult the per-turn
+                # terminal policy sandbox key, and the environment factory
+                # takes no sandbox-root parameter.
+                for mod in list(sys.modules.values()):
+                    if mod is None or mod is env_base:
+                        continue
+                    try:
+                        if getattr(mod, 'get_sandbox_dir', None) is original_get_sandbox_dir:
+                            mod.get_sandbox_dir = _wrapped_get_sandbox_dir
+                    except Exception:
+                        pass
+
         tt._webui_terminal_guard_installed = True
         _terminal_env_guard_installed = True
         logger.debug(
