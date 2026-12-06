@@ -32818,10 +32818,24 @@ def _handle_chat_start(handler, body, diag=None):
         # the model/provider changes, since the streaming side recomputes and
         # compares). This survives same-model follow-up sends (the onchange marker
         # is one-shot) yet can't outlive a real switch.
+        # #9404: this handler mutates the session object it resolved OUTSIDE the
+        # session lock, but the admission re-resolves the canonical object under
+        # that lock. Anything written here is therefore INTENT, not state: it has
+        # to be re-applied to the admitted object (on_admitted, under the lock)
+        # or the canonical object -- the one that actually gets saved -- never
+        # sees it. Never copy the outside object over the canonical one: that
+        # would drop whatever a concurrent writer saved meanwhile.
+        _admitted_intents = []
         try:
             if explicit_model_pick and regeneration is None:
                 from api.models import model_explicit_pick_signature as _mk_sig
-                s.model_explicit_pick_signature = _mk_sig(model, model_provider)
+                _pick_signature = _mk_sig(model, model_provider)
+                s.model_explicit_pick_signature = _pick_signature
+                _admitted_intents.append(
+                    lambda admitted, _sig=_pick_signature: setattr(
+                        admitted, "model_explicit_pick_signature", _sig
+                    )
+                )
         except Exception:
             pass
         catalog_profile_provider = _pp_provider
@@ -32910,6 +32924,15 @@ def _handle_chat_start(handler, body, diag=None):
             start_run_kwargs["moa_config"] = moa_config
         recovery_cleared_for_start = None
         recovery_restore_error = None
+        def _apply_admitted_intents(admitted, _stream_id=None):
+            # Runs under the session lock on the CANONICAL object, before the
+            # pending state is saved, so the intents publish atomically with
+            # the admitted turn. A launch that then fails rolls them back
+            # through the pre-launch snapshot, which the launch-failure cleanup
+            # restores onto the canonical object it resolves itself.
+            for _intent in _admitted_intents:
+                _intent(admitted)
+
         def _restore_cleared_recovery():
             if recovery_cleared_for_start is None:
                 return None
@@ -32922,6 +32945,16 @@ def _handle_chat_start(handler, body, diag=None):
         if recovery and regeneration is None:
             recovery_cleared_for_start = copy.deepcopy(recovery)
             clear_compression_recovery(s)
+            # #9404: the admission re-resolves the canonical object under the
+            # session lock, so clearing the outside object is not enough -- the
+            # canonical one still carries the stale record and is the object
+            # that gets saved. Re-apply the clear to whatever object is admitted
+            # (on_admitted runs under the lock, before the pending state is
+            # saved). It is a targeted field clear, never a copy of the stale
+            # object, so concurrent metadata a writer saved in the gap survives.
+            _admitted_intents.append(lambda admitted: clear_compression_recovery(admitted))
+
+        start_run_kwargs["on_admitted"] = _apply_admitted_intents
         try:
             response = _start_run(
                 s,
