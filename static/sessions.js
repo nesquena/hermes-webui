@@ -1629,7 +1629,7 @@ function _reconcileActiveSessionIdleStateFromList(serverRows) {
   // turn, so reconciling it here would blank the just-sent bubble + queue a
   // spurious force-reload. A long-hung session has _sendInProgress===false, so
   // it still gets unstuck — only the in-flight start window is protected.
-  if (typeof _sendInProgress !== 'undefined' && _sendInProgress && sid === _sendInProgressSid) return false;
+  if (typeof _sendInProgressFor === 'function' && _sendInProgressFor(sid)) return false;
   const serverRow=serverRows.find(s=>s&&s.session_id===sid);
   if (!serverRow) return false;
   if (!_isServerIdleSessionRow(serverRow)) return false;
@@ -1726,7 +1726,7 @@ function _purgeStaleInflightEntries() {
     // session actively mid-send (#2689 start-race) — during /api/chat/start the
     // server row is briefly idle while the client owns the optimistic INFLIGHT
     // entry; purging it here would drop the in-flight turn's local state.
-    if (typeof _sendInProgress !== 'undefined' && _sendInProgress && sid === _sendInProgressSid) {
+    if (typeof _sendInProgressFor === 'function' && _sendInProgressFor(sid)) {
       continue;
     }
     // The sidebar render must not purge what the idle reconciler preserved.
@@ -2524,6 +2524,10 @@ async function newSession(flash, options={}){
     // restore and the busy-flag cleanup can no longer mutate the new pane.
     _loadingSessionId = null;
     _loadSessionGeneration++;
+    // #9101: New Chat installs a session without loadSession(); key the YOLO
+    // view to it so the previous session's pill does not stay on screen. A
+    // brand-new session has no server-side YOLO flag.
+    if(typeof _applyYoloState==='function') _applyYoloState(S.session.session_id,false,{reset:true});
     // #7855: a brand-new session starts with no restored-continuation draft.
     if(typeof _clearRestoredGoalContinuationDraft==='function') _clearRestoredGoalContinuationDraft();
     S._pendingSessionToolsets=null;
@@ -2858,7 +2862,10 @@ async function loadSession(sid){
   }
   stopApprovalPolling();hideApprovalCard(forceReload);
   if(typeof stopSessionStream==='function') stopSessionStream();
-  _yoloEnabled=false;_updateYoloPill();
+  // #9101: the YOLO view is keyed by session. A switch drops the previous
+  // session's view (pill hidden until this load's own read answers); a
+  // same-session refresh keeps it and re-reads after install.
+  if(typeof _applyYoloState==='function') _applyYoloState(sid,false,{reset:true});
   if(typeof stopClarifyPolling==='function') stopClarifyPolling();
   if(typeof hideClarifyCard==='function') hideClarifyCard(forceReload, forceReload?'external-refresh':'dismissed');
   // #6572: clear stale compression state when switching sessions.
@@ -3134,6 +3141,12 @@ async function loadSession(sid){
         && typeof startSessionStream === 'function') {
       startSessionStream(currentSid);
     }
+    // #9101: the load reset the YOLO view to the target; the previous session
+    // stays open, so read its flag back (guarded like every other read).
+    if (_loadingSessionId === null && S.session && S.session.session_id === currentSid
+        && typeof _fetchYoloState === 'function') {
+      _fetchYoloState(currentSid);
+    }
     return;
   }
   // Guard: api() may have redirected (401) and returned undefined; in that case
@@ -3176,6 +3189,9 @@ async function loadSession(sid){
   // Loading a real existing session abandons any pre-session toolset override
   // staged on the empty composer before any deferred refresh work runs.
   S._pendingSessionToolsets=null;
+  // #9101: key the YOLO view to the installed session, dropping any pill an
+  // explicit write for the departing session restored while this load ran.
+  if(typeof _applyYoloState==='function') _applyYoloState(sid,false,{reset:true});
   // #7855: a session switch is a hard context boundary — drop any restored
   // goal-continuation draft left over from the previous session (restored but
   // never sent, or abandoned mid-settle) so it cannot attach to the next send.
@@ -3446,7 +3462,7 @@ async function loadSession(sid){
     setBusy(true);setComposerStatus('');
     startApprovalPolling(sid);
     if(typeof startClarifyPolling==='function') startClarifyPolling(sid);
-    if(typeof _fetchYoloState==='function') _fetchYoloState(sid);
+    if(typeof _fetchYoloState==='function') _fetchYoloState(sid,{gen:_loadGeneration});
   }else{
     // Phase 2b: Idle session — load full messages lazily for rendering.
     // _ensureMessagesLoaded is idempotent; it skips if S.messages already populated.
@@ -3470,7 +3486,11 @@ async function loadSession(sid){
         _msgInner.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;height:100%;color:var(--text-muted);font-size:14px;padding:40px;text-align:center;">Failed to load messages. Try switching sessions or refreshing.</div>';
       }
       if (typeof showToast === 'function') showToast('Failed to load conversation messages', 3000, 'error');
-      if (_isCurrentLoad()) _loadingSessionId = null;
+      if (_isCurrentLoad()) {
+        // #9101: this exit skips the idle read below; read the flag here.
+        if (typeof _fetchYoloState === 'function') _fetchYoloState(sid, {gen: _loadGeneration});
+        _loadingSessionId = null;
+      }
       return;
     }
     // Stale? A newer loadSession() call has already started (#1060).
@@ -3556,7 +3576,7 @@ async function loadSession(sid){
       updateQueueBadge(sid);
       startApprovalPolling(sid);
       if(typeof startClarifyPolling==='function') startClarifyPolling(sid);
-      if(typeof _fetchYoloState==='function') _fetchYoloState(sid);
+      if(typeof _fetchYoloState==='function') _fetchYoloState(sid,{gen:_loadGeneration});
     }else{
       S.busy=false;
       S.activeStreamId=null;
@@ -3566,6 +3586,9 @@ async function loadSession(sid){
       updateQueueBadge(sid);
       syncTopbar();renderMessages(sameSessionForceReload?{preserveScroll:true}:undefined);
       startApprovalPolling(sid);
+      // #9101: idle installs (switch, boot restore, reload, same-session
+      // refresh) read the YOLO flag too, not only streaming ones. Not awaited.
+      if(_isCurrentLoad()&&typeof _fetchYoloState==='function') _fetchYoloState(sid,{gen:_loadGeneration});
       if(typeof resumeManualCompressionForSession==='function') resumeManualCompressionForSession(sid);
       // Workspace refresh is guarded by session id inside loadDir(); keep it
       // after the transcript's first paint so chat switching is not competing
@@ -6659,8 +6682,8 @@ function _sessionInternalReferenceForSession(session){
 
 async function _copyTextToClipboard(text){
   if(navigator&&navigator.clipboard&&typeof navigator.clipboard.writeText==='function'){
-    await navigator.clipboard.writeText(text);
-    return true;
+    // A denied or unavailable clipboard permission rejects: use the textarea copy below.
+    try{ await navigator.clipboard.writeText(text); return true; }catch(_){}
   }
   const ta=document.createElement('textarea');
   ta.value=text;
@@ -6669,8 +6692,13 @@ async function _copyTextToClipboard(text){
   ta.style.left='-9999px';
   ta.style.top='0';
   document.body.appendChild(ta);
+  ta.focus({preventScroll:true});
   ta.select();
-  try{return document.execCommand('copy');}
+  // execCommand reports failure by returning false: surface it so callers show the link instead.
+  try{
+    if(!document.execCommand('copy')) throw new Error('copy failed');
+    return true;
+  }
   finally{ta.remove();}
 }
 
@@ -6895,7 +6923,18 @@ function _syncSessionShareState(session, nextSession){
   void renderSessionList({deferWhileInteracting:false,keepProjectPicker:true});
 }
 
-async function _createOrRefreshSessionShare(session){
+// An action bound to the conversation on screen when it was clicked checks this once
+// its dialog is answered: true if that conversation is no longer on screen or a switch
+// to another conversation is in flight. The caller then fails closed.
+// Known gap (rare, left as is): a profile switch on an EMPTY conversation retags its
+// workspace in place (panels.js, profile switch: same session id, no pending load),
+// so this stays false across that workspace change.
+function _sessionLeftScreen(session){
+  if(!session||!(S.session&&S.session.session_id===session.session_id)) return true;
+  return !!(_loadingSessionId&&_loadingSessionId!==session.session_id);
+}
+
+async function _createOrRefreshSessionShare(session, opts){
   if(!session||!session.session_id) return;
   const existing=_sessionPublicShareUrl(session);
   if(existing){
@@ -6904,7 +6943,11 @@ async function _createOrRefreshSessionShare(session){
       message:t('share_session_existing_confirm'),
       confirmLabel:t('share_session_copy_existing'),
       cancelLabel:t('share_session_refresh_snapshot'),
+      dismissIsNull:true,
     });
+    // Closing the dialog (×, Escape, backdrop) is not "Refresh snapshot": do nothing.
+    if(reuse===null) return;
+    if(opts&&opts.requireActive&&_sessionLeftScreen(session)) return;
     if(reuse){
       let copied=true;
       try{ await _copyTextToClipboard(existing); }catch(_){ copied=false; }
@@ -6924,12 +6967,12 @@ async function _createOrRefreshSessionShare(session){
   if(copied){
     showToast(existing?t('share_session_link_copied'):t('share_session_created'));
   }else{
-    showToast((existing?t('share_session_created'):t('share_session_created'))+' — '+href,6000);
+    showToast(t('share_session_created')+' — '+href,6000);
   }
   window.open(href,'_blank','noopener');
 }
 
-async function _revokeSessionShare(session){
+async function _revokeSessionShare(session, opts){
   if(!session||!session.session_id||!session.share_token) return;
   const ok=await showConfirmDialog({
     title:t('stop_sharing_session'),
@@ -6937,7 +6980,7 @@ async function _revokeSessionShare(session){
     confirmLabel:t('stop_sharing_session'),
     danger:true,
   });
-  if(!ok) return;
+  if(!ok||(opts&&opts.requireActive&&_sessionLeftScreen(session))) return;
   const res=await api('/api/share/revoke',{method:'POST',body:JSON.stringify({session_id:session.session_id})});
   if(res&&res.session) _syncSessionShareState(session,res.session);
   showToast(t('share_session_revoked'));
@@ -7569,7 +7612,7 @@ function _isOptimisticFirstTurnSessionRow(s){
 function _shouldKeepLocalOnlyOptimisticSessionRow(local){
   if(!_isOptimisticFirstTurnSessionRow(local)) return false;
   const sid=local.session_id;
-  if(typeof _sendInProgress!=='undefined'&&_sendInProgress&&sid===_sendInProgressSid) return true;
+  if(typeof _sendInProgressFor==='function'&&_sendInProgressFor(sid)) return true;
   const activeSid=S&&S.session&&S.session.session_id;
   const isActive=Boolean(activeSid&&activeSid===sid);
   const hasRuntimeConfirmation=Boolean(local.active_stream_id||local.pending_user_message||local.has_pending_user_message||local.pending_started_at);
@@ -9342,6 +9385,14 @@ function _isChildSession(s){
   return !!(s&&s.parent_session_id&&s.relationship_type==='child_session');
 }
 
+function _isResetSuccessor(s){
+  return !!(s&&s.relationship_type==='reset_successor');
+}
+
+function _showsForkOrBranchIndicator(s){
+  return !!(s&&s.parent_session_id&&!_isResetSuccessor(s));
+}
+
 function _isForkWithResolvableParent(s, sessionIdsInList){
   return !!(s&&s.session_source==='fork'&&s.parent_session_id&&sessionIdsInList&&sessionIdsInList.has(s.parent_session_id));
 }
@@ -9406,7 +9457,7 @@ function _resolveSessionIdFromSidebarLineage(sid){
     );
     if(!lineageLike) continue;
     const key=_sidebarLineageKeyForRow(row);
-    if(key===sid||row.parent_session_id===sid||row._lineage_root_id===sid||row.lineage_root_id===sid||_sessionLineageContainsSession(row,sid)){
+    if(key===sid||(!_isResetSuccessor(row)&&row.parent_session_id===sid)||row._lineage_root_id===sid||row.lineage_root_id===sid||_sessionLineageContainsSession(row,sid)){
       candidates.push(row);
     }
   }
@@ -11395,8 +11446,11 @@ function renderSessionListFromCache(){
       wtInd.title=`${wtLabel}: ${s.worktree_branch||s.worktree_path}`;
       titleRow.appendChild(wtInd);
     }
-    // Parent session indicator for forked/branched sessions (#465)
-    if(s.parent_session_id){
+    // Reset successors retain parent_session_id as durable lineage but are
+    // independent top-level conversations. Suppress the historical parent-linked
+    // branch indicator only for a positively classified reset successor so legacy
+    // /branch rows without modern fork metadata keep their provenance (#7178).
+    if(_showsForkOrBranchIndicator(s)){
       const branchInd=document.createElement('span');
       branchInd.className='session-branch-indicator';
       branchInd.innerHTML=li('git-branch',12);
@@ -12522,6 +12576,8 @@ if(typeof window!=='undefined'){
       if(typeof showToast==='function') showToast('Finish the current turn before switching sessions.',3000);
       return;
     }
+    // An open app dialog belongs to this conversation: dismiss it first.
+    if(typeof _isAppDialogOpen==='function'&&_isAppDialogOpen()) _finishAppDialog(_appDialogDismissResult());
     void loadSession(sid);
   });
 }
@@ -14800,6 +14856,8 @@ function navigateSession(dir){
 document.addEventListener('keydown',(e)=>{
   if(e.key!=='j'&&e.key!=='k') return;
   if(e.ctrlKey||e.metaKey||e.altKey) return;
+  // A shared app dialog is modal: never switch the conversation underneath it.
+  if(typeof _isAppDialogOpen==='function'&&_isAppDialogOpen()) return;
   // Title buttons retain focus after opening; J/K must remain available there.
   const onSessionTitle=e.target instanceof Element&&e.target.matches('.session-open-control');
   if(!onSessionTitle&&typeof _isInteractiveSwipeTarget==='function'&&_isInteractiveSwipeTarget(e.target)) return;
