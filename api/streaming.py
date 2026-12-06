@@ -5805,7 +5805,12 @@ _TITLE_BLOCK_SEPARATOR_RE = re.compile(r'\n[ \t]*\n')
 _TITLE_NOTIFICATION_BLOCK_RE = re.compile(
     r'\[IMPORTANT: Background process [^\n]*?'
     r'(?: completed \(exit[_ ]code[^)\n]*\)| matched watch pattern ".*?")\.'
-    r'\nCommand:[^\n]*\n(?:Output|Matched output):\n.*?\]'
+    r'\nCommand:[^\n]*\n(?:Output|Matched output):\n'
+    # The output body is free text and may itself contain ``]``, so the block
+    # boundary is the LAST ``]`` before a blank line — never the first one
+    # inside the output (which would leave a tail like ``Build failed]``
+    # looking like a human request).
+    r'(?:(?!\n[ \t]*\n).)*\]'
     r'|\[IMPORTANT: A delegated subagent is reporting back\..*?\]'
     r'|\[IMPORTANT: \d+ background processes completed\..*?\]',
     re.S,

@@ -612,3 +612,46 @@ def test_a_stamped_notification_is_still_excluded_as_a_positive_control():
         msg = {'role': 'user', **row}
         assert streaming._title_row_is_internal_user(msg) is True, row
         assert streaming._title_user_request_text(msg) == '', row
+
+
+# --- notification output may itself contain brackets -------------------------
+# A completion's ``Output:`` body is free text, so it can carry ``]``. Matching
+# the block boundary at the first ``]`` inside that output left the tail
+# (``Build failed]``) looking like a human request, which then became a title
+# source or a context sample.
+
+def test_a_notification_whose_output_contains_brackets_is_still_a_notification():
+    row = (
+        '[IMPORTANT: Background process proc_1 completed (exit_code=1).\n'
+        'Command: make\n'
+        'Output:\nitems=[1, 2]\nBuild failed]'
+    )
+    assert streaming._title_is_internal_user_text(row) is True
+    assert streaming._title_strip_control_head(row) == ''
+    assert streaming._title_user_request_text({'role': 'user', 'content': row}) == ''
+    messages = [{'role': 'user', 'content': row}, {'role': 'assistant', 'content': 'ok'}]
+    assert streaming._title_exchange_for_unresolved_title(messages) == ('', '')
+
+
+def test_a_bracketed_output_notification_still_keeps_a_glued_request():
+    row = (
+        '[IMPORTANT: Background process proc_1 completed (exit_code=1).\n'
+        'Command: make\n'
+        'Output:\nitems=[1, 2]\nBuild failed]\n\n'
+        'Now fix the sidebar title controls'
+    )
+    messages = [{'role': 'user', 'content': row}, {'role': 'assistant', 'content': 'ok'}]
+    assert streaming._title_exchange_for_unresolved_title(messages) == (
+        'Now fix the sidebar title controls',
+        'ok',
+    )
+
+
+def test_a_bracketed_watch_match_output_is_still_a_notification():
+    row = (
+        '[IMPORTANT: Background process proc_1 matched watch pattern "boom".\n'
+        'Command: x\n'
+        'Matched output:\narr=[9]\nboom]'
+    )
+    assert streaming._title_strip_control_head(row) == ''
+    assert streaming._title_user_request_text({'role': 'user', 'content': row}) == ''
