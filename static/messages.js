@@ -7104,11 +7104,16 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           const _doneTailWindow=(typeof _boundedDoneTailWindow==='function')
             ? _boundedDoneTailWindow(_preSettleSession,_preSettleOldestIdx,_preSettleMessagesTruncated,_preSettle,d.session)
             : null;
-          const _doneSettledSession=_doneTailWindow?_doneTailWindow.session:d.session;
+          // #8994 — the settle window bounds MEMORY only. It publishes no
+          // paging coordinate (`authoritativeOffset:false`), because its own
+          // offset would be an index into this payload's raw array while
+          // `msg_before` indexes the server's display merge array. So the
+          // merge-options helper sees the untouched full payload and the
+          // paging cursor keeps the last server-issued display coordinate.
+          const _doneSettledSession=d.session;
           if(_doneTailWindow){
             // Re-run the #3018 carry-forward on the windowed slice.
             S.messages=_carryForwardEphemeralTurnFields(_preSettle,_doneTailWindow.messages);
-            if(typeof _messagesTruncated!=='undefined')_messagesTruncated=_doneTailWindow.truncated;
           }
           if(_pendingTitleUpdates.has(completedSid)){
             applySessionTitleUpdate(completedSid, _pendingTitleUpdates.get(completedSid), {expectedCurrent:_pendingTitleExpectedCurrent.get(completedSid)});
@@ -7124,9 +7129,21 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             ? _adoptDoneSnapshotMessages(_preSettle,S.messages,_doneFinalAnswer,_doneMergeOptions)
             : _adoptDoneSnapshotMessages(_preSettle,S.messages,_doneFinalAnswer);
           const _doneOffsetIsValid=!_doneMergeOptions||_doneMergeOptions.offsetIsValid;
-          const _doneOffset=_doneMergeOptions?_doneMergeOptions.offset:(_doneTailWindow?_doneTailWindow.offset:d.session._messages_offset);
+          const _doneOffset=_doneMergeOptions?_doneMergeOptions.offset:d.session._messages_offset;
           S.messages=_doneAdoption.messages;
-          if(_doneAdoption.mergedResidentPrefix){
+          // #8994 — when the settle window bounded the resident array, that
+          // window is NOT the authority for any coordinate: its slice came from
+          // this payload's raw array, while `msg_before` indexes the server's
+          // display merge array. The cursor therefore keeps the last
+          // server-issued display coordinate and the Load-earlier gate keeps
+          // its previous state. Adopting the payload's own offset here would
+          // either publish a raw-array coordinate as a display-array cursor
+          // (the 80-row gap) or collapse a live pager to origin 0.
+          const _doneWindowBounded=!!(_doneTailWindow&&_doneTailWindow.authoritativeOffset===false);
+          if(_doneWindowBounded){
+            if(typeof _oldestIdx!=='undefined')_oldestIdx=_preSettleOldestIdx==null?0:_preSettleOldestIdx;
+            if(typeof _messagesTruncated!=='undefined')_messagesTruncated=_preSettleOldestIdx>0;
+          }else if(_doneAdoption.mergedResidentPrefix){
             // #4720: the merged array still starts at the resident origin, not
             // the settled tail's offset. Preserve that coordinate before hydrate.
             if(typeof _oldestIdx!=='undefined')_oldestIdx=_preSettleOldestIdx==null?0:_preSettleOldestIdx;
@@ -8302,27 +8319,24 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     // already ran _filterRecoveryControlMessages() (the `done` listener's final
     // filter), so supported legacy recovery rows the reader never saw are
     // missing from `pre.length` while residentOrigin still points at the raw
-    // origin. A width measured from loadedMessageCount then starts the next
-    // window that many rows late and evicts ordinary rows that are still
-    // resident: on the maintainer's 200-row replay (recovery text at raw
-    // 180-182, two consecutive settlements, counts 204 then 208) the origin
-    // marched 146 -> 148 and ordinary rows 146/147 disappeared. When the
-    // coordinates are authoritative, the trusted raw span is
-    // previousMessageCount - residentOrigin — the same quantity #7925's
-    // widening re-fetch uses (`message_count - _oldestIdx`) — and the width
-    // keeps all of it. Authority means: an integer origin strictly inside
-    // (0, previousMessageCount), safe counts that did not shrink, and the same
-    // transcript_generation on both sides (rotation/compaction renumbers the
-    // raw space, so an old origin must not be carried across it).
-    // `_oldestIdx` is the coordinate authority. The session's
-    // `_messages_offset` snapshots the last SAVED page, not the live pager
-    // position: Load earlier lowers `_oldestIdx` without rewriting it, so
-    // requiring the two to agree rejected a legitimately widened window and
-    // shrank the width back to the resident cardinality — evicting ordinary
-    // rows that never left the array. A stale offset may only ever WIDEN the
-    // window, never veto it, so it is not consulted here at all. Anything
-    // less trustworthy keeps the resident cardinality, which is all an
-    // unverifiable coordinate may claim.
+    // origin.
+    //
+    // The window's WIDTH must never be narrower than what is already resident:
+    // evicting a row the reader can see is a visible regression regardless of
+    // which coordinate space the cursor lives in. `loadedMessageCount +
+    // appendedMessageCount` is that floor, and it holds in every case —
+    // including when the resident array is shorter than the raw span its
+    // origin points into.
+    //
+    // `trustedRawSpan` (previousMessageCount - residentOrigin) is kept as an
+    // additional WIDENING term only. It must not be the sole authority: the
+    // cursor is now the last server-issued display coordinate and is NOT
+    // advanced by a settle, so across consecutive settlements
+    // `previousMessageCount - residentOrigin` grows past the resident array
+    // while still being measured from an origin the window no longer starts
+    // at. Taken alone it can also be NARROWER than the resident array (filtered
+    // rows shrink `pre` while the origin stays), which is what evicted
+    // ordinary resident rows on the second settle.
     let trustedRawSpan=0;
     const preGeneration=preSettleSession?preSettleSession.transcript_generation:null;
     if(
@@ -8335,26 +8349,67 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     ){
       trustedRawSpan=previousMessageCount-preSettleOldestIdx;
     }
+    // #8994 — anchor the width on where the resident array ACTUALLY starts in
+    // the settled transcript, not on any coordinate. The resident rows are the
+    // payload's own row objects (the slice keeps them), so the first resident
+    // row can be located by identity; everything from it to the end of the
+    // settled array is exactly "what the reader already had, plus what this
+    // turn appended". This is coordinate-free, so it cannot drift when the
+    // cursor and the payload live in different arrays.
+    //
+    // Only a UNIQUE anchor is trusted. A resident row whose identity appears
+    // more than once in the settled array (repeated content) cannot prove where
+    // the resident window begins; guessing would risk evicting visible rows, so
+    // the width falls back to the resident cardinality floor, which can only
+    // ever be narrower by the rows a filter already removed — never by evicting
+    // a row that is still resident.
+    let residentAnchoredWidth=0;
+    if(pre.length){
+      const firstKey=(typeof _residentMergeIdentityKey==='function')
+        ? _residentMergeIdentityKey(pre[0])
+        : '';
+      if(firstKey){
+        let matches=0,anchorIdx=-1;
+        for(let i=0;i<settled.length;i++){
+          if((typeof _residentMergeIdentityKey==='function')&&_residentMergeIdentityKey(settled[i])===firstKey){
+            matches++;
+            if(anchorIdx<0) anchorIdx=i;
+          }
+        }
+        if(matches===1&&anchorIdx>=0){
+          residentAnchoredWidth=settled.length-anchorIdx;
+        }
+      }
+    }
     // Floor constant is owned by static/sessions.js and reached through the
     // shared classic-script scope; the static fallback mirrors _MSG_LIMIT_MAX's
     // documented convention for harnesses that load messages.js alone.
     const initialLimit=(typeof _INITIAL_MSG_LIMIT==='number'&&_INITIAL_MSG_LIMIT>0)?_INITIAL_MSG_LIMIT:30;
-    const width=Math.max(initialLimit,loadedRenderableCount,loadedMessageCount+appendedMessageCount,trustedRawSpan+appendedMessageCount);
+    const width=Math.max(initialLimit,loadedRenderableCount,loadedMessageCount+appendedMessageCount,trustedRawSpan+appendedMessageCount,residentAnchoredWidth);
     if(settled.length<=width) return null;
     const messages=settled.slice(settled.length-width);
-    const offset=settled.length-messages.length;
+    // #8994 — this slice is an IN-MEMORY bound only. It must NOT publish a
+    // paging coordinate: `offset` here is an index into the `done` payload's
+    // own array (the RAW persisted transcript), while `msg_before` /
+    // `_messages_offset` on GET /api/session index the DISPLAY merge array
+    // (`_all_msgs` — lineage parent rows, sidecar stitch rows and state.db
+    // rows included). The two arrays are not the same array and need not have
+    // the same length, so an offset derived from this payload's length is a
+    // coordinate in the wrong space: paging with it starts the server's page
+    // from a different origin than the resident window and the rows between
+    // the two are skipped outright (reproduced at 80 skipped rows).
+    //
+    // So the window reports `authoritativeOffset:false` and carries NO
+    // `_messages_offset` / `_messages_truncated` of its own. The caller keeps
+    // the last server-issued `_oldestIdx` — the display-array coordinate the
+    // server itself handed us — and leaves the Load-earlier gate as it was.
+    // `_doneResidentMergeOptions()` therefore sees the untouched full payload,
+    // whose offset is 0 by the same contract that made the payload's origin 0.
     return {
       messages:messages,
-      offset:offset,
-      truncated:offset>0,
-      // Paging view of the settled session: the true full message_count, the
-      // windowed array, and the slice's own origin. Handed to
-      // _doneResidentMergeOptions() so its offset/count/generation checks see
-      // exactly what the client is about to adopt.
+      authoritativeOffset:false,
       session:Object.assign({},dSession,{
         messages:messages,
-        _messages_offset:offset,
-        _messages_truncated:offset>0,
       }),
     };
   }

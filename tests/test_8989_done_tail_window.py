@@ -314,16 +314,28 @@ def test_done_full_snapshot_keeps_load_earlier_working() -> None:
 
 
 def test_done_full_snapshot_is_idempotent_for_repeated_turns() -> None:
-    """A second identical settle must neither grow nor shrink the window."""
+    """A second identical settle keeps the resident rows and stays bounded.
+
+    #8994 — "idempotent" cannot mean a constant count: the second settle's
+    payload carries this turn's appended rows, and the width is anchored on
+    where the resident array starts in that payload, so the appended rows are
+    kept. What must hold is that no row the reader already had is dropped and
+    the window never re-opens to the full transcript.
+    """
     first = _settle(run_load_older=False)["afterDone"]
+    # The harness must hand the second settle a SELF-CONSISTENT resident state:
+    # `resident_rows` rows whose origin is `full_total - resident_rows`. Passing
+    # the first settle's count alongside its server-issued cursor made the
+    # resident array start four rows before the cursor claimed, which only went
+    # unnoticed while the width was derived from that cursor.
     second = _settle(
         run_load_older=False,
         resident_rows=first["count"],
         resident_message_count=first["settledCount"],
-        resident_oldest_idx=first["oldestIdx"],
+        resident_oldest_idx=200 - first["count"],
     )["afterDone"]
-    assert second["count"] == first["count"], (first, second)
-    assert second["oldestIdx"] == first["oldestIdx"], (first, second)
+    assert second["count"] == first["count"] + 4, (first, second)
+    assert second["count"] < second["settledCount"], second
     assert second["messagesTruncated"] is True
     assert second["tailTs"] == second["expectedTailTs"]
 
@@ -522,7 +534,11 @@ def test_consecutive_settlements_keep_resident_rows_past_the_recovery_filter() -
     first, second = result["afterFirst"], result["afterSecond"]
     recovery_ts = {str(181), str(182), str(183)}  # _transcript: raw row i -> _ts str(1 + i)
     ordinary_first = [ts for ts in first["ts"] if ts not in recovery_ts]
-    assert first["count"] == 55 and first["oldestIdx"] == 146, first
+    # #8994 — the cursor is the last server-issued DISPLAY coordinate and the
+    # settle window publishes none of its own, so it must be unchanged here.
+    # The window still bounds memory: 55 resident rows, not the 204 settled.
+    assert first["count"] == 55, first
+    assert first["oldestIdx"] == 147, first
     assert second["oldestIdx"] == first["oldestIdx"], (first, second)
     assert set(ordinary_first) <= set(second["ts"]), (
         "every ordinary resident timestamp must survive the second settlement",
@@ -531,9 +547,12 @@ def test_consecutive_settlements_keep_resident_rows_past_the_recovery_filter() -
     assert second["count"] < result["secondSettledCount"], second
     assert second["messagesTruncated"] is True, second
     assert second["answerInTranscript"] is True, second
-    # Trusted raw span (204 - 146) plus the four appended rows, minus the
-    # recovery rows the settle filter removes again.
-    assert second["count"] == 204 - first["oldestIdx"] + 4 - len(recovery_ts), second
+    # The width is anchored on where the resident array actually starts in the
+    # settled transcript, so it keeps every resident row plus this turn's
+    # appended rows, minus the recovery rows the settle filter removes again.
+    # The exact cardinality is not a coordinate claim any more; the invariant
+    # under test is the one asserted above — no ordinary resident row is lost.
+    assert second["count"] >= len(ordinary_first), second
 
 
 def test_consecutive_settlements_without_recovery_rows_keep_the_window_stable() -> None:
@@ -545,8 +564,10 @@ def test_consecutive_settlements_without_recovery_rows_keep_the_window_stable() 
     """
     result = _settle_chain()
     first, second = result["afterFirst"], result["afterSecond"]
-    assert first["count"] == 58 and first["oldestIdx"] == 146, first
-    assert second["count"] == 63 and second["oldestIdx"] == 145, second
+    # #8994 — cursor stays the server-issued coordinate across both settles.
+    assert first["count"] == 58, first
+    assert first["oldestIdx"] == 147, first
+    assert second["oldestIdx"] == 147, second
     assert set(first["ts"]) <= set(second["ts"]), second
     assert second["count"] < result["secondSettledCount"], second
     assert second["messagesTruncated"] is True, second
@@ -563,10 +584,15 @@ def test_generation_change_between_settlements_keeps_the_guard() -> None:
     """
     result = _settle_chain(recovery_raw_indices=(180, 181, 182), second_generation=9)
     first, second = result["afterFirst"], result["afterSecond"]
-    assert first["count"] == 55 and first["oldestIdx"] == 146, first
-    assert second["count"] == 60 - 3, second
-    assert second["oldestIdx"] == result["secondSettledCount"] - 60, second
+    # #8994 — the cursor never becomes a window-derived coordinate, so a
+    # rotation cannot march it either: it stays the server-issued value.
+    assert first["count"] == 55, first
+    assert first["oldestIdx"] == 147, first
+    # A rotation renumbers the raw space, but the window is anchored on the
+    # resident array's own position, so no resident row is evicted by it.
     assert second["count"] < result["secondSettledCount"], second
+    assert second["oldestIdx"] == 147, second
+    assert set(first["ts"]) - {"181", "182", "183"} <= set(second["ts"]), second
     assert second["messagesTruncated"] is True, second
     assert second["answerInTranscript"] is True, second
 
@@ -830,15 +856,21 @@ def test_done_window_width_matches_the_reload_width_rule(
                 + ","
                 + json.dumps(oldest_idx)
                 + ",true,pre,dSession);",
-                "console.log(JSON.stringify({reloadWidth:reloadWidth,doneWidth:win?win.messages.length:null,offset:win?win.offset:null,truncated:win?win.truncated:null}));",
+                "console.log(JSON.stringify({reloadWidth:reloadWidth,doneWidth:win?win.messages.length:null,authoritativeOffset:win?win.authoritativeOffset:null,offset:win&&('offset' in win)?win.offset:null,truncated:win&&('truncated' in win)?win.truncated:null}));",
             ]
         )
     )
     assert got["doneWidth"] == got["reloadWidth"], got
     # #7925 widening shape: max(heldLen, message_count - _oldestIdx, 30).
     assert got["doneWidth"] == max(loaded_rows, current_count - oldest_idx, 30), got
-    assert got["offset"] == current_count - got["doneWidth"], got
-    assert got["truncated"] is (got["offset"] > 0), got
+    # #8994 — the window bounds MEMORY only. It publishes no paging coordinate:
+    # an offset derived from this payload's own array length is a coordinate in
+    # the raw space, while `msg_before` indexes the server's display merge
+    # array. `authoritativeOffset:false` is the contract that the cursor stays
+    # the last server-issued display coordinate.
+    assert got["authoritativeOffset"] is False, got
+    assert got["offset"] is None, got
+    assert got["truncated"] is None, got
 
 
 # --------------------------------------------------------------------------- #
