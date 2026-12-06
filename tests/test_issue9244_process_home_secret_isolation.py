@@ -90,6 +90,10 @@ def isolated_process_state(monkeypatch):
         profiles._ENV_MIRROR_CLAIMS.clear()
     monkeypatch.setattr(profiles, "_PROCESS_PROFILE_HOME", None)
     monkeypatch.setattr(hermes_constants, "_PINNED_PROCESS_HERMES_HOME", None)
+    monkeypatch.setattr(profiles, "_AGENT_LAUNCH_ENV_INSTALLED", False, raising=False)
+    from tui_gateway import launch_profile_policy as _lpp
+
+    monkeypatch.setattr(_lpp, "_launch_env", _lpp._launch_env)
     try:
         yield
     finally:
@@ -129,6 +133,7 @@ def test_process_home_worker_cannot_read_a_live_foreign_mirror(
         monkeypatch.setenv("OPENAI_API_KEY", operator_standard)
     homes = {ALPHA: alpha_home, BETA: beta_home}
     profiles._pin_process_profile_home(homes[process_home])
+    profiles._install_operator_env_as_agent_launch_env()
 
     baseline_env = dict(os.environ)
     baseline_registry = (
@@ -259,6 +264,7 @@ def test_process_home_worker_does_not_adopt_untracked_chat_values(
 
     base, _alpha_home, beta_home = _setup_server(monkeypatch, tmp_path)
     profiles._pin_process_profile_home(beta_home)
+    profiles._install_operator_env_as_agent_launch_env()
     # Simulate a streaming chat for alpha writing directly to os.environ before
     # any mirror claim exists. The process-home beta worker must not copy these
     # untracked values into its own installed secret scope.
@@ -282,6 +288,49 @@ def test_process_home_worker_does_not_adopt_untracked_chat_values(
     streaming._save_streaming_checkpoint(BetaSession())
     assert observed["alpha_custom"] is None
     assert observed["alpha_standard"] is None
+    assert observed["beta_own"] == SECRET_B
+    assert not profiles._ENV_MIRROR_OWNERS
+    assert not profiles._ENV_MIRROR_BASELINE
+    assert not profiles._ENV_MIRROR_CLAIMS
+    assert dict(os.environ) == baseline_env
+    assert os.environ.get("HERMES_HOME") == str(base)
+
+
+def test_process_home_worker_does_not_resurrect_a_deleted_root_launch_key(
+    monkeypatch,
+    tmp_path,
+    isolated_process_state,
+):
+    """The launch policy follows root .env deletions made by Settings."""
+    from api import paths
+    from api import streaming
+
+    base, _alpha_home, beta_home = _setup_server(monkeypatch, tmp_path)
+    _write(base / ".env", "OPENAI_API_KEY=root-old\n")
+    monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME", str(base))
+    monkeypatch.setattr(paths, "STARTUP_ENV", {"OPENAI_API_KEY": "root-old"})
+    monkeypatch.setenv("OPENAI_API_KEY", "root-old")
+    profiles._pin_process_profile_home(beta_home)
+    profiles._install_operator_env_as_agent_launch_env()
+
+    # Settings removes the key from the root file and the live process env.
+    _write(base / ".env", "")
+    monkeypatch.delenv("OPENAI_API_KEY")
+    baseline_env = dict(os.environ)
+    observed: dict[str, object] = {}
+
+    class BetaSession:
+        profile = BETA
+
+        def save(self, skip_index: bool = False) -> None:
+            assert skip_index is True
+            scope = secret_scope.current_secret_scope() or {}
+            assert "OPENAI_API_KEY" not in scope
+            observed["deleted_root_key"] = secret_scope.get_secret("OPENAI_API_KEY")
+            observed["beta_own"] = secret_scope.get_secret("BETA_CUSTOM_KEY")
+
+    streaming._save_streaming_checkpoint(BetaSession())
+    assert observed["deleted_root_key"] is None
     assert observed["beta_own"] == SECRET_B
     assert not profiles._ENV_MIRROR_OWNERS
     assert not profiles._ENV_MIRROR_BASELINE

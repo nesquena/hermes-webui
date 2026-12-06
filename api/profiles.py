@@ -1728,12 +1728,21 @@ def _process_home_secret_env_overlay(
 
     Neither the live ``os.environ`` nor the mirror registry's baseline is an
     ownership proof: a streaming chat can write another profile's credentials
-    directly to the process environment outside the claim registry. The Agent's
-    unrouted fallback exists for launch/operator credentials, so only the
-    import-time ``operator_env`` snapshot may fill names missing from the
-    profile's own mapping.
+    directly to the process environment outside the claim registry. WebUI's
+    installed Agent launch policy is the ownership authority: it separates
+    operator exports from root-file values and re-reads the latter so Settings
+    deletions and updates apply without a restart. Fail closed when that policy
+    is unavailable.
     """
-    trusted = operator_env()
+    if not _AGENT_LAUNCH_ENV_INSTALLED:
+        return {}
+    try:
+        from tui_gateway import launch_profile_policy as _lpp
+
+        trusted = _lpp._launch_env()
+    except Exception:
+        logger.debug("Agent launch env unavailable for process-home worker", exc_info=True)
+        return {}
     return {
         name: trusted[name]
         for name in secret_env_names
@@ -2416,6 +2425,9 @@ def init_profile_state() -> None:
     _install_operator_env_as_agent_launch_env()
 
 
+_AGENT_LAUNCH_ENV_INSTALLED = False
+
+
 def _install_operator_env_as_agent_launch_env() -> None:
     """Build the Agent's launch-profile secret scopes from ``operator_env()`` (frozen here), not
     from the live ``os.environ``, which holds another profile's values while that profile's
@@ -2429,6 +2441,8 @@ def _install_operator_env_as_agent_launch_env() -> None:
     scope reads the file itself; a named launch profile (a saved active profile) gets exactly
     those keys from the current file each time its launch env is built, under its own ``.env``.
     Either way a key changed or removed in Settings applies without a restart."""
+    global _AGENT_LAUNCH_ENV_INSTALLED
+    _AGENT_LAUNCH_ENV_INSTALLED = False
     try:
         from tui_gateway import launch_profile_policy as _lpp
     except Exception:
@@ -2456,6 +2470,7 @@ def _install_operator_env_as_agent_launch_env() -> None:
     frozen = {k: v for k, v in launch_env.items() if k not in root_keys}
     if not root_keys or _is_root_profile_home(get_process_profile_home()):
         _lpp._launch_env = lambda: dict(frozen)
+        _AGENT_LAUNCH_ENV_INSTALLED = True
         return
 
     def _launch_env_with_current_root_values() -> dict[str, str]:
@@ -2465,6 +2480,7 @@ def _install_operator_env_as_agent_launch_env() -> None:
                 **{k: decoded[k] for k in launcher_keys if k in decoded}}
 
     _lpp._launch_env = _launch_env_with_current_root_values
+    _AGENT_LAUNCH_ENV_INSTALLED = True
 
 
 def _pin_process_profile_home(home: Path) -> None:
