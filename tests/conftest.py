@@ -13,13 +13,13 @@ PATH DISCOVERY:
     3. Common install paths (~/.hermes/hermes-agent)
     4. System python3 as a last resort
 """
+import copy
 import json
 import inspect
 import multiprocessing
 import os
 import pathlib
 import shutil
-import stat
 import subprocess
 import sys
 import time
@@ -50,7 +50,14 @@ requires_fork = pytest.mark.skipif(
 TESTS_DIR  = pathlib.Path(__file__).parent.resolve()
 REPO_ROOT  = TESTS_DIR.parent.resolve()
 HOME       = pathlib.Path.home()
-HERMES_HOME = pathlib.Path(os.getenv('HERMES_HOME', str(HOME / '.hermes')))
+HERMES_HOME = pathlib.Path(os.getenv('HERMES_HOME', str(HOME / '.hermes'))).expanduser()
+
+# Record the REAL Hermes roots (OS account home, starting HOME, starting HERMES_HOME) now,
+# before anything below repoints the environment. A best-effort guard installed further down
+# refuses and reports test writes into them; the HOME sandbox below is the actual prevention.
+# See tests/_real_hermes_root_guard.py.
+from tests import _real_hermes_root_guard as _hermes_root_guard  # noqa: E402
+_hermes_root_guard.real_roots()
 
 # ── Test server config ────────────────────────────────────────────────────
 # Port and state dir auto-derive from the repo path when no env var is set,
@@ -185,6 +192,44 @@ if _under_prod and not _under_temp:
 
 TEST_WORKSPACE = TEST_STATE_DIR / 'test-workspace'
 
+# ── Sandboxed platform-default home ────────────────────────────────────────
+# The Agent's root resolver (hermes_constants.get_default_hermes_root) treats any HERMES_HOME
+# inside the platform default ``Path.home()/.hermes`` as a profile of that home. Hermes agent
+# sessions export TMPDIR to a scratch dir under ~/.hermes, so a test's "temp" HERMES_HOME
+# resolved the REAL root and hermes_cli.profiles.create_profile wrote a real
+# ~/.hermes/profiles/<name>. Point HOME (and the Agent's HERMES_REAL_HOME) at a per-session
+# directory beside the state dir for the whole session, server children included, so no test
+# HERMES_HOME can resolve the real root wherever its temp dir lives. Windows' native root is
+# %LOCALAPPDATA%\hermes, so LOCALAPPDATA moves into the sandbox too (on every platform, so
+# children see one shape). Agent checkouts under the real homes are linked in so Agent discovery
+# is unchanged; Playwright keeps its browser cache.
+SANDBOX_HOME = TEST_STATE_DIR.with_name(TEST_STATE_DIR.name + '-home')
+_SANDBOX_HOME_CREATED = not SANDBOX_HOME.exists()
+_LOCALAPPDATA = pathlib.Path(os.environ.get('LOCALAPPDATA', '').strip() or HOME / 'AppData' / 'Local')
+(SANDBOX_HOME / '.hermes').mkdir(parents=True, exist_ok=True)
+(SANDBOX_HOME / 'AppData' / 'Local' / 'hermes').mkdir(parents=True, exist_ok=True)
+# Playwright's default browser cache follows HOME (LOCALAPPDATA on Windows), which moves here: link the real caches
+# in, so Playwright's own lookup (PLAYWRIGHT_BROWSERS_PATH, npm config, XDG_CACHE_HOME) is unchanged.
+_PLAYWRIGHT_CACHES = (
+    (HOME / '.cache' / 'ms-playwright', '.cache/ms-playwright'),
+    (HOME / 'Library' / 'Caches' / 'ms-playwright', 'Library/Caches/ms-playwright'),
+    (pathlib.Path(os.environ.get('LOCALAPPDATA') or HOME / 'AppData' / 'Local') / 'ms-playwright',
+     'AppData/Local/ms-playwright'),
+)
+_LINK_FAILED = _hermes_root_guard.link_real_dirs(SANDBOX_HOME, (
+    (HOME / '.hermes/hermes-agent', '.hermes/hermes-agent'), (HOME / 'hermes-agent', 'hermes-agent'),
+    (_LOCALAPPDATA / 'hermes/hermes-agent', 'AppData/Local/hermes/hermes-agent')) + _PLAYWRIGHT_CACHES)
+_PLAYWRIGHT_FALLBACK = (WINDOWS and 'AppData/Local/ms-playwright' in _LINK_FAILED
+                        and _hermes_root_guard.playwright_uses_default_cache(os.environ))
+if _PLAYWRIGHT_FALLBACK:  # no symlink privilege: point Playwright at the original cache directly
+    os.environ['PLAYWRIGHT_BROWSERS_PATH'] = str(_PLAYWRIGHT_CACHES[2][0])
+for _path_var in ('HERMES_WEBUI_AGENT_DIR', 'HERMES_WEBUI_PYTHON'):  # '~' must keep meaning the real home
+    if os.environ.get(_path_var, '').startswith('~'):
+        os.environ[_path_var] = os.path.expanduser(os.environ[_path_var])
+for _home_var in ('HOME', 'HERMES_REAL_HOME') + (('USERPROFILE',) if WINDOWS else ()):
+    os.environ[_home_var] = str(SANDBOX_HOME)
+os.environ['LOCALAPPDATA'] = str(SANDBOX_HOME / 'AppData' / 'Local')
+
 # Publish at module level so api.config, _pytest_port.py, and any test module
 # importing stateful API code during collection see the isolated test paths.
 #
@@ -218,6 +263,37 @@ os.environ['HERMES_CONFIG_PATH'] = str(TEST_STATE_DIR / 'config.yaml')
 # test server env is scrubbed identically in the test_server fixture below.
 for _model_env in ('HERMES_MODEL', 'OPENAI_MODEL', 'LLM_MODEL'):
     os.environ.pop(_model_env, None)
+
+# From here on, a write-mode open/mkdir/rename/remove/rmtree/symlink/sqlite connect from this
+# process that targets a real Hermes root raises, fails the test that did it, and fails the
+# session. Best-effort: see the module docstring for what it does not see.
+_hermes_root_guard.install([REPO_ROOT, TEST_STATE_DIR, SANDBOX_HOME, _tempfile.gettempdir()])
+
+
+@pytest.fixture(autouse=True)
+def _no_real_hermes_root_writes():
+    """Fail the test that wrote (or tried to write) into the real Hermes root."""
+    seen = len(_hermes_root_guard.VIOLATIONS)
+    yield
+    if len(_hermes_root_guard.VIOLATIONS) > seen:
+        pytest.fail("test wrote into the real Hermes root: "
+                    + "; ".join(_hermes_root_guard.VIOLATIONS[seen:]), pytrace=False)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_sessionfinish(session, exitstatus):
+    problems = _hermes_root_guard.finish()
+    if problems:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+        message = "REAL HERMES ROOT CHANGED DURING THIS TEST RUN:\n  " + "\n  ".join(problems)
+        reporter = session.config.pluginmanager.get_plugin('terminalreporter')
+        if reporter is not None:
+            reporter.write_sep('!', 'real Hermes root guard', red=True, bold=True)
+            reporter.write_line(message, red=True)
+        else:
+            sys.stderr.write(message + "\n")
+    if _SANDBOX_HOME_CREATED:
+        shutil.rmtree(SANDBOX_HOME, ignore_errors=True)  # links are removed, never followed
 
 
 @pytest.fixture(autouse=True)
@@ -549,6 +625,8 @@ def _discover_python(agent_dir) -> str:
     return shutil.which('python3') or shutil.which('python') or 'python3'
 
 HERMES_AGENT = _discover_agent_dir()
+if HERMES_AGENT:  # before anything imports from it: its imports write bytecode beside the code
+    _hermes_root_guard.register_agent_checkout(HERMES_AGENT)
 VENV_PYTHON  = _discover_python(HERMES_AGENT)
 
 # Work dir: agent dir if found, else repo root
@@ -563,6 +641,16 @@ def _check_agent_modules():
     """Verify hermes-agent Python modules are actually importable."""
     if not HERMES_AGENT:
         return False
+    # Check with the checkout on sys.path, the way the code under test sees it:
+    # api.config appends the discovered Agent dir at import (later in this file),
+    # and the server runs with the checkout as its working directory. Without it,
+    # imports fall back to the venv's editable-install finder, which maps only the
+    # top-level modules that existed at install time, so a module the Agent added
+    # later (hermes_yaml, imported by cron.jobs) failed here and every
+    # requires_agent_modules test skipped. Appended, never prepended, so WebUI's
+    # own modules keep precedence; api.config's append is then a no-op.
+    if str(HERMES_AGENT) not in sys.path:
+        sys.path.append(str(HERMES_AGENT))
     try:
         import importlib
         # These are the modules that cause 500 errors when missing
@@ -585,6 +673,9 @@ requires_agent_modules = pytest.mark.skipif(
 )
 
 def pytest_configure(config):
+    _repo_git_guard.pytest_configure(config)  # records --basetemp for the guard (see tests/_real_repo_git_guard.py)
+    if config.getoption('basetemp', default=None):  # pytest's temp tree may sit in a scratch dir under ~/.hermes
+        _hermes_root_guard.allow(pathlib.Path(config.getoption('basetemp')).expanduser())
     config.addinivalue_line("markers", "requires_agent: skip when hermes-agent dir is not found")
     config.addinivalue_line("markers", "requires_agent_modules: skip when hermes-agent Python modules are not importable")
     config.addinivalue_line("markers", "requires_fcntl: skip when fcntl-backed file-descriptor operations are unavailable")
@@ -833,6 +924,66 @@ def allow_outbound_network(monkeypatch):
     yield
 
 
+# ── Real-checkout git guard ─────────────────────────────────────────────────
+# Installed once here, like the network guard above: see tests/_real_repo_git_guard.py.
+from tests import _real_repo_git_guard as _repo_git_guard  # noqa: E402
+
+from api.config import _AGENT_DIR as _PRODUCTION_AGENT_DIR  # noqa: E402  (the runtime's own discovery)
+
+_repo_git_guard.install(REPO_ROOT, HERMES_AGENT, _PRODUCTION_AGENT_DIR)
+pytest_runtest_logstart = _repo_git_guard.pytest_runtest_logstart
+pytest_runtest_makereport = _repo_git_guard.pytest_runtest_makereport
+
+
+@pytest.fixture
+def allow_real_repo_git(monkeypatch):
+    """Opt in to real mutating git against the checkout for one test."""
+    monkeypatch.setattr(subprocess, 'Popen', _repo_git_guard.REAL_POPEN)
+    yield
+
+
+# ── Host git config isolation for the git-credential tests (#8931) ───────────
+# Opt-in through ``pytestmark = pytest.mark.usefixtures("isolated_host_git_config")``
+# (tests/test_update_git_security.py, tests/test_workspace_git.py). Why and how:
+# tests/_git_host_config_isolation.py.
+from tests import _git_host_config_isolation as _host_git_isolation  # noqa: E402
+
+
+@pytest.fixture
+def host_git(request, monkeypatch, tmp_path_factory):
+    """The git a test's children would run without the isolation shim.
+
+    Parametrize indirectly with ``EMULATED_HOST_WITH_SENTINEL_HELPERS`` to run
+    the test on an emulated developer machine whose system and global git config
+    name a sentinel credential helper.
+    """
+    if os.name == "nt":
+        return None
+    if getattr(request, "param", None) == _host_git_isolation.EMULATED_HOST_WITH_SENTINEL_HELPERS:
+        real = _host_git_isolation.resolve_host_git()
+        if real is None or not _host_git_isolation.git_supports_config_redirects(real.executable):
+            pytest.skip("emulating host git config needs Git 2.32+ (GIT_CONFIG_SYSTEM)")
+        return _host_git_isolation.emulate_host_with_sentinel_helpers(
+            monkeypatch, tmp_path_factory.mktemp("emulated-host"),
+        )
+    return _host_git_isolation.resolve_host_git()
+
+
+@pytest.fixture
+def isolated_host_git_config(host_git, monkeypatch, tmp_path_factory):
+    """Run this test's git children without the host's system/global git config.
+
+    POSIX only: the shim is a shell script, which Windows' CreateProcess would not
+    find as ``git``.
+    """
+    if host_git is None:
+        return None
+    # Real host git, even when host_git is the emulated one: its wrapper execs it.
+    real = _host_git_isolation.resolve_host_git()
+    _host_git_isolation.require_config_redirects((real or host_git).executable)
+    return _host_git_isolation.isolate_git_from_host_config(
+        monkeypatch, tmp_path_factory.mktemp("host-git-isolation"), host_git,
+    )
 
 
 # ── Environment isolation for tests ────────────────────────────────────────
@@ -1131,24 +1282,6 @@ def _rmtree_retry(path):
     )
 
 
-def _seed_test_skills(real_skills: pathlib.Path, test_skills: pathlib.Path) -> None:
-    if not real_skills.exists() or test_skills.exists():
-        return
-    try:
-        test_skills.symlink_to(real_skills)
-    except OSError as exc:
-        if not WINDOWS or getattr(exc, "winerror", None) != 1314:
-            raise
-        shutil.copytree(real_skills, test_skills, copy_function=_copy2_readonly)
-
-
-def _copy2_readonly(source: str, destination: str) -> str:
-    copied = shutil.copy2(source, destination)
-    path = pathlib.Path(copied)
-    path.chmod(path.stat().st_mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
-    return copied
-
-
 # ── Session-scoped test server ────────────────────────────────────────────────
 
 @pytest.fixture(scope="session", autouse=True)
@@ -1175,11 +1308,8 @@ def test_server():
     TEST_STATE_DIR.mkdir(parents=True)
     TEST_WORKSPACE.mkdir(parents=True)
 
-    # Symlink real skills into test home so skill-related tests work,
-    # but all write-heavy state stays isolated.
-    real_skills  = HERMES_HOME / 'skills'
-    test_skills  = TEST_STATE_DIR / 'skills'
-    _seed_test_skills(real_skills, test_skills)
+    # The test home starts with no skills: nothing from the real Hermes home is
+    # linked or copied in, so the test server's skill writes stay in test state.
 
     # Isolated cron state
     (TEST_STATE_DIR / 'cron').mkdir(parents=True, exist_ok=True)
@@ -1377,6 +1507,40 @@ def _invalidate_models_cache_after_test():
         pass
 
 
+# ── Per-test config disk-load state restore ──────────────────────────────────
+# About a hundred tests point config._get_config_path at a temp file and call
+# get_config(). The path-change branch then reloads _cfg_cache from that file
+# and records it in _cfg_path. monkeypatch puts _get_config_path back, but
+# _cfg_path, _cfg_mtime, _cfg_fingerprint and the cache contents are the
+# reload's, so the NEXT test's get_config() sees another path change and
+# reloads from disk over that test's in-memory cfg override (the path-change
+# branch skips the override guard). test_issue1807_codex_provider_card_live_models
+# -> test_issue2513_custom_provider_remote_models fails that way as a pair
+# (`assert 'custom:alpha-proxy' in {}`) and passes in the full run only because
+# the tests between them happen to reset the state.
+
+def _config_load_state_guard():
+    """Snapshot config's disk-load state; when resumed, put it back."""
+    from api import config
+    with config._cfg_lock:
+        saved = (
+            config._cfg_path,
+            config._cfg_mtime,
+            config._cfg_fingerprint,
+            copy.deepcopy(config._cfg_cache),
+        )
+    yield
+    with config._cfg_lock:
+        config._cfg_path, config._cfg_mtime, config._cfg_fingerprint, cache = saved
+        config._cfg_cache.clear()
+        config._cfg_cache.update(cache)
+
+
+@pytest.fixture(autouse=True)
+def _restore_config_load_state():
+    yield from _config_load_state_guard()
+
+
 # ── Per-test hermes_cli module integrity guard ───────────────────────────────
 # Several tests simulate "hermes_cli unavailable / CI without the package" by
 # swapping sys.modules['hermes_cli'] for a stub whose __path__ is [] (e.g.
@@ -1456,6 +1620,58 @@ def _hermes_cli_is_healthy() -> bool:
     return bool(isinstance(path, list) and len(path) > 0)
 
 
+def _hermes_cli_submodules_snapshot() -> dict:
+    """The on-disk hermes_cli.* submodules currently in sys.modules, by name."""
+    return {
+        name: mod
+        for name, mod in list(sys.modules.items())
+        if name.startswith("hermes_cli.")
+        and "hermes_cli" in str(getattr(mod, "__file__", None) or "")
+    }
+
+
+def _restore_hermes_cli_submodules(snapshot: dict) -> None:
+    """Put back every snapshotted hermes_cli submodule a test deleted or replaced.
+
+    A test that deletes hermes_cli.* entries from sys.modules and restores only the
+    package makes the next ``import hermes_cli.auth`` build a SECOND module object.
+    Agent modules that bound the first copy at import time keep using it
+    (agent/credential_pool.py does ``import hermes_cli.auth as auth_mod`` and imports
+    write_credential_pool from it), while lazy importers get the new copy. The Agent's
+    auth-store lock tracks re-entrancy per module object, and flock conflicts across
+    file descriptors even in one process, so one thread then holds the lock through
+    one copy and waits for it through the other until the 15 s lock timeout. In the
+    full suite that surfaced as provider-test "Timed out waiting for auth store lock"
+    failures and a catalog-rebuild thread holding the shared test state's auth.lock
+    long enough to time out the test server's /api/onboarding/status. Restoring the
+    original objects, and the parent-package attributes that point at them, keeps one
+    copy per module for the rest of the run.
+
+    Only modules present before the test are restored. Two cases that are therefore not
+    covered:
+    - a submodule first imported while a test has the originals removed is not in the
+      snapshot and keeps the copies it bound, so such a test has to block the import
+      (a meta-path finder with find_spec) or remove what it imported;
+    - a submodule first imported inside a ``patch.dict(sys.modules, ...)`` block leaves
+      sys.modules when the block exits but stays bound as an attribute on the real
+      hermes_cli package.
+    """
+    for name, mod in snapshot.items():
+        if sys.modules.get(name) is not mod:
+            sys.modules[name] = mod
+    # Parent attributes only once every entry is back: a child can be listed before its
+    # package (the Agent's hermes_cli.left_core_migration.* are), and must be bound on the
+    # restored package, not on whatever held the package's name at that point.
+    for name, mod in snapshot.items():
+        parent_name, _, attr = name.rpartition(".")
+        parent = sys.modules.get(parent_name)
+        if parent is not None and getattr(parent, attr, None) is not mod:
+            try:
+                setattr(parent, attr, mod)
+            except Exception:
+                pass
+
+
 @pytest.fixture(autouse=True)
 def _restore_hermes_cli_module():
     """Restore the real hermes_cli / hermes_state packages + agent-path env after
@@ -1469,6 +1685,7 @@ def _restore_hermes_cli_module():
     hermes_cli.profiles`, `import hermes_state`, or spawn a server subprocess
     that can't import the agent at all.
     """
+    submodules = _hermes_cli_submodules_snapshot()
     yield
     if _REAL_HERMES_CLI is not None and not _hermes_cli_is_healthy():
         # Restore the genuine package object + its real __path__.
@@ -1484,6 +1701,8 @@ def _restore_hermes_cli_module():
             _subfile = getattr(_sub, "__file__", None)
             if not _subfile or "hermes_cli" not in str(_subfile):
                 sys.modules.pop(_name, None)
+    # Keep one object per hermes_cli submodule (see _restore_hermes_cli_submodules).
+    _restore_hermes_cli_submodules(submodules)
     # Restore hermes_state if a test swapped/removed it for a stub.
     if _REAL_HERMES_STATE is not None:
         if sys.modules.get("hermes_state") is not _REAL_HERMES_STATE:
@@ -1507,7 +1726,9 @@ def _restore_hermes_cli_module():
 # re-exports — including the module-level ``tools.approval._ApprovalEntry`` alias.
 # The class itself still exists, unchanged, at ``tools.approval_gateway_wait._ApprovalEntry``
 # (identical ``__init__(self, data)`` contract: threading.Event + data dict + an
-# auto-stamped request_id). Several webui gateway-approval tests reference
+# auto-stamped request_id); Agent v0.23.6 moved that module to
+# ``approval.gateway_wait`` with no compat name for the old path, so both are tried.
+# Several webui gateway-approval tests reference
 # ``_ApprovalEntry`` through ``tools.approval`` (its pre-split public location):
 # on a box with the NEW agent installed the attribute is gone (AttributeError via
 # the module's PEP-562 ``__getattr__``); on an OLD agent it is still present. No
@@ -1530,7 +1751,11 @@ def _backfill_approval_entry_facade():
         return  # agent not importable here → agent-dependent tests skip anyway
     if getattr(_approval_mod, "_ApprovalEntry", None) is None:
         try:
-            from tools.approval_gateway_wait import _ApprovalEntry as _entry_cls
+            from api.agent_compat import agent_attr
+
+            _entry_cls = agent_attr(
+                "tools.approval_gateway_wait", "_ApprovalEntry", "approval.gateway_wait"
+            )
         except Exception:
             return  # unexpected layout → let tests skip/fail loudly, don't fake it
         _approval_mod._ApprovalEntry = _entry_cls

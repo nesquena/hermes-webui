@@ -84,7 +84,7 @@ use `docker-compose.two-container.yml`,
 `docker-compose.three-container.yml`, or run `hermes gateway` separately before
 relying on offline scheduled runs. See [Scheduled jobs and the gateway daemon](#scheduled-jobs-and-the-gateway-daemon) below for the full background and verification steps.
 
-If your mounted `~/.hermes/hermes-agent` is a Hermes-managed git checkout (Agent v0.21.6 or newer, installed by the official installer or `hermes update`), the WebUI runs the container's staged copy of that Agent instead, so the Agent never re-launches the WebUI into your host's Python. As a result, Settings' Agent update reports that the Agent is not a git repository: update the Agent on the host with `hermes update`, then recreate the container (`docker compose up -d --force-recreate`) so it stages the updated Agent. The mounted checkout still runs directly, `.git` and in-app update included, whenever that Agent would not re-launch anyway: with `HERMES_DISABLE_LAZY_INSTALLS=1` (or `true`/`yes`), or when its `install-stamp.json` names an update mechanism other than `self` (#8581).
+If your mounted `~/.hermes/hermes-agent` is a git checkout that the Agent may re-launch from (Agent v0.21.6 or newer: a self-updating checkout installed by the official installer or `hermes update`, or a writable checkout the Agent can adopt as one), the WebUI runs the container's staged copy of that Agent instead, so the Agent never re-launches the WebUI into your host's Python. As a result, Settings' Agent update reports that the Agent is not a git repository: update the Agent on the host with `hermes update`, then recreate the container (`docker compose up -d --force-recreate`) so it stages the updated Agent. The mounted checkout still runs directly, `.git` and in-app update included, whenever that Agent would not re-launch anyway (#8581, #8593): with `HERMES_DISABLE_LAZY_INSTALLS=1` (or `true`/`yes`); when its `install-stamp.json` names an update mechanism other than exactly `self`; or, with no stamp, when the checkout is mounted read-only. If the WebUI cannot tell, it runs the staged copy. A writable checkout without `install-stamp.json` (a plain `git clone`) runs the staged copy wherever it is mounted, because the Agent may adopt it as self-updating after a profile switch; update it on the host and recreate the container, as above.
 
 When opt-in auto-install is enabled (`HERMES_WEBUI_AUTO_INSTALL=1`), an already-selected staged Agent is used directly without a stage-copy warning. A different staged directory still has to pass the ownership, ancestry, source-identity, and freshness checks.
 
@@ -295,6 +295,7 @@ services:
       - hermes-agent-src:/opt/hermes
     environment:
       - HERMES_HOME=/home/hermes/.hermes
+      - HERMES_WRITE_SAFE_ROOT=/home/hermes/.hermes
       - HERMES_UID=${UID:-1000}
       - HERMES_GID=${GID:-1000}
       - HERMES_DASHBOARD_HOST=0.0.0.0
@@ -551,6 +552,75 @@ scripts/docker_first_start_race.sh IMAGE [RACE_ROUNDS]
 
 Exit code 0 means every case passed. CI runs it in `docker-smoke.yml`.
 
+### 11. Agent cannot write into its own home (`HERMES_WRITE_SAFE_ROOT` mismatch) (#9053)
+
+**Symptom**: In the two- or three-container setup, the agent runs fine but
+background writers that touch the shared home fail silently. The clearest
+case is auto-TTS: no audio appears and no error is surfaced, because the
+underlying write is refused. The agent's file tools (`write_file`, `patch`)
+are refused the same way for any path in `hermes-home`.
+
+**Cause**: The agent image ships with **both** of these set to `/opt/data`:
+
+```
+HERMES_HOME=/opt/data
+HERMES_WRITE_SAFE_ROOT=/opt/data
+```
+
+`HERMES_WRITE_SAFE_ROOT` is the safe-root part of the agent's file-write
+guard: the file tools (`write_file`, `patch`), TTS audio output and the other
+writers that use this guard may only write under one of its directory prefixes
+(`agent/file_safety.py` → `get_safe_write_roots()`). It doesn't cover shell
+commands or the Agent's internal state files. The multi-container
+compose files move the agent home onto the shared `hermes-home` volume at
+`/home/hermes/.hermes` and override `HERMES_HOME` accordingly — but they left
+`HERMES_WRITE_SAFE_ROOT` at the image default of `/opt/data`.
+
+So the home the agent actually uses (`/home/hermes/.hermes`) sits **outside**
+the configured safe root (`/opt/data`), and every guarded write into the home
+is denied with:
+
+```
+Write denied: '/home/hermes/.hermes/...' is outside HERMES_WRITE_SAFE_ROOT (/opt/data)
+```
+
+**Fix**: Override `HERMES_WRITE_SAFE_ROOT` **together with** `HERMES_HOME`,
+pointing both at the mounted home. The compose files shipped in this repo
+already do this for every service that runs the agent image (`hermes-agent`
+in both files, plus `hermes-dashboard` in the three-container file):
+
+```yaml
+environment:
+  - HERMES_HOME=/home/hermes/.hermes
+  - HERMES_WRITE_SAFE_ROOT=/home/hermes/.hermes
+```
+
+**Rules when you override these yourself:**
+
+1. **Always set both.** `HERMES_HOME` alone leaves the guard pointing at the
+   old path.
+2. **Keep the values identical.** `HERMES_WRITE_SAFE_ROOT` must equal
+   `HERMES_HOME` (it may also list additional prefixes, separated by `:`).
+3. **Do not set it to `/`.** That doesn't widen the guard:
+   `HERMES_WRITE_SAFE_ROOT=/` makes the agent refuse every file-tool and TTS
+   write, including into its own home.
+4. **Do not remove or empty it.** Leaving the line out of the compose file
+   lets the image default (`/opt/data`) apply again, which is the original
+   bug. Setting it to an empty value (`HERMES_WRITE_SAFE_ROOT=`) turns the
+   safe-root check off entirely.
+5. Pairing keeps the safe-root check on and only moves it to the directory
+   the agent actually writes to. The guard's separate list of protected
+   credential files (such as `.env`) still applies. It doesn't protect every
+   settings file in the home: `config.yaml` and `auth.json` stay writable by
+   the file tools, as in the single-container setup.
+
+If you moved the home to a different path, update both variables to that
+path and recreate the containers with the compose file you use, for example
+`docker compose -f docker-compose.two-container.yml up -d --force-recreate`
+(or `-f docker-compose.three-container.yml`). Verify the rendered values with
+`docker compose -f <file> config` and inside the container with
+`docker exec hermes-agent env | grep HERMES_`.
+
 ## Multi-container architecture
 
 The two- and three-container setups use **named Docker volumes** (not bind mounts) by default for a reason: named volumes solve the UID/GID problem by construction. Docker creates the volume's root directory with the correct ownership, all containers reading/writing to it see the same files, no host-side permission setup required.
@@ -649,6 +719,7 @@ volumes:
 2. ALL containers sharing the volume must run as the SAME UID/GID. Set `UID=$(id -u)` and `GID=$(id -g)` in `.env`.
 3. If you run Compose with sudo, do not rely on `${HOME}` defaults: `sudo` often changes `$HOME` to `/root`, so `${HERMES_HOME:-${HOME}/.hermes}` becomes `/root/.hermes`. Prefer running Docker as your user; otherwise pass absolute paths with `sudo -E`, for example `HERMES_HOME=/home/youruser/.hermes HERMES_WORKSPACE=/home/youruser/workspace sudo -E docker compose up -d`, and confirm the rendered bind mount with `docker compose config`.
 4. If your host `.env` is mode 0640, set `HERMES_SKIP_CHMOD=1` or `HERMES_HOME_MODE=0640` so the startup hook doesn't try to enforce 0600.
+5. If you also move `HERMES_HOME` inside the container (for example to a non-default path), override `HERMES_WRITE_SAFE_ROOT` to the same path in the same change — see [#9053 above](#11-agent-cannot-write-into-its-own-home-hermes_write_safe_root-mismatch-9053). The agent's write guard is a separate variable from the home path and does not follow `HERMES_HOME` on its own.
 
 ## Reference
 
@@ -673,6 +744,7 @@ volumes:
 - #569 — UID/GID detection priority order
 - #7027 — state dir probed before `/workspace` in UID/GID detection (see [#9 above](#9-failed-to-verify-state-directory--restart-loop-on-a-bind-mounted-state-dir-7027))
 - #8106: first-start ownership walks survive files the agent replaces in the shared home (see [#10 above](#10-fresh-webui-container-fails-its-first-start-restart-works-8106))
+- #9053 — compose overrode `HERMES_HOME` but not `HERMES_WRITE_SAFE_ROOT`, so the agent could not write into its own home (see [#11 above](#11-agent-cannot-write-into-its-own-home-hermes_write_safe_root-mismatch-9053))
 
 If you hit a new failure mode not covered here, please [open an issue](https://github.com/nesquena/hermes-webui/issues/new) with:
 
