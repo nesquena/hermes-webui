@@ -122,7 +122,17 @@ def profile_external_skill_dirs(profile_home: Path, *, windows: bool | None = No
     # .env; root gets the launch-time env under root's .env. HERMES_HOME is the
     # profile home. A profile .env does not supply HOME, so ~ and $HOME use the
     # WebUI's stable shell home.
+    is_windows = (os.name == 'nt') if windows is None else windows
     env = profile_env_binding(profile_home)
+    if is_windows:
+        # Fold case before re-applying forced keys so a mixed-case entry in .env
+        # (e.g. ``hermes_home`` or ``home``) cannot shadow ``HERMES_HOME`` or
+        # ``HOME`` when ``STARTUP_ENV`` already inserted the uppercase key
+        # earlier in dict order.
+        forced_hermes_home = env.get('HERMES_HOME')
+        env = {key.upper(): val for key, val in env.items()}
+        if forced_hermes_home is not None:
+            env['HERMES_HOME'] = forced_hermes_home
     env['HOME'] = str(HOME)
 
     local_skills = (profile_home / 'skills').resolve()
