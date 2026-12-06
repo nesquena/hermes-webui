@@ -123,6 +123,9 @@ def test_process_home_worker_cannot_read_a_live_foreign_mirror(
 
     base, alpha_home, beta_home = _setup_server(monkeypatch, tmp_path)
     if operator_standard is not None:
+        from api import paths
+
+        monkeypatch.setattr(paths, "STARTUP_ENV", {"OPENAI_API_KEY": operator_standard})
         monkeypatch.setenv("OPENAI_API_KEY", operator_standard)
     homes = {ALPHA: alpha_home, BETA: beta_home}
     profiles._pin_process_profile_home(homes[process_home])
@@ -176,13 +179,16 @@ def test_process_home_worker_cannot_read_a_live_foreign_mirror(
             observed["beta_own"] = secret_scope.get_secret("BETA_CUSTOM_KEY")
             observed["beta_home"] = secret_scope.get_secret("HERMES_HOME")
             beta_read.set()
+            # Keep the real checkpoint scope live until the driver releases
+            # beta; otherwise _save_streaming_checkpoint would close it before
+            # the test could observe beta-first scope exit.
+            release_beta.wait(30)
 
     def beta_body() -> None:
         try:
             if not alpha_entered.wait(30):
                 raise TimeoutError("alpha never entered")
             streaming._save_streaming_checkpoint(BetaSession())
-            release_beta.wait(30)
         except BaseException as exc:
             errors.append(exc)
             beta_read.set()
@@ -226,7 +232,7 @@ def test_process_home_worker_cannot_read_a_live_foreign_mirror(
     expected_beta_standard = operator_standard if process_home == BETA else None
     assert observed["beta_alpha_standard"] == expected_beta_standard, (
         f"process-home {process_home} resolved alpha's standard provider credential "
-        f"instead of its own baseline: {observed['beta_alpha_standard']!r}"
+        f"instead of its own trusted launch value: {observed['beta_alpha_standard']!r}"
     )
     assert observed["beta_own"] == SECRET_B
     assert observed["beta_home"] == str(beta_home)
@@ -239,5 +245,46 @@ def test_process_home_worker_cannot_read_a_live_foreign_mirror(
         dict(profiles._ENV_MIRROR_CLAIMS),
     )
     assert final_registry == baseline_registry
+    assert dict(os.environ) == baseline_env
+    assert os.environ.get("HERMES_HOME") == str(base)
+
+
+def test_process_home_worker_does_not_adopt_untracked_chat_values(
+    monkeypatch,
+    tmp_path,
+    isolated_process_state,
+):
+    """A chat's direct os.environ write is not a process-home ownership proof."""
+    from api import streaming
+
+    base, _alpha_home, beta_home = _setup_server(monkeypatch, tmp_path)
+    profiles._pin_process_profile_home(beta_home)
+    # Simulate a streaming chat for alpha writing directly to os.environ before
+    # any mirror claim exists. The process-home beta worker must not copy these
+    # untracked values into its own installed secret scope.
+    monkeypatch.setenv("ALPHA_CUSTOM_KEY", SECRET_A)
+    monkeypatch.setenv("OPENAI_API_KEY", STANDARD_A)
+    baseline_env = dict(os.environ)
+    observed: dict[str, object] = {}
+
+    class BetaSession:
+        profile = BETA
+
+        def save(self, skip_index: bool = False) -> None:
+            assert skip_index is True
+            scope = secret_scope.current_secret_scope() or {}
+            assert "ALPHA_CUSTOM_KEY" not in scope
+            assert "OPENAI_API_KEY" not in scope
+            observed["alpha_custom"] = secret_scope.get_secret("ALPHA_CUSTOM_KEY")
+            observed["alpha_standard"] = secret_scope.get_secret("OPENAI_API_KEY")
+            observed["beta_own"] = secret_scope.get_secret("BETA_CUSTOM_KEY")
+
+    streaming._save_streaming_checkpoint(BetaSession())
+    assert observed["alpha_custom"] is None
+    assert observed["alpha_standard"] is None
+    assert observed["beta_own"] == SECRET_B
+    assert not profiles._ENV_MIRROR_OWNERS
+    assert not profiles._ENV_MIRROR_BASELINE
+    assert not profiles._ENV_MIRROR_CLAIMS
     assert dict(os.environ) == baseline_env
     assert os.environ.get("HERMES_HOME") == str(base)

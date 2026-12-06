@@ -1724,27 +1724,21 @@ def _process_home_secret_env_overlay(
     secret_env_names: set[str],
     bound_env: dict[str, str],
 ) -> dict[str, str]:
-    """Return process-home credential values that predate any live mirror claim.
+    """Return trusted launch/operator credentials for the process-home profile.
 
-    The Agent deliberately falls back to ``os.environ`` for an unrouted scope,
-    because the launch environment may contain operator-injected credentials.
-    A foreign worker can currently be overriding that environment, so read the
-    registry's pre-claim baseline when one exists; only an unclaimed name may
-    use the live environment directly.
+    Neither the live ``os.environ`` nor the mirror registry's baseline is an
+    ownership proof: a streaming chat can write another profile's credentials
+    directly to the process environment outside the claim registry. The Agent's
+    unrouted fallback exists for launch/operator credentials, so only the
+    import-time ``operator_env`` snapshot may fill names missing from the
+    profile's own mapping.
     """
-    overlay: dict[str, str] = {}
-    with _ENV_MIRROR_LOCK:
-        for name in secret_env_names:
-            if name in bound_env:
-                continue
-            value = (
-                _ENV_MIRROR_BASELINE[name]
-                if name in _ENV_MIRROR_BASELINE
-                else os.environ.get(name)
-            )
-            if value is not None:
-                overlay[name] = value
-    return overlay
+    trusted = operator_env()
+    return {
+        name: trusted[name]
+        for name in secret_env_names
+        if name not in bound_env and name in trusted
+    }
 
 
 def _apply_profile_env_to_process(
