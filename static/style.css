@@ -4393,9 +4393,9 @@ body.resizing .sidebar{transition:none!important;}
 .tool-worklog-tool-group-body,
 .tool-group-body{overflow:hidden;max-height:0;transition:max-height .3s ease;}
 .tool-worklog-tool-group.open .tool-worklog-tool-group-body,
-.tool-group.open .tool-group-body{max-height:1600px;}
+.tool-group.open .tool-group-body{max-height:none;overflow:visible;}
 .tool-worklog-tool-group-collapsed .tool-worklog-tool-group-body,
-.tool-worklog-tool-group-collapsed .tool-group-body{max-height:0;}
+.tool-worklog-tool-group-collapsed .tool-group-body{max-height:0;overflow:hidden;}
 .tool-worklog-tool-group-collapsed .tool-call-group-chevron,
 .tool-worklog-tool-group-collapsed .tg-caret{transform:none!important;}
 .tool-worklog-tool-group.open .tool-call-group-chevron,
