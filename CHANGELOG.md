@@ -39,6 +39,8 @@
 
 ### Fixed
 
+- **The "Agent runtime changed, restart" refusal now logs why the Agent revision couldn't be read (#9378).** `_read_agent_revision` returned nothing, silently, in nine different unreadable states, and the admission guard turns that into the same fail-closed 409 as a genuinely updated Agent. Operators couldn't tell "the Agent checkout moved" from "Git couldn't be read for a moment". Each unreadable exit now logs one bounded, single-line warning naming the failing step, Git's return code and a short excerpt of its output. Before raising, the guard says whether the revision was unreadable or really changed. It's logging only: no verdict, return value or response changes. Thanks @chhxbchhxb.
+
 - **The startup malloc arena cap now handles malformed operator settings safely and says so (#9382, follow-ups to #9359 from #9052).** This refines the #9359 rule.
   - Any non-blank arena setting in the launch environment is the operator's and wins whatever its value: a `MALLOC_ARENA_MAX` variable, or a `glibc.malloc.arena_max` item in `GLIBC_TUNABLES`. WebUI applies nothing on top of it.
   - When that value isn't a plain positive integer (for example `0`, `-1`, `abc`, `010`), or the `GLIBC_TUNABLES` string is malformed, glibc may have set no cap. WebUI now logs one warning per such setting instead of staying silent.
