@@ -823,6 +823,39 @@ def _review_checks(page, check):
           f"check23: removing one restored chip leaves the other one (got {removed23!r})")
     page.evaluate("() => { if (typeof window._clearPendingSelections === 'function') window._clearPendingSelections(); }")
 
+    # ── Check 24: a block staged mid-send cannot shadow the parked block ──
+    # The exact loss case: stage a block, park it, add and drop a temporary block
+    # (counter resets), add a different block that reuses the parked ctx-1, then
+    # restore after the failed send. The reused id must not be mistaken for the
+    # already-restored block — both contents have to survive.
+    restored24 = page.evaluate("""() => {
+      if (typeof window._clearPendingSelections === 'function') window._clearPendingSelections();
+      const original = _addNamedContextBlock('Erster Vertragstext');
+      const parked = window._parkPendingSelections();
+      const tmp = _addNamedContextBlock('Temporaer');
+      _removeNamedContextBlock(tmp);
+      const newer = _addNamedContextBlock('Zweiter Vertragstext');
+      window._restoreParkedSelections(parked);
+      const chips = Array.from(document.querySelectorAll('#composerSelectionChips .selection-context-card'))
+        .map(c => ({id: c.dataset.selectionId, text: c.querySelector('.selection-context-quote').title}));
+      return {original, newer, chips};
+    }""")
+    chips24 = restored24["chips"]
+    check(len(chips24) == 2 and len({c["id"] for c in chips24}) == 2,
+          f"check24: both context blocks survive the reused id (got {restored24!r})")
+    check(sorted(c["text"] for c in chips24) == ["Erster Vertragstext", "Zweiter Vertragstext"],
+          f"check24: no parked context content is lost (got {restored24!r})")
+    check(restored24["newer"] in {c["id"] for c in chips24},
+          f"check24: the block staged mid-send keeps its id (got {restored24!r})")
+    removed24 = page.evaluate("""(newer) => {
+      _removeNamedContextBlock(newer);
+      return Array.from(document.querySelectorAll('#composerSelectionChips .selection-context-card'))
+        .map(c => ({id: c.dataset.selectionId, text: c.querySelector('.selection-context-quote').title}));
+    }""", restored24["newer"])
+    check([c["text"] for c in removed24] == ["Erster Vertragstext"],
+          f"check24: removing the mid-send block leaves the restored original (got {removed24!r})")
+    page.evaluate("() => { if (typeof window._clearPendingSelections === 'function') window._clearPendingSelections(); }")
+
 
 def _narrow_checks(browser, base, check):
     """Narrow-viewport gate: AGENTS.md asks for desktop *and* narrow evidence and
