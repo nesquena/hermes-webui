@@ -1585,10 +1585,13 @@ def _all_profiles_secret_env_names(profile_home_path: Path) -> set[str]:
 # leaving in any order lands on the same value, and once the last claimant
 # leaves the name returns to the process baseline captured on first use. A name
 # claimed visible by a live scope stays readable (the direct-os.environ
-# compatibility contract), so overlapping scopes never blindfold each other;
-# the context-local secret scope stays per-profile and untouched.
+# compatibility contract), except while the process-home profile has a live
+# scope: its non-owned declared credentials stay hidden so an unrouted Agent
+# scope cannot fall back to another profile's mirrored value. The context-local
+# secret scope stays per-profile and untouched.
 _ENV_MIRROR_LOCK = threading.Lock()
 _ENV_MIRROR_HIDDEN = object()
+_ENV_MIRROR_PROCESS_HOME_HIDDEN = object()
 _ENV_MIRROR_OWNERS: dict[str, dict[object, object]] = {}
 _ENV_MIRROR_BASELINE: dict[str, Optional[str]] = {}
 _ENV_MIRROR_CLAIMS: dict[object, tuple[str, ...]] = {}
@@ -1606,8 +1609,23 @@ def _recompute_process_env(name: str) -> None:
             else:
                 os.environ[name] = baseline
         return
+    # #9244: the process-home profile's Agent scope is not routed, so a miss in
+    # its mapping falls back to os.environ. A foreign worker's visible claim
+    # must not satisfy that fallback while this scope is live. This dominance
+    # is intentional: the foreign worker's native reads use its own routed
+    # mapping, while only direct os.getenv() readers lose the name for this
+    # window (the same trade-off master made for standard provider names).
+    if any(value is _ENV_MIRROR_PROCESS_HOME_HIDDEN for value in owners.values()):
+        os.environ.pop(name, None)
+        return
     visible = cast(
-        "list[str]", [value for value in owners.values() if value is not _ENV_MIRROR_HIDDEN]
+        "list[str]",
+        [
+            value
+            for value in owners.values()
+            if value is not _ENV_MIRROR_HIDDEN
+            and value is not _ENV_MIRROR_PROCESS_HOME_HIDDEN
+        ],
     )
     if visible:
         os.environ[name] = visible[-1]
@@ -1702,12 +1720,45 @@ def _release_process_env(token: object) -> None:
         _release_process_env_locked(token)
 
 
+def _process_home_secret_env_overlay(
+    secret_env_names: set[str],
+    bound_env: dict[str, str],
+) -> dict[str, str]:
+    """Return process-home credential values that predate any live mirror claim.
+
+    The Agent deliberately falls back to ``os.environ`` for an unrouted scope,
+    because the launch environment may contain operator-injected credentials.
+    A foreign worker can currently be overriding that environment, so read the
+    registry's pre-claim baseline when one exists; only an unclaimed name may
+    use the live environment directly.
+    """
+    overlay: dict[str, str] = {}
+    with _ENV_MIRROR_LOCK:
+        for name in secret_env_names:
+            if name in bound_env:
+                continue
+            value = (
+                _ENV_MIRROR_BASELINE[name]
+                if name in _ENV_MIRROR_BASELINE
+                else os.environ.get(name)
+            )
+            if value is not None:
+                overlay[name] = value
+    return overlay
+
+
 def _apply_profile_env_to_process(
     safe_runtime_env: dict[str, str],
     *,
     secret_env_names: set[str],
+    process_home_hidden: Optional[set[str]] = None,
 ) -> object:
     """Claim *safe_runtime_env* and hide *secret_env_names* for one live scope.
+
+    ``process_home_hidden`` names are non-owned declared credentials of the
+    process-home profile. They use a stronger hidden claim that outranks every
+    other live visible claim, because that profile's unrouted Agent scope falls
+    back to ``os.environ`` on a miss.
 
     The returned token must be handed back to ``_release_process_env`` when the
     scope ends; nothing is restored eagerly, because a name another live scope
@@ -1717,6 +1768,9 @@ def _apply_profile_env_to_process(
     for name in secret_env_names:
         if name not in desired:
             desired[name] = _ENV_MIRROR_HIDDEN
+    for name in process_home_hidden or ():
+        if name not in safe_runtime_env:
+            desired[name] = _ENV_MIRROR_PROCESS_HOME_HIDDEN
     return _claim_process_env(desired)
 
 
@@ -1863,6 +1917,17 @@ def profile_env_for_background_worker(
 
     thread_env = dict(safe_runtime_env)
     thread_env["HERMES_HOME"] = str(profile_home_path)
+    # #9244: an unrouted Agent scope for the process-home profile falls back to
+    # os.environ on a secret miss. While this scope is live, every declared
+    # credential it does not own must outrank foreign visible mirror claims.
+    is_process_home = _is_process_profile_home(profile_home_path)
+    if is_process_home:
+        thread_env.update(
+            _process_home_secret_env_overlay(secret_env_names, thread_env)
+        )
+    process_home_hidden = (
+        set(secret_env_names) - set(thread_env) if is_process_home else set()
+    )
     # Hybrid profile routing: keep the broad runtime env in WebUI's thread-local
     # channel for WebUI helpers, and also mirror it into process env for the
     # worker body because several production Hermes readers still call
@@ -1951,6 +2016,7 @@ def profile_env_for_background_worker(
             _mirror_token = _apply_profile_env_to_process(
                 thread_env,
                 secret_env_names=secret_env_names,
+                process_home_hidden=process_home_hidden,
             )
         yield
     finally:
@@ -2439,6 +2505,14 @@ def get_process_profile_home() -> Path:
     if _INITIAL_HERMES_HOME:
         return Path(_INITIAL_HERMES_HOME).expanduser()
     return _DEFAULT_HERMES_HOME
+
+
+def _is_process_profile_home(home: Path) -> bool:
+    """Whether *home* is the stable process-home identity used for routing."""
+    try:
+        return Path(home).expanduser().resolve() == get_process_profile_home().expanduser().resolve()
+    except OSError:
+        return False
 
 
 def switch_profile(name: str, *, process_wide: bool = True) -> dict:

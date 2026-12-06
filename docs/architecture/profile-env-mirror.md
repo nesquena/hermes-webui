@@ -50,8 +50,8 @@ their claims in a per-name registry and the process value is recomputed from
 the live set:
 
 - Any live scope claiming a name **visible** keeps it readable; the most recent
-  claim wins when two visible claims disagree (the process env can hold one
-  value only).
+  visible claim wins when two visible claims disagree (the process env can hold
+  one value only).
 - When every live claim is **hidden**, the name is removed.
 - When the last claim leaves, the name returns to the process baseline captured
   on its first claim.
@@ -60,12 +60,22 @@ The recompute is commutative, so entry and exit order do not matter and no
 scope restores another scope's stale value. Only setup/restore run under
 `_ENV_LOCK`; the body is never serialized.
 
-**Consequence for deployments:** while a worker for another profile is live, a
-name that scope claims visible stays readable process-wide — that is the
-direct-`os.getenv()` compatibility contract. A deployment value (an operator
-env var) is unaffected unless some profile's `config.yaml` declares the same
-name as a credential; in that case it is hidden inside every worker body that
-does not make it visible.
+**Process-home isolation takes precedence.** The Agent treats a scope for the
+process-home profile as unrouted, so a secret miss falls back to `os.environ`.
+While that profile has a live worker scope, every declared credential name it
+does not own is hidden even when another live scope claims the name visible.
+Values in the profile's own mapping or in the pre-claim process baseline remain
+owned and readable, so operator-injected launch credentials are not scrubbed.
+Other workers' native reads are unaffected because their routed scopes resolve
+from their own mappings; only direct `os.getenv()` readers lose those names for
+that window, as they already did on master for standard provider names.
+
+**Consequence for deployments:** outside a live process-home worker scope, a
+name that another scope claims visible stays readable process-wide — that is
+the direct-`os.getenv()` compatibility contract. A deployment value (an
+operator env var) is unaffected unless some profile's `config.yaml` declares
+the same name as a credential; in that case it is hidden inside every worker
+body that does not make it visible.
 
 ## Cost
 
