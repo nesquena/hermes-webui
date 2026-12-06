@@ -987,7 +987,7 @@ def _profile_home_config_source(
 
 
 def _is_ambient_config_named_owner(profile_home: "Path | str | None") -> bool:
-    """True when the ambient config file is this named profile's own YAML config."""
+    """True when the ambient config file sits in this named profile's directory tree."""
     if not profile_home:
         return False
     try:
@@ -998,7 +998,8 @@ def _is_ambient_config_named_owner(profile_home: "Path | str | None") -> bool:
         root_home = _cfg_safe_resolve(get_hermes_home_for_profile("default"))
         if target == root_home:
             return False
-        return _cfg_safe_resolve(_get_config_path().parent) == target
+        config_parent = _cfg_safe_resolve(_get_config_path().parent)
+        return config_parent == target or config_parent.is_relative_to(target)
     except Exception:
         return False
 
