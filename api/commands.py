@@ -242,10 +242,20 @@ def _run_codex_runtime_command(arg_string: str) -> str:
             active_config = webui_config.get_config()
 
             def _persist_config(config_data: dict) -> None:
-                webui_config._save_yaml_config_file(
-                    webui_config._get_config_path(),
-                    config_data,
-                )
+                # config_data is the env-EXPANDED runtime config (plus applied
+                # defaults). Persist only the key the switch owns onto the RAW
+                # document so ${VAR} references elsewhere survive (#8032).
+                model_cfg = config_data.get("model")
+                runtime = model_cfg.get("openai_runtime") if isinstance(model_cfg, dict) else None
+                config_path = webui_config._get_config_path()
+                with webui_config._cfg_lock:
+                    raw = webui_config._load_yaml_config_file_raw(config_path)
+                    raw_model = raw.get("model")
+                    if not isinstance(raw_model, dict):
+                        raw_model = {}
+                    raw_model["openai_runtime"] = runtime
+                    raw["model"] = raw_model
+                    webui_config._save_yaml_config_file(config_path, raw)
                 webui_config.reload_config()
 
             status = apply(active_config, new_value, persist_callback=_persist_config)
@@ -266,29 +276,38 @@ def _run_reload_mcp_command() -> str:
     """
     with _RELOAD_MCP_LOCK:
         try:
-            import importlib
-            from tools.mcp_tool import _servers, _lock
-            # Resolved by full name (like the ``from`` import above) so a stubbed
-            # ``tools.mcp_tool`` without a ``tools`` package still works.
-            _core = importlib.import_module("tools.mcp_tool")
             from api.agent_compat import agent_attr
             from api.mcp_runtime import (
                 accepts_keywords,
                 clear_profile_connect_cooldowns,
                 ledger_key_serves_view,
                 mcp_key_name,
+                mcp_ledger,
                 mcp_runtime_scope,
             )
 
+            # The module globals (agents up to v0.23.6) or the MCPRuntimeStore
+            # (Agent 61765a9684b6 and later), read under the same names.
+            _core = mcp_ledger()
+            _servers, _lock = _core._servers, _core._lock
+
             shutdown_mcp_servers = agent_attr(
-                "tools.mcp_tool", "shutdown_mcp_servers", "tools.mcp_tool_lifecycle"
+                "tools.mcp_tool",
+                "shutdown_mcp_servers",
+                # Agent v0.23.6 folded tools/mcp_tool_lifecycle.py into
+                # tools/mcp/lifecycle.py with no compat name for the old module;
+                # Agent 1810da757aaa (after v0.23.6) deleted tools/mcp/lifecycle.py
+                # and moved the function to tools/mcp/runtime.py.
+                ("tools.mcp_tool_lifecycle", "tools.mcp.lifecycle", "tools.mcp.runtime"),
             )
+            # Agent 61765a9684b6 maps tools.mcp_tool to tools.mcp.connection,
+            # which has neither; they live in tools.mcp.manager.
             discover_mcp_tools = agent_attr(
-                "tools.mcp_tool", "discover_mcp_tools", "tools.mcp_tool_discovery"
+                "tools.mcp_tool", "discover_mcp_tools", ("tools.mcp_tool_discovery", "tools.mcp.manager")
             )
             try:
                 register_mcp_servers = agent_attr(
-                    "tools.mcp_tool", "register_mcp_servers", "tools.mcp_tool_discovery"
+                    "tools.mcp_tool", "register_mcp_servers", ("tools.mcp_tool_discovery", "tools.mcp.manager")
                 )
             except Exception:
                 register_mcp_servers = None  # older agent: no overlay reconciliation
