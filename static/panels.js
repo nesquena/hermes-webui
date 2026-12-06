@@ -13901,6 +13901,22 @@ function _mainModelSupportsServiceTier(cfg){
  return cfg&&cfg.supports_fast_tier===true;
 }
 
+// #9581: the main advanced save posts the LIVE dropdown model. When that model is still the saved
+// one (an advanced-only edit) keep the saved provider exactly as before; when the user picked a
+// different model, send the provider of that same selection (as saveSettings does), or '' so the
+// server resolves the owner. Never pair the saved provider with a newly picked model.
+function _mainAdvancedSaveProvider(modelSel,cfg){
+ const saved=(cfg&&cfg.provider)||'';
+ if(!modelSel||!modelSel.value||modelSel.value==='__custom__') return saved;
+ const value=String(modelSel.value);
+ const ident=(v,p)=>typeof _modelPickerOptionIdentity==='function'?_modelPickerOptionIdentity(v,p):String(v||'').trim();
+ const picked=typeof _providerFromModelValue==='function'?_providerFromModelValue(value):'';
+ const p=picked||saved; // one provider for both sides: the identity rules differ per provider
+ if(ident(value,p)===ident((cfg&&cfg.model)||'',p)) return saved;
+ const sel=typeof _captureModelDropdownSelection==='function'?_captureModelDropdownSelection(modelSel):null;
+ return (sel&&sel.model_provider)?String(sel.model_provider):'';
+}
+
 function _openAuxAdvancedOptions(taskCfg,cfg){
  const isMain=taskCfg==='__main__';
  const taskKey=isMain?'__main__':(taskCfg&&typeof taskCfg==='object'&&typeof taskCfg.task==='string'?taskCfg.task:typeof taskCfg==='string'?taskCfg:'');
@@ -13940,7 +13956,7 @@ function _openAuxAdvancedOptions(taskCfg,cfg){
     if(!extra||Array.isArray(extra)||typeof extra!=='object'){if(typeof showToast==='function') showToast(t('settings_aux_advanced_extra_body_object_required')||'Extra body must be a JSON object');return;}
    }
    const provSel=isMain?null:$('aux-prov-'+taskKey),modelSel=isMain?$('settingsModel'):$('aux-model-'+taskKey);
-   const provider=isMain?((cfg&&cfg.provider)||''):(provSel?provSel.value:((cfg&&cfg.provider)||'auto'));
+   const provider=isMain?_mainAdvancedSaveProvider(modelSel,cfg):(provSel?provSel.value:((cfg&&cfg.provider)||'auto'));
    const model=modelSel&&modelSel.value!=='__custom__'?(modelSel.value||''):((cfg&&cfg.model)||'');
    const advanced={
     base_url:$('auxAdvancedBaseUrl')?.value||'',
