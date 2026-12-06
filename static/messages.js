@@ -7177,13 +7177,6 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           const _doneTailWindow=(typeof _boundedDoneTailWindow==='function')
             ? _boundedDoneTailWindow(_preSettleSession,_preSettleOldestIdx,_preSettleMessagesTruncated,_preSettle,d.session)
             : null;
-          // #8994 — the settle window bounds MEMORY only. It publishes no
-          // paging coordinate (`authoritativeOffset:false`), because its own
-          // offset would be an index into this payload's raw array while
-          // `msg_before` indexes the server's display merge array. So the
-          // merge-options helper sees the untouched full payload and the
-          // paging cursor keeps the last server-issued display coordinate.
-          const _doneSettledSession=d.session;
           if(_doneTailWindow){
             // Re-run the #3018 carry-forward on the windowed slice.
             S.messages=_carryForwardEphemeralTurnFields(_preSettle,_doneTailWindow.messages);
@@ -7194,28 +7187,17 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             _pendingTitleExpectedCurrent.delete(completedSid);
           }
           const _doneMergeOptions=(typeof _doneResidentMergeOptions==='function')
-            ? _doneResidentMergeOptions(_preSettleSession,_preSettleOldestIdx,_doneSettledSession)
+            ? _doneResidentMergeOptions(_preSettleSession,_preSettleOldestIdx,d.session)
             : null;
           // #6112 settle guard. The options helper is optional in older isolated
           // harnesses; when absent, the adoption stub keeps its legacy contract.
           const _doneAdoption=(typeof _doneResidentMergeOptions==='function')
             ? _adoptDoneSnapshotMessages(_preSettle,S.messages,_doneFinalAnswer,_doneMergeOptions)
             : _adoptDoneSnapshotMessages(_preSettle,S.messages,_doneFinalAnswer);
-          const _doneOffsetIsValid=!_doneMergeOptions||_doneMergeOptions.offsetIsValid;
           const _doneOffset=_doneMergeOptions?_doneMergeOptions.offset:d.session._messages_offset;
           S.messages=_doneAdoption.messages;
-          // #8994 — when the settle window bounded the resident array, that
-          // window is NOT the authority for any coordinate: its slice came from
-          // this payload's raw array, while `msg_before` indexes the server's
-          // display merge array. The cursor therefore keeps the last
-          // server-issued display coordinate and the Load-earlier gate keeps
-          // its previous state. Adopting the payload's own offset here would
-          // either publish a raw-array coordinate as a display-array cursor
-          // (the 80-row gap) or collapse a live pager to origin 0.
-          const _doneWindowBounded=!!(_doneTailWindow&&_doneTailWindow.authoritativeOffset===false);
-          if(_doneWindowBounded){
-            if(typeof _oldestIdx!=='undefined')_oldestIdx=_preSettleOldestIdx==null?0:_preSettleOldestIdx;
-            if(typeof _messagesTruncated!=='undefined')_messagesTruncated=_preSettleOldestIdx>0;
+          if(typeof _adoptDonePagingCursor==='function'){
+            _adoptDonePagingCursor(!!(_doneTailWindow&&_doneTailWindow.authoritativeOffset===false),_doneAdoption,_preSettleOldestIdx,_preSettleMessagesTruncated,!_doneMergeOptions||_doneMergeOptions.offsetIsValid,_doneOffset);
           }else if(_doneAdoption.mergedResidentPrefix){
             // #4720: the merged array still starts at the resident origin, not
             // the settled tail's offset. Preserve that coordinate before hydrate.
@@ -7228,7 +7210,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           }else if(typeof _oldestIdx!=='undefined'){
             _oldestIdx=!_doneAdoption.snapshotAdopted
               ? (_preSettleOldestIdx==null?0:_preSettleOldestIdx)
-              : (_doneOffsetIsValid?(_doneOffset||0):0);
+              : ((!_doneMergeOptions||_doneMergeOptions.offsetIsValid)?(_doneOffset||0):0);
             if(!_doneAdoption.snapshotAdopted&&typeof _messagesTruncated!=='undefined') _messagesTruncated=_preSettleMessagesTruncated;
           }
           S.messages=_filterRecoveryControlMessages(S.messages || []);
@@ -8366,6 +8348,78 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   // Optional-helper contract, same as _doneResidentMergeOptions: the caller
   // guards the call with `typeof`, so harnesses that predate this helper keep
   // the previous behaviour instead of failing to load.
+  // #8994 — the `done` listener side of the coordinate contract. The settle
+  // window bounds MEMORY only and publishes NO paging coordinate
+  // (`authoritativeOffset:false`): its own offset would be an index into this
+  // payload's raw array, while `msg_before` / `_messages_offset` on
+  // GET /api/session index the server's display merge array (lineage parent
+  // rows, sidecar stitch rows and state.db rows included). The two arrays need
+  // not have the same length, so an offset derived from this payload's length
+  // is a coordinate in the wrong space — paging with it starts the server's
+  // page from a different origin than the resident window and the rows between
+  // the two are skipped outright (reproduced at 80 skipped rows).
+  //
+  // So the listener keeps the last server-issued `_oldestIdx` together with the
+  // Load-earlier gate state, and `_doneResidentMergeOptions()` sees the
+  // untouched full payload, whose offset is 0 by the same contract that made
+  // the payload's origin 0. Adopting the payload's own offset would either
+  // publish a raw-array coordinate as a display-array cursor or collapse a live
+  // pager to origin 0.
+  //
+  // The done handler keeps only one-line pointers to this block: the #4970
+  // regression test slices the handler with a FIXED 18000-character window and
+  // asserts `clearLiveToolCards({preserveDom:true})` falls inside it, so
+  // commentary added inside the handler pushes that call out of the window.
+  // #8994 — the `done` listener side of the coordinate contract, kept OUT of
+  // the handler so the handler stays thin. The settle window bounds MEMORY only
+  // and publishes NO paging coordinate (`authoritativeOffset:false`): its own
+  // offset would be an index into this payload's raw array, while `msg_before` /
+  // `_messages_offset` on GET /api/session index the server's display merge
+  // array (lineage parent rows, sidecar stitch rows and state.db rows included).
+  // The two arrays need not have the same length, so an offset derived from this
+  // payload's length is a coordinate in the wrong space — paging with it starts
+  // the server's page from a different origin than the resident window and the
+  // rows between the two are skipped outright (reproduced at 80 skipped rows).
+  //
+  // So when the window bounded the resident array, the cursor keeps the last
+  // server-issued display coordinate and the Load-earlier gate keeps its previous
+  // state. Adopting the payload's own offset would either publish a raw-array
+  // coordinate as a display-array cursor or collapse a live pager to origin 0.
+  //
+  // The handler keeps only a one-line call: the #4970 regression test slices the
+  // handler with a FIXED 18000-character window and asserts
+  // `clearLiveToolCards({preserveDom:true})` falls inside it, so logic and
+  // commentary added inside the handler push that call out of the window.
+  //
+  // Optional-helper contract, same as the others: the caller guards with
+  // `typeof` and falls back to the previous branches, so harnesses that predate
+  // this helper keep working.
+  function _adoptDonePagingCursor(windowBounded,adoption,preSettleOldestIdx,preSettleMessagesTruncated,offsetIsValid,doneOffset){
+    if(windowBounded){
+      if(typeof _oldestIdx!=='undefined')_oldestIdx=preSettleOldestIdx==null?0:preSettleOldestIdx;
+      if(typeof _messagesTruncated!=='undefined')_messagesTruncated=preSettleOldestIdx>0;
+      return;
+    }
+    if(adoption&&adoption.mergedResidentPrefix){
+      // #4720: the merged array still starts at the resident origin, not the
+      // settled tail's offset. Preserve that coordinate before hydrate.
+      if(typeof _oldestIdx!=='undefined')_oldestIdx=preSettleOldestIdx==null?0:preSettleOldestIdx;
+      // Completeness belongs to the selected merged window, not to either input
+      // independently. An origin-zero merge is already the full transcript even
+      // when the settled input was a bounded tail; a positive-origin merge still
+      // needs Load earlier / load-all.
+      if(typeof _messagesTruncated!=='undefined')_messagesTruncated=preSettleOldestIdx>0;
+      return;
+    }
+    if(typeof _oldestIdx==='undefined')return;
+    _oldestIdx=!(adoption&&adoption.snapshotAdopted)
+      ? (preSettleOldestIdx==null?0:preSettleOldestIdx)
+      : (offsetIsValid?(doneOffset||0):0);
+    if(!(adoption&&adoption.snapshotAdopted)&&typeof _messagesTruncated!=='undefined') _messagesTruncated=preSettleMessagesTruncated;
+  }
+  if(typeof window!=='undefined'){
+    window._adoptDonePagingCursor=_adoptDonePagingCursor;
+  }
   function _boundedDoneTailWindow(preSettleSession,preSettleOldestIdx,preSettleMessagesTruncated,preSettleMessages,dSession){
     if(!dSession||!Array.isArray(dSession.messages)||!dSession.messages.length) return null;
     const residentOrigin=Number(preSettleOldestIdx);

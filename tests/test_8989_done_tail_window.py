@@ -101,6 +101,9 @@ def _pieces() -> list[str]:
         # The fix under test. Absent on upstream -> the listener's `typeof`
         # guard keeps the legacy adoption, which is the RED control.
         _optional_function(MESSAGES_JS, "_boundedDoneTailWindow"),
+        # #8994 — the paging-cursor decision, kept out of the done handler so
+        # the #4970 fixed-window regression test stays inside its slice.
+        _optional_function(MESSAGES_JS, "_adoptDonePagingCursor"),
         _extract_function(SESSIONS_JS, "_loadOlderMessages"),
         _extract_function(SESSIONS_JS, "_messageReloadLimitForSession"),
         "const _EPHEMERAL_TURN_FIELDS=['_turnUsage','_turnDuration','_turnTps','_gatewayRouting','_statusCard','_anchor_stream_id','_anchor_activity_scene'];",

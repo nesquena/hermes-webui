@@ -89,6 +89,9 @@ def _pieces() -> list[str]:
         # The fix under test. Absent on master -> the listener's `typeof` guard
         # keeps the legacy adoption, which is the behavioural RED control.
         "_boundedDoneTailWindow",
+        # #8994 — the paging-cursor decision, kept out of the done handler so
+        # the #4970 fixed-window regression test stays inside its slice.
+        "_adoptDonePagingCursor",
     ):
         pieces.append(_optional_function(MESSAGES_JS, name))
     pieces.append("let _settledProvenanceSource=null;")
