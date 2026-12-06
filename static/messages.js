@@ -2345,7 +2345,10 @@ async function send(){
     // the text as its draft, as master does (none for a deleted chat). Never clear, navigate or annotate the chat now
     // on screen. A chat that is still running takes master's queue-and-reload
     // branch below instead, on screen or not.
-    if(!_isSessionCurrentPane(activeSid)&&!/session already has an active stream/i.test(errMsg)){
+    // A refused continuation token is handled below, on screen or not, so the
+    // saved draft never keeps the dead token.
+    if(!_isSessionCurrentPane(activeSid)&&!/session already has an active stream/i.test(errMsg)
+      &&!(e&&e.status===409&&/goal_continuation_(stale|already_dispatched)/.test(errMsg))){
       delete INFLIGHT[activeSid];
       if(typeof clearInflightState==='function') clearInflightState(activeSid);
       if(typeof clearOptimisticSessionStreaming==='function') clearOptimisticSessionStreaming(activeSid);
@@ -2402,6 +2405,27 @@ async function send(){
       if(typeof renderMessages==='function') renderMessages();
       if($('emptyState')) $('emptyState').style.display='';
       if($('msgInner')) $('msgInner').innerHTML='';
+      if(typeof renderSessionList==='function') void renderSessionList();
+      return;
+    }
+    // Refused continuation token: keep the user's text/files, drop only the token.
+    if(e&&e.status===409&&/goal_continuation_(stale|already_dispatched)/.test(errMsg)){
+      delete INFLIGHT[activeSid];
+      if(typeof clearInflightState==='function') clearInflightState(activeSid);
+      // send() started this session's pollers before the POST; stop only those.
+      if(typeof stopApprovalPollingForSession==='function') stopApprovalPollingForSession(activeSid);
+      if(typeof stopClarifyPollingForSession==='function') stopClarifyPollingForSession(activeSid);
+      // Pane-global UI belongs to the viewed session; an off-pane refusal leaves it alone.
+      const _ownsPane=!S.session||S.session.session_id===activeSid;
+      if(_ownsPane){removeThinking();setBusy(false,{drainQueue:false});setComposerStatus('');}
+      if(typeof clearOptimisticSessionStreaming==='function') clearOptimisticSessionStreaming(activeSid);
+      // Drop only this send's optimistic bubble; its text returns to the composer.
+      if(_ownsPane&&S.session&&Array.isArray(S.messages)&&S.messages.includes(userMsg)){
+        S.messages=S.messages.filter(m=>m!==userMsg);
+        if(typeof renderMessages==='function') renderMessages();
+      }
+      _restoreComposerDraftAfterFailedSend(_failedSendDraftText,_failedSendFilesSnapshot,activeSid,_composerDraftClearPromise,'');
+      showToast('That goal continuation was already sent. Your message is kept.',3200);
       if(typeof renderSessionList==='function') void renderSessionList();
       return;
     }
@@ -6992,7 +7016,8 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       if(key && typeof t==='function'){
         try{
           const translated=String(t(key,...args));
-          if(translated && translated!==key)return translated;
+          // A templated key rendered without its args yields "undefined"; keep the server text.
+          if(translated && translated!==key && !(raw && /\bundefined\b/.test(translated)))return translated;
         }catch(_){}
       }
       return raw;
