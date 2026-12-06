@@ -19,7 +19,7 @@ import sys
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional, cast
+from typing import Callable, Optional, cast
 
 from api import yaml_compat as yaml
 
@@ -1734,12 +1734,11 @@ def _process_home_secret_env_overlay(
     deletions and updates apply without a restart. Fail closed when that policy
     is unavailable.
     """
-    if not _AGENT_LAUNCH_ENV_INSTALLED:
+    resolver = _AGENT_LAUNCH_ENV_RESOLVER
+    if resolver is None:
         return {}
     try:
-        from tui_gateway import launch_profile_policy as _lpp
-
-        trusted = _lpp._launch_env()
+        trusted = resolver()
     except Exception:
         logger.debug("Agent launch env unavailable for process-home worker", exc_info=True)
         return {}
@@ -2425,32 +2424,11 @@ def init_profile_state() -> None:
     _install_operator_env_as_agent_launch_env()
 
 
-_AGENT_LAUNCH_ENV_INSTALLED = False
+_AGENT_LAUNCH_ENV_RESOLVER: Optional[Callable[[], dict[str, str]]] = None
 
 
-def _install_operator_env_as_agent_launch_env() -> None:
-    """Build the Agent's launch-profile secret scopes from ``operator_env()`` (frozen here), not
-    from the live ``os.environ``, which holds another profile's values while that profile's
-    worker, chat turn or save runs. Patches the private
-    ``tui_gateway.launch_profile_policy._launch_env``; when it is absent, logs and keeps the
-    Agent's default (the live env).
-
-    When the launcher sourced the root ``.env`` (``HERMES_HOME`` unset or the root; ctl.sh sources
-    ``${HERMES_HOME:-$HOME/.hermes}/.env``) it also leaves out the values equal to that file (read
-    as the Agent reads it), by value as ``operator_env()`` does for a named launch home. Root's
-    scope reads the file itself; a named launch profile (a saved active profile) gets exactly
-    those keys from the current file each time its launch env is built, under its own ``.env``.
-    Either way a key changed or removed in Settings applies without a restart."""
-    global _AGENT_LAUNCH_ENV_INSTALLED
-    _AGENT_LAUNCH_ENV_INSTALLED = False
-    try:
-        from tui_gateway import launch_profile_policy as _lpp
-    except Exception:
-        return  # no Agent launch-profile scopes to feed
-    if not callable(getattr(_lpp, '_launch_env', None)):
-        logger.warning("Hermes Agent has no launch_profile_policy._launch_env; "
-                       "launch-profile secret scopes keep reading the live process env")
-        return
+def _build_agent_launch_env_resolver() -> Optional[Callable[[], dict[str, str]]]:
+    """Build WebUI's trusted launch-env resolver, independent of Agent hooks."""
     load_env_file = _agent_env_file_reader()
     root_env = Path(_DEFAULT_HERMES_HOME) / '.env'
     root_dotenv: dict[str, str] = {}
@@ -2469,9 +2447,7 @@ def _install_operator_env_as_agent_launch_env() -> None:
     root_keys = agent_keys | launcher_keys
     frozen = {k: v for k, v in launch_env.items() if k not in root_keys}
     if not root_keys or _is_root_profile_home(get_process_profile_home()):
-        _lpp._launch_env = lambda: dict(frozen)
-        _AGENT_LAUNCH_ENV_INSTALLED = True
-        return
+        return lambda: dict(frozen)
 
     def _launch_env_with_current_root_values() -> dict[str, str]:
         current = load_env_file(root_env)
@@ -2479,8 +2455,31 @@ def _install_operator_env_as_agent_launch_env() -> None:
         return {**frozen, **{k: current[k] for k in agent_keys if k in current},
                 **{k: decoded[k] for k in launcher_keys if k in decoded}}
 
-    _lpp._launch_env = _launch_env_with_current_root_values
-    _AGENT_LAUNCH_ENV_INSTALLED = True
+    return _launch_env_with_current_root_values
+
+
+def _install_operator_env_as_agent_launch_env() -> None:
+    """Install WebUI's trusted launch env into the Agent when its hook exists.
+
+    WebUI retains the resolver even on older Agents without
+    ``tui_gateway.launch_profile_policy._launch_env`` so process-home workers can
+    still separate operator exports from root-file values and follow Settings
+    changes without trusting the live process environment.
+    """
+    global _AGENT_LAUNCH_ENV_RESOLVER
+    resolver = _build_agent_launch_env_resolver()
+    _AGENT_LAUNCH_ENV_RESOLVER = resolver
+    if resolver is None:
+        return
+    try:
+        from tui_gateway import launch_profile_policy as _lpp
+    except Exception:
+        return  # no Agent launch-profile scopes to feed
+    if not callable(getattr(_lpp, '_launch_env', None)):
+        logger.warning("Hermes Agent has no launch_profile_policy._launch_env; "
+                       "launch-profile secret scopes keep reading the live process env")
+        return
+    _lpp._launch_env = resolver
 
 
 def _pin_process_profile_home(home: Path) -> None:

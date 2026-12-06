@@ -64,12 +64,12 @@ scope restores another scope's stale value. Only setup/restore run under
 process-home profile as unrouted, so a secret miss falls back to `os.environ`.
 While that profile has a live worker scope, every declared credential name it
 does not own is hidden even when another live scope claims the name visible.
-Values in the profile's own mapping or in the installed Agent launch policy's
-trusted environment remain owned and readable, so operator-injected launch
-credentials are not scrubbed and root-file deletions still apply. Live
-`os.environ` values and mirror baselines are not ownership proofs, because
-streaming chats can write another profile's credentials there outside the
-claim registry.
+Values in the profile's own mapping or in WebUI's trusted launch resolver remain
+owned and readable, so operator-injected launch credentials are not scrubbed and
+root-file deletions still apply. The resolver is independent of whether the
+installed Agent exposes a launch-policy hook. Live `os.environ` values and mirror
+baselines are not ownership proofs, because streaming chats can write another
+profile's credentials there outside the claim registry.
 Other workers' native reads are unaffected because their routed scopes resolve
 from their own mappings; only direct `os.getenv()` readers lose those names for
 that window, as they already did on master for standard provider names.

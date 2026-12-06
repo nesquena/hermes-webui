@@ -90,7 +90,7 @@ def isolated_process_state(monkeypatch):
         profiles._ENV_MIRROR_CLAIMS.clear()
     monkeypatch.setattr(profiles, "_PROCESS_PROFILE_HOME", None)
     monkeypatch.setattr(hermes_constants, "_PINNED_PROCESS_HERMES_HOME", None)
-    monkeypatch.setattr(profiles, "_AGENT_LAUNCH_ENV_INSTALLED", False, raising=False)
+    monkeypatch.setattr(profiles, "_AGENT_LAUNCH_ENV_RESOLVER", None, raising=False)
     from tui_gateway import launch_profile_policy as _lpp
 
     monkeypatch.setattr(_lpp, "_launch_env", _lpp._launch_env)
@@ -331,6 +331,45 @@ def test_process_home_worker_does_not_resurrect_a_deleted_root_launch_key(
 
     streaming._save_streaming_checkpoint(BetaSession())
     assert observed["deleted_root_key"] is None
+    assert observed["beta_own"] == SECRET_B
+    assert not profiles._ENV_MIRROR_OWNERS
+    assert not profiles._ENV_MIRROR_BASELINE
+    assert not profiles._ENV_MIRROR_CLAIMS
+    assert dict(os.environ) == baseline_env
+    assert os.environ.get("HERMES_HOME") == str(base)
+
+
+def test_process_home_overlay_survives_agent_without_launch_hook(
+    monkeypatch,
+    tmp_path,
+    isolated_process_state,
+):
+    """Older Agents still get trusted operator keys through WebUI's resolver."""
+    from api import paths
+    from api import streaming
+    from tui_gateway import launch_profile_policy as _lpp
+
+    base, _alpha_home, beta_home = _setup_server(monkeypatch, tmp_path)
+    monkeypatch.setattr(paths, "STARTUP_ENV", {"OPENAI_API_KEY": "operator-A"})
+    monkeypatch.setenv("OPENAI_API_KEY", "operator-A")
+    profiles._pin_process_profile_home(beta_home)
+    monkeypatch.delattr(_lpp, "_launch_env", raising=False)
+    profiles._install_operator_env_as_agent_launch_env()
+    baseline_env = dict(os.environ)
+    observed: dict[str, object] = {}
+
+    class BetaSession:
+        profile = BETA
+
+        def save(self, skip_index: bool = False) -> None:
+            assert skip_index is True
+            scope = secret_scope.current_secret_scope() or {}
+            assert scope.get("OPENAI_API_KEY") == "operator-A"
+            observed["operator_key"] = secret_scope.get_secret("OPENAI_API_KEY")
+            observed["beta_own"] = secret_scope.get_secret("BETA_CUSTOM_KEY")
+
+    streaming._save_streaming_checkpoint(BetaSession())
+    assert observed["operator_key"] == "operator-A"
     assert observed["beta_own"] == SECRET_B
     assert not profiles._ENV_MIRROR_OWNERS
     assert not profiles._ENV_MIRROR_BASELINE
