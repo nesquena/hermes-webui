@@ -346,6 +346,8 @@
 
 ### Internal
 
+- **The context-lookup host tests skip, instead of erroring, when the test interpreter is missing `requests` or `httpx` (#9576, refs #8822).** The `recorded_agent_requests` fixture in `tests/test_issue8822_context_lookup_key_host.py` imported both libraries directly. An interpreter that has the Agent directory but is missing either library, or has a `requests` whose own dependency is missing, therefore failed all 37 lookup tests at setup. They now skip with a reason. Any other import failure still errors. With both libraries installed nothing changes. Test-only.
+
 - **The gateway-bridge roundtrip test passes when pytest's temp directory has a long name (#9566).** `test_private_unix_roundtrip_and_cleanup` created its Unix socket inside pytest's temp directory. A long basetemp, such as one named after a long worktree directory, pushed the socket path past the roughly 108-byte limit, so the server couldn't bind and the test failed with a misleading `FileNotFoundError`. When the path would be over 100 bytes, the test now puts the socket in a short private directory. If the listener stops early, its real error is reported.
 
 - **Test suite: one `hermes_cli` submodule object per run, so the Agent's auth-store lock can't wait on itself (#9534).** A test that dropped `hermes_cli.*` from `sys.modules` left two copies of the Agent's auth module in the process. A credential write then took the auth-store file lock through one copy and waited for it through the other until the 15 s timeout. Under Agent v0.23.6+ that caused an onboarding setup error and two provider-test failures in full runs only. The per-test guard in `tests/conftest.py` now restores any replaced `hermes_cli` submodules. Test-only.
