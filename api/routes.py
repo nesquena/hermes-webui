@@ -2435,6 +2435,7 @@ def _cron_jobs_cross_profile(active_profile: str) -> tuple[list[dict], list[dict
     from api.profiles import (
         cron_store_scope_for_home,
         get_hermes_home_for_profile,
+        is_live_profile_home_for_reads,
         list_profiles_api,
     )
 
@@ -2473,6 +2474,16 @@ def _cron_jobs_cross_profile(active_profile: str) -> tuple[list[dict], list[dict
     seen_homes: set[str] = set()
     for owner_profile in names:
         home = Path(get_hermes_home_for_profile(owner_profile))
+        # A stale client cookie or an outdated fast-path row can still name a profile
+        # whose home was deleted. Reading its cron jobs would call ensure_dirs() and
+        # mkdir `cron/` + `cron/output/` inside the ghost, making a tombstoned shell
+        # look alive. Skip any named home that is not live; the default/custom homes
+        # (not under profiles/) are unaffected. `owner_profile` is the LOGICAL name:
+        # a profile dir that is itself a symlink resolves into another profile's home,
+        # so the resolved path alone would validate the wrong home's identity and
+        # tombstone (the resolved path still drives containment and cron I/O).
+        if not is_live_profile_home_for_reads(home, owner_profile=owner_profile):
+            continue
         home_key = _home_key(home)
         if home_key in seen_homes:
             continue
@@ -4179,6 +4190,7 @@ from api.helpers import (
     read_body,
     MAX_BODY_BYTES,
     _security_headers,
+    flush_pending_auth_cookies,
     _sanitize_error,
     redact_session_data,
     public_session_projection,
@@ -18415,6 +18427,31 @@ def handle_get(handler, parsed) -> bool:
         )
 
     if parsed.path == "/login":
+        from api.auth import ensure_trusted_auth_session, has_signed_out_marker, is_auth_enabled
+
+        # Already signed in (session cookie or trusted proxy header): send the
+        # client to the app instead of a form it cannot use, e.g. an installed
+        # web app relaunched at its last URL, /login. `/login` is public, so
+        # check_auth() never reconciled the identity; do it here. Right after an
+        # explicit Sign Out, skip both the reconciliation and the redirect so a
+        # still-present proxy header cannot sign the user straight back in.
+        # The target is always `./`, the mount root from `<mount>/login`.
+        # `next` is deliberately not echoed: a server-generated `next` is
+        # prefix-stripped behind a subpath proxy, and only login.js knows the
+        # mount to remap it, so echoing it here could leave the mount.
+        if (
+            is_auth_enabled()
+            and not has_signed_out_marker(handler)
+            and ensure_trusted_auth_session(handler)
+        ):
+            handler.send_response(302)
+            handler.send_header("Location", "./")
+            handler.send_header("Cache-Control", "no-store")
+            handler.send_header("Content-Length", "0")
+            _security_headers(handler)
+            flush_pending_auth_cookies(handler)
+            handler.end_headers()
+            return True
         _settings = load_settings()
         _bn = _html.escape(_settings.get("bot_name") or "Hermes")
         # `settings.language` is None until the user explicitly picks a locale
@@ -18541,7 +18578,9 @@ def handle_get(handler, parsed) -> bool:
         from api.auth import (
             _passkey_feature_flag_enabled,
             ensure_trusted_auth_session,
+            existing_session_info,
             get_password_hash,
+            has_signed_out_marker,
             is_auth_enabled,
             is_oidc_auth_enabled,
             is_trusted_auth_enabled,
@@ -18553,7 +18592,14 @@ def handle_get(handler, parsed) -> bool:
         auth_enabled = is_auth_enabled()
         oidc_enabled = is_oidc_auth_enabled()
         if auth_enabled:
-            session_info = ensure_trusted_auth_session(handler)
+            # The login page Sign Out lands on fetches this route. While the
+            # signed-out marker is valid, report only an existing session and
+            # never mint one from a trusted proxy header, or the page itself
+            # would undo Sign Out.
+            if has_signed_out_marker(handler):
+                session_info = existing_session_info(handler)
+            else:
+                session_info = ensure_trusted_auth_session(handler)
             logged_in = bool(session_info)
         passkey_flag = _passkey_feature_flag_enabled()
         passkeys = registered_credentials() if passkey_flag else []
@@ -19360,20 +19406,43 @@ def handle_get(handler, parsed) -> bool:
                 wait_for_gateway_run_id,
             )
 
-            structured_gateway, run_id = wait_for_gateway_run_id(stream_id, GATEWAY_RUN_ID_WAIT_TIMEOUT)
-            if not run_id and structured_gateway:
+            # #9227: a native session relay registers under its deterministic
+            # id BEFORE the first submission, so a Stop on a turn that has not
+            # reached the Gateway can cancel it locally instead of waiting for
+            # a run id that cannot exist yet. `stop_gateway_run` on that id
+            # resolves to `SessionRelay.control("stop")`: a never-submitted
+            # turn cancels locally and returns True; an attempted-but-uncertain
+            # submission raises, which stop_gateway_run reports as False, so
+            # the existing retry contract (502, recovery kept) is preserved.
+            from api.gateway_sessions import active_session_run_id
+
+            structured_gateway = False
+            early_run_id = active_session_run_id(stream_id)
+            run_id = early_run_id
+            stopped = bool(early_run_id) and stop_gateway_run(early_run_id)
+            early_stop_refused = bool(early_run_id) and not stopped
+            if early_stop_refused:
+                # #9227 gate: the early registration also reaches a relay whose
+                # submission was attempted but not yet acknowledged. That is an
+                # uncertain admission, not an unsent turn, so a handler-level
+                # 502 here would drop the interrupt a published run id still
+                # allows. Keep the bounded published-run-ID wait and retry Stop
+                # against the acknowledged owner; only a wait that expires
+                # without one keeps the existing retry/recovery response.
+                run_id = None
+            if not stopped:
+                structured_gateway, run_id = wait_for_gateway_run_id(stream_id, GATEWAY_RUN_ID_WAIT_TIMEOUT)
+                stopped = bool(run_id) and stop_gateway_run(run_id)
+            if not stopped and (structured_gateway or early_stop_refused):
                 gateway_stop_blocked = True
-            if run_id:
-                if stop_gateway_run(run_id):
-                    owner_sid = stream_owner_session_id(stream_id)
-                    if owner_sid:
-                        settle_gateway_pending_run(
-                            owner_sid,
-                            run_id,
-                            reason="Gateway run was cancelled before approval resolution",
-                        )
-                else:
-                    gateway_stop_blocked = True
+            if stopped and run_id:
+                owner_sid = stream_owner_session_id(stream_id)
+                if owner_sid:
+                    settle_gateway_pending_run(
+                        owner_sid,
+                        run_id,
+                        reason="Gateway run was cancelled before approval resolution",
+                    )
         except Exception:
             logger.debug("Failed to stop gateway run during chat cancellation", exc_info=True)
             gateway_stop_blocked = True
@@ -24185,7 +24254,7 @@ def handle_post(handler, parsed) -> bool:
         return j(handler, {"credentials": registered_credentials()})
 
     if parsed.path == "/api/auth/logout":
-        from api.auth import clear_auth_cookie, ensure_trusted_auth_session, get_trusted_auth_logout_url, invalidate_session, parse_cookie
+        from api.auth import clear_auth_cookie, ensure_trusted_auth_session, get_trusted_auth_logout_url, invalidate_session, parse_cookie, set_signed_out_marker
         from api.helpers import clear_profile_cookie
 
         session_info = ensure_trusted_auth_session(handler)
@@ -24205,6 +24274,7 @@ def handle_post(handler, parsed) -> bool:
         _security_headers(handler)
         clear_auth_cookie(handler)
         clear_profile_cookie(handler)
+        set_signed_out_marker(handler)
         handler.end_headers()
         handler.wfile.write(body)
         return True
@@ -31722,6 +31792,8 @@ def start_session_turn(
     turn_source = str(source or "process_wakeup").strip() or "process_wakeup"
     try:
         s = get_session(session_id)
+    except SessionFileNamesOtherSession:
+        return {"error": "Session not found", "_status": 404, "reason": "session_owner_unknown"}
     except KeyError:
         return {"error": "Session not found", "_status": 404}
     if getattr(s, "_sidecar_names_other_session", None):
@@ -31759,6 +31831,14 @@ def start_session_turn(
     with _get_session_agent_lock(s.session_id):
         try:
             s = get_session(session_id)
+        except SessionFileNamesOtherSession:
+            # #9041: the sidecar was swapped for another session's body between
+            # the first read and this locked one, so the owner cannot be
+            # verified. Report it the same way the first read does (the
+            # ``reason`` tells the caller this is an unreadable owner, not a
+            # missing session); a plain 404 would be logged as a failed wake.
+            return {"error": "Session not found", "_status": 404,
+                    "reason": "session_owner_unknown"}
         except KeyError:
             return {"error": "Session not found", "_status": 404}
         if clear_process_wakeup_pause_if_model_changed(
@@ -38077,7 +38157,9 @@ def _mcp_runtime_status_by_name(servers=None, view=None) -> dict[str, dict]:
     try:
         from api.agent_compat import agent_attr
         from api.mcp_runtime import accepts_keywords, filter_runtime_status_to_view
-        get_mcp_status = agent_attr("tools.mcp_tool", "get_mcp_status", "tools.mcp_tool_discovery")
+        get_mcp_status = agent_attr(
+            "tools.mcp_tool", "get_mcp_status", ("tools.mcp_tool_discovery", "tools.mcp.manager")
+        )
         if isinstance(servers, dict) and accepts_keywords(get_mcp_status, "configured"):
             # Invalid entries are summarized as invalid_config by WebUI; keep them
             # out of the agent call so one bad entry cannot blank every status.

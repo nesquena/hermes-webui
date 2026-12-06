@@ -1629,7 +1629,7 @@ function _reconcileActiveSessionIdleStateFromList(serverRows) {
   // turn, so reconciling it here would blank the just-sent bubble + queue a
   // spurious force-reload. A long-hung session has _sendInProgress===false, so
   // it still gets unstuck — only the in-flight start window is protected.
-  if (typeof _sendInProgress !== 'undefined' && _sendInProgress && sid === _sendInProgressSid) return false;
+  if (typeof _sendInProgressFor === 'function' && _sendInProgressFor(sid)) return false;
   const serverRow=serverRows.find(s=>s&&s.session_id===sid);
   if (!serverRow) return false;
   if (!_isServerIdleSessionRow(serverRow)) return false;
@@ -1726,7 +1726,7 @@ function _purgeStaleInflightEntries() {
     // session actively mid-send (#2689 start-race) — during /api/chat/start the
     // server row is briefly idle while the client owns the optimistic INFLIGHT
     // entry; purging it here would drop the in-flight turn's local state.
-    if (typeof _sendInProgress !== 'undefined' && _sendInProgress && sid === _sendInProgressSid) {
+    if (typeof _sendInProgressFor === 'function' && _sendInProgressFor(sid)) {
       continue;
     }
     // The sidebar render must not purge what the idle reconciler preserved.
@@ -7619,7 +7619,7 @@ function _isOptimisticFirstTurnSessionRow(s){
 function _shouldKeepLocalOnlyOptimisticSessionRow(local){
   if(!_isOptimisticFirstTurnSessionRow(local)) return false;
   const sid=local.session_id;
-  if(typeof _sendInProgress!=='undefined'&&_sendInProgress&&sid===_sendInProgressSid) return true;
+  if(typeof _sendInProgressFor==='function'&&_sendInProgressFor(sid)) return true;
   const activeSid=S&&S.session&&S.session.session_id;
   const isActive=Boolean(activeSid&&activeSid===sid);
   const hasRuntimeConfirmation=Boolean(local.active_stream_id||local.pending_user_message||local.has_pending_user_message||local.pending_started_at);
