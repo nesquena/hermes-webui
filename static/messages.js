@@ -1065,6 +1065,13 @@ function _parkPendingSelections(){
 }
 if(typeof window!=='undefined') window._parkPendingSelections=_parkPendingSelections;
 
+// Parked entries, die bereits zurückgelegt wurden. Idempotenz wird an der
+// Identität des geparkten Eintrags festgemacht, nicht am Text: ein während des
+// Sendens unabhängig angelegter Block mit gleichem Text (aber eigenem Namen)
+// darf den geparkten Block nicht verdrängen. Ein zweiter Aufruf mit demselben
+// parked-Array legt dagegen nichts doppelt an.
+const _restoredParkedEntries=new WeakSet();
+
 function _restoreParkedSelections(parked){
   if(!Array.isArray(parked)||!parked.length)return;
   const defaultName=_selectedTextReplyT('context_block_name_default','Context');
@@ -1080,13 +1087,15 @@ function _restoreParkedSelections(parked){
     return id;
   };
   parked.forEach(s=>{
+    // Schon in einem früheren Aufruf zurückgelegt: nichts doppelt anlegen.
+    if(_restoredParkedEntries.has(s))return;
+    _restoredParkedEntries.add(s);
     const existing=_pendingSelections.find(c=>c.id===s.id);
     if(existing){
-      // Gleicher Inhalt an gleicher ID: schon zurückgelegt, nichts zu tun.
-      if(existing.text===s.text)return;
       // Die ID gehört inzwischen einem anderen Block (Neuanlage während des
-      // Sendens). Ein Skip würde den geparkten Entwurfskontext verlieren;
-      // er kommt deshalb unter einer frischen ID zurück.
+      // Sendens), auch wenn der Text zufällig gleich ist. Ein Skip würde den
+      // geparkten Entwurfskontext verlieren; er kommt deshalb unter einer
+      // frischen ID zurück.
       const id=freshId();
       const m=/^ctx-(\d+)$/.exec(s.id);
       const wasAutoName=m&&s.name===defaultName+' '+m[1];
