@@ -658,6 +658,45 @@ def _sidecar_stem_names_session(stem: str, session_id: str) -> bool:
     return stem == session_id or stem == f"session_{session_id}"
 
 
+def _loaded_sidecar_is_foreign(session) -> bool:
+    """True when a loaded sidecar's own body names a different session.
+
+    ``_sidecar_names_other_session`` is set for a foreign body *and* for a body
+    that declares no ``session_id`` at all (the loader mints one, which then
+    mismatches the stem). Only the first may be refused: a body naming no
+    session is a supported shape that listing has always shown, so dropping it
+    loses a visible session row. The loaders record which of the two it was in
+    ``_sidecar_body_declares_session_id``.
+    """
+    if getattr(session, '_sidecar_names_other_session', None) is None:
+        return False
+    # Recorded by every loader that sets the mark. Absent (an object built
+    # elsewhere) means we cannot tell the two apart — fail closed towards the
+    # #8861 protection.
+    return getattr(session, '_sidecar_body_declares_session_id', True)
+
+
+def _sidecar_may_claim_row(stem: str, session) -> bool:
+    """True when the sidecar at *stem* may contribute the row it loaded into.
+
+    #8861 must keep a foreign body from claiming its owner's row, but it must
+    not swallow the two supported shapes that also mismatch the stem:
+
+    - the canonical ``<id>.json`` and the legacy ``session_<id>.json`` alias;
+    - a body that declares **no** ``session_id`` at all, for which the loader
+      mints a fresh id (frozen master lists that row).
+
+    A body that declares some *other* session's id stays refused.
+    """
+    sid = str(getattr(session, 'session_id', '') or '')
+    if not sid:
+        return False
+    if _sidecar_stem_names_session(stem, sid):
+        return True
+    # Mismatched stem: only a body that names no session is still eligible.
+    return not _loaded_sidecar_is_foreign(session)
+
+
 def _write_session_index(updates=None, *, session_dir: Path | None = None, session_index_file: Path | None = None):
     """Update the session index file.
 
@@ -749,10 +788,15 @@ def _write_session_index(updates=None, *, session_dir: Path | None = None, sessi
                 # with this file's metadata (the #8861 sidebar overwrite, via
                 # whichever caller produced the object). Skipping the update
                 # fails closed: the existing row stays exactly as it is.
+                #
+                # A body that declares NO session_id is not a foreign body: the
+                # loader mints an id for it and listing has always shown that
+                # row. ``_loaded_sidecar_is_foreign`` separates the two, so this
+                # refusal no longer drops a supported row.
                 updated_map = {
                     s.session_id: s.compact()
                     for s in updates
-                    if not getattr(s, '_sidecar_names_other_session', None)
+                    if not _loaded_sidecar_is_foreign(s)
                 }
 
             existing = [
@@ -1547,6 +1591,10 @@ def _load_session_for_listing(sid) -> "Session | None":
     session._share_fields_misplaced = share_fields_misplaced
     if names_other_session:
         session._sidecar_names_other_session = sid
+        # #8861 follow-up: record whether the body actually declared an id.
+        # A body naming none is a supported shape (Session() mints one), so the
+        # ownership guards must not refuse it the way they refuse a foreign body.
+        session._sidecar_body_declares_session_id = bool(data.get('session_id'))
     if not collapsed_partials and 'anchor_scene_index' not in data:
         try:
             _legacy_sidecar_facts_put(
@@ -2658,6 +2706,10 @@ class Session:
         if _names_other_session:
             # Mark it so save() refuses. Loads still return it as before.
             session._sidecar_names_other_session = sid
+            # #8861 follow-up: a body that declares NO id is not a foreign body
+            # (Session() mints one for it); record which of the two this is so
+            # the ownership guards refuse only real foreign bodies.
+            session._sidecar_body_declares_session_id = bool(data.get('session_id'))
         if _collapsed_partials and _names_other_session:
             # Keep the collapse in memory only (see above), and skip the legacy
             # facts cache: the file still holds the uncollapsed transcript.
@@ -2796,6 +2848,9 @@ class Session:
                     session._loaded_metadata_only = True
                     if _names_other_session:
                         session._sidecar_names_other_session = sid
+                        # #8861 follow-up: distinguish a body that names another
+                        # session from one that names none (supported, minted id).
+                        session._sidecar_body_declares_session_id = bool(parsed.get('session_id'))
                     return session
                 # Cache miss → full-load. cls.load() itself populates the legacy
                 # facts cache with a TOCTOU-guarded write (expected_sig), so we
@@ -2827,6 +2882,9 @@ class Session:
             session._loaded_metadata_only = True
             if _names_other_session:
                 session._sidecar_names_other_session = sid
+                # #8861 follow-up: distinguish a body that names another
+                # session from one that names none (supported, minted id).
+                session._sidecar_body_declares_session_id = bool(parsed.get('session_id'))
             return session
         except Exception:
             # Corrupt prefix or decode error — fall back to full load
@@ -10001,7 +10059,7 @@ def all_sessions(
                     # id to the copy's metadata, and the backfill write then
                     # overwrites the owner's row. Keep the row as-is and write
                     # nothing back for it.
-                    if full and str(getattr(full, 'session_id', '') or '') != str(s.get('session_id') or ''):
+                    if full and not _sidecar_may_claim_row(str(s.get('session_id') or ''), full):
                         continue
                     if full:
                         index[i] = full.compact(sidebar_metadata_only=sidebar_metadata_only)
@@ -10065,7 +10123,7 @@ def all_sessions(
                     # only recovers a row when the file's body names the stem
                     # itself; anything else is skipped. Fail closed: no row is
                     # written and the owner's row is left untouched.
-                    if str(getattr(sidecar, 'session_id', '') or '') != sid:
+                    if not _sidecar_may_claim_row(sid, sidecar):
                         logger.debug(
                             "Skipping index recovery for %s.json: its body names %r",
                             sid, getattr(sidecar, 'session_id', None),
@@ -10163,9 +10221,9 @@ def all_sessions(
         try:
             s = _load_session_for_listing(p.stem)  # never saves (#9007)
             if not s: continue
-            sid = s.session_id
-            if not sid or not _sidecar_stem_names_session(p.stem, sid):
+            if not _sidecar_may_claim_row(p.stem, s):
                 continue
+            sid = s.session_id
             prev = seen_ids.get(sid)
             if prev is None or len(s.messages) > len(prev.messages):
                 seen_ids[sid] = s

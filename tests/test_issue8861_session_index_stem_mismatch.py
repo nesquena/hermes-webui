@@ -475,3 +475,101 @@ def test_rebuild_does_not_admit_a_foreign_file_with_a_legacy_style_name(store):
     models._write_session_index(updates=None)
 
     _assert_rebuild_keeps_owner(store, snapshots)
+
+
+# --- supported rows must not disappear (gate 2026-12-04 compatibility blocker) ------
+
+
+def test_a_body_that_names_no_session_still_lists(store):
+    """A sidecar whose body declares NO ``session_id`` keeps its row.
+
+    ``Session()`` mints an id for such a body, so the loaded id never matches
+    the file stem. The ownership guards must not read that mismatch as a
+    foreign body: frozen master lists this row, and dropping it removes a
+    session the user can see.
+    """
+    from api import models
+
+    _keep(store)
+    raw = json.loads((store / f"{KEEP}.json").read_text(encoding="utf-8"))
+    raw.pop("session_id", None)
+    raw["title"] = "NoBodyId"
+    (store / f"{COPY}.json").write_text(json.dumps(raw, indent=2), encoding="utf-8")
+
+    rows = models.all_sessions()
+    titles = {r.get("title") for r in rows}
+    assert "NoBodyId" in titles, (
+        f"a sidecar whose body names no session lost its row; listed={sorted(t for t in titles if t)}"
+    )
+
+
+def test_a_legacy_alias_file_still_lists(store):
+    """``session_<id>.json`` keeps listing under its body id.
+
+    The listing enumerates file stems, so the legacy alias is loaded as
+    ``session_<id>`` while its body names ``<id>``. That is the supported
+    legacy layout, not a foreign body, and the row must survive.
+    """
+    from api import models
+
+    _keep(store)
+    session = models.Session(session_id=VICTIM, title="Legacy", profile="work")
+    _turns(session, 4, base=500)
+    session.save(touch_updated_at=False)
+    models.SESSIONS.clear()
+    (store / f"{VICTIM}.json").rename(store / f"session_{VICTIM}.json")
+
+    rows = models.all_sessions()
+    titles = {r.get("title") for r in rows}
+    assert "Legacy" in titles, (
+        f"the legacy alias lost its row; listed={sorted(t for t in titles if t)}"
+    )
+    # The copy-shaped foreign body must still be refused next to it.
+    assert VICTIM not in _rows_by_id(rows) or _rows_by_id(rows)[VICTIM].get("title") == "Legacy"
+
+
+def test_an_indexed_row_whose_body_names_another_session_is_kept(store):
+    """An index row keyed by its own stem survives even when the body differs.
+
+    The backfill path used to re-key such a row onto the other session; the
+    guard now leaves the existing row alone rather than dropping it.
+    """
+    from api import models
+
+    _keep(store)
+    raw = json.loads((store / f"{KEEP}.json").read_text(encoding="utf-8"))
+    raw.update(title="RowKept", session_id="someone-else")
+    (store / f"{COPY}.json").write_text(json.dumps(raw, indent=2), encoding="utf-8")
+    entries = json.loads((store / "_index.json").read_bytes())
+    entries.append({
+        "session_id": COPY,
+        "title": "RowKept",
+        "profile": "work",
+        "message_count": 6,
+        "updated_at": 9000.0,
+        "created_at": 9000.0,
+    })
+    (store / "_index.json").write_text(json.dumps(entries, indent=2), encoding="utf-8")
+
+    rows = models.all_sessions()
+    titles = {r.get("title") for r in rows}
+    assert "RowKept" in titles, (
+        f"an indexed row whose body names another session was dropped; "
+        f"listed={sorted(t for t in titles if t)}"
+    )
+
+
+def test_a_foreign_body_is_still_refused_after_the_compatibility_fix(store):
+    """The compatibility repair must not weaken #8861's ownership protection."""
+    from api import models
+
+    _victim(store)
+    _copy(store, message_count=20)  # larger than the owner: must not win
+
+    rows = _rows_by_id(models.all_sessions())
+    assert rows[VICTIM]["message_count"] == 10, "the larger foreign copy stole the owner's row"
+    assert rows[VICTIM]["title"] == "Victim"
+    assert rows[VICTIM]["profile"] == "work"
+    assert not any(r.get("title") == "Copy" for r in rows.values()), (
+        "the foreign copy was listed as a session of its own"
+    )
