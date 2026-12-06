@@ -3145,7 +3145,7 @@ def _submit_stream_approval_mirror(session_id: str, approval_data: dict, cancel_
     return head, total
 
 
-def _gateway_done_anchor_target(session_payload, active_turn_identity, stream_id):
+def _gateway_done_anchor_target(session_payload, active_turn_identity, stream_id, *, session_id=None):
     """Worklog owner for this gateway turn, resolved from the RAW payload.
 
     ``public_session_projection`` redacts ``_active_turn_token`` from every
@@ -3159,7 +3159,7 @@ def _gateway_done_anchor_target(session_payload, active_turn_identity, stream_id
 
     messages = session_payload.get('messages') if isinstance(session_payload, dict) else None
     return _settled_anchor_scene_target_or_none(
-        messages or [], active_turn_identity, stream_id
+        messages or [], active_turn_identity, stream_id, session_id=session_id
     )
 
 
@@ -3908,7 +3908,7 @@ def _run_gateway_chat_streaming(
         # strips `_active_turn_token` from every row, so a later resolve always
         # returns None and the browser would skip saving the streamed Worklog.
         gateway_anchor_target = _gateway_done_anchor_target(
-            gateway_session_payload, active_turn_identity, stream_id
+            gateway_session_payload, active_turn_identity, stream_id, session_id=session_id
         )
         from api.helpers import public_session_projection
         gateway_public_session = public_session_projection(gateway_session_payload)
