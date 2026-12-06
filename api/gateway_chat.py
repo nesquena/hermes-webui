@@ -3355,6 +3355,23 @@ def _run_gateway_chat_streaming(
     # tail window (a held token prefix must never splice onto a reasoning frame).
     _reasoning_redactor = StreamDeltaRedactor()
 
+    def release_reasoning_tail():
+        """Release the held reasoning tail as one reasoning frame.
+
+        #9226: a tool boundary and a terminal settlement both CLOSE the
+        reasoning stream, so a held marker prefix must leave before them —
+        otherwise the reasoning that produced the boundary is persisted
+        incomplete and the missing characters arrive after the tool row.
+
+        The released text comes out of ``flush()`` already redacted, so it
+        goes straight to the sink: feeding it back through the redactor
+        would re-open a tail window and hold the very text we just released.
+        """
+        held = _reasoning_redactor.flush()
+        if held:
+            put_gateway_event("reasoning", {"text": held})
+        return bool(held)
+
     def put_gateway_event(event, data):
         if cancel_event.is_set() and not success_writeback_committed and event not in ("cancel", "error", "apperror"):
             return
@@ -3370,10 +3387,9 @@ def _run_gateway_chat_streaming(
         if event in ("done", "stream_end", "apperror"):
             flush_stream_delta_tail(_delta_redactor, put_gateway_event)
             # #8901: same for the reasoning stream — a held marker prefix must
-            # not be swallowed when the turn settles.
-            _held_reason = _reasoning_redactor.flush()
-            if _held_reason:
-                put_gateway_event("reasoning", {"text": _held_reason})
+            # not be swallowed when the turn settles. #9226: through the shared
+            # helper, so the released text never re-enters the redactor.
+            release_reasoning_tail()
         if event == "apperror" and isinstance(data, dict):
             data = data.copy()
             data.setdefault("session_id", session_id)
@@ -3521,6 +3537,13 @@ def _run_gateway_chat_streaming(
                             if not _safe_delta:
                                 return
                             data = {**data, "text": _safe_delta}
+                        elif event_name in ("tool", "tool_complete"):
+                            # #9226: a tool frame opens a new activity group, so
+                            # the reasoning that produced it ends here. Release
+                            # the held tail BEFORE the tool frame, or the live
+                            # stream shows the reasoning truncated and the missing
+                            # characters land after the tool row.
+                            release_reasoning_tail()
                         put_gateway_event(event_name, data)
 
                     final_text, usage, canonical_snapshot = run_session(
@@ -3570,6 +3593,13 @@ def _run_gateway_chat_streaming(
                     _gateway_http_error_event(exc, api_key_configured=bool(api_key))
                     if isinstance(exc, urllib.error.HTTPError) else str(exc)
                 )
+                # #9226: _settle_gateway_terminal_error snapshots the live
+                # buffers and persists the partial turn. The held reasoning
+                # tail must reach the snapshot BEFORE that read, or a failed
+                # turn is saved with the reasoning truncated even though the
+                # subsequent apperror flush completes it live.
+                flush_stream_delta_tail(_delta_redactor, put_gateway_event)
+                release_reasoning_tail()
                 error_payload = _settle_gateway_terminal_error(
                     session_id,
                     stream_id,
