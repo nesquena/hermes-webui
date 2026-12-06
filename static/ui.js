@@ -6040,7 +6040,19 @@ const _liveModelCache={};
 // Used by syncTopbar() to defer model corrections until the fetch completes,
 // preventing premature fallback to the first static model (#1169).
 const _liveModelFetchPending=new Set();
+let _liveModelGeneration=0;
 const _liveModelInFlight=new Map();
+
+function _retireLiveModelRequests(){
+  if(typeof _liveModelGeneration!=='number') _liveModelGeneration=0;
+  _liveModelGeneration++;
+  for(const [k,entry] of _liveModelInFlight.entries()){
+    if(!entry||entry.gen!==_liveModelGeneration) _liveModelInFlight.delete(k);
+  }
+  for(const k of Object.keys(_liveModelCache)) delete _liveModelCache[k];
+  _liveModelFetchPending.clear();
+}
+if(typeof window!=='undefined') window._retireLiveModelRequests=_retireLiveModelRequests;
 
 function _addLiveModelsToSelect(provider, models, sel){
   if(!provider||!models||!models.length||!sel) return 0;
@@ -6141,6 +6153,7 @@ function _addLiveModelsToSelect(provider, models, sel){
 async function _fetchLiveModels(provider, sel, requestSeq=null, requestedProfile=null){
   if(!provider||!sel) return;
   if(requestSeq!==null&&requestSeq!==_modelDropdownRequestSeq) return;
+  const liveGen=_liveModelGeneration;
   const currentProfile=requestedProfile!==null
     ? requestedProfile
     : ((typeof S!=='undefined'&&S.activeProfile)?S.activeProfile:'default');
@@ -6155,9 +6168,15 @@ async function _fetchLiveModels(provider, sel, requestSeq=null, requestedProfile
     return;
   }
 
-  let inFlightPromise=_liveModelInFlight.get(cacheKey);
+  const existingEntry=_liveModelInFlight.get(cacheKey);
+  let inFlightPromise=(existingEntry&&existingEntry.gen===liveGen)?existingEntry.promise:null;
   if(!inFlightPromise){
     _liveModelFetchPending.add(provider);
+    // Register the owner before the producer starts so its teardown always
+    // recognises (and can drop) the entry it owns, even if the transport
+    // throws synchronously before the promise is returned.
+    const entry={gen:liveGen,promise:null};
+    _liveModelInFlight.set(cacheKey,entry);
     inFlightPromise=(async()=>{
       try{
         const url=new URL('api/models/live',document.baseURI||location.href);
@@ -6166,24 +6185,28 @@ async function _fetchLiveModels(provider, sel, requestSeq=null, requestedProfile
         if(_redirectIfUnauth(_liveRes)) return null;
         const data=await _liveRes.json();
         if(!data.models||!data.models.length) return null;
+        if(liveGen!==_liveModelGeneration) return null;
         _liveModelCache[cacheKey]=data.models;
         return data.models;
       }catch(e){
         console.debug('[hermes] Live model fetch failed for',provider,e.message);
         return null;
       }finally{
-        _liveModelInFlight.delete(cacheKey);
+        if(_liveModelInFlight.get(cacheKey)===entry){
+          _liveModelInFlight.delete(cacheKey);
+        }
         let hasOther=false;
-        for(const k of _liveModelInFlight.keys()){
-          if(k.endsWith(`::${provider}`)){ hasOther=true; break; }
+        for(const [k,other] of _liveModelInFlight.entries()){
+          if(k.endsWith(`::${provider}`)&&other&&other.gen===_liveModelGeneration){ hasOther=true; break; }
         }
         if(!hasOther) _liveModelFetchPending.delete(provider);
       }
     })();
-    _liveModelInFlight.set(cacheKey,inFlightPromise);
+    entry.promise=inFlightPromise;
   }
 
   const models=await inFlightPromise;
+  if(liveGen!==_liveModelGeneration) return;
   if(requestSeq!==null&&requestSeq!==_modelDropdownRequestSeq) return;
   if(typeof S!=='undefined'&&S.activeProfile&&S.activeProfile!==currentProfile) return;
   if(!models||!models.length) return;

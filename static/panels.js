@@ -13302,6 +13302,9 @@ function _refreshModelDropdownsAfterProviderChange(){
     if(typeof window._invalidateSlashModelCache==='function'){
       window._invalidateSlashModelCache();
     }
+    if(typeof window._retireLiveModelRequests==='function'){
+      window._retireLiveModelRequests();
+    }
     // Fire-and-forget: don't block the providers panel refresh on a
     // dropdown rebuild. The composer/Settings dropdowns will catch up
     // on the very next paint frame.

@@ -312,11 +312,28 @@ model picker:
      active one, preserving newer in-flight hydrations installed after profile
      switches.
 
+4. **Provider-configuration change retirement:**
+   - When provider configuration changes (`_refreshModelDropdownsAfterProviderChange()`
+     in `static/panels.js`), `window._retireLiveModelRequests()` is invoked
+     before clearing the hydration slot. It bumps `_liveModelGeneration`, drops
+     older-generation entries from `_liveModelInFlight`, clears `_liveModelCache`,
+     and clears `_liveModelFetchPending`.
+   - Same-generation callers continue to coalesce into a single in-flight
+     request, while callers after a provider change start a new request under
+     the new generation instead of joining a retired one.
+   - A retired response must never:
+     1. fill `_liveModelCache`,
+     2. reach `_addLiveModelsToSelect` (the select), or
+     3. clear a newer pending owner in `_liveModelInFlight` or its
+        `_liveModelFetchPending` provider mark.
+
 ## Tests
 
 - `tests/test_issue7540_codex_catalog_fingerprint.py` covers server cache invariants.
 - `tests/test_issue7227_picker_catalog_refetch.py` covers the client-side
   hydration lifecycle, profile generation invalidation, and input preservation.
+- `tests/test_issue7399_live_model_retirement.py` covers live-model request and
+  catalog retirement on provider-configuration changes.
 
 `tests/test_profile_switch_models_disk_cache.py` covers the switch: the disk
 snapshot survives it and is served without a live rebuild, each source-axis
