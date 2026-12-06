@@ -751,9 +751,12 @@ are French or Spanish words too, so they vote but can't be
 that Italian word (`non` can when used as Italian pre-verbal negation, but not
 when French syntax uses it as an interjection before punctuation). Without
 such an Italian word, the shared words still vote when no other single
-language uses all of the text's weaker and shared words together: `come` with
-`la` ("Come la vedi?") or `il` with `con` ("Il test con la build."), but not
-`il` with `la` (also French) or `lo` with `con` (also Spanish). Directly after
+language uses all of the text's weaker and shared words together: `il` with
+`con` ("Il test con la build."), but not `il` with `la` (also French), `lo`
+with `con` (also Spanish) or `come` with `una` (Spanish "Come una manzana.",
+where `come` is the verb "eats"). A `come` that opens a question without `¿`
+is read as the Italian "how", which Spanish spells `cómo` ("Come la vedi?").
+Directly after
 an elision (`s'il`, `qu'il`, `d'un`) the weaker and shared words cast no vote
 at all, because French elides into them and Italian does not; an opening
 quotation mark is not an elision.

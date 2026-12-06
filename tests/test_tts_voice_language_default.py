@@ -102,6 +102,15 @@ _WEAK_PAIR_ITALIAN_REPLIES = [
 ]
 
 
+# Spanish replies whose only Italian-looking words are the verb "come"
+# (eats) and an article Spanish shares with Italian.
+_SPANISH_COME_REPLIES = [
+    "Come una manzana.",
+    "Come la paella.",
+    "Come un poco de pan.",
+]
+
+
 # Italian replies opening with a quotation mark ('...', ‘...’ and ’...’),
 # at the start of the text, after a line break or in the middle of a sentence.
 _QUOTED_ITALIAN_REPLIES = [
@@ -145,6 +154,16 @@ _QUOTED_ITALIAN_REPLIES = [
         ("Il voit la build.", ""),
         ("Lo veo con la build.", ""),
         ("Come with the build.", "en"),
+        # Spanish and Portuguese "come" is the verb "eats": with a shared
+        # article it is no Italian-only pair.
+        *[(text, "") for text in _SPANISH_COME_REPLIES],
+        ("Come uma maçã.", ""),
+        # Spanish opens a question with "¿" and spells "how" as "cómo".
+        ("¿Come la paella?", ""),
+        ("¿Cómo la ves?", ""),
+        # An unaccented "come" opening a question is the Italian "how".
+        ("Come va la build?", "it"),
+        ("Ciao, come va la build?", "it"),
         ("Quando a build termina?", ""),
         ("Je ne sais pas, non, la build est verte.", ""),
         # French "non" as interjection before punctuation does not anchor Italian backup.
@@ -471,6 +490,28 @@ def test_quoted_italian_reply_selects_an_italian_voice(monkeypatch, text, cfg, e
     captured = {}
     _stub_edge_tts(monkeypatch, captured)
     h = _post({"text": text}, client="10.42.1.10")
+    routes._handle_tts(h, None)
+    assert h.status == 200, h.payload()
+    assert captured["voice"] == expected
+
+
+@pytest.mark.parametrize("text", _SPANISH_COME_REPLIES)
+@pytest.mark.parametrize(
+    "cfg, expected",
+    [
+        ({}, "en-US-AvaMultilingualNeural"),
+        ({"tts": {"edge": {"voice": "en-US-GuyNeural"}}}, "en-US-GuyNeural"),
+        (
+            {"tts": {"edge": {"voice": "en-US-GuyNeural", "voices": {"it": "it-IT-IsabellaNeural"}}}},
+            "en-US-GuyNeural",
+        ),
+    ],
+)
+def test_spanish_come_reply_does_not_select_an_italian_voice(monkeypatch, text, cfg, expected):
+    _patch_profile_config(monkeypatch, cfg)
+    captured = {}
+    _stub_edge_tts(monkeypatch, captured)
+    h = _post({"text": text}, client="10.42.1.12")
     routes._handle_tts(h, None)
     assert h.status == 200, h.payload()
     assert captured["voice"] == expected

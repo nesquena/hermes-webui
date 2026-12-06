@@ -26714,10 +26714,11 @@ def _detect_text_lang(text: str) -> str:
             m.start() > 1
             and lowered[m.start() - 1] in "'’"
             and re.match(r"[a-zà-öø-ÿ]", lowered[m.start() - 2]) is not None,
+            m.start(),
         )
         for m in re.finditer(r"[a-zà-öø-ÿ]+", lowered)
     ]
-    words = [w for w, _ in tokens]
+    words = [w for w, _, _ in tokens]
     if len(words) < 3:
         return ""
     # No articles or prepositions Italian shares with French and Spanish
@@ -26761,10 +26762,11 @@ def _detect_text_lang(text: str) -> str:
     # (s'il, qu'il, lorsqu'il, d'un): after an apostrophe they cast no vote
     # at all, since two weak tokens can win the final vote on their own.
     # Italian elisions keep voting (c'è, l'errore, dell'ultima).
-    words = [
-        w for w, elided in tokens
+    voting = [
+        (w, start) for w, elided, start in tokens
         if not (elided and (w in weak_it_words or w in shared_words))
     ]
+    words = [w for w, _ in voting]
     it_votes = sum(1 for w in words if w in it_words)
     en_votes = sum(1 for w in words if w in en_words)
     # é/è are as common in French, Spanish and Portuguese; the word "è" is
@@ -26795,19 +26797,33 @@ def _detect_text_lang(text: str) -> str:
         weak_it_words.add("non")
     strong_it_votes = it_votes - sum(1 for w in words if w in weak_it_words)
     # Weak and shared words alone can still be Italian when no other language
-    # uses all of them: come (it/en) with la, or il (it/fr) with con (it/es),
-    # as in "Come la vedi?" and "Il test con la build.". "Il voit la ..." and
-    # "Lo veo con la ..." keep French or Spanish in common and stay weak.
+    # uses all of them: il (it/fr) with con (it/es), as in "Il test con la
+    # build.". "Il voit la ...", "Lo veo con la ..." and "Come una manzana."
+    # keep French or Spanish in common and stay weak.
     weak_shared_langs = {
         "il": {"it", "fr"}, "lo": {"it", "es"}, "di": {"it", "es"},
-        "ma": {"it", "fr"}, "come": {"it", "en"}, "cosa": {"it", "es", "pt"},
+        "ma": {"it", "fr"}, "come": {"it", "en", "es", "pt"},
+        "cosa": {"it", "es", "pt"},
         "non": {"it", "fr"}, "la": {"it", "fr", "es"}, "le": {"it", "fr", "es"},
         "un": {"it", "fr", "es"}, "una": {"it", "es"}, "con": {"it", "es"},
     }
+    # Spanish and Portuguese write "come" as the verb "eats", but spell the
+    # question word cómo/como, and a Spanish question opens with "¿". An
+    # unaccented "come" that opens a question without "¿" is therefore the
+    # Italian "how" ("Come la vedi?", "Ciao, come va la build?").
+    question_come = {
+        m.start(1)
+        for m in re.finditer(
+            r"(?:^|(?<=[.!?\n]))(?:[^.!?\n¿]*[,;:])?[\s\"'«“‘’(]*(come)\b[^.!?\n¿]*\?",
+            lowered,
+        )
+    }
     common_langs = None
-    for w in words:
+    for w, start in voting:
         if w in weak_it_words or w in shared_words:
             langs = weak_shared_langs.get(w, {"it"})
+            if start in question_come:
+                langs = {"it", "en"}
             common_langs = langs if common_langs is None else common_langs & langs
     only_italian_in_common = common_langs == {"it"}
     if (strong_it_votes or only_italian_in_common) and not any(
