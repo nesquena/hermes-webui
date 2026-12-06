@@ -456,24 +456,62 @@ def test_server_target_reports_the_ts_only_timestamp() -> None:
     assert target["assistant_timestamp"] == 1002.5
 
 
-def test_gateway_restamps_the_turn_token_after_a_canonical_overwrite() -> None:
-    """display_history() drops the token; the restamp keeps the owner provable."""
+def test_gateway_restamps_only_on_the_admission_timestamp() -> None:
+    """display_history() drops the token; admission ts proves which row is ours."""
     pytest.importorskip("api.gateway_chat")
     from api.gateway_chat import _gateway_done_anchor_target, _restamp_current_turn_token
 
-    identity = {"token": "stream-c:1000.1"}
+    identity = {"token": "stream-c:1000.1", "timestamp": 1000.1}
     canonical_rows = [
         {"role": "user", "content": "gateway prompt", "timestamp": 1000.1},
         {"role": "assistant", "content": "gateway answer", "timestamp": 1002.0},
     ]
     assert _gateway_done_anchor_target({"messages": canonical_rows}, identity, "stream-c") is None
-    assert _restamp_current_turn_token(canonical_rows, identity, "gateway prompt") is True
+    assert _restamp_current_turn_token(canonical_rows, identity) is True
     assert canonical_rows[0]["_active_turn_token"] == "stream-c:1000.1"
     target = _gateway_done_anchor_target({"messages": canonical_rows}, identity, "stream-c")
     assert target is not None
     assert target["assistant_message_index"] == 1
     # Idempotent: an already-stamped transcript is left alone.
-    assert _restamp_current_turn_token(canonical_rows, identity, "gateway prompt") is False
+    assert _restamp_current_turn_token(canonical_rows, identity) is False
+
+
+def test_gateway_restamp_refuses_text_only_or_ambiguous_matches() -> None:
+    """Prompt text is not ownership: a later turn can repeat it ('continue')."""
+    pytest.importorskip("api.gateway_chat")
+    from api.gateway_chat import _gateway_done_anchor_target, _restamp_current_turn_token
+
+    identity = {"token": "stream-r:1000.1", "timestamp": 1000.1}
+
+    # Two rows share the text and neither carries the admission timestamp: the
+    # later turn could be someone else's identical prompt, so nothing is stamped.
+    ambiguous = [
+        {"role": "user", "content": "continue", "timestamp": 900.0},
+        {"role": "assistant", "content": "first answer", "timestamp": 901.0},
+        {"role": "user", "content": "continue", "timestamp": 1010.0},
+        {"role": "assistant", "content": "later answer", "timestamp": 1011.0},
+    ]
+    assert _restamp_current_turn_token(ambiguous, identity) is False
+    assert all("_active_turn_token" not in row for row in ambiguous)
+    assert _gateway_done_anchor_target({"messages": ambiguous}, identity, "stream-r") is None
+
+    # Text matches this turn but the timestamp is not the admission one.
+    text_only = [
+        {"role": "user", "content": "gateway prompt", "timestamp": 999.0},
+        {"role": "assistant", "content": "answer", "timestamp": 1002.0},
+    ]
+    assert _restamp_current_turn_token(text_only, identity) is False
+
+    # No admission timestamp at all: nothing to prove ownership with.
+    assert _restamp_current_turn_token(text_only, {"token": "stream-r:1"}) is False
+
+    # A duplicated admission timestamp is ambiguous too.
+    duplicated = [
+        {"role": "user", "content": "a", "timestamp": 1000.1},
+        {"role": "user", "content": "b", "timestamp": 1000.1},
+        {"role": "assistant", "content": "answer", "timestamp": 1002.0},
+    ]
+    assert _restamp_current_turn_token(duplicated, identity) is False
 
 
 def test_gateway_target_survives_public_projection_stripping_the_token() -> None:
