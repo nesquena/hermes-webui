@@ -1067,14 +1067,35 @@ if(typeof window!=='undefined') window._parkPendingSelections=_parkPendingSelect
 
 function _restoreParkedSelections(parked){
   if(!Array.isArray(parked)||!parked.length)return;
-  const ids=new Set(_pendingSelections.map(s=>s.id));
+  const defaultName=_selectedTextReplyT('context_block_name_default','Context');
+  // Während des Sendens kann _selectionIdCounter zurückgesetzt worden sein
+  // (letzter temporärer Block entfernt). Ein danach neu angelegter Block kann
+  // deshalb die ID eines geparkten Blocks wiederverwenden. Frische IDs müssen
+  // sowohl die aktuell sichtbaren als auch die noch geparkten IDs meiden.
+  const parkedIds=new Set(parked.map(s=>s.id));
+  const freshId=()=>{
+    let id;
+    do{ id='ctx-'+(++_selectionIdCounter); }
+    while(parkedIds.has(id)||_pendingSelections.some(c=>c.id===id));
+    return id;
+  };
   parked.forEach(s=>{
-    if(ids.has(s.id))return;
+    const existing=_pendingSelections.find(c=>c.id===s.id);
+    if(existing){
+      // Gleicher Inhalt an gleicher ID: schon zurückgelegt, nichts zu tun.
+      if(existing.text===s.text)return;
+      // Die ID gehört inzwischen einem anderen Block (Neuanlage während des
+      // Sendens). Ein Skip würde den geparkten Entwurfskontext verlieren;
+      // er kommt deshalb unter einer frischen ID zurück.
+      const id=freshId();
+      const m=/^ctx-(\d+)$/.exec(s.id);
+      const wasAutoName=m&&s.name===defaultName+' '+m[1];
+      _pendingSelections.push({id,name:wasAutoName?defaultName+' '+id.slice(4):s.name,text:s.text});
+      return;
+    }
     _pendingSelections.push({id:s.id,name:s.name,text:s.text});
-    // Während des Sendens kann _selectionIdCounter zurückgesetzt worden sein
-    // (letzter temporärer Block entfernt). Die zurückgeholte ID bleibt trotzdem
-    // vergeben, sonst bekommt der nächste Block dieselbe und ein Entfernen
-    // löscht beide Chips.
+    // Die zurückgeholte ID bleibt vergeben, sonst bekommt der nächste Block
+    // dieselbe und ein Entfernen löscht beide Chips.
     const m=/^ctx-(\d+)$/.exec(s.id);
     if(m){
       const n=parseInt(m[1],10);
