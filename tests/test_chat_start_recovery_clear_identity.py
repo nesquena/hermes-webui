@@ -76,9 +76,35 @@ def store(tmp_path, monkeypatch):
         s.save(touch_updated_at=False)
     sessions.clear()
     config.SESSION_AGENT_CACHE.clear()
+    _clear_stream_state(config, routes)
     yield directory, sessions
     config.SESSION_AGENT_CACHE.clear()
     routes._session_list_cache_clear()
+    _clear_stream_state(config, routes)
+
+
+def _clear_stream_state(config, routes):
+    """Drop every stream/run registration this module's turns leave behind.
+
+    ``_active_stream_ids()`` unions ``models.STREAMS`` with ``config.ACTIVE_RUNS``.
+    A turn that launches a worker leaves entries in both (plus the owner map), so
+    ``_cli_sessions_streaming_freeze_marker()`` keeps answering a marker for the
+    rest of the process -- and that bypasses the ``_CLI_SESSIONS_CACHE_TTL_SECONDS``
+    gate, which makes an unrelated test asserting a disabled cache defers fail.
+    Clearing the real registries here keeps this module from leaking into its
+    neighbours.
+    """
+    import api.models as models
+
+    for registry in (
+        getattr(models, "STREAMS", None),
+        getattr(config, "ACTIVE_RUNS", None),
+        getattr(config, "STREAM_SESSION_OWNERS", None),
+        getattr(config, "STREAM_GOAL_RELATED", None),
+        getattr(routes, "STREAMS", None),
+    ):
+        if registry is not None:
+            registry.clear()
 
 
 def _stamp_recovery(models, directory):
