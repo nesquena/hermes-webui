@@ -328,7 +328,8 @@ def test_relaunch_handoff_is_private_to_managed_agent_startup():
     skip_dirs = {".git", "node_modules", "tests", "__pycache__", ".venv", "venv"}
     readers = []
     for dirpath, dirnames, filenames in os.walk(WEBUI_ROOT):
-        dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+        generated_at_root = {"build", "dist"} if Path(dirpath) == WEBUI_ROOT else set()
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs and d not in generated_at_root]
         for name in filenames:
             path = Path(dirpath) / name
             if path.suffix in {".py", ".sh", ".bash", ".ps1", ".js", ".nix"} and HANDOFF in path.read_text(
