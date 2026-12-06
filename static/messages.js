@@ -4295,10 +4295,13 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     if(!lastAsst||lastAsst.role!=='assistant') return projectedScene;
     let turnStart=-1;
     for(let idx=lastAsstIndex-1;idx>=0;idx-=1){
-      if(messages[idx]&&messages[idx].role==='user'){
-        turnStart=idx;
-        break;
-      }
+      const message=messages[idx];
+      if(!message||message.role!=='user') continue;
+      // A mid-turn /steer instruction is not this turn's start: skipping it keeps
+      // the settled rows produced before the steer inside the Worklog.
+      if(message.display_kind==='steer') continue;
+      turnStart=idx;
+      break;
     }
     const base=(projectedScene&&typeof projectedScene==='object')?projectedScene:{};
     const sceneMode=base.mode==='transparent_stream'||base.mode==='hide_all_activity' ? base.mode : _anchorSceneActiveMode();
@@ -4650,10 +4653,12 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     if(!target||target.role!=='assistant') return '';
     let turnStart=0;
     for(let idx=targetIndex-1;idx>=0;idx-=1){
-      if(messages[idx]&&messages[idx].role==='user'){
-        turnStart=idx;
-        break;
-      }
+      const message=messages[idx];
+      if(!message||message.role!=='user') continue;
+      // Owned by the same rule as the settled scene: a /steer row continues the turn.
+      if(message.display_kind==='steer') continue;
+      turnStart=idx;
+      break;
     }
     let hasStableOwnerSignal=false;
     const ownerRows=[];

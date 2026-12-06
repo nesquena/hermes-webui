@@ -351,3 +351,170 @@ def test_server_target_ignores_a_mid_turn_compaction_marker() -> None:
     assert target is not None
     assert target["assistant_message_index"] == 3
     assert target["assistant_timestamp"] == 1002.0
+
+
+def test_server_target_skips_a_mid_turn_steer_row() -> None:
+    """A /steer instruction is a user row inside the turn, not a boundary."""
+    streaming = _streaming_module()
+    messages = [
+        _turn_row("prompt", 1000.1, "stream-s:1000.1"),
+        _assistant_row("interim answer", 1001.0),
+        {"role": "user", "content": "actually do X instead", "timestamp": 1001.5, "display_kind": "steer"},
+        _assistant_row("final answer", 1002.0),
+    ]
+    target = streaming._settled_anchor_scene_target(
+        messages, {"token": "stream-s:1000.1"}, "stream-s"
+    )
+    assert target is not None
+    assert target["assistant_message_index"] == 3
+    assert target["assistant_timestamp"] == 1002.0
+
+
+def test_server_target_stops_at_the_next_real_turn() -> None:
+    """Skipping in-turn rows must not carry the scan into the next turn."""
+    streaming = _streaming_module()
+    messages = [
+        _turn_row("prompt", 1000.1, "stream-t:1000.1"),
+        _assistant_row("interim answer", 1001.0),
+        {"role": "user", "content": "steer here", "timestamp": 1001.5, "display_kind": "steer"},
+        _assistant_row("final answer", 1002.0),
+        {"role": "user", "content": "next turn prompt", "timestamp": 1010.0, "_active_turn_token": "stream-u:1010.0"},
+        _assistant_row("next turn answer", 1011.0),
+    ]
+    target = streaming._settled_anchor_scene_target(
+        messages, {"token": "stream-t:1000.1"}, "stream-t"
+    )
+    assert target is not None
+    assert target["assistant_message_index"] == 3
+    assert target["assistant_timestamp"] == 1002.0
+
+
+def test_server_target_skips_scaffolding_prompts() -> None:
+    """Agent scaffolding prompts are user rows, not turn boundaries."""
+    streaming = _streaming_module()
+    messages = [
+        _turn_row("prompt", 1000.1, "stream-d:1000.1"),
+        _assistant_row("interim answer", 1001.0),
+        {"role": "user", "content": "verification nudge", "timestamp": 1001.2, "_verification_stop_synthetic": True},
+        {"role": "user", "content": streaming._MAX_ITERATION_SUMMARY_REQUEST, "timestamp": 1001.4},
+        {"role": "assistant", "content": "final answer", "timestamp": 1002.0},
+    ]
+    target = streaming._settled_anchor_scene_target(
+        messages, {"token": "stream-d:1000.1"}, "stream-d"
+    )
+    assert target is not None
+    assert target["assistant_message_index"] == 4
+
+
+def test_server_target_skips_an_untokened_compaction_carrier() -> None:
+    streaming = _streaming_module()
+    messages = [
+        _turn_row("prompt", 1000.1, "stream-k:1000.1"),
+        _assistant_row("interim answer", 1001.0),
+        {"role": "user", "content": "[CONTEXT SUMMARY]: prior work summarised", "timestamp": 1001.5},
+        _assistant_row("final answer", 1002.0),
+    ]
+    target = streaming._settled_anchor_scene_target(
+        messages, {"token": "stream-k:1000.1"}, "stream-k"
+    )
+    assert target is not None
+    assert target["assistant_message_index"] == 3
+
+
+def test_server_target_breaks_on_a_merged_carrier_with_a_foreign_token() -> None:
+    """A carrier stamped with another turn's token wraps a LATER real prompt."""
+    streaming = _streaming_module()
+    messages = [
+        _turn_row("prompt", 1000.1, "stream-m:1000.1"),
+        _assistant_row("final answer", 1001.0),
+        {
+            "role": "user",
+            "content": "[END OF PRIOR CONTEXT - COMPACTION SUMMARY BELOW]\n[next prompt]",
+            "timestamp": 1010.0,
+            "_active_turn_token": "stream-next:1010.0",
+        },
+        _assistant_row("next turn answer", 1011.0),
+    ]
+    target = streaming._settled_anchor_scene_target(
+        messages, {"token": "stream-m:1000.1"}, "stream-m"
+    )
+    assert target is not None
+    assert target["assistant_message_index"] == 1
+
+
+def test_server_target_reports_the_ts_only_timestamp() -> None:
+    """Settlement may stamp `_ts` without `timestamp`; the client matches both."""
+    streaming = _streaming_module()
+    messages = [
+        _turn_row("prompt", 1000.1, "stream-ts:1000.1"),
+        {"role": "assistant", "content": "final answer", "_ts": 1002.5},
+    ]
+    target = streaming._settled_anchor_scene_target(
+        messages, {"token": "stream-ts:1000.1"}, "stream-ts"
+    )
+    assert target is not None
+    assert target["assistant_timestamp"] == 1002.5
+
+
+def test_gateway_restamps_the_turn_token_after_a_canonical_overwrite() -> None:
+    """display_history() drops the token; the restamp keeps the owner provable."""
+    pytest.importorskip("api.gateway_chat")
+    from api.gateway_chat import _gateway_done_anchor_target, _restamp_current_turn_token
+
+    identity = {"token": "stream-c:1000.1"}
+    canonical_rows = [
+        {"role": "user", "content": "gateway prompt", "timestamp": 1000.1},
+        {"role": "assistant", "content": "gateway answer", "timestamp": 1002.0},
+    ]
+    assert _gateway_done_anchor_target({"messages": canonical_rows}, identity, "stream-c") is None
+    assert _restamp_current_turn_token(canonical_rows, identity, "gateway prompt") is True
+    assert canonical_rows[0]["_active_turn_token"] == "stream-c:1000.1"
+    target = _gateway_done_anchor_target({"messages": canonical_rows}, identity, "stream-c")
+    assert target is not None
+    assert target["assistant_message_index"] == 1
+    # Idempotent: an already-stamped transcript is left alone.
+    assert _restamp_current_turn_token(canonical_rows, identity, "gateway prompt") is False
+
+
+def test_gateway_target_survives_public_projection_stripping_the_token() -> None:
+    """The gateway emits a real target only when it resolves before projecting."""
+    pytest.importorskip("api.gateway_chat")
+    from api.gateway_chat import _gateway_done_anchor_target
+    from api.helpers import public_session_projection
+
+    raw = {
+        "session_id": "sid-gateway",
+        "messages": [
+            _turn_row("gateway prompt", 1000.1, "stream-g:1000.1"),
+            _assistant_row("gateway answer", 1002.0),
+        ],
+    }
+    projected = public_session_projection(raw)
+    # The trap this test documents: the public projection drops the only proof
+    # of turn ownership, so a post-projection resolve can never find the turn.
+    assert projected["messages"]
+    assert all("_active_turn_token" not in row for row in projected["messages"])
+    # Row order and count survive projection, so the pre-projection index still
+    # addresses the same row on the client.
+    assert len(projected["messages"]) == len(raw["messages"])
+
+    target = _gateway_done_anchor_target(raw, {"token": "stream-g:1000.1"}, "stream-g")
+    assert target is not None
+    assert target["stream_id"] == "stream-g"
+    assert target["assistant_message_index"] == 1
+    assert _gateway_done_anchor_target(projected, {"token": "stream-g:1000.1"}, "stream-g") is None
+
+
+def test_server_target_survives_a_steer_before_any_answer() -> None:
+    """Pre-fix this returned None (the steer looked like the next turn)."""
+    streaming = _streaming_module()
+    messages = [
+        _turn_row("prompt", 1000.1, "stream-y:1000.1"),
+        {"role": "user", "content": "use staging please", "timestamp": 1000.5, "display_kind": "steer"},
+        _assistant_row("final answer", 1002.0),
+    ]
+    target = streaming._settled_anchor_scene_target(
+        messages, {"token": "stream-y:1000.1"}, "stream-y"
+    )
+    assert target is not None
+    assert target["assistant_message_index"] == 2

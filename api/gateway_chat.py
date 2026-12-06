@@ -3145,6 +3145,54 @@ def _submit_stream_approval_mirror(session_id: str, approval_data: dict, cancel_
     return head, total
 
 
+def _restamp_current_turn_token(messages, active_turn_identity, msg_text) -> bool:
+    """Re-stamp this turn's user row after a canonical display overwrite.
+
+    ``display_history()`` projects Gateway rows and drops the WebUI turn token,
+    which is the only proof of which user row opened this turn. Without it the
+    settled Worklog owner resolves to ``None`` and the browser skips saving the
+    scene, so stamp the row whose text is the prompt this turn ran.
+    """
+    from api.streaming import _active_turn_token_matches
+
+    token = active_turn_identity.get('token') if isinstance(active_turn_identity, dict) else None
+    if not token or not isinstance(messages, list):
+        return False
+    if any(_active_turn_token_matches(row, active_turn_identity) for row in messages):
+        return False
+    expected = ' '.join(str(msg_text or '').split())
+    if not expected:
+        return False
+    for row in reversed(messages):
+        if not isinstance(row, dict) or row.get('role') != 'user':
+            continue
+        if ' '.join(str(row.get('content') or '').split()) != expected:
+            continue
+        row['_active_turn_token'] = token
+        return True
+    return False
+
+
+def _gateway_done_anchor_target(session_payload, active_turn_identity, stream_id):
+    """Worklog owner for this gateway turn, resolved from the RAW payload.
+
+    ``public_session_projection`` redacts ``_active_turn_token`` from every
+    message row, and that token is the only proof of which user row opened this
+    turn. Resolving after projection therefore always yields ``None`` and the
+    browser skips saving the streamed Worklog, so the resolve must happen on the
+    payload as built. Row order and count survive projection, so the index stays
+    addressable for the client.
+    """
+    from api.streaming import _settled_anchor_scene_target
+
+    messages = session_payload.get('messages') if isinstance(session_payload, dict) else None
+    try:
+        return _settled_anchor_scene_target(messages or [], active_turn_identity, stream_id)
+    except Exception:
+        logger.debug("gateway settled anchor target resolve failed", exc_info=True)
+        return None
+
+
 def _run_gateway_chat_streaming(
     session_id,
     msg_text,
@@ -3759,6 +3807,10 @@ def _run_gateway_chat_streaming(
                 info = canonical_snapshot.get("info") or {}
                 persisted_model = info.get("model") or s.model
                 persisted_model_provider = info.get("provider") or s.model_provider
+            # A canonical display overwrite drops the WebUI turn token, so put it
+            # back on the row this turn opened before the pending fields are
+            # cleared and the done payload is built.
+            _restamp_current_turn_token(s.messages, active_turn_identity, msg_text)
             s.active_stream_id = None
             s.gateway_run = None
             s.pending_user_message = None
@@ -3878,25 +3930,16 @@ def _run_gateway_chat_streaming(
                 session_id,
                 goal_exc,
             )
-        from api.streaming import _session_payload_with_full_messages, _settled_anchor_scene_target
+        from api.streaming import _session_payload_with_full_messages
         gateway_session_payload = _session_payload_with_full_messages(s, tool_calls=[])
+        # Resolve the Worklog owner BEFORE projecting: the public projection
+        # strips `_active_turn_token` from every row, so a later resolve always
+        # returns None and the browser would skip saving the streamed Worklog.
+        gateway_anchor_target = _gateway_done_anchor_target(
+            gateway_session_payload, active_turn_identity, stream_id
+        )
         from api.helpers import public_session_projection
         gateway_public_session = public_session_projection(gateway_session_payload)
-        # Same authoritative Worklog owner as the WebUI streaming settle; the
-        # browser consumes it instead of guessing a target from list position.
-        try:
-            gateway_anchor_target = _settled_anchor_scene_target(
-                (gateway_public_session or {}).get('messages') or [],
-                active_turn_identity,
-                stream_id,
-            )
-        except Exception:
-            gateway_anchor_target = None
-            logger.debug(
-                "gateway settled anchor target resolve failed for %s",
-                session_id,
-                exc_info=True,
-            )
         put_gateway_event("done", {
             "session": gateway_public_session,
             "usage": usage,

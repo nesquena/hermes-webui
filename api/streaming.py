@@ -3994,6 +3994,35 @@ def _active_turn_checkpoint_index(messages, identity) -> int | None:
     return found
 
 
+def _is_in_turn_user_control_row(message) -> bool:
+    """True when a USER row continues this turn instead of opening a new one.
+
+    Settlement persists mid-turn instructions as user rows and keeps them
+    before the turn's final answer: ``/steer`` control rows (``display_kind ==
+    'steer'``), context-compaction markers, Agent scaffolding prompts
+    (verification nudges, the max-iteration summary request) and compaction
+    handoff carriers. Treating one of them as the next turn's prompt ends the
+    scan early and hands the Worklog scene to an earlier answer.
+    """
+    if not isinstance(message, dict) or message.get('role') != 'user':
+        return False
+    if message.get('display_kind') == 'steer':
+        return True
+    if (
+        _is_context_compression_marker(message)
+        or _is_synthetic_control_message(message)
+        or _is_synthetic_max_iteration_summary_request(message)
+    ):
+        return True
+    # A compaction handoff carrier belongs to this turn only while it carries no
+    # turn token of its own; a merged carrier stamped with a FOREIGN token wraps
+    # a LATER real prompt and must still end the turn.
+    return bool(
+        not message.get('_active_turn_token')
+        and _replay_user_row_is_compaction_carrier(message)
+    )
+
+
 def _settled_anchor_scene_target(messages, active_turn_identity, stream_id) -> dict | None:
     """Authoritative owner of this turn's settled Worklog scene.
 
@@ -4016,21 +4045,29 @@ def _settled_anchor_scene_target(messages, active_turn_identity, stream_id) -> d
         message = messages[idx]
         if not isinstance(message, dict):
             continue
-        if message.get('role') == 'user':
-            # A mid-turn compression marker is not a turn boundary.
-            if _is_context_compression_marker(message):
+        if _is_synthetic_control_message(message) or _is_context_compression_marker(message):
+            continue
+        role = message.get('role')
+        if role == 'user':
+            # Only a row that OPENS a turn ends this one; mid-turn instructions
+            # (a /steer row, a compaction carrier, a scaffolding prompt) stay inside.
+            if _is_in_turn_user_control_row(message):
                 continue
             break
-        if message.get('role') == 'assistant':
+        if role == 'assistant':
             target_index = idx
     if target_index is None:
         return None
     target = messages[target_index]
+    # The client matches `_ts` first, so prefer it when settlement stamped only that.
+    target_timestamp = target.get('_ts')
+    if target_timestamp is None:
+        target_timestamp = target.get('timestamp')
     return {
         'stream_id': str(stream_id or ''),
         'user_message_index': checkpoint_at,
         'assistant_message_index': target_index,
-        'assistant_timestamp': target.get('timestamp'),
+        'assistant_timestamp': target_timestamp,
         'message_count': len(messages or []),
     }
 
@@ -19332,6 +19369,7 @@ def _run_agent_streaming(
                         ):
                             # Retry succeeded — persist the result normally.
                             _done_session_payload = None
+                            _heal_anchor_target = None
                             if s is not None:
                                 if _checkpoint_stop is not None:
                                     _checkpoint_stop.set()
@@ -19391,16 +19429,26 @@ def _run_agent_streaming(
                                     s.pending_started_at = None
                                     s.pending_user_source = None
                                     s.save()
+                                    _raw_done_session_payload = _session_payload_with_full_messages(
+                                        s, tool_calls=s.tool_calls
+                                    )
                                     _done_session_payload = redact_session_data(
-                                        _session_payload_with_full_messages(
-                                            s, tool_calls=s.tool_calls
-                                        )
+                                        _raw_done_session_payload
+                                    )
+                                    # Resolve the Worklog owner from the RAW payload:
+                                    # redaction strips `_active_turn_token`, the only
+                                    # proof of which user row opened this turn.
+                                    _heal_anchor_target = _settled_anchor_scene_target(
+                                        (_raw_done_session_payload or {}).get('messages') or [],
+                                        _active_turn_identity,
+                                        stream_id,
                                     )
                             _observe_runtime_model()
                             if _done_session_payload is not None:
                                 put('done', {
                                     'session': _done_session_payload,
                                     'usage': {'input_tokens': 0, 'output_tokens': 0},
+                                    'anchor_target': _heal_anchor_target,
                                 })
                                 put('stream_end', {'session_id': session_id})
                             logger.info('[webui] self-heal (except path): retry succeeded')
