@@ -3145,55 +3145,6 @@ def _submit_stream_approval_mirror(session_id: str, approval_data: dict, cancel_
     return head, total
 
 
-def _restamp_current_turn_token(messages, active_turn_identity) -> bool:
-    """Re-stamp this turn's user row after a canonical display overwrite.
-
-    ``display_history()`` projects Gateway rows and drops the WebUI turn token,
-    which is the only proof of which user row opened this turn.
-
-    The link must come from the Gateway admission, never from prompt text: another
-    client can finish a later turn with identical text ("continue") before this
-    turn's canonical fetch, and text matching would stamp THAT row and point the
-    Worklog at the wrong answer. ``pending_started_at`` is the admission timestamp
-    this stream's token is built from, so accept it only when exactly one user row
-    carries it. Anything else leaves the transcript untouched (the browser then
-    skips the attach instead of saving the scene under a guessed row).
-    """
-    from api.streaming import _active_turn_token_matches
-
-    token = active_turn_identity.get('token') if isinstance(active_turn_identity, dict) else None
-    if not token or not isinstance(messages, list):
-        return False
-    if any(_active_turn_token_matches(row, active_turn_identity) for row in messages):
-        return False
-    admission_ts = active_turn_identity.get('timestamp')
-    if admission_ts is None:
-        return False
-    try:
-        wanted = float(admission_ts)
-    except (TypeError, ValueError):
-        return False
-    matches = []
-    for row in messages:
-        if not isinstance(row, dict) or row.get('role') != 'user':
-            continue
-        raw = row.get('_ts')
-        if raw is None:
-            raw = row.get('timestamp')
-        if raw is None:
-            continue
-        try:
-            if float(raw) != wanted:
-                continue
-        except (TypeError, ValueError):
-            continue
-        matches.append(row)
-    if len(matches) != 1:
-        return False
-    matches[0]['_active_turn_token'] = token
-    return True
-
-
 def _gateway_done_anchor_target(session_payload, active_turn_identity, stream_id):
     """Worklog owner for this gateway turn, resolved from the RAW payload.
 
@@ -3828,11 +3779,12 @@ def _run_gateway_chat_streaming(
                 info = canonical_snapshot.get("info") or {}
                 persisted_model = info.get("model") or s.model
                 persisted_model_provider = info.get("provider") or s.model_provider
-            # A canonical display overwrite drops the WebUI turn token, so put it
-            # back on the row this turn opened before the pending fields are
-            # cleared and the done payload is built. Admission-timestamp proof
-            # only; prompt text is not ownership.
-            _restamp_current_turn_token(s.messages, active_turn_identity)
+            # No restamp here: the canonical display projection drops the turn
+            # token and its transcript rows carry no admission identity (no
+            # `input_id`; the Gateway selects its own timestamps), so the owner
+            # cannot be proved. Resolving then yields None and the browser skips
+            # the attach — a guessed row would save this turn's Worklog under
+            # another turn's answer.
             s.active_stream_id = None
             s.gateway_run = None
             s.pending_user_message = None
