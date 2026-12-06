@@ -29,6 +29,9 @@ FORMS = [
     "%MY-VAR%",
     "$MY-VAR",
     "~/$FOO",
+    "${archive/$FOO",
+    "${archive/$1abc",
+    "${a $FOO/$MY-VAR",
 ]
 
 
@@ -128,6 +131,35 @@ def test_doubled_dollar_keeps_the_platform_result(profile):
     assert expand_path_vars("$$FOO", {"FOO": str(target)}, windows=True) == "$FOO"
     assert _resolve(profile.work, windows=False) == []
     assert _resolve(profile.work, windows=True) == []
+
+
+def test_windows_lookup_is_case_insensitive(profile):
+    """Windows env lookup is case-insensitive; POSIX lookup stays case-sensitive (#9544)."""
+    from api.skill_runtime import expand_path_vars
+
+    env = {"LOCALAPPDATA": "/app/data", "My-Var": "/Z"}
+
+    # Windows matches any casing of %NAME%, $NAME, and ${NAME} regardless of key casing.
+    assert expand_path_vars("%LocalAppData%", env, windows=True) == "/app/data"
+    assert expand_path_vars("%localappdata%", env, windows=True) == "/app/data"
+    assert expand_path_vars("$LocalAppData", env, windows=True) == "/app/data"
+    assert expand_path_vars("${LocalAppData}", env, windows=True) == "/app/data"
+    assert expand_path_vars("%MY-VAR%", env, windows=True) == "/Z"
+    assert expand_path_vars("$my-var", env, windows=True) == "/Z"
+    assert expand_path_vars("${MY-VAR}", env, windows=True) == "/Z"
+
+    # POSIX remains case-sensitive.
+    assert expand_path_vars("$LocalAppData", env, windows=False) == "$LocalAppData"
+    assert expand_path_vars("${LocalAppData}", env, windows=False) == "${LocalAppData}"
+    assert expand_path_vars("$LOCALAPPDATA", env, windows=False) == "/app/data"
+
+    # End-to-end profile resolution under Windows rules resolves mixed-case references.
+    target = _dir(profile.tmp / "appdata-skills")
+    (profile.work / ".env").write_text(f"LOCALAPPDATA={target}\n")
+    _config(profile.work, ["%LocalAppData%", "$LocalAppData", "${localappdata}"])
+
+    assert _resolve(profile.work, windows=True) == [target]
+    assert _resolve(profile.work, windows=False) == []
 
 
 def test_resolver_keeps_the_other_rules_with_the_new_expansion(profile):

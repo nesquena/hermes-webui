@@ -12,7 +12,9 @@ profile's own ``config.yaml`` and resolves each entry as the Agent does
 from __future__ import annotations
 
 import logging
+import ntpath
 import os
+import posixpath
 import re
 from pathlib import Path
 
@@ -20,18 +22,23 @@ from api import yaml_compat as yaml
 
 logger = logging.getLogger(__name__)
 
-# The tokenizer ``os.path.expandvars`` compiles, per platform, so the profile-bound
-# expansion gives the same result the Agent would get from the process environment
-# (#9321).
-#   POSIX:   $name over ``\w+`` (so a bare ``$1abc`` is a reference) and ${name},
-#            the braced form requiring its closing brace exactly as
-#            ``posixpath.expandvars`` does: an unmatched ``${`` is plain text, so a
-#            later ``$name`` in the same entry still expands (#9336).
-#   Windows: ``ntpath._varpattern`` byte-identical — %NAME% (hyphens included), bare
-#            hyphenated $NAME, ``$$`` -> ``$`` and ``%%`` -> ``%``, and single-quoted
-#            runs untouched.
-_POSIX_EXPAND_VAR = re.compile(r'\$(\w+|\{[^}]*\})', re.ASCII)
-_WINDOWS_EXPAND_VAR = re.compile(r"'[^']*'?|%(%|[^%]*%?)|\$(\$|[-\w]+|\{[^}]*\}?)", re.ASCII)
+# The tokenizer ``os.path.expandvars`` compiles, per platform, derived from the
+# running stdlib so profile-bound expansion matches what the Agent gets from the
+# process environment on the same interpreter (#9321, #9544).
+#   POSIX:   ``posixpath._varpattern`` (Python 3.11+, where an unclosed ``${``
+#            matches to end-of-string and stays literal), falling back to the
+#            older required-closing-brace pattern on interpreters without it.
+#   Windows: ``ntpath._varpattern`` — %NAME% (hyphens included), bare
+#            hyphenated $NAME, ``$$`` -> ``$`` and ``%%`` -> ``%``, and
+#            single-quoted runs untouched.
+_POSIX_EXPAND_VAR = re.compile(
+    getattr(posixpath, '_varpattern', r'\$(\w+|\{[^}]*\})'),
+    re.ASCII,
+)
+_WINDOWS_EXPAND_VAR = re.compile(
+    getattr(ntpath, '_varpattern', r"'[^']*'?|%(%|[^%]*%?)|\$(\$|[-\w]+|\{[^}]*\}?)"),
+    re.ASCII,
+)
 
 
 def expand_path_vars(value: str, env: dict[str, str], *, windows: bool | None = None) -> str:
@@ -42,12 +49,18 @@ def expand_path_vars(value: str, env: dict[str, str], *, windows: bool | None = 
     The expansion is a single pass: a name the binding does not hold stays
     literal text, and a value is not expanded again.
 
-    *windows* selects the ``ntpath`` rules; it defaults to the running platform
-    (``os.name == 'nt'``), so both behaviours are testable from one host.
+    *windows* selects the ``ntpath`` rules (including case-insensitive variable
+    name lookup matching Windows ``os.environ``); it defaults to the running
+    platform (``os.name == 'nt'``), so both behaviours are testable from one
+    host.
     """
     if windows is None:
         windows = os.name == 'nt'
+    if '$' not in value and (not windows or '%' not in value):
+        return value
+
     pattern = _WINDOWS_EXPAND_VAR if windows else _POSIX_EXPAND_VAR
+    lookup = {key.upper(): val for key, val in env.items()} if windows else env
 
     def expand_var(match):
         group = match.lastindex
@@ -60,13 +73,13 @@ def expand_path_vars(value: str, env: dict[str, str], *, windows: bool | None = 
             if not name.endswith('%'):
                 return match.group(0)  # unclosed %NAME
             name = name[:-1]
-        elif name == '$':
+        elif windows and name == '$':
             return name  # Windows: $$ is one literal dollar sign
         elif name.startswith('{'):
             if not name.endswith('}'):
                 return match.group(0)  # unclosed ${NAME
             name = name[1:-1]
-        return env.get(name, match.group(0))
+        return lookup.get(name.upper() if windows else name, match.group(0))
 
     return pattern.sub(expand_var, value)
 
