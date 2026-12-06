@@ -342,6 +342,8 @@
 
 ### Internal
 
+- **The gateway-bridge roundtrip test passes when pytest's temp directory has a long name (#9566).** `test_private_unix_roundtrip_and_cleanup` created its Unix socket inside pytest's temp directory. A long basetemp, such as one named after a long worktree directory, pushed the socket path past the roughly 108-byte limit, so the server couldn't bind and the test failed with a misleading `FileNotFoundError`. When the path would be over 100 bytes, the test now puts the socket in a short private directory. If the listener stops early, its real error is reported.
+
 - **Test suite: one `hermes_cli` submodule object per run, so the Agent's auth-store lock can't wait on itself (#9534).** A test that dropped `hermes_cli.*` from `sys.modules` left two copies of the Agent's auth module in the process. A credential write then took the auth-store file lock through one copy and waited for it through the other until the 15 s timeout. Under Agent v0.23.6+ that caused an onboarding setup error and two provider-test failures in full runs only. The per-test guard in `tests/conftest.py` now restores any replaced `hermes_cli` submodules. Test-only.
 
 - **Two more tests no longer break each other when runs share a checkout (#9510).** The stale-turn-duration test wrote its Node driver to a fixed file in the repository root, and the composer control-order test used a fixed directory there and deleted it afterwards, so two runs in one checkout could remove each other's file (`MODULE_NOT_FOUND` or `FileNotFoundError`). The driver now gets its own temporary file per call, and the settings test uses its own temporary directory. Test-only; no app change.
