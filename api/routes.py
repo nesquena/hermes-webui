@@ -37362,10 +37362,12 @@ def _handle_handoff_summary(handler, body):
 
 
 def _session_compression_marker_key(session) -> str | None:
-    """Return a stable signature of the active compression marker/anchor in session."""
-    anchor = getattr(session, "compression_anchor_message_key", None)
-    if anchor:
-        return str(anchor).strip()
+    """Return a stable signature of the active canonical compression marker in session.
+
+    Derived solely from the canonical compression marker(s) inside
+    ``context_messages`` so the source session and a handoff child session
+    compute the exact same boundary identity from the copied context.
+    """
     ctx = getattr(session, "context_messages", None)
     if isinstance(ctx, list):
         from api.compression_anchor import is_context_compression_marker
@@ -37374,11 +37376,14 @@ def _session_compression_marker_key(session) -> str | None:
             if is_context_compression_marker(m):
                 role = str(m.get("role") or "")
                 content = m.get("content", "")
-                if isinstance(content, list):
-                    c_str = json.dumps(content, sort_keys=True)
+                if isinstance(content, (list, dict)):
+                    c_str = json.dumps(content, sort_keys=True, default=str)
                 else:
                     c_str = str(content)
-                ts = str(m.get("_ts") or m.get("timestamp") or "")
+                ts_val = m.get("_ts")
+                if ts_val is None:
+                    ts_val = m.get("timestamp")
+                ts = "" if ts_val is None else str(ts_val)
                 return f"{role}:{ts}:{c_str}"
     return None
 
@@ -37805,6 +37810,14 @@ def _build_handoff_context_messages(source_context, last_user, last_assistant) -
 def _handle_session_handoff(handler, body, *, diag=None):
     """Create a fresh session with compressed-context handoff from a source session.
 
+    Source fields, eligibility, latest-exchange selection, copied context, and
+    the compression-boundary identity are snapshotted together under the
+    per-session mutation lock (``_get_session_agent_lock`` +
+    ``_resolve_session_under_lock``). The repeat-handoff boundary is the
+    canonical compaction marker copied from ``context_messages`` into the new
+    session, so both source and child compute the same identity until a new
+    compaction appends a newer marker.
+
     Request::
 
         POST /api/session/handoff
@@ -37872,50 +37885,69 @@ def _handle_session_handoff(handler, body, *, diag=None):
     if diag:
         diag.stage("load_source_session")
 
-    from api.models import Session
+    snapshot = None
+    error_status = None
+    error_message = None
 
-    session = Session.load(sid)
-    if not session:
-        return bad(handler, "Source session not found", status=404)
+    with _get_session_agent_lock(sid):
+        try:
+            session = _resolve_session_under_lock(sid)
+        except KeyError:
+            session = None
+        if not session:
+            error_status, error_message = 404, "Source session not found"
+        else:
+            # Profile gate: source session must be visible to active profile.
+            # This mirrors the same guard used by other source-session operations
+            # (e.g. /api/session/import and /api/session/export).
+            source_profile = getattr(session, "profile", None)
+            if not _session_visible_to_active_profile(source_profile, handler):
+                error_status, error_message = 404, "Source session not found"
+            else:
+                if diag:
+                    diag.stage("eligibility")
 
-    # Profile gate: source session must be visible to active profile.
-    # This mirrors the same guard used by other source-session operations
-    # (e.g. /api/session/import and /api/session/export).
-    source_profile = getattr(session, "profile", None)
-    if not _session_visible_to_active_profile(source_profile, handler):
-        return bad(handler, "Source session not found", status=404)
+                eligibility_error = _session_handoff_eligibility_error(session)
+                if eligibility_error:
+                    error_status, error_message = 400, eligibility_error
+                else:
+                    if diag:
+                        diag.stage("build_handoff")
 
-    if diag:
-        diag.stage("eligibility")
+                    # Extract latest completed exchange from the visible transcript
+                    # (session.messages), not from context_messages — the visible transcript
+                    # is the source of truth for the most recent user/assistant turn.
+                    source_messages = getattr(session, "messages", []) or []
+                    last_user, last_assistant = _extract_latest_completed_exchange(
+                        source_messages
+                    )
+                    if source_messages and (last_user is None or last_assistant is None):
+                        error_status, error_message = (
+                            400,
+                            "Latest turn in source session is incomplete or unavailable for handoff.",
+                        )
+                    else:
+                        snapshot = {
+                            "source_profile": source_profile,
+                            "handoff_context": _build_handoff_context_messages(
+                                session.context_messages, last_user, last_assistant
+                            ),
+                            "has_latest_exchange": (
+                                last_user is not None and last_assistant is not None
+                            ),
+                            "workspace": getattr(session, "workspace", None),
+                            "model": getattr(session, "model", None),
+                            "model_provider": getattr(session, "model_provider", None),
+                            "title": getattr(session, "title", None),
+                            "project_id": getattr(session, "project_id", None),
+                            "consumed_anchor": _session_compression_marker_key(session),
+                        }
 
-    eligibility_error = _session_handoff_eligibility_error(session)
-    if eligibility_error:
-        return bad(handler, eligibility_error, status=400)
+    if error_message is not None:
+        return bad(handler, error_message, status=error_status)
 
-    if diag:
-        diag.stage("build_handoff")
-
-    # Extract latest completed exchange from the visible transcript
-    # (session.messages), not from context_messages — the visible transcript
-    # is the source of truth for the most recent user/assistant turn.
-    source_messages = getattr(session, "messages", []) or []
-    last_user, last_assistant = _extract_latest_completed_exchange(
-        source_messages
-    )
-    if source_messages and (last_user is None or last_assistant is None):
-        return bad(
-            handler,
-            "Latest turn in source session is incomplete or unavailable for handoff.",
-            status=400,
-        )
-
-    # Build the handoff context_messages for the new session
-    handoff_context = _build_handoff_context_messages(
-        session.context_messages, last_user, last_assistant
-    )
-
-    # Merge request-level overrides with source session defaults
-    workspace = body.get("workspace") or session.workspace
+    # Merge request-level overrides with source snapshot defaults
+    workspace = body.get("workspace") or snapshot["workspace"]
     try:
         from api.workspace import resolve_trusted_workspace
 
@@ -37923,19 +37955,20 @@ def _handle_session_handoff(handler, body, *, diag=None):
     except (TypeError, ValueError) as e:
         return bad(handler, str(e))
 
-    model = body.get("model") or session.model
-    model_provider = body.get("model_provider") or session.model_provider
+    model = body.get("model") or snapshot["model"]
+    model_provider = body.get("model_provider") or snapshot["model_provider"]
 
     # Profile: default to source profile. Body field alone must not
     # authorize cross-profile handoff (matches the principle used by
     # other cross-profile guards in the codebase).
+    source_profile = snapshot["source_profile"]
     dest_profile = body.get("profile") or source_profile
     # If the caller explicitly requested a different profile, validate
     # that the destination profile is also visible to the active profile.
     if dest_profile != source_profile and not _session_visible_to_active_profile(dest_profile, handler):
         return bad(handler, "Source session not found", status=404)
 
-    source_title = getattr(session, "title", None)
+    source_title = snapshot["title"]
     if source_title and str(source_title).strip() and str(source_title).strip() != "Untitled":
         derived_title = f"{str(source_title).strip()} (Handoff)"
     else:
@@ -37951,12 +37984,12 @@ def _handle_session_handoff(handler, body, *, diag=None):
         model=model,
         model_provider=model_provider,
         profile=dest_profile,
-        project_id=body.get("project_id") or getattr(session, "project_id", None),
+        project_id=body.get("project_id") or snapshot["project_id"],
     )
     s.title = new_title
 
     # Inject handoff context — the compressed continuity block
-    s.context_messages = handoff_context
+    s.context_messages = snapshot["handoff_context"]
     s.parent_session_id = sid
     s.relationship_type = "child_session"
 
@@ -37964,7 +37997,7 @@ def _handle_session_handoff(handler, body, *, diag=None):
     s.handoff_source_session_id = sid
     s.handoff_created_at = time.time()
     s.handoff_compressed = True
-    s.handoff_consumed_anchor = _session_compression_marker_key(session)
+    s.handoff_consumed_anchor = snapshot["consumed_anchor"]
 
     # Persist immediately — the session has meaningful continuity context
     s.save()
@@ -37975,7 +38008,7 @@ def _handle_session_handoff(handler, body, *, diag=None):
         session_id=getattr(s, "session_id", None),
     )
 
-    if last_user is not None and last_assistant is not None:
+    if snapshot["has_latest_exchange"]:
         announcement = (
             "Fresh session started. "
             "Previous compressed context and the latest completed exchange were included."
