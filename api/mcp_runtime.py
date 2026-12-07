@@ -177,9 +177,12 @@ def mcp_ledger() -> Any:
     try:
         store = importlib.import_module("tools.mcp.models").get_runtime_store()
     except Exception as exc:
-        # On a module-global Agent whose tools.mcp_tool import failed, that
-        # failure is the real reason; keep it as the cause so the log shows it.
-        raise ImportError("Hermes Agent MCP runtime ledger not found") from (core_error or exc)
+        # No store module (a module-global Agent): a failed tools.mcp_tool import
+        # is the real reason. Any other store failure is its own cause.
+        no_store = isinstance(exc, ModuleNotFoundError) and exc.name in ("tools", "tools.mcp", "tools.mcp.models")
+        raise ImportError("Hermes Agent MCP runtime ledger not found") from (
+            core_error if core_error is not None and no_store else exc
+        )
     return _StoreLedger(store)
 
 
