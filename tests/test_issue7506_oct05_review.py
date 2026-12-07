@@ -206,7 +206,12 @@ def test_revoked_truncated_worker_does_not_retry_after_abandon(
                 thread.join(5)
     assert len(builds) == 2, "revoked worker rebuilt after successor completed"
     assert len(calls) == 2
-    assert cfg._available_models_cache == successor
+    # The cache is the routing-authoritative view: it carries the unfiltered
+    # groups and drops the builder-only private keys, while the caller's
+    # payload keeps `_unfiltered_groups` for `/model` resolution. Compare the
+    # public catalog, which is what "the successor's result was published"
+    # means here.
+    assert cfg._available_models_cache == cfg._strip_internal_catalog_keys(successor)
     assert cfg._get_models_cache_path().read_bytes() == durable
     assert not cfg._cache_build_in_progress
 

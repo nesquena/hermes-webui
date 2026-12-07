@@ -12182,6 +12182,16 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                                 "models": [],
                             }
                         )
+                        # Keep the unfiltered catalog structurally identical:
+                        # the group carries no model ids, but a cache hit must
+                        # still show the same provider surface.
+                        _unfiltered_groups.append(
+                            {
+                                "provider": provider_name,
+                                "provider_id": pid,
+                                "models": [],
+                            }
+                        )
         else:
             if default_model:
                 # #7507: re-injection guard. The user has explicitly
@@ -12263,6 +12273,34 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                                 "models": [{"id": default_model, "label": label}],
                             }
                         )
+                    # The unfiltered catalog is the routing-authoritative
+                    # universe, and the picker projection above may have been
+                    # filtered. Mirror the same injection there so a cache hit
+                    # still advertises the configured default model (#7506
+                    # work-conserving: the second request reads this cache).
+                    _unfiltered_target = None
+                    for _ug in _unfiltered_groups:
+                        if _ug.get("provider_id") == (active_provider or "default"):
+                            _unfiltered_target = _ug
+                            break
+                    if _unfiltered_target is None:
+                        _unfiltered_groups.append(
+                            {
+                                "provider": "Default",
+                                "provider_id": active_provider or "default",
+                                "models": [{"id": default_model, "label": label}],
+                            }
+                        )
+                    else:
+                        _unfiltered_ids = {
+                            _norm_model_id(m.get("id", ""))
+                            for _bucket in ("models", "extra_models")
+                            for m in _unfiltered_target.get(_bucket, [])
+                        }
+                        if _norm_model_id(default_model) not in _unfiltered_ids:
+                            _unfiltered_target["models"].insert(
+                                0, {"id": default_model, "label": label}
+                            )
 
         # #7507: defensive final-pass scan. Mirrors the static catalog
         # builder: walk both ``models`` and ``extra_models`` for every
