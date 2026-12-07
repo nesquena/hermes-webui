@@ -39,6 +39,8 @@
 
 ### Fixed
 
+- **Chat-turn MCP tool discovery looks for the Agent's MCP functions in the same places as `/reload-mcp` and MCP status (#9560, refs #9538, follow-up to #9554).** The three lookups of `discover_mcp_tools`, `register_mcp_servers` and `get_mcp_status` now share one list of Agent homes, so chat turns also find them in `tools.mcp.manager` when an Agent has neither `tools.mcp_tool`'s copy nor the discovery alias. On every Agent version tested (v0.22.6 through Agent main), all lookups resolve to the same functions as before. When `tools.mcp_tool` fails to import, the "ledger not found" error now names that import failure as its cause.
+
 - **The "Agent runtime changed, restart" refusal now logs why the Agent revision couldn't be read (#9378).** `_read_agent_revision` returned nothing, silently, in nine different unreadable states, and the admission guard turns that into the same fail-closed 409 as a genuinely updated Agent. Operators couldn't tell "the Agent checkout moved" from "Git couldn't be read for a moment". Each unreadable exit now logs one bounded, single-line warning naming the failing step, Git's return code and a short excerpt of its output. Before raising, the guard says whether the revision was unreadable or really changed. It's logging only: no verdict, return value or response changes. Thanks @chhxbchhxb.
 
 - **The startup malloc arena cap now handles malformed operator settings safely and says so (#9382, follow-ups to #9359 from #9052).** This refines the #9359 rule.

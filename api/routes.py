@@ -38156,10 +38156,8 @@ def _mcp_runtime_status_by_name(servers=None, view=None) -> dict[str, dict]:
     """
     try:
         from api.agent_compat import agent_attr
-        from api.mcp_runtime import accepts_keywords, filter_runtime_status_to_view
-        get_mcp_status = agent_attr(
-            "tools.mcp_tool", "get_mcp_status", ("tools.mcp_tool_discovery", "tools.mcp.manager")
-        )
+        from api.mcp_runtime import MCP_FUNCTION_HOMES, accepts_keywords, filter_runtime_status_to_view
+        get_mcp_status = agent_attr("tools.mcp_tool", "get_mcp_status", MCP_FUNCTION_HOMES)
         if isinstance(servers, dict) and accepts_keywords(get_mcp_status, "configured"):
             # Invalid entries are summarized as invalid_config by WebUI; keep them
             # out of the agent call so one bad entry cannot blank every status.
