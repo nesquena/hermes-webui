@@ -12,17 +12,21 @@ spellings, named ``custom:<name>`` groups and real switches.
 import pytest
 
 import api.config as config
-from tests.test_issue9591_provider_identity_base_url import (  # noqa: F401
+from tests import test_issue9591_provider_identity_base_url as base
+from tests.test_issue9591_provider_identity_base_url import (
     OLLAMA_URL,
     PAGE_ADVANCED,
     PROXY_URL,
     RELAY_URL,
     _block,
     _write,
-    alias_table,
-    config_file,
     post_default_model,
 )
+
+# Shared fixtures: the config file under test, and the Agent / WebUI-only
+# alias tables (each test runs with both).
+config_file = base.config_file
+alias_table = base.alias_table
 
 KEY_A = "DUMMYKEY-A"
 RELAY = {"name": "relay", "base_url": RELAY_URL, "models": ["relay-model", "relay-model-2"]}
