@@ -1843,3 +1843,52 @@ def test_legacy_goal_still_finishes_when_criteria_are_unchanged(monkeypatch, tmp
     state = webui_goals._manager("sid-legacy-done", profile_home=tmp_path).state
     assert state.status == "done"
     assert state.subgoals == ["only criterion"]
+
+
+def test_finish_helper_refuses_when_stored_criteria_changed(monkeypatch, tmp_path):
+    """The done helper compares against the stored row, not the in-memory copy."""
+    from api import goals as webui_goals
+
+    pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    monkeypatch.setattr(webui_goals, "_native_profile_context_api", lambda _home: None)
+    webui_goals.goal_command_payload("sid-finish", "ship the feature", profile_home=tmp_path)
+    webui_goals.subgoal_command_payload("sid-finish", "first criterion", profile_home=tmp_path)
+
+    mgr = webui_goals._manager("sid-finish", profile_home=tmp_path)
+    state = mgr.state
+
+    # A criterion lands after the judge snapshot but before the completion write.
+    webui_goals.subgoal_command_payload("sid-finish", "landed late", profile_home=tmp_path)
+
+    assert mgr._finish_if_criteria_unchanged(state, ["first criterion"], "looks complete") is False
+    assert state.status == "active"
+    stored = webui_goals._manager("sid-finish", profile_home=tmp_path).state
+    assert stored.status == "active"
+    assert stored.subgoals == ["first criterion", "landed late"]
+
+
+def test_finish_helper_saves_under_the_state_lock(monkeypatch, tmp_path):
+    """The criteria comparison and the completion write must share one lock.
+
+    Comparing outside the lock leaves a window where /subgoal adds a criterion
+    between the read and the save; the save would then persist it together with
+    status="done", so the goal stops without judging it.
+    """
+    from api import goals as webui_goals
+
+    pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    monkeypatch.setattr(webui_goals, "_native_profile_context_api", lambda _home: None)
+    webui_goals.goal_command_payload("sid-lock", "ship the feature", profile_home=tmp_path)
+    webui_goals.subgoal_command_payload("sid-lock", "only criterion", profile_home=tmp_path)
+
+    mgr = webui_goals._manager("sid-lock", profile_home=tmp_path)
+    state = mgr.state
+    observed = []
+
+    def spy_save(s):
+        observed.append(webui_goals._GOAL_STATE_LOCK.locked())
+
+    monkeypatch.setattr(mgr, "_save", spy_save)
+
+    assert mgr._finish_if_criteria_unchanged(state, ["only criterion"], "ok") is True
+    assert observed == [True], "the completion save must run while the state lock is held"

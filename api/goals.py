@@ -408,6 +408,30 @@ class _LegacyProfileGoalManager:
             return "(no subgoals — use /subgoal <text> to add criteria)"
         return "\n".join(f"- {i}. {text}" for i, text in enumerate(subgoals, start=1))
 
+    def _finish_if_criteria_unchanged(self, state, judged_subgoals, reason: str) -> bool:
+        """Close the goal only if no criterion changed since the judge started.
+
+        The comparison and the completion write share the same lock that guards
+        /subgoal mutations. Doing the compare outside the lock leaves a window
+        where an add lands between the read and the save: the save would then
+        persist the new criterion together with ``status="done"``, and the goal
+        would stop without ever judging it.
+        """
+        with _GOAL_STATE_LOCK:
+            fresh = self._load()
+            latest = (
+                list(getattr(fresh, "subgoals", []) or [])
+                if fresh is not None
+                else list(getattr(state, "subgoals", []) or [])
+            )
+            if latest != judged_subgoals:
+                return False
+            state.status = "done"
+            state.last_verdict = "done"
+            state.last_reason = reason
+            self._save(state)
+            return True
+
     def evaluate_after_turn(self, last_response: str, *, user_initiated: bool = True) -> Dict[str, Any]:
         state = self._state
         if state is None or state.status != "active":
@@ -446,34 +470,25 @@ class _LegacyProfileGoalManager:
                 verdict, reason, *_ = judge_goal(state.goal, str(last_response or ""), **judge_kwargs)
 
         if verdict == "done":
-            # The judge answered against ``judged_subgoals``. If the user added or
-            # removed a criterion while it was running, that answer does not cover
-            # the current list — closing the goal here would leave the new
-            # criterion permanently unevaluated. Re-evaluate on the next turn.
-            fresh = self._load()
-            latest_subgoals = (
-                list(getattr(fresh, "subgoals", []) or [])
-                if fresh is not None
-                else list(getattr(state, "subgoals", []) or [])
-            )
-            if latest_subgoals != judged_subgoals:
-                verdict = "continue"
-                reason = "criteria changed while judging; re-evaluating next turn"
+            # The judge answered against ``judged_subgoals``. Closing the goal is
+            # only valid if the stored criteria still match, and that comparison
+            # plus the save must be atomic against /subgoal writes — otherwise an
+            # add can slip between the read and the write and be persisted
+            # together with status="done", never judged.
+            if self._finish_if_criteria_unchanged(state, judged_subgoals, reason):
+                return {
+                    "status": "done",
+                    "should_continue": False,
+                    "continuation_prompt": None,
+                    "verdict": "done",
+                    "reason": reason,
+                    "message": f"✓ Goal achieved: {reason}",
+                }
+            verdict = "continue"
+            reason = "criteria changed while judging; re-evaluating next turn"
 
         state.last_verdict = verdict
         state.last_reason = reason
-
-        if verdict == "done":
-            state.status = "done"
-            self._save_merging_subgoals(state)
-            return {
-                "status": "done",
-                "should_continue": False,
-                "continuation_prompt": None,
-                "verdict": "done",
-                "reason": reason,
-                "message": f"✓ Goal achieved: {reason}",
-            }
 
         if state.turns_used >= state.max_turns:
             state.status = "paused"
