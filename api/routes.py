@@ -33643,22 +33643,56 @@ def _handle_cron_create(handler, body):
             post_create_updates["toast_notifications"] = False
         if not badge_notifications:
             post_create_updates["badge_notifications"] = False
+        # #9601: the Duplicate action submits ``enabled: false`` so the copy is
+        # created paused, as the page promises. An absent field keeps normal
+        # creation active. The Agent's create_job gained ``paused``; older
+        # Agents get a pause_job() call below, under the same jobs lock as the
+        # create and the follow-up update, so no reader can observe (or run) an
+        # active copy in between.
+        create_paused = body.get("enabled") is False
         # create_job() cannot take these fields, so the record is written
         # twice; hold the Agent jobs lock across both writes so lock-free
         # List/Run never read the intermediate record (#7295). We are already
         # inside cron_profile_context(), so this never waits on the env lock
         # while holding the jobs lock.
         with _cron_agent_jobs_lock():
-            job = create_job(
-                prompt=body["prompt"],
-                schedule=body["schedule"],
-                name=body.get("name") or None,
-                deliver=body.get("deliver") or "local",
-                skills=body.get("skills") or [],
-                model=requested_model,
-                provider=requested_provider,
-            )
+            create_kwargs = {
+                "prompt": body["prompt"],
+                "schedule": body["schedule"],
+                "name": body.get("name") or None,
+                "deliver": body.get("deliver") or "local",
+                "skills": body.get("skills") or [],
+                "model": requested_model,
+                "provider": requested_provider,
+            }
+            create_takes_paused = False
+            if create_paused:
+                try:
+                    create_takes_paused = (
+                        "paused" in inspect.signature(create_job).parameters
+                    )
+                except (TypeError, ValueError):
+                    create_takes_paused = False
+                if create_takes_paused:
+                    create_kwargs["paused"] = True
+            job = create_job(**create_kwargs)
+            if create_paused and not create_takes_paused:
+                import cron.jobs as _cron_jobs_module
+
+                pause_job = getattr(_cron_jobs_module, "pause_job", None)
+                if not callable(pause_job):
+                    raise RuntimeError(
+                        "Installed Agent cannot create paused cron jobs: "
+                        "create_job has no 'paused' parameter and cron.jobs has "
+                        "no pause_job"
+                    )
+                paused_job = pause_job(job["id"])
+                if paused_job:
+                    job = paused_job
             if post_create_updates:
+                # The follow-up write must never resurrect a paused copy.
+                if create_paused:
+                    post_create_updates.pop("enabled", None)
                 job = update_job(job["id"], post_create_updates) or job
         return j(handler, {"ok": True, "job": _cron_job_for_api(job)})
     except Exception as e:
