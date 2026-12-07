@@ -177,6 +177,23 @@ def test_menu_builder_calls_the_handoff_action_for_writable_sessions():
     assert handoff_at > duplicate_at
 
 
+def test_handoff_call_is_guarded_for_partial_module_harnesses():
+    """The repo's menu harnesses extract this function without the whole module.
+
+    ``tests/test_session_action_menu_focus.py`` builds the conversation menu from a stub set that
+    does not include every appender; an unguarded call aborts the rest of the menu build there
+    (no Pin item, extra repaint) and 42 of its node ids go red on CI. In the page the symbol is a
+    hoisted declaration of this same file, so the guard is always true at runtime.
+    """
+    src = _read(SESSIONS_JS_PATH)
+    start = src.index("function _openSessionActionMenu(")
+    region = src[start:start + 40000]
+    call_line = next(
+        line for line in region.splitlines() if "_appendSessionHandoffAction(menu, session)" in line
+    )
+    assert "typeof _appendSessionHandoffAction==='function'" in call_line
+
+
 def test_action_uses_translated_copy_only():
     body = extract_function(_read(SESSIONS_JS_PATH), "_appendSessionHandoffAction")
     assert "t('session_handoff')" in body

@@ -7351,7 +7351,11 @@ function _openSessionActionMenu(session, anchorEl){
   }
   if(!isExternalSession){
     _appendSessionDuplicateAction(menu, session);
-    _appendSessionHandoffAction(menu, session);
+    // typeof guard: harnesses that extract this function with a partial module
+    // (tests/test_session_action_menu_focus.py builds the menu with a stub set)
+    // must still get the rest of the menu; in the page the symbol is a hoisted
+    // declaration in this same file.
+    if(typeof _appendSessionHandoffAction==='function')_appendSessionHandoffAction(menu, session);
   }
   _appendSessionExportHtmlAction(menu, session);
   if(session.active_stream_id){
