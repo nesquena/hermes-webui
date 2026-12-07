@@ -7055,6 +7055,25 @@ function _appendSessionDuplicateAction(menu, session){
   ));
 }
 
+function _appendSessionHandoffAction(menu, session){
+  menu.appendChild(_buildSessionAction(
+    t('session_handoff'),
+    t('session_handoff_desc'),
+    ICONS.spark,
+    async()=>{
+      closeSessionActionMenu();
+      try{
+        const res=await api('/api/session/handoff',{method:'POST',body:JSON.stringify({session_id:session.session_id})});
+        if(res.session){
+          await loadSession(res.session.session_id);
+          await renderSessionList();
+          showToast(res.announcement || t('session_handoff_started'), 5000);
+        }
+      }catch(err){showToast(t('session_handoff_failed')+err.message);}
+    }
+  ));
+}
+
 function _appendSessionExportHtmlAction(menu, session){
   // Per-conversation "Export as HTML" — the sidebar ⋮ menu is the app's uniform
   // home for per-conversation actions (matches ChatGPT / Open WebUI). Operates
@@ -7332,6 +7351,7 @@ function _openSessionActionMenu(session, anchorEl){
   }
   if(!isExternalSession){
     _appendSessionDuplicateAction(menu, session);
+    _appendSessionHandoffAction(menu, session);
   }
   _appendSessionExportHtmlAction(menu, session);
   if(session.active_stream_id){
