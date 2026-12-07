@@ -348,6 +348,8 @@
 
 ### Internal
 
+- **Tests pin exact identity matching for the trusted session status (#9599, refs #9509 and #9565).** Two new cases cover `_trusted_session_matches()` in `api/auth.py`, which #9509 and #9565 use to decide whether an existing trusted-header session belongs to the current request. A different letter case in the user header is a different identity. A session created without a bound profile doesn't match the `default` profile that a group map resolves an unmapped header to. Both rules predate #9509; they had no test. One older marker test is renamed to what it checks. Test-only.
+
 - **The share hidden-text parser test handles CRLF line endings (#9575, thanks @zhangkom).** The fixture that extracts the media parser from the production JavaScript now normalises line endings first, so the test also works on a checkout with Windows (CRLF) line endings. Test-only; no production code changes.
 
 - **The context-lookup host tests also skip when `requests` or `httpx` is installed but fails to import, and the skip names the error (#9583, refs #8822 and #9576).** #9576 made the 37 lookup tests skip when either library is missing. A library that's installed but raises a plain `ImportError` (for example "cannot import name …") still errored at setup. The fixture now skips on any `ImportError` and puts the exception type and message in the reason. Other exceptions at import time still error. Test-only.
