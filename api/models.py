@@ -1219,16 +1219,31 @@ def _append_recovered_context_projection(
                             continue
                         owner_token = owner.get('_active_turn_token')
                         existing_token = existing.get('_active_turn_token')
-                        if owner_token and existing_token and owner_token != existing_token:
-                            continue
-                        owner_ts = owner.get('timestamp')
-                        existing_ts = existing.get('timestamp')
-                        if (
-                            owner_ts is not None
-                            and existing_ts is not None
-                            and owner_ts != existing_ts
-                        ):
-                            continue
+                        if owner_token and existing_token:
+                            # Token identity is authoritative: a conflicting
+                            # token proves a different turn even when the text
+                            # matches.
+                            if owner_token != existing_token:
+                                continue
+                        elif owner_token or owner.get('timestamp') is not None:
+                            # The display owner carries identity, so the
+                            # candidate must prove it IS that row. Missing
+                            # identity is not proof: a tokenless, untimestamped
+                            # historical repeat of the same prompt used to be
+                            # accepted as the current boundary, and the older
+                            # equal answer after it then suppressed this turn's
+                            # projection (round-14 follow-up).
+                            owner_ts = _positive_finite_timestamp(owner.get('timestamp'))
+                            existing_ts = _positive_finite_timestamp(existing.get('timestamp'))
+                            if (
+                                owner_ts is None
+                                or existing_ts is None
+                                or owner_ts != existing_ts
+                            ):
+                                continue
+                        # else: the owner itself has no identity (legacy direct
+                        # callers); keep the historical permissive match, with
+                        # the conflict checks below still applying.
                         if _source_conflicts(
                             existing.get('_source'), owner.get('_source')
                         ):
@@ -3716,6 +3731,24 @@ def _journal_tool_args_equal(left, right) -> bool:
 
 def _normalize_journal_recovery_text(value) -> str:
     return " ".join(str(value or "").split())
+
+
+def _positive_finite_timestamp(value):
+    """Return ``value`` as a positive finite float, or None.
+
+    Ownership proofs require a real timestamp. Missing, zero, negative,
+    non-finite and unparseable values are not evidence that a row belongs to
+    any particular turn.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(str(value))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed) or parsed <= 0:
+        return None
+    return parsed
 
 
 def _message_matches_pending_checkpoint(message, pending_text, timestamp, source, attachments):

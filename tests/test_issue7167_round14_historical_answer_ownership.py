@@ -56,12 +56,17 @@ def _write_core_transcript(
     *,
     historical_identity: str,
     current_answer: str = HISTORICAL_ANSWER,
-    current_user_timestamp: float | None = OLD_USER_TS,
+    current_user_timestamp: float | None = None,
 ):
-    old_user = {"role": "user", "content": PROMPT}
-    old_assistant = {"role": "assistant", "content": HISTORICAL_ANSWER}
+    old_user: dict[str, object] = {"role": "user", "content": PROMPT}
+    old_assistant: dict[str, object] = {"role": "assistant", "content": HISTORICAL_ANSWER}
     if historical_identity == "dated":
         old_user["timestamp"] = OLD_USER_TS
+        old_assistant["timestamp"] = OLD_ASSISTANT_TS
+    elif historical_identity == "mixed":
+        # The reviewer's probe shape: the historical user lost its timestamp
+        # while the assistant row kept 101. Owner lookup must still refuse the
+        # tokenless user as the current boundary.
         old_assistant["timestamp"] = OLD_ASSISTANT_TS
     elif historical_identity != "identity-less":
         raise AssertionError(f"unknown historical identity: {historical_identity}")
@@ -76,6 +81,35 @@ def _write_core_transcript(
     path = hermes_home / "sessions" / f"session_{sid}.json"
     path.write_text(json.dumps({"messages": messages}), encoding="utf-8")
     return path
+
+
+def _assert_core_history_identity(core_path, historical_identity: str) -> None:
+    """Assert the negative-case core transcript really carries the advertised history.
+
+    The previous helper defaulted ``current_user_timestamp`` to ``OLD_USER_TS``
+    and replaced the assembled history for BOTH parameter values, so the
+    identity-less case silently became a timestamped user and never exercised
+    the missing-identity path. Assert the on-disk rows before recovery so the
+    negative cases cannot drift again.
+    """
+    rows = json.loads(core_path.read_text(encoding="utf-8"))["messages"]
+    users = [row for row in rows if row.get("role") == "user"]
+    assistants = [row for row in rows if row.get("role") == "assistant"]
+    assert len(users) == 1, f"negative case must keep exactly one historical user, got {rows!r}"
+    assert len(assistants) == 1, f"negative case must keep exactly one historical answer, got {rows!r}"
+    assert users[0].get("content") == PROMPT
+    assert assistants[0].get("content") == HISTORICAL_ANSWER
+    if historical_identity == "dated":
+        assert users[0].get("timestamp") == OLD_USER_TS, users[0]
+        assert assistants[0].get("timestamp") == OLD_ASSISTANT_TS, assistants[0]
+    elif historical_identity == "mixed":
+        assert users[0].get("timestamp") is None, users[0]
+        assert assistants[0].get("timestamp") == OLD_ASSISTANT_TS, assistants[0]
+    elif historical_identity == "identity-less":
+        assert users[0].get("timestamp") is None, users[0]
+        assert assistants[0].get("timestamp") is None, assistants[0]
+    else:
+        raise AssertionError(f"unknown historical identity: {historical_identity}")
 
 
 def _make_pending_session(sid: str) -> Session:
@@ -173,7 +207,7 @@ def _assert_persisted_current_answer(
     assert loaded.active_stream_id is None
 
 
-@pytest.mark.parametrize("historical_identity", ["dated", "identity-less"])
+@pytest.mark.parametrize("historical_identity", ["dated", "identity-less", "mixed"])
 def test_historical_same_answer_does_not_consume_current_turn(
     hermes_home, historical_identity
 ):
@@ -181,6 +215,7 @@ def test_historical_same_answer_does_not_consume_current_turn(
     core_path = _write_core_transcript(
         hermes_home, sid, historical_identity=historical_identity
     )
+    _assert_core_history_identity(core_path, historical_identity)
     _write_current_stream_journal(sid, CURRENT_ANSWER)
     session = _make_pending_session(sid)
 
@@ -213,7 +248,7 @@ def test_historical_same_answer_does_not_consume_current_turn(
     assert [dict(row) for row in loaded.messages] == before
 
 
-@pytest.mark.parametrize("historical_identity", ["dated", "identity-less"])
+@pytest.mark.parametrize("historical_identity", ["dated", "identity-less", "mixed"])
 def test_distinct_current_answer_control_still_recovers(
     hermes_home, historical_identity
 ):
@@ -221,6 +256,7 @@ def test_distinct_current_answer_control_still_recovers(
     core_path = _write_core_transcript(
         hermes_home, sid, historical_identity=historical_identity
     )
+    _assert_core_history_identity(core_path, historical_identity)
     _write_current_stream_journal(sid, DISTINCT_ANSWER)
     session = _make_pending_session(sid)
 
