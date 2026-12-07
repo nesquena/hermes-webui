@@ -454,7 +454,9 @@ def test_status_with_marker_still_reports_an_existing_password_session(monkeypat
     _assert_form(login)
 
 
-def test_status_with_marker_ignores_a_trusted_session_without_touching_it(monkeypatch):
+def test_status_with_marker_ignores_another_users_trusted_session_without_touching_it(monkeypatch):
+    # The header names a different user, so the session doesn't match. A matching trusted session is
+    # reported even with the marker; that case lives in tests/test_9509_status_existing_trusted_session.py.
     _trusted(monkeypatch)
     _password(monkeypatch)
     marker = f"hermes_session_signed_out={_marker_value(int(time.time()))}"
