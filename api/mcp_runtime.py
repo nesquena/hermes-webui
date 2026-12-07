@@ -121,6 +121,12 @@ def accepts_keywords(fn: Callable, *names: str) -> bool:
 # module without it. The helpers keep reading the legacy names; on a store
 # agent they read the store's fields under those names.
 
+# Where ``discover_mcp_tools``, ``register_mcp_servers`` and ``get_mcp_status``
+# live once ``tools.mcp_tool`` no longer has them, tried in order: the discovery
+# alias, then ``tools.mcp.manager`` (Agent main, for when the alias goes). Every
+# lookup of these three uses this one tuple, so none is left behind.
+MCP_FUNCTION_HOMES = ("tools.mcp_tool_discovery", "tools.mcp.manager")
+
 _STORE_FIELDS = {
     "_servers": "servers",
     "_lock": "lock",
@@ -160,17 +166,20 @@ def mcp_ledger() -> Any:
     and ``_lock``, else a ``_StoreLedger`` over the agent's ``MCPRuntimeStore``.
     Raises ``ImportError`` when the agent has neither.
     """
+    core_error = None
     try:
         # Full-name import: works with a stubbed module and no ``tools`` package.
         core = importlib.import_module("tools.mcp_tool")
-    except Exception:
-        core = None
+    except Exception as exc:
+        core, core_error = None, exc
     if core is not None and hasattr(core, "_servers") and hasattr(core, "_lock"):
         return core
     try:
         store = importlib.import_module("tools.mcp.models").get_runtime_store()
     except Exception as exc:
-        raise ImportError("Hermes Agent MCP runtime ledger not found") from exc
+        # On a module-global Agent whose tools.mcp_tool import failed, that
+        # failure is the real reason; keep it as the cause so the log shows it.
+        raise ImportError("Hermes Agent MCP runtime ledger not found") from (core_error or exc)
     return _StoreLedger(store)
 
 
