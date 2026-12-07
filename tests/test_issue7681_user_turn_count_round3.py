@@ -326,9 +326,7 @@ def test_the_bump_marker_is_cleared_when_no_turn_is_in_flight() -> None:
     """
     send_start = MESSAGES_JS.find("async function send(")
     assert send_start >= 0, "send() not found in static/messages.js"
-    finally_idx = MESSAGES_JS.find("}finally{", send_start)
-    assert finally_idx > send_start, "send() has no finally block"
-    finally_body = MESSAGES_JS[finally_idx : finally_idx + 600]
+    finally_body = _extract_js(MESSAGES_JS[send_start:], "}finally{")
     assert "_optimisticTurnBumpSid=null" in finally_body, (
         "the bump marker is not cleared in send()'s finally, so a later send in "
         "the same session can never advance the count again"

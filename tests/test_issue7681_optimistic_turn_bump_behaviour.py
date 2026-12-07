@@ -68,36 +68,13 @@ const S = {
 };
 let _sendInProgress = true;
 let _sendInProgressSid = 'sess-1';
-let _optimisticTurnBumpSid;
-let _optimisticTurnBumpBase;
+let _sendLockSid = 'sess-1';
+const _parkedSendSids = new Set();
+let _optimisticTurnBumpSid = null;
+let _optimisticTurnBumpBase = null;
 
 function pass() {
-  const optimisticUserTurns=(Array.isArray(S.messages)?S.messages:[])
-    .filter(m=>m&&m.role==='user'&&!(
-      typeof _isContextCompactionMessage==='function'&&_isContextCompactionMessage(m)
-    )).length;
-  if(optimisticUserTurns>0){
-    const serverUserTurns=Number(S.session.user_message_count||0);
-    let userTurns=Math.max(serverUserTurns,optimisticUserTurns);
-    const inFlight=typeof _sendInProgress!=='undefined'&&!!_sendInProgress
-      && (typeof _sendInProgressSid==='undefined'||_sendInProgressSid===null
-        || _sendInProgressSid===S.session.session_id);
-    if(userTurns===serverUserTurns&&serverUserTurns>0&&optimisticUserTurns<serverUserTurns&&inFlight){
-      const _bumpSid=(typeof _optimisticTurnBumpSid!=='undefined')?_optimisticTurnBumpSid:null;
-      const _bumpBase=(typeof _optimisticTurnBumpBase!=='undefined')?_optimisticTurnBumpBase:null;
-      const alreadyBumped=_bumpSid===sid&&Number.isFinite(_bumpBase)
-        &&userTurns===Number(_bumpBase)+1;
-      if(!alreadyBumped){
-        userTurns=serverUserTurns+1;
-        _optimisticTurnBumpSid=sid;
-        _optimisticTurnBumpBase=serverUserTurns;
-      }
-    } else if(!inFlight){
-      if(typeof _optimisticTurnBumpSid!=='undefined') _optimisticTurnBumpSid=null;
-      if(typeof _optimisticTurnBumpBase!=='undefined') _optimisticTurnBumpBase=null;
-    }
-    S.session.user_message_count=userTurns;
-  }
+__EXTRACTED_BLOCK__
   return S.session.user_message_count;
 }
 
@@ -125,13 +102,7 @@ def test_three_update_passes_bump_the_count_once() -> None:
     sequence against a windowed long session (server 40, window 15).
     """
     block = _extract_block()
-    harness = _HARNESS.replace(
-        "  const optimisticUserTurns=", block.split("  const optimisticUserTurns=", 1)[1].join(
-            ["  const optimisticUserTurns=", ""]
-        )
-        if False
-        else "  const optimisticUserTurns=" + block.split("  const optimisticUserTurns=", 1)[1],
-    )
+    harness = _HARNESS.replace("__EXTRACTED_BLOCK__", block)
     # The extracted block references `sid`/`title`/`count`/`nowSec` from its
     # enclosing scope; provide them before each pass.
     harness = harness.replace(
@@ -149,13 +120,11 @@ def test_a_second_send_bumps_again() -> None:
     """Counterpart: once the first turn is no longer in flight, the next send on
     the same session must be able to advance the count."""
     block = _extract_block()
-    harness = _HARNESS.replace(
-        "  const optimisticUserTurns=",
-        "  const optimisticUserTurns=" + block.split("  const optimisticUserTurns=", 1)[1],
-    )
+    harness = _HARNESS.replace("__EXTRACTED_BLOCK__", block)
     finally_body = _extract_send_finally()
     # The extracted finally references `_sendInProgress` / `_sendInProgressSid`
-    # and the bump markers, all of which the harness declares. Wrap it verbatim.
+    # / `_sendLockSid` / `_parkedSendSids` and the bump markers, all of which
+    # the harness declares. Wrap it verbatim.
     harness = harness.replace(
         "function pass() {",
         "const sid = 'sess-1';\n"
@@ -169,7 +138,7 @@ def test_a_second_send_bumps_again() -> None:
         "const results = [];\n"
         "for (let i = 0; i < 3; i++) results.push(pass());\n"
         "endOfSend();\n"
-        "_sendInProgress = true; _sendInProgressSid = 'sess-1';\n"
+        "_sendInProgress = true; _sendInProgressSid = 'sess-1'; _sendLockSid = 'sess-1';\n"
         "S.session.user_message_count = 41;\n"
         "for (let i = 0; i < 3; i++) results.push(pass());",
     )
@@ -177,4 +146,43 @@ def test_a_second_send_bumps_again() -> None:
     assert counts[:3] == [41, 41, 41], f"first send must bump once, got {counts[:3]}"
     assert counts[3:] == [42, 42, 42], (
         f"the next send must be able to advance the count again, got {counts[3:]}"
+    )
+
+
+def test_parked_send_finally_does_not_wipe_another_chats_bump_marker() -> None:
+    """#9498 + #7681: when chat A's send was parked for chat B and A settles
+    first, A's finally must only drop A's parked lock — never clear chat B's
+    in-flight optimistic bump marker, or B's subsequent passes would compound."""
+    block = _extract_block()
+    finally_body = _extract_send_finally()
+    harness = (
+        "const S = {\n"
+        "  session: {session_id: 'chat-B', user_message_count: 40},\n"
+        "  messages: Array.from({length: 30}, (_, i) => ({role: i % 2 ? 'assistant' : 'user', content: 'x'})),\n"
+        "};\n"
+        "let _sendInProgress = true;\n"
+        "let _sendInProgressSid = 'chat-B';\n"
+        "const _parkedSendSids = new Set(['chat-A']);\n"
+        "function _sendInProgressFor(s){ return !!s && ((_sendInProgress && s === _sendInProgressSid) || _parkedSendSids.has(s)); }\n"
+        "let _optimisticTurnBumpSid = null;\n"
+        "let _optimisticTurnBumpBase = null;\n"
+        "const sid = 'chat-B';\n"
+        "function pass() {\n"
+        + block
+        + "\n  return S.session.user_message_count;\n}\n"
+        "function settleSend(_sendLockSid) {\n"
+        + finally_body
+        + "\n}\n"
+        "const results = [];\n"
+        "results.push(pass());\n"
+        "settleSend('chat-A');\n"
+        "results.push(pass());\n"
+        "results.push(pass());\n"
+        "settleSend('chat-B');\n"
+        "results.push(_optimisticTurnBumpSid === null ? 0 : 1);\n"
+        "console.log(JSON.stringify(results));\n"
+    )
+    out = _run_node(harness)
+    assert out == [41, 41, 41, 0], (
+        f"parked chat-A settling must not clear chat-B's bump marker, and chat-B settling must clear it; got {out}"
     )

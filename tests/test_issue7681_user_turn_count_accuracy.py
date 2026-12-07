@@ -1911,18 +1911,27 @@ def test_recovery_nudge_literals_still_match_the_agent_source():
     agent_checkout_present = False
     for base in candidates:
         agent_checkout_present = agent_checkout_present or base.is_dir()
-        loop_py = base / "conversation_loop.py"
-        if not loop_py.exists():
+        # Pre-v0.23.6 defines the nudges directly in agent/conversation_loop.py;
+        # v0.23.6+ moved their definitions into session_rules/turns.py and
+        # re-exports them from conversation_loop.py. Scan both files when
+        # present so the drift guard catches changes across either layout.
+        source_files = [
+            p
+            for p in (base / "conversation_loop.py", base.parent / "session_rules" / "turns.py")
+            if p.exists()
+        ]
+        if not source_files:
             continue
-        tree = ast.parse(loop_py.read_text(encoding="utf-8"), filename=str(loop_py))
-        for node in tree.body:
-            if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Constant):
-                continue
-            if not isinstance(node.value.value, str):
-                continue
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    agent_constants[target.id] = node.value.value
+        for src_py in source_files:
+            tree = ast.parse(src_py.read_text(encoding="utf-8"), filename=str(src_py))
+            for node in tree.body:
+                if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Constant):
+                    continue
+                if not isinstance(node.value.value, str):
+                    continue
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        agent_constants[target.id] = node.value.value
         break
 
     if not agent_constants:

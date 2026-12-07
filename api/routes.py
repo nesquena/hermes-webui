@@ -1435,13 +1435,19 @@ def _skill_category_from_path(
 
 
 def _active_skill_search_dirs(skills_dir: Path) -> list[Path]:
+    """The request profile's local skills root plus its ``skills.external_dirs``.
+
+    The Agent's ``get_external_skills_dirs()`` reads the process profile's config,
+    so external roots are resolved from the files of the profile that owns
+    *skills_dir* (#7842).
+    """
+    from api.skill_runtime import profile_external_skill_dirs
+
     dirs = [skills_dir]
     try:
-        from agent.skill_utils import get_external_skills_dirs
-
-        dirs.extend(Path(p) for p in get_external_skills_dirs())
+        dirs.extend(profile_external_skill_dirs(Path(skills_dir).parent))
     except Exception:
-        pass
+        logger.debug("External skill-directory lookup failed", exc_info=True)
     return [p for p in dirs if p.exists()]
 
 
@@ -2429,6 +2435,7 @@ def _cron_jobs_cross_profile(active_profile: str) -> tuple[list[dict], list[dict
     from api.profiles import (
         cron_store_scope_for_home,
         get_hermes_home_for_profile,
+        is_live_profile_home_for_reads,
         list_profiles_api,
     )
 
@@ -2467,6 +2474,16 @@ def _cron_jobs_cross_profile(active_profile: str) -> tuple[list[dict], list[dict
     seen_homes: set[str] = set()
     for owner_profile in names:
         home = Path(get_hermes_home_for_profile(owner_profile))
+        # A stale client cookie or an outdated fast-path row can still name a profile
+        # whose home was deleted. Reading its cron jobs would call ensure_dirs() and
+        # mkdir `cron/` + `cron/output/` inside the ghost, making a tombstoned shell
+        # look alive. Skip any named home that is not live; the default/custom homes
+        # (not under profiles/) are unaffected. `owner_profile` is the LOGICAL name:
+        # a profile dir that is itself a symlink resolves into another profile's home,
+        # so the resolved path alone would validate the wrong home's identity and
+        # tombstone (the resolved path still drives containment and cron I/O).
+        if not is_live_profile_home_for_reads(home, owner_profile=owner_profile):
+            continue
         home_key = _home_key(home)
         if home_key in seen_homes:
             continue
@@ -4173,6 +4190,7 @@ from api.helpers import (
     read_body,
     MAX_BODY_BYTES,
     _security_headers,
+    flush_pending_auth_cookies,
     _sanitize_error,
     redact_session_data,
     public_session_projection,
@@ -8509,7 +8527,8 @@ def _login_client_ip(handler) -> str:
     X-Forwarded-For through and the client could pick its bucket. Every field
     of both headers is checked, as the resolver reads them all: fall back to the
     raw peer when they differ, a field is empty, X-Real-IP is repeated with
-    different values, or a value is not an IP address.
+    different values, a value is not an IP address, or the forwarded client
+    carries an IPv6 zone ID ("fe80::1%eth0").
 
     A request with no X-Forwarded-For keys on the raw peer even when X-Real-IP
     is a valid address: X-Real-IP alone may be the client's own value relayed
@@ -8543,7 +8562,11 @@ def _login_client_ip(handler) -> str:
                     _forwarded_client_ip_from_trusted_proxy(handler, consult_real_ip=False)
                 )
                 real_ips = {ipaddress.ip_address(v.strip()) for v in _fields("X-Real-IP")}
-                if real_ips <= {client}:
+                # An IPv6 zone ID ("fe80::1%eth0") is free-form header text
+                # that ipaddress keeps verbatim (control characters included)
+                # and that means nothing off-host. Treat a scoped forwarded
+                # client as unusable, as the request log does. IPv4 has none.
+                if getattr(client, "scope_id", None) is None and real_ips <= {client}:
                     return str(client)
         except ValueError:
             pass
@@ -9510,10 +9533,33 @@ def _context_lookup_record_urls(record: object) -> tuple:
     )
 
 
+def _context_lookup_record_declares_endpoint(record: object) -> bool:
+    """Whether a ``providers.<key>`` record declares its own endpoint, in any spelling the
+    Agent's ``_entry_url`` reads (``api``, ``url``, ``base_url``; its v12 migration writes
+    ``api``). Any value counts, as the Agent tests these fields for truthiness."""
+    return isinstance(record, dict) and any(record.get(field) for field in api_config._RAW_PROVIDER_URL_FIELDS)
+
+
+def _context_lookup_record_owner(provider_key: object, record: object, provider: str) -> str:
+    """The provider whose fixed metadata hosts a ``providers.<key>`` record's key owns, or "".
+
+    Only a record that is ``provider``'s own: not a ``custom:`` record, and one that declares
+    no endpoint of its own. The Agent routes a provider id through an enabled record that
+    declares one, so that record's key is a credential for its own endpoint and owns only
+    the URLs it declares.
+    """
+    if str(provider_key or "").strip().lower().startswith("custom:"):
+        return ""
+    if _context_lookup_record_declares_endpoint(record):
+        return ""
+    return provider
+
+
 def _context_lookup_owned_origins(*urls: object, own_provider: str = "") -> frozenset:
     """Origins a key may go to: its own source's URLs, plus the fixed hosts of the
-    provider it belongs to (``own_provider``: a built-in record, the model block
-    configured for that provider, or a caller that passed no URL)."""
+    provider it belongs to (``own_provider``: a built-in record that declares no
+    endpoint of its own, the model block configured for that provider, or a caller
+    that passed no URL)."""
     owned = set()
     for url in urls:
         origin = _context_lookup_origin(url)
@@ -9769,6 +9815,22 @@ def _context_lookup_provider_disabled(provider: str, providers_cfg: dict, reques
     return isinstance(exact, dict) and not api_config._raw_provider_record_enabled(exact)
 
 
+def _context_lookup_keyed_provider_record(providers_cfg: object, provider: str) -> tuple | None:
+    """``(config key, record, key)`` of the record the config selection takes its key from:
+    the first enabled ``providers`` record matching ``provider`` that declares a key."""
+    if not isinstance(providers_cfg, dict):
+        return None
+    for provider_key, provider_cfg in providers_cfg.items():
+        if not isinstance(provider_cfg, dict) or not _providers_match_for_context(provider_key, provider):
+            continue
+        if not api_config._raw_provider_record_enabled(provider_cfg):
+            continue
+        api_key = _context_lookup_record_key(provider_cfg)
+        if api_key:
+            return provider_key, provider_cfg, api_key
+    return None
+
+
 def _context_length_config_api_key_and_owner(
     provider: str | None,
     cfg: dict | None,
@@ -9779,7 +9841,9 @@ def _context_length_config_api_key_and_owner(
 
     The key's own origins are its source's base URL, plus the provider's fixed
     metadata hosts when the source is that provider's own: a built-in
-    ``providers.<id>`` record, or the model block configured for that provider (#8822).
+    ``providers.<id>`` record that declares no endpoint of its own
+    (:func:`_context_lookup_record_owner`), or the model block configured for that
+    provider (#8822).
 
     When the session's provider is switched off (``enabled: false`` on its
     authoritative record, :func:`_context_lookup_provider_disabled`), the selection
@@ -9805,23 +9869,15 @@ def _context_length_config_api_key_and_owner(
 
     providers_cfg = cfg.get("providers") or {}
     if isinstance(providers_cfg, dict):
-        matching = [
-            (provider_key, provider_cfg)
-            for provider_key, provider_cfg in providers_cfg.items()
-            if isinstance(provider_cfg, dict) and _providers_match_for_context(provider_key, provider)
-        ]
         if _context_lookup_provider_disabled(provider, providers_cfg, requested):
             return "", frozenset()
-        for provider_key, provider_cfg in matching:
-            if not api_config._raw_provider_record_enabled(provider_cfg):
-                continue
-            api_key = _context_lookup_record_key(provider_cfg)
-            if api_key:
-                builtin = not str(provider_key or "").strip().lower().startswith("custom:")
-                return api_key, _context_lookup_owned_origins(
-                    *_context_lookup_record_urls(provider_cfg),
-                    own_provider=provider if builtin else "",
-                )
+        keyed = _context_lookup_keyed_provider_record(providers_cfg, provider)
+        if keyed:
+            provider_key, provider_cfg, api_key = keyed
+            return api_key, _context_lookup_owned_origins(
+                *_context_lookup_record_urls(provider_cfg),
+                own_provider=_context_lookup_record_owner(provider_key, provider_cfg, provider),
+            )
 
     model_cfg = cfg.get("model", {})
     if isinstance(model_cfg, dict):
@@ -9856,10 +9912,10 @@ def _context_lookup_same_value_origins(api_key: object, cfg: dict | None) -> fro
     source already sends this exact credential there, so the lookup exposes
     nothing new. A holder is a source that declares the key itself (``api_key``
     or ``key_env``): a ``providers.<id>`` record, a ``custom_providers`` entry, or
-    the model block. Each grants the URLs it declares; a built-in record, or the
-    model block configured for a built-in provider, also grants that provider's
-    own fixed hosts, never another provider's. Blanks, unresolved references and
-    token sources grant nothing.
+    the model block. Each grants the URLs it declares; a built-in record that
+    declares no endpoint of its own, or the model block configured for a built-in
+    provider, also grants that provider's own fixed hosts, never another provider's.
+    Blanks, unresolved references and token sources grant nothing.
 
     A record the user switched off (``enabled: false``) is no holder (#8938): the
     Agent refuses a session on it, so it sends its key nowhere. A legacy
@@ -9881,10 +9937,11 @@ def _context_lookup_same_value_origins(api_key: object, cfg: dict | None) -> fro
                 continue
             if _context_lookup_record_key(provider_cfg) != value:
                 continue
-            builtin = not str(provider_key or "").strip().lower().startswith("custom:")
             owned |= _context_lookup_owned_origins(
                 *_context_lookup_record_urls(provider_cfg),
-                own_provider=_canonical_context_provider(provider_key) if builtin else "",
+                own_provider=_context_lookup_record_owner(
+                    provider_key, provider_cfg, _canonical_context_provider(provider_key)
+                ),
             )
     custom_providers = cfg.get("custom_providers")
     if isinstance(custom_providers, list):
@@ -10023,18 +10080,26 @@ def _context_length_lookup_inputs_for_model(
     provider_context_length = None
     providers_cfg = (cfg.get("providers") or {}) if isinstance(cfg, dict) else {}
     if isinstance(providers_cfg, dict):
-        for provider_key, provider_cfg in providers_cfg.items():
-            if not isinstance(provider_cfg, dict):
-                continue
-            if not _providers_match_for_context(provider_key, effective_provider):
-                continue
+        matching = [
+            provider_cfg
+            for provider_key, provider_cfg in providers_cfg.items()
+            if isinstance(provider_cfg, dict) and _providers_match_for_context(provider_key, effective_provider)
+        ]
+        if matching:
             if not effective_base_url:
-                effective_base_url = str(provider_cfg.get("base_url") or "").strip()
+                effective_base_url = str(matching[0].get("base_url") or "").strip()
             provider_context_length = _models_config_context_length(
-                provider_cfg.get("models"),
+                matching[0].get("models"),
                 bare_model or model_for_lookup,
             )
-            break
+        # A caller key that came with no URL owns its provider's fixed hosts only while
+        # no enabled record named like that provider declares its own endpoint: the
+        # Agent routes the id through such a record, so the key may be that record's.
+        if any(
+            api_config._raw_provider_record_enabled(record) and _context_lookup_record_declares_endpoint(record)
+            for record in matching
+        ):
+            caller_provider = ""
 
     custom_context_length = None
     # #8822: a key that isn't a string (a ``key_cmd`` token source the Agent mints
@@ -10044,7 +10109,8 @@ def _context_length_lookup_inputs_for_model(
         api_key if (api_key and not isinstance(api_key, str)) else str(api_key or "").strip()
     )
     # A caller's key owns the URL it came with. It owns its provider's fixed hosts
-    # only when it came with no URL: a pair with a URL can carry another source's
+    # only when it came with no URL (and no record named like the provider declares
+    # its own endpoint, above): a pair with a URL can carry another source's
     # key under the provider's label (a model alias's own endpoint, or the Agent's
     # pair after a fallback switched its endpoint and key), so the label alone
     # doesn't make the key that provider's credential.
@@ -10109,6 +10175,13 @@ def _context_length_lookup_inputs_for_model(
         effective_api_key, effective_api_key_owned = _context_length_config_api_key_and_owner(
             effective_provider, cfg, requested_provider=requested_provider
         )
+        if effective_api_key and not effective_base_url:
+            # Ask a record's key at its own endpoint: the URL of the record the key was
+            # selected from, in every spelling (the Agent's precedence), not the first
+            # record matching the provider (an alias-keyed block can come first).
+            keyed = _context_lookup_keyed_provider_record(providers_cfg, effective_provider)
+            if keyed and keyed[2] == effective_api_key:
+                effective_base_url = next(iter(_context_lookup_record_urls(keyed[1])), "")
 
     # #8822: a key goes only where its own source sends it. The Agent contacts the
     # base URL's host plus the provider's fixed metadata hosts; if any of those is
@@ -10138,13 +10211,22 @@ def _context_length_lookup_inputs_for_model(
         else str(fallback_api_key or "").strip()
     )
     if not effective_api_key and fallback_key:
-        fallback_owned = _context_lookup_owned_origins(
-            fallback_base_url,
-            own_provider=(
-                "" if str(fallback_base_url or "").strip()
-                else _canonical_context_provider(fallback_provider)
-            ),
+        fallback_own_provider = (
+            "" if str(fallback_base_url or "").strip()
+            else _canonical_context_provider(fallback_provider)
         )
+        # The caller-key rule above, for the fallback's own provider: with no URL the key owns
+        # that provider's fixed hosts only while no enabled record named like it declares its
+        # own endpoint (the Agent then routes the id through that record).
+        if fallback_own_provider and isinstance(providers_cfg, dict) and any(
+            isinstance(record, dict)
+            and _providers_match_for_context(record_key, fallback_own_provider)
+            and api_config._raw_provider_record_enabled(record)
+            and _context_lookup_record_declares_endpoint(record)
+            for record_key, record in providers_cfg.items()
+        ):
+            fallback_own_provider = ""
+        fallback_owned = _context_lookup_owned_origins(fallback_base_url, own_provider=fallback_own_provider)
         if _context_lookup_contacted_origins(effective_provider, effective_base_url) <= fallback_owned:
             effective_api_key = fallback_key
 
@@ -15038,7 +15120,7 @@ _LOGIN_LOCALE = {
     "de": {
         "lang": "de-DE",
         "title": "Anmelden",
-        "subtitle": "Geben Sie Ihr Passwort ein, um fortzufahren",
+        "subtitle": "Gib dein Passwort ein, um fortzufahren",
         "placeholder": "Passwort",
         "btn": "Anmelden",
         "invalid_pw": "Ung\u00fcltiges Passwort",
@@ -18345,6 +18427,31 @@ def handle_get(handler, parsed) -> bool:
         )
 
     if parsed.path == "/login":
+        from api.auth import ensure_trusted_auth_session, has_signed_out_marker, is_auth_enabled
+
+        # Already signed in (session cookie or trusted proxy header): send the
+        # client to the app instead of a form it cannot use, e.g. an installed
+        # web app relaunched at its last URL, /login. `/login` is public, so
+        # check_auth() never reconciled the identity; do it here. Right after an
+        # explicit Sign Out, skip both the reconciliation and the redirect so a
+        # still-present proxy header cannot sign the user straight back in.
+        # The target is always `./`, the mount root from `<mount>/login`.
+        # `next` is deliberately not echoed: a server-generated `next` is
+        # prefix-stripped behind a subpath proxy, and only login.js knows the
+        # mount to remap it, so echoing it here could leave the mount.
+        if (
+            is_auth_enabled()
+            and not has_signed_out_marker(handler)
+            and ensure_trusted_auth_session(handler)
+        ):
+            handler.send_response(302)
+            handler.send_header("Location", "./")
+            handler.send_header("Cache-Control", "no-store")
+            handler.send_header("Content-Length", "0")
+            _security_headers(handler)
+            flush_pending_auth_cookies(handler)
+            handler.end_headers()
+            return True
         _settings = load_settings()
         _bn = _html.escape(_settings.get("bot_name") or "Hermes")
         # `settings.language` is None until the user explicitly picks a locale
@@ -18471,7 +18578,9 @@ def handle_get(handler, parsed) -> bool:
         from api.auth import (
             _passkey_feature_flag_enabled,
             ensure_trusted_auth_session,
+            existing_session_info,
             get_password_hash,
+            has_signed_out_marker,
             is_auth_enabled,
             is_oidc_auth_enabled,
             is_trusted_auth_enabled,
@@ -18483,7 +18592,14 @@ def handle_get(handler, parsed) -> bool:
         auth_enabled = is_auth_enabled()
         oidc_enabled = is_oidc_auth_enabled()
         if auth_enabled:
-            session_info = ensure_trusted_auth_session(handler)
+            # The login page Sign Out lands on fetches this route. While the
+            # signed-out marker is valid, report only an existing session and
+            # never mint one from a trusted proxy header, or the page itself
+            # would undo Sign Out.
+            if has_signed_out_marker(handler):
+                session_info = existing_session_info(handler)
+            else:
+                session_info = ensure_trusted_auth_session(handler)
             logged_in = bool(session_info)
         passkey_flag = _passkey_feature_flag_enabled()
         passkeys = registered_credentials() if passkey_flag else []
@@ -19290,20 +19406,43 @@ def handle_get(handler, parsed) -> bool:
                 wait_for_gateway_run_id,
             )
 
-            structured_gateway, run_id = wait_for_gateway_run_id(stream_id, GATEWAY_RUN_ID_WAIT_TIMEOUT)
-            if not run_id and structured_gateway:
+            # #9227: a native session relay registers under its deterministic
+            # id BEFORE the first submission, so a Stop on a turn that has not
+            # reached the Gateway can cancel it locally instead of waiting for
+            # a run id that cannot exist yet. `stop_gateway_run` on that id
+            # resolves to `SessionRelay.control("stop")`: a never-submitted
+            # turn cancels locally and returns True; an attempted-but-uncertain
+            # submission raises, which stop_gateway_run reports as False, so
+            # the existing retry contract (502, recovery kept) is preserved.
+            from api.gateway_sessions import active_session_run_id
+
+            structured_gateway = False
+            early_run_id = active_session_run_id(stream_id)
+            run_id = early_run_id
+            stopped = bool(early_run_id) and stop_gateway_run(early_run_id)
+            early_stop_refused = bool(early_run_id) and not stopped
+            if early_stop_refused:
+                # #9227 gate: the early registration also reaches a relay whose
+                # submission was attempted but not yet acknowledged. That is an
+                # uncertain admission, not an unsent turn, so a handler-level
+                # 502 here would drop the interrupt a published run id still
+                # allows. Keep the bounded published-run-ID wait and retry Stop
+                # against the acknowledged owner; only a wait that expires
+                # without one keeps the existing retry/recovery response.
+                run_id = None
+            if not stopped:
+                structured_gateway, run_id = wait_for_gateway_run_id(stream_id, GATEWAY_RUN_ID_WAIT_TIMEOUT)
+                stopped = bool(run_id) and stop_gateway_run(run_id)
+            if not stopped and (structured_gateway or early_stop_refused):
                 gateway_stop_blocked = True
-            if run_id:
-                if stop_gateway_run(run_id):
-                    owner_sid = stream_owner_session_id(stream_id)
-                    if owner_sid:
-                        settle_gateway_pending_run(
-                            owner_sid,
-                            run_id,
-                            reason="Gateway run was cancelled before approval resolution",
-                        )
-                else:
-                    gateway_stop_blocked = True
+            if stopped and run_id:
+                owner_sid = stream_owner_session_id(stream_id)
+                if owner_sid:
+                    settle_gateway_pending_run(
+                        owner_sid,
+                        run_id,
+                        reason="Gateway run was cancelled before approval resolution",
+                    )
         except Exception:
             logger.debug("Failed to stop gateway run during chat cancellation", exc_info=True)
             gateway_stop_blocked = True
@@ -19511,7 +19650,8 @@ def handle_get(handler, parsed) -> bool:
         qs = parse_qs(parsed.query)
         category = qs.get("category", [None])[0]
         data = _skills_list_from_dir(_active_skills_dir(), category=category)
-        return j(handler, {"skills": data.get("skills", [])})
+        # ``profile``: the owner the panel's writes echo back as expected_profile (#9077).
+        return j(handler, {"skills": data.get("skills", []), "profile": _get_active_profile_name()})
 
     if parsed.path == "/api/skills/usage":
         from api.skill_usage import read_skill_usage
@@ -20506,17 +20646,22 @@ def handle_post(handler, parsed) -> bool:
         requested_profile, requested_profile_invalid = _new_session_requested_profile(body)
         if requested_profile_invalid:
             return bad(handler, "invalid profile", 400)
+        # Stage timers: one [SLOW] line (same 2s threshold / _safe_webui_print
+        # route as GET /api/session) so tail latency can be attributed.
+        _sn_t0 = time.monotonic()
         workspace_prev_session_id = body.get("prev_session_id")
         if workspace_prev_session_id and not _session_id_visible_to_request_profile(
             handler, workspace_prev_session_id, emit_error=False
         ):
             workspace_prev_session_id = None
+        _sn_t1 = time.monotonic()
         try:
             workspace = _resolve_new_session_workspace(
                 body, workspace_prev_session_id, profile=requested_profile or None
             )
         except (TypeError, ValueError) as e:
             return bad(handler, str(e))
+        _sn_t2 = time.monotonic()
         worktree_info = None
         worktree_skipped = None
         # Three-value worktree model (#6022): an explicit body value always
@@ -20569,6 +20714,7 @@ def handle_post(handler, parsed) -> bool:
             except Exception as e:
                 logger.exception("failed to create worktree-backed session")
                 return bad(handler, f"Failed to create worktree: {e}", status=500)
+        _sn_t3 = time.monotonic()
         model, model_provider = _session_model_state_from_request(
             body.get("model"),
             body.get("model_provider"),
@@ -20633,6 +20779,7 @@ def handle_post(handler, parsed) -> bool:
                 # thread the drain snapshot already missed).
                 if _register_background_commit_thread(t):
                     t.start()
+        _sn_t4 = time.monotonic()
         s = new_session(
             workspace=workspace,
             model=model,
@@ -20642,12 +20789,14 @@ def handle_post(handler, parsed) -> bool:
             worktree_info=worktree_info,
             enabled_toolsets=enabled_toolsets,
         )
+        _sn_t5 = time.monotonic()
         if worktree_info:
             publish_session_list_changed(
                 "session_new",
                 profile=getattr(s, "profile", None),
                 session_id=getattr(s, "session_id", None),
             )
+        _sn_t6 = time.monotonic()
         payload = {
             "session": public_session_projection(s.compact() | {"messages": s.messages})
         }
@@ -20655,7 +20804,24 @@ def handle_post(handler, parsed) -> bool:
             # Config-default worktree was skipped (non-git workspace); tell the
             # client the session is plain so the UI doesn't assume isolation.
             payload["worktree_skipped"] = worktree_skipped
-        return j(handler, payload)
+        _sn_t7 = time.monotonic()
+        resp = j(handler, payload)
+        _sn_t8 = time.monotonic()
+        _sn_total_ms = (_sn_t8 - _sn_t0) * 1000
+        _slow_print = getattr(handler, '_safe_webui_print', None)
+        if callable(_slow_print) and _sn_total_ms >= 2000:
+            _slow_print(
+                "[SLOW] session_new total=%.1fms prev_check=%.1fms workspace=%.1fms "
+                "worktree=%.1fms prep=%.1fms new_session=%.1fms publish=%.1fms "
+                "projection=%.1fms json_write=%.1fms" % (
+                    _sn_total_ms,
+                    (_sn_t1 - _sn_t0) * 1000, (_sn_t2 - _sn_t1) * 1000,
+                    (_sn_t3 - _sn_t2) * 1000, (_sn_t4 - _sn_t3) * 1000,
+                    (_sn_t5 - _sn_t4) * 1000, (_sn_t6 - _sn_t5) * 1000,
+                    (_sn_t7 - _sn_t6) * 1000, (_sn_t8 - _sn_t7) * 1000,
+                )
+            )
+        return resp
 
     if parsed.path == "/api/session/compression-recovery/start":
         return _handle_session_compression_recovery_start(handler, body)
@@ -23871,6 +24037,14 @@ def handle_post(handler, parsed) -> bool:
         return _handle_session_import(handler, body)
 
     # ── Self-update (POST) ──
+    if parsed.path in ("/api/updates/apply", "/api/updates/force", "/api/updates/clear_lock"):
+        from api.updates import confirmed_gateway_impact
+
+        try:  # #8746: a confirmation field of the wrong type is a bad request
+            confirmed_gateway_impact(body)
+        except ValueError as exc:
+            return bad(handler, str(exc))
+
     if parsed.path == "/api/updates/apply":
         target = body.get("target", "")
         if target not in ("webui", "agent"):
@@ -23882,12 +24056,15 @@ def handle_post(handler, parsed) -> bool:
         _apply_channel = body.get("channel") if isinstance(body, dict) else None
         if _apply_channel not in ("stable", "experimental"):
             _apply_channel = None
-        from api.updates import apply_update
+        from api.updates import apply_update, confirmed_gateway_impact
 
         # #7293: an update refuses while WebUI-owned runs are active unless the
         # client re-sends it with an explicit, user-confirmed force.
         _force_active_runs = isinstance(body, dict) and body.get("force_active_runs") is True
-        return j(handler, apply_update(target, _apply_channel, force_active_runs=_force_active_runs))
+        return j(handler, apply_update(
+            target, _apply_channel, force_active_runs=_force_active_runs,
+            confirmed_gateway=confirmed_gateway_impact(body),  # #8746
+        ))
 
     if parsed.path == "/api/updates/force":
         target = body.get("target", "")
@@ -23896,10 +24073,13 @@ def handle_post(handler, parsed) -> bool:
         _force_channel = body.get("channel") if isinstance(body, dict) else None
         if _force_channel not in ("stable", "experimental"):
             _force_channel = None
-        from api.updates import apply_force_update
+        from api.updates import apply_force_update, confirmed_gateway_impact
 
         _force_active_runs = isinstance(body, dict) and body.get("force_active_runs") is True  # #7293
-        return j(handler, apply_force_update(target, _force_channel, force_active_runs=_force_active_runs))
+        return j(handler, apply_force_update(
+            target, _force_channel, force_active_runs=_force_active_runs,
+            confirmed_gateway=confirmed_gateway_impact(body),  # #8746
+        ))
 
     if parsed.path == "/api/updates/clear_lock":
         # Manual-instruction recovery for the .git/index.lock case. The
@@ -23912,10 +24092,13 @@ def handle_post(handler, parsed) -> bool:
         target = body.get("target", "")
         if target not in ("webui", "agent"):
             return bad(handler, 'target must be "webui" or "agent"')
-        from api.updates import apply_clear_lock
+        from api.updates import apply_clear_lock, confirmed_gateway_impact
 
         _force_active_runs = isinstance(body, dict) and body.get("force_active_runs") is True  # #7293
-        return j(handler, apply_clear_lock(target, force_active_runs=_force_active_runs))
+        return j(handler, apply_clear_lock(
+            target, force_active_runs=_force_active_runs,
+            confirmed_gateway=confirmed_gateway_impact(body),  # #8746
+        ))
 
     if parsed.path == "/api/updates/summary":
         from api.updates import summarize_update_payload
@@ -24071,7 +24254,7 @@ def handle_post(handler, parsed) -> bool:
         return j(handler, {"credentials": registered_credentials()})
 
     if parsed.path == "/api/auth/logout":
-        from api.auth import clear_auth_cookie, ensure_trusted_auth_session, get_trusted_auth_logout_url, invalidate_session, parse_cookie
+        from api.auth import clear_auth_cookie, ensure_trusted_auth_session, get_trusted_auth_logout_url, invalidate_session, parse_cookie, set_signed_out_marker
         from api.helpers import clear_profile_cookie
 
         session_info = ensure_trusted_auth_session(handler)
@@ -24091,6 +24274,7 @@ def handle_post(handler, parsed) -> bool:
         _security_headers(handler)
         clear_auth_cookie(handler)
         clear_profile_cookie(handler)
+        set_signed_out_marker(handler)
         handler.end_headers()
         handler.wfile.write(body)
         return True
@@ -26584,6 +26768,45 @@ def _default_edge_voice(text: str = "") -> str:
     return "it-IT-ElsaNeural"
 
 
+class _TtsRateLimiter:
+    """Per-client 2 s throttle for the TTS endpoint.
+
+    Keys on the same client identity the login limiter uses
+    (``_login_client_ip``). See ``_get_client_key`` for the trust model.
+    """
+
+    def __init__(self, window_seconds=2.0, prune_interval=50):
+        self.window = window_seconds
+        self.prune_interval = prune_interval
+        self._hits = {}
+        self._lock = threading.Lock()
+        self._checks = 0
+
+    def _get_client_key(self, h):
+        # #8610: parity with the login limiter — the raw socket peer unless
+        # per-client buckets are opted in AND the peer is a listed trusted
+        # proxy (HERMES_WEBUI_TRUSTED_PROXY_CIDRS). The old path trusted ANY
+        # peer's forwarded headers once HERMES_WEBUI_TRUST_FORWARDED_FOR was
+        # set, so a client could pick a fresh bucket (and a log identity) on
+        # every request.
+        return _login_client_ip(h)
+
+    def check(self, handler, session_cookie=None):
+        key = self._get_client_key(handler)
+        if session_cookie and "." in str(session_cookie):
+            key = str(session_cookie).split(".", 1)[0]
+        now = time.time()
+        with self._lock:
+            self._checks += 1
+            if self._checks % self.prune_interval == 0:
+                cutoff = now - (self.window * 10)
+                self._hits = {k: v for k, v in self._hits.items() if v > cutoff}
+            last = self._hits.get(key, 0)
+            if now - last < self.window:
+                return False
+            self._hits[key] = now
+            return True
+
 
 def _handle_tts(handler, parsed):
     """Generate TTS audio via supported server TTS engines. POST JSON body only.
@@ -26688,42 +26911,6 @@ def _handle_tts(handler, parsed):
 
     # High-quality per-client rate limiting for TTS.
     if not hasattr(_handle_tts, "_tts_limiter"):
-        import time as _time, threading as _threading
-        class _TtsRateLimiter:
-            def __init__(self, window_seconds=2.0, prune_interval=50):
-                self.window = window_seconds
-                self.prune_interval = prune_interval
-                self._hits = {}
-                self._lock = _threading.Lock()
-                self._checks = 0
-
-            def _get_client_key(self, h):
-                trust_proxy = os.getenv("HERMES_WEBUI_TRUST_FORWARDED_FOR", "").strip().lower()
-                if trust_proxy in ("1", "true", "yes", "on"):
-                    for hdr in ("X-Forwarded-For", "X-Real-IP", "Forwarded"):
-                        val = h.headers.get(hdr)
-                        if val:
-                            ip = val.split(",")[0].strip().split(";")[0].strip()
-                            if ip:
-                                return ip
-                return getattr(h, "client_address", ("unknown",))[0]
-
-            def check(self, handler, session_cookie=None):
-                key = self._get_client_key(handler)
-                if session_cookie and "." in str(session_cookie):
-                    key = str(session_cookie).split(".", 1)[0]
-                now = _time.time()
-                with self._lock:
-                    self._checks += 1
-                    if self._checks % self.prune_interval == 0:
-                        cutoff = now - (self.window * 10)
-                        self._hits = {k: v for k, v in self._hits.items() if v > cutoff}
-                    last = self._hits.get(key, 0)
-                    if now - last < self.window:
-                        return False
-                    self._hits[key] = now
-                    return True
-
         _handle_tts._tts_limiter = _TtsRateLimiter(window_seconds=2.0)
 
     limiter = _handle_tts._tts_limiter
@@ -29182,6 +29369,7 @@ def _handle_memory_read(handler, parsed=None):
             "project_context_mtime": project_context["mtime"],
             "project_context_shadowed": project_context["shadowed"],
             "external_notes_enabled": _external_notes_sources_enabled(cfg),
+            "profile": _get_active_profile_name(),  # write owner, see _refuse_stale_profile_write
         },
     )
 
@@ -31604,6 +31792,8 @@ def start_session_turn(
     turn_source = str(source or "process_wakeup").strip() or "process_wakeup"
     try:
         s = get_session(session_id)
+    except SessionFileNamesOtherSession:
+        return {"error": "Session not found", "_status": 404, "reason": "session_owner_unknown"}
     except KeyError:
         return {"error": "Session not found", "_status": 404}
     if getattr(s, "_sidecar_names_other_session", None):
@@ -31641,6 +31831,14 @@ def start_session_turn(
     with _get_session_agent_lock(s.session_id):
         try:
             s = get_session(session_id)
+        except SessionFileNamesOtherSession:
+            # #9041: the sidecar was swapped for another session's body between
+            # the first read and this locked one, so the owner cannot be
+            # verified. Report it the same way the first read does (the
+            # ``reason`` tells the caller this is an unreadable owner, not a
+            # missing session); a plain 404 would be logged as a failed wake.
+            return {"error": "Session not found", "_status": 404,
+                    "reason": "session_owner_unknown"}
         except KeyError:
             return {"error": "Session not found", "_status": 404}
         if clear_process_wakeup_pause_if_model_changed(
@@ -37153,11 +37351,53 @@ def _handle_handoff_summary(handler, body):
         })
 
 
+_STALE_PROFILE_WRITE_TEXT = {
+    "memory": "This editor was opened for profile '{expected}', but the active profile is now '{active}'. "
+              "Nothing was saved. Your text is still here: copy it before you close or reload this page.",
+    "toggle": "This list was loaded for profile '{expected}', but the active profile is now '{active}'. "
+              "Nothing was changed; the list now shows '{active}'.",
+    "save": "This request was made for profile '{expected}', but the active profile is now '{active}'. "
+            "Nothing was saved.",
+    "delete": "This request was made for profile '{expected}', but the active profile is now '{active}'. "
+              "Nothing was deleted.",
+}
+
+
+def _refuse_stale_profile_write(handler, body, surface: str) -> bool:
+    """Refuse (409) a Memory/Skills panel write made from another profile's data (#9077).
+
+    The panel echoes the ``profile`` its GET reply was served for as
+    ``expected_profile``. The active profile is a shared cookie, so it can move
+    under a tab (another tab, a late reply, a session-load switch); a mismatch
+    would write that profile's stale view here. An absent field (or JSON null)
+    keeps today's behaviour; any other value must be a non-blank string, and a
+    malformed one is refused (400) rather than read as absent or coerced.
+    """
+    if not isinstance(body, dict) or body.get("expected_profile") is None:
+        return False
+    expected = body["expected_profile"]
+    if not isinstance(expected, str) or not expected.strip():
+        bad(handler, "expected_profile must be a non-empty string", 400)
+        return True
+    active = _get_active_profile_name()
+    if _profiles_match(expected, active):
+        return False
+
+    def shown(name):  # the root's aliases display as 'default'
+        return "default" if _is_root_profile(name) else name
+
+    message = _STALE_PROFILE_WRITE_TEXT[surface].format(expected=shown(expected), active=shown(active))
+    j(handler, {"error": message, "code": "profile_mismatch"}, status=409)
+    return True
+
+
 def _handle_skill_save(handler, body):
     try:
         require(body, "name", "content")
     except ValueError as e:
         return bad(handler, str(e))
+    if _refuse_stale_profile_write(handler, body, "save"):
+        return
     skill_name = body["name"].strip().lower().replace(" ", "-")
     if not skill_name or "/" in skill_name or ".." in skill_name:
         return bad(handler, "Invalid skill name")
@@ -37189,6 +37429,8 @@ def _handle_skill_delete(handler, body):
         require(body, "name")
     except ValueError as e:
         return bad(handler, str(e))
+    if _refuse_stale_profile_write(handler, body, "delete"):
+        return
     import shutil
 
     skill_name = str(body["name"]).strip().lower().replace(" ", "-")
@@ -37268,6 +37510,8 @@ def _handle_skill_toggle(handler, body):
         require(body, "name", "enabled")
     except ValueError as e:
         return bad(handler, str(e))
+    if _refuse_stale_profile_write(handler, body, "toggle"):
+        return
 
     name = body["name"].strip()
     enabled = bool(body["enabled"])
@@ -37344,6 +37588,8 @@ def _handle_memory_write(handler, body):
         require(body, "section", "content")
     except ValueError as e:
         return bad(handler, str(e))
+    if _refuse_stale_profile_write(handler, body, "memory"):
+        return
     section = body["section"]
 
     # Respect memory_enabled and user_profile_enabled config flags (#6406)
@@ -37910,8 +38156,8 @@ def _mcp_runtime_status_by_name(servers=None, view=None) -> dict[str, dict]:
     """
     try:
         from api.agent_compat import agent_attr
-        from api.mcp_runtime import accepts_keywords, filter_runtime_status_to_view
-        get_mcp_status = agent_attr("tools.mcp_tool", "get_mcp_status", "tools.mcp_tool_discovery")
+        from api.mcp_runtime import MCP_FUNCTION_HOMES, accepts_keywords, filter_runtime_status_to_view
+        get_mcp_status = agent_attr("tools.mcp_tool", "get_mcp_status", MCP_FUNCTION_HOMES)
         if isinstance(servers, dict) and accepts_keywords(get_mcp_status, "configured"):
             # Invalid entries are summarized as invalid_config by WebUI; keep them
             # out of the agent call so one bad entry cannot blank every status.
