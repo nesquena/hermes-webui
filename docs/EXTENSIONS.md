@@ -754,8 +754,9 @@ such an Italian word, the shared words still vote when no other single
 language uses all of the text's weaker and shared words together: `il` with
 `con` ("Il test con la build."), but not `il` with `la` (also French), `lo`
 with `con` (also Spanish) or `come` with `una` (Spanish "Come una manzana.",
-where `come` is the verb "eats"). A `come` that opens a question without `¿`
-is read as the Italian "how", which Spanish spells `cómo` ("Come la vedi?").
+where `come` is the verb "eats"). A `come` in a question without `¿` is read
+as the Italian "how", which Spanish spells `cómo` ("Come la vedi?", "Dimmi
+come va la build?").
 Directly after
 an elision (`s'il`, `qu'il`, `d'un`) the weaker and shared words cast no vote
 at all, because French elides into them and Italian does not; an opening

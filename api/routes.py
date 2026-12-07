@@ -26809,14 +26809,13 @@ def _detect_text_lang(text: str) -> str:
     }
     # Spanish and Portuguese write "come" as the verb "eats", but spell the
     # question word cómo/como, and a Spanish question opens with "¿". An
-    # unaccented "come" that opens a question without "¿" is therefore the
-    # Italian "how" ("Come la vedi?", "Ciao, come va la build?").
+    # unaccented "come" anywhere in a question without "¿" is therefore the
+    # Italian "how" ("Come la vedi?", "Dimmi come va la build?").
     question_come = {
-        m.start(1)
-        for m in re.finditer(
-            r"(?:^|(?<=[.!?\n]))(?:[^.!?\n¿]*[,;:])?[\s\"'«“‘’(]*(come)\b[^.!?\n¿]*\?",
-            lowered,
-        )
+        sentence.start() + m.start()
+        for sentence in re.finditer(r"[^.!?\n]+\?", lowered)
+        if "¿" not in sentence.group(0)
+        for m in re.finditer(r"\bcome\b", sentence.group(0))
     }
     common_langs = None
     for w, start in voting:
