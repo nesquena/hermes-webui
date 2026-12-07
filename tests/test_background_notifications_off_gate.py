@@ -1,19 +1,21 @@
 """Regression tests: the display.background_process_notifications=off gate.
 
-Pins the three review repairs on the WebUI off-gate (2026-12-05):
+Pins the review repairs on the WebUI off-gate:
   1. the setting resolves for the profile that OWNS the completed job's
-     session, not the process-launch profile (api.config.
-     get_config_for_profile_home with the session's profile home),
-  2. the read goes through that resolved-config reader, so a value produced
-     by ``${VAR}`` expansion / HERMES_CONFIG_PATH resolution is what the gate
-     sees — not raw disk YAML,
+     session — the owning profile's own config file decides, the ambient
+     config never wins for an owned session (2026-12-05 review),
+  2. a named profile's ``${VAR}`` binding resolves under THAT profile's
+     ``.env`` (api.profiles.load_profile_config / profile_env_binding). The
+     completion-drain thread never carries a named profile's env, so the
+     ambient resolver's view — an unresolved literal, or worse a conflicting
+     process value — is not the profile's answer (2026-12-08 review). These
+     cases are file-backed on purpose: resolver stubs cannot catch them,
   3. an ``off`` drop never loses the SSE completion card: the next-turn
      (A) drain emits the display half before consuming, and the card is
      emitted at most once per (session, process_id) across the A/B pair.
 """
 from __future__ import annotations
 
-import queue
 import time
 import types
 from pathlib import Path
@@ -54,80 +56,158 @@ def bp():
 
 
 # --------------------------------------------------------------------------
-# 1 + 2: the gate resolves the session's owning profile through the
-# resolved-config reader
+# 1 + 2: the gate reads the OWNING profile's own file, and a named
+# profile's ${VAR} references resolve under that profile's .env binding.
+#
+# File-backed on purpose (tmp root home + real named-profile layout, the
+# repo's isolation pattern). The .env-binding repair was missed exactly
+# because the previous tests stubbed the config reader — a stub returns
+# whatever shape the test wrote, so it can never show a ${VAR} resolving to
+# the wrong owner. Only the session -> profile lookup stays stubbed; every
+# config byte comes from disk through the real readers.
 # --------------------------------------------------------------------------
 
-def _install_gate_stubs(monkeypatch, *, resolved_cfg, captured):
-    """Stub the resolver + session lookup the gate must route through."""
-    from api import config as cfg_mod
+@pytest.fixture
+def owned_profile(tmp_path, monkeypatch):
+    """A real root home with one real named profile under it."""
+    root = tmp_path / ".hermes"
+    root.mkdir()
+    home = root / "profiles" / "worker9"
+    home.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.delenv("HERMES_CONFIG_PATH", raising=False)
+    return home
+
+
+def _write_profile_config(home, config_text: str, env_text: str | None = None):
+    (home / "config.yaml").write_text(config_text, encoding="utf-8")
+    if env_text is not None:
+        (home / ".env").write_text(env_text, encoding="utf-8")
+
+
+def _stub_session_owner(monkeypatch, home):
+    """Stub ONLY the session -> profile lookup the gate routes through."""
     from api import models as models_mod
     from api import profiles as profiles_mod
+
+    def fake_get_session(sid, metadata_only=False, **kw):
+        return types.SimpleNamespace(profile="worker9")
+
+    monkeypatch.setattr(models_mod, "get_session", fake_get_session)
+    monkeypatch.setattr(
+        profiles_mod, "get_hermes_home_for_profile", lambda name: home
+    )
+
+
+def test_gate_reads_the_owning_profiles_own_file(monkeypatch, bp, owned_profile):
+    """The root home sets nothing; the OWNING profile opted out => off."""
+    _write_profile_config(
+        owned_profile, "display:\n  background_process_notifications: off\n"
+    )
+    _stub_session_owner(monkeypatch, owned_profile)
+
+    assert bp._background_notifications_off("sess-1") is True
+
+
+def test_literal_false_in_the_owning_profile_file_counts(monkeypatch, bp, owned_profile):
+    _write_profile_config(
+        owned_profile, "display:\n  background_process_notifications: false\n"
+    )
+    _stub_session_owner(monkeypatch, owned_profile)
+
+    assert bp._background_notifications_off("sess-1") is True
+
+
+def test_non_off_values_in_the_owning_profile_file_stay_on(monkeypatch, bp, owned_profile):
+    _write_profile_config(
+        owned_profile, "display:\n  background_process_notifications: concise\n"
+    )
+    _stub_session_owner(monkeypatch, owned_profile)
+
+    assert bp._background_notifications_off("sess-1") is False
+
+
+def test_profile_dotenv_only_variable_beats_conflicting_process_value(
+    monkeypatch, bp, owned_profile
+):
+    """#9540 review: ${VAR} resolves under the OWNING profile's .env, never
+    this thread's environment — the drain thread has no named-profile env."""
+    _write_profile_config(
+        owned_profile,
+        "display:\n  background_process_notifications: ${BG_NOTIFICATIONS}\n",
+        env_text="BG_NOTIFICATIONS=off\n",
+    )
+    monkeypatch.setenv("BG_NOTIFICATIONS", "on")  # conflicting process value
+    _stub_session_owner(monkeypatch, owned_profile)
+
+    assert bp._background_notifications_off("sess-1") is True
+
+
+def test_profile_dotenv_on_beats_conflicting_process_off(
+    monkeypatch, bp, owned_profile
+):
+    """Reverse control: the owning profile keeps the final say both ways."""
+    _write_profile_config(
+        owned_profile,
+        "display:\n  background_process_notifications: ${BG_NOTIFICATIONS}\n",
+        env_text="BG_NOTIFICATIONS=on\n",
+    )
+    monkeypatch.setenv("BG_NOTIFICATIONS", "off")
+    _stub_session_owner(monkeypatch, owned_profile)
+
+    assert bp._background_notifications_off("sess-1") is False
+
+
+def test_named_profile_never_borrows_the_process_env(monkeypatch, bp, owned_profile):
+    """profile_env_binding gives a named profile its own .env only (#3961).
+    With the variable defined ONLY in the process environment the reference
+    stays an unresolved literal and must read as "not off"."""
+    _write_profile_config(
+        owned_profile,
+        "display:\n  background_process_notifications: ${BG_NOTIFICATIONS}\n",
+    )
+    monkeypatch.setenv("BG_NOTIFICATIONS", "off")
+    _stub_session_owner(monkeypatch, owned_profile)
+
+    assert bp._background_notifications_off("sess-1") is False
+
+
+# --------------------------------------------------------------------------
+# ambient path: with no owning profile the gate reads the ambient /
+# in-memory resolved config AS-IS — its ${VAR} references were already
+# resolved for the process, and re-expanding under another binding would
+# move that other owner's value into this one.
+# --------------------------------------------------------------------------
+
+def _install_reader_stub(monkeypatch, *, resolved_cfg, captured):
+    from api import config as cfg_mod
 
     def fake_get_config_for_profile_home(profile_home, *, isolate_config_override=False):
         captured["profile_home"] = profile_home
         captured["isolate_config_override"] = isolate_config_override
         return resolved_cfg
 
-    def fake_get_session(sid, metadata_only=False, **kw):
-        captured["session_id"] = sid
-        return types.SimpleNamespace(profile="worker9")
-
-    def fake_home_for_profile(name):
-        captured["profile"] = name
-        return Path("/homes/worker9/.hermes")
-
-    monkeypatch.setattr(cfg_mod, "get_config_for_profile_home", fake_get_config_for_profile_home)
-    monkeypatch.setattr(models_mod, "get_session", fake_get_session)
-    monkeypatch.setattr(profiles_mod, "get_hermes_home_for_profile", fake_home_for_profile)
-
-
-def test_gate_resolves_the_sessions_owning_profile(monkeypatch, bp):
-    captured: dict = {}
-    _install_gate_stubs(monkeypatch, resolved_cfg={}, captured=captured)
-
-    assert bp._background_notifications_off("sess-1") is False
-    assert captured["session_id"] == "sess-1"
-    assert captured["profile"] == "worker9", (
-        "the gate must read the OWNING profile, not the process-launch profile"
+    monkeypatch.setattr(
+        cfg_mod, "get_config_for_profile_home", fake_get_config_for_profile_home
     )
-    assert captured["profile_home"] == Path("/homes/worker9/.hermes")
-    assert captured["isolate_config_override"] is True
-
-
-def test_gate_reads_resolved_values_not_raw_yaml(monkeypatch, bp):
-    """The resolver returns the expanded value; off via that path counts."""
-    captured: dict = {}
-    _install_gate_stubs(
-        monkeypatch,
-        resolved_cfg={"display": {"background_process_notifications": "off"}},
-        captured=captured,
-    )
-    assert bp._background_notifications_off("sess-1") is True
-
-    _install_gate_stubs(
-        monkeypatch,
-        resolved_cfg={"display": {"background_process_notifications": False}},
-        captured=captured,
-    )
-    assert bp._background_notifications_off("sess-1") is True
-
-    _install_gate_stubs(
-        monkeypatch,
-        resolved_cfg={"display": {"background_process_notifications": "concise"}},
-        captured=captured,
-    )
-    assert bp._background_notifications_off("sess-1") is False
 
 
 def test_gate_without_session_stays_ambient(monkeypatch, bp):
     captured: dict = {}
-    _install_gate_stubs(monkeypatch, resolved_cfg={}, captured=captured)
+    _install_reader_stub(
+        monkeypatch,
+        resolved_cfg={"display": {"background_process_notifications": "off"}},
+        captured=captured,
+    )
 
-    assert bp._background_notifications_off() is False
-    assert "profile_home" in captured and captured["profile_home"] is None, (
+    assert bp._background_notifications_off() is True, (
+        "an ambient opt-out still works through the ambient reader"
+    )
+    assert captured["profile_home"] is None, (
         "no session => ambient/process profile via the same reader"
     )
+    assert captured["isolate_config_override"] is True
 
 
 def test_gate_is_fail_open(monkeypatch, bp):

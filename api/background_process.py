@@ -48,6 +48,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, deque
+from pathlib import Path
 from typing import Any, Optional
 
 from api.process_event_utils import (
@@ -64,24 +65,73 @@ from api.process_event_utils import (
 logger = logging.getLogger(__name__)
 
 # ── display.background_process_notifications gate (local patch, 2026-11-05;
-#    session-owned profile + resolved-config repair, 2026-12-05) ──
+#    session-owned profile + resolved-config repair, 2026-12-05;
+#    owning-profile .env binding repair, 2026-12-08) ──
 # Honour the hermes-agent profile setting so a profile that opted out of
 # process-driven agent wakes (``off``) is respected in WebUI sessions too.
 # Mirrors tui_gateway/session_notifications._background_notifications_off: the
 # SSE completion card stays (display layer), only the agent wake is suppressed.
 #
-# Two repairs over the first form, both from review:
+# Three repairs over the first form, all from review:
 #   * The setting is resolved for the profile that OWNS the completed job's
 #     session, not the process-launch profile. WebUI profile switches are
 #     per-browser and never move ``get_process_profile_home()``, so a launch
 #     profile with ``off`` used to silence other profiles' wakeups while a
 #     named profile's own opt-out was ignored.
-#   * Reading goes through ``api.config.get_config_for_profile_home`` — the
-#     per-profile resolved-config reader used everywhere else — so ``${VAR}``
-#     bindings and an authoritative ``HERMES_CONFIG_PATH`` are honoured, and
-#     its mtime-keyed cache replaces the private mtime cache here (and still
-#     honours in-memory test/runtime overrides through the ambient path).
+#   * Reading goes through the per-profile config readers rather than raw YAML
+#     or a private cache, so an authoritative ``HERMES_CONFIG_PATH`` is honoured.
+#   * A config file that belongs to the OWNING profile is read raw and its
+#     ``${VAR}`` references are resolved under THAT profile's ``.env`` binding
+#     (``api.profiles.load_profile_config`` — the same binding
+#     ``profile_env_binding`` gives a named profile: its own ``.env`` only,
+#     never the process env, #3961). The completion-drain thread never carries
+#     a named profile's ``.env``, so routing that file through the ambient
+#     resolver read a profile-local ``${BG_NOTIFICATIONS}`` as unresolved (or
+#     worse, as a conflicting process value) instead of the profile's own
+#     ``off`` (#9540 review). An already process-resolved ambient dict is
+#     used as-is and never re-expanded: its references' owner is lost.
 # Fail-open on any resolution or read error.
+
+
+def _gate_config_view(profile_home) -> dict:
+    """The config dict the notifications gate reads for ``profile_home``.
+
+    Two sources, one owner each:
+      * No profile home, or the supported resolution rules pick the ambient /
+        in-memory config: ``get_config_for_profile_home`` unchanged — that
+        path preserves in-memory test/runtime overrides and the process-bound
+        ``${VAR}`` view, and is never re-expanded here.
+      * A config file under the owning profile's home: read through
+        ``api.profiles.load_profile_config`` so values resolve against the
+        owning profile's ``.env`` binding, parsed fresh.
+    ``api.config.isolated_profile_config_path`` (the reader's own source
+    picker) decides which file the isolated read would use, so the supported
+    ``HERMES_CONFIG_PATH`` rules still apply. A nonexistent home is ``{}`` —
+    profiles are islands, never an ambient fallback.
+    """
+    from api.config import get_config_for_profile_home
+
+    if profile_home:
+        try:
+            from api.config import _get_config_path, isolated_profile_config_path
+
+            source = isolated_profile_config_path(profile_home)
+            if source is None:
+                return {}
+            if Path(source) != Path(_get_config_path()):
+                from api.profiles import load_profile_config
+
+                expanded = load_profile_config(Path(source).parent)
+                if isinstance(expanded, dict):
+                    return expanded
+        except Exception:
+            # Fail open: an unresolvable owner reads through the ambient
+            # resolver like the gate did before this repair.
+            logger.debug(
+                "owning-profile config view unavailable; reading ambient",
+                exc_info=True,
+            )
+    return get_config_for_profile_home(profile_home, isolate_config_override=True) or {}
 
 
 def _background_notifications_off(session_id: Optional[str] = None) -> bool:
@@ -89,11 +139,10 @@ def _background_notifications_off(session_id: Optional[str] = None) -> bool:
 
     Without a session (or for a session whose owner cannot be resolved) this
     falls back to the ambient/process profile, matching every other
-    server-default config reader.
+    server-default config reader. When a named profile owns the session, its
+    own config file — and its own ``.env`` binding — decides.
     """
     try:
-        from api.config import get_config_for_profile_home
-
         profile_home = None
         if session_id:
             try:
@@ -109,7 +158,7 @@ def _background_notifications_off(session_id: Optional[str] = None) -> bool:
                 # Unknown session / legacy row without a profile column:
                 # keep the ambient resolver rather than guessing.
                 profile_home = None
-        cfg = get_config_for_profile_home(profile_home, isolate_config_override=True) or {}
+        cfg = _gate_config_view(profile_home) or {}
         raw = (cfg.get("display") or {}).get("background_process_notifications")
         return raw is False or str(raw or "").strip().lower() == "off"
     except Exception:
