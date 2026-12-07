@@ -140,6 +140,26 @@ def test_real_switch_to_named_custom_provider_drops_base_url(tmp_path, monkeypat
     )
 
 
+def test_saved_custom_group_to_openai_is_a_real_switch(tmp_path, monkeypatch):
+    """The generic group is only interchangeable on the REQUEST side.
+
+    Going from a saved ``provider: custom`` to a named provider is a real
+    switch: the old endpoint must be replaced, not preserved because the
+    resolver echoed it back for the new model (CI regression)."""
+    config_text = (
+        "model:\n"
+        "  provider: custom\n"
+        "  default: gpt-5.5\n"
+        "  base_url: http://old.local/v1\n"
+    )
+    _, saved, _ = _save(tmp_path, monkeypatch, config_text, "gpt-5.5", provider="openai")
+
+    model_cfg = saved["model"]
+    assert model_cfg["provider"] == "openai"
+    assert model_cfg["base_url"] == "https://api.openai.com/v1"
+    assert "old.local" not in yaml.safe_dump(model_cfg)
+
+
 # ── Shapes that already worked must keep working ─────────────────────────
 
 

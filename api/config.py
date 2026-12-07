@@ -7879,17 +7879,14 @@ def set_hermes_default_model(model_id: str, provider: str | None = None, advance
             identities_match = _provider_identity(previous_raw) == _provider_identity(persisted_raw)
             if previous_raw.lower() == persisted_raw.lower():
                 return identities_match
-            # The picker's generic ``custom`` group vs a named provider: same
-            # provider only when that named provider's endpoint is the endpoint
-            # the generic group serves. The endpoint evidence stands on its own;
-            # requiring the canonical identities to match would make the fix
-            # depend on the Agent's optional ``ollama``/``lmstudio`` aliases.
-            for generic_raw, named_raw in (
-                (persisted_raw, previous_raw),
-                (previous_raw, persisted_raw),
-            ):
-                if generic_raw.lower() == "custom":
-                    return _generic_custom_serves_named(named_raw)
+            # ONLY the picker's generic ``custom`` group (the requested side) is
+            # allowed to stand for a named provider already saved: it renders
+            # that provider's configured endpoint. The reverse direction is a
+            # real switch to a different named provider and must drop the old
+            # URL (#4728), even if the stale URL happens to be what the resolver
+            # echoed back for the new model.
+            if persisted_raw.lower() == "custom" and previous_raw.lower() != "custom":
+                return _generic_custom_serves_named(previous_raw)
             return identities_match
 
         provider_switched = not _same_provider_identity(previous_provider, persisted_provider)
