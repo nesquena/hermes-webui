@@ -7823,8 +7823,11 @@ def set_hermes_default_model(model_id: str, provider: str | None = None, advance
             return ""
 
         def _same_endpoint(left: object, right: object) -> bool:
-            lhs = _normalize_base_url_for_compare(left)
-            rhs = _normalize_base_url_for_compare(right)
+            # Compare EXPANDED copies: an env-backed endpoint (``${OLLAMA_URL}``)
+            # must match the literal URL the same config resolves to. The raw
+            # value stays in the file — only the comparison expands (#8032).
+            lhs = _normalize_base_url_for_compare(_expand_env_vars(str(left or "")))
+            rhs = _normalize_base_url_for_compare(_expand_env_vars(str(right or "")))
             return bool(lhs and rhs and lhs == rhs)
 
         saved_base_url = str(model_cfg.get("base_url") or "").strip()
@@ -7836,12 +7839,13 @@ def set_hermes_default_model(model_id: str, provider: str | None = None, advance
 
             The generic group carries no identity of its own: it renders the
             configured endpoint (``model.base_url``). It is therefore the same
-            provider as an already-configured named one when (a) the chosen
-            model resolves to that named provider through the saved endpoint
-            and (b) the saved endpoint is that provider's own endpoint. Evidence
-            comes only from the config being saved — no network call — and
-            ``custom:<slug>`` names a distinct provider, so it never qualifies
-            (#4728).
+            provider as an already-configured named one when the endpoint
+            evidence says so: the catalog must not resolve the chosen model to a
+            DIFFERENT named provider, and neither ``providers.<id>.base_url``
+            (when declared) nor the resolved endpoint may contradict the saved
+            ``model.base_url``. Evidence comes only from the config being saved
+            — no network call — and ``custom:<slug>`` names a distinct provider,
+            so it never qualifies (#4728).
             """
             named_raw = str(raw_named or "").strip()
             lowered = named_raw.lower()
@@ -7849,10 +7853,18 @@ def set_hermes_default_model(model_id: str, provider: str | None = None, advance
                 return False
             if not saved_base_url:
                 return False
-            # The saved config must already route the chosen model to this
-            # provider through the catalog resolve_model_provider just used.
-            if resolved_identity != _provider_identity(named_raw):
+            # A model that resolved to a DIFFERENT named provider proves the
+            # generic group is not serving this provider's endpoint. An unknown
+            # model (empty/``custom``) is no evidence either way — the endpoint
+            # evidence below decides. Do NOT require the identity alias to exist
+            # (the Agent may not map e.g. ``ollama`` -> ``custom``), otherwise a
+            # same-endpoint save is misread as a provider switch (#9591).
+            named_identity = _provider_identity(named_raw)
+            if resolved_identity not in ("", "custom", named_identity):
                 return False
+            # Same-endpoint evidence read from the config being saved: the
+            # declared per-provider endpoint (when present) and the endpoint the
+            # catalog resolved for the chosen model must both be this endpoint.
             declared = _declared_provider_endpoint(named_raw)
             if declared and not _same_endpoint(declared, saved_base_url):
                 return False
@@ -7869,13 +7881,15 @@ def set_hermes_default_model(model_id: str, provider: str | None = None, advance
                 return identities_match
             # The picker's generic ``custom`` group vs a named provider: same
             # provider only when that named provider's endpoint is the endpoint
-            # the generic group serves.
+            # the generic group serves. The endpoint evidence stands on its own;
+            # requiring the canonical identities to match would make the fix
+            # depend on the Agent's optional ``ollama``/``lmstudio`` aliases.
             for generic_raw, named_raw in (
                 (persisted_raw, previous_raw),
                 (previous_raw, persisted_raw),
             ):
                 if generic_raw.lower() == "custom":
-                    return identities_match and _generic_custom_serves_named(named_raw)
+                    return _generic_custom_serves_named(named_raw)
             return identities_match
 
         provider_switched = not _same_provider_identity(previous_provider, persisted_provider)

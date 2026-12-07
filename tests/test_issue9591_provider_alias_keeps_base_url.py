@@ -217,3 +217,64 @@ def test_generic_custom_group_with_different_declared_endpoint_is_a_switch(tmp_p
         "provider's declared one; keeping the old URL would route there"
     )
     assert saved["providers"]["ollama"]["base_url"] == "http://127.0.0.1:9999/v1"
+
+
+def test_same_endpoint_wins_without_the_agent_alias(tmp_path, monkeypatch):
+    """CI runs without the Agent's optional alias table (``ollama -> custom``).
+
+    The same-endpoint evidence must be enough on its own, otherwise this exact
+    shape still deletes ``model.base_url`` in CI (#9591 review)."""
+    def _local_table_only(name):
+        raw = str(name or "").strip().lower()
+        return cfg._PROVIDER_ALIASES.get(raw, raw)
+
+    monkeypatch.setattr(cfg, "_resolve_provider_alias", _local_table_only)
+    _, saved, _ = _save(
+        tmp_path, monkeypatch, OLLAMA_CONFIG, "qwen2.5-coder:7b", provider="custom"
+    )
+
+    assert saved["model"]["base_url"] == "http://127.0.0.1:11434/v1"
+    assert saved["model"]["provider"] == "ollama"
+
+
+def test_env_backed_model_base_url_is_kept_raw(tmp_path, monkeypatch):
+    """``model.base_url: ${VAR}`` must compare expanded but stay raw on disk."""
+    monkeypatch.setenv("WT9591_OLLAMA_URL", "http://127.0.0.1:11434/v1")
+    config_text = (
+        "model:\n"
+        "  default: llama3.2\n"
+        "  provider: ollama\n"
+        "  base_url: ${WT9591_OLLAMA_URL}\n"
+    )
+    _, saved, _ = _save(
+        tmp_path, monkeypatch, config_text, "qwen2.5-coder:7b", provider="custom"
+    )
+
+    assert saved["model"]["base_url"] == "${WT9591_OLLAMA_URL}", (
+        "an env reference must not be expanded into config.yaml; got %r"
+        % (saved["model"].get("base_url"),)
+    )
+    assert saved["model"]["provider"] == "ollama"
+
+
+def test_env_backed_declared_provider_endpoint_compares_expanded(tmp_path, monkeypatch):
+    """A ``providers.<id>.base_url`` env reference is expanded for the endpoint
+    comparison and left untouched by the save."""
+    monkeypatch.setenv("WT9591_DECLARED_URL", "http://127.0.0.1:11434/v1")
+    config_text = (
+        "model:\n"
+        "  default: llama3.2\n"
+        "  provider: ollama\n"
+        "  base_url: http://127.0.0.1:11434/v1\n"
+        "providers:\n"
+        "  ollama:\n"
+        "    base_url: ${WT9591_DECLARED_URL}\n"
+    )
+    _, saved, _ = _save(
+        tmp_path, monkeypatch, config_text, "qwen2.5-coder:7b", provider="custom"
+    )
+
+    assert saved["model"]["base_url"] == "http://127.0.0.1:11434/v1"
+    assert saved["model"]["provider"] == "ollama"
+    assert saved["providers"]["ollama"]["base_url"] == "${WT9591_DECLARED_URL}"
+
