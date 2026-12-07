@@ -7731,6 +7731,40 @@ def _provider_is_config_declared(provider_id: str, config_obj: dict) -> bool:
         return True
 
 
+def _is_same_provider(requested: object, saved: object, config_obj: dict) -> bool:
+    """True when the provider a save requests is the one already saved (#9591).
+
+    The Settings picker lists the saved endpoint under the id
+    ``_resolve_configured_provider_id(model.provider, base_url=model.base_url,
+    model_id=model.default)`` (its active provider), and the page posts that
+    group id. So ``claude`` comes back as ``anthropic``, and ``ollama``, which
+    the Agent aliases to ``custom``, comes back as the generic ``custom`` group.
+    Compare both sides through that same resolver instead of by spelling.
+    ``config_obj`` is the env-expanded config being saved.
+    """
+    requested = str(requested or "").strip()
+    saved = str(saved or "").strip()
+    if requested == saved:
+        return True
+    if not requested or not saved:
+        return False
+    model_cfg = config_obj.get("model") if isinstance(config_obj, dict) else None
+    if not isinstance(model_cfg, dict):
+        model_cfg = {}
+    try:
+        saved_id = _resolve_configured_provider_id(
+            saved,
+            config_obj,
+            base_url=str(model_cfg.get("base_url") or "").strip() or None,
+            model_id=str(model_cfg.get("default") or "").strip() or None,
+        )
+        requested_id = _resolve_configured_provider_id(requested, config_obj)
+    except Exception:
+        return False
+    saved_id = str(saved_id or "").strip().lower()
+    return bool(saved_id) and saved_id == str(requested_id or "").strip().lower()
+
+
 def set_hermes_default_model(model_id: str, provider: str | None = None, advanced: dict | None = None) -> dict:
     """Persist the Hermes default model in config.yaml and reload runtime config."""
     selected_model = str(model_id or "").strip()
@@ -7786,6 +7820,14 @@ def set_hermes_default_model(model_id: str, provider: str | None = None, advance
         persisted_model = str(resolved_model or selected_model).strip()
         persisted_provider = str(requested_provider or resolved_provider or previous_provider or "").strip()
         provider_override_won = bool(requested_provider and requested_provider != str(resolved_provider or "").strip())
+        # A pick from the saved provider's own picker group is not a provider
+        # switch, whatever spelling the group uses (#9591): it keeps the stored
+        # spelling, model.base_url and model.api_key.
+        same_provider = _is_same_provider(
+            persisted_provider, previous_provider, _expand_env_vars(config_data)
+        )
+        if same_provider and previous_provider:
+            persisted_provider = previous_provider
         # Never persist the bogus ``local`` value — see #1384. The auto-detect
         # block in ``_build_available_models_uncached`` was rewriting unknown
         # loopback hosts to ``provider: "local"``, which is not registered and
@@ -7813,7 +7855,7 @@ def set_hermes_default_model(model_id: str, provider: str | None = None, advance
                 str(resolved_base_url).strip().rstrip("/"),
                 normalize=_normalize_base_url_for_compare,
             )
-        elif persisted_provider != previous_provider:
+        elif not same_provider:
             if persisted_provider == "openai":
                 model_cfg["base_url"] = "https://api.openai.com/v1"
             else:
@@ -7824,6 +7866,11 @@ def set_hermes_default_model(model_id: str, provider: str | None = None, advance
                 # stale base_url sent requests to the wrong host (#4728).
                 model_cfg.pop("base_url", None)
 
+        if not same_provider:
+            # The saved api_key override belongs to the previous provider too.
+            # Dropped before the advanced options, so a key sent with this
+            # save still lands.
+            model_cfg.pop("api_key", None)
         _apply_advanced_model_options(model_cfg, advanced)
         if not _main_model_supports_service_tier(persisted_model, persisted_provider):
             model_cfg.pop("service_tier", None)
