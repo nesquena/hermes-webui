@@ -8,13 +8,17 @@ header while the turn is running.
 Architecture
 ────────────
 Each streaming session is tracked independently.  While the model streams,
-the live value is a calibrated estimate:
+the live value is a calibrated estimate built from ONE API-call window:
 
-    live_tps = estimated_reasoning_and_content_tokens / generation_seconds
+    live_tps = window_tokens / window_seconds
 
-Reasoning and content use independent tokens-per-delta ratios.  During tool
-execution the estimator is replaced by the exact rate of the last completed
-API call, so the chip never freezes a stale guess.
+The window is the API call that is currently streaming: its own deltas paired
+with its own elapsed time.  A window that is too short -- or too thinly
+sampled to form a span -- publishes NO reading instead of a guess, because a
+collapsed denominator turned two deltas one millisecond apart into a
+100k+ t/s artefact.  Reasoning and content use independent tokens-per-delta
+ratios.  During tool execution only global telemetry receives the exact rate
+of the last completed API call.  The per-stream header hides its live chip.
 
 The settled per-turn value is authoritative and uses the turn's OWN completion
 tokens over full generation spans -- each API call's first delta through API
@@ -85,6 +89,15 @@ _MAX_CALIBRATION_SAMPLES = 9
 _MAX_CALIBRATED_MODELS = 256
 _CALIBRATION_VERSION = 3
 
+# A live reading is only published when the CURRENT API call's window can
+# carry it.  Two deltas one millisecond apart are not a generation rate: the
+# old session-cumulative numerator over that collapsed denominator produced
+# 100k+ t/s artefacts.  There is deliberately NO upper bound on the value and
+# NO upper bound on the window duration -- a genuinely fast call must still
+# report its real rate, and a long call must not be clamped.
+_MIN_LIVE_WINDOW_SECONDS = 0.25
+_MIN_LIVE_WINDOW_DELTAS = 2
+
 
 def _max_tokens_per_delta(kind: str) -> float:
     return _MAX_REASONING_TOKENS_PER_DELTA if kind == "reasoning" else _MAX_CONTENT_TOKENS_PER_DELTA
@@ -116,6 +129,13 @@ class _SessionMeter:
     phase: str | None = None              # reasoning | content | paused | complete
     exact_tps: float | None = None         # authoritative rate for the last completed API call
     paused: bool = False          # a tool is executing; no model deltas expected
+    # Live-sampling window -- the API call that is streaming RIGHT NOW.  The
+    # window's deltas and the window's elapsed time belong together: pairing
+    # the window's time with a *previous* call's deltas is what produced
+    # 100k+ t/s readings.
+    window_start_ts: float = 0.0
+    window_output_base: int = 0
+    window_reasoning_base: int = 0
 
     def total_tokens(self) -> int:
         return self.output_tokens + self.reasoning_tokens
@@ -127,24 +147,59 @@ class _SessionMeter:
             open_span = self.last_token_ts - self.span_start_ts
         return max(0.0, self.generation_span_seconds + open_span)
 
-    def tps(self, calibration: float | dict | None = None) -> float | None:
-        """Calibrated all-stream tokens per full generation second.
+    def window_deltas(self) -> tuple[int, int]:
+        """(content_deltas, reasoning_deltas) observed inside the current window."""
+        content = max(0, self.output_tokens - self.window_output_base)
+        reasoning = max(0, self.reasoning_tokens - self.window_reasoning_base)
+        return content, reasoning
+
+    def window_seconds(self) -> float:
+        """Duration of the current window's generation span.
+
+        Measured from the window's first delta to its last delta -- the same
+        span the settled rate uses, and never clamped: a genuinely long call
+        must report its real duration.
+        """
+        if self.window_start_ts <= 0.0:
+            return 0.0
+        if self.last_token_ts <= self.window_start_ts:
+            return 0.0
+        return self.last_token_ts - self.window_start_ts
+
+    def live_tps(self, calibration: float | dict | None = None) -> float | None:
+        """Tokens per second of the CURRENT API call's window.
 
         Reasoning and content use independent tokens-per-delta ratios.  Tool
-        phases do not call this estimator: they display the exact rate from
-        the last completed API call instead.
+        phases do not call this estimator; they expose only the exact rate to
+        the global telemetry view.
+
+        Returns ``None`` -- never a guess -- when the window cannot carry a
+        reliable reading: too few deltas to form a span, or a span too short
+        to be measured.
         """
-        span = self.generation_span()
-        if span <= 0.0:
+        content_deltas, reasoning_deltas = self.window_deltas()
+        total_deltas = content_deltas + reasoning_deltas
+        if total_deltas < _MIN_LIVE_WINDOW_DELTAS:
+            return None
+        seconds = self.window_seconds()
+        if seconds < _MIN_LIVE_WINDOW_SECONDS:
             return None
         if isinstance(calibration, dict):
-            if calibration.get("total") is not None:
-                tokens = self.total_tokens() * float(calibration["total"])
+            # A reasoning-ONLY window must not fall through to the blended
+            # `total` ratio: one reasoning delta carries an order of magnitude
+            # more tokens than one content delta (measured 24-39 vs 1-3), so
+            # the blend would under-report a thinking phase by ~10x. Use the
+            # reasoning ratio directly whenever the window has no content.
+            _reasoning_ratio = calibration.get("reasoning")
+            if content_deltas == 0 and reasoning_deltas > 0 and _reasoning_ratio is not None:
+                tokens = reasoning_deltas * float(_reasoning_ratio)
+            elif calibration.get("total") is not None:
+                tokens = total_deltas * float(calibration["total"])
             else:
                 tokens = 0.0
                 for count, name in (
-                    (self.reasoning_tokens, "reasoning"),
-                    (self.output_tokens, "content"),
+                    (reasoning_deltas, "reasoning"),
+                    (content_deltas, "content"),
                 ):
                     ratio = calibration.get(name)
                     if count > 0:
@@ -152,8 +207,10 @@ class _SessionMeter:
                             return None
                         tokens += count * float(ratio)
         else:
-            tokens = self.total_tokens() * float(calibration or 1.0)
-        return tokens / span
+            tokens = total_deltas * float(calibration or 1.0)
+        if tokens <= 0.0:
+            return None
+        return tokens / seconds
 
 
 def settle_turn_tps(
@@ -263,6 +320,8 @@ class GlobalMeter:
                 s.first_token_ts = now
             self._touch(s, now)
             s.output_tokens = running_output_tokens
+            # Only the content phase publishes a live reading (see get_stats).
+            s.phase = "content"
             if s.ttft_ms is None and s.pending_started_at is not None:
                 s.ttft_ms = max(0, round((time.time() - s.pending_started_at) * 1000))
 
@@ -276,6 +335,11 @@ class GlobalMeter:
                 s.first_token_ts = now
             self._touch(s, now)
             s.reasoning_tokens = running_reasoning_tokens
+            # Reasoning now publishes a live reading too (see _live_reading),
+            # so mark the phase explicitly. Content wins when both stream, so a
+            # reasoning delta never downgrades an active content phase.
+            if s.phase != "content":
+                s.phase = "reasoning"
 
     def pause(self, stream_id: str) -> None:
         """Close the current generation span before tool execution.
@@ -407,6 +471,40 @@ class GlobalMeter:
             session = self._sessions.get(stream_id)
             return session.ttft_ms if session is not None else None
 
+    def _live_reading(self, s: _SessionMeter) -> tuple[float, bool] | None:
+        """(value, calibrated) for a session that is streaming model output.
+
+        Returns ``None`` when the session must not publish a live reading:
+        it is paused (a tool is executing), the turn is settled, or its window
+        cannot carry a reliable rate.
+        """
+        # The live chip shows a rate while the model streams EITHER reasoning
+        # or visible content. A thinking phase is real generation and users ask
+        # for its speed, so it publishes a reading too; the window math below
+        # picks the reasoning ratio for a reasoning-only window so the blended
+        # average cannot under-report it. Tool pauses and settled turns stay
+        # silent -- nothing is generating there, so any number would be a lie.
+        if s.phase not in ("content", "reasoning"):
+            return None
+        if s.model_key is None:
+            calibration, calibrated = 1.0, False
+        else:
+            scope = _scope_key(s.model_key, s.route_key)
+            groups = self._calibration.get(scope or "", {})
+            if scope in self._calibration:
+                self._calibration.move_to_end(scope)
+            calibration = {
+                kind: (float(median(groups[kind])) if groups.get(kind) else None)
+                for kind in ("reasoning", "content", "total")
+            }
+            if not any(value is not None for value in calibration.values()):
+                return None
+            calibrated = True
+        value = s.live_tps(calibration)
+        if value is None or value <= 0:
+            return None
+        return (value, calibrated)
+
     def get_stats(self, stream_id: str | None = None) -> dict:
         now = time.monotonic()
         with self._lock:
@@ -424,26 +522,14 @@ class GlobalMeter:
             readings = []
             for s in active:
                 if s.paused:
+                    # The tool phase keeps its exact per-call rate available to
+                    # the global telemetry view; it is NOT a header reading.
                     if s.exact_tps is not None and s.exact_tps > 0:
                         readings.append((s.exact_tps, True))
                     continue
-                if s.model_key is None:
-                    calibration, calibrated = 1.0, False
-                else:
-                    scope = _scope_key(s.model_key, s.route_key)
-                    groups = self._calibration.get(scope or "", {})
-                    if scope in self._calibration:
-                        self._calibration.move_to_end(scope)
-                    calibration = {
-                        kind: (float(median(groups[kind])) if groups.get(kind) else None)
-                        for kind in ("reasoning", "content", "total")
-                    }
-                    if not any(value is not None for value in calibration.values()):
-                        continue
-                    calibrated = True
-                value = s.tps(calibration)
-                if value is not None and value > 0:
-                    readings.append((value, calibrated))
+                reading = self._live_reading(s)
+                if reading is not None:
+                    readings.append(reading)
             active_tps = [v for v, _ in readings]
             global_tps = sum(active_tps) / len(active_tps) if active_tps else None
 
@@ -456,10 +542,26 @@ class GlobalMeter:
             high = max(active_readings) if active_readings else 0.0
             low = min(active_readings) if active_readings else 0.0
 
+            if stream_id is None:
+                # Global telemetry: the average over every active stream.
+                tps = global_tps
+                calibrated = bool(readings) and all(c for _, c in readings)
+            else:
+                # Header view: THIS stream only.  It must never borrow another
+                # stream's rate, a tool phase's exact rate, or a settled
+                # turn's value.
+                tps = None
+                calibrated = False
+                session = self._sessions.get(stream_id)
+                if session is not None and not session.paused:
+                    reading = self._live_reading(session)
+                    if reading is not None:
+                        tps, calibrated = reading
+
             stats = {
-                'tps': round(global_tps, 1) if global_tps is not None else None,
-                'tps_available': global_tps is not None,
-                'tps_calibrated': bool(readings) and all(c for _, c in readings),
+                'tps': round(tps, 1) if tps is not None else None,
+                'tps_available': tps is not None,
+                'tps_calibrated': bool(calibrated),
                 'estimated': False,
                 'high': round(high, 1) if high else None,
                 'low': round(low, 1) if low else None,
@@ -476,10 +578,20 @@ class GlobalMeter:
     @staticmethod
     def _touch(s: _SessionMeter, now: float) -> None:
         """Record a delta arrival: open a span on the first delta (or the first
-        delta after a pause), then advance the span end."""
+        delta after a pause), then advance the span end.
+
+        A new span is a new API call, so the live-sampling window restarts
+        with it: the window's deltas and the window's elapsed time must come
+        from the SAME call.  Keeping the previous call's deltas in the
+        numerator while the denominator only covered the new call is what
+        produced the 100k+ t/s readings.
+        """
         if s.span_start_ts == 0.0 or s.paused:
             s.span_start_ts = now
             s.paused = False
+            s.window_start_ts = now
+            s.window_output_base = s.output_tokens
+            s.window_reasoning_base = s.reasoning_tokens
         s.exact_tps = None
         s.last_token_ts = now
 

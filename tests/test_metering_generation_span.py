@@ -9,9 +9,12 @@ Three defects this file pins (all reproduced on the pre-fix tree):
    unstreamed tool-argument tails and inflating tool-heavy turns.  It must run
    from each API call's first delta through API completion.
 3. The live numerator counted SSE delta EVENTS as tokens, and the old global
-   ceiling rejected Step 5's large reasoning samples.  Live TPS now uses
-   separate reasoning/content ratios, accepts large reasoning batches, and
-   replaces the estimate with an exact per-call rate during tool execution.
+   ceiling rejected Step 5's large reasoning samples.  Live TPS now measures
+   the current API call's own window with separate reasoning/content ratios
+   (preferring the reasoning ratio on reasoning-only windows), suppresses
+   under-sampled windows instead of publishing collapsed-denominator spikes,
+   accepts large reasoning batches, hides the per-stream header chip during
+   tool pauses, and exposes the exact per-call rate on global telemetry.
 """
 import json
 from pathlib import Path
@@ -72,15 +75,19 @@ def test_live_tps_denominator_excludes_tool_gap(clock):
     _stream(meter, clock, "s", 10, start=10)   # 10 more content deltas over 1.0s
 
     stats = meter.get_stats("s")
-    # 20 deltas * 2 tokens / 1.9 generation seconds == 21.1 tok/s.
-    # Tool time and whole-turn wall-clock are not in the denominator.
+    # Current API-call window: 10 deltas * 2 tokens / 0.9s == 22.2 tok/s.
+    # Earlier calls, tool time, and whole-turn wall-clock stay out of the live window.
     assert stats["tps_available"] is True
     assert stats["tps_calibrated"] is True
-    assert stats["tps"] == pytest.approx(21.1, abs=0.05)
+    assert stats["tps"] == pytest.approx(22.2, abs=0.05)
 
     meter.pause("s")
     meter.set_exact_tps("s", 123.4)
-    assert meter.get_stats("s")["tps"] == pytest.approx(123.4)
+    # Per-stream header hides the live chip during tool execution; global
+    # telemetry retains the exact rate of the just-finished API call.
+    assert meter.get_stats("s")["tps_available"] is False
+    assert meter.get_stats("s")["tps"] is None
+    assert meter.get_stats()["tps"] == pytest.approx(123.4)
 
 
 def test_generation_span_sums_closed_and_open_spans(clock):
@@ -133,7 +140,9 @@ def test_live_tps_includes_reasoning_and_content(clock):
     assert meter.get_stats("s")["tps"] == pytest.approx(16.8, abs=0.1)
     meter.pause("s")
     meter.set_exact_tps("s", 99.1)
-    assert meter.get_stats("s")["tps"] == pytest.approx(99.1)
+    assert meter.get_stats("s")["tps_available"] is False
+    assert meter.get_stats("s")["tps"] is None
+    assert meter.get_stats()["tps"] == pytest.approx(99.1)
 
 
 # ── live reading: numerator (tokens, not delta events) ────────────────────────
@@ -325,7 +334,9 @@ def test_tool_heavy_live_turn_stays_near_true_rate_after_clean_calibration(clock
     meter.pause("tool-heavy")
     assert meter.get_stats("tool-heavy")["tps_available"] is False
     meter.set_exact_tps("tool-heavy", 143.2)
-    assert meter.get_stats("tool-heavy")["tps"] == pytest.approx(143.2)
+    assert meter.get_stats("tool-heavy")["tps_available"] is False
+    assert meter.get_stats("tool-heavy")["tps"] is None
+    assert meter.get_stats()["tps"] == pytest.approx(143.2)
 
 
 def test_missing_channel_ratio_withholds_live_reading(clock):
@@ -431,3 +442,110 @@ def test_streaming_wires_route_and_separate_calibration_inputs():
     assert "content_deltas=" in calibration_call
     assert "_metering_turn_output_base" in STREAMING_PY
     assert "_metering_turn_reasoning_base" in STREAMING_PY
+
+
+# ── live sampling window: denominator collapse, reasoning-only, isolation ────
+
+def test_live_tps_rejects_collapsed_denominator_after_tool_pause(clock):
+    """A new API call must pair its own deltas with its own elapsed time.
+
+    Previously, pairing session-cumulative deltas from an earlier call with a
+    1ms open span on the next call produced 100k+ tok/s spikes.
+    """
+    meter = GlobalMeter()
+    meter.record_calibration("m", 200, 100)  # 2.0 tokens/delta
+    meter.begin_session("s", model_key="m")
+
+    # Call 1: 100 deltas over 5.0s, then tool pause.
+    _stream(meter, clock, "s", 100, step=0.05)
+    meter.pause("s")
+    clock.advance(5.0)
+
+    # Call 2: two deltas arriving 1ms apart must stay silent (under floor).
+    meter.record_token("s", 101)
+    clock.advance(0.001)
+    meter.record_token("s", 102)
+    stats = meter.get_stats("s")
+    assert stats["tps_available"] is False
+    assert stats["tps"] is None
+
+    # Once Call 2's own window crosses the floor, only Call 2's deltas count
+    # (3 deltas * 2.0 / 0.301s == 19.9 tok/s, NOT 103 deltas / 0.301s).
+    clock.advance(0.300)
+    meter.record_token("s", 103)
+    stats = meter.get_stats("s")
+    assert stats["tps_available"] is True
+    assert stats["tps"] == pytest.approx(6.0 / 0.301, abs=0.1)
+
+
+def test_live_tps_withholds_under_sampled_window(clock):
+    meter = GlobalMeter()
+    meter.record_calibration("m", 200, 100)
+    meter.begin_session("s", model_key="m")
+
+    # Single delta: below _MIN_LIVE_WINDOW_DELTAS.
+    meter.record_token("s", 1)
+    assert meter.get_stats("s")["tps_available"] is False
+
+    # Two deltas inside _MIN_LIVE_WINDOW_SECONDS (0.25s): still withheld.
+    clock.advance(0.1)
+    meter.record_token("s", 2)
+    assert meter.get_stats("s")["tps_available"] is False
+
+    # Crossing the time floor unlocks the reading.
+    clock.advance(0.2)
+    meter.record_token("s", 3)
+    stats = meter.get_stats("s")
+    assert stats["tps_available"] is True
+    assert stats["tps"] == pytest.approx(6.0 / 0.3, abs=0.1)
+
+
+def test_reasoning_only_window_uses_reasoning_ratio_over_blended_total(clock):
+    """Reasoning-only windows must use the reasoning ratio, not blended total."""
+    meter = GlobalMeter()
+    # Teach both a blended `total` (5.0) and a high `reasoning` ratio (30.0).
+    meter.record_calibration("m", 500, 100, has_tool_calls=False)
+    meter.record_calibration(
+        "m", 3000, 100, has_tool_calls=True,
+        reasoning_tokens=3000, reasoning_deltas=100, content_deltas=0,
+    )
+    ratios = meter.calibration_ratios("m")
+    assert ratios["total"] == pytest.approx(5.0)
+    assert ratios["reasoning"] == pytest.approx(30.0)
+
+    meter.begin_session("s", model_key="m")
+    meter.record_reasoning("s", 1)
+    clock.advance(0.5)
+    meter.record_reasoning("s", 2)
+    stats = meter.get_stats("s")
+    assert stats["tps_available"] is True
+    # 2 reasoning deltas * 30.0 / 0.5s == 120.0 tok/s (blended total would be 20.0).
+    assert stats["tps"] == pytest.approx(120.0, abs=0.1)
+
+
+def test_per_stream_header_is_isolated_from_other_streams_and_tool_pauses(clock):
+    meter = GlobalMeter()
+    meter.record_calibration("m", 200, 100)  # 2.0 tokens/delta
+    meter.begin_session("a", model_key="m")
+    meter.begin_session("b", model_key="m")
+
+    _stream(meter, clock, "a", 5, step=0.1)
+    meter.pause("a")
+    meter.set_exact_tps("a", 88.0)
+
+    _stream(meter, clock, "b", 5, step=0.1)  # 5 * 2 / 0.4s == 25.0 tok/s
+
+    # Stream A is paused: its header must stay blank (neither exact nor B's rate).
+    stats_a = meter.get_stats("a")
+    assert stats_a["tps_available"] is False
+    assert stats_a["tps"] is None
+
+    # Stream B reports only its own live window.
+    stats_b = meter.get_stats("b")
+    assert stats_b["tps_available"] is True
+    assert stats_b["tps"] == pytest.approx(25.0, abs=0.1)
+
+    # Global telemetry combines paused exact rate (88.0) and active B (25.0).
+    stats_global = meter.get_stats()
+    assert stats_global["tps_available"] is True
+    assert stats_global["tps"] == pytest.approx((88.0 + 25.0) / 2.0, abs=0.1)
