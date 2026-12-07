@@ -106,7 +106,10 @@
     msg.value=label;
     try{
       const fn=window.send;
-      if(typeof fn==='function') await fn();
+      // Ein Label kann mit "/" beginnen (z.B. "/help"). Es ist Text, kein Befehl:
+      // send() würde ihn sonst als Slash-Command ausführen und nie an das Modell
+      // schicken. literalSlash schickt das Label wörtlich als Chat-Nachricht.
+      if(typeof fn==='function') await fn({literalSlash:true});
     }finally{
       const _sameChat=_currentSid()===ownerSid;
       const _untouched=!msg.value.trim()||msg.value===label;
