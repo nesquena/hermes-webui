@@ -7794,13 +7794,111 @@ def set_hermes_default_model(model_id: str, provider: str | None = None, advance
         if persisted_provider.lower() == "local":
             persisted_provider = "custom"
 
+        # Compare provider IDENTITY, not spelling (#9591). The Settings picker
+        # posts the id of its GROUP, which is not the spelling saved in
+        # config.yaml for the same provider: a configured ``ollama`` endpoint is
+        # rendered under the generic ``custom`` group, and ``claude`` is a
+        # documented alias of ``anthropic`` (``_PROVIDER_ALIASES``). Comparing
+        # raw strings made a model switch inside one provider look like a
+        # provider change, so the #4728 guard below popped ``model.base_url``.
+        def _provider_identity(name: object) -> str:
+            canonical = _resolve_provider_alias(str(name or "").strip().lower())
+            return str(canonical or "").strip().lower()
+
+        def _declared_provider_endpoint(name: str) -> str:
+            """``providers.<name>.base_url`` declared in the config being saved."""
+            providers_cfg = config_data.get("providers", {})
+            if not isinstance(providers_cfg, dict):
+                return ""
+            target = _provider_identity(name)
+            raw_name = str(name or "").strip().lower()
+            for key, record in providers_cfg.items():
+                if not isinstance(record, dict):
+                    continue
+                if str(key).strip().lower() != raw_name and _provider_identity(key) != target:
+                    continue
+                declared = str(record.get("base_url") or "").strip()
+                if declared:
+                    return declared
+            return ""
+
+        def _same_endpoint(left: object, right: object) -> bool:
+            lhs = _normalize_base_url_for_compare(left)
+            rhs = _normalize_base_url_for_compare(right)
+            return bool(lhs and rhs and lhs == rhs)
+
+        saved_base_url = str(model_cfg.get("base_url") or "").strip()
+        persisted_identity = _provider_identity(persisted_provider)
+        resolved_identity = _provider_identity(resolved_provider)
+
+        def _generic_custom_serves_named(raw_named: object) -> bool:
+            """Is the bare ``custom`` picker group the SAME provider as *raw_named*?
+
+            The generic group carries no identity of its own: it renders the
+            configured endpoint (``model.base_url``). It is therefore the same
+            provider as an already-configured named one when (a) the chosen
+            model resolves to that named provider through the saved endpoint
+            and (b) the saved endpoint is that provider's own endpoint. Evidence
+            comes only from the config being saved — no network call — and
+            ``custom:<slug>`` names a distinct provider, so it never qualifies
+            (#4728).
+            """
+            named_raw = str(raw_named or "").strip()
+            lowered = named_raw.lower()
+            if not named_raw or lowered == "custom" or lowered.startswith("custom:"):
+                return False
+            if not saved_base_url:
+                return False
+            # The saved config must already route the chosen model to this
+            # provider through the catalog resolve_model_provider just used.
+            if resolved_identity != _provider_identity(named_raw):
+                return False
+            declared = _declared_provider_endpoint(named_raw)
+            if declared and not _same_endpoint(declared, saved_base_url):
+                return False
+            if resolved_base_url and not _same_endpoint(resolved_base_url, saved_base_url):
+                return False
+            return True
+
+        def _same_provider_identity(previous_raw: str, persisted_raw: str) -> bool:
+            """Do the saved spelling and the picker group name ONE provider?"""
+            previous_raw = str(previous_raw or "").strip()
+            persisted_raw = str(persisted_raw or "").strip()
+            identities_match = _provider_identity(previous_raw) == _provider_identity(persisted_raw)
+            if previous_raw.lower() == persisted_raw.lower():
+                return identities_match
+            # The picker's generic ``custom`` group vs a named provider: same
+            # provider only when that named provider's endpoint is the endpoint
+            # the generic group serves.
+            for generic_raw, named_raw in (
+                (persisted_raw, previous_raw),
+                (previous_raw, persisted_raw),
+            ):
+                if generic_raw.lower() == "custom":
+                    return identities_match and _generic_custom_serves_named(named_raw)
+            return identities_match
+
+        provider_switched = not _same_provider_identity(previous_provider, persisted_provider)
+
+        # Keep the provider spelling already saved when this is not a real
+        # provider switch: rewriting ``ollama`` as ``custom`` (or ``claude`` as
+        # ``anthropic``) would make the next identical save look like a change
+        # again. ``local`` is the one exception — it must never be persisted
+        # (#1384).
+        keep_saved_provider_spelling = (
+            not provider_switched
+            and bool(previous_provider)
+            and previous_provider.strip().lower() != "local"
+        )
+        effective_provider = previous_provider if keep_saved_provider_spelling else persisted_provider
+
         # Keep an env reference when it already resolves to the value being
         # saved (the user re-saved what the UI displayed); a changed value is
         # written as given.
         model_cfg["default"] = _preserve_env_ref(
             raw_model_cfg.get("default"), persisted_model, normalize=str.strip
         )
-        if persisted_provider:
+        if persisted_provider and not keep_saved_provider_spelling:
             model_cfg["provider"] = _preserve_env_ref(
                 raw_model_cfg.get("provider"), persisted_provider, normalize=str.strip
             )
@@ -7813,8 +7911,8 @@ def set_hermes_default_model(model_id: str, provider: str | None = None, advance
                 str(resolved_base_url).strip().rstrip("/"),
                 normalize=_normalize_base_url_for_compare,
             )
-        elif persisted_provider != previous_provider:
-            if persisted_provider == "openai":
+        elif provider_switched:
+            if persisted_identity == "openai":
                 model_cfg["base_url"] = "https://api.openai.com/v1"
             else:
                 # Provider changed and we have no resolved URL for the new one.
@@ -7822,6 +7920,8 @@ def set_hermes_default_model(model_id: str, provider: str | None = None, advance
                 # to the old endpoint — this MUST also cover custom:* providers
                 # (a different custom provider has a different URL); leaving the
                 # stale base_url sent requests to the wrong host (#4728).
+                # Not a real switch (same provider identity, #9591) leaves the
+                # saved model.base_url untouched instead.
                 model_cfg.pop("base_url", None)
 
         _apply_advanced_model_options(model_cfg, advanced)
@@ -7837,7 +7937,7 @@ def set_hermes_default_model(model_id: str, provider: str | None = None, advance
     # it triggers a live provider fetch (up to 8s) that blocks the HTTP response
     # to the browser, causing a visible freeze on every Settings save (#895).
     invalidate_models_cache()
-    return {"ok": True, "model": persisted_model, "provider": persisted_provider or None}
+    return {"ok": True, "model": persisted_model, "provider": effective_provider or None}
 
 
 # ── Auxiliary model configuration ──────────────────────────────────────────
