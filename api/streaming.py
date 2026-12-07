@@ -15998,6 +15998,12 @@ def _run_agent_streaming(
                 if event_type in (None, 'tool.started') and 'tool_start_callback' in _agent_params:
                     return
                 if event_type in (None, 'tool.started'):
+                    # Older Agents report tools only through this progress
+                    # callback.  Give them the same boundary handling the
+                    # structured tool_start_callback gets, so their saved rate
+                    # excludes tool execution and their settlement does not
+                    # teach ratios from a tool-free assumption.
+                    _on_metering_tool_boundary()
                     _live_tool_calls.append({
                         'name': name,
                         'args': args if isinstance(args, dict) else {},
@@ -16109,7 +16115,17 @@ def _run_agent_streaming(
                     put('metering', _tool_stats)
                     return
 
-            def on_tool_start(tool_call_id, name, args):
+            def _on_metering_tool_boundary():
+                """Close the generation span and settle this API call's exact rate.
+
+                Shared by BOTH tool-report paths: the structured
+                ``tool_start_callback`` and the legacy ``on_tool`` progress
+                callback used by Agents built without it.  Before this existed
+                only the structured path paused the meter and advanced the
+                per-call baselines, so an older Agent's saved rate still
+                included tool execution and its settlement taught ratios from a
+                tool-free assumption.
+                """
                 # The model has stopped emitting for this API call; the turn is now
                 # spending wall-clock in a tool. Close the generation span so the
                 # live TPS denominator does not keep growing while no tokens arrive.
@@ -16153,6 +16169,9 @@ def _run_agent_streaming(
                     _metering_call_reasoning_delta_base[0] = _metering_reasoning_deltas[0]
                 except Exception:
                     logger.debug('Failed to settle per-call TPS at tool start', exc_info=True)
+
+            def on_tool_start(tool_call_id, name, args):
+                _on_metering_tool_boundary()
                 if tool_call_id:
                     _tool_call_reasoning_idx.setdefault(tool_call_id, []).append(_unbound_reasoning_idx[0])
                     _tool_start_order.append(tool_call_id)
@@ -17162,6 +17181,16 @@ def _run_agent_streaming(
             _metering_call_reasoning_base[0] = int(_metering_turn_reasoning_base or 0)
             result = agent.run_conversation(**_run_conversation_kwargs)
             _remember_pending_steer_result(result)
+            # The model has stopped emitting for this turn.  Close the final
+            # generation span HERE, while the span still means "time the model
+            # spent generating": everything below -- the checkpoint-thread join
+            # (up to 15s), the agent lock, the transcript writeback -- is
+            # bookkeeping, and charging it to generation lowers the settled
+            # rate.  Settlement below re-reads the already-closed span.
+            try:
+                meter().finish_generation(stream_id)
+            except Exception:
+                logger.debug('Failed to close the generation span at run return', exc_info=True)
             # #7237 review round-N+1 residual (nesquena-hermes, 2026-09-28):
             # wholesale-replacement authority for the settle must come from the
             # PRODUCER, never from marker text or position. The producer's own
@@ -17759,6 +17788,16 @@ def _run_agent_streaming(
                                 finally:
                                     _agent_lock.acquire()
                                 _remember_pending_steer_result(_heal_result)
+                                # The heal run is a real generation pass: close
+                                # its span at its own return, before the lock is
+                                # handed back and the settle bookkeeping starts.
+                                try:
+                                    meter().finish_generation(stream_id)
+                                except Exception:
+                                    logger.debug(
+                                        'Failed to close the generation span at heal return',
+                                        exc_info=True,
+                                    )
                                 _active_turn_identity = _resolve_active_turn_authority(
                                     _active_turn_identity,
                                     result=_heal_result,
@@ -18208,12 +18247,10 @@ def _run_agent_streaming(
                 # cached agent's cumulative session counter, which carries every
                 # earlier turn and would inflate the figure) over the summed spans
                 # from each call's first delta to API completion.  Closing at tool
-                # start / settlement includes unstreamed tool-argument tails while
+                # start / run return includes unstreamed tool-argument tails while
                 # still excluding tool execution and next-call first-token waits.
-                try:
-                    meter().finish_generation(stream_id)
-                except Exception:
-                    pass
+                # The span was already closed when run_conversation() returned, so
+                # the join / lock / writeback above cannot charge it to generation.
                 try:
                     _generation_span_seconds = meter().generation_span(stream_id)
                 except Exception:

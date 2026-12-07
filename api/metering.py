@@ -106,11 +106,19 @@ def _max_tokens_per_delta(kind: str) -> float:
 def _scope_key(model_key: str | None, route_key: str | None = None) -> str | None:
     if not model_key:
         return None
+    # Model ids reach this function with inconsistent spelling: the runtime
+    # observer binds the provider's original casing ("MiniMax-M2.7") while the
+    # calibration sites read the lowercased identity tuple.  Normalizing here --
+    # the single point BOTH learning and lookup pass through -- keeps one scope
+    # per model, so a calibrated mixed-case model can actually show a reading.
+    key = str(model_key).strip().lower()
+    if not key:
+        return None
     if not route_key:
-        return str(model_key)
+        return key
     # Route URLs can contain private hostnames.  Persist only a stable digest.
     normalized_route = str(route_key).strip().rstrip('/')
-    digest = hashlib.sha256(f"{model_key}\0{normalized_route}".encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(f"{key}\0{normalized_route}".encode("utf-8")).hexdigest()
     return f"route:{digest}"
 
 
@@ -193,19 +201,36 @@ class _SessionMeter:
             _reasoning_ratio = calibration.get("reasoning")
             if content_deltas == 0 and reasoning_deltas > 0 and _reasoning_ratio is not None:
                 tokens = reasoning_deltas * float(_reasoning_ratio)
-            elif calibration.get("total") is not None:
-                tokens = total_deltas * float(calibration["total"])
             else:
-                tokens = 0.0
-                for count, name in (
-                    (reasoning_deltas, "reasoning"),
-                    (content_deltas, "content"),
-                ):
-                    ratio = calibration.get(name)
-                    if count > 0:
+                # Prefer the per-channel sum whenever every channel this window
+                # actually observed has its own ratio.  A scope can keep a
+                # `total` blend learned from a call whose usage omitted the
+                # reasoning breakdown; applying that stale blend after accurate
+                # channel ratios arrived makes a reasoning-heavy window drop by
+                # an order of magnitude the moment content shows up.  `total`
+                # stays the fallback for windows a channel ratio cannot serve.
+                _needs_reasoning = reasoning_deltas > 0
+                _needs_content = content_deltas > 0
+                _channels_covered = (
+                    (not _needs_reasoning or calibration.get("reasoning") is not None)
+                    and (not _needs_content or calibration.get("content") is not None)
+                )
+                if _channels_covered and (_needs_reasoning or _needs_content):
+                    tokens = 0.0
+                    for count, name in (
+                        (reasoning_deltas, "reasoning"),
+                        (content_deltas, "content"),
+                    ):
+                        if count <= 0:
+                            continue
+                        ratio = calibration.get(name)
                         if ratio is None:
                             return None
                         tokens += count * float(ratio)
+                elif calibration.get("total") is not None:
+                    tokens = total_deltas * float(calibration["total"])
+                else:
+                    return None
         else:
             tokens = total_deltas * float(calibration or 1.0)
         if tokens <= 0.0:

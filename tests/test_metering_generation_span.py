@@ -265,12 +265,19 @@ def test_streaming_settles_on_the_turns_own_tokens_and_generation_span():
 
     tool_start = STREAMING_PY.find("def on_tool_start(tool_call_id, name, args):")
     assert tool_start != -1
-    tool_start_body = STREAMING_PY[tool_start:tool_start + 2200]
-    assert "meter().pause(stream_id)" in tool_start_body, (
+    # The boundary metering moved into a helper shared with the legacy on_tool
+    # path, so the invariants are asserted against that helper's body.
+    boundary = STREAMING_PY.find("def _on_metering_tool_boundary(")
+    assert boundary != -1
+    assert "_on_metering_tool_boundary()" in STREAMING_PY[tool_start:tool_start + 400], (
+        "the structured tool_start path must delegate to the shared boundary helper"
+    )
+    boundary_body = STREAMING_PY[boundary:boundary + 3000]
+    assert "meter().pause(stream_id)" in boundary_body, (
         "a tool starting must close the live generation span"
     )
-    assert "meter().set_exact_tps(stream_id" in tool_start_body
-    assert "has_tool_calls=True" in tool_start_body
+    assert "meter().set_exact_tps(stream_id" in boundary_body
+    assert "has_tool_calls=True" in boundary_body
     assert "_final_call_completion" in STREAMING_PY
     assert "has_tool_calls=False" in STREAMING_PY
 
@@ -549,3 +556,162 @@ def test_per_stream_header_is_isolated_from_other_streams_and_tool_pauses(clock)
     stats_global = meter.get_stats()
     assert stats_global["tps_available"] is True
     assert stats_global["tps"] == pytest.approx((88.0 + 25.0) / 2.0, abs=0.1)
+
+
+# ── review round: mixed-case models, settlement timing, legacy tool path ─────
+
+def test_mixed_case_model_calibration_and_lookup_share_one_scope(clock):
+    """A mixed-case model must learn and read its ratios under the SAME key.
+
+    _observe_runtime_model() binds the original spelling (e.g. "MiniMax-M2.7")
+    for the live lookup, while the calibration sites used the lowercased
+    identity.  _scope_key() does not normalize, so learning and lookup
+    addressed two different scopes and the model never showed a live reading.
+    """
+    meter = GlobalMeter()
+    # What streaming.py teaches at settlement today: the lowercased identity.
+    meter.record_calibration("minimax-m2.7", 200, 100)
+    assert meter.tokens_per_delta("minimax-m2.7") == pytest.approx(2.0)
+
+    # What streaming.py binds for the live lookup: the original spelling.
+    meter.begin_session("s", model_key="MiniMax-M2.7")
+    _stream(meter, clock, "s", 10)
+
+    stats = meter.get_stats("s")
+    assert stats["tps_available"] is True, (
+        "a calibrated mixed-case model must publish a live reading"
+    )
+    assert stats["tps_calibrated"] is True
+    assert stats["tps"] == pytest.approx(20.0 / 0.9, abs=0.1)
+
+
+def test_mixed_case_model_survives_a_fresh_meter_instance(tmp_path):
+    """The persisted cache must serve the same scope after a restart."""
+    path = tmp_path / "calibration.json"
+    first = GlobalMeter(persistence_path=path)
+    first.record_calibration("MiniMax-M2.7", 200, 100)
+    assert first.tokens_per_delta("MiniMax-M2.7") == pytest.approx(2.0)
+
+    second = GlobalMeter(persistence_path=path)
+    assert second.tokens_per_delta("MiniMax-M2.7") == pytest.approx(2.0)
+    assert second.tokens_per_delta("minimax-m2.7") == pytest.approx(2.0)
+
+
+def test_channel_ratios_win_over_a_stale_total_ratio(clock):
+    """Once every observed channel has a ratio, the blend must not override it.
+
+    A scope may first learn a `total` ratio from a call whose usage omitted the
+    reasoning breakdown, then learn accurate per-channel ratios later.  The
+    old branch applied the stale blend to every delta, so a reasoning-heavy
+    window dropped by ~10x as soon as content arrived.
+    """
+    meter = GlobalMeter()
+    # 1) An early call without a reasoning breakdown teaches only `total`.
+    meter.record_calibration("m", 500, 100, has_tool_calls=False)
+    # 2) A later call teaches accurate reasoning (30.0) and content (1.2).
+    meter.record_calibration(
+        "m", 3120, 200, has_tool_calls=False,
+        reasoning_tokens=3000, reasoning_deltas=100, content_deltas=100,
+    )
+    ratios = meter.calibration_ratios("m")
+    assert ratios["total"] == pytest.approx(5.0)
+    assert ratios["reasoning"] == pytest.approx(30.0)
+    assert ratios["content"] == pytest.approx(1.2)
+
+    meter.begin_session("s", model_key="m")
+    for i in range(1, 11):
+        meter.record_reasoning("s", i)
+        clock.advance(0.1)
+    for i in range(1, 11):
+        meter.record_token("s", i)
+        clock.advance(0.1)
+
+    # Per-channel: (10 * 30.0 + 10 * 1.2) / 1.9s == 164.2 tok/s.
+    # The stale blend would report 20 * 5.0 / 1.9 == 52.6 tok/s.
+    stats = meter.get_stats("s")
+    assert stats["tps_available"] is True
+    assert stats["tps"] == pytest.approx(164.2, abs=0.5)
+
+
+def test_total_ratio_still_serves_a_window_with_no_channel_ratios(clock):
+    """`total` remains the fallback when a channel has no ratio of its own."""
+    meter = GlobalMeter()
+    meter.record_calibration("m", 500, 100, has_tool_calls=False)
+    ratios = meter.calibration_ratios("m")
+    assert ratios["reasoning"] is None and ratios["content"] is None
+
+    meter.begin_session("s", model_key="m")
+    _stream(meter, clock, "s", 10)
+    # 10 deltas * 5.0 / 0.9s == 55.6 tok/s.
+    assert meter.get_stats("s")["tps"] == pytest.approx(55.6, abs=0.1)
+
+
+def test_streaming_closes_the_generation_span_at_run_conversation_return():
+    """The final span must close when the model stops, not after the join.
+
+    finish_generation() closes the span with the current time.  Calling it
+    after the checkpoint-thread join (up to 15s), the agent lock and the
+    transcript writeback charged all of that waiting to generation and
+    lowered the settled rate.
+    """
+    run_call = STREAMING_PY.find("result = agent.run_conversation(**_run_conversation_kwargs)")
+    assert run_call != -1
+    settle_call = STREAMING_PY.find("_turn_tps = settle_turn_tps(")
+    assert settle_call != -1
+
+    finish_calls = []
+    cursor = 0
+    while True:
+        found = STREAMING_PY.find("meter().finish_generation(stream_id)", cursor)
+        if found == -1:
+            break
+        finish_calls.append(found)
+        cursor = found + 1
+    assert finish_calls, "the final generation span must be closed somewhere"
+
+    first_finish = min(finish_calls)
+    assert run_call < first_finish < settle_call, (
+        "the generation span must close right after run_conversation() returns "
+        "and before the checkpoint join / agent lock / writeback"
+    )
+    # The join and the lock are what previously landed INSIDE the span.  The
+    # span is closed at first_finish, so both must appear after it -- and the
+    # settle must read the already-closed span rather than closing it again.
+    join_call = STREAMING_PY.find("_ckpt_thread.join(", first_finish)
+    lock_call = STREAMING_PY.find("with _agent_lock:", first_finish)
+    assert join_call != -1 and join_call > first_finish, (
+        "the checkpoint-thread join must happen after the span is closed"
+    )
+    assert lock_call != -1 and lock_call > first_finish, (
+        "the agent lock must be taken after the span is closed"
+    )
+    settle_region = STREAMING_PY[settle_call - 600:settle_call]
+    assert "meter().finish_generation(stream_id)" not in settle_region, (
+        "settlement must not re-close the span after the join / lock / writeback"
+    )
+
+
+def test_legacy_tool_path_shares_the_tool_boundary_logic():
+    """Agents without tool_start_callback must get the same boundary handling.
+
+    Older agents report tools through on_tool(), which never paused the meter
+    or advanced the per-call baselines, so their saved rate still included
+    tool execution and settlement taught ratios from a tool-free assumption.
+    """
+    legacy = STREAMING_PY.find("def on_tool(*cb_args, **cb_kwargs):")
+    assert legacy != -1
+    modern = STREAMING_PY.find("def on_tool_start(tool_call_id, name, args):")
+    assert modern != -1
+
+    # Both paths must delegate to one shared boundary helper.
+    helper_def = STREAMING_PY.find("def _on_metering_tool_boundary(")
+    assert helper_def != -1, (
+        "the tool-boundary metering logic must live in one shared helper"
+    )
+    assert "_on_metering_tool_boundary(" in STREAMING_PY[modern:modern + 2200], (
+        "the structured tool_start path must use the shared helper"
+    )
+    legacy_body = STREAMING_PY[legacy:modern]
+    assert "_on_metering_tool_boundary(" in legacy_body, (
+        "the legacy on_tool path must use the same shared helper"
+    )
