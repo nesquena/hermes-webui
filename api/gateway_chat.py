@@ -2524,13 +2524,16 @@ def _settle_gateway_terminal_error(
     persisted_model=None,
     persisted_model_provider=None,
 ):
+    from api.process_event_utils import build_active_turn_token
     from api.streaming import (
         _classify_provider_error,
         _materialize_pending_user_turn_before_error,
         _provider_error_payload,
         _session_payload_with_full_messages,
+        _settled_anchor_scene_target_or_none,
         _snapshot_and_append_partial_on_error,
         _terminal_turn_duration,
+        record_settled_anchor_scene_target,
     )
 
     with _get_session_agent_lock(session_id):
@@ -2548,7 +2551,15 @@ def _settle_gateway_terminal_error(
                 error_classification.get("hint", ""),
             )
         turn_duration = _terminal_turn_duration(session)
-        _materialize_pending_user_turn_before_error(session)
+        active_turn_token = build_active_turn_token(
+            getattr(session, "active_stream_id", None) or stream_id,
+            getattr(session, "pending_started_at", None),
+        )
+        active_turn_identity = {"token": active_turn_token} if active_turn_token else None
+        _materialize_pending_user_turn_before_error(
+            session,
+            active_turn_identity=active_turn_identity,
+        )
         session.active_stream_id = None
         session.gateway_run = None
         session.pending_user_message = None
@@ -2588,10 +2599,29 @@ def _settle_gateway_terminal_error(
             terminal_session_persisted = True
         except Exception:
             logger.debug("Failed to persist gateway terminal error settlement", exc_info=True)
-        from api.helpers import public_session_projection
-        error_payload["session"] = public_session_projection(
-            _session_payload_with_full_messages(session, tool_calls=[])
+        raw_session_payload = _session_payload_with_full_messages(session, tool_calls=[])
+        error_anchor_target = _settled_anchor_scene_target_or_none(
+            raw_session_payload.get("messages") or [],
+            active_turn_identity,
+            stream_id,
+            session_id=session.session_id,
         )
+        record_settled_anchor_scene_target(
+            session.session_id,
+            stream_id,
+            error_anchor_target,
+            messages=raw_session_payload.get("messages") or [],
+        )
+        if session_id and session_id != session.session_id:
+            record_settled_anchor_scene_target(
+                session_id,
+                stream_id,
+                error_anchor_target,
+                messages=raw_session_payload.get("messages") or [],
+            )
+        from api.helpers import public_session_projection
+        error_payload["session"] = public_session_projection(raw_session_payload)
+        error_payload["anchor_target"] = error_anchor_target
         error_payload["session_id"] = session.session_id
         error_payload["terminal_session_persisted"] = terminal_session_persisted
         if terminal_session_persisted:
@@ -4045,7 +4075,7 @@ def _run_gateway_chat_streaming(
                 session_id,
                 goal_exc,
             )
-        from api.streaming import _session_payload_with_full_messages
+        from api.streaming import _session_payload_with_full_messages, record_settled_anchor_scene_target
         gateway_session_payload = _session_payload_with_full_messages(s, tool_calls=[])
         # Resolve the Worklog owner BEFORE projecting: the public projection
         # strips `_active_turn_token` from every row, so a later resolve always
@@ -4062,6 +4092,20 @@ def _run_gateway_chat_streaming(
             session_id=session_id,
             persisted_turn=canonical_persisted_turn,
         )
+        gateway_target_sid = getattr(s, "session_id", session_id)
+        record_settled_anchor_scene_target(
+            gateway_target_sid,
+            stream_id,
+            gateway_anchor_target,
+            messages=gateway_session_payload.get("messages") or [],
+        )
+        if session_id and session_id != gateway_target_sid:
+            record_settled_anchor_scene_target(
+                session_id,
+                stream_id,
+                gateway_anchor_target,
+                messages=gateway_session_payload.get("messages") or [],
+            )
         from api.helpers import public_session_projection
         gateway_public_session = public_session_projection(gateway_session_payload)
         put_gateway_event("done", {

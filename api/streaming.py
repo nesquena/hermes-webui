@@ -5,6 +5,7 @@ Includes Sprint 10 cancel support via CANCEL_FLAGS.
 import base64
 import contextlib
 import contextvars
+import hashlib
 import json
 import logging
 import math
@@ -23,6 +24,7 @@ import traceback
 import unicodedata
 import copy
 import inspect
+from collections import OrderedDict
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Optional
@@ -4111,6 +4113,190 @@ def _settled_anchor_scene_target(messages, active_turn_identity, stream_id) -> d
         'assistant_message_index': target_index,
         'assistant_timestamp': target_timestamp,
         'message_count': len(messages or []),
+    }
+
+
+_SETTLED_ANCHOR_TARGETS_LOCK = threading.Lock()
+_SETTLED_ANCHOR_TARGETS: OrderedDict[tuple[str, str], dict] = OrderedDict()
+_SETTLED_ANCHOR_TARGETS_MAX = 512
+
+
+def _anchor_target_row_timestamp(message):
+    if not isinstance(message, dict):
+        return None
+    ts = message.get('_ts')
+    if ts is None or ts == '':
+        ts = message.get('timestamp')
+    return ts
+
+
+def _anchor_target_message_ref(message) -> str:
+    if not isinstance(message, dict):
+        return ''
+    role = str(message.get('role') or '')
+    content = message.get('content')
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, dict):
+                parts.append(str(part.get('text') or part.get('content') or part.get('input_text') or ''))
+            else:
+                parts.append(str(part or ''))
+        content_text = '\n'.join(parts)
+    else:
+        content_text = str(content or '')
+    payload = {
+        'role': role,
+        'content': ' '.join(content_text.split()),
+        'timestamp': message.get('_ts') or message.get('timestamp') or '',
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(raw.encode('utf-8')).hexdigest()
+
+
+def _positive_int_row_id(value) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return value
+
+
+def record_settled_anchor_scene_target(
+    session_id,
+    stream_id,
+    anchor_target,
+    *,
+    messages=None,
+) -> None:
+    """Remember a server-proven settled anchor target for missing-terminal recovery.
+
+    When the SSE ``done``/``apperror`` frame is lost, ``_restoreSettledSession()``
+    re-fetches ``GET /api/session?...&stream_id=<id>``. Keeping a bounded map of
+    already-proven targets lets the server hand back the exact window-relative
+    owner for THAT stream without ever falling back to positional guessing.
+    """
+    sid = str(session_id or '').strip()
+    stream = str(stream_id or '').strip()
+    if not sid or not stream:
+        return
+    key = (sid, stream)
+    if not isinstance(anchor_target, dict):
+        with _SETTLED_ANCHOR_TARGETS_LOCK:
+            _SETTLED_ANCHOR_TARGETS.pop(key, None)
+        return
+    asst_idx = anchor_target.get('assistant_message_index')
+    if isinstance(asst_idx, bool) or not isinstance(asst_idx, int) or asst_idx < 0:
+        with _SETTLED_ANCHOR_TARGETS_LOCK:
+            _SETTLED_ANCHOR_TARGETS.pop(key, None)
+        return
+    user_idx = anchor_target.get('user_message_index')
+    if isinstance(user_idx, bool) or not isinstance(user_idx, int) or user_idx < 0:
+        user_idx = None
+    assistant_message_ref = ''
+    assistant_row_id = None
+    if isinstance(messages, list) and 0 <= asst_idx < len(messages):
+        target_row = messages[asst_idx]
+        if isinstance(target_row, dict) and target_row.get('role') == 'assistant':
+            assistant_message_ref = _anchor_target_message_ref(target_row)
+            assistant_row_id = _positive_int_row_id(target_row.get('row_id'))
+    record = {
+        'stream_id': stream,
+        'user_message_index': user_idx,
+        'assistant_message_index': asst_idx,
+        'assistant_timestamp': anchor_target.get('assistant_timestamp'),
+        'assistant_message_ref': assistant_message_ref,
+        'assistant_row_id': assistant_row_id,
+    }
+    with _SETTLED_ANCHOR_TARGETS_LOCK:
+        _SETTLED_ANCHOR_TARGETS[key] = record
+        _SETTLED_ANCHOR_TARGETS.move_to_end(key)
+        while len(_SETTLED_ANCHOR_TARGETS) > _SETTLED_ANCHOR_TARGETS_MAX:
+            _SETTLED_ANCHOR_TARGETS.popitem(last=False)
+
+
+def _row_matches_settled_anchor_record(candidate, record: dict) -> bool:
+    if not isinstance(candidate, dict) or candidate.get('role') != 'assistant':
+        return False
+    rec_row_id = record.get('assistant_row_id')
+    if rec_row_id is not None:
+        return _positive_int_row_id(candidate.get('row_id')) == rec_row_id
+    rec_ref = record.get('assistant_message_ref') or ''
+    if rec_ref:
+        return _anchor_target_message_ref(candidate) == rec_ref
+    rec_ts = record.get('assistant_timestamp')
+    if rec_ts not in (None, ''):
+        cand_ts = _anchor_target_row_timestamp(candidate)
+        return cand_ts not in (None, '') and str(cand_ts) == str(rec_ts)
+    return True
+
+
+def resolve_settled_anchor_scene_target_for_window(
+    session_id,
+    stream_id,
+    window_messages,
+    *,
+    message_offset: int = 0,
+) -> dict | None:
+    """Project a recorded settled anchor target into a (possibly windowed) transcript.
+
+    Returns ``None`` (fail closed) whenever the stream has no recorded proof, the
+    owning row is outside the returned window, or identity verification fails.
+    """
+    sid = str(session_id or '').strip()
+    stream = str(stream_id or '').strip()
+    if not sid or not stream or not isinstance(window_messages, list) or not window_messages:
+        return None
+    if isinstance(message_offset, bool) or not isinstance(message_offset, int) or message_offset < 0:
+        return None
+    with _SETTLED_ANCHOR_TARGETS_LOCK:
+        record = _SETTLED_ANCHOR_TARGETS.get((sid, stream))
+        if record is not None:
+            record = dict(record)
+    if record is None:
+        return None
+    resolved_idx = None
+    exact_index_matched = False
+    expected_idx = record['assistant_message_index'] - message_offset
+    if 0 <= expected_idx < len(window_messages):
+        if _row_matches_settled_anchor_record(window_messages[expected_idx], record):
+            resolved_idx = expected_idx
+            exact_index_matched = True
+    if resolved_idx is None:
+        rec_row_id = record.get('assistant_row_id')
+        rec_ref = record.get('assistant_message_ref') or ''
+        if rec_row_id is not None:
+            matches = [
+                idx
+                for idx, row in enumerate(window_messages)
+                if isinstance(row, dict)
+                and row.get('role') == 'assistant'
+                and _positive_int_row_id(row.get('row_id')) == rec_row_id
+            ]
+            if len(matches) == 1:
+                resolved_idx = matches[0]
+        elif rec_ref:
+            matches = [
+                idx
+                for idx, row in enumerate(window_messages)
+                if isinstance(row, dict)
+                and row.get('role') == 'assistant'
+                and _anchor_target_message_ref(row) == rec_ref
+            ]
+            if len(matches) == 1:
+                resolved_idx = matches[0]
+    if resolved_idx is None:
+        return None
+    target_row = window_messages[resolved_idx]
+    resolved_user_idx = None
+    if exact_index_matched and isinstance(record.get('user_message_index'), int):
+        candidate_user_idx = record['user_message_index'] - message_offset
+        if 0 <= candidate_user_idx < resolved_idx:
+            resolved_user_idx = candidate_user_idx
+    return {
+        'stream_id': stream,
+        'user_message_index': resolved_user_idx,
+        'assistant_message_index': resolved_idx,
+        'assistant_timestamp': _anchor_target_row_timestamp(target_row),
+        'message_count': len(window_messages),
     }
 
 
@@ -18987,6 +19173,20 @@ def _run_agent_streaming(
                     stream_id,
                     session_id=session_id,
                 )
+                _done_target_sid = getattr(s, 'session_id', session_id)
+                record_settled_anchor_scene_target(
+                    _done_target_sid,
+                    stream_id,
+                    _done_payload['anchor_target'],
+                    messages=raw_session.get('messages') or [],
+                )
+                if session_id and session_id != _done_target_sid:
+                    record_settled_anchor_scene_target(
+                        session_id,
+                        stream_id,
+                        _done_payload['anchor_target'],
+                        messages=raw_session.get('messages') or [],
+                    )
                 if _tool_limit_reached:
                     _done_payload['terminal_state'] = 'tool_limit_reached'
                     _done_payload['terminal_reason'] = 'max_iterations'
@@ -19480,6 +19680,20 @@ def _run_agent_streaming(
                                         stream_id,
                                         session_id=session_id,
                                     )
+                                    _heal_target_sid = getattr(s, 'session_id', session_id)
+                                    record_settled_anchor_scene_target(
+                                        _heal_target_sid,
+                                        stream_id,
+                                        _heal_anchor_target,
+                                        messages=(_raw_done_session_payload or {}).get('messages') or [],
+                                    )
+                                    if session_id and session_id != _heal_target_sid:
+                                        record_settled_anchor_scene_target(
+                                            session_id,
+                                            stream_id,
+                                            _heal_anchor_target,
+                                            messages=(_raw_done_session_payload or {}).get('messages') or [],
+                                        )
                             _observe_runtime_model()
                             if _done_session_payload is not None:
                                 put('done', {
@@ -19689,6 +19903,29 @@ def _run_agent_streaming(
                     s.save()
                 except Exception:
                     pass
+                _err_anchor_messages = list(getattr(s, 'messages', None) or [])
+                _err_anchor_target = _settled_anchor_scene_target_or_none(
+                    _err_anchor_messages,
+                    _active_turn_identity,
+                    stream_id,
+                    session_id=getattr(s, 'session_id', session_id),
+                )
+                _err_target_sid = getattr(s, 'session_id', session_id)
+                record_settled_anchor_scene_target(
+                    _err_target_sid,
+                    stream_id,
+                    _err_anchor_target,
+                    messages=_err_anchor_messages,
+                )
+                if session_id and session_id != _err_target_sid:
+                    record_settled_anchor_scene_target(
+                        session_id,
+                        stream_id,
+                        _err_anchor_target,
+                        messages=_err_anchor_messages,
+                    )
+                if _err_anchor_target is not None:
+                    _error_payload['anchor_target'] = _err_anchor_target
                 if not ephemeral:
                     try:
                         append_turn_journal_event_for_stream(

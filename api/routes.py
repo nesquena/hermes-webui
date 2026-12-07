@@ -17643,6 +17643,7 @@ def _handle_session_get(handler, parsed) -> bool:
     # still running" log. Idempotent — finish() no-ops if already called.
     query = parse_qs(parsed.query)
     sid = query.get("session_id", [""])[0]
+    requested_stream_id = str(query.get("stream_id", [""])[0] or "").strip()
     if not sid:
         if _diag: _diag.finish()
         return j(handler, {"error": "session_id is required"}, status=400)
@@ -18207,10 +18208,37 @@ def _handle_session_get(handler, parsed) -> bool:
             )
             if revision:
                 raw["regeneration_revision"] = revision
+        _settled_anchor_target = None
+        if (
+            load_messages
+            and requested_stream_id
+            and getattr(s, "active_stream_id", None) != requested_stream_id
+        ):
+            from api.streaming import resolve_settled_anchor_scene_target_for_window
+            _settled_anchor_target = resolve_settled_anchor_scene_target_for_window(
+                sid,
+                requested_stream_id,
+                _truncated_msgs,
+                message_offset=_messages_offset,
+            )
+            if (
+                _settled_anchor_target is None
+                and getattr(s, "session_id", None)
+                and s.session_id != sid
+            ):
+                _settled_anchor_target = resolve_settled_anchor_scene_target_for_window(
+                    s.session_id,
+                    requested_stream_id,
+                    _truncated_msgs,
+                    message_offset=_messages_offset,
+                )
         redact = public_session_projection(raw)
         _t5 = _time.monotonic()
         if _diag: _diag.stage("t5_after_redact")
-        resp = j(handler, {"session": redact})
+        _session_response = {"session": redact}
+        if _settled_anchor_target is not None:
+            _session_response["anchor_target"] = _settled_anchor_target
+        resp = j(handler, _session_response)
         _t6 = _time.monotonic()
         if _diag: _diag.stage("t6_after_json_write")
         _total_ms = (_t6 - _t0) * 1000

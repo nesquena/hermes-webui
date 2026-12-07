@@ -769,6 +769,7 @@ def test_gateway_canonical_stream_done_event_wires_persisted_turn_anchor_target(
     done_events = [payload for kind, payload in events if kind == "done"]
     assert len(done_events) == 1
     target = done_events[0].get("anchor_target")
+    done_msgs = done_events[0]["session"]["messages"]
     if with_receipt:
         assert target == {
             "stream_id": stream_id,
@@ -777,8 +778,14 @@ def test_gateway_canonical_stream_done_event_wires_persisted_turn_anchor_target(
             "assistant_timestamp": 5002.5,
             "message_count": 4,
         }
+        assert streaming.resolve_settled_anchor_scene_target_for_window(
+            session.session_id, stream_id, done_msgs, message_offset=0
+        ) == target
     else:
         assert target is None
+        assert streaming.resolve_settled_anchor_scene_target_for_window(
+            session.session_id, stream_id, done_msgs, message_offset=0
+        ) is None
 
 
 def test_gateway_target_survives_public_projection_stripping_the_token() -> None:
@@ -843,13 +850,18 @@ results.persisted = _persisted.length;
 
 
 def test_only_the_done_path_persists_the_scene() -> None:
-    """Every settle call site but the `done` one must be render-only."""
+    """Every persisting settle call site must be gated by _anchorSceneServerTargetIndex."""
     js = _messages_js()
     marker = "_attachProjectedAnchorSceneToLastAssistant("
     offenders = []
-    done_calls = []
+    proven_calls = []
     sites = 0
     start = 0
+    proven_vars = (
+        "_settledAnchorTargetIndex",
+        "_errAnchorTargetIndex",
+        "_restoredAnchorTargetIndex",
+    )
     while True:
         idx = js.find(marker, start)
         if idx < 0:
@@ -860,16 +872,22 @@ def test_only_the_done_path_persists_the_scene() -> None:
         end = js.index(");", idx)
         call = js[idx : end + 2]
         sites += 1
-        if "_settledAnchorTargetIndex" in call:
-            done_calls.append(call)
+        if any(var in call for var in proven_vars):
+            proven_calls.append(call)
         elif "{persist:false}" not in call:
             offenders.append(call[:120])
         start = end + 2
-    assert sites == 9, sites  # 1 done + 7 direct render-only + the apperror retry
+    assert sites == 11, sites  # 3 server-proven (done, apperror, restore) + 7 render-only + apperror retry
     assert offenders == [], offenders
-    assert len(done_calls) == 1, done_calls
-    assert "{persist:false}" not in done_calls[0]
+    assert len(proven_calls) == 3, proven_calls
+    for call in proven_calls:
+        assert "{persist:false}" not in call
     assert "_attachProjectedAnchorSceneToLastAssistant(S.messages,S.messages[_settledAnchorTargetIndex]" in js
+    assert "_attachProjectedAnchorSceneToLastAssistant(_nextMsgs3018,_nextMsgs3018[_errAnchorTargetIndex]" in js
+    assert "_attachProjectedAnchorSceneToLastAssistant(S.messages,S.messages[_restoredAnchorTargetIndex]" in js
+    assert "_anchorSceneServerTargetIndex(_nextMsgs3018,d.anchor_target,streamId)" in js
+    assert "_anchorSceneServerTargetIndex(S.messages,data&&data.anchor_target,streamId)" in js
+    assert "&stream_id=${encodeURIComponent(streamId)}" in js
 
 
 def test_client_turn_start_scan_skips_control_rows() -> None:
@@ -1017,3 +1035,202 @@ def test_server_target_ignores_an_empty_string_ts() -> None:
     )
     assert target is not None
     assert target["assistant_timestamp"] == 1002.5
+
+
+def test_hint_disambiguates_same_second_partial_and_error_by_exact_index() -> None:
+    """Error settlement appends _partial and _error within one integer second."""
+    result = _settle_harness(
+        """
+const u1 = {role: 'user', content: 'run work', timestamp: 1700000000};
+const partial = {role: 'assistant', content: 'working...', _partial: true, timestamp: 1700000000};
+const errRow = {role: 'assistant', content: '**Error:** boom', _error: true, timestamp: 1700000000};
+const messages = [u1, partial, errRow];
+const hint = {
+  stream_id: STREAM_ID,
+  user_message_index: 0,
+  assistant_message_index: 2,
+  assistant_timestamp: 1700000000,
+  message_count: 3,
+};
+results.exact = _anchorSceneServerTargetIndex(messages, hint, STREAM_ID);
+// Shifted/merged payload with colliding timestamps must still fail closed.
+results.shifted = _anchorSceneServerTargetIndex(
+  [{role: 'user', content: 'older', timestamp: 1699999900}, ...messages], hint, STREAM_ID
+);
+// Candidate at hint index with a different timestamp must still fail closed.
+const wrongAtIndex = [u1, partial, {...errRow, timestamp: 1700000999}, {role: 'assistant', content: 'dup', timestamp: 1700000000}];
+results.wrongTs = _anchorSceneServerTargetIndex(
+  wrongAtIndex, {...hint, message_count: wrongAtIndex.length}, STREAM_ID
+);
+"""
+    )
+    assert result["exact"] == 2
+    assert result["shifted"] == -1
+    assert result["wrongTs"] == -1
+
+
+def test_gateway_terminal_error_emits_and_records_proven_anchor_target(tmp_path, monkeypatch) -> None:
+    """_settle_gateway_terminal_error proves its error row and records it for recovery."""
+    from collections import OrderedDict
+
+    pytest.importorskip("api.gateway_chat")
+    import api.gateway_chat as gateway_chat
+    import api.models as models
+    import api.streaming as streaming
+    from api.config import STREAM_PARTIAL_TEXT, STREAMS_LOCK
+
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    monkeypatch.setattr(models, "SESSION_DIR", session_dir)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", session_dir / "_index.json")
+    monkeypatch.setattr(models, "SESSIONS", OrderedDict())
+
+    session = models.new_session()
+    stream_id = "stream-gw-term-err"
+    session.active_stream_id = stream_id
+    session.pending_user_message = "exercise terminal error"
+    session.pending_started_at = 1700000100.25
+    session.save()
+
+    with STREAMS_LOCK:
+        STREAM_PARTIAL_TEXT[stream_id] = "Investigating before failure..."
+    try:
+        payload = gateway_chat._settle_gateway_terminal_error(
+            session.session_id,
+            stream_id,
+            str(tmp_path),
+            "test-model",
+            "test-provider",
+            "Simulated terminal failure",
+        )
+    finally:
+        with STREAMS_LOCK:
+            STREAM_PARTIAL_TEXT.pop(stream_id, None)
+
+    assert payload is not None
+    msgs = payload["session"]["messages"]
+    assert msgs[-1]["role"] == "assistant"
+    assert msgs[-1].get("_error") is True
+    target = payload.get("anchor_target")
+    assert target is not None
+    assert target["stream_id"] == stream_id
+    assert target["assistant_message_index"] == len(msgs) - 1
+    assert target["message_count"] == len(msgs)
+
+    # The recorded target must resolve identically for missing-terminal recovery.
+    recovered = streaming.resolve_settled_anchor_scene_target_for_window(
+        session.session_id, stream_id, msgs, message_offset=0
+    )
+    assert recovered == target
+
+    # And the browser selector must accept it even when _partial and _error share an int second.
+    client_res = _settle_harness(
+        f"const messages = {json.dumps(msgs)};\n"
+        f"const hint = {json.dumps(target)};\n"
+        f"results.index = _anchorSceneServerTargetIndex(messages, hint, {json.dumps(stream_id)});\n"
+    )
+    assert client_res["index"] == len(msgs) - 1
+
+
+def test_session_get_returns_windowed_settled_anchor_target_for_stream(tmp_path, monkeypatch) -> None:
+    """GET /api/session?stream_id=... returns the server-proven target adjusted to the window."""
+    import copy
+    from collections import OrderedDict
+    from types import SimpleNamespace
+    from urllib.parse import urlsplit
+
+    pytest.importorskip("api.routes")
+    import api.models as models
+    import api.routes as routes
+    import api.streaming as streaming
+    from api.models import Session
+
+    directory = tmp_path / "sessions"
+    directory.mkdir()
+    monkeypatch.setattr(models, "SESSION_DIR", directory)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", directory / "_index.json")
+    monkeypatch.setattr(models, "SESSIONS", OrderedDict())
+    monkeypatch.setattr(routes, "SESSION_DIR", directory)
+    monkeypatch.setattr(routes, "SESSIONS", models.SESSIONS)
+
+    messages = [
+        {"role": "user", "content": "q1", "timestamp": 100.0},
+        {"role": "assistant", "content": "a1", "timestamp": 101.0},
+        {"role": "user", "content": "q2", "timestamp": 200.0},
+        {"role": "assistant", "content": "a2", "timestamp": 201.0},
+        _turn_row("q3", 300.0, "stream-recover:300"),
+        {"role": "assistant", "content": "a3", "timestamp": 301.0},
+    ]
+    session = Session(
+        session_id="sid-recover-window",
+        messages=copy.deepcopy(messages),
+        context_messages=copy.deepcopy(messages),
+    )
+    session.save(skip_index=True)
+
+    recorded = streaming._settled_anchor_scene_target(
+        messages, {"token": "stream-recover:300"}, "stream-recover"
+    )
+    assert recorded is not None
+    streaming.record_settled_anchor_scene_target(
+        session.session_id, "stream-recover", recorded, messages=messages
+    )
+
+    captured = {}
+    monkeypatch.setattr(
+        routes,
+        "j",
+        lambda handler, payload, status=200, **kw: captured.update(status=status, payload=payload) or True,
+    )
+
+    def _get(qs: str) -> dict:
+        captured.clear()
+        assert routes._handle_session_get(SimpleNamespace(), urlsplit(f"/api/session?{qs}")) is True
+        assert captured["status"] == 200
+        return captured["payload"]
+
+    # 1. Full window with matching stream_id
+    full_resp = _get("session_id=sid-recover-window&messages=1&resolve_model=0&msg_limit=30&stream_id=stream-recover")
+    assert full_resp.get("anchor_target") == {
+        "stream_id": "stream-recover",
+        "user_message_index": 4,
+        "assistant_message_index": 5,
+        "assistant_timestamp": 301.0,
+        "message_count": 6,
+    }
+
+    # 2. Bounded tail window (msg_limit=2 -> offset 4, window indices 0..1)
+    tail_resp = _get("session_id=sid-recover-window&messages=1&resolve_model=0&msg_limit=2&stream_id=stream-recover")
+    assert tail_resp["session"]["_messages_offset"] == 4
+    assert tail_resp.get("anchor_target") == {
+        "stream_id": "stream-recover",
+        "user_message_index": 0,
+        "assistant_message_index": 1,
+        "assistant_timestamp": 301.0,
+        "message_count": 2,
+    }
+
+    # 3. Older window that does NOT contain the target -> omitted (fail closed)
+    older_resp = _get("session_id=sid-recover-window&messages=1&resolve_model=0&msg_limit=2&msg_before=4&stream_id=stream-recover")
+    assert "anchor_target" not in older_resp
+
+    # 4. Unknown stream_id or missing stream_id -> omitted
+    assert "anchor_target" not in _get("session_id=sid-recover-window&messages=1&resolve_model=0&stream_id=stream-other")
+    assert "anchor_target" not in _get("session_id=sid-recover-window&messages=1&resolve_model=0")
+
+    # 5. Later turn committed after settlement: stream-recover still binds to index 5, never index 7
+    loaded = models.get_session("sid-recover-window")
+    loaded.messages.extend([
+        {"role": "user", "content": "q4", "timestamp": 400.0},
+        {"role": "assistant", "content": "a4", "timestamp": 401.0},
+    ])
+    loaded.save(skip_index=True)
+    after_later = _get("session_id=sid-recover-window&messages=1&resolve_model=0&msg_limit=30&stream_id=stream-recover")
+    assert after_later.get("anchor_target") == {
+        "stream_id": "stream-recover",
+        "user_message_index": 4,
+        "assistant_message_index": 5,
+        "assistant_timestamp": 301.0,
+        "message_count": 8,
+    }
+

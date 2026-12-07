@@ -4596,10 +4596,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     if(!hintStream||!streamId||hintStream!==String(streamId)) return -1;
     const wantedTs=hint.assistant_timestamp;
     const hasWantedTs=wantedTs!==undefined&&wantedTs!==null&&wantedTs!=='';
+    let tsMatches=0;
     if(hasWantedTs){
       const wanted=String(wantedTs);
       let match=-1;
-      let matches=0;
       for(let idx=0;idx<messages.length;idx+=1){
         const message=messages[idx];
         if(!message||message.role!=='assistant') continue;
@@ -4607,15 +4607,18 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         if(raw==='') continue;
         if(String(raw)!==wanted) continue;
         match=idx;
-        matches+=1;
+        tsMatches+=1;
       }
-      if(matches===1) return match;
-      if(matches>1) return -1;
+      if(tsMatches===1) return match;
     }
     // The index is only addressable when the server sent a real number AND the
     // rendered list is exactly the payload (no prefix merge, no offset). A
     // candidate that carries a DIFFERENT non-empty timestamp is a conflict, not
     // a rewrite: never accept it, because that row belongs to another turn.
+    // When multiple rows share the same integer-second timestamp (e.g., error
+    // settlement appending a _partial and an _error row inside one second),
+    // disambiguate only on an unshifted payload where the exact index carries
+    // that same timestamp.
     const index=hint.assistant_message_index;
     const hintCount=hint.message_count;
     if(typeof index!=='number'||!Number.isInteger(index)||index<0||index>=messages.length) return -1;
@@ -4624,7 +4627,11 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     if(!candidate||candidate.role!=='assistant') return -1;
     if(hasWantedTs){
       const candidateTs=_anchorSceneMessageTimestampValue(candidate);
-      if(candidateTs!==''&&String(candidateTs)!==String(wantedTs)) return -1;
+      if(tsMatches>1){
+        if(candidateTs===''||String(candidateTs)!==String(wantedTs)) return -1;
+      }else if(candidateTs!==''&&String(candidateTs)!==String(wantedTs)){
+        return -1;
+      }
     }
     return index;
   }
@@ -7739,7 +7746,12 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             // before attaching the projected scene (#7628).
             if(typeof _messagesTruncated!=='undefined') _messagesTruncated=!!d.session._messages_truncated;
             if(typeof _oldestIdx!=='undefined') _oldestIdx=d.session._messages_offset||0;
-            _attachProjectedAnchorSceneToLastAssistant(_nextMsgs3018,null,null,{persist:false});
+            const _errAnchorTargetIndex=_anchorSceneServerTargetIndex(_nextMsgs3018,d.anchor_target,streamId);
+            if(_errAnchorTargetIndex>=0){
+              _attachProjectedAnchorSceneToLastAssistant(_nextMsgs3018,_nextMsgs3018[_errAnchorTargetIndex],_errAnchorTargetIndex);
+            }else{
+              _attachProjectedAnchorSceneToLastAssistant(_nextMsgs3018,null,null,{persist:false});
+            }
             S.messages=_carryForwardEphemeralTurnFields(S.messages||[], _nextMsgs3018);
             if(S.session&&S.session.session_id){
               try{localStorage.setItem('hermes-webui-session',S.session.session_id);}catch(_){}
@@ -8303,7 +8315,8 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       // Bounded tail: a bare reload used to pull and re-redact the whole
       // transcript on every stream-end settle/reconnect recovery (#7310/#7625).
       // The Load-earlier paging gate is restored from the response below.
-      const data=await api(`/api/session?session_id=${encodeURIComponent(activeSid)}&messages=1&resolve_model=0&msg_limit=30&expand_renderable=1`,options&&options.requestOptions||{});
+      const _restoreStreamParam=streamId?`&stream_id=${encodeURIComponent(streamId)}`:'';
+      const data=await api(`/api/session?session_id=${encodeURIComponent(activeSid)}&messages=1&resolve_model=0&msg_limit=30&expand_renderable=1${_restoreStreamParam}`,options&&options.requestOptions||{});
       if(isCurrent&&!isCurrent()) return returnStatus?'stale':false;
       // Opus #2852 race-fix: if a late `done` event ran the finalize path while
       // we were awaiting the network roundtrip, bail out — done already settled.
@@ -8395,7 +8408,12 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           ? [..._stagedMessages,..._currentVisibleMessages.slice(_truncatedRecovery?_stagedSuffixStart+_stagedMessages.length:_stagedMessages.length)]
           : _stagedMessages;
         S.messages=_filterRecoveryControlMessages(_resolvedMessages || []);
-        _attachProjectedAnchorSceneToLastAssistant(S.messages,null,null,{persist:false});
+        const _restoredAnchorTargetIndex=_anchorSceneServerTargetIndex(S.messages,data&&data.anchor_target,streamId);
+        if(_restoredAnchorTargetIndex>=0){
+          _attachProjectedAnchorSceneToLastAssistant(S.messages,S.messages[_restoredAnchorTargetIndex],_restoredAnchorTargetIndex);
+        }else{
+          _attachProjectedAnchorSceneToLastAssistant(S.messages,null,null,{persist:false});
+        }
         if(typeof _hydrateTodosFromSession==='function') _hydrateTodosFromSession(S.session);
         const _markerOnlyAssistantError=_replaceMarkerOnlyAssistantWithStreamError(S.messages);
         if(_markerOnlyAssistantError&&typeof showToast==='function') showToast('No response received after context compression. Please retry.',5000,'error');
