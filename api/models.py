@@ -13926,7 +13926,14 @@ def _state_store_reader(path):
             return existing
         _STATE_STORE_READERS[key] = (seq, conn)
         while len(_STATE_STORE_READERS) > _STATE_STORE_READERS_MAX:
-            _evicted_seq, evicted = _STATE_STORE_READERS.popitem(last=False)
+            # ``popitem()`` returns ``(key, value)`` and the value is the stored
+            # ``(seq, connection)`` pair — so the connection is the SECOND element
+            # of the value, not the value itself. Unpacking only one level handed
+            # ``close()`` a tuple, which raised AttributeError straight into the
+            # ``except`` below: the evicted read-only connection then stayed open
+            # (still answering queries) until the garbage collector reached it, a
+            # slow file-descriptor leak on a store with many profiles.
+            _evicted_key, (_evicted_seq, evicted) = _STATE_STORE_READERS.popitem(last=False)
             try:
                 evicted.close()
             except Exception:

@@ -735,6 +735,44 @@ def test_the_store_readers_are_bounded(store, monkeypatch, tmp_path):
         )
 
 
+def test_an_evicted_store_reader_is_closed(store, monkeypatch, tmp_path):
+    # The value in _STATE_STORE_READERS is the pair ``(seq, connection)``, so the
+    # eviction loop has to unwrap two levels. Unpacking one level handed
+    # ``close()`` the tuple itself; the AttributeError was swallowed by the bare
+    # ``except`` below it and the evicted read-only connection stayed open — and
+    # still answering queries — until the garbage collector reached it. With many
+    # profiles that is a slow file-descriptor leak, not a cosmetic bug.
+    #
+    # Assert the EFFECT, not that close() was called: a closed sqlite3 connection
+    # refuses to run a statement, so the assertion cannot pass by accident.
+    monkeypatch.setattr(models, "_STATE_STORE_READERS_MAX", 1)
+    with models._STATE_STORE_READERS_LOCK:
+        for conn in [entry[1] for entry in models._STATE_STORE_READERS.values()]:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        models._STATE_STORE_READERS.clear()
+
+    first = tmp_path / "profile-a.db"
+    second = tmp_path / "profile-b.db"
+    for path in (first, second):
+        _open_store(path).close()
+
+    assert models._state_store_data_version(first) is not None
+    with models._STATE_STORE_READERS_LOCK:
+        evicted_conn = models._STATE_STORE_READERS[str(first)][1]
+
+    assert models._state_store_data_version(second) is not None
+    with models._STATE_STORE_READERS_LOCK:
+        assert str(first) not in models._STATE_STORE_READERS, (
+            "the bound did not evict the oldest reader"
+        )
+
+    with pytest.raises(sqlite3.ProgrammingError):
+        evicted_conn.execute("SELECT 1")
+
+
 def test_two_profiles_cannot_alias_one_stores_answer(store, monkeypatch, tmp_path):
     _write_sidecar(store, [_row("user", "hello", 1.0)])
     state = _install_state_db(monkeypatch, _state_rows(3))
