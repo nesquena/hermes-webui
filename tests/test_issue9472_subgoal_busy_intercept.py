@@ -312,3 +312,100 @@ class TestInterceptOrdering:
         assert "'subgoal'" in intercept, (
             "the busy intercept allowlist must include /subgoal"
         )
+
+
+# --- Round 6: client-side review findings on cmdSubgoal -------------------
+
+
+def _cmd_subgoal_source() -> str:
+    """Extract the real cmdSubgoal() from static/commands.js."""
+    start = COMMANDS_JS.find("async function cmdSubgoal(")
+    assert start >= 0, "cmdSubgoal() not found in commands.js"
+    brace = COMMANDS_JS.find("{", start)
+    depth = 0
+    for i in range(brace, len(COMMANDS_JS)):
+        if COMMANDS_JS[i] == "{":
+            depth += 1
+        elif COMMANDS_JS[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return COMMANDS_JS[start : i + 1]
+    raise AssertionError("unbalanced braces while extracting cmdSubgoal()")
+
+
+def _run_cmd_subgoal(driver: str) -> dict:
+    """Execute the real cmdSubgoal() against stubbed globals and return its effects."""
+    js = (
+        "const S = { session: {session_id:'sid-1'}, messages: [], activeProfile:'default' };\n"
+        "const toasts = [];\n"
+        "let api = async () => ({});\n"
+        "let t = (k, ...a) => k;\n"
+        "const showToast = (m) => toasts.push(m);\n"
+        "const renderMessages = () => {};\n"
+        "const newSession = async () => {};\n"
+        + _cmd_subgoal_source()
+        + "\n(async () => {\n"
+        + driver
+        + "\n  console.log(JSON.stringify({messages: S.messages, toasts}));\n"
+        "})().catch((e) => { console.error((e && e.stack) || e); process.exit(1); });\n"
+    )
+    out = subprocess.run(["node", "-e", js], capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+def test_cmd_subgoal_paints_its_reply_in_the_originating_chat():
+    """Control: the normal path still renders the reply into the current chat."""
+    result = _run_cmd_subgoal(
+        "  api = async () => ({message:'Added subgoal 1: a criterion',"
+        " message_key:'subgoal_added', message_args:[1,'a criterion']});\n"
+        "  await cmdSubgoal('a criterion');"
+    )
+    assert len(result["messages"]) == 1
+    assert "Added subgoal 1" in result["messages"][0]["content"]
+
+
+def test_cmd_subgoal_drops_reply_after_chat_switch():
+    """A reply that lands after the user switched chats must not appear in the new one."""
+    result = _run_cmd_subgoal(
+        "  let resolveApi;\n"
+        "  api = () => new Promise((res) => { resolveApi = res; });\n"
+        "  const pending = cmdSubgoal('a criterion');\n"
+        "  S.session = {session_id:'sid-2'};\n"
+        "  resolveApi({message:'Added subgoal 1: a criterion', message_key:'subgoal_added', message_args:[1,'a criterion']});\n"
+        "  await pending;"
+    )
+    assert result["messages"] == []
+    assert result["toasts"] == []
+
+
+def test_cmd_subgoal_error_uses_translated_body_message():
+    """Failures show the translated prose, not the machine error code."""
+    result = _run_cmd_subgoal(
+        "  api = async () => {\n"
+        "    const e = new Error('no_goal');\n"
+        "    e.body = JSON.stringify({ok:false, error:'no_goal',"
+        " message:'No active goal. Set one with /goal <text>.', message_key:'goal_no_goal'});\n"
+        "    throw e;\n"
+        "  };\n"
+        "  t = (k) => (k === 'goal_no_goal' ? '没有进行中的目标。请先用 /goal <text> 设置。' : k);\n"
+        "  await cmdSubgoal('a criterion');"
+    )
+    assert len(result["messages"]) == 1
+    content = result["messages"][0]["content"]
+    assert "没有进行中的目标" in content
+    assert "no_goal" not in content
+
+
+def test_cmd_subgoal_error_also_respects_chat_switch():
+    """A failure landing after a chat switch is dropped the same way a success is."""
+    result = _run_cmd_subgoal(
+        "  let rejectApi;\n"
+        "  api = () => new Promise((_res, rej) => { rejectApi = rej; });\n"
+        "  const pending = cmdSubgoal('a criterion');\n"
+        "  S.session = {session_id:'sid-2'};\n"
+        "  const e = new Error('no_goal'); e.body = '{}';\n"
+        "  rejectApi(e);\n"
+        "  await pending;"
+    )
+    assert result["messages"] == []
