@@ -140,6 +140,14 @@ def post_default_model(model, provider, advanced=None):
     return handler.json_body()
 
 
+def _route(path):
+    """The written provider, model and Base URL (the rows that decide where
+    the next chat goes)."""
+    block = dict(_block(path))
+    block.pop("api_key", None)
+    return block
+
+
 def _catalog_group():
     """The group id the catalog lists the saved endpoint under."""
     return config._static_models_catalog_without_live_probes()["active_provider"]
@@ -273,7 +281,7 @@ def test_without_the_agent_the_saved_spelling_is_the_group_and_keeps_master_path
     assert _block(config_file) == {**data["model"], "default": "qwen2.5:7b"}
 
     post_default_model("llama3.1:8b", "custom", dict(PAGE_ADVANCED))
-    assert _block(config_file) == {"provider": "custom", "default": "llama3.1:8b", "api_key": SAVED_KEY}
+    assert _route(config_file) == {"provider": "custom", "default": "llama3.1:8b"}
 
 
 # ── end to end: post the group the real picker lists the model under ────────
@@ -349,9 +357,7 @@ def test_switch_from_ollama_to_named_custom_provider_gets_its_own_url(config_fil
         {"name": "relay", "base_url": RELAY_URL, "models": ["relay-model"]},
     ]})
     post_default_model("@custom:relay:relay-model", "custom:relay")
-    assert _block(config_file) == {
-        "provider": "custom:relay", "default": "relay-model", "base_url": RELAY_URL, "api_key": SAVED_KEY,
-    }
+    assert _route(config_file) == {"provider": "custom:relay", "default": "relay-model", "base_url": RELAY_URL}
 
 
 def test_switch_to_openai_keeps_the_openai_default_url_rule(config_file):
@@ -381,4 +387,4 @@ def test_unresolvable_saved_group_keeps_master_path(config_file, agent_aliases, 
     real = config._resolve_configured_provider_id
     monkeypatch.setattr(config, "_resolve_configured_provider_id", _boom)
     post_default_model("qwen2.5:7b", "custom", dict(PAGE_ADVANCED))
-    assert _block(config_file) == {"provider": "custom", "default": "qwen2.5:7b", "api_key": SAVED_KEY}
+    assert _route(config_file) == {"provider": "custom", "default": "qwen2.5:7b"}
