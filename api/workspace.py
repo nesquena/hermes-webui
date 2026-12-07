@@ -978,23 +978,6 @@ def _profile_state_deny_reason(candidate: Path) -> str | None:
         if _resolved_root not in hermes_roots:
             hermes_roots.append(_resolved_root)
 
-    profile_roots: list[Path] = []
-    for _root in list(hermes_roots):
-        _profiles_dir = _root / "profiles"
-        try:
-            if _profiles_dir.is_dir():
-                for _pchild in _profiles_dir.iterdir():
-                    if _pchild.is_dir():
-                        try:
-                            _pr = _pchild.resolve()
-                        except (OSError, RuntimeError, ValueError):
-                            continue
-                        if _pr not in hermes_roots and _pr not in profile_roots:
-                            profile_roots.append(_pr)
-        except OSError:
-            pass
-    hermes_roots.extend(profile_roots)
-
     def _norm(p: Path) -> str:
         return os.path.normcase(str(Path(p).resolve())).casefold()
 
@@ -1004,14 +987,30 @@ def _profile_state_deny_reason(candidate: Path) -> str | None:
         return None
 
     for _root in hermes_roots:
-        for _base in (_root, _root / "webui", _root / "webui_state"):
-            for _sub in _PROFILE_STATE_DENY_SUBDIRS:
-                try:
-                    deny_norm = _norm(_base / _sub)
-                    if os.path.commonpath([cand_norm, deny_norm]) == deny_norm:
-                        return f"Path is inside a protected Hermes state directory: {candidate}"
-                except (OSError, RuntimeError, ValueError):
-                    continue
+        try:
+            root_norm = _norm(_root)
+            if os.path.commonpath([cand_norm, root_norm]) != root_norm:
+                continue
+            rel = os.path.relpath(cand_norm, root_norm)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if rel in ("", "."):
+            continue
+        parts = Path(rel).parts
+        if not parts:
+            continue
+        if parts[0] == "profiles":
+            if len(parts) < 3 or not parts[1]:
+                continue
+            tail = parts[2:]
+        else:
+            tail = parts
+        if tail[0] in _PROFILE_STATE_DENY_SUBDIRS or (
+            len(tail) >= 2
+            and tail[0] in ("webui", "webui_state")
+            and tail[1] in _PROFILE_STATE_DENY_SUBDIRS
+        ):
+            return f"Path is inside a protected Hermes state directory: {candidate}"
     return None
 
 
