@@ -346,6 +346,8 @@
 
 ### Internal
 
+- **The context-lookup host tests also skip when `requests` or `httpx` is installed but fails to import, and the skip names the error (#9583, refs #8822 and #9576).** #9576 made the 37 lookup tests skip when either library is missing. A library that's installed but raises a plain `ImportError` (for example "cannot import name …") still errored at setup. The fixture now skips on any `ImportError` and puts the exception type and message in the reason. Other exceptions at import time still error. Test-only.
+
 - **The context-lookup host tests skip, instead of erroring, when the test interpreter is missing `requests` or `httpx` (#9576, refs #8822).** The `recorded_agent_requests` fixture in `tests/test_issue8822_context_lookup_key_host.py` imported both libraries directly. An interpreter that has the Agent directory but is missing either library, or has a `requests` whose own dependency is missing, therefore failed all 37 lookup tests at setup. They now skip with a reason. Any other import failure still errors. With both libraries installed nothing changes. Test-only.
 
 - **The gateway-bridge roundtrip test passes when pytest's temp directory has a long name (#9566).** `test_private_unix_roundtrip_and_cleanup` created its Unix socket inside pytest's temp directory. A long basetemp, such as one named after a long worktree directory, pushed the socket path past the roughly 108-byte limit, so the server couldn't bind and the test failed with a misleading `FileNotFoundError`. When the path would be over 100 bytes, the test now puts the socket in a short private directory. If the listener stops early, its real error is reported.
