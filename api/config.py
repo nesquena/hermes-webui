@@ -9157,11 +9157,18 @@ def _load_credential_pool_cached(cache_key: tuple[str, str], load_pool):
     hit, pool = _cached_credential_pool(cache_key)
     if hit:
         return pool
-    pool = load_pool(cache_key[1])
-    # Fingerprint after loading: load_pool() may itself persist seeded
-    # entries, and that write must not invalidate the pool it just produced.
+    # The auth store can change during the load: load_pool() may persist
+    # seeded entries itself, or the agent may rotate a token mid-read. Reload
+    # once so the loader's own write settles, and always record the
+    # fingerprint read *before* the kept load, so a rotation that lands after
+    # the read makes the next lookup reload instead of trusting a stale pool.
+    for _attempt in range(2):
+        fp_before = _credential_pool_auth_fingerprint()
+        pool = load_pool(cache_key[1])
+        if _credential_pool_auth_fingerprint() == fp_before:
+            break
     _CREDENTIAL_POOL_CACHE[cache_key] = (time.time(), pool)
-    _CREDENTIAL_POOL_CACHE_AUTH_FP[cache_key] = _credential_pool_auth_fingerprint()
+    _CREDENTIAL_POOL_CACHE_AUTH_FP[cache_key] = fp_before
     return pool
 
 

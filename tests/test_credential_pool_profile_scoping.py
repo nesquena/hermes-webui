@@ -163,3 +163,79 @@ def test_pool_cache_reloads_after_auth_store_rotation(monkeypatch, tmp_path):
         assert len(loads) == 3
     finally:
         config._CREDENTIAL_POOL_CACHE.clear()
+
+
+def test_pool_cache_reloads_after_rotation_during_load(monkeypatch, tmp_path):
+    """A rotation that lands while load_pool() runs must not be cached as current.
+
+    load_pool() reads the old token, then the agent rewrites auth.json before
+    the load returns. The cache must not pair the old pool with the new file
+    fingerprint; the next lookup has to return the rotated token.
+    """
+    import json
+    import os
+
+    config._CREDENTIAL_POOL_CACHE.clear()
+    auth = tmp_path / "auth.json"
+
+    def write_token(token, mtime_ns):
+        auth.write_text(json.dumps({"credential_pool": {"anthropic": [{"access_token": token}]}}))
+        os.utime(auth, ns=(mtime_ns, mtime_ns))
+
+    write_token("FAKE-TOKEN-OLD", 1_000_000_000)
+    monkeypatch.setattr(config, "_get_auth_store_path", lambda: auth)
+    monkeypatch.setattr(config, "_resolve_provider_alias", lambda p: p)
+
+    class _TokenEntry:
+        source = "claude_code"
+        label = "oauth"
+        key_source = "auth.json"
+
+        def __init__(self, token):
+            self.access_token = token
+
+        def to_dict(self):
+            return {"access_token": self.access_token}
+
+    rotations = iter([("FAKE-TOKEN-NEW", 2_000_000_000), ("FAKE-TOKEN-NEWER", 3_000_000_000)])
+    loads = []
+
+    def _fake_load_pool(provider):
+        data = json.loads(auth.read_text())
+        loads.append(provider)
+        # The agent rotates the token after this load has read the old one.
+        rotation = next(rotations, None)
+        if rotation is not None:
+            write_token(*rotation)
+        return _FakePool([_TokenEntry(e["access_token"]) for e in data["credential_pool"][provider]])
+
+    fake_cp = types.ModuleType("agent.credential_pool")
+    fake_cp.load_pool = _fake_load_pool
+    fake_agent = sys.modules.get("agent")
+    if fake_agent is None:
+        fake_agent = types.ModuleType("agent")
+        fake_agent.__path__ = []
+        monkeypatch.setitem(sys.modules, "agent", fake_agent)
+    else:
+        monkeypatch.setattr(fake_agent, "credential_pool", fake_cp, raising=False)
+    monkeypatch.setitem(sys.modules, "agent.credential_pool", fake_cp)
+
+    def tokens():
+        return [p["access_token"] for p in config._pool_entry_payloads("anthropic")]
+
+    try:
+        # Both bounded load attempts saw a rotation mid-load; the last one
+        # read FAKE-TOKEN-NEW while FAKE-TOKEN-NEWER was being written.
+        assert tokens() == ["FAKE-TOKEN-NEW"]
+        assert len(loads) == 2
+
+        # The next lookup must reload and see the rotated token, not reuse
+        # the pool that was read before the final write.
+        assert tokens() == ["FAKE-TOKEN-NEWER"]
+        assert len(loads) == 3
+
+        # Now the file is stable, so the cache is reused.
+        assert tokens() == ["FAKE-TOKEN-NEWER"]
+        assert len(loads) == 3
+    finally:
+        config._CREDENTIAL_POOL_CACHE.clear()
