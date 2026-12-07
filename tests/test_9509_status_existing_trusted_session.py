@@ -342,6 +342,8 @@ def _marker_and_session(cookie):
     ("label", "headers", "client_address"),
     [
         ("different-user", {"Remote-User": "bob"}, ("127.0.0.1", 1)),
+        # The user comparison is exact, as before #9509: a different letter case is a different identity.
+        ("different-case-user", {"Remote-User": "Alice"}, ("127.0.0.1", 1)),
         ("header-absent", {}, ("127.0.0.1", 1)),
         ("header-blank", {"Remote-User": "   "}, ("127.0.0.1", 1)),
         ("untrusted-peer", {"Remote-User": "alice"}, ("10.0.0.5", 1)),
@@ -371,6 +373,26 @@ def test_group_profile_mismatch_reports_signed_out(monkeypatch, no_minting):
     )
     _assert_signed_out(payload)
     assert _set_cookies(status) == []
+
+
+def test_unbound_session_does_not_match_the_default_profile(monkeypatch, no_minting):
+    """With a group map set, a header with no mapped group resolves to the 'default' profile.
+
+    A trusted session created without a bound profile is a different identity from that: the
+    comparison must not treat a missing bound profile as 'default'.
+    """
+    _trusted(monkeypatch)
+    monkeypatch.setenv("HERMES_WEBUI_TRUSTED_GROUPS_HEADER", "Remote-Groups")
+    monkeypatch.setenv("HERMES_WEBUI_GROUP_PROFILE_MAP", json.dumps({"team-a": "alpha"}))
+    cookie = auth.create_session(auth_type="trusted", username="alice", bound_profile=None)
+    sessions_before = json.dumps(auth._sessions, sort_keys=True)
+    no_minting()
+    status, payload = _status(
+        headers={"Cookie": _marker_and_session(cookie), "Remote-User": "alice", "Remote-Groups": "team-z"}
+    )
+    _assert_signed_out(payload)
+    assert _set_cookies(status) == []
+    assert json.dumps(auth._sessions, sort_keys=True) == sessions_before
 
 
 def test_trusted_session_after_trusted_auth_is_turned_off_reports_signed_out(monkeypatch, no_minting):
