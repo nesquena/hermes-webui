@@ -216,7 +216,7 @@ def _group_for(payload: dict, provider_id: str) -> dict:
     )
 
 
-def _drive_real_builder(monkeypatch, tmp_path):
+def _drive_real_builder(monkeypatch, tmp_path, *, budget=0.0):
     """Drive the REAL catalog builder with one custom provider and two ids.
 
     Mirrors the established pattern in test_issue7404_models_discovered_not_allowlist:
@@ -224,6 +224,10 @@ def _drive_real_builder(monkeypatch, tmp_path):
     ``get_available_models(force_refresh=True)`` — so the published
     ``_available_models_cache`` (and its provenance snapshot) is produced by
     production code, not by a fixture.
+
+    ``budget=0.0`` takes the legacy synchronous rebuild; a positive budget
+    takes the bounded worker path, whose publication goes through
+    ``_publish_models_result`` (memory) and the deferred durable commit.
     """
     cfg = {
         "model": {"default": "openai/gpt-4.1", "provider": "custom-llm"},
@@ -247,7 +251,7 @@ def _drive_real_builder(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "reload_config_if_stale", lambda: None)
     monkeypatch.setattr(config, "reload_config", lambda: None)
     monkeypatch.setattr(config, "_cfg_mtime", 0.0, raising=False)
-    monkeypatch.setattr(config, "_LIVE_REBUILD_BUDGET_SECONDS", 0.0, raising=False)
+    monkeypatch.setattr(config, "_LIVE_REBUILD_BUDGET_SECONDS", budget, raising=False)
     monkeypatch.setattr(
         config,
         "_read_live_provider_model_ids",
@@ -318,6 +322,67 @@ def test_the_published_catalog_keeps_unfiltered_provider_provenance(
     assert "openai/gpt-4.1" in published_ids, (
         "the published catalog itself is filtered — the picker policy leaked "
         "into the routing-authoritative snapshot (#7777 re-gate finding 3)"
+    )
+
+
+def test_the_bounded_builder_keeps_unfiltered_groups_in_memory_and_on_disk(
+    _settings_store, monkeypatch, tmp_path
+):
+    """The bounded builder's publication path must publish the UNFILTERED
+    groups to both the memory cache and the deferred durable commit.
+
+    ``_publish_models_result`` is the only publication path the bounded
+    builder uses; it used to assign the filtered ``result`` (and queue that
+    same value for the disk commit) directly, so the exclusion leaked into
+    the routing-authoritative snapshot even though the synchronous builder
+    was already correct.
+    """
+    _settings_store({"picker_excludes": {"custom-llm": ["openai/gpt-4.1"]}})
+    payload = _drive_real_builder(monkeypatch, tmp_path, budget=2.0)
+
+    # The caller still receives the filtered picker projection.
+    group = _group_for(payload, "custom-llm")
+    visible = [str(m.get("id")) for m in group.get("models", [])]
+    assert "openai/gpt-4.1" not in visible, (
+        "the bounded builder's picker response no longer honours the exclusion"
+    )
+
+    # The memory cache is the routing-authoritative universe.
+    assert config._available_models_cache is not None
+    published_ids = {
+        str(m.get("id"))
+        for group in config._available_models_cache.get("groups", [])
+        for m in group.get("models", [])
+    }
+    assert "openai/gpt-4.1" in published_ids, (
+        "the bounded builder published the FILTERED groups to the memory "
+        "cache — an existing session persisted as 'openai/gpt-4.1' would "
+        "silently re-resolve to the sibling 'gpt-4.1'"
+    )
+    advertised = config._endpoint_advertised_model_ids("custom-llm")
+    assert advertised is not None and "openai/gpt-4.1" in advertised
+
+    # The deferred durable commit wrote the same unfiltered catalog.
+    disk = json.loads((tmp_path / "models_cache.json").read_text(encoding="utf-8"))
+    disk_ids = {
+        str(m.get("id"))
+        for group in disk.get("groups", [])
+        for m in group.get("models", [])
+    }
+    assert "openai/gpt-4.1" in disk_ids, (
+        "the deferred disk commit carried the FILTERED groups"
+    )
+
+    # An actual cached read sees the unfiltered identity.
+    cached = config.get_available_models(prefer_cache=True)
+    cached_ids = {
+        str(m.get("id"))
+        for group in cached.get("groups", [])
+        for m in group.get("models", [])
+    }
+    assert "openai/gpt-4.1" in cached_ids, (
+        "a cached read returned a catalog without the excluded id's real "
+        "identity — routing provenance is still filtered"
     )
 
 

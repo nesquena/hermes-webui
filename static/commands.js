@@ -758,7 +758,7 @@ function _looksLikeVersionedModel(query){
 // straight to _bestModelMatch / _nearestModelSuggestion. Also returns a
 // value->provider_id map so an extras-only winner can be injected with the right
 // provider. (#3368)
-function _buildModelCandidates(sel,groups){
+function _buildModelCandidates(sel,groups,responseUnfilteredGroups){
   const options=[];
   const providerMap={};
   if(Array.isArray(groups)&&groups.length){
@@ -773,12 +773,17 @@ function _buildModelCandidates(sel,groups){
       for(const m of (Array.isArray(g.extra_models)?g.extra_models:[])) push(m);
     }
   }
-  // #7777 re-gate finding 5: fold in the UNFILTERED identities the server
-  // ships alongside the filtered picker groups, so an explicit `/model <name>`
-  // can resolve a model the picker policy hid. Only used for command
-  // resolution — never for rendering, so the picker still honours the policy.
-  const unfiltered=(typeof window!=='undefined'&&window&&Array.isArray(window._unfilteredModelGroups))
+  // #7777 re-gate finding 5: fold in the UNFILTERED identities so an explicit
+  // `/model <name>` can resolve a model the picker policy hid. The response the
+  // command JUST fetched is authoritative — the global below may be empty
+  // (picker never loaded) or stale (a policy change since it was primed), and
+  // resolving against it made the same query succeed or fail depending on
+  // which page had rendered first. The global stays as a fallback for callers
+  // that only have the last-rendered catalog (fetch failed).
+  const responseUnfiltered=Array.isArray(responseUnfilteredGroups)?responseUnfilteredGroups:[];
+  const globalUnfiltered=(typeof window!=='undefined'&&window&&Array.isArray(window._unfilteredModelGroups))
     ?window._unfilteredModelGroups:[];
+  const unfiltered=responseUnfiltered.length?responseUnfiltered:globalUnfiltered;
   for(const g of unfiltered){
     const pid=(g&&g.provider_id)||'';
     const push=m=>{
@@ -911,7 +916,11 @@ async function cmdModel(args){
       }
     }
   } catch(_){/* non-critical, fall through to fuzzy match */}
-  const {options:candidates,providerMap}=_buildModelCandidates(sel,modelsData&&modelsData.groups);
+  const {options:candidates,providerMap}=_buildModelCandidates(
+    sel,
+    modelsData&&modelsData.groups,
+    modelsData&&modelsData._unfiltered_groups
+  );
   const aliasRoute=aliasTarget?_resolveModelAliasTarget(candidates,providerMap,aliasTarget):null;
   // A provider-qualified alias is authoritative. For ordinary text, first try an
   // exact match within the active provider's optgroup, then retain the existing

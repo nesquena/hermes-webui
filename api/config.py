@@ -12798,7 +12798,12 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                         )
                         return False
                     published_at = time.monotonic()
-                    _available_models_cache = result
+                    # #7777: the picker projection filters excluded ids out
+                    # of ``groups``; the cache and the durable commit are the
+                    # routing-authoritative universe and must keep the
+                    # unfiltered groups the builder shipped under the private
+                    # key. The caller still receives the filtered projection.
+                    _available_models_cache = _unfiltered_catalog_for_cache(result)
                     _available_models_cache_ts = published_at
                     _available_models_live_rebuild_ts = published_at
                     _available_models_cache_source_fingerprint = build_fingerprint
@@ -12810,7 +12815,12 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                     # review). The single-flight release rides with the queued
                     # commit, so ownership still spans the durable write.
                     deferred_disk_commits.append(
-                        (result, rebuild_seq, build_fingerprint, build_profile)
+                        (
+                            _unfiltered_catalog_for_cache(result),
+                            rebuild_seq,
+                            build_fingerprint,
+                            build_profile,
+                        )
                     )
                     deferred = True
                     return True
