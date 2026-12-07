@@ -1787,3 +1787,59 @@ def test_readme_documents_subgoal_command():
     assert "/subgoal remove <index>" in readme
     assert "/subgoal clear" in readme
     assert "never start a run" in readme
+
+
+def test_legacy_goal_does_not_finish_against_stale_criteria(monkeypatch, tmp_path):
+    """A 'done' judged before a mid-turn /subgoal add must not close the goal.
+
+    The judge only saw the criteria that existed when it started; reporting done
+    would leave the criterion added during the call permanently unevaluated.
+    """
+    from api import goals as webui_goals
+
+    pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    monkeypatch.setattr(webui_goals, "_native_profile_context_api", lambda _home: None)
+    webui_goals.goal_command_payload("sid-legacy-late", "ship the feature", profile_home=tmp_path)
+    webui_goals.subgoal_command_payload("sid-legacy-late", "first criterion", profile_home=tmp_path)
+
+    def fake_judge(goal, response, **kwargs):
+        # The user adds a criterion while the judge runs, then the judge — which
+        # only saw the first one — answers done.
+        webui_goals.subgoal_command_payload(
+            "sid-legacy-late", "added while judging", profile_home=tmp_path
+        )
+        return "done", "looks complete", False, None, False
+
+    monkeypatch.setattr(webui_goals, "judge_goal", fake_judge)
+    mgr = webui_goals._manager("sid-legacy-late", profile_home=tmp_path)
+    result = mgr.evaluate_after_turn("finished")
+
+    assert result["status"] == "active"
+    assert result["should_continue"] is True
+    assert result["verdict"] == "continue"
+    state = webui_goals._manager("sid-legacy-late", profile_home=tmp_path).state
+    assert state.status == "active"
+    assert state.subgoals == ["first criterion", "added while judging"]
+
+
+def test_legacy_goal_still_finishes_when_criteria_are_unchanged(monkeypatch, tmp_path):
+    """Control: a done verdict with a stable criteria list still closes the goal."""
+    from api import goals as webui_goals
+
+    pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    monkeypatch.setattr(webui_goals, "_native_profile_context_api", lambda _home: None)
+    webui_goals.goal_command_payload("sid-legacy-done", "ship the feature", profile_home=tmp_path)
+    webui_goals.subgoal_command_payload("sid-legacy-done", "only criterion", profile_home=tmp_path)
+
+    def fake_judge(goal, response, **kwargs):
+        return "done", "looks complete", False, None, False
+
+    monkeypatch.setattr(webui_goals, "judge_goal", fake_judge)
+    mgr = webui_goals._manager("sid-legacy-done", profile_home=tmp_path)
+    result = mgr.evaluate_after_turn("finished")
+
+    assert result["status"] == "done"
+    assert result["verdict"] == "done"
+    state = webui_goals._manager("sid-legacy-done", profile_home=tmp_path).state
+    assert state.status == "done"
+    assert state.subgoals == ["only criterion"]

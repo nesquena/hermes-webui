@@ -423,6 +423,10 @@ class _LegacyProfileGoalManager:
         state.turns_used += 1
         state.last_turn_at = time.time()
 
+        # Snapshot exactly what the judge is about to see. A /subgoal edit that
+        # lands while the judge runs is not part of its verdict, so a "done" it
+        # returns must not be trusted against the newer list.
+        judged_subgoals = list(getattr(state, "subgoals", []) or [])
         if judge_goal is None:
             verdict, reason = "continue", "goal judge unavailable"
         else:
@@ -432,15 +436,30 @@ class _LegacyProfileGoalManager:
             judge_kwargs: Dict[str, Any] = (
                 {"contract": state.contract} if _state_has_contract(state) else {}
             )
-            subgoals = list(getattr(state, "subgoals", []) or [])
-            if subgoals:
-                judge_kwargs["subgoals"] = subgoals
+            if judged_subgoals:
+                judge_kwargs["subgoals"] = judged_subgoals
             try:
                 verdict, reason, *_ = judge_goal(state.goal, str(last_response or ""), **judge_kwargs)
             except TypeError:
                 # Pre-/subgoal Agent builds do not accept the keyword.
                 judge_kwargs.pop("subgoals", None)
                 verdict, reason, *_ = judge_goal(state.goal, str(last_response or ""), **judge_kwargs)
+
+        if verdict == "done":
+            # The judge answered against ``judged_subgoals``. If the user added or
+            # removed a criterion while it was running, that answer does not cover
+            # the current list — closing the goal here would leave the new
+            # criterion permanently unevaluated. Re-evaluate on the next turn.
+            fresh = self._load()
+            latest_subgoals = (
+                list(getattr(fresh, "subgoals", []) or [])
+                if fresh is not None
+                else list(getattr(state, "subgoals", []) or [])
+            )
+            if latest_subgoals != judged_subgoals:
+                verdict = "continue"
+                reason = "criteria changed while judging; re-evaluating next turn"
+
         state.last_verdict = verdict
         state.last_reason = reason
 
