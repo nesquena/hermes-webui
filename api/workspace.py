@@ -1056,6 +1056,20 @@ def _profile_state_deny_reason(candidate: Path) -> str | None:
             continue
         if _is_denied_tail(parts[1:]):
             return f"Path is inside a protected Hermes state directory: {candidate}"
+
+    # Mirror api.routes._media_deny_reason: when a state subdir itself is a
+    # symlink/junction pointing outside any Hermes root, the resolved
+    # candidate has no Hermes root above it, so compare against each
+    # resolved protected state directory directly.
+    for _root in hermes_roots:
+        for _parent in (_root, _root / "webui_state", _root / "webui"):
+            for _sub in _PROFILE_STATE_DENY_SUBDIRS:
+                try:
+                    _deny_norm = _norm(_parent / _sub)
+                    if os.path.commonpath([cand_norm, _deny_norm]) == _deny_norm:
+                        return f"Path is inside a protected Hermes state directory: {candidate}"
+                except (OSError, RuntimeError, ValueError):
+                    continue
     return None
 
 
