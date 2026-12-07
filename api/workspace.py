@@ -978,6 +978,35 @@ def _profile_state_deny_reason(candidate: Path) -> str | None:
         if _resolved_root not in hermes_roots:
             hermes_roots.append(_resolved_root)
 
+    profile_containers: list[Path] = []
+    for _root in hermes_roots:
+        try:
+            _resolved_container = (_root / "profiles").resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if _resolved_container not in profile_containers:
+            profile_containers.append(_resolved_container)
+
+    # Widen coverage for profile homes that are themselves symlinks/junctions;
+    # listing errors are swallowed so unlistable containers still fail closed
+    # via hermes_roots and profile_containers above.
+    _profile_roots: list[Path] = []
+    for _root in list(hermes_roots):
+        _profiles_dir = _root / "profiles"
+        try:
+            if _profiles_dir.is_dir():
+                for _pchild in _profiles_dir.iterdir():
+                    try:
+                        if _pchild.is_dir():
+                            _pr = _pchild.resolve()
+                            if _pr not in hermes_roots and _pr not in _profile_roots:
+                                _profile_roots.append(_pr)
+                    except (OSError, RuntimeError, ValueError):
+                        continue
+        except (OSError, RuntimeError, ValueError):
+            pass
+    hermes_roots.extend(_profile_roots)
+
     def _norm(p: Path) -> str:
         return os.path.normcase(str(Path(p).resolve())).casefold()
 
@@ -986,17 +1015,30 @@ def _profile_state_deny_reason(candidate: Path) -> str | None:
     except (OSError, RuntimeError, ValueError):
         return None
 
-    for _root in hermes_roots:
+    def _relative_parts(base: Path) -> tuple[str, ...] | None:
         try:
-            root_norm = _norm(_root)
-            if os.path.commonpath([cand_norm, root_norm]) != root_norm:
-                continue
-            rel = os.path.relpath(cand_norm, root_norm)
+            base_norm = _norm(base)
+            if os.path.commonpath([cand_norm, base_norm]) != base_norm:
+                return None
+            rel = os.path.relpath(cand_norm, base_norm)
         except (OSError, RuntimeError, ValueError):
-            continue
+            return None
         if rel in ("", "."):
-            continue
+            return None
         parts = Path(rel).parts
+        return parts or None
+
+    def _is_denied_tail(tail: tuple[str, ...]) -> bool:
+        if not tail:
+            return False
+        return tail[0] in _PROFILE_STATE_DENY_SUBDIRS or (
+            len(tail) >= 2
+            and tail[0] in ("webui", "webui_state")
+            and tail[1] in _PROFILE_STATE_DENY_SUBDIRS
+        )
+
+    for _root in hermes_roots:
+        parts = _relative_parts(_root)
         if not parts:
             continue
         if parts[0] == "profiles":
@@ -1005,11 +1047,14 @@ def _profile_state_deny_reason(candidate: Path) -> str | None:
             tail = parts[2:]
         else:
             tail = parts
-        if tail[0] in _PROFILE_STATE_DENY_SUBDIRS or (
-            len(tail) >= 2
-            and tail[0] in ("webui", "webui_state")
-            and tail[1] in _PROFILE_STATE_DENY_SUBDIRS
-        ):
+        if _is_denied_tail(tail):
+            return f"Path is inside a protected Hermes state directory: {candidate}"
+
+    for _container in profile_containers:
+        parts = _relative_parts(_container)
+        if not parts or len(parts) < 2 or not parts[0]:
+            continue
+        if _is_denied_tail(parts[1:]):
             return f"Path is inside a protected Hermes state directory: {candidate}"
     return None
 
