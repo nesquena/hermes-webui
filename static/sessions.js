@@ -4323,17 +4323,61 @@ function _currentLoadedRenderableMessageCount(){
   return count;
 }
 
+function _isEmptyPartialActivityMessage(m){
+  if(!m||typeof m!=='object') return false;
+  if(m.role!=='assistant'||!m._partial) return false;
+  const content=m.content==null?'':m.content;
+  if(typeof content==='string') return !content.trim();
+  if(Array.isArray(content)){
+    for(const part of content){
+      if(part&&typeof part==='object'){
+        if(part.type==='text'&&String(part.text||part.content||'').trim()) return false;
+        continue;
+      }
+      if(String(part||'').trim()) return false;
+    }
+    return true;
+  }
+  return !String(content).trim();
+}
+
+function _messageCountsTowardWindowLimit(m){
+  // Mirror api/routes.py:_message_counts_as_renderable_for_window() so
+  // frontend msg_limit widths match the server's window accounting (counting
+  // non-tool rows such as context-compaction summaries, while excluding hidden
+  // tool rows, delegation_wakeup rows, empty partial activity rows, and
+  // display-only client rows).
+  if(!m||typeof m!=='object') return false;
+  if(m._displayOnlyRow) return false;
+  if(m._source==='delegation_wakeup') return false;
+  if(_isEmptyPartialActivityMessage(m)) return false;
+  const role=String(m.role||'').trim().toLowerCase();
+  return !!(role&&role!=='tool');
+}
+
+function _currentLoadedWindowRowCount(){
+  let count=0;
+  for(const m of (S.messages||[])){
+    if(_messageCountsTowardWindowLimit(m)) count++;
+  }
+  return count;
+}
+
 function _captureSameSessionForceReloadHint(sid){
   const loadedRenderableCount=_currentLoadedRenderableMessageCount();
+  const loadedWindowCount=typeof _currentLoadedWindowRowCount==='function'
+    ? _currentLoadedWindowRowCount()
+    : loadedRenderableCount;
   const loadedMessageCount=Array.isArray(S.messages)?S.messages.length:0;
   const knownMessageCount=Number(S.session&&S.session.session_id===sid&&S.session.message_count)||loadedMessageCount;
-  if(!sid || (loadedRenderableCount<=0 && loadedMessageCount<=0)){
+  if(!sid || (loadedRenderableCount<=0 && loadedWindowCount<=0 && loadedMessageCount<=0)){
     _sameSessionForceReloadHint=null;
     return;
   }
   _sameSessionForceReloadHint={
     session_id:sid,
     loaded_renderable_count:loadedRenderableCount,
+    loaded_window_count:loadedWindowCount,
     loaded_message_count:loadedMessageCount,
     message_count:knownMessageCount,
     truncated:!!_messagesTruncated,
@@ -4349,19 +4393,22 @@ function _messageReloadLimitForSession(sid){
   const hint=_sameSessionForceReloadHint;
   if(hint&&hint.session_id===sid){
     const loadedRenderableCount=Math.max(0,Number(hint.loaded_renderable_count)||0);
+    const loadedWindowCount=Math.max(0,Number(hint.loaded_window_count)||0);
     const loadedMessageCount=Math.max(0,Number(hint.loaded_message_count)||0);
-    if(loadedRenderableCount>0 || loadedMessageCount>0){
+    if(loadedRenderableCount>0 || loadedWindowCount>0 || loadedMessageCount>0){
       const previousMessageCount=Math.max(0,Number(hint.message_count)||0);
       if(!hint.truncated && (previousMessageCount<=0 || loadedMessageCount>=previousMessageCount)) return null;
       const currentMessageCount=Math.max(0,Number(S.session&&S.session.session_id===sid&&S.session.message_count)||0);
       const appendedMessageCount=Math.max(0,currentMessageCount-previousMessageCount);
-      // msg_limit counts visible (non-tool) transcript rows on the backend.
-      // Using loadedMessageCount (which includes hidden role="tool" rows) causes
-      // an exponential window growth across refreshes until it exceeds _msgLimitMax
-      // and drops msg_limit entirely (fetching the full session history).
-      const baseVisibleCount=loadedRenderableCount>0 ? loadedRenderableCount : loadedMessageCount;
-      const desiredLimit=Math.max(_INITIAL_MSG_LIMIT,baseVisibleCount+appendedMessageCount);
-      return baseVisibleCount<=_msgLimitMax ? Math.min(desiredLimit,_msgLimitMax) : desiredLimit;
+      // msg_limit counts non-tool window rows on the backend (see
+      // api/routes.py:_message_counts_as_renderable_for_window). Using raw
+      // loadedMessageCount (which includes hidden role="tool" rows) causes
+      // exponential window growth across refreshes until reloadLimit exceeds
+      // _msgLimitMax and drops msg_limit entirely.
+      const baseWindowCount=loadedWindowCount>0
+        ? loadedWindowCount
+        : (loadedRenderableCount>0 ? loadedRenderableCount : loadedMessageCount);
+      return Math.max(_INITIAL_MSG_LIMIT,baseWindowCount+appendedMessageCount);
     }
   }
   return _INITIAL_MSG_LIMIT;
@@ -5392,10 +5439,10 @@ async function _loadOlderMessages() {
     //    bounded and never hits the ceiling, so the head stays reachable for
     //    arbitrarily long transcripts. (This is the same paging request the
     //    race-fallback below uses, proven correct there.)
-    const loadedVisibleCount = typeof _currentLoadedRenderableMessageCount === 'function'
-      ? _currentLoadedRenderableMessageCount()
+    const loadedWindowCount = typeof _currentLoadedWindowRowCount === 'function'
+      ? _currentLoadedWindowRowCount()
       : 0;
-    const currentWindowBase = loadedVisibleCount > 0 ? loadedVisibleCount : (S.messages || []).length;
+    const currentWindowBase = loadedWindowCount > 0 ? loadedWindowCount : (S.messages || []).length;
     const requestedLimit = Math.max(_INITIAL_MSG_LIMIT, currentWindowBase + _INITIAL_MSG_LIMIT);
     const useBeforePaging = requestedLimit >= _msgLimitMax;
     const data = useBeforePaging

@@ -473,9 +473,8 @@ def test_same_session_force_reload_keeps_loaded_transcript_width_hint():
     assert "function _messageReloadLimitForSession(sid)" in SESSIONS_JS
     assert "if(!hint.truncated && (previousMessageCount<=0 || loadedMessageCount>=previousMessageCount)) return null;" in SESSIONS_JS
     assert "const appendedMessageCount=Math.max(0,currentMessageCount-previousMessageCount);" in SESSIONS_JS
-    assert "const baseVisibleCount=loadedRenderableCount>0 ? loadedRenderableCount : loadedMessageCount;" in SESSIONS_JS
-    assert "const desiredLimit=Math.max(_INITIAL_MSG_LIMIT,baseVisibleCount+appendedMessageCount);" in SESSIONS_JS
-    assert "return baseVisibleCount<=_msgLimitMax ? Math.min(desiredLimit,_msgLimitMax) : desiredLimit;" in SESSIONS_JS
+    assert "loaded_window_count:loadedWindowCount" in SESSIONS_JS
+    assert "return Math.max(_INITIAL_MSG_LIMIT,baseWindowCount+appendedMessageCount);" in SESSIONS_JS
     assert "const reloadLimit = _messageReloadLimitForSession(sid);" in SESSIONS_JS
     # The width hint is applied only when it stays within the server msg_limit
     # ceiling; an over-ceiling hint would be clamped by the backend and could
@@ -618,12 +617,14 @@ def test_a_backward_wall_clock_step_never_freezes_event_refreshes():
 
 
 def test_same_session_reload_uses_visible_row_count_not_tool_inflated_length():
-    """Tool-heavy sessions must not exponentially inflate msg_limit across refreshes
-    or fall back to an unbounded full-history reload when only a small visible tail
-    was loaded."""
+    """Tool-heavy sessions must count window rows using the server's non-tool rules
+    without inflating msg_limit with hidden tool rows or displacing loaded history."""
     functions = "\n\n".join(
         [
             _function_body(SESSIONS_JS, "_currentLoadedRenderableMessageCount"),
+            _function_body(SESSIONS_JS, "_isEmptyPartialActivityMessage"),
+            _function_body(SESSIONS_JS, "_messageCountsTowardWindowLimit"),
+            _function_body(SESSIONS_JS, "_currentLoadedWindowRowCount"),
             _function_body(SESSIONS_JS, "_captureSameSessionForceReloadHint"),
             _function_body(SESSIONS_JS, "_clearSameSessionForceReloadHint"),
             _function_body(SESSIONS_JS, "_messageReloadLimitForSession"),
@@ -647,25 +648,39 @@ def test_same_session_reload_uses_visible_row_count_not_tool_inflated_length():
         }}
 
         // Case 1: 30 visible rows + 480 hidden tool rows (510 raw > _msgLimitMax 500).
-        // Reload width must stay at 30 visible rows instead of exceeding 500 and dropping msg_limit.
+        // Reload width must stay at 30 instead of exceeding 500 and dropping msg_limit.
         S.session = {{ session_id: 's1', message_count: 1750 }};
         S.messages = makeMessages(30, 480);
         _messagesTruncated = true;
         _captureSameSessionForceReloadHint('s1');
         const toolHeavyLimit = _messageReloadLimitForSession('s1');
 
-        // Case 2: Large tool-call burst appended in a single turn while only 30 visible rows
-        // were loaded: clamped to _msgLimitMax (500) rather than falling back to full history.
-        S.session = {{ session_id: 's1', message_count: 2300 }};
-        const burstLimit = _messageReloadLimitForSession('s1');
+        // Case 2: Server-aligned window accounting — compaction/system rows count toward
+        // msg_limit while tool, delegation_wakeup, empty partial activity, and displayOnly
+        // rows do not (matching api/routes.py:_message_counts_as_renderable_for_window).
+        S.session = {{ session_id: 's_align', message_count: 200 }};
+        S.messages = [
+          ...makeMessages(30, 50),
+          {{ role: 'system', content: 'compaction summary' }},
+          {{ role: 'user', content: 'wakeup', _source: 'delegation_wakeup' }},
+          {{ role: 'assistant', content: '', _partial: true }},
+          {{ role: 'user', content: 'client-only', _displayOnlyRow: true }},
+        ];
+        _messagesTruncated = true;
+        // Simulate a UI renderable counter that omits system/compaction rows
+        global._messageRenderableMessageCount = () => 30;
+        _captureSameSessionForceReloadHint('s_align');
+        const serverAlignedLimit = _messageReloadLimitForSession('s_align');
+        delete global._messageRenderableMessageCount;
 
-        // Case 3: User explicitly loaded > _msgLimitMax visible rows (600): preserve #6154
-        // so the over-ceiling reload does not silently shrink the already-loaded visible transcript.
+        // Case 3: 480 loaded visible rows + 30 newly appended rows = 510 > _msgLimitMax (500):
+        // must NOT clamp down to 500 and displace the oldest 10 loaded rows (#6154).
         S.session = {{ session_id: 's2', message_count: 1750 }};
-        S.messages = makeMessages(600, 100);
+        S.messages = makeMessages(480, 100);
         _messagesTruncated = true;
         _captureSameSessionForceReloadHint('s2');
-        const explicitLargeLimit = _messageReloadLimitForSession('s2');
+        S.session = {{ session_id: 's2', message_count: 1780 }};
+        const overCeilingAppendLimit = _messageReloadLimitForSession('s2');
 
         // Case 4: Stale _messagesTruncated=false on a partial tail (10 < 1750) must NOT drop msg_limit.
         S.session = {{ session_id: 's3', message_count: 1750 }};
@@ -683,8 +698,8 @@ def test_same_session_reload_uses_visible_row_count_not_tool_inflated_length():
 
         console.log(JSON.stringify({{
           toolHeavyLimit,
-          burstLimit,
-          explicitLargeLimit,
+          serverAlignedLimit,
+          overCeilingAppendLimit,
           staleUntruncatedLimit,
           genuineFullLimit,
         }}));
@@ -698,8 +713,8 @@ def test_same_session_reload_uses_visible_row_count_not_tool_inflated_length():
     )
     result = json.loads(proc.stdout.strip())
     assert result["toolHeavyLimit"] == 30
-    assert result["burstLimit"] == 500
-    assert result["explicitLargeLimit"] == 600
+    assert result["serverAlignedLimit"] == 31
+    assert result["overCeilingAppendLimit"] == 510
     assert result["staleUntruncatedLimit"] == 30
     assert result["genuineFullLimit"] is None
 
