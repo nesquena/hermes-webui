@@ -551,6 +551,236 @@ def test_gateway_canonical_rows_fail_closed_without_an_admission_identity() -> N
     assert _gateway_done_anchor_target({"messages": later_rows}, identity, "stream-c") is None
 
 
+def test_gateway_canonical_persisted_turn_resolves_despite_mismatched_timestamps() -> None:
+    """Gateway row_ids prove the owner even when WebUI and Gateway clocks differ."""
+    pytest.importorskip("api.gateway_chat")
+    from api.gateway_chat import _gateway_done_anchor_target
+
+    # WebUI local pending_started_at (1000.1) never reaches prompt.submit;
+    # Gateway records its own timestamps (2000.5 / 2003.2) and durable row_ids.
+    identity = {"token": "stream-c:1000.1", "timestamp": 1000.1}
+    canonical_rows = [
+        {"role": "user", "content": "continue", "row_id": 10, "timestamp": 2000.5},
+        {"role": "assistant", "content": "first answer", "row_id": 11, "timestamp": 2003.2},
+    ]
+    persisted_turn = {
+        "row_ids": [10, 11],
+        "complete": True,
+        "user_row_id": 10,
+        "final_assistant_row_id": 11,
+        "user_row_ids": [10],
+    }
+    target = _gateway_done_anchor_target(
+        {"messages": canonical_rows},
+        identity,
+        "stream-c",
+        persisted_turn=persisted_turn,
+    )
+    assert target == {
+        "stream_id": "stream-c",
+        "user_message_index": 0,
+        "assistant_message_index": 1,
+        "assistant_timestamp": 2003.2,
+        "message_count": 2,
+    }
+
+
+def test_gateway_canonical_persisted_turn_ignores_later_identical_prompt_turn() -> None:
+    """A later identical turn committed before session.resume cannot steal this scene."""
+    pytest.importorskip("api.gateway_chat")
+    from api.gateway_chat import _gateway_done_anchor_target
+
+    identity = {"token": "stream-c:1000.1", "timestamp": 1000.1}
+    rows = [
+        {"role": "user", "content": "continue", "row_id": 10, "timestamp": 2000.5},
+        {"role": "assistant", "content": "first answer", "row_id": 11, "timestamp": 2003.2},
+        {"role": "user", "content": "continue", "row_id": 12, "timestamp": 2010.0},
+        {"role": "assistant", "content": "second answer", "row_id": 13, "timestamp": 2012.0},
+    ]
+    persisted_turn = {
+        "row_ids": [10, 11],
+        "complete": True,
+        "user_row_id": 10,
+        "final_assistant_row_id": 11,
+    }
+    target = _gateway_done_anchor_target(
+        {"messages": rows},
+        identity,
+        "stream-c",
+        persisted_turn=persisted_turn,
+    )
+    assert target is not None
+    assert target["user_message_index"] == 0
+    assert target["assistant_message_index"] == 1
+    assert target["assistant_timestamp"] == 2003.2
+    assert target["message_count"] == 4
+
+
+def test_gateway_canonical_persisted_turn_uses_row_ids_when_final_id_absent() -> None:
+    """When final_assistant_row_id is absent, only rows in persisted_turn.row_ids qualify."""
+    pytest.importorskip("api.gateway_chat")
+    from api.gateway_chat import _gateway_done_anchor_target
+
+    rows = [
+        {"role": "user", "content": "go", "row_id": 10, "timestamp": 2000.0},
+        {"role": "assistant", "content": "interim", "row_id": 11, "timestamp": 2001.0},
+        {"role": "user", "content": "steer", "row_id": 12, "display_kind": "steer", "timestamp": 2002.0},
+        {"role": "assistant", "content": "steered answer", "row_id": 13, "timestamp": 2003.0},
+        {"role": "user", "content": "go", "row_id": 14, "timestamp": 2010.0},
+        {"role": "assistant", "content": "foreign answer", "row_id": 15, "timestamp": 2011.0},
+    ]
+    persisted_turn = {
+        "row_ids": [10, 11, 12, 13],
+        "complete": False,
+        "user_row_id": 10,
+    }
+    target = _gateway_done_anchor_target(
+        {"messages": rows},
+        {"token": "stream-s:1000.0"},
+        "stream-s",
+        persisted_turn=persisted_turn,
+    )
+    assert target is not None
+    assert target["user_message_index"] == 0
+    assert target["assistant_message_index"] == 3
+    assert target["assistant_timestamp"] == 2003.0
+
+
+def test_gateway_canonical_persisted_turn_fails_closed_on_unprovable_row_ids() -> None:
+    """Missing, duplicated, non-int, wrong-role, or inverted row_ids must fail closed."""
+    pytest.importorskip("api.gateway_chat")
+    from api.gateway_chat import _gateway_done_anchor_target
+
+    identity = {"token": "stream-bad:1000.0"}
+    valid_rows = [
+        {"role": "user", "content": "q", "row_id": 10, "timestamp": 2000.0},
+        {"role": "assistant", "content": "a", "row_id": 11, "timestamp": 2001.0},
+    ]
+    # Rows without row_id
+    no_id_rows = [
+        {"role": "user", "content": "q", "timestamp": 2000.0},
+        {"role": "assistant", "content": "a", "timestamp": 2001.0},
+    ]
+    assert _gateway_done_anchor_target(
+        {"messages": no_id_rows}, identity, "stream-bad",
+        persisted_turn={"user_row_id": 10, "final_assistant_row_id": 11, "row_ids": [10, 11]},
+    ) is None
+    # Duplicate assistant row_id
+    dup_rows = valid_rows + [{"role": "assistant", "content": "dup", "row_id": 11, "timestamp": 2002.0}]
+    assert _gateway_done_anchor_target(
+        {"messages": dup_rows}, identity, "stream-bad",
+        persisted_turn={"user_row_id": 10, "final_assistant_row_id": 11, "row_ids": [10, 11]},
+    ) is None
+    # final_assistant_row_id pointing at a user row
+    assert _gateway_done_anchor_target(
+        {"messages": valid_rows}, identity, "stream-bad",
+        persisted_turn={"user_row_id": 10, "final_assistant_row_id": 10, "row_ids": [10, 11]},
+    ) is None
+    # bool is not a valid row_id
+    assert _gateway_done_anchor_target(
+        {"messages": [{"role": "user", "content": "q", "row_id": 1}, {"role": "assistant", "content": "a", "row_id": 1}]},
+        identity, "stream-bad",
+        persisted_turn={"user_row_id": True, "final_assistant_row_id": True, "row_ids": [True]},
+    ) is None
+    # Inverted ordering (user_row_id after final_assistant_row_id)
+    inverted_rows = [
+        {"role": "assistant", "content": "a", "row_id": 11, "timestamp": 2001.0},
+        {"role": "user", "content": "q", "row_id": 10, "timestamp": 2000.0},
+    ]
+    assert _gateway_done_anchor_target(
+        {"messages": inverted_rows}, identity, "stream-bad",
+        persisted_turn={"user_row_id": 10, "final_assistant_row_id": 11, "row_ids": [10, 11]},
+    ) is None
+
+
+@pytest.mark.parametrize("with_receipt", [True, False])
+def test_gateway_canonical_stream_done_event_wires_persisted_turn_anchor_target(
+    tmp_path, monkeypatch, with_receipt: bool
+) -> None:
+    """End-to-end wiring from run_session() canonical_snapshot to done.anchor_target."""
+    from collections import OrderedDict
+    from types import SimpleNamespace
+
+    pytest.importorskip("api.gateway_chat")
+    import api.gateway_chat as gateway_chat
+    import api.gateway_sessions as gateway_sessions
+    import api.models as models
+    import api.streaming as streaming
+    from api.config import STREAMS
+
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    monkeypatch.setattr(models, "SESSION_DIR", session_dir)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", session_dir / "_index.json")
+    monkeypatch.setattr(models, "SESSIONS", OrderedDict())
+    monkeypatch.setattr(gateway_chat, "gateway_supports_approval", lambda *a, **k: True)
+    monkeypatch.setattr(streaming, "_load_webui_prefill_context", lambda cfg: {"status": "not_configured", "messages": []})
+    monkeypatch.setattr(streaming, "_prefill_messages_with_webui_context", lambda *a, **k: [])
+    monkeypatch.setattr(gateway_sessions, "configured", lambda *_a, **_k: True)
+
+    canonical_snapshot = {
+        "session_id": "gw-canonical-e2e",
+        "messages": [
+            {"role": "user", "content": "continue", "row_id": 20, "timestamp": 5000.5},
+            {"role": "assistant", "content": "turn 1 answer", "row_id": 21, "timestamp": 5002.5},
+            {"role": "user", "content": "continue", "row_id": 22, "timestamp": 5010.0},
+            {"role": "assistant", "content": "turn 2 answer", "row_id": 23, "timestamp": 5012.0},
+        ],
+        "display_messages": [
+            {"role": "user", "text": "continue", "row_id": 20, "timestamp": 5000.5},
+            {"role": "assistant", "text": "turn 1 answer", "row_id": 21, "timestamp": 5002.5},
+            {"role": "user", "text": "continue", "row_id": 22, "timestamp": 5010.0},
+            {"role": "assistant", "text": "turn 2 answer", "row_id": 23, "timestamp": 5012.0},
+        ],
+        "info": {"model": "gw-model", "provider": "gw-provider"},
+    }
+    if with_receipt:
+        canonical_snapshot["persisted_turn"] = {
+            "row_ids": [20, 21],
+            "complete": True,
+            "user_row_id": 20,
+            "final_assistant_row_id": 21,
+        }
+
+    monkeypatch.setattr(
+        gateway_sessions,
+        "run_session",
+        lambda *_a, **_k: ("turn 1 answer", {"input_tokens": 1, "output_tokens": 2}, canonical_snapshot),
+    )
+    monkeypatch.setenv("HERMES_WEBUI_GATEWAY_BASE_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("HERMES_WEBUI_GATEWAY_API_KEY", "fixture-key")
+
+    session = models.new_session()
+    stream_id = f"gw-e2e-{with_receipt}"
+    session.active_stream_id = stream_id
+    session.pending_user_message = "continue"
+    # Intentionally distinct from Gateway's 5000.5 row timestamp
+    session.pending_started_at = 1000.1
+    session.save()
+    events = []
+    STREAMS[stream_id] = SimpleNamespace(put_nowait=events.append)
+    try:
+        gateway_chat._run_gateway_chat_streaming(
+            session.session_id, "continue", "gw-model", str(tmp_path), stream_id, []
+        )
+    finally:
+        STREAMS.pop(stream_id, None)
+
+    done_events = [payload for kind, payload in events if kind == "done"]
+    assert len(done_events) == 1
+    target = done_events[0].get("anchor_target")
+    if with_receipt:
+        assert target == {
+            "stream_id": stream_id,
+            "user_message_index": 0,
+            "assistant_message_index": 1,
+            "assistant_timestamp": 5002.5,
+            "message_count": 4,
+        }
+    else:
+        assert target is None
+
+
 def test_gateway_target_survives_public_projection_stripping_the_token() -> None:
     """The gateway emits a real target only when it resolves before projecting."""
     pytest.importorskip("api.gateway_chat")

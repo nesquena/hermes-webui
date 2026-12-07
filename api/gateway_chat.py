@@ -3145,19 +3145,163 @@ def _submit_stream_approval_mirror(session_id: str, approval_data: dict, cancel_
     return head, total
 
 
-def _gateway_done_anchor_target(session_payload, active_turn_identity, stream_id, *, session_id=None):
+def _positive_gateway_row_id(value) -> int | None:
+    return value if type(value) is int and value > 0 else None
+
+
+def _gateway_message_row_id(message) -> int | None:
+    if not isinstance(message, dict):
+        return None
+    raw = message.get('row_id')
+    if raw is None:
+        raw = message.get('_row_id')
+    return _positive_gateway_row_id(raw)
+
+
+def _gateway_canonical_anchor_target(messages, persisted_turn, stream_id) -> dict | None:
+    """Resolve the Worklog owner from a Gateway ``persisted_turn`` receipt.
+
+    Canonical ``display_history()`` rows drop WebUI's ``_active_turn_token``
+    and carry Gateway-selected timestamps, so neither prompt text nor WebUI's
+    local ``pending_started_at`` can prove ownership. The Gateway's terminal
+    ``prompt.receipt`` carries ``persisted_turn`` (SQLite ``row_id``s committed
+    for this admission), and ``display_history()`` retains ``row_id`` on each
+    projected row. Require unique, role/order-consistent row_id matches; any
+    missing, duplicated, or inconsistent identity fails closed (``None``).
+    """
+    from api.streaming import (
+        _is_context_compression_marker,
+        _is_synthetic_control_message,
+    )
+
+    if not isinstance(messages, list) or not isinstance(persisted_turn, dict):
+        return None
+
+    def _unique_row_index(wanted_id: int) -> int | None:
+        matches = [
+            idx
+            for idx, row in enumerate(messages)
+            if _gateway_message_row_id(row) == wanted_id
+        ]
+        return matches[0] if len(matches) == 1 else None
+
+    raw_user_id = persisted_turn.get('user_row_id')
+    user_row_id = None
+    if raw_user_id is not None:
+        user_row_id = _positive_gateway_row_id(raw_user_id)
+        if user_row_id is None:
+            return None
+
+    user_idx = None
+    if user_row_id is not None:
+        user_matches = [
+            idx
+            for idx, row in enumerate(messages)
+            if _gateway_message_row_id(row) == user_row_id
+        ]
+        if len(user_matches) > 1:
+            return None
+        if len(user_matches) == 1:
+            candidate_user = messages[user_matches[0]]
+            if not isinstance(candidate_user, dict) or candidate_user.get('role') != 'user':
+                return None
+            user_idx = user_matches[0]
+
+    raw_final_id = persisted_turn.get('final_assistant_row_id')
+    target_index = None
+    if raw_final_id is not None:
+        final_asst_id = _positive_gateway_row_id(raw_final_id)
+        if final_asst_id is None:
+            return None
+        idx = _unique_row_index(final_asst_id)
+        if idx is None:
+            return None
+        candidate = messages[idx]
+        if (
+            not isinstance(candidate, dict)
+            or candidate.get('role') != 'assistant'
+            or _is_synthetic_control_message(candidate)
+            or _is_context_compression_marker(candidate)
+        ):
+            return None
+        if user_idx is not None and user_idx >= idx:
+            return None
+        target_index = idx
+    else:
+        raw_row_ids = persisted_turn.get('row_ids')
+        if not isinstance(raw_row_ids, list) or not raw_row_ids:
+            return None
+        turn_row_ids = set()
+        for entry in raw_row_ids:
+            rid = _positive_gateway_row_id(entry)
+            if rid is None:
+                return None
+            turn_row_ids.add(rid)
+        if user_row_id is not None and user_idx is None:
+            return None
+        start_at = (user_idx + 1) if user_idx is not None else 0
+        for idx in range(start_at, len(messages)):
+            candidate = messages[idx]
+            if (
+                not isinstance(candidate, dict)
+                or candidate.get('role') != 'assistant'
+                or _is_synthetic_control_message(candidate)
+                or _is_context_compression_marker(candidate)
+            ):
+                continue
+            rid = _gateway_message_row_id(candidate)
+            if rid is None or rid not in turn_row_ids:
+                continue
+            if _unique_row_index(rid) != idx:
+                return None
+            target_index = idx
+
+    if target_index is None:
+        return None
+    target = messages[target_index]
+    target_timestamp = target.get('_ts')
+    if target_timestamp is None or target_timestamp == '':
+        target_timestamp = target.get('timestamp')
+    return {
+        'stream_id': str(stream_id or ''),
+        'user_message_index': user_idx,
+        'assistant_message_index': target_index,
+        'assistant_timestamp': target_timestamp,
+        'message_count': len(messages),
+    }
+
+
+def _gateway_done_anchor_target(
+    session_payload,
+    active_turn_identity,
+    stream_id,
+    *,
+    session_id=None,
+    persisted_turn=None,
+):
     """Worklog owner for this gateway turn, resolved from the RAW payload.
 
     ``public_session_projection`` redacts ``_active_turn_token`` from every
     message row, and that token is the only proof of which user row opened this
-    turn. Resolving after projection therefore always yields ``None`` and the
-    browser skips saving the streamed Worklog, so the resolve must happen on the
-    payload as built. Row order and count survive projection, so the index stays
-    addressable for the client.
+    turn on non-canonical Gateway paths. Resolving after projection therefore
+    always yields ``None`` and the browser skips saving the streamed Worklog, so
+    the resolve must happen on the payload as built. Canonical Gateway turns
+    replace ``s.messages`` with ``display_history()`` and prove ownership via
+    the Gateway's ``persisted_turn`` SQLite ``row_id`` receipt instead.
     """
     from api.streaming import _settled_anchor_scene_target_or_none
 
     messages = session_payload.get('messages') if isinstance(session_payload, dict) else None
+    if persisted_turn is not None:
+        try:
+            return _gateway_canonical_anchor_target(messages or [], persisted_turn, stream_id)
+        except Exception:
+            logger.warning(
+                'canonical gateway anchor target resolve failed for %s',
+                session_id,
+                exc_info=True,
+            )
+            return None
     return _settled_anchor_scene_target_or_none(
         messages or [], active_turn_identity, stream_id, session_id=session_id
     )
@@ -3778,11 +3922,10 @@ def _run_gateway_chat_streaming(
                 persisted_model = info.get("model") or s.model
                 persisted_model_provider = info.get("provider") or s.model_provider
             # No restamp here: the canonical display projection drops the turn
-            # token and its transcript rows carry no admission identity (no
-            # `input_id`; the Gateway selects its own timestamps), so the owner
-            # cannot be proved. Resolving then yields None and the browser skips
-            # the attach — a guessed row would save this turn's Worklog under
-            # another turn's answer.
+            # token and uses Gateway-selected timestamps. Ownership is proved
+            # below from ``canonical_snapshot['persisted_turn']`` (the Gateway's
+            # durable SQLite ``row_id`` receipt); if absent or unprovable,
+            # resolving returns None and the browser skips the attach.
             s.active_stream_id = None
             s.gateway_run = None
             s.pending_user_message = None
@@ -3907,8 +4050,17 @@ def _run_gateway_chat_streaming(
         # Resolve the Worklog owner BEFORE projecting: the public projection
         # strips `_active_turn_token` from every row, so a later resolve always
         # returns None and the browser would skip saving the streamed Worklog.
+        canonical_persisted_turn = (
+            canonical_snapshot.get("persisted_turn")
+            if isinstance(canonical_snapshot, dict)
+            else None
+        )
         gateway_anchor_target = _gateway_done_anchor_target(
-            gateway_session_payload, active_turn_identity, stream_id, session_id=session_id
+            gateway_session_payload,
+            active_turn_identity,
+            stream_id,
+            session_id=session_id,
+            persisted_turn=canonical_persisted_turn,
         )
         from api.helpers import public_session_projection
         gateway_public_session = public_session_projection(gateway_session_payload)
