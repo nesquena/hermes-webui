@@ -163,6 +163,17 @@ def _saved(provider, base_url=OLLAMA_URL, default="llama3.1:8b", **extra):
 # ── the saved alias spelling, picked from its own group ─────────────────────
 
 
+@pytest.mark.parametrize("saved, posted", [("Ollama", "custom"), ("vllm", " Custom ")])
+def test_spelling_case_and_padding_do_not_change_the_keep(config_file, agent_aliases, saved, posted):
+    """The pair check is case-insensitive and ignores padding on both sides;
+    the stored spelling is kept exactly as written."""
+    _write(config_file, _saved(saved))
+    post_default_model("qwen2.5:7b", posted, dict(PAGE_ADVANCED))
+    assert _block(config_file) == {
+        "provider": saved, "default": "qwen2.5:7b", "base_url": OLLAMA_URL, "api_key": SAVED_KEY,
+    }
+
+
 @pytest.mark.parametrize("saved", ["ollama", "vllm"])
 def test_local_server_pick_from_custom_group_keeps_spelling_and_base_url(config_file, agent_aliases, saved):
     _write(config_file, _saved(saved))
