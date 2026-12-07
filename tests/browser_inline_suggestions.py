@@ -911,6 +911,26 @@ def _review_checks(page, check):
           f"check24: the next composed payload keeps the original name and block (got {removed24b!r})")
     page.evaluate("() => { if (typeof window._clearPendingSelections === 'function') window._clearPendingSelections(); }")
 
+    # ── Check 25: a label starting with "/" is sent as text, never as a command ──
+    page.evaluate(INJECT_ROW_JS, ["row25", _json(["/help"]), True])
+    _wait(page, "(rowId) => { const r = document.querySelector('[data-test-row=\\\"' + rowId + '\\\"]'); "
+                "return r && r.querySelectorAll('.inline-suggestion-btn').length === 1; }", arg="row25")
+    page.evaluate("""() => {
+      window.__sends25 = [];
+      S.session = { session_id: 'sid-L' };
+      window.send = function(opts){
+        window.__sends25.push({text: document.getElementById('msg').value,
+                               literalSlash: !!(opts && opts.literalSlash)});
+        document.getElementById('msg').value = '';
+        return Promise.resolve();
+      };
+    }""")
+    page.evaluate(CLICK_BUTTON_JS, ["row25", 0])
+    page.wait_for_timeout(300)
+    sends25 = page.evaluate("() => window.__sends25.slice()")
+    check(sends25 == [{"text": "/help", "literalSlash": True}],
+          f"check25: a slash-leading label goes out as literal text (got {sends25!r})")
+
 
 def _narrow_checks(browser, base, check):
     """Narrow-viewport gate: AGENTS.md asks for desktop *and* narrow evidence and
