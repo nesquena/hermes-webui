@@ -11649,6 +11649,21 @@ def _state_db_supports_project_ids(db_path: Path) -> bool:
     return any(str(row[1]) == "project_id" for row in rows)
 
 
+def _project_archive_provenance(row: dict, sidecar_meta: dict) -> tuple[bool, bool]:
+    """Resolve ``(archived, auto_archived)`` for one sidebar row (#9366).
+
+    The sidecar is UI-owned. When it records an archive decision — a deliberate
+    archive or an explicit unarchive — that decision supersedes the state.db
+    row, and the sweep provenance is dropped: a user's own action must never
+    render as an idle-sweep archive. Without a sidecar decision the projection's
+    ``archived`` and ``auto_archived`` columns pass through, so the sidebar can
+    tell a sweep hide apart from a deliberate archive.
+    """
+    if sidecar_meta.get('archived') is not None:
+        return bool(sidecar_meta['archived']), False
+    return bool(row.get('archived')), bool(row.get('auto_archived'))
+
+
 @profile_home_resolve_cache_scope()
 def _load_cli_sessions_uncached(
     hermes_home: Path,
@@ -12453,10 +12468,7 @@ def _load_cli_sessions_uncached(
         _sidecar_meta = _state_projection_sidecar_metadata(sid)
         if _sidecar_meta.get('title'):
             _title = _sidecar_meta['title']
-        if _sidecar_meta.get('archived') is not None:
-            _archived = bool(_sidecar_meta['archived'])
-        else:
-            _archived = bool(row.get('archived'))
+        _archived, _auto_archived = _project_archive_provenance(row, _sidecar_meta)
         _display_title = _title or f'{_source.title()} Session'
         cli_session = {
             'session_id': sid,
@@ -12468,6 +12480,7 @@ def _load_cli_sessions_uncached(
             'updated_at': raw_ts,
             'pinned': False,
             'archived': _archived,
+            'auto_archived': _auto_archived,
             'project_id': _interactive_row_project_id(row),
             'profile': profile,
             'source_tag': _source,
@@ -12556,10 +12569,7 @@ def _load_cli_sessions_uncached(
                 _sidecar_meta = _state_projection_sidecar_metadata(sid)
                 if _sidecar_meta.get('title'):
                     _title = _sidecar_meta['title']
-                if _sidecar_meta.get('archived') is not None:
-                    _archived = bool(_sidecar_meta['archived'])
-                else:
-                    _archived = bool(row.get('archived'))
+                _archived, _auto_archived = _project_archive_provenance(row, _sidecar_meta)
                 _display_title = _title or 'Cron Session'
                 cli_sessions.append({
                     'session_id': sid,
@@ -12571,6 +12581,7 @@ def _load_cli_sessions_uncached(
                     'updated_at': raw_ts,
                     'pinned': False,
                     'archived': _archived,
+                    'auto_archived': _auto_archived,
                     'project_id': _cron_pid(),
                     'profile': profile_value,
                     'source_tag': 'cron',
@@ -12625,10 +12636,7 @@ def _load_cli_sessions_uncached(
                 _sidecar_meta = _state_projection_sidecar_metadata(sid)
                 if _sidecar_meta.get('title'):
                     _title = _sidecar_meta['title']
-                if _sidecar_meta.get('archived') is not None:
-                    _archived = bool(_sidecar_meta['archived'])
-                else:
-                    _archived = bool(row.get('archived'))
+                _archived, _auto_archived = _project_archive_provenance(row, _sidecar_meta)
                 _display_title = _title or 'Webhook Session'
                 cli_sessions.append({
                     'session_id': sid,
@@ -12640,6 +12648,7 @@ def _load_cli_sessions_uncached(
                     'updated_at': raw_ts,
                     'pinned': False,
                     'archived': _archived,
+                    'auto_archived': _auto_archived,
                     'project_id': _webhook_pid(),
                     'profile': profile_value,
                     'source_tag': 'webhook',
@@ -12693,10 +12702,7 @@ def _load_cli_sessions_uncached(
                 _sidecar_meta = _state_projection_sidecar_metadata(sid)
                 if _sidecar_meta.get('title'):
                     _title = _sidecar_meta['title']
-                if _sidecar_meta.get('archived') is not None:
-                    _archived = bool(_sidecar_meta['archived'])
-                else:
-                    _archived = bool(row.get('archived'))
+                _archived, _auto_archived = _project_archive_provenance(row, _sidecar_meta)
                 cli_sessions.append({
                     'session_id': sid,
                     'title': _title or 'Kanban Session',
@@ -12707,6 +12713,7 @@ def _load_cli_sessions_uncached(
                     'updated_at': raw_ts,
                     'pinned': False,
                     'archived': _archived,
+                    'auto_archived': _auto_archived,
                     'project_id': _state_row_project_id(sid, _source),
                     'profile': profile_value,
                     'source_tag': 'kanban',
