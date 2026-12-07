@@ -13932,7 +13932,11 @@ async function _refreshMainAdvancedConfig(){
   if(seq!==_mainAdvancedConfigSeq) return;
   if(((typeof S!=='undefined'&&S&&S.activeProfile)||'default')!==profile) return;
   if(typeof _profileSwitchGeneration!=='undefined'&&_profileSwitchGeneration!==gen) return;
-  if(auxData&&Object.prototype.hasOwnProperty.call(auxData,'main')) _mainAdvancedConfig=auxData.main||{};
+  if(auxData&&Object.prototype.hasOwnProperty.call(auxData,'main')){
+   _mainAdvancedConfig=auxData.main||{};
+   // The panel load may have skipped its own write in favour of this one: enable the button here.
+   if(typeof _bindMainAdvancedOptionsButton==='function') _bindMainAdvancedOptionsButton();
+  }
  }catch(_){}
 }
 
@@ -13996,8 +14000,9 @@ function _openAuxAdvancedOptions(taskCfg,cfg){
    // provider, an untouched field must not pin that endpoint to the new provider: leave base_url out
    // so the server pairs the provider with its own URL, exactly as the main Save does. An edited field
    // is still sent; a same-provider save (advanced-only edit or another model of the same provider)
-   // keeps sending the shown URL, as before.
-   if(isMain&&provider!==((cfg&&cfg.provider)||'')&&advanced.base_url.trim()===shownBaseUrl){
+   // keeps sending the shown URL, as before, and so does a selection that names no provider (the
+   // server may resolve it to the saved one).
+   if(isMain&&provider&&provider!==((cfg&&cfg.provider)||'')&&advanced.base_url.trim()===shownBaseUrl){
     delete advanced.base_url;
    }
    try{

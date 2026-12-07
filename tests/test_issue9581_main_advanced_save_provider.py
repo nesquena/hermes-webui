@@ -189,11 +189,14 @@ class TestMainAdvancedSavePayload:
             # another model of the SAME provider: the shown URL is still sent (an override is kept)
             {"mode": "payload", "groups": [{"provider": "openai", "options": [{"value": "gpt-5.4-mini"}, {"value": "@openai:gpt-5.5"}]}],
              "value": "@openai:gpt-5.5", "cfg": openai_cfg},
+            # a selection that names no provider (catalog failed, typed model): the shown URL is still sent
+            {"mode": "payload", "groups": [{"provider": None, "options": [{"value": "my-typed-model"}]}],
+             "value": "my-typed-model", "cfg": openai_cfg},
             # opposite direction: no saved URL -> a named custom provider's model
             {"mode": "payload", "groups": [{"provider": "custom:backup", "options": [{"value": "@custom:backup:model-a"}]}],
              "value": "@custom:backup:model-a", "cfg": SAVED_CFG},
         ])
-        switched, edited, same, same_provider, to_custom = (r[0]["body"] for r in out["results"])
+        switched, edited, same, same_provider, providerless, to_custom = (r[0]["body"] for r in out["results"])
         assert switched["provider"] == "anthropic"
         assert "base_url" not in switched["advanced"], (
             f"a provider switch pinned the old provider's URL to the new provider: {switched!r}"
@@ -203,6 +206,9 @@ class TestMainAdvancedSavePayload:
         assert (same_provider["provider"], same_provider["model"], same_provider["advanced"].get("base_url")) == (
             "openai", "@openai:gpt-5.5", "https://api.openai.com/v1"
         ), f"a same-provider model change dropped the endpoint override: {same_provider!r}"
+        assert (providerless["provider"], providerless["advanced"].get("base_url")) == ("", "https://api.openai.com/v1"), (
+            f"a providerless selection dropped the endpoint override: {providerless!r}"
+        )
         assert to_custom["provider"] == "custom:backup"
         assert "base_url" not in to_custom["advanced"], f"an empty field cleared the custom provider's URL: {to_custom!r}"
 
@@ -274,7 +280,10 @@ let i = panels.indexOf('{', start), depth = 0;
 while(i < panels.length){ const ch = panels[i]; if(ch === '{') depth++; else if(ch === '}'){ depth--; if(!depth) break; } i++; }
 (0, eval)(panels.slice(start, i + 1));
 const OLD = {provider: 'openai', model: 'gpt-5.4-mini'};
+let binds = 0;
+globalThis._bindMainAdvancedOptionsButton = () => { binds++; };
 function reset(){
+  binds = 0;
   Object.assign(globalThis, {_mainAdvancedConfig: OLD, _mainAdvancedConfigSeq: 0, _profileSwitchGeneration: 0,
                              S: {activeProfile: 'default'}});
   const pending = [], urls = [];
@@ -285,12 +294,14 @@ const main = name => ({main: {provider: name, model: name + '-model'}, tasks: []
 (async () => {
   const out = {};
   let r = reset(); let p = _refreshMainAdvancedConfig(); r.pending[0](main('anthropic')); await p;
-  out.single = {urls: r.urls, cfg: globalThis._mainAdvancedConfig};
+  out.single = {urls: r.urls, cfg: globalThis._mainAdvancedConfig, binds};
   r = reset(); const p1 = _refreshMainAdvancedConfig(), p2 = _refreshMainAdvancedConfig();
   r.pending[1](main('newer')); await p2; r.pending[0](main('older')); await p1;
   out.out_of_order = globalThis._mainAdvancedConfig.provider;
+  out.out_of_order_binds = binds;
   r = reset(); p = _refreshMainAdvancedConfig(); globalThis.S.activeProfile = 'beta'; r.pending[0](main('default-profile')); await p;
   out.profile_changed = globalThis._mainAdvancedConfig.provider;
+  out.profile_changed_binds = binds;
   r = reset(); p = _refreshMainAdvancedConfig(); globalThis._profileSwitchGeneration += 1; r.pending[0](main('superseded')); await p;
   out.switch_generation = globalThis._mainAdvancedConfig.provider;
   r = reset(); p = _refreshMainAdvancedConfig(); globalThis._mainAdvancedConfigSeq += 1; r.pending[0](main('older-than-panel-load')); await p;
@@ -302,7 +313,9 @@ const main = name => ({main: {provider: name, model: name + '-model'}, tasks: []
         assert proc.returncode == 0, proc.stderr
         out = json.loads(proc.stdout.strip().splitlines()[-1])
         assert not out.get("missing"), "_refreshMainAdvancedConfig missing from panels.js"
-        assert out["single"] == {"urls": ["/api/model/auxiliary"], "cfg": {"provider": "anthropic", "model": "anthropic-model"}}
+        # an accepted refresh re-binds the button (the panel load may have skipped enabling it); a discarded one doesn't
+        assert out["single"] == {"urls": ["/api/model/auxiliary"], "cfg": {"provider": "anthropic", "model": "anthropic-model"}, "binds": 1}
+        assert out["out_of_order_binds"] == 1 and out["profile_changed_binds"] == 0
         assert out["out_of_order"] == "newer", "a slower earlier refresh overwrote a newer one"
         assert out["profile_changed"] == "openai", "a refresh landed after the active profile changed"
         assert out["switch_generation"] == "openai", "a refresh landed across a profile switch"
