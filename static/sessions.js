@@ -4370,6 +4370,15 @@ function _captureSameSessionForceReloadHint(sid){
     : loadedRenderableCount;
   const loadedMessageCount=Array.isArray(S.messages)?S.messages.length:0;
   const knownMessageCount=Number(S.session&&S.session.session_id===sid&&S.session.message_count)||loadedMessageCount;
+  const knownGeneration=(S.session&&S.session.session_id===sid&&Number.isSafeInteger(S.session.transcript_generation))
+    ? S.session.transcript_generation
+    : null;
+  const oldestIdx=(typeof _oldestIdx==='number'&&Number.isSafeInteger(_oldestIdx)&&_oldestIdx>=0)
+    ? _oldestIdx
+    : 0;
+  const firstMessageKey=(Array.isArray(S.messages)&&S.messages.length>0&&typeof _messageIdentityKey==='function')
+    ? _messageIdentityKey(S.messages[0])
+    : '';
   if(!sid || (loadedRenderableCount<=0 && loadedWindowCount<=0 && loadedMessageCount<=0)){
     _sameSessionForceReloadHint=null;
     return;
@@ -4380,6 +4389,9 @@ function _captureSameSessionForceReloadHint(sid){
     loaded_window_count:loadedWindowCount,
     loaded_message_count:loadedMessageCount,
     message_count:knownMessageCount,
+    transcript_generation:knownGeneration,
+    oldest_idx:oldestIdx,
+    first_message_key:firstMessageKey,
     truncated:!!_messagesTruncated,
   };
 }
@@ -4468,6 +4480,9 @@ async function _ensureMessagesLoaded(sid, opts) {
   }
   // Fetch session messages with a tail window for fast initial load.
   const reloadLimit = _messageReloadLimitForSession(sid); // defaults to _INITIAL_MSG_LIMIT
+  const reloadHint = (typeof _sameSessionForceReloadHint !== 'undefined' && _sameSessionForceReloadHint && _sameSessionForceReloadHint.session_id === sid)
+    ? _sameSessionForceReloadHint
+    : null;
   // A reload window above the server's msg_limit ceiling would be clamped by
   // the backend (returning only the last _MSG_LIMIT_MAX rows), which can
   // silently SHRINK an already-loaded transcript that had more than the ceiling
@@ -4475,7 +4490,26 @@ async function _ensureMessagesLoaded(sid, opts) {
   // window exceeds the ceiling, fall back to the bare full-transcript request
   // (no msg_limit / no expand_renderable) so a same-session refresh never drops
   // already-loaded older rows (Codex gate #6154, silent row-loss).
-  const boundedReloadLimit = (reloadLimit && reloadLimit <= _msgLimitMax) ? reloadLimit : null;
+  //
+  // However, when a truncated session had `loaded_window_count <= _msgLimitMax`
+  // and `reloadLimit > _msgLimitMax` only because raw `appendedMessageCount`
+  // includes a burst of hidden tool rows, probe with `msg_limit=_msgLimitMax`
+  // first. If the bounded response's `_messages_offset` still covers
+  // `reloadHint.oldest_idx`, no loaded history was displaced and we avoid
+  // downloading the entire transcript; only if `_messages_offset` moved past
+  // `reloadHint.oldest_idx` do we fall back to the bare full-transcript fetch.
+  const probeBoundedOverCeiling = !!(
+    reloadLimit &&
+    reloadLimit > _msgLimitMax &&
+    reloadHint &&
+    reloadHint.truncated === true &&
+    Number.isSafeInteger(reloadHint.oldest_idx) &&
+    reloadHint.oldest_idx > 0 &&
+    Math.max(0, Number(reloadHint.loaded_window_count) || 0) <= _msgLimitMax
+  );
+  const boundedReloadLimit = (reloadLimit && reloadLimit <= _msgLimitMax)
+    ? reloadLimit
+    : (probeBoundedOverCeiling ? _msgLimitMax : null);
   const reloadLimitParam = boundedReloadLimit ? `&msg_limit=${boundedReloadLimit}` : '';
   // Older frontends used expand_renderable=1 to request visible-row expansion.
   // The server now counts msg_limit by visible transcript rows by default; keep
@@ -4487,6 +4521,20 @@ async function _ensureMessagesLoaded(sid, opts) {
       `/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0${reloadLimitParam}${expandParam}`,
       {timeoutMs:120000}
     );
+    if (probeBoundedOverCeiling && _ownsLoad() && data && data.session) {
+      const respTruncated = !!data.session._messages_truncated;
+      const hasOffset = typeof data.session._messages_offset === 'number' && Number.isSafeInteger(data.session._messages_offset);
+      const respOffset = hasOffset ? data.session._messages_offset : 0;
+      const respGen = data.session.transcript_generation;
+      const sameGeneration = reloadHint.transcript_generation == null ||
+        (Number.isSafeInteger(respGen) && respGen === reloadHint.transcript_generation);
+      if (respTruncated && sameGeneration && (!hasOffset || respOffset > reloadHint.oldest_idx)) {
+        data = await api(
+          `/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0`,
+          {timeoutMs:120000}
+        );
+      }
+    }
   } finally {
     if (_ownsLoad()) _clearSameSessionForceReloadHint(sid);
   }
@@ -4502,6 +4550,28 @@ async function _ensureMessagesLoaded(sid, opts) {
   // toast on every mobile message (SSE/visibility events trigger this reload path
   // more aggressively on mobile).
   let msgs = (data.session.messages || []).filter(m => m && m.role);
+  if (
+    probeBoundedOverCeiling &&
+    reloadHint &&
+    _oldestIdx < reloadHint.oldest_idx &&
+    reloadHint.first_message_key &&
+    typeof _messageIdentityKey === 'function'
+  ) {
+    const respGen = data.session.transcript_generation;
+    const sameGeneration = reloadHint.transcript_generation == null ||
+      (Number.isSafeInteger(respGen) && respGen === reloadHint.transcript_generation);
+    const sliceAt = reloadHint.oldest_idx - _oldestIdx;
+    if (
+      sameGeneration &&
+      sliceAt > 0 &&
+      sliceAt < msgs.length &&
+      _messageIdentityKey(msgs[sliceAt]) === reloadHint.first_message_key
+    ) {
+      msgs = msgs.slice(sliceAt);
+      _oldestIdx = reloadHint.oldest_idx;
+      _messagesTruncated = true;
+    }
+  }
   // Skip _syncToolCalls when INFLIGHT exists — the INFLIGHT restore path
   // (loadSession line ~871) will overwrite S.toolCalls from INFLIGHT[sid].toolCalls.
   // Clearing here and then overwriting is wasteful, and if S.busy becomes true

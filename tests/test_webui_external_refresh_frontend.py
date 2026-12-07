@@ -482,7 +482,8 @@ def test_same_session_force_reload_keeps_loaded_transcript_width_hint():
     # full-transcript path (#6152/#6154 ceiling; Codex gate silent row-loss fix).
     # #6177: the ceiling is now read from /api/session metadata into _msgLimitMax
     # (module-scope let, default _MSG_LIMIT_MAX) instead of the mirrored const.
-    assert "const boundedReloadLimit = (reloadLimit && reloadLimit <= _msgLimitMax) ? reloadLimit : null;" in SESSIONS_JS
+    assert "const boundedReloadLimit = (reloadLimit && reloadLimit <= _msgLimitMax)" in SESSIONS_JS
+    assert "probeBoundedOverCeiling ? _msgLimitMax : null" in SESSIONS_JS
     assert "const reloadLimitParam = boundedReloadLimit ? `&msg_limit=${boundedReloadLimit}` : '';" in SESSIONS_JS
     assert "if (_ownsLoad()) _clearSameSessionForceReloadHint(sid);" in SESSIONS_JS
 
@@ -717,4 +718,198 @@ def test_same_session_reload_uses_visible_row_count_not_tool_inflated_length():
     assert result["overCeilingAppendLimit"] == 510
     assert result["staleUntruncatedLimit"] == 30
     assert result["genuineFullLimit"] is None
+
+
+def test_ensure_messages_loaded_probes_bounded_on_tool_burst_and_falls_back_on_displacement():
+    """Over-ceiling reload hints probe msg_limit=_msgLimitMax first so a hidden tool burst
+    never downloads the full transcript, while genuine non-tool growth past the ceiling
+    still falls back without displacing previously loaded rows."""
+    messages_js = Path("static/messages.js").read_text(encoding="utf-8")
+    functions = "\n\n".join(
+        [
+            _function_body(messages_js, "_messageIdentityKey"),
+            _function_body(SESSIONS_JS, "_currentLoadedRenderableMessageCount"),
+            _function_body(SESSIONS_JS, "_isEmptyPartialActivityMessage"),
+            _function_body(SESSIONS_JS, "_messageCountsTowardWindowLimit"),
+            _function_body(SESSIONS_JS, "_currentLoadedWindowRowCount"),
+            _function_body(SESSIONS_JS, "_captureSameSessionForceReloadHint"),
+            _function_body(SESSIONS_JS, "_clearSameSessionForceReloadHint"),
+            _function_body(SESSIONS_JS, "_messageReloadLimitForSession"),
+            _function_body(SESSIONS_JS, "_ensureMessagesLoaded"),
+        ]
+    )
+    script = textwrap.dedent(
+        f"""
+        const _INITIAL_MSG_LIMIT = 30;
+        const _MSG_LIMIT_MAX = 500;
+        let _msgLimitMax = 500;
+        let _sameSessionForceReloadHint = null;
+        let _messagesTruncated = true;
+        let _oldestIdx = 0;
+        let _loadingSessionId = null;
+        let _loadSessionGeneration = 1;
+        let _pendingCarryForwardSnapshot = null;
+        const window = {{}};
+        const S = {{ session: null, messages: [] }};
+        function _syncToolCallsForLoadedMessages() {{}}
+        function clearLiveToolCards() {{}}
+        function clearVisibleMessageRowCache() {{}}
+        function _bumpMessagesGeneration() {{}}
+        function _advanceVisibleBaselineForServerKnownRows() {{}}
+        function _filterRecoveryControlMessages(m) {{ return m; }}
+        function _hydrateTodosFromSession() {{}}
+        function _applyPendingServerResetBanner() {{}}
+        function _markSessionViewed() {{}}
+        function _setSessionViewedCount() {{}}
+        function _hasUnreadMark() {{ return false; }}
+        function _syncTopbarMessageCount() {{}}
+
+        let mockHandler = null;
+        const calls = [];
+        async function api(url) {{
+          calls.push(url);
+          return mockHandler(url);
+        }}
+
+        {functions}
+
+        function buildTranscript(n, toolEvery) {{
+          const out = [];
+          for (let i = 0; i < n; i++) {{
+            if (toolEvery && i % toolEvery !== 0) {{
+              out.push({{ role: 'tool', _ts: String(i + 1), content: 'tool-' + i }});
+            }} else {{
+              out.push({{ role: i % 2 === 0 ? 'user' : 'assistant', _ts: String(i + 1), content: 'msg-' + i }});
+            }}
+          }}
+          return out;
+        }}
+
+        (async () => {{
+          // Case A: Tool burst — 30 loaded window rows at offset 1000; another client
+          // appends 550 rows (500 tool + 50 visible). Probe with msg_limit=500 covers
+          // offset 1000 without ever issuing an unbounded full-transcript request.
+          const olderA = buildTranscript(1000, 0);
+          const loadedA = buildTranscript(30, 0).map((m, i) => ({{ ...m, _ts: String(1001 + i), content: 'loaded-' + i }}));
+          const burstA = [];
+          for (let i = 0; i < 550; i++) {{
+            burstA.push(i < 500
+              ? {{ role: 'tool', _ts: String(2000 + i), content: 'burst-tool-' + i }}
+              : {{ role: 'assistant', _ts: String(2000 + i), content: 'burst-vis-' + i }});
+          }}
+          const fullA = [...olderA, ...loadedA, ...burstA];
+          S.session = {{ session_id: 'sA', message_count: 1030, transcript_generation: 0 }};
+          S.messages = loadedA.slice();
+          _oldestIdx = 1000;
+          _messagesTruncated = true;
+          _captureSameSessionForceReloadHint('sA');
+          S.session = {{ session_id: 'sA', message_count: fullA.length, transcript_generation: 0 }};
+          _loadingSessionId = 'sA';
+          calls.length = 0;
+          mockHandler = (url) => {{
+            if (url.includes('msg_limit=500')) {{
+              // 500 non-tool rows from the end reaches back to index 580 (<= 1000)
+              return {{
+                session: {{
+                  session_id: 'sA',
+                  transcript_generation: 0,
+                  message_count: fullA.length,
+                  _messages_truncated: true,
+                  _messages_offset: 580,
+                  _msg_limit_max: 500,
+                  messages: fullA.slice(580),
+                }},
+              }};
+            }}
+            throw new Error('Unexpected full fetch on tool burst: ' + url);
+          }};
+          await _ensureMessagesLoaded('sA', {{ force: true, loadGeneration: 1 }});
+          const caseA = {{
+            urls: calls.slice(),
+            oldestIdx: _oldestIdx,
+            truncated: _messagesTruncated,
+            len: S.messages.length,
+            first: S.messages[0] && S.messages[0].content,
+            last: S.messages[S.messages.length - 1] && S.messages[S.messages.length - 1].content,
+          }};
+
+          // Case B: Genuine non-tool growth past ceiling — 480 loaded visible rows at
+          // offset 1000 + 30 newly appended visible rows = 510 > 500. Bounded probe
+          // returns offset 1010 (> 1000), triggering full fallback that preserves all 510 rows.
+          const olderB = buildTranscript(1000, 0);
+          const loadedB = buildTranscript(480, 0).map((m, i) => ({{ ...m, _ts: String(1001 + i), content: 'loadedB-' + i }}));
+          const addedB = buildTranscript(30, 0).map((m, i) => ({{ ...m, _ts: String(2001 + i), content: 'addedB-' + i }}));
+          const fullB = [...olderB, ...loadedB, ...addedB];
+          S.session = {{ session_id: 'sB', message_count: 1480, transcript_generation: 0 }};
+          S.messages = loadedB.slice();
+          _oldestIdx = 1000;
+          _messagesTruncated = true;
+          _captureSameSessionForceReloadHint('sB');
+          S.session = {{ session_id: 'sB', message_count: fullB.length, transcript_generation: 0 }};
+          _loadingSessionId = 'sB';
+          calls.length = 0;
+          mockHandler = (url) => {{
+            if (url.includes('msg_limit=500')) {{
+              // 500 visible rows from end starts at 1010 > 1000 (displaced oldest 10!)
+              return {{
+                session: {{
+                  session_id: 'sB',
+                  transcript_generation: 0,
+                  message_count: fullB.length,
+                  _messages_truncated: true,
+                  _messages_offset: 1010,
+                  _msg_limit_max: 500,
+                  messages: fullB.slice(1010),
+                }},
+              }};
+            }}
+            return {{
+              session: {{
+                session_id: 'sB',
+                transcript_generation: 0,
+                message_count: fullB.length,
+                _messages_truncated: false,
+                _messages_offset: 0,
+                _msg_limit_max: 500,
+                messages: fullB.slice(),
+              }},
+            }};
+          }};
+          await _ensureMessagesLoaded('sB', {{ force: true, loadGeneration: 1 }});
+          const caseB = {{
+            urls: calls.slice(),
+            oldestIdx: _oldestIdx,
+            truncated: _messagesTruncated,
+            len: S.messages.length,
+            first: S.messages[0] && S.messages[0].content,
+            last: S.messages[S.messages.length - 1] && S.messages[S.messages.length - 1].content,
+          }};
+
+          console.log(JSON.stringify({{ caseA, caseB }}));
+        }})().catch((err) => {{
+          console.error(err);
+          process.exit(1);
+        }});
+        """
+    )
+    out = _run_node(script)
+    assert out["caseA"] == {
+        "urls": ["/api/session?session_id=sA&messages=1&resolve_model=0&msg_limit=500&expand_renderable=1"],
+        "oldestIdx": 1000,
+        "truncated": True,
+        "len": 580,
+        "first": "loaded-0",
+        "last": "burst-vis-549",
+    }
+    assert out["caseB"] == {
+        "urls": [
+            "/api/session?session_id=sB&messages=1&resolve_model=0&msg_limit=500&expand_renderable=1",
+            "/api/session?session_id=sB&messages=1&resolve_model=0",
+        ],
+        "oldestIdx": 1000,
+        "truncated": True,
+        "len": 510,
+        "first": "loadedB-0",
+        "last": "addedB-29",
+    }
 
