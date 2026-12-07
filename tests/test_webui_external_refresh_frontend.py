@@ -471,9 +471,11 @@ def test_same_session_force_reload_keeps_loaded_transcript_width_hint():
     assert "message_count:knownMessageCount" in SESSIONS_JS
     assert "truncated:!!_messagesTruncated" in SESSIONS_JS
     assert "function _messageReloadLimitForSession(sid)" in SESSIONS_JS
-    assert "if(!hint.truncated) return null;" in SESSIONS_JS
+    assert "if(!hint.truncated && (previousMessageCount<=0 || loadedMessageCount>=previousMessageCount)) return null;" in SESSIONS_JS
     assert "const appendedMessageCount=Math.max(0,currentMessageCount-previousMessageCount);" in SESSIONS_JS
-    assert "return Math.max(_INITIAL_MSG_LIMIT,loadedRenderableCount,loadedMessageCount+appendedMessageCount);" in SESSIONS_JS
+    assert "const baseVisibleCount=loadedRenderableCount>0 ? loadedRenderableCount : loadedMessageCount;" in SESSIONS_JS
+    assert "const desiredLimit=Math.max(_INITIAL_MSG_LIMIT,baseVisibleCount+appendedMessageCount);" in SESSIONS_JS
+    assert "return baseVisibleCount<=_msgLimitMax ? Math.min(desiredLimit,_msgLimitMax) : desiredLimit;" in SESSIONS_JS
     assert "const reloadLimit = _messageReloadLimitForSession(sid);" in SESSIONS_JS
     # The width hint is applied only when it stays within the server msg_limit
     # ceiling; an over-ceiling hint would be clamped by the backend and could
@@ -613,3 +615,91 @@ def test_a_backward_wall_clock_step_never_freezes_event_refreshes():
     )
     # Stepped back at +1000 ms; the next event fires at most one cap later.
     assert fired == [{"after": 300, "reason": "event"}, {"after": 1000 - 3600 * 1000 + 5000, "reason": "event"}]
+
+
+def test_same_session_reload_uses_visible_row_count_not_tool_inflated_length():
+    """Tool-heavy sessions must not exponentially inflate msg_limit across refreshes
+    or fall back to an unbounded full-history reload when only a small visible tail
+    was loaded."""
+    functions = "\n\n".join(
+        [
+            _function_body(SESSIONS_JS, "_currentLoadedRenderableMessageCount"),
+            _function_body(SESSIONS_JS, "_captureSameSessionForceReloadHint"),
+            _function_body(SESSIONS_JS, "_clearSameSessionForceReloadHint"),
+            _function_body(SESSIONS_JS, "_messageReloadLimitForSession"),
+        ]
+    )
+    script = textwrap.dedent(
+        f"""
+        const _INITIAL_MSG_LIMIT = 30;
+        let _msgLimitMax = 500;
+        let _sameSessionForceReloadHint = null;
+        let _messagesTruncated = true;
+        const S = {{ session: null, messages: [] }};
+
+        {functions}
+
+        function makeMessages(visibleCount, toolCount) {{
+          const out = [];
+          for (let i = 0; i < visibleCount; i++) out.push({{ role: i % 2 === 0 ? 'user' : 'assistant', content: 'm' + i }});
+          for (let i = 0; i < toolCount; i++) out.push({{ role: 'tool', content: 't' + i }});
+          return out;
+        }}
+
+        // Case 1: 30 visible rows + 480 hidden tool rows (510 raw > _msgLimitMax 500).
+        // Reload width must stay at 30 visible rows instead of exceeding 500 and dropping msg_limit.
+        S.session = {{ session_id: 's1', message_count: 1750 }};
+        S.messages = makeMessages(30, 480);
+        _messagesTruncated = true;
+        _captureSameSessionForceReloadHint('s1');
+        const toolHeavyLimit = _messageReloadLimitForSession('s1');
+
+        // Case 2: Large tool-call burst appended in a single turn while only 30 visible rows
+        // were loaded: clamped to _msgLimitMax (500) rather than falling back to full history.
+        S.session = {{ session_id: 's1', message_count: 2300 }};
+        const burstLimit = _messageReloadLimitForSession('s1');
+
+        // Case 3: User explicitly loaded > _msgLimitMax visible rows (600): preserve #6154
+        // so the over-ceiling reload does not silently shrink the already-loaded visible transcript.
+        S.session = {{ session_id: 's2', message_count: 1750 }};
+        S.messages = makeMessages(600, 100);
+        _messagesTruncated = true;
+        _captureSameSessionForceReloadHint('s2');
+        const explicitLargeLimit = _messageReloadLimitForSession('s2');
+
+        // Case 4: Stale _messagesTruncated=false on a partial tail (10 < 1750) must NOT drop msg_limit.
+        S.session = {{ session_id: 's3', message_count: 1750 }};
+        S.messages = makeMessages(10, 0);
+        _messagesTruncated = false;
+        _captureSameSessionForceReloadHint('s3');
+        const staleUntruncatedLimit = _messageReloadLimitForSession('s3');
+
+        // Case 5: Truly full transcript loaded (!truncated and loaded >= message_count) returns null.
+        S.session = {{ session_id: 's4', message_count: 40 }};
+        S.messages = makeMessages(30, 10);
+        _messagesTruncated = false;
+        _captureSameSessionForceReloadHint('s4');
+        const genuineFullLimit = _messageReloadLimitForSession('s4');
+
+        console.log(JSON.stringify({{
+          toolHeavyLimit,
+          burstLimit,
+          explicitLargeLimit,
+          staleUntruncatedLimit,
+          genuineFullLimit,
+        }}));
+        """
+    )
+    proc = subprocess.run(
+        ["node", "-e", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    result = json.loads(proc.stdout.strip())
+    assert result["toolHeavyLimit"] == 30
+    assert result["burstLimit"] == 500
+    assert result["explicitLargeLimit"] == 600
+    assert result["staleUntruncatedLimit"] == 30
+    assert result["genuineFullLimit"] is None
+

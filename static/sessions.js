@@ -4351,11 +4351,17 @@ function _messageReloadLimitForSession(sid){
     const loadedRenderableCount=Math.max(0,Number(hint.loaded_renderable_count)||0);
     const loadedMessageCount=Math.max(0,Number(hint.loaded_message_count)||0);
     if(loadedRenderableCount>0 || loadedMessageCount>0){
-      if(!hint.truncated) return null;
       const previousMessageCount=Math.max(0,Number(hint.message_count)||0);
+      if(!hint.truncated && (previousMessageCount<=0 || loadedMessageCount>=previousMessageCount)) return null;
       const currentMessageCount=Math.max(0,Number(S.session&&S.session.session_id===sid&&S.session.message_count)||0);
       const appendedMessageCount=Math.max(0,currentMessageCount-previousMessageCount);
-      return Math.max(_INITIAL_MSG_LIMIT,loadedRenderableCount,loadedMessageCount+appendedMessageCount);
+      // msg_limit counts visible (non-tool) transcript rows on the backend.
+      // Using loadedMessageCount (which includes hidden role="tool" rows) causes
+      // an exponential window growth across refreshes until it exceeds _msgLimitMax
+      // and drops msg_limit entirely (fetching the full session history).
+      const baseVisibleCount=loadedRenderableCount>0 ? loadedRenderableCount : loadedMessageCount;
+      const desiredLimit=Math.max(_INITIAL_MSG_LIMIT,baseVisibleCount+appendedMessageCount);
+      return baseVisibleCount<=_msgLimitMax ? Math.min(desiredLimit,_msgLimitMax) : desiredLimit;
     }
   }
   return _INITIAL_MSG_LIMIT;
@@ -5386,7 +5392,11 @@ async function _loadOlderMessages() {
     //    bounded and never hits the ceiling, so the head stays reachable for
     //    arbitrarily long transcripts. (This is the same paging request the
     //    race-fallback below uses, proven correct there.)
-    const requestedLimit = Math.max(_INITIAL_MSG_LIMIT, (S.messages || []).length + _INITIAL_MSG_LIMIT);
+    const loadedVisibleCount = typeof _currentLoadedRenderableMessageCount === 'function'
+      ? _currentLoadedRenderableMessageCount()
+      : 0;
+    const currentWindowBase = loadedVisibleCount > 0 ? loadedVisibleCount : (S.messages || []).length;
+    const requestedLimit = Math.max(_INITIAL_MSG_LIMIT, currentWindowBase + _INITIAL_MSG_LIMIT);
     const useBeforePaging = requestedLimit >= _msgLimitMax;
     const data = useBeforePaging
       ? await api(
