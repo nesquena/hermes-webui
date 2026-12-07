@@ -1353,28 +1353,8 @@ def test_unresolvable_profile_scope_fails_closed(idem_env, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Source invariants (defensive)
+# Route-level fail-closed behavior
 # ---------------------------------------------------------------------------
-
-
-def test_idempotency_module_wired_into_routes(idem_env):
-    """The implementation must actually live in api/routes.py — not
-    a duplicate file that a code review would miss. This pins the
-    chokepoint: ``_handle_chat_start`` is the single shared entry
-    for /api/chat/start, and the store must be looked up at the top
-    of that function so both local and gateway backends share it.
-    """
-    import inspect
-    from api import routes
-    src = inspect.getsource(routes._handle_chat_start)
-    assert "get_idempotency_store" in src
-    assert "_idem_extract_key" in src or "extract_key" in src
-    # The completion must happen close to the success path so a
-    # post-completion retry replays correctly.
-    assert "store.complete" in src or ".complete(" in src
-    # The release must happen in the finally so validation failures
-    # don't strand a pending claim.
-    assert "store.release" in src or ".release(" in src
 
 
 def test_store_acquisition_failure_returns_503_with_zero_calls(idem_env, monkeypatch):

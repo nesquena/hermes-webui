@@ -53,7 +53,12 @@ such as `client_ts` are excluded.
   idempotency_conflict`; no turn starts.
 - **Retention**: records (and their completion tombstones) are kept for
   `24h` (`DEFAULT_TTL_SECONDS`), after which the key is refused with
-  `410`, never silently re-admitted.
+  `410` instead of being silently re-admitted. The tombstone set is
+  bounded at `10,000` entries (`TOMBSTONE_MAX_RECORDS`); if that bound
+  is ever exceeded the **oldest** tombstone is dropped and that single
+  key becomes re-admittable. The alternative — evicting tombstones under
+  record pressure — would stall every fresh key with `503`, so the bound
+  is a deliberate, documented trade-off rather than a silent gap.
 - **Replay respects session visibility**: the replayed acceptance carries
   the stored session's identity, so a retry must pass the same
   session-profile visibility boundary as the keyless path. If the session
