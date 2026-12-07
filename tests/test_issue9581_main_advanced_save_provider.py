@@ -71,7 +71,9 @@ function load(src, name, required){
 }
 
 for(const name of ['_getOptionProviderId', '_providerFromModelValue', '_modelPickerOptionIdentity', '_modelStateForSelect', '_captureModelDropdownSelection']) load(ui, name, true);
+load(panels, '_mainAdvancedSelectionIsSaved', false);
 const helperPresent = load(panels, '_mainAdvancedSaveProvider', false);
+load(panels, '_auxAdvancedValue', true);
 load(panels, '_openAuxAdvancedOptions', true);
 const realCapture = globalThis._captureModelDropdownSelection;
 
@@ -89,13 +91,14 @@ function makeSelect(groups, value){
   return sel;
 }
 
-async function savePayload(sel, cfg){
+async function savePayload(sel, cfg, baseUrlField){
   const calls = [];
   const els = {
     settingsModel: sel,
     auxAdvancedSave: {onclick: null},
     auxAdvancedTitle: {}, auxAdvancedSubtitle: {}, auxAdvancedBody: {innerHTML: ''},
-    auxAdvancedBaseUrl: {value: '', focus(){}}, auxAdvancedExtraBody: {value: ''},
+    // The real dialog prefills Base URL with the saved value; baseUrlField simulates a user edit.
+    auxAdvancedBaseUrl: {value: baseUrlField ?? ((cfg && cfg.base_url) || ''), focus(){}}, auxAdvancedExtraBody: {value: ''},
     auxAdvancedApiKey: {value: ''}, auxAdvancedApiKeyClear: {checked: false},
   };
   const overlay = {dataset: {}, style: {}};
@@ -106,7 +109,6 @@ async function savePayload(sel, cfg){
     _ensureAuxAdvancedModal: () => overlay,
     _mainModelSupportsServiceTier: () => false,
     _auxAdvancedInputHtml: () => '',
-    _auxAdvancedValue: () => '',
     _auxTaskLabelFromMeta: () => ({}),
     showToast: () => {},
     _loadAuxiliaryModels: () => {},
@@ -122,7 +124,7 @@ async function savePayload(sel, cfg){
   for(const c of cases){
     const sel = c.noSelect ? null : makeSelect(c.groups, c.value);
     if(c.mode === 'payload'){
-      out.results.push(await savePayload(sel, c.cfg));
+      out.results.push(await savePayload(sel, c.cfg, c.baseUrlField));
     }else if(!helperPresent){
       out.results.push({error: '_mainAdvancedSaveProvider missing'});
     }else{
@@ -174,6 +176,30 @@ class TestMainAdvancedSavePayload:
             body = calls[0]["body"]
             assert (body["provider"], body["model"]) == ("anthropic", "claude-sonnet-4.5")
 
+    def test_provider_switch_leaves_untouched_base_url_to_the_server(self):
+        openai_cfg = {"provider": "openai", "model": "gpt-5.4-mini", "base_url": "https://api.openai.com/v1"}
+        out = _run_node([
+            # switch openai -> an anthropic model; the field still shows the saved URL
+            {"mode": "payload", "groups": GROUPED, "value": "claude-sonnet-4.5", "cfg": openai_cfg},
+            # same switch after the user typed a new URL: the edit is sent
+            {"mode": "payload", "groups": GROUPED, "value": "claude-sonnet-4.5", "cfg": openai_cfg,
+             "baseUrlField": "https://proxy.example.test/v1"},
+            # advanced-only edit (same model): the shown URL is sent as before
+            {"mode": "payload", "groups": GROUPED, "value": "gpt-5.4-mini", "cfg": openai_cfg},
+            # opposite direction: no saved URL -> a named custom provider's model
+            {"mode": "payload", "groups": [{"provider": "custom:backup", "options": [{"value": "@custom:backup:model-a"}]}],
+             "value": "@custom:backup:model-a", "cfg": SAVED_CFG},
+        ])
+        switched, edited, same, to_custom = (r[0]["body"] for r in out["results"])
+        assert switched["provider"] == "anthropic"
+        assert "base_url" not in switched["advanced"], (
+            f"a provider switch pinned the old provider's URL to the new provider: {switched!r}"
+        )
+        assert (edited["provider"], edited["advanced"].get("base_url")) == ("anthropic", "https://proxy.example.test/v1")
+        assert (same["provider"], same["advanced"].get("base_url")) == ("openai", "https://api.openai.com/v1")
+        assert to_custom["provider"] == "custom:backup"
+        assert "base_url" not in to_custom["advanced"], f"an empty field cleared the custom provider's URL: {to_custom!r}"
+
     def test_custom_value_keeps_saved_pair(self):
         groups = [{"provider": None, "options": [{"value": "__custom__"}]}]
         out = _run_node([{"mode": "payload", "groups": groups, "value": "__custom__", "cfg": SAVED_CFG}])
@@ -210,6 +236,10 @@ class TestMainAdvancedSaveProviderHelper:
             # (same as before #9581; switching provider is the main Save's job)
             {"groups": [{"provider": "openrouter", "options": [{"value": "@openrouter:claude-sonnet-4.5"}]}],
              "value": "@openrouter:claude-sonnet-4.5", "cfg": SAVED_CFG},
+            # OpenRouter ids that differ only in '-' vs '.' are different models: the identity check must use
+            # the saved provider's rules when the value names no provider (no option provider -> '')
+            {"groups": UNGROUPED + [{"provider": None, "options": [{"value": "anthropic/claude-3-5-sonnet"}]}],
+             "value": "anthropic/claude-3-5-sonnet", "cfg": {"provider": "openrouter", "model": "anthropic/claude-3.5-sonnet"}},
         ]
         out = _run_node(cases)
         assert out["helperPresent"], "_mainAdvancedSaveProvider missing from panels.js"
@@ -224,7 +254,33 @@ class TestMainAdvancedSaveProviderHelper:
             "",
             "custom",
             "anthropic",
+            "",
         ]
+
+    def test_main_save_refreshes_the_dialog_config(self):
+        """After a main Save the dialog reopens with the config just written, not the panel-open copy."""
+        driver = r"""
+const fs = require('fs');
+const panels = fs.readFileSync(process.argv[1], 'utf8');
+const start = panels.search(/async function _refreshMainAdvancedConfig\s*\(/);
+if(start < 0){ console.log(JSON.stringify({missing: true})); process.exit(0); }
+let i = panels.indexOf('{', start), depth = 0;
+while(i < panels.length){ const ch = panels[i]; if(ch === '{') depth++; else if(ch === '}'){ depth--; if(!depth) break; } i++; }
+(0, eval)(panels.slice(start, i + 1));
+globalThis._mainAdvancedConfig = {provider: 'openai', model: 'gpt-5.4-mini', base_url: 'https://api.openai.com/v1'};
+const urls = [];
+globalThis.api = async url => { urls.push(url); return {main: {provider: 'anthropic', model: 'claude-sonnet-4.5'}, tasks: []}; };
+_refreshMainAdvancedConfig().then(() => console.log(JSON.stringify({urls, cfg: globalThis._mainAdvancedConfig})));
+"""
+        proc = subprocess.run([NODE or "node", "-e", driver, str(PANELS_JS_PATH)], capture_output=True, text=True, timeout=30)
+        assert proc.returncode == 0, proc.stderr
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert not out.get("missing"), "_refreshMainAdvancedConfig missing from panels.js"
+        assert out["urls"] == ["/api/model/auxiliary"]
+        assert out["cfg"] == {"provider": "anthropic", "model": "claude-sonnet-4.5"}
+        # both default-model writes in saveSettings refresh it after the write succeeds
+        marker = "body.default_model_provider=modelState.model_provider||null;\n        if(typeof _refreshMainAdvancedConfig==='function') _refreshMainAdvancedConfig();"
+        assert PANELS_JS.count(marker) == 2
 
     def test_main_save_uses_helper_and_aux_branch_unchanged(self):
         assert "function _mainAdvancedSaveProvider(modelSel,cfg)" in PANELS_JS
@@ -285,6 +341,36 @@ def test_blank_provider_lets_server_resolve_owner(_isolated_config):
     block = _persisted_model_block(_isolated_config)
     assert block["provider"] == "openai"
     assert block["default"] == "gpt-5.4-mini"
+
+
+PAGE_ADVANCED = {"extra_body": {}, "api_key": "", "api_key_clear": False}
+
+
+def _write_config(config_file, model_block):
+    config_file.write_text(yaml.safe_dump({"model": model_block}), encoding="utf-8")
+    config.cfg.clear()
+    config.cfg.update({"model": dict(model_block)})
+    config._cfg_mtime = config_file.stat().st_mtime
+    config.invalidate_models_cache()
+
+
+def test_switch_without_base_url_drops_previous_provider_url(_isolated_config):
+    """The fixed page omits an untouched Base URL on a switch: the old provider's URL is dropped."""
+    _write_config(_isolated_config, {"provider": "openai", "default": "gpt-5.4-mini", "base_url": "https://api.openai.com/v1"})
+    set_hermes_default_model("claude-sonnet-4.5", provider="anthropic", advanced=dict(PAGE_ADVANCED))
+    block = _persisted_model_block(_isolated_config)
+    assert (block["provider"], block["default"]) == ("anthropic", "claude-sonnet-4.5")
+    assert "base_url" not in block
+
+
+def test_switch_with_shown_base_url_would_pin_it(_isolated_config):
+    """Control: re-sending the shown URL on a switch pins it to the new provider (what the page used to send)."""
+    _write_config(_isolated_config, {"provider": "openai", "default": "gpt-5.4-mini", "base_url": "https://api.openai.com/v1"})
+    set_hermes_default_model(
+        "claude-sonnet-4.5", provider="anthropic",
+        advanced=dict(PAGE_ADVANCED, base_url="https://api.openai.com/v1"),
+    )
+    assert _persisted_model_block(_isolated_config).get("base_url") == "https://api.openai.com/v1"
 
 
 def test_advanced_only_edit_keeps_saved_pair(_isolated_config):
