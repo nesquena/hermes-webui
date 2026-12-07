@@ -496,6 +496,7 @@ def test_concurrent_profile_reads_and_reload_never_cross_profiles(mcp_env):
 
     barrier = threading.Barrier(3)
     failures: list[str] = []
+    reload_output: list[str] = []
 
     def poll(profile: str, expected: int):
         barrier.wait()
@@ -510,7 +511,12 @@ def test_concurrent_profile_reads_and_reload_never_cross_profiles(mcp_env):
 
     def reload_write():
         barrier.wait()
-        mcp_env.reload("profile-write")
+        # Record the outcome: a reload that raised or refused would leave both
+        # profiles' counts unchanged, and the asserts below would still pass.
+        try:
+            reload_output.append(mcp_env.reload("profile-write"))
+        except Exception as exc:  # noqa: BLE001 - surfaced through the assert below
+            failures.append(f"reload of profile-write raised {exc!r}")
 
     threads = [
         threading.Thread(target=poll, args=("profile-read", read_count)),
@@ -522,5 +528,6 @@ def test_concurrent_profile_reads_and_reload_never_cross_profiles(mcp_env):
     for thread in threads:
         thread.join(timeout=120)
     assert not failures
+    assert len(reload_output) == 1 and "Reconnected: atlassian" in reload_output[0], reload_output
     assert mcp_env.servers("profile-read")["atlassian"]["tool_count"] == read_count
     assert mcp_env.servers("profile-write")["atlassian"]["tool_count"] == write_count
