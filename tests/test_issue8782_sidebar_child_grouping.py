@@ -65,9 +65,9 @@ def add(db, sid, source, parent=None, delegate=None, end_reason=None):
     return clock[0]
 
 
-def sidecar(sid, parent=None, *, source_tag="subagent", is_cli=False, read_only=True,
-            archived=False, ts=None):
-    s = models.Session(sid, title="Opened " + sid, workspace=workspace, profile="default",
+def sidecar(sid, parent=None, *, profile="default", source_tag="subagent", is_cli=False,
+            read_only=True, archived=False, ts=None):
+    s = models.Session(sid, title="Opened " + sid, workspace=workspace, profile=profile,
                        messages=[{"role": "user", "content": "x", "timestamp": ts},
                                  {"role": "assistant", "content": "x", "timestamp": ts}],
                        created_at=ts, updated_at=ts, parent_session_id=parent,
@@ -84,6 +84,32 @@ add(db, "ck", "cli")
 ts = add(db, "ck-kid", "subagent", parent="ck", delegate="ck")
 db.commit()
 db.close()
+
+if scenario == "foreign_profile_without_own_db":
+    # A REAL second profile, created through the real creator, that owns NO
+    # native state.db of its own. It holds a sidecar for the SAME session id
+    # that the DEFAULT profile's database records under a CLI parent.
+    from api import profiles as profiles_mod
+    profiles_mod.create_profile_api("beta")
+    beta_db = models._get_profile_home("beta") / "state.db"
+    if beta_db.exists():
+        beta_db.unlink()
+    sidecar("ck-kid", "ck", profile="beta", ts=ts)
+    models.clear_cli_sessions_cache()
+    payload = routes._build_session_list_cache_payload(
+        active_profile="default", all_profiles=True,
+        show_cli_sessions=False, include_archived=False,
+        show_previous_messaging_sessions=False, show_cron_sessions=False,
+        show_claude_code_sessions=False, sidebar_source="webui",
+    )
+    print(json.dumps({
+        "ids": [r["session_id"] for r in payload["sessions"]],
+        "profiles": {r["session_id"]: r.get("profile") for r in payload["sessions"]},
+        "read_only": {r["session_id"]: r.get("read_only") for r in payload["sessions"]},
+        "webui_session_count": payload["webui_session_count"],
+        "beta_db_exists": beta_db.exists(),
+    }))
+    raise SystemExit(0)
 
 if scenario in ("sidecar", "sidecar_archived"):
     # The user opened the delegated child: a WebUI-owned sidecar now exists.
@@ -196,25 +222,52 @@ def test_a_sidecar_backed_child_leaves_the_webui_group_when_the_cli_group_is_hid
     assert "ck-kid" not in cli_off_cli["ids"], cli_off_cli
 
 
+def test_a_profile_without_its_own_db_keeps_its_sidecar_backed_child(tmp_path):
+    """#8782 (1) negative: a named profile that owns NO native ``state.db`` must
+    leave its own lineage and host source UNKNOWN — it must never borrow the
+    request's active database.
+
+    The sidecar is owned by a second profile created through the real profile
+    creator, and it carries the SAME session id the default profile's database
+    records under a CLI parent. Resolving that profile through the generic
+    resolver fell back to the active profile's database, so ANOTHER owner's
+    lineage and host source decided this profile's bucket and removed its row
+    from the payload entirely (``sessions=[]``, ``webui_session_count=0``).
+
+    The owner-strict resolver keeps the row, with its read-only and
+    source-ownership flags intact."""
+    out = _payloads("foreign_profile_without_own_db", tmp_path)
+
+    assert out["beta_db_exists"] is False, out
+    assert out["ids"] == ["ck-kid"], (
+        f"another profile's database must not remove this profile's sidecar: {out}")
+    assert out["profiles"]["ck-kid"] == "beta", out
+    assert out["read_only"]["ck-kid"] is True, out
+    assert out["webui_session_count"] == 1, out
+
+
 def test_an_archived_child_gets_a_reference_row_for_its_later_page_parent(tmp_path):
     """#8782 (4): an archived child's parent can sit on a LATER archive page.
-    The browser then has no parent row to nest under and renders the child as
-    a top-level archived row until "Load more archived" brings the parent in.
+    The browser then has no parent row to nest under, so the server publishes
+    the parent's reference row with the page. The counts stay the same either
+    way.
 
-    The server knows the whole archived set, so it can publish the parent's
-    reference row with the page: the browser then recognises the hidden
-    ancestor and keeps the child out of the top-level list. The counts stay
-    the same either way."""
+    The client side is driven with the REAL response shape: the page's rows
+    arrive as the matched sessions and the hidden ancestor arrives in the
+    SEPARATE ``sidebar_reference_sessions`` collection (it is NOT part of the
+    page). The assertions check the profile-QUALIFIED keys, because
+    ``rendered`` is keyed by ``profile:session_id``."""
     payloads = _payloads("sidecar_archived_parent_later_page", tmp_path)
     page = payloads["archived_page"]
     assert page["ids"] == ["ck-kid"], page
-    # The parent is NOT on this page (it is on a later one), so the reference
-    # row is what tells the browser the child has a hidden archived ancestor.
+    # The parent is NOT on this page (it is on a later one); the reference row
+    # is what tells the browser the child has a hidden archived ancestor.
     assert page["refs"] == ["ck"], page
     assert page["archived_count"] == 2, page
 
-    # The browser must then keep the child out of the top-level list: the
-    # reference row says the child has a hidden archived ancestor.
+    # With the archived view OPEN, archived rows are meant to be listed, so the
+    # child stays a top-level archived row until its parent's page loads; the
+    # reference row must reach the render's suppression context.
     out = _run("""
 global._showArchived = true;
 global._activeProject = NO_PROJECT_FILTER;
@@ -226,8 +279,88 @@ const child = {session_id:'ck-kid', profile:'default', parent_session_id:'ck',
 const ref = {session_id:'ck', profile:'default', archived:true, session_source:'cli',
   raw_source:'cli', source_tag:'cli', is_cli_session:true, message_count:5,
   last_message_at:100, updated_at:100, sidebar_is_cli_session:true};
-global._allSessions = [child, ref];
+// The REAL response shape: the page holds only the child; the hidden archived
+// ancestor arrives in the separate reference collection.
+global._sidebarReferenceSessions = [ref];
 const part = _partitionSidebarSessionRows([child], null);
+const scopedRefs = _scopedSidebarReferenceRows(true, part.projectIdFor);
+const out = _renderSidebarRowsFromRawSessions(part.sessionsRaw,
+  [...part.cliReferenceRaw, ...scopedRefs]);
+const key = r => (r.profile||'default')+':'+r.session_id;
+const rendered = {};
+for (const row of out) {
+  rendered[key(row)] = null;
+  for (const c of (row._child_sessions||[])) rendered[key(c)] = key(row);
+}
+console.log(JSON.stringify({rendered, top: out.map(key), scopedRefs: scopedRefs.map(key)}));
+""")
+    assert out["scopedRefs"] == ["default:ck"], (
+        f"the hidden archived ancestor must reach the render's reference set: {out}")
+    # The page carries only the child, so it has no loaded parent row to nest
+    # under and stays top-level in the archived view.
+    assert out["top"] == ["default:ck-kid"], out
+    assert out["rendered"]["default:ck-kid"] is None, (
+        f"the child has no loaded parent on this page, so it stays top-level: {out}")
+
+
+def test_a_reference_row_suppresses_a_live_child_of_a_hidden_archived_parent():
+    """#8782 (4): the reference row earns its place by suppressing a child whose
+    archived ancestor is NOT in the current view.
+
+    A live (non-archived) child whose parent is archived is listed in the
+    normal view while its parent is not. The reference row tells the render
+    that the child has a hidden archived ancestor, so the child must not be
+    listed at all — otherwise it would render as a parentless top-level row."""
+    out = _run("""
+global._showArchived = false;
+global._activeProject = NO_PROJECT_FILTER;
+global._sessionSourceFilter = 'cli';
+const child = {session_id:'ck-kid', profile:'default', parent_session_id:'ck',
+  relationship_type:'child_session', raw_source:'subagent', source_tag:'subagent',
+  session_source:'other', is_cli_session:false, read_only:true, archived:false,
+  message_count:3, last_message_at:101, updated_at:101, sidebar_is_cli_session:true};
+const ref = {session_id:'ck', profile:'default', archived:true, session_source:'cli',
+  raw_source:'cli', source_tag:'cli', is_cli_session:true, message_count:5,
+  last_message_at:100, updated_at:100, sidebar_is_cli_session:true};
+global._sidebarReferenceSessions = [ref];
+const part = _partitionSidebarSessionRows([child], null);
+const scopedRefs = _scopedSidebarReferenceRows(true, part.projectIdFor);
+const out = _renderSidebarRowsFromRawSessions(part.sessionsRaw,
+  [...part.cliReferenceRaw, ...scopedRefs]);
+const key = r => (r.profile||'default')+':'+r.session_id;
+const rendered = {};
+for (const row of out) {
+  rendered[key(row)] = null;
+  for (const c of (row._child_sessions||[])) rendered[key(c)] = key(row);
+}
+console.log(JSON.stringify({rendered, top: out.map(key), scopedRefs: scopedRefs.map(key),
+  sessionsRaw: part.sessionsRaw.map(key)}));
+""")
+    assert out["sessionsRaw"] == ["default:ck-kid"], (
+        f"the live child must survive the partition: {out}")
+    assert out["scopedRefs"] == ["default:ck"], (
+        f"the archived ancestor must reach the reference set: {out}")
+    assert out["rendered"] == {} and out["top"] == [], (
+        f"a child with a hidden archived ancestor must not be listed: {out}")
+
+
+def test_an_archived_child_nests_under_its_loaded_parent():
+    """#8782 (4) control: once the parent IS on the page, the child nests under
+    it instead of standing as a top-level row. This control must keep passing —
+    archived children are not broadly hidden."""
+    out = _run("""
+global._showArchived = true;
+global._activeProject = NO_PROJECT_FILTER;
+global._sessionSourceFilter = 'cli';
+const child = {session_id:'ck-kid', profile:'default', parent_session_id:'ck',
+  relationship_type:'child_session', raw_source:'subagent', source_tag:'subagent',
+  session_source:'other', is_cli_session:false, read_only:true, archived:true,
+  message_count:3, last_message_at:101, updated_at:101, sidebar_is_cli_session:true};
+const parent = {session_id:'ck', profile:'default', archived:true, session_source:'cli',
+  raw_source:'cli', source_tag:'cli', is_cli_session:true, message_count:5,
+  last_message_at:100, updated_at:100, sidebar_is_cli_session:true};
+global._sidebarReferenceSessions = [];
+const part = _partitionSidebarSessionRows([child, parent], null);
 const out = _renderSidebarRowsFromRawSessions(part.sessionsRaw,
   [...part.cliReferenceRaw, ..._scopedSidebarReferenceRows(true, part.projectIdFor)]);
 const key = r => (r.profile||'default')+':'+r.session_id;
@@ -238,8 +371,9 @@ for (const row of out) {
 }
 console.log(JSON.stringify({rendered, top: out.map(key)}));
 """)
-    assert "ck-kid" not in out["rendered"], (
-        f"the child must not render as a top-level archived row: {out}")
+    assert out["top"] == ["default:ck"], out
+    assert out["rendered"]["default:ck-kid"] == "default:ck", (
+        f"a loaded parent must keep its child nested under it: {out}")
 
 
 # ---------------------------------------------------------------------------

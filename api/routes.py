@@ -14111,11 +14111,17 @@ def _sidebar_delegated_child_lineage_metadata(rows) -> tuple[dict[str, dict], di
     hold the same session id, and one profile's row must never stand in for
     another's (the same rule ``_sidebar_rows_by_profile`` follows).
 
+    The per-profile path is resolved with the OWNER-STRICT resolver: when a
+    named profile has no ``state.db`` of its own, its lineage and host source
+    stay unknown and the row keeps its own bucket.  The generic resolver
+    falls back to the active profile's database, which would let another
+    owner's lineage and host source decide this profile's bucket.
+
     Returns ``(lineage_by_session_id, host_source_by_session_id)``. Nothing is
     mutated here.
     """
     from api.agent_sessions import read_session_lineage_metadata
-    from api.models import _agent_state_db_path
+    from api.models import _strict_agent_state_db_path
 
     by_profile: dict[str, list[str]] = defaultdict(list)
     for row in rows:
@@ -14137,7 +14143,11 @@ def _sidebar_delegated_child_lineage_metadata(rows) -> tuple[dict[str, dict], di
     host_sources: dict[str, str] = {}
     for profile, session_ids in by_profile.items():
         try:
-            db_path = _agent_state_db_path(profile=profile or None)
+            # Owner-strict: a named profile with no state.db is UNKNOWN. The
+            # generic resolver falls back to the active profile's database,
+            # which would let another owner's lineage and host source decide
+            # this profile's sidebar bucket (and drop its rows).
+            db_path = _strict_agent_state_db_path(profile=profile or None)
         except Exception:
             db_path = None
         if not db_path or not Path(db_path).exists():
