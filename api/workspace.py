@@ -929,6 +929,92 @@ def _is_within(path: Path, root: Path) -> bool:
         return False
 
 
+_PROFILE_STATE_DENY_SUBDIRS: tuple[str, ...] = (
+    "sessions",
+    "memories",
+    "cron",
+    "logs",
+    "checkpoints",
+    "backups",
+    "media_snapshots",
+)
+
+
+def _profile_state_deny_reason(candidate: Path) -> str | None:
+    """Return a refusal reason if *candidate* is inside a Hermes profile state subdir.
+
+    Mirrors the directory-level boundary in ``api.routes._media_deny_reason`` so
+    the workspace route cannot be used to expose ``sessions``, ``memories``,
+    ``cron``, ``logs``, ``checkpoints``, ``backups``, or ``media_snapshots``
+    under any Hermes root (active ``HERMES_HOME``, ``~/.hermes``, default
+    profile home, ``STATE_DIR``, or any ``<root>/profiles/<name>``), nor their
+    ``webui`` / ``webui_state`` subdirectories.
+    """
+    _home = _home_path()
+    _hermes_home = _expanduser_path(os.getenv("HERMES_HOME", str(_home / ".hermes")))
+
+    _state_dir: Path | str | None = None
+    try:
+        from api.config import STATE_DIR as _STATE_DIR
+        _state_dir = _STATE_DIR
+    except Exception:
+        _state_dir = None
+
+    _base_hermes_home: Path | str | None = None
+    try:
+        from api.profiles import _DEFAULT_HERMES_HOME as _BASE_HH
+        _base_hermes_home = _BASE_HH
+    except Exception:
+        _base_hermes_home = None
+
+    hermes_roots: list[Path] = []
+    for _raw_root in (_hermes_home, _home / ".hermes", _base_hermes_home, _state_dir):
+        if _raw_root is None:
+            continue
+        try:
+            _resolved_root = _expanduser_path(_raw_root).resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if _resolved_root not in hermes_roots:
+            hermes_roots.append(_resolved_root)
+
+    profile_roots: list[Path] = []
+    for _root in list(hermes_roots):
+        _profiles_dir = _root / "profiles"
+        try:
+            if _profiles_dir.is_dir():
+                for _pchild in _profiles_dir.iterdir():
+                    if _pchild.is_dir():
+                        try:
+                            _pr = _pchild.resolve()
+                        except (OSError, RuntimeError, ValueError):
+                            continue
+                        if _pr not in hermes_roots and _pr not in profile_roots:
+                            profile_roots.append(_pr)
+        except OSError:
+            pass
+    hermes_roots.extend(profile_roots)
+
+    def _norm(p: Path) -> str:
+        return os.path.normcase(str(Path(p).resolve())).casefold()
+
+    try:
+        cand_norm = _norm(candidate)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+    for _root in hermes_roots:
+        for _base in (_root, _root / "webui", _root / "webui_state"):
+            for _sub in _PROFILE_STATE_DENY_SUBDIRS:
+                try:
+                    deny_norm = _norm(_base / _sub)
+                    if os.path.commonpath([cand_norm, deny_norm]) == deny_norm:
+                        return f"Path is inside a protected Hermes state directory: {candidate}"
+                except (OSError, RuntimeError, ValueError):
+                    continue
+    return None
+
+
 def _trusted_workspace_roots(profile: str | Path | None = None) -> list[Path]:
     """Return the host directories workspace suggestions may traverse.
 
@@ -1110,6 +1196,10 @@ def resolve_trusted_workspace(path: str | Path | None = None, profile: str | Pat
     if remote_candidate is not None:
         return remote_candidate
 
+    _state_deny = _profile_state_deny_reason(candidate)
+    if _state_deny:
+        raise ValueError(_state_deny)
+
     # (A) Trusted if under the user's home directory — cross-platform via Path.home()
     # Must be checked before system roots to allow symlinks like /var/home.
     _home = _home_path()
@@ -1283,6 +1373,10 @@ def validate_workspace_to_add(path: str, profile: str | Path | None = None) -> P
 
     if remote_candidate is not None:
         return remote_candidate
+
+    _state_deny = _profile_state_deny_reason(candidate)
+    if _state_deny:
+        raise ValueError(_state_deny)
 
     # Home directory is always trusted regardless of where it lives on disk
     # (e.g. /var/home/... on systemd-homed Fedora/RHEL).
