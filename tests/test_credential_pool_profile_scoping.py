@@ -81,3 +81,85 @@ def test_has_explicit_pool_credentials_is_profile_scoped(monkeypatch):
     assert config._has_explicit_pool_credentials("custom:bothub") is True
 
     config._CREDENTIAL_POOL_CACHE.clear()
+
+
+def test_pool_cache_reloads_after_auth_store_rotation(monkeypatch, tmp_path):
+    """An OAuth token rotated into auth.json must not be served stale (#9578).
+
+    The agent rewrites auth.json when it refreshes a Claude OAuth token. The
+    WebUI process keeps running, so the cached pool must notice the write and
+    reload — without letting one profile's pool satisfy another's lookup.
+    """
+    import json
+    import os
+
+    config._CREDENTIAL_POOL_CACHE.clear()
+    profile_a = tmp_path / "profileA" / "auth.json"
+    profile_b = tmp_path / "profileB" / "auth.json"
+    for path in (profile_a, profile_b):
+        path.parent.mkdir()
+
+    def write_token(path, token, mtime_ns):
+        path.write_text(json.dumps({"credential_pool": {"anthropic": [{"access_token": token}]}}))
+        os.utime(path, ns=(mtime_ns, mtime_ns))
+
+    write_token(profile_a, "FAKE-TOKEN-A1", 1_000_000_000)
+    write_token(profile_b, "FAKE-TOKEN-B1", 1_000_000_000)
+
+    active = {"path": profile_a}
+    loads = []
+    monkeypatch.setattr(config, "_get_auth_store_path", lambda: active["path"])
+    monkeypatch.setattr(config, "_resolve_provider_alias", lambda p: p)
+
+    class _TokenEntry:
+        source = "claude_code"
+        label = "oauth"
+        key_source = "auth.json"
+
+        def __init__(self, token):
+            self.access_token = token
+
+        def to_dict(self):
+            return {"access_token": self.access_token}
+
+    def _fake_load_pool(provider):
+        loads.append((str(active["path"]), provider))
+        data = json.loads(Path(active["path"]).read_text())
+        return _FakePool([_TokenEntry(e["access_token"]) for e in data["credential_pool"][provider]])
+
+    fake_cp = types.ModuleType("agent.credential_pool")
+    fake_cp.load_pool = _fake_load_pool
+    fake_agent = sys.modules.get("agent")
+    if fake_agent is None:
+        fake_agent = types.ModuleType("agent")
+        fake_agent.__path__ = []
+        monkeypatch.setitem(sys.modules, "agent", fake_agent)
+    else:
+        monkeypatch.setattr(fake_agent, "credential_pool", fake_cp, raising=False)
+    monkeypatch.setitem(sys.modules, "agent.credential_pool", fake_cp)
+
+    def tokens():
+        return [p["access_token"] for p in config._pool_entry_payloads("anthropic")]
+
+    try:
+        assert tokens() == ["FAKE-TOKEN-A1"]
+        active["path"] = profile_b
+        assert tokens() == ["FAKE-TOKEN-B1"]
+        assert len(loads) == 2
+
+        # Unchanged auth store: served from cache, no reload.
+        active["path"] = profile_a
+        assert tokens() == ["FAKE-TOKEN-A1"]
+        assert len(loads) == 2
+
+        # The agent rotates profile A's OAuth token while the WebUI keeps running.
+        write_token(profile_a, "FAKE-TOKEN-A2", 2_000_000_000)
+        assert tokens() == ["FAKE-TOKEN-A2"]
+        assert len(loads) == 3
+
+        # Profile B is untouched: its cached pool stays isolated and valid.
+        active["path"] = profile_b
+        assert tokens() == ["FAKE-TOKEN-B1"]
+        assert len(loads) == 3
+    finally:
+        config._CREDENTIAL_POOL_CACHE.clear()

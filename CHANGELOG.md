@@ -39,6 +39,8 @@
 
 ### Fixed
 
+- **The Anthropic quota chip no longer disappears after a Claude OAuth token rotation (#9578).** The credential-pool cache now records the auth.json fingerprint (mtime, size, inode) for each cached pool and reloads it when the profile's auth store changes. Before this, it was only reloaded after 24 hours, so the quota lookup kept sending a rotated-away access token and got a 401 until the WebUI restarted. Cache keys stay profile-scoped.
+
 - **The "Agent runtime changed, restart" refusal now logs why the Agent revision couldn't be read (#9378).** `_read_agent_revision` returned nothing, silently, in nine different unreadable states, and the admission guard turns that into the same fail-closed 409 as a genuinely updated Agent. Operators couldn't tell "the Agent checkout moved" from "Git couldn't be read for a moment". Each unreadable exit now logs one bounded, single-line warning naming the failing step, Git's return code and a short excerpt of its output. Before raising, the guard says whether the revision was unreadable or really changed. It's logging only: no verdict, return value or response changes. Thanks @chhxbchhxb.
 
 - **The startup malloc arena cap now handles malformed operator settings safely and says so (#9382, follow-ups to #9359 from #9052).** This refines the #9359 rule.
