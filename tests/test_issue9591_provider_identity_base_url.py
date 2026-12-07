@@ -57,8 +57,11 @@ def _agent_alias_table(real_alias):
     """The installed Agent's table maps the local servers to ``custom``."""
 
     def _alias(name):
-        if str(name or "").strip().lower() in {"ollama", "vllm", "local"}:
+        key = str(name or "").strip().lower()
+        if key in {"ollama", "vllm", "local"}:
             return "custom"
+        if key in {"grok", "x-ai", "x.ai"}:
+            return "xai"
         return real_alias(name)
 
     return _alias

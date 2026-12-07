@@ -7731,6 +7731,16 @@ def _provider_is_config_declared(provider_id: str, config_obj: dict) -> bool:
         return True
 
 
+# #9591: saved alias spellings whose picker group is the canonical id. A pick
+# from that group keeps the saved provider and its Base URL.
+_BASE_URL_KEEP_ALIAS_PAIRS = frozenset({
+    ("ollama", "custom"),
+    ("vllm", "custom"),
+    ("local", "custom"),
+    ("claude", "anthropic"),
+})
+
+
 def set_hermes_default_model(model_id: str, provider: str | None = None, advanced: dict | None = None) -> dict:
     """Persist the Hermes default model in config.yaml and reload runtime config."""
     selected_model = str(model_id or "").strip()
@@ -7787,20 +7797,17 @@ def set_hermes_default_model(model_id: str, provider: str | None = None, advance
         persisted_provider = str(requested_provider or resolved_provider or previous_provider or "").strip()
         provider_override_won = bool(requested_provider and requested_provider != str(resolved_provider or "").strip())
         # The page posts the id of the picker group the model is listed under.
-        # The catalog lists a saved alias spelling under its canonical group
-        # (``ollama``/``vllm``/``local`` under ``custom`` when the Agent aliases
-        # them, ``claude`` under ``anthropic``). A pick from that group is the
-        # saved provider, not a switch: keep the stored spelling, so the save
-        # takes the same-provider path below and ``model.base_url`` stays
-        # (#9591). Named ``custom:<name>`` groups keep the switch path.
+        # The catalog lists these saved alias spellings under their canonical
+        # group (``ollama``/``vllm``/``local`` under ``custom`` when the Agent
+        # aliases them, ``claude`` under ``anthropic``). A pick from that group
+        # is the saved provider, not a switch: keep the stored spelling, so the
+        # save takes the same-provider path below and ``model.base_url`` stays
+        # (#9591). Only these pairs; every other spelling keeps master's path.
         saved = previous_provider.lower()
         posted = str(provider or "").strip().lower()
         if (
             persisted_provider != previous_provider
-            and saved
-            and posted
-            and saved != posted
-            and not posted.startswith("custom:")
+            and (saved, posted) in _BASE_URL_KEEP_ALIAS_PAIRS
         ):
             try:
                 # The catalog's call for the configured provider

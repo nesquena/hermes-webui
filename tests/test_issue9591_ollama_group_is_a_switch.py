@@ -27,6 +27,7 @@ from tests.test_issue9591_provider_identity_base_url import (
 # alias tables (each test runs with both).
 config_file = base.config_file
 alias_table = base.alias_table
+agent_aliases = base.agent_aliases
 
 KEY_A = "DUMMYKEY-A"
 RELAY = {"name": "relay", "base_url": RELAY_URL, "models": ["relay-model", "relay-model-2"]}
@@ -96,3 +97,24 @@ def test_alias_spelling_on_a_named_records_url_keeps_master_path(config_file, al
     })
     post_default_model("relay-model-2", "custom", dict(PAGE_ADVANCED))
     assert _route(config_file) == {"provider": "custom", "default": "relay-model-2"}
+
+
+XAI_URL = "https://xai-proxy.example.test/v1"
+
+
+@pytest.mark.parametrize("record", [False, True])
+@pytest.mark.parametrize("saved", ["grok", "x.ai", "x-ai"])
+def test_only_the_named_alias_pairs_keep_the_saved_spelling(config_file, agent_aliases, saved, record):
+    """The Agent also aliases grok/x.ai/x-ai to ``xai``, and a ``providers.x-ai``
+    entry is listed as its own ``x-ai`` group. Only ollama/vllm/local under
+    ``custom`` and claude under ``anthropic`` keep the saved spelling; a pick
+    from ``xai`` is master's switch."""
+    data = {"model": {"provider": saved, "default": "grok-4.6", "base_url": XAI_URL, "api_key": KEY_A}}
+    if record:
+        data["providers"] = {"x-ai": {"base_url": XAI_URL}}
+    _write(config_file, data)
+    post_default_model("grok-4.1-fast", "xai", dict(PAGE_ADVANCED))
+    block = _route(config_file)
+    assert block["provider"] == "xai"
+    assert block["default"] == "grok-4.1-fast"
+
