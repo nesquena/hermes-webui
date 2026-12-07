@@ -19053,11 +19053,49 @@ def handle_get(handler, parsed) -> bool:
         if not sid:
             return bad(handler, "Missing session_id")
         try:
-            from api.session_ops import session_status
+            from api.session_ops import session_status, status_payload
             _clear_stale_stream_state(get_session(sid, metadata_only=True))
             return j(handler, session_status(sid))
-        except KeyError:
+        except SessionFileNamesOtherSession:
+            # #9019: this sidecar names another session, so this id is not
+            # found. Never fall through to the foreign branch below, which
+            # would synthesize a CLI session over the refused file.
             return bad(handler, "Session not found", 404)
+        except KeyError:
+            # #9568: no WebUI sidecar. A CLI/Desktop/gateway session that only
+            # lives in state.db is served by GET /api/session through the
+            # shared foreign-session synthesizer, so /status must resolve it
+            # by the SAME boundary instead of 404ing on the missing sidecar —
+            # otherwise the hidden-tab poll can never attach its renderer.
+            # The helper keeps the #2782 deleted-WebUI-session 404 contract
+            # and the #4911 source-ownership gate, so both endpoints agree.
+            cli_meta = _lookup_cli_session_metadata(sid)
+            _session_profile = (cli_meta or {}).get("profile") or None
+            # Claude Code / Codex rows are profile-less by construction (they
+            # live outside the Hermes profile tree), so exempt them from the
+            # profile gate exactly like the content route does.
+            _profile_agnostic = _is_profile_agnostic_foreign_session(cli_meta)
+            if not _profile_agnostic and not _session_visible_to_active_profile(_session_profile, handler):
+                if _session_profile:
+                    # Valid CLI/foreign session owned by a KNOWN other
+                    # profile: 409 so the client can offer to switch (#5419).
+                    return j(handler, {
+                        "error": "Session belongs to a different profile",
+                        "code": "session_profile_mismatch",
+                        "session_id": sid,
+                        "profile": _session_profile,
+                    }, status=409)
+                # Missing session (cli_meta={} -> profile=None): keep the 404
+                # self-heal path (no useless 409 with profile=null).
+                return bad(handler, "Session not found", 404)
+            synth, reason = _claim_or_synthesize_cli_session(sid, cli_meta=cli_meta or {})
+            if reason == "was_webui" or synth is None:
+                # 'was_webui': deleted WebUI session → 404 self-heal (#2782).
+                # 'no_foreign_state' / 'invalid_sid': nothing to report.
+                return bad(handler, "Session not found", 404)
+            # Same payload builder as the sidecar branch, built from the
+            # synthesized Session (real state.db message count, no stream).
+            return j(handler, status_payload(synth))
 
     if parsed.path == "/api/session/delegations":
         # #8019: advisory read-only live-delegation snapshot for one session.
