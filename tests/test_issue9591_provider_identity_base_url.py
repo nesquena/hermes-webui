@@ -1,14 +1,14 @@
-"""#9591: the main Settings save compares providers by identity, not spelling.
+"""#9591: the main Settings save decides "same provider" with the picker's grouping.
 
-The Settings picker lists the saved endpoint under its resolved provider id:
-``provider: claude`` is shown in the ``anthropic`` group and ``provider: ollama``
-(which the Agent aliases to ``custom``) in the generic ``custom`` group. The page
-posts that group id with the picked model. A pick from that group is the saved
-provider, so the save keeps the stored spelling and ``model.base_url``; only a
-real provider change drops the old provider's ``base_url`` (#4728).
-
-A real provider change also drops the previous provider's saved ``api_key``
-override, before the request's own advanced options are applied.
+The Settings picker lists the saved endpoint in one group, the catalog's active
+provider: ``provider: claude`` in the ``anthropic`` group, ``provider: ollama``
+(which the Agent aliases to ``custom``) in the generic ``custom`` group, and an
+endpoint on a named record's URL in that record's ``custom:<name>`` group. The
+page posts the group id with the picked model. A pick from that group changes
+only the model: the save keeps the stored spelling, ``model.base_url`` and
+``model.api_key``. A real provider change drops the old provider's ``base_url``
+(#4728) and its saved ``api_key`` override, before the request's own advanced
+options are applied.
 """
 
 import json
@@ -167,21 +167,67 @@ def test_shared_url_pick_of_unlisted_model_keeps_the_saved_records_route(config_
     assert config.resolve_model_provider("model-live")[1] == "custom:gw-b"
 
 
-def test_aliased_saved_provider_on_a_named_records_url_switching_to_that_record(
+def test_shared_url_saved_group_follows_model_default_over_env_model(config_file, monkeypatch):
+    """The catalog groups the saved endpoint by ``model.default`` even when an
+    env model override names another record's model; the save does too."""
+    monkeypatch.setenv("HERMES_MODEL", "model-a")
+    _write(config_file, _gateway_config())
+    assert config.get_available_models()["active_provider"] == "custom:gw-b"
+    set_hermes_default_model("model-b2", provider="custom:gw-b")
+    assert _block(config_file) == {
+        "provider": "custom", "default": "model-b2", "base_url": GATEWAY_URL, "api_key": "DUMMYKEY-G",
+    }
+
+
+def test_aliased_saved_provider_on_a_named_records_url_keeps_saved_identity(
     config_file, ollama_aliases_to_custom,
 ):
-    """``ollama`` saved on the URL a named record also uses: a pick from the
-    record's group is that record, with its own connection, not the saved one."""
-    _write(config_file, {
-        "model": {"provider": "ollama", "default": "llama3.1:8b", "base_url": RELAY_URL, "api_key": "DUMMYKEY-O"},
+    """``ollama`` saved on the URL a named record also uses: the picker lists
+    the endpoint in the record's group, so a pick from it changes only the model."""
+    data = {
+        "model": {"provider": "ollama", "default": "relay-model", "base_url": RELAY_URL, "api_key": "DUMMYKEY-O"},
         "providers": {"ollama": {"base_url": RELAY_URL}},
         "custom_providers": [_relay(api_key="DUMMYKEY-R")],
-    })
-    set_hermes_default_model("relay-model", provider="custom:relay")
-    block = _block(config_file)
-    assert block["provider"] == "custom:relay"
-    assert block["default"] == "relay-model"
-    assert "api_key" not in block
+    }
+    _write(config_file, data)
+    assert config.get_available_models()["active_provider"] == "custom:relay"
+    set_hermes_default_model("relay-model-2", provider="custom:relay")
+    assert _block(config_file) == {**data["model"], "default": "relay-model-2"}
+
+
+def _aliased_on_relay_url(saved_provider, record_key):
+    data = {
+        "model": {"provider": saved_provider, "default": "relay-model", "base_url": RELAY_URL, "api_key": "DUMMYKEY-O"},
+        "custom_providers": [_relay(api_key=record_key)],
+    }
+    if saved_provider == "ollama":
+        data["providers"] = {"ollama": {"base_url": RELAY_URL}}
+    return data
+
+
+@pytest.mark.parametrize("record_key", [None, "DUMMYKEY-R"], ids=["keyless-record", "keyed-record"])
+@pytest.mark.parametrize(
+    ("saved_provider", "kept_as"), [("ollama", "ollama"), ("local", "custom")], ids=["ollama", "local"],
+)
+def test_aliased_saved_provider_on_a_named_records_url_pick_changes_only_the_model(
+    config_file, ollama_aliases_to_custom, saved_provider, kept_as, record_key,
+):
+    """``local`` is then written as ``custom`` (#1384), with the same URL and key."""
+    _write(config_file, _aliased_on_relay_url(saved_provider, record_key))
+    set_hermes_default_model("relay-model-2", provider="custom:relay", advanced=dict(PAGE_ADVANCED))
+    assert _block(config_file) == {
+        "provider": kept_as, "default": "relay-model-2", "base_url": RELAY_URL, "api_key": "DUMMYKEY-O",
+    }
+
+
+@pytest.mark.parametrize("posted", ["custom:relay", "ollama"], ids=["group-id", "stored-spelling"])
+def test_aliased_saved_provider_on_a_named_records_url_resave_is_unchanged(
+    config_file, ollama_aliases_to_custom, posted,
+):
+    data = _aliased_on_relay_url("ollama", None)
+    _write(config_file, data)
+    set_hermes_default_model("relay-model", provider=posted, advanced=dict(PAGE_ADVANCED))
+    assert _block(config_file) == data["model"]
 
 
 # ── shapes that already keep their URL ───────────────────────────────────────
@@ -247,6 +293,24 @@ def test_env_ref_provider_kept_on_same_provider_pick(config_file, monkeypatch):
     assert _block(config_file) == {
         "provider": "${HERMES_TEST_9591_PROVIDER}", "default": "claude-opus-4.6", "base_url": PROXY_URL,
     }
+
+
+@pytest.mark.parametrize("ref_in", ["model", "record"])
+def test_env_ref_url_matching_a_named_record_is_decided_expanded(config_file, monkeypatch, ref_in):
+    """The picker sees expanded URLs: a bare ``custom`` endpoint whose
+    ``${VAR}`` URL is the record's URL is listed in the record's group."""
+    monkeypatch.setenv("HERMES_TEST_9591_RELAY_URL", RELAY_URL)
+    ref = "${HERMES_TEST_9591_RELAY_URL}"
+    record = _relay()
+    model = {"provider": "custom", "default": "relay-model", "base_url": RELAY_URL, "api_key": "DUMMYKEY-P"}
+    if ref_in == "model":
+        model["base_url"] = ref
+    else:
+        record["base_url"] = ref
+    _write(config_file, {"model": model, "custom_providers": [record]})
+    assert config.get_available_models()["active_provider"] == "custom:relay"
+    set_hermes_default_model("relay-model-2", provider="custom:relay", advanced=dict(PAGE_ADVANCED))
+    assert _block(config_file) == {**model, "default": "relay-model-2"}
 
 
 # ── the saved api_key override follows the provider ──────────────────────────
@@ -361,12 +425,89 @@ def _picker_group_for(model_id):
     raise AssertionError(f"{model_id} not listed by the picker")
 
 
-def test_ollama_shape_pick_from_the_pickers_own_group_keeps_base_url(config_file, local_endpoint):
+def test_ollama_shape_pick_from_the_pickers_own_group_keeps_base_url(
+    config_file, local_endpoint, ollama_aliases_to_custom,
+):
     _write(config_file, _ollama_shape(base_url=local_endpoint))
     group, active = _picker_group_for("qwen2.5:7b")
-    assert group == active  # the endpoint's models are listed under the saved provider's group
+    assert group == active == "custom"  # the endpoint's models are listed under the saved provider's group
 
     set_hermes_default_model("qwen2.5:7b", provider=group)
 
     assert _block(config_file) == {"provider": "ollama", "default": "qwen2.5:7b", "base_url": local_endpoint}
     assert _picker_group_for("qwen2.5:7b") == (group, active)
+
+
+def test_ollama_on_a_named_records_url_pick_from_the_pickers_own_group(
+    config_file, local_endpoint, ollama_aliases_to_custom,
+):
+    data = {
+        "model": {"provider": "ollama", "default": "llama3.1:8b", "base_url": local_endpoint, "api_key": "DUMMYKEY-O"},
+        "providers": {"ollama": {"base_url": local_endpoint}},
+        "custom_providers": [{"name": "relay", "base_url": local_endpoint}],
+    }
+    _write(config_file, data)
+    group, active = _picker_group_for("qwen2.5:7b")
+    assert group == active == "custom:relay"
+
+    set_hermes_default_model("qwen2.5:7b", provider=group, advanced=dict(PAGE_ADVANCED))
+
+    assert _block(config_file) == {**data["model"], "default": "qwen2.5:7b"}
+    assert _picker_group_for("qwen2.5:7b") == (group, active)
+
+
+# ── one grouping for the picker and the save ─────────────────────────────────
+
+
+def test_catalog_and_save_share_the_saved_endpoint_grouping(config_file, local_endpoint, monkeypatch):
+    """Whatever group the catalog lists the saved endpoint under is the group
+    the save treats as the saved provider."""
+    _write(config_file, {
+        "model": {"provider": "anthropic", "default": "claude-sonnet-4.5", "api_key": "DUMMYKEY-S"},
+        "custom_providers": [{"name": "relay", "base_url": local_endpoint}],
+    })
+    monkeypatch.setattr(config, "_saved_endpoint_provider_id", lambda config_obj, model_id=None: "custom:relay")
+    config.invalidate_models_cache()
+    assert config.get_available_models()["active_provider"] == "custom:relay"
+
+    set_hermes_default_model("qwen2.5:7b", provider="custom:relay", advanced=dict(PAGE_ADVANCED))
+
+    assert _block(config_file) == {"provider": "anthropic", "default": "qwen2.5:7b", "api_key": "DUMMYKEY-S"}
+
+
+# ── what the save still normalises ───────────────────────────────────────────
+
+
+def test_request_in_other_case_or_spacing_is_the_saved_provider(config_file):
+    _write(config_file, {"model": {
+        "provider": " MyProxy ", "default": "proxy-model", "base_url": PROXY_URL, "api_key": "DUMMYKEY-P",
+    }})
+    set_hermes_default_model("proxy-model-2", provider="  myproxy ", advanced=dict(PAGE_ADVANCED))
+    block = _block(config_file)
+    assert (block["provider"].strip(), block["default"]) == ("MyProxy", "proxy-model-2")
+    assert (block["base_url"], block["api_key"]) == (PROXY_URL, "DUMMYKEY-P")
+
+
+def test_empty_saved_provider_is_not_the_requested_one(config_file):
+    _write(config_file, {"model": {"default": "claude-sonnet-4.5", "base_url": PROXY_URL, "api_key": "DUMMYKEY-P"}})
+    set_hermes_default_model("claude-opus-4.6", provider="anthropic", advanced=dict(PAGE_ADVANCED))
+    assert _block(config_file) == {"default": "claude-opus-4.6", "provider": "anthropic"}
+
+
+def test_model_as_a_plain_string_is_replaced(config_file):
+    _write(config_file, {"model": "claude-sonnet-4.5"})
+    set_hermes_default_model("claude-opus-4.6", provider="anthropic", advanced=dict(PAGE_ADVANCED))
+    assert _block(config_file) == {"default": "claude-opus-4.6", "provider": "anthropic"}
+
+
+def test_unparseable_saved_url_falls_back_to_comparing_spellings(config_file, ollama_aliases_to_custom):
+    """A saved URL the resolver cannot parse makes the save compare spellings,
+    as before #9591: another spelling is a switch, the stored one is not."""
+    bad_url = "http://[::1:11434/v1"
+    _write(config_file, _ollama_shape(base_url=bad_url, api_key="DUMMYKEY-O"))
+    set_hermes_default_model("qwen2.5:7b", provider="ollama", advanced=dict(PAGE_ADVANCED))
+    assert _block(config_file) == {
+        "provider": "ollama", "default": "qwen2.5:7b", "base_url": bad_url, "api_key": "DUMMYKEY-O",
+    }
+    set_hermes_default_model("claude-opus-4.6", provider="anthropic", advanced=dict(PAGE_ADVANCED))
+    assert _block(config_file) == {"provider": "anthropic", "default": "claude-opus-4.6"}
