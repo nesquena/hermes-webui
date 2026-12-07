@@ -3460,6 +3460,27 @@ def _managed_record_allows_destination(record, base_url, *, origin=None):
         return True
     if _has_env_ref(base_url):
         return False
+    if not destinations:
+        # The record holds a managed credential but declares no endpoint of
+        # its own. Its provider's DEFAULT endpoint must stay routable — the
+        # runtime fills it in, and refusing it made every chat on that
+        # provider a 400. An endpoint the profile supplies is still refused:
+        # the merged view can only carry one here because this managed record
+        # declared none, so any literal URL field (or a model.base_url that
+        # applies to this provider) is the profile's.
+        if isinstance(record, dict):
+            for field in _RAW_PROVIDER_URL_FIELDS:
+                value = record.get(field)
+                if isinstance(value, str) and value.strip():
+                    return False
+        model_cfg = _provider_read_config().get("model", {}) or {}
+        if isinstance(model_cfg, dict):
+            model_provider = str(model_cfg.get("provider") or "").strip().lower()
+            if model_provider == str(origin).strip().lower() and str(
+                model_cfg.get("base_url") or ""
+            ).strip():
+                return False
+        return True
     return str(base_url or "").strip().rstrip("/") in destinations
 
 
@@ -4362,9 +4383,27 @@ def _managed_route_refusal(bundle: dict) -> dict | None:
         if selected is None:
             return None
         origin = str(selected)
-    record = _get_providers_cfg().get(origin)
+    providers_cfg = _get_providers_cfg()
+    record = providers_cfg.get(origin)
     if not isinstance(record, dict):
-        return None
+        # Route resolution normalises provider names (case, underscores,
+        # aliases) before it builds the bundle; the managed file may spell the
+        # same provider differently. Match the record the route actually
+        # resolved to, not the literal spelling the bundle happens to carry —
+        # otherwise a differently-spelled name skipped this check entirely and
+        # the managed key followed a profile-chosen endpoint.
+        canonical = _canonicalise_provider_id(origin)
+        matched_name = None
+        for name, candidate in providers_cfg.items():
+            if not isinstance(candidate, dict):
+                continue
+            if _canonicalise_provider_id(name) == canonical:
+                record = candidate
+                matched_name = str(name)
+                break
+        if not isinstance(record, dict):
+            return None
+        origin = matched_name
     if _managed_record_allows_destination(record, bundle.get("base_url"), origin=origin):
         return None
     return {

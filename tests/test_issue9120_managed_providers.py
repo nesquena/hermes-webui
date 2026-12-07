@@ -1043,3 +1043,73 @@ def test_independent_custom_row_is_not_judged_by_an_unrelated_managed_record(
     )
     assert status == 200
     assert constructed == [(MODEL, OTHER, "profile-own")]
+
+
+# ── managed keys for built-in providers, and provider-name spelling ─────────
+#
+# A managed record may hold only a credential: its provider's default endpoint
+# must stay routable while a profile-supplied endpoint stays refused. Route
+# resolution normalises the provider name before building the bundle, so the
+# binding check must match the record the route resolved to, not the literal
+# spelling the profile or the session happens to carry.
+
+
+@pytest.mark.parametrize(
+    "provider, model, credential",
+    [
+        ("openrouter", "openai/gpt-4o", {"api_key": KEY}),
+        ("openai", "gpt-4o", {"api_key": KEY}),
+        ("anthropic", "m1", {"api_key": KEY}),
+        ("gemini", "gemini-2.5-pro", {"api_key": KEY}),
+        ("openrouter", "openai/gpt-4o", {"key_cmd": "printf managed-fixture-only"}),
+    ],
+    ids=["openrouter", "openai", "anthropic", "gemini", "openrouter-key_cmd"],
+)
+def test_a_managed_key_for_a_builtin_provider_keeps_the_providers_own_route(
+    installation, monkeypatch, tmp_path, provider, model, credential
+):
+    """A record with a managed key and no endpoint must not refuse the default.
+
+    The provider's own default endpoint is routable for such a record; the
+    empty endpoint set used to refuse it, turning every chat on that provider
+    into a 400.
+    """
+    write_yaml(installation.profile, {"model": {"provider": provider, "default": model}})
+    write_yaml(installation.managed, {"providers": {provider: credential}})
+    config.reload_config()
+    config.invalidate_models_cache()
+    status, _type, constructed = chat_as(monkeypatch, tmp_path, model, provider)
+    assert status == 200, (status, _type)
+    assert len(constructed) == 1
+
+
+@pytest.mark.parametrize(
+    "managed_key, profile_provider, model, session_provider",
+    [
+        ("lmstudio", "LMSTUDIO", "m1", "LMSTUDIO"),
+        ("lmstudio", "LMStudio", "m1", None),
+        ("lmstudio", "lmstudio", "@LMSTUDIO:m1", None),
+        ("LMStudio", "lmstudio", "m1", "lmstudio"),
+        ("openrouter", "OpenRouter", "m1", "OpenRouter"),
+        ("anthropic", "Anthropic", "m1", "Anthropic"),
+        ("custom", "CUSTOM", "m1", "CUSTOM"),
+    ],
+)
+def test_the_chat_rule_does_not_depend_on_how_the_provider_name_is_spelled(
+    installation, monkeypatch, tmp_path, managed_key, profile_provider, model, session_provider
+):
+    """Route resolution normalises the provider name; the rule must follow it.
+
+    The managed key is bound to the endpoint its record declares, whatever
+    spelling the profile or the session uses for the same provider. The key
+    must never reach the profile-supplied endpoint.
+    """
+    write_yaml(
+        installation.profile,
+        {"model": {"provider": profile_provider, "base_url": OTHER, "default": "m1"}},
+    )
+    write_yaml(installation.managed, {"providers": {managed_key: {"base_url": URL, "api_key": KEY}}})
+    config.reload_config()
+    config.invalidate_models_cache()
+    _status, _type, constructed = chat_as(monkeypatch, tmp_path, model, session_provider)
+    assert KEY not in repr(constructed)
