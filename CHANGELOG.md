@@ -348,6 +348,8 @@
 
 ### Internal
 
+- **MCP: the log names the real reason the runtime ledger couldn't load (#9600, refs #9560).** When the Agent has no MCP runtime store module, the error's cause is still the failed `tools.mcp_tool` import. Any other store failure, such as a missing dependency inside the store, is now logged as its own cause instead of being hidden behind that import. The message and error type are unchanged. A test also checks that only `api/mcp_runtime.py` names the Agent's MCP function modules, whatever the lookup style.
+
 - **The share hidden-text parser test handles CRLF line endings (#9575, thanks @zhangkom).** The fixture that extracts the media parser from the production JavaScript now normalises line endings first, so the test also works on a checkout with Windows (CRLF) line endings. Test-only; no production code changes.
 
 - **The context-lookup host tests also skip when `requests` or `httpx` is installed but fails to import, and the skip names the error (#9583, refs #8822 and #9576).** #9576 made the 37 lookup tests skip when either library is missing. A library that's installed but raises a plain `ImportError` (for example "cannot import name …") still errored at setup. The fixture now skips on any `ImportError` and puts the exception type and message in the reason. Other exceptions at import time still error. Test-only.
