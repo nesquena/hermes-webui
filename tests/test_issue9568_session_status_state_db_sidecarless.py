@@ -151,6 +151,32 @@ def test_status_serves_sidecarless_state_db_session(monkeypatch, tmp_path, sidec
     assert payload["agent_running"] is False
 
 
+def test_status_surfaces_live_stream_for_sidecarless_session(
+    monkeypatch, tmp_path, sidecarless_env
+):
+    """A live stream on the synthesized session must reach the poller.
+
+    The hidden-tab poller only attaches when ``active_stream_id`` is present;
+    the synthesized branch must use the same live-stream check as the sidecar
+    branch, and derive ``agent_running`` from it rather than inventing it.
+    """
+    import api.session_ops as session_ops
+
+    monkeypatch.setattr(
+        session_ops,
+        "_live_active_stream_id",
+        lambda _s: "stream-live-9568",
+    )
+
+    handler = _FakeHandler()
+    status, payload = _status(handler)
+
+    assert status == 200, payload
+    assert payload["session_id"] == _SID
+    assert payload["active_stream_id"] == "stream-live-9568"
+    assert payload["agent_running"] is True
+
+
 def test_status_and_content_agree_on_sidecarless_session(monkeypatch, tmp_path, sidecarless_env):
     """Both endpoints resolve the same conversation at the same boundary."""
     handler = _FakeHandler()
@@ -218,7 +244,7 @@ def test_status_deleted_webui_session_is_404(monkeypatch, tmp_path, sidecarless_
     index = tmp_path / "session-index.json"
     index.write_text(
         json.dumps([
-            {"session_id": _SID, "source": "webui", "title": "Gone"},
+            {"session_id": _SID, "source_tag": "webui", "title": "Gone"},
         ]),
         encoding="utf-8",
     )
