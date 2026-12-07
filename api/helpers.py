@@ -831,6 +831,98 @@ def _redact_private_key_blocks(text: str) -> str:
     return _PRIVATE_KEY_BLOCK_RE.sub(_private_key_block_replacement, text)
 
 
+# A credential-NAMED assignment can still carry a plain diagnostic value: a
+# timeout, a port, a token budget, or an on/off switch. Such a value is not a
+# secret, and a log line that loses it stops being diagnostic (#8984 review).
+# The Agent's policy and the local fallback can both mask the value on the
+# assignment NAME alone, so the log entry point restores these values after
+# the shared redactor has run. The API-response path (``_redact_text``) keeps
+# its existing contract; only ``redact_log_text`` restores.
+_ASSIGNMENT_MIN_SECRET_LEN = 12
+_NON_SECRET_ASSIGNMENT_VALUES = frozenset({
+    "true", "false", "yes", "no", "on", "off", "none", "null", "default",
+})
+
+_ENV_ASSIGNMENT_RE = _re.compile(
+    r"([A-Z0-9_]{0,50}(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)[A-Z0-9_]{0,50})"
+    r"\s*=\s*(['\"]?)(\S+)\2"
+)
+
+# The shapes a redactor leaves behind: the plain ``***`` and the local
+# fallback's ``abcdef...wxyz``.
+_MASKED_ASSIGNMENT_VALUE_RE = _re.compile(
+    r"(?:\*{3,}|[A-Za-z0-9][A-Za-z0-9_.:/+@-]{0,32}\.\.\.[A-Za-z0-9_.:/+@-]{1,16})"
+)
+
+
+def _looks_like_credential_value(value: str) -> bool:
+    """True when an assignment value is worth masking as a credential.
+
+    Mirrors ``api.log_redaction._looks_like_credential_value``: a bare
+    number, a boolean word, or a short symbol is a diagnostic setting, not
+    an opaque secret.
+    """
+    if not value:
+        return False
+    value = value.strip().strip("\"'")
+    if value.lower() in _NON_SECRET_ASSIGNMENT_VALUES:
+        return False
+    if len(value) < _ASSIGNMENT_MIN_SECRET_LEN:
+        return False
+    if value.isdigit():
+        return False
+    return True
+
+
+def _restore_non_secret_env_assignments(original: str, redacted: str) -> str:
+    """Restore credential-NAMED assignments whose value is not a secret.
+
+    Walks the assignments in the redacted text, pairing each with the same
+    key's occurrence in the original. A non-secret original value replaces
+    the redactor's mask, so the log keeps ``TOKEN_LIMIT=1000`` while
+    ``OPENAI_API_KEY=***`` stays masked. Values the redactor already left
+    alone are untouched.
+    """
+    if not isinstance(original, str) or not isinstance(redacted, str):
+        return redacted
+    if "=" not in original or "=" not in redacted:
+        return redacted
+
+    original_values: dict[str, list[str]] = {}
+    for match in _ENV_ASSIGNMENT_RE.finditer(original):
+        original_values.setdefault(match.group(1), []).append(match.group(3))
+    if not original_values:
+        return redacted
+
+    pieces: list[str] = []
+    last = 0
+    seen: dict[str, int] = {}
+    for match in _ENV_ASSIGNMENT_RE.finditer(redacted):
+        key = match.group(1)
+        index = seen.get(key, 0)
+        seen[key] = index + 1
+        candidates = original_values.get(key)
+        if candidates is None or index >= len(candidates):
+            continue
+        original_value = candidates[index]
+        if _looks_like_credential_value(original_value):
+            continue
+        current_value = match.group(3)
+        if current_value == original_value:
+            continue
+        if not _MASKED_ASSIGNMENT_VALUE_RE.fullmatch(current_value):
+            # The redactor changed the value into something that is neither
+            # the original nor a mask; leave its output alone.
+            continue
+        pieces.append(redacted[last:match.start(3)])
+        pieces.append(original_value)
+        last = match.end(3)
+    if not pieces:
+        return redacted
+    pieces.append(redacted[last:])
+    return "".join(pieces)
+
+
 def _build_redact_fn():
     """Return a redactor backed by hermes-agent plus local fallback patterns."""
     # Fallback mirrors the agent's known credential prefixes so WebUI API
@@ -1126,10 +1218,17 @@ def redact_log_text(text: str) -> str:
     local fallback patterns otherwise, chained (the fallback runs over the
     Agent's output), so the result does not depend on the Agent's version
     or on its presence at all.
+
+    A credential-NAMED assignment whose value is a plain diagnostic (a
+    number, a boolean word, a short symbol) keeps its value: the shared
+    redactor can mask it on the name alone, so the log entry point restores
+    it before the boundary's assignment guard runs. The API-response path
+    (``_redact_text``) does not restore and keeps its existing contract.
     """
     if not isinstance(text, str) or not text:
         return text
-    return _redact_fn_cached(text)
+    redacted = _redact_fn_cached(text)
+    return _restore_non_secret_env_assignments(text, redacted)
 
 
 _SENSITIVE_CASE_MARKERS = (

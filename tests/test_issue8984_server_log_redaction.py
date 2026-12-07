@@ -830,3 +830,126 @@ def test_real_agent_opt_out_is_honoured(clean_root_logging, monkeypatch):
 
     assert FAKE_URL in out  # raw, by the operator's explicit policy
     assert "proxy.example.invalid/v1" in out
+
+
+# ── 9. non-secret diagnostic values survive the whole chain (round 5) ───────
+#
+# A credential-NAMED assignment can carry a plain diagnostic value: a
+# boolean switch, a timeout, a port, a token budget. Both the Agent's policy
+# and the local fallback can mask such a value on the assignment NAME alone,
+# and the boundary's own assignment guard then sees ``***`` and cannot tell
+# what it was. These cases drive the REAL handler, so the assertion covers
+# the complete formatter/helper chain rather than one helper in isolation.
+
+_DIAGNOSTIC_BOOL = "false"
+_DIAGNOSTIC_NUMBER = "1000"
+_DIAGNOSTIC_TTL = "3600"
+_DIAGNOSTIC_SWITCH = "off"
+# An opaque value under a credential-named key: still a secret, still masked.
+_OPAQUE_ASSIGNMENT_SECRET = "sk-proj-A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6"
+
+
+def _emit_diagnostic_warning():
+    logging.getLogger("agent.model_metadata").warning(
+        "Provider settings: AUTH_ENABLED=%s TOKEN_LIMIT=%s API_KEY_TTL=%s "
+        "REDACT_SECRETS=%s OPENAI_API_KEY=%s",
+        _DIAGNOSTIC_BOOL,
+        _DIAGNOSTIC_NUMBER,
+        _DIAGNOSTIC_TTL,
+        _DIAGNOSTIC_SWITCH,
+        _OPAQUE_ASSIGNMENT_SECRET,
+    )
+
+
+def _assert_diagnostics_survive(out: str) -> None:
+    """The line was delivered and its plain values are readable."""
+    assert "Provider settings:" in out, "the diagnostic line must be delivered"
+    assert f"AUTH_ENABLED={_DIAGNOSTIC_BOOL}" in out
+    assert f"TOKEN_LIMIT={_DIAGNOSTIC_NUMBER}" in out
+    assert f"API_KEY_TTL={_DIAGNOSTIC_TTL}" in out
+    assert f"REDACT_SECRETS={_DIAGNOSTIC_SWITCH}" in out
+
+
+@pytest.fixture()
+def fallback_only(no_agent, monkeypatch):
+    """Force the log entry point onto the LOCAL fallback.
+
+    ``api.helpers`` builds its redactor at import time, so hiding the Agent
+    afterwards does not rebuild it. This fixture rebuilds under the no-Agent
+    state and patches the log entry point's cached redactor, so the fallback
+    column is exercised even on a machine where the Agent is installed.
+    """
+    import api.helpers as helpers
+
+    fallback = helpers._build_redact_fn()
+    monkeypatch.setattr(helpers, "_redact_fn_cached", fallback)
+    return fallback
+
+
+def test_non_secret_diagnostics_survive_without_the_agent(fallback_only, clean_root_logging):
+    """The no-Agent state is a supported dependency column (CI runs there).
+
+    The local fallback masks every credential-named assignment on the name
+    alone; the log entry point must put the plain diagnostic values back
+    before the boundary's assignment guard sees them.
+    """
+    buf = io.StringIO()
+    assert lr.install_server_log_redaction(stream=buf) is True
+
+    _emit_diagnostic_warning()
+    _webui_handler(clean_root_logging).flush()
+    out = buf.getvalue()
+
+    _assert_diagnostics_survive(out)
+    # The opaque assignment is still a credential and still masked.
+    assert _OPAQUE_ASSIGNMENT_SECRET not in out
+
+
+def test_non_secret_diagnostics_survive_with_the_agent(fake_agent_redact, clean_root_logging):
+    """The Agent-available state keeps the same diagnostic contract."""
+    buf = io.StringIO()
+    assert lr.install_server_log_redaction(stream=buf) is True
+
+    _emit_diagnostic_warning()
+    _webui_handler(clean_root_logging).flush()
+    out = buf.getvalue()
+
+    _assert_diagnostics_survive(out)
+    assert _OPAQUE_ASSIGNMENT_SECRET not in out
+
+
+@pytest.mark.skipif(
+    not _real_agent_available(),
+    reason="hermes-agent with agent.redact.RedactingFormatter not installed",
+)
+def test_real_agent_keeps_non_secret_diagnostics(clean_root_logging):
+    """The real Agent masks an assignment value on the name alone; restore it."""
+    buf = io.StringIO()
+    assert lr.install_server_log_redaction(stream=buf) is True
+
+    _emit_diagnostic_warning()
+    _webui_handler(clean_root_logging).flush()
+    out = buf.getvalue()
+
+    _assert_diagnostics_survive(out)
+    assert _OPAQUE_ASSIGNMENT_SECRET not in out
+
+
+def test_non_secret_diagnostics_survive_an_explicit_agent_opt_out(
+    monkeypatch, clean_root_logging
+):
+    """``security.redact_secrets: false`` is the operator's policy.
+
+    The boundary stands down in that state, so the raw values — diagnostic
+    and secret alike — are the policy's own choice, not a masking failure.
+    """
+    _install_agent_stub(monkeypatch, _PassthroughFormatter, redaction_enabled=False)
+    buf = io.StringIO()
+    assert lr.install_server_log_redaction(stream=buf) is True
+
+    _emit_diagnostic_warning()
+    _webui_handler(clean_root_logging).flush()
+    out = buf.getvalue()
+
+    _assert_diagnostics_survive(out)
+    assert _OPAQUE_ASSIGNMENT_SECRET in out  # raw, by the explicit policy

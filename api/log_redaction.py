@@ -389,8 +389,22 @@ def _mask_builtin_token_shapes(text: str) -> str:
     return text
 
 
-def _apply_boundary_mask(text: str) -> str:
+def _record_message(record: logging.LogRecord) -> Optional[str]:
+    """The record's unformatted message, or None when it cannot be rendered."""
+    try:
+        return record.getMessage()
+    except Exception:
+        return None
+
+
+def _apply_boundary_mask(text: str, original: str | None = None) -> str:
     """Apply the WebUI's own credential mask to text bound for the log.
+
+    ``original`` is the record's unformatted message when the caller has it.
+    The Agent's formatter can mask a credential-NAMED assignment on the name
+    alone before this function runs; the original lets the log entry point
+    restore a plain diagnostic value (a number, a boolean word) that the
+    assignment guard would otherwise only see as ``***`` (#8984 review).
 
     The shared redactor is called inside the guard, so a redactor that
     RAISES does not propagate out of the formatter: a raising formatter
@@ -419,6 +433,13 @@ def _apply_boundary_mask(text: str) -> str:
     text = _mask_credential_assignments(text)
     text = _mask_bearer_tokens(text)
     text = _mask_builtin_token_shapes(text)
+    if original:
+        try:
+            from api.helpers import _restore_non_secret_env_assignments
+
+            text = _restore_non_secret_env_assignments(original, text)
+        except Exception:
+            pass
     return text
 
 
@@ -684,7 +705,7 @@ class _DeferredRedactingFormatter(logging.Formatter):
             except Exception:
                 return _REFUSAL_MARKER
             try:
-                masked = _apply_boundary_mask(text)
+                masked = _apply_boundary_mask(text, original=_record_message(record))
             except Exception:
                 return _REFUSAL_MARKER
             if _residual_credential(masked):
@@ -711,7 +732,7 @@ class _DeferredRedactingFormatter(logging.Formatter):
         # handler's own output, so it holds in every dependency state — no
         # Agent, an Agent build whose policy skips a shape, or a formatter
         # that raises.
-        masked = _apply_boundary_mask(text)
+        masked = _apply_boundary_mask(text, original=_record_message(record))
         if _residual_credential(masked):
             # Fail closed: the mask did not cover what is still in the
             # text, so the credential is REFUSED rather than written. A
