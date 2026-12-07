@@ -67,6 +67,7 @@ def _pieces() -> list[str]:
         _optional_function(MESSAGES_JS, "_residentMergeIdentityKey"),
         _optional_function(MESSAGES_JS, "_mergeResidentPrefix"),
         _optional_function(MESSAGES_JS, "_doneResidentMergeOptions"),
+        _optional_function(MESSAGES_JS, "_sliceFullSnapshotToResidentWindow"),
         "const _EPHEMERAL_TURN_FIELDS=['_turnUsage','_turnDuration','_turnTps','_gatewayRouting','_statusCard','_anchor_stream_id','_anchor_activity_scene'];",
         _extract_function(MESSAGES_JS, "_isHistoricalAnchorActivityScene"),
         "function msgContent(m){return (m && m.content)||'';}",
@@ -432,3 +433,158 @@ def test_empty_snapshot_with_live_answer_preserves_paging_and_truncation() -> No
     assert got["texts"] == [m["content"] for m in prev] + ["new final answer"]
     assert got["oldestIdx"] == 70
     assert got["messagesTruncated"] is True
+
+
+def test_full_unpaginated_done_payload_preserves_truncated_resident_window() -> None:
+    older = [
+        {"role": "user" if i % 2 == 0 else "assistant", "_ts": str(i + 1), "content": f"older {i}"}
+        for i in range(10)
+    ]
+    resident = [
+        {"role": "user", "_ts": "11", "content": "window start"},
+        {"role": "assistant", "_ts": "12", "content": "window reply"},
+        {"role": "user", "_ts": "13", "content": "new question"},
+    ]
+    new_turn = [
+        {"role": "tool", "_ts": "14", "content": "tool output"},
+        {"role": "assistant", "_ts": "15", "content": "new final answer"},
+    ]
+    full_transcript = older + resident + new_turn
+    got = _listener(
+        resident,
+        {
+            "session_id": "A",
+            "messages": full_transcript,
+            "message_count": len(full_transcript),
+            "transcript_generation": 0,
+        },
+        pre_generation=0,
+        pre_oldest_idx=10,
+        pre_messages_truncated=True,
+        streamed_answer="new final answer",
+        load_all=True,
+    )
+    assert got["texts"] == [m["content"] for m in (resident + new_turn)]
+    assert got["oldestIdx"] == 10
+    assert got["messagesTruncated"] is True
+    assert got["loadAllResult"] is False
+    assert got["loadAllRequests"] == 1
+
+
+def test_full_unpaginated_done_payload_fails_closed_when_not_same_truncated_window() -> None:
+    older = [
+        {"role": "user" if i % 2 == 0 else "assistant", "_ts": str(i + 1), "content": f"older {i}"}
+        for i in range(10)
+    ]
+    resident = [
+        {"role": "user", "_ts": "11", "content": "window start"},
+        {"role": "assistant", "_ts": "12", "content": "window reply"},
+    ]
+    full_transcript = older + resident + [{"role": "assistant", "_ts": "13", "content": "done reply"}]
+
+    # 1) Different transcript_generation (rewrite/edit/compression) -> adopt full
+    gen_changed = _listener(
+        resident,
+        {
+            "session_id": "A",
+            "messages": full_transcript,
+            "message_count": len(full_transcript),
+            "transcript_generation": 1,
+        },
+        pre_generation=0,
+        pre_oldest_idx=10,
+        pre_messages_truncated=True,
+    )
+    assert len(gen_changed["texts"]) == len(full_transcript)
+    assert gen_changed["oldestIdx"] == 0
+    assert gen_changed["messagesTruncated"] is False
+
+    # 2) Session rotation (different session_id) -> adopt full
+    rotated = _listener(
+        resident,
+        {
+            "session_id": "B",
+            "messages": full_transcript,
+            "message_count": len(full_transcript),
+            "transcript_generation": 0,
+        },
+        pre_generation=0,
+        pre_oldest_idx=10,
+        pre_messages_truncated=True,
+    )
+    assert len(rotated["texts"]) == len(full_transcript)
+    assert rotated["oldestIdx"] == 0
+    assert rotated["messagesTruncated"] is False
+
+    # 3) Boundary row at pre_oldest_idx does not match resident[0] -> adopt full
+    mismatched_full = list(full_transcript)
+    mismatched_full[10] = {"role": "user", "_ts": "999", "content": "different row"}
+    mismatched = _listener(
+        resident,
+        {
+            "session_id": "A",
+            "messages": mismatched_full,
+            "message_count": len(mismatched_full),
+            "transcript_generation": 0,
+        },
+        pre_generation=0,
+        pre_oldest_idx=10,
+        pre_messages_truncated=True,
+    )
+    assert len(mismatched["texts"]) == len(mismatched_full)
+    assert mismatched["oldestIdx"] == 0
+    assert mismatched["messagesTruncated"] is False
+
+    # 4) Reader was NOT truncated (had loaded full history) -> adopt full
+    not_truncated = _listener(
+        resident,
+        {
+            "session_id": "A",
+            "messages": full_transcript,
+            "message_count": len(full_transcript),
+            "transcript_generation": 0,
+        },
+        pre_generation=0,
+        pre_oldest_idx=10,
+        pre_messages_truncated=False,
+    )
+    assert len(not_truncated["texts"]) == len(full_transcript)
+    assert not_truncated["oldestIdx"] == 0
+    assert not_truncated["messagesTruncated"] is False
+
+
+def test_slice_full_snapshot_helper_for_apperror_and_cancel_payloads() -> None:
+    js = r'''
+        const older = Array.from({length: 8}, (_, i) => ({
+          role: i % 2 === 0 ? 'user' : 'assistant',
+          _ts: String(i + 1),
+          content: 'older ' + i,
+        }));
+        const resident = [
+          {role: 'user', _ts: '9', content: 'start'},
+          {role: 'assistant', _ts: '10', content: 'reply'},
+        ];
+        const full = older.concat(resident, [{role: 'assistant', _ts: '11', content: 'cancelled'}]);
+        const preSession = {session_id: 'A', transcript_generation: 0};
+        const fullSession = {session_id: 'A', transcript_generation: 0, messages: full, message_count: full.length};
+        const boundedSession = {session_id: 'A', transcript_generation: 0, messages: resident, message_count: 10, _messages_truncated: true, _messages_offset: 8};
+        const sliced = _sliceFullSnapshotToResidentWindow(preSession, resident, 8, true, fullSession, full);
+        const bounded = _sliceFullSnapshotToResidentWindow(preSession, resident, 8, true, boundedSession, resident);
+        const rotated = _sliceFullSnapshotToResidentWindow(preSession, resident, 8, true, {...fullSession, session_id: 'B'}, full);
+        console.log(JSON.stringify({
+          slicedLen: sliced ? sliced.messages.length : null,
+          slicedOrigin: sliced ? sliced.oldestIdx : null,
+          slicedTruncated: sliced ? sliced.truncated : null,
+          slicedFirst: sliced ? sliced.messages[0].content : null,
+          boundedSkipped: bounded === null,
+          rotatedSkipped: rotated === null,
+        }));
+    '''
+    assert _run_node(js) == {
+        "slicedLen": 3,
+        "slicedOrigin": 8,
+        "slicedTruncated": True,
+        "slicedFirst": "start",
+        "boundedSkipped": True,
+        "rotatedSkipped": True,
+    }
