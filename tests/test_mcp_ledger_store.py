@@ -287,6 +287,84 @@ def test_a_failing_mcp_tool_import_stays_the_cause_of_the_ledger_error(monkeypat
     assert info.value.__cause__ is reason
 
 
+def _ledger_error_cause(monkeypatch, core_failure, store_failure, *, store_module_missing=False):
+    """__cause__ of mcp_ledger()'s ImportError. Importing tools.mcp_tool raises *core_failure* (None: it imports,
+    without ledger globals); *store_failure* is raised by importing tools.mcp.models (*store_module_missing*) or by
+    its get_runtime_store()."""
+    import importlib
+
+    def get_runtime_store():
+        raise store_failure
+
+    for name in ('tools', 'tools.mcp', 'tools.mcp.models', 'tools.mcp_tool'):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    sys.modules['tools'].__path__ = sys.modules['tools.mcp'].__path__ = []
+    sys.modules['tools.mcp.models'].get_runtime_store = get_runtime_store
+    real_import = importlib.import_module
+
+    def fake_import(name, *args, **kwargs):
+        if name == 'tools.mcp_tool' and core_failure is not None:
+            raise core_failure
+        if name == 'tools.mcp.models' and store_module_missing:
+            raise store_failure
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, 'import_module', fake_import)
+    with pytest.raises(ImportError, match='MCP runtime ledger not found') as info:
+        mcp_ledger()
+    return info.value.__cause__
+
+
+@pytest.mark.parametrize('missing', ['tools', 'tools.mcp', 'tools.mcp.models'])
+def test_a_missing_store_home_keeps_the_mcp_tool_import_failure_as_the_cause(monkeypatch, missing):
+    core = RuntimeError('broken optional dependency in tools.mcp_tool')
+    no_store = ModuleNotFoundError(f'No module named {missing!r}', name=missing)
+    assert _ledger_error_cause(monkeypatch, core, no_store, store_module_missing=True) is core
+
+
+def test_a_failing_runtime_store_is_its_own_cause(monkeypatch):
+    """The store exists and fails: that error, not the earlier tools.mcp_tool import failure, is what the log shows."""
+    store_error = RuntimeError('runtime store failed to initialise')
+    assert _ledger_error_cause(monkeypatch, RuntimeError('tools.mcp_tool import failed'), store_error) is store_error
+
+
+def test_a_missing_dependency_inside_the_store_is_its_own_cause(monkeypatch):
+    """A ModuleNotFoundError for some other module (not a missing store home) is a store failure too."""
+    store_error = ModuleNotFoundError("No module named 'yaml'", name='yaml')
+    assert _ledger_error_cause(monkeypatch, RuntimeError('tools.mcp_tool import failed'), store_error) is store_error
+
+
+@pytest.mark.parametrize('store_module_missing', [True, False])
+def test_with_tools_mcp_tool_imported_the_store_error_is_the_cause(monkeypatch, store_module_missing):
+    store_error = (ModuleNotFoundError("No module named 'tools.mcp.models'", name='tools.mcp.models')
+                   if store_module_missing else RuntimeError('runtime store failed to initialise'))
+    cause = _ledger_error_cause(monkeypatch, None, store_error, store_module_missing=store_module_missing)
+    assert cause is store_error
+
+
+def test_only_mcp_runtime_names_the_agent_mcp_function_homes():
+    """MCP_FUNCTION_HOMES is the one place WebUI names these Agent modules, so any lookup elsewhere (keyword args, an
+    aliased agent_attr, a direct importlib call, an owner in a variable) shows up as one of the strings in its code."""
+    import io
+    import tokenize
+
+    def code_without_comments(path):
+        source = path.read_text(encoding='utf-8')
+        lines = source.splitlines(keepends=True)
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token.type == tokenize.COMMENT:  # comments may explain the history; only code is checked
+                row, col = token.start
+                lines[row - 1] = lines[row - 1][:col] + '\n'
+        return ''.join(lines)
+
+    api_dir = Path(__file__).resolve().parents[1] / 'api'
+    homes = ('tools.mcp_tool_discovery', 'tools.mcp.manager')
+    code = {path.relative_to(api_dir.parent).as_posix(): code_without_comments(path)
+            for path in sorted(api_dir.rglob('*.py'))}
+    assert all(home in code['api/mcp_runtime.py'] for home in homes)
+    assert {name for name, text in code.items() if any(home in text for home in homes)} == {'api/mcp_runtime.py'}
+
+
 def test_every_mcp_function_lookup_uses_the_shared_homes():
     """discover/register/get_mcp_status lookups all use MCP_FUNCTION_HOMES, so none misses tools.mcp.manager."""
     import ast
