@@ -13686,6 +13686,7 @@ let _auxProviders=[];       // cached provider list from /api/models
 let _auxTasks=[];           // sanitized auxiliary task configs from /api/model/auxiliary
 let _auxOriginalConfig=null; // snapshot of initial config for dirty detection
 let _mainAdvancedConfig=null; // current advanced config for the default chat model
+let _mainAdvancedConfigSeq=0; // bumped by every load of _mainAdvancedConfig; only the newest load may write it
 
 function _auxSelectStyle(){
  return 'width:100%;padding:6px 8px;background:var(--code-bg);color:var(--text);border:1px solid var(--border2);border-radius:6px;font-size:12px;box-sizing:border-box';
@@ -13922,8 +13923,15 @@ function _mainAdvancedSaveProvider(modelSel,cfg){
 // After a main Save the advanced dialog must open with the config that was just written, not the
 // one loaded with the Settings panel. Refreshes only the main block; the auxiliary rows are untouched.
 async function _refreshMainAdvancedConfig(){
+ const seq=++_mainAdvancedConfigSeq;
+ const profile=(typeof S!=='undefined'&&S&&S.activeProfile)||'default';
+ const gen=typeof _profileSwitchGeneration!=='undefined'?_profileSwitchGeneration:0;
  try{
   const auxData=await api('/api/model/auxiliary');
+  // A slower response must not overwrite a newer load, or land in another profile's Settings.
+  if(seq!==_mainAdvancedConfigSeq) return;
+  if(((typeof S!=='undefined'&&S&&S.activeProfile)||'default')!==profile) return;
+  if(typeof _profileSwitchGeneration!=='undefined'&&_profileSwitchGeneration!==gen) return;
   if(auxData&&Object.prototype.hasOwnProperty.call(auxData,'main')) _mainAdvancedConfig=auxData.main||{};
  }catch(_){}
 }
@@ -13984,11 +13992,12 @@ function _openAuxAdvancedOptions(taskCfg,cfg){
     advanced.download_timeout=$('auxAdvancedDownloadTimeout')?.value||'';
     advanced.max_concurrency=$('auxAdvancedMaxConcurrency')?.value||'';
    }
-   // #9581: the Base URL field shows the saved provider's endpoint. When the user picked a different
-   // model, an untouched field must not pin that endpoint to the new provider: leave base_url out so
-   // the server pairs the provider with its own URL, exactly as the main Save does. An edited field
-   // is still sent, and an advanced-only edit (same model) is unchanged.
-   if(isMain&&!_mainAdvancedSelectionIsSaved(modelSel,cfg)&&advanced.base_url.trim()===shownBaseUrl){
+   // #9581: the Base URL field shows the saved provider's endpoint. When this save changes the
+   // provider, an untouched field must not pin that endpoint to the new provider: leave base_url out
+   // so the server pairs the provider with its own URL, exactly as the main Save does. An edited field
+   // is still sent; a same-provider save (advanced-only edit or another model of the same provider)
+   // keeps sending the shown URL, as before.
+   if(isMain&&provider!==((cfg&&cfg.provider)||'')&&advanced.base_url.trim()===shownBaseUrl){
     delete advanced.base_url;
    }
    try{
@@ -14084,6 +14093,7 @@ async function _loadAuxiliaryModels(){
 
  try{
   // Fetch auxiliary config AND the WebUI's own /api/models for provider/model lists
+  const mainSeq=++_mainAdvancedConfigSeq;
   const [auxData,modelsData]=await Promise.all([
    api('/api/model/auxiliary').catch(()=>null),
    api('/api/models').catch(()=>null),
@@ -14092,10 +14102,12 @@ async function _loadAuxiliaryModels(){
   // /api/models returns: { groups: [{ provider: str, provider_id: str, models: [{id,label}] }] }
   const groups=(modelsData&&modelsData.groups)||[];
   _auxProviders=_auxProvidersFromModelGroups(groups);
-  if(auxData&&Object.prototype.hasOwnProperty.call(auxData,'main')){
-   _mainAdvancedConfig=auxData.main||{};
-  }else{
-   _mainAdvancedConfig=null;
+  if(mainSeq===_mainAdvancedConfigSeq){
+   if(auxData&&Object.prototype.hasOwnProperty.call(auxData,'main')){
+    _mainAdvancedConfig=auxData.main||{};
+   }else{
+    _mainAdvancedConfig=null;
+   }
   }
   _bindMainAdvancedOptionsButton();
   _auxTasks=_normalizeAuxiliaryTasks((auxData&&auxData.tasks)||[]);
