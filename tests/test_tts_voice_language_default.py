@@ -122,6 +122,14 @@ _ITALIAN_COME_QUESTIONS = [
 ]
 
 
+# English questions with the verb "come", an English word that votes, and a
+# word that lowercases to one Italian shares with French or Spanish.
+_ENGLISH_COME_QUESTIONS = [
+    "Can we come to LA?",
+    "Can I come to LA?",
+]
+
+
 # Italian replies opening with a quotation mark ('...', ‘...’ and ’...’),
 # at the start of the text, after a line break or in the middle of a sentence.
 _QUOTED_ITALIAN_REPLIES = [
@@ -175,6 +183,9 @@ _QUOTED_ITALIAN_REPLIES = [
         # An unaccented "come" in a question without "¿" is the Italian "how",
         # wherever it stands in the question.
         *[(text, "it") for text in _ITALIAN_COME_QUESTIONS],
+        # With an English word voting, "come" in a question can be the
+        # English verb, so "LA" lowercased to the shared "la" stays weak.
+        *[(text, "") for text in _ENGLISH_COME_QUESTIONS],
         ("Quando a build termina?", ""),
         ("Je ne sais pas, non, la build est verte.", ""),
         # French "non" as interjection before punctuation does not anchor Italian backup.
@@ -540,6 +551,20 @@ def test_italian_come_question_keeps_the_configured_italian_voice(monkeypatch, t
     routes._handle_tts(h, None)
     assert h.status == 200, h.payload()
     assert captured["voice"] == "it-IT-IsabellaNeural"
+
+
+@pytest.mark.parametrize("text", _ENGLISH_COME_QUESTIONS)
+def test_english_come_question_does_not_select_an_italian_voice(monkeypatch, text):
+    _patch_profile_config(
+        monkeypatch,
+        {"tts": {"edge": {"voice": "en-US-GuyNeural", "voices": {"it": "it-IT-IsabellaNeural"}}}},
+    )
+    captured = {}
+    _stub_edge_tts(monkeypatch, captured)
+    h = _post({"text": text}, client="10.42.1.14")
+    routes._handle_tts(h, None)
+    assert h.status == 200, h.payload()
+    assert captured["voice"] == "en-US-GuyNeural"
 
 
 _FRENCH_ELISION_REPLIES = [

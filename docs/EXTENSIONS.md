@@ -756,7 +756,8 @@ language uses all of the text's weaker and shared words together: `il` with
 with `con` (also Spanish) or `come` with `una` (Spanish "Come una manzana.",
 where `come` is the verb "eats"). A `come` in a question without `¿` is read
 as the Italian "how", which Spanish spells `cómo` ("Come la vedi?", "Dimmi
-come va la build?").
+come va la build?"), unless an English word votes too, since `come` is also
+the English verb ("Can we come to LA?").
 Directly after
 an elision (`s'il`, `qu'il`, `d'un`) the weaker and shared words cast no vote
 at all, because French elides into them and Italian does not; an opening
