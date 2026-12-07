@@ -156,6 +156,34 @@ def test_shared_url_pick_from_other_records_group_is_a_switch(config_file):
     assert _block(config_file) == {"provider": "custom:gw-a", "default": "model-a", "base_url": GATEWAY_URL}
 
 
+def test_shared_url_pick_of_unlisted_model_keeps_the_saved_records_route(config_file):
+    """A live-listed model that neither record names: a bare ``custom`` would
+    route it to the first record on the URL, so the save names the record."""
+    _write(config_file, _gateway_config())
+    set_hermes_default_model("model-live", provider="custom:gw-b")
+    assert _block(config_file) == {
+        "provider": "custom:gw-b", "default": "model-live", "base_url": GATEWAY_URL, "api_key": "DUMMYKEY-G",
+    }
+    assert config.resolve_model_provider("model-live")[1] == "custom:gw-b"
+
+
+def test_aliased_saved_provider_on_a_named_records_url_switching_to_that_record(
+    config_file, ollama_aliases_to_custom,
+):
+    """``ollama`` saved on the URL a named record also uses: a pick from the
+    record's group is that record, with its own connection, not the saved one."""
+    _write(config_file, {
+        "model": {"provider": "ollama", "default": "llama3.1:8b", "base_url": RELAY_URL, "api_key": "DUMMYKEY-O"},
+        "providers": {"ollama": {"base_url": RELAY_URL}},
+        "custom_providers": [_relay(api_key="DUMMYKEY-R")],
+    })
+    set_hermes_default_model("relay-model", provider="custom:relay")
+    block = _block(config_file)
+    assert block["provider"] == "custom:relay"
+    assert block["default"] == "relay-model"
+    assert "api_key" not in block
+
+
 # ── shapes that already keep their URL ───────────────────────────────────────
 
 

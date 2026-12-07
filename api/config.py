@@ -7752,12 +7752,15 @@ def _is_same_provider(requested: object, saved: object, config_obj: dict) -> boo
     if not isinstance(model_cfg, dict):
         model_cfg = {}
     try:
-        saved_id = _resolve_configured_provider_id(
+        # Match the saved URL to a named record before alias expansion, so an
+        # aliased spelling (``ollama``) on a named record's URL stays itself.
+        saved_id = _resolve_provider_alias(_resolve_configured_provider_id(
             saved,
             config_obj,
             base_url=str(model_cfg.get("base_url") or "").strip() or None,
             model_id=str(model_cfg.get("default") or "").strip() or None,
-        )
+            resolve_alias=False,
+        ))
         requested_id = _resolve_configured_provider_id(requested, config_obj)
     except Exception:
         return False
@@ -7823,11 +7826,17 @@ def set_hermes_default_model(model_id: str, provider: str | None = None, advance
         # A pick from the saved provider's own picker group is not a provider
         # switch, whatever spelling the group uses (#9591): it keeps the stored
         # spelling, model.base_url and model.api_key.
-        same_provider = _is_same_provider(
-            persisted_provider, previous_provider, _expand_env_vars(config_data)
-        )
+        expanded_config = _expand_env_vars(config_data)
+        same_provider = _is_same_provider(persisted_provider, previous_provider, expanded_config)
         if same_provider and previous_provider:
-            persisted_provider = previous_provider
+            # Keep the stored spelling only while it still routes the NEW model
+            # to the same provider: on a shared URL a bare ``custom`` picks its
+            # named record by model (#7176).
+            projected_model = expanded_config.get("model")
+            if isinstance(projected_model, dict):
+                projected_model["default"] = persisted_model
+            if _is_same_provider(persisted_provider, previous_provider, expanded_config):
+                persisted_provider = previous_provider
         # Never persist the bogus ``local`` value — see #1384. The auto-detect
         # block in ``_build_available_models_uncached`` was rewriting unknown
         # loopback hosts to ``provider: "local"``, which is not registered and
