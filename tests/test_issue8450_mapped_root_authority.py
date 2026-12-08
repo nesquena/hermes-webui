@@ -316,6 +316,36 @@ def test_request_cannot_climb_out_of_the_operation_root(world, monkeypatch):
     assert "SIBLING" not in handler.text_body()
 
 
+def test_quoted_filename_is_not_retargeted(world, monkeypatch):
+    """A literal quote in a name is part of the name, not a wrapper.
+
+    ``rebase_workspace_rel`` rejects traversal shapes without normalizing the
+    name. With both ``'notes.txt'`` (literal quotes) and ``notes.txt``
+    present, deleting the quoted entry must not delete the plain one.
+    """
+    import api.routes as routes
+
+    quoted = world["project"] / "'notes.txt'"
+    quoted.write_text("QUOTED", encoding="utf-8")
+    plain = world["project"] / "notes.txt"
+    plain.write_text("PLAIN", encoding="utf-8")
+
+    view = _resolve_view(
+        monkeypatch, sid="s-quoted", workspace="/workspace/project", profile="alice"
+    )
+    _pin_view(monkeypatch, view)
+
+    handler = _FakeHandler()
+    routes._handle_file_delete(
+        handler, {"session_id": "s-quoted", "path": "'notes.txt'"}
+    )
+
+    assert handler.status == 200, handler.text_body()
+    assert not quoted.exists()
+    assert plain.exists()
+    assert plain.read_text(encoding="utf-8") == "PLAIN"
+
+
 def test_no_map_session_read_is_unchanged(world, monkeypatch):
     """Control: a profile with no declared map keeps the direct-path contract."""
     import api.routes as routes
