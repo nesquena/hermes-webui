@@ -346,6 +346,8 @@
 
 ### Internal
 
+- **Tests: the Docker `:latest` checks now test behaviour, not text (#9621, follow-up to #9614).** The flavor check now reads the step's flavor the way docker/metadata-action v5 does (one record per line, comma-separated fields, trimmed `key=value`) and requires the last `latest` value to be `false`, so an added `latest=auto` line fails it while `latest = false` passes. The channel check now runs the release workflow's own "Detect release channel" script under bash for a stable tag, an experimental tag and a branch, so an added branch or a flipped `else` that would mark experimental releases stable fails it. Test-only.
+
 - **MCP: the ledger error keeps the real cause on Agents whose store module predates `get_runtime_store` (#9608, refs #9600).** On those Agents a failed `tools.mcp_tool` import is again the logged cause, rather than the store module's missing function. An `AttributeError` raised inside `get_runtime_store()` itself stays its own cause. The home-name test guard now also reads the code's syntax tree, so imports from `tools.mcp`, relative `import_module` calls and names built by joining strings are caught too.
 
 - **MCP: the log names the real reason the runtime ledger couldn't load (#9600, refs #9560).** When the Agent has no MCP runtime store module, the error's cause is still the failed `tools.mcp_tool` import. Any other store failure, such as a missing dependency inside the store, is now logged as its own cause instead of being hidden behind that import. The message and error type are unchanged. A test also checks that only `api/mcp_runtime.py` names the Agent's MCP function modules, whatever the lookup style.
