@@ -2729,6 +2729,7 @@ def _run_cron_tracked(
         # Queue via persisted trigger when a live ticker serves this profile: in
         # two-container deployments the subprocess below dials a gateway loopback
         # WebSocket in the other container's namespace and fails before running.
+        _queued = False
         if same_home:
             try:
                 from cron.executions import latest_execution
@@ -2744,6 +2745,8 @@ def _run_cron_tracked(
                             return trigger_job(job_id)
 
                     _with_store_home(profile_home, _trigger)
+                    # Once queued, never run the subprocess too: the ticker may still claim the trigger (double run).
+                    _queued = True
                     _result_timeout = _cron_subprocess_result_timeout_seconds(job)
                     _claim_deadline = min(_CRON_TRIGGER_CLAIM_TIMEOUT_S, _result_timeout)
                     _queued_at = time.monotonic()
@@ -2760,16 +2763,17 @@ def _run_cron_tracked(
                             and _row.get("status") != "missed"
                         ):
                             _claimed = True
+                            # shortcut: a scheduled run of the same job landing mid-wait is taken as ours, upgrade if the trigger row exposes a marker.
                             if _row.get("status") not in ("claimed", "running"):
                                 return
                         _elapsed = time.monotonic() - _queued_at
                         if not _claimed and _elapsed >= _claim_deadline:
                             logger.warning(
-                                "Manual cron run for %s queued via trigger was not claimed within %.1fs; falling back to subprocess",
+                                "Manual cron run for %s queued via trigger was not claimed within %.1fs; leaving it queued for the ticker",
                                 job_id,
                                 _elapsed,
                             )
-                            break
+                            return
                         if _claimed and _elapsed >= _result_timeout:
                             logger.warning(
                                 "Manual cron run for %s still running in scheduler after %.1fs; releasing WebUI watcher",
@@ -2777,9 +2781,12 @@ def _run_cron_tracked(
                                 _elapsed,
                             )
                             return
-            except (ImportError, AttributeError):
+            except ImportError:
                 pass
             except Exception:
+                if _queued:
+                    logger.exception("Manual cron run watcher failed for %s after queueing; not re-running", job_id)
+                    return
                 logger.exception("Manual cron run trigger queue failed for %s; using subprocess path", job_id)
 
         success, output, final_response, error = _run_cron_job_in_profile_subprocess(
