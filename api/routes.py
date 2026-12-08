@@ -19707,11 +19707,8 @@ def handle_get(handler, parsed) -> bool:
             return _handle_cron_recent(handler, parsed)
 
     if parsed.path == "/api/crons/status":
-        from api.profiles import cron_store_scope
-
         _ensure_agent_cron_import_path()
-        with cron_store_scope():
-            return _handle_cron_status(handler, parsed)
+        return _handle_cron_status(handler, parsed)
 
     if parsed.path == "/api/crons/delivery-options":
         from api.profiles import cron_store_scope
@@ -29130,15 +29127,24 @@ def _handle_cron_output(handler, parsed):
 
 
 def _cron_execution_running(job_id):
-    """(running, elapsed) from the cron execution ledger via lock-free store scope."""
+    """(running, elapsed) from the cron execution ledger without taking _cron_env_lock."""
     import datetime
 
     try:
-        from api.profiles import cron_store_scope
+        from api.profiles import _resolve_hermes_home_override, get_active_hermes_home
         from cron.executions import live_inflight_execution
 
-        with cron_store_scope():
+        home_mod = _resolve_hermes_home_override()
+        if home_mod is None:
+            return False, 0.0
+        home = get_active_hermes_home()
+        if home is None:
+            return False, 0.0
+        token = home_mod.set_hermes_home_override(str(home))
+        try:
             row = live_inflight_execution(job_id)
+        finally:
+            home_mod.reset_hermes_home_override(token)
         if not row:
             return False, 0.0
         started = row.get("started_at") or row.get("claimed_at")

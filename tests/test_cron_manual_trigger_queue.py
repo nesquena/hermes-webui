@@ -245,3 +245,47 @@ def test_status_reads_inflight_ledger_without_waiting_on_cron_env_lock(tmp_path,
     assert out["payload"]["running"] is True
     assert out["payload"]["elapsed"] >= 10.0
     assert seen_homes == [beta]
+
+
+def test_status_does_not_wait_on_cron_env_lock_on_older_agents(tmp_path, monkeypatch):
+    import api.profiles as profiles
+    import api.routes as routes
+
+    base = (tmp_path / "base").resolve()
+    alpha = base / "profiles" / "alpha"
+    (alpha / "cron").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(profiles, "_DEFAULT_HERMES_HOME", base)
+    monkeypatch.setattr(profiles, "_cron_store_scope_helpers", lambda: None)
+    monkeypatch.setattr(profiles, "_resolve_hermes_home_override", lambda: None)
+
+    ready = threading.Event()
+    release = threading.Event()
+
+    def hold_env_lock():
+        with profiles.cron_profile_context_for_home(alpha):
+            ready.set()
+            release.wait(10.0)
+
+    holder = threading.Thread(target=hold_env_lock, daemon=True)
+    holder.start()
+    assert ready.wait(2.0)
+
+    out = {}
+
+    def query_status():
+        h = _StatusHandler("/api/crons/status?job_id=a1b2c3d4e5f6")
+        routes.handle_get(h, urlparse(h.path))
+        out["status"] = h.status
+        out["payload"] = h.payload()
+
+    try:
+        reader = threading.Thread(target=query_status, daemon=True)
+        reader.start()
+        reader.join(2.0)
+        assert not reader.is_alive(), "older-Agent status query blocked on _cron_env_lock"
+    finally:
+        release.set()
+        holder.join(2.0)
+
+    assert out["status"] == 200
+    assert out["payload"] == {"job_id": "a1b2c3d4e5f6", "running": False, "elapsed": 0.0}
