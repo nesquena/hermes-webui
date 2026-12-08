@@ -28536,6 +28536,36 @@ def _handle_live_models(handler, parsed):
         if _custom_provider_identity_disabled(provider, cfg):
             return j(handler, {"provider": provider, "models": [], "count": 0})
 
+        # #8664 P2 (review 2026-12-07): an identity claimed by two+ enabled
+        # records is a terminal conflict, refused BEFORE cache reuse or live
+        # discovery. A cached or freshly fetched catalog would otherwise
+        # present the ambiguous config as a usable destination, and the vendor
+        # fallback below would pair one record's credential with an identity
+        # routing already refuses. ``_raw_provider_key_for_provider_id`` is the
+        # same resolver routing uses, so the explanation and repair text are
+        # identical. Non-Mistral providers pass through unchanged; a
+        # single-record identity keeps ordinary live discovery.
+        try:
+            from api.config import _raw_provider_key_for_provider_id as _raw_key_for
+            _raw_key_for(provider)
+        except api_config.AmbiguousCustomProviderError as _amb:
+            logger.warning(
+                "Live models blocked by ambiguous provider identity: %s",
+                _amb.message,
+            )
+            return j(handler, {
+                "provider": provider,
+                "error": _amb.message,
+                "type": "custom_provider_ambiguous",
+                "models": [],
+                "count": 0,
+            }, status=400)
+        except Exception as _identity_err:
+            logger.debug(
+                "Provider-identity resolution failed for %s: %s",
+                provider, _identity_err,
+            )
+
         cache_key = _live_models_cache_key(provider)
         cached = _get_cached_live_models(cache_key)
         if cached is not None:

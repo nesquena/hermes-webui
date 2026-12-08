@@ -1542,3 +1542,350 @@ class TestMistralIdentityRefusalAcrossSurfaces:
             )
         finally:
             restore()
+
+
+# ────────────────────────────────────────────────────────────────────────
+# Section 12 — credential shortcuts and live discovery must refuse too
+# (#8664 review 2026-12-07, head 0db51fb)
+# ────────────────────────────────────────────────────────────────────────
+#
+# The refusal rule reached routing, the stored-key path and the picker, but two
+# consumers still accepted a dual-record config:
+#
+#   * onboarding's credential shortcuts. ``_provider_api_key_present`` returned
+#     True on an environment key or a ``model.api_key`` BEFORE the conflict
+#     check, and ``apply_onboarding_setup`` skipped the helper entirely when the
+#     request supplied a key — so real setup wrote config.yaml.
+#   * live discovery. The broad ``except Exception`` around the raw-key lookup
+#     swallowed ``AmbiguousCustomProviderError`` and continued with the
+#     canonical spelling, returning a live-only catalog for an identity that
+#     routing refuses.
+#
+# Both now refuse before the shortcut / before cache reuse and discovery, with
+# routing's actionable message. Single-record, disabled-duplicate and
+# environment-only configurations keep working.
+
+_DUAL_PROVIDERS = {
+    "mistralai": {
+        "api_key": "legacy-record-canary",
+        "base_url": "https://legacy-relay.example/v1",
+    },
+    "mistral": {
+        "api_key": "canonical-record-canary",
+        "base_url": "https://canonical-relay.example/v1",
+    },
+}
+
+
+def _run_real_onboarding_setup(tmp_path, monkeypatch, body, cfg_doc=None, dotenv=None):
+    """Drive the REAL ``apply_onboarding_setup`` against a real temp config.yaml.
+
+    Unlike ``_run_onboarding_setup`` this does NOT stub
+    ``_provider_api_key_present``: the credential shortcuts are exactly what the
+    refusal has to outrank. Returns ``(result_or_exc, before, after)`` where the
+    two strings are the config.yaml document before and after the call.
+    """
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        yaml.safe_dump(cfg_doc if cfg_doc is not None else {"model": {}}),
+        encoding="utf-8",
+    )
+    if dotenv:
+        (tmp_path / ".env").write_text(dotenv, encoding="utf-8")
+    monkeypatch.setattr("api.onboarding._get_config_path", lambda: config_path)
+    monkeypatch.setattr("api.onboarding._get_active_hermes_home", lambda: tmp_path)
+    monkeypatch.setattr("api.onboarding._write_env_file", lambda p, d: None)
+    monkeypatch.setattr("api.onboarding.reload_config", lambda: None)
+    monkeypatch.setattr(
+        "api.onboarding.get_onboarding_status", lambda: {"completed": True}
+    )
+    monkeypatch.setattr("api.onboarding.save_settings", lambda s: s)
+    before = config_path.read_text(encoding="utf-8")
+    try:
+        result = onboarding.apply_onboarding_setup(body)
+    except onboarding.AmbiguousCustomProviderError as exc:
+        return exc, before, config_path.read_text(encoding="utf-8")
+    return result, before, config_path.read_text(encoding="utf-8")
+
+
+class TestCredentialShortcutsCannotBypassTheRefusal:
+    """An ambient / model-block key says nothing about WHICH record owns setup."""
+
+    @pytest.mark.parametrize("spelling", ["mistral", "mistralai", "mistral-ai"])
+    def test_environment_key_does_not_hide_the_conflict(self, monkeypatch, spelling):
+        _scrub_provider_env(monkeypatch)
+        with pytest.raises(onboarding.AmbiguousCustomProviderError) as excinfo:
+            onboarding._provider_api_key_present(
+                spelling,
+                {"model": {}, "providers": _DUAL_PROVIDERS},
+                {"MISTRAL_API_KEY": "ambient-vendor-canary"},
+            )
+        assert "'mistral'" in excinfo.value.message
+
+    @pytest.mark.parametrize("spelling", ["mistral", "mistralai", "mistral-ai"])
+    def test_model_block_key_does_not_hide_the_conflict(self, monkeypatch, spelling):
+        _scrub_provider_env(monkeypatch)
+        with pytest.raises(onboarding.AmbiguousCustomProviderError):
+            onboarding._provider_api_key_present(
+                spelling,
+                {
+                    "model": {"api_key": "model-block-canary"},
+                    "providers": _DUAL_PROVIDERS,
+                },
+                {},
+            )
+
+    def test_stored_record_key_still_refuses(self):
+        """Control: this path already refused before this round."""
+        with pytest.raises(onboarding.AmbiguousCustomProviderError):
+            onboarding._provider_api_key_present(
+                "mistral", {"model": {}, "providers": _DUAL_PROVIDERS}, {}
+            )
+
+
+class TestSetupWritesRefuseBeforeTouchingConfig:
+    """``apply_onboarding_setup`` must not write for any credential shortcut."""
+
+    _BODY = {
+        "provider": "mistral",
+        "model": "mistral-large-latest",
+        "confirm_overwrite": True,
+    }
+
+    def _assert_refused_without_write(self, exc, before, after):
+        assert isinstance(exc, onboarding.AmbiguousCustomProviderError), (
+            f"expected the routing conflict, got {exc!r}"
+        )
+        assert "'mistral'" in exc.message
+        assert after == before, "a refused setup must not rewrite config.yaml"
+
+    def test_submitted_key_does_not_write(self, tmp_path, monkeypatch):
+        _scrub_provider_env(monkeypatch)
+        exc, before, after = _run_real_onboarding_setup(
+            tmp_path,
+            monkeypatch,
+            {**self._BODY, "api_key": "submitted-key-canary"},
+            cfg_doc={"model": {}, "providers": _DUAL_PROVIDERS},
+        )
+        self._assert_refused_without_write(exc, before, after)
+
+    def test_environment_key_does_not_write(self, tmp_path, monkeypatch):
+        _scrub_provider_env(monkeypatch)
+        exc, before, after = _run_real_onboarding_setup(
+            tmp_path,
+            monkeypatch,
+            {**self._BODY, "api_key": ""},
+            cfg_doc={"model": {}, "providers": _DUAL_PROVIDERS},
+            dotenv="MISTRAL_API_KEY=" + "ambient-vendor-canary" + "\n",
+        )
+        self._assert_refused_without_write(exc, before, after)
+
+    def test_model_block_key_does_not_write(self, tmp_path, monkeypatch):
+        _scrub_provider_env(monkeypatch)
+        exc, before, after = _run_real_onboarding_setup(
+            tmp_path,
+            monkeypatch,
+            {**self._BODY, "api_key": ""},
+            cfg_doc={
+                "model": {"api_key": "model-block-canary"},
+                "providers": _DUAL_PROVIDERS,
+            },
+        )
+        self._assert_refused_without_write(exc, before, after)
+
+    def test_single_record_setup_still_writes(self, tmp_path, monkeypatch):
+        """Control: a lone legacy record must keep the successful setup path."""
+        _scrub_provider_env(monkeypatch)
+        result, before, after = _run_real_onboarding_setup(
+            tmp_path,
+            monkeypatch,
+            {**self._BODY, "api_key": "fresh-key-canary"},
+            cfg_doc={
+                "model": {},
+                "providers": {"mistralai": {"api_key": "legacy-record-canary"}},
+            },
+        )
+        assert not isinstance(result, Exception), f"setup failed: {result!r}"
+        written = yaml.safe_load(after)
+        assert written["model"]["provider"] == "mistral"
+        assert written["model"]["default"] == "mistral-large-latest"
+
+    def test_disabled_duplicate_setup_still_writes(self, tmp_path, monkeypatch):
+        """Control: ``enabled: false`` records claim nothing, so setup proceeds."""
+        _scrub_provider_env(monkeypatch)
+        result, before, after = _run_real_onboarding_setup(
+            tmp_path,
+            monkeypatch,
+            {**self._BODY, "api_key": "fresh-key-canary"},
+            cfg_doc={
+                "model": {},
+                "providers": {
+                    "mistralai": {
+                        "enabled": False,
+                        "api_key": "retired-record-canary",
+                    },
+                    "mistral": {"api_key": "live-record-canary"},
+                },
+            },
+        )
+        assert not isinstance(result, Exception), f"setup failed: {result!r}"
+        written = yaml.safe_load(after)
+        assert written["model"]["provider"] == "mistral"
+
+    def test_environment_only_setup_still_writes(self, tmp_path, monkeypatch):
+        """Control: no providers record at all — the ambient key is enough."""
+        _scrub_provider_env(monkeypatch)
+        result, before, after = _run_real_onboarding_setup(
+            tmp_path,
+            monkeypatch,
+            {**self._BODY, "api_key": ""},
+            cfg_doc={"model": {}, "providers": {}},
+            dotenv="MISTRAL_API_KEY=" + "ambient-only-canary" + "\n",
+        )
+        assert not isinstance(result, Exception), f"setup failed: {result!r}"
+        written = yaml.safe_load(after)
+        assert written["model"]["provider"] == "mistral"
+
+
+class TestStatusCannotReportReadyOnAnAmbiguousIdentity:
+    """The status surface must surface the conflict, not ``ready``."""
+
+    def test_environment_key_status_is_incomplete_not_ready(self, monkeypatch, tmp_path):
+        _scrub_provider_env(monkeypatch)
+        monkeypatch.setattr(
+            "api.onboarding._get_active_hermes_home", lambda: tmp_path
+        )
+        monkeypatch.setattr(
+            "api.onboarding._load_env_file",
+            lambda _path: {"MISTRAL_API_KEY": "ambient-vendor-canary"},
+        )
+        status = onboarding._status_from_runtime(
+            {
+                "model": {
+                    "provider": "mistral",
+                    "default": "mistral-large-latest",
+                },
+                "providers": _DUAL_PROVIDERS,
+            },
+            imports_ok=True,
+        )
+        assert status["provider_ready"] is False, (
+            "an ambient key must not make a dual-record identity look ready"
+        )
+        assert status["chat_ready"] is False
+        assert status["setup_state"] == "provider_incomplete"
+        assert (
+            status["provider_note_key"]
+            == "onboarding_notice_provider_identity_ambiguous"
+        )
+        assert "'mistral'" in status["provider_note"]
+
+
+class TestLiveDiscoveryRefusesTheConflict:
+    """``/api/models/live`` must report the conflict, never a catalog."""
+
+    def _call(self, monkeypatch, cfg, provider="mistral"):
+        import types as _types
+
+        import api.config as c
+        import api.routes as r
+
+        r._clear_live_models_cache()
+        monkeypatch.setattr(c, "get_config", lambda: cfg)
+        monkeypatch.setattr(
+            c, "_get_providers_cfg", lambda: cfg.get("providers") or {}
+        )
+        # Do NOT stub ``_resolve_provider_alias``: ``_canonicalise_provider_id``
+        # calls it to fold ``mistralai`` onto ``mistral``, and stubbing it to
+        # identity would make the dual records look like two unrelated
+        # providers instead of one claimed identity.
+
+        responses: list[tuple[dict, int]] = []
+
+        def _fake_j(_handler, payload, **kw):
+            responses.append((payload, kw.get("status", 200)))
+            return payload
+
+        monkeypatch.setattr(r, "j", _fake_j)
+
+        calls: list[str] = []
+        fake_pkg = _types.ModuleType("hermes_cli")
+        fake_pkg.__path__ = []
+        fake_models = _types.ModuleType("hermes_cli.models")
+
+        def _pmi(pid):
+            calls.append(str(pid))
+            return (
+                list(_MISTRAL_LIVE_IDS)
+                if str(pid or "").strip().lower() == "mistral"
+                else []
+            )
+
+        fake_models.provider_model_ids = _pmi
+        fake_models.list_available_providers = lambda: []
+        monkeypatch.setitem(sys.modules, "hermes_cli", fake_pkg)
+        monkeypatch.setitem(sys.modules, "hermes_cli.models", fake_models)
+
+        parsed = _types.SimpleNamespace(query=f"provider={provider}")
+        r._handle_live_models(object(), parsed)
+        return responses, calls
+
+    @pytest.mark.parametrize("spelling", ["mistral", "mistralai", "mistral-ai"])
+    def test_dual_record_discovery_reports_the_conflict(self, monkeypatch, spelling):
+        cfg = {"model": {}, "providers": _DUAL_PROVIDERS}
+        responses, calls = self._call(monkeypatch, cfg, provider=spelling)
+        assert responses, "handler must produce a response"
+        payload, status = responses[-1]
+        assert status == 400, f"the conflict must be a terminal 4xx, got {status}"
+        assert payload.get("type") == "custom_provider_ambiguous"
+        assert "'mistral'" in (payload.get("error") or "")
+        assert "enabled: false" in (payload.get("error") or ""), (
+            "the message must keep routing's actionable repair text"
+        )
+        assert payload.get("models") == [], (
+            f"a refused identity must not return a catalog; got {payload!r}"
+        )
+        assert calls == [], (
+            "live discovery must not run for an ambiguous identity; "
+            f"provider_model_ids was called with {calls!r}"
+        )
+
+    def test_dual_record_discovery_does_not_serve_the_cache(self, monkeypatch):
+        """The refusal runs BEFORE cache reuse, not after it."""
+        import api.routes as r
+
+        r._set_cached_live_models(
+            r._live_models_cache_key("mistral"),
+            {
+                "provider": "mistral",
+                "models": [{"id": "stale-cache-model", "label": "Stale"}],
+                "count": 1,
+            },
+        )
+        try:
+            responses, calls = self._call(
+                monkeypatch, {"model": {}, "providers": _DUAL_PROVIDERS}
+            )
+        finally:
+            r._clear_live_models_cache()
+        payload, status = responses[-1]
+        assert status == 400
+        assert payload.get("models") == [], (
+            f"a cached catalog must not mask the conflict; got {payload!r}"
+        )
+        assert calls == []
+
+    def test_single_record_discovery_still_works(self, monkeypatch):
+        """Control: one enabled record keeps ordinary live discovery."""
+        cfg = {
+            "model": {},
+            "providers": {"mistralai": {"api_key": "legacy-record-canary"}},
+        }
+        responses, calls = self._call(monkeypatch, cfg)
+        payload, status = responses[-1]
+        assert status == 200
+        model_ids = [m["id"] for m in payload.get("models", [])]
+        assert "mistral-large-latest" in model_ids, (
+            f"single-record discovery must still return the live catalog; got {model_ids}"
+        )
+        assert calls == ["mistral"]

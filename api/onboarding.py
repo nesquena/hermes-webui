@@ -623,12 +623,33 @@ def _canonical_equivalent_provider_key(
     return keys[0] if keys else None
 
 
+def _refuse_ambiguous_provider_identity(provider: str, providers_cfg: object) -> None:
+    """Raise when two+ enabled records claim *provider*'s canonical identity.
+
+    #8664 P2: every credential shortcut must be gated on this. An environment
+    key, a ``model.api_key`` or a key submitted in the setup request says
+    nothing about WHICH stored record the setup would use — with two enabled
+    records the destination is still ambiguous, so onboarding refuses exactly
+    like routing does. Non-Mistral providers pass through untouched, and a
+    single enabled record (or only disabled duplicates) keeps working.
+    """
+    if isinstance(providers_cfg, dict):
+        _canonical_equivalent_provider_key(provider, providers_cfg)
+
+
 def _provider_api_key_present(
     provider: str, cfg: dict, env_values: dict[str, str]
 ) -> bool:
     provider = (provider or "").strip().lower()
     if not provider:
         return False
+
+    # #8664 P2 (review 2026-12-07): refuse an ambiguous Mistral identity BEFORE
+    # any credential shortcut below. An ambient env key or a model-block key
+    # would otherwise make a dual-record config look usable while routing
+    # refuses it. Single-record, disabled-duplicate and environment-only
+    # configurations are unaffected (the lookup returns None for them).
+    _refuse_ambiguous_provider_identity(provider, cfg.get("providers") or {})
 
     env_var = _SUPPORTED_PROVIDER_SETUPS.get(provider, {}).get("env_var")
     if env_var and env_values.get(env_var):
@@ -1140,6 +1161,13 @@ def apply_onboarding_setup(body: dict) -> dict:
     from api.profiles import expand_profile_config
 
     _cfg_values = expand_profile_config(_get_active_hermes_home(), cfg)
+    # #8664 P2 (review 2026-12-07): refuse an ambiguous Mistral identity BEFORE
+    # any write, including when the request supplies a key — a submitted key
+    # does not disambiguate which stored record the setup would overwrite. This
+    # is deliberately independent of ``_provider_api_key_present`` so the check
+    # still runs when a key makes that helper's result irrelevant. Disabled
+    # duplicates and single-record setups proceed unchanged.
+    _refuse_ambiguous_provider_identity(provider, cfg.get("providers") or {})
     if not api_key and not _provider_api_key_present(provider, _cfg_values, env_values):
         # Providers that may run keyless (lmstudio, ollama, custom — gated by
         # `key_optional` in _SUPPORTED_PROVIDER_SETUPS) are allowed to onboard
