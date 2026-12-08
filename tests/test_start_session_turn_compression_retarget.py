@@ -222,6 +222,102 @@ def test_wakeup_admission_prefers_the_recorded_continuation_over_a_newer_fork(
     )
 
 
+def _compression_chain(routes_mod, *, edges):
+    """Build ``chain0000 -> chain0001 -> ... -> chain<edges>``.
+
+    ``edges`` counts the compression rotations. Every edge is written the way
+    a real rotation leaves it — the snapshot's sidecar names its continuation
+    and the continuation's parent link points back — so admission can only
+    follow authority, never recency. The final node is a live conversation.
+    """
+    sids = [f"chain{i:04d}" for i in range(edges + 1)]
+    sessions = {}
+    for idx, sid in enumerate(sids):
+        last = idx == edges
+        sessions[sid] = _FakeSession(
+            sid,
+            parent=sids[idx - 1] if idx else None,
+            snap=not last,
+            continuation=None if last else sids[idx + 1],
+            profile="default",
+            updated=100.0 + idx,
+        )
+    routes_mod.get_session = lambda sid: sessions[sid]
+    routes_mod.SESSIONS = collections.OrderedDict(sessions)
+    for idx, sid in enumerate(sids):
+        meta: dict = {"profile": "default"}
+        if idx < edges:
+            meta["pre_compression_snapshot"] = True
+            meta["pre_compression_continuation_session_id"] = sids[idx + 1]
+        if idx:
+            meta["parent_session_id"] = sids[idx - 1]
+        _write_sidecar(routes_mod.SESSION_DIR, sid, **meta)
+    return sessions
+
+
+def test_wakeup_lineage_at_the_budget_bound_admits_the_live_endpoint(_stub_routes):
+    """#9380 review: the bound must still deliver, not just refuse.
+
+    A lineage of exactly ``_WAKEUP_LINEAGE_MAX_HOPS`` rotations ends on a live
+    conversation. Refusing it would break every long-but-resolvable rotation
+    chain, so the boundary case has to be admitted on the live tail.
+    """
+    routes_mod, started = _stub_routes
+    budget = routes_mod._WAKEUP_LINEAGE_MAX_HOPS
+    _compression_chain(routes_mod, edges=budget)
+
+    resp = routes_mod.start_session_turn(
+        "chain0000", "background process finished", source="process_wakeup"
+    )
+
+    assert resp["_status"] == 200
+    assert started == [(f"chain{budget:04d}", "process_wakeup")], (
+        "a lineage of exactly the budget ends on a live conversation and must "
+        "be admitted there"
+    )
+
+
+def test_wakeup_lineage_beyond_the_budget_refuses_retryably(_stub_routes):
+    """#9380 review: budget exhaustion is not a live endpoint.
+
+    With one rotation more than the budget, the deepest node the walk reaches
+    is an archived snapshot that names a continuation of its own. Admitting it
+    would start a turn on archived history — the review's reproduction, which
+    returned 200 on the fourth child. The refusal must be retryable so the
+    wakeup keeps its bounded delivery budget and its recorded ownership
+    instead of being read as a confirmed closure.
+    """
+    routes_mod, started = _stub_routes
+    budget = routes_mod._WAKEUP_LINEAGE_MAX_HOPS
+    _compression_chain(routes_mod, edges=budget + 1)
+
+    resp = routes_mod.start_session_turn(
+        "chain0000", "background process finished", source="process_wakeup"
+    )
+
+    assert started == [], "an archived intermediate must never receive the turn"
+    assert resp["_status"] == 409
+    assert resp.get("retryable") is True, (
+        "budget exhaustion is transient: dropping it as a closure would lose "
+        "a real wakeup"
+    )
+    assert resp.get("error") == "compression_continuation_lineage_pending"
+
+
+def test_pending_lineage_keeps_the_wakeup_queue_key(_stub_routes):
+    """The prompt stays under its recorded key while the lineage is pending.
+
+    Re-keying onto the deepest archived intermediate would park the wakeup on
+    a sealed row whose teardown never drains it, so the resolver has to keep
+    the original id and let the retryable refusal preserve ownership.
+    """
+    routes_mod, _started = _stub_routes
+    budget = routes_mod._WAKEUP_LINEAGE_MAX_HOPS
+    _compression_chain(routes_mod, edges=budget + 1)
+
+    assert routes_mod.resolve_wakeup_session_id("chain0000") == "chain0000"
+
+
 def test_wakeup_on_live_session_is_untouched(_stub_routes):
     routes_mod, started = _stub_routes
 

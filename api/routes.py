@@ -14780,9 +14780,20 @@ def resolve_wakeup_session_id(session_id: str) -> str:
     except KeyError:
         return session_id
     try:
-        _verified_session, continuation_sid = _verified_wakeup_continuation_session(session)
+        _verified_session, continuation_sid, _lineage_pending = (
+            _verified_wakeup_continuation_session(session)
+        )
     except Exception:
         continuation_sid = None
+        _lineage_pending = False
+    if _lineage_pending:
+        # The budget ran out with a continuation still ahead (#9380 review).
+        # The deepest node reached is an archived intermediate that names a
+        # continuation of its own, so it is not the live endpoint: parking the
+        # prompt under it would hand the wakeup to a sealed row whose teardown
+        # never drains. Keep the recorded key and let admission refuse
+        # retryably, which preserves wakeup/retry ownership.
+        return session_id
     if continuation_sid and continuation_sid != session_id:
         return continuation_sid
     return session_id
@@ -14807,20 +14818,34 @@ def _verified_wakeup_continuation_session(session):
         continuation AND the continuation's ``parent_session_id`` and profile
         confirm it (``_draft_pre_compression_continuation_session_authority``).
 
-    Returns ``(session, sid)`` of the deepest verified continuation. A verified
-    edge whose continuation cannot be loaded returns ``(None, sid)`` so
-    admission fails closed instead of resurrecting the sealed parent.
-    ``(None, None)`` means no edge verified; callers then keep the requested
-    session, which preserves the conversation's recorded ownership.
+    Returns ``(session, sid, pending)``.
+
+    ``pending=False`` with a session: the deepest verified continuation, i.e.
+    the walk stopped because that node names no further continuation. A
+    verified edge whose continuation cannot be loaded returns ``(None, sid,
+    False)`` so admission fails closed instead of resurrecting the sealed
+    parent. ``(None, None, False)`` means no edge verified; callers then keep
+    the requested session, which preserves the conversation's recorded
+    ownership.
+
+    ``pending=True`` means the budget ran out while a verified continuation was
+    still ahead (#9380 review, lineage budget). Every node reached is then an
+    archived intermediate that names a continuation of its own — not a live
+    endpoint. Budget exhaustion is neither confirmed closure nor "close
+    enough": callers must return an explicitly retryable refusal and preserve
+    wakeup/retry ownership instead of admitting the intermediate. Raising
+    ``_WAKEUP_LINEAGE_MAX_HOPS`` only moves this stop further out.
     """
     current = session
     current_sid = _safe_first(getattr(session, "session_id", None))
     if not current_sid or not is_safe_session_id(current_sid):
-        return None, None
+        return None, None, False
     seen: set[str] = {current_sid}
     verified_session = None
     verified_sid = None
-    for _ in range(_WAKEUP_LINEAGE_MAX_HOPS):
+    hops = 0
+    pending = False
+    while True:
         from api.compression_continuation import durable_compression_continuation
 
         try:
@@ -14842,11 +14867,11 @@ def _verified_wakeup_continuation_session(session):
                 # terminal reasons do not authorize a redirect" (AGENTS.md).
                 # Leaving the caller on the sealed session lets its own
                 # terminal refusal run (404 confirmed-closed / 409 unconfirmed).
-                return None, None
+                return None, None, False
             try:
                 next_session = get_session(durable_tip)
             except KeyError:
-                return None, durable_tip
+                return None, durable_tip, False
             next_sid = durable_tip
         elif getattr(current, "pre_compression_snapshot", False):
             current_profile = getattr(current, "profile", None)
@@ -14868,17 +14893,40 @@ def _verified_wakeup_continuation_session(session):
                 # The edge is proven on disk but the continuation cannot serve
                 # as a target (unloadable or inconsistent) — refuse, never fall
                 # back to the sealed parent.
-                return None, candidate_sid
+                return None, candidate_sid, False
             else:
                 break
         if not next_session or not next_sid:
             break
+        if hops >= _WAKEUP_LINEAGE_MAX_HOPS:
+            # A verified continuation is still ahead but the budget is spent.
+            # Stopping here without the flag would hand the caller an archived
+            # intermediate that names a continuation of its own (#9380 review).
+            pending = True
+            break
+        hops += 1
         seen.add(next_sid)
         verified_session = next_session
         verified_sid = next_sid
         current = next_session
         current_sid = next_sid
-    return verified_session, verified_sid
+    if not pending and verified_session is not None:
+        # The node the walk stopped on still records a continuation it could
+        # not follow. That continuation is known to exist, so this node is an
+        # archived intermediate rather than a live endpoint — the caller must
+        # refuse retryably instead of admitting it.
+        pending = bool(
+            getattr(verified_session, "pre_compression_snapshot", False)
+        ) and bool(
+            _safe_first(
+                getattr(
+                    verified_session,
+                    "pre_compression_continuation_session_id",
+                    None,
+                )
+            )
+        )
+    return verified_session, verified_sid, pending
 
 
 def _draft_compression_edge_is_authorized(snapshot_sid, continuation_sid, request_profile) -> bool:
@@ -31957,13 +32005,48 @@ def start_session_turn(
     # exactly frozen master's behaviour and preserves recorded ownership.
     if _sealed_parent:
         _continuation_sid = _durable_tip
+        _lineage_pending = False
     else:
         try:
-            _verified_continuation_session, _continuation_sid = (
+            _verified_continuation_session, _continuation_sid, _lineage_pending = (
                 _verified_wakeup_continuation_session(s)
             )
         except Exception:
             _continuation_sid = None
+            _lineage_pending = False
+    if _lineage_pending:
+        # Budget exhaustion is NOT a live endpoint and NOT a confirmed closure
+        # (#9380 review, lineage budget). The deepest node reached is an
+        # archived intermediate that names a continuation of its own, so
+        # admitting it would start a turn on archived history — the exact
+        # failure this admission prevents. Refuse retryably instead: the 409
+        # re-defers the prompt under its recorded key and ``retryable: True``
+        # refunds the bounded delivery budget, so wakeup/retry ownership is
+        # preserved rather than dropped as if the session were closed.
+        # Raising ``_WAKEUP_LINEAGE_MAX_HOPS`` only moves this stop further
+        # out; the refusal is the bounded, honest outcome.
+        #
+        # Deliberately NOT extended into the bounded one-shot retry drain that
+        # ``compression_continuation_unconfirmed`` arms (background_process):
+        # that code means a transient read failure (rotation mid-write, tip
+        # churn), which a later drain can outlive. Lineage depth is a stable
+        # property of the stored sidecars — re-draining the same key refuses
+        # identically, so a timer would only add a no-op attempt. Ownership is
+        # preserved here instead: ``retryable`` refunds the bounded delivery
+        # budget and the 409 branch re-defers the prompt under its recorded
+        # key rather than discarding it as a confirmed closure.
+        logger.warning(
+            "start_session_turn: %s names a compression lineage deeper than "
+            "the %d-hop resolution budget; refusing retryably instead of "
+            "admitting an archived intermediate",
+            session_id,
+            _WAKEUP_LINEAGE_MAX_HOPS,
+        )
+        return {
+            "error": "compression_continuation_lineage_pending",
+            "_status": 409,
+            "retryable": True,
+        }
     if _continuation_sid and _continuation_sid != session_id:
         try:
             _continuation_session = get_session(_continuation_sid)
