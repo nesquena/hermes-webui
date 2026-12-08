@@ -2349,34 +2349,44 @@ async function newSession(flash, options={}){
   }
   _setNewSessionPending(true);
   _newSessionInFlight=(async()=>{
+    // Intent-time picker epoch; see the refresh below. Capture it before the
+    // departing-save await so a picker opened while that save is pending is
+    // not mistaken for the pre-click picker this create may dismiss.
+    let newSessionClaim=(typeof _projectPickerOpenEpoch==='number')?_projectPickerOpenEpoch:0;
     // #9552: New Chat replaces S.session without going through loadSession(),
     // so save the departing composer before the new chat's first keystroke can
     // cancel the shared debounced autosave. Mirror the switch path: keep the
     // exact text/files, and carry a restored continuation token only while it
-    // still belongs to that text.
+    // still belongs to that text. Skip the save when a pending Gateway steer
+    // owns the departing payload: the steer cleared the composer at submit, so
+    // re-saving would overwrite a newer saved draft with that empty snapshot
+    // or bump the revision the steer retire path identifies its draft by; the
+    // steer response persists/retires the owned payload offscreen itself.
     const _departingSid=S.session&&S.session.session_id;
     if(_departingSid&&typeof _saveComposerDraftNow==='function'){
       const draftText=($('msg')||{}).value||'';
       const draftFiles=S.pendingFiles?[...S.pendingFiles]:[];
-      let _departingContId='';
-      if(typeof _peekRestoredGoalContinuationDraft==='function'){
-        const _peeked=_peekRestoredGoalContinuationDraft();
-        if(_peeked&&_peeked.id
-           &&String(_peeked.text||'').trim()===String(draftText||'').trim()){
-          _departingContId=_peeked.id;
+      const _steerOwnsDeparting=typeof _steerOwnsDepartingDraft==='function'
+        &&_steerOwnsDepartingDraft(_departingSid,draftText,draftFiles);
+      if(!_steerOwnsDeparting){
+        let _departingContId='';
+        if(typeof _peekRestoredGoalContinuationDraft==='function'){
+          const _peeked=_peekRestoredGoalContinuationDraft();
+          if(_peeked&&_peeked.id
+             &&String(_peeked.text||'').trim()===String(draftText||'').trim()){
+            _departingContId=_peeked.id;
+          }
         }
-      }
-      try{
-        await _saveComposerDraftNow(_departingSid,draftText,draftFiles,_departingContId);
-      }catch(error){
-        // A failed draft POST must not stop the new chat from opening.
-        if(typeof _handleComposerDraftPostFailure==='function'){
-          _handleComposerDraftPostFailure(error,_departingSid,draftText,draftFiles);
+        try{
+          await _saveComposerDraftNow(_departingSid,draftText,draftFiles,_departingContId);
+        }catch(error){
+          // A failed draft POST must not stop the new chat from opening.
+          if(typeof _handleComposerDraftPostFailure==='function'){
+            _handleComposerDraftPostFailure(error,_departingSid,draftText,draftFiles);
+          }
         }
       }
     }
-    // Intent-time picker epoch; see the refresh below.
-    let newSessionClaim=(typeof _projectPickerOpenEpoch==='number')?_projectPickerOpenEpoch:0;
     // Starting a brand-new chat must not carry named context blocks selected in
     // the previous conversation (#2543). loadSession() clears these on a sidebar
     // switch, but the New Chat path replaces S.session here without going through
