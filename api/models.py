@@ -1875,6 +1875,32 @@ class Session:
     def local_workspace(self, value: Path | None) -> None:
         self._local_workspace = value
 
+    @property
+    def local_workspace_anchor(self) -> Path | None:
+        """The GRANTING root behind ``local_workspace`` (#8450).
+
+        When the resolver translated a session working below a mapped root,
+        ``local_workspace`` is that translated sub-directory while this is
+        the mapped root that was validated against the profile's trust
+        rules. File operations must anchor here (with
+        ``local_workspace_tail``) rather than re-resolving the
+        sub-directory as a new independent trust root.
+        """
+        return getattr(self, "_local_workspace_anchor", None)
+
+    @local_workspace_anchor.setter
+    def local_workspace_anchor(self, value: Path | None) -> None:
+        self._local_workspace_anchor = value
+
+    @property
+    def local_workspace_tail(self) -> str:
+        """The translated sub-path of ``local_workspace`` under its anchor."""
+        return getattr(self, "_local_workspace_tail", "") or ""
+
+    @local_workspace_tail.setter
+    def local_workspace_tail(self, value: str) -> None:
+        self._local_workspace_tail = value or ""
+
     def __init__(self, session_id: str=None, title: str='Untitled',
                  workspace=str(DEFAULT_WORKSPACE), created_workspace=None,
                  model=DEFAULT_MODEL,
@@ -8664,12 +8690,22 @@ class _ExternalSessionView:
     byte-for-byte.
     """
 
-    __slots__ = ("session_id", "workspace", "local_workspace", "profile")
+    __slots__ = (
+        "session_id",
+        "workspace",
+        "local_workspace",
+        "local_workspace_anchor",
+        "local_workspace_tail",
+        "profile",
+    )
 
     def __init__(self, session_id: str, workspace: str, profile: str | None = None):
         self.session_id = session_id
         self.workspace = workspace
         self.profile = profile
+        self.local_workspace: Path | None = None
+        self.local_workspace_anchor: Path | None = None
+        self.local_workspace_tail: str = ""
 
 
 class WorkspaceBindingPersistenceError(ValueError):
@@ -8985,14 +9021,16 @@ def _attach_local_workspace(session):
         the raw agent-visible path here would re-open exactly the
         sibling-mount escape the translation tier exists to close.
     """
-    from api.workspace import resolve_webui_workspace
+    from api.workspace import resolve_webui_workspace_view
 
     profile = getattr(session, "profile", None) or None
     if not profile:
         session.local_workspace = None
+        session.local_workspace_anchor = None
+        session.local_workspace_tail = ""
         return session
     try:
-        session.local_workspace = resolve_webui_workspace(
+        resolution = resolve_webui_workspace_view(
             getattr(session, "workspace", None),
             profile=profile,
         )
@@ -9000,6 +9038,13 @@ def _attach_local_workspace(session):
         raise SessionWorkspaceUnavailable(
             f"session workspace is not usable on this host: {exc}"
         ) from exc
+    session.local_workspace = resolution.root
+    # #8450: carry the GRANTING root across the operation boundary. A
+    # translated sub-directory is an operation root, never a new trust root:
+    # local consumers re-anchor at ``anchor``/``tail`` so a directory swapped
+    # for an escaping symlink after this resolution is not followed.
+    session.local_workspace_anchor = resolution.anchor
+    session.local_workspace_tail = resolution.tail
     return session
 
 
@@ -9104,16 +9149,19 @@ def _attach_external_session_workspace(sid: str):
 
     from api.workspace import (
         resolve_trusted_workspace,
-        resolve_webui_workspace,
+        resolve_webui_workspace_view,
         workspace_translation_applies,
     )
 
     view = _ExternalSessionView(str(sid), agent_workspace, profile=profile)
     try:
         if workspace_translation_applies(agent_workspace, profile):
-            view.local_workspace = resolve_webui_workspace(
+            resolution = resolve_webui_workspace_view(
                 agent_workspace, profile=profile
             )
+            view.local_workspace = resolution.root
+            view.local_workspace_anchor = resolution.anchor
+            view.local_workspace_tail = resolution.tail
         else:
             try:
                 view.local_workspace = resolve_trusted_workspace(
@@ -9123,6 +9171,8 @@ def _attach_external_session_workspace(sid: str):
                 # A resolver without a profile kwarg keeps the pre-existing
                 # direct-path semantics.
                 view.local_workspace = resolve_trusted_workspace(agent_workspace)
+            view.local_workspace_anchor = None
+            view.local_workspace_tail = ""
     except SessionWorkspaceUnavailable:
         raise
     except Exception as exc:

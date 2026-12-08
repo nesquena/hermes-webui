@@ -24,6 +24,7 @@ import contextvars
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 logger = logging.getLogger(__name__)
@@ -1316,13 +1317,35 @@ def workspace_translation_applies(
     return _workspace_path_map(profile) is not None
 
 
-def resolve_webui_workspace(
+@dataclass(frozen=True)
+class LocalWorkspaceResolution:
+    """A WebUI-local operation root plus the root that GRANTED it (#8450).
+
+    ``root`` is the operation root: for a session working below a mapped
+    root this is the translated sub-directory. ``anchor`` is the root that
+    was actually validated against the profile's trust rules — the mapped
+    root — and ``tail`` re-expresses ``root`` relative to it. ``anchor`` is
+    ``None`` when the operation root was not produced by a map (direct
+    path, no-map profile, remote target path, boot default).
+
+    Consumers that open files MUST anchor at ``anchor``/``tail`` instead of
+    re-resolving ``root`` as an independent trust root: a directory swapped
+    for an escaping symlink after resolution would otherwise be followed
+    and become the new root (the maintainer's read-side confinement
+    finding on #8450).
+    """
+
+    root: Path
+    anchor: Path | None = None
+    tail: str = ""
+
+
+def resolve_webui_workspace_view(
     workspace: str | Path | None = None,
     *,
     profile: str | Path | None = None,
     session=None,
-    rel: str | Path | None = None,
-):
+) -> LocalWorkspaceResolution:
     """Resolve a session workspace for WebUI-LOCAL file operations (#7217).
 
     In a multi-container profile deployment the same physical workspace has two
@@ -1344,15 +1367,14 @@ def resolve_webui_workspace(
          unmapped path (e.g. a sibling mount) fails closed rather than
          passing through just because this process can see it;
       5. a profile with NO declared map keeps the pre-existing direct-path
-         contract byte-for-byte (single-container behaviour unchanged);
+         contract byte-for-byte (single-container behaviour unchanged).
 
-    ``session.workspace`` itself is NEVER rewritten: the return value is the
-    local root (plus, with *rel*, the safe-resolved target), and every failure
-    raises ``ValueError`` — nothing degrades into a pass-through.
-
-    With *rel* given, returns ``(root, target)`` where target is
-    :func:`safe_resolve_ws`-validated inside the translated root, so callers
-    cannot re-stitch a mistranslated path afterwards.
+    A sub-path match returns ``anchor`` = the trusted mapped root and
+    ``tail`` = the matched remainder, so local consumers can open the
+    translated directory BENEATH the granting root instead of treating the
+    returned sub-directory as a new trust root. ``session.workspace`` itself
+    is NEVER rewritten; every failure raises ``ValueError`` — nothing
+    degrades into a pass-through.
     """
     if profile in (None, "") and session is not None:
         profile = getattr(session, "profile", None)
@@ -1361,13 +1383,13 @@ def resolve_webui_workspace(
 
     if workspace in (None, ""):
         root = resolve_trusted_workspace(None, profile)
-        return (root, safe_resolve_ws(root, str(rel))) if rel not in (None, "") else root
+        return LocalWorkspaceResolution(root=root)
 
     # (3) Remote/SSH target-side paths: no WebUI-local form exists; keep the
     #     non-stat'ed candidate exactly as resolve_trusted_workspace would.
     remote_candidate = _remote_terminal_workspace_candidate(workspace, profile=profile)
     if remote_candidate is not None:
-        return (remote_candidate, safe_resolve_ws(remote_candidate, str(rel))) if rel not in (None, "") else remote_candidate
+        return LocalWorkspaceResolution(root=remote_candidate)
 
     # (4) Declared map: translate, then RE-VALIDATE under the profile's trust.
     maps = _workspace_path_map(profile)
@@ -1376,7 +1398,7 @@ def resolve_webui_workspace(
         # inert and the pre-existing direct-path contract is preserved
         # byte-for-byte (maintainer scope: single-container behaviour unchanged).
         root = _resolve_path(workspace, profile) if profile is not None else _resolve_path(workspace)
-        return (root, safe_resolve_ws(root, str(rel))) if rel not in (None, "") else root
+        return LocalWorkspaceResolution(root=root)
     parts = _translate_agent_workspace_parts(workspace, maps)
     if parts is not None:
         webui_root, tail = parts
@@ -1413,9 +1435,14 @@ def resolve_webui_workspace(
                 raise ValueError(
                     f"Path is not a directory: {resolved}"
                 )
-            return (resolved, safe_resolve_ws(resolved, str(rel))) if rel not in (None, "") else resolved
-        root = trusted_root
-        return (root, safe_resolve_ws(root, str(rel))) if rel not in (None, "") else root
+            # The sub-directory is an OPERATION root, not a new trust root:
+            # carry the granting mapped root and the relative tail so local
+            # consumers can re-anchor there (a directory swapped for an
+            # escaping symlink after this check must not be followed).
+            return LocalWorkspaceResolution(
+                root=resolved, anchor=trusted_root, tail=tail
+            )
+        return LocalWorkspaceResolution(root=trusted_root)
 
     # (5) Mapped profile, unmapped path: a declared map is a confinement
     #     boundary, not a translation hint. The generic shared-home / saved /
@@ -1425,6 +1452,58 @@ def resolve_webui_workspace(
     raise ValueError(
         f"Path is outside every workspace map declared by profile {profile!r}: {workspace}"
     )
+
+
+def resolve_webui_workspace(
+    workspace: str | Path | None = None,
+    *,
+    profile: str | Path | None = None,
+    session=None,
+    rel: str | Path | None = None,
+):
+    """Resolve a session workspace for WebUI-LOCAL file operations (#7217).
+
+    Thin wrapper over :func:`resolve_webui_workspace_view` preserving the
+    public contract: a ``Path`` (or ``(root, target)`` with *rel*). Callers
+    that consume the result as a filesystem anchor should use the view
+    function so the granting mapped root survives the operation boundary.
+    """
+    resolution = resolve_webui_workspace_view(
+        workspace, profile=profile, session=session
+    )
+    root = resolution.root
+    return (root, safe_resolve_ws(root, str(rel))) if rel not in (None, "") else root
+
+
+def rebase_workspace_rel(tail: str, rel: str | Path | None) -> str:
+    """Rebase a request path onto the granting root's relative space (#8450).
+
+    ``tail`` is the translated sub-path of a mapped workspace; ``rel`` is the
+    request relative to that operation root. The result is relative to the
+    GRANTING root, so consumers can resolve/open it beneath the anchor.
+    """
+    rel_str = str(rel) if rel is not None else ""
+    parts = [part for part in (tail or "", rel_str) if part and part != "."]
+    return "/".join(parts) if parts else "."
+
+
+def anchored_workspace_root(resolution: "LocalWorkspaceResolution") -> Path:
+    """Return the operation root after re-checking it inside its anchor.
+
+    A use-time containment check for consumers that cannot open through
+    ``open_anchored_fd`` (e.g. a git subprocess): a translated sub-directory
+    swapped for an escaping symlink after resolution is refused instead of
+    becoming an independent root.
+    """
+    root = Path(resolution.root)
+    if resolution.anchor is not None:
+        try:
+            root.resolve().relative_to(Path(resolution.anchor).resolve())
+        except (ValueError, OSError) as exc:
+            raise ValueError(
+                f"Workspace root escaped its mapped root: {root}"
+            ) from exc
+    return root
 
 
 def resolve_implicit_workspace_with_recovery(

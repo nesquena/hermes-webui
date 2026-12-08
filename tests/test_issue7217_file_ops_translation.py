@@ -853,7 +853,7 @@ class TestUploadProfilePin:
 
         Re-gate round-2 finding: a resolver spy that returns the desired
         local path proves only profile forwarding, not translation. The
-        real :func:`resolve_webui_workspace` therefore stays under test
+        real :func:`resolve_webui_workspace_view` therefore stays under test
         and is merely recorded: the agent-visible ``/workspace`` (absent on
         this host) must map onto the session profile's WebUI-local root,
         and the bytes must land THERE.
@@ -864,14 +864,17 @@ class TestUploadProfilePin:
         monkeypatch.setattr(upload, "_get_active_profile_name", lambda: "alice")
         monkeypatch.setattr(upload, "_profiles_match", lambda a, b: (a or "alice") == (b or "alice"))
 
-        real_resolve = upload.resolve_webui_workspace
+        # #8450: the upload consumer now resolves through the VIEW form so it
+        # can anchor writes at the granting mapped root. The spy point moves
+        # with the implementation; the real resolver still runs underneath.
+        real_resolve = upload.resolve_webui_workspace_view
         calls = []
 
         def recording(workspace_path, *, profile=None, **kwargs):
             calls.append((workspace_path, profile))
             return real_resolve(workspace_path, profile=profile, **kwargs)
 
-        monkeypatch.setattr(upload, "resolve_webui_workspace", recording)
+        monkeypatch.setattr(upload, "resolve_webui_workspace_view", recording)
         monkeypatch.setattr(
             upload, "_read_multipart_or_reject",
             lambda handler: ({"session_id": "s1", "path": ""}, {"hello.txt": ("hello.txt", b"hi")}),

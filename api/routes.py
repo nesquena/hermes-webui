@@ -14853,7 +14853,7 @@ from api.workspace import (
     safe_resolve_ws,
     raw_authorized_escape_target,
     resolve_trusted_workspace,
-    resolve_webui_workspace,
+    resolve_webui_workspace_view,
     workspace_translation_applies,
     _resolve_path,
     resolve_implicit_workspace_with_recovery,
@@ -19275,9 +19275,14 @@ def handle_get(handler, parsed) -> bool:
                 if cli_profile and workspace_translation_applies(
                     cli_meta["workspace"], cli_profile
                 ):
-                    from api.workspace import resolve_webui_workspace
-                    workspace = resolve_webui_workspace(
-                        cli_meta["workspace"], profile=cli_profile
+                    from api.workspace import (
+                        anchored_workspace_root,
+                        resolve_webui_workspace_view,
+                    )
+                    workspace = anchored_workspace_root(
+                        resolve_webui_workspace_view(
+                            cli_meta["workspace"], profile=cli_profile
+                        )
                     )
                 else:
                     # No declared map governs this owner profile: keep the
@@ -19306,8 +19311,13 @@ def handle_get(handler, parsed) -> bool:
                 workspace = raw_ws
             else:
                 try:
-                    from api.workspace import resolve_webui_workspace
-                    workspace = resolve_webui_workspace(raw_ws, profile=git_profile)
+                    from api.workspace import (
+                        anchored_workspace_root,
+                        resolve_webui_workspace_view,
+                    )
+                    workspace = anchored_workspace_root(
+                        resolve_webui_workspace_view(raw_ws, profile=git_profile)
+                    )
                 except (FileNotFoundError, ValueError):
                     return j(handler, {"git": None})
         from api.workspace_git import GitWorkspaceError, git_status
@@ -24798,6 +24808,8 @@ def _handle_list_dir(handler, parsed):
             return bad(handler, "Session not found", 404)
     try:
         _list_profile = getattr(webui_session, "profile", None)
+        list_anchor = None
+        list_tail = ""
         if webui_session is None and cli_owner_profile:
             _list_profile = cli_owner_profile
         if webui_session is None:
@@ -24809,9 +24821,12 @@ def _handle_list_dir(handler, parsed):
                 if _list_profile and workspace_translation_applies(
                     workspace, _list_profile
                 ):
-                    workspace = resolve_webui_workspace(
+                    resolution = resolve_webui_workspace_view(
                         workspace, profile=_list_profile
                     )
+                    workspace = resolution.root
+                    list_anchor = resolution.anchor
+                    list_tail = resolution.tail
                 else:
                     workspace = resolve_trusted_workspace(
                         workspace, profile=_list_profile
@@ -24838,6 +24853,8 @@ def _handle_list_dir(handler, parsed):
                 # stat-able answer and was validated fail-closed above;
                 # host-local recovery must never judge the agent-side name.
                 workspace = _file_ops_ws_root(s)
+                list_anchor = getattr(s, "local_workspace_anchor", None)
+                list_tail = str(getattr(s, "local_workspace_tail", "") or "")
                 recovered = False
             else:
                 # Unmapped/legacy session: pre-existing recovery semantics,
@@ -24861,12 +24878,18 @@ def _handle_list_dir(handler, parsed):
                     )
                     workspace = Path(persisted.workspace)
         rel_path = qs.get("path", ["."])[0]
-        entries = list_dir(Path(workspace), rel_path)
+        if list_anchor is not None:
+            list_root = Path(list_anchor)
+            list_rel = _rebase_ws_rel(list_tail, rel_path)
+        else:
+            list_root = Path(workspace)
+            list_rel = rel_path
+        entries = list_dir(list_root, list_rel)
         return j(
             handler,
             {
                 "entries": serialize_workspace_entries_for_browser(entries),
-                "signature": dir_signature(Path(workspace), rel_path, entries),
+                "signature": dir_signature(list_root, list_rel, entries),
                 "path": rel_path,
                 "workspace": str(workspace),
                 "workspace_recovered": recovered,
@@ -24907,9 +24930,61 @@ def _file_ops_ws_root(s) -> Path:
     handlers already answer with 404. Reaching this helper with no attached
     translation therefore means a legacy/profile-less session, which keeps
     the unchanged ``workspace`` field (explicitly deferred in the #7217 PR).
+
+    #8450: when the view carries a GRANTING mapped root, the operation root
+    must still live inside it. A translated sub-directory swapped for an
+    escaping symlink after resolution is refused here — and the file
+    consumers additionally re-anchor at the granting root, so a swap between
+    this check and the actual open is refused by the anchored walk too.
     """
     local = getattr(s, "local_workspace", None)
-    return Path(local) if local is not None else Path(s.workspace)
+    if local is None:
+        return Path(s.workspace)
+    root = Path(local)
+    anchor = getattr(s, "local_workspace_anchor", None)
+    if anchor is not None:
+        try:
+            root.resolve().relative_to(Path(anchor).resolve())
+        except (ValueError, OSError) as exc:
+            raise ValueError(
+                f"Workspace root escaped its mapped root: {root}"
+            ) from exc
+    return root
+
+
+def _file_ops_ws_anchor(s) -> tuple[Path, str]:
+    """The GRANTING root for this view plus the translated tail (#8450).
+
+    ``local_workspace`` may be a sub-directory of a mapped root. That
+    sub-directory is an operation root, never a new trust root: consumers
+    must resolve requests beneath ``anchor`` so a directory replaced with an
+    escaping symlink after resolution cannot become the new anchor.
+    """
+    anchor = getattr(s, "local_workspace_anchor", None)
+    if anchor is None:
+        return _file_ops_ws_root(s), ""
+    return Path(anchor), str(getattr(s, "local_workspace_tail", "") or "")
+
+
+def _rebase_ws_rel(tail: str, rel: str) -> str:
+    """Rebase a request path onto the granting root's relative space."""
+    rel_str = str(rel) if rel is not None else ""
+    parts = [part for part in (tail, rel_str) if part and part != "."]
+    return "/".join(parts) if parts else "."
+
+
+def _file_ops_ws_request(s, rel: str) -> tuple[Path, str]:
+    """Re-anchor a request: ``(granting_root, rel_rebased)`` (#8450).
+
+    Pass BOTH to the path helpers (``safe_resolve``/``safe_resolve_ws``,
+    ``read_file_content``, ``open_anchored_*``, ``rmtree_anchored``): the
+    root stays the granting mapped root and the translated sub-directory
+    becomes a prefix of the relative path. A swap of that sub-directory for
+    an escaping symlink is then refused by the containment check and by the
+    anchored open's per-component ``O_NOFOLLOW`` walk.
+    """
+    anchor, tail = _file_ops_ws_anchor(s)
+    return anchor, _rebase_ws_rel(tail, rel)
 
 
 def _handle_escape_authorize(handler, parsed, body: dict | None = None):
@@ -24939,7 +25014,8 @@ def _handle_escape_authorize(handler, parsed, body: dict | None = None):
     except KeyError:
         return bad(handler, "Session not found", 404)
     try:
-        payload = authorize_escape_target(_file_ops_ws_root(s), sid, rel)
+        ws_root, ws_rel = _file_ops_ws_request(s, rel)
+        payload = authorize_escape_target(ws_root, sid, ws_rel)
     except ValueError as exc:
         return bad(handler, _sanitize_error(exc), 404)
     return j(handler, payload)
@@ -24959,7 +25035,8 @@ def _handle_escape_list_dir(handler, parsed):
         return bad(handler, "Session not found", 404)
     rel_path = qs.get("path", ["."])[0]
     try:
-        payload = list_authorized_escape_dir(_file_ops_ws_root(s), sid, token, rel_path)
+        ws_root, ws_rel = _file_ops_ws_request(s, rel_path)
+        payload = list_authorized_escape_dir(ws_root, sid, token, ws_rel)
         payload["entries"] = serialize_workspace_entries_for_browser(payload.get("entries"))
         return j(handler, payload)
     except FileNotFoundError as exc:
@@ -24984,7 +25061,8 @@ def _handle_escape_file_read(handler, parsed):
         return bad(handler, "Session not found", 404)
     rel = qs.get("path", [""])[0]
     try:
-        return j(handler, read_authorized_escape_file_content(_file_ops_ws_root(s), sid, token, rel))
+        ws_root, ws_rel = _file_ops_ws_request(s, rel)
+        return j(handler, read_authorized_escape_file_content(ws_root, sid, token, ws_rel))
     except FileNotFoundError as exc:
         return bad(handler, _sanitize_error(exc), 404)
     except EscapeAuthorizationExpiredError as exc:
@@ -25012,7 +25090,8 @@ def _handle_escape_file_raw(handler, parsed):
     rel = qs.get("path", [""])[0]
     force_download = qs.get("download", [""])[0] == "1"
     try:
-        anchor_root, target = raw_authorized_escape_target(_file_ops_ws_root(s), sid, token, rel)
+        ws_root, ws_rel = _file_ops_ws_request(s, rel)
+        anchor_root, target = raw_authorized_escape_target(ws_root, sid, token, ws_rel)
     except FileNotFoundError:
         return j(handler, {"error": "not found"}, status=404)
     except EscapeAuthorizationExpiredError as exc:
@@ -27829,9 +27908,9 @@ def _handle_media(handler, parsed):
 
 def _file_raw_target(session, sid: str, rel: str) -> tuple[Path, Path] | None:
     """Resolve /api/file/raw paths from the workspace or this session's uploads."""
-    workspace_root = _file_ops_ws_root(session)
+    workspace_root, ws_rel = _file_ops_ws_request(session, rel)
     try:
-        target = safe_resolve(workspace_root, rel)
+        target = safe_resolve(workspace_root, ws_rel)
     except ValueError:
         target = None
     if target and target.exists() and target.is_file():
@@ -27941,7 +28020,12 @@ def _handle_folder_download(handler, parsed):
 
     rel = qs.get("path", [""])[0]
     try:
-        target = safe_resolve(_file_ops_ws_root(s), rel)
+        ws_root, ws_rel = _file_ops_ws_request(s, rel)
+        target = safe_resolve(ws_root, ws_rel)
+        # The walk's symlink boundary stays the operation root (the translated
+        # sub-directory), while the request itself is resolved beneath the
+        # GRANTING root above (#8450).
+        workspace_root = _file_ops_ws_root(s).resolve()
     except ValueError:
         return bad(handler, "invalid path", 400)
     if not target.exists():
@@ -27949,7 +28033,6 @@ def _handle_folder_download(handler, parsed):
     if not target.is_dir():
         return bad(handler, "path must be a directory; use /api/file/raw for single files", 400)
 
-    workspace_root = _file_ops_ws_root(s).resolve()
     max_bytes = _folder_zip_max_bytes()
     max_files = _folder_zip_max_files()
 
@@ -28068,7 +28151,8 @@ def _handle_file_read(handler, parsed):
     if not rel:
         return bad(handler, "path is required")
     try:
-        return j(handler, read_file_content(_file_ops_ws_root(s), rel))
+        ws_root, ws_rel = _file_ops_ws_request(s, rel)
+        return j(handler, read_file_content(ws_root, ws_rel))
     except ImportError as e:
         return bad(handler, str(e), 503)
     except (FileNotFoundError, ValueError) as e:
@@ -33948,7 +34032,10 @@ def _git_local_workspace(handler, session):
     pre-existing direct-path behaviour — they are listed as explicitly
     deferred in the #7217 PR.
     """
-    from api.workspace import resolve_webui_workspace
+    from api.workspace import (
+        anchored_workspace_root,
+        resolve_webui_workspace_view,
+    )
 
     raw = getattr(session, "workspace", None)
     if not raw:
@@ -33957,7 +34044,12 @@ def _git_local_workspace(handler, session):
     if not profile:
         return Path(raw)
     try:
-        return resolve_webui_workspace(raw, profile=profile)
+        # #8450: re-check the translated root inside its GRANTING mapped root
+        # at use time, so a sub-directory swapped for an escaping symlink is
+        # not handed to a local git subprocess as an independent root.
+        return anchored_workspace_root(
+            resolve_webui_workspace_view(raw, profile=profile)
+        )
     except (ValueError, FileNotFoundError) as e:
         bad(handler, f"Workspace not usable for local git operations: {e}", 400)
         return None
@@ -34481,14 +34573,14 @@ def _handle_file_delete(handler, body):
     except KeyError:
         return bad(handler, "Session not found", 404)
     try:
-        ws_root = _file_ops_ws_root(s)
-        target = safe_resolve(ws_root, body["path"])
+        ws_root, ws_rel = _file_ops_ws_request(s, body["path"])
+        target = safe_resolve(ws_root, ws_rel)
         # Reject a symlinked entry BEFORE the follow-based exists() check: a
         # dangling symlink resolves to a missing target, so an exists()-first
         # order would misclassify it as 404 "File not found" and leave it
         # permanently undeletable. is_symlink() is a no-follow lstat on the
         # lexically-requested path, so it catches both live and dangling links.
-        if (ws_root / body["path"]).is_symlink():
+        if (ws_root / ws_rel).is_symlink():
             return bad(handler, "Cannot delete a symlinked entry")
         if not target.exists():
             return bad(handler, "File not found", 404)
@@ -34513,9 +34605,9 @@ def _handle_file_save(handler, body):
     except KeyError:
         return bad(handler, "Session not found", 404)
     try:
-        ws_root = _file_ops_ws_root(s)
-        target = safe_resolve(ws_root, body["path"])
-        if (ws_root / body["path"]).is_symlink():
+        ws_root, ws_rel = _file_ops_ws_request(s, body["path"])
+        target = safe_resolve(ws_root, ws_rel)
+        if (ws_root / ws_rel).is_symlink():
             return bad(handler, "Cannot save to a symlinked entry")
         if not target.exists():
             return bad(handler, "File not found", 404)
@@ -34544,9 +34636,9 @@ def _handle_office_file_save(handler, body):
     except KeyError:
         return bad(handler, "Session not found", 404)
     try:
-        ws_root = _file_ops_ws_root(s)
-        target = safe_resolve(ws_root, body["path"])
-        if (ws_root / body["path"]).is_symlink():
+        ws_root, ws_rel = _file_ops_ws_request(s, body["path"])
+        target = safe_resolve(ws_root, ws_rel)
+        if (ws_root / ws_rel).is_symlink():
             return bad(handler, "Cannot save to a symlinked entry")
         if not target.exists():
             return bad(handler, "File not found", 404)
@@ -34579,8 +34671,9 @@ def _handle_file_create(handler, body):
     except KeyError:
         return bad(handler, "Session not found", 404)
     try:
-        ws_root = _file_ops_ws_root(s)
-        target = safe_resolve(ws_root, body["path"])
+        op_root = _file_ops_ws_root(s)
+        ws_root, ws_rel = _file_ops_ws_request(s, body["path"])
+        target = safe_resolve(ws_root, ws_rel)
         if target.exists():
             return bad(handler, "File already exists")
         data = str(body.get("content", "")).encode("utf-8")
@@ -34588,7 +34681,7 @@ def _handle_file_create(handler, body):
         with os.fdopen(fd, "wb", closefd=True) as fh:
             fh.write(data)
         return j(
-            handler, {"ok": True, "path": target.relative_to(ws_root.resolve()).as_posix()}
+            handler, {"ok": True, "path": target.relative_to(op_root.resolve()).as_posix()}
         )
     except FileExistsError:
         return bad(handler, "File already exists")
@@ -34606,13 +34699,14 @@ def _handle_file_rename(handler, body):
     except KeyError:
         return bad(handler, "Session not found", 404)
     try:
-        ws_root = _file_ops_ws_root(s)
-        ws_root_resolved = ws_root.resolve()
-        source = safe_resolve(ws_root, body["path"])
+        op_root = _file_ops_ws_root(s)
+        ws_root, ws_rel = _file_ops_ws_request(s, body["path"])
+        ws_root_resolved = op_root.resolve()
+        source = safe_resolve(ws_root, ws_rel)
         # Reject a symlinked entry BEFORE the follow-based exists() check (see
         # _handle_file_delete): a dangling symlink would otherwise 404 and stay
         # unrenameable. is_symlink() is a no-follow lstat on the requested path.
-        if (ws_root / body["path"]).is_symlink():
+        if (ws_root / ws_rel).is_symlink():
             return bad(handler, "Cannot rename a symlinked entry")
         if not source.exists():
             return bad(handler, "File not found", 404)
@@ -34641,14 +34735,16 @@ def _handle_file_move(handler, body):
     except KeyError:
         return bad(handler, "Session not found", 404)
     try:
-        ws_root = _file_ops_ws_root(s)
+        op_root = _file_ops_ws_root(s)
+        ws_root, ws_tail = _file_ops_ws_anchor(s)
         # safe_resolve() returns paths under the RESOLVED root, so compute
         # returned relative paths against the resolved root too — otherwise a
         # symlinked workspace root (e.g. macOS /tmp -> /private/tmp) makes
         # dest.relative_to(ws_root) raise after a successful on-disk move,
         # returning a confusing 400 for a move that actually happened.
-        ws_root_resolved = ws_root.resolve()
-        source = safe_resolve(ws_root, body["path"])
+        ws_root_resolved = op_root.resolve()
+        source_rel = _rebase_ws_rel(ws_tail, body["path"])
+        source = safe_resolve(ws_root, source_rel)
         # Reject a symlinked SOURCE entry BEFORE the follow-based exists() check.
         # safe_resolve() follows the final symlink, so source.name/source.parent
         # would point at the link's TARGET, not the dragged entry — moving
@@ -34657,7 +34753,7 @@ def _handle_file_move(handler, body):
         # no-follow) and refuse; running this before exists() also means a
         # dangling symlink is rejected (400) rather than misclassified as 404
         # (matches the delete/rename ordering).
-        if (ws_root / body["path"]).is_symlink():
+        if (ws_root / source_rel).is_symlink():
             return bad(handler, "Cannot move a symlinked entry")
         if not source.exists():
             return bad(handler, "File not found", 404)
@@ -34666,7 +34762,7 @@ def _handle_file_move(handler, body):
             dest_dir_raw = "."
         if ".." in dest_dir_raw.split("/"):
             return bad(handler, "Invalid destination")
-        dest_parent = safe_resolve(ws_root, dest_dir_raw)
+        dest_parent = safe_resolve(ws_root, _rebase_ws_rel(ws_tail, dest_dir_raw))
         if not dest_parent.is_dir():
             return bad(handler, "Destination folder not found", 404)
         if source.is_dir():
@@ -34739,13 +34835,14 @@ def _handle_create_dir(handler, body):
     except KeyError:
         return bad(handler, "Session not found", 404)
     try:
-        ws_root = _file_ops_ws_root(s)
-        target = safe_resolve(ws_root, body["path"])
+        op_root = _file_ops_ws_root(s)
+        ws_root, ws_rel = _file_ops_ws_request(s, body["path"])
+        target = safe_resolve(ws_root, ws_rel)
         if target.exists():
             return bad(handler, "Path already exists")
         make_anchored_dir(ws_root, target)
         return j(
-            handler, {"ok": True, "path": target.relative_to(ws_root.resolve()).as_posix()}
+            handler, {"ok": True, "path": target.relative_to(op_root.resolve()).as_posix()}
         )
     except (ValueError, FileNotFoundError, PermissionError, OSError) as e:
         return bad(handler, _sanitize_error(e))
@@ -34761,7 +34858,8 @@ def _handle_file_reveal(handler, body):
     except KeyError:
         return bad(handler, "Session not found", 404)
     try:
-        target = safe_resolve(_file_ops_ws_root(s), body["path"])
+        ws_root, ws_rel = _file_ops_ws_request(s, body["path"])
+        target = safe_resolve(ws_root, ws_rel)
         if not target.exists():
             # Include the resolved server-side path in the error message so
             # the frontend toast can show *which* file the system expected.
@@ -34822,7 +34920,8 @@ def _handle_file_path(handler, body):
     except KeyError:
         return bad(handler, "Session not found", 404)
     try:
-        target = safe_resolve(_file_ops_ws_root(s), body["path"])
+        ws_root, ws_rel = _file_ops_ws_request(s, body["path"])
+        target = safe_resolve(ws_root, ws_rel)
         return j(handler, {"ok": True, "path": str(target)})
     except (ValueError, PermissionError, OSError) as e:
         return bad(handler, _sanitize_error(e))
@@ -34852,7 +34951,8 @@ def _handle_file_open_vscode(handler, body):
     except KeyError:
         return bad(handler, "Session not found", 404)
     try:
-        target = safe_resolve(_file_ops_ws_root(s), body["path"])
+        ws_root, ws_rel = _file_ops_ws_request(s, body["path"])
+        target = safe_resolve(ws_root, ws_rel)
         if not target.exists():
             return bad(handler, f"File not found: {target}", 404)
 

@@ -1,0 +1,291 @@
+"""#8450: the granting mapped root must survive the local operation boundary.
+
+Maintainer re-gate (2026-12-08, head ``4ccca0919``): the resolver's initial
+rejection is not sufficient. A mapped session working BELOW its mapped root
+resolves to a translated sub-directory; if that directory is replaced with a
+symlink after resolution, consumers that treat the returned path as a new
+independent trust root follow it and serve bytes outside the profile's mapped
+roots. The check returned data outside the mapped roots in a disposable-file
+replay through the production session resolver and the file-read handler.
+
+The repair carries the GRANTING mapped root on the resolved view
+(``local_workspace_anchor`` / ``local_workspace_tail``) and every local file
+consumer re-anchors requests at that root, so the anchored open's
+per-component ``O_NOFOLLOW`` walk refuses a swapped directory.
+
+This suite drives the production resolver and the production handlers. It
+also pins the controls the maintainer called out: an allowed mapped-path
+read, an unchanged no-map session, and an unchanged remote profile.
+"""
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import urlparse
+
+import pytest
+
+workspace_mod = pytest.importorskip("api.workspace")
+profiles = pytest.importorskip("api.profiles")
+
+
+def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+class _FakeHandler:
+    def __init__(self):
+        self.status = None
+        self.body = bytearray()
+        self.wfile = self
+        self.headers = {}
+
+    def send_response(self, code):
+        self.status = code
+
+    def send_header(self, key, value):
+        pass
+
+    def end_headers(self):
+        pass
+
+    def write(self, data):
+        self.body.extend(data)
+
+    def json_body(self):
+        return json.loads(bytes(self.body).decode("utf-8"))
+
+    def text_body(self) -> str:
+        return bytes(self.body).decode("utf-8", "replace")
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    """Real profile homes: alice maps /workspace, bravo has no map, remote is ssh.
+
+    ``mapped`` deliberately lives OUTSIDE the home directory and is saved for
+    alice, so only the declared map can admit it. ``bob`` is a sibling the map
+    does not cover. The session under test works at ``/workspace/project`` —
+    BELOW the mapped root — so the resolver returns a translated
+    sub-directory and the granting root has to travel with it.
+    """
+    home = tmp_path / "hermes-home"
+    alice_home = home / "profiles" / "alice"
+    bravo_home = home / "profiles" / "bravo"
+    remote_home = home / "profiles" / "remote"
+    for d in (alice_home, bravo_home, remote_home):
+        d.mkdir(parents=True)
+
+    mapped = tmp_path / "data" / "alice"
+    (mapped / "project").mkdir(parents=True)
+    (mapped / "project" / "file.txt").write_text("IN-PROJECT", encoding="utf-8")
+    bob = tmp_path / "data" / "bob"
+    bob.mkdir(parents=True)
+    (bob / "secret.txt").write_text("BOB-SECRET", encoding="utf-8")
+    bravo_ws = tmp_path / "data" / "bravo"
+    bravo_ws.mkdir(parents=True)
+    (bravo_ws / "file.txt").write_text("BRAVO-BYTES", encoding="utf-8")
+
+    _write(
+        alice_home / "config.yaml",
+        "webui:\n  workspace_path_maps:\n    - agent: /workspace\n"
+        f"      webui: {mapped}\n",
+    )
+    _write(bravo_home / "config.yaml", "terminal:\n  backend: local\n")
+    _write(
+        remote_home / "config.yaml",
+        "terminal:\n  backend: ssh\n  cwd: /workspace\n",
+    )
+
+    monkeypatch.setattr(profiles, "_DEFAULT_HERMES_HOME", home)
+    monkeypatch.setattr(workspace_mod, "_home_path", lambda: home)
+    monkeypatch.delenv("HERMES_CONFIG_PATH", raising=False)
+    saved = {"alice": [str(mapped)], "bravo": [str(bravo_ws)], "remote": []}
+    monkeypatch.setattr(
+        workspace_mod,
+        "load_workspaces",
+        lambda profile=None: [{"path": p} for p in saved.get(profile or "", [])],
+    )
+    return {
+        "home": home,
+        "mapped": mapped,
+        "project": mapped / "project",
+        "bob": bob,
+        "bravo_ws": bravo_ws,
+    }
+
+
+def _resolve_view(monkeypatch, *, sid: str, workspace: str, profile: str):
+    """Drive the production session resolver for one disposable session."""
+    import api.models as models
+
+    session = SimpleNamespace(
+        session_id=sid, workspace=workspace, profile=profile
+    )
+    monkeypatch.setattr(models, "get_session", lambda _sid, metadata_only=False: session)
+    monkeypatch.setattr(models, "state_db_has_session", lambda _sid: False)
+    profiles.set_request_profile(profile)
+    return models.get_session_for_file_ops(sid)
+
+
+def _pin_view(monkeypatch, view) -> None:
+    """Consume the SAME resolved view, as the operation boundary does."""
+    import api.routes as routes
+
+    monkeypatch.setattr(routes, "get_session_for_file_ops", lambda _sid: view)
+
+
+def _swap_to_symlink(directory: Path, target: Path) -> None:
+    """Replace *directory* with a symlink to *target* after resolution."""
+    directory.rename(directory.with_name(directory.name + "-real"))
+    directory.symlink_to(target, target_is_directory=True)
+
+
+def test_resolved_view_keeps_the_granting_root(world, monkeypatch):
+    """The translated sub-directory is an operation root, not a trust root."""
+    view = _resolve_view(
+        monkeypatch, sid="s-view", workspace="/workspace/project", profile="alice"
+    )
+
+    assert Path(view.local_workspace) == world["project"].resolve()
+    assert Path(view.local_workspace_anchor) == world["mapped"].resolve()
+    assert view.local_workspace_tail == "project"
+
+
+def test_allowed_mapped_subdirectory_read_returns_owner_bytes(world, monkeypatch):
+    """Control: the allowed mapped path still reads normally."""
+    import api.routes as routes
+
+    view = _resolve_view(
+        monkeypatch, sid="s-allowed", workspace="/workspace/project", profile="alice"
+    )
+    _pin_view(monkeypatch, view)
+
+    handler = _FakeHandler()
+    routes._handle_file_read(
+        handler, urlparse("/api/file/read?session_id=s-allowed&path=file.txt")
+    )
+
+    assert handler.status == 200, handler.text_body()
+    assert handler.json_body()["content"] == "IN-PROJECT"
+
+
+def test_directory_swap_after_resolution_is_refused_on_read(world, monkeypatch):
+    """The maintainer's replay: a swapped directory must not leak bob's bytes."""
+    import api.routes as routes
+
+    view = _resolve_view(
+        monkeypatch, sid="s-swap-read", workspace="/workspace/project", profile="alice"
+    )
+    _swap_to_symlink(world["project"], world["bob"])
+    _pin_view(monkeypatch, view)
+
+    handler = _FakeHandler()
+    routes._handle_file_read(
+        handler, urlparse("/api/file/read?session_id=s-swap-read&path=secret.txt")
+    )
+
+    assert handler.status == 404, handler.text_body()
+    assert "BOB-SECRET" not in handler.text_body()
+
+
+def test_directory_swap_is_refused_on_save(world, monkeypatch):
+    """Write side: a swapped directory must not redirect a save."""
+    import api.routes as routes
+
+    view = _resolve_view(
+        monkeypatch, sid="s-swap-save", workspace="/workspace/project", profile="alice"
+    )
+    _swap_to_symlink(world["project"], world["bob"])
+    _pin_view(monkeypatch, view)
+
+    handler = _FakeHandler()
+    routes._handle_file_save(
+        handler,
+        {
+            "session_id": "s-swap-save",
+            "path": "secret.txt",
+            "content": "OVERWRITTEN",
+        },
+    )
+
+    assert handler.status in (400, 404), handler.text_body()
+    assert (world["bob"] / "secret.txt").read_text(encoding="utf-8") == "BOB-SECRET"
+
+
+def test_directory_swap_is_refused_on_delete(world, monkeypatch):
+    """Mutation side: a swapped directory must not reach the sibling root."""
+    import api.routes as routes
+
+    view = _resolve_view(
+        monkeypatch, sid="s-swap-del", workspace="/workspace/project", profile="alice"
+    )
+    _swap_to_symlink(world["project"], world["bob"])
+    _pin_view(monkeypatch, view)
+
+    handler = _FakeHandler()
+    routes._handle_file_delete(
+        handler, {"session_id": "s-swap-del", "path": "secret.txt"}
+    )
+
+    assert handler.status in (400, 404), handler.text_body()
+    assert (world["bob"] / "secret.txt").exists()
+
+
+def test_directory_swap_is_refused_on_list(world, monkeypatch):
+    """Listing side: a swapped directory must not enumerate the sibling root."""
+    import api.routes as routes
+
+    view = _resolve_view(
+        monkeypatch, sid="s-swap-list", workspace="/workspace/project", profile="alice"
+    )
+    _swap_to_symlink(world["project"], world["bob"])
+    _pin_view(monkeypatch, view)
+
+    handler = _FakeHandler()
+    routes._handle_list_dir(
+        handler, urlparse("/api/list?session_id=s-swap-list&path=.")
+    )
+
+    body = handler.text_body()
+    assert handler.status == 404, body
+    assert "secret.txt" not in body
+
+
+def test_no_map_session_read_is_unchanged(world, monkeypatch):
+    """Control: a profile with no declared map keeps the direct-path contract."""
+    import api.routes as routes
+
+    view = _resolve_view(
+        monkeypatch,
+        sid="s-nomap",
+        workspace=str(world["bravo_ws"]),
+        profile="bravo",
+    )
+    assert Path(view.local_workspace) == world["bravo_ws"].resolve()
+    assert view.local_workspace_anchor is None
+    assert view.local_workspace_tail == ""
+
+    _pin_view(monkeypatch, view)
+    handler = _FakeHandler()
+    routes._handle_file_read(
+        handler, urlparse("/api/file/read?session_id=s-nomap&path=file.txt")
+    )
+
+    assert handler.status == 200, handler.text_body()
+    assert handler.json_body()["content"] == "BRAVO-BYTES"
+
+
+def test_remote_profile_is_not_translated(world, monkeypatch):
+    """Control: a remote/SSH workspace keeps its target-side path and no anchor."""
+    view = _resolve_view(
+        monkeypatch,
+        sid="s-remote",
+        workspace="/workspace/project",
+        profile="remote",
+    )
+
+    assert Path(view.local_workspace) == Path("/workspace/project")
+    assert view.local_workspace_anchor is None
+    assert view.local_workspace_tail == ""

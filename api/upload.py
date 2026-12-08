@@ -19,7 +19,8 @@ from api.profiles import _profiles_match, get_active_profile_name as _get_active
 from api.workspace import (
     safe_resolve_ws,
     resolve_trusted_workspace,
-    resolve_webui_workspace,
+    resolve_webui_workspace_view,
+    rebase_workspace_rel,
     workspace_translation_applies,
     open_anchored_create_fd,
     make_anchored_dir,
@@ -410,14 +411,20 @@ def handle_upload(handler):
         return j(handler, {'error': 'Upload failed'}, status=500)
 
 
-def extract_archive(file_bytes: bytes, filename: str, workspace: Path):
+def extract_archive(file_bytes: bytes, filename: str, workspace: Path, *, anchor: Path | None = None, tail: str = ""):
     """Extract a zip or tar archive into the workspace.
+
+    ``workspace`` is the operation root; ``anchor``/``tail`` re-express it
+    under the GRANTING mapped root so a directory swapped for an escaping
+    symlink after resolution cannot redirect the extraction (#8450).
 
     Returns a dict with ``extracted`` (int), ``files`` (list[str]).
     Raises ValueError on zip-slip or unsupported format.
     """
     import zipfile, tarfile, io, os
 
+    root = anchor if anchor is not None else workspace
+    base_rel = rebase_workspace_rel(tail, "") if anchor is not None else ""
     cap = _max_extracted_bytes()
     name = Path(filename).name
     stem = Path(filename).stem  # strip .zip / .tar.gz etc.
@@ -430,7 +437,7 @@ def extract_archive(file_bytes: bytes, filename: str, workspace: Path):
         raise ValueError(f'Unsupported archive format: {filename}')
 
     # Determine destination directory — use archive stem as folder name
-    dest_dir = safe_resolve_ws(workspace, stem)
+    dest_dir = safe_resolve_ws(root, rebase_workspace_rel(base_rel, stem))
     # Avoid overwriting existing files by appending a suffix (bounded — astronomically
     # unlikely to collide, but never spin forever).
     if dest_dir.exists():
@@ -439,11 +446,13 @@ def extract_archive(file_bytes: bytes, filename: str, workspace: Path):
             if not dest_dir.exists():
                 break
             suffix = ''.join(random.choices(string.digits, k=3))
-            dest_dir = safe_resolve_ws(workspace, stem).with_name(stem + '_' + suffix)
+            dest_dir = safe_resolve_ws(
+                root, rebase_workspace_rel(base_rel, stem)
+            ).with_name(stem + '_' + suffix)
         else:
             raise ValueError('Could not allocate a unique extraction directory')
     # #3398: create the extraction root race-safely under the true workspace root.
-    make_anchored_dir(workspace, dest_dir)
+    make_anchored_dir(root, dest_dir)
 
     extracted_files = []
     total_extracted = 0
@@ -486,7 +495,7 @@ def extract_archive(file_bytes: bytes, filename: str, workspace: Path):
                     # race-safely under the true workspace root (anchored mkdirat),
                     # so no pathname member_path.parent.mkdir() before it (which
                     # could be redirected outside by a raced symlink component).
-                    _mfd = open_anchored_create_fd(workspace, member_path)
+                    _mfd = open_anchored_create_fd(root, member_path)
                     with zf.open(member) as src, os.fdopen(_mfd, 'wb', closefd=True) as dst:
                         _chunk_size = 65536
                         while True:
@@ -537,7 +546,7 @@ def extract_archive(file_bytes: bytes, filename: str, workspace: Path):
                     src_obj = tf.extractfile(member)
                     if src_obj:
                         # #3398: fd-anchored member create under the TRUE workspace root.
-                        _mfd = open_anchored_create_fd(workspace, member_path)
+                        _mfd = open_anchored_create_fd(root, member_path)
                         with src_obj as src, os.fdopen(_mfd, 'wb', closefd=True) as dst:
                             _chunk_size = 65536
                             while True:
@@ -861,13 +870,22 @@ def handle_workspace_upload(handler):
         # resolve_webui_workspace, which fails closed when no entry matches.
         # A no-map profile keeps the ORIGINAL profile-scoped trusted resolution.
         session_profile = getattr(session, "profile", None)
+        upload_tail = ""
         try:
             if session_profile and workspace_translation_applies(
                 session.workspace, session_profile
             ):
-                workspace = resolve_webui_workspace(
+                resolution = resolve_webui_workspace_view(
                     session.workspace, profile=session_profile
                 )
+                workspace = resolution.root
+                # #8450: keep the GRANTING mapped root as the write anchor.
+                # The translated sub-directory is an operation root, never a
+                # new trust root: every mkdir/open below is anchored here, so
+                # a directory swapped for an escaping symlink after resolution
+                # cannot redirect the upload.
+                upload_root = resolution.anchor or workspace
+                upload_tail = resolution.tail
             else:
                 # Translation does not apply: preserve the consumer's
                 # ORIGINAL profile-scoped trusted resolution — the
@@ -876,11 +894,15 @@ def handle_workspace_upload(handler):
                 workspace = resolve_trusted_workspace(
                     session.workspace, profile=session_profile
                 )
+                upload_root = workspace
         except TypeError:
             workspace = resolve_trusted_workspace(session.workspace)
+            upload_root = workspace
 
-        # Resolve target subdirectory within workspace
-        target_dir = safe_resolve_ws(workspace, subpath) if subpath else workspace
+        # Resolve target subdirectory beneath the granting root.
+        target_dir = safe_resolve_ws(
+            upload_root, rebase_workspace_rel(upload_tail, subpath)
+        )
         # safe_resolve_ws intentionally permits in-workspace symlinks pointing
         # outside the root (read trust model). For an UPLOAD target that's not
         # acceptable: a planted symlink subpath would let mkdir() + writes create
@@ -892,7 +914,7 @@ def handle_workspace_upload(handler):
         # #3398: create the upload target dir race-safely under the workspace root
         # (anchored mkdirat) so a raced symlink subpath can't mkdir outside.
         try:
-            make_anchored_dir(workspace, target_dir)
+            make_anchored_dir(upload_root, target_dir)
         except (ValueError, OSError):
             return j(handler, {'error': 'Upload target escapes workspace'}, status=403)
 
@@ -902,7 +924,13 @@ def handle_workspace_upload(handler):
                 continue
 
             safe_name = _sanitize_upload_name(filename)
-            dest = safe_resolve_ws(target_dir, safe_name)
+            dest = safe_resolve_ws(
+                upload_root,
+                rebase_workspace_rel(
+                    upload_tail,
+                    f"{subpath.rstrip('/')}/{safe_name}" if subpath else safe_name,
+                ),
+            )
 
             # Path traversal guard (belt-and-suspenders: safe_resolve_ws above is
             # the authoritative guard and raises ValueError on traversal; this
@@ -915,7 +943,17 @@ def handle_workspace_upload(handler):
                 stem = dest.stem
                 suffix = dest.suffix
                 for idx in range(1, 1000):
-                    candidate = safe_resolve_ws(target_dir, f'{stem}-{idx}{suffix}')
+                    candidate = safe_resolve_ws(
+                        upload_root,
+                        rebase_workspace_rel(
+                            upload_tail,
+                            (
+                                f"{subpath.rstrip('/')}/{stem}-{idx}{suffix}"
+                                if subpath
+                                else f'{stem}-{idx}{suffix}'
+                            ),
+                        ),
+                    )
                     if not candidate.resolve().is_relative_to(workspace.resolve()):
                         return j(handler, {'error': 'Path traversal blocked'}, status=403)
                     if not candidate.exists():
@@ -930,7 +968,7 @@ def handle_workspace_upload(handler):
             # containment checks above cannot redirect the write outside the
             # workspace. The dedup loop guarantees `dest` does not exist.
             try:
-                _wfd = open_anchored_create_fd(workspace, dest.resolve())
+                _wfd = open_anchored_create_fd(upload_root, dest.resolve())
             except FileExistsError:
                 return j(handler, {'error': f'Upload destination already exists: {safe_name}'}, status=409)
             except (ValueError, OSError):
@@ -947,10 +985,14 @@ def handle_workspace_upload(handler):
             if is_archive:
                 import zipfile, tarfile, traceback as _extract_tb
                 try:
-                    extraction = extract_archive(file_bytes, safe_name, target_dir)
+                    extraction = extract_archive(
+                        file_bytes, safe_name, target_dir,
+                        anchor=upload_root,
+                        tail=rebase_workspace_rel(upload_tail, subpath),
+                    )
                     # Remove the archive file after successful extraction
                     try:
-                        unlink_anchored(workspace, dest.resolve())
+                        unlink_anchored(upload_root, dest.resolve())
                     except FileNotFoundError:
                         pass
                     results.append({
@@ -967,7 +1009,7 @@ def handle_workspace_upload(handler):
                     # Extraction failed — remove the archive file (no partial
                     # content left behind) and surface the error to the user.
                     try:
-                        unlink_anchored(workspace, dest.resolve())
+                        unlink_anchored(upload_root, dest.resolve())
                     except FileNotFoundError:
                         pass
                     print(f'[webui] workspace upload extract error: {e}', flush=True)
@@ -984,7 +1026,7 @@ def handle_workspace_upload(handler):
                 except Exception:
                     print('[webui] workspace upload extract error: ' + _extract_tb.format_exc(), flush=True)
                     try:
-                        unlink_anchored(workspace, dest.resolve())
+                        unlink_anchored(upload_root, dest.resolve())
                     except FileNotFoundError:
                         pass
                     results.append({
@@ -998,7 +1040,7 @@ def handle_workspace_upload(handler):
                     })
                     continue
 
-            sidecar = _write_office_upload_sidecar(workspace, dest, file_bytes)
+            sidecar = _write_office_upload_sidecar(upload_root, dest, file_bytes)
             results.append({
                 'filename': dest.name,
                 'path': str(dest),
