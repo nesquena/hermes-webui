@@ -1752,6 +1752,10 @@ class TestStatusCannotReportReadyOnAnAmbiguousIdentity:
 
     def test_environment_key_status_is_incomplete_not_ready(self, monkeypatch, tmp_path):
         _scrub_provider_env(monkeypatch)
+        # Pin the agent-availability probe: on a runner without the Agent
+        # checkout ``_HERMES_FOUND`` is False and ``agent_unavailable``
+        # outranks the provider state. This test is about the provider state.
+        monkeypatch.setattr(onboarding, "_HERMES_FOUND", True)
         monkeypatch.setattr(
             "api.onboarding._get_active_hermes_home", lambda: tmp_path
         )
