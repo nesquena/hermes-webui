@@ -8246,30 +8246,24 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         if(origin<settled.length&&preFirstKey&&preFirstKey===_messageIdentityKey(settled[origin])){
           sliceIdx=origin;
         }else if(typeof _residentMergeIdentityKey==='function'){
-          // Merged display sessions (e.g. CLI/messaging state.db + sidecar, or
-          // compression continuations with parent history) have a higher display
-          // `_oldestIdx` than the sidecar-only `done` payload index. Locate
-          // `pre[0]` by unique finite-timestamp identity strictly before `origin`.
+          // Shifted coordinate space: merged display sessions (state.db +
+          // sidecar, or compression continuations) can have `anchor < origin`,
+          // while backfilled/inserted prefix rows (e.g. compaction-demoted tool
+          // rows) can shift `pre[0]` forward so `anchor > origin`. Locate
+          // `pre[0]` by unique finite-timestamp identity anywhere in `settled`.
           const preAnchorKey=_residentMergeIdentityKey(pre[0]);
           if(preAnchorKey){
             let anchor=-1,matches=0;
-            const searchEnd=Math.min(settled.length,origin);
-            for(let i=0;i<searchEnd;i++){
+            for(let i=0;i<settled.length;i++){
               if(_residentMergeIdentityKey(settled[i])===preAnchorKey){anchor=i;matches++;}
             }
-            if(matches===1&&anchor>0){
-              let duplicateAfter=false;
-              for(let i=searchEnd;i<settled.length;i++){
-                if(_residentMergeIdentityKey(settled[i])===preAnchorKey){duplicateAfter=true;break;}
-              }
-              if(!duplicateAfter) sliceIdx=anchor;
-            }
+            if(matches===1&&anchor>0) sliceIdx=anchor;
           }
         }
         if(sliceIdx>0){
           messages=settled.slice(sliceIdx);
           preservedResidentWindow=true;
-          windowOldestIdx=origin;
+          windowOldestIdx=Math.max(origin,sliceIdx);
         }
       }
     }
@@ -8304,23 +8298,16 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       const preAnchorKey=_residentMergeIdentityKey(pre[0]);
       if(preAnchorKey){
         let anchor=-1,matches=0;
-        const searchEnd=Math.min(settled.length,preOldestIdx);
-        for(let i=0;i<searchEnd;i++){
+        for(let i=0;i<settled.length;i++){
           if(_residentMergeIdentityKey(settled[i])===preAnchorKey){anchor=i;matches++;}
         }
-        if(matches===1&&anchor>0){
-          let duplicateAfter=false;
-          for(let i=searchEnd;i<settled.length;i++){
-            if(_residentMergeIdentityKey(settled[i])===preAnchorKey){duplicateAfter=true;break;}
-          }
-          if(!duplicateAfter) sliceIdx=anchor;
-        }
+        if(matches===1&&anchor>0) sliceIdx=anchor;
       }
     }
     if(sliceIdx<=0) return null;
     return {
       messages:settled.slice(sliceIdx),
-      oldestIdx:preOldestIdx,
+      oldestIdx:Math.max(preOldestIdx,sliceIdx),
       truncated:true,
     };
   }

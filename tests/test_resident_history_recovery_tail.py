@@ -669,3 +669,43 @@ def test_full_done_payload_in_shifted_sidecar_coordinate_space_preserves_window(
         "truncated": True,
         "last": "shifted answer",
     }
+
+
+def test_full_done_payload_with_forward_shifted_prefix_rows_preserves_window() -> None:
+    """When prefix rows are backfilled/inserted before resident[0] (anchor > origin),
+    settlement must still locate resident[0] uniquely and advance _oldestIdx to anchor."""
+    older = [
+        {"role": "user" if i % 2 == 0 else "assistant", "_ts": str(i + 1), "content": f"older {i}"}
+        for i in range(10)
+    ]
+    inserted = [
+        {"role": "tool", "_ts": str(500 + i), "content": f"demoted tool {i}"}
+        for i in range(6)
+    ]
+    resident = [
+        {"role": "assistant", "_ts": "1001.5", "content": "window start"},
+        {"role": "user", "_ts": "1002.5", "content": "new question"},
+    ]
+    new_turn = [{"role": "assistant", "_ts": "1003.5", "content": "forward shifted answer"}]
+    # resident[0] was at origin=10 before turn, now sits at index 16 (> 10) after 6 prefix rows
+    settled_full = older + inserted + resident + new_turn
+
+    got = _listener(
+        resident,
+        {
+            "session_id": "A",
+            "messages": settled_full,
+            "message_count": len(settled_full),
+            "transcript_generation": 0,
+        },
+        pre_generation=0,
+        pre_oldest_idx=10,
+        pre_messages_truncated=True,
+        streamed_answer="forward shifted answer",
+        load_all=True,
+    )
+    assert got["texts"] == [m["content"] for m in (resident + new_turn)]
+    assert got["oldestIdx"] == 16
+    assert got["messagesTruncated"] is True
+    assert got["loadAllResult"] is False
+    assert got["loadAllRequests"] == 1
