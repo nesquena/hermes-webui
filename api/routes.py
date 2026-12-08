@@ -4190,6 +4190,7 @@ from api.helpers import (
     read_body,
     MAX_BODY_BYTES,
     _security_headers,
+    flush_pending_auth_cookies,
     _sanitize_error,
     redact_session_data,
     public_session_projection,
@@ -18596,6 +18597,31 @@ def handle_get(handler, parsed) -> bool:
         )
 
     if parsed.path == "/login":
+        from api.auth import ensure_trusted_auth_session, has_signed_out_marker, is_auth_enabled
+
+        # Already signed in (session cookie or trusted proxy header): send the
+        # client to the app instead of a form it cannot use, e.g. an installed
+        # web app relaunched at its last URL, /login. `/login` is public, so
+        # check_auth() never reconciled the identity; do it here. Right after an
+        # explicit Sign Out, skip both the reconciliation and the redirect so a
+        # still-present proxy header cannot sign the user straight back in.
+        # The target is always `./`, the mount root from `<mount>/login`.
+        # `next` is deliberately not echoed: a server-generated `next` is
+        # prefix-stripped behind a subpath proxy, and only login.js knows the
+        # mount to remap it, so echoing it here could leave the mount.
+        if (
+            is_auth_enabled()
+            and not has_signed_out_marker(handler)
+            and ensure_trusted_auth_session(handler)
+        ):
+            handler.send_response(302)
+            handler.send_header("Location", "./")
+            handler.send_header("Cache-Control", "no-store")
+            handler.send_header("Content-Length", "0")
+            _security_headers(handler)
+            flush_pending_auth_cookies(handler)
+            handler.end_headers()
+            return True
         _settings = load_settings()
         _bn = _html.escape(_settings.get("bot_name") or "Hermes")
         # `settings.language` is None until the user explicitly picks a locale
@@ -18722,7 +18748,9 @@ def handle_get(handler, parsed) -> bool:
         from api.auth import (
             _passkey_feature_flag_enabled,
             ensure_trusted_auth_session,
+            existing_session_info,
             get_password_hash,
+            has_signed_out_marker,
             is_auth_enabled,
             is_oidc_auth_enabled,
             is_trusted_auth_enabled,
@@ -18734,7 +18762,14 @@ def handle_get(handler, parsed) -> bool:
         auth_enabled = is_auth_enabled()
         oidc_enabled = is_oidc_auth_enabled()
         if auth_enabled:
-            session_info = ensure_trusted_auth_session(handler)
+            # The login page Sign Out lands on fetches this route. While the
+            # signed-out marker is valid, report only an existing session and
+            # never mint one from a trusted proxy header, or the page itself
+            # would undo Sign Out.
+            if has_signed_out_marker(handler):
+                session_info = existing_session_info(handler)
+            else:
+                session_info = ensure_trusted_auth_session(handler)
             logged_in = bool(session_info)
         passkey_flag = _passkey_feature_flag_enabled()
         passkeys = registered_credentials() if passkey_flag else []
@@ -24389,7 +24424,7 @@ def handle_post(handler, parsed) -> bool:
         return j(handler, {"credentials": registered_credentials()})
 
     if parsed.path == "/api/auth/logout":
-        from api.auth import clear_auth_cookie, ensure_trusted_auth_session, get_trusted_auth_logout_url, invalidate_session, parse_cookie
+        from api.auth import clear_auth_cookie, ensure_trusted_auth_session, get_trusted_auth_logout_url, invalidate_session, parse_cookie, set_signed_out_marker
         from api.helpers import clear_profile_cookie
 
         session_info = ensure_trusted_auth_session(handler)
@@ -24409,6 +24444,7 @@ def handle_post(handler, parsed) -> bool:
         _security_headers(handler)
         clear_auth_cookie(handler)
         clear_profile_cookie(handler)
+        set_signed_out_marker(handler)
         handler.end_headers()
         handler.wfile.write(body)
         return True
@@ -33905,6 +33941,48 @@ def _selected_profile_snapshot_updates(
     return updates
 
 
+def _cron_pause_created_job(job: dict) -> dict:
+    """Pause a just-created job when ``create_job()`` could not (or did not).
+
+    Call it inside ``_cron_agent_jobs_lock()`` so lock-free List/Run never see
+    the active record (#7295). ``pause_job()`` only takes the Agent jobs lock
+    through ``update_job()``, which re-enters it while we hold it (the same
+    call Create already makes for its post-create fields). Agents older than
+    ``pause_job()`` stored a pause as ``enabled: False`` alone, so write the
+    same fields through ``update_job()``. Fails closed (#9601): if the record
+    is still not paused, delete it and raise rather than leave an active copy.
+    """
+    import importlib
+
+    cron_jobs_mod = importlib.import_module("cron.jobs")
+    job_id = job["id"]
+    paused_ok = False
+    try:
+        pause_job = getattr(cron_jobs_mod, "pause_job", None)
+        if callable(pause_job):
+            paused = pause_job(job_id)
+        else:
+            from datetime import datetime
+
+            paused = cron_jobs_mod.update_job(job_id, {
+                "enabled": False,
+                "state": "paused",
+                "paused_at": datetime.now().astimezone().isoformat(),
+                "paused_reason": None,
+            })
+        paused_ok = isinstance(paused, dict) and paused.get("enabled") is False
+        if not paused_ok:
+            raise RuntimeError("Could not create the job paused; it was not saved.")
+        return paused
+    finally:
+        remove_job = getattr(cron_jobs_mod, "remove_job", None)
+        if not paused_ok and callable(remove_job):
+            try:
+                remove_job(job_id)
+            except Exception:
+                logger.warning("Could not remove cron job %s after a failed pause", job_id, exc_info=True)
+
+
 def _handle_cron_create(handler, body):
     try:
         require(body, "prompt", "schedule")
@@ -33913,6 +33991,13 @@ def _handle_cron_create(handler, body):
     try:
         from cron.jobs import create_job, update_job
 
+        # #9601: Duplicate sends ``enabled: false`` so the copy starts paused.
+        # Agents since 39ed610f8c2f write a paused job in the creating write;
+        # older ones get paused right after, inside the same jobs lock.
+        create_paused = body.get("enabled") is False
+        create_kwargs = {}
+        if create_paused and _callable_accepts_kwarg(create_job, "paused"):
+            create_kwargs["paused"] = True
         profile = _normalize_cron_profile_value(body.get("profile"))
         toast_notifications = body.get("toast_notifications") is not False
         badge_notifications = body.get("badge_notifications") is not False
@@ -33948,7 +34033,10 @@ def _handle_cron_create(handler, body):
                 skills=body.get("skills") or [],
                 model=requested_model,
                 provider=requested_provider,
+                **create_kwargs,
             )
+            if create_paused and job.get("enabled") is not False:
+                job = _cron_pause_created_job(job)
             if post_create_updates:
                 job = update_job(job["id"], post_create_updates) or job
         return j(handler, {"ok": True, "job": _cron_job_for_api(job)})
@@ -38447,8 +38535,8 @@ def _mcp_runtime_status_by_name(servers=None, view=None) -> dict[str, dict]:
     """
     try:
         from api.agent_compat import agent_attr
-        from api.mcp_runtime import accepts_keywords, filter_runtime_status_to_view
-        get_mcp_status = agent_attr("tools.mcp_tool", "get_mcp_status", "tools.mcp_tool_discovery")
+        from api.mcp_runtime import MCP_FUNCTION_HOMES, accepts_keywords, filter_runtime_status_to_view
+        get_mcp_status = agent_attr("tools.mcp_tool", "get_mcp_status", MCP_FUNCTION_HOMES)
         if isinstance(servers, dict) and accepts_keywords(get_mcp_status, "configured"):
             # Invalid entries are summarized as invalid_config by WebUI; keep them
             # out of the agent call so one bad entry cannot blank every status.
