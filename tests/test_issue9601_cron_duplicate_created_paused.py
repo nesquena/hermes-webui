@@ -408,6 +408,96 @@ def test_failed_pause_and_failed_removal_reports_the_active_copy(world, monkeypa
     assert errors == [f"cron job {stored['id']} was created active and could not be paused or removed"], errors
 
 
+def test_record_dropped_by_another_writer_is_reported_as_not_saved(world, monkeypatch, caplog):
+    """Without a cross-process jobs lock another writer can drop the record
+    before the fallback pause. ``pause_job()`` then finds nothing and the real
+    ``remove_job()`` returns False because there is nothing left to remove.
+    No active copy exists, so the user must hear it was not saved, with no
+    false ERROR log."""
+    _install_create_job_without_paused(monkeypatch)
+    live = _cron_jobs()
+    real_remove = live.remove_job
+
+    def pause_job(job_id, *args, **kwargs):
+        assert real_remove(job_id) is True  # the other writer's save drops the record
+        return None
+
+    monkeypatch.setattr(live, "pause_job", pause_job)
+    with caplog.at_level(logging.WARNING, logger=routes.logger.name):
+        status, payload = _create(enabled=False)
+    assert status == 400, payload
+    message = payload.get("error") or ""
+    assert "not saved" in message, payload
+    assert "created but could not be paused" not in message, payload
+    assert _jobs_on_disk(world["beta"]) == []
+    errors = [r.getMessage() for r in caplog.records if r.name == routes.logger.name and r.levelno == logging.ERROR]
+    assert errors == [], errors
+
+
+def test_unreadable_record_after_a_failed_removal_still_reports_the_active_copy(world, monkeypatch):
+    """The record check fails closed: if ``get_job()`` raises, the copy is
+    assumed to exist and the user is told to pause or delete it."""
+    _install_create_job_without_paused(monkeypatch)
+    live = _cron_jobs()
+
+    def pause_job(job_id, *args, **kwargs):
+        raise ValueError("synthetic pause failure")
+
+    def get_job(job_id):
+        raise OSError(5, "synthetic read failure")
+
+    monkeypatch.setattr(live, "pause_job", pause_job)
+    monkeypatch.setattr(live, "remove_job", lambda job_id: False)
+    monkeypatch.setattr(live, "get_job", get_job)
+    status, payload = _create(enabled=False)
+    assert status == 400, payload
+    assert "created but could not be paused" in (payload.get("error") or ""), payload
+    [stored] = _jobs_on_disk(world["beta"])
+    assert stored["enabled"] is True
+
+
+@pytest.mark.parametrize("removal", ["works", "fails"])
+def test_interrupt_during_the_fallback_pause_is_never_rewrapped(world, monkeypatch, removal):
+    """A BaseException (here KeyboardInterrupt) from the pause propagates as
+    itself, whether or not the cleanup removal works; it is never turned into
+    the RuntimeError message an ordinary failure gets."""
+    _install_create_job_without_paused(monkeypatch)
+    live = _cron_jobs()
+
+    def pause_job(job_id, *args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(live, "pause_job", pause_job)
+    if removal == "fails":
+        monkeypatch.setattr(live, "remove_job", lambda job_id: False)
+    with pytest.raises(KeyboardInterrupt):
+        _create(enabled=False)
+    stored = _jobs_on_disk(world["beta"])
+    if removal == "works":
+        assert stored == []
+    else:
+        assert [job["enabled"] for job in stored] == [True]
+
+
+def test_only_a_paused_create_takes_the_paused_create_jobs_lock(world, monkeypatch):
+    """An ordinary Create keeps master's ``_cron_agent_jobs_lock()``; only a
+    Create that stores its job paused takes ``_cron_create_paused_jobs_lock()``."""
+    real_lock = routes._cron_create_paused_jobs_lock
+    calls = []
+
+    def recording_lock():
+        calls.append(1)
+        return real_lock()
+
+    monkeypatch.setattr(routes, "_cron_create_paused_jobs_lock", recording_lock)
+    status, payload = _create()
+    assert status == 200, payload
+    assert calls == [], "an active create took the paused-create jobs lock"
+    status, payload = _create(enabled=False)
+    assert status == 200, payload
+    assert calls == [1]
+
+
 @pytest.mark.parametrize("agent", ["installed", "create_job_without_paused", "no_pause_job"])
 def test_paused_reason_is_the_same_on_every_create_path(world, monkeypatch, agent):
     if agent == "installed" and "paused_reason" not in __import__("inspect").signature(_cron_jobs().create_job).parameters:
