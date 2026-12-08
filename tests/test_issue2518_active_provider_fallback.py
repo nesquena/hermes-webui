@@ -92,11 +92,25 @@ class TestClientFallbackSourceShape:
     def test_issue_referenced_in_source(self):
         """Future readers should be able to trace this back to the issue."""
         src = _read("static/sessions.js")
-        idx = src.find("async function newSession(flash, options={}){")
-        # Window covers the model-fallback region of newSession(); the function
-        # has grown over time (e.g. pre-session toolset staging #4490), so keep
-        # the window comfortably larger than the fallback block it guards.
-        body = src[idx:idx + 7000]
+        marker = "async function newSession(flash, options={}){"
+        idx = src.find(marker)
+        assert idx >= 0, "newSession() not found in static/sessions.js"
+        # Semantic function boundary (brace-matched body), not a fixed-size
+        # window: insertions earlier in newSession() must not push the
+        # fallback provenance comment out of view.
+        brace = idx + len(marker) - 1
+        depth = 0
+        end = None
+        for pos in range(brace, len(src)):
+            if src[pos] == "{":
+                depth += 1
+            elif src[pos] == "}":
+                depth -= 1
+                if depth == 0:
+                    end = pos
+                    break
+        assert end is not None, "newSession() body not closed"
+        body = src[idx:end + 1]
         assert "#2518" in body, (
             "newSession()'s fallback comment should reference #2518 so the "
             "follow-up provenance survives future refactors."

@@ -1981,6 +1981,24 @@ function _steerDraftIsRetiring(sid, text, files){
   return !!owned&&owned.rev===_steerDraftRevision(sid)&&_steerOwnedPayloadMatches(owned,text,files);
 }
 
+// True when an uncertain steer still owns the departing composer's payload, so
+// a New Chat departing save must leave it alone: re-saving would bump the draft
+// revision (breaking the revision identity retire checks) or write the empty
+// post-submit composer snapshot over a newer saved draft. The steer response
+// path persists/retires the owned payload itself. A visible payload that is
+// neither the restored owned draft nor the cleared in-flight composer is newer
+// user input and is saved normally.
+function _steerOwnsDepartingDraft(sid, text, files){
+  if(_steerDraftIsRetiring(sid,text,files))return true;
+  const entries=_steerUncertainBySid.get(sid);
+  if(!entries||!entries.size)return false;
+  for(const entry of entries){
+    if(entry.owned&&_steerOwnedPayloadMatches(entry.owned,text,files))return true;
+    if(!entry.settled&&!String(text||'').trim())return true;
+  }
+  return false;
+}
+
 function _steerUncertainDrop(sid, entry){
   const set=_steerUncertainBySid.get(sid);
   if(!set||!set.delete(entry))return false;
