@@ -41,6 +41,33 @@ def _read(rel_path: str) -> str:
     return (REPO_ROOT / rel_path).read_text(encoding="utf-8")
 
 
+NEW_SESSION_MARKER = "async function newSession(flash, options={}){"
+
+
+def _new_session_body() -> str:
+    """Return newSession()'s brace-matched body.
+
+    A bounded slice is used elsewhere in this module only because those
+    assertions look at the top of the function. Asserts that reach further
+    down (the #2518 fallback assignment) must not depend on a character
+    count: newSession() grows with every unrelated fix, and a fixed window
+    silently fails the contract check when an earlier statement is added.
+    """
+    src = _read("static/sessions.js")
+    idx = src.find(NEW_SESSION_MARKER)
+    assert idx != -1, "newSession() must be defined in static/sessions.js"
+    brace = idx + len(NEW_SESSION_MARKER) - 1
+    depth = 0
+    for pos in range(brace, len(src)):
+        if src[pos] == "{":
+            depth += 1
+        elif src[pos] == "}":
+            depth -= 1
+            if depth == 0:
+                return src[idx:pos + 1]
+    raise AssertionError("newSession() body not closed")
+
+
 # ---------------------------------------------------------------------------
 # Client-side: source-shape check that the fallback is wired in newSession().
 # ---------------------------------------------------------------------------
@@ -223,16 +250,14 @@ def _provider_assignment_in_new_session() -> str:
             || (_bareModel ? (window._activeProvider || (S.session && S.session.model_provider)) : null)
             || null;
 
-    Both lines live in the same 4000-char slice of newSession()'s
-    function body, so the helper can read them as a single contract
-    unit. Anchors on the ``=`` of the assignment (not a prose mention
-    in a comment) and on the guard declaration so future comments
-    referencing ``reqBody.model_provider`` cannot confuse it.
+    Both lines live in the same ``newSession()`` body, so the helper reads
+    them as a single contract unit. Anchors on the ``=`` of the assignment
+    (not a prose mention in a comment) and on the guard declaration so
+    future comments referencing ``reqBody.model_provider`` cannot confuse
+    it. The body is brace-matched, so unrelated insertions earlier in
+    ``newSession()`` cannot push the assignment out of view.
     """
-    src = _read("static/sessions.js")
-    idx = src.find("async function newSession(flash, options={}){")
-    assert idx != -1, "newSession() must be defined in static/sessions.js"
-    body = src[idx : idx + 12000]
+    body = _new_session_body()
     guard_start = body.find("const _bareModel")
     assert guard_start != -1, (
         "newSession() must declare a 'const _bareModel' guard for the "
