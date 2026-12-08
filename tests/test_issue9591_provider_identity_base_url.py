@@ -2,20 +2,22 @@
 
 The model picker lists the saved endpoint under the catalog's active provider,
 ``_resolve_configured_provider_id`` of the saved ``model.provider``. With the
-Agent's alias table that is ``custom`` for ``ollama``, ``vllm`` and ``local``,
-and ``anthropic`` for ``claude`` (WebUI's own table also has ``claude`` and
-``local``). The page posts that group id with the picked model. When the posted
-id is that group and only the spelling differs, the save keeps the saved
-spelling, so it takes the same-provider path: ``model.base_url`` and
-``model.api_key`` stay as stored and only the default model changes.
+Agent's alias table that is ``custom`` for ``ollama``, ``vllm`` and ``local``
+(WebUI's own table also has ``local``). The page posts that group id with the
+picked model. When the posted id is ``custom`` and the saved spelling is one of
+those three, the save keeps the saved spelling, so it takes the same-provider
+path: ``model.base_url`` and ``model.api_key`` stay as stored and only the
+default model changes.
 
 Everything else is master's behaviour: identical spellings, named
-``custom:<name>`` groups, real switches (#4728), and a pick from a separate
-``providers.ollama`` group (test_issue9591_ollama_group_is_a_switch.py).
+``custom:<name>`` groups, real switches (#4728), a pick from a separate
+``providers.ollama`` group (test_issue9591_ollama_group_is_a_switch.py), and a
+saved ``claude`` picked from the ``anthropic`` group.
 """
 
 import io
 import json
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -86,6 +88,11 @@ def alias_table(request, monkeypatch):
         alias = _agent_alias_table(_webui_only_alias_table)
     else:
         alias = _webui_only_alias_table
+        # Really no Agent: an importable one would still build the picker
+        # groups, so hide hermes_cli and every submodule already loaded.
+        for name in [m for m in list(sys.modules) if m == "hermes_cli" or m.startswith("hermes_cli.")]:
+            monkeypatch.setitem(sys.modules, name, None)
+        monkeypatch.setitem(sys.modules, "hermes_cli", None)
     monkeypatch.setattr(config, "_resolve_provider_alias", alias)
     return request.param
 
@@ -199,32 +206,40 @@ def test_onboarding_ollama_shape_pick_from_custom_group_keeps_base_url(config_fi
     assert _block(config_file) == {**data["model"], "default": "qwen2.5:7b"}
 
 
-def test_claude_proxy_pick_from_anthropic_group_keeps_claude_and_base_url(config_file, alias_table):
-    _write(config_file, _saved("claude", base_url=PROXY_URL, default="claude-sonnet-4.5"))
+@pytest.mark.parametrize("record", [False, True], ids=["no-record", "anthropic-record"])
+def test_claude_pick_from_anthropic_group_stays_masters_switch(config_file, alias_table, record):
+    """Not a kept pair: keeping ``claude`` here breaks the next chat's route,
+    and with a ``providers.anthropic`` record the saved key could reach that
+    record's endpoint. The save is master's switch to ``anthropic``."""
+    data = _saved("claude", base_url=PROXY_URL, default="claude-sonnet-4.5")
+    if record:
+        data["providers"] = {"anthropic": {"base_url": RELAY_URL, "models": ["claude-opus-4.6"]}}
+    _write(config_file, data)
     assert _catalog_group() == "anthropic"
 
     post_default_model("claude-opus-4.6", "anthropic", dict(PAGE_ADVANCED))
 
-    assert _block(config_file) == {
-        "provider": "claude", "default": "claude-opus-4.6", "base_url": PROXY_URL, "api_key": SAVED_KEY,
-    }
+    block = _block(config_file)
+    assert block["provider"] == "anthropic"
+    assert block["default"] == "claude-opus-4.6"
+    assert block.get("base_url") != PROXY_URL
 
 
-def test_env_refs_survive_a_pick_from_the_saved_group(config_file, monkeypatch):
+def test_env_refs_survive_a_pick_from_the_saved_group(config_file, agent_aliases, monkeypatch):
     """The catalog groups the expanded config, so does the save; the raw
     ``${VAR}`` references are written back as they were (#8032)."""
-    monkeypatch.setenv("HERMES_TEST_9591_PROVIDER", "claude")
-    monkeypatch.setenv("HERMES_TEST_9591_URL", PROXY_URL)
+    monkeypatch.setenv("HERMES_TEST_9591_PROVIDER", "ollama")
+    monkeypatch.setenv("HERMES_TEST_9591_URL", OLLAMA_URL)
     _write(config_file, {"model": {
-        "provider": "${HERMES_TEST_9591_PROVIDER}", "default": "claude-sonnet-4.5",
+        "provider": "${HERMES_TEST_9591_PROVIDER}", "default": "llama3.1:8b",
         "base_url": "${HERMES_TEST_9591_URL}", "api_key": SAVED_KEY,
     }})
-    assert _catalog_group() == "anthropic"
+    assert _catalog_group() == "custom"
 
-    post_default_model("claude-opus-4.6", "anthropic", dict(PAGE_ADVANCED))
+    post_default_model("qwen2.5:7b", "custom", dict(PAGE_ADVANCED))
 
     assert _block(config_file) == {
-        "provider": "${HERMES_TEST_9591_PROVIDER}", "default": "claude-opus-4.6",
+        "provider": "${HERMES_TEST_9591_PROVIDER}", "default": "qwen2.5:7b",
         "base_url": "${HERMES_TEST_9591_URL}", "api_key": SAVED_KEY,
     }
 
@@ -257,16 +272,16 @@ def test_legacy_local_spelling_keeps_url_and_is_rewritten_to_custom(config_file,
 
 
 @pytest.mark.parametrize("record", [False, True], ids=["no-record", "providers-record"])
-@pytest.mark.parametrize("saved", ["ollama", "vllm", "local", "claude"])
+@pytest.mark.parametrize("saved", ["ollama", "vllm", "local"])
 def test_save_keeps_the_saved_provider_exactly_when_the_catalog_lists_it_in_the_posted_group(
     config_file, alias_table, saved, record,
 ):
-    url = PROXY_URL if saved == "claude" else OLLAMA_URL
+    url = OLLAMA_URL
     data = _saved(saved, base_url=url)
     if record:
         data["providers"] = {saved: {"base_url": url}}
     _write(config_file, data)
-    posted = "anthropic" if saved == "claude" else "custom"
+    posted = "custom"
     group = _catalog_group()
 
     post_default_model("picked-model", posted, dict(PAGE_ADVANCED))

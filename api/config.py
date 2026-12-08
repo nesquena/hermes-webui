@@ -7731,13 +7731,15 @@ def _provider_is_config_declared(provider_id: str, config_obj: dict) -> bool:
         return True
 
 
-# #9591: saved alias spellings whose picker group is the canonical id. A pick
-# from that group keeps the saved provider and its Base URL.
+# #9591: saved local-server spellings whose picker group is ``custom``. A pick
+# from that group keeps the saved provider and its Base URL. ``claude`` under
+# ``anthropic`` is deliberately not here: keeping it breaks the next chat's
+# routing and can send the saved key to a ``providers.anthropic`` endpoint, so
+# that pick stays master's switch.
 _BASE_URL_KEEP_ALIAS_PAIRS = frozenset({
     ("ollama", "custom"),
     ("vllm", "custom"),
     ("local", "custom"),
-    ("claude", "anthropic"),
 })
 
 
@@ -7799,7 +7801,7 @@ def set_hermes_default_model(model_id: str, provider: str | None = None, advance
         # The page posts the id of the picker group the model is listed under.
         # The catalog lists these saved alias spellings under their canonical
         # group (``ollama``/``vllm``/``local`` under ``custom`` when the Agent
-        # aliases them, ``claude`` under ``anthropic``). A pick from that group
+        # aliases them). A pick from that group
         # is the saved provider, not a switch: keep the stored spelling, so the
         # save takes the same-provider path below and ``model.base_url`` stays
         # (#9591). Only these pairs; every other spelling keeps master's path.

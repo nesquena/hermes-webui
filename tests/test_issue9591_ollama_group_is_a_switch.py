@@ -107,8 +107,7 @@ XAI_URL = "https://xai-proxy.example.test/v1"
 def test_only_the_named_alias_pairs_keep_the_saved_spelling(config_file, agent_aliases, saved, record):
     """The Agent also aliases grok/x.ai/x-ai to ``xai``, and a ``providers.x-ai``
     entry is listed as its own ``x-ai`` group. Only ollama/vllm/local under
-    ``custom`` and claude under ``anthropic`` keep the saved spelling; a pick
-    from ``xai`` is master's switch."""
+    ``custom`` keep the saved spelling; a pick from ``xai`` is master's switch."""
     data = {"model": {"provider": saved, "default": "grok-4.6", "base_url": XAI_URL, "api_key": KEY_A}}
     if record:
         data["providers"] = {"x-ai": {"base_url": XAI_URL}}
