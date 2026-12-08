@@ -27909,12 +27909,16 @@ def _handle_media(handler, parsed):
 
 def _file_raw_target(session, sid: str, rel: str) -> tuple[Path, Path] | None:
     """Resolve /api/file/raw paths from the workspace or this session's uploads."""
-    workspace_root, ws_rel = _file_ops_ws_request(session, rel)
+    workspace_root: Path | None = None
     try:
+        # #8450: re-anchored request; a traversal or an escaped operation root
+        # falls through to the session's attachment inbox below (and then to
+        # the handler's 404), never to an uncaught error.
+        workspace_root, ws_rel = _file_ops_ws_request(session, rel)
         target = safe_resolve(workspace_root, ws_rel)
     except ValueError:
         target = None
-    if target and target.exists() and target.is_file():
+    if target is not None and workspace_root is not None and target.exists() and target.is_file():
         return workspace_root, target
 
     # Chat uploads now live in a per-session attachment inbox outside the
