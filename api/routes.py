@@ -33711,6 +33711,48 @@ def _selected_profile_snapshot_updates(
     return updates
 
 
+def _cron_pause_created_job(job: dict) -> dict:
+    """Pause a just-created job when ``create_job()`` could not (or did not).
+
+    Call it inside ``_cron_agent_jobs_lock()`` so lock-free List/Run never see
+    the active record (#7295). ``pause_job()`` only takes the Agent jobs lock
+    through ``update_job()``, which re-enters it while we hold it (the same
+    call Create already makes for its post-create fields). Agents older than
+    ``pause_job()`` stored a pause as ``enabled: False`` alone, so write the
+    same fields through ``update_job()``. Fails closed (#9601): if the record
+    is still not paused, delete it and raise rather than leave an active copy.
+    """
+    import importlib
+
+    cron_jobs_mod = importlib.import_module("cron.jobs")
+    job_id = job["id"]
+    paused_ok = False
+    try:
+        pause_job = getattr(cron_jobs_mod, "pause_job", None)
+        if callable(pause_job):
+            paused = pause_job(job_id)
+        else:
+            from datetime import datetime
+
+            paused = cron_jobs_mod.update_job(job_id, {
+                "enabled": False,
+                "state": "paused",
+                "paused_at": datetime.now().astimezone().isoformat(),
+                "paused_reason": None,
+            })
+        paused_ok = isinstance(paused, dict) and paused.get("enabled") is False
+        if not paused_ok:
+            raise RuntimeError("Could not create the job paused; it was not saved.")
+        return paused
+    finally:
+        remove_job = getattr(cron_jobs_mod, "remove_job", None)
+        if not paused_ok and callable(remove_job):
+            try:
+                remove_job(job_id)
+            except Exception:
+                logger.warning("Could not remove cron job %s after a failed pause", job_id, exc_info=True)
+
+
 def _handle_cron_create(handler, body):
     try:
         require(body, "prompt", "schedule")
@@ -33719,6 +33761,13 @@ def _handle_cron_create(handler, body):
     try:
         from cron.jobs import create_job, update_job
 
+        # #9601: Duplicate sends ``enabled: false`` so the copy starts paused.
+        # Agents since 39ed610f8c2f write a paused job in the creating write;
+        # older ones get paused right after, inside the same jobs lock.
+        create_paused = body.get("enabled") is False
+        create_kwargs = {}
+        if create_paused and _callable_accepts_kwarg(create_job, "paused"):
+            create_kwargs["paused"] = True
         profile = _normalize_cron_profile_value(body.get("profile"))
         toast_notifications = body.get("toast_notifications") is not False
         badge_notifications = body.get("badge_notifications") is not False
@@ -33754,7 +33803,10 @@ def _handle_cron_create(handler, body):
                 skills=body.get("skills") or [],
                 model=requested_model,
                 provider=requested_provider,
+                **create_kwargs,
             )
+            if create_paused and job.get("enabled") is not False:
+                job = _cron_pause_created_job(job)
             if post_create_updates:
                 job = update_job(job["id"], post_create_updates) or job
         return j(handler, {"ok": True, "job": _cron_job_for_api(job)})
