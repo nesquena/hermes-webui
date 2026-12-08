@@ -7746,7 +7746,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             // before attaching the projected scene (#7628).
             if(typeof _messagesTruncated!=='undefined') _messagesTruncated=!!d.session._messages_truncated;
             if(typeof _oldestIdx!=='undefined') _oldestIdx=d.session._messages_offset||0;
-            const _errAnchorTargetIndex=_anchorSceneServerTargetIndex(_nextMsgs3018,d.anchor_target,streamId);
+            const _errAnchorTargetIndex=(typeof _anchorSceneServerTargetIndex==='function')?_anchorSceneServerTargetIndex(_nextMsgs3018,d.anchor_target,streamId):-1;
             if(_errAnchorTargetIndex>=0){
               _attachProjectedAnchorSceneToLastAssistant(_nextMsgs3018,_nextMsgs3018[_errAnchorTargetIndex],_errAnchorTargetIndex);
             }else{
@@ -8408,7 +8408,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           ? [..._stagedMessages,..._currentVisibleMessages.slice(_truncatedRecovery?_stagedSuffixStart+_stagedMessages.length:_stagedMessages.length)]
           : _stagedMessages;
         S.messages=_filterRecoveryControlMessages(_resolvedMessages || []);
-        const _restoredAnchorTargetIndex=_anchorSceneServerTargetIndex(S.messages,data&&data.anchor_target,streamId);
+        const _restoredAnchorTargetIndex=(typeof _anchorSceneServerTargetIndex==='function')?_anchorSceneServerTargetIndex(S.messages,data&&data.anchor_target,streamId):-1;
         if(_restoredAnchorTargetIndex>=0){
           _attachProjectedAnchorSceneToLastAssistant(S.messages,S.messages[_restoredAnchorTargetIndex],_restoredAnchorTargetIndex);
         }else{
