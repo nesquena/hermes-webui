@@ -724,10 +724,11 @@ def test_ensure_messages_loaded_probes_bounded_on_tool_burst_and_falls_back_on_d
     """Over-ceiling reload hints probe msg_limit=_msgLimitMax first so a hidden tool burst
     never downloads the full transcript, while genuine non-tool growth past the ceiling
     still falls back without displacing previously loaded rows."""
-    messages_js = Path("static/messages.js").read_text(encoding="utf-8")
+    # Extract ONLY from SESSIONS_JS (no helpers borrowed from messages.js) so this
+    # test verifies that sessions.js's window-slicing key helper works standalone.
     functions = "\n\n".join(
         [
-            _function_body(messages_js, "_messageIdentityKey"),
+            _function_body(SESSIONS_JS, "_sessionReloadMessageKey"),
             _function_body(SESSIONS_JS, "_currentLoadedRenderableMessageCount"),
             _function_body(SESSIONS_JS, "_isEmptyPartialActivityMessage"),
             _function_body(SESSIONS_JS, "_messageCountsTowardWindowLimit"),

@@ -4363,6 +4363,17 @@ function _currentLoadedWindowRowCount(){
   return count;
 }
 
+function _sessionReloadMessageKey(m){
+  if(!m||!m.role) return '';
+  const ts=m._ts||m.timestamp||'';
+  let body='';
+  if(typeof m.content==='string') body=m.content;
+  else if(Array.isArray(m.content)){
+    try{ body=m.content.map(p=>(p&&typeof p==='object')?(p.text||p.input_text||'')||'':String(p||'')).join('').slice(0,160); }catch(_){ body=''; }
+  }
+  return `${m.role}|${ts}|${body.slice(0,160)}`;
+}
+
 function _captureSameSessionForceReloadHint(sid){
   const loadedRenderableCount=_currentLoadedRenderableMessageCount();
   const loadedWindowCount=typeof _currentLoadedWindowRowCount==='function'
@@ -4376,8 +4387,8 @@ function _captureSameSessionForceReloadHint(sid){
   const oldestIdx=(typeof _oldestIdx==='number'&&Number.isSafeInteger(_oldestIdx)&&_oldestIdx>=0)
     ? _oldestIdx
     : 0;
-  const firstMessageKey=(Array.isArray(S.messages)&&S.messages.length>0&&typeof _messageIdentityKey==='function')
-    ? _messageIdentityKey(S.messages[0])
+  const firstMessageKey=(Array.isArray(S.messages)&&S.messages.length>0&&typeof _sessionReloadMessageKey==='function')
+    ? _sessionReloadMessageKey(S.messages[0])
     : '';
   if(!sid || (loadedRenderableCount<=0 && loadedWindowCount<=0 && loadedMessageCount<=0)){
     _sameSessionForceReloadHint=null;
@@ -4555,7 +4566,7 @@ async function _ensureMessagesLoaded(sid, opts) {
     reloadHint &&
     _oldestIdx < reloadHint.oldest_idx &&
     reloadHint.first_message_key &&
-    typeof _messageIdentityKey === 'function'
+    typeof _sessionReloadMessageKey === 'function'
   ) {
     const respGen = data.session.transcript_generation;
     const sameGeneration = reloadHint.transcript_generation == null ||
@@ -4565,7 +4576,7 @@ async function _ensureMessagesLoaded(sid, opts) {
       sameGeneration &&
       sliceAt > 0 &&
       sliceAt < msgs.length &&
-      _messageIdentityKey(msgs[sliceAt]) === reloadHint.first_message_key
+      _sessionReloadMessageKey(msgs[sliceAt]) === reloadHint.first_message_key
     ) {
       msgs = msgs.slice(sliceAt);
       _oldestIdx = reloadHint.oldest_idx;
