@@ -2678,6 +2678,92 @@ _CRON_TRIGGER_POLL_INTERVAL_S = 5.0
 _CRON_TRIGGER_CLAIM_TIMEOUT_S = 180.0
 
 
+def _try_run_cron_via_trigger(job, profile_home) -> bool:
+    """Queue a manual run via persisted trigger when a live ticker owns profile_home.
+
+    Returns True when the trigger path took ownership (completed, timed out, or
+    missing job) so the caller must not spawn a duplicate subprocess. Returns
+    False when no live ticker is available or queueing failed before persisting.
+    """
+    job_id = job.get("id", "")
+    if profile_home is None:
+        store_scope = nullcontext
+    else:
+        from api.profiles import cron_store_scope_for_home
+
+        store_scope = lambda: cron_store_scope_for_home(profile_home)
+
+    try:
+        from cron.executions import latest_execution
+        from cron.jobs import get_ticker_heartbeat_age, trigger_job
+
+        with store_scope():
+            age = get_ticker_heartbeat_age()
+        if age is None or age >= _CRON_TRIGGER_HEARTBEAT_MAX_AGE_S:
+            return False
+        with store_scope():
+            baseline = latest_execution(job_id)
+        baseline_id = baseline.get("id") if isinstance(baseline, dict) else None
+        with store_scope(), _cron_agent_jobs_lock():
+            triggered = trigger_job(job_id)
+    except ImportError:
+        return False
+    except Exception:
+        logger.exception("Manual cron run trigger queue failed for %s; using subprocess path", job_id)
+        return False
+
+    if not triggered:
+        logger.warning(
+            "Manual cron run for %s could not be queued via trigger (job missing or untriggerable)",
+            job_id,
+        )
+        return True
+
+    # Once queued, never run the subprocess too: a slow ticker may still claim the trigger.
+    try:
+        result_timeout = _cron_subprocess_result_timeout_seconds(job)
+        queued_at = time.monotonic()
+        claimed_at = None
+        while True:
+            time.sleep(_CRON_TRIGGER_POLL_INTERVAL_S)
+            try:
+                with store_scope():
+                    row = latest_execution(job_id)
+            except Exception:
+                logger.debug("Trigger watcher poll failed for %s", job_id, exc_info=True)
+                row = None
+            # Skip "missed" rows: the due scan writes them for skipped slots, not claimed runs.
+            if (
+                isinstance(row, dict)
+                and row.get("id") != baseline_id
+                and row.get("status") != "missed"
+            ):
+                if claimed_at is None:
+                    claimed_at = time.monotonic()
+                # shortcut: a scheduled run of the same job landing mid-wait is taken as ours, upgrade if the trigger row exposes a marker.
+                if row.get("status") not in ("claimed", "running"):
+                    return True
+            now = time.monotonic()
+            if claimed_at is None:
+                if now - queued_at >= _CRON_TRIGGER_CLAIM_TIMEOUT_S:
+                    logger.warning(
+                        "Manual cron run for %s queued via trigger was not claimed within %.1fs; leaving it queued for the ticker",
+                        job_id,
+                        now - queued_at,
+                    )
+                    return True
+            elif now - claimed_at >= result_timeout:
+                logger.warning(
+                    "Manual cron run for %s still running in scheduler after %.1fs; releasing WebUI watcher",
+                    job_id,
+                    now - claimed_at,
+                )
+                return True
+    except Exception:
+        logger.exception("Manual cron run watcher failed for %s after queueing; not re-running", job_id)
+        return True
+
+
 def _run_cron_tracked(
     job,
     profile_home=None,
@@ -2695,11 +2781,6 @@ def _run_cron_tracked(
 
     from cron.jobs import mark_job_run, save_job_output
 
-    _cron_scheduler = importlib.import_module("cron.scheduler")
-
-    _silent_marker = getattr(_cron_scheduler, "SILENT_MARKER", "[SILENT]")
-    _deliver_result = getattr(_cron_scheduler, "_deliver_result", None)
-
     job_id = job.get("id", "")
     execution_profile_home = execution_profile_home or profile_home
 
@@ -2709,14 +2790,6 @@ def _run_cron_tracked(
         from api.profiles import cron_profile_context_for_home
 
         with cron_profile_context_for_home(home):
-            return fn()
-
-    def _with_store_home(home, fn):
-        if home is None:
-            return fn()
-        from api.profiles import cron_store_scope_for_home
-
-        with cron_store_scope_for_home(home):
             return fn()
 
     same_home = profile_home == execution_profile_home or (
@@ -2729,65 +2802,12 @@ def _run_cron_tracked(
         # Queue via persisted trigger when a live ticker serves this profile: in
         # two-container deployments the subprocess below dials a gateway loopback
         # WebSocket in the other container's namespace and fails before running.
-        _queued = False
-        if same_home:
-            try:
-                from cron.executions import latest_execution
-                from cron.jobs import get_ticker_heartbeat_age, trigger_job
+        if same_home and _try_run_cron_via_trigger(job, profile_home):
+            return
 
-                _age = _with_store_home(profile_home, get_ticker_heartbeat_age)
-                if _age is not None and _age < _CRON_TRIGGER_HEARTBEAT_MAX_AGE_S:
-                    _baseline = _with_store_home(profile_home, lambda: latest_execution(job_id))
-                    _baseline_id = _baseline.get("id") if isinstance(_baseline, dict) else None
-
-                    def _trigger():
-                        with _cron_agent_jobs_lock():
-                            return trigger_job(job_id)
-
-                    _with_store_home(profile_home, _trigger)
-                    # Once queued, never run the subprocess too: the ticker may still claim the trigger (double run).
-                    _queued = True
-                    _result_timeout = _cron_subprocess_result_timeout_seconds(job)
-                    _claim_deadline = min(_CRON_TRIGGER_CLAIM_TIMEOUT_S, _result_timeout)
-                    _queued_at = time.monotonic()
-                    _claimed = False
-                    while True:
-                        time.sleep(_CRON_TRIGGER_POLL_INTERVAL_S)
-                        try:
-                            _row = _with_store_home(profile_home, lambda: latest_execution(job_id))
-                        except Exception:
-                            _row = None
-                        if (
-                            isinstance(_row, dict)
-                            and _row.get("id") != _baseline_id
-                            and _row.get("status") != "missed"
-                        ):
-                            _claimed = True
-                            # shortcut: a scheduled run of the same job landing mid-wait is taken as ours, upgrade if the trigger row exposes a marker.
-                            if _row.get("status") not in ("claimed", "running"):
-                                return
-                        _elapsed = time.monotonic() - _queued_at
-                        if not _claimed and _elapsed >= _claim_deadline:
-                            logger.warning(
-                                "Manual cron run for %s queued via trigger was not claimed within %.1fs; leaving it queued for the ticker",
-                                job_id,
-                                _elapsed,
-                            )
-                            return
-                        if _claimed and _elapsed >= _result_timeout:
-                            logger.warning(
-                                "Manual cron run for %s still running in scheduler after %.1fs; releasing WebUI watcher",
-                                job_id,
-                                _elapsed,
-                            )
-                            return
-            except ImportError:
-                pass
-            except Exception:
-                if _queued:
-                    logger.exception("Manual cron run watcher failed for %s after queueing; not re-running", job_id)
-                    return
-                logger.exception("Manual cron run trigger queue failed for %s; using subprocess path", job_id)
+        _cron_scheduler = importlib.import_module("cron.scheduler")
+        _silent_marker = getattr(_cron_scheduler, "SILENT_MARKER", "[SILENT]")
+        _deliver_result = getattr(_cron_scheduler, "_deliver_result", None)
 
         success, output, final_response, error = _run_cron_job_in_profile_subprocess(
             job, execution_profile_home
@@ -29138,33 +29158,31 @@ def _cron_execution_running(job_id):
     import datetime
 
     try:
-        from api.profiles import _resolve_hermes_home_override, get_active_hermes_home
+        from api.profiles import lock_free_hermes_home_scope
         from cron.executions import live_inflight_execution
 
-        home_mod = _resolve_hermes_home_override()
-        if home_mod is None:
-            return False, 0.0
-        home = get_active_hermes_home()
-        if home is None:
-            return False, 0.0
-        token = home_mod.set_hermes_home_override(str(home))
-        try:
+        with lock_free_hermes_home_scope() as home:
+            if home is None or not (home / "cron").is_dir():
+                return False, 0.0
             row = live_inflight_execution(job_id)
-        finally:
-            home_mod.reset_hermes_home_override(token)
-        if not row:
-            return False, 0.0
-        started = row.get("started_at") or row.get("claimed_at")
-        elapsed = 0.0
-        if started:
-            elapsed = max(
-                0.0,
-                time.time()
-                - datetime.datetime.fromisoformat(str(started).replace("Z", "+00:00")).timestamp(),
-            )
-        return True, elapsed
     except Exception:
+        logger.debug("Lock-free cron execution ledger lookup failed for %s", job_id, exc_info=True)
         return False, 0.0
+
+    if not row:
+        return False, 0.0
+    started = row.get("started_at") or row.get("claimed_at")
+    elapsed = 0.0
+    if started is not None and started != "":
+        try:
+            if isinstance(started, (int, float)):
+                started_ts = float(started)
+            else:
+                started_ts = datetime.datetime.fromisoformat(str(started).replace("Z", "+00:00")).timestamp()
+            elapsed = max(0.0, time.time() - started_ts)
+        except (ValueError, TypeError):
+            elapsed = 0.0
+    return True, elapsed
 
 
 def _handle_cron_status(handler, parsed):
