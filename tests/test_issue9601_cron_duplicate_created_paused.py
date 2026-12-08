@@ -1,23 +1,26 @@
-"""#9601: Cron -> Duplicate must store the copy paused, as the toast says.
+"""#9601: Cron -> Duplicate must store the copy paused.
 
-``saveCronForm`` sends ``enabled: false`` for a duplicate and toasts "Job
-duplicated (paused)", but ``/api/crons/create`` ignored the flag and stored an
-active job that ran on schedule.
+``saveCronForm`` sends ``enabled: false`` for a duplicate (the page then shows
+the generic "Job created" toast), but ``/api/crons/create`` ignored the flag
+and stored an active job that ran on schedule.
 
 These tests drive the real ``POST /api/crons/create`` route against the
 installed Agent's ``cron.jobs`` store in a temp HERMES_HOME (synthetic
 profiles; nothing is scheduled, run or delivered) and read the stored record
 back. Older Agents are modelled by swapping in a ``create_job`` without the
-``paused`` parameter (Agents before 39ed610f8c2f) and by removing
-``pause_job`` (Agents before df5c61b37c80, which stored a pause as
-``enabled: False``).
+``paused`` parameter (Agents before 39ed610f8c2f), by removing ``pause_job``
+(Agents before df5c61b37c80, which stored a pause as ``enabled: False``) and
+by disabling the per-thread store helpers (Agents before ``use_cron_store``,
+v2026.7.7.2 and older).
 """
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import io
 import json
+import logging
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -242,8 +245,13 @@ def test_enabled_false_creates_a_paused_job_that_is_never_due(world, monkeypatch
     _assert_paused(_job_on_disk(world["beta"], payload["job"]["id"]))
 
 
-@pytest.mark.parametrize("enabled", ["missing", True], ids=["enabled_missing", "enabled_true"])
+@pytest.mark.parametrize(
+    "enabled",
+    ["missing", True, None, 0, "", "false"],
+    ids=["enabled_missing", "enabled_true", "enabled_null", "enabled_zero", "enabled_empty", "enabled_string_false"],
+)
 def test_plain_create_stays_active(world, monkeypatch, enabled):
+    """Only a JSON ``false`` creates a paused job; falsy look-alikes do not."""
     live = _cron_jobs()
     real_create = live.create_job
     create_kwargs = []
@@ -348,17 +356,141 @@ def test_profile_and_notification_updates_apply_to_a_paused_duplicate(world, mon
     assert _jobs_on_disk(world["alpha"]) == [], "the job belongs to the requesting profile's store"
 
 
-@pytest.mark.parametrize("failure", ["raises", "returns_none"])
+@pytest.mark.parametrize("failure", ["raises", "returns_none", "returns_active"])
 def test_failed_fallback_pause_saves_no_active_duplicate(world, monkeypatch, failure):
     _install_create_job_without_paused(monkeypatch)
 
     def pause_job(job_id, *args, **kwargs):
         if failure == "raises":
             raise ValueError("synthetic pause failure")
+        if failure == "returns_active":
+            # A record that came back still enabled is not a pause.
+            return {"id": job_id, "enabled": True}
         return None
 
     monkeypatch.setattr(_cron_jobs(), "pause_job", pause_job)
     status, payload = _create(enabled=False)
     assert status == 400, payload
     assert payload.get("error"), payload
+    assert "created but could not be paused" not in payload["error"], payload
     assert _jobs_on_disk(world["beta"]) == [], "a duplicate that could not be paused must not be saved"
+
+
+@pytest.mark.parametrize("removal", ["raises", "returns_false"])
+def test_failed_pause_and_failed_removal_reports_the_active_copy(world, monkeypatch, caplog, removal):
+    """If the copy can be neither paused nor removed, an active copy exists:
+    log it as an error and tell the user to pause or delete it, never that it
+    was not saved."""
+    _install_create_job_without_paused(monkeypatch)
+    live = _cron_jobs()
+
+    def pause_job(job_id, *args, **kwargs):
+        raise ValueError("synthetic pause failure")
+
+    def remove_job(job_id):
+        if removal == "raises":
+            raise OSError(28, "synthetic disk full")
+        return False
+
+    monkeypatch.setattr(live, "pause_job", pause_job)
+    monkeypatch.setattr(live, "remove_job", remove_job)
+
+    with caplog.at_level(logging.WARNING, logger=routes.logger.name):
+        status, payload = _create(enabled=False)
+    assert status == 400, payload
+    message = payload.get("error") or ""
+    assert "created but could not be paused" in message, payload
+    assert "pause or delete it" in message, payload
+    assert "not saved" not in message, payload
+    [stored] = _jobs_on_disk(world["beta"])
+    assert stored["enabled"] is True, "the copy the message describes really is active"
+    errors = [r.getMessage() for r in caplog.records if r.name == routes.logger.name and r.levelno == logging.ERROR]
+    assert errors == [f"cron job {stored['id']} was created active and could not be paused or removed"], errors
+
+
+@pytest.mark.parametrize("agent", ["installed", "create_job_without_paused", "no_pause_job"])
+def test_paused_reason_is_the_same_on_every_create_path(world, monkeypatch, agent):
+    if agent == "installed" and "paused_reason" not in __import__("inspect").signature(_cron_jobs().create_job).parameters:
+        pytest.skip("installed Agent's create_job() predates paused_reason=")
+    if agent != "installed":
+        _install_create_job_without_paused(monkeypatch)
+    if agent == "no_pause_job":
+        monkeypatch.delattr(_cron_jobs(), "pause_job")
+
+    status, payload = _create(enabled=False)
+    assert status == 200, payload
+    stored = _job_on_disk(world["beta"], payload["job"]["id"])
+    _assert_paused(stored)
+    assert stored["paused_reason"] == "Created paused from the WebUI", stored
+
+
+def _without_cron_store_helpers(monkeypatch):
+    """Model an Agent before ``use_cron_store`` (v2026.7.7.2 and older), where
+    ``_cron_agent_jobs_lock()`` is a no-op and Create relies on the env lock."""
+    monkeypatch.setattr(profiles, "_cron_store_scope_helpers", lambda: None)
+    assert isinstance(routes._cron_agent_jobs_lock(), contextlib.nullcontext)
+
+
+def _lock_depth(live) -> int:
+    return getattr(getattr(live, "_jobs_lock_state", None), "depth", 0)
+
+
+def test_agent_without_cron_store_holds_its_reentrant_jobs_lock_across_create_and_pause(world, monkeypatch):
+    """v2026.6.19 to v2026.7.7.2: the gateway's due scan takes the Agent's
+    ``_jobs_lock()`` (RLock + flock) but not the WebUI's env lock, so Create
+    holds that re-entrant lock across create and pause. A reader that takes it
+    waits and then sees the paused record, never the active one."""
+    _without_cron_store_helpers(monkeypatch)
+    _install_create_job_without_paused(monkeypatch)
+    live = _cron_jobs()
+    if not (callable(getattr(live, "_jobs_lock", None)) and profiles._agent_jobs_lock_is_reentrant(live)):
+        pytest.skip("Agent jobs lock is not re-entrant; covered by the plain-lock test")
+    real_pause = live.pause_job
+    seen = {}
+    read_done = threading.Event()
+
+    def gateway_scan():
+        with live._jobs_lock():
+            seen["enabled_seen"] = _job_on_disk(world["beta"], seen["id"])["enabled"]
+        read_done.set()
+
+    def pause_job(job_id, reason=None):
+        seen["id"] = job_id
+        seen["lock_depth"] = _lock_depth(live)
+        reader = threading.Thread(target=gateway_scan, daemon=True)
+        reader.start()
+        seen["read_during_pause"] = read_done.wait(0.5)
+        return real_pause(job_id, reason=reason)
+
+    monkeypatch.setattr(live, "pause_job", pause_job)
+    status, payload = _create(enabled=False)
+    assert read_done.wait(10), "the reader never got the jobs lock after Create"
+    assert status == 200, payload
+    assert seen["read_during_pause"] is False, "a jobs-lock reader read the record between create and pause"
+    assert seen["enabled_seen"] is False, seen
+    assert seen["lock_depth"] > 0, "the fallback pause ran outside the Agent jobs lock"
+    _assert_paused(_job_on_disk(world["beta"], payload["job"]["id"]))
+
+
+def test_agent_with_a_plain_jobs_lock_gets_no_outer_hold(world, monkeypatch):
+    """A jobs lock not proven re-entrant (e5b4cf7bea28: ``_jobs_lock()`` over a
+    plain ``threading.Lock``) gets no outer hold: ``create_job()`` takes it
+    again and would deadlock. Create then keeps the documented few-millisecond
+    window, as on Agents before v2026.6.19, which have no cross-process jobs
+    lock to hold at all."""
+    _without_cron_store_helpers(monkeypatch)
+    monkeypatch.setattr(profiles, "_agent_jobs_lock_is_reentrant", lambda _mod: False)
+    _install_create_job_without_paused(monkeypatch)
+    live = _cron_jobs()
+    real_pause = live.pause_job
+    observed = {}
+
+    def pause_job(job_id, reason=None):
+        observed["lock_depth"] = _lock_depth(live)
+        return real_pause(job_id, reason=reason)
+
+    monkeypatch.setattr(live, "pause_job", pause_job)
+    status, payload = _create(enabled=False)
+    assert status == 200, payload
+    assert observed["lock_depth"] == 0, "Create held a jobs lock that is not proven re-entrant"
+    _assert_paused(_job_on_disk(world["beta"], payload["job"]["id"]))

@@ -41,6 +41,12 @@
 
 - **Docker: `:latest` moves only on stable releases again (#9614, refs #8757).** The release workflow's `docker/metadata-action` step used the action's default `latest=auto`, which adds `latest` to every `type=match` tag. So each `exp-v*` release also moved `:latest` to the newest experimental image, though docs/docker.md documents `:latest` as stable. The step now sets `flavor: latest=false`, so `latest` comes only from the explicit stable rule. Experimental releases publish their version tag and `:experimental`, and stable releases publish their version tag and `:latest`, as before.
 
+- **Cron: Duplicate's paused-copy fallback is safer on older Agents (#9613, follow-up to #9606).**
+  - On Agents v2026.6.19 to v2026.7.7.2, which can't create a job paused, WebUI now holds the Agent's own jobs lock across the create and the pause, so the gateway's due scan can't see the copy while it's briefly active. Agents older than v2026.6.19 have no such lock; that remaining window of a few milliseconds is documented.
+  - If the pause fails and removing the copy fails too, the error is logged and the message says the copy exists and needs pausing or deleting, instead of "it was not saved".
+  - Jobs created paused now get the pause reason "Created paused from the WebUI" on every path.
+  - More tests pin that only a JSON `false` pauses (`null`, `0`, `""` and `"false"` create an active job) and that a pause that leaves the job active is caught.
+
 - **Cron: a duplicated job is now created paused, as the page says (#9606, fixes #9601).** Before, Duplicate saved the copy active, so it ran on its schedule alongside the original. Jobs created the normal way still start active.
 
 - **The "Agent runtime changed, restart" refusal now logs why the Agent revision couldn't be read (#9378).** `_read_agent_revision` returned nothing, silently, in nine different unreadable states, and the admission guard turns that into the same fail-closed 409 as a genuinely updated Agent. Operators couldn't tell "the Agent checkout moved" from "Git couldn't be read for a moment". Each unreadable exit now logs one bounded, single-line warning naming the failing step, Git's return code and a short excerpt of its output. Before raising, the guard says whether the revision was unreadable or really changed. It's logging only: no verdict, return value or response changes. Thanks @chhxbchhxb.
