@@ -373,16 +373,36 @@ def test_the_bounded_builder_keeps_unfiltered_groups_in_memory_and_on_disk(
         "the deferred disk commit carried the FILTERED groups"
     )
 
-    # An actual cached read sees the unfiltered identity.
+    # An actual cached read keeps the unfiltered identities for routing and
+    # `/model` resolution, while the picker view stays filtered. The routing
+    # signal lives in ``_unfiltered_groups`` (and in the provenance snapshot
+    # ``_endpoint_advertised_model_ids`` reads); asserting it on the picker
+    # ``groups`` is what let a cache hit re-expose an excluded id.
     cached = config.get_available_models(prefer_cache=True)
-    cached_ids = {
+    cached_unfiltered_ids = {
         str(m.get("id"))
-        for group in cached.get("groups", [])
+        for group in cached.get("_unfiltered_groups", [])
         for m in group.get("models", [])
     }
-    assert "openai/gpt-4.1" in cached_ids, (
-        "a cached read returned a catalog without the excluded id's real "
-        "identity — routing provenance is still filtered"
+    assert "openai/gpt-4.1" in cached_unfiltered_ids, (
+        "a cached read lost the excluded id's real identity — `/model` and "
+        "routing provenance would resolve against the filtered picker view"
+    )
+    assert "openai/gpt-4.1" in (
+        config._endpoint_advertised_model_ids("custom-llm") or set()
+    ), (
+        "the cached read's provenance snapshot no longer advertises the "
+        "excluded id, so a persisted session would re-route to a sibling"
+    )
+    cached_visible_ids = {
+        str(m.get("id"))
+        for group in cached.get("groups", [])
+        for bucket in ("models", "extra_models")
+        for m in group.get(bucket, [])
+    }
+    assert "openai/gpt-4.1" not in cached_visible_ids, (
+        "a cached read leaked an excluded id into the picker view — the "
+        "exclusion only applied to the very first (cold) response"
     )
 
 
@@ -448,3 +468,46 @@ def test_provenance_still_refuses_a_provider_with_no_group(
     assert config._endpoint_advertised_model_ids("custom:no-such-provider") is None
     assert config._endpoint_advertised_model_ids("") is None
     assert config._endpoint_advertised_model_ids(None) is None
+
+
+def test_cached_reads_keep_the_picker_filter_and_the_unfiltered_identities(
+    _settings_store, monkeypatch, tmp_path
+):
+    """A cache hit must serve the SAME two-view contract as a cold build.
+
+    The routing-authoritative cache is unfiltered (#7777 finding 3), but the
+    response is the picker view. Serving the raw cached payload made the
+    exclusion apply to the cold response only: from the second request on the
+    excluded id was back in ``groups``, and ``_unfiltered_groups`` (finding 5,
+    ``/model <hidden-id>``) was gone. Both the warm-memory hit and the
+    disk-boot hit are asserted here, plus the invariant that all three
+    responses agree on what the picker shows.
+    """
+    _settings_store({"picker_excludes": {"custom-llm": ["openai/gpt-4.1"]}})
+    cold = _drive_real_builder(monkeypatch, tmp_path)
+
+    def _ids(payload, bucket_key="groups"):
+        return sorted(
+            str(m.get("id"))
+            for group in payload.get(bucket_key, [])
+            for bucket in ("models", "extra_models")
+            for m in group.get(bucket, [])
+        )
+
+    warm = config.get_available_models()
+    # Same profile, disk snapshot kept, memory dropped → the next read boots
+    # from the durable cache.
+    config.invalidate_models_cache(delete_disk=False)
+    disk = config.get_available_models()
+
+    for label, payload in (("cold", cold), ("warm", warm), ("disk", disk)):
+        visible = _ids(payload)
+        unfiltered = _ids(payload, "_unfiltered_groups")
+        assert "openai/gpt-4.1" not in visible, (
+            f"{label} read leaked the excluded id into the picker view"
+        )
+        assert "openai/gpt-4.1" in unfiltered, (
+            f"{label} read lost the excluded id's unfiltered identity — "
+            "`/model <hidden-id>` would stop resolving"
+        )
+    assert _ids(warm) == _ids(cold) == _ids(disk)

@@ -3133,6 +3133,82 @@ def _strip_internal_catalog_keys(payload: dict) -> dict:
     return {k: v for k, v in payload.items() if not k.startswith("_unfiltered_")}
 
 
+def _picker_projection_from_cached_catalog(cached: dict | None) -> dict | None:
+    """Project the routing-authoritative catalog into the picker-facing payload.
+
+    ``_available_models_cache`` and the durable snapshot hold the UNFILTERED
+    universe (#7777 re-gate finding 3): the per-turn send hot path resolves
+    provenance from them, so the picker policy must never reach that copy.
+    The picker response is the opposite view — #7507 hides the excluded ids,
+    and #7777 re-gate finding 5 still needs the unfiltered identities under
+    ``_unfiltered_groups`` so an explicit ``/model <hidden-id>`` resolves
+    without depending on an earlier rendered catalog.
+
+    Every cache read therefore re-projects: ``groups`` gets the filtered
+    visible/overflow split and ``_unfiltered_groups`` carries the canonical
+    groups. Before this helper, a cache hit handed the raw cached payload to
+    the caller, so the exclusion silently stopped applying from the second
+    request on and ``_unfiltered_groups`` vanished — a cold-only contract.
+    Projecting here keeps the cold, warm-memory and disk-boot responses in one
+    shape.
+
+    A group whose every id was excluded is dropped exactly as the cold builder
+    drops it; a group that was already empty (``allow_empty`` /
+    ``models_endpoint_error``) is preserved.
+    """
+    if not isinstance(cached, dict):
+        return cached
+    payload = dict(cached)
+    unfiltered_groups = copy.deepcopy(payload.get("groups") or [])
+    selected_model_id = str(payload.get("default_model") or "").strip() or None
+    projected: list[dict] = []
+    for group in unfiltered_groups:
+        if not isinstance(group, dict):
+            continue
+        provider_id = str(group.get("provider_id") or "").strip() or None
+        entry = dict(group)
+        candidates = _filter_picker_excludes(
+            copy.deepcopy(list(group.get("models") or [])), provider_id
+        )
+        tail = _filter_picker_excludes(
+            copy.deepcopy(list(group.get("extra_models") or [])), provider_id
+        )
+        if tail:
+            candidates = list(candidates) + list(tail)
+        visible, extra = _split_picker_overflow_models(
+            candidates,
+            selected_model_id=selected_model_id,
+            provider_id=provider_id,
+        )
+        had_models = bool(group.get("models") or group.get("extra_models"))
+        if (
+            not visible
+            and not extra
+            and had_models
+            and not group.get("models_endpoint_error")
+        ):
+            continue
+        entry["models"] = visible
+        if extra:
+            entry["extra_models"] = extra
+        else:
+            entry.pop("extra_models", None)
+        projected.append(entry)
+    original_groups = payload.get("groups") or []
+    payload["groups"] = projected
+    if projected != original_groups:
+        # Only a projection that actually changed the picker view needs the
+        # canonical identities alongside it: the browser folds
+        # ``_unfiltered_groups`` in so an explicit ``/model <hidden-id>`` still
+        # resolves. When nothing was hidden or re-sliced, the returned
+        # ``groups`` already ARE the full universe and the payload stays
+        # byte-for-byte the cached catalog (the 7506 fallback contract).
+        payload["_unfiltered_groups"] = unfiltered_groups
+    else:
+        payload.pop("_unfiltered_groups", None)
+    return payload
+
+
 def _apply_provider_prefix(
     raw_models: list[dict],
     provider_id: str,
@@ -10130,7 +10206,9 @@ def _get_fresh_memory_models_cache(now: float) -> dict | None:
         _sync_models_cache_provenance()
         return None
     if _is_valid_models_cache(_available_models_cache):
-        return _annotate_fast_tier_model_groups(copy.deepcopy(_available_models_cache))
+        return _picker_projection_from_cached_catalog(
+            _annotate_fast_tier_model_groups(copy.deepcopy(_available_models_cache))
+        )
     _available_models_cache = None
     _available_models_cache_ts = 0.0
     _available_models_live_rebuild_ts = 0.0
@@ -12507,7 +12585,9 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                 return cached
             if force_refresh and _LIVE_REBUILD_BUDGET_SECONDS > 0 and _cache_build_in_progress:
                 if stale_disk_groups is not None:
-                    return copy.deepcopy(stale_disk_groups)
+                    return _picker_projection_from_cached_catalog(
+                        copy.deepcopy(stale_disk_groups)
+                    )
                 return copy.deepcopy(_static_models_catalog_without_live_probes())
 
         # Reload config if changed
@@ -12560,7 +12640,9 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                     return cached
             if _cache_build_in_progress and _LIVE_REBUILD_BUDGET_SECONDS > 0:
                 if stale_disk_groups is not None:
-                    return copy.deepcopy(stale_disk_groups)
+                    return _picker_projection_from_cached_catalog(
+                        copy.deepcopy(stale_disk_groups)
+                    )
                 return copy.deepcopy(_static_models_catalog_without_live_probes())
 
         # Cold path: disk cache hit — use it only from the captured epoch.
@@ -12569,7 +12651,7 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
             _available_models_cache_ts = now
             _available_models_cache_source_fingerprint = _models_cache_source_fingerprint()
             _sync_models_cache_provenance()
-            return copy.deepcopy(disk_groups)
+            return _picker_projection_from_cached_catalog(copy.deepcopy(disk_groups))
 
         # ── prefer_cache: NEVER run the live provider rebuild ────────────────
         # Server-initiated wakeup turns (Option Z) reach here with a cold
@@ -13056,7 +13138,11 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
         # acquiring _available_models_cache_lock so this over-budget fallback
         # does not extend the lock hold while the worker is ready to publish.
         if stale_disk_groups is not None:
-            return copy.deepcopy(stale_disk_groups)
+            projected_stale = _picker_projection_from_cached_catalog(
+                copy.deepcopy(stale_disk_groups)
+            )
+            if projected_stale is not None:
+                return projected_stale
         return copy.deepcopy(_static_models_catalog_without_live_probes())
 
 
@@ -13250,7 +13336,7 @@ def get_available_models_for_session_visit() -> dict:
             if disk_cached is not None:
                 _mark("disk_cache_returned")
                 _maybe_log_slow_stages(_logger, _stagelog, _slow_threshold_ms, "models.session_visit")
-                return copy.deepcopy(disk_cached)
+                return _picker_projection_from_cached_catalog(copy.deepcopy(disk_cached))
 
     _mark("cache_age_stale_or_missing")
     stale_cached = disk_cached or _load_stale_models_cache_from_disk()
@@ -13267,7 +13353,7 @@ def get_available_models_for_session_visit() -> dict:
         if stale_cached is not None:
             _mark("stale_fallback_return")
             _maybe_log_slow_stages(_logger, _stagelog, _slow_threshold_ms, "models.session_visit")
-            return copy.deepcopy(stale_cached)
+            return _picker_projection_from_cached_catalog(copy.deepcopy(stale_cached))
         _mark("prefer_cache_fallback")
         _maybe_log_slow_stages(_logger, _stagelog, _slow_threshold_ms, "models.session_visit")
         return get_available_models(prefer_cache=True)
