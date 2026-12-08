@@ -154,8 +154,8 @@ def test_retargeted_symlink_same_spelling_invalidates_cache_with_same_mtime(
     cfg_b = tmp_path / "b.yaml"
     cfg_a.write_text("model:\n  default: model-a\n", encoding="utf-8")
     cfg_b.write_text("model:\n  default: model-b\n", encoding="utf-8")
-    shared_mtime = cfg_a.stat().st_mtime
-    os.utime(cfg_b, (shared_mtime, shared_mtime))
+    shared_mtime_ns = cfg_a.stat().st_mtime_ns
+    os.utime(cfg_b, ns=(shared_mtime_ns, shared_mtime_ns))
 
     active_link = tmp_path / "active.yaml"
     try:
@@ -281,16 +281,18 @@ def test_atomic_replacement_same_target_reloads_without_override(
 ) -> None:
     cfg_file = tmp_path / "config.yaml"
     cfg_file.write_text("model:\n  default: disk-a\n", encoding="utf-8")
-    initial_mtime = cfg_file.stat().st_mtime
+    initial_mtime_ns = cfg_file.stat().st_mtime_ns
 
     monkeypatch.setenv("HERMES_CONFIG_PATH", str(cfg_file))
     config.reload_config()
     assert config.get_config().get("model", {}).get("default") == "disk-a"
 
+    # Equal-length payload and identical st_mtime_ns ensure _load_yaml_config_file_raw()
+    # invalidates on file identity (st_dev, st_ino) rather than returning stale YAML.
     tmp_replacement = tmp_path / "config.yaml.tmp"
-    tmp_replacement.write_text("model:\n  default: disk-b-replacement\n", encoding="utf-8")
-    os.utime(tmp_replacement, (initial_mtime, initial_mtime))
+    tmp_replacement.write_text("model:\n  default: disk-b\n", encoding="utf-8")
+    os.utime(tmp_replacement, ns=(initial_mtime_ns, initial_mtime_ns))
     os.replace(tmp_replacement, cfg_file)
 
-    assert config.get_config().get("model", {}).get("default") == "disk-b-replacement"
-    assert config.get_config_snapshot().get("model", {}).get("default") == "disk-b-replacement"
+    assert config.get_config().get("model", {}).get("default") == "disk-b"
+    assert config.get_config_snapshot().get("model", {}).get("default") == "disk-b"

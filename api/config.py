@@ -955,7 +955,7 @@ def _load_yaml_config_file_raw(config_path: Path, *, _copy: bool = True) -> dict
         return {}
 
     cache_key = str(config_path)
-    stat_key = (st.st_mtime_ns, st.st_size)
+    stat_key = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
     with _yaml_file_cache_lock:
         cached = _yaml_file_cache.get(cache_key)
         if cached is not None and cached[0] == stat_key:
