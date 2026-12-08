@@ -28,6 +28,12 @@ contributor guidance; it does not change runtime behavior or CI gates.
   matching, overflow promotion, routed fallback, and selected-row rendering.
   Start here before changing model-picker deduplication, restoration, or live
   catalog merging.
+- [`docs/architecture/new-chat-departing-draft.md`](architecture/new-chat-departing-draft.md):
+  current contract for the New Chat departing-composer save: what is persisted
+  before `S.session` is replaced, the uncertain-steer exception that skips it
+  (and why ownership alone is not proof of persistence), and what happens when
+  the draft POST fails. Start here before changing draft autosave, the New Chat
+  path, or uncertain-steer draft recovery (#9552).
 - [`docs/remote-workspaces.md`](remote-workspaces.md):
   architecture contract for remote terminal workspaces (SSH/Docker), target-side
   POSIX path preservation against macOS synthetic firmlink expansion, and
