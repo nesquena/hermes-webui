@@ -27,6 +27,8 @@
 
 ### Security
 
+- **`/api/auth/status` reports the trusted session during the signed-out window (#9565).** After Sign Out on a trusted-header or hybrid install, opening an app page during the 10-minute signed-out window signs you back in from the header, but status still answered `logged_in: false` with no user. It now reports that session when it matches the user and profile the trusted proxy asserts for the same request. Status still never creates or changes a session, never sets a cookie and leaves the signed-out marker alone, so `/login` keeps showing the form.
+
 - **Opening `/login` while already signed in takes you to the app, and Sign Out still sticks (#9509).** A signed-in client that opens `/login` (for example, an installed web app relaunched at its last URL) is now redirected to the app's root instead of a login form it can't use. That includes a session from a trusted proxy header. Sign Out sets a short-lived signed marker. For 10 minutes, or until you sign in again, the login page then shows the form, and no trusted proxy header can sign you straight back in. A missing, forged or expired marker changes nothing and never grants access.
 
 - **A malformed passkey response is refused with 400/401, never a server error.** Registering or signing in with a
@@ -36,6 +38,12 @@
   exactly as before. Thanks @ybai08. (#8138, fixes #8126)
 
 ### Fixed
+
+- **Cron: a duplicated job is now created paused, as the page says (#9606, fixes #9601).** Before, Duplicate saved the copy active, so it ran on its schedule alongside the original. Jobs created the normal way still start active.
+
+- **Chat-turn MCP tool discovery looks for the Agent's MCP functions in the same places as `/reload-mcp` and MCP status (#9560, refs #9538, follow-up to #9554).** The three lookups of `discover_mcp_tools`, `register_mcp_servers` and `get_mcp_status` now share one list of Agent homes, so chat turns also find them in `tools.mcp.manager` when an Agent has neither `tools.mcp_tool`'s copy nor the discovery alias. On every Agent version tested (v0.22.6 through Agent main), all lookups resolve to the same functions as before. When `tools.mcp_tool` fails to import, the "ledger not found" error now names that import failure as its cause.
+
+- **The "Agent runtime changed, restart" refusal now logs why the Agent revision couldn't be read (#9378).** `_read_agent_revision` returned nothing, silently, in nine different unreadable states, and the admission guard turns that into the same fail-closed 409 as a genuinely updated Agent. Operators couldn't tell "the Agent checkout moved" from "Git couldn't be read for a moment". Each unreadable exit now logs one bounded, single-line warning naming the failing step, Git's return code and a short excerpt of its output. Before raising, the guard says whether the revision was unreadable or really changed. It's logging only: no verdict, return value or response changes. Thanks @chhxbchhxb.
 
 - **The startup malloc arena cap now handles malformed operator settings safely and says so (#9382, follow-ups to #9359 from #9052).** This refines the #9359 rule.
   - Any non-blank arena setting in the launch environment is the operator's and wins whatever its value: a `MALLOC_ARENA_MAX` variable, or a `glibc.malloc.arena_max` item in `GLIBC_TUNABLES`. WebUI applies nothing on top of it.
@@ -341,6 +349,20 @@
 - **The busy-time send behavior is now called "Default message mode," and new installs default to Steer.** The Settings → Preferences control formerly labeled "Busy input mode" is renamed to "Default message mode," and a fresh install now defaults to **Steer** (inject a mid-turn correction without interrupting) instead of Queue. Your existing choice is preserved — if you ever saved settings, your current mode (Queue/Interrupt/Steer) is migrated as-is and unchanged; only never-configured installs pick up the new Steer default. The saved preference still survives a reload or a brief server outage (the localStorage mirror from the previous release is intact). Thanks @rodboev. (#5162, #5145)
 
 ### Internal
+
+- **MCP: the ledger error keeps the real cause on Agents whose store module predates `get_runtime_store` (#9608, refs #9600).** On those Agents a failed `tools.mcp_tool` import is again the logged cause, rather than the store module's missing function. An `AttributeError` raised inside `get_runtime_store()` itself stays its own cause. The home-name test guard now also reads the code's syntax tree, so imports from `tools.mcp`, relative `import_module` calls and names built by joining strings are caught too.
+
+- **MCP: the log names the real reason the runtime ledger couldn't load (#9600, refs #9560).** When the Agent has no MCP runtime store module, the error's cause is still the failed `tools.mcp_tool` import. Any other store failure, such as a missing dependency inside the store, is now logged as its own cause instead of being hidden behind that import. The message and error type are unchanged. A test also checks that only `api/mcp_runtime.py` names the Agent's MCP function modules, whatever the lookup style.
+
+- **Tests pin exact identity matching for the trusted session status (#9599, refs #9509 and #9565).** Two new cases cover `_trusted_session_matches()` in `api/auth.py`, which #9509 and #9565 use to decide whether an existing trusted-header session belongs to the current request. A different letter case in the user header is a different identity. A session created without a bound profile doesn't match the `default` profile that a group map resolves an unmapped header to. Both rules predate #9509; they had no test. One older marker test is renamed to what it checks. Test-only.
+
+- **The share hidden-text parser test handles CRLF line endings (#9575, thanks @zhangkom).** The fixture that extracts the media parser from the production JavaScript now normalises line endings first, so the test also works on a checkout with Windows (CRLF) line endings. Test-only; no production code changes.
+
+- **The context-lookup host tests also skip when `requests` or `httpx` is installed but fails to import, and the skip names the error (#9583, refs #8822 and #9576).** #9576 made the 37 lookup tests skip when either library is missing. A library that's installed but raises a plain `ImportError` (for example "cannot import name …") still errored at setup. The fixture now skips on any `ImportError` and puts the exception type and message in the reason. Other exceptions at import time still error. Test-only.
+
+- **The context-lookup host tests skip, instead of erroring, when the test interpreter is missing `requests` or `httpx` (#9576, refs #8822).** The `recorded_agent_requests` fixture in `tests/test_issue8822_context_lookup_key_host.py` imported both libraries directly. An interpreter that has the Agent directory but is missing either library, or has a `requests` whose own dependency is missing, therefore failed all 37 lookup tests at setup. They now skip with a reason. Any other import failure still errors. With both libraries installed nothing changes. Test-only.
+
+- **The gateway-bridge roundtrip test passes when pytest's temp directory has a long name (#9566).** `test_private_unix_roundtrip_and_cleanup` created its Unix socket inside pytest's temp directory. A long basetemp, such as one named after a long worktree directory, pushed the socket path past the roughly 108-byte limit, so the server couldn't bind and the test failed with a misleading `FileNotFoundError`. When the path would be over 100 bytes, the test now puts the socket in a short private directory. If the listener stops early, its real error is reported.
 
 - **Test suite: one `hermes_cli` submodule object per run, so the Agent's auth-store lock can't wait on itself (#9534).** A test that dropped `hermes_cli.*` from `sys.modules` left two copies of the Agent's auth module in the process. A credential write then took the auth-store file lock through one copy and waited for it through the other until the 15 s timeout. Under Agent v0.23.6+ that caused an onboarding setup error and two provider-test failures in full runs only. The per-test guard in `tests/conftest.py` now restores any replaced `hermes_cli` submodules. Test-only.
 
