@@ -588,3 +588,84 @@ def test_slice_full_snapshot_helper_for_apperror_and_cancel_payloads() -> None:
         "boundedSkipped": True,
         "rotatedSkipped": True,
     }
+
+
+def test_full_done_payload_in_shifted_sidecar_coordinate_space_preserves_window() -> None:
+    """Merged CLI/messaging or continuation sessions have display _oldestIdx > sidecar len.
+
+    When /api/session merged state.db + sidecar rows (e.g. offset 50 in a 55-row merged view)
+    and SSE done sends the sidecar-only 15-row full payload where resident[0] lives uniquely
+    at sidecar index 10 (< 50), settlement must slice at index 10 while keeping display
+    _oldestIdx=50 and _messagesTruncated=True. Duplicate anchors must fail closed.
+    """
+    sidecar_older = [
+        {"role": "user" if i % 2 == 0 else "assistant", "_ts": str(i + 1), "content": f"sidecar {i}"}
+        for i in range(10)
+    ]
+    resident = [
+        {"role": "assistant", "_ts": "1001.5", "content": ""},
+        {"role": "tool", "_ts": "1002.5", "content": "tool out"},
+        {"role": "user", "_ts": "1003.5", "content": "new question"},
+    ]
+    new_turn = [{"role": "assistant", "_ts": "1004.5", "content": "shifted answer"}]
+    sidecar_full = sidecar_older + resident + new_turn
+
+    got = _listener(
+        resident,
+        {
+            "session_id": "A",
+            "messages": sidecar_full,
+            "message_count": len(sidecar_full),
+            "transcript_generation": 0,
+        },
+        pre_generation=0,
+        pre_oldest_idx=50,
+        pre_messages_truncated=True,
+        streamed_answer="shifted answer",
+        load_all=True,
+    )
+    assert got["texts"] == [m["content"] for m in (resident + new_turn)]
+    assert got["oldestIdx"] == 50
+    assert got["messagesTruncated"] is True
+    assert got["loadAllResult"] is False
+    assert got["loadAllRequests"] == 1
+
+    # Ambiguous duplicate timestamped anchor in sidecar must fail closed
+    dup_sidecar = [resident[0]] + sidecar_older[1:] + resident + new_turn
+    dup_got = _listener(
+        resident,
+        {
+            "session_id": "A",
+            "messages": dup_sidecar,
+            "message_count": len(dup_sidecar),
+            "transcript_generation": 0,
+        },
+        pre_generation=0,
+        pre_oldest_idx=50,
+        pre_messages_truncated=True,
+        streamed_answer="shifted answer",
+    )
+    assert len(dup_got["texts"]) == len(dup_sidecar)
+    assert dup_got["oldestIdx"] == 0
+    assert dup_got["messagesTruncated"] is False
+
+    # Same shifted-coordinate support in _sliceFullSnapshotToResidentWindow (apperror/cancel)
+    js = f"""
+        const sidecar = {json.dumps(sidecar_full)};
+        const resident = {json.dumps(resident)};
+        const preSession = {{session_id: 'A', transcript_generation: 0}};
+        const nextSession = {{session_id: 'A', transcript_generation: 0, messages: sidecar, message_count: sidecar.length}};
+        const sliced = _sliceFullSnapshotToResidentWindow(preSession, resident, 50, true, nextSession, sidecar);
+        console.log(JSON.stringify({{
+          len: sliced ? sliced.messages.length : null,
+          oldestIdx: sliced ? sliced.oldestIdx : null,
+          truncated: sliced ? sliced.truncated : null,
+          last: sliced ? sliced.messages[sliced.messages.length - 1].content : null,
+        }}));
+    """
+    assert _run_node(js) == {
+        "len": 4,
+        "oldestIdx": 50,
+        "truncated": True,
+        "last": "shifted answer",
+    }

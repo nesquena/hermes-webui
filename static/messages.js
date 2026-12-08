@@ -8213,7 +8213,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       unpaginatedFull&&
       Number.isSafeInteger(preSettleOldestIdx)&&
       preSettleOldestIdx>0&&
-      length>preSettleOldestIdx
+      length>0
     );
     return {
       allowResidentPrefixMerge:bounded&&generationMatches,
@@ -8240,11 +8240,34 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       if(merged){messages=merged;mergedResidentPrefix=true;}
     }else if(options&&options.allowResidentWindowSlice===true){
       const origin=options.residentMergeWindow&&options.residentMergeWindow.residentOrigin;
-      if(Number.isSafeInteger(origin)&&origin>0&&pre.length>0&&settled.length>origin){
+      if(Number.isSafeInteger(origin)&&origin>0&&pre.length>0&&settled.length>0){
+        let sliceIdx=-1;
         const preFirstKey=_messageIdentityKey(pre[0]);
-        const settledAtOriginKey=_messageIdentityKey(settled[origin]);
-        if(preFirstKey&&preFirstKey===settledAtOriginKey){
-          messages=settled.slice(origin);
+        if(origin<settled.length&&preFirstKey&&preFirstKey===_messageIdentityKey(settled[origin])){
+          sliceIdx=origin;
+        }else if(typeof _residentMergeIdentityKey==='function'){
+          // Merged display sessions (e.g. CLI/messaging state.db + sidecar, or
+          // compression continuations with parent history) have a higher display
+          // `_oldestIdx` than the sidecar-only `done` payload index. Locate
+          // `pre[0]` by unique finite-timestamp identity strictly before `origin`.
+          const preAnchorKey=_residentMergeIdentityKey(pre[0]);
+          if(preAnchorKey){
+            let anchor=-1,matches=0;
+            const searchEnd=Math.min(settled.length,origin);
+            for(let i=0;i<searchEnd;i++){
+              if(_residentMergeIdentityKey(settled[i])===preAnchorKey){anchor=i;matches++;}
+            }
+            if(matches===1&&anchor>0){
+              let duplicateAfter=false;
+              for(let i=searchEnd;i<settled.length;i++){
+                if(_residentMergeIdentityKey(settled[i])===preAnchorKey){duplicateAfter=true;break;}
+              }
+              if(!duplicateAfter) sliceIdx=anchor;
+            }
+          }
+        }
+        if(sliceIdx>0){
+          messages=settled.slice(sliceIdx);
           preservedResidentWindow=true;
           windowOldestIdx=origin;
         }
@@ -8270,14 +8293,33 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     if(preTruncated!==true||!Number.isSafeInteger(preOldestIdx)||preOldestIdx<=0) return null;
     const pre=Array.isArray(preMessages)?preMessages:[];
     const settled=Array.isArray(settledMessages)?settledMessages:[];
-    if(!pre.length||settled.length<=preOldestIdx) return null;
+    if(!pre.length||!settled.length) return null;
     const opts=_doneResidentMergeOptions(preSession,preOldestIdx,nextSession,true);
     if(!opts||opts.allowResidentWindowSlice!==true) return null;
+    let sliceIdx=-1;
     const preFirstKey=_messageIdentityKey(pre[0]);
-    const settledAtOriginKey=_messageIdentityKey(settled[preOldestIdx]);
-    if(!preFirstKey||preFirstKey!==settledAtOriginKey) return null;
+    if(preOldestIdx<settled.length&&preFirstKey&&preFirstKey===_messageIdentityKey(settled[preOldestIdx])){
+      sliceIdx=preOldestIdx;
+    }else if(typeof _residentMergeIdentityKey==='function'){
+      const preAnchorKey=_residentMergeIdentityKey(pre[0]);
+      if(preAnchorKey){
+        let anchor=-1,matches=0;
+        const searchEnd=Math.min(settled.length,preOldestIdx);
+        for(let i=0;i<searchEnd;i++){
+          if(_residentMergeIdentityKey(settled[i])===preAnchorKey){anchor=i;matches++;}
+        }
+        if(matches===1&&anchor>0){
+          let duplicateAfter=false;
+          for(let i=searchEnd;i<settled.length;i++){
+            if(_residentMergeIdentityKey(settled[i])===preAnchorKey){duplicateAfter=true;break;}
+          }
+          if(!duplicateAfter) sliceIdx=anchor;
+        }
+      }
+    }
+    if(sliceIdx<=0) return null;
     return {
-      messages:settled.slice(preOldestIdx),
+      messages:settled.slice(sliceIdx),
       oldestIdx:preOldestIdx,
       truncated:true,
     };
