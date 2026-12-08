@@ -1134,6 +1134,28 @@ def cron_store_scope():
         yield
 
 
+@contextmanager
+def lock_free_hermes_home_scope():
+    """Context-local HERMES_HOME scope without taking _cron_env_lock.
+
+    Yields the active profile home ``Path`` when the Agent supports
+    ``set_hermes_home_override`` and an active home is resolved, else ``None``.
+    """
+    home_mod = _resolve_hermes_home_override()
+    if home_mod is None:
+        yield None
+        return
+    home = get_active_hermes_home()
+    if home is None:
+        yield None
+        return
+    token = home_mod.set_hermes_home_override(str(home))
+    try:
+        yield Path(home)
+    finally:
+        home_mod.reset_hermes_home_override(token)
+
+
 def get_hermes_home_for_profile(name: str) -> Path:
     """Return the HERMES_HOME Path for *name* without mutating any process state.
 
