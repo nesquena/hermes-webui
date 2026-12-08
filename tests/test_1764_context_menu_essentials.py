@@ -90,7 +90,10 @@ class TestCopyFilePathMenuItem:
         )
         assert m, "_handle_file_path body not found"
         body = m.group(1)
-        assert "safe_resolve(_file_ops_ws_root(s)" in body
+        # #8450: the request is re-anchored at the GRANTING mapped root;
+        # safe_resolve still performs the traversal check.
+        assert "_file_ops_ws_request(s, body[\"path\"])" in body
+        assert "safe_resolve(ws_root, ws_rel)" in body
         assert "session_id" in body  # require() check
         # Returns the absolute path as a string.
         assert 'j(handler, {"ok": True, "path": str(target)})' in body

@@ -65,7 +65,10 @@ class TestOpenInVsCodeBackendWiring:
         )
         assert m, "_handle_file_open_vscode body not found"
         body = m.group(0)
-        assert "safe_resolve(_file_ops_ws_root(s)" in body
+        # #8450: re-anchored request beneath the granting mapped root;
+        # safe_resolve still performs the traversal check.
+        assert "_file_ops_ws_request(s, body[\"path\"])" in body
+        assert "safe_resolve(ws_root, ws_rel)" in body
 
     def test_handler_checks_existence(self):
         """Handler must require the target to exist (unlike copy-path)."""

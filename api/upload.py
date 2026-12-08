@@ -565,7 +565,7 @@ def extract_archive(file_bytes: bytes, filename: str, workspace: Path, *, anchor
     except Exception:
         # Clean up partially-extracted directory to avoid orphaned folders
         try:
-            rmtree_anchored(workspace, dest_dir)
+            rmtree_anchored(root, dest_dir)
         except Exception:
             pass
         raise
