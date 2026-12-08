@@ -15482,39 +15482,68 @@ def _same_native_image_row(first: dict | None, second: dict | None) -> bool:
     return False
 
 
+_VISIBLE_OCCURRENCE_SAME = "same"
+_VISIBLE_OCCURRENCE_DIFFERENT = "different"
+_VISIBLE_OCCURRENCE_AMBIGUOUS = "ambiguous"
+
+
 def _visible_duplicate_replay_proof(
     existing_message: dict | None,
     incoming_message: dict | None,
-    existing_content: str,
-    incoming_content: str,
+    existing_content: str | None = None,
+    incoming_content: str | None = None,
 ) -> bool:
     """Return whether a visible match is provably the SAME transcript row.
 
-    Textual similarity alone cannot tell a replayed row from a new row whose
-    text merely relates to an older one.  ``'yes, push it to the release
-    branch'`` contains ``'yes'``, and the Agent's durable image payload wraps
-    the visible text with a protocol suffix — both look like containment, yet
-    only the second is the same logical row.
+    Thin boolean view over :func:`_visible_occurrence_relation`: only a
+    ``same`` classification is a replay.  An ``ambiguous`` pair — equal text at
+    a conflicting clock with no row or projection evidence — is a possibly new
+    instruction and must be kept (#9368).
+    """
+    return (
+        _visible_occurrence_relation(
+            existing_message,
+            incoming_message,
+            existing_content,
+            incoming_content,
+        )
+        == _VISIBLE_OCCURRENCE_SAME
+    )
 
-    A match is therefore only accepted as a replay when it carries a
-    non-textual proof:
 
-    * both sides carry a durable state.db row identity and they agree — equal
-      ids are the same row, different ids are different rows no matter how
-      their texts relate;
-    * the two rows are clock-compatible — the same logical row carries one
-      second-level clock in both stores (the stores may disagree on the
-      sub-second part), while a genuinely newer row lands in a later second.
-      A row without a clock carries no counter-evidence, so it stays
-      compatible;
-    * the two texts are one protocol artefact seen in two projections — the
-      compaction handoff card, the native-image payload, or the model-facing
-      ``[Workspace::v1: …]`` prompt wrapper.
+def _visible_scalar_content(message: dict | None) -> str:
+    """Return scalar content for protocol-marker comparison.
 
-    Equal text alone is NOT a proof: a repeated turn (``'continue'`` twice, a
-    repeated empty tool result, a repeated ``'Done.'``) is a DIFFERENT row
-    that merely reads the same, and absorbing it silently drops a real turn
-    from the model history (#9368).
+    Structured content has no textual projection here: its protocol identity is
+    the rich/scalar mirror check, not substring matching, and stringifying a
+    list would both miss the marker and run arbitrary ``__str__`` code on a
+    payload that may be megabytes wide.
+    """
+    content = message.get("content") if isinstance(message, dict) else None
+    return content if isinstance(content, str) else ""
+
+
+def _visible_occurrence_relation(
+    existing_message: dict | None,
+    incoming_message: dict | None,
+    existing_content: str | None = None,
+    incoming_content: str | None = None,
+) -> str:
+    """Classify one visible match as same row, different row, or unprovable.
+
+    ``same``
+        Positive row, projection or clock evidence proves the two occurrences
+        are one stored row seen twice.
+    ``different``
+        A positive identity conflict (different durable row ids, different
+        tool-call ids, or the same second carrying different text) proves they
+        are two rows.
+    ``ambiguous``
+        Equal text at a conflicting clock with no row or projection evidence:
+        a restamp and a genuinely new submission are indistinguishable here.
+        Callers must keep the occurrence unless an independent
+        ordered-alignment proof establishes that it is a mirrored prefix
+        (#9368).
     """
     existing_row_id, existing_row_id_valid = _state_db_row_identity_details(
         existing_message
@@ -15530,52 +15559,114 @@ def _visible_duplicate_replay_proof(
     ):
         # Durable row identity is authoritative: equal ids are the same row,
         # different ids are different rows no matter how their texts relate.
-        return existing_row_id == incoming_row_id
-
-    if existing_message is not None and incoming_message is not None:
-        existing_tool_call_id = str(existing_message.get("tool_call_id") or "")
-        incoming_tool_call_id = str(incoming_message.get("tool_call_id") or "")
-        if existing_tool_call_id and incoming_tool_call_id:
-            # Two results of two different tool calls are two rows even when
-            # their texts read the same — a tool result can be dropped while
-            # its tool call is kept (#9368).
-            if existing_tool_call_id != incoming_tool_call_id:
-                return False
-
-        if _visible_duplicate_protocol_replay(existing_content, incoming_content):
-            # A protocol projection carries a text the other store never had,
-            # so its clock legitimately differs.  The wrapper marker is the
-            # proof, and it outranks the clock comparison below.
-            return True
-
-        existing_clock = _normalized_message_timestamp_for_key(
-            existing_message.get("timestamp")
+        return (
+            _VISIBLE_OCCURRENCE_SAME
+            if existing_row_id == incoming_row_id
+            else _VISIBLE_OCCURRENCE_DIFFERENT
         )
-        incoming_clock = _normalized_message_timestamp_for_key(
-            incoming_message.get("timestamp")
-        )
-        if existing_clock and incoming_clock:
-            # One logical row carries one second-level clock in both stores;
-            # the two stores may disagree on the sub-second part.  A genuinely
-            # newer row lands in a later second.
-            if existing_clock != incoming_clock:
-                return False
-            # Sharing a second is NOT row identity on its own: the Agent store
-            # accepts genuinely different rows within the same second
-            # (millisecond-separated timestamps are real rows, #9368).  A
-            # scalar replay must additionally carry the same text once
-            # whitespace is normalised; a merely related text (containment) is
-            # a new row.  A native-image row legitimately reaches the two
-            # stores in different shapes — rich structured content vs its
-            # scalar mirror — so its exact multimodal identity proves it.
-            if (
-                " ".join(existing_content.split())
-                == " ".join(incoming_content.split())
-            ):
-                return True
-            return _same_native_image_row(existing_message, incoming_message)
 
-    return False
+    if existing_message is None or incoming_message is None:
+        return _VISIBLE_OCCURRENCE_AMBIGUOUS
+
+    existing_tool_call_id = str(existing_message.get("tool_call_id") or "")
+    incoming_tool_call_id = str(incoming_message.get("tool_call_id") or "")
+    if existing_tool_call_id and incoming_tool_call_id:
+        # Two results of two different tool calls are two rows even when their
+        # texts read the same — a tool result can be dropped while its tool
+        # call is kept (#9368).
+        if existing_tool_call_id != incoming_tool_call_id:
+            return _VISIBLE_OCCURRENCE_DIFFERENT
+
+    if existing_content is None:
+        existing_content = _visible_scalar_content(existing_message)
+    if incoming_content is None:
+        incoming_content = _visible_scalar_content(incoming_message)
+    if not isinstance(existing_content, str):
+        existing_content = ""
+    if not isinstance(incoming_content, str):
+        incoming_content = ""
+
+    if _visible_duplicate_protocol_replay(existing_content, incoming_content):
+        # A protocol projection carries a text the other store never had, so
+        # its clock legitimately differs.  The wrapper marker is the proof, and
+        # it outranks the clock comparison below.
+        return _VISIBLE_OCCURRENCE_SAME
+
+    # Compare through the same normaliser the keys use: scalars fold
+    # whitespace, structured content keeps its out-of-band identity, and no
+    # ``str()`` runs on a rich payload.
+    same_text = (
+        _normalized_session_message_content(existing_message)
+        == _normalized_session_message_content(incoming_message)
+    )
+
+    existing_clock = _normalized_message_timestamp_for_key(
+        existing_message.get("timestamp")
+    )
+    incoming_clock = _normalized_message_timestamp_for_key(
+        incoming_message.get("timestamp")
+    )
+    if existing_clock and incoming_clock:
+        if existing_clock != incoming_clock:
+            # A restamp and a genuinely new identical submission are
+            # indistinguishable here; only an independent ordered-alignment
+            # proof may consume this occurrence.
+            return _VISIBLE_OCCURRENCE_AMBIGUOUS
+        if same_text:
+            return _VISIBLE_OCCURRENCE_SAME
+        if _same_native_image_row(existing_message, incoming_message):
+            return _VISIBLE_OCCURRENCE_SAME
+        # Sharing one second with different text is two rows: a single stored
+        # row carries the same text in both stores.
+        return _VISIBLE_OCCURRENCE_DIFFERENT
+
+    # A missing clock carries no counter-evidence, so equal text stays
+    # compatible — the historical replay-prefix contract.  Only a conflicting
+    # clock makes an equal-text pair ambiguous.
+    if same_text:
+        return _VISIBLE_OCCURRENCE_SAME
+    if _same_native_image_row(existing_message, incoming_message):
+        return _VISIBLE_OCCURRENCE_SAME
+    return _VISIBLE_OCCURRENCE_DIFFERENT
+
+
+def _ordered_visible_mirror_run(
+    state_messages: list,
+    sidecar_visible_sequence: list,
+    *,
+    state_key=None,
+) -> int:
+    """Count the longest leading run of state rows aligned one-for-one.
+
+    A single equal occurrence at the head of the state transcript carries no
+    ordered-alignment proof: the same text may be a genuinely new submission.
+    Two or more consecutive rows that align one-for-one with the sidecar's own
+    visible sequence do carry it — a coincidental double repeat is not a shape
+    the producer emits, while a restamped mirror is exactly that prefix.  The
+    run only covers the leading edge, so a new row after a proved prefix never
+    inherits its evidence.
+
+    ``state_key`` lets the merge reuse its per-call visible-key cache instead
+    of recomputing multi-megabyte keys on every long session.
+    """
+    if state_key is None:
+        def _default_state_key(row):
+            return _session_message_visible_key(
+                row, normalize_workspace_prefix=True
+            )
+
+        state_key = _default_state_key
+
+    run = 0
+    for state_row, expected_key in zip(
+        state_messages, sidecar_visible_sequence, strict=False
+    ):
+        if not isinstance(state_row, dict):
+            break
+        if state_key(state_row) != expected_key:
+            break
+        run += 1
+    return run
 
 
 def _visible_duplicate_protocol_replay(existing_content: str, incoming_content: str) -> bool:
@@ -16150,18 +16241,39 @@ def _state_db_after_saved_cancel_successors(
     return state_messages[matched:]
 
 
-def state_db_delta_after_context(sidecar_context: list, state_messages: list) -> list:
-    """Return only state.db rows that are newer than model-facing context.
+def _state_db_delta_occurrence_compatible(sidecar_row, state_row) -> bool:
+    """Return whether a position-aligned pair may be consumed as a mirror.
 
-    `context_messages` is the authoritative model-facing prefix. state.db may
-    contain a mirrored copy of that prefix with fresh timestamps, especially for
-    LCM/continuation sessions. Appending the whole state transcript to a clean
-    sidecar context replays old context into the next runtime prompt.
+    Ordered position alignment is itself the proof that the occurrence is
+    already represented — but only while no identity evidence contradicts it.
+    A durable row-id conflict, a different tool-call id, or the same second
+    carrying different text proves the two rows are different, and the state
+    row must then survive the delta (#9368).
+    """
+    if not isinstance(sidecar_row, dict) or not isinstance(state_row, dict):
+        return False
+    return _visible_occurrence_relation(
+        sidecar_row,
+        state_row,
+        str(sidecar_row.get("content") or ""),
+        str(state_row.get("content") or ""),
+    ) != _VISIBLE_OCCURRENCE_DIFFERENT
+
+
+def state_db_delta_after_context_details(
+    sidecar_context: list, state_messages: list
+) -> tuple[list, int]:
+    """Return ``(delta_rows, consumed_sidecar_prefix)``.
+
+    ``consumed_sidecar_prefix`` names how many leading sidecar rows the
+    mirrored prefix already represents, so the caller can resume its replay
+    walk after them instead of matching the returned new rows against the
+    beginning of the saved history a second time (#9368).
     """
     sidecar_context = list(sidecar_context or [])
     state_messages = list(state_messages or [])
     if not sidecar_context or not state_messages:
-        return state_messages
+        return state_messages, 0
 
     # Attach trusted state.db sidecars before computing context keys.  A missing
     # sidecar is not a wildcard: once attached, it participates in every
@@ -16195,6 +16307,9 @@ def state_db_delta_after_context(sidecar_context: list, state_messages: list) ->
             offset + length < len(sidecar_keys)
             and length < len(state_keys)
             and sidecar_keys[offset + length] == state_keys[length]
+            and _state_db_delta_occurrence_compatible(
+                sidecar_context[offset + length], state_messages[length]
+            )
         ):
             length += 1
         if length > best_len:
@@ -16206,21 +16321,41 @@ def state_db_delta_after_context(sidecar_context: list, state_messages: list) ->
     # segment, but small recovered contexts often contain only a compact summary
     # and one follow-up row; those should still use the delta path.
     if best_len < (1 if allow_single_row_prefix and best_offset == 0 else 2):
-        return state_messages
+        return state_messages, 0
 
     # Drop only rows that can be aligned with the remaining sidecar context in
     # order. This still tolerates stale state-only rows between mirrored context
     # rows, but once the sidecar context is exhausted every later state row is a
-    # real delta, even if it repeats a short earlier message.
+    # real delta, even if it repeats a short earlier message.  A position that
+    # carries contradictory identity evidence is never consumed: the row stays
+    # in the delta instead of being silently dropped (#9368).
     sidecar_index = best_len
     state_index = best_len
     while sidecar_index < len(sidecar_keys) and state_index < len(state_keys):
-        if state_keys[state_index] == sidecar_keys[sidecar_index]:
+        if (
+            state_keys[state_index] == sidecar_keys[sidecar_index]
+            and _state_db_delta_occurrence_compatible(
+                sidecar_context[sidecar_index], state_messages[state_index]
+            )
+        ):
             sidecar_index += 1
         state_index += 1
     if sidecar_index == len(sidecar_keys):
-        return state_messages[state_index:]
-    return state_messages[best_len:]
+        return state_messages[state_index:], sidecar_index
+    return state_messages[best_len:], min(
+        best_offset + best_len, len(sidecar_context)
+    )
+
+
+def state_db_delta_after_context(sidecar_context: list, state_messages: list) -> list:
+    """Return only state.db rows that are newer than model-facing context.
+
+    `context_messages` is the authoritative model-facing prefix. state.db may
+    contain a mirrored copy of that prefix with fresh timestamps, especially for
+    LCM/continuation sessions. Appending the whole state transcript to a clean
+    sidecar context replays old context into the next runtime prompt.
+    """
+    return state_db_delta_after_context_details(sidecar_context, state_messages)[0]
 
 
 def _normalized_compression_anchor_text(value) -> str:
@@ -16428,6 +16563,7 @@ def merge_session_messages_append_only(
     cancelled_journal_owner_messages: list | None = None,
     cancelled_journal_source_messages: list | None = None,
     cancelled_journal_prefix_start_verified: bool = False,
+    consumed_sidecar_prefix: int = 0,
 ) -> list:
     """Merge sidecar/context and state.db messages without deleting local rows.
 
@@ -16445,6 +16581,7 @@ def merge_session_messages_append_only(
             cancelled_journal_owner_messages=cancelled_journal_owner_messages,
             cancelled_journal_source_messages=cancelled_journal_source_messages,
             cancelled_journal_prefix_start_verified=cancelled_journal_prefix_start_verified,
+            consumed_sidecar_prefix=consumed_sidecar_prefix,
         )
     finally:
         _STRUCTURED_IDENTITY_MEMO.reset(token)
@@ -16543,6 +16680,7 @@ def _merge_session_messages_append_only_impl(
     cancelled_journal_owner_messages=None,
     cancelled_journal_source_messages=None,
     cancelled_journal_prefix_start_verified=False,
+    consumed_sidecar_prefix: int = 0,
 ) -> list:
     """Merge sidecar/context and state.db messages without deleting local rows.
 
@@ -16832,6 +16970,8 @@ def _merge_session_messages_append_only_impl(
     sidecar_visible_messages = []
     sidecar_visible_keys = set()
     sidecar_visible_counts = {}
+    sidecar_visible_occurrences = {}
+    consumed_sidecar_visible_indexes = set()
     sidecar_multimodal_mirrors = {}
     ambiguous_multimodal_mirrors = set()
     merged_by_message_key = {}
@@ -16871,6 +17011,9 @@ def _merge_session_messages_append_only_impl(
         sidecar_visible_counts[visible_key] = sidecar_visible_counts.get(visible_key, 0) + 1
         sidecar_visible_sequence.append(visible_key)
         sidecar_visible_messages.append(msg)
+        sidecar_visible_occurrences.setdefault(visible_key, []).append(
+            (len(sidecar_visible_sequence) - 1, msg)
+        )
         multimodal_mirror_key = _session_message_multimodal_mirror_key(
             msg,
             require_image_parts=True,
@@ -16916,8 +17059,21 @@ def _merge_session_messages_append_only_impl(
                 )
                 if len(identities) > 1:
                     ambiguous_state_multimodal_mirrors.add(mirror_key)
-    state_replay_idx = 0
+    state_replay_idx = max(0, int(consumed_sidecar_prefix or 0))
+    if state_replay_idx > len(sidecar_visible_sequence):
+        state_replay_idx = len(sidecar_visible_sequence)
+    # The delta helper may already have consumed a mirrored prefix.  Rows it
+    # returned are genuinely new, so they must not start a second content-only
+    # replay walk against the beginning of the saved history (#9368).
+    ordered_mirror_run = _ordered_visible_mirror_run(
+        state_messages,
+        sidecar_visible_sequence[state_replay_idx:],
+        state_key=lambda row: _cached_message_key(row, "visible_state"),
+    )
     skipped_state_visible_counts = {}
+    # How many sidecar rows this replay walk itself consumed.  Two or more
+    # proved rows are ordered-alignment evidence for the next equal-text row.
+    replay_walk_consumed = 0
     # Loop-invariant: a session whose original truncate cutoff (truncation_boundary)
     # is strictly below the watermark is genuinely ADVANCED (a new turn was
     # committed after the edit). In that state post-watermark state.db rows are
@@ -17088,7 +17244,7 @@ def _merge_session_messages_append_only_impl(
             and str(msg.get("role", "")).lower() == "user"
         )
 
-    for source_message in state_messages:
+    for state_index, source_message in enumerate(state_messages):
         preserve_native_image_row = (
             isinstance(source_message, dict)
             and source_message.get(_WEBUI_UNMATCHED_NATIVE_IMAGE_MIRROR_FIELD) is True
@@ -17242,7 +17398,31 @@ def _merge_session_messages_append_only_impl(
             expected_visible_key = sidecar_visible_sequence[state_replay_idx]
             expected_message = sidecar_visible_messages[state_replay_idx]
             if visible_key == expected_visible_key:
-                replays_sidecar_prefix = True
+                # Exact visible-key equality is a content/candidate key, not a
+                # row identity.  Equal text at a different clock with no row or
+                # projection evidence may be a genuinely new instruction, so it
+                # needs the same occurrence-level proof as the fuzzy path
+                # (#9368).  An unprovable occurrence stays in the merge.
+                relation = _visible_occurrence_relation(
+                    expected_message, msg
+                )
+                if relation == _VISIBLE_OCCURRENCE_SAME:
+                    replays_sidecar_prefix = True
+                elif (
+                    relation == _VISIBLE_OCCURRENCE_AMBIGUOUS
+                    and (
+                        (
+                            ordered_mirror_run >= 2
+                            and state_index < ordered_mirror_run
+                        )
+                        or replay_walk_consumed >= 2
+                    )
+                ):
+                    # Ordered-alignment evidence: the whole leading run of
+                    # state rows aligns one-for-one with the sidecar prefix, so
+                    # this occurrence is already represented even though its
+                    # own clock cannot prove it.
+                    replays_sidecar_prefix = True
             elif _has_visible_duplicate(visible_key, {expected_visible_key}):
                 # A fuzzy alignment against the sidecar's expected next row is
                 # only a replay when it is PROVEN to be the same row (#9368).
@@ -17253,13 +17433,12 @@ def _merge_session_messages_append_only_impl(
                 if _visible_duplicate_replay_proof(
                     expected_message,
                     msg,
-                    str(expected_message.get("content") or ""),
-                    str(msg.get("content") or ""),
                 ):
                     replays_sidecar_prefix = True
             if replays_sidecar_prefix:
                 replay_target = expected_message
                 state_replay_idx += 1
+                replay_walk_consumed += 1
         if replays_sidecar_prefix:
             _merge_session_display_metadata(replay_target, msg)
             matched_visible_key = _matching_visible_duplicate(
@@ -17339,38 +17518,31 @@ def _merge_session_messages_append_only_impl(
             sidecar_visible_keys,
             sidecar_visible_lookup,
         )
+        matched_visible_message = None
+        matched_occurrence_index = None
         if matched_visible_key is not None and not post_cancel_state:
-            matched_visible_message = merged_by_visible_key.get(matched_visible_key)
-            # The RAW texts decide whether this is one row seen twice or two
-            # rows that read the same.  The key folds the model-facing
-            # ``[Workspace::v1: …]`` wrapper into the identity, so the key's
-            # text is the same for both rows even when the raw texts differ.
-            existing_raw_content = ""
-            if matched_visible_message is not None:
-                existing_raw_content = str(
-                    matched_visible_message.get("content") or ""
-                )
-            incoming_raw_content = str(msg.get("content") or "")
-            # A visible match is only a replay when it is PROVEN to be the same
-            # row (#9368).  Bare text equality or containment is not a proof: a
-            # newer row that merely reads like an older one is a DIFFERENT row
-            # and must reach the model history.  Without this guard the row is
-            # silently dropped here and the loss is persisted into
-            # context_messages.
-            if not _visible_duplicate_replay_proof(
-                matched_visible_message,
-                msg,
-                existing_raw_content,
-                incoming_raw_content,
+            # Consume sidecar occurrences one-for-one.  The same visible key
+            # can appear several times in the saved history, and the first
+            # copy is not necessarily the one this row represents.  Each proved
+            # match spends exactly one occurrence, so a repeated new row cannot
+            # ride a count that was already spent by an earlier replay (#9368).
+            for occurrence_index, candidate in sidecar_visible_occurrences.get(
+                matched_visible_key, []
             ):
+                if occurrence_index < state_replay_idx:
+                    continue  # already consumed by the replay walk
+                if occurrence_index in consumed_sidecar_visible_indexes:
+                    continue
+                if _visible_duplicate_replay_proof(candidate, msg):
+                    matched_visible_message = candidate
+                    matched_occurrence_index = occurrence_index
+                    break
+            if matched_visible_message is None:
                 matched_visible_key = None
         if matched_visible_key is not None and not post_cancel_state:
-            skipped_count = skipped_state_visible_counts.get(matched_visible_key, 0)
-            sidecar_count = sidecar_visible_counts.get(matched_visible_key, 0)
-            if skipped_count < sidecar_count:
-                skipped_state_visible_counts[matched_visible_key] = skipped_count + 1
-                _merge_session_display_metadata(merged_by_visible_key.get(matched_visible_key), msg)
-                continue
+            consumed_sidecar_visible_indexes.add(matched_occurrence_index)
+            _merge_session_display_metadata(matched_visible_message, msg)
+            continue
         # State rows at or before the newest sidecar timestamp are normally
         # assumed to have already been observed by the sidecar. The <= gate
         # preserves sidecar-only ordering/metadata for equal timestamps and
@@ -17572,6 +17744,9 @@ def reconciled_state_db_messages_for_session(
     )
     cancelled_journal_source_messages = state_messages
     cancelled_journal_prefix_start_verified = False
+    # Rows the delta helper already aligned with the model-facing context must
+    # not be re-walked against the beginning of the saved history (#9368).
+    consumed_sidecar_prefix = 0
     if prefer_context and local_messages:
         if using_context_messages:
             sidecar_messages = getattr(session, 'messages', None) or []
@@ -17618,7 +17793,16 @@ def reconciled_state_db_messages_for_session(
                     cancelled_journal_prefix_start_verified = True
         if not (_sidecar_has_terminal_partial_error(getattr(session, 'messages', None) or [])
                 or _cancelled_journal_turn_owner(getattr(session, 'messages', None) or [], include_live_partial=True)):
-            state_messages = state_db_delta_after_context(local_messages, state_messages)
+            delta_state_messages = (
+                state_messages
+                if isinstance(state_messages, list)
+                else list(getattr(state_messages, "messages", []) or [])
+            )
+            state_messages, consumed_sidecar_prefix = (
+                state_db_delta_after_context_details(
+                    local_messages, delta_state_messages
+                )
+            )
     reconciled_messages = merge_session_messages_append_only(
         local_messages,
         state_messages,
@@ -17628,6 +17812,7 @@ def reconciled_state_db_messages_for_session(
         cancelled_journal_owner_messages=(getattr(session, 'messages', None) or []) if prefer_context else None,
         cancelled_journal_source_messages=cancelled_journal_source_messages if prefer_context else None,
         cancelled_journal_prefix_start_verified=cancelled_journal_prefix_start_verified,
+        consumed_sidecar_prefix=consumed_sidecar_prefix,
     )
     if not prefer_context:
         reconciled_messages = _project_native_image_payload_conflicts_for_display(

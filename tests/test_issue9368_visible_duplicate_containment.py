@@ -201,12 +201,15 @@ def test_newer_row_contained_in_older_text_is_merged(newer_text, older_text):
     assert len(merged) == 3
 
 
-def test_repeated_short_reply_survives_after_the_mirrored_prefix():
-    """A repeated short reply is a new turn, not a replay of the old one.
+def test_ambiguous_same_text_at_a_different_clock_is_preserved():
+    """Equal text at a conflicting clock with no identity evidence is kept.
 
-    state.db holds a restamped mirror of the WebUI prefix and then the
-    genuinely-new repeated turn.  The mirror consumes the replay walk; the
-    repeated turn must still reach the model history.
+    A restamped mirror and a genuinely new submission are indistinguishable on
+    text plus clock alone.  The maintainer decision for #9368 is to keep the
+    occurrence: an old session may show an identical message twice, which is
+    preferable to silently losing a possibly new instruction.  Dedup still
+    happens when row identity or an ordered-alignment run proves the mirror —
+    see the sibling controls below.
     """
     sidecar = [
         _user("continue", 1000.0),
@@ -215,6 +218,24 @@ def test_repeated_short_reply_survives_after_the_mirrored_prefix():
     state = [
         _user("continue", 4000.0),
         _user("continue", 5000.0),
+    ]
+
+    merged = _merge(sidecar, state)
+
+    # The first state occurrence is unprovable and the second is genuinely
+    # new, so both reach the merged history.
+    assert sum(1 for text in _texts(merged) if text == "continue") == 3
+
+
+def test_mirror_with_shared_row_identity_is_still_absorbed():
+    """A restamped mirror that shares the durable row id stays deduplicated."""
+    sidecar = [
+        {**_user("continue", 1000.0), "_state_db_row_id": 7},
+        _assistant("working on it", 1000.5),
+    ]
+    state = [
+        {**_user("continue", 4000.0), "_state_db_row_id": 7},
+        {**_user("continue", 5000.0), "_state_db_row_id": 8},
     ]
 
     merged = _merge(sidecar, state)
@@ -721,3 +742,192 @@ def test_worker_still_absorbs_the_restamped_replay(tmp_path, monkeypatch):
 
     texts = _surface_texts(reloaded, "context_messages")
     assert texts.count("deploy the release") == 1, texts
+
+
+# ── the remaining #9368 contract: occurrence evidence at every site ──────────
+
+
+def _delta(sidecar: list, state: list) -> list:
+    from api.models import state_db_delta_after_context
+
+    return state_db_delta_after_context(sidecar, state)
+
+
+def test_pure_mirror_prefix_is_absorbed():
+    """A restamped mirror with no new tail is fully deduplicated.
+
+    The two-row leading run aligns one-for-one with the saved prefix — the
+    ordered-alignment evidence the contract requires for an occurrence whose
+    clock alone cannot prove it.
+    """
+    sidecar = [_user("deploy the release", 1000.0), _assistant("on it", 1000.5)]
+    state = [_user("deploy the release", 4000.0), _assistant("on it", 4000.5)]
+
+    merged = _merge(sidecar, state)
+
+    assert _texts(merged) == ["deploy the release", "on it"]
+
+
+def test_new_only_rows_are_all_kept():
+    """A delta with no mirror contributes every row to the model history."""
+    sidecar = [_user("deploy the release", 1000.0), _assistant("on it", 1000.5)]
+    state = [_user("ship the hotfix", 5000.0), _assistant("shipping", 5000.5)]
+
+    merged = _merge(sidecar, state)
+
+    assert _texts(merged) == [
+        "deploy the release",
+        "on it",
+        "ship the hotfix",
+        "shipping",
+    ]
+
+
+def test_mirror_plus_new_keeps_the_new_tail():
+    """A proved mirror prefix never absorbs the new rows after it."""
+    sidecar = [_user("deploy the release", 1000.0), _assistant("on it", 1000.5)]
+    state = [
+        _user("deploy the release", 4000.0),
+        _assistant("on it", 4000.5),
+        _user("ship the hotfix", 5000.0),
+    ]
+
+    merged = _merge(sidecar, state)
+
+    assert _texts(merged) == ["deploy the release", "on it", "ship the hotfix"]
+
+
+def test_delta_pure_mirror_returns_no_rows():
+    assert _delta(
+        [_user("deploy the release", 1000.0), _assistant("on it", 1000.5)],
+        [_user("deploy the release", 4000.0), _assistant("on it", 4000.5)],
+    ) == []
+
+
+def test_delta_mirror_plus_new_returns_only_the_new_tail():
+    delta = _delta(
+        [_user("deploy the release", 1000.0), _assistant("on it", 1000.5)],
+        [
+            _user("deploy the release", 4000.0),
+            _assistant("on it", 4000.5),
+            _user("ship the hotfix", 5000.0),
+        ],
+    )
+
+    assert [m["content"] for m in delta] == ["ship the hotfix"]
+
+
+def test_delta_does_not_consume_a_conflicting_row_identity():
+    """A position-aligned row with a different durable row id is not a mirror."""
+    delta = _delta(
+        [
+            {**_user("deploy the release", 1000.0), "_state_db_row_id": 1},
+            {**_assistant("on it", 1000.5), "_state_db_row_id": 2},
+        ],
+        [
+            {**_user("deploy the release", 4000.0), "_state_db_row_id": 99},
+            {**_assistant("on it", 4000.5), "_state_db_row_id": 98},
+        ],
+    )
+
+    assert [m["content"] for m in delta] == ["deploy the release", "on it"]
+
+
+def test_delta_does_not_consume_a_single_ambiguous_row():
+    """One equal row is not enough ordered evidence to drop an occurrence."""
+    delta = _delta(
+        [_user("continue", 1000.0), _assistant("working on it", 1000.5)],
+        [_user("continue", 4000.0)],
+    )
+
+    assert [m["content"] for m in delta] == ["continue"]
+
+
+def test_delta_consumed_prefix_stops_the_second_replay_walk(tmp_path, monkeypatch):
+    """New rows after a consumed mirror are not re-walked against the start.
+
+    The delta consumes the two-row mirror; the two new rows repeat the saved
+    texts exactly.  Without the consumed-prefix hand-off, the replay walk would
+    align them one-for-one with the beginning of the saved history and drop
+    both (#9368).
+    """
+    sidecar = [
+        _user("deploy the release", 1000.0),
+        _assistant("on it", 1000.5),
+        _assistant("ready", 1001.0),
+    ]
+    state = [
+        _user("deploy the release", 4000.0),
+        _assistant("on it", 4000.5),
+        _user("deploy the release", 5000.0),
+        _assistant("on it", 5000.5),
+    ]
+
+    reloaded = _persist_through_worker(
+        sidecar, state, "i9368_delta_prefix", tmp_path, monkeypatch
+    )
+
+    for surface in ("messages", "context_messages"):
+        texts = _surface_texts(reloaded, surface)
+        assert texts.count("deploy the release") == 2, (surface, texts)
+        assert texts.count("on it") == 2, (surface, texts)
+
+
+def test_worker_continuation_keeps_the_new_row_after_cold_reload(
+    tmp_path, monkeypatch
+):
+    """The identity distinction survives a cold reload and a second continuation."""
+    sidecar = [
+        _user("deploy the release", 1000.0),
+        _assistant("on it", 1000.5),
+    ]
+    state = [
+        _user("deploy the release", 4000.0),
+        _assistant("on it", 4000.5),
+        _user("deploy the release", 5000.0),
+    ]
+
+    reloaded = _persist_through_worker(
+        sidecar, state, "i9368_second_continuation", tmp_path, monkeypatch
+    )
+    first = _surface_texts(reloaded, "context_messages")
+    assert first.count("deploy the release") == 2, first
+
+    second = models.reconciled_state_db_messages_for_session(
+        reloaded,
+        prefer_context=True,
+        state_messages=[dict(row) for row in state],
+    )
+    second_texts = [str(m.get("content") or "") for m in second]
+    assert second_texts.count("deploy the release") == 2, second_texts
+
+
+def test_replay_proof_rejects_a_shared_note_heading_alone():
+    """A note heading without the producer projection proves nothing.
+
+    The image-with-notes shape is ``<visible text> [screenshot] <notes>``: the
+    token must sit exactly after the visible text.  Two messages that merely
+    share a note heading are not one row.
+    """
+    older = _user("Recall note: the sample is neutral", 1000.0)
+    newer = _user(
+        "describe this image [screenshot] Recall note: the sample is neutral",
+        5000.0,
+    )
+
+    assert not models._visible_duplicate_replay_proof(
+        older, newer, older["content"], newer["content"]
+    )
+
+
+def test_replay_proof_keeps_the_full_image_with_notes_projection():
+    """The complete producer shape still proves the pair, clock aside."""
+    older = _user("describe this image", 1000.0)
+    newer = _user(
+        "describe this image [screenshot] Recall note: the sample is neutral",
+        5000.0,
+    )
+
+    assert models._visible_duplicate_replay_proof(
+        older, newer, older["content"], newer["content"]
+    )
