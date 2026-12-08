@@ -55,6 +55,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from _browser_child_env import browser_child_env
+
 NOT_ACCEPTED_TOAST = "Approval response not accepted."
 
 
@@ -598,22 +600,12 @@ def main() -> int:
         encoding="utf-8",
     )
 
-    env = os.environ.copy()
-    # The gate must own the WebUI environment completely: strip every WebUI
-    # setting/credential from the host so no portal/ops configuration (password,
-    # trusted-auth header, OIDC, passkeys, provider API keys) can leak into the
-    # sandboxed server or silently flip auth/backends on.
-    for key in list(env):
-        if key.upper().startswith("HERMES_WEBUI_") or key.endswith("_API_KEY"):
-            env.pop(key, None)
-    for key in (
-        "API_SERVER_KEY",
-        "HERMES_WEBUI_PASSWORD",
-        "HERMES_WEBUI_EXTENSION_DIR",
-        "HERMES_WEBUI_EXTENSION_MANIFEST",
-    ):
-        env.pop(key, None)
-    env.update({
+    # The gate must own the WebUI environment completely: browser_child_env()
+    # drops every inherited HERMES_* setting (password, trusted-auth header,
+    # OIDC, passkeys, ...) and provider API key, so no portal/ops configuration
+    # can leak into the sandboxed server or silently flip auth/backends on, and
+    # every state path stays inside state_dir.
+    env = browser_child_env(state_dir, extra={
         "HERMES_WEBUI_HOST": "127.0.0.1",
         "HERMES_WEBUI_STATE_DIR": str(state_dir / "webui-state"),
         "HERMES_HOME": str(state_dir / "hermes-home"),

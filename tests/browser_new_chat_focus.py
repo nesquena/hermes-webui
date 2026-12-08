@@ -42,6 +42,8 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
+from _browser_child_env import browser_child_env
+
 PORT = int(os.getenv("NEW_CHAT_FOCUS_PORT", "8797"))
 BASE = f"http://127.0.0.1:{PORT}"
 FOCUS_TIMEOUT_MS = 5000
@@ -215,11 +217,9 @@ def main():
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     server_py = os.path.join(repo_root, "server.py")
     state_dir = tempfile.mkdtemp(prefix="hermes-new-chat-focus-")
-    env = os.environ.copy()
-    for k in list(env):
-        if k.endswith("_API_KEY"):
-            env.pop(k, None)
-    env.update({
+    # One isolated child env: no inherited HERMES_* override or provider key
+    # reaches the server, and every state path stays inside state_dir.
+    env = browser_child_env(state_dir, extra={
         "HERMES_WEBUI_PORT": str(PORT),
         "HERMES_WEBUI_HOST": "127.0.0.1",
         "HERMES_WEBUI_STATE_DIR": state_dir,

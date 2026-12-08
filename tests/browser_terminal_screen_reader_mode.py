@@ -50,6 +50,8 @@ import time
 import urllib.error
 import urllib.request
 
+from _browser_child_env import browser_child_env
+
 
 def _free_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -282,11 +284,9 @@ def main():
     state_dir = tempfile.mkdtemp(prefix="hermes-terminal-sr-mode-")
     workspace = os.path.join(state_dir, "workspace")
     os.makedirs(workspace)
-    env = os.environ.copy()
-    for k in list(env):
-        if k.endswith("_API_KEY"):
-            env.pop(k, None)
-    env.update({
+    # One isolated child env: no inherited HERMES_* override or provider key
+    # reaches the server, and every state path stays inside state_dir.
+    env = browser_child_env(state_dir, extra={
         "HERMES_WEBUI_PORT": str(PORT),
         "HERMES_WEBUI_HOST": "127.0.0.1",
         "HERMES_WEBUI_STATE_DIR": state_dir,

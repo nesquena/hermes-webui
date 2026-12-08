@@ -9,12 +9,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+from _browser_child_env import browser_child_env
 from browser_conversation_lifecycle import (
     _activity_snapshot,
     _capture_page_errors,
@@ -104,16 +104,11 @@ def main() -> int:
         agent.mkdir()
         workspace.mkdir()
         (agent / "run_agent.py").write_text('"""Test-only Agent stub."""\n')
-        env = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}
-        for key in (
-            "API_SERVER_KEY",
-            "HERMES_WEBUI_PASSWORD",
-            "HERMES_WEBUI_EXTENSION_DIR",
-            "HERMES_WEBUI_EXTENSION_MANIFEST",
-        ):
-            env.pop(key, None)
-        env.update(
-            {
+        # One isolated child env (seed script and server): no inherited HERMES_*
+        # override or provider key reaches them; every state path stays in root.
+        env = browser_child_env(
+            root,
+            extra={
                 "HERMES_HOME": str(root / "hermes"),
                 "HERMES_BASE_HOME": str(root / "hermes"),
                 "HERMES_CONFIG_PATH": str(root / "hermes" / "config.yaml"),
@@ -124,7 +119,7 @@ def main() -> int:
                 "HERMES_WEBUI_SKIP_ONBOARDING": "1",
                 "NO_PROXY": "127.0.0.1,localhost",
                 "no_proxy": "127.0.0.1,localhost",
-            }
+            },
         )
         seed_source = SEED
         expected_row_ids = ["reasoning-row-a", "reasoning-row-b"]
