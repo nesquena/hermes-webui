@@ -108,7 +108,7 @@ def test_trigger_queued_manual_run_clears_claim_and_publishes_completion(monkeyp
     assert published == [("cron_complete", "dev")]
 
 
-def test_unclaimed_trigger_times_out_and_falls_back_to_subprocess(monkeypatch):
+def test_unclaimed_trigger_times_out_without_subprocess_duplicate(monkeypatch):
     import api.routes as routes
 
     calls = []
@@ -127,15 +127,13 @@ def test_unclaimed_trigger_times_out_and_falls_back_to_subprocess(monkeypatch):
     monkeypatch.setattr(
         routes,
         "_run_cron_job_in_profile_subprocess",
-        lambda job, home: calls.append(("subprocess", job["id"])) or (True, "fallback doc", "ok", None),
+        lambda *a, **k: pytest.fail("queued trigger may still be claimed; subprocess would double-run"),
     )
 
     routes._mark_cron_running("job-fallback")
     routes._run_cron_tracked({"id": "job-fallback"})
 
     assert ("trigger", "job-fallback") in calls
-    assert ("subprocess", "job-fallback") in calls
-    assert ("mark", "job-fallback", True, None, None) in calls
     assert routes._is_cron_running("job-fallback") == (False, 0.0)
 
 
