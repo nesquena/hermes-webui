@@ -1481,9 +1481,15 @@ def rebase_workspace_rel(tail: str, rel: str | Path | None) -> str:
     ``tail`` is the translated sub-path of a mapped workspace; ``rel`` is the
     request relative to that operation root. The result is relative to the
     GRANTING root, so consumers can resolve/open it beneath the anchor.
+
+    The request is normalized FIRST and must stay inside the operation root:
+    ``project/../other`` would otherwise re-express as ``anchor/other`` and
+    reach a sibling directory of the mapped root (the greptile re-gate
+    finding). ``_normalize_workspace_rel_path`` rejects ``..`` and absolute
+    paths, which is exactly the operation-root containment this needs.
     """
-    rel_str = str(rel) if rel is not None else ""
-    parts = [part for part in (tail or "", rel_str) if part and part != "."]
+    norm = _normalize_workspace_rel_path(rel if rel is not None else "")
+    parts = [part for part in (tail or "", norm) if part and part != "."]
     return "/".join(parts) if parts else "."
 
 

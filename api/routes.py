@@ -14854,6 +14854,7 @@ from api.workspace import (
     raw_authorized_escape_target,
     resolve_trusted_workspace,
     resolve_webui_workspace_view,
+    rebase_workspace_rel,
     workspace_translation_applies,
     _resolve_path,
     resolve_implicit_workspace_with_recovery,
@@ -24878,18 +24879,20 @@ def _handle_list_dir(handler, parsed):
                     )
                     workspace = Path(persisted.workspace)
         rel_path = qs.get("path", ["."])[0]
+        # #8450: validate the request beneath the GRANTING root (traversal +
+        # anchor containment), then list through the OPERATION root so entry
+        # paths stay relative to it and round-trip unchanged. Re-adding the
+        # translated tail on the way back would target anchor/project/project.
         if list_anchor is not None:
-            list_root = Path(list_anchor)
-            list_rel = _rebase_ws_rel(list_tail, rel_path)
-        else:
-            list_root = Path(workspace)
-            list_rel = rel_path
-        entries = list_dir(list_root, list_rel)
+            safe_resolve_ws(
+                Path(list_anchor), _rebase_ws_rel(list_tail, rel_path)
+            )
+        entries = list_dir(Path(workspace), rel_path)
         return j(
             handler,
             {
                 "entries": serialize_workspace_entries_for_browser(entries),
-                "signature": dir_signature(list_root, list_rel, entries),
+                "signature": dir_signature(Path(workspace), rel_path, entries),
                 "path": rel_path,
                 "workspace": str(workspace),
                 "workspace_recovered": recovered,
@@ -24968,9 +24971,7 @@ def _file_ops_ws_anchor(s) -> tuple[Path, str]:
 
 def _rebase_ws_rel(tail: str, rel: str) -> str:
     """Rebase a request path onto the granting root's relative space."""
-    rel_str = str(rel) if rel is not None else ""
-    parts = [part for part in (tail, rel_str) if part and part != "."]
-    return "/".join(parts) if parts else "."
+    return rebase_workspace_rel(tail, rel)
 
 
 def _file_ops_ws_request(s, rel: str) -> tuple[Path, str]:

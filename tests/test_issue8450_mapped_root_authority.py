@@ -253,6 +253,69 @@ def test_directory_swap_is_refused_on_list(world, monkeypatch):
     assert "secret.txt" not in body
 
 
+def test_listing_paths_stay_relative_to_the_operation_root(world, monkeypatch):
+    """Entry paths are relative to the operation root and round-trip cleanly.
+
+    Re-adding the translated tail on the way back would target
+    ``anchor/project/project/...`` (the greptile re-gate finding).
+    """
+    import api.routes as routes
+
+    view = _resolve_view(
+        monkeypatch, sid="s-list-rel", workspace="/workspace/project", profile="alice"
+    )
+    _pin_view(monkeypatch, view)
+    monkeypatch.setattr(routes, "get_session", lambda _sid: view)
+
+    handler = _FakeHandler()
+    routes._handle_list_dir(
+        handler, urlparse("/api/list?session_id=s-list-rel&path=.")
+    )
+
+    assert handler.status == 200, handler.text_body()
+    paths = {entry["path"] for entry in handler.json_body()["entries"]}
+    assert paths == {"file.txt"}, paths
+
+    # The browser sends the returned path back unchanged.
+    read = _FakeHandler()
+    routes._handle_file_read(
+        read, urlparse("/api/file/read?session_id=s-list-rel&path=file.txt")
+    )
+    assert read.status == 200, read.text_body()
+    assert read.json_body()["content"] == "IN-PROJECT"
+
+
+def test_request_cannot_climb_out_of_the_operation_root(world, monkeypatch):
+    """``../`` must not reach a sibling directory inside the mapped root.
+
+    The anchor confines the session to the profile's mapped roots, but the
+    operation root confines it to its own workspace: ``../other`` from
+    ``/workspace/project`` is ``/workspace/other``, not an aliased path
+    beneath the translated root.
+    """
+    import api.routes as routes
+
+    other = world["mapped"] / "other"
+    other.mkdir()
+    (other / "secret.txt").write_text("SIBLING", encoding="utf-8")
+
+    view = _resolve_view(
+        monkeypatch, sid="s-trav", workspace="/workspace/project", profile="alice"
+    )
+    _pin_view(monkeypatch, view)
+
+    handler = _FakeHandler()
+    routes._handle_file_read(
+        handler,
+        urlparse(
+            "/api/file/read?session_id=s-trav&path=..%2Fother%2Fsecret.txt"
+        ),
+    )
+
+    assert handler.status == 404, handler.text_body()
+    assert "SIBLING" not in handler.text_body()
+
+
 def test_no_map_session_read_is_unchanged(world, monkeypatch):
     """Control: a profile with no declared map keeps the direct-path contract."""
     import api.routes as routes
