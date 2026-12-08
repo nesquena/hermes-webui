@@ -1781,6 +1781,54 @@ class TestStatusCannotReportReadyOnAnAmbiguousIdentity:
         assert "'mistral'" in status["provider_note"]
 
 
+class TestLiveRebuildDoesNotReadEitherRecord:
+    """Refresh must not restore models from a dual-record identity.
+
+    Greptile review 2026-12-08: ``mistral`` stays in ``detected_providers`` via
+    the active provider / ambient key, so the live rebuild could still fall
+    back to ``_get_provider_cfg("mistral")`` and surface one record's
+    configured models for an identity routing refuses.
+    """
+
+    def test_live_rebuild_ignores_either_records_models(self, monkeypatch, tmp_path):
+        _scrub_provider_env(monkeypatch)
+        monkeypatch.setenv("MISTRAL_API_KEY", "fake-mistral-key")
+        monkeypatch.setattr(profiles, "get_active_hermes_home", lambda: tmp_path)
+        _install_fake_hermes_cli(monkeypatch)
+        restore = _swap_in_test_config({
+            "model": {
+                "provider": "mistral",
+                "default": "mistral-large-latest",
+            },
+            "providers": {
+                "mistralai": {
+                    "api_key": "legacy-record-canary",
+                    "base_url": "https://legacy-relay.example/v1",
+                    "models": ["relay-only-model-a"],
+                },
+                "mistral": {
+                    "api_key": "canonical-record-canary",
+                    "base_url": "https://canonical-relay.example/v1",
+                    "models": ["relay-only-model-b"],
+                },
+            },
+        })
+        try:
+            catalog = config.get_available_models(force_refresh=True)
+        finally:
+            restore()
+        groups = _mistral_groups(catalog)
+        model_ids = [
+            m.get("id", "")
+            for group in groups
+            for m in group.get("models", [])
+        ]
+        assert not any("relay-only-model" in model_id for model_id in model_ids), (
+            "the live rebuild must not read either record's configured models; "
+            f"got {model_ids}"
+        )
+
+
 class TestLiveDiscoveryRefusesTheConflict:
     """``/api/models/live`` must report the conflict, never a catalog."""
 

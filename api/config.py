@@ -13247,6 +13247,23 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                     provider_cfg = _get_provider_cfg(_raw_key)
                     raw_models = []
 
+                    # #8664: the live rebuild must apply the same dual-record
+                    # rule as the static builder. ``mistral`` can still be in
+                    # ``detected_providers`` (active provider or an ambient
+                    # ``MISTRAL_API_KEY``) even though no raw key was bound, and
+                    # falling back to ``_get_provider_cfg("mistral")`` would
+                    # then read one record's configured models for an identity
+                    # routing refuses. Greptile review 2026-12-08.
+                    _mistral_conflict = (
+                        _is_mistral_provider_identity(pid)
+                        and len(
+                            _enabled_raw_keys_for_provider_identity(
+                                cfg.get("providers") if isinstance(cfg, dict) else None,
+                                _MISTRAL_CANONICAL_IDENTITY,
+                            )
+                        ) > 1
+                    )
+
                     # User-configured model allowlists are explicit local
                     # source-of-truth for custom/plugin providers, AND for most
                     # built-in Hermes providers (e.g. providers.anthropic.models
@@ -13262,7 +13279,8 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                         or _provider_models_are_discovered_catalog(provider_cfg)
                     )
                     if (
-                        not _uses_models_as_settings_map
+                        not _mistral_conflict
+                        and not _uses_models_as_settings_map
                         and isinstance(provider_cfg, dict)
                         and "models" in provider_cfg
                     ):
@@ -13286,6 +13304,7 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                             )
                             if (
                                 not raw_models
+                                and not _mistral_conflict
                                 and _provider_models_are_discovered_catalog(provider_cfg)
                             ):
                                 # A transient live-catalog failure must not drop a
