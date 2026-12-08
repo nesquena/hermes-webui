@@ -6,8 +6,12 @@ the scope/adoption/cooldown maps) with one typed ``MCPRuntimeStore`` returned by
 failed its import and answered "MCP runtime unavailable" (HTTP 500). These tests stub both Agent layouts, so they run
 with or without a real Agent.
 """
+import ast
+import io
 import sys
 import threading
+import tokenize
+from importlib.util import resolve_name
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
@@ -287,10 +291,10 @@ def test_a_failing_mcp_tool_import_stays_the_cause_of_the_ledger_error(monkeypat
     assert info.value.__cause__ is reason
 
 
-def _ledger_error_cause(monkeypatch, core_failure, store_failure, *, store_module_missing=False):
+def _ledger_error_cause(monkeypatch, core_failure, store_failure, *, store_module_missing=False, pre_store=False):
     """__cause__ of mcp_ledger()'s ImportError. Importing tools.mcp_tool raises *core_failure* (None: it imports,
     without ledger globals); *store_failure* is raised by importing tools.mcp.models (*store_module_missing*) or by
-    its get_runtime_store()."""
+    its get_runtime_store(). *pre_store*: tools.mcp.models has no get_runtime_store at all."""
     import importlib
 
     def get_runtime_store():
@@ -299,7 +303,8 @@ def _ledger_error_cause(monkeypatch, core_failure, store_failure, *, store_modul
     for name in ('tools', 'tools.mcp', 'tools.mcp.models', 'tools.mcp_tool'):
         monkeypatch.setitem(sys.modules, name, ModuleType(name))
     sys.modules['tools'].__path__ = sys.modules['tools.mcp'].__path__ = []
-    sys.modules['tools.mcp.models'].get_runtime_store = get_runtime_store
+    if not pre_store:
+        sys.modules['tools.mcp.models'].get_runtime_store = get_runtime_store
     real_import = importlib.import_module
 
     def fake_import(name, *args, **kwargs):
@@ -328,9 +333,11 @@ def test_a_failing_runtime_store_is_its_own_cause(monkeypatch):
     assert _ledger_error_cause(monkeypatch, RuntimeError('tools.mcp_tool import failed'), store_error) is store_error
 
 
-def test_a_missing_dependency_inside_the_store_is_its_own_cause(monkeypatch):
-    """A ModuleNotFoundError for some other module (not a missing store home) is a store failure too."""
-    store_error = ModuleNotFoundError("No module named 'yaml'", name='yaml')
+@pytest.mark.parametrize('missing', ['yaml', 'tools.mcp.state'])
+def test_a_missing_dependency_inside_the_store_is_its_own_cause(monkeypatch, missing):
+    """A ModuleNotFoundError for some other module (not a missing store home) is a store failure too, including a
+    sibling under tools.mcp (tools.mcp.models imports tools.mcp.state)."""
+    store_error = ModuleNotFoundError(f'No module named {missing!r}', name=missing)
     assert _ledger_error_cause(monkeypatch, RuntimeError('tools.mcp_tool import failed'), store_error) is store_error
 
 
@@ -342,27 +349,144 @@ def test_with_tools_mcp_tool_imported_the_store_error_is_the_cause(monkeypatch, 
     assert cause is store_error
 
 
+@pytest.mark.parametrize('core_failure', [RuntimeError('broken optional dependency in tools.mcp_tool'), None],
+                         ids=['mcp_tool-import-failed', 'mcp_tool-imported'])
+def test_a_store_module_without_get_runtime_store_counts_as_no_store(monkeypatch, core_failure):
+    """Agent main e4a266ea3753 through f9660bdf14bf ship tools.mcp.models without get_runtime_store (the ledger is
+    still in module globals). A failed tools.mcp_tool import stays the cause; with it imported, the missing name is."""
+    cause = _ledger_error_cause(monkeypatch, core_failure, None, pre_store=True)
+    if core_failure is not None:
+        assert cause is core_failure
+    else:
+        assert isinstance(cause, AttributeError) and cause.name == 'get_runtime_store'
+
+
+class _EqualToEverything:
+    def __eq__(self, other):
+        return True
+
+    __hash__ = object.__hash__
+
+
+def _attribute_error(obj, name):
+    """The AttributeError Python raises for ``obj.<name>``, with its ``name`` and ``obj`` set."""
+    try:
+        getattr(obj, name)
+    except AttributeError as exc:
+        return exc
+    raise AssertionError(f'{obj!r} has {name!r}')
+
+
+@pytest.mark.parametrize('owner, name', [
+    pytest.param(SimpleNamespace(), 'runtime', id='another-name'),
+    pytest.param(SimpleNamespace(), 'get_runtime_store', id='same-name-on-another-object'),
+    pytest.param(_EqualToEverything(), 'get_runtime_store', id='same-name-on-an-object-equal-to-anything'),
+])
+def test_an_attribute_error_inside_get_runtime_store_is_its_own_cause(monkeypatch, owner, name):
+    """Only the store module's own missing get_runtime_store means "no store". An AttributeError raised while the store
+    initialises is a store failure, even for the same name on another object."""
+    store_error = _attribute_error(owner, name)
+    assert _ledger_error_cause(monkeypatch, RuntimeError('tools.mcp_tool import failed'), store_error) is store_error
+
+
+# ── Where WebUI names the Agent's MCP function homes ────────────────────────
+_FUNCTION_HOMES = ('tools.mcp_tool_discovery', 'tools.mcp.manager')
+
+
+def _code_without_comments(source):
+    """*source* with its comments blanked: comments may explain the history; only code is checked."""
+    lines = source.splitlines(keepends=True)
+    for token in tokenize.generate_tokens(io.StringIO(source).readline):
+        if token.type == tokenize.COMMENT:
+            row, col = token.start
+            lines[row - 1] = lines[row - 1][:col] + '\n'
+    return ''.join(lines)
+
+
+def _folded_str(node):
+    """The value of a str expression built from constants (``+``, implicit and f-string concatenation), else None."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _folded_str(node.left), _folded_str(node.right)
+        return None if left is None or right is None else left + right
+    if isinstance(node, ast.JoinedStr):
+        parts = [_folded_str(v.value if isinstance(v, ast.FormattedValue) else v) for v in node.values]
+        return None if None in parts else ''.join(parts)
+    return None
+
+
+def _module_names(source):
+    """Every folded str constant in *source*, every imported module path (``from pkg import mod`` as ``pkg.mod``) and
+    every relative ``import_module(name, package)`` target, resolved."""
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            yield from (alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            yield from (f'{node.module}.{alias.name}' for alias in node.names)
+        elif isinstance(node, ast.Call) and node.args:
+            name = _folded_str(node.args[0])
+            package = next((_folded_str(kw.value) for kw in node.keywords if kw.arg == 'package'),
+                           _folded_str(node.args[1]) if len(node.args) > 1 else None)
+            if name and package and name.startswith('.'):
+                try:
+                    yield resolve_name(name, package)
+                except (ImportError, ValueError):
+                    pass
+        value = _folded_str(node)
+        if value is not None:
+            yield value
+
+
+def _names_a_home_in_code(source):
+    code = _code_without_comments(source)
+    return any(home in code for home in _FUNCTION_HOMES)
+
+
+def _names_a_home_in_ast(source):
+    return any(home in name for name in _module_names(source) for home in _FUNCTION_HOMES)
+
+
 def test_only_mcp_runtime_names_the_agent_mcp_function_homes():
-    """MCP_FUNCTION_HOMES is the one place WebUI names these Agent modules, so any lookup elsewhere (keyword args, an
-    aliased agent_attr, a direct importlib call, an owner in a variable) shows up as one of the strings in its code."""
-    import io
-    import tokenize
-
-    def code_without_comments(path):
-        source = path.read_text(encoding='utf-8')
-        lines = source.splitlines(keepends=True)
-        for token in tokenize.generate_tokens(io.StringIO(source).readline):
-            if token.type == tokenize.COMMENT:  # comments may explain the history; only code is checked
-                row, col = token.start
-                lines[row - 1] = lines[row - 1][:col] + '\n'
-        return ''.join(lines)
-
+    """MCP_FUNCTION_HOMES is the one place WebUI names these Agent modules. No other api/ module names one in its code
+    (comments stripped; docstrings and log messages count), in a str constant once ``+``, implicit and f-string
+    concatenation of constants are folded, as an imported module (``from tools.mcp import manager``) or as a relative
+    ``import_module(name, package)`` target. A name assembled at run time (from variables, ``str.join``, ``%`` or
+    ``format``) is not seen; test_every_mcp_function_lookup_uses_the_shared_homes covers the agent_attr lookups."""
     api_dir = Path(__file__).resolve().parents[1] / 'api'
-    homes = ('tools.mcp_tool_discovery', 'tools.mcp.manager')
-    code = {path.relative_to(api_dir.parent).as_posix(): code_without_comments(path)
-            for path in sorted(api_dir.rglob('*.py'))}
-    assert all(home in code['api/mcp_runtime.py'] for home in homes)
-    assert {name for name, text in code.items() if any(home in text for home in homes)} == {'api/mcp_runtime.py'}
+    sources = {path.relative_to(api_dir.parent).as_posix(): path.read_text(encoding='utf-8')
+               for path in sorted(api_dir.rglob('*.py'))}
+    assert all(home in _code_without_comments(sources['api/mcp_runtime.py']) for home in _FUNCTION_HOMES)
+    assert {name for name, source in sources.items() if _names_a_home_in_code(source)} == {'api/mcp_runtime.py'}
+    assert {name for name, source in sources.items() if _names_a_home_in_ast(source)} == {'api/mcp_runtime.py'}
+
+
+@pytest.mark.parametrize('source, in_code, in_ast', [
+    pytest.param('agent_attr("tools.mcp_tool", "discover_mcp_tools", home="tools.mcp.manager")', True, True,
+                 id='keyword-arg'),
+    pytest.param('import tools.mcp.manager', True, True, id='import-statement'),
+    pytest.param('from tools.mcp.manager import discover_mcp_tools', True, True, id='from-module-import-name'),
+    pytest.param('def f():\n    """Agent main moved these to tools.mcp.manager."""', True, True, id='docstring'),
+    pytest.param('from tools.mcp import manager', False, True, id='from-package-import-module'),
+    pytest.param('from tools import mcp_tool_discovery as d', False, True, id='from-tools-import-alias'),
+    pytest.param('importlib.import_module(".manager", "tools.mcp")', False, True, id='relative-import_module'),
+    pytest.param('importlib.import_module(".manager", package="tools.mcp")', False, True,
+                 id='relative-import_module-keyword-package'),
+    pytest.param('importlib.import_module("..mcp.manager", "tools.x")', False, True, id='relative-import_module-up'),
+    pytest.param('importlib.import_module("tools.mcp" + ".manager")', False, True, id='plus-concatenation'),
+    pytest.param('importlib.import_module(f"tools.mcp.{\'manager\'}")', False, True, id='f-string'),
+    pytest.param('importlib.import_module("tools.mcp" ".manager")', False, True, id='implicit-concatenation'),
+    pytest.param('importlib.import_module("tools.mcp_tool" "_discovery")', False, True,
+                 id='implicit-concatenation-discovery'),
+    pytest.param('x = 1  # see tools.mcp.manager', False, False, id='comment-only'),
+    pytest.param('from tools.mcp import models', False, False, id='sibling-module'),
+    pytest.param('importlib.import_module(".models", "tools.mcp")', False, False, id='relative-sibling'),
+    pytest.param('importlib.import_module("tools.mcp" + ".models")', False, False, id='concatenated-sibling'),
+])
+def test_the_home_guard_sees_each_spelling_of_a_home(source, in_code, in_ast):
+    """The checks used above, on one snippet each: in_code is the comment-stripped text scan, in_ast the AST pass that
+    folds constants and resolves imports (the spellings the text scan misses)."""
+    assert (_names_a_home_in_code(source), _names_a_home_in_ast(source)) == (in_code, in_ast)
 
 
 def test_every_mcp_function_lookup_uses_the_shared_homes():
