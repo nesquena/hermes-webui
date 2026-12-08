@@ -33705,18 +33705,24 @@ def _cron_pause_created_job(job: dict) -> dict:
                 removed = bool(remove_job(job_id))
             except Exception:
                 logger.warning("Could not remove cron job %s after a failed pause", job_id, exc_info=True)
+        observed_absent = False
         if not removed:
             # Without a cross-process jobs lock another writer can drop the
-            # record first; remove_job() then has nothing to remove and
-            # returns False, but no active copy exists to report.
+            # record first; remove_job() then has nothing to remove. A fresh
+            # absence is only a snapshot: a stale writer can restore the copy.
             get_job = getattr(cron_jobs_mod, "get_job", None)
             if callable(get_job):
                 try:
-                    removed = get_job(job_id) is None
+                    observed_absent = get_job(job_id) is None
                 except Exception:
-                    removed = False
+                    observed_absent = False
         if removed:
             raise
+        if observed_absent:
+            logger.warning("cron job %s is absent after a failed pause/removal; concurrent writers may restore it", job_id)
+            if not isinstance(exc, Exception):
+                raise
+            raise RuntimeError("Could not create the job paused; refresh the task list and pause or delete the copy if it appears.") from exc
         logger.error("cron job %s was created active and could not be paused or removed", job_id)
         if not isinstance(exc, Exception):
             raise

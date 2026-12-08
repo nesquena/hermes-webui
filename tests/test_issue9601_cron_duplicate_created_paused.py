@@ -408,12 +408,13 @@ def test_failed_pause_and_failed_removal_reports_the_active_copy(world, monkeypa
     assert errors == [f"cron job {stored['id']} was created active and could not be paused or removed"], errors
 
 
-def test_record_dropped_by_another_writer_is_reported_as_not_saved(world, monkeypatch, caplog):
+def test_record_dropped_by_another_writer_retains_cleanup_guidance(world, monkeypatch, caplog):
     """Without a cross-process jobs lock another writer can drop the record
     before the fallback pause. ``pause_job()`` then finds nothing and the real
     ``remove_job()`` returns False because there is nothing left to remove.
-    No active copy exists, so the user must hear it was not saved, with no
-    false ERROR log."""
+    The copy is currently absent, but another stale writer can restore it.
+    Keep cleanup guidance without claiming the active copy exists or logging
+    a false ERROR."""
     _install_create_job_without_paused(monkeypatch)
     live = _cron_jobs()
     real_remove = live.remove_job
@@ -427,7 +428,7 @@ def test_record_dropped_by_another_writer_is_reported_as_not_saved(world, monkey
         status, payload = _create(enabled=False)
     assert status == 400, payload
     message = payload.get("error") or ""
-    assert "not saved" in message, payload
+    assert "refresh the task list and pause or delete the copy if it appears" in message, payload
     assert "created but could not be paused" not in message, payload
     assert _jobs_on_disk(world["beta"]) == []
     errors = [r.getMessage() for r in caplog.records if r.name == routes.logger.name and r.levelno == logging.ERROR]
