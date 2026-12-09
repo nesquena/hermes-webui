@@ -9242,6 +9242,17 @@ function _clearNewMessageScrollCue(){
   _newMessageCueVisible=false;
   _syncScrollToBottomCue(false,{newMessage:false});
 }
+// #9429 review: the scroll handler's near-tail branch clears the arrival cue,
+// so it must adopt what is at the tail as seen too. It was the only
+// cue-clearing path that never re-baselined: a reader who manually scrolled
+// back to the tail could later have a measurement/jump render compare against
+// a stale witness and raise "New message" for text already read. Adopting
+// only re-baselines content already on screen — a genuinely new arrival still
+// advances past this witness and raises normally.
+function _markMessageTailCaughtUp(){
+  _clearNewMessageScrollCue();
+  if(typeof _messageTailStateSeen!=='undefined'&&typeof _messageScrollTailState==='function') _messageTailStateSeen=_messageScrollTailState();
+}
 function _maybeShowNewMessageScrollCue(scrollSnapshot){
   const el=document.getElementById('messages');
   if(!el||!scrollSnapshot) return;
@@ -9637,7 +9648,13 @@ if(typeof window!=='undefined'){
         _nearBottomCount=0;
         _scrollPinned=false;
       }
-      if(nearBottom) _clearNewMessageScrollCue();
+      if(nearBottom){
+        // The scroll harnesses inject this listener body as a standalone
+        // function without the #9429 helper; degrade to the pre-fix
+        // clear-only behaviour there instead of throwing a ReferenceError.
+        if(typeof _markMessageTailCaughtUp==='function') _markMessageTailCaughtUp();
+        else _clearNewMessageScrollCue();
+      }
       const showBottomButton=!_scrollPinned && el.scrollHeight-top-el.clientHeight>80;
       _syncScrollToBottomCue(showBottomButton,{newMessage:_newMessageCueVisible});
       if(typeof _updateSessionStartJumpButton==='function') _updateSessionStartJumpButton();

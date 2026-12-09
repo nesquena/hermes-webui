@@ -25,6 +25,8 @@ fail on the pre-fix build and pass on the fix. This browser gate proves the
 end-to-end flow stays green on a real transcript.
 
 Run:  HERMES_WEBUI_PYTHON=<py3.12+> <py3.12+> tests/browser_issue8839_stream_settle_cue.py
+       (LIFECYCLE_ARTIFACT_DIR=<dir> places the server log under <dir>/issue8839-stream-cue/,
+       inside the tree the lifecycle workflow uploads on failure)
 Exit 0 = every assertion passed.
 """
 from __future__ import annotations
@@ -493,8 +495,18 @@ def main() -> int:
     })
 
     proc = log = log_path = playwright = browser = page = None
+    artifact_dir = None
     try:
-        artifact_dir = Path("/tmp/9429-stream-artifacts")
+        # #9429 review: CI uploads `lifecycle-artifacts` only, so a failure here
+        # must write its server log inside that tree — a private /tmp path left
+        # maintainers with no evidence. Local runs without the env keep a
+        # throwaway temp dir (the sibling gates' pattern, e.g. #8228).
+        artifact_env = str(os.environ.get("LIFECYCLE_ARTIFACT_DIR") or "").strip()
+        artifact_dir = (
+            Path(artifact_env) / "issue8839-stream-cue"
+            if artifact_env
+            else Path(tempfile.mkdtemp(prefix="hermes-9429-stream-artifacts-"))
+        )
         artifact_dir.mkdir(parents=True, exist_ok=True)
         proc, log, log_path, base_url = _start_webui_server(ROOT, env, artifact_dir)
         playwright = sync_playwright().start()
@@ -590,6 +602,8 @@ def main() -> int:
         if log is not None:
             log.close()
         gateway.close()
+        if artifact_dir is not None:
+            print(f"Artifacts: {artifact_dir}", file=sys.stderr)
         state_tmp.cleanup()
 
 

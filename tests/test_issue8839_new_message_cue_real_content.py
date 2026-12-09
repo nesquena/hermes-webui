@@ -235,6 +235,7 @@ eval(extractFunc(uiSrc, '_setScrollToBottomCueText'));
 eval(extractFunc(uiSrc, '_syncScrollToBottomCue'));
 eval(extractFunc(uiSrc, '_showNewMessageScrollCue'));
 eval(extractFunc(uiSrc, '_clearNewMessageScrollCue'));
+try { eval(extractFunc(uiSrc, '_markMessageTailCaughtUp')); } catch (_) {}
 eval(extractFunc(uiSrc, '_maybeShowNewMessageScrollCue'));
 eval(extractFunc(uiSrc, '_scrollAfterMessageRender'));
 try { eval(extractFunc(uiSrc, '_advanceMessageTailStateSeen')); } catch (_) {}
@@ -692,3 +693,96 @@ console.log(JSON.stringify({ cue: cueState() }));
         f"not raise a new-message cue, got {result['cue']}"
     )
     assert result["cue"]["visible"] is False
+
+
+# --------------------------------------------------------------------------- #
+# 14. Manual scroll to the tail (review round on #9429): the scroll handler's
+#     near-tail branch clears the arrival cue; it must also adopt the tail as
+#     seen. Otherwise a later measurement render compares against a stale
+#     baseline and raises "New message" for text the reader already read.
+# --------------------------------------------------------------------------- #
+def test_manual_scroll_to_tail_rebaselines_and_does_not_raise_cue():
+    source = _harness(
+        r"""
+S.messages = [
+  { role: 'user', content: 'Question 1' },
+  { role: 'assistant', content: 'Answer 1' },
+];
+container.scrollHeight = 5000;
+container.scrollTop = 3000; // distance 1400: the reader is away from the tail
+plantSeen(); // seen-baseline = the tail the reader had in view earlier
+// A reply arrives while the reader is away, but its own render stayed under
+// the growth gate (virtual window re-derivation), so the cue was never shown
+// and the baseline was NOT advanced — the documented shrink-under-gate case.
+S.messages.push({ role: 'assistant', content: 'A reply that landed while the reader was away.' });
+// The reader manually scrolls back to the tail and sees that reply. This is
+// what the scroll handler's near-tail branch runs; the pre-fix handler only
+// cleared the cue.
+if(typeof _markMessageTailCaughtUp === 'function') _markMessageTailCaughtUp();
+else _clearNewMessageScrollCue();
+// The reader drifts away again (>80px), then a MEASUREMENT render grows the
+// transcript with no content change.
+container.scrollTop = 3000;
+const snap = _captureMessageScrollSnapshot();
+container.scrollHeight += 200;
+_scrollAfterMessageRender(false, snap);
+advanceSeen();
+console.log(JSON.stringify({ cue: cueState() }));
+"""
+    )
+    result = _run_node(source)
+    assert result["cue"]["label"] == "End", (
+        "text the reader already scrolled to must not come back as 'New "
+        f"message' after a geometry-only render, got {result['cue']}"
+    )
+    assert result["cue"]["visible"] is False
+
+
+# --------------------------------------------------------------------------- #
+# 15. Wiring: the scroll listener is an anonymous callback the node harness
+#     cannot extract by name, so pin the near-tail branch at the source-shape
+#     level. Case 14 covers the helper's behaviour.
+# --------------------------------------------------------------------------- #
+def test_scroll_listener_near_tail_branch_marks_tail_caught_up():
+    src = UI_JS.read_text(encoding="utf-8")
+    assert "if(typeof _markMessageTailCaughtUp==='function') _markMessageTailCaughtUp();" in src, (
+        "the scroll handler's near-tail branch must clear the cue AND adopt "
+        "the tail as seen; otherwise a later render re-raises it"
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 16. Control for case 14: adopting the tail when the reader is AT it must not
+#     swallow a GENUINE reply that arrives afterwards.
+# --------------------------------------------------------------------------- #
+def test_reply_arriving_after_manual_scroll_to_tail_still_raises_cue():
+    source = _harness(
+        r"""
+S.messages = [
+  { role: 'user', content: 'Question 1' },
+  { role: 'assistant', content: 'Answer 1' },
+];
+container.scrollHeight = 5000;
+container.scrollTop = 3000;
+plantSeen();
+// Reply T1 arrives while the reader is away (its render stayed under the gate).
+S.messages.push({ role: 'assistant', content: 'Reply T1 that the reader will scroll to.' });
+// The reader scrolls to the tail and reads T1; the handler adopts T1.
+container.scrollTop = 4400; // distance 0
+if(typeof _markMessageTailCaughtUp === 'function') _markMessageTailCaughtUp();
+// The reader drifts away again, then a GENUINE new reply T2 arrives.
+container.scrollTop = 3000;
+S.messages.push({ role: 'assistant', content: 'A genuinely new reply T2.' });
+const snap = _captureMessageScrollSnapshot();
+container.scrollHeight += 160;
+_scrollAfterMessageRender(false, snap);
+advanceSeen();
+console.log(JSON.stringify({ cue: cueState() }));
+"""
+    )
+    result = _run_node(source)
+    assert result["cue"]["label"] == "New message", (
+        "adopting the tail the reader already saw must not swallow a reply "
+        f"that arrives afterwards, got {result['cue']}"
+    )
+    assert result["cue"]["visible"] is True
