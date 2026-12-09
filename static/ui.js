@@ -9249,8 +9249,15 @@ function _clearNewMessageScrollCue(){
 // a stale witness and raise "New message" for text already read. Adopting
 // only re-baselines content already on screen — a genuinely new arrival still
 // advances past this witness and raises normally.
-function _markMessageTailCaughtUp(){
+function _markMessageTailCaughtUp(bottomDistance){
+  // #9429 review, both rounds: the cue is cleared across the whole near-tail
+  // band (existing behaviour — the pill is recoverable on the next render),
+  // but the seen-baseline advances ONLY within the same 80px band the other
+  // baseline updates use. An 81–249px reader may not have the newest row in
+  // view, and consuming an arrival there is irreversible: a reply whose first
+  // render stayed under the growth gate would never raise its cue again.
   _clearNewMessageScrollCue();
+  if(!(Number(bottomDistance)<=80)) return;
   if(typeof _messageTailStateSeen!=='undefined'&&typeof _messageScrollTailState==='function') _messageTailStateSeen=_messageScrollTailState();
 }
 function _maybeShowNewMessageScrollCue(scrollSnapshot){
@@ -9652,7 +9659,7 @@ if(typeof window!=='undefined'){
         // The scroll harnesses inject this listener body as a standalone
         // function without the #9429 helper; degrade to the pre-fix
         // clear-only behaviour there instead of throwing a ReferenceError.
-        if(typeof _markMessageTailCaughtUp==='function') _markMessageTailCaughtUp();
+        if(typeof _markMessageTailCaughtUp==='function') _markMessageTailCaughtUp(bottomDistance);
         else _clearNewMessageScrollCue();
       }
       const showBottomButton=!_scrollPinned && el.scrollHeight-top-el.clientHeight>80;

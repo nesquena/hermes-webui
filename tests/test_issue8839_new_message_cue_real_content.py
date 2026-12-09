@@ -718,7 +718,7 @@ S.messages.push({ role: 'assistant', content: 'A reply that landed while the rea
 // The reader manually scrolls back to the tail and sees that reply. This is
 // what the scroll handler's near-tail branch runs; the pre-fix handler only
 // cleared the cue.
-if(typeof _markMessageTailCaughtUp === 'function') _markMessageTailCaughtUp();
+if(typeof _markMessageTailCaughtUp === 'function') _markMessageTailCaughtUp(0);
 else _clearNewMessageScrollCue();
 // The reader drifts away again (>80px), then a MEASUREMENT render grows the
 // transcript with no content change.
@@ -745,7 +745,7 @@ console.log(JSON.stringify({ cue: cueState() }));
 # --------------------------------------------------------------------------- #
 def test_scroll_listener_near_tail_branch_marks_tail_caught_up():
     src = UI_JS.read_text(encoding="utf-8")
-    assert "if(typeof _markMessageTailCaughtUp==='function') _markMessageTailCaughtUp();" in src, (
+    assert "if(typeof _markMessageTailCaughtUp==='function') _markMessageTailCaughtUp(bottomDistance);" in src, (
         "the scroll handler's near-tail branch must clear the cue AND adopt "
         "the tail as seen; otherwise a later render re-raises it"
     )
@@ -769,7 +769,7 @@ plantSeen();
 S.messages.push({ role: 'assistant', content: 'Reply T1 that the reader will scroll to.' });
 // The reader scrolls to the tail and reads T1; the handler adopts T1.
 container.scrollTop = 4400; // distance 0
-if(typeof _markMessageTailCaughtUp === 'function') _markMessageTailCaughtUp();
+if(typeof _markMessageTailCaughtUp === 'function') _markMessageTailCaughtUp(0);
 // The reader drifts away again, then a GENUINE new reply T2 arrives.
 container.scrollTop = 3000;
 S.messages.push({ role: 'assistant', content: 'A genuinely new reply T2.' });
@@ -784,5 +784,45 @@ console.log(JSON.stringify({ cue: cueState() }));
     assert result["cue"]["label"] == "New message", (
         "adopting the tail the reader already saw must not swallow a reply "
         f"that arrives afterwards, got {result['cue']}"
+    )
+    assert result["cue"]["visible"] is True
+
+
+# --------------------------------------------------------------------------- #
+# 17. Band control (Greptile round 2): the cue is cleared across the whole
+#     near-tail band, but the seen-baseline may only advance within 80px.
+#     A reader at 81-249px who never saw an arrival must still get its cue
+#     when a later geometry-only render grows the transcript.
+# --------------------------------------------------------------------------- #
+def test_near_band_scroll_does_not_consume_an_unseen_reply():
+    source = _harness(
+        r"""
+S.messages = [
+  { role: 'user', content: 'Question 1' },
+  { role: 'assistant', content: 'Answer 1' },
+];
+container.scrollHeight = 5000;
+container.scrollTop = 4200; // distance 200: inside the near band, past 80px
+plantSeen();
+// A reply arrives while the reader is 200px away; its own render stayed under
+// the growth gate, so no cue was shown and the baseline stayed behind.
+S.messages.push({ role: 'assistant', content: 'A reply the reader has not seen yet.' });
+// The reader scrolls within the band (still 200px). The handler clears the cue
+// but must NOT consume the unseen reply as seen.
+if(typeof _markMessageTailCaughtUp === 'function') _markMessageTailCaughtUp(200);
+else _clearNewMessageScrollCue();
+// The reader drifts away, then a MEASUREMENT render grows without new content.
+container.scrollTop = 3000;
+const snap = _captureMessageScrollSnapshot();
+container.scrollHeight += 200;
+_scrollAfterMessageRender(false, snap);
+advanceSeen();
+console.log(JSON.stringify({ cue: cueState() }));
+"""
+    )
+    result = _run_node(source)
+    assert result["cue"]["label"] == "New message", (
+        "a reader inside the 81-249px band has not seen the reply; the cue "
+        f"must still raise, got {result['cue']}"
     )
     assert result["cue"]["visible"] is True
