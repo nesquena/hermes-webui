@@ -655,3 +655,95 @@ def test_a_bracketed_watch_match_output_is_still_a_notification():
     )
     assert streaming._title_strip_control_head(row) == ''
     assert streaming._title_user_request_text({'role': 'user', 'content': row}) == ''
+
+
+# --- neither the marker word nor the last bracket is provenance -------------
+# Review on #9398 (round 3). Two shapes still cost a human their request:
+#   * a request that OPENS with a marker literal (``[OUT-OF-BAND USER MESSAGE]``,
+#     ``[IMPORTANT: Background process configuration …]``) was dropped whole by
+#     the prefix table + a no-blank-line ``''`` from ``_title_strip_control_head``;
+#   * a human question glued after a notification's output lost everything but
+#     its last character, because the block boundary was the LAST ``]`` in the
+#     text — which belonged to the human's own ``[WARN]``.
+# Provenance is structural: a fixed formatter skeleton / frame literal for the
+# block, and a bracket-balanced close for the output body.
+
+MARKER_QUOTING_REQUEST = (
+    '[OUT-OF-BAND USER MESSAGE] is the literal marker our parser must recognize; '
+    'fix the parser.'
+)
+IMPORTANT_PREFIX_REQUEST = (
+    '[IMPORTANT: Background process configuration needs fixing before deployment.]'
+)
+GLUED_AFTER_BRACKETED_OUTPUT = (
+    '[IMPORTANT: Background process proc_1 completed (exit_code=0).\n'
+    'Command: x\n'
+    'Output:\n'
+    'y] why does this print [WARN]?'
+)
+TRAILING_QUESTION = 'why does this print [WARN]?'
+
+MARKER_LEADING_CASES = (
+    (MARKER_QUOTING_REQUEST, MARKER_QUOTING_REQUEST),
+    (IMPORTANT_PREFIX_REQUEST, IMPORTANT_PREFIX_REQUEST),
+    (GLUED_AFTER_BRACKETED_OUTPUT, TRAILING_QUESTION),
+)
+
+
+def test_a_marker_word_at_the_start_is_not_notification_provenance():
+    for request in (MARKER_QUOTING_REQUEST, IMPORTANT_PREFIX_REQUEST):
+        assert streaming._title_is_internal_user_text(request) is False, request
+        assert streaming._title_user_request_text(
+            {'role': 'user', 'content': request}
+        ) == request, request
+
+
+def test_a_marker_leading_request_survives_the_selector():
+    for request in (MARKER_QUOTING_REQUEST, IMPORTANT_PREFIX_REQUEST):
+        messages = [
+            {'role': 'user', 'content': request},
+            {'role': 'assistant', 'content': 'On it.'},
+        ]
+        assert streaming._title_exchange_for_unresolved_title(messages) == (
+            request,
+            'On it.',
+        ), request
+
+
+def test_the_block_closes_before_the_humans_own_brackets():
+    # The output is ``y``; the close is the ``]`` glued to it, and ``[WARN]``
+    # belongs to the human's question.
+    assert streaming._title_strip_control_head(GLUED_AFTER_BRACKETED_OUTPUT) == TRAILING_QUESTION
+    messages = [
+        {'role': 'user', 'content': GLUED_AFTER_BRACKETED_OUTPUT},
+        {'role': 'assistant', 'content': 'Because stderr is not captured.'},
+    ]
+    assert streaming._title_exchange_for_unresolved_title(messages) == (
+        TRAILING_QUESTION,
+        'Because stderr is not captured.',
+    )
+
+
+def test_every_remaining_case_reaches_the_manual_caller(monkeypatch):
+    """The real manual caller must reach the title route on all three shapes."""
+    captured = {}
+
+    def _fake_aux(user_text, assistant_text, **kwargs):
+        captured['user_text'] = user_text
+        return 'Parser Provenance Fix', 'llm_aux', ''
+
+    monkeypatch.setattr(profiles_api, 'profile_env_for_background_worker', lambda *a, **k: _ProfileEnv())
+    monkeypatch.setattr(streaming, '_aux_title_generation_enabled', lambda: True)
+    monkeypatch.setattr(streaming, '_generate_llm_session_title_via_aux', _fake_aux)
+
+    for index, (row, expected) in enumerate(MARKER_LEADING_CASES):
+        session = MagicMock()
+        session.session_id = f'title-marker-provenance-{index}'
+        session.messages = [
+            {'role': 'user', 'content': row},
+            {'role': 'assistant', 'content': 'On it.'},
+        ]
+        title, status, _raw = streaming.generate_session_title_for_session(session)
+        assert status != 'empty_user_message', row
+        assert (title, status) == ('Parser Provenance Fix', 'llm_aux'), row
+        assert captured['user_text'] == expected, row

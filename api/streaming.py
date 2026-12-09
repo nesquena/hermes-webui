@@ -5740,9 +5740,9 @@ def _latest_exchange_snippets(messages):
 #   * ``_source`` / ``display_kind`` — the structured stamps that
 #     ``stamp_message_source`` and the /steer row writer set on the rows they
 #     persist. These are authoritative: they survive content edits.
-#   * the rendered text prefixes — the fallback for rows that reach the
+#   * the rendered text markers — the fallback for rows that reach the
 #     selector without a stamp (replayed or hand-built history).
-# Every prefix here is one a real formatter emits with a FIXED opening phrase:
+# Every marker here is one a real formatter emits with a FIXED opening phrase:
 # see ``api/background_process.format_wakeup_prompt`` (completion, watch_match),
 # ``api/gateway_delegation_wakeup.WAKE_PROMPT`` (delegation), the agent-side
 # ``tools.process_registry_notifications.format_process_notification``
@@ -5773,15 +5773,25 @@ _TITLE_INTERNAL_DISPLAY_KINDS = frozenset({
     'hidden',
 })
 
-_TITLE_INTERNAL_USER_PREFIXES = (
-    '[IMPORTANT: Background process ',
-    '[IMPORTANT: A delegated subagent ',
-    '[Background process ',
-    '[ASYNC DELEGATION ',
-    '[OUT-OF-BAND USER MESSAGE',
-    '[SYSTEM NOTICE',
-    '[CONTEXT SUMMARY]:',
-    '[END OF PRIOR CONTEXT',
+# Frames the formatters render with a FIXED literal — the marker plus the
+# separator or terminator the formatter always emits. Each entry is structural,
+# never a bare marker word: ``[OUT-OF-BAND USER MESSAGE]`` on its own is how a
+# human quotes the frame, and ``[IMPORTANT: Background process configuration
+# needs fixing …]`` is an ordinary instruction. Rows that still carry their own
+# ``_source`` / ``display_kind`` stamp never need this table; it exists for
+# replayed and hand-built history whose stamps were lost.
+_TITLE_INTERNAL_MARKER_RES = (
+    # agent completion_notices.rendering — heartbeat
+    re.compile(r'\[Background process [^\n]*? heartbeat #\d+ — '),
+    # ... async delegation, single / batch / task-failed
+    re.compile(r'\[ASYNC DELEGATION (?:COMPLETE|BATCH COMPLETE|TASK FAILED) — '),
+    # the /steer control frame. Steer rows carry ``display_kind='steer'``, so a
+    # bare ``[OUT-OF-BAND USER MESSAGE]`` (the shape a human quotes when asking
+    # about the frame) stays a request.
+    re.compile(r'\[OUT-OF-BAND USER MESSAGE — '),
+    re.compile(r'\[SYSTEM NOTICE — '),
+    re.compile(r'\[CONTEXT SUMMARY\]:'),
+    re.compile(r'\[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW\]'),
 )
 
 # The drain path can glue notifications onto the front of a real request
@@ -5793,28 +5803,82 @@ _TITLE_INTERNAL_USER_PREFIXES = (
 # request — the body is full of lines like "Status: completed".
 _TITLE_BLOCK_SEPARATOR_RE = re.compile(r'\n[ \t]*\n')
 
-# The ``[IMPORTANT: …]`` formatters emit a FIXED skeleton that closes with ``]``,
-# so a block can be matched — and peeled off — structurally instead of by prefix.
-# This is what separates a real notification from a human who opens their request
-# with a bracketed instruction or quotes a marker shape and then asks something:
-# the human's text simply is not a block, so nothing is stripped and nothing is
-# dropped. ``watch_disabled`` / ``watch_overflow_*`` render
-# ``"[IMPORTANT: {free-text message}]"`` with no fixed skeleton, so they are not
-# matched here and fall back to the authoritative ``_source`` / ``display_kind``
-# stamps.
-_TITLE_NOTIFICATION_BLOCK_RE = re.compile(
+# The ``[IMPORTANT: …]`` formatters emit a FIXED skeleton, so a block is matched
+# — and peeled off — structurally instead of by prefix. This is what separates a
+# real notification from a human who opens their request with a bracketed
+# instruction or quotes a marker shape and then asks something: the human's text
+# simply is not a block, so nothing is stripped and nothing is dropped.
+# ``watch_disabled`` / ``watch_overflow_*`` render ``"[IMPORTANT: {free-text
+# message}]"`` with no fixed skeleton, so they are not matched here and fall back
+# to the authoritative ``_source`` / ``display_kind`` stamps.
+_TITLE_NOTIFICATION_HEAD_RE = re.compile(
     r'\[IMPORTANT: Background process [^\n]*?'
-    r'(?: completed \(exit[_ ]code[^)\n]*\)| matched watch pattern ".*?")\.'
-    r'\nCommand:[^\n]*\n(?:Output|Matched output):\n'
-    # The output body is free text and may itself contain ``]``, so the block
-    # boundary is the LAST ``]`` before a blank line — never the first one
-    # inside the output (which would leave a tail like ``Build failed]``
-    # looking like a human request).
-    r'(?:(?!\n[ \t]*\n).)*\]'
-    r'|\[IMPORTANT: A delegated subagent is reporting back\..*?\]'
-    r'|\[IMPORTANT: \d+ background processes completed\..*?\]',
-    re.S,
+    r'(?: completed \(exit[_ ]code[^)\n]*\)| matched watch pattern "[^\n]*?")\.'
+    r'|\[IMPORTANT: A delegated subagent is reporting back\.'
+    r'|\[IMPORTANT: \d+ background processes completed\.'
 )
+
+# A completion / watch_match body is command output rather than prose, so where
+# its block ends needs a scan (``_title_notification_block_end``): the output may
+# itself contain brackets.
+_TITLE_OUTPUT_BLOCK_HEAD_RE = re.compile(
+    r'\[IMPORTANT: Background process [^\n]*?'
+    r'(?: completed \(exit[_ ]code[^)\n]*\)| matched watch pattern "[^\n]*?")\.'
+    r'(?:\nCommand:[^\n]*)?\n(?:Output|Matched output):\n'
+)
+
+# Blocks whose body is prose rather than command output: the first ``]`` closes.
+_TITLE_SIMPLE_BLOCK_RES = (
+    re.compile(r'\[IMPORTANT: A delegated subagent is reporting back\.'),
+    re.compile(r'\[IMPORTANT: \d+ background processes completed\.'),
+)
+
+# A single block is bounded; the scan never walks a whole long message.
+_TITLE_BLOCK_SCAN_LIMIT = 20000
+
+
+def _title_notification_block_end(value: str) -> int:
+    """Return the offset just past a leading control block's closing ``]``, or -1.
+
+    A completion's ``Output:`` body is free text and may itself contain ``]``
+    (``items=[1, 2]``). "The first bracket" truncates the block there and leaves
+    ``Build failed]`` looking like a human request; "the last bracket" runs past
+    the close and eats a human's own ``[WARN]``. The boundary is structural
+    instead: the close is the first ``]`` in the body with no unclosed ``[``
+    before it — exactly the bracket the formatter appends after the output.
+    """
+    head = _TITLE_OUTPUT_BLOCK_HEAD_RE.match(value)
+    if head:
+        depth = 0
+        first_close = -1
+        limit = min(len(value), head.end() + _TITLE_BLOCK_SCAN_LIMIT)
+        for index in range(head.end(), limit):
+            char = value[index]
+            if char == '[':
+                depth += 1
+            elif char == ']':
+                if depth == 0:
+                    return index + 1
+                depth -= 1
+                if first_close < 0:
+                    first_close = index + 1
+        # An output whose brackets never balance (``_truncate`` can cut a list
+        # mid-item, a ``grep [`` pattern stays open) has no structural close.
+        # The formatter appends exactly one ``]`` after the output, so the last
+        # one before the block's blank-line separator is that close; the first
+        # ``]`` only stands in when the separator holds none at all.
+        separator = _TITLE_BLOCK_SEPARATOR_RE.search(value, head.end())
+        window_end = separator.start() if separator else limit
+        last_close = value.rfind(']', head.end(), min(limit, window_end))
+        if last_close >= 0:
+            return last_close + 1
+        return first_close
+    for pattern in _TITLE_SIMPLE_BLOCK_RES:
+        head = pattern.match(value)
+        if head:
+            close = value.find(']', head.end())
+            return close + 1 if close >= 0 else -1
+    return -1
 
 
 def _title_row_is_internal_user(msg) -> bool:
@@ -5836,13 +5900,22 @@ def _title_row_is_internal_user(msg) -> bool:
 
 
 def _title_is_internal_user_text(text) -> bool:
-    """True when *text* is (or starts with) an injected control block."""
+    """True when *text* opens with a control block a formatter really emits.
+
+    Provenance is structural — a fixed skeleton or a fixed frame literal — never
+    a bare marker word. ``[IMPORTANT: Background process configuration needs
+    fixing before deployment.]`` and ``[OUT-OF-BAND USER MESSAGE] is the literal
+    marker our parser must recognize`` are ordinary requests that open with a
+    marker, and both stay human text.
+    """
     stripped = str(text or '').lstrip()
     if not stripped:
         return False
-    if _TITLE_NOTIFICATION_BLOCK_RE.match(stripped):
+    if _title_notification_block_end(stripped) > 0:
         return True
-    return any(stripped.startswith(prefix) for prefix in _TITLE_INTERNAL_USER_PREFIXES)
+    if _TITLE_NOTIFICATION_HEAD_RE.match(stripped):
+        return True
+    return any(pattern.match(stripped) for pattern in _TITLE_INTERNAL_MARKER_RES)
 
 
 def _title_strip_control_head(text) -> str:
@@ -5853,7 +5926,7 @@ def _title_strip_control_head(text) -> str:
     structured ``[IMPORTANT: …]`` block is peeled off by its skeleton, so what
     follows it is human text whether or not a blank line separates them — a
     request that merely quotes a marker shape and then asks something keeps its
-    own words. For the remaining prefix shapes, blocks are separated from each
+    own words. For the remaining frame shapes, blocks are separated from each
     other and from the request by a blank line; a control block with no
     blank-line separator is a whole notification, and its body ("Status:
     completed", "Output: ...") is not a request. Repeated blocks are peeled off
@@ -5861,9 +5934,9 @@ def _title_strip_control_head(text) -> str:
     """
     value = str(text or '').strip()
     for _ in range(8):
-        block = _TITLE_NOTIFICATION_BLOCK_RE.match(value)
-        if block:
-            value = value[block.end():].strip()
+        end = _title_notification_block_end(value)
+        if end > 0:
+            value = value[end:].strip()
             if not value:
                 return ''
             if not _title_is_internal_user_text(value):
