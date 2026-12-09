@@ -102,7 +102,16 @@ async function cancelSessionStream(session){
     // #8668 gate (idle action controls): same idle-without-terminal path as
     // cancelStream() — repaint from the idled state so the settled transcript
     // offers Edit and Regenerate instead of keeping the running-turn footer.
-    if(typeof renderMessages==='function') renderMessages({preserveScroll:true});
+    // Closing the stream above also closes the only channel left that could
+    // deliver cancel_stream()'s session snapshot, while the turn's streamed
+    // text lives only in the INFLIGHT entry / live DOM just cleared. Adopt the
+    // persisted snapshot BEFORE repainting; a plain repaint would rebuild from
+    // the older S.messages and erase the partial answer (greptile #8668).
+    if(typeof adoptCancelledSessionSnapshotThenRepaint==='function'){
+      await adoptCancelledSessionSnapshotThenRepaint(sid);
+    }else if(typeof renderMessages==='function'){
+      renderMessages({preserveScroll:true});
+    }
   }
   if(typeof _clearPendingPromptsForSession==='function') _clearPendingPromptsForSession(sid);
   if(typeof stopApprovalPollingForSession==='function') stopApprovalPollingForSession(sid);

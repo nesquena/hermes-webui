@@ -2725,6 +2725,66 @@ function closeOtherLiveStreams(activeSid){
   }
 }
 
+// #8668 follow-up (greptile): the sidebar Stop closes the local SSE transport
+// before the backend's terminal `cancel` event can arrive, so that event's
+// embedded session snapshot — the one carrying cancel_stream()'s captured
+// partials — is never adopted. The partial answer then lives only in the
+// INFLIGHT entry and the live DOM, both of which the Stop clears; repainting
+// from the stale S.messages silently erases it. cancel_stream() persists the
+// cancelled turn (partials + cancel marker, active_stream_id cleared) before
+// answering the HTTP cancel, so reload that snapshot and adopt it BEFORE the
+// idle repaint.
+async function adoptCancelledSessionSnapshot(sid){
+  if(!sid||typeof api!=='function') return false;
+  if(!S.session||S.session.session_id!==sid) return false;
+  let payload=null;
+  try{
+    const data=await api(`/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0&msg_limit=30&expand_renderable=1`);
+    payload=data&&data.session;
+  }catch(_){ return false; }
+  if(!payload||typeof payload!=='object') return false;
+  // Same guards as the terminal cancel handler's snapshot adapter: reject a
+  // mismatched session and a view the user has already switched away from.
+  if(payload.session_id&&payload.session_id!==sid) return false;
+  if(!S.session||S.session.session_id!==sid) return false;
+  // A snapshot whose turn is still active has not captured the cancellation
+  // yet; adopting it would erase the partial exactly like the plain repaint.
+  if(payload.active_stream_id) return false;
+  S.session=payload;
+  const nextMsgs=(payload.messages||[]).filter(m=>m&&m.role);
+  if(typeof _adoptRegenerationRevision==='function') _adoptRegenerationRevision(payload);
+  if(typeof _messagesTruncated!=='undefined') _messagesTruncated=!!payload._messages_truncated;
+  if(typeof _oldestIdx!=='undefined') _oldestIdx=payload._messages_offset||0;
+  // `_carryForwardEphemeralTurnFields` is defined inside attachLiveStream and
+  // exposed on window; the bare identifier is not resolvable from this scope.
+  const _carryForward=(typeof window!=='undefined'&&typeof window._carryForwardEphemeralTurnFields==='function')
+    ? window._carryForwardEphemeralTurnFields
+    : null;
+  S.messages=_carryForward?_carryForward(S.messages||[], nextMsgs):nextMsgs;
+  if(typeof _hydrateTodosFromSession==='function') _hydrateTodosFromSession(S.session);
+  if(typeof clearLiveToolCards==='function') clearLiveToolCards();
+  if(typeof removeThinking==='function') removeThinking();
+  if(typeof _markSessionViewed==='function') _markSessionViewed(sid, payload.message_count??S.messages.length);
+  return true;
+}
+
+// Bounded: cancel_stream() writes the snapshot before it answers, so the first
+// read normally wins; the retries only absorb a slow reload. Give up — keeping
+// the live output, no repaint — when the user switched away or a drained
+// queued turn took the pane over (repainting then would clobber its live turn).
+async function adoptCancelledSessionSnapshotThenRepaint(sid){
+  for(const delay of [0,150,450]){
+    if(delay) await new Promise(resolve=>setTimeout(resolve,delay));
+    if(!S.session||S.session.session_id!==sid) return false;
+    if(S.busy) return false;
+    if(await adoptCancelledSessionSnapshot(sid)){
+      if(typeof renderMessages==='function') renderMessages({preserveScroll:true});
+      return true;
+    }
+  }
+  return false;
+}
+
 function _dispatchExtensionTurnLifecycle(type,sessionId,streamId,details={}){
   const runtime=typeof window!=='undefined'&&window.HermesExtensionSettings;
   const dispatch=runtime&&runtime._dispatchTurnLifecycle;

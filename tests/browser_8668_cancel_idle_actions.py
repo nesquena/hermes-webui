@@ -11,12 +11,22 @@ WHY THIS EXISTS
   driver reproduces both cancellation paths on the real page and asserts the
   settled idle transcript still opens the correct prompt.
 
+  The sidebar Stop also closes the local SSE transport, so it can no longer
+  receive the terminal `cancel` event that carries cancel_stream()'s persisted
+  session snapshot. The streamed partial answer lives only in the live DOM and
+  the INFLIGHT entry the Stop clears. The sidebar scenario therefore also paints
+  a live partial and serves the post-cancel session snapshot, and asserts the
+  idle repaint keeps that partial on screen instead of rebuilding from the
+  stale S.messages.
+
 WHY IT PASSES ON FROZEN MASTER AND FAILS ON THE #8643 BUSY GATE
   Frozen master never hides Edit, so both cancellation paths leave it on
-  screen. The #8643 change hides it while `S.busy`; only a cancellation path
-  that forgets to repaint after idling loses it. That makes this the exact
-  differential the gate asked for: master 1/1, broken integration 0/1,
-  repaired head 1/1 again.
+  screen, and it never repaints after a Stop, so the live partial survives by
+  accident. The #8643 change hides Edit while `S.busy`; a cancellation path that
+  forgets to repaint loses Edit, and a repaint taken BEFORE adopting the
+  persisted cancellation snapshot loses the partial. That makes this the exact
+  differential the gate asked for: master 1/1, broken integration 0/1, repaired
+  head 1/1 again.
 
 WHAT THIS CHECKS
   Per scenario, on a fresh page:
@@ -29,7 +39,9 @@ WHAT THIS CHECKS
       it must open that turn's prompt, Copy must still be there, and the
       queue-drain hook must have fired exactly once for this session.
   Scenario "cancel-stream": cancelStream() with `{cancelled:false}`.
-  Scenario "sidebar-stop": cancelSessionStream() on the current session.
+  Scenario "sidebar-stop": cancelSessionStream() on the current session, with
+    the live partial painted and the post-cancel session snapshot served:
+    the partial must survive the idle repaint.
 
 SCOPE
   Agent-free, like tests/browser_smoke.py: the real server.py on an ephemeral
@@ -78,6 +90,7 @@ MESSAGES = [
     {"role": "assistant", "content": FINAL_TEXT},
 ]
 PROBE_USER_TEXT = "Probe message for the cancellation path."
+PARTIAL_TEXT = "Partial answer that must survive the sidebar Stop."
 LAST_USER_IDX = str(len(MESSAGES))
 
 IMPORT_AND_LOAD_JS = """async ({messages, finalText}) => {
@@ -126,6 +139,8 @@ ACTION_BUTTONS_JS = """() => {
     assistantRows: assistant.map(row => row.idx),
     edit: users.filter(row => row.has).map(row => row.idx),
     copyCount: copy,
+    partialVisible: !!window.__cancelPartialText
+      && ((document.querySelector('#msgInner') || {}).innerText || '').includes(window.__cancelPartialText),
     renderedText: ((document.querySelector('#msgInner') || {}).innerText || '').slice(0, 200),
   };
 }
@@ -135,7 +150,7 @@ ACTION_BUTTONS_JS = """() => {
 # flag, an INFLIGHT snapshot, one more user row, and a render that ran while
 # busy (which is what omits Edit on the #8643 gate). The queue-drain hook is
 # wrapped so the single-drain contract is observable.
-SETUP_JS = """({sid, streamId, userText}) => {
+SETUP_JS = """({sid, streamId, userText, partialText}) => {
   S.session.active_stream_id = streamId;
   S.activeStreamId = streamId;
   S.messages.push({role: 'user', content: userText});
@@ -147,6 +162,10 @@ SETUP_JS = """({sid, streamId, userText}) => {
     window.__drains.push(owner);
     return realShift.apply(this, arguments);
   };
+  // Optional: paint the live assistant segment the SSE stream owns. It is
+  // DOM-only — it never lands in S.messages until the turn settles — so a
+  // repaint that rebuilds from S.messages loses it unless the persisted
+  // cancellation snapshot is adopted first.
   window.__renderLog = [];
   const realRender = window.renderMessages;
   window.renderMessages = function () {
@@ -154,6 +173,14 @@ SETUP_JS = """({sid, streamId, userText}) => {
     return realRender.apply(this, arguments);
   };
   renderMessages();
+  if (partialText) {
+    const inner = document.querySelector('#msgInner');
+    const live = document.createElement('div');
+    live.className = 'assistant-segment live-partial';
+    live.textContent = partialText;
+    inner.appendChild(live);
+    window.__cancelPartialText = partialText;
+  }
   const probe = %s;
   return probe();
 }""" % ACTION_BUTTONS_JS
@@ -166,6 +193,34 @@ def _exercise(page, mode: str) -> list[str]:
     sid = page.evaluate(IMPORT_AND_LOAD_JS, {"messages": MESSAGES, "finalText": FINAL_TEXT})
     stream_id = f"probe-{mode}-stream"
     cancel_hits: list[str] = []
+    session_hits: list[str] = []
+    partial_text = PARTIAL_TEXT if mode == "sidebar-stop" else ""
+    # The sidebar Stop closes the SSE transport, so the backend's terminal
+    # cancel snapshot can no longer arrive. Serve the same persisted snapshot
+    # over GET /api/session: the probe user row, the streamed partial, and the
+    # cancel marker, with active_stream_id already cleared.
+    settled = None
+    if partial_text:
+        base_session = page.evaluate("() => JSON.parse(JSON.stringify(S.session))")
+        server_messages = list(MESSAGES) + [
+            {"role": "user", "content": PROBE_USER_TEXT},
+            {"role": "assistant", "content": partial_text},
+            {
+                "role": "assistant",
+                "content": "**Task cancelled:** Task cancelled.\n\n"
+                           "*The run was cancelled by the user before it finished.*",
+                "_error": True,
+                "provider_details": "Task cancelled.",
+                "provider_details_label": "Cancellation details",
+            },
+        ]
+        settled = dict(base_session)
+        settled.update({
+            "messages": server_messages,
+            "message_count": len(server_messages),
+            "active_stream_id": None,
+            "pending_user_message": None,
+        })
 
     def boundary(route):
         url = urlsplit(route.request.url)
@@ -173,16 +228,25 @@ def _exercise(page, mode: str) -> list[str]:
             cancel_hits.append(url.query)
             route.fulfill(json={"cancelled": False} if mode == "cancel-stream"
                           else {"ok": True, "cancelled": True})
+        elif settled is not None and url.path == "/api/session":
+            session_hits.append(url.query)
+            route.fulfill(json={"session": settled})
         else:
             route.fallback()
 
-    pattern = "**/api/chat/cancel*"
-    page.route(pattern, boundary)
+    patterns = ["**/api/chat/cancel*"] + (["**/api/session?*"] if settled is not None else [])
+    for pattern in patterns:
+        page.route(pattern, boundary)
     try:
-        busy = page.evaluate(SETUP_JS, {"sid": sid, "streamId": stream_id, "userText": PROBE_USER_TEXT})
+        busy = page.evaluate(SETUP_JS, {
+            "sid": sid, "streamId": stream_id,
+            "userText": PROBE_USER_TEXT, "partialText": partial_text,
+        })
         problems: list[str] = []
         if not busy["busy"] or busy["copyCount"] < 1 or FINAL_TEXT not in busy["renderedText"]:
             problems.append(f"{mode}: could not paint the running-turn state: {busy}")
+        if partial_text and not busy["partialVisible"]:
+            problems.append(f"{mode}: could not paint the live partial: {busy}")
         if mode == "cancel-stream":
             accepted = page.evaluate("() => cancelStream('probe-cancel')")
         else:
@@ -199,6 +263,12 @@ def _exercise(page, mode: str) -> list[str]:
             problems.append(f"{mode}: the pane never reported idle: {idle}")
         if not idle["copyCount"] or FINAL_TEXT not in idle["renderedText"]:
             problems.append(f"{mode}: the transcript itself did not render: {idle}")
+        if partial_text and not idle["partialVisible"]:
+            problems.append(
+                f"{mode}: the idle repaint erased the partial answer;"
+                " the persisted cancellation snapshot must be adopted before repainting"
+                f" (session snapshot GETs: {len(session_hits)})"
+            )
         if idle["edit"] != [LAST_USER_IDX]:
             problems.append(
                 f"{mode}: Edit sits on rows {idle['edit']}, expected the last user row"
@@ -215,7 +285,8 @@ def _exercise(page, mode: str) -> list[str]:
             print(f"OK  {mode} — cancelled turn repaints an idle transcript with working Edit")
         return problems
     finally:
-        page.unroute(pattern, boundary)
+        for pattern in patterns:
+            page.unroute(pattern, boundary)
 
 
 def main() -> int:
