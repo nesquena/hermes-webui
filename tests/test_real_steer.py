@@ -654,7 +654,12 @@ class TestFrontendWiring:
               const retry = recovery.children[1];
               assert.strictEqual(retry.textContent, 'clarify_send');
               retry.listeners.click();
-              await Promise.resolve();
+              // The retry fires _trySteer without awaiting it, and the uncertain
+              // restore path now awaits _steerPersistDraftForOwner. Drain all
+              // pending microtasks (setImmediate) instead of a fixed number of
+              // Promise.resolve ticks, or the retry's recovery chip can land in
+              // the NEXT case's freshly reset `inner`.
+              await new Promise(resolve => setImmediate(resolve));
               assert.strictEqual(sendCalls, 1);
               assert.strictEqual(sendInput, msg);
               assert.deepStrictEqual(sendOptions, {{literalSlash:true}});
@@ -701,8 +706,10 @@ class TestFrontendWiring:
               const retry = recovery.children[1];
               assert.strictEqual(retry.textContent, 'steer_recovery_retry');
               retry.listeners.click();
-              await Promise.resolve();
-              await Promise.resolve();
+              // Same drain as above: the retry's second _trySteer has one more
+              // await in the restore path now, so fixed microtask ticks let it
+              // spill into the next case and add a stray recovery chip there.
+              await new Promise(resolve => setImmediate(resolve));
               assert.strictEqual(sendCalls, 0);
               assert.strictEqual(apiCalls, 2);
             }}
