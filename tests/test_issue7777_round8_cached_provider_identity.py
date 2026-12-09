@@ -16,6 +16,12 @@ route the turn to the wrong backend after a cache hit.
 Two providers advertising the same slash-qualified id is the exact shape the
 finding names: ``_apply_provider_prefix`` deliberately skips ids containing
 ``/`` (already routable), so the collision survives until dedup runs.
+
+Assertions are written against INVARIANTS (two rows, distinct ids, the prefix
+belongs to the row's own provider), never a fixed provider spelling: in a
+full-suite shard an earlier test can leave this provider resolved as
+``custom:beta`` rather than ``beta``, and a literal ``@beta:...`` assertion
+turns that environment difference into a false red on the control arm.
 """
 
 from __future__ import annotations
@@ -23,6 +29,8 @@ from __future__ import annotations
 import pytest
 
 from api import config
+
+MODEL = "google/gemma-4-27b"
 
 
 @pytest.fixture
@@ -79,13 +87,17 @@ def _ids(payload, bucket="groups"):
     ]
 
 
-def _rows_by_provider(payload):
-    return {
-        str(g.get("provider_id")): [
-            str(m.get("id")) for m in (g.get("models") or [])
-        ]
-        for g in payload.get("groups") or []
-    }
+def _collision_rows(payload):
+    """``[(provider_id, id)]`` for every row that is MODEL, bare or prefixed."""
+    rows = []
+    for group in payload.get("groups") or []:
+        pid = str(group.get("provider_id") or "")
+        for slot in ("models", "extra_models"):
+            for m in group.get(slot) or []:
+                mid = str(m.get("id") or "")
+                if mid == MODEL or mid.endswith(":" + MODEL):
+                    rows.append((pid, mid))
+    return rows
 
 
 def test_cached_reads_keep_the_dedup_prefix_for_colliding_ids(
@@ -101,30 +113,41 @@ def test_cached_reads_keep_the_dedup_prefix_for_colliding_ids(
     config.invalidate_models_cache(delete_disk=False)
     disk = config.get_available_models()
 
-    cold_ids = _ids(cold)
-    assert len(cold_ids) == len(set(cold_ids)), (
-        "control arm is broken: the cold builder produced duplicate ids, so "
-        f"the cache arms cannot be judged ({sorted(cold_ids)})"
+    cold_rows = _collision_rows(cold)
+    assert len(cold_rows) == 2, (
+        f"control arm: expected one row per provider for {MODEL}, got {cold_rows}"
     )
-    assert "@beta:google/gemma-4-27b" in cold_ids, (
-        "control arm is broken: the cold builder did not prefix the second "
-        f"provider's colliding id ({sorted(cold_ids)})"
+    cold_ids = [mid for _, mid in cold_rows]
+    assert len(set(cold_ids)) == 2, (
+        "control arm is broken: the cold builder served the colliding id under "
+        f"the same value twice, so the cache arms cannot be judged ({cold_rows})"
     )
 
     for label, payload in (("warm", warm), ("disk", disk)):
-        ids = _ids(payload)
+        rows = _collision_rows(payload)
+        ids = [mid for _, mid in rows]
+        assert len(rows) == 2, (
+            f"{label} read lost a provider's row for {MODEL} ({rows})"
+        )
         duplicates = sorted({i for i in ids if ids.count(i) > 1})
         assert not duplicates, (
             f"{label} read exposed duplicate model ids {duplicates}: the cached "
             "projection dropped _deduplicate_model_ids(), so two providers are "
-            "indistinguishable and a selection can route through the wrong one"
+            "indistinguishable and a selection can route through the wrong one "
+            f"({rows})"
         )
-        assert "@beta:google/gemma-4-27b" in ids, (
-            f"{label} read lost the @provider: prefix on the colliding id; the "
-            f"row cannot preserve which provider the user picked ({sorted(ids)})"
+        prefixed = [(pid, mid) for pid, mid in rows if mid != MODEL]
+        assert len(prefixed) == 1, (
+            f"{label} read must leave exactly one canonical id and prefix the "
+            f"other ({rows})"
+        )
+        pid, mid = prefixed[0]
+        assert mid.startswith("@") and pid and pid in mid, (
+            f"{label} read prefixed the colliding id with a foreign provider "
+            f"({pid!r} vs {mid!r}); the row cannot preserve the selection"
         )
 
-    assert _ids(warm) == cold_ids == _ids(disk), (
+    assert _ids(warm) == _ids(cold) == _ids(disk), (
         "the picker view differs between cold, warm-memory and disk reads"
     )
 
@@ -141,17 +164,17 @@ def test_cached_reads_keep_canonical_ids_for_slash_command_resolution(
     config.get_available_models(force_refresh=True)
     warm = config.get_available_models()
 
-    rows = _rows_by_provider(warm)
     canonical = _ids(warm, "_unfiltered_groups")
     assert canonical, (
         "a warm read that deduped the picker view must publish the canonical "
         "identities alongside it, or an explicit /model <id> stops resolving"
     )
-    assert canonical.count("google/gemma-4-27b") == 2, (
+    assert canonical.count(MODEL) == 2, (
         "the unfiltered view must carry the id under BOTH providers unchanged "
-        f"({rows})"
+        f"({_collision_rows(warm)})"
     )
-    assert "@beta:google/gemma-4-27b" not in canonical, (
-        "the unfiltered view picked up the dedup prefix; /model with the typed "
+    leaked = [i for i in canonical if i.startswith("@") and i.endswith(":" + MODEL)]
+    assert not leaked, (
+        "the unfiltered view picked up dedup prefixes; /model with the typed "
         f"id would no longer match ({sorted(canonical)})"
     )
