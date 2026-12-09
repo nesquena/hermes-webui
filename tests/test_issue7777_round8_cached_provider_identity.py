@@ -3,25 +3,29 @@
 Greptile review (2026-12-08, ``api/config.py:3182``): the cache-publication
 path stores the builder's UNFILTERED groups (routing provenance must never see
 the picker policy), and every cache read re-projects them into the picker view
-via ``_picker_projection_from_cached_catalog``. That projection re-applies the
+via ``_picker_projection_from_cached_catalog``. That projection re-applied the
 exclusion filter and the visible/overflow split, but NOT
 ``_deduplicate_model_ids()`` — the step that prefixes an id advertised by 2+
 providers with ``@provider:``.
 
-Cold responses carry the prefix, so the two rows are distinguishable. Warm
-memory and disk responses served both providers under the same bare id: the
-value can no longer say which provider the user picked, and resolution can
-route the turn to the wrong backend after a cache hit.
+A cold response carried the prefix, so the rows were distinguishable. A warm
+memory or disk response served both providers under the same bare id: the value
+could no longer say which provider the user picked, and resolution could route
+the turn to the wrong backend after a cache hit.
 
 Two providers advertising the same slash-qualified id is the exact shape the
 finding names: ``_apply_provider_prefix`` deliberately skips ids containing
 ``/`` (already routable), so the collision survives until dedup runs.
 
-Assertions are written against INVARIANTS (two rows, distinct ids, the prefix
-belongs to the row's own provider), never a fixed provider spelling: in a
-full-suite shard an earlier test can leave this provider resolved as
-``custom:beta`` rather than ``beta``, and a literal ``@beta:...`` assertion
-turns that environment difference into a false red on the control arm.
+These tests drive the projection directly with a synthetic cached payload
+rather than through the real catalog builder. The builder fixture was tried
+first and rejected on evidence: which providers it detects (and therefore
+whether a configured provider keeps its bare id or becomes ``custom:<name>``)
+depends on ambient credential/plugin state, so the end-to-end assertions
+flipped between local and CI runs — and in the ``custom_providers`` shape the
+builder prefixes every model before the collision exists, leaving the test
+green with the fix reverted (vacuous green). The unit seam is deterministic and
+is exactly where the defect lived.
 """
 
 from __future__ import annotations
@@ -35,49 +39,41 @@ from api import config
 MODEL = "google/gemma-4-27b"
 
 
-@pytest.fixture
-def _two_colliding_providers(monkeypatch, tmp_path):
-    """Drive the REAL builder with two providers sharing a slash-qualified id."""
-    cfg = {
-        "model": {"default": "google/gemma-4-27b", "provider": "alpha"},
-        "providers": {
-            "alpha": {
-                "name": "Alpha",
-                "api": "https://alpha.example.com",
-                "transport": "chat_completions",
-                "models_discovered": True,
-                "models": {"google/gemma-4-27b": {}, "alpha-only": {}},
-            },
-            "beta": {
-                "name": "Beta",
-                "api": "https://beta.example.com",
-                "transport": "chat_completions",
-                "models_discovered": True,
-                "models": {"google/gemma-4-27b": {}, "beta-only": {}},
-            },
-        },
-    }
-    monkeypatch.setattr(config, "cfg", cfg, raising=False)
+@pytest.fixture(autouse=True)
+def _empty_picker_excludes(monkeypatch):
+    """Keep the projection's exclusion step inert; these tests are about identity."""
     monkeypatch.setattr(config, "load_settings", lambda: {})
-    monkeypatch.setattr(config, "_get_config_path", lambda: tmp_path / "config.yaml")
-    monkeypatch.setattr(config, "_get_auth_store_path", lambda: tmp_path / "auth.json")
-    monkeypatch.setattr(
-        config, "_get_models_cache_path", lambda: tmp_path / "models_cache.json"
-    )
-    monkeypatch.setattr(config, "_models_cache_source_fingerprint", lambda: {"test": 1})
-    monkeypatch.setattr(config, "reload_config_if_stale", lambda: None)
-    monkeypatch.setattr(config, "reload_config", lambda: None)
-    monkeypatch.setattr(config, "_cfg_mtime", 0.0, raising=False)
-    monkeypatch.setattr(config, "_LIVE_REBUILD_BUDGET_SECONDS", 0.0, raising=False)
-    monkeypatch.setattr(
-        config,
-        "_read_live_provider_model_ids",
-        lambda pid: {
-            "alpha": ["google/gemma-4-27b", "alpha-only"],
-            "beta": ["google/gemma-4-27b", "beta-only"],
-        }.get(pid, []),
-    )
-    config.invalidate_models_cache()
+
+
+def _cached_payload():
+    """The builder's unfiltered routing catalog, in the shape the cache stores.
+
+    Both rows arrive under the SAME bare id — ``_apply_provider_prefix`` only
+    prefixes ids without a ``/`` — which is precisely the state the projection
+    has to resolve.
+    """
+    return {
+        "active_provider": "openrouter",
+        "default_model": None,
+        "groups": [
+            {
+                "provider": "OpenRouter",
+                "provider_id": "openrouter",
+                "models": [
+                    {"id": MODEL, "label": MODEL},
+                    {"id": "openrouter-only", "label": "openrouter-only"},
+                ],
+            },
+            {
+                "provider": "Gemini",
+                "provider_id": "gemini",
+                "models": [
+                    {"id": MODEL, "label": MODEL},
+                    {"id": "gemini-only", "label": "gemini-only"},
+                ],
+            },
+        ],
+    }
 
 
 def _ids(payload, bucket="groups"):
@@ -89,102 +85,85 @@ def _ids(payload, bucket="groups"):
     ]
 
 
-def _collision_rows(payload):
-    """``[(provider_id, id)]`` for every row that is MODEL, bare or prefixed."""
-    rows = []
-    for group in payload.get("groups") or []:
-        pid = str(group.get("provider_id") or "")
-        for slot in ("models", "extra_models"):
-            for m in group.get(slot) or []:
-                mid = str(m.get("id") or "")
-                if mid == MODEL or mid.endswith(":" + MODEL):
-                    rows.append((pid, mid))
-    return rows
+def _rows(payload, bucket="groups"):
+    return [
+        (str(group.get("provider_id") or ""), [str(m.get("id")) for m in (group.get("models") or [])])
+        for group in payload.get(bucket) or []
+    ]
 
 
-def test_cached_reads_keep_the_dedup_prefix_for_colliding_ids(
-    _two_colliding_providers,
-):
-    """cold / warm-memory / disk must agree, and all must stay distinguishable.
+def test_the_cache_stores_the_unfiltered_universe():
+    """The cached ``groups`` ARE the builder's unfiltered groups (the premise).
 
-    The cold arm is the control: if the builder itself stopped deduplicating,
-    this test must not be able to blame the cache.
+    If this ever stops holding, the projection tests below are describing a
+    state the cache cannot produce.
     """
-    cold = config.get_available_models(force_refresh=True)
-    warm = config.get_available_models()
-    config.invalidate_models_cache(delete_disk=False)
-    disk = config.get_available_models()
-
-    cold_rows = _collision_rows(cold)
-    assert len(cold_rows) == 2, (
-        f"control arm: expected one row per provider for {MODEL}, got {cold_rows}"
+    builder_payload = {
+        "groups": [
+            {"provider_id": "gemini", "models": [{"id": "@gemini:" + MODEL}]},
+            {"provider_id": "openrouter", "models": [{"id": MODEL}]},
+        ],
+        "_unfiltered_groups": [
+            {"provider_id": "gemini", "models": [{"id": MODEL}]},
+            {"provider_id": "openrouter", "models": [{"id": MODEL}]},
+        ],
+    }
+    cached = config._unfiltered_catalog_for_cache(builder_payload)
+    assert cached["groups"] is builder_payload["_unfiltered_groups"], (
+        "the cache published the deduped picker groups; provenance and the "
+        "projection would then both read a picker view"
     )
-    cold_ids = [mid for _, mid in cold_rows]
-    assert len(set(cold_ids)) == 2, (
-        "control arm is broken: the cold builder served the colliding id under "
-        f"the same value twice, so the cache arms cannot be judged ({cold_rows})"
+    assert "_unfiltered_groups" not in cached
+
+
+def test_cached_projection_dedups_ids_shared_by_two_providers():
+    """The picker view must never hand the browser two rows with the same id."""
+    projected = config._picker_projection_from_cached_catalog(
+        copy.deepcopy(_cached_payload())
+    )
+    assert projected is not None
+
+    rows = _rows(projected)
+    flat = [mid for _, ids in rows for mid in ids]
+    assert len(flat) == len(set(flat)), (
+        "the cached projection served the colliding id twice: both providers are "
+        "indistinguishable and a selection can route through the wrong one "
+        f"({rows})"
     )
 
-    for label, payload in (("warm", warm), ("disk", disk)):
-        rows = _collision_rows(payload)
-        ids = [mid for _, mid in rows]
-        assert len(rows) == 2, (
-            f"{label} read lost a provider's row for {MODEL} ({rows})"
-        )
-        duplicates = sorted({i for i in ids if ids.count(i) > 1})
-        assert not duplicates, (
-            f"{label} read exposed duplicate model ids {duplicates}: the cached "
-            "projection dropped _deduplicate_model_ids(), so two providers are "
-            "indistinguishable and a selection can route through the wrong one "
-            f"({rows})"
-        )
-        prefixed = [(pid, mid) for pid, mid in rows if mid != MODEL]
-        assert len(prefixed) == 1, (
-            f"{label} read must leave exactly one canonical id and prefix the "
-            f"other ({rows})"
-        )
-        pid, mid = prefixed[0]
-        assert mid.startswith("@") and pid and pid in mid, (
-            f"{label} read prefixed the colliding id with a foreign provider "
-            f"({pid!r} vs {mid!r}); the row cannot preserve the selection"
-        )
-
-    # Compare as multisets: the projection now mirrors the builder's ordering
-    # pass (asserted on its own below), and an ambient provider group in a
-    # full-suite shard must not turn a content check into an ordering red.
-    assert sorted(_ids(warm)) == sorted(_ids(cold)) == sorted(_ids(disk)), (
-        "the picker view differs between cold, warm-memory and disk reads"
+    collision = [
+        (pid, mid)
+        for pid, ids in rows
+        for mid in ids
+        if mid == MODEL or mid.endswith(":" + MODEL)
+    ]
+    assert len(collision) == 2, f"both providers must still be listed ({rows})"
+    prefixed = [(pid, mid) for pid, mid in collision if mid != MODEL]
+    assert len(prefixed) == 1, (
+        f"exactly one row keeps the canonical id and the other is prefixed ({collision})"
     )
-    assert sorted(_collision_rows(warm)) == sorted(_collision_rows(cold)) == sorted(
-        _collision_rows(disk)
-    ), "the colliding rows differ between cold, warm-memory and disk reads"
-
-
-def test_cached_reads_keep_canonical_ids_for_slash_command_resolution(
-    _two_colliding_providers,
-):
-    """The picker view is deduped; the unfiltered view keeps canonical ids.
-
-    ``/model google/gemma-4-27b`` must still resolve against the identity the
-    user typed, so the projection may not leak its ``@provider:`` prefixes into
-    ``_unfiltered_groups``.
-    """
-    config.get_available_models(force_refresh=True)
-    warm = config.get_available_models()
-
-    canonical = _ids(warm, "_unfiltered_groups")
-    assert canonical, (
-        "a warm read that deduped the picker view must publish the canonical "
-        "identities alongside it, or an explicit /model <id> stops resolving"
+    pid, mid = prefixed[0]
+    assert mid.startswith("@") and pid and pid in mid, (
+        f"the prefixed row names a foreign provider ({pid!r} vs {mid!r}); the "
+        "row cannot preserve which provider the user picked"
     )
+
+
+def test_cached_projection_keeps_the_canonical_view_untouched():
+    """``_unfiltered_groups`` keeps the builder's ids, prefixes and all absent."""
+    projected = config._picker_projection_from_cached_catalog(
+        copy.deepcopy(_cached_payload())
+    )
+    canonical = _ids(projected, "_unfiltered_groups")
+
     assert canonical.count(MODEL) == 2, (
-        "the unfiltered view must carry the id under BOTH providers unchanged "
-        f"({_collision_rows(warm)})"
+        "the canonical view must keep the typed id under both providers, or "
+        f"`/model {MODEL}` stops resolving after a cache hit ({canonical})"
     )
     leaked = [i for i in canonical if i.startswith("@") and i.endswith(":" + MODEL)]
     assert not leaked, (
-        "the unfiltered view picked up dedup prefixes; /model with the typed "
-        f"id would no longer match ({sorted(canonical)})"
+        "the cache leaked its dedup prefixes into the canonical view "
+        f"({canonical})"
     )
 
 
