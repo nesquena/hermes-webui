@@ -3369,9 +3369,22 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   let _anchorReasoningFlushed=false;
   let _anchorLocalSeq=0;
   if(_anchorRegistryMap&&_anchorRegistry) _anchorRegistryMap.set(streamId,_anchorRegistry);
+  // Owner token (#9622): a reattach to the same stream reuses this registry
+  // object, so each attach records its own token here and only the newest
+  // attach may delete the entry, from its explicit cleanups and from its
+  // backstop chain below. An older closure's pending cleanup (e.g. the 120 s
+  // give-up cleanup after failed reconnect probes) then cannot drop the
+  // registry from under a reattached stream that is still running. Declared
+  // before anything can schedule a cleanup.
+  const _anchorBackstopOwners=(typeof window!=='undefined'&&typeof WeakMap!=='undefined')
+    ? (window._liveAnchorBackstopOwners=window._liveAnchorBackstopOwners||new WeakMap())
+    : null;
+  const _anchorBackstopToken={};
+  if(_anchorBackstopOwners&&_anchorRegistry) _anchorBackstopOwners.set(_anchorRegistry,_anchorBackstopToken);
   function _scheduleAnchorRegistryCleanup(delayMs=600000){
     if(!_anchorRegistryMap||!_anchorRegistry) return;
     setTimeout(()=>{
+      if(_anchorBackstopOwners&&_anchorBackstopOwners.get(_anchorRegistry)!==_anchorBackstopToken) return;
       if(_anchorRegistryMap.get(streamId)===_anchorRegistry) _anchorRegistryMap.delete(streamId);
     },delayMs);
   }
@@ -3393,13 +3406,11 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   // identity check ends this closure's chain as soon as the entry has been
   // deleted (e.g. by an explicit terminal cleanup) or replaced by another
   // registry object. A reattach reuses the registry, so only the newest
-  // attach's chain stays armed: older closures stop at their next tick, which
-  // keeps a detached closure alive no longer than the old one-shot backstop.
-  const _anchorBackstopOwners=(typeof window!=='undefined'&&typeof WeakMap!=='undefined')
-    ? (window._liveAnchorBackstopOwners=window._liveAnchorBackstopOwners||new WeakMap())
-    : null;
-  const _anchorBackstopToken={};
-  if(_anchorBackstopOwners&&_anchorRegistry) _anchorBackstopOwners.set(_anchorRegistry,_anchorBackstopToken);
+  // attach's chain stays armed (owner token above): a superseded closure stops
+  // at its next tick, so its chain outlives the reattach by at most one
+  // backstop delay. A detached closure that still owns the token (session
+  // switch with no reattach) keeps re-arming for as long as its stream stays
+  // live, so it is not bounded by the old one-shot backstop.
   function _anchorStreamStillLive(){
     if(_terminalStateReached) return false;
     if(typeof S!=='undefined'&&S&&S.activeStreamId===streamId) return true;

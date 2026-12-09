@@ -11,7 +11,10 @@ entry) and deletes once the stream is terminal, externally cancelled or no
 longer owned. A closure merely detached by closeLiveStream() (session switch or
 reattach; its dispose() sets _streamFinalized) does not count as ended. The
 identity check still ends a closure's chain once the map entry is deleted or
-replaced.
+replaced. A reattach reuses the registry, so only the newest attach owns it:
+an older closure's backstop chain stops, and its explicit cleanups (e.g. the
+120 s give-up cleanup after failed reconnect probes) no longer delete the
+registry from under the reattached stream.
 
 The node harness reuses the #5720 attachLiveStream harness (stubs, fake DOM,
 FakeEventSource) up to its attach step and swaps in a timer stub that registers
@@ -193,8 +196,99 @@ def test_reconnected_stream_keeps_one_backstop_chain_and_stops_once_stream_ends(
     assert after_end["rearmed"] == 0
 
 
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+def test_active_stream_leg_alone_keeps_registry_without_inflight_entry():
+    """S.activeStreamId naming the stream is enough on its own: with the
+    session's INFLIGHT entry absent the registry is still kept and re-armed."""
+    result = _run_backstop_scene("active_without_inflight")
+
+    before = result["before_fire"]
+    assert before["active_stream_id"] == "stream-1"
+    assert before["inflight_stream_id"] is None
+    _assert_kept_and_rearmed(result["after_first_fire"])
+    assert result["after_first_fire"]["projected_tools"] == ["tool-1"]
+    _assert_kept_and_rearmed(result["after_second_fire"])
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+def test_inflight_entry_naming_another_stream_does_not_keep_registry():
+    """Only an INFLIGHT entry that names this stream counts as live; the
+    session's entry for a newer stream must not keep the old registry."""
+    result = _run_backstop_scene("inflight_other_stream")
+
+    before = result["before_fire"]
+    assert before["same_registry"] is True
+    assert before["active_stream_id"] == "stream-1b"
+    assert before["inflight_stream_id"] == "stream-1b"
+    after = result["after_first_fire"]
+    assert after["has_entry"] is False
+    assert after["backstops"] == 0
+    assert after["rearmed"] == 0
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+def test_reattach_takes_owner_token_from_first_attach():
+    """The first attach never sees `done`, so if it kept the owner token after
+    a reattach its chain would read a stale INFLIGHT entry naming the stream
+    as live and re-arm forever. The newest attach owns the chain and is
+    terminal, so its backstop deletes. Only the two backstop chains are fired:
+    done's explicit cleanup shares their 600000 ms delay and would otherwise
+    delete the entry first and hide the backstop's decision."""
+    result = _run_backstop_scene("reconnect_done_stale_inflight")
+
+    after_done = result["after_done"]
+    assert after_done["same_registry"] is True
+    assert after_done["active_stream_id"] is None
+    assert after_done["inflight_stream_id"] == "stream-1"
+    assert after_done["done_cleanups"] == 1
+    assert after_done["chain_timers"] == 2
+    after = result["after_chain_fire"]
+    assert after["has_entry"] is False
+    assert after["chain_timers"] == 0
+    assert after["rearmed"] == 0
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+def test_superseded_attach_give_up_cleanup_keeps_reattached_stream_registry():
+    """An attach that gives up after failed reconnect probes schedules a 120 s
+    cleanup. When the session reattaches to the same, still-running stream
+    inside that window, the reattach reuses the registry, so the older
+    closure's cleanup must not delete it: later tool rows keep painting
+    through the anchor scene. The newest attach's own cleanup still deletes
+    once the stream ends."""
+    result = _run_backstop_scene("give_up_reattach")
+
+    gave_up = result["after_give_up"]
+    assert gave_up["give_up_cleanups"] == 1
+    assert gave_up["same_registry"] is True
+    assert gave_up["active_stream_id"] is None
+    reattached = result["after_reattach"]
+    assert reattached["same_registry"] is True
+    assert reattached["active_stream_id"] == "stream-1"
+    assert reattached["inflight_stream_id"] == "stream-1"
+    assert reattached["give_up_cleanups"] == 1
+
+    after_cleanup = result["after_give_up_cleanup"]
+    assert after_cleanup["give_up_cleanups"] == 0
+    assert after_cleanup["same_registry"] is True, after_cleanup
+    after_tool2 = result["after_tool_2"]
+    assert after_tool2["projected_tools"] == ["tool-1", "tool-2"]
+    assert after_tool2["painted_tools"] == ["tool-1", "tool-2"]
+    assert after_tool2["fallback_tools"] == []
+
+    after_done = result["after_done"]
+    assert after_done["same_registry"] is True
+    assert after_done["done_cleanups"] == 1
+    assert result["after_done_cleanup"]["has_entry"] is False
+    after_end = result["after_end_fire"]
+    assert after_end["has_entry"] is False
+    assert after_end["backstops"] == 0
+    assert after_end["rearmed"] == 0
+
+
 _BACKSTOP_SCENE = r"""
 const BACKSTOP_MS=600000;
+const GIVE_UP_CLEANUP_MS=120000;
 const allTimers=new Map();
 let nextTimerId=1000000;
 global.setTimeout=(fn,ms)=>{ const id=nextTimerId++; allTimers.set(id,{fn,ms:Number(ms)||0}); return id; };
@@ -254,8 +348,24 @@ console.warn=(...args)=>{ consoleWarnings.push(args.map(String).join(' ')); };
 let originalRegistry=null;
 let replacementRegistry=null;
 function registryMap(){ return window._liveAnchorRegistries||null; }
-function backstopIds(){
-  return Array.from(allTimers).filter(([,t])=>t.ms===BACKSTOP_MS).map(([id])=>id);
+function timerIds(ms){
+  return Array.from(allTimers).filter(([,t])=>t.ms===ms).map(([id])=>id);
+}
+// Every 600000 ms timer: backstop-chain timers and any explicit cleanup that
+// uses the helper's default delay. Cases that must tell them apart pick the
+// explicit cleanups by the event that scheduled them (newTimerIds).
+function backstopIds(){ return timerIds(BACKSTOP_MS); }
+function newTimerIds(beforeIds, ms){ return timerIds(ms).filter(id=>!beforeIds.has(id)); }
+async function flushAsync(){ await new Promise(resolve=>setImmediate(resolve)); }
+// Run the short timers (reconnect probes, restore timer) one at a time until
+// `done()` holds; never the backstop chain or a 120 s explicit cleanup.
+async function drainShortTimers(done){
+  for(let i=0;i<100&&!done();i++){
+    const next=Array.from(allTimers).find(([,t])=>t.ms!==BACKSTOP_MS&&t.ms!==GIVE_UP_CLEANUP_MS);
+    if(!next) break;
+    fireTimers([next[0]]);
+    await flushAsync();
+  }
 }
 function fireTimers(ids){
   for(const id of ids){
@@ -286,6 +396,7 @@ function snapshot(previousIds){
     entry_is_replacement:!!replacementRegistry&&entry===replacementRegistry,
     backstops:ids.length,
     rearmed:previousIds?ids.filter(id=>!previousIds.includes(id)).length:0,
+    give_up_cleanups:timerIds(GIVE_UP_CLEANUP_MS).length,
     projected_tools:projectedTools(),
     painted_tools:paintedTools(),
     fallback_tools:fallbackToolCards.slice(),
@@ -387,6 +498,73 @@ async function settle(){ for(let i=0;i<10;i++) await Promise.resolve(); }
     await doneEvent(reconnected);
     await settle();
     out.after_done=snapshot();
+    out.after_end_fire=fireAllBackstops();
+  }else if(CASE==='active_without_inflight'){
+    // Only the S.activeStreamId leg names this stream: no INFLIGHT entry.
+    delete INFLIGHT['sid-1'];
+    out.before_fire=snapshot();
+    out.after_first_fire=fireAllBackstops();
+    out.after_second_fire=fireAllBackstops();
+  }else if(CASE==='inflight_other_stream'){
+    // The session has moved on to a newer stream: S.activeStreamId and the
+    // session's INFLIGHT entry both name stream-1b, not this stream.
+    closeLiveStream('sid-1','stream-1');
+    S.activeStreamId='stream-1b';
+    INFLIGHT['sid-1']={messages:[],uploaded:[],toolCalls:[],streamId:'stream-1b'};
+    out.before_fire=snapshot();
+    out.after_first_fire=fireAllBackstops();
+  }else if(CASE==='reconnect_done_stale_inflight'){
+    // Reattach, finish on the new transport, then leave a stale INFLIGHT entry
+    // naming the stream. The first attach never saw `done`.
+    S.session={session_id:'sid-2'};
+    closeLiveStream('sid-1');
+    S.session={session_id:'sid-1'};
+    S.activeStreamId='stream-1';
+    attachLiveStream('sid-1','stream-1',[],{reconnecting:true});
+    await settle();
+    const reconnected=FakeEventSource.instances.at(-1);
+    if(reconnected===source) throw new Error('reattach did not open a new EventSource');
+    const beforeDone=new Set(allTimers.keys());
+    await doneEvent(reconnected);
+    await settle();
+    INFLIGHT['sid-1']={messages:[],uploaded:[],toolCalls:[],streamId:'stream-1'};
+    const doneCleanups=new Set(newTimerIds(beforeDone,BACKSTOP_MS));
+    const chainIds=backstopIds().filter(id=>!doneCleanups.has(id));
+    out.after_done=Object.assign(snapshot(),{done_cleanups:doneCleanups.size,chain_timers:chainIds.length});
+    // Fire only the two creation backstop chains: done's explicit cleanup
+    // shares their 600000 ms delay and would delete the entry first.
+    const before=backstopIds();
+    fireTimers(chainIds);
+    out.after_chain_fire=Object.assign(snapshot(before),{
+      chain_timers:backstopIds().filter(id=>!doneCleanups.has(id)).length,
+    });
+  }else if(CASE==='give_up_reattach'){
+    // The transport errors and every status probe fails, so this attach gives
+    // up: it schedules its 120 s explicit cleanup and surfaces the error.
+    await source.emit('error',{});
+    await drainShortTimers(()=>timerIds(GIVE_UP_CLEANUP_MS).length>0);
+    out.after_give_up=snapshot();
+    // Within that window the session reattaches to the same, still-running
+    // stream; the new attach reuses the registry.
+    S.session={session_id:'sid-1'};
+    S.activeStreamId='stream-1';
+    attachLiveStream('sid-1','stream-1',[],{reconnecting:true});
+    await settle();
+    const reconnected=FakeEventSource.instances.at(-1);
+    if(reconnected===source) throw new Error('reattach did not open a new EventSource');
+    out.after_reattach=snapshot();
+    fireTimers(timerIds(GIVE_UP_CLEANUP_MS));
+    out.after_give_up_cleanup=snapshot();
+    await tool(reconnected,'tool-2');
+    out.after_tool_2=snapshot();
+    const beforeDone=new Set(allTimers.keys());
+    await doneEvent(reconnected);
+    await settle();
+    const doneCleanups=newTimerIds(beforeDone,BACKSTOP_MS);
+    out.after_done=Object.assign(snapshot(),{done_cleanups:doneCleanups.length});
+    // The newest attach's own explicit cleanup still deletes the entry.
+    fireTimers(doneCleanups);
+    out.after_done_cleanup=snapshot();
     out.after_end_fire=fireAllBackstops();
   }else{
     throw new Error('unknown case '+CASE);
