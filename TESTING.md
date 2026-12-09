@@ -2485,6 +2485,9 @@ Each has automated API-level tests in `tests/test_sprint{N}.py`.
 - Enter wrong password → error message, stay on login page.
 - Settings panel: set password via "Access Password" field. Auth activates.
 - "Sign Out" button visible when auth active. Click → redirected to /login.
+- While signed in, open `/login` directly → 302 to the mount root (`./`, so `/hermes/login` lands on `/hermes/`), not the form. This also covers trusted-header auth, so an installed iOS Home Screen app relaunching on `/login` recovers on its own.
+- Trusted-header install without `HERMES_WEBUI_TRUSTED_AUTH_LOGOUT_URL`: click Sign Out → the login form stays up (reloading it too, for 10 minutes). It does not bounce back into the app.
+- Same install, within those 10 minutes: open an app page (it signs back in from the header), then `GET /api/auth/status` → `logged_in: true` with the header's user and `auth_type: trusted`, and no `Set-Cookie`. Reloading `/login` still shows the form. A request whose header names a different user, or has none, reads as signed out.
 - API calls without auth cookie → 401 JSON response.
 - Check response headers: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`.
 
