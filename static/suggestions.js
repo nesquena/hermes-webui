@@ -195,13 +195,37 @@
     return null;
   }
 
+  // Die letzte sichtbare Antwort in der letzten Zeile. renderMessages() bündelt
+  // aufeinanderfolgende Assistant-Nachrichten (auch die um Tool-Aufrufe herum)
+  // in EINER .assistant-turn-Zeile — die Zeile allein sagt also nichts darüber,
+  // welche Antwort zuletzt kam. Maßgeblich ist deshalb der letzte .msg-body.
+  function _lastMessageBody(row){
+    if(!row||!row.querySelectorAll) return null;
+    const bodies=row.querySelectorAll('.msg-body');
+    return bodies.length?bodies[bodies.length-1]:null;
+  }
+
+  function _groupBody(group){
+    const code=group&&group._sourceCode;
+    const body=code&&code.closest?code.closest('.msg-body'):null;
+    if(body) return body;
+    const prev=group&&group.previousElementSibling;
+    return prev&&prev.classList&&prev.classList.contains('msg-body')?prev:null;
+  }
+
   // Nur die letzte Nachricht im Verlauf behält klickbare Vorschläge. Sobald eine
   // spätere User-Nachricht existiert (getippt, nicht geklickt), ist die Frage
   // von vorhin beantwortet — ein Klick würde eine alte Frage erneut senden.
+  // Dasselbe gilt innerhalb eines Zugs: hat eine spätere Assistant-Nachricht
+  // (etwa nach einem Tool-Aufruf) keine Vorschläge mehr, sind die Buttons der
+  // früheren Antwort veraltet — auch wenn ihre Zeile die letzte ist und ihr
+  // Segment im Worklog verborgen wurde.
   function _isLiveGroup(group){
     const row=_ownerRow(group);
     if(!row) return false;
-    return row===_lastMessageRow();
+    if(row!==_lastMessageRow()) return false;
+    const body=_groupBody(group);
+    return !!body&&body===_lastMessageBody(row);
   }
 
   function _applyGroupDisabled(group,disabled){
@@ -341,10 +365,9 @@
   function _liveGroup(){
     const root=_rootEl();
     if(!root) return null;
-    const last=_lastMessageRow();
     const groups=root.querySelectorAll('.inline-suggestions');
     for(let i=groups.length-1;i>=0;i--){
-      if(_ownerRow(groups[i])===last) return groups[i];
+      if(_isLiveGroup(groups[i])) return groups[i];
     }
     return null;
   }
