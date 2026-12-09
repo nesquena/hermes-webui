@@ -3,7 +3,10 @@ import asyncio
 from contextlib import asynccontextmanager
 import json
 import os
+from pathlib import Path
+import shutil
 import socket
+import tempfile
 from types import SimpleNamespace
 
 import pytest
@@ -54,10 +57,17 @@ def test_bad_handshake_never_bootstraps(monkeypatch, tmp_path, handshake):
 
 
 @pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credential integration")
-def test_private_unix_roundtrip_and_cleanup(tmp_path, monkeypatch, allow_outbound_network):
+def test_private_unix_roundtrip_and_cleanup(tmp_path, monkeypatch, allow_outbound_network, request):
     from websockets.asyncio.client import unix_connect
     tmp_path.chmod(0o700)
     path = tmp_path / "session.sock"
+    if len(os.fsencode(str(path))) > 100:
+        # A Unix socket path must fit in ~108 bytes, and a long pytest basetemp
+        # doesn't, so bind() would fail. Keep the socket in a short private
+        # directory instead; profile homes still live under tmp_path.
+        short = Path(os.path.realpath(tempfile.mkdtemp(prefix="gsb-", dir="/tmp")))
+        request.addfinalizer(lambda: shutil.rmtree(short, ignore_errors=True))
+        path = short / "session.sock"
     # The suite's IP-only guard rejects Unix paths. Permit only this disposable
     # socket for the roundtrip; keep every TCP and other Unix connection blocked.
     real_connect = socket.socket.connect
@@ -81,8 +91,10 @@ def test_private_unix_roundtrip_and_cleanup(tmp_path, monkeypatch, allow_outboun
         server = asyncio.create_task(bridge.serve(str(path), tmp_path, {"default"}))
         try:
             for _ in range(100):
-                if path.exists(): break
+                if path.exists() or server.done(): break
                 await asyncio.sleep(.01)
+            if server.done():
+                await server  # surface the listener's own error instead of a missing-socket one
             bridge.private_path(path)
             async with unix_connect(str(path), subprotocols=[bridge.PROTOCOL]) as ws:
                 bridge.check_peer(ws)
