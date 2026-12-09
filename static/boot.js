@@ -57,6 +57,14 @@ async function cancelStream(reason){
     setBusy(false);
     if(typeof setComposerStatus==='function') setComposerStatus('');
     else setStatus('');
+    // #8668 gate (idle action controls): this branch idles the pane without a
+    // terminal SSE event, so the transcript has to be repainted from the idled
+    // state. renderMessages() derives Edit/Regenerate from S.busy; the
+    // running-turn paint omitted them, and nothing else repaints this path, so
+    // the last user row kept the button-less footer until an unrelated
+    // re-render. The queue drain stays with setBusy(false) — this repaint does
+    // not touch it.
+    if(typeof renderMessages==='function') renderMessages({preserveScroll:true});
     // /api/chat/cancel only exposes `cancelled:bool`, so we cannot
     // distinguish reasons — keep the toast generic and short.
     if(typeof _clearPendingPromptsForSession==='function') _clearPendingPromptsForSession(sid);
@@ -91,6 +99,10 @@ async function cancelSessionStream(session){
     setBusy(false);
     if(typeof setComposerStatus==='function') setComposerStatus('');
     else setStatus('');
+    // #8668 gate (idle action controls): same idle-without-terminal path as
+    // cancelStream() — repaint from the idled state so the settled transcript
+    // offers Edit and Regenerate instead of keeping the running-turn footer.
+    if(typeof renderMessages==='function') renderMessages({preserveScroll:true});
   }
   if(typeof _clearPendingPromptsForSession==='function') _clearPendingPromptsForSession(sid);
   if(typeof stopApprovalPollingForSession==='function') stopApprovalPollingForSession(sid);

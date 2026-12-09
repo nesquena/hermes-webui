@@ -112,3 +112,45 @@ def test_browser_suite_is_launched_once():
         "def test_rejected_regeneration_restores_the_action_buttons(driver_result)"
         in TEST_SOURCE
     )
+
+
+# ── 2026-12-08 gate review: cancellation must repaint the idled transcript ──
+#
+# The #8643 predicate derives Edit/Regenerate from S.busy. Every cancellation
+# path that idles the pane without a terminal SSE event therefore has to
+# repaint from the idled state; setBusy(false) alone only touches the composer.
+
+BOOT_JS = (REPO / "static" / "boot.js").read_text(encoding="utf-8")
+
+
+def _boot_function_body(start: str, end: str) -> str:
+    begin = BOOT_JS.index(start)
+    return BOOT_JS[begin:BOOT_JS.index(end, begin)]
+
+
+def test_cancel_stream_repaints_after_idling():
+    branch = _boot_function_body(
+        "if(respOk && respBody && respBody.cancelled===false && S.activeStreamId===streamId){",
+        "\n  return respOk;",
+    )
+    idle_at = branch.index("setBusy(false);")
+    render_at = branch.index("renderMessages({preserveScroll:true})")
+    assert idle_at < render_at, (
+        "the cancelled:false branch must repaint after setBusy(false); the "
+        "running-turn paint omits Edit and nothing else repaints this path"
+    )
+    assert render_at < branch.index("_clearPendingPromptsForSession"), (
+        "the repaint belongs with the idle transition, before the prompt cleanup"
+    )
+
+
+def test_cancel_session_stream_repaints_after_idling():
+    body = _boot_function_body(
+        "async function cancelSessionStream", "async function _savedSessionShouldStaySidebarOnly"
+    )
+    block = body[body.index("if(S.session&&S.session.session_id===sid){"):]
+    idle_at = block.index("setBusy(false);")
+    render_at = block.index("renderMessages({preserveScroll:true})")
+    assert idle_at < render_at, (
+        "the sidebar Stop path must repaint the visible transcript after idling it"
+    )
