@@ -33,7 +33,8 @@ while the send is in flight), the shared radius tokens, a file staged mid-send
 save for one chat not cancelling another chat's pending debounced autosave,
 and the two keyboard guards around the Ctrl/Cmd+Enter shortcut (a Shift-modified
 chord stays newline input, and the composer's stateful IME flag blocks the
-shortcut during composition).
+shortcut during composition), and the liveness rules inside ONE assistant turn
+(checks 26-27: a multi-message turn only exposes the newest message's choices).
 
 A final phase repeats the important parts in a 390x844 touch context (labels
 wrap, nothing overflows, no clipped labels, the keyboard hint is hidden, and a
@@ -184,6 +185,40 @@ SET_COMPOSER_JS = """(text) => { document.getElementById('msg').value = text; re
 COMPOSER_VALUE_JS = "() => document.getElementById('msg').value"
 SEND_CALLS_JS = "() => window.__sendCalls.slice()"
 FOCUS_MSG_JS = "() => { document.getElementById('msg').focus(); return document.activeElement === document.getElementById('msg'); }"
+
+# args: [rowId, segs] where segs = [[segId, labels|null, hidden], ...]
+# Builds the shape renderMessages() produces for ONE assistant turn with several
+# messages: every answer becomes an .assistant-segment (with its own .msg-body)
+# inside the SAME .assistant-turn row. `hidden` marks the earlier segment the way
+# the compact Worklog hides it, `labels=null` means that reply offers no choices.
+INJECT_TURN_JS = """(args) => {
+  const [rowId, segs] = args;
+  const inner = document.getElementById('msgInner');
+  const row = document.createElement('div');
+  row.className = 'msg-row assistant-turn';
+  row.setAttribute('data-test-row', rowId);
+  const blocks = document.createElement('div');
+  blocks.className = 'assistant-turn-blocks';
+  row.appendChild(blocks);
+  segs.forEach(([segId, labels, hidden]) => {
+    const seg = document.createElement('div');
+    seg.className = 'assistant-segment';
+    seg.setAttribute('data-test-seg', segId);
+    if (hidden) {
+      seg.classList.add('assistant-segment-worklog-source');
+      seg.hidden = true;
+    }
+    const body = document.createElement('div');
+    body.className = 'msg-body';
+    body.innerHTML = '<p>Reply ' + segId + '</p>' +
+      (labels === null ? '' : '<pre><code class="suggestions"></code></pre>');
+    seg.appendChild(body);
+    blocks.appendChild(seg);
+    if (labels !== null) body.querySelector('code').textContent = JSON.stringify(labels);
+  });
+  inner.appendChild(row);
+  return true;
+}"""
 
 
 def _free_port():
@@ -930,6 +965,64 @@ def _review_checks(page, check):
     sends25 = page.evaluate("() => window.__sends25.slice()")
     check(sends25 == [{"text": "/help", "literalSlash": True}],
           f"check25: a slash-leading label goes out as literal text (got {sends25!r})")
+
+    # ── Check 26: within ONE assistant turn only the newest message is live ──
+    # renderMessages() merges consecutive assistant messages (also across tool
+    # calls) into one .assistant-turn row, so the row alone is not "the newest
+    # reply": an earlier answer's buttons must go stale as soon as a later reply
+    # in that same turn offers none (its segment is hidden in the Worklog).
+    # Check25 replaced window.send with its own recorder; restore the shared one.
+    page.evaluate("""() => {
+      window.__sendCalls.length = 0;
+      window.send = function(){
+        window.__sendCalls.push(document.getElementById('msg').value);
+        return Promise.resolve();
+      };
+    }""")
+    page.evaluate(INJECT_TURN_JS, ["row26", [
+        ["r26a", ["Alt A1", "Alt A2"], True],
+        ["r26b", None, False],
+    ]])
+    _wait(page, "() => document.querySelectorAll('[data-test-seg=\"r26a\"] .inline-suggestion-btn').length === 2")
+    stale26 = page.evaluate(
+        "() => Array.from(document.querySelectorAll('[data-test-seg=\"r26a\"] .inline-suggestion-btn'))"
+        ".map(b => b.disabled)")
+    check(bool(stale26) and all(stale26),
+          f"check26: a hidden earlier answer of the same turn loses its live buttons (got {stale26!r})")
+
+    page.evaluate(SET_COMPOSER_JS, "")
+    page.evaluate(FOCUS_MSG_JS)
+    before26 = len(page.evaluate(SEND_CALLS_JS))
+    page.keyboard.press(chord)
+    page.wait_for_timeout(250)
+    sent26 = page.evaluate(SEND_CALLS_JS)[before26:]
+    check(not any(v in ("Alt A1", "Alt A2") for v in sent26),
+          f"check26: Ctrl+Enter never sends a hidden earlier choice (got {sent26!r})")
+
+    # ── Check 27: the newest message of a multi-message turn keeps the shortcut ──
+    page.evaluate(INJECT_TURN_JS, ["row27", [
+        ["r27a", ["Alt A1", "Alt A2"], False],
+        ["r27b", ["Neu B"], False],
+    ]])
+    _wait(page, "() => document.querySelectorAll('[data-test-seg=\"r27b\"] .inline-suggestion-btn').length === 1")
+    stale27 = page.evaluate(
+        "() => Array.from(document.querySelectorAll('[data-test-seg=\"r27a\"] .inline-suggestion-btn'))"
+        ".map(b => b.disabled)")
+    live27 = page.evaluate(
+        "() => Array.from(document.querySelectorAll('[data-test-seg=\"r27b\"] .inline-suggestion-btn'))"
+        ".map(b => b.disabled)")
+    check(bool(stale27) and all(stale27),
+          f"check27: the turn's earlier answer is not live when a later one offers choices (got {stale27!r})")
+    check(live27 == [False], f"check27: the turn's newest answer stays live (got {live27!r})")
+
+    page.evaluate(SET_COMPOSER_JS, "")
+    page.evaluate(FOCUS_MSG_JS)
+    before27 = len(page.evaluate(SEND_CALLS_JS))
+    page.keyboard.press(chord)
+    page.wait_for_timeout(250)
+    sent27 = page.evaluate(SEND_CALLS_JS)[before27:]
+    check(sent27 == ["Neu B"],
+          f"check27: Ctrl+Enter answers the turn's newest message (got {sent27!r})")
 
 
 def _narrow_checks(browser, base, check):
