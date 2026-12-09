@@ -26,6 +26,8 @@ turns that environment difference into a false red on the control arm.
 
 from __future__ import annotations
 
+import copy
+
 import pytest
 
 from api import config
@@ -147,9 +149,15 @@ def test_cached_reads_keep_the_dedup_prefix_for_colliding_ids(
             f"({pid!r} vs {mid!r}); the row cannot preserve the selection"
         )
 
-    assert _ids(warm) == _ids(cold) == _ids(disk), (
+    # Compare as multisets: the projection now mirrors the builder's ordering
+    # pass (asserted on its own below), and an ambient provider group in a
+    # full-suite shard must not turn a content check into an ordering red.
+    assert sorted(_ids(warm)) == sorted(_ids(cold)) == sorted(_ids(disk)), (
         "the picker view differs between cold, warm-memory and disk reads"
     )
+    assert sorted(_collision_rows(warm)) == sorted(_collision_rows(cold)) == sorted(
+        _collision_rows(disk)
+    ), "the colliding rows differ between cold, warm-memory and disk reads"
 
 
 def test_cached_reads_keep_canonical_ids_for_slash_command_resolution(
@@ -177,4 +185,32 @@ def test_cached_reads_keep_canonical_ids_for_slash_command_resolution(
     assert not leaked, (
         "the unfiltered view picked up dedup prefixes; /model with the typed "
         f"id would no longer match ({sorted(canonical)})"
+    )
+
+
+def test_cached_projection_applies_the_builders_model_ordering():
+    """A cache hit must serve the same row ORDER, not just the same set.
+
+    Custom/aggregator groups arrive in machine insertion order and the cold
+    builder natural-sorts them whole (``_sort_picker_group_models``). The
+    projection skipped that pass, so the Show-more order of a cached catalog
+    differed from the cold one.
+    """
+    cached = {
+        "active_provider": "custom:alpha",
+        "default_model": None,
+        "groups": [
+            {
+                "provider": "Alpha",
+                "provider_id": "custom:alpha",
+                "models": [{"id": "zeta-2"}, {"id": "alpha-10"}, {"id": "mid-1"}],
+            }
+        ],
+    }
+    projected = config._picker_projection_from_cached_catalog(copy.deepcopy(cached))
+    assert projected is not None
+    ids = [m["id"] for m in projected["groups"][0]["models"]]
+    assert ids == ["alpha-10", "mid-1", "zeta-2"], (
+        "the cached projection served machine order; a warm read would show a "
+        f"different Show-more order than the cold build ({ids})"
     )

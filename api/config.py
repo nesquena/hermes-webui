@@ -3204,6 +3204,13 @@ def _picker_projection_from_cached_catalog(cached: dict | None) -> dict | None:
     # the same id and the selection can route through the wrong provider
     # (#7777 round 8).
     _deduplicate_model_ids(projected)
+    # Mirror the cold builder's final ordering pass. Custom/aggregator groups
+    # are natural-sorted whole and every group's overflow tail is sorted, so
+    # the API order matches the picker's Show-more order; without this the
+    # cached projection served the raw machine order and the same catalog
+    # looked different depending on whether it came from cache.
+    for _projected_group in projected:
+        _sort_picker_group_models(_projected_group)
     original_groups = payload.get("groups") or []
     payload["groups"] = projected
     if projected != original_groups:
