@@ -1785,10 +1785,14 @@ def test_gateway_runs_api_classifies_terminal_provider_error(tmp_path, monkeypat
         # Patch only the gateway knobs. A bare dict with clear=True also dropped the sandboxed
         # HERMES_HOME that conftest sets, so any Agent module imported lazily during the run
         # (e.g. by _classify_provider_error, after an earlier test evicted it from sys.modules)
-        # resolved the real Hermes root and tripped the conftest root guard. The other gateway
-        # knobs gateway_chat reads are removed so an ambient value can't change the path.
+        # resolved the real Hermes root and tripped the conftest root guard. The gateway key and
+        # read timeout, the API_SERVER_KEY fallback, and the two prefill sources are removed, so
+        # an ambient value can't change the path, send a key or run a prefill script.
         monkeypatch.delenv("HERMES_WEBUI_GATEWAY_API_KEY", raising=False)
         monkeypatch.delenv("HERMES_WEBUI_GATEWAY_READ_TIMEOUT", raising=False)
+        monkeypatch.delenv("API_SERVER_KEY", raising=False)
+        monkeypatch.delenv("HERMES_WEBUI_PREFILL_MESSAGES_SCRIPT", raising=False)
+        monkeypatch.delenv("HERMES_PREFILL_MESSAGES_FILE", raising=False)
         with patch.dict("os.environ", {
             "HERMES_WEBUI_CHAT_BACKEND": "gateway",
             "HERMES_WEBUI_GATEWAY_USE_RUNS_API": "1",
