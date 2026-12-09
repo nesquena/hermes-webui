@@ -3145,12 +3145,14 @@ def _picker_projection_from_cached_catalog(cached: dict | None) -> dict | None:
     without depending on an earlier rendered catalog.
 
     Every cache read therefore re-projects: ``groups`` gets the filtered
-    visible/overflow split and ``_unfiltered_groups`` carries the canonical
-    groups. Before this helper, a cache hit handed the raw cached payload to
-    the caller, so the exclusion silently stopped applying from the second
-    request on and ``_unfiltered_groups`` vanished — a cold-only contract.
-    Projecting here keeps the cold, warm-memory and disk-boot responses in one
-    shape.
+    visible/overflow split, the same ``_deduplicate_model_ids()`` pass the cold
+    builder runs (the cached universe is the unfiltered one, so a model id
+    advertised by two providers arrives here unprefixed), and
+    ``_unfiltered_groups`` carries the canonical groups. Before this helper, a
+    cache hit handed the raw cached payload to the caller, so the exclusion
+    silently stopped applying from the second request on and
+    ``_unfiltered_groups`` vanished — a cold-only contract. Projecting here
+    keeps the cold, warm-memory and disk-boot responses in one shape.
 
     A group whose every id was excluded is dropped exactly as the cold builder
     drops it; a group that was already empty (``allow_empty`` /
@@ -3194,6 +3196,14 @@ def _picker_projection_from_cached_catalog(cached: dict | None) -> dict | None:
         else:
             entry.pop("extra_models", None)
         projected.append(entry)
+    # The cached universe is the UNFILTERED routing catalog, which never went
+    # through ``_deduplicate_model_ids()`` — prefixing belongs to the picker
+    # view only, while the canonical ids stay resolvable through
+    # ``_unfiltered_groups``. Re-run the same post-process the cold builder
+    # applies, or a warm-memory / disk read hands the browser two rows with
+    # the same id and the selection can route through the wrong provider
+    # (#7777 round 8).
+    _deduplicate_model_ids(projected)
     original_groups = payload.get("groups") or []
     payload["groups"] = projected
     if projected != original_groups:
