@@ -39,6 +39,8 @@
 
 ### Fixed
 
+- **Cron: Duplicate no longer says the copy is still active when another writer already removed it (#9619, follow-up to #9613).** On Agents with no cross-process jobs lock (v2026.6.5 and older), another process writing the job file could drop the just-created copy before WebUI paused it. The cleanup removal then found nothing to remove, so Duplicate wrongly said the copy was created but could not be paused, and logged an error. After a failed removal, WebUI now checks with the Agent's `get_job()`. If the copy is gone, it asks you to refresh the task list and pause or delete the copy if it reappears, since another stale writer can still restore it, and it logs a warning instead of an error. If that check fails, it keeps the active-copy message.
+
 - **Docker: `:latest` moves only on stable releases again (#9614, refs #8757).** The release workflow's `docker/metadata-action` step used the action's default `latest=auto`, which adds `latest` to every `type=match` tag. So each `exp-v*` release also moved `:latest` to the newest experimental image, though docs/docker.md documents `:latest` as stable. The step now sets `flavor: latest=false`, so `latest` comes only from the explicit stable rule. Experimental releases publish their version tag and `:experimental`, and stable releases publish their version tag and `:latest`, as before.
 
 - **Cron: Duplicate's paused-copy fallback is safer on older Agents (#9613, follow-up to #9606).**
