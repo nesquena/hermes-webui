@@ -165,6 +165,12 @@ let _lastScrollTop = 3000;
 let _lastMessageClientHeight = 600;
 let _lastMessageScrollHeight = 5000;
 let _messageScrollInputGeneration = 0;
+let _messageScrollInputTailHeight = null;
+let _messageScrollInputTailConsumedGeneration = 0;
+let _messageScrollInputTailGeneration = 0;
+let _lastMessageWheelIntentMs = -Infinity;
+let _lastMessageScrollIntentMs = -Infinity;
+let _lastMessageKeyScrollIntentMs = -Infinity;
 let _messageVirtualWindowKey = '';
 let _messageJumpScrollOwner = null;
 let _messageJumpScrollSettleTimer = 0;
@@ -232,6 +238,7 @@ eval(extractFunc(uiSrc, '_clearNewMessageScrollCue'));
 eval(extractFunc(uiSrc, '_maybeShowNewMessageScrollCue'));
 eval(extractFunc(uiSrc, '_scrollAfterMessageRender'));
 try { eval(extractFunc(uiSrc, '_advanceMessageTailStateSeen')); } catch (_) {}
+try { eval(extractFunc(uiSrc, '_resetStreamScrollFollow')); } catch (_) {}
 eval(extractFunc(uiSrc, '_captureMessageRecoveryOwnership'));
 eval(extractFunc(uiSrc, '_maybeRecoverVirtualizedBlankViewport'));
 eval(extractFunc(uiSrc, '_beginMessageJumpScroll'));
@@ -594,5 +601,94 @@ console.log(JSON.stringify({ cue: cueState() }));
     assert result["cue"]["label"] == "End", (
         "restoring an unpinned session mounts history below the reader; that "
         f"is not a reply, got {result['cue']}"
+    )
+    assert result["cue"]["visible"] is False
+
+
+# --------------------------------------------------------------------------- #
+# 12. STREAM→TERMINAL HANDOFF (review round on #9429): the pre-arrival witness
+#     adopted when the stream STARTS must survive into the terminal render.
+#     Lazy adoption after the render (the null-baseline branch) marked the
+#     unseen completed reply as seen, so both the render snapshot and the
+#     witness described the arrived tail and the cue was suppressed — the
+#     reviewer's phone touch flow with virtualization off.
+# --------------------------------------------------------------------------- #
+def test_stream_to_terminal_handoff_raises_cue_for_unpinned_reader():
+    source = _harness(
+        r"""
+// Long transcript, reader parked at the tail.
+S.messages = [];
+for(let i = 1; i <= 60; i++){
+  S.messages.push({ role: 'user', content: 'Question ' + i });
+  S.messages.push({ role: 'assistant', content: 'Answer ' + i + ': ' + 'tall row text '.repeat(40) });
+}
+container.scrollHeight = 5000;
+container.scrollTop = 4400; // distance 0
+// Stream start: the user message is pushed, then messages.js calls
+// _resetStreamScrollFollow(). The pre-arrival witness is adopted HERE.
+S.messages.push({ role: 'user', content: 'A new question from the reader' });
+_resetStreamScrollFollow();
+// Reader drags away (>1300px from the bottom) while the reply streams.
+container.scrollTop = 300; // distance = 5000 - 300 - 600 = 4100
+_scrollPinned = false;
+_messageUserUnpinned = true;
+// Tokens land in the live turn; live DOM updates do not run renderMessages.
+liveTurn.present = true;
+liveTurn.textContent = 'streaming partial answer that keeps growing with every token… ';
+// Reply completes: the completed tail is already in S.messages when the
+// terminal render runs (idle/settle push order), and the rebuild grows 48px.
+liveTurn.present = false;
+S.messages.push({ role: 'assistant', content: 'The completed final reply, long enough to settle at the tail.' });
+const snap = _captureMessageScrollSnapshot();
+container.scrollHeight = 5048;
+container.scrollTop = 300;
+_scrollAfterMessageRender(true, snap);
+advanceSeen();
+console.log(JSON.stringify({ cue: cueState() }));
+"""
+    )
+    result = _run_node(source)
+    assert result["cue"]["label"] == "New message", (
+        "a reply that completed before the terminal render must still raise "
+        "the cue for an away reader (the stream-to-terminal handoff must keep "
+        f"the pre-arrival witness), got {result['cue']}"
+    )
+    assert result["cue"]["newMessageClass"] is True
+
+
+# --------------------------------------------------------------------------- #
+# 13. STREAM→TERMINAL HANDOFF control: a pinned follower is at the tail when
+#     the reply settles, so the same handoff must NOT raise the cue.
+# --------------------------------------------------------------------------- #
+def test_stream_to_terminal_handoff_pinned_reader_stays_on_end():
+    source = _harness(
+        r"""
+S.messages = [
+  { role: 'user', content: 'Question 1' },
+  { role: 'assistant', content: 'Answer 1' },
+];
+container.scrollHeight = 5000;
+container.scrollTop = 4400; // distance 0: pinned follower
+S.messages.push({ role: 'user', content: 'Follow-up question' });
+_resetStreamScrollFollow();
+// The follower stays pinned: the app keeps scrollTop at the bottom.
+_scrollPinned = true;
+_messageUserUnpinned = false;
+liveTurn.present = true;
+liveTurn.textContent = 'streaming answer for a reader who never left the tail… ';
+liveTurn.present = false;
+S.messages.push({ role: 'assistant', content: 'The settled reply.' });
+const snap = _captureMessageScrollSnapshot();
+container.scrollHeight = 5048;
+container.scrollTop = 4448; // still at the tail (5048 - 600)
+_scrollAfterMessageRender(true, snap);
+advanceSeen();
+console.log(JSON.stringify({ cue: cueState() }));
+"""
+    )
+    result = _run_node(source)
+    assert result["cue"]["label"] == "End", (
+        "a pinned follower sees the settled reply in view; the handoff must "
+        f"not raise a new-message cue, got {result['cue']}"
     )
     assert result["cue"]["visible"] is False

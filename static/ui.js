@@ -9314,9 +9314,17 @@ function _resetStreamScrollFollow(){
   // undo them and silently disable auto-follow for the new stream.
   _cancelBottomSettle();
   _clearNewMessageScrollCue();
-  // #8839: a fresh stream re-baselines the tail; tokens that arrive after it
-  // are real arrivals and must raise the cue against the adopted value.
-  _messageTailStateSeen=null;
+  // #8839 review (#9429): adopt the tail as it stands when the stream starts —
+  // this is the PRE-ARRIVAL witness. Tokens and the settled reply that land
+  // afterwards are judged against it, so a reply that completes before the
+  // terminal render still reads as an arrival at settlement. Clearing to null
+  // here deferred adoption to _advanceMessageTailStateSeen()'s null-baseline
+  // branch AFTER the terminal render; that branch then marked the unseen
+  // completed reply as seen and _messageScrollContentAdvanced() found both the
+  // render snapshot and the freshly adopted witness describing the already-
+  // arrived tail, leaving the pill on End for an unpinned reader (phone touch
+  // flow, virtualization off).
+  if(typeof _messageTailStateSeen!=='undefined'&&typeof _messageScrollTailState==='function') _messageTailStateSeen=_messageScrollTailState();
   _messageUserUnpinned=false;
   _scrollPinned=true;
   _nearBottomCount=0;
