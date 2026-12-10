@@ -116,8 +116,15 @@ def _pieces() -> list[str]:
 
 def _run_node(case: str) -> dict:
     script = "\n".join([*_pieces(), textwrap.dedent(case)])
+    # Feed the harness over stdin, never argv: the assembled script is the
+    # extracted source of several real functions and blows past Linux's
+    # per-argument limit (128 KiB) on CI runners, where ``node -e <script>``
+    # fails with ``OSError: [Errno 7] Argument list too long``. macOS allows a
+    # larger single argument, so argv worked locally and hid the defect.
+    source = "(async()=>{\n" + script + "\n})().catch(err=>{console.error(err);process.exit(1);});"
     result = subprocess.run(
-        [NODE, "-e", "(async()=>{\n" + script + "\n})().catch(err=>{console.error(err);process.exit(1);});"],
+        [NODE, "-"],
+        input=source,
         capture_output=True,
         text=True,
         timeout=60,
