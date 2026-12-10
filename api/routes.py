@@ -1435,13 +1435,19 @@ def _skill_category_from_path(
 
 
 def _active_skill_search_dirs(skills_dir: Path) -> list[Path]:
+    """The request profile's local skills root plus its ``skills.external_dirs``.
+
+    The Agent's ``get_external_skills_dirs()`` reads the process profile's config,
+    so external roots are resolved from the files of the profile that owns
+    *skills_dir* (#7842).
+    """
+    from api.skill_runtime import profile_external_skill_dirs
+
     dirs = [skills_dir]
     try:
-        from agent.skill_utils import get_external_skills_dirs
-
-        dirs.extend(Path(p) for p in get_external_skills_dirs())
+        dirs.extend(profile_external_skill_dirs(Path(skills_dir).parent))
     except Exception:
-        pass
+        logger.debug("External skill-directory lookup failed", exc_info=True)
     return [p for p in dirs if p.exists()]
 
 
@@ -2429,6 +2435,7 @@ def _cron_jobs_cross_profile(active_profile: str) -> tuple[list[dict], list[dict
     from api.profiles import (
         cron_store_scope_for_home,
         get_hermes_home_for_profile,
+        is_live_profile_home_for_reads,
         list_profiles_api,
     )
 
@@ -2467,6 +2474,16 @@ def _cron_jobs_cross_profile(active_profile: str) -> tuple[list[dict], list[dict
     seen_homes: set[str] = set()
     for owner_profile in names:
         home = Path(get_hermes_home_for_profile(owner_profile))
+        # A stale client cookie or an outdated fast-path row can still name a profile
+        # whose home was deleted. Reading its cron jobs would call ensure_dirs() and
+        # mkdir `cron/` + `cron/output/` inside the ghost, making a tombstoned shell
+        # look alive. Skip any named home that is not live; the default/custom homes
+        # (not under profiles/) are unaffected. `owner_profile` is the LOGICAL name:
+        # a profile dir that is itself a symlink resolves into another profile's home,
+        # so the resolved path alone would validate the wrong home's identity and
+        # tombstone (the resolved path still drives containment and cron I/O).
+        if not is_live_profile_home_for_reads(home, owner_profile=owner_profile):
+            continue
         home_key = _home_key(home)
         if home_key in seen_homes:
             continue
@@ -4173,6 +4190,7 @@ from api.helpers import (
     read_body,
     MAX_BODY_BYTES,
     _security_headers,
+    flush_pending_auth_cookies,
     _sanitize_error,
     redact_session_data,
     public_session_projection,
@@ -9515,10 +9533,33 @@ def _context_lookup_record_urls(record: object) -> tuple:
     )
 
 
+def _context_lookup_record_declares_endpoint(record: object) -> bool:
+    """Whether a ``providers.<key>`` record declares its own endpoint, in any spelling the
+    Agent's ``_entry_url`` reads (``api``, ``url``, ``base_url``; its v12 migration writes
+    ``api``). Any value counts, as the Agent tests these fields for truthiness."""
+    return isinstance(record, dict) and any(record.get(field) for field in api_config._RAW_PROVIDER_URL_FIELDS)
+
+
+def _context_lookup_record_owner(provider_key: object, record: object, provider: str) -> str:
+    """The provider whose fixed metadata hosts a ``providers.<key>`` record's key owns, or "".
+
+    Only a record that is ``provider``'s own: not a ``custom:`` record, and one that declares
+    no endpoint of its own. The Agent routes a provider id through an enabled record that
+    declares one, so that record's key is a credential for its own endpoint and owns only
+    the URLs it declares.
+    """
+    if str(provider_key or "").strip().lower().startswith("custom:"):
+        return ""
+    if _context_lookup_record_declares_endpoint(record):
+        return ""
+    return provider
+
+
 def _context_lookup_owned_origins(*urls: object, own_provider: str = "") -> frozenset:
     """Origins a key may go to: its own source's URLs, plus the fixed hosts of the
-    provider it belongs to (``own_provider``: a built-in record, the model block
-    configured for that provider, or a caller that passed no URL)."""
+    provider it belongs to (``own_provider``: a built-in record that declares no
+    endpoint of its own, the model block configured for that provider, or a caller
+    that passed no URL)."""
     owned = set()
     for url in urls:
         origin = _context_lookup_origin(url)
@@ -9774,6 +9815,22 @@ def _context_lookup_provider_disabled(provider: str, providers_cfg: dict, reques
     return isinstance(exact, dict) and not api_config._raw_provider_record_enabled(exact)
 
 
+def _context_lookup_keyed_provider_record(providers_cfg: object, provider: str) -> tuple | None:
+    """``(config key, record, key)`` of the record the config selection takes its key from:
+    the first enabled ``providers`` record matching ``provider`` that declares a key."""
+    if not isinstance(providers_cfg, dict):
+        return None
+    for provider_key, provider_cfg in providers_cfg.items():
+        if not isinstance(provider_cfg, dict) or not _providers_match_for_context(provider_key, provider):
+            continue
+        if not api_config._raw_provider_record_enabled(provider_cfg):
+            continue
+        api_key = _context_lookup_record_key(provider_cfg)
+        if api_key:
+            return provider_key, provider_cfg, api_key
+    return None
+
+
 def _context_length_config_api_key_and_owner(
     provider: str | None,
     cfg: dict | None,
@@ -9784,7 +9841,9 @@ def _context_length_config_api_key_and_owner(
 
     The key's own origins are its source's base URL, plus the provider's fixed
     metadata hosts when the source is that provider's own: a built-in
-    ``providers.<id>`` record, or the model block configured for that provider (#8822).
+    ``providers.<id>`` record that declares no endpoint of its own
+    (:func:`_context_lookup_record_owner`), or the model block configured for that
+    provider (#8822).
 
     When the session's provider is switched off (``enabled: false`` on its
     authoritative record, :func:`_context_lookup_provider_disabled`), the selection
@@ -9810,23 +9869,15 @@ def _context_length_config_api_key_and_owner(
 
     providers_cfg = cfg.get("providers") or {}
     if isinstance(providers_cfg, dict):
-        matching = [
-            (provider_key, provider_cfg)
-            for provider_key, provider_cfg in providers_cfg.items()
-            if isinstance(provider_cfg, dict) and _providers_match_for_context(provider_key, provider)
-        ]
         if _context_lookup_provider_disabled(provider, providers_cfg, requested):
             return "", frozenset()
-        for provider_key, provider_cfg in matching:
-            if not api_config._raw_provider_record_enabled(provider_cfg):
-                continue
-            api_key = _context_lookup_record_key(provider_cfg)
-            if api_key:
-                builtin = not str(provider_key or "").strip().lower().startswith("custom:")
-                return api_key, _context_lookup_owned_origins(
-                    *_context_lookup_record_urls(provider_cfg),
-                    own_provider=provider if builtin else "",
-                )
+        keyed = _context_lookup_keyed_provider_record(providers_cfg, provider)
+        if keyed:
+            provider_key, provider_cfg, api_key = keyed
+            return api_key, _context_lookup_owned_origins(
+                *_context_lookup_record_urls(provider_cfg),
+                own_provider=_context_lookup_record_owner(provider_key, provider_cfg, provider),
+            )
 
     model_cfg = cfg.get("model", {})
     if isinstance(model_cfg, dict):
@@ -9861,10 +9912,10 @@ def _context_lookup_same_value_origins(api_key: object, cfg: dict | None) -> fro
     source already sends this exact credential there, so the lookup exposes
     nothing new. A holder is a source that declares the key itself (``api_key``
     or ``key_env``): a ``providers.<id>`` record, a ``custom_providers`` entry, or
-    the model block. Each grants the URLs it declares; a built-in record, or the
-    model block configured for a built-in provider, also grants that provider's
-    own fixed hosts, never another provider's. Blanks, unresolved references and
-    token sources grant nothing.
+    the model block. Each grants the URLs it declares; a built-in record that
+    declares no endpoint of its own, or the model block configured for a built-in
+    provider, also grants that provider's own fixed hosts, never another provider's.
+    Blanks, unresolved references and token sources grant nothing.
 
     A record the user switched off (``enabled: false``) is no holder (#8938): the
     Agent refuses a session on it, so it sends its key nowhere. A legacy
@@ -9886,10 +9937,11 @@ def _context_lookup_same_value_origins(api_key: object, cfg: dict | None) -> fro
                 continue
             if _context_lookup_record_key(provider_cfg) != value:
                 continue
-            builtin = not str(provider_key or "").strip().lower().startswith("custom:")
             owned |= _context_lookup_owned_origins(
                 *_context_lookup_record_urls(provider_cfg),
-                own_provider=_canonical_context_provider(provider_key) if builtin else "",
+                own_provider=_context_lookup_record_owner(
+                    provider_key, provider_cfg, _canonical_context_provider(provider_key)
+                ),
             )
     custom_providers = cfg.get("custom_providers")
     if isinstance(custom_providers, list):
@@ -10028,18 +10080,26 @@ def _context_length_lookup_inputs_for_model(
     provider_context_length = None
     providers_cfg = (cfg.get("providers") or {}) if isinstance(cfg, dict) else {}
     if isinstance(providers_cfg, dict):
-        for provider_key, provider_cfg in providers_cfg.items():
-            if not isinstance(provider_cfg, dict):
-                continue
-            if not _providers_match_for_context(provider_key, effective_provider):
-                continue
+        matching = [
+            provider_cfg
+            for provider_key, provider_cfg in providers_cfg.items()
+            if isinstance(provider_cfg, dict) and _providers_match_for_context(provider_key, effective_provider)
+        ]
+        if matching:
             if not effective_base_url:
-                effective_base_url = str(provider_cfg.get("base_url") or "").strip()
+                effective_base_url = str(matching[0].get("base_url") or "").strip()
             provider_context_length = _models_config_context_length(
-                provider_cfg.get("models"),
+                matching[0].get("models"),
                 bare_model or model_for_lookup,
             )
-            break
+        # A caller key that came with no URL owns its provider's fixed hosts only while
+        # no enabled record named like that provider declares its own endpoint: the
+        # Agent routes the id through such a record, so the key may be that record's.
+        if any(
+            api_config._raw_provider_record_enabled(record) and _context_lookup_record_declares_endpoint(record)
+            for record in matching
+        ):
+            caller_provider = ""
 
     custom_context_length = None
     # #8822: a key that isn't a string (a ``key_cmd`` token source the Agent mints
@@ -10049,7 +10109,8 @@ def _context_length_lookup_inputs_for_model(
         api_key if (api_key and not isinstance(api_key, str)) else str(api_key or "").strip()
     )
     # A caller's key owns the URL it came with. It owns its provider's fixed hosts
-    # only when it came with no URL: a pair with a URL can carry another source's
+    # only when it came with no URL (and no record named like the provider declares
+    # its own endpoint, above): a pair with a URL can carry another source's
     # key under the provider's label (a model alias's own endpoint, or the Agent's
     # pair after a fallback switched its endpoint and key), so the label alone
     # doesn't make the key that provider's credential.
@@ -10114,6 +10175,13 @@ def _context_length_lookup_inputs_for_model(
         effective_api_key, effective_api_key_owned = _context_length_config_api_key_and_owner(
             effective_provider, cfg, requested_provider=requested_provider
         )
+        if effective_api_key and not effective_base_url:
+            # Ask a record's key at its own endpoint: the URL of the record the key was
+            # selected from, in every spelling (the Agent's precedence), not the first
+            # record matching the provider (an alias-keyed block can come first).
+            keyed = _context_lookup_keyed_provider_record(providers_cfg, effective_provider)
+            if keyed and keyed[2] == effective_api_key:
+                effective_base_url = next(iter(_context_lookup_record_urls(keyed[1])), "")
 
     # #8822: a key goes only where its own source sends it. The Agent contacts the
     # base URL's host plus the provider's fixed metadata hosts; if any of those is
@@ -10143,13 +10211,22 @@ def _context_length_lookup_inputs_for_model(
         else str(fallback_api_key or "").strip()
     )
     if not effective_api_key and fallback_key:
-        fallback_owned = _context_lookup_owned_origins(
-            fallback_base_url,
-            own_provider=(
-                "" if str(fallback_base_url or "").strip()
-                else _canonical_context_provider(fallback_provider)
-            ),
+        fallback_own_provider = (
+            "" if str(fallback_base_url or "").strip()
+            else _canonical_context_provider(fallback_provider)
         )
+        # The caller-key rule above, for the fallback's own provider: with no URL the key owns
+        # that provider's fixed hosts only while no enabled record named like it declares its
+        # own endpoint (the Agent then routes the id through that record).
+        if fallback_own_provider and isinstance(providers_cfg, dict) and any(
+            isinstance(record, dict)
+            and _providers_match_for_context(record_key, fallback_own_provider)
+            and api_config._raw_provider_record_enabled(record)
+            and _context_lookup_record_declares_endpoint(record)
+            for record_key, record in providers_cfg.items()
+        ):
+            fallback_own_provider = ""
+        fallback_owned = _context_lookup_owned_origins(fallback_base_url, own_provider=fallback_own_provider)
         if _context_lookup_contacted_origins(effective_provider, effective_base_url) <= fallback_owned:
             effective_api_key = fallback_key
 
@@ -18350,6 +18427,31 @@ def handle_get(handler, parsed) -> bool:
         )
 
     if parsed.path == "/login":
+        from api.auth import ensure_trusted_auth_session, has_signed_out_marker, is_auth_enabled
+
+        # Already signed in (session cookie or trusted proxy header): send the
+        # client to the app instead of a form it cannot use, e.g. an installed
+        # web app relaunched at its last URL, /login. `/login` is public, so
+        # check_auth() never reconciled the identity; do it here. Right after an
+        # explicit Sign Out, skip both the reconciliation and the redirect so a
+        # still-present proxy header cannot sign the user straight back in.
+        # The target is always `./`, the mount root from `<mount>/login`.
+        # `next` is deliberately not echoed: a server-generated `next` is
+        # prefix-stripped behind a subpath proxy, and only login.js knows the
+        # mount to remap it, so echoing it here could leave the mount.
+        if (
+            is_auth_enabled()
+            and not has_signed_out_marker(handler)
+            and ensure_trusted_auth_session(handler)
+        ):
+            handler.send_response(302)
+            handler.send_header("Location", "./")
+            handler.send_header("Cache-Control", "no-store")
+            handler.send_header("Content-Length", "0")
+            _security_headers(handler)
+            flush_pending_auth_cookies(handler)
+            handler.end_headers()
+            return True
         _settings = load_settings()
         _bn = _html.escape(_settings.get("bot_name") or "Hermes")
         # `settings.language` is None until the user explicitly picks a locale
@@ -18476,7 +18578,9 @@ def handle_get(handler, parsed) -> bool:
         from api.auth import (
             _passkey_feature_flag_enabled,
             ensure_trusted_auth_session,
+            existing_session_info,
             get_password_hash,
+            has_signed_out_marker,
             is_auth_enabled,
             is_oidc_auth_enabled,
             is_trusted_auth_enabled,
@@ -18488,7 +18592,14 @@ def handle_get(handler, parsed) -> bool:
         auth_enabled = is_auth_enabled()
         oidc_enabled = is_oidc_auth_enabled()
         if auth_enabled:
-            session_info = ensure_trusted_auth_session(handler)
+            # The login page Sign Out lands on fetches this route. While the
+            # signed-out marker is valid, report only an existing session and
+            # never mint one from a trusted proxy header, or the page itself
+            # would undo Sign Out.
+            if has_signed_out_marker(handler):
+                session_info = existing_session_info(handler)
+            else:
+                session_info = ensure_trusted_auth_session(handler)
             logged_in = bool(session_info)
         passkey_flag = _passkey_feature_flag_enabled()
         passkeys = registered_credentials() if passkey_flag else []
@@ -19295,20 +19406,43 @@ def handle_get(handler, parsed) -> bool:
                 wait_for_gateway_run_id,
             )
 
-            structured_gateway, run_id = wait_for_gateway_run_id(stream_id, GATEWAY_RUN_ID_WAIT_TIMEOUT)
-            if not run_id and structured_gateway:
+            # #9227: a native session relay registers under its deterministic
+            # id BEFORE the first submission, so a Stop on a turn that has not
+            # reached the Gateway can cancel it locally instead of waiting for
+            # a run id that cannot exist yet. `stop_gateway_run` on that id
+            # resolves to `SessionRelay.control("stop")`: a never-submitted
+            # turn cancels locally and returns True; an attempted-but-uncertain
+            # submission raises, which stop_gateway_run reports as False, so
+            # the existing retry contract (502, recovery kept) is preserved.
+            from api.gateway_sessions import active_session_run_id
+
+            structured_gateway = False
+            early_run_id = active_session_run_id(stream_id)
+            run_id = early_run_id
+            stopped = bool(early_run_id) and stop_gateway_run(early_run_id)
+            early_stop_refused = bool(early_run_id) and not stopped
+            if early_stop_refused:
+                # #9227 gate: the early registration also reaches a relay whose
+                # submission was attempted but not yet acknowledged. That is an
+                # uncertain admission, not an unsent turn, so a handler-level
+                # 502 here would drop the interrupt a published run id still
+                # allows. Keep the bounded published-run-ID wait and retry Stop
+                # against the acknowledged owner; only a wait that expires
+                # without one keeps the existing retry/recovery response.
+                run_id = None
+            if not stopped:
+                structured_gateway, run_id = wait_for_gateway_run_id(stream_id, GATEWAY_RUN_ID_WAIT_TIMEOUT)
+                stopped = bool(run_id) and stop_gateway_run(run_id)
+            if not stopped and (structured_gateway or early_stop_refused):
                 gateway_stop_blocked = True
-            if run_id:
-                if stop_gateway_run(run_id):
-                    owner_sid = stream_owner_session_id(stream_id)
-                    if owner_sid:
-                        settle_gateway_pending_run(
-                            owner_sid,
-                            run_id,
-                            reason="Gateway run was cancelled before approval resolution",
-                        )
-                else:
-                    gateway_stop_blocked = True
+            if stopped and run_id:
+                owner_sid = stream_owner_session_id(stream_id)
+                if owner_sid:
+                    settle_gateway_pending_run(
+                        owner_sid,
+                        run_id,
+                        reason="Gateway run was cancelled before approval resolution",
+                    )
         except Exception:
             logger.debug("Failed to stop gateway run during chat cancellation", exc_info=True)
             gateway_stop_blocked = True
@@ -24120,7 +24254,7 @@ def handle_post(handler, parsed) -> bool:
         return j(handler, {"credentials": registered_credentials()})
 
     if parsed.path == "/api/auth/logout":
-        from api.auth import clear_auth_cookie, ensure_trusted_auth_session, get_trusted_auth_logout_url, invalidate_session, parse_cookie
+        from api.auth import clear_auth_cookie, ensure_trusted_auth_session, get_trusted_auth_logout_url, invalidate_session, parse_cookie, set_signed_out_marker
         from api.helpers import clear_profile_cookie
 
         session_info = ensure_trusted_auth_session(handler)
@@ -24140,6 +24274,7 @@ def handle_post(handler, parsed) -> bool:
         _security_headers(handler)
         clear_auth_cookie(handler)
         clear_profile_cookie(handler)
+        set_signed_out_marker(handler)
         handler.end_headers()
         handler.wfile.write(body)
         return True
@@ -31657,6 +31792,8 @@ def start_session_turn(
     turn_source = str(source or "process_wakeup").strip() or "process_wakeup"
     try:
         s = get_session(session_id)
+    except SessionFileNamesOtherSession:
+        return {"error": "Session not found", "_status": 404, "reason": "session_owner_unknown"}
     except KeyError:
         return {"error": "Session not found", "_status": 404}
     if getattr(s, "_sidecar_names_other_session", None):
@@ -31694,6 +31831,14 @@ def start_session_turn(
     with _get_session_agent_lock(s.session_id):
         try:
             s = get_session(session_id)
+        except SessionFileNamesOtherSession:
+            # #9041: the sidecar was swapped for another session's body between
+            # the first read and this locked one, so the owner cannot be
+            # verified. Report it the same way the first read does (the
+            # ``reason`` tells the caller this is an unreadable owner, not a
+            # missing session); a plain 404 would be logged as a failed wake.
+            return {"error": "Session not found", "_status": 404,
+                    "reason": "session_owner_unknown"}
         except KeyError:
             return {"error": "Session not found", "_status": 404}
         if clear_process_wakeup_pause_if_model_changed(
@@ -33469,6 +33614,121 @@ def _selected_profile_snapshot_updates(
     return updates
 
 
+# #9601: the pause reason stored for a job created paused, on both create
+# paths. Cosmetic (the WebUI never reads it), so it is only passed to a
+# signature that names the parameter: a ``**kwargs`` wrapper may forward it to
+# a callee that rejects it (``create_job()`` refuses it without ``paused``).
+_CRON_CREATED_PAUSED_REASON = "Created paused from the WebUI"
+
+
+def _callable_names_kwarg(callable_obj, kwarg_name: str) -> bool:
+    """Like ``_callable_accepts_kwarg``, but ``**kwargs`` does not count."""
+    try:
+        return kwarg_name in inspect.signature(callable_obj).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _cron_create_paused_jobs_lock():
+    """The jobs lock for a Create that stores its job paused (#9601).
+
+    ``_cron_agent_jobs_lock()`` is a no-op on Agents without ``use_cron_store``
+    (v2026.7.7.2 and older). The env lock Create holds still keeps the WebUI's
+    own List/Run out, but not the gateway, whose due scan takes only the
+    Agent's ``_jobs_lock()``. Where that lock is re-entrant (v2026.6.19 to
+    v2026.7.7.2: RLock, thread-local depth and a ``.jobs.lock`` flock), hold it
+    across create and pause so the gateway never reads the active record the
+    fallback is about to pause. That is deadlock-free: the Agent calls made
+    under it re-enter it on this thread, and nothing that holds it waits for
+    the env lock, which Create always takes first.
+
+    Known limit: Agents without a re-entrant jobs lock get no outer hold, so
+    nothing keeps another process's due scan out: it can read the copy as
+    active for the few milliseconds between the create and the pause. Before
+    v2026.6.19 that lock is an in-process ``threading.Lock`` that create and
+    pause never take. On e5b4cf7bea28 it is a ``.jobs.lock`` flock over a plain
+    ``threading.Lock``; ``create_job()`` takes that lock itself, so holding it
+    here would deadlock, and the re-entrancy check skips it.
+    """
+    from api.profiles import _agent_jobs_lock_is_reentrant, _cron_store_scope_helpers
+
+    if _cron_store_scope_helpers() is None:
+        import cron.jobs as _cron_jobs
+
+        jobs_lock = getattr(_cron_jobs, "_jobs_lock", None)
+        if callable(jobs_lock) and _agent_jobs_lock_is_reentrant(_cron_jobs):
+            return jobs_lock()
+    return _cron_agent_jobs_lock()
+
+
+def _cron_pause_created_job(job: dict) -> dict:
+    """Pause a just-created job when ``create_job()`` could not (or did not).
+
+    Call it inside ``_cron_create_paused_jobs_lock()`` so lock-free List/Run
+    (#7295) and, on Agents whose jobs lock allows it, the gateway's due scan
+    never see the active record. ``pause_job()`` only takes the Agent jobs lock
+    through ``update_job()``, which re-enters it while we hold it (the same
+    call Create already makes for its post-create fields). Agents older than
+    ``pause_job()`` stored a pause as ``enabled: False`` alone, so write the
+    same fields through ``update_job()``. Fails closed (#9601): if the record
+    is still not paused, delete it and raise rather than leave an active copy.
+    If the delete fails too, log it and say the active copy exists.
+    """
+    import importlib
+
+    cron_jobs_mod = importlib.import_module("cron.jobs")
+    job_id = job["id"]
+    try:
+        pause_job = getattr(cron_jobs_mod, "pause_job", None)
+        if callable(pause_job):
+            if _callable_names_kwarg(pause_job, "reason"):
+                paused = pause_job(job_id, reason=_CRON_CREATED_PAUSED_REASON)
+            else:
+                paused = pause_job(job_id)
+        else:
+            from datetime import datetime
+
+            paused = cron_jobs_mod.update_job(job_id, {
+                "enabled": False,
+                "state": "paused",
+                "paused_at": datetime.now().astimezone().isoformat(),
+                "paused_reason": _CRON_CREATED_PAUSED_REASON,
+            })
+        if isinstance(paused, dict) and paused.get("enabled") is False:
+            return paused
+        raise RuntimeError("Could not create the job paused; it was not saved.")
+    except BaseException as exc:
+        removed = False
+        remove_job = getattr(cron_jobs_mod, "remove_job", None)
+        if callable(remove_job):
+            try:
+                removed = bool(remove_job(job_id))
+            except Exception:
+                logger.warning("Could not remove cron job %s after a failed pause", job_id, exc_info=True)
+        observed_absent = False
+        if not removed:
+            # Without a cross-process jobs lock another writer can drop the
+            # record first; remove_job() then has nothing to remove. A fresh
+            # absence is only a snapshot: a stale writer can restore the copy.
+            get_job = getattr(cron_jobs_mod, "get_job", None)
+            if callable(get_job):
+                try:
+                    observed_absent = get_job(job_id) is None
+                except Exception:
+                    observed_absent = False
+        if removed:
+            raise
+        if observed_absent:
+            logger.warning("cron job %s is absent after a failed pause/removal; concurrent writers may restore it", job_id)
+            if not isinstance(exc, Exception):
+                raise
+            raise RuntimeError("Could not create the job paused; refresh the task list and pause or delete the copy if it appears.") from exc
+        logger.error("cron job %s was created active and could not be paused or removed", job_id)
+        if not isinstance(exc, Exception):
+            raise
+        raise RuntimeError("The copy was created but could not be paused; pause or delete it.") from exc
+
+
 def _handle_cron_create(handler, body):
     try:
         require(body, "prompt", "schedule")
@@ -33477,6 +33737,17 @@ def _handle_cron_create(handler, body):
     try:
         from cron.jobs import create_job, update_job
 
+        # #9601: Duplicate sends ``enabled: false`` so the copy starts paused.
+        # Agents since 39ed610f8c2f write a paused job in the creating write;
+        # older ones get paused right after, inside the same jobs lock (see
+        # _cron_create_paused_jobs_lock for the oldest Agents). Only a JSON
+        # ``false`` pauses: null, 0, "" and "false" create an active job.
+        create_paused = body.get("enabled") is False
+        create_kwargs = {}
+        if create_paused and _callable_accepts_kwarg(create_job, "paused"):
+            create_kwargs["paused"] = True
+            if _callable_names_kwarg(create_job, "paused_reason"):
+                create_kwargs["paused_reason"] = _CRON_CREATED_PAUSED_REASON
         profile = _normalize_cron_profile_value(body.get("profile"))
         toast_notifications = body.get("toast_notifications") is not False
         badge_notifications = body.get("badge_notifications") is not False
@@ -33503,7 +33774,8 @@ def _handle_cron_create(handler, body):
         # List/Run never read the intermediate record (#7295). We are already
         # inside cron_profile_context(), so this never waits on the env lock
         # while holding the jobs lock.
-        with _cron_agent_jobs_lock():
+        jobs_lock = _cron_create_paused_jobs_lock if create_paused else _cron_agent_jobs_lock
+        with jobs_lock():
             job = create_job(
                 prompt=body["prompt"],
                 schedule=body["schedule"],
@@ -33512,7 +33784,10 @@ def _handle_cron_create(handler, body):
                 skills=body.get("skills") or [],
                 model=requested_model,
                 provider=requested_provider,
+                **create_kwargs,
             )
+            if create_paused and job.get("enabled") is not False:
+                job = _cron_pause_created_job(job)
             if post_create_updates:
                 job = update_job(job["id"], post_create_updates) or job
         return j(handler, {"ok": True, "job": _cron_job_for_api(job)})
@@ -38011,8 +38286,8 @@ def _mcp_runtime_status_by_name(servers=None, view=None) -> dict[str, dict]:
     """
     try:
         from api.agent_compat import agent_attr
-        from api.mcp_runtime import accepts_keywords, filter_runtime_status_to_view
-        get_mcp_status = agent_attr("tools.mcp_tool", "get_mcp_status", "tools.mcp_tool_discovery")
+        from api.mcp_runtime import MCP_FUNCTION_HOMES, accepts_keywords, filter_runtime_status_to_view
+        get_mcp_status = agent_attr("tools.mcp_tool", "get_mcp_status", MCP_FUNCTION_HOMES)
         if isinstance(servers, dict) and accepts_keywords(get_mcp_status, "configured"):
             # Invalid entries are summarized as invalid_config by WebUI; keep them
             # out of the agent call so one bad entry cannot blank every status.
