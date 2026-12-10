@@ -17935,6 +17935,49 @@ def _run_agent_streaming(
                         if _err_type == 'tool_limit_reached':
                             _error_payload['terminal_state'] = 'tool_limit_reached'
                             _error_payload['terminal_reason'] = 'max_iterations'
+                        if (
+                            _captured_terminal_failure
+                            and _classification['type'] not in {'cancelled', 'interrupted'}
+                            and _err_type not in {'cancelled', 'interrupted'}
+                        ):
+                            # #6625: the Agent aborted on its own non-retryable provider
+                            # error, so this instance's provider state is poisoned; evict
+                            # it so the next turn rebuilds a fresh AIAgent. Scoped to the
+                            # captured lifecycle status on purpose: a turn that failed for
+                            # another reason (raised provider call, missing final answer)
+                            # keeps its cached agent, which the cache-ownership contracts
+                            # pin. Guard on `is` identity because a successor entry may
+                            # already own the cache key if it was replaced while this turn ran.
+                            try:
+                                from api.config import SESSION_AGENT_CACHE, SESSION_AGENT_CACHE_LOCK
+                                _evicted_entries = []
+                                _evict_sids = tuple(
+                                    dict.fromkeys(
+                                        sid for sid in (
+                                            getattr(s, 'session_id', None),
+                                            _compression_continuation_session_id,
+                                            session_id,
+                                        )
+                                        if sid
+                                    )
+                                )
+                                with SESSION_AGENT_CACHE_LOCK:
+                                    for _evict_sid in _evict_sids:
+                                        _cached_entry = SESSION_AGENT_CACHE.get(_evict_sid)
+                                        if isinstance(_cached_entry, tuple) and _cached_entry and _cached_entry[0] is agent:
+                                            _popped_entry = SESSION_AGENT_CACHE.pop(_evict_sid, None)
+                                            if _popped_entry is not None:
+                                                _evicted_entries.append((_evict_sid, _popped_entry))
+                                if _evicted_entries:
+                                    with release_without_fence_wait():
+                                        for _evict_sid, _popped_entry in _evicted_entries:
+                                            _close_cached_agent_entry_at_session_boundary(_evict_sid, _popped_entry)
+                            except Exception:
+                                logger.debug(
+                                    "Failed to evict poisoned cached agent for session %s (#6625)",
+                                    getattr(s, 'session_id', session_id),
+                                    exc_info=True,
+                                )
                         put('apperror', _error_payload)
                         # Legacy #373 source tests and clients look for the
                         # no_response type; #1765 keeps that type but improves
