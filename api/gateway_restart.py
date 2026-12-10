@@ -117,7 +117,7 @@ def _read_canonical_gateway_record(pid_file: Path) -> tuple[int, int | None, boo
 
     Hermes writes ``gateway.pid`` as a JSON object (``{"pid": 4242, ...}``),
     so the file must be JSON-decoded and its ``pid`` member extracted.  A
-    legacy top-level bare integer (``"4242"``) is still accepted.  Anything
+    legacy bare JSON integer (``4242``) is still accepted.  Anything
     else — missing/invalid ``pid`` member, non-integer ``start_time`` when
     present, string/float/bool value, unreadable content, non-UTF-8 bytes, or
     unparseable JSON (including the Python 3.11+ integer-string conversion
@@ -136,15 +136,8 @@ def _read_canonical_gateway_record(pid_file: Path) -> tuple[int, int | None, boo
         # Non-JSON content, or a JSON value json.loads refused (e.g. an
         # oversized integer beyond the interpreter's digit-conversion limit).
         # ``json.JSONDecodeError`` and ``UnicodeDecodeError`` are ValueError
-        # subclasses, so this also covers malformed JSON.  Fall back to a
-        # legacy plain-integer file (e.g. "4242").
-        try:
-            value = int(raw)
-        except ValueError:
-            return None
-        if type(value) is not int:
-            return None
-        return value, None, False
+        # subclasses, so this also covers malformed JSON.
+        return None
     if isinstance(payload, dict):
         pid = payload.get("pid")
         if type(pid) is not int:
@@ -165,16 +158,14 @@ def _read_canonical_gateway_pid(pid_file: Path) -> int | None:
 
     Hermes writes ``gateway.pid`` as a JSON object (``{"pid": 4242, ...}``),
     so the file must be JSON-decoded and its ``pid`` member extracted.  A
-    legacy top-level bare integer (``"4242"``) is still accepted.  Anything
+    legacy bare JSON integer (``4242``) is still accepted.  Anything
     else — missing/invalid ``pid`` member, string/float/bool value, unreadable
     content, non-UTF-8 bytes, or unparseable JSON (including the Python 3.11+
     integer-string conversion limit on oversized digit strings) — returns
     None so callers fail closed.  The read/parse is deliberately
     non-throwing: an escaping exception would propagate out of the
     background restart thread and skip the timed-out child's terminate/kill
-    cleanup, leaking a genuinely hung restart child.  ``int()`` is never used
-    to coerce, because it would accept ``"4242"`` and truncate ``4242.9``,
-    misclassifying a stuck child as the healthy gateway.
+    cleanup, leaking a genuinely hung restart child.
     """
     record = _read_canonical_gateway_record(pid_file)
     return record[0] if record is not None else None
