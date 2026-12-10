@@ -15668,6 +15668,55 @@ def _run_agent_streaming(
             _metering_call_span_base = [0.0]
             _metering_call_output_delta_base = [0]
             _metering_call_reasoning_delta_base = [0]
+            # Per-turn usage baselines belong to the Agent instance that
+            # actually produces those counters.  A credential self-heal
+            # replaces the Agent mid-turn, and the replacement's cumulative
+            # counters restart at zero; keeping the original Agent's baseline
+            # would subtract a counter the replacement never carried, so a
+            # successful retry settled with no TPS and taught no calibration.
+            # ``_metering_turn_output_carry`` banks what an earlier instance
+            # contributed to this same turn, so retried turns keep their valid
+            # earlier tokens without mixing two producers' arithmetic.
+            _metering_turn_output_base = [None]
+            _metering_turn_reasoning_base = [None]
+            _metering_turn_output_carry = [0]
+            _metering_turn_instance = [None]
+
+            def _reanchor_metering_baselines(new_agent):
+                """Move this turn's usage baselines onto ``new_agent``.
+
+                Called once for the Agent that starts the turn and again for
+                every replacement the credential self-heal constructs.  The
+                previous producer's delta is banked in the turn carry, then
+                turn and per-call baselines are re-anchored on the new
+                instance so its own counters are the only ones subtracted.
+                Earlier valid calls stay settled through their own tool
+                boundaries; this only keeps the turn total honest.
+                """
+                previous = _metering_turn_instance[0]
+                if previous is not None and previous is not new_agent:
+                    _metering_turn_output_carry[0] += max(
+                        0,
+                        int(getattr(previous, 'session_completion_tokens', 0) or 0)
+                        - int(_metering_turn_output_base[0] or 0),
+                    )
+                _metering_turn_instance[0] = new_agent
+                _metering_turn_output_base[0] = getattr(
+                    new_agent, 'session_completion_tokens', None)
+                _metering_turn_reasoning_base[0] = getattr(
+                    new_agent, 'session_reasoning_tokens', None)
+                _metering_call_output_base[0] = int(_metering_turn_output_base[0] or 0)
+                _metering_call_reasoning_base[0] = int(
+                    _metering_turn_reasoning_base[0] or 0)
+                # The replacement starts a fresh API call: the previous
+                # instance's streamed span and deltas must not leak into its
+                # per-call rate.
+                try:
+                    _metering_call_span_base[0] = meter().generation_span(stream_id)
+                except Exception:
+                    _metering_call_span_base[0] = 0.0
+                _metering_call_output_delta_base[0] = _metering_output_deltas[0]
+                _metering_call_reasoning_delta_base[0] = _metering_reasoning_deltas[0]
 
             def _flush_reasoning_buffer():
                 # #4729: emit any coalesced-but-not-yet-flushed reasoning text immediately.
@@ -17172,13 +17221,12 @@ def _run_agent_streaming(
             _run_conversation_projected_history = _agent_replay_settle_projection(
                 _run_conversation_kwargs.get("conversation_history") or []
             )
-            # Capture the cached agent's counters BEFORE this turn.  Persisted
-            # session totals can lag or belong to a rebuilt agent; the live
-            # object is the only authoritative per-turn baseline.
-            _metering_turn_output_base = getattr(agent, 'session_completion_tokens', None)
-            _metering_turn_reasoning_base = getattr(agent, 'session_reasoning_tokens', None)
-            _metering_call_output_base[0] = int(_metering_turn_output_base or 0)
-            _metering_call_reasoning_base[0] = int(_metering_turn_reasoning_base or 0)
+            # Capture this turn's baseline on the Agent that will produce the
+            # counters.  Persisted session totals can lag or belong to a
+            # rebuilt agent; the live object is the only authoritative
+            # per-turn baseline.  A later credential self-heal re-anchors the
+            # same baselines on its replacement Agent.
+            _reanchor_metering_baselines(agent)
             result = agent.run_conversation(**_run_conversation_kwargs)
             _remember_pending_steer_result(result)
             # The model has stopped emitting for this turn.  Close the final
@@ -17687,6 +17735,11 @@ def _run_agent_streaming(
                                 agent_params=_agent_params, session_id=session_id,
                                 fail_closed_reason=_turn_memory_reason,
                             )
+                            # The replacement owns this turn's counters from
+                            # here on: its cumulative counters restart at zero,
+                            # so the original Agent's baseline must not be
+                            # subtracted from them.
+                            _reanchor_metering_baselines(agent)
                             _agent_sig = _compute_agent_cache_signature(
                                 resolved_model,
                                 resolved_api_key,
@@ -18170,8 +18223,8 @@ def _run_agent_streaming(
                 prev_input_tokens = getattr(s, 'input_tokens', 0) or 0
                 prev_output_tokens = getattr(s, 'output_tokens', 0) or 0
                 calibration_output_base = (
-                    _metering_turn_output_base
-                    if _metering_turn_output_base is not None else prev_output_tokens
+                    _metering_turn_output_base[0]
+                    if _metering_turn_output_base[0] is not None else prev_output_tokens
                 )
                 prev_cache_read_tokens = getattr(s, 'cache_read_tokens', 0) or 0
                 prev_cache_write_tokens = getattr(s, 'cache_write_tokens', 0) or 0
@@ -18180,7 +18233,11 @@ def _run_agent_streaming(
                 # Persisted per-turn usage stays relative to the session's saved
                 # totals; live TPS calibration uses the agent's pre-run counter.
                 turn_output_tokens = max(0, output_tokens - prev_output_tokens)
-                calibration_output_tokens = max(0, output_tokens - calibration_output_base)
+                calibration_output_tokens = max(
+                    0,
+                    int(_metering_turn_output_carry[0])
+                    + int(output_tokens or 0) - int(calibration_output_base or 0),
+                )
                 turn_cache_read_tokens = max(0, cache_read_tokens - prev_cache_read_tokens)
                 turn_cache_write_tokens = max(0, cache_write_tokens - prev_cache_write_tokens)
                 turn_estimated_cost = max(0.0, (estimated_cost or 0.0) - prev_estimated_cost)
