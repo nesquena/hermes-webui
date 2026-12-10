@@ -21397,6 +21397,8 @@ def handle_post(handler, parsed) -> bool:
             s.enabled_toolsets = toolsets
             s.save()
             _publish_saved_session(sid, s)
+        from api.streaming import invalidate_session_toolsets_cache
+        invalidate_session_toolsets_cache(sid)
         return j(handler, {"ok": True, "enabled_toolsets": s.enabled_toolsets})
 
     if parsed.path == "/api/session/draft":

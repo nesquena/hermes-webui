@@ -544,25 +544,43 @@ _STREAMING_CRONJOB_WRAPPER_WARNED = False
 _STREAMING_CRONJOB_TOOL_NAMES = ("cronjob_manage", "cronjob")
 
 # ── Pre-provider TTFT-reduction caches (#6006) ──────────────────────────────
-# Per-profile fingerprint cache: once we've resolved config-derived values
-# (_cfg, _prefill_messages, _toolsets, _main_request_overrides) for a given
-# config fingerprint, skip re-derivation on subsequent turns for the same
-# profile. The fingerprint is (config_path, st_mtime_ns, st_size) so any
-# on-disk config edit is picked up on the next turn.
+# Per-profile fingerprint cache: once we've resolved _prefill_context for a
+# given config + prefill-file fingerprint, skip re-derivation on subsequent
+# turns for the same profile. Toolsets are resolved per turn so runtime MCP
+# and plugin discoveries take effect immediately, and prefill scripts always
+# bypass the cache.
 _CONFIG_DERIVATIONS_CACHE: dict[str, dict] = {}
 _CONFIG_DERIVATIONS_CACHE_LOCK = threading.Lock()
 # Per-session enabled_toolsets cache (#6006): Session.load_metadata_only()
-# reads the session JSON file from disk every turn. Cache the result per
-# session_id so the disk read only happens once per run.
-_SESSION_TOOLSETS_CACHE: dict[str, tuple[list[str] | None, float]] = {}  # session_id -> (enabled_toolsets or None, wall_clock_freshness)
+# reads the session JSON file from disk every turn. Cache the result (including
+# None) per session_id with a short TTL, file-stat signature, and bounded size,
+# and invalidate on POST /api/session/toolsets.
+_SESSION_TOOLSETS_CACHE: dict[str, tuple[list[str] | None, tuple[int, int] | None, float]] = {}  # session_id -> (enabled_toolsets or None, file_sig, wall_clock_freshness)
 _SESSION_TOOLSETS_CACHE_LOCK = threading.Lock()
 _SESSION_TOOLSETS_CACHE_TTL = 5.0  # seconds; a session JSON change is reflected within 5s
+_SESSION_TOOLSETS_CACHE_MAX_ENTRIES = 1024
+_SESSION_TOOLSETS_CACHE_MISS = object()
 
 
 def clear_config_derivations_cache() -> None:
     """Clear cached profile derivations (used in tests and config reload)."""
     with _CONFIG_DERIVATIONS_CACHE_LOCK:
         _CONFIG_DERIVATIONS_CACHE.clear()
+
+
+def invalidate_session_toolsets_cache(session_id: str) -> None:
+    """Evict a session's cached enabled_toolsets entry."""
+    with _SESSION_TOOLSETS_CACHE_LOCK:
+        _SESSION_TOOLSETS_CACHE.pop(session_id, None)
+
+
+def _session_file_signature(session_path: Path) -> tuple[int, int] | None:
+    """Return (st_mtime_ns, st_size) for a session file, or None when missing."""
+    try:
+        st = session_path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
 
 
 def _stream_writeback_diag_threshold_seconds(environ=None):
@@ -16395,50 +16413,87 @@ def _run_agent_streaming(
                 from api.config import get_config as _get_config
                 _cfg = _get_config()
 
-            # Compute a fingerprint from the resolved config file so we can
-            # skip re-derivation when the on-disk config hasn't changed.
-            from api.config import _get_config_path as _gcfg_path
+            # Compute a fingerprint from the same config source that produced
+            # _cfg so named profiles track their own config.yaml rather than
+            # the process-global active profile.
+            from api.config import (
+                _AMBIENT_CONFIG as _CFG_AMBIENT_SENTINEL,
+                _get_config_path as _gcfg_path,
+                _profile_home_config_source as _cfg_source_for_home,
+            )
             _cfg_fingerprint = None
             try:
-                _cfg_path = _gcfg_path()
+                _cfg_source = _cfg_source_for_home(_profile_home)
+                if _cfg_source is _CFG_AMBIENT_SENTINEL:
+                    _cfg_path = _gcfg_path()
+                elif _cfg_source is None:
+                    _cfg_path = None
+                else:
+                    _cfg_path = _cfg_source
                 if _cfg_path and _cfg_path.exists():
                     _cfg_st = _cfg_path.stat()
                     _cfg_fingerprint = f"{_cfg_path}:{_cfg_st.st_mtime_ns}:{_cfg_st.st_size}"
             except Exception:
                 pass
 
-            _cached_derivations = None
+            # Determine the prefill cache mode without executing any script:
+            # - script configured: bypass the prefill cache (always derive)
+            # - file configured: include resolved file stat (or "missing")
+            # - neither: include "none"
+            _prefill_fingerprint = None
             if _cfg_fingerprint and _profile_home:
+                _script_raw = (
+                    os.getenv("HERMES_WEBUI_PREFILL_MESSAGES_SCRIPT", "")
+                    or _cfg.get("webui_prefill_messages_script")
+                )
+                if not _script_raw:
+                    _file_raw = (
+                        os.getenv("HERMES_PREFILL_MESSAGES_FILE", "")
+                        or str(_cfg.get("prefill_messages_file") or "")
+                    )
+                    if _file_raw:
+                        try:
+                            _pf_path = _resolve_prefill_path(_file_raw)
+                            if _pf_path.exists():
+                                _pf_st = _pf_path.stat()
+                                _pf_sig = f"file:{_pf_path}:{_pf_st.st_mtime_ns}:{_pf_st.st_size}"
+                            else:
+                                _pf_sig = f"file:{_pf_path}:missing"
+                        except Exception:
+                            _pf_sig = "file:missing"
+                    else:
+                        _pf_sig = "none"
+                    _prefill_fingerprint = f"{_cfg_fingerprint}|{_pf_sig}"
+
+            _cached_derivations = None
+            if _prefill_fingerprint and _profile_home:
                 _cache_key = str(_profile_home)
                 with _CONFIG_DERIVATIONS_CACHE_LOCK:
                     _cached = _CONFIG_DERIVATIONS_CACHE.get(_cache_key)
-                    if _cached is not None and _cached.get('_fingerprint') == _cfg_fingerprint:
+                    if _cached is not None and _cached.get('_fingerprint') == _prefill_fingerprint:
                         _cached_derivations = _cached
 
             if _cached_derivations is not None:
-                # Use cached derivations — config hasn't changed since last turn
+                # Use cached prefill context — config and prefill file haven't changed
                 _prefill_context = _cached_derivations['_prefill_context']
-                _toolsets = list(_cached_derivations['_toolsets'])
             else:
-                # Fresh derivation — compute prefill context and toolsets from config
+                # Fresh derivation — compute prefill context from config/env
                 _prefill_context = _load_webui_prefill_context(_cfg)
 
-                # Per-profile toolsets — use _resolve_cli_toolsets() so MCP
-                # server toolsets are included, matching native CLI behaviour.
-                from api.config import _resolve_cli_toolsets
-                _toolsets = _resolve_cli_toolsets(_cfg)
-
-                # Cache derivations for the next turn on the same profile.
-                # _prefill_messages and _main_request_overrides are NOT cached
-                # because message boundary normalization and model overrides are
-                # per-session/turn-dependent.
-                if _cfg_fingerprint and _profile_home:
+                # Cache _prefill_context for the next turn on the same profile
+                # (bypassed when a prefill script is configured).
+                if _prefill_fingerprint and _profile_home:
                     with _CONFIG_DERIVATIONS_CACHE_LOCK:
                         _CONFIG_DERIVATIONS_CACHE[_cache_key] = {
-                            '_fingerprint': _cfg_fingerprint,
+                            '_fingerprint': _prefill_fingerprint,
                             '_prefill_context': _prefill_context,
-                            '_toolsets': list(_toolsets),
                         }
+
+            # Per-turn: resolve toolsets via _resolve_cli_toolsets(_cfg) so
+            # runtime MCP/plugin toolsets discovered earlier in the turn are
+            # always reflected.
+            from api.config import _resolve_cli_toolsets
+            _toolsets = list(_resolve_cli_toolsets(_cfg))
 
             # Per-turn: convert prefill context to messages and normalize trailing boundaries
             _prefill_messages = _prefill_messages_with_webui_context(_prefill_context, _cfg)
@@ -16464,29 +16519,41 @@ def _run_agent_streaming(
             try:
                 from api.models import Session, SESSION_DIR
                 _session_path = SESSION_DIR / f"{session_id}.json"
-                _cached_override = None
+                _session_sig = _session_file_signature(_session_path)
+                _cached_override = _SESSION_TOOLSETS_CACHE_MISS
                 with _SESSION_TOOLSETS_CACHE_LOCK:
                     _cached_ts_data = _SESSION_TOOLSETS_CACHE.get(session_id)
-                    if _cached_ts_data is not None and (time.time() - _cached_ts_data[1]) < _SESSION_TOOLSETS_CACHE_TTL:
+                    if (
+                        _cached_ts_data is not None
+                        and (time.time() - _cached_ts_data[2]) < _SESSION_TOOLSETS_CACHE_TTL
+                        and _cached_ts_data[1] == _session_sig
+                    ):
                         _cached_override = _cached_ts_data[0]
-                if _cached_override is not None:
+                if _cached_override is not _SESSION_TOOLSETS_CACHE_MISS:
                     if _cached_override:
-                        _toolsets = _cached_override
-                elif _session_path.exists():
-                    _session_meta = Session.load_metadata_only(session_id)
-                    # load_metadata_only returns a Session INSTANCE, not a dict.
-                    # The previous .get('enabled_toolsets') raised AttributeError
-                    # which was swallowed by the bare except below — the entire
-                    # per-session toolset override silently no-op'd. Use
-                    # getattr() to read the attribute correctly.
-                    # (Opus pre-release advisor finding for v0.50.257.)
-                    _override = getattr(_session_meta, 'enabled_toolsets', None) if _session_meta else None
+                        _toolsets = list(_cached_override)
+                else:
+                    if _session_path.exists():
+                        _session_meta = Session.load_metadata_only(session_id)
+                        # load_metadata_only returns a Session INSTANCE, not a dict.
+                        # The previous .get('enabled_toolsets') raised AttributeError
+                        # which was swallowed by the bare except below — the entire
+                        # per-session toolset override silently no-op'd. Use
+                        # getattr() to read the attribute correctly.
+                        # (Opus pre-release advisor finding for v0.50.257.)
+                        _override = getattr(_session_meta, 'enabled_toolsets', None) if _session_meta else None
+                    else:
+                        _override = None
                     if _override:
-                        _toolsets = _override
-                    # Cache the result (None or the list) so TTL guards the
-                    # next read instead of hitting disk again.
+                        _toolsets = list(_override)
+                    # Cache the result (None or the list) with file signature and
+                    # bounded eviction so TTL + stat guards the next read.
                     with _SESSION_TOOLSETS_CACHE_LOCK:
-                        _SESSION_TOOLSETS_CACHE[session_id] = (_override, time.time())
+                        _SESSION_TOOLSETS_CACHE.pop(session_id, None)
+                        _SESSION_TOOLSETS_CACHE[session_id] = (_override, _session_sig, time.time())
+                        while len(_SESSION_TOOLSETS_CACHE) > _SESSION_TOOLSETS_CACHE_MAX_ENTRIES:
+                            _oldest_sid = next(iter(_SESSION_TOOLSETS_CACHE))
+                            _SESSION_TOOLSETS_CACHE.pop(_oldest_sid, None)
             except Exception as _ts_err:
                 print(f"[webui] WARNING: failed to read per-session toolsets for {session_id}: {_ts_err}", flush=True)
 
