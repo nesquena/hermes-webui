@@ -4170,10 +4170,10 @@ from api.goal_continuation_store import (
     CONSUME_COMMIT_FAILED,
     CONSUME_NOT_MATCHING,
     _CONTINUE_CONTROL,
+    accept_goal_continuation_admission,
     consume_pending_goal_continuation,
     discard_goal_continuation_handoff,
     discard_goal_continuation_rollback_receipt,
-    goal_continuation_attempt_owns_admission,
     normalize_continuation_text,
     pending_goal_continuation_matches,
     pop_goal_continuation_handoff,
@@ -30694,7 +30694,7 @@ def _start_regeneration_stream_locked(
         if (
             goal_continuation_admitted
             and goal_continuation_attempt_id
-            and not goal_continuation_attempt_owns_admission(
+            and not accept_goal_continuation_admission(
                 s.session_id, goal_continuation_attempt_id, stream_id
             )
         ):
@@ -31563,7 +31563,7 @@ def _start_chat_stream_for_session(
                     if (
                         consumed_goal_continuation
                         and goal_continuation_attempt_id
-                        and not goal_continuation_attempt_owns_admission(
+                        and not accept_goal_continuation_admission(
                             s.session_id, goal_continuation_attempt_id, stream_id
                         )
                     ):

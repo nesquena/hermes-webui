@@ -1095,6 +1095,126 @@ def goal_continuation_attempt_owns_admission(
         return False
 
 
+def accept_goal_continuation_admission(
+    session_id: str, attempt_id: str, stream_id: str = ""
+) -> bool:
+    """Atomically verify ownership AND durably record the worker's acceptance.
+
+    #7862 re-gate round 22 (maintainer 2026-12-07): the prelaunch ownership
+    check was credited, but a check is a READ. Between a passing check and the
+    worker ACTUALLY accepting the turn, a successor can complete its takeover
+    (a cold peer adopts an expired handoff, or a peer discharges it) -- and the
+    old invocation still executed, which is two goal workers for one intent.
+    Ownership therefore has to extend THROUGH the acceptance, and the acceptance
+    itself must be the ownership event.
+
+    This performs the same validation as
+    :func:`goal_continuation_attempt_owns_admission` inside the SAME registry
+    transaction, and when it passes it stamps ``_handoff_accepted_at`` and
+    renews the liveness clock in that one snapshot. That stamp is durable: a
+    cold restore that finds it refuses to convert the handoff into a claimable
+    record while the window is still open, so a successor cannot complete a
+    takeover after the last route check and before the worker runs.
+
+    Callers use this INSTEAD OF a read-only check immediately before they admit
+    the worker (``thr.start()`` / releasing a gated worker). True means this
+    attempt owns the admission and has claimed the acceptance. False means the
+    caller must not run its worker: the admission was discharged, taken over,
+    converted, or the ownership cannot be proven at all.
+
+    An ordinary start that consumed nothing takes the lock-free fast path and
+    answers True (the round-15 BRICK contract: no consume => never touch
+    ``flock``).
+
+    Never raises into the chat path.
+    """
+    from api.config import PENDING_GOAL_CONTINUATION_RECORDS
+
+    sid = str(session_id or "").strip()
+    attempt = str(attempt_id or "").strip()
+    stream = str(stream_id or "").strip()
+    if not sid or not attempt:
+        # No attempt identity to prove ownership for.
+        return False
+    with _LOCK:
+        if (sid, attempt) not in _CONTINUATION_HANDOFF_TOKENS:
+            if _attempt_has_live_receipt_unlocked(sid, attempt):
+                # Consumed and then revoked: the receipt is the provenance a
+                # missing key cannot erase (round 17/18).
+                logger.error(
+                    "Goal continuation admission for session %s (attempt %s) "
+                    "was consumed and then revoked; its worker must not accept",
+                    sid,
+                    attempt,
+                )
+                return False
+            # Nothing consumed for this attempt: a genuinely ordinary turn.
+            return True
+    try:
+        with _registry_transaction():
+            _merge_disk_state_unlocked()
+            token = _CONTINUATION_HANDOFF_TOKENS.get((sid, attempt))
+            if token is None:
+                logger.error(
+                    "Goal continuation admission for session %s (attempt %s) "
+                    "no longer exists durably; its worker must not accept",
+                    sid,
+                    attempt,
+                )
+                return False
+            if token.get("_handoff_adopted_into_record"):
+                # A restore converted this handoff into a claimable record
+                # (round 20): an adoption anchor is not custody.
+                logger.error(
+                    "Goal continuation admission for session %s (attempt %s) "
+                    "was converted into a claimable record by a restore; its "
+                    "worker must not accept",
+                    sid,
+                    attempt,
+                )
+                return False
+            bound_stream = str(token.get("_handoff_stream_id") or "")
+            if stream and bound_stream and bound_stream != stream:
+                logger.error(
+                    "Goal continuation admission for session %s (attempt %s) "
+                    "is bound to stream %s, not %s; its worker must not accept",
+                    sid,
+                    attempt,
+                    bound_stream,
+                    stream,
+                )
+                return False
+            # The ownership event: record the acceptance durably in the same
+            # snapshot that renews the lease. A restore that sees this stamp
+            # inside the window refuses to adopt the handoff, so the successor
+            # cannot complete its takeover after this point.
+            accepted_at = time.time()
+            token["_handoff_accepted_at"] = accepted_at
+            token["_handoff_minted_at"] = accepted_at
+            if _write_registry_unlocked(
+                PENDING_GOAL_CONTINUATION_RECORDS,
+                context=f"handoff-accept sid={sid} attempt={attempt}",
+            ):
+                return True
+            # The stamp did not land; keep memory honest with disk.
+            token.pop("_handoff_accepted_at", None)
+            logger.warning(
+                "Goal continuation admission for session %s (attempt %s) could "
+                "not record its worker acceptance; the launch stays unaccepted",
+                sid,
+                attempt,
+            )
+            return False
+    except _RegistryLockUnavailable:
+        logger.error(
+            "Goal continuation admission for session %s (attempt %s) could "
+            "not be accepted: the cross-process lock is unavailable",
+            sid,
+            attempt,
+        )
+        return False
+
+
 def _record_continuation_handoff_unlocked(sid: str, record: dict, attempt_id: str) -> None:
     """Store a durable handoff for one start attempt; callers hold ``_LOCK``.
 
@@ -1502,6 +1622,13 @@ def _write_registry_unlocked(records: dict, *, context: str = "") -> bool:
                         # (#7862 re-gate). Round 3 reconciles it against the
                         # run/turn journals, so a cold restore must still be
                         # able to read it.
+                        # ``_handoff_accepted_at`` IS persisted: it is the durable
+                        # ownership event of a worker that ACCEPTED the turn
+                        # (#7862 round 22). A handoff carrying it was accepted
+                        # between the last route check and the worker's first act,
+                        # so the acceptance is not done until the worker itself
+                        # records it -- and a restore must see it to refuse an
+                        # adoption while the window is still open.
                         and k != "_handoff_adopted_into_record"
                     }
                     for (sid, attempt), rec in _CONTINUATION_HANDOFF_TOKENS.items()
@@ -1774,6 +1901,12 @@ def _load_file_sections() -> (
                 # continuation whose turn already ran — the exact
                 # failed-discharge resurrection this round closes.
                 "_handoff_stream_id": str(rec.get("_handoff_stream_id") or ""),
+                # #7862 round 22: the durable worker-acceptance stamp. Same
+                # whitelist trap as the clock and the stream id: dropping it
+                # would make a restored ACCEPTED admission look unaccepted, and
+                # a cold restore would adopt a handoff whose worker already
+                # accepted the turn inside the ownership window.
+                "_handoff_accepted_at": float(rec.get("_handoff_accepted_at") or 0.0),
             }
     out: dict[str, dict] = {}
     for sid, rec in raw_records.items():
@@ -3155,6 +3288,69 @@ def restore_goal_continuations() -> int:
                     # union).
                     _CONTINUATION_HANDOFF_TOKENS[(sid, attempt)] = dict(record)
                     continue
+                # #7862 round 22 (maintainer 2026-12-07, "ownership must still
+                # extend through actual worker acceptance"): a passing
+                # prelaunch check is a READ, so a successor could complete its
+                # takeover after that check and before the old worker accepted
+                # -- and the old invocation still executed. The acceptance is
+                # now a durable ownership EVENT written by the route in the same
+                # transaction that revalidates custody
+                # (``accept_goal_continuation_admission``). A restore that finds
+                # it must NOT convert this handoff into a claimable record while
+                # the owner is still between accepting and executing:
+                #
+                # * the stream executed durably -> the admission is spent, so
+                #   the handoff is dropped exactly like a launched start;
+                # * otherwise the owner accepted and has not executed yet. The
+                #   window is measured on OUR clock against the owner's stamp:
+                #   a stamp in the future (our clock is slow) yields a negative
+                #   elapsed, which is INSIDE the window -- the old invocation
+                #   may still run, so a takeover must not complete. Only once
+                #   the acceptance is older than the reclaim window without any
+                #   execution evidence is the owner conclusively gone, and the
+                #   adoption below recovers the intent.
+                _handoff_accepted_at = 0.0
+                try:
+                    _handoff_accepted_at = float(record.get("_handoff_accepted_at") or 0.0)
+                except (TypeError, ValueError):
+                    _handoff_accepted_at = 0.0
+                if _handoff_accepted_at:
+                    _accepted_stream = str(record.get("_handoff_stream_id") or "")
+                    if _accepted_stream and _stream_executed_durably(sid, _accepted_stream):
+                        logger.info(
+                            "Goal continuation registry: dropping the handoff for "
+                            "session %s (attempt %s) — its worker accepted the "
+                            "turn and executed under stream %s",
+                            sid,
+                            attempt,
+                            _accepted_stream,
+                        )
+                        _drop_continuation_handoffs_unlocked(sid)
+                        dropped += 1
+                        _RETIRED_LOG.append(
+                            {
+                                "session_id": sid,
+                                "reason": "handoff_worker_accepted_and_executed",
+                                "at": time.time(),
+                            }
+                        )
+                        continue
+                    _elapsed_since_accept = time.time() - _handoff_accepted_at
+                    if _elapsed_since_accept <= _ROLLBACK_RECEIPT_TTL_SECONDS:
+                        logger.info(
+                            "Goal continuation registry: leaving the handoff for "
+                            "session %s (attempt %s) alone — its owner ACCEPTED "
+                            "the turn %ds ago and has not executed yet, so a "
+                            "takeover must not complete inside that window",
+                            sid,
+                            attempt,
+                            int(_elapsed_since_accept),
+                        )
+                        _DEFERRED_HANDOFF_RECOVERY[(sid, attempt)] = (
+                            _handoff_accepted_at + _ROLLBACK_RECEIPT_TTL_SECONDS
+                        )
+                        _CONTINUATION_HANDOFF_TOKENS[(sid, attempt)] = dict(record)
+                        continue
                 # #7862 re-gate round 3 (finding 5): a handoff carrying a STREAM
                 # id is only evidence that an admission RECORDED an identity — the
                 # route binds the stream id before ``thr.start()``. The reviewer's
@@ -3319,6 +3515,9 @@ def restore_goal_continuations() -> int:
                 # again.
                 _restored_record = dict(record)
                 _restored_record.pop("_handoff_stream_id", None)
+                # #7862 round 22: an acceptance stamp belongs to the handoff
+                # (the ownership event), never to a restored claimable record.
+                _restored_record.pop("_handoff_accepted_at", None)
                 _publish_continuation_mirror_unlocked(sid, _restored_record)
                 PENDING_GOAL_CONTINUATION_RECORDS[sid] = _restored_record
                 adopted += 1
