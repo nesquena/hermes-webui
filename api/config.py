@@ -7811,6 +7811,7 @@ def set_hermes_default_model(model_id: str, provider: str | None = None, advance
             persisted_provider != previous_provider
             and (saved, posted) in _BASE_URL_KEEP_ALIAS_PAIRS
         ):
+            same_saved_endpoint = False
             try:
                 # The catalog's call for the configured provider
                 # (_build_available_models_uncached), on the expanded config.
@@ -7822,9 +7823,17 @@ def set_hermes_default_model(model_id: str, provider: str | None = None, advance
                     base_url=expanded_model_cfg.get("base_url", ""),
                     model_id=expanded_model_cfg.get("default", "") or get_effective_default_model(expanded_config),
                 )
+                saved_url = expanded_model_cfg.get("base_url", "")
+                same_saved_endpoint = bool(
+                    saved_url and resolved_base_url
+                    and str(resolved_provider or "").strip().lower()
+                    in {saved, "custom" if saved == "local" else saved}
+                    and _normalize_base_url_for_match(resolved_base_url)
+                    == _normalize_base_url_for_match(saved_url)
+                )
             except Exception:
                 saved_group = ""
-            if posted == str(saved_group or "").strip().lower():
+            if same_saved_endpoint and posted == str(saved_group or "").strip().lower():
                 persisted_provider = previous_provider
         # Never persist the bogus ``local`` value — see #1384. The auto-detect
         # block in ``_build_available_models_uncached`` was rewriting unknown
