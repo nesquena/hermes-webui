@@ -9862,6 +9862,10 @@ def _context_length_config_api_key_and_owner(
         keyed = _context_lookup_keyed_provider_record(providers_cfg, provider)
         if keyed:
             provider_key, provider_cfg, api_key = keyed
+            if _context_lookup_record_declares_endpoint(provider_cfg) and not _context_lookup_record_urls(provider_cfg):
+                # #8982: a record that declares an endpoint but no usable string URL owns no
+                # endpoint, so its key goes nowhere, whichever spelling reached this selection.
+                return "", frozenset()
             return api_key, _context_lookup_owned_origins(
                 *_context_lookup_record_urls(provider_cfg),
                 own_provider=_context_lookup_record_owner(provider_key, provider_cfg, provider),

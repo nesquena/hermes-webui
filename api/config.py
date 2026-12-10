@@ -3712,14 +3712,14 @@ def resolve_model_provider(model_id: str, *, explicitly_picked: bool = False) ->
                 return _finalize(
                     model_id,
                     _active_custom_slug,
-                    (_active_owner.get('base_url') or '').strip() or None,
+                    _custom_record_base_url(_active_owner),
                 )
         for entry in custom_providers:
             if not isinstance(entry, dict):
                 continue
             entry_model = (entry.get('model') or '').strip()
             entry_name = (entry.get('name') or '').strip()
-            entry_base_url = (entry.get('base_url') or '').strip()
+            entry_base_url = _custom_record_base_url(entry) or ''
             entry_model_ids = set()
             if entry_model:
                 entry_model_ids.add(entry_model)

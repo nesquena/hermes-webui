@@ -1,0 +1,141 @@
+"""Regression coverage for #8982: a raw-named custom provider with a non-string ``base_url``.
+
+A ``providers.<key>`` record selected under its raw name (``model.provider: relay``, no
+``custom:`` prefix) with a non-string ``base_url`` must give the context-length lookup no
+key, through both real callers: GET ``/api/session`` hydration
+(``_session_context_length_lookup_state`` then ``_resolve_context_length_for_session_model``)
+and the model switch (``_invalidate_session_route_state_if_changed``). The lookup is replaced
+by a recording stand-in, and nothing forces ``caller_key_only``: each caller decides it as
+production does.
+
+Master passed the malformed value on as the URL ``"123"`` and dropped the key, because that
+URL was contacted and not owned. Reading the endpoint as "absent" must keep dropping the key,
+not pair it with an empty URL. Absent, empty and valid endpoints are controls.
+"""
+
+import sys
+import types
+
+import pytest
+
+import api.config as config
+import api.routes as routes
+
+_MODEL = "issue8982-raw-model"
+_KEY = "sk-issue8982-raw-placeholder"
+_GOOD_URL = "https://relay.example/v1"
+_MALFORMED = [123, 1.5, ["https://relay.example/v1"]]
+
+
+def _install_recorder(monkeypatch):
+    calls = []
+    mod = types.ModuleType("agent.model_metadata")
+
+    def _fake(model, base_url="", *args, api_key=None, config_context_length=None, provider="",
+              custom_providers=None, **kwargs):
+        calls.append({"model": model, "base_url": base_url, "api_key": api_key, "provider": provider})
+        return 128000
+
+    mod.get_model_context_length = _fake
+    if "agent" not in sys.modules:
+        pkg = types.ModuleType("agent")
+        pkg.__path__ = []
+        monkeypatch.setitem(sys.modules, "agent", pkg)
+    monkeypatch.setitem(sys.modules, "agent.model_metadata", mod)
+    return calls
+
+
+def _raw_cfg(record_url, *, absent=False):
+    record = {"api_key": _KEY, "models": [_MODEL]}
+    if not absent:
+        record["base_url"] = record_url
+    return {
+        "model": {"default": _MODEL, "provider": "relay"},
+        "providers": {"relay": record},
+        "custom_providers": [],
+    }
+
+
+def _apply(monkeypatch, cfg):
+    monkeypatch.setattr(config, "cfg", cfg)
+    monkeypatch.setattr(config, "get_config", lambda *a, **k: cfg)
+
+
+def _hydrate():
+    """GET /api/session's two calls, in production order and with its caller_key_only rule."""
+    model, provider, base_url, api_key = routes._session_context_length_lookup_state(_MODEL, "relay")
+    routes._resolve_context_length_for_session_model(
+        model,
+        provider,
+        base_url=base_url,
+        api_key=api_key,
+        caller_key_only=routes._session_context_lookup_uses_chat_route(provider),
+    )
+
+
+def _switch():
+    """A model switch onto the raw-named record from another model."""
+    session = types.SimpleNamespace(
+        model="issue8982-previous-model",
+        model_provider="relay",
+        last_used_model=None,
+        gateway_routing=None,
+        gateway_routing_history=[],
+        context_length=4096,
+        threshold_tokens=1,
+        last_prompt_tokens=1,
+    )
+    assert routes._invalidate_session_route_state_if_changed(session, model=_MODEL, provider="relay")
+
+
+CALLERS = {"hydration": _hydrate, "model-switch": _switch}
+
+
+@pytest.mark.parametrize("caller", sorted(CALLERS))
+@pytest.mark.parametrize("malformed", _MALFORMED, ids=["int", "float", "list"])
+def test_malformed_raw_record_gives_the_lookup_no_key(monkeypatch, caller, malformed):
+    _apply(monkeypatch, _raw_cfg(malformed))
+    calls = _install_recorder(monkeypatch)
+    CALLERS[caller]()
+    assert len(calls) == 1, calls  # the lookup ran, so the assertion below can't pass vacuously
+    assert not calls[0]["api_key"], calls[0]
+
+
+@pytest.mark.parametrize("caller", sorted(CALLERS))
+@pytest.mark.parametrize("shape", ["absent", "empty"])
+def test_absent_or_empty_endpoint_still_gives_no_key(monkeypatch, caller, shape):
+    _apply(monkeypatch, _raw_cfg("", absent=shape == "absent"))
+    calls = _install_recorder(monkeypatch)
+    CALLERS[caller]()
+    assert len(calls) == 1, calls
+    assert not calls[0]["api_key"], calls[0]
+
+
+@pytest.mark.parametrize("caller", sorted(CALLERS))
+def test_valid_endpoint_keeps_its_own_key_and_url(monkeypatch, caller):
+    _apply(monkeypatch, _raw_cfg(_GOOD_URL))
+    calls = _install_recorder(monkeypatch)
+    CALLERS[caller]()
+    assert len(calls) == 1, calls
+    assert (calls[0]["base_url"], calls[0]["api_key"]) == (_GOOD_URL, _KEY), calls[0]
+
+
+@pytest.mark.parametrize("malformed", _MALFORMED, ids=["int", "float", "list"])
+def test_key_selection_withholds_a_malformed_records_key_without_the_resolver(monkeypatch, malformed):
+    """The selection step on its own, as a caller that skips the resolver reaches it: a record that
+    declares an endpoint but has no usable string URL must not hand over its key."""
+    _apply(monkeypatch, _raw_cfg(malformed))
+    calls = _install_recorder(monkeypatch)
+    routes._resolve_context_length_for_session_model(_MODEL, "relay", base_url="", api_key="")
+    assert len(calls) == 1, calls
+    assert not calls[0]["api_key"], calls[0]
+
+
+@pytest.mark.parametrize("malformed", _MALFORMED, ids=["int", "float", "list"])
+def test_resolver_reads_a_malformed_endpoint_as_absent(monkeypatch, malformed):
+    """The resolver reads the record's endpoint through ``_custom_record_base_url()``: a malformed
+    value is "no endpoint", so the raw name resolves to its ``custom:`` route with no URL (which the
+    merge refuses) instead of raising ``AttributeError`` on ``.strip()`` and falling back to the raw
+    spelling. Master raised here; this pins the fold's resolver half on its own."""
+    _apply(monkeypatch, _raw_cfg(malformed))
+    assert config.resolve_model_provider(_MODEL) == (_MODEL, "custom:relay", None)
