@@ -1061,3 +1061,57 @@ def test_quoted_field_with_other_quote_and_escapes_is_masked_with_the_agent(
     _emit_quoted_field_warning()
     _webui_handler(clean_root_logging).flush()
     _assert_quoted_fields_masked(buf.getvalue())
+
+
+# ── 12. private-key blocks are masked whole before any assignment layer ─────
+#
+# A warning line can carry a private-key block as the value of a
+# credential-named assignment: ``client_secret=<armour BEGIN line>``. The assignment
+# followed by the key body and ``-----END PRIVATE KEY-----``. The assignment
+# layer masks only the value token (``-----BEGIN``), which removes the BEGIN
+# marker the private-key pattern needs — the key body then reached the log in
+# clear, and the residual check could not see it either (greptile P1 on the
+# round-6 message pass). The boundary's private-key layer now runs FIRST, on
+# the raw message and on the formatted output.
+
+_PRIVATE_KEY_BEGIN = "-----BEGIN " + "PRIVATE KEY" + "-----"
+_PRIVATE_KEY_END = "-----END " + "PRIVATE KEY" + "-----"
+_PRIVATE_KEY_BODY = "MIIBVwIBADANBgkqhkiG9w0BAQEFAASC"
+
+
+def _emit_private_key_warning() -> None:
+    logging.getLogger("agent.model_metadata").warning(
+        "provider warning: client_secret=%s\n%s",
+        _PRIVATE_KEY_BEGIN,
+        _PRIVATE_KEY_BODY + "\n" + _PRIVATE_KEY_END,
+    )
+
+
+def _assert_private_key_masked(out: str) -> None:
+    assert "provider warning:" in out, "the diagnostic line must still be delivered"
+    assert _PRIVATE_KEY_BODY not in out, "the private-key body must not reach the log"
+    assert "PRIVATE KEY" in out, "the masked block must stay recognisable"
+
+
+def test_private_key_block_behind_an_assignment_is_masked(
+    fallback_only, clean_root_logging
+):
+    """The no-Agent column (CI itself) must mask the whole block."""
+    buf = io.StringIO()
+    assert lr.install_server_log_redaction(stream=buf) is True
+
+    _emit_private_key_warning()
+    _webui_handler(clean_root_logging).flush()
+    _assert_private_key_masked(buf.getvalue())
+
+
+def test_private_key_block_behind_an_assignment_is_masked_with_the_agent(
+    fake_agent_redact, clean_root_logging
+):
+    """The Agent-available column keeps the same contract."""
+    buf = io.StringIO()
+    assert lr.install_server_log_redaction(stream=buf) is True
+
+    _emit_private_key_warning()
+    _webui_handler(clean_root_logging).flush()
+    _assert_private_key_masked(buf.getvalue())

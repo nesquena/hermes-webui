@@ -400,14 +400,43 @@ def _mask_credential_assignments(text: str) -> str:
     return _CREDENTIAL_ASSIGNMENT_RE.sub(_replace, text)
 
 
+# A complete private-key block: the armour BEGIN line, the body, the END
+# line. It must be masked as ONE unit BEFORE any assignment layer runs: a
+# line like ``client_secret=<armour BEGIN line>`` is an assignment
+# to the credential-name scanner, and masking only its value token removes
+# the BEGIN marker the private-key pattern needs, leaving the key body in
+# clear (greptile P1 on the round-6 message pass). Unterminated blocks are
+# kept as-is, mirroring ``api.helpers._redact_private_key_blocks``.
+_PRIVATE_KEY_BLOCK_RE = re.compile(
+    r"-----BEGIN[A-Z ]*PRIVATE KEY-----(?:[\s\S]*?-----END[A-Z ]*PRIVATE KEY-----()|[\s\S]*)"
+)
+# An END line that survived the mask means a block's body may still be in
+# clear (its BEGIN line was rewritten). Used by the fail-closed check.
+_PRIVATE_KEY_RESIDUAL_RE = re.compile(r"-----END[A-Z ]*PRIVATE KEY-----")
+
+
+def _mask_private_key_blocks(text: str) -> str:
+    """Mask a complete private-key block as one unit."""
+    if "PRIVATE KEY" not in text:
+        return text
+
+    def _replace(match):
+        return "[REDACTED PRIVATE KEY]" if match.group(1) is not None else match.group(0)
+
+    return _PRIVATE_KEY_BLOCK_RE.sub(_replace, text)
+
+
 def _mask_boundary_shapes(text: str) -> str:
     """The boundary's own shape floor, without the shared redactor.
 
     Every layer is idempotent, so this runs both BEFORE a formatter sees the
     record (a dependency policy that truncates a quoted value at an escaped
     quote would otherwise hand the boundary a value it can no longer see
-    whole) and again on the formatted output.
+    whole) and again on the formatted output. A private-key block runs FIRST:
+    masking an assignment before the block would eat the BEGIN marker and
+    expose the key body.
     """
+    text = _mask_private_key_blocks(text)
     text = _mask_url_userinfo(text)
     text = _mask_credential_query_params(text)
     text = _mask_credential_fields(text)
@@ -593,6 +622,10 @@ def _residual_credential(text: str) -> bool:
     if "eyJ" in text and _JWT_RE.search(text) is not None:
         return True
     if "xai-" in text and _XAI_TOKEN_RE.search(text) is not None:
+        return True
+    # A private-key END line that survived the mask: an earlier layer may
+    # have rewritten the BEGIN line, leaving the body in clear.
+    if "PRIVATE KEY" in text and _PRIVATE_KEY_RESIDUAL_RE.search(text) is not None:
         return True
     return False
 
