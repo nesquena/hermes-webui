@@ -3119,6 +3119,22 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     _reasoningRenderPending=false;
     const text=String(liveReasoningText||'').trim();
     if(!text) return;
+    // Short-fragment guard for a reasoning segment's FIRST paint. Both a `tool`
+    // event and a stream start reset the accumulator, and the provider's very
+    // first chunk of the new segment is frequently 1-2 characters ("用户",
+    // "列表", "行。", "家"). Painting that alone rendered a Thinking card holding
+    // a single character, which reads as a broken/truncated card. Such a
+    // fragment is never a meaningful segment opener, so defer it: keep the
+    // pending flag armed and let the next chunk (usually <0.3s later) carry the
+    // real text into the card. Only the segment's first paint is deferred —
+    // once a card holds real text, later short chunks append to it normally.
+    // The `_streamFinalized` escape keeps a genuinely 1-2 character segment from
+    // being swallowed when the turn ends before a second chunk arrives.
+    if(!_reasoningSegmentPainted && !_streamFinalized && text.length<_REASONING_FRAGMENT_MIN_CHARS){
+      _reasoningRenderPending=true;
+      return;
+    }
+    _reasoningSegmentPainted=true;
     const active=_isActiveSession()&&S.activeStreamId===streamId;
     const opts={deferRender:_streamFinalized||!active};
     if(!_upsertAnchorReasoning(text, opts)&&!opts.deferRender){
@@ -3314,6 +3330,15 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   // the final answer or the response to render twice.
   let _streamFinalized=false;
   let _reasoningRenderPending=false;
+  // Tracks whether the CURRENT reasoning segment has painted real text yet. A
+  // `tool` event and an `interim_assistant` event both reset the accumulator, so
+  // the segment's first paint is guarded against 1-2 character fragments (see
+  // _flushPendingReasoningRender).
+  let _reasoningSegmentPainted=false;
+  // Minimum length for a reasoning segment's first paint to be worth its own
+  // card. Observed openers are 1-2 chars ("用户", "行。", "家", "列表"); the next
+  // chunk that carries real text arrives within ~0.3s.
+  const _REASONING_FRAGMENT_MIN_CHARS=6;
   let _pendingRafHandle=null;
   let _streamFadeVisibleText='';
   let _streamFadeLastTickMs=0;
@@ -6745,6 +6770,9 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       if(reasoningEcho) _stripLiveReasoningEcho(visible);
       _flushPendingReasoningRender();
       liveReasoningText='';
+      // Interim prose also ends the reasoning segment: the next reasoning chunk
+      // opens a fresh one and must pass the short-fragment guard again.
+      _reasoningSegmentPainted=false;
       if(alreadyStreamed){
         if(!S.session||S.session.session_id!==activeSid){
           recordActivityBoundary();
@@ -6853,6 +6881,9 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       // tool cards. Close the current live card before appending a tool row.
       if(typeof finalizeThinkingCard==='function') finalizeThinkingCard();
       liveReasoningText='';
+      // A tool event closes the current thinking card; the next reasoning chunk
+      // opens a new segment and must pass the short-fragment guard again.
+      _reasoningSegmentPainted=false;
       const oldRow=$('toolRunningRow');if(oldRow)oldRow.remove();
       const pendingDisplayText=segmentStart===0
         ? (_parseStreamState().displayText||'')
