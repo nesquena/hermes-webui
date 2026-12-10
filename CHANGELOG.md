@@ -35,17 +35,57 @@
 
 ### Fixed
 
-- **Agent v0.23.6+: `/reload-mcp` works again, and old Agent module names resolve in any import order (#9529).** Agent v0.23.6 moved many modules into packages. `/reload-mcp` and `/reload_mcp` returned 500 "MCP runtime unavailable" on that Agent in every kind of start. In processes that import WebUI's config directly, async-delegation completion restore and the delegation claim and probe calls also failed, depending on what had been imported first. Server starts with `HERMES_WEBUI_AGENT_DIR` set already worked. Speech-to-text again detects local_command (ffmpeg) and xAI availability. WebUI now installs the Agent's own module-move finder once at startup, a no-op on older Agents.
+- **The slash-command suggestion list closes when focus leaves the composer (#9467).** Clicking the transcript, the sidebar, or another control used to leave `#cmdDropdown` floating over the page even though only the composer drives it, and a later Enter in the composer could pick the stale highlighted row. The composer's `blur` handler now hides the list and records the dismissal so a late skill-command load cannot re-open it, while keeping the draft intact and leaving the list open when switching windows or pressing its scrollbar. Typing again re-opens suggestions as usual. Thanks @RajPabnani03.
 
-- **Agent v0.23.6+: values a shell launcher sourced from a profile's `.env` are recognised again (#9528).** Agent v0.23.6 reads `.env` with python-dotenv, which decodes `\t` and `\n` inside double quotes, while a shell keeps them as typed. Values written that way stopped matching what the launcher exported, so WebUI treated them as operator configuration. A named profile's value could reach the root profile's scopes, a profile's gateway URL and key read as operator settings, and a key deleted in Settings stayed in the launch scope until restart. WebUI now keeps its own shell-style reading of the file and prefers an exact match over a stripped one.
+- **Live tool rows keep appearing in agent turns that run longer than 10 minutes (#9631, fixes #9622).** `attachLiveStream()` armed a one-shot backstop that removed the stream's live anchor registry 10 minutes after attach, even while the turn was still running. After that, new tool rows stopped painting in Transparent Stream and Compact Worklog until a refresh, while prose and thinking kept rendering through the fallback. The backstop now re-arms while the stream is still live (it is the active stream, or still owns the session's in-flight entry, and hasn't reached a terminal state) and removes the registry once the stream ends, is cancelled from the sidebar or is no longer owned. Only the newest attach of a stream may remove the registry, so a cleanup left over from an earlier connection (for example after failed reconnect attempts) can't drop it from under a reattached stream that is still running. Thanks to @KyukiBlade for the report and the original patch.
 
-- **Two- and three-container Docker setups: the agent can write into its own home again (#9416, closes #9053).** These compose files moved the agent's home to `/home/hermes/.hermes` but left `HERMES_WRITE_SAFE_ROOT` at the image default of `/opt/data`. The agent's file tools and auto-TTS were therefore refused every write into the home, and auto-TTS failed with no visible error. The compose files now set `HERMES_WRITE_SAFE_ROOT` to the same path as `HERMES_HOME` for every service that runs the agent image, and `docs/docker.md` explains the pairing and what not to set it to. If you use your own compose file with a moved home, add the same line. Thanks @chhxbchhxb.
+- **Cron: Duplicate no longer says the copy is still active when another writer already removed it (#9619, follow-up to #9613).** On Agents with no cross-process jobs lock (v2026.6.5 and older), another process writing the job file could drop the just-created copy before WebUI paused it. The cleanup removal then found nothing to remove, so Duplicate wrongly said the copy was created but could not be paused, and logged an error. After a failed removal, WebUI now checks with the Agent's `get_job()`. If the copy is gone, it asks you to refresh the task list and pause or delete the copy if it reappears, since another stale writer can still restore it, and it logs a warning instead of an error. If that check fails, it keeps the active-copy message.
 
-- **The Gateway delegation wakeup poller now works with storage-interface Agents (#9425).** On Agents where session storage moved behind the storage interface (`persistence`), the poller looked only at the old `hermes_state.SessionDB`, found no delivery-lease API there and stayed off, so a delegation that finished in the Gateway could never wake its WebUI chat on those Agents. It now uses the storage interface's message repository when `SessionDB` is a stand-in or gone, keeps using `SessionDB` where that carries the lease API, and stays off only when neither does. No released Agent offers the lease API yet, so the poller stays off on current Agents exactly as before; this readies WebUI for the Agent release that adds it. Thanks @carlotestor.
+- **Docker: `:latest` moves only on stable releases again (#9614, refs #8757).** The release workflow's `docker/metadata-action` step used the action's default `latest=auto`, which adds `latest` to every `type=match` tag. So each `exp-v*` release also moved `:latest` to the newest experimental image, though docs/docker.md documents `:latest` as stable. The step now sets `flavor: latest=false`, so `latest` comes only from the explicit stable rule. Experimental releases publish their version tag and `:experimental`, and stable releases publish their version tag and `:latest`, as before.
 
-- **A `/btw` side answer stays in the chat that asked for it (#9393, #9390).** Switching to another chat while a side answer was still streaming used to paint that answer's bubble into the chat you switched to. The bubble now appears only while the asking chat is on screen. Switch back before the answer finishes and the bubble is rebuilt from the text received so far. One short window remains, while the next chat is still loading, and it is tracked in #9390. Thanks @chhxbchhxb.
+- **Cron: Duplicate's paused-copy fallback is safer on older Agents (#9613, follow-up to #9606).**
 
-- **List items containing a line or paragraph separator (U+2028/U+2029) render again (#9222, #9217).** Markdown lists in chat replies and shared pages used to drop such an item. When the list started with one, the whole list disappeared, and a later one merged into the previous item. U+2028 turns up in pasted text and in some model output. The list parser now matches the rest of the line, so these items render. Output for every other input is unchanged. Thanks @chhxbchhxb.
+  - On Agents v2026.6.19 to v2026.7.7.2, which can't create a job paused, WebUI now holds the Agent's own jobs lock across the create and the pause, so the gateway's due scan can't see the copy while it's briefly active. Agents older than v2026.6.19 have no such lock; that remaining window of a few milliseconds is documented.
+
+  - If the pause fails and removing the copy fails too, the error is logged and the message says the copy exists and needs pausing or deleting, instead of "it was not saved".
+
+  - Jobs created paused now get the pause reason "Created paused from the WebUI" on every path.
+
+  - More tests pin that only a JSON `false` pauses (`null`, `0`, `""` and `"false"` create an active job) and that a pause that leaves the job active is caught.
+
+- **Cron: a duplicated job is now created paused, as the page says (#9606, fixes #9601).** Before, Duplicate saved the copy active, so it ran on its schedule alongside the original. Jobs created the normal way still start active.
+
+  - Any non-blank arena setting in the launch environment is the operator's and wins whatever its value: a `MALLOC_ARENA_MAX` variable, or a `glibc.malloc.arena_max` item in `GLIBC_TUNABLES`. WebUI applies nothing on top of it.
+
+  - When that value isn't a plain positive integer (for example `0`, `-1`, `abc`, `010`), or the `GLIBC_TUNABLES` string is malformed, glibc may have set no cap. WebUI now logs one warning per such setting instead of staying silent.
+
+  - A `MALLOC_ARENA_MAX=…` item written inside `GLIBC_TUNABLES` is ignored by glibc. It now gets a warning and is otherwise treated as absent, so WebUI's usual choice applies: its default cap of 2, unless `HERMES_WEBUI_MALLOC_ARENA_MAX` or a real arena setting says otherwise.
+
+  - Warnings reach the WebUI log even though WebUI configures no logging handlers.
+
+  - A wheel or non-editable `pip install` no longer fails at startup with `ModuleNotFoundError: managed_agent_startup`: the module is now packaged. CI also syntax-checks it and `startup_memory_limits.py`.
+
+  - **What broke:** `send()` held one re-entry lock for every chat until `POST /api/chat/start` settled. If you switched to chat B while chat A's start was pending and sent, B's text was queued into A, B's composer was cleared, and the text later ran in A. Nothing was posted to B.
+
+  - **The fix:** admission is now per chat. A lock bound to another chat's pending start is set aside, and the send for the chat on screen takes its normal path. Each send releases only its own lock, and the four places that read the lock (live-stream attach, idle reconcile, the in-flight purge and the optimistic-row keep) now ask about their own chat.
+
+  - **Slash commands:** a slash command whose metadata lookup outlasts a switch to another chat now stops without posting, so it can't bind to that chat or release its pending lock. A slash send begun with no chat open that finishes on a chat with a pending start is queued into that chat as typed (so `/moa` stays `/moa`) and with its continuation token, as before, and that chat's own draft is kept.
+
+  - **Unchanged:** a second send in the same chat is still queued, and a send that is still creating its chat still holds every other chat back.
+
+  - **What broke:** newer Hermes Agent builds (main and canary after v0.23.6) moved the MCP connection ledger off module globals onto a typed `MCPRuntimeStore`, and moved discovery and status into `tools.mcp.manager`. On those Agents, `/reload-mcp` failed with "MCP runtime unavailable" and left connections as they were, and MCP status showed connected servers as configured with 0 tools.
+
+  - **The fix:** WebUI now finds the ledger on either layout. It reads the module globals where they still exist, and otherwise reads the store's fields under the same names. It also looks up discovery, registration and status in `tools.mcp.manager` as a further fallback.
+
+  - **Fails closed:** if a future Agent has neither layout, MCP status falls back to config-only rows instead of showing the Agent's process-wide connections.
+
+  - **Unchanged:** behaviour on v0.23.6 and earlier.
+
+  - When a `profiles/default` directory with a `config.yaml` existed, the dropdown showed a second `default` row under the real one. The fast listing now skips that directory, since the base home is already listed as `default`.
+
+  - Some Agent builds export only one of the two optional profile helpers (the identity check and the deleted-profile check). The listing used to import both together, so on those builds it lost both filters. Each is now imported on its own, so whichever one exists still applies.
+
+  - One profile directory that makes a helper raise is now skipped, with a debug log, instead of failing the whole listing.
 
   - Its draft-save hold could catch the composer's debounced autosave instead of the conversation switch's own save. The test now waits until the autosave has been answered and holds only the switch's save.
 
@@ -306,13 +346,13 @@
 
 ### Internal
 
-- **Test suite: one `hermes_cli` submodule object per run, so the Agent's auth-store lock can't wait on itself (#9534).** A test that dropped `hermes_cli.*` from `sys.modules` left two copies of the Agent's auth module in the process. A credential write then took the auth-store file lock through one copy and waited for it through the other until the 15 s timeout. Under Agent v0.23.6+ that caused an onboarding setup error and two provider-test failures in full runs only. The per-test guard in `tests/conftest.py` now restores any replaced `hermes_cli` submodules. Test-only.
+- **Tests: the gateway terminal-provider-error test keeps the sandboxed Hermes home (#9627, refs #9619).** `test_gateway_runs_api_classifies_terminal_provider_error` replaced the whole environment with its three gateway settings, which also dropped the test sandbox's `HERMES_HOME`. When an earlier test had unloaded the Agent's modules, the error classifier re-imported one during the run, resolved the real Hermes home and tripped the suite's guard against writing there, so the test errored at teardown depending on test order. The test now sets only its gateway settings and removes the five variables that could otherwise reach it from the environment: the gateway key and read timeout, the `API_SERVER_KEY` fallback, and the two prefill sources. Test-only; no app code changes.
 
-- **Two more tests no longer break each other when runs share a checkout (#9510).** The stale-turn-duration test wrote its Node driver to a fixed file in the repository root, and the composer control-order test used a fixed directory there and deleted it afterwards, so two runs in one checkout could remove each other's file (`MODULE_NOT_FOUND` or `FileNotFoundError`). The driver now gets its own temporary file per call, and the settings test uses its own temporary directory. Test-only; no app change.
+- **Tests: the Docker `:latest` checks now test behaviour, not text (#9621, follow-up to #9614).** The flavor check now reads the step's flavor the way docker/metadata-action v5 does (one record per line, comma-separated fields, trimmed `key=value`) and requires the last `latest` value to be `false`, so an added `latest=auto` line fails it while `latest = false` passes. The channel check now runs the release workflow's own "Detect release channel" script under bash for a stable tag, an experimental tag and a branch, so an added branch or a flipped `else` that would mark experimental releases stable fails it. Test-only.
 
-- **The two cron panel-intent test modules no longer break each other when runs share a checkout (#9508).** Each wrote its Node test harness to a fixed file name in the repository root, so two runs in one checkout could overwrite or delete each other's harness and fail with `MODULE_NOT_FOUND` or the other module's output. Each call now writes its own uniquely named temporary file. Test-only; no app change.
+- **MCP: the ledger error keeps the real cause on Agents whose store module predates `get_runtime_store` (#9608, refs #9600).** On those Agents a failed `tools.mcp_tool` import is again the logged cause, rather than the store module's missing function. An `AttributeError` raised inside `get_runtime_store()` itself stays its own cause. The home-name test guard now also reads the code's syntax tree, so imports from `tools.mcp`, relative `import_module` calls and names built by joining strings are caught too.
 
-- **The cron delivery-options test passes on current Agents again (#9499).** Feishu/Lark, QQ Bot and Weixin left Agent core for separate plugins, so the cron delivery picker lists them only when their plugin is installed, which is correct. The test still required Feishu and failed on every Agent after that move. It now requires only local, Telegram, Discord and Slack, which every supported Agent ships and loads by default; the test that checks the endpoint against the Agent's own list is unchanged. Test-only; no app change.
+- **MCP: the log names the real reason the runtime ledger couldn't load (#9600, refs #9560).** When the Agent has no MCP runtime store module, the error's cause is still the failed `tools.mcp_tool` import. Any other store failure, such as a missing dependency inside the store, is now logged as its own cause instead of being hidden behind that import. The message and error type are unchanged. A test also checks that only `api/mcp_runtime.py` names the Agent's MCP function modules, whatever the lookup style.
 
 - **CI lint gate:** the ruff diff gate keeps the full history when it fetches `origin/master`, so it diffs against the real merge-base instead of reporting upstream findings as introduced by the PR. Thanks @happy5318.
 
@@ -331,6 +371,78 @@
 - **Test suite reads static assets as UTF-8 so it runs on Windows.** 34 test files that opened `static/` assets without an explicit encoding now pass `encoding="utf-8"`, so the suite no longer fails under a non-UTF-8 default locale (Windows `cp1252`). Two method signatures over-matched by the encoding sweep were reverted. Assertions are unchanged. Thanks @mo7al876any. (#5537)
 
 - **Added regression coverage for messaging clear-watermark semantics.** New test locks the watermark behavior so a future change can't silently regress it. Thanks @rodboev. (#5589, #5572)
+
+## [v0.52.786] — 2026-12-09
+
+### Security
+
+- **`/api/auth/status` reports the trusted session during the signed-out window (#9565).** After Sign Out on a trusted-header or hybrid install, opening an app page during the 10-minute signed-out window signs you back in from the header, but status still answered `logged_in: false` with no user. It now reports that session when it matches the user and profile the trusted proxy asserts for the same request. Status still never creates or changes a session, never sets a cookie and leaves the signed-out marker alone, so `/login` keeps showing the form.
+
+- **Opening `/login` while already signed in takes you to the app, and Sign Out still sticks (#9509).** A signed-in client that opens `/login` (for example, an installed web app relaunched at its last URL) is now redirected to the app's root instead of a login form it can't use. That includes a session from a trusted proxy header. Sign Out sets a short-lived signed marker. For 10 minutes, or until you sign in again, the login page then shows the form, and no trusted proxy header can sign you straight back in. A missing, forged or expired marker changes nothing and never grants access.
+
+### Fixed
+
+- **The "Agent runtime changed, restart" refusal now logs why the Agent revision couldn't be read (#9378).** `_read_agent_revision` returned nothing, silently, in nine different unreadable states, and the admission guard turns that into the same fail-closed 409 as a genuinely updated Agent. Operators couldn't tell "the Agent checkout moved" from "Git couldn't be read for a moment". Each unreadable exit now logs one bounded, single-line warning naming the failing step, Git's return code and a short excerpt of its output. Before raising, the guard says whether the revision was unreadable or really changed. It's logging only: no verdict, return value or response changes. Thanks @chhxbchhxb.
+
+- **The startup malloc arena cap now handles malformed operator settings safely and says so (#9382, follow-ups to #9359 from #9052).** This refines the #9359 rule.
+
+- **A message sent in one chat while another chat's reply is still starting now goes to the chat it was typed in (#9526, fixes #9498).**
+
+### Internal
+
+- **Tests pin exact identity matching for the trusted session status (#9599, refs #9509 and #9565).** Two new cases cover `_trusted_session_matches()` in `api/auth.py`, which #9509 and #9565 use to decide whether an existing trusted-header session belongs to the current request. A different letter case in the user header is a different identity. A session created without a bound profile doesn't match the `default` profile that a group map resolves an unmapped header to. Both rules predate #9509; they had no test. One older marker test is renamed to what it checks. Test-only.
+
+- **The share hidden-text parser test handles CRLF line endings (#9575, thanks @zhangkom).** The fixture that extracts the media parser from the production JavaScript now normalises line endings first, so the test also works on a checkout with Windows (CRLF) line endings. Test-only; no production code changes.
+
+- **The context-lookup host tests also skip when `requests` or `httpx` is installed but fails to import, and the skip names the error (#9583, refs #8822 and #9576).** #9576 made the 37 lookup tests skip when either library is missing. A library that's installed but raises a plain `ImportError` (for example "cannot import name …") still errored at setup. The fixture now skips on any `ImportError` and puts the exception type and message in the reason. Other exceptions at import time still error. Test-only.
+
+- **The context-lookup host tests skip, instead of erroring, when the test interpreter is missing `requests` or `httpx` (#9576, refs #8822).** The `recorded_agent_requests` fixture in `tests/test_issue8822_context_lookup_key_host.py` imported both libraries directly. An interpreter that has the Agent directory but is missing either library, or has a `requests` whose own dependency is missing, therefore failed all 37 lookup tests at setup. They now skip with a reason. Any other import failure still errors. With both libraries installed nothing changes. Test-only.
+
+- **The gateway-bridge roundtrip test passes when pytest's temp directory has a long name (#9566).** `test_private_unix_roundtrip_and_cleanup` created its Unix socket inside pytest's temp directory. A long basetemp, such as one named after a long worktree directory, pushed the socket path past the roughly 108-byte limit, so the server couldn't bind and the test failed with a misleading `FileNotFoundError`. When the path would be over 100 bytes, the test now puts the socket in a short private directory. If the listener stops early, its real error is reported.
+
+## [v0.52.777] — 2026-12-08
+
+### Fixed
+
+- **Chat-turn MCP tool discovery looks for the Agent's MCP functions in the same places as `/reload-mcp` and MCP status (#9560, refs #9538, follow-up to #9554).** The three lookups of `discover_mcp_tools`, `register_mcp_servers` and `get_mcp_status` now share one list of Agent homes, so chat turns also find them in `tools.mcp.manager` when an Agent has neither `tools.mcp_tool`'s copy nor the discovery alias. On every Agent version tested (v0.22.6 through Agent main), all lookups resolve to the same functions as before. When `tools.mcp_tool` fails to import, the "ledger not found" error now names that import failure as its cause.
+
+- **`/reload-mcp` works again on Agent builds that moved the MCP shutdown function to `tools.mcp.runtime` (#9537, fixes #9536).** Those builds (hermes-agent `1810da757aaa` onward, including the current canary) answered "MCP runtime unavailable" (500) before doing anything. WebUI now looks there too, after the places older Agents use, so v0.23.5, v0.23.6 and the installed Agent resolve exactly as before. Agent `main`'s newer MCP runtime store still isn't supported: there the command fails earlier, as it does without this change (#9538).
+
+- **`/reload-mcp` and MCP server status work again on Agents that keep their MCP state in one store (#9554, fixes #9538).**
+
+- **The profile dropdown no longer lists `default` twice, and the fast profile listing keeps its filters on more Agent builds (#9367, part of #9358, thanks @Le0wang06).**
+
+- **`/reload-mcp` works again on Agent builds that moved the MCP shutdown function to `tools.mcp.runtime` (#9537, fixes #9536).** Those builds (hermes-agent `1810da757aaa` onward, including the current canary) answered "MCP runtime unavailable" (500) before doing anything. WebUI now looks there too, after the places older Agents use, so v0.23.5, v0.23.6 and the installed Agent resolve exactly as before. Agent builds that keep MCP state in the newer runtime store (`main`, and canaries after v0.23.6) are covered by #9554 (#9538).
+
+- **External skill folders with environment variables in their paths now expand the way Python's own `os.path.expandvars` does (#9336, closes #9321).** `skills.external_dirs` entries using `%NAME%`, hyphenated `$NAME`, `$$`/`%%` escapes or single-quoted runs (Windows), or numeric names such as `$1abc` (POSIX), now resolve to the folders the Agent itself finds. An unmatched `${` stays literal and no longer swallows a later `$NAME` in the same entry. Expansion still reads only the profile's own environment binding, never the server's live environment. Thanks @webtecnica.
+
+- **Agent v0.23.6+: `/reload-mcp` works again, and old Agent module names resolve in any import order (#9529).** Agent v0.23.6 moved many modules into packages. `/reload-mcp` and `/reload_mcp` returned 500 "MCP runtime unavailable" on that Agent in every kind of start. In processes that import WebUI's config directly, async-delegation completion restore and the delegation claim and probe calls also failed, depending on what had been imported first. Server starts with `HERMES_WEBUI_AGENT_DIR` set already worked. Speech-to-text again detects local_command (ffmpeg) and xAI availability. WebUI now installs the Agent's own module-move finder once at startup, a no-op on older Agents.
+
+- **Agent v0.23.6+: values a shell launcher sourced from a profile's `.env` are recognised again (#9528).** Agent v0.23.6 reads `.env` with python-dotenv, which decodes `\t` and `\n` inside double quotes, while a shell keeps them as typed. Values written that way stopped matching what the launcher exported, so WebUI treated them as operator configuration. A named profile's value could reach the root profile's scopes, a profile's gateway URL and key read as operator settings, and a key deleted in Settings stayed in the launch scope until restart. WebUI now keeps its own shell-style reading of the file and prefers an exact match over a stripped one.
+
+- **Two- and three-container Docker setups: the agent can write into its own home again (#9416, closes #9053).** These compose files moved the agent's home to `/home/hermes/.hermes` but left `HERMES_WRITE_SAFE_ROOT` at the image default of `/opt/data`. The agent's file tools and auto-TTS were therefore refused every write into the home, and auto-TTS failed with no visible error. The compose files now set `HERMES_WRITE_SAFE_ROOT` to the same path as `HERMES_HOME` for every service that runs the agent image, and `docs/docker.md` explains the pairing and what not to set it to. If you use your own compose file with a moved home, add the same line. Thanks @chhxbchhxb.
+
+- **The Gateway delegation wakeup poller now works with storage-interface Agents (#9425).** On Agents where session storage moved behind the storage interface (`persistence`), the poller looked only at the old `hermes_state.SessionDB`, found no delivery-lease API there and stayed off, so a delegation that finished in the Gateway could never wake its WebUI chat on those Agents. It now uses the storage interface's message repository when `SessionDB` is a stand-in or gone, keeps using `SessionDB` where that carries the lease API, and stays off only when neither does. No released Agent offers the lease API yet, so the poller stays off on current Agents exactly as before; this readies WebUI for the Agent release that adds it. Thanks @carlotestor.
+
+- **A `/btw` side answer stays in the chat that asked for it (#9393, #9390).** Switching to another chat while a side answer was still streaming used to paint that answer's bubble into the chat you switched to. The bubble now appears only while the asking chat is on screen. Switch back before the answer finishes and the bubble is rebuilt from the text received so far. One short window remains, while the next chat is still loading, and it is tracked in #9390. Thanks @chhxbchhxb.
+
+- **List items containing a line or paragraph separator (U+2028/U+2029) render again (#9222, #9217).** Markdown lists in chat replies and shared pages used to drop such an item. When the list started with one, the whole list disappeared, and a later one merged into the previous item. U+2028 turns up in pasted text and in some model output. The list parser now matches the rest of the line, so these items render. Output for every other input is unchanged. Thanks @chhxbchhxb.
+
+### Documentation
+
+- **The "Why Hermes" guide no longer says profiles isolate users (#9551).** Its security section said multiple profiles give "isolation between users". It now says profiles separate projects and agent setups (each with its own configuration, memory and skills), that they aren't an access-control boundary between people, and that users who must not see each other's work need separate instances in separate OS accounts or containers. It links to the remote access guide, which #9524 updated with the details.
+
+- **The remote-access docs now say what the profile map enforces, and what it takes to keep users apart (#9524).** With trusted-header SSO, `HERMES_WEBUI_GROUP_PROFILE_MAP` binds each session's active profile on every request and refuses switching away. Profiles still aren't an access-control boundary between signed-in users: cross-profile views reach other profiles' sessions, including their titles, workspace paths and conversation content. For users who must not see each other's work, the docs now call for separate instances in separate OS accounts or isolated containers, each with its own `HERMES_HOME`, state, attachment storage and workspaces, and distinct cookie names on one hostname. A separate `HERMES_HOME` under one OS account doesn't isolate users, and the agent's own tools run as that account. The note is in `docs/remote-access.md` and beside the variable in `.env.example`.
+
+### Internal
+
+- **Test suite: one `hermes_cli` submodule object per run, so the Agent's auth-store lock can't wait on itself (#9534).** A test that dropped `hermes_cli.*` from `sys.modules` left two copies of the Agent's auth module in the process. A credential write then took the auth-store file lock through one copy and waited for it through the other until the 15 s timeout. Under Agent v0.23.6+ that caused an onboarding setup error and two provider-test failures in full runs only. The per-test guard in `tests/conftest.py` now restores any replaced `hermes_cli` submodules. Test-only.
+
+- **Two more tests no longer break each other when runs share a checkout (#9510).** The stale-turn-duration test wrote its Node driver to a fixed file in the repository root, and the composer control-order test used a fixed directory there and deleted it afterwards, so two runs in one checkout could remove each other's file (`MODULE_NOT_FOUND` or `FileNotFoundError`). The driver now gets its own temporary file per call, and the settings test uses its own temporary directory. Test-only; no app change.
+
+- **The two cron panel-intent test modules no longer break each other when runs share a checkout (#9508).** Each wrote its Node test harness to a fixed file name in the repository root, so two runs in one checkout could overwrite or delete each other's harness and fail with `MODULE_NOT_FOUND` or the other module's output. Each call now writes its own uniquely named temporary file. Test-only; no app change.
+
+- **The cron delivery-options test passes on current Agents again (#9499).** Feishu/Lark, QQ Bot and Weixin left Agent core for separate plugins, so the cron delivery picker lists them only when their plugin is installed, which is correct. The test still required Feishu and failed on every Agent after that move. It now requires only local, Telegram, Discord and Slack, which every supported Agent ships and loads by default; the test that checks the endpoint against the Agent's own list is unchanged. Test-only; no app change.
 
 ## [v0.52.763] — 2026-12-02
 
