@@ -27,10 +27,6 @@
 
 ### Security
 
-- **`/api/auth/status` reports the trusted session during the signed-out window (#9565).** After Sign Out on a trusted-header or hybrid install, opening an app page during the 10-minute signed-out window signs you back in from the header, but status still answered `logged_in: false` with no user. It now reports that session when it matches the user and profile the trusted proxy asserts for the same request. Status still never creates or changes a session, never sets a cookie and leaves the signed-out marker alone, so `/login` keeps showing the form.
-
-- **Opening `/login` while already signed in takes you to the app, and Sign Out still sticks (#9509).** A signed-in client that opens `/login` (for example, an installed web app relaunched at its last URL) is now redirected to the app's root instead of a login form it can't use. That includes a session from a trusted proxy header. Sign Out sets a short-lived signed marker. For 10 minutes, or until you sign in again, the login page then shows the form, and no trusted proxy header can sign you straight back in. A missing, forged or expired marker changes nothing and never grants access.
-
 - **A malformed passkey response is refused with 400/401, never a server error.** Registering or signing in with a
   crafted passkey response, for example one whose declared credential ID is longer than the real one, could make the
   CBOR reader raise an unexpected error and answer `500 Internal server error`. Every malformed registration or login
@@ -39,19 +35,25 @@
 
 ### Fixed
 
+- **The slash-command suggestion list closes when focus leaves the composer (#9467).** Clicking the transcript, the sidebar, or another control used to leave `#cmdDropdown` floating over the page even though only the composer drives it, and a later Enter in the composer could pick the stale highlighted row. The composer's `blur` handler now hides the list and records the dismissal so a late skill-command load cannot re-open it, while keeping the draft intact and leaving the list open when switching windows or pressing its scrollbar. Typing again re-opens suggestions as usual. Thanks @RajPabnani03.
+
+- **Live tool rows keep appearing in agent turns that run longer than 10 minutes (#9631, fixes #9622).** `attachLiveStream()` armed a one-shot backstop that removed the stream's live anchor registry 10 minutes after attach, even while the turn was still running. After that, new tool rows stopped painting in Transparent Stream and Compact Worklog until a refresh, while prose and thinking kept rendering through the fallback. The backstop now re-arms while the stream is still live (it is the active stream, or still owns the session's in-flight entry, and hasn't reached a terminal state) and removes the registry once the stream ends, is cancelled from the sidebar or is no longer owned. Only the newest attach of a stream may remove the registry, so a cleanup left over from an earlier connection (for example after failed reconnect attempts) can't drop it from under a reattached stream that is still running. Thanks to @KyukiBlade for the report and the original patch.
+
+- **Cron: Duplicate no longer says the copy is still active when another writer already removed it (#9619, follow-up to #9613).** On Agents with no cross-process jobs lock (v2026.6.5 and older), another process writing the job file could drop the just-created copy before WebUI paused it. The cleanup removal then found nothing to remove, so Duplicate wrongly said the copy was created but could not be paused, and logged an error. After a failed removal, WebUI now checks with the Agent's `get_job()`. If the copy is gone, it asks you to refresh the task list and pause or delete the copy if it reappears, since another stale writer can still restore it, and it logs a warning instead of an error. If that check fails, it keeps the active-copy message.
+
 - **Docker: `:latest` moves only on stable releases again (#9614, refs #8757).** The release workflow's `docker/metadata-action` step used the action's default `latest=auto`, which adds `latest` to every `type=match` tag. So each `exp-v*` release also moved `:latest` to the newest experimental image, though docs/docker.md documents `:latest` as stable. The step now sets `flavor: latest=false`, so `latest` comes only from the explicit stable rule. Experimental releases publish their version tag and `:experimental`, and stable releases publish their version tag and `:latest`, as before.
 
 - **Cron: Duplicate's paused-copy fallback is safer on older Agents (#9613, follow-up to #9606).**
+
   - On Agents v2026.6.19 to v2026.7.7.2, which can't create a job paused, WebUI now holds the Agent's own jobs lock across the create and the pause, so the gateway's due scan can't see the copy while it's briefly active. Agents older than v2026.6.19 have no such lock; that remaining window of a few milliseconds is documented.
+
   - If the pause fails and removing the copy fails too, the error is logged and the message says the copy exists and needs pausing or deleting, instead of "it was not saved".
+
   - Jobs created paused now get the pause reason "Created paused from the WebUI" on every path.
+
   - More tests pin that only a JSON `false` pauses (`null`, `0`, `""` and `"false"` create an active job) and that a pause that leaves the job active is caught.
 
 - **Cron: a duplicated job is now created paused, as the page says (#9606, fixes #9601).** Before, Duplicate saved the copy active, so it ran on its schedule alongside the original. Jobs created the normal way still start active.
-
-- **The "Agent runtime changed, restart" refusal now logs why the Agent revision couldn't be read (#9378).** `_read_agent_revision` returned nothing, silently, in nine different unreadable states, and the admission guard turns that into the same fail-closed 409 as a genuinely updated Agent. Operators couldn't tell "the Agent checkout moved" from "Git couldn't be read for a moment". Each unreadable exit now logs one bounded, single-line warning naming the failing step, Git's return code and a short excerpt of its output. Before raising, the guard says whether the revision was unreadable or really changed. It's logging only: no verdict, return value or response changes. Thanks @chhxbchhxb.
-
-- **The startup malloc arena cap now handles malformed operator settings safely and says so (#9382, follow-ups to #9359 from #9052).** This refines the #9359 rule.
 
   - Any non-blank arena setting in the launch environment is the operator's and wins whatever its value: a `MALLOC_ARENA_MAX` variable, or a `glibc.malloc.arena_max` item in `GLIBC_TUNABLES`. WebUI applies nothing on top of it.
 
@@ -62,8 +64,6 @@
   - Warnings reach the WebUI log even though WebUI configures no logging handlers.
 
   - A wheel or non-editable `pip install` no longer fails at startup with `ModuleNotFoundError: managed_agent_startup`: the module is now packaged. CI also syntax-checks it and `startup_memory_limits.py`.
-
-- **A message sent in one chat while another chat's reply is still starting now goes to the chat it was typed in (#9526, fixes #9498).**
 
   - **What broke:** `send()` held one re-entry lock for every chat until `POST /api/chat/start` settled. If you switched to chat B while chat A's start was pending and sent, B's text was queued into A, B's composer was cleared, and the text later ran in A. Nothing was posted to B.
 
@@ -346,21 +346,13 @@
 
 ### Internal
 
+- **Tests: the gateway terminal-provider-error test keeps the sandboxed Hermes home (#9627, refs #9619).** `test_gateway_runs_api_classifies_terminal_provider_error` replaced the whole environment with its three gateway settings, which also dropped the test sandbox's `HERMES_HOME`. When an earlier test had unloaded the Agent's modules, the error classifier re-imported one during the run, resolved the real Hermes home and tripped the suite's guard against writing there, so the test errored at teardown depending on test order. The test now sets only its gateway settings and removes the five variables that could otherwise reach it from the environment: the gateway key and read timeout, the `API_SERVER_KEY` fallback, and the two prefill sources. Test-only; no app code changes.
+
 - **Tests: the Docker `:latest` checks now test behaviour, not text (#9621, follow-up to #9614).** The flavor check now reads the step's flavor the way docker/metadata-action v5 does (one record per line, comma-separated fields, trimmed `key=value`) and requires the last `latest` value to be `false`, so an added `latest=auto` line fails it while `latest = false` passes. The channel check now runs the release workflow's own "Detect release channel" script under bash for a stable tag, an experimental tag and a branch, so an added branch or a flipped `else` that would mark experimental releases stable fails it. Test-only.
 
 - **MCP: the ledger error keeps the real cause on Agents whose store module predates `get_runtime_store` (#9608, refs #9600).** On those Agents a failed `tools.mcp_tool` import is again the logged cause, rather than the store module's missing function. An `AttributeError` raised inside `get_runtime_store()` itself stays its own cause. The home-name test guard now also reads the code's syntax tree, so imports from `tools.mcp`, relative `import_module` calls and names built by joining strings are caught too.
 
 - **MCP: the log names the real reason the runtime ledger couldn't load (#9600, refs #9560).** When the Agent has no MCP runtime store module, the error's cause is still the failed `tools.mcp_tool` import. Any other store failure, such as a missing dependency inside the store, is now logged as its own cause instead of being hidden behind that import. The message and error type are unchanged. A test also checks that only `api/mcp_runtime.py` names the Agent's MCP function modules, whatever the lookup style.
-
-- **Tests pin exact identity matching for the trusted session status (#9599, refs #9509 and #9565).** Two new cases cover `_trusted_session_matches()` in `api/auth.py`, which #9509 and #9565 use to decide whether an existing trusted-header session belongs to the current request. A different letter case in the user header is a different identity. A session created without a bound profile doesn't match the `default` profile that a group map resolves an unmapped header to. Both rules predate #9509; they had no test. One older marker test is renamed to what it checks. Test-only.
-
-- **The share hidden-text parser test handles CRLF line endings (#9575, thanks @zhangkom).** The fixture that extracts the media parser from the production JavaScript now normalises line endings first, so the test also works on a checkout with Windows (CRLF) line endings. Test-only; no production code changes.
-
-- **The context-lookup host tests also skip when `requests` or `httpx` is installed but fails to import, and the skip names the error (#9583, refs #8822 and #9576).** #9576 made the 37 lookup tests skip when either library is missing. A library that's installed but raises a plain `ImportError` (for example "cannot import name …") still errored at setup. The fixture now skips on any `ImportError` and puts the exception type and message in the reason. Other exceptions at import time still error. Test-only.
-
-- **The context-lookup host tests skip, instead of erroring, when the test interpreter is missing `requests` or `httpx` (#9576, refs #8822).** The `recorded_agent_requests` fixture in `tests/test_issue8822_context_lookup_key_host.py` imported both libraries directly. An interpreter that has the Agent directory but is missing either library, or has a `requests` whose own dependency is missing, therefore failed all 37 lookup tests at setup. They now skip with a reason. Any other import failure still errors. With both libraries installed nothing changes. Test-only.
-
-- **The gateway-bridge roundtrip test passes when pytest's temp directory has a long name (#9566).** `test_private_unix_roundtrip_and_cleanup` created its Unix socket inside pytest's temp directory. A long basetemp, such as one named after a long worktree directory, pushed the socket path past the roughly 108-byte limit, so the server couldn't bind and the test failed with a misleading `FileNotFoundError`. When the path would be over 100 bytes, the test now puts the socket in a short private directory. If the listener stops early, its real error is reported.
 
 - **CI lint gate:** the ruff diff gate keeps the full history when it fetches `origin/master`, so it diffs against the real merge-base instead of reporting upstream findings as introduced by the PR. Thanks @happy5318.
 
@@ -379,6 +371,34 @@
 - **Test suite reads static assets as UTF-8 so it runs on Windows.** 34 test files that opened `static/` assets without an explicit encoding now pass `encoding="utf-8"`, so the suite no longer fails under a non-UTF-8 default locale (Windows `cp1252`). Two method signatures over-matched by the encoding sweep were reverted. Assertions are unchanged. Thanks @mo7al876any. (#5537)
 
 - **Added regression coverage for messaging clear-watermark semantics.** New test locks the watermark behavior so a future change can't silently regress it. Thanks @rodboev. (#5589, #5572)
+
+## [v0.52.786] — 2026-12-09
+
+### Security
+
+- **`/api/auth/status` reports the trusted session during the signed-out window (#9565).** After Sign Out on a trusted-header or hybrid install, opening an app page during the 10-minute signed-out window signs you back in from the header, but status still answered `logged_in: false` with no user. It now reports that session when it matches the user and profile the trusted proxy asserts for the same request. Status still never creates or changes a session, never sets a cookie and leaves the signed-out marker alone, so `/login` keeps showing the form.
+
+- **Opening `/login` while already signed in takes you to the app, and Sign Out still sticks (#9509).** A signed-in client that opens `/login` (for example, an installed web app relaunched at its last URL) is now redirected to the app's root instead of a login form it can't use. That includes a session from a trusted proxy header. Sign Out sets a short-lived signed marker. For 10 minutes, or until you sign in again, the login page then shows the form, and no trusted proxy header can sign you straight back in. A missing, forged or expired marker changes nothing and never grants access.
+
+### Fixed
+
+- **The "Agent runtime changed, restart" refusal now logs why the Agent revision couldn't be read (#9378).** `_read_agent_revision` returned nothing, silently, in nine different unreadable states, and the admission guard turns that into the same fail-closed 409 as a genuinely updated Agent. Operators couldn't tell "the Agent checkout moved" from "Git couldn't be read for a moment". Each unreadable exit now logs one bounded, single-line warning naming the failing step, Git's return code and a short excerpt of its output. Before raising, the guard says whether the revision was unreadable or really changed. It's logging only: no verdict, return value or response changes. Thanks @chhxbchhxb.
+
+- **The startup malloc arena cap now handles malformed operator settings safely and says so (#9382, follow-ups to #9359 from #9052).** This refines the #9359 rule.
+
+- **A message sent in one chat while another chat's reply is still starting now goes to the chat it was typed in (#9526, fixes #9498).**
+
+### Internal
+
+- **Tests pin exact identity matching for the trusted session status (#9599, refs #9509 and #9565).** Two new cases cover `_trusted_session_matches()` in `api/auth.py`, which #9509 and #9565 use to decide whether an existing trusted-header session belongs to the current request. A different letter case in the user header is a different identity. A session created without a bound profile doesn't match the `default` profile that a group map resolves an unmapped header to. Both rules predate #9509; they had no test. One older marker test is renamed to what it checks. Test-only.
+
+- **The share hidden-text parser test handles CRLF line endings (#9575, thanks @zhangkom).** The fixture that extracts the media parser from the production JavaScript now normalises line endings first, so the test also works on a checkout with Windows (CRLF) line endings. Test-only; no production code changes.
+
+- **The context-lookup host tests also skip when `requests` or `httpx` is installed but fails to import, and the skip names the error (#9583, refs #8822 and #9576).** #9576 made the 37 lookup tests skip when either library is missing. A library that's installed but raises a plain `ImportError` (for example "cannot import name …") still errored at setup. The fixture now skips on any `ImportError` and puts the exception type and message in the reason. Other exceptions at import time still error. Test-only.
+
+- **The context-lookup host tests skip, instead of erroring, when the test interpreter is missing `requests` or `httpx` (#9576, refs #8822).** The `recorded_agent_requests` fixture in `tests/test_issue8822_context_lookup_key_host.py` imported both libraries directly. An interpreter that has the Agent directory but is missing either library, or has a `requests` whose own dependency is missing, therefore failed all 37 lookup tests at setup. They now skip with a reason. Any other import failure still errors. With both libraries installed nothing changes. Test-only.
+
+- **The gateway-bridge roundtrip test passes when pytest's temp directory has a long name (#9566).** `test_private_unix_roundtrip_and_cleanup` created its Unix socket inside pytest's temp directory. A long basetemp, such as one named after a long worktree directory, pushed the socket path past the roughly 108-byte limit, so the server couldn't bind and the test failed with a misleading `FileNotFoundError`. When the path would be over 100 bytes, the test now puts the socket in a short private directory. If the listener stops early, its real error is reported.
 
 ## [v0.52.777] — 2026-12-08
 

@@ -33642,13 +33642,13 @@ def _cron_create_paused_jobs_lock():
     under it re-enter it on this thread, and nothing that holds it waits for
     the env lock, which Create always takes first.
 
-    Known limit: Agents before v2026.6.19 have no cross-process jobs lock
-    (only an in-process ``threading.Lock`` that create and pause never take),
-    so nothing keeps another process's due scan out there: it can read the
-    copy as active for the few milliseconds between the create and the pause.
-    The re-entrancy check also keeps this hold off a ``_jobs_lock()`` over a
-    plain ``threading.Lock`` (e5b4cf7bea28), where ``create_job()`` would
-    deadlock taking it again.
+    Known limit: Agents without a re-entrant jobs lock get no outer hold, so
+    nothing keeps another process's due scan out: it can read the copy as
+    active for the few milliseconds between the create and the pause. Before
+    v2026.6.19 that lock is an in-process ``threading.Lock`` that create and
+    pause never take. On e5b4cf7bea28 it is a ``.jobs.lock`` flock over a plain
+    ``threading.Lock``; ``create_job()`` takes that lock itself, so holding it
+    here would deadlock, and the re-entrancy check skips it.
     """
     from api.profiles import _agent_jobs_lock_is_reentrant, _cron_store_scope_helpers
 
@@ -33705,8 +33705,24 @@ def _cron_pause_created_job(job: dict) -> dict:
                 removed = bool(remove_job(job_id))
             except Exception:
                 logger.warning("Could not remove cron job %s after a failed pause", job_id, exc_info=True)
+        observed_absent = False
+        if not removed:
+            # Without a cross-process jobs lock another writer can drop the
+            # record first; remove_job() then has nothing to remove. A fresh
+            # absence is only a snapshot: a stale writer can restore the copy.
+            get_job = getattr(cron_jobs_mod, "get_job", None)
+            if callable(get_job):
+                try:
+                    observed_absent = get_job(job_id) is None
+                except Exception:
+                    observed_absent = False
         if removed:
             raise
+        if observed_absent:
+            logger.warning("cron job %s is absent after a failed pause/removal; concurrent writers may restore it", job_id)
+            if not isinstance(exc, Exception):
+                raise
+            raise RuntimeError("Could not create the job paused; refresh the task list and pause or delete the copy if it appears.") from exc
         logger.error("cron job %s was created active and could not be paused or removed", job_id)
         if not isinstance(exc, Exception):
             raise
