@@ -137,10 +137,13 @@ def _gate_config_view(profile_home) -> dict:
 def _background_notifications_off(session_id: Optional[str] = None) -> bool:
     """Whether the session's owning profile set ``display.background_process_notifications: off``.
 
-    Without a session (or for a session whose owner cannot be resolved) this
-    falls back to the ambient/process profile, matching every other
-    server-default config reader. When a named profile owns the session, its
-    own config file — and its own ``.env`` binding — decides.
+    Without a session (or for a session that cannot be read) this falls back
+    to the ambient/process profile, matching every other server-default config
+    reader. A session that IS known resolves to its owning profile; an empty
+    ``profile`` on a known row is a legacy root-profile row
+    (``api.profiles._profiles_match`` treats ``None`` as ``'default'``), so it
+    reads the root profile, never the ambient one. When a named profile owns the
+    session, its own config file — and its own ``.env`` binding — decides.
     """
     try:
         profile_home = None
@@ -149,14 +152,15 @@ def _background_notifications_off(session_id: Optional[str] = None) -> bool:
                 from api.models import get_session
 
                 session = get_session(session_id, metadata_only=True)
-                profile = getattr(session, "profile", None) if session is not None else None
-                if profile:
+                if session is not None:
                     from api.profiles import get_hermes_home_for_profile
 
-                    profile_home = get_hermes_home_for_profile(profile)
+                    profile_home = get_hermes_home_for_profile(
+                        getattr(session, "profile", None) or "default"
+                    )
             except Exception:
-                # Unknown session / legacy row without a profile column:
-                # keep the ambient resolver rather than guessing.
+                # Unknown/unreadable session: keep the ambient resolver
+                # rather than guessing.
                 profile_home = None
         cfg = _gate_config_view(profile_home) or {}
         raw = (cfg.get("display") or {}).get("background_process_notifications")

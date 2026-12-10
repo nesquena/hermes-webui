@@ -241,6 +241,30 @@ def test_gate_is_fail_open(monkeypatch, bp):
     )
 
 
+def test_missing_session_row_stays_ambient(monkeypatch, bp):
+    """No row at all (``get_session`` -> ``None``) is an unknown owner: the
+    ambient profile decides. A row that exists with an empty ``profile`` is a
+    root-owned row instead (tests/test_issue9540_root_session_notifications.py)."""
+    from api import models as models_mod
+    from api import profiles as profiles_mod
+
+    captured: dict = {}
+    _install_reader_stub(
+        monkeypatch,
+        resolved_cfg={"display": {"background_process_notifications": "off"}},
+        captured=captured,
+    )
+    monkeypatch.setattr(models_mod, "get_session", lambda sid, metadata_only=False, **kw: None)
+    monkeypatch.setattr(
+        profiles_mod,
+        "get_hermes_home_for_profile",
+        lambda name: pytest.fail("an unknown session must not pick a profile home"),
+    )
+
+    assert bp._background_notifications_off("sess-missing") is True
+    assert captured["profile_home"] is None
+
+
 # --------------------------------------------------------------------------
 # 3a: the A (next-turn) drain: off = emit the card, consume, do NOT wake
 # --------------------------------------------------------------------------
