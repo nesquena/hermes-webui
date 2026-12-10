@@ -22,7 +22,6 @@ import json
 import sys
 import time
 import types
-import urllib.parse
 from collections import OrderedDict
 from unittest import mock
 
