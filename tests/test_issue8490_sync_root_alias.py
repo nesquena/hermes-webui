@@ -102,18 +102,6 @@ def _drive_sync_chat_with_cookie(
         f"observation seam did not fire (parsed {resolved_cookie!r})"
     )
     profiles.set_request_profile(resolved_cookie)
-    import api.streaming as _st
-    _real_res = _st._resolve_turn_profile_name
-    def _dbg_res(sess):
-        r = _real_res(sess)
-        print("DIAG resolve_turn_profile_name ->", repr(r))
-        return r
-    _st._resolve_turn_profile_name = _dbg_res
-    _real_set = _st._set_turn_session_identity
-    def _dbg_set(sid, workspace="", profile_name=None):
-        print("DIAG set_turn_session_identity profile_name =", repr(profile_name))
-        return _real_set(sid, workspace=workspace, profile_name=profile_name)
-    _st._set_turn_session_identity = _dbg_set
     try:
         routes._handle_chat_sync(
             handler,
