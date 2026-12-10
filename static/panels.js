@@ -3047,8 +3047,10 @@ let _kanbanAnchoredBoard = null;
 // loadKanban(true) blanks #kanbanBoard with a loading placeholder before the
 // real render, which takes the scroll containers (and their scrollLeft) with
 // it. Remember the last known position so that blanking cannot reset the
-// reader to the far left.
-let _kanbanLastScrollLeft = 0;
+// reader to the far left. null means "no position saved yet" (first paint or a
+// board switch) — 0 is a real, deliberate position and must not be treated as
+// absent, or a reader parked at the far left gets yanked back by the anchor.
+let _kanbanLastScrollLeft = null;
 
 // Profile lanes nest each lane's columns in its own .kanban-board, so the
 // element that actually scrolls is not always #kanbanBoard. Pick whichever
@@ -3074,11 +3076,27 @@ function _kanbanAllScrollHosts(board){
   return [board, ...inner];
 }
 
+// Read the horizontal position the reader is actually at.
+// Returns null when there is no rendered column tree to read (the loading
+// placeholder replaced it, or the first paint has not happened yet) so callers
+// can fall back to the remembered value instead of inventing a 0. A returned 0
+// is a real position: the reader deliberately scrolled all the way left.
 function _kanbanBoardScrollPosition(board){
+  if (!board) return null;
+  if (typeof board.querySelector === 'function' && !board.querySelector('.kanban-column')) return null;
   for (const el of _kanbanAllScrollHosts(board)) {
     if (el.scrollLeft > 0) return el.scrollLeft;
   }
   return 0;
+}
+
+// Snapshot before a destructive innerHTML swap. Keeping a deliberate 0 is the
+// whole point: `live || last` used to turn "scrolled to the far left" into the
+// stale anchor position and the refresh jumped the reader back.
+function _kanbanRememberBoardScroll(board){
+  const live = _kanbanBoardScrollPosition(board);
+  if (live !== null) _kanbanLastScrollLeft = live;
+  return live;
 }
 
 function _kanbanApplyBoardScroll(board, prevScroll){
@@ -3092,10 +3110,16 @@ function _kanbanApplyBoardScroll(board, prevScroll){
     // write the previous position back. Write every candidate host rather than
     // re-detecting overflow here: a just-swapped tree may not have laid out
     // yet, and a missed host is exactly how a refresh used to jump to zero.
-    if (prevScroll > 0) _kanbanAllScrollHosts(board).forEach(el => { el.scrollLeft = prevScroll; });
-    _kanbanLastScrollLeft = prevScroll;
+    // prevScroll === 0 is a deliberate position, not "nothing to restore".
+    if (prevScroll !== null) {
+      _kanbanAllScrollHosts(board).forEach(el => { el.scrollLeft = prevScroll; });
+      _kanbanLastScrollLeft = prevScroll;
+    }
     return;
   }
+  // Fresh anchor territory (first paint or a board switch): any remembered
+  // position belongs to the previous board and must not leak into this one.
+  _kanbanLastScrollLeft = null;
   if (!board.clientWidth) return; // not laid out yet — try on the next render
   if (!targets.length) { _kanbanAnchoredBoard = key; return; }
   const host = targets[0];
@@ -3135,7 +3159,10 @@ function _kanbanRenderBoard(){
     board.innerHTML = unfilteredTotal > 0 ? _kanbanHiddenByFiltersHtml() : _kanbanEmptyBoardHtml();
     return;
   }
-  const prevScroll = _kanbanBoardScrollPosition(board) || _kanbanLastScrollLeft;
+  // A live 0 is the reader's real position; only a null (loading placeholder /
+  // pre-first-paint) falls back to the remembered value.
+  const liveScroll = _kanbanBoardScrollPosition(board);
+  const prevScroll = liveScroll !== null ? liveScroll : _kanbanLastScrollLeft;
   board.innerHTML = _kanbanLanesByProfile ? _kanbanRenderProfileLanes(columns) : columns.map(_kanbanRenderColumn).join('');
   _kanbanApplyBoardScroll(board, prevScroll);
 }
@@ -3274,7 +3301,8 @@ async function loadKanban(animate){
       // Snapshot the reader's horizontal position BEFORE the placeholder
       // replaces the columns — the placeholder destroys the scroll containers,
       // and a refresh must not send the board back to the far left (#8282).
-      _kanbanLastScrollLeft = _kanbanBoardScrollPosition(board) || _kanbanLastScrollLeft;
+      // A deliberate 0 is snapshotted as 0, not dropped.
+      _kanbanRememberBoardScroll(board);
       board.innerHTML = `<div style="padding:16px;color:var(--muted);font-size:13px">${esc(t('loading'))}</div>`;
     }
     // Resolve the active board before board-scoped requests. If another CLI or

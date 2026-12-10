@@ -15,7 +15,8 @@ Covered:
   * a submitted note reaches the bridge verbatim as ``reason``;
   * an omitted note leaves the request without a ``reason`` field;
   * the initial Ready anchor runs once and a refresh keeps the reader's
-    horizontal position.
+    horizontal position — including a deliberate scroll back to 0, which must
+    not be mistaken for "no saved position" and replaced by the anchor.
 """
 
 from __future__ import annotations
@@ -73,6 +74,8 @@ EXTRACTED_FUNCTIONS = [
     "_kanbanScrollTargets",
     "_kanbanAllScrollHosts",
     "_kanbanBoardScrollPosition",
+    "_kanbanRememberBoardScroll",
+    "_kanbanRenderBoard",
     "_kanbanRenderTaskDetail",
     "_kanbanApplyBoardScroll",
 ]
@@ -90,7 +93,7 @@ EXTRACTED_ASYNC_FUNCTIONS = [
 STUBS = r"""
 let _kanbanCurrentBoard = null;
 const __calls = [];
-const __state = {bulkStatus: 'scheduled'};
+const __state = {bulkStatus: 'scheduled', renderBoard: null};
 
 function api(path, opts){
   __calls.push({path: path, opts: opts || null});
@@ -109,7 +112,16 @@ function _kanbanCard(){ return '<article class="kanban-card"></article>'; }
 function _kanbanSuppressNextCardClick(){}
 function clearKanbanDrop(){}
 function _kanbanSelectedTaskIds(){ return ['t_1', 't_2']; }
-function $(id){ return id === 'kanbanBulkStatus' ? {value: __state.bulkStatus} : null; }
+function $(id){
+  if (id === 'kanbanBoard') return __state.renderBoard;
+  if (id === 'kanbanSummary') return null;
+  return id === 'kanbanBulkStatus' ? {value: __state.bulkStatus} : null;
+}
+function _kanbanVisibleTasks(){ return (_kanbanBoard && _kanbanBoard.columns) || []; }
+function _kanbanRenderSidebar(){}
+function _kanbanEmptyBoardHtml(){ return '<div class="main-view-empty"></div>'; }
+function _kanbanHiddenByFiltersHtml(){ return '<div class="main-view-empty"></div>'; }
+function _kanbanRenderProfileLanes(columns){ return columns.map(_kanbanRenderColumn).join(''); }
 function _kanbanTaskTitle(task){ return (task && task.title) || 'x'; }
 function _kanbanTaskBody(task){ return (task && task.body) || ''; }
 function _kanbanTaskMeta(){ return []; }
@@ -230,6 +242,106 @@ SCENARIOS = r"""
     out.no_overflow_scroll = null;
   }
 
+  // ── refresh/render path (#9427 review) ─────────────────────────────────
+  // The block above calls _kanbanApplyBoardScroll directly, which is how the
+  // "0 is treated as absent" bug slipped through: the || fallback lives in
+  // _kanbanRenderBoard and the snapshot lives in loadKanban. These cases drive
+  // the real renderer so a deliberate 0 and a positive offset are both pinned
+  // through the path a refresh actually takes.
+  const renderPath = {};
+  if (typeof _kanbanRenderBoard === 'function') {
+    // Fake #kanbanBoard: innerHTML swaps drop the old tree and clamp
+    // scrollLeft, exactly like the browser does.
+    const makeRenderBoard = (hasColumns) => {
+      const state = {
+        html: hasColumns
+          ? '<section class="kanban-column" data-status="triage"></section>'
+          : '',
+        scrollLeft: 0,
+      };
+      const board = {
+        classList: {toggle(){}},
+        get scrollLeft(){ return state.scrollLeft; },
+        set scrollLeft(v){ state.scrollLeft = v; },
+        scrollWidth: 2000,
+        clientWidth: 900,
+        get innerHTML(){ return state.html; },
+        set innerHTML(v){ state.html = v; state.scrollLeft = 0; },
+        querySelector(sel){
+          if (!/kanban-column/.test(state.html)) return null;
+          if (sel === '.kanban-column[data-status="ready"]') {
+            return {getBoundingClientRect: () => ({left: 800, right: 1060})};
+          }
+          if (sel === '.kanban-column') {
+            return {getBoundingClientRect: () => ({left: 0, right: 120})};
+          }
+          return null;
+        },
+        querySelectorAll(){ return []; },
+        getBoundingClientRect: () => ({left: 0, right: 900}),
+      };
+      return {board, state};
+    };
+
+    _kanbanBoard = {columns: [
+      {name: 'triage', tasks: [{id: 't_1', status: 'triage'}]},
+      {name: 'ready', tasks: [{id: 't_2', status: 'ready'}]},
+    ]};
+    _kanbanLanesByProfile = false;
+    _kanbanAnchoredBoard = null;
+    _kanbanCurrentBoard = null;
+    _kanbanLastScrollLeft = null;
+
+    // First paint: no columns rendered yet, the anchor runs once.
+    const paint = makeRenderBoard(false);
+    __state.renderBoard = paint.board;
+    _kanbanRenderBoard();
+    renderPath.first_paint = paint.board.scrollLeft;
+
+    // A reader-scrolled positive offset survives the refresh.
+    paint.state.scrollLeft = 120;
+    _kanbanRenderBoard();
+    renderPath.positive_after_refresh = paint.board.scrollLeft;
+
+    // Reviewer's exact repro: the anchor parked the board at its offset, the
+    // reader scrolls all the way left, then a refresh arrives.
+    paint.state.scrollLeft = 0;
+    _kanbanLastScrollLeft = renderPath.first_paint;
+    _kanbanRenderBoard();
+    renderPath.zero_after_refresh = paint.board.scrollLeft;
+    renderPath.remembered_after_zero = _kanbanLastScrollLeft;
+
+    // loadKanban(true)'s pre-blank snapshot must keep a deliberate 0 too.
+    _kanbanLastScrollLeft = 804;
+    const snapshot = makeRenderBoard(true);
+    snapshot.state.scrollLeft = 0;
+    renderPath.snapshot_zero = _kanbanRememberBoardScroll(snapshot.board);
+    renderPath.snapshot_remembered = _kanbanLastScrollLeft;
+
+    // A board switch starts from a fresh anchor; the previous board's 0 or
+    // offset must not be inherited.
+    const switched = makeRenderBoard(true);
+    _kanbanCurrentBoard = 'another-board';
+    __state.renderBoard = switched.board;
+    _kanbanRenderBoard();
+    renderPath.board_switch = switched.board.scrollLeft;
+
+    // Same tree, second render after a switch: the new anchor is stable.
+    switched.state.scrollLeft = 788;
+    _kanbanRenderBoard();
+    renderPath.board_switch_refresh = switched.board.scrollLeft;
+  } else {
+    renderPath.first_paint = null;
+    renderPath.positive_after_refresh = null;
+    renderPath.zero_after_refresh = null;
+    renderPath.remembered_after_zero = null;
+    renderPath.snapshot_zero = null;
+    renderPath.snapshot_remembered = null;
+    renderPath.board_switch = null;
+    renderPath.board_switch_refresh = null;
+  }
+  out.render_path = renderPath;
+
   console.log(JSON.stringify(out));
 })();
 """
@@ -247,7 +359,11 @@ def _build_driver() -> str:
     js = PANELS_JS.read_text(encoding="utf-8")
     const_block = _extract_kanban_consts(js)
 
-    state_decls = re.findall(r"^let _(?:kanbanAnchoredBoard|kanbanLastScrollLeft)\s*=\s*[^;]+;$", js, re.MULTILINE)
+    state_decls = re.findall(
+        r"^let _(?:kanbanAnchoredBoard|kanbanLastScrollLeft|kanbanBoard|kanbanLanesByProfile)\s*=\s*[^;]+;$",
+        js,
+        re.MULTILINE,
+    )
 
     parts = [const_block, ""]
     if state_decls:
@@ -427,3 +543,38 @@ def test_no_overflow_leaves_scroll_untouched(behaviour):
     # assertion passes on a tree that never scrolls at all.
     assert behaviour["anchor_first"] == 788
     assert behaviour["no_overflow_scroll"] == 0
+
+
+# ── 6. Refresh/render path: a saved 0 is a position, not an absence ───────
+
+def test_render_path_first_paint_still_anchors(behaviour):
+    path = behaviour["render_path"]
+    assert path["first_paint"] == 788, "the first paint must still park Ready in view"
+
+
+def test_render_path_keeps_a_positive_saved_offset(behaviour):
+    path = behaviour["render_path"]
+    assert path["first_paint"] == 788
+    assert path["positive_after_refresh"] == 120
+
+
+def test_render_path_keeps_a_deliberate_zero(behaviour):
+    # Reviewer's repro: anchored position saved, reader scrolls to 0, refresh
+    # used to restore the anchor because `0` fell through the || fallback.
+    path = behaviour["render_path"]
+    assert path["zero_after_refresh"] == 0
+    assert path["remembered_after_zero"] == 0
+
+
+def test_blank_snapshot_keeps_a_deliberate_zero(behaviour):
+    # loadKanban(true) snapshots before blanking the board; a 0 there must
+    # overwrite the stale remember value rather than be skipped.
+    path = behaviour["render_path"]
+    assert path["snapshot_zero"] == 0
+    assert path["snapshot_remembered"] == 0
+
+
+def test_render_path_board_switch_reanchors(behaviour):
+    path = behaviour["render_path"]
+    assert path["board_switch"] == 788, "a board switch must run the anchor again"
+    assert path["board_switch_refresh"] == 788, "the new anchor must then be stable"
