@@ -15,6 +15,7 @@ static/commands.js, and assert on observable effects:
 - The intercept happens BEFORE the defaultMessageMode routing block.
 """
 import json
+import shutil
 import subprocess
 import textwrap
 from pathlib import Path
@@ -25,9 +26,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 COMMANDS_JS = (REPO_ROOT / "static" / "commands.js").read_text(encoding="utf-8")
 MESSAGES_JS = (REPO_ROOT / "static" / "messages.js").read_text(encoding="utf-8")
 
-_NODE = subprocess.run(["which", "node"], capture_output=True, text=True)
+_NODE = shutil.which("node")
 pytestmark = pytest.mark.skipif(
-    not _NODE.stdout.strip(), reason="node is required for the JS behaviour harness"
+    _NODE is None, reason="node is required for the JS behaviour harness"
 )
 
 # The busy-control allowlist the intercept is expected to honour.  /subgoal is
