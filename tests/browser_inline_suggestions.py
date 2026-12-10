@@ -34,7 +34,9 @@ save for one chat not cancelling another chat's pending debounced autosave,
 and the two keyboard guards around the Ctrl/Cmd+Enter shortcut (a Shift-modified
 chord stays newline input, and the composer's stateful IME flag blocks the
 shortcut during composition), and the liveness rules inside ONE assistant turn
-(checks 26-27: a multi-message turn only exposes the newest message's choices).
+(checks 26-27: a multi-message turn only exposes the newest message's choices),
+and a suggestion's late draft save never overwriting the text the departing chat
+typed while its send was pending (check 29).
 
 A final phase repeats the important parts in a 390x844 touch context (labels
 wrap, nothing overflows, no clipped labels, the keyboard hint is hidden, and a
@@ -1121,6 +1123,59 @@ def _review_checks(page, check):
       window._clearPendingSelections();
       _loadingSessionId = null;
       S.session = { session_id: 'sid-A' };
+    }""")
+
+    # ── Check 29: a switch's parked save keeps the text typed mid-send ──
+    # Greptile P1 (discussion_r4873751701): click a suggestion with a staged
+    # attachment, keep typing while send() is pending, then open another chat.
+    # loadSession(B) saves the departing chat's CURRENT text — text only, since
+    # the click parked the files — so the suggestion's late save must put the
+    # parked files back WITHOUT replacing that newer text with a composer value
+    # that already belongs to the destination.
+    page.evaluate(INJECT_ROW_JS, ["row29", _json(["Weiter"]), True])
+    _wait(page, "() => { const r = document.querySelector('[data-test-row=\"row29\"]'); "
+                "return r && r.querySelectorAll('.inline-suggestion-btn').length === 1; }")
+    page.evaluate("""() => {
+      window._saveComposerDraft = window.__realSaveComposerDraft;
+      window.__draftPosts = [];
+      window._postComposerDraftPayload = function(sid, draft){
+        window.__draftPosts.push([sid, draft && draft.text,
+          (draft && (draft.files || []).map(f => f && f.name)) || []]);
+        return Promise.resolve();
+      };
+      S.session = { session_id: 'sid-N' };
+      _loadingSessionId = null;
+      document.getElementById('msg').value = 'alter Entwurf';
+      S.pendingFiles = [new File(['x'], 'entwurf-n.txt')];
+      renderTray();
+      window.send = function(){
+        return new Promise(function(resolve){ window.__resolve29 = resolve; });
+      };
+    }""")
+    page.evaluate(CLICK_BUTTON_JS, ["row29", 0])
+    _wait(page, "() => typeof window.__resolve29 === 'function'")
+    page.evaluate("""() => {
+      // The user keeps typing, then opens another chat: the loader sets
+      // _loadingSessionId and saves the departing chat's current composer text
+      // (the files are parked by the click, so that save carries text only).
+      document.getElementById('msg').value = 'neuer Entwurf';
+      _saveComposerDraftNow('sid-N', 'neuer Entwurf', []);
+      _loadingSessionId = 'sid-O';
+      window.__resolve29();
+    }""")
+    page.wait_for_timeout(700)
+    posts29 = page.evaluate("() => window.__draftPosts.slice()")
+    parked29 = [p for p in posts29 if p[0] == 'sid-N']
+    check(bool(parked29) and parked29[-1][1] == 'neuer Entwurf',
+          f"check29: the text typed mid-send survives the switch's parked save (got {posts29!r})")
+    check(bool(parked29) and sorted(parked29[-1][2]) == ['entwurf-n.txt'],
+          f"check29: the parked attachment is persisted with that newer text (got {posts29!r})")
+    page.evaluate("""() => {
+      _loadingSessionId = null;
+      S.session = { session_id: 'sid-A' };
+      S.pendingFiles = [];
+      renderTray();
+      document.getElementById('msg').value = '';
     }""")
 
 
