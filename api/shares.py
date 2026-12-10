@@ -1198,12 +1198,101 @@ def share_build_is_current(build: _ShareBuild) -> bool:
         return active is not None and build in active
 
 
-def invalidate_share_builds(session_id: str) -> None:
-    """Cancel builds already in flight for one conversation, not future ones."""
+#: The two bounds an enumeration of a logical conversation walks within.
+#:
+#: A compression chain is as long as its conversation, and every continuation
+#: adds one link. These caps keep a pathological or corrupt session store from
+#: turning a revoke into an unbounded read: past them the enumeration returns
+#: what it found so far, which still covers the chain a real conversation builds.
+_LOGICAL_CONVERSATION_MAX_MEMBERS = 64
+_LOGICAL_CONVERSATION_MAX_SCAN = 2000
+
+
+def logical_conversation_ids(session_id: str) -> set[str]:
+    """Every session id that forms one logical conversation with ``session_id``.
+
+    A share link is published for a conversation, and compression continues that
+    same conversation under a NEW session id: the continuation inherits its
+    parent's link (see :func:`_link_owned_by_other_conversation`), so the two
+    ids are two sections of one logical conversation. A revoke must reach
+    builds running under either id, which is why this enumeration exists.
+    Forks are excluded on both walks -- a fork names a source session but is a
+    separate conversation with its own link (:func:`_chain_parent`).
+
+    The walk is bounded: up to :data:`_LOGICAL_CONVERSATION_MAX_MEMBERS` ids and
+    :data:`_LOGICAL_CONVERSATION_MAX_SCAN` sidecars are inspected. Unreadable
+    records are skipped rather than failing the revoke.
+    """
     sid = str(session_id or "").strip()
+    if not sid:
+        return set()
+    members = {sid}
+
+    # Up the chain: each record names the parent it continues, and a fork names
+    # its source but is not a link of the chain.
+    current = sid
+    for _ in range(_LOGICAL_CONVERSATION_MAX_MEMBERS):
+        record = _session_record(current)
+        if not isinstance(record, dict):
+            break
+        parent = str(_chain_parent(record) or "").strip()
+        if not parent or parent in members:
+            break
+        members.add(parent)
+        current = parent
+
+    # Down the chain: a continuation names the section it continued. One pass
+    # over the stored sidecars builds the child-of map, then the walk expands it.
+    try:
+        from api import models
+
+        paths = sorted(models.SESSION_DIR.glob("*.json"))[:_LOGICAL_CONVERSATION_MAX_SCAN]
+    except Exception:
+        logger.debug("Failed to enumerate the sidecars of a share conversation", exc_info=True)
+        return members
+
+    children_by_parent: dict[str, set[str]] = {}
+    for path in paths:
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(record, dict):
+            continue
+        child = str(record.get("session_id") or path.stem or "").strip()
+        parent = str(_chain_parent(record) or "").strip()
+        if child and parent and child != parent:
+            children_by_parent.setdefault(parent, set()).add(child)
+
+    frontier = list(members)
+    while frontier and len(members) < _LOGICAL_CONVERSATION_MAX_MEMBERS:
+        next_frontier = []
+        for parent in frontier:
+            for child in children_by_parent.get(parent, ()):
+                if child not in members and len(members) < _LOGICAL_CONVERSATION_MAX_MEMBERS:
+                    members.add(child)
+                    next_frontier.append(child)
+        frontier = next_frontier
+    return members
+
+
+def invalidate_share_builds(session_id: str) -> None:
+    """Cancel builds already in flight for one conversation, not future ones.
+
+    The conversation here is the logical one a share link represents, not the
+    single session id the request named: a compression continuation inherits
+    its parent's link, so a revoke issued on either section must also invalidate
+    the builds already running under the other one (#8797 follow-up,
+    per-conversation contract). Enumerate OUTSIDE the fence lock -- that walk
+    reads sidecars, and the lock must stay short.
+    """
+    members = logical_conversation_ids(session_id)
+    if not members:
+        return
     with _SHARE_FENCE_LOCK:
-        for build in tuple(_SHARE_BUILDS.get(sid, ())):
-            build.cancelled = True
+        for member in members:
+            for build in tuple(_SHARE_BUILDS.get(member, ())):
+                build.cancelled = True
 
 
 def stored_share_generation(token: str) -> int:

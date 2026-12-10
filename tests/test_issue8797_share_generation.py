@@ -524,3 +524,221 @@ def test_a_new_share_after_a_revocation_is_still_permitted(monkeypatch):
         f"the first one was {first_generation}"
     )
     assert load_share(second_token) is not None
+
+
+# ── A revoke covers the whole logical conversation, not one session id ──────
+
+
+def _make_chain_child(
+    parent_sid: str, *, title: str = "CONTINUATION", token: str | None = None
+) -> str:
+    """A continuation of ``parent_sid``: one logical conversation, its own id.
+
+    Compression continues a conversation under a NEW session id that names the
+    section it continued (``parent_session_id``, not a fork), inheriting the
+    parent's share link. This builds exactly that relationship.
+    """
+    from api.models import Session
+
+    sid = _make_session(title=title)
+    child = Session.load(sid)
+    assert child is not None
+    child.parent_session_id = parent_sid
+    child.session_source = "compression"
+    if token:
+        child.share_token = token
+    child.save(touch_updated_at=False)
+    return sid
+
+
+@pytest.mark.usefixtures("isolated_state")
+def test_a_revoke_issued_by_the_parent_invalidates_the_continuations_in_flight_build(
+    monkeypatch,
+):
+    """The parent section revokes while the continuation's build is in flight.
+
+    Builds are keyed by the session id that issued the request, not by the
+    share link. The continuation's build began tokenless (it had not published
+    a link of its own), so only the ticket registry can reach it: a revoke on
+    the parent must cancel it because both ids are one logical conversation.
+    """
+    from api.shares import load_share
+
+    parent_sid = _make_session(title="PARENT")
+    status, payload = _post("/api/share/create", {"session_id": parent_sid})
+    assert status == 200, payload
+    parent_token = payload["share"]["token"]
+    assert load_share(parent_token) is not None
+
+    child_sid = _make_chain_child(parent_sid)
+
+    barrier = _SnapshotBarrier(only_first=True)
+    barrier.install(monkeypatch)
+
+    build_thread, build_box = _run_concurrently(
+        _post, "/api/share/create", {"session_id": child_sid}
+    )
+    assert barrier.entered.wait(10), "the continuation build never started"
+
+    try:
+        status, payload = _post("/api/share/revoke", {"session_id": parent_sid})
+        assert status == 200, payload
+        assert load_share(parent_token) is None
+
+        paths_before_resume = _share_store_snapshot()
+    finally:
+        barrier.resume.set()
+    _wait_for(build_thread)
+    assert "error" not in build_box, build_box.get("error")
+    child_status, child_payload = build_box["result"]
+
+    # The in-flight build of the same logical conversation lost: it was refused
+    # and it did not mint a link. The revoked link stays down.
+    assert child_status == 409, child_payload
+    assert not (child_payload.get("share") or {}).get("token"), child_payload
+    assert load_share(parent_token) is None
+    assert _live_share_tokens() == []
+    assert _share_store_snapshot() == paths_before_resume
+
+    # Control: a share requested after the revoke is genuinely new and works.
+    status, payload = _post("/api/share/create", {"session_id": child_sid})
+    assert status == 200, payload
+    new_token = payload["share"]["token"]
+    assert new_token != parent_token
+    assert load_share(new_token) is not None
+    assert _live_share_tokens() == [new_token]
+
+
+@pytest.mark.usefixtures("isolated_state")
+def test_a_revoke_issued_by_the_continuation_invalidates_the_parents_in_flight_build(
+    monkeypatch,
+):
+    """The continuation section revokes while the parent's build is in flight.
+
+    Symmetric to the parent-revokes case, and pure ticket scope: the parent has
+    no live link of its own, so its build began tokenless and the stored
+    generation cannot catch it. The link in play was published by the
+    continuation, which is the section revoking. Only cancelling the tickets of
+    the whole logical conversation can invalidate that build.
+    """
+    from api.shares import load_share
+
+    parent_sid = _make_session(title="PARENT")
+    # The continuation publishes the link; the parent stays tokenless.
+    child_sid = _make_chain_child(parent_sid)
+    status, payload = _post("/api/share/create", {"session_id": child_sid})
+    assert status == 200, payload
+    live_token = payload["share"]["token"]
+    assert load_share(live_token) is not None
+    assert _sidecar(parent_sid).get("share_token") is None
+
+    barrier = _SnapshotBarrier(only_first=True)
+    barrier.install(monkeypatch)
+
+    # The parent's own build runs tokenless, paused inside its snapshot work.
+    build_thread, build_box = _run_concurrently(
+        _post, "/api/share/create", {"session_id": parent_sid}
+    )
+    assert barrier.entered.wait(10), "the parent build never started"
+
+    try:
+        status, payload = _post("/api/share/revoke", {"session_id": child_sid})
+        assert status == 200, payload
+        assert load_share(live_token) is None, "the revoked link stayed readable"
+    finally:
+        barrier.resume.set()
+    _wait_for(build_thread)
+    assert "error" not in build_box, build_box.get("error")
+    parent_status, parent_payload = build_box["result"]
+
+    # The tokenless build of the same logical conversation lost: no link minted,
+    # and the revoked link stays unavailable.
+    assert parent_status == 409, parent_payload
+    assert not (parent_payload.get("share") or {}).get("token"), parent_payload
+    assert load_share(live_token) is None
+    assert _live_share_tokens() == []
+
+
+def _share_store_snapshot() -> dict[str, str]:
+    """The bytes of every stored snapshot, so a refused build can prove no write."""
+    return {
+        path.name: path.read_text(encoding="utf-8")
+        for path in _shares_dir().glob("*.json")
+    }
+
+
+@pytest.mark.usefixtures("isolated_state")
+def test_a_revoke_does_not_reach_a_fork_that_names_the_revoked_session(monkeypatch):
+    """A fork names its source but is a separate conversation with its own link.
+
+    The logical-conversation walk follows compression links only. A branch
+    (``session_source == "fork"``) records the source it came from, yet it must
+    keep its own share lifecycle: a revoke of the source must not invalidate a
+    build the fork already had in flight.
+    """
+    from api.models import Session
+    from api.shares import load_share
+
+    source_sid = _make_session(title="SOURCE")
+    status, payload = _post("/api/share/create", {"session_id": source_sid})
+    assert status == 200, payload
+    source_token = payload["share"]["token"]
+    assert load_share(source_token) is not None
+
+    fork_sid = _make_session(title="FORK")
+    fork = Session.load(fork_sid)
+    assert fork is not None
+    fork.parent_session_id = source_sid
+    fork.session_source = "fork"
+    fork.save(touch_updated_at=False)
+
+    barrier = _SnapshotBarrier(only_first=True)
+    barrier.install(monkeypatch)
+
+    build_thread, build_box = _run_concurrently(
+        _post, "/api/share/create", {"session_id": fork_sid}
+    )
+    assert barrier.entered.wait(10), "the fork build never started"
+
+    try:
+        status, payload = _post("/api/share/revoke", {"session_id": source_sid})
+        assert status == 200, payload
+        assert load_share(source_token) is None
+    finally:
+        barrier.resume.set()
+    _wait_for(build_thread)
+    assert "error" not in build_box, build_box.get("error")
+    fork_status, fork_payload = build_box["result"]
+
+    # The fork's build is its own conversation's build: it still publishes.
+    assert fork_status == 200, fork_payload
+    fork_token = fork_payload["share"]["token"]
+    assert load_share(fork_token) is not None
+    assert fork_token != source_token
+    assert load_share(source_token) is None
+
+
+def test_the_logical_conversation_walk_is_bounded(monkeypatch):
+    """The enumeration stops at its member bound instead of walking forever."""
+    import api.shares as shares
+
+    members = shares.logical_conversation_ids("no-such-session")
+    assert members == {"no-such-session"}
+
+    # A self-naming record cannot loop the upward walk.
+    sid = _make_session(title="SELF PARENT")
+    from api.models import Session
+
+    session = Session.load(sid)
+    assert session is not None
+    session.parent_session_id = sid
+    session.session_source = "compression"
+    session.save(touch_updated_at=False)
+    assert shares.logical_conversation_ids(sid) == {sid}
+    assert len(shares.logical_conversation_ids(sid)) <= shares._LOGICAL_CONVERSATION_MAX_MEMBERS
+
+
+def _shares_dir():
+    import api.shares as shares
+
+    return shares.SHARES_DIR
