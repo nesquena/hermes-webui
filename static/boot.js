@@ -99,6 +99,23 @@ async function cancelSessionStream(session){
   }catch(e){/* close local stream; keep UI state honest below */}
   if(!respOk) return false;
   if(typeof closeLiveStream==='function') closeLiveStream(sid, streamId);
+  // #8668 follow-up (greptile): clean up the STOPPED turn's prompts BEFORE the
+  // idle release below. setBusy(false) schedules a queued send after 120ms,
+  // while the snapshot wait can outlast it; this cleanup keys on the session
+  // only, so running it after the wait would stop the newer turn's pollers
+  // and hide its approval/clarify card — the server then waits for an answer
+  // the user can no longer give.
+  if(typeof _clearPendingPromptsForSession==='function') _clearPendingPromptsForSession(sid);
+  if(typeof stopApprovalPollingForSession==='function') stopApprovalPollingForSession(sid);
+  if(typeof stopClarifyPollingForSession==='function') stopClarifyPollingForSession(sid);
+  if(typeof _approvalSessionId!=='undefined' && _approvalSessionId===sid){
+    stopApprovalPolling();
+    hideApprovalCard(true);
+  }
+  if(typeof _clarifySessionId!=='undefined' && _clarifySessionId===sid){
+    stopClarifyPolling();
+    hideClarifyCard(true, 'cancelled');
+  }
   session.active_stream_id=null;
   delete INFLIGHT[sid];
   clearInflightState(sid);
@@ -122,17 +139,6 @@ async function cancelSessionStream(session){
     }else if(typeof renderMessages==='function'){
       renderMessages({preserveScroll:true});
     }
-  }
-  if(typeof _clearPendingPromptsForSession==='function') _clearPendingPromptsForSession(sid);
-  if(typeof stopApprovalPollingForSession==='function') stopApprovalPollingForSession(sid);
-  if(typeof stopClarifyPollingForSession==='function') stopClarifyPollingForSession(sid);
-  if(typeof _approvalSessionId!=='undefined' && _approvalSessionId===sid){
-    stopApprovalPolling();
-    hideApprovalCard(true);
-  }
-  if(typeof _clarifySessionId!=='undefined' && _clarifySessionId===sid){
-    stopClarifyPolling();
-    hideClarifyCard(true, 'cancelled');
   }
   if(typeof renderSessionList==='function') renderSessionList();
   return true;

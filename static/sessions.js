@@ -8280,7 +8280,13 @@ function ensureSessionTimeRefreshPoll(){
 
 function _deferActiveSessionExternalRefresh(reason){
   const nextReason = reason || 'poll';
-  if(_deferredActiveSessionExternalRefreshReason==='idle-reconcile'&&nextReason==='poll') return;
+  // An idle-reconcile is the strongest pending recovery: it is the only
+  // reason that recognizes a stranded prompt on an unchanged message count
+  // (the displaced-answer recovery). A tab switch or focus change while the
+  // reader is scrolled up must not replace it with a weaker reason — the
+  // flush would then miss the stranded prompt and never reload the answer
+  // (greptile #8668).
+  if(_deferredActiveSessionExternalRefreshReason==='idle-reconcile') return;
   _deferredActiveSessionExternalRefreshReason = nextReason;
 }
 

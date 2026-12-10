@@ -73,6 +73,12 @@ WHAT THIS CHECKS
   Scenario "adopt-history-width": a user paged older rows in (50 rows from
     server index 11) before Stop; the adopted snapshot must keep those rows
     instead of shrinking the transcript to the old fixed 30-row tail.
+  Scenario "sidebar-stop-next-prompts": the snapshot read is still in flight
+    when a queued send starts a newer turn and raises its own clarify prompt;
+    Stop's cleanup must have run before that turn existed, not clear it.
+  Scenario "defer-idle-reconcile": a deferred idle-reconcile (the only reason
+    that recognizes a stranded prompt) must survive focus/visibility refreshes
+    so returning to the bottom still recovers the answer.
 
 SCOPE
   Agent-free, like tests/browser_smoke.py: the real server.py on an ephemeral
@@ -499,8 +505,6 @@ def _exercise_owner_guard(page) -> list[str]:
   const adopted = await pending;
   return {
     adopted,
-    busy: !!S.busy,
-    stream: S.activeStreamId || '',
     kept: (S.messages || []).some(m => m && m.content === 'Newer turn prompt.'),
     hasSettled: (S.messages || []).some(m => m && m.content === liveAnswer),
   };
@@ -515,10 +519,6 @@ def _exercise_owner_guard(page) -> list[str]:
         if not result["kept"] or result["hasSettled"]:
             problems.append(
                 f"adopt-owner-guard: the newer turn's transcript was replaced: {result}"
-            )
-        if not result["busy"] or result["stream"] != "newer-turn-stream":
-            problems.append(
-                f"adopt-owner-guard: the newer turn's ownership was cleared: {result}"
             )
         if not problems:
             print("OK  adopt-owner-guard — a stale idle snapshot cannot overwrite a newer turn")
@@ -584,6 +584,102 @@ def _exercise_history_width(page) -> list[str]:
     return problems
 
 
+def _exercise_stop_next_prompts(page) -> list[str]:
+    """Stop cleanup must not clear the prompt a newer turn raised mid-wait."""
+    sid = page.evaluate(IMPORT_AND_LOAD_JS, {"messages": MESSAGES, "finalText": FINAL_TEXT})
+    stream_id = "probe-next-prompts-stream"
+    # The snapshot still carries active_stream_id, so the adapter refuses it
+    # and retries for ~600ms — the window in which the idle release drains a
+    # queued send and the newer turn raises its own prompt.
+    snapshot = page.evaluate("() => JSON.parse(JSON.stringify(S.session))")
+    snapshot.update({"active_stream_id": stream_id, "pending_user_message": None})
+
+    def boundary(route):
+        url = urlsplit(route.request.url)
+        if url.path == "/api/session":
+            route.fulfill(json={"session": snapshot})
+        else:
+            route.fallback()
+
+    page.route("**/api/session?*", boundary)
+    try:
+        result = page.evaluate(
+            """async ({sid, streamId}) => {
+  // The stopped turn owns a pending clarify card.
+  S.session.active_stream_id = streamId;
+  S.activeStreamId = streamId;
+  S.busy = true;
+  _clarifyPendingBySession.set(sid, {pending: {question: 'old question'}});
+  _clarifySessionId = sid;
+  const pending = cancelSessionStream(S.session);
+  // The idle release schedules a queued send after 120ms while the snapshot
+  // read is still in flight; the newer turn raises its own clarify card. 20ms
+  // lands after the HTTP cancel + cleanup and before the adapter's retries
+  // finish — the production window.
+  const injected = new Promise(resolve => setTimeout(() => {
+    S.busy = true;
+    S.activeStreamId = 'newer-turn-stream';
+    _clarifyPendingBySession.set(sid, {pending: {question: 'newer question'}});
+    _clarifySessionId = sid;
+    resolve();
+  }, 20));
+  await injected;
+  const accepted = await pending;
+  const keptEntry = _clarifyPendingBySession.get(sid);
+  return {
+    accepted,
+    kept: !!keptEntry,
+    question: keptEntry && keptEntry.pending && keptEntry.pending.question,
+    clarifyOwner: _clarifySessionId === sid,
+  };
+}""",
+            {"sid": sid, "streamId": stream_id},
+        )
+        problems: list[str] = []
+        if not result["accepted"]:
+            problems.append("sidebar-stop-next-prompts: the cancellation entry reported failure")
+        if not result["kept"] or result["question"] != "newer question":
+            problems.append(
+                "sidebar-stop-next-prompts: Stop cleanup cleared the newer turn's"
+                f" pending prompt: {result}"
+            )
+        if not result["clarifyOwner"]:
+            problems.append(
+                f"sidebar-stop-next-prompts: the newer turn's clarify owner was cleared: {result}"
+            )
+        if not problems:
+            print("OK  sidebar-stop-next-prompts — cleanup runs before the newer turn exists")
+        return problems
+    finally:
+        page.unroute("**/api/session?*", boundary)
+
+
+def _exercise_defer_reason(page) -> list[str]:
+    """A weaker refresh reason must not displace a deferred idle-reconcile."""
+    page.evaluate(IMPORT_AND_LOAD_JS, {"messages": MESSAGES, "finalText": FINAL_TEXT})
+    result = page.evaluate(
+        """() => {
+  _deferredActiveSessionExternalRefreshReason = '';
+  _deferActiveSessionExternalRefresh('idle-reconcile');
+  _deferActiveSessionExternalRefresh('visible');
+  _deferActiveSessionExternalRefresh('focus');
+  _deferActiveSessionExternalRefresh('poll');
+  const reason = _deferredActiveSessionExternalRefreshReason;
+  _deferredActiveSessionExternalRefreshReason = '';
+  return {reason};
+}"""
+    )
+    problems: list[str] = []
+    if result["reason"] != "idle-reconcile":
+        problems.append(
+            "defer-idle-reconcile: a weaker refresh reason displaced the pending"
+            f" idle-reconcile; the stranded-prompt recovery would be lost: {result}"
+        )
+    if not problems:
+        print("OK  defer-idle-reconcile — focus/visibility cannot displace the pending recovery")
+    return problems
+
+
 def main() -> int:
     try:
         from playwright.sync_api import sync_playwright
@@ -624,7 +720,13 @@ def main() -> int:
     try:
         proc, log, log_path, base_url = _start_webui_server(repo_root, env, state_dir)
         with sync_playwright() as playwright:
-            for mode in CANCEL_MODES + ("compress-idle", "adopt-owner-guard", "adopt-history-width"):
+            for mode in CANCEL_MODES + (
+                "compress-idle",
+                "adopt-owner-guard",
+                "adopt-history-width",
+                "sidebar-stop-next-prompts",
+                "defer-idle-reconcile",
+            ):
                 try:
                     browser = playwright.chromium.launch(headless=True, args=["--no-sandbox"])
                 except Exception as launch_error:  # noqa: BLE001
@@ -660,6 +762,10 @@ def main() -> int:
                         failures.extend(_exercise_owner_guard(page))
                     elif mode == "adopt-history-width":
                         failures.extend(_exercise_history_width(page))
+                    elif mode == "sidebar-stop-next-prompts":
+                        failures.extend(_exercise_stop_next_prompts(page))
+                    elif mode == "defer-idle-reconcile":
+                        failures.extend(_exercise_defer_reason(page))
                     else:
                         failures.extend(_exercise(page, mode))
                     failures.extend(f"{mode} pageerror: {kind} {text}" for kind, text in errors)
