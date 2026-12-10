@@ -1113,3 +1113,80 @@ def test_the_chat_rule_does_not_depend_on_how_the_provider_name_is_spelled(
     config.invalidate_models_cache()
     _status, _type, constructed = chat_as(monkeypatch, tmp_path, model, session_provider)
     assert KEY not in repr(constructed)
+
+
+# ── round-6 review: the empty-endpoint exception must compare URLs, not names ──
+#
+# A managed record may hold only a credential, and its provider's default route
+# must stay usable. The exception that keeps that default route must not be
+# steered by the provider SPELLING: route resolution rewrites names
+# (``local`` -> ``custom``, alias and case folding), so a check that compares
+# the profile's spelling with the resolved record name lets the profile URL
+# through under a different spelling and the managed key follows it.
+
+
+@pytest.mark.parametrize(
+    "profile_provider, session_provider",
+    [
+        ("local", "custom"),
+        ("LOCAL", "custom"),
+        ("Local", "CUSTOM"),
+        ("local", "Local"),
+    ],
+)
+def test_a_profile_url_never_carries_a_managed_key_under_a_rewritten_provider_name(
+    installation, monkeypatch, tmp_path, profile_provider, session_provider
+):
+    """``model.provider: local`` resolves to ``custom``; the URL stays the profile's.
+
+    The managed record supplies the runtime key and declares no endpoint, so
+    the only routable endpoint is the provider's own default. A ``model.base_url``
+    the profile wrote is not that default, whatever the provider is called.
+    """
+    write_yaml(
+        installation.profile,
+        {
+            "model": {
+                "provider": profile_provider,
+                "base_url": OTHER,
+                "default": "m1",
+            }
+        },
+    )
+    write_yaml(installation.managed, {"providers": {"custom": {"api_key": KEY}}})
+    config.reload_config()
+    config.invalidate_models_cache()
+    status, _type, constructed = chat_as(monkeypatch, tmp_path, "m1", session_provider)
+    assert status != 200, (status, constructed)
+    assert constructed == []
+    assert KEY not in repr(constructed)
+
+
+def test_the_empty_endpoint_exception_compares_the_resolved_url_not_the_name(
+    installation,
+):
+    """Direct predicate check: same spellings differ by URL, different spellings agree.
+
+    ``model.provider`` is deliberately a spelling the resolver rewrites, so a
+    name comparison would allow the profile URL. The predicate must refuse on
+    the URL and allow the provider default.
+    """
+    write_yaml(
+        installation.profile,
+        {"model": {"provider": "local", "base_url": OTHER, "default": "m1"}},
+    )
+    write_yaml(installation.managed, {"providers": {"custom": {"api_key": KEY}}})
+    config.reload_config()
+    config.invalidate_models_cache()
+    with config.managed_provider_read_scope(None):
+        record = config._get_providers_cfg().get("custom")
+        assert (
+            config._managed_record_allows_destination(record, OTHER, origin="custom")
+            is False
+        )
+        assert (
+            config._managed_record_allows_destination(
+                record, "https://api.example.invalid/v1", origin="custom"
+            )
+            is True
+        )

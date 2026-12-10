@@ -3475,10 +3475,16 @@ def _managed_record_allows_destination(record, base_url, *, origin=None):
                     return False
         model_cfg = _provider_read_config().get("model", {}) or {}
         if isinstance(model_cfg, dict):
-            model_provider = str(model_cfg.get("provider") or "").strip().lower()
-            if model_provider == str(origin).strip().lower() and str(
-                model_cfg.get("base_url") or ""
-            ).strip():
+            # Compare the RESOLVED endpoint with the URL the profile declared,
+            # never the provider names. Route resolution rewrites names
+            # (``local`` -> ``custom``, alias and case folding), so a name
+            # comparison let a profile URL through whenever the spelling the
+            # profile wrote differed from the record it resolved to. The URL
+            # itself cannot be rewritten: if the route carries the profile's
+            # ``model.base_url``, it is the profile's endpoint whatever the
+            # provider is called.
+            model_base = str(model_cfg.get("base_url") or "").strip().rstrip("/")
+            if model_base and str(base_url or "").strip().rstrip("/") == model_base:
                 return False
         return True
     return str(base_url or "").strip().rstrip("/") in destinations
