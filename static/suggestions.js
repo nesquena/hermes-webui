@@ -40,6 +40,24 @@
     try{ return (typeof S!=='undefined'&&S&&S.session&&S.session.session_id)||null; }catch(_){ return null; }
   }
 
+  // Reicht die SID-Gleichheit, um geparkte Kontexte zurückzulegen? Nein, sobald
+  // ein Wechsel zu einem anderen Chat läuft: loadSession(B) setzt
+  // _loadingSessionId vor dem ersten await, leert aber S.session (= A) erst
+  // nach dem Await auf den Draft-Save bzw. B's Metadaten. In diesem Fenster
+  // hat der Loader A's gestagte Kontexte bereits geleert
+  // (_clearPendingSelections); ein Zurücklegen würde die Liste danach wieder
+  // füllen und B's erste Nachricht trüge A's Kontext mit. Ein leerer Ziel-Draft
+  // leert sie nicht erneut (der Draft-Restore läuft nur bei Inhalt).
+  function _ownerPaneStillCurrent(ownerSid){
+    // SID-Gleichheit wie zuvor (auch null===null bleibt derselbe, noch nicht
+    // zugeordnete Chat), plus: kein Wechsel zu einem anderen Chat läuft.
+    if(_currentSid()!==ownerSid) return false;
+    try{
+      if(typeof _loadingSessionId!=='undefined' && _loadingSessionId && _loadingSessionId!==ownerSid) return false;
+    }catch(_){ return false; }
+    return true;
+  }
+
   // Strict per SPEC: JSON array of 1..6 non-empty strings, each <=200 chars.
   // Any other shape (bad JSON, wrong type, empty/oversized array or item)
   // fails safe — returns null, which leaves the raw block visible and
@@ -112,13 +130,19 @@
       if(typeof fn==='function') await fn({literalSlash:true});
     }finally{
       const _sameChat=_currentSid()===ownerSid;
+      // Ein laufender Wechsel zu einem anderen Chat zählt schon als verlassen:
+      // S.session nennt den alten Chat, bis der Loader das Ziel installiert,
+      // nachdem er die Kontexte des alten Chats geleert und den abgehenden
+      // Draft gespeichert hat. In diesem Fenster darf nichts zurückgelegt
+      // werden (siehe _ownerPaneStillCurrent).
+      const _paneCurrent=_ownerPaneStillCurrent(ownerSid);
       const _untouched=!msg.value.trim()||msg.value===label;
       // Die geparkten Anhänge gehören dem Entwurf ihres Chats, nicht der gerade
       // offenen Ansicht: solange derselbe Chat offen ist, kommen sie in den Tray
       // zurück — auch wenn der Nutzer während des Sendens weitergetippt hat.
       // Sonst hätte der Tipp-Autosave den inzwischen geleerten Tray bereits
       // persistiert und die Dateien wären weg.
-      if(parkedFiles&&_sameChat&&typeof S!=='undefined'&&S&&Array.isArray(S.pendingFiles)){
+      if(parkedFiles&&_paneCurrent&&typeof S!=='undefined'&&S&&Array.isArray(S.pendingFiles)){
         const _now=S.pendingFiles.slice();
         for(let i=0;i<parkedFiles.length;i++){
           if(_now.indexOf(parkedFiles[i])<0) _now.push(parkedFiles[i]);
@@ -131,8 +155,8 @@
       // überschreibt nichts: hat send() nach einem fehlgeschlagenen
       // /api/chat/start den Vorschlagstext als Retry-Draft zurückgelegt, bleibt
       // der stehen, statt von '' ersetzt zu werden.
-      const _liveText=_sameChat?String(msg.value||''):'';
-      if(_sameChat&&_untouched&&draft){
+      const _liveText=_paneCurrent?String(msg.value||''):'';
+      if(_paneCurrent&&_untouched&&draft){
         msg.value=draft;
         if(typeof window.autoResize==='function'){
           try{ window.autoResize(); }catch(_){}
@@ -141,8 +165,10 @@
       // Geparkte Kontextblöcke kommen im selben Chat zurück — auch wenn der
       // Nutzer während des Sendens getippt hat; sie gehören dem Entwurf wie die
       // Anhänge. Nach einem Chatwechsel bleiben sie draußen: die Chips dort
-      // gehören dem anderen Chat.
-      if(parkedSelections&&_sameChat&&typeof window._restoreParkedSelections==='function'){
+      // gehören dem anderen Chat. Ein laufender Wechsel zählt schon als
+      // Wechsel (_ownerPaneStillCurrent), obwohl S.session noch den alten Chat
+      // nennt: der Loader hat dessen Kontexte dann bereits geleert.
+      if(parkedSelections&&_paneCurrent&&typeof window._restoreParkedSelections==='function'){
         try{ window._restoreParkedSelections(parkedSelections); }catch(_){}
       }
       // send() hat den Server-Draft dieses Chats geleert (text:""). Neu hinterlegen:
@@ -160,7 +186,7 @@
       // während des Sendens hinzugefügt hat (dieser Save bricht den neueren
       // Autosave ab). Nach einem Chatwechsel gehört der Tray dem anderen Chat,
       // dort also weiterhin nur die gemerkten Dateien des Entwurfs.
-      const _saveFiles=(_sameChat&&typeof S!=='undefined'&&S&&Array.isArray(S.pendingFiles))
+      const _saveFiles=(_paneCurrent&&typeof S!=='undefined'&&S&&Array.isArray(S.pendingFiles))
         ?S.pendingFiles.slice():draftFiles;
       const _persistDraft=!!(parkedFiles&&parkedFiles.length)||(!!_saveText&&(_untouched||!_sameChat));
       if(_persistDraft&&ownerSid&&typeof _saveComposerDraft==='function'){

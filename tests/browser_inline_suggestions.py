@@ -1024,6 +1024,105 @@ def _review_checks(page, check):
     check(sent27 == ["Neu B"],
           f"check27: Ctrl+Enter answers the turn's newest message (got {sent27!r})")
 
+    # ── Check 28: parked contexts never return into a departing pane ──
+    # loadSession(B) clears A's staged contexts and sets _loadingSessionId=B
+    # BEFORE it awaits the departing draft save and B's metadata; only later does
+    # S.session become B. A suggestion send that settles in either interval runs
+    # its finally block while S.session still names A, so SID equality alone
+    # would repopulate the freshly cleared list and B's first message would carry
+    # A's context. An empty destination draft never clears it again.
+    #
+    # The two schedules below use the same seam the loader produces (cleared
+    # list + _loadingSessionId=B, S.session=A); 28b additionally has a block the
+    # user staged for the destination while A's send was pending. 28c is the
+    # ordinary same-chat control: the restoration itself must keep working.
+    def _parked_case(row_id, destination_block=None, resolve_during_load=True):
+        page.evaluate(INJECT_ROW_JS, [row_id, _json(["Weiter"]), True])
+        _wait(page, "(rowId) => { const r = document.querySelector('[data-test-row=\\\"' + rowId + '\\\"]'); "
+                    "return r && r.querySelectorAll('.inline-suggestion-btn').length === 1; }",
+              arg=row_id)
+        page.evaluate("""() => {
+          window._clearPendingSelections();
+          S.session = { session_id: 'sid-A' };
+          _loadingSessionId = null;
+          document.getElementById('msg').value = 'Entwurf A';
+          _addNamedContextBlock('Kontext von A');
+          S.pendingFiles = [new File(['x'], 'entwurf-a.txt')];
+          window.__sent28 = [];
+          window.__saved28 = [];
+          window._saveComposerDraft = function(sid, text, files){
+            window.__saved28.push([sid, text, (files || []).map(f => f && f.name)]);
+          };
+          window.send = function(){
+            window.__sent28.push(document.getElementById('msg').value);
+            return new Promise(function(resolve){ window.__resolve28 = resolve; });
+          };
+        }""")
+        page.evaluate(CLICK_BUTTON_JS, [row_id, 0])
+        _wait(page, "() => typeof window.__resolve28 === 'function'")
+        if resolve_during_load:
+            # Loader state right after its navigation clear, before/while it
+            # awaits the departing draft save or B's metadata: the departing
+            # session's staged contexts and detached files are gone already.
+            page.evaluate("""(destBlock) => {
+              _loadingSessionId = 'sid-B';
+              window._clearPendingSelections();
+              S.pendingFiles = [];
+              renderTray();
+              if (destBlock) _addNamedContextBlock(destBlock);
+              window.__resolve28();
+            }""", destination_block)
+        else:
+            # Same-chat control: nothing navigated, _loadingSessionId stays null.
+            page.evaluate("() => { window.__resolve28(); }")
+        page.wait_for_timeout(250)
+        return page.evaluate("""() => ({
+          chips: Array.from(document.querySelectorAll('#composerSelectionChips .selection-context-card'))
+            .map(c => c.querySelector('.selection-context-quote').title),
+          payload: _composerTextWithPendingSelections(),
+          composer: document.getElementById('msg').value,
+          files: (S.pendingFiles || []).map(f => f && f.name),
+          sent: window.__sent28.slice(),
+          saved: window.__saved28.slice(),
+        })""")
+
+    left28 = _parked_case("row28a")
+    check(left28["sent"] == ["Weiter"],
+          f"check28: the suggestion still sends its label (got {left28!r})")
+    check(left28["chips"] == [],
+          f"check28: no parked context returns once the loader cleared the pane (got {left28!r})")
+    check("Kontext von A" not in left28["payload"],
+          f"check28: the destination's composed text does not carry A's context (got {left28!r})")
+    check(left28["composer"] != "Entwurf A" and left28["files"] == [],
+          f"check28: the departing pane's draft text and files are not restored either (got {left28!r})")
+    check(left28["saved"] == [["sid-A", "Entwurf A", ["entwurf-a.txt"]]],
+          f"check28: the draft is still preserved for its own chat (got {left28!r})")
+    after_load28 = page.evaluate("""() => {
+      S.session = { session_id: 'sid-B' };
+      _loadingSessionId = null;
+      return { chips: document.querySelectorAll('#composerSelectionChips .selection-context-card').length,
+               payload: _composerTextWithPendingSelections() };
+    }""")
+    check(after_load28["chips"] == 0 and "Kontext von A" not in after_load28["payload"],
+          f"check28: the completed load does not resurrect A's context (got {after_load28!r})")
+
+    dest28 = _parked_case("row28b", destination_block="Kontext von B")
+    check(dest28["chips"] == ["Kontext von B"],
+          f"check28: only the destination's own staged context survives (got {dest28!r})")
+    check(dest28["payload"].count("Kontext von A") == 0 and "Kontext von B" in dest28["payload"],
+          f"check28: the next composed text keeps B's context and not A's (got {dest28!r})")
+
+    same28 = _parked_case("row28c", resolve_during_load=False)
+    check(same28["chips"] == ["Kontext von A"] and "Kontext von A" in same28["payload"],
+          f"check28: the ordinary same-chat restore still returns the parked context (got {same28!r})")
+    check(same28["files"] == ["entwurf-a.txt"] and same28["composer"] == "Entwurf A",
+          f"check28: the ordinary same-chat restore still returns draft text and files (got {same28!r})")
+    page.evaluate("""() => {
+      window._clearPendingSelections();
+      _loadingSessionId = null;
+      S.session = { session_id: 'sid-A' };
+    }""")
+
 
 def _narrow_checks(browser, base, check):
     """Narrow-viewport gate: AGENTS.md asks for desktop *and* narrow evidence and
