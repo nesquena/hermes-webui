@@ -9040,9 +9040,10 @@ def _attach_local_workspace(session):
         ) from exc
     session.local_workspace = resolution.root
     # #8450: carry the GRANTING root across the operation boundary. A
-    # translated sub-directory is an operation root, never a new trust root:
-    # local consumers re-anchor at ``anchor``/``tail`` so a directory swapped
-    # for an escaping symlink after this resolution is not followed.
+    # translated sub-directory is an operation root, never a new trust root.
+    # Descriptor-anchored consumers re-anchor at ``anchor``/``tail`` (the
+    # anchored walk refuses a swap); pathname consumers (list, folder ZIP,
+    # Git) re-check containment at use time.
     session.local_workspace_anchor = resolution.anchor
     session.local_workspace_tail = resolution.tail
     return session

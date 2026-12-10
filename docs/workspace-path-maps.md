@@ -117,6 +117,26 @@ The map is consulted by the local, host-side readers:
 - the workspace Git endpoints — status, branches, diffs, and the
   commit-message suggestions (both the staged and the selected-files variant).
 
+A translated sub-directory is an **operation root**, never a new trust root.
+Consumers hold two containment strengths:
+
+- **descriptor-anchored** consumers (read, raw, save, office-save, create,
+  rename, move, delete, upload) resolve beneath the **granting mapped root**
+  and open through an `openat` + `O_NOFOLLOW` per-component walk, so a
+  directory swapped for an escaping symlink after resolution is refused by
+  the anchored walk itself;
+- **pathname** consumers (list, folder ZIP, reveal, and the Git endpoints)
+  re-check containment **at use time** against the granting root before they
+  enumerate or hand the path to a Git subprocess. The remaining window between
+  that check and the pathname use is a deliberate maintainer follow-up (fd-based
+  hardening of those consumers) and not a requirement of this change.
+
+The escape-navigation authorize / list / read / raw endpoints always answer in
+the session's operation-relative coordinates: the authorization grant is
+stored by the browser under the path it clicked, listing entry paths
+round-trip unchanged, and the translated sub-directory prefix is internal to
+authorization and IO only.
+
 For **every** session origin those readers resolve **one** local root:
 a WebUI session through its own profile, and an external
 (state.db-only, e.g. CLI/Telegram) session through its **owner** profile.

@@ -106,11 +106,33 @@ def test_the_doc_states_one_local_root_for_every_session_origin():
 
 
 def test_every_entry_key_the_code_reads_is_documented():
-    """The code reads ``agent`` and ``webui``; the doc has to name both."""
+    """The code reads ``agent`` and ``webui``; the doc has to name both.
+
+    Locate the ACTUAL entry parser (``_workspace_path_map``) through the AST
+    instead of slicing from ``_WORKSPACE_PATH_MAPS_KEYS`` to the next
+    ``def ``: that slice stops at ``_profile_owned_config``, before the
+    ``entry.get(...)`` loop, which made both conditional key assertions
+    vacuous. Assert both keys are read in the parser body first, so the
+    documentation checks below can never be skipped.
+    """
+    import ast
+
     source = WORKSPACE_PY.read_text(encoding="utf-8")
-    body = source[source.index("_WORKSPACE_PATH_MAPS_KEYS"):]
-    body = body[: body.index("def ", 10)]
+
+    def _parser_body() -> str:
+        tree = ast.parse(source)
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name == "_workspace_path_map":
+                return ast.get_source_segment(source, node) or ""
+        raise AssertionError(
+            "_workspace_path_map not found -- update this test and the doc"
+        )
+
+    body = _parser_body()
+    # Guard: the parser really is the consumer of the entry keys, so the doc
+    # assertions below can never be skipped by a missing read site.
+    assert 'entry.get("agent")' in body, "parser no longer reads agent key"
+    assert 'entry.get("webui")' in body, "parser no longer reads webui key"
     doc = MAPS_DOC.read_text(encoding="utf-8")
     for key in ("agent", "webui"):
-        if f'entry.get("{key}")' in body:
-            assert f"{key}:" in doc, f"the entry key {key!r} is read but not documented"
+        assert f"{key}:" in doc, f"the entry key {key!r} is read but not documented"

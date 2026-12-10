@@ -24935,10 +24935,20 @@ def _file_ops_ws_root(s) -> Path:
     the unchanged ``workspace`` field (explicitly deferred in the #7217 PR).
 
     #8450: when the view carries a GRANTING mapped root, the operation root
-    must still live inside it. A translated sub-directory swapped for an
-    escaping symlink after resolution is refused here — and the file
-    consumers additionally re-anchor at the granting root, so a swap between
-    this check and the actual open is refused by the anchored walk too.
+    must still live inside it. The containment strength differs by consumer:
+
+    * Descriptor-anchored consumers — read/raw, save, office-save, create,
+      rename, move, delete, upload — walk from the granting root with
+      ``openat`` + ``O_NOFOLLOW`` on every component (``open_anchored_*``,
+      ``rmtree_anchored``), so a sub-directory swapped for an escaping symlink
+      between this check and the open is refused inside the anchored walk.
+    * Pathname consumers — list, folder ZIP, reveal and the Git endpoints —
+      re-check containment at use time (``safe_resolve_ws`` /
+      ``anchored_workspace_root``) before they enumerate or hand the path to a
+      platform action / Git subprocess. The window between that check and the
+      pathname use is only closed by fd-based hardening of those consumers,
+      which is a deliberate maintainer follow-up and not a requirement of this
+      PR.
     """
     local = getattr(s, "local_workspace", None)
     if local is None:
@@ -24972,6 +24982,31 @@ def _file_ops_ws_anchor(s) -> tuple[Path, str]:
 def _rebase_ws_rel(tail: str, rel: str) -> str:
     """Rebase a request path onto the granting root's relative space."""
     return rebase_workspace_rel(tail, rel)
+
+
+def _operation_ws_rel(tail: str, rel) -> str:
+    """Project a granting-root-relative path back to operation coordinates.
+
+    Authorization and IO stay anchored at the granting mapped root, where a
+    request path carries the translated ``tail`` prefix (``project/escape``).
+    The browser, however, navigates and stores escape grants in the session's
+    OPERATION-relative coordinates (``escape``): it keeps the item path it
+    clicked and sends listed entry paths back unchanged. At the response
+    boundary the ``tail`` prefix is therefore removed, so the authorize
+    response can be stored as the grant lookup root and the list round-trip
+    does not add the prefix a second time. A value that is not under the tail
+    is returned unchanged (the caller's coordinates already are the answer).
+    """
+    value = str(rel) if rel is not None else ""
+    tail_str = str(tail or "")
+    if not tail_str or not value:
+        return value
+    if value == tail_str:
+        return "."
+    prefix = tail_str + "/"
+    if value.startswith(prefix):
+        return value[len(prefix):]
+    return value
 
 
 def _file_ops_ws_request(s, rel: str) -> tuple[Path, str]:
@@ -25019,6 +25054,9 @@ def _handle_escape_authorize(handler, parsed, body: dict | None = None):
         payload = authorize_escape_target(ws_root, sid, ws_rel)
     except ValueError as exc:
         return bad(handler, _sanitize_error(exc), 404)
+    _escape_tail = str(getattr(s, "local_workspace_tail", "") or "")
+    # The grant is stored by the browser under the path it clicked.
+    payload["path"] = _operation_ws_rel(_escape_tail, payload.get("path"))
     return j(handler, payload)
 
 
@@ -25039,6 +25077,19 @@ def _handle_escape_list_dir(handler, parsed):
         ws_root, ws_rel = _file_ops_ws_request(s, rel_path)
         payload = list_authorized_escape_dir(ws_root, sid, token, ws_rel)
         payload["entries"] = serialize_workspace_entries_for_browser(payload.get("entries"))
+        _escape_tail = str(getattr(s, "local_workspace_tail", "") or "")
+        payload["path"] = _operation_ws_rel(_escape_tail, payload.get("path"))
+        if payload.get("virtual_root"):
+            payload["virtual_root"] = _operation_ws_rel(
+                _escape_tail, payload["virtual_root"]
+            )
+        for entry in payload.get("entries") or []:
+            entry_path = entry.get("path")
+            if entry_path:
+                entry["path"] = _operation_ws_rel(_escape_tail, entry_path)
+            entry_target = entry.get("target")
+            if entry_target:
+                entry["target"] = _operation_ws_rel(_escape_tail, entry_target)
         return j(handler, payload)
     except FileNotFoundError as exc:
         return bad(handler, _sanitize_error(exc), 404)
@@ -25063,7 +25114,7 @@ def _handle_escape_file_read(handler, parsed):
     rel = qs.get("path", [""])[0]
     try:
         ws_root, ws_rel = _file_ops_ws_request(s, rel)
-        return j(handler, read_authorized_escape_file_content(ws_root, sid, token, ws_rel))
+        payload = read_authorized_escape_file_content(ws_root, sid, token, ws_rel)
     except FileNotFoundError as exc:
         return bad(handler, _sanitize_error(exc), 404)
     except EscapeAuthorizationExpiredError as exc:
@@ -25074,6 +25125,9 @@ def _handle_escape_file_read(handler, parsed):
         return bad(handler, _sanitize_error(exc), 503)
     except ValueError as exc:
         return bad(handler, _sanitize_error(exc), 404)
+    _escape_tail = str(getattr(s, "local_workspace_tail", "") or "")
+    payload["path"] = _operation_ws_rel(_escape_tail, payload.get("path"))
+    return j(handler, payload)
 
 
 def _handle_escape_file_raw(handler, parsed):

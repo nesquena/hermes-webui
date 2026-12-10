@@ -9,9 +9,11 @@ roots. The check returned data outside the mapped roots in a disposable-file
 replay through the production session resolver and the file-read handler.
 
 The repair carries the GRANTING mapped root on the resolved view
-(``local_workspace_anchor`` / ``local_workspace_tail``) and every local file
-consumer re-anchors requests at that root, so the anchored open's
-per-component ``O_NOFOLLOW`` walk refuses a swapped directory.
+(``local_workspace_anchor`` / ``local_workspace_tail``) and re-anchors local
+requests at that root: descriptor-anchored file consumers refuse a swapped
+directory inside the anchored ``O_NOFOLLOW`` walk, while list, folder-ZIP and
+Git consumers re-check containment at use time (the remaining path-name
+window is a maintainer follow-up, not a requirement of this PR).
 
 This suite drives the production resolver and the production handlers. It
 also pins the controls the maintainer called out: an allowed mapped-path
@@ -40,6 +42,7 @@ class _FakeHandler:
         self.body = bytearray()
         self.wfile = self
         self.headers = {}
+        self.command = "GET"
 
     def send_response(self, code):
         self.status = code
@@ -129,11 +132,19 @@ def _resolve_view(monkeypatch, *, sid: str, workspace: str, profile: str):
     return models.get_session_for_file_ops(sid)
 
 
-def _pin_view(monkeypatch, view) -> None:
-    """Consume the SAME resolved view, as the operation boundary does."""
+def _pin_view(monkeypatch, view, *, list_sessions: bool = False) -> None:
+    """Consume the SAME resolved view, as the operation boundary does.
+
+    ``_handle_list_dir`` looks sessions up through the plain ``routes.get_session``
+    (its own import), while the file-ops handlers use
+    ``routes.get_session_for_file_ops``. Pin the lookup the handler under test
+    actually calls so the monkeypatch cannot mask a missing consumer boundary.
+    """
     import api.routes as routes
 
     monkeypatch.setattr(routes, "get_session_for_file_ops", lambda _sid: view)
+    if list_sessions:
+        monkeypatch.setattr(routes, "get_session", lambda _sid: view)
 
 
 def _swap_to_symlink(directory: Path, target: Path) -> None:
@@ -234,14 +245,32 @@ def test_directory_swap_is_refused_on_delete(world, monkeypatch):
 
 
 def test_directory_swap_is_refused_on_list(world, monkeypatch):
-    """Listing side: a swapped directory must not enumerate the sibling root."""
+    """Listing side: a swapped directory must not enumerate the sibling root.
+
+    ``_handle_list_dir`` resolves the session through its OWN
+    ``routes.get_session`` import and then re-attaches the view. Binding only
+    the file-ops lookup let this test's expected 404 happen at the session
+    lookup, before the listing consumer ever saw the resolved view.
+    """
     import api.routes as routes
 
     view = _resolve_view(
         monkeypatch, sid="s-swap-list", workspace="/workspace/project", profile="alice"
     )
     _swap_to_symlink(world["project"], world["bob"])
-    _pin_view(monkeypatch, view)
+    _pin_view(monkeypatch, view, list_sessions=True)
+
+    # The intended consumer boundary: the listing handler must re-attach the
+    # very view the resolver produced (and then fail closed on the swap),
+    # rather than answer a failed session lookup.
+    consumed = []
+    real_attach = routes.attach_local_workspace_view
+
+    def _spy_attach(session):
+        consumed.append(session)
+        return real_attach(session)
+
+    monkeypatch.setattr(routes, "attach_local_workspace_view", _spy_attach)
 
     handler = _FakeHandler()
     routes._handle_list_dir(
@@ -251,6 +280,7 @@ def test_directory_swap_is_refused_on_list(world, monkeypatch):
     body = handler.text_body()
     assert handler.status == 404, body
     assert "secret.txt" not in body
+    assert consumed and consumed[0] is view, "listing consumer boundary not reached"
 
 
 def test_listing_paths_stay_relative_to_the_operation_root(world, monkeypatch):
@@ -264,8 +294,7 @@ def test_listing_paths_stay_relative_to_the_operation_root(world, monkeypatch):
     view = _resolve_view(
         monkeypatch, sid="s-list-rel", workspace="/workspace/project", profile="alice"
     )
-    _pin_view(monkeypatch, view)
-    monkeypatch.setattr(routes, "get_session", lambda _sid: view)
+    _pin_view(monkeypatch, view, list_sessions=True)
 
     handler = _FakeHandler()
     routes._handle_list_dir(
@@ -382,3 +411,131 @@ def test_remote_profile_is_not_translated(world, monkeypatch):
     assert Path(view.local_workspace) == Path("/workspace/project")
     assert view.local_workspace_anchor is None
     assert view.local_workspace_tail == ""
+
+
+def _authorize_escape(routes, sid: str, path: str) -> _FakeHandler:
+    """POST one escape authorization with the ordinary browser provenance."""
+    handler = _FakeHandler()
+    handler.command = "POST"
+    handler.headers = {"Origin": "http://test.local", "Host": "test.local"}
+    routes._handle_escape_authorize(
+        handler,
+        urlparse("/api/escape/authorize"),
+        body={"session_id": sid, "path": path},
+    )
+    return handler
+
+
+def test_mapped_subdirectory_escape_round_trip_stays_operation_relative(
+    world, monkeypatch, tmp_path
+):
+    """Authorize → list → returned-path read uses OPERATION-relative coordinates.
+
+    The granting-anchor coordinates (``project/escape``) are internal to
+    authorization and IO. The browser stores the grant under the authorize
+    response ``path`` and navigates with the item path it clicked (``escape``);
+    if the response carried the translated subdirectory prefix the grant
+    lookup misses and the entry paths, sent back unchanged, would gain the
+    prefix a second time and 404. Drive the production handlers end to end.
+    """
+    import api.routes as routes
+
+    outside = tmp_path / "outside-dir"
+    outside.mkdir()
+    (outside / "note.txt").write_text("OUTSIDE-NOTE", encoding="utf-8")
+    (world["project"] / "escape").symlink_to(outside, target_is_directory=True)
+
+    view = _resolve_view(
+        monkeypatch,
+        sid="s-esc-subdir",
+        workspace="/workspace/project",
+        profile="alice",
+    )
+    assert view.local_workspace_tail == "project"
+    _pin_view(monkeypatch, view)
+
+    authorize = _authorize_escape(routes, "s-esc-subdir", "escape")
+    assert authorize.status == 200, authorize.text_body()
+    grant = authorize.json_body()
+    # Browser-visible: the path it clicked, not the translated prefix.
+    assert grant["path"] == "escape", grant
+    assert grant["is_dir"] is True
+
+    listed = _FakeHandler()
+    routes._handle_escape_list_dir(
+        listed,
+        urlparse(
+            f"/api/escape/list?session_id=s-esc-subdir&token={grant['token']}"
+            f"&path={grant['path']}"
+        ),
+    )
+    assert listed.status == 200, listed.text_body()
+    listing = listed.json_body()
+    assert listing["path"] == "escape", listing
+    assert listing["virtual_root"] == "escape", listing
+    entries = {entry["name"]: entry for entry in listing["entries"]}
+    assert entries["note.txt"]["path"] == "escape/note.txt", entries
+
+    # The browser sends the listed path back unchanged.
+    read = _FakeHandler()
+    routes._handle_escape_file_read(
+        read,
+        urlparse(
+            f"/api/escape/file/read?session_id=s-esc-subdir&token={grant['token']}"
+            f"&path={entries['note.txt']['path']}"
+        ),
+    )
+    assert read.status == 200, read.text_body()
+    payload = read.json_body()
+    assert payload["path"] == "escape/note.txt", payload
+    assert payload["content"] == "OUTSIDE-NOTE"
+    assert payload["escape_read_only"] is True
+
+
+def test_mapped_root_escape_round_trip_is_unchanged(world, monkeypatch, tmp_path):
+    """Control: at the mapped root there is no translated tail to project."""
+    import api.routes as routes
+
+    outside = tmp_path / "outside-root-dir"
+    outside.mkdir()
+    (outside / "note.txt").write_text("ROOT-NOTE", encoding="utf-8")
+    (world["mapped"] / "escape").symlink_to(outside, target_is_directory=True)
+
+    view = _resolve_view(
+        monkeypatch, sid="s-esc-root", workspace="/workspace", profile="alice"
+    )
+    assert view.local_workspace_tail == ""
+    _pin_view(monkeypatch, view)
+
+    authorize = _authorize_escape(routes, "s-esc-root", "escape")
+    assert authorize.status == 200, authorize.text_body()
+    grant = authorize.json_body()
+    assert grant["path"] == "escape", grant
+
+    listed = _FakeHandler()
+    routes._handle_escape_list_dir(
+        listed,
+        urlparse(
+            f"/api/escape/list?session_id=s-esc-root&token={grant['token']}"
+            f"&path={grant['path']}"
+        ),
+    )
+    assert listed.status == 200, listed.text_body()
+    listing = listed.json_body()
+    assert listing["path"] == "escape", listing
+    assert listing["virtual_root"] == "escape", listing
+    entries = {entry["name"]: entry for entry in listing["entries"]}
+    assert entries["note.txt"]["path"] == "escape/note.txt", entries
+
+    read = _FakeHandler()
+    routes._handle_escape_file_read(
+        read,
+        urlparse(
+            f"/api/escape/file/read?session_id=s-esc-root&token={grant['token']}"
+            f"&path={entries['note.txt']['path']}"
+        ),
+    )
+    assert read.status == 200, read.text_body()
+    payload = read.json_body()
+    assert payload["path"] == "escape/note.txt", payload
+    assert payload["content"] == "ROOT-NOTE"
