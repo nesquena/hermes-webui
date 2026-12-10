@@ -51,6 +51,11 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}
+          # The action's default flavor (latest=auto) adds `latest` to every
+          # type=match tag, so each exp-v* release also moved `latest`. Only
+          # the explicit raw rule below may set it, and only for stable tags.
+          flavor: |
+            latest=false
           tags: |
             type=match,pattern=v(\d+\.\d+(?:\.\d+)?),group=1
             type=match,pattern=exp-v(\d+\.\d+(?:\.\d+)?),group=1
