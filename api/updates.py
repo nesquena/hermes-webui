@@ -200,18 +200,55 @@ def _is_windows_job_close_unconfirmed(exc) -> bool:
     return str(exc).strip() == _WINDOWS_JOB_CLOSE_UNCONFIRMED
 
 
-def _windows_job_cleanup_warning(output: str) -> str:
-    """Return the cleanup warning ``_run_git`` reports in place of output (#9138).
+def _cleanup_diagnostics_from(output: str) -> list[str]:
+    """Return the sanitized Windows job cleanup lines carried by a git result.
 
-    A command that finished while the Windows job teardown stayed unconfirmed
-    comes back as a success whose first output line is
-    ``_WINDOWS_JOB_CLEANUP_UNCONFIRMED``; the apply path appends it to its
-    success message instead of reporting a failed start.
+    ``_run_git`` puts a warning-shaped success (the command finished, only the
+    teardown stayed unconfirmed) in front of the output and appends the raw
+    ``windows job cleanup:`` notes to a failure. Both forms are lifted out here
+    so the update-response composition can keep them whatever branch it takes
+    (#9141); every other line stays out, and each diagnostic is re-scrubbed and
+    capped before it can reach a response.
     """
     text = (output or '').strip()
+    if not text:
+        return []
     if text.startswith(_WINDOWS_JOB_CLEANUP_UNCONFIRMED):
-        return text
-    return ''
+        candidates = [text]
+    else:
+        candidates = [
+            line.strip() for line in text.splitlines()
+            if line.strip().startswith(_WINDOWS_JOB_CLEANUP_NOTE_PREFIX)
+        ]
+    return [
+        _sanitize_git_diagnostic(candidate, limit=_GIT_DIAGNOSTIC_MAX_CHARS)
+        for candidate in candidates
+        if candidate
+    ]
+
+
+def _response_with_cleanup_diagnostics(response: dict, diagnostics: list[str]) -> dict:
+    """Append sanitized cleanup diagnostics to an update response message.
+
+    The panel renders ``message``; the cleanup note used to survive only where
+    a branch happened to interpolate raw git output, so a repaired
+    success/failure classification could silently drop it (#9141). The
+    classification fields are left untouched: a completed command stays a
+    success and a real failure stays a failure, each carrying its diagnostic.
+    """
+    if not isinstance(response, dict) or not diagnostics:
+        return response
+    unique = list(dict.fromkeys(part for part in diagnostics if part))
+    if not unique:
+        return response
+    message = str(response.get('message') or '')
+    missing = [part for part in unique if part not in message]
+    if not missing:
+        return response
+    merged = dict(response)
+    addition = '\n'.join(missing)
+    merged['message'] = f'{message}\n{addition}' if message else addition
+    return merged
 
 
 def _apply_fetch_failure_message(fetch_out: str, network_message: str) -> str:
@@ -3043,6 +3080,13 @@ def apply_force_update(
 
 def _apply_force_update_inner(target: str, channel) -> dict:
     """Body of ``apply_force_update``; runs under ``_apply_lock`` + the admission fence."""
+    diagnostics: list[str] = []
+    response = _apply_force_update_attempt(target, channel, diagnostics)
+    return _response_with_cleanup_diagnostics(response, diagnostics)
+
+
+def _apply_force_update_attempt(target: str, channel, cleanup_diagnostics: list[str]) -> dict:
+    """Compose the force-update response, keeping cleanup diagnostics (#9141)."""
     if target == 'webui':
         path = REPO_ROOT
     elif target == 'agent':
@@ -3068,6 +3112,7 @@ def _apply_force_update_inner(target: str, channel) -> dict:
     # existing release tag) doesn't jam the apply path with "would clobber
     # existing tag". See #2756.
     fetch_out, fetch_ok = _run_git(['fetch', 'origin', '--quiet', '--tags', '--force'], path, timeout=_GIT_NETWORK_TIMEOUT)
+    cleanup_diagnostics.extend(_cleanup_diagnostics_from(fetch_out))
     if not fetch_ok:
         return {
             'ok': False,
@@ -3198,6 +3243,19 @@ def _restore_stash_after_pull_failure(
 
 
 def _apply_update_inner(target, channel=DEFAULT_UPDATE_CHANNEL):
+    """Compose the apply response, keeping Windows job cleanup diagnostics.
+
+    ``_apply_update_attempt`` collects the sanitized cleanup notes from every
+    fetch/pull result it inspects; the response every branch returns goes
+    through one append point, so the diagnostic survives whichever path
+    classifies the command (#9141).
+    """
+    diagnostics: list[str] = []
+    response = _apply_update_attempt(target, channel, diagnostics)
+    return _response_with_cleanup_diagnostics(response, diagnostics)
+
+
+def _apply_update_attempt(target, channel, cleanup_diagnostics):
     """Inner implementation of apply_update, called under _apply_lock."""
     channel = _normalize_channel(channel)
     if target == 'webui':
@@ -3216,6 +3274,10 @@ def _apply_update_inner(target, channel=DEFAULT_UPDATE_CHANNEL):
     # Fetch before attempting pull, so the remote ref is current.
     # --force so a remote re-tag doesn't block the update path (see #2756).
     fetch_out, fetch_ok = _run_git(['fetch', 'origin', '--quiet', '--tags', '--force'], path, timeout=_GIT_NETWORK_TIMEOUT)
+    # A fetch whose job teardown stayed unconfirmed keeps its sanitized note all
+    # the way to the response, whether the fetch is then classified as a
+    # success or a failure (#9141).
+    cleanup_diagnostics.extend(_cleanup_diagnostics_from(fetch_out))
     if not fetch_ok:
         if _is_git_lock_error(fetch_out):
             return {
@@ -3294,8 +3356,10 @@ def _apply_update_inner(target, channel=DEFAULT_UPDATE_CHANNEL):
     pull_out, pull_ok = _run_git(pull_args, path, timeout=_GIT_NETWORK_TIMEOUT)
     # A pull that finished while the Windows job teardown stayed unconfirmed
     # comes back as success with this warning as its output (#9138): the update
-    # is done, so surface the warning instead of failing it.
-    pull_cleanup_warning = _windows_job_cleanup_warning(pull_out) if pull_ok else ''
+    # is done, so surface the warning instead of failing it. A failed pull can
+    # carry the same note after git's own text; either way the composition
+    # wrapper appends it to the response the panel renders (#9141).
+    cleanup_diagnostics.extend(_cleanup_diagnostics_from(pull_out))
     if not pull_ok:
         # Every pull-failure message below interpolates git's own output, and
         # git echoes the remote URL (token included) when a pull dies. Scrub
@@ -3465,7 +3529,6 @@ def _apply_update_inner(target, channel=DEFAULT_UPDATE_CHANNEL):
                     'git -C ' + str(path) + ' stash show -p. To re-apply: '
                     'git -C ' + str(path) + ' stash apply, then resolve '
                     'conflicts. Drop the stash after you are satisfied.'
-                    + (f' {pull_cleanup_warning}' if pull_cleanup_warning else '')
                 ),
                 'target': target,
                 'restart_scheduled': True,
@@ -3504,8 +3567,6 @@ def _apply_update_inner(target, channel=DEFAULT_UPDATE_CHANNEL):
             '. Local modifications were restored, but the temporary stash '
             'entry may still be present because git stash drop failed.'
         )
-    if pull_cleanup_warning:
-        message += f'. {pull_cleanup_warning}'
 
     response = {
         'ok': True,
