@@ -17785,19 +17785,17 @@ def _run_agent_streaming(
                                 _agent_lock.release()
                                 try:
                                     _heal_result = agent.run_conversation(**_heal_kwargs)
+                                    # Stop measuring before waiting to reacquire the lock.
+                                    try:
+                                        meter().finish_generation(stream_id)
+                                    except Exception:
+                                        logger.debug(
+                                            'Failed to close the generation span at heal return',
+                                            exc_info=True,
+                                        )
                                 finally:
                                     _agent_lock.acquire()
                                 _remember_pending_steer_result(_heal_result)
-                                # The heal run is a real generation pass: close
-                                # its span at its own return, before the lock is
-                                # handed back and the settle bookkeeping starts.
-                                try:
-                                    meter().finish_generation(stream_id)
-                                except Exception:
-                                    logger.debug(
-                                        'Failed to close the generation span at heal return',
-                                        exc_info=True,
-                                    )
                                 _active_turn_identity = _resolve_active_turn_authority(
                                     _active_turn_identity,
                                     result=_heal_result,
@@ -19414,6 +19412,10 @@ def _run_agent_streaming(
                             _heal_kwargs2.get("conversation_history") or []
                         )
                         _heal_result = _heal_agent.run_conversation(**_heal_kwargs2)
+                        try:
+                            meter().finish_generation(stream_id)
+                        except Exception:
+                            logger.debug('Failed to close the generation span at heal return', exc_info=True)
                         _remember_pending_steer_result(_heal_result)
                         _active_turn_identity = _resolve_active_turn_authority(
                             _active_turn_identity,

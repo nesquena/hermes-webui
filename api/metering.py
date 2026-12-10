@@ -17,8 +17,9 @@ with its own elapsed time.  A window that is too short -- or too thinly
 sampled to form a span -- publishes NO reading instead of a guess, because a
 collapsed denominator turned two deltas one millisecond apart into a
 100k+ t/s artefact.  Reasoning and content use independent tokens-per-delta
-ratios.  During tool execution only global telemetry receives the exact rate
-of the last completed API call.  The per-stream header hides its live chip.
+ratios.  Calibrated readings are still marked estimated; message headers
+only display exact rates.  During tool execution only global telemetry
+receives the exact rate of the last completed API call.
 
 The settled per-turn value is authoritative and uses the turn's OWN completion
 tokens over full generation spans -- each API call's first delta through API
@@ -56,7 +57,7 @@ The SSE `metering` event payload:
     "tps": 47.3,              # omitted/null until a calibrated reading exists
     "tps_available": true,    # frontend must hide TPS when false
     "tps_calibrated": true,   # false = no tokens-per-delta ratio for this model yet
-    "estimated": false,       # never show byte/character-size estimates
+    "estimated": true,        # calibrated delta-based rates are still estimates
     "high": 52.1,
     "low":  31.4,
     "active": 1,
@@ -503,12 +504,10 @@ class GlobalMeter:
         it is paused (a tool is executing), the turn is settled, or its window
         cannot carry a reliable rate.
         """
-        # The live chip shows a rate while the model streams EITHER reasoning
-        # or visible content. A thinking phase is real generation and users ask
-        # for its speed, so it publishes a reading too; the window math below
-        # picks the reasoning ratio for a reasoning-only window so the blended
-        # average cannot under-report it. Tool pauses and settled turns stay
-        # silent -- nothing is generating there, so any number would be a lie.
+        # Telemetry can estimate both reasoning and visible content. The
+        # window math picks the reasoning ratio for a reasoning-only window
+        # so a blended average cannot under-report it. Tool pauses and settled
+        # turns do not have an in-progress rate.
         if s.phase not in ("content", "reasoning"):
             return None
         if s.model_key is None:
@@ -545,6 +544,7 @@ class GlobalMeter:
 
             active = [s for s in self._sessions.values() if s.first_token_ts > 0]
             readings = []
+            estimated = False
             for s in active:
                 if s.paused:
                     # The tool phase keeps its exact per-call rate available to
@@ -555,6 +555,7 @@ class GlobalMeter:
                 reading = self._live_reading(s)
                 if reading is not None:
                     readings.append(reading)
+                    estimated = True
             active_tps = [v for v, _ in readings]
             global_tps = sum(active_tps) / len(active_tps) if active_tps else None
 
@@ -582,12 +583,13 @@ class GlobalMeter:
                     reading = self._live_reading(session)
                     if reading is not None:
                         tps, calibrated = reading
+                estimated = tps is not None
 
             stats = {
                 'tps': round(tps, 1) if tps is not None else None,
                 'tps_available': tps is not None,
                 'tps_calibrated': bool(calibrated),
-                'estimated': False,
+                'estimated': estimated,
                 'high': round(high, 1) if high else None,
                 'low': round(low, 1) if low else None,
                 'active': len(self._sessions),

@@ -173,6 +173,26 @@ def test_uncalibrated_model_withholds_live_reading_until_a_turn_settles(clock):
     assert stats["tps"] == pytest.approx(55.6, abs=0.05)
 
 
+def test_calibrated_live_rate_is_estimated_but_completed_call_rate_is_exact(clock):
+    meter = GlobalMeter()
+    meter.record_calibration("m", 500, 100)
+    meter.begin_session("s", model_key="m")
+    _stream(meter, clock, "s", 10)
+
+    live = meter.get_stats("s")
+    assert live["tps"] == pytest.approx(55.6, abs=0.05)
+    assert live["tps_calibrated"] is True
+    assert live["estimated"] is True
+    assert meter.get_stats()["estimated"] is True
+
+    meter.pause("s")
+    meter.set_exact_tps("s", 80.0)
+    assert meter.get_stats("s")["tps"] is None
+    completed = meter.get_stats()
+    assert completed["tps"] == 80.0
+    assert completed["estimated"] is False
+
+
 def test_keyless_stream_still_reports_raw_rate_flagged_uncalibrated(clock):
     # Callers that register without a model keep the previous raw-rate reading,
     # but it is flagged so no consumer mistakes it for tokens/second.
