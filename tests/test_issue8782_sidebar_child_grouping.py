@@ -34,7 +34,7 @@ REPO = Path(__file__).resolve().parent.parent
 SESSIONS_JS = REPO / "static" / "sessions.js"
 NODE = shutil.which("node")
 
-pytestmark = pytest.mark.skipif(NODE is None, reason="node not on PATH")
+requires_node = pytest.mark.skipif(NODE is None, reason="node not on PATH")
 
 
 # ---------------------------------------------------------------------------
@@ -246,6 +246,7 @@ def test_a_profile_without_its_own_db_keeps_its_sidecar_backed_child(tmp_path):
     assert out["webui_session_count"] == 1, out
 
 
+@requires_node
 def test_an_archived_child_gets_a_reference_row_for_its_later_page_parent(tmp_path):
     """#8782 (4): an archived child's parent can sit on a LATER archive page.
     The browser then has no parent row to nest under, so the server publishes
@@ -303,6 +304,7 @@ console.log(JSON.stringify({rendered, top: out.map(key), scopedRefs: scopedRefs.
         f"the child has no loaded parent on this page, so it stays top-level: {out}")
 
 
+@requires_node
 def test_a_reference_row_suppresses_a_live_child_of_a_hidden_archived_parent():
     """#8782 (4): the reference row earns its place by suppressing a child whose
     archived ancestor is NOT in the current view.
@@ -344,6 +346,7 @@ console.log(JSON.stringify({rendered, top: out.map(key), scopedRefs: scopedRefs.
         f"a child with a hidden archived ancestor must not be listed: {out}")
 
 
+@requires_node
 def test_an_archived_child_nests_under_its_loaded_parent():
     """#8782 (4) control: once the parent IS on the page, the child nests under
     it instead of standing as a top-level row. This control must keep passing —
@@ -460,6 +463,7 @@ def _run(scenario: str) -> dict:
     return json.loads(result.stdout.strip())
 
 
+@requires_node
 def test_the_client_fallback_profile_key_matches_the_servers_group_key():
     """#8782 (2): the client's fallback profile key used the raw
     ``profile || profile_name`` string, while the server's
@@ -509,6 +513,7 @@ console.log(JSON.stringify({
 
 
 
+@requires_node
 def test_a_foreign_profiles_archived_parent_does_not_hide_the_child():
     """#8782 (3): the attach step resolves a child's archived ancestor by BARE
     session id. With All-profiles on, another profile can hold the same id, so
@@ -543,6 +548,7 @@ console.log(JSON.stringify({rendered, top: out.map(key)}));
         f"the child must render as a top-level row in its own profile: {out}")
 
 
+@requires_node
 def test_the_client_nests_a_child_under_its_own_profiles_same_id_parent():
     """#8782 (3): the client attached a child to its parent by BARE session id.
     With All profiles on, two profiles can hold the same ids, so beta's child
