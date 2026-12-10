@@ -1313,21 +1313,9 @@ def _gateway_probe_lock(key: str) -> threading.Lock:
         return lock
 
 
-def _cached_agent_version_from_gateway() -> str | None:
-    """Return a cached gateway agent version, refreshing at most once per TTL.
-
-    Keyed by the resolved gateway base URL, so two gateways (or a profile
-    switch that changes the URL) never serve each other's version.  Single
-    flight is per key: concurrent callers of the same gateway produce one
-    probe, and a probe of gateway A never blocks a caller of gateway B (#6289).
-    """
+def _refresh_gateway_version(key: str) -> str | None:
+    """Blocking single-flight refresh for one resolved gateway base URL."""
     global _GATEWAY_AGENT_VERSION_CACHE
-    key = _gateway_health_base_url()
-    now = time.monotonic()
-    fresh, value = _fresh_gateway_version(_GATEWAY_AGENT_VERSION_CACHE.get(key), now)
-    if fresh:
-        return value
-
     with _gateway_probe_lock(key):
         # Double-check: another thread may have refreshed while we waited.
         now = time.monotonic()
@@ -1343,6 +1331,58 @@ def _cached_agent_version_from_gateway() -> str | None:
             entries[key] = entry
             _GATEWAY_AGENT_VERSION_CACHE = entries
     return result
+
+
+def _cached_agent_version_from_gateway() -> str | None:
+    """Blocking single-flight refresh for one gateway (unchanged contract)."""
+    key = _gateway_health_base_url()
+    now = time.monotonic()
+    fresh, value = _fresh_gateway_version(_GATEWAY_AGENT_VERSION_CACHE.get(key), now)
+    if fresh:
+        return value
+    return _refresh_gateway_version(key)
+
+
+_gateway_refresh_threads: dict[str, threading.Thread] = {}
+
+
+def _schedule_gateway_version_refresh(key: str) -> None:
+    """Start at most one background refresh per gateway; never blocks the caller."""
+    with _gateway_version_lock:
+        thread = _gateway_refresh_threads.get(key)
+        if thread is not None and thread.is_alive():
+            return
+        thread = threading.Thread(
+            target=_run_gateway_version_refresh,
+            args=(key,),
+            name=f"gateway-version-refresh-{key}",
+            daemon=True,
+        )
+        _gateway_refresh_threads[key] = thread
+    thread.start()
+
+
+def _run_gateway_version_refresh(key: str) -> None:
+    try:
+        _refresh_gateway_version(key)
+    except Exception:
+        pass
+
+
+def _served_agent_version_from_gateway() -> str | None:
+    """Live gateway version for the request path: never blocks on the probe.
+
+    A fresh entry is returned as is.  An expired entry is served as the last known
+    value while ONE background refresh per gateway runs, which is what keeps
+    /api/settings at master latency when the gateway is slow or unreachable (#6289 r7).
+    """
+    key = _gateway_health_base_url()
+    snapshot = _GATEWAY_AGENT_VERSION_CACHE.get(key)
+    fresh, value = _fresh_gateway_version(snapshot, time.monotonic())
+    if fresh:
+        return value
+    _schedule_gateway_version_refresh(key)
+    return snapshot[0] if snapshot is not None else None
 
 
 def _detect_agent_version() -> str:

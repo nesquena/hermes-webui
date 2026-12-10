@@ -215,6 +215,13 @@ def test_two_real_settings_readers_stay_within_the_budget_on_slow_headers(
                 t.start()
             for t in threads:
                 t.join(timeout=30.0)
+
+            key = upd._gateway_health_base_url()
+            deadline = time.monotonic() + 6.0
+            while time.monotonic() < deadline:
+                if key in upd._GATEWAY_AGENT_VERSION_CACHE:
+                    break
+                time.sleep(0.02)
     finally:
         _restore_cache(saved)
 

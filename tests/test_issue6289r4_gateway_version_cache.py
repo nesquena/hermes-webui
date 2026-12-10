@@ -238,7 +238,7 @@ def test_settings_payload_contract_preserves_source_revision():
     with (
         patch("api.routes.load_settings", return_value={}),
         patch("api.routes.j", side_effect=_fake_j),
-        patch.object(upd, "_cached_agent_version_from_gateway", return_value="v0.80.0"),
+        patch.object(upd, "_served_agent_version_from_gateway", return_value="v0.80.0"),
     ):
         routes.handle_get(handler, parsed)
 
@@ -256,7 +256,7 @@ def test_settings_payload_contract_preserves_source_revision():
         patch("api.routes.j", side_effect=_fake_j),
         patch.object(
             upd,
-            "_cached_agent_version_from_gateway",
+            "_served_agent_version_from_gateway",
             side_effect=RuntimeError("network error"),
         ),
     ):
@@ -272,7 +272,7 @@ def test_settings_payload_contract_preserves_source_revision():
     with (
         patch("api.routes.load_settings", return_value={}),
         patch("api.routes.j", side_effect=_fake_j),
-        patch.object(upd, "_cached_agent_version_from_gateway", return_value=None),
+        patch.object(upd, "_served_agent_version_from_gateway", return_value=None),
     ):
         routes.handle_get(handler, parsed)
 

@@ -408,7 +408,7 @@ class TestSettingsEndpointVersion:
 
         with patch('api.routes.load_settings', return_value={}), \
              patch('api.routes.j', side_effect=fake_j), \
-             patch.object(upd, '_cached_agent_version_from_gateway',
+             patch.object(upd, '_served_agent_version_from_gateway',
                           return_value='v0.80.0'):
             routes.handle_get(handler, parsed)
 
@@ -436,7 +436,7 @@ class TestSettingsEndpointVersion:
 
         with patch('api.routes.load_settings', return_value={}), \
              patch('api.routes.j', side_effect=fake_j), \
-             patch.object(upd, '_cached_agent_version_from_gateway',
+             patch.object(upd, '_served_agent_version_from_gateway',
                           return_value=None):
             routes.handle_get(handler, parsed)
 
@@ -467,7 +467,7 @@ class TestSettingsEndpointVersion:
 
         with patch('api.routes.load_settings', return_value={}), \
              patch('api.routes.j', side_effect=fake_j), \
-             patch.object(upd, '_cached_agent_version_from_gateway',
+             patch.object(upd, '_served_agent_version_from_gateway',
                           side_effect=_raising_probe):
             routes.handle_get(handler, parsed)
 

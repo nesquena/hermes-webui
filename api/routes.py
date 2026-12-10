@@ -18934,7 +18934,7 @@ def handle_get(handler, parsed) -> bool:
             from api.updates import (
                 AGENT_VERSION,
                 WEBUI_VERSION,
-                _cached_agent_version_from_gateway,
+                _served_agent_version_from_gateway,
             )
             settings["webui_version"] = WEBUI_VERSION
             settings["agent_version"] = AGENT_VERSION
@@ -18943,7 +18943,7 @@ def handle_get(handler, parsed) -> bool:
             # Uses a per-gateway TTL cache so unreachable gateways don't block
             # page loads (#6289).
             try:
-                live_version = _cached_agent_version_from_gateway()
+                live_version = _served_agent_version_from_gateway()
                 if isinstance(live_version, str) and live_version.strip():
                     settings["agent_gateway_version"] = live_version.strip()
             except Exception:
