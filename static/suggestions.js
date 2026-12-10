@@ -156,6 +156,21 @@
       // /api/chat/start den Vorschlagstext als Retry-Draft zurückgelegt, bleibt
       // der stehen, statt von '' ersetzt zu werden.
       const _liveText=_paneCurrent?String(msg.value||''):'';
+      // Der Feldwert gehört nur der gerade sichtbaren Ansicht. Ist der Chat
+      // bereits am Verlassen, hat der Loader den inzwischen getippten Text des
+      // abgehenden Chats schon gespeichert — dieser gespeicherte Text ist dann
+      // die Wahrheit für den Draft. Ohne ihn würde ein leerer Feldwert den
+      // neueren Text überschreiben, während die geparkten Anhänge den Save
+      // erzwingen (Greptile P1, discussion_r4873751701).
+      let _departedText=draft;
+      if(!_paneCurrent){
+        try{
+          if(typeof _composerDraftLocalText==='function'){
+            const _savedText=_composerDraftLocalText(ownerSid);
+            if(typeof _savedText==='string') _departedText=_savedText;
+          }
+        }catch(_){}
+      }
       if(_paneCurrent&&_untouched&&draft){
         msg.value=draft;
         if(typeof window.autoResize==='function'){
@@ -180,7 +195,7 @@
       //    unangetastet, oder nach einem Chatwechsel).
       // Ein leerer Ursprungsentwurf ist kein Text: dann zählt der Feldwert, den
       // send() nach einem fehlgeschlagenen Start als Retry-Draft hinterlassen hat.
-      const _saveText=(_sameChat&&!_untouched)?_liveText:(draft||_liveText);
+      const _saveText=_paneCurrent?((_sameChat&&!_untouched)?_liveText:(draft||_liveText)):_departedText;
       // Anhänge: im selben Chat ist der Tray nach dem Zurücklegen die Wahrheit,
       // nicht der Klick-Zeitpunkt — sonst gingen Dateien verloren, die der Nutzer
       // während des Sendens hinzugefügt hat (dieser Save bricht den neueren

@@ -79,6 +79,18 @@ function _setComposerDraftLocalIntent(sid, text, files) {
   return intent;
 }
 
+function _composerDraftLocalText(sid) {
+  // The newest text this client persisted (or scheduled) for a session's draft.
+  // A caller whose own pane is already being replaced by a navigation (the
+  // suggestion handler's save settling after loadSession() started) needs the
+  // departing chat's CURRENT draft text; the composer field it captured at
+  // click time is stale by then, and its own field value already belongs to
+  // the destination.
+  if (!sid) return null;
+  const intent = _composerDraftLocalFallbackBySid.get(sid);
+  return intent && typeof intent.text === 'string' ? intent.text : null;
+}
+
 function _forgetComposerDraftLocalFallback(sid) {
   _composerDraftLatestIntentSequenceBySid.set(sid, ++_composerDraftIntentSequence);
   _composerDraftLocalFallbackBySid.delete(sid);
