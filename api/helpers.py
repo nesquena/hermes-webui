@@ -836,8 +836,11 @@ def _redact_private_key_blocks(text: str) -> str:
 # secret, and a log line that loses it stops being diagnostic (#8984 review).
 # The Agent's policy and the local fallback can both mask the value on the
 # assignment NAME alone, so the log entry point restores these values after
-# the shared redactor has run. The API-response path (``_redact_text``) keeps
-# its existing contract; only ``redact_log_text`` restores.
+# the shared redactor has run. Restoration is decided by the KEY's semantics:
+# only a known diagnostic name (``TOKEN_LIMIT``, ``API_KEY_TTL``) may be
+# restored, because a short or numeric value under ``PASSWORD`` is still a
+# password (#8984 review round 6). The API-response path (``_redact_text``)
+# keeps its existing contract; only ``redact_log_text`` restores.
 _ASSIGNMENT_MIN_SECRET_LEN = 12
 _NON_SECRET_ASSIGNMENT_VALUES = frozenset({
     "true", "false", "yes", "no", "on", "off", "none", "null", "default",
@@ -874,14 +877,46 @@ def _looks_like_credential_value(value: str) -> bool:
     return True
 
 
+# Mirrors ``api.log_redaction._DIAGNOSTIC_ASSIGNMENT_KEY_RE``: a credential-
+# NAMED key can name a diagnostic SETTING (``TOKEN_LIMIT``, ``API_KEY_TTL``,
+# ``AUTH_ENABLED``, ``REDACT_SECRETS``, ``MAX_TOKENS``) whose value is a
+# number, a boolean word or a short symbol. Only such a key may keep its
+# value; every other credential-named key is masked even when its value is
+# short or numeric.
+_DIAGNOSTIC_ASSIGNMENT_KEY_RE = _re.compile(
+    r"(?i)^(?:"
+    r"[A-Z0-9_]+_(?:LIMIT|TTL|TIMEOUT|BUDGET|INTERVAL|RETRIES|RETRY|"
+    r"THRESHOLD|COUNT|NUM|SIZE|LEN|MS|SECONDS|MINUTES|HOURS|BYTES|PORT|"
+    r"DEPTH|LEVEL|MODE|POLICY|ENABLED|SWITCH)"
+    r"|(?:MAX|MIN)_[A-Z0-9_]+"
+    r"|[A-Z0-9_]*REDACT_SECRETS"
+    r")$"
+)
+
+
+def _is_diagnostic_assignment(key: str, value: str) -> bool:
+    """True when a credential-named assignment carries a plain setting.
+
+    Mirrors ``api.log_redaction._is_diagnostic_assignment``: the value shape
+    alone never exempts a credential, so only a key on the diagnostic
+    allowlist keeps its value, and a long opaque value under such a key is
+    still masked.
+    """
+    if _looks_like_credential_value(value):
+        return False
+    return _DIAGNOSTIC_ASSIGNMENT_KEY_RE.match(key) is not None
+
+
 def _restore_non_secret_env_assignments(original: str, redacted: str) -> str:
     """Restore credential-NAMED assignments whose value is not a secret.
 
     Walks the assignments in the redacted text, pairing each with the same
-    key's occurrence in the original. A non-secret original value replaces
-    the redactor's mask, so the log keeps ``TOKEN_LIMIT=1000`` while
-    ``OPENAI_API_KEY=***`` stays masked. Values the redactor already left
-    alone are untouched.
+    key's occurrence in the original. A plain value under a KNOWN diagnostic
+    key (``TOKEN_LIMIT=1000``, ``API_KEY_TTL=3600``) replaces the redactor's
+    mask, while ``OPENAI_API_KEY=***`` and any value under an actual
+    credential name (``PASSWORD``, ``TOKEN``, ``SECRET``) stays masked even
+    when short or numeric. Values the redactor already left alone are
+    untouched.
     """
     if not isinstance(original, str) or not isinstance(redacted, str):
         return redacted
@@ -905,7 +940,7 @@ def _restore_non_secret_env_assignments(original: str, redacted: str) -> str:
         if candidates is None or index >= len(candidates):
             continue
         original_value = candidates[index]
-        if _looks_like_credential_value(original_value):
+        if not _is_diagnostic_assignment(key, original_value):
             continue
         current_value = match.group(3)
         if current_value == original_value:
@@ -1219,11 +1254,13 @@ def redact_log_text(text: str) -> str:
     Agent's output), so the result does not depend on the Agent's version
     or on its presence at all.
 
-    A credential-NAMED assignment whose value is a plain diagnostic (a
-    number, a boolean word, a short symbol) keeps its value: the shared
+    A credential-NAMED assignment whose KEY is a known diagnostic setting
+    (``TOKEN_LIMIT``, ``API_KEY_TTL``) keeps its plain value: the shared
     redactor can mask it on the name alone, so the log entry point restores
-    it before the boundary's assignment guard runs. The API-response path
-    (``_redact_text``) does not restore and keeps its existing contract.
+    it before the boundary's assignment guard runs. A value under an actual
+    credential name is never restored — a short or numeric password is
+    still a password. The API-response path (``_redact_text``) does not
+    restore and keeps its existing contract.
     """
     if not isinstance(text, str) or not text:
         return text

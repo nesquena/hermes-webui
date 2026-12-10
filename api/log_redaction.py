@@ -42,8 +42,10 @@ Design constraints
   assignment, a ``Bearer`` token and the token shapes the WebUI's own
   patterns carry are masked on this handler's own output in EVERY
   dependency state — no Agent, an Agent build whose formatter does not mask
-  them, or a formatter that raises. The built-in mask is idempotent over
-  the Agent's output, and an explicit Agent opt-out
+  them, or a formatter that raises. An assignment keeps its value only
+  under a KNOWN diagnostic key (``TOKEN_LIMIT``, ``API_KEY_TTL``); the
+  value shape alone never exempts a password. The built-in mask is
+  idempotent over the Agent's output, and an explicit Agent opt-out
   (``security.redact_secrets: false``) is honoured.
 * Fail closed: a record whose text still carries a credential shape AFTER
   the boundary mask is REFUSED — the line is replaced with a refusal marker
@@ -238,7 +240,7 @@ _CREDENTIAL_QUERY_RE = re.compile(
 _CREDENTIAL_FIELD_RE = re.compile(
     r"(?i)([\"']?(?:api_?key|apikey|access_?token|refresh_?token|id_?token|"
     r"api_?secret|client_?secret|secret_?key|private_?key|auth_?token|"
-    r"password|passwd|secret|token|auth)[\"']?\s*:\s*)([\"'])([^\"'\n]*)\2"
+    r"password|passwd|secret|token|auth)[\"']?\s*:\s*)([\"'])((?:\\.|(?!\2)[^\\\n])*)\2"
 )
 
 # A credential-named ASSIGNMENT: ``OPENAI_API_KEY=<value>``. The shared
@@ -274,6 +276,45 @@ def _looks_like_credential_value(value: str) -> bool:
     if value.isdigit():
         return False
     return True
+
+
+# A credential-NAMED key can still name a diagnostic SETTING rather than a
+# secret: ``TOKEN_LIMIT``, ``API_KEY_TTL``, ``AUTH_ENABLED``,
+# ``REDACT_SECRETS``, ``MAX_TOKENS``. Their values are numbers, boolean
+# words or short symbols that the log line needs, so masking them destroys
+# the diagnostic without protecting anything. Masking is therefore decided
+# by the KEY's semantics: a known diagnostic name keeps its value, every
+# other credential-named key is masked unconditionally — a short or numeric
+# value under ``PASSWORD``/``TOKEN``/``SECRET`` is still a credential
+# (#8984 review round 6).
+_DIAGNOSTIC_ASSIGNMENT_KEY_RE = re.compile(
+    r"(?i)^(?:"
+    # A setting whose suffix names a measurement or a mode, not a credential.
+    r"[A-Z0-9_]+_(?:LIMIT|TTL|TIMEOUT|BUDGET|INTERVAL|RETRIES|RETRY|"
+    r"THRESHOLD|COUNT|NUM|SIZE|LEN|MS|SECONDS|MINUTES|HOURS|BYTES|PORT|"
+    r"DEPTH|LEVEL|MODE|POLICY|ENABLED|SWITCH)"
+    # A MAX_/MIN_ budget setting (``MAX_TOKENS``, ``MIN_PASSWORD_LENGTH``).
+    r"|(?:MAX|MIN)_[A-Z0-9_]+"
+    # The redaction policy's own switch (``REDACT_SECRETS``).
+    r"|[A-Z0-9_]*REDACT_SECRETS"
+    r")$"
+)
+
+
+def _is_diagnostic_assignment(key: str, value: str) -> bool:
+    """True when a credential-named assignment carries a plain setting.
+
+    A setting value is a number, a boolean word or a short symbol under a
+    key that NAMES a setting (``TOKEN_LIMIT``, ``API_KEY_TTL``,
+    ``AUTH_ENABLED``). The value shape alone cannot decide this: a short or
+    numeric value under ``PASSWORD`` is a password, not a setting, so only
+    a key on the diagnostic allowlist keeps its value readable. A long
+    opaque value under a diagnostic key is still masked as a credential.
+    """
+    if _looks_like_credential_value(value):
+        return False
+    return _DIAGNOSTIC_ASSIGNMENT_KEY_RE.match(key) is not None
+
 
 # Token shapes the shared fallback does NOT cover but the Agent does: a JWT
 # (base64 of a JSON object, so it always starts with ``eyJ``) and xAI's
@@ -343,18 +384,50 @@ def _mask_bearer_tokens(text: str) -> str:
 def _mask_credential_assignments(text: str) -> str:
     """Mask a credential-named assignment's value.
 
-    Only a value that looks like a credential is masked, so a setting such
-    as ``TOKEN_LIMIT=1000`` keeps its value and the line stays diagnostic.
+    A value under a KNOWN diagnostic key (``TOKEN_LIMIT``,
+    ``API_KEY_TTL``, ``AUTH_ENABLED``) keeps its value so the line stays
+    diagnostic; every other credential-named key is masked unconditionally,
+    because a short or numeric value under ``PASSWORD`` is still a password.
     """
     if "=" not in text:
         return text
 
     def _replace(match):
-        if not _looks_like_credential_value(match.group(2)):
+        if _is_diagnostic_assignment(match.group(1), match.group(2)):
             return match.group(0)
         return f"{match.group(1)}=***"
 
     return _CREDENTIAL_ASSIGNMENT_RE.sub(_replace, text)
+
+
+def _mask_boundary_shapes(text: str) -> str:
+    """The boundary's own shape floor, without the shared redactor.
+
+    Every layer is idempotent, so this runs both BEFORE a formatter sees the
+    record (a dependency policy that truncates a quoted value at an escaped
+    quote would otherwise hand the boundary a value it can no longer see
+    whole) and again on the formatted output.
+    """
+    text = _mask_url_userinfo(text)
+    text = _mask_credential_query_params(text)
+    text = _mask_credential_fields(text)
+    text = _mask_credential_assignments(text)
+    text = _mask_bearer_tokens(text)
+    text = _mask_builtin_token_shapes(text)
+    return text
+
+
+def _record_with_message(record: logging.LogRecord, message: str) -> logging.LogRecord:
+    """A copy of ``record`` whose message is already ``message``.
+
+    The record is cloned rather than mutated: the same LogRecord object is
+    handed to every handler, and this handler must not rewrite what another
+    handler formats.
+    """
+    clone = logging.makeLogRecord(record.__dict__)
+    clone.msg = message
+    clone.args = None
+    return clone
 
 
 # The owning boundary's own mask. It runs on the handler's output in EVERY
@@ -427,12 +500,7 @@ def _apply_boundary_mask(text: str, original: str | None = None) -> str:
             # built-in layers; the caller's residual check refuses whatever
             # they do not cover.
             pass
-    text = _mask_url_userinfo(text)
-    text = _mask_credential_query_params(text)
-    text = _mask_credential_fields(text)
-    text = _mask_credential_assignments(text)
-    text = _mask_bearer_tokens(text)
-    text = _mask_builtin_token_shapes(text)
+    text = _mask_boundary_shapes(text)
     if original:
         try:
             from api.helpers import _restore_non_secret_env_assignments
@@ -507,9 +575,9 @@ def _residual_credential(text: str) -> bool:
                 return True
     if "=" in text:
         for match in _CREDENTIAL_ASSIGNMENT_RE.finditer(text):
-            if _looks_like_credential_value(match.group(2)) and not _is_masked_value(
-                match.group(2)
-            ):
+            if _is_diagnostic_assignment(match.group(1), match.group(2)):
+                continue
+            if not _is_masked_value(match.group(2)):
                 return True
     if "earer" in text:
         for match in _BEARER_RE.finditer(text):
@@ -636,8 +704,11 @@ class _DeferredRedactingFormatter(logging.Formatter):
     (the URL userinfo pair) is masked on this handler's own output whatever
     the Agent's state: a missing Agent, an Agent build whose formatter does
     not mask userinfo, and a formatter that raises are all covered. The
-    built-in mask is idempotent over the Agent's output, and it stands down
-    when the Agent's policy explicitly opts out of redaction.
+    boundary's own floor runs BEFORE the formatter as well: an Agent policy
+    that truncates a quoted value at an escaped quote would otherwise hand
+    the boundary a value it cannot see whole. Every layer is idempotent, so
+    the floor also runs on the formatted output, and it stands down when the
+    Agent's policy explicitly opts out of redaction.
     """
 
     # Minimum delay between two failed IMPORT attempts, so a busy log cannot
@@ -691,6 +762,17 @@ class _DeferredRedactingFormatter(logging.Formatter):
         return self._agent_formatter
 
     def format(self, record: logging.LogRecord) -> str:
+        # The boundary's own floor runs on the MESSAGE before any formatter:
+        # the Agent's policy can truncate a quoted credential value at an
+        # escaped quote, after which no later layer can see the whole value.
+        # An explicit opt-out pins the unchanged path here too, so the
+        # operator's policy is not overridden before it is consulted.
+        if not _agent_redaction_disabled():
+            message = _record_message(record)
+            if message:
+                premasked = _mask_boundary_shapes(message)
+                if premasked != message:
+                    record = _record_with_message(record, premasked)
         try:
             return self._format(record)
         except Exception:

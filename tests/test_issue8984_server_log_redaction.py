@@ -953,3 +953,111 @@ def test_non_secret_diagnostics_survive_an_explicit_agent_opt_out(
 
     _assert_diagnostics_survive(out)
     assert _OPAQUE_ASSIGNMENT_SECRET in out  # raw, by the explicit policy
+
+
+# ── 10. the assignment guard decides by KEY, not by value shape (round 6) ───
+#
+# Round 5 restored "non-secret" assignment values so diagnostics survive, but
+# it decided "non-secret" from the VALUE's shape alone: a short or numeric
+# value under a credential name was put back in clear. ``PASSWORD=FAKE-PW``
+# and a 12-digit numeric password under a credential name then reached the
+# log unmasked — the exact leak this PR exists to prevent (greptile P1 on
+# #9246). Restoration is now decided by the KEY: only a known diagnostic
+# setting (``TOKEN_LIMIT``, ``API_KEY_TTL`` ...) may keep its value; every
+# other credential-named key is masked whatever its value looks like.
+
+_SHORT_PASSWORD = "FAKE-PW"
+_NUMERIC_PASSWORD = "123456789012"
+
+
+def _emit_credential_assignment_warning() -> None:
+    logging.getLogger("agent.model_metadata").warning(
+        "auth failed: PASSWORD=%s SERVICE_PASSWORD=%s",
+        _SHORT_PASSWORD,
+        _NUMERIC_PASSWORD,
+    )
+
+
+def _assert_credential_assignments_masked(out: str) -> None:
+    assert "auth failed:" in out, "the diagnostic line must still be delivered"
+    assert _SHORT_PASSWORD not in out, "a short password is still a password"
+    assert _NUMERIC_PASSWORD not in out, (
+        "a numeric password is still a password, not a diagnostic setting"
+    )
+
+
+def test_short_password_under_a_credential_name_is_masked(
+    fallback_only, clean_root_logging
+):
+    """The no-Agent column (CI itself) must not restore a password."""
+    buf = io.StringIO()
+    assert lr.install_server_log_redaction(stream=buf) is True
+
+    _emit_credential_assignment_warning()
+    _webui_handler(clean_root_logging).flush()
+    _assert_credential_assignments_masked(buf.getvalue())
+
+
+def test_short_password_under_a_credential_name_is_masked_with_the_agent(
+    fake_agent_redact, clean_root_logging
+):
+    """The Agent-available column keeps the same contract."""
+    buf = io.StringIO()
+    assert lr.install_server_log_redaction(stream=buf) is True
+
+    _emit_credential_assignment_warning()
+    _webui_handler(clean_root_logging).flush()
+    _assert_credential_assignments_masked(buf.getvalue())
+
+
+# ── 11. quoted credential fields: other quote chars and escapes (round 6) ───
+#
+# ``_CREDENTIAL_FIELD_RE``'s value group excluded BOTH quote characters, so a
+# double-quoted value containing a single quote never matched at all, and a
+# value containing an escaped double quote ended the match early and left the
+# rest in clear (greptile P1 on #9246). The value group now ends only on the
+# opening quote's own terminator, with backslash escapes consumed whole.
+
+_SINGLE_QUOTED_VALUE = "don" + "'" + "t-share-this-secret"
+_ESCAPED_QUOTE_VALUE = "abc" + chr(92) + '"' + "def-leak"
+
+
+def _emit_quoted_field_warning() -> None:
+    logging.getLogger("agent.model_metadata").warning(
+        'provider payload: {"password": "%s"} {"password": "%s"}',
+        _SINGLE_QUOTED_VALUE,
+        _ESCAPED_QUOTE_VALUE,
+    )
+
+
+def _assert_quoted_fields_masked(out: str) -> None:
+    assert "provider payload:" in out, "the diagnostic line must still be delivered"
+    assert "don't-share-this-secret" not in out, (
+        "a value containing the other quote character must not bypass the field mask"
+    )
+    assert "def-leak" not in out, (
+        "an escaped double quote must not end the match early"
+    )
+    assert out.count('"***"') >= 2, "both fields must render masked"
+
+
+def test_quoted_field_with_other_quote_and_escapes_is_masked(
+    fallback_only, clean_root_logging
+):
+    buf = io.StringIO()
+    assert lr.install_server_log_redaction(stream=buf) is True
+
+    _emit_quoted_field_warning()
+    _webui_handler(clean_root_logging).flush()
+    _assert_quoted_fields_masked(buf.getvalue())
+
+
+def test_quoted_field_with_other_quote_and_escapes_is_masked_with_the_agent(
+    fake_agent_redact, clean_root_logging
+):
+    buf = io.StringIO()
+    assert lr.install_server_log_redaction(stream=buf) is True
+
+    _emit_quoted_field_warning()
+    _webui_handler(clean_root_logging).flush()
+    _assert_quoted_fields_masked(buf.getvalue())
