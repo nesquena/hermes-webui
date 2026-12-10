@@ -149,11 +149,12 @@ async function api(path, opts){
   if (__INTERCEPTED__) {
     const consumed = composer.value;
     composer.value = ''; autoResize();          // the intercept clears the composer
-    // The shipped intercept's retire step. A revision that does not ship it is
-    // exercised as shipped (nothing retires the draft); the wiring contract in
-    // test_busy_intercept_retires_the_draft_it_consumed is what pins the call.
+    // The shipped intercept's retire step: the compare-and-clear helper (#6597
+    // round 4) or the submit-time clear it was replaced with (#6597 round 5).
     if (typeof _clearConsumedBusyCommandDraft === 'function') {
       _clearConsumedBusyCommandDraft('A', consumed, []);
+    } else if (typeof _clearComposerDraft === 'function') {
+      _clearComposerDraft('A', consumed, []);
     } else {
       state.consumedDraftCleared = false;
     }
@@ -240,16 +241,18 @@ def test_busy_intercept_retires_the_draft_it_consumed():
     While the allowlist does not carry ``/background`` the busy message is never
     consumed by the intercept at all — it goes through the queue path, which the
     first assertion pins. While it is carried, the intercept must retire the
-    consumed draft between clearing the composer and running the command.
+    consumed draft between clearing the composer and running the command, from
+    the raw text it read (the /steer exemption and the raw-vs-trimmed behaviour
+    are driven in ``tests/test_issue6597_busy_draft_raw_and_steer.py``).
     """
     queue_clear = _function(MESSAGES_JS, "_clearComposerAfterQueuedSelectionSend")
     assert "_clearComposerDraft(" in queue_clear, "the busy queue path stopped clearing the draft"
     if "background" not in _busy_allowlist():
         return
     block = _busy_intercept_block()
-    assert "_clearConsumedBusyCommandDraft(" in block, (
+    clear = block.find("_clearComposerDraft(")
+    assert clear >= 0, (
         "the busy intercept takes /background but never retires the draft it consumed")
-    clear = block.index("_clearConsumedBusyCommandDraft(")
     assert block.index("$('msg').value=''") < clear, (
         "the draft must be retired from the text the command consumed")
     assert clear < block.index("await _bc.fn("), (
