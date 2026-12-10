@@ -596,12 +596,16 @@ def _exercise_stop_next_prompts(page) -> list[str]:
 
     def boundary(route):
         url = urlsplit(route.request.url)
-        if url.path == "/api/session":
+        if url.path == "/api/chat/cancel":
+            route.fulfill(json={"ok": True, "cancelled": True})
+        elif url.path == "/api/session":
             route.fulfill(json={"session": snapshot})
         else:
             route.fallback()
 
-    page.route("**/api/session?*", boundary)
+    patterns = ["**/api/chat/cancel*", "**/api/session?*"]
+    for pattern in patterns:
+        page.route(pattern, boundary)
     try:
         result = page.evaluate(
             """async ({sid, streamId}) => {
@@ -611,20 +615,29 @@ def _exercise_stop_next_prompts(page) -> list[str]:
   S.busy = true;
   _clarifyPendingBySession.set(sid, {pending: {question: 'old question'}});
   _clarifySessionId = sid;
-  const pending = cancelSessionStream(S.session);
-  // The idle release schedules a queued send after 120ms while the snapshot
-  // read is still in flight; the newer turn raises its own clarify card. 20ms
-  // lands after the HTTP cancel + cleanup and before the adapter's retries
-  // finish — the production window.
-  const injected = new Promise(resolve => setTimeout(() => {
-    S.busy = true;
-    S.activeStreamId = 'newer-turn-stream';
-    _clarifyPendingBySession.set(sid, {pending: {question: 'newer question'}});
-    _clarifySessionId = sid;
-    resolve();
-  }, 20));
-  await injected;
-  const accepted = await pending;
+  // Inject the newer turn the moment Stop releases the pane. That is exactly
+  // when a queued send starts in production (120ms after setBusy(false)); the
+  // injection lands inside the adapter's wait window without depending on how
+  // long the HTTP cancel takes.
+  window.__injectNextTurn = true;
+  const realSetBusy = window.setBusy;
+  window.setBusy = function (v) {
+    const out = realSetBusy.apply(this, arguments);
+    if (v === false && window.__injectNextTurn) {
+      window.__injectNextTurn = false;
+      S.busy = true;
+      S.activeStreamId = 'newer-turn-stream';
+      _clarifyPendingBySession.set(sid, {pending: {question: 'newer question'}});
+      _clarifySessionId = sid;
+    }
+    return out;
+  };
+  let accepted = false;
+  try {
+    accepted = await cancelSessionStream(S.session);
+  } finally {
+    window.setBusy = realSetBusy;
+  }
   const keptEntry = _clarifyPendingBySession.get(sid);
   return {
     accepted,
@@ -651,7 +664,8 @@ def _exercise_stop_next_prompts(page) -> list[str]:
             print("OK  sidebar-stop-next-prompts — cleanup runs before the newer turn exists")
         return problems
     finally:
-        page.unroute("**/api/session?*", boundary)
+        for pattern in patterns:
+            page.unroute(pattern, boundary)
 
 
 def _exercise_defer_reason(page) -> list[str]:
