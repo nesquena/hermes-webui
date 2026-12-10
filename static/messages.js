@@ -2737,16 +2737,40 @@ function closeOtherLiveStreams(activeSid){
 async function adoptCancelledSessionSnapshot(sid){
   if(!sid||typeof api!=='function') return false;
   if(!S.session||S.session.session_id!==sid) return false;
+  // Preserve the loaded history width (greptile #8668 review P2): the old
+  // fixed 30-row tail replaced the WHOLE transcript, so a user who had paged
+  // older rows in lost them on Stop. Request at least the loaded width plus a
+  // small margin for the cancelled turn's own additions; fall back to the bare
+  // full transcript when that exceeds the server ceiling, exactly like the
+  // same-session reload path.
+  const previousOldest=(typeof _oldestIdx==='number')?_oldestIdx:0;
+  const loadedCount=Array.isArray(S.messages)?S.messages.length:0;
+  const wantLimit=Math.max(30, loadedCount+10);
+  const bounded=(typeof _msgLimitMax==='number'&&wantLimit<=_msgLimitMax)?wantLimit:null;
+  const limitParam=bounded?`&msg_limit=${bounded}&expand_renderable=1`:'';
   let payload=null;
   try{
-    const data=await api(`/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0&msg_limit=30&expand_renderable=1`);
+    const data=await api(`/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0${limitParam}`);
     payload=data&&data.session;
+    // The tail window can still start after the currently loaded history (the
+    // cancelled turn appended more rows than the margin); adopting it would
+    // drop already-visible rows. Re-read the full transcript in that case.
+    if(payload&&previousOldest>0&&Number(payload._messages_offset||0)>previousOldest){
+      const full=await api(`/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0`);
+      if(full&&full.session) payload=full.session;
+    }
   }catch(_){ return false; }
   if(!payload||typeof payload!=='object') return false;
   // Same guards as the terminal cancel handler's snapshot adapter: reject a
   // mismatched session and a view the user has already switched away from.
   if(payload.session_id&&payload.session_id!==sid) return false;
   if(!S.session||S.session.session_id!==sid) return false;
+  // A newer turn can take the pane while this read is in flight: the idle
+  // release schedules a queued send after 120ms and the user can also send
+  // again. The idle snapshot is only authoritative if the pane is still idle
+  // with no new stream owner — otherwise adopting it would replace the new
+  // turn's transcript and clear its thinking view (greptile #8668 review P1).
+  if(S.busy||S.activeStreamId) return false;
   // A snapshot whose turn is still active has not captured the cancellation
   // yet; adopting it would erase the partial exactly like the plain repaint.
   if(payload.active_stream_id) return false;

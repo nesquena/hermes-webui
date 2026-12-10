@@ -62,9 +62,19 @@ async function cancelStream(reason){
     // state. renderMessages() derives Edit/Regenerate from S.busy; the
     // running-turn paint omitted them, and nothing else repaints this path, so
     // the last user row kept the button-less footer until an unrelated
-    // re-render. The queue drain stays with setBusy(false) — this repaint does
+    // re-render. cancelled:false can also mean the run settled before the
+    // browser heard about it: the final answer may live only in the live DOM
+    // and INFLIGHT while S.messages still lacks it, and the delayed `done`
+    // event then fails the stream-owner check. Adopt the persisted
+    // cancel_stream() snapshot first — or keep the live output and do not
+    // repaint when that snapshot has not captured the turn yet (greptile
+    // #8668). The queue drain stays with setBusy(false) — this repaint does
     // not touch it.
-    if(typeof renderMessages==='function') renderMessages({preserveScroll:true});
+    if(typeof adoptCancelledSessionSnapshotThenRepaint==='function'){
+      await adoptCancelledSessionSnapshotThenRepaint(sid);
+    }else if(typeof renderMessages==='function'){
+      renderMessages({preserveScroll:true});
+    }
     // /api/chat/cancel only exposes `cancelled:bool`, so we cannot
     // distinguish reasons — keep the toast generic and short.
     if(typeof _clearPendingPromptsForSession==='function') _clearPendingPromptsForSession(sid);
