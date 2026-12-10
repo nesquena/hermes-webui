@@ -4551,8 +4551,15 @@ def _drain_webui_process_notifications(
             # the shared queue first), emit the display half here before
             # consuming, so the result UI survives the suppression. The helper
             # is idempotent against the B-drain's own card via the shared
-            # BG_TASK_COMPLETE_EVENTS_SEEN gate.
-            if _emit_suppressed_completion_card is not None:
+            # BG_TASK_COMPLETE_EVENTS_SEEN gate. Only a completion gets that
+            # card: a heartbeat or watch event comes from a process that is
+            # still running. A missing ``type`` is a completion from an older
+            # producer, as in background_process.format_wakeup_prompt.
+            if (
+                _emit_suppressed_completion_card is not None
+                and isinstance(evt, dict)
+                and evt.get('type', 'completion') == 'completion'
+            ):
                 try:
                     _emit_suppressed_completion_card(session_id, evt)
                 except Exception:

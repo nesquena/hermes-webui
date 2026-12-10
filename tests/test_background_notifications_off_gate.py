@@ -308,6 +308,35 @@ def test_a_drain_off_emits_card_consumes_and_stays_silent(monkeypatch, bp):
     )
 
 
+def test_a_drain_off_cards_a_completion_without_a_type(monkeypatch, bp):
+    """An older producer's completion carries no ``type``; it is still a
+    completion (background_process.format_wakeup_prompt defaults it), so
+    the off branch owes it the card."""
+    from api import streaming
+
+    _reset_cfg_state()
+    evt = _make_event("p1t", "sess-1t", completed_at=time.time())
+    evt.pop("type")
+    fake = FakeProcessRegistry()
+    fake.register("p1t", "sess-1t")
+    fake.completion_queue.put(evt)
+    install_fake_registry(monkeypatch, fake)
+    bp.register_process_session("sess-1t", "websess-1t")
+
+    cards: list = []
+    monkeypatch.setattr(bp, "_background_notifications_off", lambda session_id=None: True)
+    monkeypatch.setattr(
+        bp, "emit_completion_card_for_dropped_wakeup",
+        lambda session_id, event: cards.append((session_id, event)),
+    )
+
+    out = streaming._drain_webui_process_notifications("websess-1t")
+
+    assert not out
+    assert "p1t" in fake._completion_consumed
+    assert cards == [("websess-1t", evt)]
+
+
 def test_a_drain_on_delivers_normally(monkeypatch, bp):
     """Control: with the gate off=False the notification path is unchanged."""
     from api import streaming
