@@ -6,6 +6,7 @@ failed" and the workspace upload showed the same generic ``extract_error``.
 """
 import io
 import json
+import os
 import tarfile
 import zipfile
 from types import SimpleNamespace
@@ -66,6 +67,15 @@ def test_good_archives_and_long_but_legal_names_still_extract(tmp_path):
     assert result["extracted"] == 3
     result = upload.extract_archive(_tar(["a.txt", "dir/b.txt"]), "ok.tar", tmp_path)
     assert result["extracted"] == 2
+
+
+@pytest.mark.parametrize("os_name, expected", [("posix", True), ("nt", False)])
+def test_name_limit_counts_bytes_on_posix_and_utf16_units_on_windows(monkeypatch, os_name, expected):
+    cjk = "\u4e2d" * 100  # 100 UTF-16 units, 300 UTF-8 bytes
+    monkeypatch.setattr(upload, "os", SimpleNamespace(name=os_name, fsencode=os.fsencode))
+    assert upload._component_exceeds_name_max(cjk) is expected
+    assert upload._component_exceeds_name_max("\u4e2d" * 256) is True
+    assert upload._component_exceeds_name_max("n" * 255) is False
 
 
 class _Handler:

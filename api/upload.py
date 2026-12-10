@@ -344,6 +344,17 @@ def handle_upload(handler):
 _MAX_MEMBER_NAME_BYTES = 255
 
 
+def _component_exceeds_name_max(part: str) -> bool:
+    """True when one path component is longer than the filesystem allows.
+
+    POSIX filesystems count bytes; NTFS counts UTF-16 units, so a 100-character
+    CJK name (300 UTF-8 bytes) is still legal on Windows.
+    """
+    if os.name == 'nt':
+        return len(part.encode('utf-16-le', 'surrogatepass')) // 2 > _MAX_MEMBER_NAME_BYTES
+    return len(os.fsencode(part)) > _MAX_MEMBER_NAME_BYTES
+
+
 def _create_member_fd(workspace: Path, dest_root: Path, member_path: Path, name: str) -> int:
     """Create one archive member's file, or raise a ValueError that says why not (#8826).
 
@@ -356,7 +367,7 @@ def _create_member_fd(workspace: Path, dest_root: Path, member_path: Path, name:
     shown = name if len(name) <= 80 else name[:80] + '...'
     if member_path == dest_root:
         raise ValueError('Archive member has an empty name')
-    if any(len(os.fsencode(part)) > _MAX_MEMBER_NAME_BYTES
+    if any(_component_exceeds_name_max(part)
            for part in member_path.relative_to(dest_root).parts):
         raise ValueError(f'Archive member name too long: {shown}')
     try:
