@@ -48,6 +48,7 @@ pytestmark = pytest.mark.skipif(NODE is None, reason="node not on PATH")
 
 _SPLICE_DEPS = [
     "_messageIdentityKey",
+    "_messageAuthoritativeKey",
     "_isTerminalStreamErrorMarkerMessage",
     "_streamRecoveryControlMessage",
     "_filterRecoveryControlMessages",
@@ -182,6 +183,9 @@ const _currentMessages = S.messages.slice();
 const _currentVisibleMessages = _filterRecoveryControlMessages(_currentMessages);
 const _stagedMessages = _carryForwardEphemeralTurnFields(_currentMessages, session.messages);
 const preserveVisibleOnShorterTerminalSnapshot = true;
+// Generation identity is decided before the session swap; the splice block only
+// reads the resolved boolean. Equal by construction in this harness.
+const _generationMatches = true;
 S.session = session;
 
 eval(splice);
