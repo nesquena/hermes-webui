@@ -8508,11 +8508,32 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         }
       }
     }
+    // #8994 — the send path's optimistic user row (`_pending:true`) is already
+    // counted in `pre.length` AND is re-emitted by the settle as the first row
+    // of the appended slice (`currentMessageCount - previousMessageCount`
+    // covers the whole turn, whose first row is that same optimistic row).
+    // Summing both counts it twice, which starts the window one raw row before
+    // the server-issued display cursor: Load earlier's `msg_before=<cursor>`
+    // page then re-serves that already-resident row and prepending duplicates
+    // it. Subtract the structural overlap — the send path's own `_pending`
+    // stamp plus the row role — never text equality: legitimate repeated
+    // transcript text is a real history and must never be deduplicated.
+    let pendingEchoCount=0;
+    if(appendedMessageCount>0&&pre.length){
+      const appendedStart=settled.length-appendedMessageCount;
+      for(let k=0;k<pre.length&&appendedStart+k<settled.length;k++){
+        const preRow=pre[pre.length-1-k];
+        const settledRow=settled[appendedStart+k];
+        if(!preRow||preRow._pending!==true||preRow.role!=='user') break;
+        if(!settledRow||settledRow.role!=='user') break;
+        pendingEchoCount++;
+      }
+    }
     // Floor constant is owned by static/sessions.js and reached through the
     // shared classic-script scope; the static fallback mirrors _MSG_LIMIT_MAX's
     // documented convention for harnesses that load messages.js alone.
     const initialLimit=(typeof _INITIAL_MSG_LIMIT==='number'&&_INITIAL_MSG_LIMIT>0)?_INITIAL_MSG_LIMIT:30;
-    const width=Math.max(initialLimit,loadedRenderableCount,loadedMessageCount+appendedMessageCount,trustedRawSpan+appendedMessageCount,residentAnchoredWidth);
+    const width=Math.max(initialLimit,loadedRenderableCount,loadedMessageCount+appendedMessageCount-pendingEchoCount,trustedRawSpan+appendedMessageCount,residentAnchoredWidth);
     if(settled.length<=width) return null;
     const messages=settled.slice(settled.length-width);
     // #8994 — this slice is an IN-MEMORY bound only. It must NOT publish a

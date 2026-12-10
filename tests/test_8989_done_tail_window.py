@@ -439,8 +439,13 @@ def _settle_chain(
         full[idx] = row
     turn_one = _chain_turn(9001)
     turn_two = _chain_turn(9101)
-    pending_one = {"role": "user", "content": "pending question one", "_ts": "8999"}
-    pending_two = {"role": "user", "content": "pending question two", "_ts": "9099"}
+    # The real send path (`sendMessage()` in static/messages.js) pushes its
+    # optimistic user row with `_pending:true`; the settle then re-emits that
+    # same turn row server-side. Carrying the stamp is what lets the settle
+    # window prove the pending row is counted twice (in `pre.length` AND in
+    # the appended-count floor) without deduplicating anything by text.
+    pending_one = {"role": "user", "content": "pending question one", "_ts": "8999", "_pending": True}
+    pending_two = {"role": "user", "content": "pending question two", "_ts": "9099", "_pending": True}
     resident = full[resident_oldest_idx:]
     done_one = full + turn_one
     done_two = full + turn_one + turn_two
@@ -539,8 +544,12 @@ def test_consecutive_settlements_keep_resident_rows_past_the_recovery_filter() -
     ordinary_first = [ts for ts in first["ts"] if ts not in recovery_ts]
     # #8994 — the cursor is the last server-issued DISPLAY coordinate and the
     # settle window publishes none of its own, so it must be unchanged here.
-    # The window still bounds memory: 55 resident rows, not the 204 settled.
-    assert first["count"] == 55, first
+    # The window still bounds memory: 54 resident rows after the settle filter
+    # removes the three recovery rows, not the 204 settled. The pending user
+    # row is stamped `_pending:true` (the real send path's mark), so the
+    # window's width subtracts the one row counted twice and stays anchored to
+    # the server cursor (147) instead of starting one row early.
+    assert first["count"] == 54, first
     assert first["oldestIdx"] == 147, first
     assert second["oldestIdx"] == first["oldestIdx"], (first, second)
     assert set(ordinary_first) <= set(second["ts"]), (
@@ -568,7 +577,9 @@ def test_consecutive_settlements_without_recovery_rows_keep_the_window_stable() 
     result = _settle_chain()
     first, second = result["afterFirst"], result["afterSecond"]
     # #8994 — cursor stays the server-issued coordinate across both settles.
-    assert first["count"] == 58, first
+    # 57 resident rows: 53 + the pending row + this turn's 4 rows, with the
+    # pending echo subtracted so the window starts exactly at the cursor.
+    assert first["count"] == 57, first
     assert first["oldestIdx"] == 147, first
     assert second["oldestIdx"] == 147, second
     assert set(first["ts"]) <= set(second["ts"]), second
@@ -589,7 +600,10 @@ def test_generation_change_between_settlements_keeps_the_guard() -> None:
     first, second = result["afterFirst"], result["afterSecond"]
     # #8994 — the cursor never becomes a window-derived coordinate, so a
     # rotation cannot march it either: it stays the server-issued value.
-    assert first["count"] == 55, first
+    # The pending row is `_pending:true` (real send path), so the width
+    # subtracts the row counted twice: 57 sliced rows minus the 3 recovery
+    # rows the settle filter removes = 54.
+    assert first["count"] == 54, first
     assert first["oldestIdx"] == 147, first
     # A rotation renumbers the raw space, but the window is anchored on the
     # resident array's own position, so no resident row is evicted by it.
