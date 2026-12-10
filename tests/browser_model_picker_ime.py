@@ -227,12 +227,25 @@ def main():
         prefix="hermes-ime-state-"
     ) as state, tempfile.TemporaryDirectory(prefix="hermes-ime-workspace-") as workspace:
         env = os.environ.copy()
+        # Same isolation contract as the other browser gates (e.g. browser_approval_first_click.py): no host
+        # WebUI settings or provider keys, and every Hermes home/config path inside this run's temp dirs.
+        # HERMES_BASE_HOME and HERMES_CONFIG_PATH must be pinned too: an inherited value outranks HERMES_HOME
+        # and would point the server at the caller's real profile.
+        for key in list(env):
+            if key.upper().startswith("HERMES_WEBUI_") or key.endswith("_API_KEY"):
+                env.pop(key, None)
+        env.pop("API_SERVER_KEY", None)
         env.update(
             {
                 "HERMES_HOME": home,
+                "HERMES_BASE_HOME": home,
+                "HERMES_CONFIG_PATH": os.path.join(home, "config.yaml"),
                 "HERMES_WEBUI_STATE_DIR": state,
                 "HERMES_WEBUI_DEFAULT_WORKSPACE": workspace,
+                "HERMES_WEBUI_HOST": "127.0.0.1",
                 "HERMES_WEBUI_PORT": str(port),
+                "NO_PROXY": "127.0.0.1,localhost",
+                "no_proxy": "127.0.0.1,localhost",
             }
         )
         server = subprocess.Popen(
