@@ -46,14 +46,23 @@ draft revision that the retire path identifies its draft by.
 reports whether the departing save must be skipped. It skips only for:
 
 - the exact retiring payload (text **and** files, at the same revision), or
-- an owned payload that is recorded as durably saved
-  (`owned.saved !== false`) and still matches the composer, or
+- an owned payload recorded as durably saved (`owned.saved === true`) and still
+  matching the composer, or
 - an unsettled steer whose composer is still empty (the cleared snapshot).
 
-The durability requirement matters: the uncertain-steer restore path now awaits
-`_steerPersistDraftForOwner()` and records `saved` on the owned entry. Ownership
-alone is not proof of persistence, so an owned payload that never reached the
-draft store is saved normally by New Chat instead of being skipped.
+The durability requirement matters: the uncertain-steer restore path awaits
+`_steerPersistDraftForOwner()` and records `saved` on the owned entry. Only a
+definite success makes the payload durable: an owned payload whose POST was
+rejected, or whose helper produced no explicit success, is saved normally by New
+Chat instead of being skipped. Ownership alone is not proof of persistence.
+
+The restore path also stores the revision the persisted payload owns, and the
+helper captures that revision **before** its POST settles. A user edit made while
+the POST is in flight bumps the revision again, and the restored payload must not
+adopt it: a later leftover retires only the revision it actually saved, so a
+newer retype of the same text survives both the visible composer and the stored
+draft. Re-reading the live revision after the await is the bug this guards
+against.
 
 Any other visible text is newer user input and is saved normally.
 
