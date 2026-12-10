@@ -55,7 +55,10 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from _browser_child_env import browser_child_env
+if __package__:  # python -m tests.<gate> (package import); else run as a script from tests/
+    from ._browser_child_env import browser_child_env
+else:
+    from _browser_child_env import browser_child_env
 
 NOT_ACCEPTED_TOAST = "Approval response not accepted."
 

@@ -11,7 +11,10 @@ import time
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
-from _browser_child_env import browser_child_env
+if __package__:  # python -m tests.<gate> (package import); else run as a script from tests/
+    from ._browser_child_env import browser_child_env
+else:
+    from _browser_child_env import browser_child_env
 from browser_conversation_lifecycle import _start_webui_server, _terminate_process
 from browser_reconnect_scene_redraw import INIT, fixture, session_route
 

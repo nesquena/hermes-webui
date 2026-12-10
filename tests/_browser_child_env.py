@@ -20,6 +20,10 @@ Policy:
   WebUI reads operator data or credentials is removed too.
 * The state roots, and every location whose unset default would fall back to
   the real home directory, are pinned inside ``state_dir``.
+* ``HERMES_DISABLE_LAZY_INSTALLS=1`` is always set: a gate whose pinned Agent
+  dir is empty can still find an Agent under ``$HOME`` (see ``PINNED_VARS``),
+  and the child must never install packages into it. The removal rule above
+  would otherwise drop an operator's own ``=1``.
 * Every path-like ``HERMES_*`` value in the result (pinned or supplied via
   ``extra``) must resolve inside ``state_dir``; anything else raises.
 * Everything else (``PATH``, ``LANG``, ``TMPDIR``, proxy and Playwright
@@ -39,6 +43,7 @@ __all__ = [
     "INHERITED_HERMES_ALLOWLIST",
     "DROPPED_NON_HERMES_VARS",
     "PINNED_VARS",
+    "PINNED_FLAGS",
     "browser_child_env",
 ]
 
@@ -82,14 +87,23 @@ PINNED_VARS: tuple[str, ...] = (
     "HERMES_WEBUI_STATE_DIR",
     "HERMES_WEBUI_SETTINGS_FILE",  # == the server default <STATE_DIR>/settings.json
     # Explicit Agent root. Note: when the dir holds no run_agent.py the server
-    # keeps searching (e.g. a `hermes` launcher on PATH); gates that must stay
-    # Agent-free write a run_agent.py stub there, as the lifecycle gates do.
+    # keeps searching (a `hermes` launcher on PATH, then $HOME/.hermes/hermes-agent,
+    # since HOME is inherited) and can import the operator's Agent at startup.
+    # Gates that must stay Agent-free write a run_agent.py stub there, as the
+    # lifecycle gates do; PINNED_FLAGS keeps any Agent it finds from lazy-installing.
     "HERMES_WEBUI_AGENT_DIR",
     "HERMES_WEBUI_DEFAULT_WORKSPACE",  # unset default: ~/workspace (created if missing)
     "HERMES_WEBUI_PLUGINS_DIR",  # unset default: ~/.hermes/plugins
     "HERMES_WEBUI_CLAUDE_PROJECTS_DIR",  # unset default: ~/.claude/projects
     "CODEX_HOME",  # unset default: ~/.codex
 )
+
+# Non-path values always set in the result (after the inherited HERMES_*
+# removal, before ``extra``). HERMES_DISABLE_LAZY_INSTALLS stops a discovered
+# Agent from installing packages into its own venv while a gate runs (the
+# early exit in hermes_cli/venv_sync.py). A gate may still override it via
+# ``extra=``.
+PINNED_FLAGS: dict[str, str] = {"HERMES_DISABLE_LAZY_INSTALLS": "1"}
 
 _PATH_SUFFIXES = ("_HOME", "_DIR", "_PATH", "_FILE")
 
@@ -158,6 +172,7 @@ def browser_child_env(
         "HERMES_WEBUI_CLAUDE_PROJECTS_DIR": os.fspath(state / "claude-projects"),
         "CODEX_HOME": os.fspath(state / "codex-home"),
     })
+    env.update(PINNED_FLAGS)
     env.update(overrides)
 
     checked = set(PINNED_VARS)

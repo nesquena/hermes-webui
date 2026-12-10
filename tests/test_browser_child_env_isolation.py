@@ -11,6 +11,7 @@ All values below are synthetic markers under ``tmp_path``.
 from __future__ import annotations
 
 import ast
+import importlib
 import json
 import os
 import re
@@ -23,6 +24,7 @@ import pytest
 from tests._browser_child_env import (
     DROPPED_NON_HERMES_VARS,
     INHERITED_HERMES_ALLOWLIST,
+    PINNED_FLAGS,
     PINNED_VARS,
     browser_child_env,
 )
@@ -469,3 +471,80 @@ def test_guard_flags_the_inheriting_shapes():
     problems = _uses_shared_helper(tree)
     assert any("does not import" in p for p in problems)
     assert any("Popen without env=" in p for p in problems)
+
+
+# ── lazy installs: always disabled in the child ──────────────────────────────
+
+def test_lazy_installs_are_disabled_whether_inherited_or_not(monkeypatch, tmp_path):
+    """A gate with an empty pinned Agent dir can still find an Agent under $HOME; the child must never
+    lazy-install into it, and the HERMES_* removal would otherwise drop an operator's own =1."""
+    assert PINNED_FLAGS == {"HERMES_DISABLE_LAZY_INSTALLS": "1"}
+    monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)
+    assert browser_child_env(tmp_path / "unset")["HERMES_DISABLE_LAZY_INSTALLS"] == "1"
+    for inherited in ("1", "0", ""):
+        monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", inherited)
+        assert browser_child_env(tmp_path / "set")["HERMES_DISABLE_LAZY_INSTALLS"] == "1"
+        assert browser_child_env(tmp_path / "inherit", inherit=("HERMES_DISABLE_LAZY_INSTALLS",))[
+            "HERMES_DISABLE_LAZY_INSTALLS"] == "1"
+    # a gate may still choose explicitly
+    explicit = browser_child_env(tmp_path / "explicit", extra={"HERMES_DISABLE_LAZY_INSTALLS": "0"})
+    assert explicit["HERMES_DISABLE_LAZY_INSTALLS"] == "0"
+
+
+# ── imports: gates run both as scripts and as package modules ────────────────
+
+def _helper_imports(tree: ast.AST) -> list[ast.ImportFrom]:
+    return [n for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module == "_browser_child_env"]
+
+
+def test_every_helper_import_works_both_as_a_script_and_as_a_package_module():
+    """`python tests/<gate>.py` needs the plain import; `python -m tests.<gate>` needs the package-relative
+    one. Each import, top-level or inside a function, sits in `if __package__:` (relative) / `else:` (plain)."""
+    offenders = {}
+    for path in BROWSER_GATES:
+        tree = _parse(path)
+        imports = _helper_imports(tree)
+        if not imports:
+            continue
+        guarded = [
+            n for n in ast.walk(tree)
+            if isinstance(n, ast.If) and isinstance(n.test, ast.Name) and n.test.id == "__package__"
+            and len(n.body) == 1 and len(n.orelse) == 1
+            and isinstance(n.body[0], ast.ImportFrom) and n.body[0].module == "_browser_child_env"
+            and n.body[0].level == 1
+            and isinstance(n.orelse[0], ast.ImportFrom) and n.orelse[0].module == "_browser_child_env"
+            and n.orelse[0].level == 0
+        ]
+        if len(imports) != 2 * len(guarded):
+            offenders[path.name] = f"{len(imports)} helper imports, {len(guarded)} guarded pairs"
+    assert not offenders, f"helper imports not package-aware: {offenders}"
+
+
+def test_gates_import_as_package_modules():
+    """The regression this pins: a bare `from _browser_child_env import ...` fails under `tests.<gate>`."""
+    path_before, modules_before = list(sys.path), dict(sys.modules)
+    failures = {}
+    try:
+        # As under `python -m tests.<gate>` from the repo root: tests/ itself is not on sys.path (pytest, a
+        # conftest or an earlier gate's own sys.path.insert may have put it there, which would hide the
+        # regression), and no top-level helper is cached. Reset both before every gate.
+        clean_path = [p for p in path_before if Path(p or ".").resolve() != TESTS_DIR]
+        for path in BROWSER_GATES:
+            if not _helper_imports(_parse(path)):
+                continue
+            sys.path[:] = clean_path
+            sys.modules.pop("_browser_child_env", None)
+            sys.modules.pop(f"tests.{path.stem}", None)
+            try:
+                importlib.import_module(f"tests.{path.stem}")
+            except ModuleNotFoundError as exc:
+                if exc.name == "_browser_child_env":
+                    failures[path.name] = str(exc)
+                # a missing third-party module (e.g. playwright) is the environment, not this regression
+    finally:
+        sys.path[:] = path_before
+        for name in set(sys.modules) - set(modules_before):
+            sys.modules.pop(name, None)
+        sys.modules.update(modules_before)  # put back anything popped above
+    assert not failures, failures
+

@@ -46,7 +46,10 @@ import time
 import urllib.error
 import urllib.request
 
-from _browser_child_env import browser_child_env
+if __package__:  # python -m tests.<gate> (package import); else run as a script from tests/
+    from ._browser_child_env import browser_child_env
+else:
+    from _browser_child_env import browser_child_env
 
 SID = "clarify-enter-test"
 SEND_KEYS = ("enter", "shift+enter", "ctrl+enter")

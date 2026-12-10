@@ -71,7 +71,10 @@ def main() -> int:
     sys.path.insert(0, str(REPO_ROOT / "tests"))
     try:
         import browser_conversation_lifecycle as lifecycle
-        from _browser_child_env import browser_child_env
+        if __package__:  # python -m tests.<gate> (package import); else run as a script from tests/
+            from ._browser_child_env import browser_child_env
+        else:
+            from _browser_child_env import browser_child_env
     except ImportError as exc:  # pragma: no cover - environment problem
         print(f"SETUP FAIL: cannot import lifecycle harness ({exc})", file=sys.stderr)
         return 2

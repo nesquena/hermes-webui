@@ -886,7 +886,10 @@ def main() -> int:
         '"""Empty agent stub for the Gateway-backed browser gate."""\n',
         encoding="utf-8",
     )
-    from _browser_child_env import browser_child_env
+    if __package__:  # python -m tests.<gate> (package import); else run as a script from tests/
+        from ._browser_child_env import browser_child_env
+    else:
+        from _browser_child_env import browser_child_env
 
     # One isolated child env: no inherited HERMES_* override or provider key
     # reaches the server, and every state path stays inside state_dir.

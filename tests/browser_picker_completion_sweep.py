@@ -44,7 +44,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
-from _browser_child_env import browser_child_env
+if __package__:  # python -m tests.<gate> (package import); else run as a script from tests/
+    from ._browser_child_env import browser_child_env
+else:
+    from _browser_child_env import browser_child_env
 import browser_project_picker_keyboard as kb  # shared drivers (same directory)
 
 PORT = int(os.getenv("PICKER_SWEEP_PORT", "8799"))

@@ -144,7 +144,10 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
-from _browser_child_env import browser_child_env
+if __package__:  # python -m tests.<gate> (package import); else run as a script from tests/
+    from ._browser_child_env import browser_child_env
+else:
+    from _browser_child_env import browser_child_env
 
 PORT = int(os.getenv("PROJECT_PICKER_PORT", "8798"))
 BASE = f"http://127.0.0.1:{PORT}"
