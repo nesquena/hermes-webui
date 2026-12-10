@@ -5841,18 +5841,31 @@ def _title_notification_block_end(value: str) -> int:
     """Return the offset just past a leading control block's closing ``]``, or -1.
 
     A completion's ``Output:`` body is free text and may itself contain ``]``
-    (``items=[1, 2]``). "The first bracket" truncates the block there and leaves
-    ``Build failed]`` looking like a human request; "the last bracket" runs past
-    the close and eats a human's own ``[WARN]``. The boundary is structural
-    instead: the close is the first ``]`` in the body with no unclosed ``[``
-    before it — exactly the bracket the formatter appends after the output.
+    (``items=[1, 2]``, or an isolated ``notice ] marker``). "The first bracket"
+    truncates the block there and leaves ``Build failed]`` looking like a human
+    request; "the last bracket" runs past the close and eats a human's own
+    ``[WARN]``. Brackets in the output are arbitrary text and are NOT assumed to
+    balance, so the close is located structurally instead: the formatter appends
+    exactly one ``]`` after the output and a block never contains a blank line,
+    so the close is the last character of the block — the text before the
+    block's blank-line separator, or the whole value when there is no separator.
     """
     head = _TITLE_OUTPUT_BLOCK_HEAD_RE.match(value)
     if head:
+        limit = min(len(value), head.end() + _TITLE_BLOCK_SCAN_LIMIT)
+        separator = _TITLE_BLOCK_SEPARATOR_RE.search(value, head.end())
+        window_end = separator.start() if separator else limit
+        stripped = value[head.end():window_end].rstrip()
+        if stripped.endswith(']'):
+            return head.end() + len(stripped)
+        # The block was cut by a human's text glued onto the same line, so its
+        # close is not the window's last character (``y] why does this ...``).
+        # Only here does a bracket scan apply: the close is a ``]`` with no
+        # unclosed ``[`` before it, and a ``[`` the output opened but never
+        # closed (``grep [``, a ``_truncate`` cut list) cannot supply one.
         depth = 0
         first_close = -1
-        limit = min(len(value), head.end() + _TITLE_BLOCK_SCAN_LIMIT)
-        for index in range(head.end(), limit):
+        for index in range(head.end(), window_end):
             char = value[index]
             if char == '[':
                 depth += 1
@@ -5862,16 +5875,6 @@ def _title_notification_block_end(value: str) -> int:
                 depth -= 1
                 if first_close < 0:
                     first_close = index + 1
-        # An output whose brackets never balance (``_truncate`` can cut a list
-        # mid-item, a ``grep [`` pattern stays open) has no structural close.
-        # The formatter appends exactly one ``]`` after the output, so the last
-        # one before the block's blank-line separator is that close; the first
-        # ``]`` only stands in when the separator holds none at all.
-        separator = _TITLE_BLOCK_SEPARATOR_RE.search(value, head.end())
-        window_end = separator.start() if separator else limit
-        last_close = value.rfind(']', head.end(), min(limit, window_end))
-        if last_close >= 0:
-            return last_close + 1
         return first_close
     for pattern in _TITLE_SIMPLE_BLOCK_RES:
         head = pattern.match(value)

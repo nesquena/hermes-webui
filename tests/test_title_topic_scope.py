@@ -747,3 +747,64 @@ def test_every_remaining_case_reaches_the_manual_caller(monkeypatch):
         assert status != 'empty_user_message', row
         assert (title, status) == ('Parser Provenance Fix', 'llm_aux'), row
         assert captured['user_text'] == expected, row
+
+
+# --- the output's brackets are arbitrary text, not a balanced structure ------
+# Review on #9398 (round 4). ``Output:`` is command output, so an unmatched ``]``
+# inside it (``notice ] marker``) is not the formatter's closing bracket. The
+# block close is structural — the last character before the block's blank line,
+# or of the value when there is none — so a lone ``]`` in the output neither
+# truncates the block nor leaks its tail (``marker Build failed]``) as a request.
+
+_ORPHAN_BRACKET_COMPLETION = (
+    '[IMPORTANT: Background process proc_1 completed (exit_code=1).\n'
+    'Command: make\n'
+    'Output:\nnotice ] marker\nBuild failed]'
+)
+_ORPHAN_BRACKET_WATCH_MATCH = (
+    '[IMPORTANT: Background process proc_1 matched watch pattern "fail".\n'
+    'Command: make\n'
+    'Matched output:\nnotice ] marker\nBuild failed]'
+)
+
+
+def test_a_notification_whose_output_has_an_unmatched_bracket_is_still_a_notification():
+    assert streaming._title_is_internal_user_text(_ORPHAN_BRACKET_COMPLETION) is True
+    assert streaming._title_strip_control_head(_ORPHAN_BRACKET_COMPLETION) == ''
+    assert streaming._title_user_request_text(
+        {'role': 'user', 'content': _ORPHAN_BRACKET_COMPLETION}) == ''
+    messages = [
+        {'role': 'user', 'content': _ORPHAN_BRACKET_COMPLETION},
+        {'role': 'assistant', 'content': 'ok'},
+    ]
+    assert streaming._title_exchange_for_unresolved_title(messages) == ('', '')
+
+
+def test_an_unmatched_bracket_notification_keeps_the_request_after_a_blank_line():
+    row = _ORPHAN_BRACKET_COMPLETION + '\n\nRepair the build configuration'
+    messages = [{'role': 'user', 'content': row}, {'role': 'assistant', 'content': 'ok'}]
+    assert streaming._title_exchange_for_unresolved_title(messages) == (
+        'Repair the build configuration',
+        'ok',
+    )
+
+
+def test_a_watch_match_notification_with_an_unmatched_bracket_is_still_a_notification():
+    assert streaming._title_is_internal_user_text(_ORPHAN_BRACKET_WATCH_MATCH) is True
+    assert streaming._title_strip_control_head(_ORPHAN_BRACKET_WATCH_MATCH) == ''
+    assert streaming._title_user_request_text(
+        {'role': 'user', 'content': _ORPHAN_BRACKET_WATCH_MATCH}) == ''
+    messages = [
+        {'role': 'user', 'content': _ORPHAN_BRACKET_WATCH_MATCH},
+        {'role': 'assistant', 'content': 'ok'},
+    ]
+    assert streaming._title_exchange_for_unresolved_title(messages) == ('', '')
+
+
+def test_an_unmatched_bracket_watch_match_keeps_the_request_after_a_blank_line():
+    row = _ORPHAN_BRACKET_WATCH_MATCH + '\n\nRepair the build configuration'
+    messages = [{'role': 'user', 'content': row}, {'role': 'assistant', 'content': 'ok'}]
+    assert streaming._title_exchange_for_unresolved_title(messages) == (
+        'Repair the build configuration',
+        'ok',
+    )
