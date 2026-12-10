@@ -9689,6 +9689,72 @@ def _register_seen_stable_id(key, msg, seen_stable_by_key) -> None:
         kept.append(stable_id)
 
 
+def _register_idless_turn_owner(key, msg, idless_turn_owners_by_key) -> None:
+    """Record the turn token of an id-less retained row for ``key``.
+
+    #8574 review (nesquena-hermes 2026-12-09): ``_reconcile_prefix_occurrence_
+    ownership`` deliberately keeps a historical row that carries its OWN
+    ``_active_turn_token`` but no durable id in its id-less shape — the token
+    already names the turn it belongs to. ``seen_stable_by_key`` cannot express
+    that: it registers ids only, so the key's kept-ownership list is ``[None]``
+    and a later same-text row with a VALID id is rejected as a replay of a row
+    that never proved any ownership. The token plus the row's own clock is the
+    missing proof. Only the id-less shape is recorded here; an id-bearing row
+    proves its own occurrence through ``seen_stable_by_key``.
+    """
+    if key is None or not isinstance(msg, dict):
+        return
+    stable_id, stable_valid = _stable_message_ownership_id(msg)
+    if stable_valid and stable_id is not None:
+        return
+    token = msg.get("_active_turn_token")
+    if not token:
+        return
+    clock = (msg.get("timestamp"), msg.get("_ts"))
+    try:
+        hash(clock)
+    except TypeError:
+        return
+    records = idless_turn_owners_by_key.get(key)
+    if not isinstance(records, set):
+        records = set()
+        idless_turn_owners_by_key[key] = records
+    records.add((str(token), clock))
+
+
+def _idless_turn_owner_grants_independence(
+    key, msg, idless_turn_owners_by_key
+) -> bool:
+    """True when a later valid-id row is NOT a replay of the id-less owners.
+
+    A retained row that names its own turn with a DIFFERENT token AND a
+    DISTINCT, present clock is an independent occurrence, so the later row
+    carrying its own valid durable id must be retained rather than collapsed
+    into it. Two rows repeating one token are the same turn replayed, and a
+    kept clock that is missing cannot separate two occurrences — both keep the
+    legacy collapse. With no recorded row at all the inbound row proved no
+    identity and the conservative collapse stands.
+    """
+    stable_id, stable_valid = _stable_message_ownership_id(msg)
+    if not (stable_valid and stable_id is not None):
+        return False
+    records = idless_turn_owners_by_key.get(key)
+    if not records:
+        return False
+    incoming = msg.get("_active_turn_token") if isinstance(msg, dict) else None
+    incoming_clock = (msg.get("timestamp"), msg.get("_ts"))
+    if incoming_clock[0] is None and incoming_clock[1] is None:
+        return False
+    for token, clock in records:
+        if str(incoming) == token:
+            continue
+        if clock[0] is None and clock[1] is None:
+            continue
+        if clock != incoming_clock:
+            return True
+    return False
+
+
 def _register_retained_owner_slot(key, msg, slot, retained_owner_slots) -> None:
     """Record the ``deduped`` slot a retained durable owner occupies for ``key``.
 
@@ -9835,6 +9901,14 @@ def _deduplicate_context_messages(messages, protected_rows=None):
     # finding 2): lets a content collision distinguish a replayed duplicate
     # from an independently owned occurrence that repeats content verbatim.
     seen_stable_by_key = {}
+    # #8574 review (nesquena-hermes 2026-12-09): the turn tokens and clocks of
+    # id-less RETAINED rows, ``key -> {(token, clock), ...}``. An id-less row
+    # that names its own turn at a distinct, present clock is an independent
+    # historical occurrence, not a replay target, so a later same-text row that
+    # carries a valid durable id must be retained instead of collapsed into it
+    # (see the identity branch below). Missing clocks stay conservative: two
+    # copies of one row (the cancel/state-db projection shape) collapse.
+    idless_turn_owners_by_key = {}
     # Slot-side counterpart of ``seen_stable_by_key`` (#8574 gate certification
     # RED finding 2): ``key -> [(stable_id, slot), ...]`` naming the slot each
     # RETAINED durable owner for that key occupies. The id registry above is
@@ -10214,12 +10288,18 @@ def _deduplicate_context_messages(messages, protected_rows=None):
             # negative or non-integer id fails safely to this legacy collapse.
             stable_id, stable_valid = _stable_message_ownership_id(msg)
             kept_ids = seen_stable_by_key.get(key) or [None]
-            if not (
+            kept_owned = [value for value in kept_ids if value is not None]
+            independently_owned = (
                 stable_valid
                 and stable_id is not None
-                and all(
-                    other is not None and other != stable_id
-                    for other in kept_ids
+                and all(other is not None and other != stable_id for other in kept_ids)
+            )
+            if not independently_owned and not (
+                stable_valid
+                and stable_id is not None
+                and not kept_owned
+                and _idless_turn_owner_grants_independence(
+                    key, msg, idless_turn_owners_by_key
                 )
             ):
                 continue
@@ -10230,6 +10310,7 @@ def _deduplicate_context_messages(messages, protected_rows=None):
             seen_stable_by_key[key] = [
                 stable_id if (stable_valid and stable_id is not None) else None
             ]
+            _register_idless_turn_owner(key, msg, idless_turn_owners_by_key)
         deduped.append(msg)
         if key is not None:
             _register_retained_owner_slot(

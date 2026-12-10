@@ -2540,3 +2540,133 @@ def test_dedup_still_collapses_a_genuine_long_replay():
         "an id-less replay carrying byte-identical content must still collapse; "
         f"got {_contents(out)}"
     )
+
+
+# ── #8574 review (nesquena-hermes 2026-12-09) ────────────────────────────
+#
+# The earlier historical user row names its own turn with an active-turn
+# token but carries NO stable id; the later historical row repeats the same
+# text at a DIFFERENT timestamp and DOES carry valid id 3. The ownership
+# reconcile deliberately keeps the earlier row id-less (its token already
+# names its turn), so the identity dedup's per-key ownership list held only
+# ``None`` and rejected the later valid owner: the persisted model context
+# lost that later historical input while the display transcript kept it.
+# ─────────────────────────────────────────────────────────────────────────
+
+_P3_IDLESS_TOKEN_THEN_OWNER_HISTORY = [
+    {
+        "role": "user",
+        "content": "higher",
+        "timestamp": 100.0,
+        "_active_turn_token": "historical:100",
+    },
+    {"role": "assistant", "content": "guess 50", "timestamp": 101.0, "id": 2},
+    {"role": "user", "content": "higher", "timestamp": 102.0, "id": 3},
+    {"role": "assistant", "content": "guess 75", "timestamp": 103.0, "id": 4},
+]
+
+
+def test_reconcile_and_dedup_keep_a_later_owner_behind_an_idless_token_owner():
+    """The later valid owner must survive behind an id-less token owner."""
+    from api.streaming import _deduplicate_context_messages
+    from api.streaming import _reconcile_prefix_occurrence_ownership
+
+    reconciled = _reconcile_prefix_occurrence_ownership(
+        copy.deepcopy(_P3_IDLESS_TOKEN_THEN_OWNER_HISTORY),
+        [],
+        {"token": "current:200", "text": "lower"},
+    )
+    assert _user_owner_pairs(reconciled) == [
+        (None, "historical:100"),
+        (3, None),
+    ], (
+        "the earlier token-bearing row keeps its id-less shape and the later "
+        f"row keeps id 3; got owners={_user_owner_pairs(reconciled)}"
+    )
+    deduped = _deduplicate_context_messages(copy.deepcopy(reconciled))
+    assert _user_owner_pairs(deduped) == [(None, "historical:100"), (3, None)], (
+        "the later independent historical input must survive the identity "
+        f"dedup; got owners={_user_owner_pairs(deduped)}"
+    )
+    assert _contents(deduped) == ["higher", "guess 50", "higher", "guess 75"], (
+        f"the complete ordered context must survive; got {_contents(deduped)}"
+    )
+
+
+def test_sync_chat_keeps_a_later_owner_behind_an_idless_token_owner(
+    tmp_path, monkeypatch
+):
+    """Over the real route and a cold load both ordered inputs survive."""
+    sid = "i8574-p3-idless-token-then-owner"
+    reloaded = _sync_http_send(
+        tmp_path,
+        monkeypatch,
+        sid,
+        copy.deepcopy(_P3_IDLESS_TOKEN_THEN_OWNER_HISTORY),
+        "lower",
+        "guess 90",
+    )
+    assert reloaded is not None
+    expected = ["higher", "guess 50", "higher", "guess 75", "lower", "guess 90"]
+    assert _contents(reloaded.context_messages) == expected, (
+        "the persisted model context must keep BOTH historical inputs and this "
+        f"turn; got {_contents(reloaded.context_messages)}"
+    )
+    context_pairs = _user_owner_pairs(reloaded.context_messages)
+    assert context_pairs[:2] == [(None, "historical:100"), (3, None)], (
+        "the earlier token owner stays id-less and the later valid owner keeps "
+        f"id 3, in order; got owners={context_pairs}"
+    )
+    assert _contents(reloaded.messages) == expected, (
+        f"the display transcript must agree; got {_contents(reloaded.messages)}"
+    )
+
+    follow_up = _sync_http_send(
+        tmp_path,
+        monkeypatch,
+        sid,
+        copy.deepcopy(reloaded.context_messages),
+        "done",
+        "finished",
+        reseed=False,
+    )
+    assert follow_up is not None
+    follow_pairs = _user_owner_pairs(follow_up.context_messages)
+    assert follow_pairs[:2] == [(None, "historical:100"), (3, None)], (
+        "a cold follow-up must keep the same ordered ownership set; got "
+        f"owners={follow_pairs}"
+    )
+    assert _contents(follow_up.context_messages) == expected + ["done", "finished"], (
+        "the cold follow-up context must be the retained history in order "
+        f"followed by the new exchange; got {_contents(follow_up.context_messages)}"
+    )
+
+
+def test_dedup_collapses_an_idless_token_copy_that_has_no_clock():
+    """Control: without a clock, a token-bearing copy is still one occurrence.
+
+    The cancel/state-db projection can carry the SAME row twice — one copy
+    id-less with the turn token, the other with a durable id, both with no
+    timestamp. A valid id alone must not turn that pair into two turns: the
+    missing clock cannot separate two occurrences, so the legacy collapse
+    stands.
+    """
+    from api.streaming import _deduplicate_context_messages
+
+    rows = [
+        {"role": "user", "content": "PRIOR_Q1", "_active_turn_token": "s1:1"},
+        {
+            "role": "user",
+            "content": "PRIOR_Q1",
+            "id": 1,
+            "_source": "state_db",
+        },
+    ]
+    out = _deduplicate_context_messages(copy.deepcopy(rows))
+    assert _contents(out) == ["PRIOR_Q1"], (
+        "an id-less token copy with no clock is a replay of the same row, not "
+        f"an independent occurrence; got {_contents(out)}"
+    )
+    assert out[0].get("_active_turn_token") == "s1:1" and "id" not in out[0], (
+        f"the retained row must stay the token-bearing first copy; got {out[0]}"
+    )
