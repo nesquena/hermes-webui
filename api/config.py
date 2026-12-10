@@ -3896,8 +3896,8 @@ def resolve_model_provider(model_id: str, *, explicitly_picked: bool = False) ->
                 for _entry in _custom_cfg:
                     if isinstance(_entry, dict) and _entry.get("name", "").strip() == prefix:
                         _slug = _custom_provider_slug_from_name(prefix)
-                        _base = (_entry.get("base_url") or "").strip()
-                        return _finalize(model_id, _slug, _base or None)
+                        _base = _custom_record_base_url(_entry)
+                        return _finalize(model_id, _slug, _base)
 
         # If a custom endpoint base_url is configured, don't reroute through OpenRouter
         # just because the model name contains a slash (e.g. google/gemma-4-26b-a4b).

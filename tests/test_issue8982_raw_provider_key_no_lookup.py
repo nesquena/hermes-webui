@@ -139,3 +139,56 @@ def test_resolver_reads_a_malformed_endpoint_as_absent(monkeypatch, malformed):
     spelling. Master raised here; this pins the fold's resolver half on its own."""
     _apply(monkeypatch, _raw_cfg(malformed))
     assert config.resolve_model_provider(_MODEL) == (_MODEL, "custom:relay", None)
+
+
+# --- the slash-prefixed spelling of a legacy custom_providers row, and the other endpoint fields ---------------
+
+
+def _slash_cfg(record_url, *, absent=False):
+    """A legacy ``custom_providers[]`` row reached through a ``<name>/<model>`` id while another provider
+    is active, the cross-provider route in ``resolve_model_provider``."""
+    row = {"name": "gate-relay", "api_key": _KEY}
+    if not absent:
+        row["base_url"] = record_url
+    return {"model": {"provider": "openai"}, "providers": {}, "custom_providers": [row]}
+
+
+_SLASH_MODEL = "gate-relay/issue8982-unlisted"
+
+
+def _slash_hydrate():
+    model, provider, base_url, api_key = routes._session_context_length_lookup_state(_SLASH_MODEL, "gate-relay")
+    routes._resolve_context_length_for_session_model(
+        model, provider, base_url=base_url, api_key=api_key,
+        caller_key_only=routes._session_context_lookup_uses_chat_route(provider),
+    )
+
+
+@pytest.mark.parametrize("malformed", _MALFORMED, ids=["int", "float", "list"])
+def test_slash_route_to_a_malformed_legacy_row_gives_no_key(monkeypatch, malformed):
+    _apply(monkeypatch, _slash_cfg(malformed))
+    calls = _install_recorder(monkeypatch)
+    _slash_hydrate()
+    assert len(calls) == 1, calls
+    assert not calls[0]["api_key"], calls[0]
+
+
+@pytest.mark.parametrize("shape", ["absent", "valid"])
+def test_slash_route_controls(monkeypatch, shape):
+    _apply(monkeypatch, _slash_cfg(_GOOD_URL, absent=shape == "absent"))
+    calls = _install_recorder(monkeypatch)
+    _slash_hydrate()
+    assert len(calls) == 1, calls
+    if shape == "absent":
+        assert not calls[0]["api_key"], calls[0]
+    else:
+        assert (calls[0]["base_url"], calls[0]["api_key"]) == (_GOOD_URL, _KEY), calls[0]
+
+
+@pytest.mark.parametrize("field", ["api", "url"])
+def test_key_selection_withholds_the_key_for_every_endpoint_field(monkeypatch, field):
+    """The selection guard covers every endpoint spelling the Agent reads, not only ``base_url``."""
+    cfg = {"model": {"default": _MODEL, "provider": "relay"},
+           "providers": {"relay": {field: 123, "api_key": _KEY, "models": [_MODEL]}}, "custom_providers": []}
+    _apply(monkeypatch, cfg)
+    assert routes._context_length_config_api_key_and_owner("relay", cfg) == ("", frozenset())
