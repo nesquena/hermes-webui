@@ -194,9 +194,17 @@ def restart_active_profile_gateway(
             text=True,
             env=env,
         )
+        # Register before the bounded synchronous wait: if communicate() raises
+        # anything other than a timeout, this process still owns a child whose
+        # liveness is unknown, so the reaper must be able to collect it. A
+        # normally completing child is discarded right after communicate().
+        with _ACTIVE_RESTART_LOCK:
+            _ACTIVE_RESTART_PROCS.add(proc)
 
         try:
             stdout, stderr = proc.communicate(timeout=quick_timeout_seconds)
+            with _ACTIVE_RESTART_LOCK:
+                _ACTIVE_RESTART_PROCS.discard(proc)
             _release_lock()
             stdout = (stdout or "").strip()
             stderr = (stderr or "").strip()
@@ -223,9 +231,8 @@ def restart_active_profile_gateway(
                 quick_timeout_seconds,
             )
 
-            with _ACTIVE_RESTART_LOCK:
-                _ACTIVE_RESTART_PROCS.add(proc)
-
+            # Already registered above; the entry stays so a later reaper tick
+            # can collect the child while its liveness is unknown.
             threading.Thread(target=_consume_stream, args=(proc.stdout,), daemon=True).start()
             threading.Thread(target=_consume_stream, args=(proc.stderr,), daemon=True).start()
 

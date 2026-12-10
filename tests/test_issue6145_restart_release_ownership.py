@@ -13,6 +13,8 @@ Cases (defects on the reviewed head):
    ``reap_stray_restart_processes()``;
 2. a guarded ``poll()`` that proves completion retires the entry immediately;
 3. ``poll()`` raising is "liveness unknown", not "reaped";
+4. an unexpected error from ``communicate()`` (not a timeout) still leaves the
+   child registered, because its liveness is unknown;
    plus the controls: a normally reaped child is retired at once, and the
    gateway lock is still released on the unknown-liveness path.
 """
@@ -40,7 +42,13 @@ _LOCK_WAIT_SECONDS = 5.0
 class _FakeProc:
     """Minimal ``Popen`` double with a scripted wait/poll sequence."""
 
-    def __init__(self, waits=("timeout", "timeout", "timeout"), poll_value=None, poll_raises=None):
+    def __init__(
+        self,
+        waits=("timeout", "timeout", "timeout"),
+        poll_value=None,
+        poll_raises=None,
+        communicate_error=None,
+    ):
         self.returncode = None
         self.stdout = None
         self.stderr = None
@@ -49,11 +57,14 @@ class _FakeProc:
         self._wait_calls = 0
         self.poll_value = poll_value
         self.poll_raises = poll_raises
+        self.communicate_error = communicate_error
         self.terminated = 0
         self.killed = 0
 
     # --- Popen surface -----------------------------------------------------
     def communicate(self, timeout=None):
+        if self.communicate_error is not None:
+            raise self.communicate_error
         raise subprocess.TimeoutExpired(cmd="hermes gateway restart", timeout=float(timeout or 0.0))
 
     def wait(self, timeout=None):
@@ -83,6 +94,7 @@ class _FakeProc:
 @pytest.fixture(autouse=True)
 def _clean_restart_state():
     with _ACTIVE_RESTART_LOCK:
+        saved = set(_ACTIVE_RESTART_PROCS)
         _ACTIVE_RESTART_PROCS.clear()
     while _GATEWAY_RESTART_LOCK.locked():
         _GATEWAY_RESTART_LOCK.release()
@@ -92,6 +104,7 @@ def _clean_restart_state():
         time.sleep(0.01)
     with _ACTIVE_RESTART_LOCK:
         _ACTIVE_RESTART_PROCS.clear()
+        _ACTIVE_RESTART_PROCS.update(saved)
 
 
 def _arm(monkeypatch, proc):
@@ -100,6 +113,13 @@ def _arm(monkeypatch, proc):
     monkeypatch.setattr(
         "api.gateway_restart._gateway_restart_profile_context",
         lambda profile=None: (Path("/tmp/hermes-home"), None),
+    )
+    # The restart helper reads ownership before spawning anything. Pin it to
+    # local so a host with a remote (or unproven loopback) gateway URL
+    # configured cannot turn every case below into ``external``.
+    monkeypatch.setattr(
+        "api.gateway_restart.gateway_lifecycle_capability",
+        lambda profile=None: {"managed": True, "reason": "local_gateway"},
     )
 
 
@@ -166,3 +186,16 @@ def test_reaped_child_is_retired_immediately(monkeypatch):
 
     assert proc.returncode == 0
     assert not _registered(proc), "a child whose return code is known must be retired right away"
+
+
+def test_unexpected_communicate_error_keeps_the_child_registered(monkeypatch):
+    proc = _FakeProc(communicate_error=OSError("pipe closed while reading the restart output"))
+    _arm(monkeypatch, proc)
+
+    resp = restart_active_profile_gateway(quick_timeout_seconds=0.01)
+
+    assert resp["status"] == "failed", resp
+    assert _registered(proc), (
+        "an unexpected communicate() error leaves the child's liveness unknown; dropping it "
+        "hides a possibly live gateway restart child from the reaper"
+    )
