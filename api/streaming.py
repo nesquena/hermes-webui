@@ -5982,15 +5982,25 @@ _BARE_HOST_RE = re.compile(
 )
 
 # The same complete-host rule, anchored to the whole string. A title that is
-# exactly a bare host (`cs.stanford.edu`, `example.company`) names nothing, so
-# it must be refused the same way a full URL is — the host policy is one rule,
-# not a per-call-site suffix list (#9389).
+# exactly a bare host (`cs.stanford.edu`) names nothing, so it must be refused
+# the same way a full URL is — the host policy is one rule, not a per-call-site
+# suffix list (#9389).
 _BARE_HOST_ONLY_RE = re.compile(
     r'\A(?P<host>(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)+'
     r'(?P<suffix>[a-zA-Z]{2,}))(?![a-zA-Z0-9-])'
-    r'(?::\d+)?(?P<path>/[^' + _LINK_STOP_CHARS + r']*)?\Z',
+    r'(?P<port>:\d+)?(?P<path>/[^' + _LINK_STOP_CHARS + r']*)?\Z',
     re.IGNORECASE,
 )
+
+# Host suffixes a bare two-label name needs before it is refused. A bare
+# `word.word` is ambiguous — `Promise.all` and `example.com` are the same shape
+# — so without extra evidence (3+ labels, a path, a port) only a known host
+# suffix makes it a host. This is the list the host rule replaced; a bare name
+# that only looks like a host is the cheaper mistake (#9389).
+_LINK_HOST_SUFFIXES = frozenset({
+    'com', 'org', 'net', 'io', 'dev', 'ai', 'co', 'me', 'app', 'sh', 'gg',
+    'so', 'xyz', 'info', 'cn', 'kr', 'jp', 'ru', 'de', 'uk', 'fr',
+})
 
 
 def _strip_bare_host(match: 're.Match[str]') -> str:
@@ -6007,16 +6017,25 @@ def _is_bare_host_name(text: str) -> bool:
     """True when *text* is exactly a bare host, filename exceptions aside.
 
     The complete-host boundary is the same one the user-side stripper uses:
-    `example.company` is a host, and `example.com` inside `example.company` is
-    not a complete host. A filename that only looks like a host (`Node.js`,
-    `config.yaml`) is not a host, so a legitimate product title survives (#9389).
+    `example.com` inside `example.company` is not a complete host. A filename
+    that only looks like a host (`Node.js`, `config.yaml`) is not a host, so a
+    legitimate product title survives (#9389).
+
+    A bare `word.word` is ambiguous — `Promise.all` and `example.com` are the
+    same shape — so the complete-host rule only decides on its own when the
+    name carries extra evidence: three or more labels, a path, or a port. With
+    no extra evidence the suffix has to be a known host suffix; otherwise the
+    name is a code name or a product name and stays a usable title (#9389).
     """
     m = _BARE_HOST_ONLY_RE.match(str(text or '').strip())
     if not m:
         return False
-    if not m.group('path') and m.group('suffix').lower() in _LINK_FILE_SUFFIXES:
+    suffix = m.group('suffix').lower()
+    if not m.group('path') and suffix in _LINK_FILE_SUFFIXES:
         return False
-    return True
+    if m.group('path') or m.group('port') or m.group('host').count('.') >= 2:
+        return True
+    return suffix in _LINK_HOST_SUFFIXES
 
 
 def _strip_links_for_script_tally(text: str) -> str:
@@ -6214,9 +6233,11 @@ def _is_url_shaped_title(title) -> bool:
     refuses these.
 
     A bare host is judged by the same complete-host rule as the user-side
-    stripper, so every real suffix is covered — ``cs.stanford.edu`` and
-    ``example.company`` are hosts just like ``example.com`` — while a filename
-    that only looks like a host (``Node.js``) stays a usable title.
+    stripper, but a bare `word.word` needs evidence before it is a host: three
+    or more labels, a path or a port, or a known host suffix. So
+    ``cs.stanford.edu`` and ``example.company/how-to-merge-two-dicts`` are
+    hosts, while a code name (``Promise.all``, ``os.path``) and a filename that
+    only looks like a host (``Node.js``) stay usable titles.
     """
     s = str(title or '').strip()
     if not s:

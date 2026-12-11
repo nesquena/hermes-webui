@@ -290,9 +290,18 @@ def test_aux_route_refuses_a_url_shaped_model_reply(monkeypatch):
 # is not a whitelist question.
 
 # Suffixes outside the old fixed list, plus the ones that were already listed.
+#
+# `example.company` used to sit here as a bare two-label name. Review round 4
+# made a bare `word.word` ambiguous (`Promise.all` and `example.com` are the
+# same shape), so a bare two-label name is refused only on a known host suffix.
+# The suffix-outside-the-list coverage is kept at full strength through a name
+# that carries extra evidence: 3+ labels (`cs.stanford.edu`) or a path
+# (`example.company/how-to-merge-two-dicts`). A bare `example.company` is now
+# the accepted cheaper mistake — see
+# `test_a_bare_two_label_name_off_the_known_suffixes_is_kept`.
 OUTSIDE_OLD_SUFFIX_LIST = [
     "cs.stanford.edu",
-    "example.company",
+    "example.company/how-to-merge-two-dicts",
 ]
 
 # Hosts that were already refused by the old fixed list.
@@ -670,3 +679,93 @@ def test_a_filename_does_not_claim_the_first_links_topic():
     assert _first_link_topic("Node.js 教程 github.com/owner/phonetrack") == (
         "phonetrack"
     )
+
+
+# ── review round 4: a code name must not be mistaken for a host ─────────────
+#
+# The complete-host rule judged *any* single `word.word` title as a host, so a
+# code name or a product name was refused just like `cs.stanford.edu`. The
+# reviewer's cheaper mistake: a bare two-label name is refused only when its
+# suffix is a known host suffix, and the complete-host rule needs extra
+# evidence — 3+ labels, a path or a port — before it decides on its own.
+
+# Single `word.word` titles that are code names, library paths or product
+# names. None of them is a host, and all of them must stay usable titles.
+CODE_NAME_TITLES = [
+    "Promise.all",
+    "Object.keys",
+    "JSON.stringify",
+    "os.path",
+    "torch.nn",
+    "np.array",
+    "pandas.DataFrame",
+    "Mr.Robot",
+    "git.config",
+    "user.email",
+]
+
+# Two-label titles whose suffix is a file extension: the file-suffix exemption
+# must keep working, so these stay usable for the same reason as before.
+FILE_SUFFIX_TITLES = [
+    "Node.js",
+    "config.yaml",
+    "console.log",
+]
+
+# Hosts that carry extra evidence (3+ labels, or a path), so the complete-host
+# rule still refuses them on its own.
+HOST_TITLES_WITH_EVIDENCE = [
+    "cs.stanford.edu",
+    "example.company/how-to-merge-two-dicts",
+]
+
+
+@pytest.mark.parametrize("title", CODE_NAME_TITLES + FILE_SUFFIX_TITLES)
+def test_a_code_name_or_filename_title_is_not_refused(title):
+    """`Promise.all` is a code name, not a host: it must stay a usable title."""
+    from api.streaming import _is_generic_fallback_title, _is_url_shaped_title
+
+    assert _is_url_shaped_title(title) is False, (
+        f"{title!r} is a code name or a filename, not a host"
+    )
+    assert _is_generic_fallback_title(title) is False
+
+
+@pytest.mark.parametrize("title", HOST_TITLES_WITH_EVIDENCE)
+def test_a_host_with_extra_evidence_is_still_refused(title):
+    """3+ labels or a path is extra evidence, so the host rule still applies."""
+    from api.streaming import _is_generic_fallback_title, _is_url_shaped_title
+
+    assert _is_url_shaped_title(title) is True, (
+        f"{title!r} carries extra evidence and is a host"
+    )
+    assert _is_generic_fallback_title(title) is True
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "example.com",
+        "example.org",
+        "example.io",
+        "example.dev",
+        "example.co",
+    ],
+)
+def test_a_bare_two_label_name_on_a_known_host_suffix_is_refused(title):
+    """A bare two-label name is refused only on a known host suffix."""
+    from api.streaming import _is_generic_fallback_title, _is_url_shaped_title
+
+    assert _is_url_shaped_title(title) is True, (
+        f"{title!r} is a bare host on a known suffix; it names nothing"
+    )
+    assert _is_generic_fallback_title(title) is True
+
+
+def test_a_bare_two_label_name_off_the_known_suffixes_is_kept():
+    """The accepted cost of the trade-off: a bare `example.company` has no
+    extra evidence and no known suffix, so it stays a usable title."""
+    from api.streaming import _is_generic_fallback_title, _is_url_shaped_title
+
+    assert _is_url_shaped_title("example.company") is False
+    assert _is_generic_fallback_title("example.company") is False
