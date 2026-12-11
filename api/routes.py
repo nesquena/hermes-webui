@@ -2678,13 +2678,32 @@ _CRON_TRIGGER_POLL_INTERVAL_S = 5.0
 _CRON_TRIGGER_CLAIM_TIMEOUT_S = 180.0
 
 
+def _cron_job_can_queue_via_trigger(job) -> bool:
+    """Only active scheduled jobs can use trigger_job without mutating persisted lifecycle state."""
+    if not isinstance(job, dict):
+        return False
+    if not job.get("enabled", True):
+        return False
+    state = str(job.get("state") or "scheduled").strip().lower()
+    if state != "scheduled":
+        return False
+    if job.get("paused_at") or job.get("paused_reason"):
+        return False
+    return True
+
+
 def _try_run_cron_via_trigger(job, profile_home) -> bool:
     """Queue a manual run via persisted trigger when a live ticker owns profile_home.
 
     Returns True when the trigger path took ownership (completed, timed out, or
     missing job) so the caller must not spawn a duplicate subprocess. Returns
-    False when no live ticker is available or queueing failed before persisting.
+    False when no live ticker is available, the job is paused/disabled/terminal
+    (so trigger_job would mutate persisted lifecycle state), or queueing failed
+    before persisting.
     """
+    if not _cron_job_can_queue_via_trigger(job):
+        return False
+
     job_id = job.get("id", "")
     if profile_home is None:
         store_scope = nullcontext
@@ -2695,7 +2714,10 @@ def _try_run_cron_via_trigger(job, profile_home) -> bool:
 
     try:
         from cron.executions import latest_execution
+        import cron.jobs as cron_jobs
         from cron.jobs import get_ticker_heartbeat_age, trigger_job
+
+        get_job = getattr(cron_jobs, "get_job", None)
 
         with store_scope():
             age = get_ticker_heartbeat_age()
@@ -2705,6 +2727,16 @@ def _try_run_cron_via_trigger(job, profile_home) -> bool:
             baseline = latest_execution(job_id)
         baseline_id = baseline.get("id") if isinstance(baseline, dict) else None
         with store_scope(), _cron_agent_jobs_lock():
+            if get_job is not None:
+                current = get_job(job_id)
+                if current is None:
+                    logger.warning(
+                        "Manual cron run for %s could not be queued via trigger (job missing)",
+                        job_id,
+                    )
+                    return True
+                if not _cron_job_can_queue_via_trigger(current):
+                    return False
             triggered = trigger_job(job_id)
     except ImportError:
         return False
