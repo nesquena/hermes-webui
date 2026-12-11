@@ -14150,6 +14150,11 @@ def _session_message_key_with_sidecar(base_key: tuple, msg: dict) -> tuple:
 _SESSION_MESSAGE_IMAGE_PART_TYPES = {"image", "image_url", "input_image"}
 _WEBUI_TRUSTED_AGENT_INPUT_FIELD = "_webui_trusted_agent_input_text"
 _WEBUI_UNMATCHED_NATIVE_IMAGE_MIRROR_FIELD = "_webui_unmatched_native_image_mirror"
+# Private merge bookkeeping (never a public message id): set on a state.db row
+# that a visible-key candidate matched but no occurrence proof could bind to an
+# already-saved row.  The merge keeps it (#9368), and the context dedupe must
+# not collapse it back into the historical occurrence it merely resembles.
+_WEBUI_DISTINCT_OCCURRENCE_FIELD = "_webui_distinct_occurrence"
 
 
 def _agent_durable_multimodal_content(msg: dict) -> str | None:
@@ -14446,6 +14451,9 @@ def _suppress_native_image_display_mirrors(
             )
         )
 
+    state_mirror_key_counts = collections.Counter(
+        key for key in state_mirror_keys if key is not None
+    )
     suppress = set()
     marked = {}
     for index, key in enumerate(state_mirror_keys):
@@ -14489,6 +14497,25 @@ def _suppress_native_image_display_mirrors(
                 and (stable_id is None or stable_id_counts[stable_id] == 1)
                 and _message_private_identity_compatible(context, message)
             ):
+                matched = context
+            if (
+                matched is None
+                and display is not None
+                and display_link_valid
+                and state_mirror_key_counts[key] == 1
+                and not (context_row_id_valid and context_row_id is not None)
+                and (not row_id_valid or row_id is None or row_id_counts[row_id] == 1)
+                and _message_private_identity_compatible(context, message)
+            ):
+                # No durable row id is needed here: the known image-bearing
+                # context and its display bubble are one turn at the same
+                # exact clock, and this state row is the COMPLETE scalar
+                # projection of that context (its text parts, its appended
+                # notes, one token per image part).  The projection is the
+                # occurrence evidence; a scalar that merely mentions the token
+                # can never produce it (#9368).  Ambiguous shapes are excluded:
+                # a key shared by several state rows, or a context row that
+                # names a different durable id, keeps every candidate row.
                 matched = context
         if (
             matched is not None
@@ -15456,8 +15483,12 @@ def _same_native_image_row(first: dict | None, second: dict | None) -> bool:
     parts), while the Agent store keeps the scalar mirror of it (the text with
     ``[screenshot]`` tokens).  Their exact multimodal mirror identity — exact
     timestamp plus the projected text — proves the pair, which a second-level
-    clock or a raw-text comparison cannot.  Both directions are checked because
-    callers may hand the two stores over in either order.
+    clock or a raw-text comparison cannot.  The timestamp is part of the
+    identity on purpose: two distinct image turns can project to the same
+    ``[screenshot] <text>`` string, and without the clock there is no evidence
+    that separates a restamp from a genuinely new submission (#5339).
+    Both directions are checked because callers may hand the two stores over
+    in either order.
     """
     if not isinstance(first, dict) or not isinstance(second, dict):
         return False
@@ -15586,10 +15617,23 @@ def _visible_occurrence_relation(
     if not isinstance(incoming_content, str):
         incoming_content = ""
 
+    # The native-image projection is decided on the complete stored row, not
+    # on text: one store keeps the structured content (its actual text parts,
+    # including appended notes, plus its image parts) and the other keeps the
+    # Agent's scalar projection of exactly that content at the same exact
+    # clock.  Neither a ``[screenshot]`` token nor a note heading in ordinary
+    # prose can prove it (#9368).  Contradictory private provenance — two
+    # different ids, durable row ids or provider sidecars — vetoes the pair
+    # even when the projected text matches (#5339).
+    if _same_native_image_row(
+        existing_message, incoming_message
+    ) and _message_private_identity_compatible(existing_message, incoming_message):
+        return _VISIBLE_OCCURRENCE_SAME
+
     if _visible_duplicate_protocol_replay(existing_content, incoming_content):
-        # A protocol projection carries a text the other store never had, so
-        # its clock legitimately differs.  The wrapper marker is the proof, and
-        # it outranks the clock comparison below.
+        # A text protocol projection carries a text the other store never
+        # had, so its clock legitimately differs.  The wrapper marker is the
+        # proof, and it outranks the clock comparison below.
         return _VISIBLE_OCCURRENCE_SAME
 
     # Compare through the same normaliser the keys use: scalars fold
@@ -15635,6 +15679,7 @@ def _ordered_visible_mirror_run(
     sidecar_visible_sequence: list,
     *,
     state_key=None,
+    sidecar_visible_messages: list | None = None,
 ) -> int:
     """Count the longest leading run of state rows aligned one-for-one.
 
@@ -15648,6 +15693,14 @@ def _ordered_visible_mirror_run(
 
     ``state_key`` lets the merge reuse its per-call visible-key cache instead
     of recomputing multi-megabyte keys on every long session.
+
+    Position alignment is occurrence evidence, so it is decided with the same
+    row-aware rule as every other replay site: a position whose two rows carry
+    contradictory identity (durable row ids, tool-call ids, or one second
+    carrying different text) ends the run instead of lending it to the rows
+    that follow.  A row whose stores legitimately project it differently — the
+    native-image rich/scalar pair — keeps the run aligned even though its
+    visible keys never compare equal (#9368).
     """
     if state_key is None:
         def _default_state_key(row):
@@ -15658,37 +15711,44 @@ def _ordered_visible_mirror_run(
         state_key = _default_state_key
 
     run = 0
-    for state_row, expected_key in zip(
-        state_messages, sidecar_visible_sequence, strict=False
+    for index, (state_row, expected_key) in enumerate(
+        zip(state_messages, sidecar_visible_sequence, strict=False)
     ):
         if not isinstance(state_row, dict):
             break
-        if state_key(state_row) != expected_key:
+        same_key = state_key(state_row) == expected_key
+        if sidecar_visible_messages is not None and index < len(
+            sidecar_visible_messages
+        ):
+            expected_message = sidecar_visible_messages[index]
+            relation = _visible_occurrence_relation(expected_message, state_row)
+            if relation == _VISIBLE_OCCURRENCE_DIFFERENT:
+                break
+            if not same_key and relation != _VISIBLE_OCCURRENCE_SAME:
+                break
+        elif not same_key:
             break
         run += 1
     return run
 
 
 def _visible_duplicate_protocol_replay(existing_content: str, incoming_content: str) -> bool:
-    """Return whether the two texts are one row behind a protocol wrapper.
+    """Return whether the two TEXTS are one row behind a text protocol wrapper.
 
-    Three projections store a different text than the WebUI copy for one and
-    the same logical row:
+    Only projections whose whole identity lives in the text are decided here:
 
     * the compaction handoff card — state.db keeps the model-facing
       instruction, the sidecar owns the visible card;
-    * the native-image payload — state.db keeps the visible text plus one
-      ``[screenshot]`` token per attached image;
     * the model-facing ``[Workspace::v1: …]`` prompt wrapper — state.db keeps
       the wrapper, the sidecar owns the bare prompt.
 
-    Each has a protocol marker that tells it apart from an ordinary
-    containment relation between two different rows.  A bare substring is NOT
-    such a marker: an ordinary user message can literally mention
-    ``[screenshot]``, and a newer row can contain an older row's text while
-    being a genuinely different row (#9368).  A projection is only proven
-    when the marker is *removed* and the remainder equals the other side
-    exactly.
+    The native-image projection is NOT a text relation.  One store keeps the
+    structured content (its text parts plus its image parts), the other keeps
+    the Agent's scalar projection of exactly that content, and the proof is the
+    complete row identity carried by :func:`_same_native_image_row` — never a
+    ``[screenshot]`` token, a note heading, or an arbitrary tail after one.
+    Deciding images from text alone absorbed genuinely newer rows whose prose
+    merely mentioned the token (#9368).
     """
     if not existing_content or not incoming_content:
         return False
@@ -15707,26 +15767,6 @@ def _visible_duplicate_protocol_replay(existing_content: str, incoming_content: 
     from api.streaming import _strip_workspace_prefix
 
     if _strip_workspace_prefix(longer, include_legacy=True).strip() == shorter.strip():
-        return True
-
-    # The native-image projection: state.db keeps the visible text with one
-    # ``[screenshot]`` token per attached image.  The token must occupy its
-    # own slot — removing every token has to leave exactly the sidecar's plain
-    # text (whitespace collapsed).  A ``[screenshot]`` occurring inside
-    # ordinary prose therefore proves nothing (#9368).
-    plain = " ".join(longer.replace("[screenshot]", " ").split())
-    if plain and plain == " ".join(shorter.split()):
-        return True
-
-    # The Agent store also appends its queued notes after the placeholder:
-    # ``<visible text> [screenshot] <notes>``.  The token has to sit exactly
-    # where the producer puts it — immediately after the visible text — so a
-    # ``[screenshot]`` merely mentioned inside user prose is not a projection.
-    long_folded = " ".join(
-        _strip_workspace_prefix(longer, include_legacy=True).split()
-    )
-    short_folded = " ".join(shorter.split())
-    if short_folded and long_folded.startswith(short_folded + " [screenshot]"):
         return True
 
     return False
@@ -16252,11 +16292,14 @@ def _state_db_delta_occurrence_compatible(sidecar_row, state_row) -> bool:
     """
     if not isinstance(sidecar_row, dict) or not isinstance(state_row, dict):
         return False
+    # Pass scalar content only.  A structured payload has no textual
+    # projection; ``str()`` on it would serialize a possibly multi-megabyte
+    # list and hand the text protocol check bytes it must never match.
     return _visible_occurrence_relation(
         sidecar_row,
         state_row,
-        str(sidecar_row.get("content") or ""),
-        str(state_row.get("content") or ""),
+        _visible_scalar_content(sidecar_row),
+        _visible_scalar_content(state_row),
     ) != _VISIBLE_OCCURRENCE_DIFFERENT
 
 
@@ -17026,6 +17069,33 @@ def _merge_session_messages_append_only_impl(
         merged_messages.append(msg)
         _remember_merged_message(msg, source="sidecar")
     sidecar_visible_lookup = _build_visible_duplicate_lookup(sidecar_visible_keys)
+
+    def _stamp_unproved_visible_occurrence(row):
+        """Mark a kept state row that a saved row merely resembles (#9368).
+
+        The row is being kept because no occurrence proof binds it to the
+        saved history.  Record that decision on the row itself (private
+        bookkeeping, never a public message id) so the worker's later context
+        deduplication cannot collapse it back into the historical occurrence
+        whose text it happens to repeat.  Rows with no visible candidate at
+        all are ordinary new content and need no stamp.
+        """
+        if post_cancel_state or not isinstance(row, dict):
+            return row
+        row_visible_key = _cached_message_key(row, "visible_state")
+        if _matching_visible_duplicate(
+            row_visible_key, sidecar_visible_keys, sidecar_visible_lookup
+        ) is None:
+            return row
+        stamped = dict(row)
+        stamped[_WEBUI_DISTINCT_OCCURRENCE_FIELD] = True
+        # The copy must stay addressable as an admitted state row: the
+        # cancelled-journal splice below keys on object identity, and losing
+        # that would drop the stopped-context successor stamp for this row.
+        if id(row) in _admitted_state_row_objects:
+            _admitted_state_row_objects.add(id(stamped))
+        return stamped
+
     state_multimodal_mirror_keys = {}
     ambiguous_state_multimodal_mirrors = set()
     if sidecar_multimodal_mirrors:
@@ -17069,6 +17139,7 @@ def _merge_session_messages_append_only_impl(
         state_messages,
         sidecar_visible_sequence[state_replay_idx:],
         state_key=lambda row: _cached_message_key(row, "visible_state"),
+        sidecar_visible_messages=sidecar_visible_messages[state_replay_idx:],
     )
     skipped_state_visible_counts = {}
     # How many sidecar rows this replay walk itself consumed.  Two or more
@@ -17356,6 +17427,7 @@ def _merge_session_messages_append_only_impl(
                 if same_durable_row:
                     _merge_session_display_metadata(duplicate, msg)
                     continue
+            msg = _stamp_unproved_visible_occurrence(msg)
             if not _insert_state_message_chronologically(merged_messages, msg):
                 merged_messages.append(msg)
             seen_message_keys.add(key)
@@ -17423,6 +17495,20 @@ def _merge_session_messages_append_only_impl(
                     # this occurrence is already represented even though its
                     # own clock cannot prove it.
                     replays_sidecar_prefix = True
+            elif (
+                _same_native_image_row(expected_message, msg)
+                and _message_private_identity_compatible(expected_message, msg)
+                and multimodal_mirror_key not in ambiguous_state_multimodal_mirrors
+                and multimodal_mirror_key not in ambiguous_multimodal_mirrors
+            ):
+                # The rich and scalar rows of one image turn never share a
+                # visible key, so the walk has to recognize the pair by its
+                # complete stored projection.  Without this the walk stalls on
+                # the image row and every later mirrored row is appended a
+                # second time (#9368).  Contradictory private provenance
+                # (#5339) and an ambiguous mirror key (several state rows
+                # projecting to the same image row) still veto the pair.
+                replays_sidecar_prefix = True
             elif _has_visible_duplicate(visible_key, {expected_visible_key}):
                 # A fuzzy alignment against the sidecar's expected next row is
                 # only a replay when it is PROVEN to be the same row (#9368).
@@ -17594,6 +17680,7 @@ def _merge_session_messages_append_only_impl(
                         # the row in timestamp order. Falling through to the
                         # generic append path would move older tool-call-only
                         # assistant rows after the settled final answer.
+                        msg = _stamp_unproved_visible_occurrence(msg)
                         if _insert_state_message_chronologically(merged_messages, msg):
                             seen_message_keys.add(key)
                             seen_dedup_keys.add(dedup_key)
@@ -17606,6 +17693,7 @@ def _merge_session_messages_append_only_impl(
                         continue
                 else:
                     if msg.get("role") == "user" and content_key not in seen_content_keys:
+                        msg = _stamp_unproved_visible_occurrence(msg)
                         if _insert_state_message_chronologically(merged_messages, msg):
                             seen_message_keys.add(key)
                             seen_dedup_keys.add(dedup_key)
@@ -17631,9 +17719,11 @@ def _merge_session_messages_append_only_impl(
             and timestamp is not None
             and timestamp < max_sidecar_timestamp
         ):
+            msg = _stamp_unproved_visible_occurrence(msg)
             if not _insert_state_message_chronologically(merged_messages, msg):
                 merged_messages.append(msg)
         else:
+            msg = _stamp_unproved_visible_occurrence(msg)
             merged_messages.append(msg)
         _remember_merged_message(msg, source="state")
     # #7237 [False] maintainer-call resolution (durable discriminator): when a

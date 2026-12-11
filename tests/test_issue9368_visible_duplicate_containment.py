@@ -32,6 +32,39 @@ def _user(text: str, timestamp: float) -> dict:
     return {"role": "user", "content": text, "timestamp": timestamp}
 
 
+_NATIVE_WORKSPACE = "[Workspace::v1: /fixture]"
+
+
+def _native_user(
+    text: str,
+    timestamp: float,
+    *,
+    notes: tuple[str, ...] = (),
+    image_url: str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADUlEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+) -> dict:
+    """One native image-bearing turn in the producer's stored shape.
+
+    The rich row keeps the workspace-prefixed visible text, then one image
+    part per attachment, then the Agent's appended note text parts — the
+    shape ``test_native_image_turn_display_context`` pins as authoritative.
+    """
+    parts = [{"type": "text", "text": f"{_NATIVE_WORKSPACE}\n{text}"}]
+    if image_url:
+        parts.append({"type": "image_url", "image_url": {"url": image_url}})
+    parts.extend({"type": "text", "text": note} for note in notes)
+    return {"role": "user", "content": parts, "timestamp": timestamp}
+
+
+def _durable_projection(content: list) -> str:
+    """The Agent's scalar projection of a rich image-bearing turn."""
+    parts = []
+    for part in content:
+        parts.append(
+            "[screenshot]" if part.get("type") == "image_url" else part["text"]
+        )
+    return " ".join("\n".join(parts).split())
+
+
 def _assistant(text: str, timestamp: float) -> dict:
     return {"role": "assistant", "content": text, "timestamp": timestamp}
 
@@ -545,13 +578,19 @@ def test_replay_proof_accepts_the_same_row_in_two_projections():
 def _persist_through_worker(sidecar, state, session_id, tmp_path, monkeypatch):
     """Drive the real reconciliation worker and a real cold reload.
 
-    ``reconciled_state_db_messages_for_session(prefer_context=True)`` is the
-    continuation worker's own merge: it reconciles state.db rows against the
-    model-facing context and the result is what the worker saves as
-    ``context_messages``.  Reloading the session proves the newer row survives
-    the persisted context, not merely an in-memory helper result.
+    The continuation worker builds its provider history as: reconcile state.db
+    against the model-facing context, turn that into the new turn's history,
+    then run the worker's own context deduplication.  ``context_messages`` is
+    saved from exactly that deduplicated history (api/streaming.py), so the
+    identity decision has to survive both steps.  Reloading the session proves
+    the newer row survives the persisted context, not merely an in-memory
+    helper result.
     """
     import api.models as models
+    from api.streaming import (
+        _deduplicate_context_messages,
+        _new_turn_context_from_messages,
+    )
 
     state_dir = tmp_path / "state"
     session_dir = state_dir / "sessions"
@@ -566,10 +605,14 @@ def _persist_through_worker(sidecar, state, session_id, tmp_path, monkeypatch):
         model="test-model",
         model_provider="test-provider",
     )
-    merged_context = models.reconciled_state_db_messages_for_session(
+    snapshot = models.reconciled_state_db_messages_for_session(
         session,
         prefer_context=True,
         state_messages=list(state),
+        with_revision=True,
+    )
+    merged_context = _deduplicate_context_messages(
+        _new_turn_context_from_messages(snapshot.messages, "next instruction")
     )
     merged_display = models.reconciled_state_db_messages_for_session(
         session,
@@ -583,21 +626,68 @@ def _persist_through_worker(sidecar, state, session_id, tmp_path, monkeypatch):
     return reloaded
 
 
+def _worker_history(session, state_messages, msg_text="next instruction"):
+    """The continuation worker's provider history, built the way it builds it.
+
+    api/streaming.py reconciles state.db against the model-facing context,
+    projects the new turn's history, then deduplicates it before the Agent
+    sees it.  The last step must not undo the merge's identity decision.
+    """
+    from api.streaming import (
+        _deduplicate_context_messages,
+        _new_turn_context_from_messages,
+    )
+
+    snapshot = models.reconciled_state_db_messages_for_session(
+        session,
+        prefer_context=True,
+        state_messages=list(state_messages),
+        with_revision=True,
+    )
+    history = _new_turn_context_from_messages(snapshot.messages, msg_text)
+    return _deduplicate_context_messages(history)
+
+
 def _surface_texts(reloaded, surface):
     return [str(m.get("content") or "") for m in getattr(reloaded, surface) or []]
 
 
 def test_replay_proof_accepts_the_producer_notes_format():
-    """``<visible text> [screenshot] <notes>`` is the producer's exact shape."""
+    """The complete rich/scalar image-with-notes projection proves the pair.
+
+    The producer stores the visible text, then one image part per attachment,
+    then the Agent's appended note text parts.  The Agent store keeps the
+    scalar projection of exactly that content.  That complete row identity is
+    the proof; the note heading is part of it, never the proof itself.
+    """
+    from api.models import _visible_duplicate_replay_proof
+
+    rich = _native_user(
+        "describe this image",
+        1000.0,
+        notes=("Recall note: the sample is neutral",),
+    )
+    scalar = _user(_durable_projection(rich["content"]), 1000.0)
+
+    assert _visible_duplicate_replay_proof(
+        rich, scalar, rich["content"], scalar["content"]
+    )
+
+
+def test_replay_proof_rejects_scalar_text_with_an_arbitrary_tail():
+    """Two scalars that merely share a token + tail are not one row.
+
+    This is the reviewer's counterexample: ``describe this image`` and a later
+    ``describe this image [screenshot] now use the red area``.  Neither row
+    carries an image part, so there is no image-row projection evidence; the
+    text after the token is ordinary prose, and the newer row must be kept.
+    """
     from api.models import _visible_duplicate_replay_proof
 
     older = _user("describe this image", 1000.0)
-    newer = _user(
-        "describe this image [screenshot] recall note: the sample is neutral",
-        1000.0,
-    )
+    newer = _user("describe this image [screenshot] now use the red area", 5000.0)
 
-    assert _visible_duplicate_replay_proof(
+    assert not _visible_duplicate_replay_proof(
         older, newer, older["content"], newer["content"]
     )
 
@@ -709,26 +799,22 @@ def test_worker_keeps_a_newer_row_at_a_later_second_when_older_text_is_prefixed(
 def test_worker_still_absorbs_the_native_image_projection(tmp_path, monkeypatch):
     """The legitimate image projection is still absorbed through the worker.
 
-    state.db stores ``<visible text> [screenshot]`` for an image-bearing turn;
-    removing the token leaves exactly the sidecar's plain text, so the pair is
-    one row and must collapse — the P1-2 fix must not regress this control.
+    The sidecar keeps the rich row (visible text + image part); state.db keeps
+    the Agent's scalar projection of exactly that content.  The complete
+    row identity — not a text token — proves the pair, so it must collapse.
     """
-    visible_text = "describe this image"
-    sidecar = [_user(visible_text, 1000.0)]
-    state = [
-        {
-            "role": "user",
-            "content": f"{visible_text}\n[screenshot]",
-            "timestamp": 1000.0,
-        }
-    ]
+    rich = _native_user("describe this image", 1000.0)
+    sidecar = [rich]
+    state = [_user(_durable_projection(rich["content"]), 1000.0)]
 
     reloaded = _persist_through_worker(
         sidecar, state, "i9368_image_projection", tmp_path, monkeypatch
     )
 
-    texts = _surface_texts(reloaded, "context_messages")
-    assert texts.count(visible_text) == 1, texts
+    for surface in ("messages", "context_messages"):
+        rows = list(getattr(reloaded, surface) or [])
+        assert len(rows) == 1, (surface, rows)
+        assert rows[0]["content"] == rich["content"], (surface, rows)
 
 
 def test_worker_still_absorbs_the_restamped_replay(tmp_path, monkeypatch):
@@ -903,11 +989,11 @@ def test_worker_continuation_keeps_the_new_row_after_cold_reload(
 
 
 def test_replay_proof_rejects_a_shared_note_heading_alone():
-    """A note heading without the producer projection proves nothing.
+    """A note heading without the producer row proves nothing.
 
-    The image-with-notes shape is ``<visible text> [screenshot] <notes>``: the
-    token must sit exactly after the visible text.  Two messages that merely
-    share a note heading are not one row.
+    The image-with-notes row is a rich row whose own parts carry the visible
+    text, the image, and the notes.  Two scalars that merely share a note
+    heading — or a token — are not one row.
     """
     older = _user("Recall note: the sample is neutral", 1000.0)
     newer = _user(
@@ -921,13 +1007,199 @@ def test_replay_proof_rejects_a_shared_note_heading_alone():
 
 
 def test_replay_proof_keeps_the_full_image_with_notes_projection():
-    """The complete producer shape still proves the pair, clock aside."""
-    older = _user("describe this image", 1000.0)
-    newer = _user(
-        "describe this image [screenshot] Recall note: the sample is neutral",
-        5000.0,
+    """The complete producer shape proves the pair.
+
+    The note text rides inside the rich row's own parts, so the scalar
+    projection carries it too.  The complete row identity — exact clock plus
+    the projected parts — is what proves it, not a note heading.
+    """
+    rich = _native_user(
+        "describe this image",
+        1000.0,
+        notes=("Recall note: the sample is neutral",),
     )
+    scalar = _user(_durable_projection(rich["content"]), 1000.0)
 
     assert models._visible_duplicate_replay_proof(
-        older, newer, older["content"], newer["content"]
+        rich, scalar, rich["content"], scalar["content"]
     )
+
+
+# ── the real continuation worker: provider history, cold reload, second turn ─
+
+
+def test_worker_history_keeps_an_unprovable_repeated_instruction(
+    tmp_path, monkeypatch
+):
+    """The worker's own dedupe must not collapse an unprovable occurrence.
+
+    Merge keeps the newer ``continue`` because no row, projection or ordered
+    evidence binds it to the saved one.  The worker then deduplicates the
+    provider history by content identity — the exact signal that could not
+    decide the pair — so without the merge's own decision riding the row, the
+    instruction would be lost one layer later.
+    """
+    sidecar = [_user("continue", 1000.0), _assistant("working", 1000.5)]
+    state = [_user("continue", 4000.0)]
+
+    reloaded = _persist_through_worker(
+        sidecar, state, "i9368_worker_ambiguous", tmp_path, monkeypatch
+    )
+
+    for surface in ("messages", "context_messages"):
+        texts = _surface_texts(reloaded, surface)
+        assert texts.count("continue") == 2, (surface, texts)
+        assert texts.count("working") == 1, (surface, texts)
+
+    history = _worker_history(reloaded, state)
+    history_texts = [str(m.get("content") or "") for m in history]
+    assert history_texts.count("continue") == 2, history_texts
+    assert history_texts.count("working") == 1, history_texts
+
+
+def test_worker_history_keeps_the_rich_image_projection_in_the_prefix(
+    tmp_path, monkeypatch
+):
+    """A rich image row in the prefix must not break ordered alignment.
+
+    The rich and scalar rows of one image turn never share a visible key, so a
+    key-only prefix walk stops there.  The row-aware rule keeps the run aligned
+    on the complete image projection, and the worker's history carries each
+    row once.
+    """
+    rich = _native_user("Describe this image", 100.0)
+    scalar = _user(_durable_projection(rich["content"]), 100.0)
+    sidecar = [rich, _user("continue", 100.5), _assistant("working", 101.0)]
+    state = [scalar, _user("continue", 100.5), _assistant("working", 101.0)]
+
+    reloaded = _persist_through_worker(
+        sidecar, state, "i9368_worker_image_prefix", tmp_path, monkeypatch
+    )
+
+    for surface in ("messages", "context_messages"):
+        rows = list(getattr(reloaded, surface) or [])
+        texts = [str(m.get("content") or "") for m in rows]
+        assert texts.count("continue") == 1, (surface, texts)
+        assert texts.count("working") == 1, (surface, texts)
+        assert sum(1 for m in rows if isinstance(m.get("content"), list)) == 1, (
+            surface,
+            texts,
+        )
+
+    history = _worker_history(reloaded, state)
+    history_texts = [str(m.get("content") or "") for m in history]
+    assert history_texts.count("continue") == 1, history_texts
+    assert history_texts.count("working") == 1, history_texts
+
+
+def test_prefix_alignment_accepts_the_complete_image_projection():
+    """The rich/scalar image pair keeps the aligned run going.
+
+    Its visible keys never compare equal (structured vs scalar), so a key-only
+    walk would stop at position zero and deny every later row its ordered
+    evidence.  The row-aware rule treats the exact image projection as an
+    aligned position.
+    """
+    rich = _native_user("Describe this image", 100.0)
+    scalar = _user(_durable_projection(rich["content"]), 100.0)
+    sidecar = [rich, _user("continue", 100.5), _assistant("working", 101.0)]
+    state = [scalar, _user("continue", 100.5), _assistant("working", 101.0)]
+
+    run = models._ordered_visible_mirror_run(
+        state,
+        [
+            models._session_message_visible_key(row, normalize_workspace_prefix=True)
+            for row in sidecar
+        ],
+        sidecar_visible_messages=sidecar,
+    )
+
+    assert run == 3
+
+
+def test_worker_history_keeps_the_image_with_notes_projection(
+    tmp_path, monkeypatch
+):
+    """The complete image-with-notes row collapses once, through the worker."""
+    rich = _native_user(
+        "Describe this image",
+        100.0,
+        notes=("Recall note: the sample is neutral.",),
+    )
+    scalar = _user(_durable_projection(rich["content"]), 100.0)
+
+    reloaded = _persist_through_worker(
+        [rich], [scalar], "i9368_worker_image_notes", tmp_path, monkeypatch
+    )
+
+    for surface in ("messages", "context_messages"):
+        rows = list(getattr(reloaded, surface) or [])
+        assert len(rows) == 1, (surface, rows)
+        assert rows[0]["content"] == rich["content"], (surface, rows)
+
+
+def test_worker_history_keeps_the_new_row_after_cold_reload_and_second_continuation(
+    tmp_path, monkeypatch
+):
+    """The identity distinction survives both saved histories and a new turn.
+
+    Drives the worker's real history build twice: the first continuation
+    saves ``messages`` and ``context_messages``, a cold reload re-reads them,
+    and a second continuation reconciles the same state.db rows again.  The
+    newer instruction must be present exactly once at every checkpoint.
+    """
+    sidecar = [_user("deploy the release", 1000.0), _assistant("on it", 1000.5)]
+    state = [
+        _user("deploy the release", 4000.0),
+        _assistant("on it", 4000.5),
+        _user("deploy the release", 5000.0),
+    ]
+
+    reloaded = _persist_through_worker(
+        sidecar, state, "i9368_worker_second_continuation", tmp_path, monkeypatch
+    )
+
+    for surface in ("messages", "context_messages"):
+        texts = _surface_texts(reloaded, surface)
+        assert texts.count("deploy the release") == 2, (surface, texts)
+        assert texts.count("on it") == 1, (surface, texts)
+
+    first_history = _worker_history(reloaded, state)
+    first_texts = [str(m.get("content") or "") for m in first_history]
+    assert first_texts.count("deploy the release") == 2, first_texts
+    assert first_texts.count("on it") == 1, first_texts
+
+    # Another continuation over the same state.db rows: the replayed prefix is
+    # absorbed, the newer row is neither lost nor duplicated.
+    second_history = _worker_history(reloaded, state)
+    second_texts = [str(m.get("content") or "") for m in second_history]
+    assert second_texts.count("deploy the release") == 2, second_texts
+    assert second_texts.count("on it") == 1, second_texts
+
+
+def test_prefix_alignment_stops_at_a_durable_row_conflict():
+    """A conflicting row id ends the aligned run instead of lending it proof.
+
+    Two position-aligned rows with different durable ids are different rows;
+    they must not count as an ordered mirror prefix, and the rows after them
+    must not inherit alignment evidence.
+    """
+    sidecar = [
+        {**_user("deploy the release", 1000.0), "_state_db_row_id": 1},
+        {**_assistant("on it", 1000.5), "_state_db_row_id": 2},
+    ]
+    state = [
+        {**_user("deploy the release", 4000.0), "_state_db_row_id": 99},
+        {**_assistant("on it", 4000.5), "_state_db_row_id": 98},
+    ]
+
+    run = models._ordered_visible_mirror_run(
+        state,
+        [
+            models._session_message_visible_key(row, normalize_workspace_prefix=True)
+            for row in sidecar
+        ],
+        sidecar_visible_messages=sidecar,
+    )
+
+    assert run == 0
