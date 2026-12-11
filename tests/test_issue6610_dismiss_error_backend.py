@@ -198,6 +198,17 @@ def test_projection_does_not_compare_unrelated_rows():
     assert matches.call_count <= 2 * len(rows)
 
 
+def test_projection_without_errors_does_not_load_owner_transcript():
+    from api import session_ops
+
+    session = _FakeSession([{"role": "user", "content": "hello"}, {"role": "assistant", "content": "answer"}])
+    payload = {"messages": copy.deepcopy(session.messages)}
+    with patch.object(session_ops, "_provider_error_owner_entries", return_value=([], "revision")) as load_owners:
+        projected = session_ops.project_provider_error_dismissal_capabilities(session, payload)
+    load_owners.assert_not_called()
+    assert projected is payload
+
+
 @pytest.mark.parametrize(("sidecar_source", "state_source", "allowed"), [
     (None, "webui", True),
     ("webui", "subagent", False),
