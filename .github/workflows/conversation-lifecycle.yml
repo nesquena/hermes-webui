@@ -19,6 +19,7 @@ on:
       - 'tests/browser_settle_visibility_7676.py'
       - 'tests/browser_approval_first_click.py'
       - 'tests/browser_live_scene_energy.py'
+      - 'tests/browser_issue8839_stream_settle_cue.py'
       - 'tests/browser_progress_animation.py'
       - 'tests/browser_running_ring_inset.py'
       - 'requirements*.txt'
@@ -38,6 +39,7 @@ on:
       - 'tests/browser_settle_visibility_7676.py'
       - 'tests/browser_approval_first_click.py'
       - 'tests/browser_live_scene_energy.py'
+      - 'tests/browser_issue8839_stream_settle_cue.py'
       - 'tests/browser_progress_animation.py'
       - 'tests/browser_running_ring_inset.py'
       - 'requirements*.txt'
@@ -102,6 +104,11 @@ jobs:
             browsers: chromium
           - name: progress-animation
             script: tests/browser_progress_animation.py
+            browsers: chromium
+          # #9429 review: the new-message cue must survive a real
+          # stream-to-terminal handoff (phone touch, virtualization off).
+          - name: new-message-cue-settle
+            script: tests/browser_issue8839_stream_settle_cue.py
             browsers: chromium
           - name: running-ring-inset
             script: tests/browser_running_ring_inset.py

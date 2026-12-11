@@ -66,7 +66,12 @@ def test_click_near_bottom_and_resets_clear_new_message_cue():
     listener = _scroll_listener_block()
 
     assert scroll.index("_clearNewMessageScrollCue();") < scroll.index("_scrollPinned=true")
-    assert "if(nearBottom) _clearNewMessageScrollCue();" in listener
+    # #9429 review: reaching the near-tail band clears the cue AND adopts the
+    # tail as seen (the helper); harnesses that inject this listener body
+    # without the helper fall back to the pre-fix clear-only behaviour.
+    assert "if(nearBottom){" in listener
+    assert "_markMessageTailCaughtUp(bottomDistance);" in listener
+    assert "else _clearNewMessageScrollCue();" in listener
     assert "_syncScrollToBottomCue(showBottomButton,{newMessage:_newMessageCueVisible})" in listener
     assert "_clearNewMessageScrollCue();" in reset_direction
     assert "_clearNewMessageScrollCue();" in reset_stream
