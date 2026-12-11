@@ -49,6 +49,7 @@ def _install_trigger_fakes(
     trigger_result="DEFAULT",
     trigger_error=None,
     live_job="UNSET",
+    on_update=None,
 ):
     cron_pkg = types.ModuleType("cron")
     cron_pkg.__path__ = []
@@ -56,7 +57,9 @@ def _install_trigger_fakes(
     cron_jobs = types.ModuleType("cron.jobs")
     cron_jobs.get_ticker_heartbeat_age = lambda: heartbeat_age
     if live_job != "UNSET":
-        cron_jobs.get_job = lambda job_id: live_job
+        cron_jobs.get_job = lambda job_id: live_job() if callable(live_job) else live_job
+    if on_update is not None:
+        cron_jobs.update_job = on_update
 
     def _trigger(job_id):
         calls.append(("trigger", job_id))
@@ -127,10 +130,19 @@ def test_trigger_queued_manual_run_clears_claim_and_publishes_completion(monkeyp
     assert published == [("cron_complete", "dev")]
 
 
-def test_unclaimed_trigger_times_out_without_subprocess_duplicate(monkeypatch):
+def test_unclaimed_trigger_cancels_and_falls_back_to_subprocess(monkeypatch):
     import api.routes as routes
 
     calls = []
+    queued_doc = {
+        "id": "job-fallback",
+        "enabled": True,
+        "state": "scheduled",
+        "next_run_at": "2026-12-11T10:00:00+00:00",
+        "manual_run_at": "2026-12-11T10:00:00+00:00",
+        "manual_run_restore_at": "2026-12-11T11:00:00+00:00",
+    }
+    updates = []
     _install_trigger_fakes(
         monkeypatch,
         heartbeat_age=15.0,
@@ -140,20 +152,89 @@ def test_unclaimed_trigger_times_out_without_subprocess_duplicate(monkeypatch):
             {"id": "old-exec", "status": "completed"},
         ],
         calls=calls,
+        trigger_result=dict(queued_doc),
+        live_job=lambda: dict(queued_doc),
+        on_update=lambda job_id, payload: updates.append((job_id, payload)) or dict(queued_doc, **payload),
     )
     monkeypatch.setattr(routes, "_CRON_TRIGGER_POLL_INTERVAL_S", 0.01)
     monkeypatch.setattr(routes, "_CRON_TRIGGER_CLAIM_TIMEOUT_S", 0.03)
     monkeypatch.setattr(
         routes,
         "_run_cron_job_in_profile_subprocess",
-        lambda *a, **k: pytest.fail("queued trigger may still be claimed; subprocess would double-run"),
+        lambda job, home: calls.append(("subprocess", job["id"])) or (True, "fallback doc", "ok", None),
     )
 
     routes._mark_cron_running("job-fallback")
     routes._run_cron_tracked({"id": "job-fallback"})
 
     assert ("trigger", "job-fallback") in calls
+    assert updates == [
+        (
+            "job-fallback",
+            {
+                "next_run_at": "2026-12-11T11:00:00+00:00",
+                "manual_run_at": None,
+                "manual_run_restore_at": None,
+                "manual_run_prompt": None,
+            },
+        )
+    ]
+    assert ("subprocess", "job-fallback") in calls
+    assert ("mark", "job-fallback", True, None, None) in calls
     assert routes._is_cron_running("job-fallback") == (False, 0.0)
+
+
+def test_late_claimed_trigger_at_deadline_does_not_double_run(monkeypatch):
+    import api.routes as routes
+
+    calls = []
+    get_count = {"n": 0}
+
+    def _live_job():
+        get_count["n"] += 1
+        if get_count["n"] == 1:
+            return {"id": "job-late", "enabled": True, "state": "scheduled"}
+        # Claimed by ticker right at the deadline (manual_run_at consumed, next_run_at restored).
+        return {
+            "id": "job-late",
+            "enabled": True,
+            "state": "scheduled",
+            "next_run_at": "2026-12-11T11:00:00+00:00",
+            "manual_run_at": None,
+        }
+
+    updates = []
+    _install_trigger_fakes(
+        monkeypatch,
+        heartbeat_age=15.0,
+        rows=[
+            {"id": "old-exec", "status": "completed"},
+            {"id": "old-exec", "status": "completed"},
+            {"id": "old-exec", "status": "completed"},
+        ],
+        calls=calls,
+        trigger_result={
+            "id": "job-late",
+            "manual_run_at": "2026-12-11T10:00:00+00:00",
+            "next_run_at": "2026-12-11T10:00:00+00:00",
+        },
+        live_job=_live_job,
+        on_update=lambda job_id, payload: updates.append((job_id, payload)),
+    )
+    monkeypatch.setattr(routes, "_CRON_TRIGGER_POLL_INTERVAL_S", 0.01)
+    monkeypatch.setattr(routes, "_CRON_TRIGGER_CLAIM_TIMEOUT_S", 0.03)
+    monkeypatch.setattr(
+        routes,
+        "_run_cron_job_in_profile_subprocess",
+        lambda *a, **k: pytest.fail("already-consumed trigger must not double-run in subprocess"),
+    )
+
+    routes._mark_cron_running("job-late")
+    routes._run_cron_tracked({"id": "job-late"})
+
+    assert ("trigger", "job-late") in calls
+    assert updates == []
+    assert routes._is_cron_running("job-late") == (False, 0.0)
 
 
 def test_claimed_trigger_exceeding_timeout_releases_watcher_without_duplicate_subprocess(monkeypatch):
@@ -450,6 +531,65 @@ def test_paused_job_manual_run_preserves_persisted_state_with_live_ticker(tmp_pa
     assert after["paused_at"] == paused["paused_at"]
     assert after["paused_reason"] == "maintenance"
     assert after.get("manual_run_at") is None
+
+
+def test_unclaimed_trigger_with_dead_ticker_executes_via_fallback_and_restores_schedule(tmp_path, monkeypatch):
+    """Real caller + real cron.jobs producer: a fresh-looking heartbeat from a dead ticker
+    must still execute the manual run (cancel unclaimed trigger + fall back to subprocess)
+    instead of silently dropping it."""
+    cron_jobs = pytest.importorskip("cron.jobs")
+    pytest.importorskip("cron.executions")
+    import api.profiles as profiles
+    import api.routes as routes
+
+    home = (tmp_path / "home").resolve()
+    (home / "cron").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(profiles, "get_active_hermes_home", lambda: home)
+    monkeypatch.setattr(routes, "_profile_home_for_cron_job", lambda job: home)
+    monkeypatch.setattr(routes, "_event_profile_for_cron_job", lambda job: None)
+    monkeypatch.setattr(routes, "_CRON_TRIGGER_POLL_INTERVAL_S", 0.01)
+    monkeypatch.setattr(routes, "_CRON_TRIGGER_CLAIM_TIMEOUT_S", 0.03)
+
+    with profiles.cron_store_scope_for_home(home):
+        created = cron_jobs.create_job(prompt="ping", schedule="every 1h", name="Dead ticker check")
+        job_id = created["id"]
+        # Stamp a fresh heartbeat with no live ticker consuming jobs.
+        cron_jobs.record_ticker_heartbeat()
+
+    ran = []
+    done = threading.Event()
+    orig_mark_done = routes._mark_cron_done
+
+    def _capture_subprocess(job, execution_profile_home):
+        ran.append((job["id"], execution_profile_home))
+        return True, "manual output", "ok", None
+
+    def _notify_done(jid):
+        try:
+            return orig_mark_done(jid)
+        finally:
+            if jid == job_id:
+                done.set()
+
+    monkeypatch.setattr(routes, "_run_cron_job_in_profile_subprocess", _capture_subprocess)
+    monkeypatch.setattr(routes, "_mark_cron_done", _notify_done)
+
+    h = _StatusHandler("/api/crons/run")
+    with profiles.cron_store_scope_for_home(home):
+        routes._handle_cron_run(h, {"job_id": job_id})
+
+    assert h.status == 200
+    assert h.payload()["ok"] is True
+    assert done.wait(5.0), "manual cron worker did not complete"
+    assert ran == [(job_id, home)]
+
+    with profiles.cron_store_scope_for_home(home):
+        after = cron_jobs.get_job(job_id)
+
+    assert after is not None
+    assert after["last_status"] == "ok"
+    assert after.get("manual_run_at") is None
+    assert after.get("manual_run_restore_at") is None
 
 
 def test_cron_execution_running_handles_bad_timestamp_and_missing_cron_dir(tmp_path, monkeypatch):
