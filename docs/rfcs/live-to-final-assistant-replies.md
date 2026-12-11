@@ -209,6 +209,9 @@ Requirements:
   transcript and sidebar counts, and survives reload. The prompt, partial work,
   tool rows, later turns, raw message count, and model-context filtering remain
   unchanged; active runs and read-only imported sessions are ineligible.
+  Identical legacy errors without stable IDs must appear together in the loaded
+  transcript window before they can be dismissed, so the action targets the
+  correct owning row.
 
 ### Activity display and disclosure addenda
 
