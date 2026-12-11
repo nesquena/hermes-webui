@@ -2313,7 +2313,8 @@ async function send(){
     // pick. (#3739/#3737, Codex catch)
     if(_pendingPickMatch && typeof _clearPendingSessionModel==='function') _clearPendingSessionModel(activeSid);
     explicitPickForPostStart=_explicitPick;
-    const startData=await api('/api/chat/start',{method:'POST',body:JSON.stringify({
+    // hwc: chat-start-timeout — cold catalogs can exceed the 30s api() default.
+    const startData=await api('/api/chat/start',{method:'POST',timeoutMs:120000,body:JSON.stringify({
       session_id:activeSid,message:msgText,
       // S.session.model remains authoritative; the helper only resolves a
       // matching provider fallback for the same outgoing model.
@@ -2563,7 +2564,7 @@ async function startRegeneration(sessionId, regenerationRevision){
   if(typeof ensureLiveWorklogShell==='function')ensureLiveWorklogShell();
   else if(typeof appendThinking==='function')appendThinking('',{pending:true});
   try{
-    const response=await api('/api/chat/start',{method:'POST',body:JSON.stringify({
+    const response=await api('/api/chat/start',{method:'POST',timeoutMs:120000,body:JSON.stringify({
       session_id:sid,regenerate:true,regeneration_revision:regenerationRevision
     })});
     if(!S.session||S.session.session_id!==sid)return;
