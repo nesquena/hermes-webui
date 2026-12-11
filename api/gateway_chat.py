@@ -39,7 +39,7 @@ from api.config import (
     unregister_stream_owner,
     update_active_run,
 )
-from api.helpers import _redact_text, redact_session_data
+from api.helpers import _redact_text, StreamDeltaRedactor, flush_stream_delta_tail
 from api.models import clear_process_wakeup_pause, get_session, merge_session_messages_append_only
 from api.run_journal import RunJournalWriter, bound_run_journal_snapshot_args
 from api.turn_journal import append_turn_journal_event_for_stream
@@ -1044,7 +1044,8 @@ def _open_gateway_run_events(base_url, headers, run_id, last_seq: int = -1, read
 
 def _relay_gateway_run_events(
     resp, session_id, stream_id, run_id, base_url, api_key,
-    *, put_gateway_event, cancel_event, on_seq=None, final_text="", stop_on_truncated=False,
+    *, put_gateway_event, cancel_event, delta_redactor=None, reasoning_redactor=None,
+    on_seq=None, final_text="", stop_on_truncated=False,
     surfaced_approval_ids=None, output_is_authoritative=False, approval_is_current=None,
     watchdog_secs=None,
 ):
@@ -1077,6 +1078,16 @@ def _relay_gateway_run_events(
     latch finishes the turn as "ended" instead of probing (round-4 review: the
     frame is terminal; Greptile round-3: the latch must leave an exit).
     """
+    if delta_redactor is None:
+        # #8901: the redactor is per-stream state. A caller that already owns a
+        # stream passes its own in; a direct caller gets a fresh one so the
+        # relay still redacts instead of failing on a missing argument.
+        delta_redactor = StreamDeltaRedactor()
+    if reasoning_redactor is None:
+        # #8901: reasoning is relayed and journaled like token deltas, so it
+        # needs its own tail window. Sharing the token redactor would splice a
+        # held token prefix onto a reasoning frame (and vice versa).
+        reasoning_redactor = StreamDeltaRedactor()
     usage: dict = {}
     outcome = "eof"
     seq = None
@@ -1101,6 +1112,18 @@ def _relay_gateway_run_events(
         if seq is not None and isinstance(data, dict):
             data = {**data, "gateway_seq": seq}
         put_gateway_event(event_name, data)
+
+    def flush_reasoning_tail():
+        """Release the reasoning redactor's held tail as a reasoning frame.
+
+        Same boundary rule as the token tail: a tool/terminal frame closes the
+        reasoning stream, so a held marker prefix must be released before it —
+        otherwise the secret's head is swallowed and the rest arrives with no
+        marker for ``_redact_text`` to recognise.
+        """
+        held = reasoning_redactor.flush()
+        if held:
+            emit("reasoning", {"text": held})
 
     def commit():
         nonlocal seq
@@ -1185,12 +1208,45 @@ def _relay_gateway_run_events(
             sse_event = "message"
             continue
         if payload_event in {"tool.started", "tool.completed", "reasoning.available"}:
+            # #8901: the held delta tail belongs to the prose that produced
+            # it, and a tool frame opens a new activity group — release the
+            # tail BEFORE the tool frame, the same boundary rule as
+            # interim_assistant. Without it a held character run lands after
+            # the tool row (or is dropped at the terminal), and the live
+            # snapshot no longer matches the settled one.
+            #
+            # #9226 (Greptile): this set also carries ``reasoning.available``,
+            # which translates to a REASONING frame. Flushing the reasoning
+            # tail before feeding the next reasoning delta defeats the split
+            # window: a held ``sk-`` is released in the clear and the key body
+            # that follows has no marker left for _redact_text to key on, so
+            # the browser and the replay journal reconstruct the whole key.
+            # The reasoning flush therefore runs only for a REAL tool frame,
+            # after translation proves which kind of frame this is.
+            flush_stream_delta_tail(delta_redactor, emit)
             translated = _gateway_tool_progress_event(payload)
             if translated:
                 event_name, event_payload = translated
-                _note_live_gateway_event(stream_id, event_name, event_payload)
-                emit(event_name, event_payload)
-                if event_name != "reasoning":
+                if event_name == "reasoning":
+                    # #8901: reasoning frames reach the browser live and land
+                    # in the run journal a reconnect replays — mask before the
+                    # frame leaves the relay, and hold a split marker prefix.
+                    # #9226: NO flush before this feed — consecutive reasoning
+                    # frames must keep one tail window so a secret split across
+                    # them stays masked.
+                    safe_reason = reasoning_redactor.feed(
+                        str(event_payload.get("text") or "")
+                    )
+                    if safe_reason:
+                        event_payload = {**event_payload, "text": safe_reason}
+                        emit(event_name, event_payload)
+                else:
+                    # A real tool frame opens a new activity group, so the
+                    # reasoning that produced it ends here: release the held
+                    # reasoning tail BEFORE the tool frame.
+                    flush_reasoning_tail()
+                    _note_live_gateway_event(stream_id, event_name, event_payload)
+                    emit(event_name, event_payload)
                     update_active_run(stream_id, phase="gateway-tool", latest_tool=event_payload.get("name"))
             commit()
             sse_event = "message"
@@ -1199,7 +1255,11 @@ def _relay_gateway_run_events(
             delta = str(payload.get("delta") or "")
             if delta:
                 final_text = _append_gateway_stream_text(stream_id, final_text, delta)
-                emit("token", {"text": delta})
+                # #8901: redact before SSE/journal; a split secret is held
+                # back until later deltas or the flush prove it safe.
+                _safe_delta = delta_redactor.feed(delta)
+                if _safe_delta:
+                    emit("token", {"text": _safe_delta})
             commit()
             sse_event = "message"
             continue
@@ -1212,6 +1272,11 @@ def _relay_gateway_run_events(
                 reason="Gateway run completed before approval resolution",
             )
             if payload.get("error"):
+                # #8901: same terminal-with-error path as `run.failed` below —
+                # release the held-back delta tail before unwinding, or the
+                # last streamed text is swallowed by the redactor's window.
+                flush_stream_delta_tail(delta_redactor, emit)
+                flush_reasoning_tail()
                 raise RuntimeError(str(payload["error"]))
             output = str(payload.get("output") or "")
             if output and (output_is_authoritative or not final_text):
@@ -1231,6 +1296,16 @@ def _relay_gateway_run_events(
             break
         if payload_event == "run.failed":
             _relay_gateway_pending_steer(session_id, payload, put_gateway_event)
+            # #8901: a failed run is terminal too, so the held-back delta tail
+            # must be released before the raise below unwinds this loop —
+            # otherwise the last streamed text is swallowed by the redactor's
+            # tail window and the turn ends with a truncated transcript.
+            #
+            # It stays AFTER the steer relay: relaying the unconsumed steer
+            # before the turn is torn down is the existing order, and
+            # test_gateway_steer_forwarding.py pins that first line.
+            flush_stream_delta_tail(delta_redactor, emit)
+            flush_reasoning_tail()
             from api.route_approvals import settle_gateway_pending_run
             settle_gateway_pending_run(
                 session_id,
@@ -1250,16 +1325,34 @@ def _relay_gateway_run_events(
             return None, usage, "ended", False
         reasoning_delta = _gateway_sse_reasoning_delta(payload)
         if reasoning_delta:
-            if stream_id in STREAM_REASONING_TEXT:
-                STREAM_REASONING_TEXT[stream_id] += reasoning_delta
-            emit("reasoning", {"text": reasoning_delta})
+            # #8901: reasoning is streamed and journaled like token deltas.
+            # Mask before it reaches either; a split marker prefix is held
+            # and released by the next delta or the boundary flush.
+            safe_reason = reasoning_redactor.feed(reasoning_delta)
+            if safe_reason:
+                emit("reasoning", {"text": safe_reason})
         delta = _gateway_sse_delta(payload)
         if delta:
             final_text = _append_gateway_stream_text(stream_id, final_text, delta)
-            emit("token", {"text": delta})
+            # #8901: redact before SSE/journal; a split secret is held back
+            # until later deltas or the flush prove it safe.
+            _safe_delta = delta_redactor.feed(delta)
+            if _safe_delta:
+                emit("token", {"text": _safe_delta})
         usage.update({k: v for k, v in _gateway_stream_usage(payload).items() if v})
         commit()
     commit()
+    # #8901: only a TERMINAL outcome may release the held tail here. "eof" and
+    # "stalled" end this CONNECTION, not the run: the caller reconnects with the
+    # same redactor and resumes after the last committed event. Releasing a held
+    # marker prefix ("s", "sk", "sk-") on this connection emits it in the clear,
+    # and the next connection delivers the rest of the key with no marker left
+    # for _redact_text to recognise — the secret reassembles in the browser.
+    # The owning stream already flushes on done / stream_end / apperror, so the
+    # tail survives a reconnect intact and is released once the run truly ends.
+    if outcome == "ended":
+        flush_stream_delta_tail(delta_redactor, emit)
+        flush_reasoning_tail()
     return final_text, usage, outcome, accepted_frame
 
 
@@ -1295,13 +1388,21 @@ def _gateway_run_headers(session_id, api_key) -> dict:
 def _run_gateway_runs_api_streaming(
     session_id, msg_text, model, workspace, stream_id,
     base_url, api_key, prefill_messages, body_extras,
-    *, put_gateway_event, cancel_event,
+    *, put_gateway_event, cancel_event, delta_redactor=None, reasoning_redactor=None,
     attachments=None, cfg=None, session=None,
     active_provider: str = "",
     on_run_id=None,
     on_seq=None,
 ):
     """Submit via POST /v1/runs and relay SSE events including approval."""
+    if delta_redactor is None:
+        # #8901: the redactor is per-stream state. Callers that already own a
+        # stream pass theirs in; a direct caller (upstream's own tests call
+        # this function directly) gets a fresh one so the relay still redacts.
+        delta_redactor = StreamDeltaRedactor()
+    if reasoning_redactor is None:
+        # #8901: reasoning has its own tail window (see _relay_gateway_run_events).
+        reasoning_redactor = StreamDeltaRedactor()
     try:
         url_runs = f"{base_url.rstrip('/')}/v1/runs"
         headers = _gateway_run_headers(session_id, api_key)
@@ -1620,6 +1721,8 @@ def _run_gateway_runs_api_streaming(
                     stream_text, stream_usage, outcome, accepted_frame = _relay_gateway_run_events(
                         resp, session_id, stream_id, run_id, base_url, api_key,
                         put_gateway_event=put_gateway_event, cancel_event=cancel_event,
+                        delta_redactor=delta_redactor,
+                        reasoning_redactor=reasoning_redactor,
                         # Cursor commit: the internal reconnect cursor ALWAYS
                         # advances (the next /events reopen must send
                         # Last-Event-ID or delivered tokens replay into the
@@ -2019,13 +2122,18 @@ def _restore_relayed_gateway_state(session_id: str, stream_id: str) -> int | Non
 
 def _await_gateway_run_result(
     session_id, stream_id, run_id, base_url, api_key,
-    *, put_gateway_event, cancel_event, resume_seq=None,
+    *, put_gateway_event, cancel_event, delta_redactor=None, reasoning_redactor=None,
+    resume_seq=None,
 ):
     """Resume a run started by a previous WebUI process; same return contract as _run_gateway_runs_api_streaming.
 
     Streams /events from ``resume_seq``; polls run status when replay is truncated, unavailable, or unaligned.
     """
     from api.route_approvals import settle_gateway_pending_run
+
+    if reasoning_redactor is None:
+        # #8901: same per-stream reasoning redactor contract as the fresh-run path.
+        reasoning_redactor = StreamDeltaRedactor()
 
     _publish_gateway_run_id(stream_id, run_id)
     update_active_run(stream_id, phase="gateway-reattached")
@@ -2070,6 +2178,8 @@ def _await_gateway_run_result(
                     text, usage, outcome, _accepted = _relay_gateway_run_events(
                         resp, session_id, stream_id, run_id, base_url, api_key,
                         put_gateway_event=put_gateway_event, cancel_event=cancel_event,
+                        delta_redactor=delta_redactor,
+                        reasoning_redactor=reasoning_redactor,
                         on_seq=lambda seq: last_seq.__setitem__(0, seq), final_text=STREAM_PARTIAL_TEXT.get(stream_id, ""),
                         stop_on_truncated=True, surfaced_approval_ids=surfaced_approval_ids,
                         output_is_authoritative=True, approval_is_current=approval_is_current,
@@ -3253,9 +3363,47 @@ def _run_gateway_chat_streaming(
     preserve_gateway_pending = False
     canonical_snapshot = None
 
+    # #8901: per-stream redactor for live and replayed gateway token deltas.
+    _delta_redactor = StreamDeltaRedactor()
+    # #8901: reasoning frames are relayed and journaled too, with their own
+    # tail window (a held token prefix must never splice onto a reasoning frame).
+    _reasoning_redactor = StreamDeltaRedactor()
+
+    def release_reasoning_tail():
+        """Release the held reasoning tail as one reasoning frame.
+
+        #9226: a tool boundary and a terminal settlement both CLOSE the
+        reasoning stream, so a held marker prefix must leave before them —
+        otherwise the reasoning that produced the boundary is persisted
+        incomplete and the missing characters arrive after the tool row.
+
+        The released text comes out of ``flush()`` already redacted, so it
+        goes straight to the sink: feeding it back through the redactor
+        would re-open a tail window and hold the very text we just released.
+        """
+        held = _reasoning_redactor.flush()
+        if held:
+            put_gateway_event("reasoning", {"text": held})
+        return bool(held)
+
     def put_gateway_event(event, data):
         if cancel_event.is_set() and not success_writeback_committed and event not in ("cancel", "error", "apperror"):
             return
+        if event == "reasoning" and isinstance(data, dict):
+            # #8901: every reasoning frame that leaves this stream has already
+            # been masked at its producer; mirror it into the live snapshot the
+            # reconnect path replays. Doing it here (not at each call site)
+            # keeps the snapshot on exactly the text the browser received.
+            _note_live_gateway_event(stream_id, "reasoning", data)
+        # #8901: release any held-back delta tail before the stream settles,
+        # so a secret-shaped prefix is never swallowed at end of turn. The
+        # released text is redacted and journaled like any other delta.
+        if event in ("done", "stream_end", "apperror"):
+            flush_stream_delta_tail(_delta_redactor, put_gateway_event)
+            # #8901: same for the reasoning stream — a held marker prefix must
+            # not be swallowed when the turn settles. #9226: through the shared
+            # helper, so the released text never re-enters the redactor.
+            release_reasoning_tail()
         if event == "apperror" and isinstance(data, dict):
             data = data.copy()
             data.setdefault("session_id", session_id)
@@ -3383,8 +3531,37 @@ def _run_gateway_chat_streaming(
                     _settle_delegation_reservation(session_id, stream_id, accepted=True)
             try:
                 if _use_session_rpc:
+                    # #8901: redact token deltas before SSE/journal; a split
+                    # secret is held back until later deltas or the flush in
+                    # put_gateway_event prove it safe. Other events pass through.
+                    def emit_redacted_token(event_name, data):
+                        # #8901: token and reasoning frames both stream live and
+                        # land in the run journal — each gets its own tail window.
+                        _redactor = None
+                        if event_name == "token":
+                            _redactor = _delta_redactor
+                        elif event_name == "reasoning":
+                            _redactor = _reasoning_redactor
+                        if (
+                            _redactor is not None
+                            and isinstance(data, dict)
+                            and isinstance(data.get("text"), str)
+                        ):
+                            _safe_delta = _redactor.feed(data["text"])
+                            if not _safe_delta:
+                                return
+                            data = {**data, "text": _safe_delta}
+                        elif event_name in ("tool", "tool_complete"):
+                            # #9226: a tool frame opens a new activity group, so
+                            # the reasoning that produced it ends here. Release
+                            # the held tail BEFORE the tool frame, or the live
+                            # stream shows the reasoning truncated and the missing
+                            # characters land after the tool row.
+                            release_reasoning_tail()
+                        put_gateway_event(event_name, data)
+
                     final_text, usage, canonical_snapshot = run_session(
-                        s, stream_id, msg_text, emit=put_gateway_event, cancel=cancel_event,
+                        s, stream_id, msg_text, emit=emit_redacted_token, cancel=cancel_event,
                         record=record_run, saved=reattach_run,
                     )
                 elif reattach_run:
@@ -3401,6 +3578,8 @@ def _run_gateway_chat_streaming(
                         session_id, stream_id, run_id, base_url, api_key,
                         put_gateway_event=put_gateway_event,
                         cancel_event=cancel_event,
+                        delta_redactor=_delta_redactor,
+                        reasoning_redactor=_reasoning_redactor,
                         resume_seq=_restore_relayed_gateway_state(session_id, stream_id),
                     )
                 else:
@@ -3409,6 +3588,8 @@ def _run_gateway_chat_streaming(
                         base_url, api_key, prefill_messages, body_extras,
                         put_gateway_event=put_gateway_event,
                         cancel_event=cancel_event,
+                        delta_redactor=_delta_redactor,
+                        reasoning_redactor=_reasoning_redactor,
                         attachments=attachments,
                         cfg=cfg,
                         session=s,
@@ -3426,6 +3607,13 @@ def _run_gateway_chat_streaming(
                     _gateway_http_error_event(exc, api_key_configured=bool(api_key))
                     if isinstance(exc, urllib.error.HTTPError) else str(exc)
                 )
+                # #9226: _settle_gateway_terminal_error snapshots the live
+                # buffers and persists the partial turn. The held reasoning
+                # tail must reach the snapshot BEFORE that read, or a failed
+                # turn is saved with the reasoning truncated even though the
+                # subsequent apperror flush completes it live.
+                flush_stream_delta_tail(_delta_redactor, put_gateway_event)
+                release_reasoning_tail()
                 error_payload = _settle_gateway_terminal_error(
                     session_id,
                     stream_id,
@@ -3441,6 +3629,16 @@ def _run_gateway_chat_streaming(
                 put_gateway_event("apperror", error_payload)
                 return
             if final_text is None:
+                # #9226 (Greptile): a cancelled turn persists the streamed
+                # partial from the live buffers, so a held reasoning tail must
+                # reach them BEFORE that read — otherwise an interruption after
+                # "Let me think" saves "Let me thin" and the teardown discards
+                # the rest. A longer held chunk loses proportionally more.
+                # The released text is already redacted (it comes out of
+                # flush()) and goes straight to the sink, so cancellation keeps
+                # the COMPLETE reasoning without exposing anything.
+                flush_stream_delta_tail(_delta_redactor, put_gateway_event)
+                release_reasoning_tail()
                 _settle_gateway_cancelled_turn(session_id, stream_id)
                 return
         else:
@@ -3560,10 +3758,29 @@ def _run_gateway_chat_streaming(
                         if translated:
                             event_name, event_payload = translated
                             if event_name == "reasoning":
-                                reason_delta = event_payload.get("text")
-                                if reason_delta and stream_id in STREAM_REASONING_TEXT:
-                                    STREAM_REASONING_TEXT[stream_id] += reason_delta
+                                # #8901: mask before the frame leaves; the
+                                # snapshot mirror happens inside
+                                # put_gateway_event, so this must not also
+                                # append the delta (that doubles it).
+                                # #9226: NO flush before this feed — a
+                                # reasoning delta continues the same prose, so
+                                # consecutive reasoning frames must keep one
+                                # tail window or a split secret reassembles.
+                                _safe_reason = _reasoning_redactor.feed(
+                                    str(event_payload.get("text") or "")
+                                )
+                                if not _safe_reason:
+                                    sse_event = "message"
+                                    continue
+                                event_payload = {**event_payload, "text": _safe_reason}
                             elif stream_id in STREAM_LIVE_TOOL_CALLS:
+                                # #9226: a REAL tool frame opens a new activity
+                                # group, so the reasoning that produced it ends
+                                # here. Release the held tail BEFORE the tool
+                                # row, or reasoning ending in "think" reaches
+                                # the page as "thin" and the missing "k" lands
+                                # after the tool row (replay keeps that order).
+                                release_reasoning_tail()
                                 if event_name == "tool":
                                     STREAM_LIVE_TOOL_CALLS[stream_id].append({
                                         "name": event_payload.get("name"),
@@ -3589,9 +3806,13 @@ def _run_gateway_chat_streaming(
                     if sse_event == "reasoning.available":
                         reason_delta = _gateway_reasoning_delta(payload)
                         if reason_delta:
-                            if stream_id in STREAM_REASONING_TEXT:
-                                STREAM_REASONING_TEXT[stream_id] += reason_delta
-                            put_gateway_event("reasoning", {"text": reason_delta})
+                            # #8901: reasoning frames carry the same redaction
+                            # contract here as in the runs relay. The snapshot
+                            # mirror happens inside put_gateway_event, so do
+                            # NOT also append the delta here (that doubles it).
+                            _safe_reason = _reasoning_redactor.feed(reason_delta)
+                            if _safe_reason:
+                                put_gateway_event("reasoning", {"text": _safe_reason})
                         sse_event = "message"
                         continue
                     last_payload = payload
@@ -3599,19 +3820,30 @@ def _run_gateway_chat_streaming(
                         terminal_error = str(payload["error"])
                     reasoning_delta = _gateway_sse_reasoning_delta(payload)
                     if reasoning_delta:
-                        if stream_id in STREAM_REASONING_TEXT:
-                            STREAM_REASONING_TEXT[stream_id] += reasoning_delta
-                        put_gateway_event("reasoning", {"text": reasoning_delta})
+                        # #8901: same contract and same single-mirror rule.
+                        _safe_reason = _reasoning_redactor.feed(reasoning_delta)
+                        if _safe_reason:
+                            put_gateway_event("reasoning", {"text": _safe_reason})
                     delta = _gateway_sse_delta(payload)
                     if delta:
                         final_text += delta
                         if stream_id in STREAM_PARTIAL_TEXT:
                             STREAM_PARTIAL_TEXT[stream_id] += delta
-                        put_gateway_event("token", {"text": delta})
+                        # #8901: redact before SSE/journal; a split secret is
+                        # held back until later deltas or the flush prove it safe.
+                        _safe_delta = _delta_redactor.feed(delta)
+                        if _safe_delta:
+                            put_gateway_event("token", {"text": _safe_delta})
                     usage.update({k: v for k, v in _gateway_stream_usage(payload).items() if v})
             usage.update({k: v for k, v in _gateway_stream_usage(last_payload).items() if v})
         assistant_text = final_text.strip()
         if terminal_error:
+            # #8901: release the reasoning redactor's held tail before the
+            # terminal-error snapshot reads STREAM_REASONING_TEXT — the
+            # partial turn must not lose a held marker opening letter.
+            _held_reason = _reasoning_redactor.flush()
+            if _held_reason:
+                put_gateway_event("reasoning", {"text": _held_reason})
             error_payload = _settle_gateway_terminal_error(
                 session_id,
                 stream_id,
@@ -3667,6 +3899,13 @@ def _run_gateway_chat_streaming(
                 active_turn_identity.get("timestamp") or now
             )
             assistant_msg = {"role": "assistant", "content": assistant_text, "timestamp": assistant_ts}
+            # #8901: release the reasoning redactor's held tail before the
+            # session snapshot reads STREAM_REASONING_TEXT. This direct
+            # chat-completions path has no reconnect, so a held marker opening
+            # letter would otherwise never reach the saved turn.
+            _held_reason = _reasoning_redactor.flush()
+            if _held_reason:
+                put_gateway_event("reasoning", {"text": _held_reason})
             saved_reasoning = STREAM_REASONING_TEXT.get(stream_id, "")
             if saved_reasoning:
                 assistant_msg["reasoning"] = saved_reasoning
