@@ -526,6 +526,18 @@ def provider_error_dismissal_ref(session, row_index: int, *, lock_held: bool = F
         return None
 
 
+def _drop_stale_session_index() -> None:
+    """Delete the sidebar index so it rebuilds from sidecars after a failed refresh."""
+    from api import models
+
+    logger.debug("Failed to refresh dismissed provider-error sidebar count", exc_info=True)
+    try:
+        with models._INDEX_WRITE_LOCK:
+            models.SESSION_INDEX_FILE.unlink(missing_ok=True)
+    except OSError:
+        logger.debug("Failed to drop stale session index", exc_info=True)
+
+
 def apply_provider_error_dismissal(session, dismiss_ref: str, *, lock_held: bool = False):
     if not isinstance(dismiss_ref, str) or len(dismiss_ref) != 64 or any(c not in "0123456789abcdef" for c in dismiss_ref):
         raise ProviderErrorDismissalUnavailable("invalid_dismiss_ref", 400)
@@ -615,7 +627,7 @@ def apply_provider_error_dismissal(session, dismiss_ref: str, *, lock_held: bool
 
             _write_session_index(updates=[owner])
         except Exception:
-            logger.debug("Failed to refresh dismissed provider-error sidebar count", exc_info=True)
+            _drop_stale_session_index()
     return plan
 
 
