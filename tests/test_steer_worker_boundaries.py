@@ -63,6 +63,11 @@ def worker_scene(tmp_path, monkeypatch):
             self.session_cache_read_tokens = self.session_cache_write_tokens = 0
             self.session_estimated_cost_usd = None
             self.reasoning_config = self.ephemeral_system_prompt = self._last_error = None
+            # A real Agent stores the constructor's stream callbacks on the
+            # instance; the credential-heal replacement is built with the same
+            # bundle, so mirror that contract for callback-driven tests.
+            self.stream_delta_callback = kwargs.get("stream_delta_callback")
+            self.reasoning_callback = kwargs.get("reasoning_callback")
             self.pending = []
             self.pending_lock = threading.Lock()
             scene.agent = self
