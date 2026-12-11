@@ -140,3 +140,71 @@ def test_discovered_catalog_still_uses_live_prewarm(monkeypatch, tmp_path):
 
     assert ids == live_ids
     assert requests == ["https://llm.example.com/v1/models"]
+
+
+def test_metadata_only_mapping_keeps_live_prewarm(monkeypatch, tmp_path):
+    """A dict-shaped ``models`` mapping without flags is per-model metadata, not a pin.
+
+    The Hermes setup flow persists entries like
+    ``{model-a: {supports_vision: true}}``; treating those keys as an
+    allowlist would collapse the picker to the saved default while
+    ``/api/models/live`` keeps the full catalog. The shared pre-warm must
+    stay visible (#9654 review).
+    """
+    provider_cfg = {
+        "name": "Custom LLM",
+        "base_url": "https://llm.example.com/v1",
+        "api_key": "***",
+        "models": {"model-z": {"supports_vision": True}},
+    }
+    live_ids = ["model-a", "model-b", "model-c"]
+    config, requests = _setup_active_endpoint_provider(monkeypatch, tmp_path, provider_cfg, live_ids)
+
+    payload = config.get_available_models(force_refresh=True)
+    group = _provider_group(payload, "custom:custom-llm")
+    ids = [m["id"] for m in group["models"]]
+
+    # Pre-warmed live catalog first, then the configured entry as a sticky
+    # fallback (it is not part of the live catalog here).
+    assert ids == ["model-a", "model-b", "model-c", "model-z"]
+    assert requests == ["https://llm.example.com/v1/models"]
+
+
+def test_list_allowlist_without_discover_flag_stays_pinned(monkeypatch, tmp_path):
+    """A list-shaped ``models`` is a plain allowlist even without `discover_models: false`."""
+    provider_cfg = {
+        "name": "Custom LLM",
+        "base_url": "https://llm.example.com/v1",
+        "api_key": "***",
+        "models": ["model-a", "model-b"],
+    }
+    live_ids = ["model-a", "model-b", "model-c"]
+    config, requests = _setup_active_endpoint_provider(monkeypatch, tmp_path, provider_cfg, live_ids)
+
+    payload = config.get_available_models(force_refresh=True)
+    group = _provider_group(payload, "custom:custom-llm")
+    ids = [m["id"] for m in group["models"]]
+
+    assert ids == ["model-a", "model-b"]
+    assert requests == ["https://llm.example.com/v1/models"]
+
+
+def test_discovered_mapping_with_explicit_optout_stays_pinned(monkeypatch, tmp_path):
+    """`discover_models: false` re-pins even a `models_discovered` mapping (Agent opt-out wins)."""
+    provider_cfg = {
+        "name": "Custom LLM",
+        "base_url": "https://llm.example.com/v1",
+        "api_key": "***",
+        "models_discovered": True,
+        "discover_models": False,
+        "models": {"model-a": {}, "model-b": {}},
+    }
+    live_ids = ["model-a", "model-b", "model-c"]
+    config, requests = _setup_active_endpoint_provider(monkeypatch, tmp_path, provider_cfg, live_ids)
+
+    payload = config.get_available_models(force_refresh=True)
+    group = _provider_group(payload, "custom:custom-llm")
+    ids = [m["id"] for m in group["models"]]
+
+    assert ids == ["model-a", "model-b"]
+    assert requests == ["https://llm.example.com/v1/models"]
