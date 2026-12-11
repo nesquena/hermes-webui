@@ -37,7 +37,6 @@ guard, the failed-start restore, and both busy-queue modes.
 from __future__ import annotations
 
 import json
-import os
 import sys
 import tempfile
 import threading
@@ -72,6 +71,10 @@ def main() -> int:
     sys.path.insert(0, str(REPO_ROOT / "tests"))
     try:
         import browser_conversation_lifecycle as lifecycle
+        if __package__:  # python -m tests.<gate> (package import); else run as a script from tests/
+            from ._browser_child_env import browser_child_env
+        else:
+            from _browser_child_env import browser_child_env
     except ImportError as exc:  # pragma: no cover - environment problem
         print(f"SETUP FAIL: cannot import lifecycle harness ({exc})", file=sys.stderr)
         return 2
@@ -86,20 +89,11 @@ def main() -> int:
     workspace_dir = state_dir / "workspace"
     workspace_dir.mkdir()
 
-    env = os.environ.copy()
-    for key in list(env):
-        if key.endswith("_API_KEY"):
-            env.pop(key, None)
-    for key in (
-        "API_SERVER_KEY",
-        "HERMES_WEBUI_PASSWORD",
-        "HERMES_WEBUI_EXTENSION_DIR",
-        "HERMES_WEBUI_EXTENSION_MANIFEST",
-        "HERMES_TEST_TERMINAL_BARRIER_DIR",
-    ):
-        env.pop(key, None)
-    env.update(
-        {
+    # One isolated child env: no inherited HERMES_* override or provider key
+    # reaches the server, and every state path stays inside state_dir.
+    env = browser_child_env(
+        state_dir,
+        extra={
             "HERMES_WEBUI_HOST": "127.0.0.1",
             "HERMES_WEBUI_STATE_DIR": str(state_dir / "webui-state"),
             "HERMES_HOME": str(state_dir / "hermes-home"),
@@ -110,7 +104,7 @@ def main() -> int:
             "HERMES_WEBUI_DEFAULT_WORKSPACE": str(workspace_dir),
             "NO_PROXY": "127.0.0.1,localhost",
             "no_proxy": "127.0.0.1,localhost",
-        }
+        },
     )
 
     proc = None

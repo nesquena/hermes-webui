@@ -34,6 +34,10 @@ import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+if __package__:  # python -m tests.<gate> (package import); else run as a script from tests/
+    from ._browser_child_env import browser_child_env
+else:
+    from _browser_child_env import browser_child_env
 from browser_conversation_lifecycle import _start_webui_server, _terminate_process
 
 ROOT = Path(os.environ.get('WEBUI_TEST_ROOT', Path(__file__).resolve().parent.parent))
@@ -551,14 +555,13 @@ def main() -> int:
     total = 0
     with tempfile.TemporaryDirectory(prefix='webui-settle-7676-') as temp:
         state = Path(temp)
-        env = {k: os.environ[k] for k in ('PATH', 'SYSTEMROOT', 'TMPDIR') if k in os.environ}
-        env.update(
+        env = browser_child_env(state, inherit=('PATH', 'SYSTEMROOT', 'TMPDIR'), extra=dict(
             HOME=temp, HERMES_HOME=temp, HERMES_BASE_HOME=temp,
             HERMES_WEBUI_STATE_DIR=str(state / 'webui'),
             HERMES_CONFIG_PATH=str(state / 'config.yaml'),
             HERMES_WEBUI_HOST='127.0.0.1', HERMES_WEBUI_SKIP_ONBOARDING='1',
             HERMES_WEBUI_AGENT_DIR=str(state / 'no-agent'),
-        )
+        ))
         proc, log, _, base = _start_webui_server(ROOT, env, state)
         try:
             with sync_playwright() as pw:
