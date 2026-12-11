@@ -3270,6 +3270,12 @@ def _build_session_list_cache_payload(
         kwargs = {"diag": diag, "include_lineage_metadata": False}
         if _callable_accepts_kwarg(all_sessions, "sidebar_metadata_only"):
             kwargs["sidebar_metadata_only"] = True
+        if _callable_accepts_kwarg(all_sessions, "include_archived"):
+            # #9474: let all_sessions keep archived rows out of the per-row
+            # sidecar refresh (and the persisted-id recovery probe). Archived
+            # rows are still returned so archived_count and the hidden-ancestor
+            # reference rows below are unchanged.
+            kwargs["include_archived"] = bool(include_archived)
         if _callable_accepts_kwarg(all_sessions, "include_lineage_metadata"):
             return all_sessions(**kwargs)
         # Focused tests and third-party callers sometimes monkeypatch
@@ -3971,7 +3977,9 @@ def _get_cached_session_list_payload(
                             # producer just failed to read.
                             return
                         try:
+                            _build_started = time.monotonic()
                             payload = builder()
+                            _build_seconds = time.monotonic() - _build_started
                             source_stamp = _session_list_cache_certified_stamp(key, source_stamp)
                         except Exception:
                             logger.exception(
@@ -3985,6 +3993,7 @@ def _get_cached_session_list_payload(
                                 payload,
                                 expected_invalidation_stamp=invalidation_stamp,
                                 source_stamp=source_stamp,
+                                build_seconds=_build_seconds,
                             )
                         ):
                             return
@@ -4022,7 +4031,9 @@ def _get_cached_session_list_payload(
             while True:
                 invalidation_stamp = _session_list_cache_invalidation_stamp(key)
                 source_stamp = _session_list_cache_source_stamp_snapshot(key)
+                _build_started = time.monotonic()
                 payload = builder()
+                _build_seconds = time.monotonic() - _build_started
                 source_stamp = _session_list_cache_certified_stamp(key, source_stamp)
                 if source_stamp is None:
                     # Unknown pre-build evidence: correct for this request, never
@@ -4036,6 +4047,7 @@ def _get_cached_session_list_payload(
                         payload,
                         expected_invalidation_stamp=invalidation_stamp,
                         source_stamp=source_stamp,
+                        build_seconds=_build_seconds,
                     )
                 ):
                     if diag is not None:
@@ -4095,7 +4107,9 @@ def _get_cached_session_list_payload(
             pass
     invalidation_stamp = _session_list_cache_invalidation_stamp(key)
     source_stamp = _session_list_cache_source_stamp_snapshot(key)
+    _build_started = time.monotonic()
     payload = builder()
+    _build_seconds = time.monotonic() - _build_started
     source_stamp = _session_list_cache_certified_stamp(key, source_stamp)
     if (
         source_stamp is not None
@@ -4106,6 +4120,7 @@ def _get_cached_session_list_payload(
             payload,
             expected_invalidation_stamp=invalidation_stamp,
             source_stamp=source_stamp,
+            build_seconds=_build_seconds,
         )
     return payload
 

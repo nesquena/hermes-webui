@@ -9933,11 +9933,40 @@ def _diag_stage(diag, name: str) -> None:
             pass
 
 
+def _can_hold_archived_index_row_aside(row: dict) -> bool:
+    """Return True when an archived index row is self-contained enough to skip refresh.
+
+    Holding an archived row out of backfill, sidecar refresh, and recovery is
+    only safe when the base pipeline would have returned it unchanged: not a
+    runtime row, no lineage/snapshot shape, ``last_message_at`` present, and
+    ``_row_may_need_sidecar_metadata_refresh`` returns False.
+    """
+    if not row.get('archived'):
+        return False
+    if (
+        row.get('active_stream_id')
+        or row.get('has_pending_user_message')
+        or row.get('pending_user_message')
+    ):
+        return False
+    if (
+        row.get('pre_compression_snapshot')
+        or row.get('parent_session_id')
+        or row.get('_lineage_root_id')
+        or row.get('_compression_segment_count')
+    ):
+        return False
+    if 'last_message_at' not in row or row.get('last_message_at') is None:
+        return False
+    return not _row_may_need_sidecar_metadata_refresh(row)
+
+
 def all_sessions(
     diag=None,
     *,
     include_lineage_metadata: bool = True,
     sidebar_metadata_only: bool = False,
+    include_archived: bool = False,
 ):
     _diag_stage(diag, "all_sessions.active_streams")
     active_stream_ids = _active_stream_ids()
@@ -9972,6 +10001,25 @@ def all_sessions(
             ]
             if not index and _session_dir_has_persisted_session_files():
                 raise ValueError("session index has no live rows while session files exist")
+            rows_before_archive_filter = len(index)
+            archived_index_rows: list[dict] = []
+            # #9474: archived rows stay in _index.json (archiving does not
+            # rewrite the index), so without this split every poll pays the
+            # per-row sidecar-metadata refresh below for rows that
+            # _build_session_list_cache_payload then discards. They are held
+            # aside instead of dropped: the route still derives archived_count
+            # and the hidden-ancestor reference rows from them, so only the
+            # expensive enrichment is skipped. The "no live rows" guard above
+            # reads the pre-filter index, so an all-archived store is a
+            # legitimate empty sidebar rather than a fault.
+            if not include_archived and rows_before_archive_filter:
+                _diag_stage(diag, "all_sessions.hold_archived")
+                archived_index_rows = [
+                    s for s in index if _can_hold_archived_index_row_aside(s)
+                ]
+                if archived_index_rows:
+                    held_ids = {id(s) for s in archived_index_rows}
+                    index = [s for s in index if id(s) not in held_ids]
             backfilled = []
             for i, s in enumerate(index):
                 if 'last_message_at' not in s:
@@ -9992,6 +10040,11 @@ def all_sessions(
                     s.get('active_stream_id'),
                     active_stream_ids,
                 )
+            for s in archived_index_rows:
+                s['is_streaming'] = _is_streaming_session(
+                    s.get('active_stream_id'),
+                    active_stream_ids,
+                )
             # Overlay any in-memory sessions that may be newer than the index
             _diag_stage(diag, "all_sessions.overlay_lock")
             index_map = {s['session_id']: s for s in index}
@@ -10005,6 +10058,15 @@ def all_sessions(
             missing_persisted_ids = []
             if persisted_ids is not None:
                 indexed_ids = {str(sid) for sid in index_map.keys() if sid}
+                # Held-aside archived rows are still indexed (and still on disk);
+                # counting them as indexed keeps them out of the recovery probe
+                # below, which would re-read every archived sidecar only for the
+                # row to be filtered out again.
+                indexed_ids.update(
+                    str(s.get('session_id'))
+                    for s in archived_index_rows
+                    if s.get('session_id')
+                )
                 missing_persisted_ids = sorted(
                     str(sid) for sid in persisted_ids
                     if sid and str(sid) not in indexed_ids
@@ -10053,6 +10115,14 @@ def all_sessions(
                 for row in refreshed_index_rows
                 if row.get('session_id')
             }
+            for row in archived_index_rows:
+                # Held-aside rows rejoin the payload unrefreshed. The caller that
+                # asked for include_archived=False filters them out of `sessions`
+                # but still counts them (archived_count) and derives the hidden
+                # ancestor reference rows from them.
+                sid = row.get('session_id')
+                if sid and sid not in index_map:
+                    index_map[sid] = row
             _diag_stage(diag, "all_sessions.sort_filter")
             result = sorted(index_map.values(), key=lambda s: (s.get('pinned', False), _session_sort_timestamp(s)), reverse=True)
             # Hide empty Untitled sessions from the UI entirely — they are ephemeral

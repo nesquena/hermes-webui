@@ -14,6 +14,8 @@ returns ``{}`` otherwise so the caller enumerates.
 These tests pin both halves: it answers without re-projecting, and it never
 answers from an entry the producer would have rebuilt.
 """
+import json
+
 import pytest
 
 from api import models, routes
@@ -242,3 +244,90 @@ def test_metadata_lookup_honours_a_replaced_enumeration(stubbed_catalog, monkeyp
 
     assert routes._lookup_cli_session_metadata("replaced-enumeration-1") == rows[0]
     assert routes._lookup_cli_session_metadata("not-in-the-enumeration") == {}
+
+
+# ── #9474: archived index rows must not pay the per-poll sidecar refresh ──────
+#
+# Archived rows stay listed in ``_index.json``. They used to be handed to
+# ``_refresh_index_rows_from_sidecar_metadata`` — the dominant stage of a large
+# sidebar rebuild — and only filtered out later by the route. ``all_sessions``
+# now keeps them out of that stage (and out of the persisted-id recovery probe)
+# while still returning them, because the route derives ``archived_count`` and
+# the hidden-ancestor reference rows from them.
+
+INDEX_ROWS = [
+    {
+        "session_id": "visible-row",
+        "title": "Visible row",
+        "profile": "default",
+        "archived": False,
+        "message_count": 3,
+        "user_message_count": 3,
+        "updated_at": 30,
+        "last_message_at": 30,
+    },
+    {
+        "session_id": "archived-row",
+        "title": "Archived row",
+        "profile": "default",
+        "archived": True,
+        "message_count": 4,
+        "user_message_count": 4,
+        "updated_at": 20,
+        "last_message_at": 20,
+    },
+]
+
+
+@pytest.fixture
+def stubbed_index_refresh(tmp_path, monkeypatch):
+    """Serve the two-row index above and record what the refresh stage sees."""
+    index_file = tmp_path / "_index.json"
+    index_file.write_text(json.dumps(INDEX_ROWS))
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", index_file)
+    monkeypatch.setattr(models, "_active_stream_ids", lambda: set())
+    monkeypatch.setattr(models, "_persisted_session_ids_snapshot", lambda: None)
+    monkeypatch.setattr(
+        models, "_index_entry_exists", lambda sid, in_memory_ids=None: True
+    )
+    monkeypatch.setattr(
+        models, "_session_dir_has_persisted_session_files", lambda: True
+    )
+    monkeypatch.setattr(models, "_index_message_count_map", lambda rows: {})
+    monkeypatch.setattr(models, "_enrich_sidebar_lineage_metadata", lambda rows: None)
+    monkeypatch.setattr(models, "_apply_sidebar_state_db_overrides", lambda rows: None)
+    monkeypatch.setattr(
+        models, "_prefer_fuller_snapshots_for_sidebar", lambda rows: list(rows)
+    )
+
+    refreshed: list[list[str]] = []
+
+    def _refresh(rows, *, index_message_counts=None):
+        refreshed.append([row["session_id"] for row in rows])
+        return [dict(row) for row in rows]
+
+    monkeypatch.setattr(models, "_refresh_index_rows_from_sidecar_metadata", _refresh)
+    models.SESSIONS.clear()
+    try:
+        yield refreshed
+    finally:
+        models.SESSIONS.clear()
+
+
+def test_archived_rows_skip_the_refresh_by_default(stubbed_index_refresh):
+    result = models.all_sessions(include_lineage_metadata=False)
+
+    assert stubbed_index_refresh == [["visible-row"]]
+    # The rows still come back: the route counts them and needs them as hidden
+    # ancestor reference rows even though it omits them from ``sessions``.
+    assert [row["session_id"] for row in result] == ["visible-row", "archived-row"]
+
+
+def test_include_archived_still_refreshes_and_returns_every_row(
+    stubbed_index_refresh,
+):
+    result = models.all_sessions(include_lineage_metadata=False, include_archived=True)
+
+    assert stubbed_index_refresh == [["visible-row", "archived-row"]]
+    assert [row["session_id"] for row in result] == ["visible-row", "archived-row"]
+    assert [row["archived"] for row in result] == [False, True]
