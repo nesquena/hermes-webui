@@ -873,3 +873,36 @@ def test_a_separated_word_segment_is_still_word_like(segment, expected):
     from api.streaming import _words_from_link_segment
 
     assert _words_from_link_segment(segment) == expected
+
+
+# ── a multi-part host must not hide behind a file suffix ────────────────────
+#
+# `_LINK_FILE_SUFFIXES` exempted any name ending in `sh`, so the real host
+# `docs.astral.sh` was accepted as a title while `cs.stanford.edu` was refused.
+# A file suffix only exempts a single-dot filename shape; with two or more
+# dots the suffix must also be a host suffix, or the name is a host.
+
+
+def test_a_multipart_host_with_a_file_suffix_is_refused():
+    from api.streaming import _is_url_shaped_title, _strip_links_for_script_tally
+
+    assert _is_url_shaped_title("docs.astral.sh") is True
+    assert _strip_links_for_script_tally("docs.astral.sh") == ""
+
+
+def test_a_multipart_host_with_a_file_suffix_has_no_fallback_title():
+    from api.streaming import _fallback_title_from_exchange
+
+    assert _fallback_title_from_exchange("docs.astral.sh", "") is None
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["Node.js", "config.yaml", "x.sh", "example.sh", "foo.test.ts", "a.b.py"],
+)
+def test_a_filename_shape_is_still_kept(name):
+    """The file-suffix exemption still covers filename shapes at any depth."""
+    from api.streaming import _is_url_shaped_title, _strip_links_for_script_tally
+
+    assert _is_url_shaped_title(name) is False, f"{name!r} is a filename, not a host"
+    assert _strip_links_for_script_tally(name) == name

@@ -6018,7 +6018,12 @@ def _is_host_match(match: 're.Match[str]') -> bool:
     has_path = bool(match.group('path'))
     has_port = bool(match.groupdict().get('port'))
     if not has_path and suffix in _LINK_FILE_SUFFIXES:
-        return False
+        # A single-dot filename shape (`Node.js`, `config.yaml`) is text. With
+        # two or more dots the name is a filename only when its suffix is not
+        # also a real host suffix: `docs.astral.sh` is a host, `foo.test.ts`
+        # is a file.
+        if match.group('host').count('.') < 2 or suffix not in _LINK_HOST_SUFFIXES:
+            return False
     if has_path or has_port or match.group('host').count('.') >= 2:
         return True
     return suffix in _LINK_HOST_SUFFIXES
