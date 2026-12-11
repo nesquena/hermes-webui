@@ -9352,16 +9352,18 @@ def _resolve_compatible_session_model_state(
 
             return model, requested_provider, False
 
-    # hwc: chat-start-timeout — slash ids on an openrouter, custom, or empty
-    # profile are native model ids. Return before the live catalog, which can
-    # take over 100s when OpenRouter is cold. An omitted profile stays on the
-    # catalog so an active-provider repair can still run.
-    if model and "/" in model and profile_provider is not None:
+    # hwc: chat-start-timeout — slash ids on an openrouter or custom profile
+    # are native model ids. Return before the live catalog, which can take
+    # over 100s when OpenRouter is cold. An empty or omitted profile stays on
+    # the catalog so an active-provider repair can still run. An explicit
+    # model_provider (including a stale openai-codex session) must not be
+    # replaced by the profile here; #1734 repairs that after the catalog.
+    if model and "/" in model and not requested_provider and str(profile_provider or "").strip():
         _slash_bare, _slash_explicit = _split_provider_qualified_model(model)
-        _slash_profile = str(profile_provider).strip().lower()
+        _slash_profile_norm = _normalize_provider_id(profile_provider)
         if (
             not _slash_explicit
-            and _slash_profile in {"openrouter", "custom", ""}
+            and _slash_profile_norm in {"openrouter", "custom"}
             and _slash_bare
         ):
             return model, profile_provider, False
@@ -9402,7 +9404,15 @@ def _resolve_compatible_session_model_state(
     # (stale models still get normalized) but normalizes to the profile's
     # default model under the profile's provider rather than the global default.
     bare_model, explicit_provider = _split_provider_qualified_model(model) if model else ("", None)
-    if profile_provider and not explicit_provider:
+    # A stale Codex session names openai-codex explicitly. Do not let an
+    # OpenRouter/custom profile swallow that slash id; #1734 below repairs it.
+    _stale_codex_slash = (
+        requested_provider == "openai-codex"
+        and bool(model)
+        and "/" in model
+        and _normalize_provider_id(model.split("/", 1)[0]) == "openai"
+    )
+    if profile_provider and not explicit_provider and not _stale_codex_slash:
         _profile_provider_normalized = _normalize_provider_id(profile_provider)
         _profile_default = str(profile_default_model or "").strip()
         if not model:
