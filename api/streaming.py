@@ -14588,6 +14588,112 @@ def _refresh_cached_agent_primary_runtime_snapshot(agent) -> None:
             rt['is_anthropic_oauth'] = getattr(agent, '_is_anthropic_oauth')
 
 
+def _refuse_taken_over_goal_worker(
+    stream_id: str, session_id: str, attempt_id: str = ""
+) -> None:
+    """Close a stream whose goal-continuation worker lost custody before it ran.
+
+    #7862 round 23: the route already answered 200 with this stream id, so the
+    turn never started here — another process owns the continuation — and this
+    stream still owes the browser a terminal outcome.
+
+    #7862 round 23 (review round 2, "takeover error cannot replay"): that
+    outcome has to be DURABLE, like every other terminal frame. Emitting it
+    straight to the live channel — no run-journal row, no event id, session
+    left with the launch's pending markers — meant a browser that missed the
+    frame could not replay the refusal on reconnect and had no recoverable
+    outcome for the stream id the route returned. Record the frame in the run
+    journal, close the turn journal, settle the session, then release.
+    """
+    message = (
+        "This goal continuation was taken over by another turn before this "
+        "worker started, so it was not run twice."
+    )
+    payload = {
+        "error": message,
+        "message": message,
+        "type": "goal_continuation_takeover",
+        "error_type": "goal_continuation_takeover",
+        "session_id": session_id,
+        "stream_id": stream_id,
+        "attempt_id": attempt_id,
+    }
+    event_id = None
+    try:
+        run_journal = RunJournalWriter(session_id, stream_id)
+        journaled = run_journal.append_sse_event("apperror", payload)
+        if isinstance(journaled, dict):
+            event_id = journaled.get("event_id")
+    except Exception:
+        logger.debug(
+            "Failed to journal the takeover refusal for stream %s",
+            stream_id,
+            exc_info=True,
+        )
+    q = peek_stream(stream_id)
+    if q is not None:
+        try:
+            item = (
+                ("apperror", payload, event_id)
+                if hasattr(q, "subscribe_with_snapshot")
+                else ("apperror", payload)
+            )
+            q.put_nowait(item)
+            if event_id:
+                STREAM_LAST_EVENT_ID[stream_id] = event_id
+                if hasattr(q, "note_last_event_id"):
+                    q.note_last_event_id(event_id)
+        except Exception:
+            logger.debug(
+                "Failed to publish the takeover frame for stream %s",
+                stream_id,
+                exc_info=True,
+            )
+    try:
+        append_turn_journal_event_for_stream(
+            session_id,
+            stream_id,
+            {
+                "event": "interrupted",
+                "created_at": time.time(),
+                "reason": "goal_continuation_takeover",
+            },
+        )
+    except Exception:
+        logger.debug(
+            "Failed to close the takeover turn for stream %s",
+            stream_id,
+            exc_info=True,
+        )
+    # Settle the session: the launch left pending markers behind, and this
+    # stream is the turn that will never fill them.
+    try:
+        s = get_session(session_id)
+        if s is not None:
+            s.active_stream_id = None
+            s.pending_user_message = None
+            s.pending_attachments = []
+            s.pending_started_at = None
+            s.pending_user_source = None
+            s.messages.append(
+                {
+                    "role": "assistant",
+                    "content": f"**Goal continuation taken over:** {message}",
+                    "timestamp": int(time.time()),
+                    "_error": True,
+                }
+            )
+            s.save()
+    except Exception:
+        logger.debug(
+            "Failed to settle the session after a takeover refusal for stream %s",
+            stream_id,
+            exc_info=True,
+        )
+    unregister_active_run(stream_id)
+    release_stream_owned_registries(stream_id, session_id=session_id)
+
+
 def _run_agent_streaming(
     session_id,
     msg_text,
@@ -14600,11 +14706,18 @@ def _run_agent_streaming(
     model_provider=None,
     goal_related=False,
     moa_config=None,
+    goal_continuation_attempt=None,
 ):
     """Run agent in background thread, writing SSE events to STREAMS[stream_id].
 
     When ephemeral=True, session mutations are skipped — used by /btw to get
     a streaming answer without persisting to the parent session.
+
+    ``goal_continuation_attempt`` names the durable goal-continuation attempt
+    this worker was launched for. When set, the worker takes its own custody
+    proof as it starts (``confirm_goal_continuation_worker_launch``) and refuses
+    to execute if a peer took the continuation over while this process was
+    frozen — see #7862 round 23.
     """
     _turn_route_model = model
     _turn_route_provider = model_provider
@@ -14649,6 +14762,38 @@ def _run_agent_streaming(
         # pre-start cancellation otherwise strands it for the process lifetime.
         release_stream_owned_registries(stream_id, session_id=session_id)
         return
+    if goal_continuation_attempt:
+        # #7862 round 23 (review, "accepted worker can be duplicated"): the
+        # acceptance stamp is a TIME, and a time cannot tell a dead owner from
+        # a FROZEN one. An owner suspended between the acceptance and
+        # ``thr.start()`` for longer than the reclaim window looks exactly like
+        # a crash, so a peer adopts the continuation and spends it — and this
+        # worker used to launch anyway, running the same intent twice.
+        #
+        # The worker therefore takes its own custody proof HERE, as it starts
+        # executing: the call revalidates the durable admission and discharges
+        # it in the SAME snapshot, so a takeover that completed while this
+        # process was frozen is visible and the launch is refused. This call is
+        # now the discharge; the routes no longer discharge after
+        # ``thr.start()``.
+        from api.goal_continuation_store import (
+            confirm_goal_continuation_worker_launch,
+        )
+
+        if not confirm_goal_continuation_worker_launch(
+            session_id, goal_continuation_attempt, stream_id, consumed=True
+        ):
+            logger.error(
+                "Session %s: the goal-continuation admission for attempt %s was "
+                "taken over before its worker started; stream %s must not run",
+                session_id,
+                goal_continuation_attempt,
+                stream_id,
+            )
+            _refuse_taken_over_goal_worker(
+                stream_id, session_id, goal_continuation_attempt
+            )
+            return
     try:
         run_journal = RunJournalWriter(session_id, stream_id)
     except Exception:
