@@ -1,4 +1,8 @@
 from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
 
 
 BOOT_JS = Path("static/boot.js").read_text(encoding="utf-8")
@@ -51,19 +55,29 @@ def test_load_dir_keeps_workspace_panel_open_when_clearing_preview():
 
 
 def test_load_dir_ignores_stale_session_results():
-    block = _function_block(WORKSPACE_JS, "loadDir")
-    assert "const sessionId=S.session.session_id" in block
-    assert "encodeURIComponent(sessionId)" in block
-    # #4671 extended this guard with a workspace-tree generation check (an empty-session
-    # profile switch reuses the same session_id, so the id check alone isn't enough), so
-    # the rejection is now a compound condition. The session_id rejection must remain.
-    assert "S.session.session_id!==sessionId" in block, (
-        "loadDir must still reject results whose session_id no longer matches"
-    )
-    assert "treeGen!==_wsTreeGen" in block, (
-        "loadDir must also reject results from a superseded workspace-tree generation "
-        "(profile-switch stale-load race, #4671)"
-    )
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node is unavailable')
+    functions = WORKSPACE_JS[WORKSPACE_JS.index('const _dirListCursors='):WORKSPACE_JS.index('function refreshWorkspacePanel(')]
+    script = """
+const S={session:{session_id:'old'},_dirCache:{},entries:[]};
+let _wsTreeGen=0, release, renders=0;
+function _restoreExpandedDirs(){}
+function _workspaceRouteForPath(){return '/list';}
+function api(){return new Promise(resolve=>{release=resolve;});}
+function renderBreadcrumb(){renders++;}
+function renderFileTree(){renders++;}
+""" + functions + """
+(async()=>{
+  const request=loadDir('.');
+  S.session={session_id:'new'};
+  release({entries:[{path:'stale'}]});
+  await request;
+  if(renders||S.entries.length||S._dirCache['.']) throw Error('stale session listing was published');
+})().catch(e=>{console.error(e);process.exitCode=1;});
+"""
+    result = subprocess.run([node, '-e', script], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
 
 
 def test_file_preview_breadcrumb_uses_directory_navigation_for_root():
