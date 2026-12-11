@@ -7165,6 +7165,186 @@ def _handle_session_anchor_scene(handler, body):
     return j(handler, {"ok": True, "message_index": idx, "message_ref": ref})
 
 
+def _state_db_row_frontier_from_count(origin_messages, count):
+    """Translate a legacy row COUNT marker into a durable row id.
+
+    #9369: a sidecar written before the frontier field existed carries only
+    ``truncation_state_db_row_count`` — a POSITION in the origin transcript.
+    The position still names the same boundary, so the row id at that
+    position is the equivalent frontier.  Returns ``None`` when the position
+    cannot be translated (the transcript shrank, or the rows carry no
+    identity), in which case the caller keeps the legacy behaviour.
+    """
+    try:
+        count = int(count)
+    except (TypeError, ValueError):
+        return None
+    if count <= 0:
+        return None
+    origin_messages = list(origin_messages or [])
+    if count > len(origin_messages):
+        return None
+    # The count names how many origin rows the copy had reached, so the last
+    # of those rows is at index count - 1.
+    row_id = _state_db_row_identity(origin_messages[count - 1])
+    if row_id is None:
+        return None
+    try:
+        return int(row_id)
+    except (TypeError, ValueError):
+        return None
+
+
+def _admitted_origin_row_count(current_messages, origin_messages):
+    """Return how many origin rows the copy has already admitted.
+
+    #9369: the position fallback for origin rows that carry no durable row id.
+    The count is the number of origin rows the copy already holds, judged by
+    row identity where it is available and by position otherwise — it names
+    the boundary the origin transcript had reached, so an origin row beyond
+    it is genuinely new.
+
+    Returns ``None`` when the boundary cannot be established, in which case
+    the caller admits no identity-less origin row at all (admitting one could
+    resurrect a removed row).
+    """
+    current_messages = list(current_messages or [])
+    origin_messages = list(origin_messages or [])
+    if not origin_messages:
+        return None
+
+    copy_row_ids = {
+        str(row_id)
+        for message in current_messages
+        if (row_id := _state_db_row_identity(message)) is not None
+    }
+    if copy_row_ids:
+        # The LAST origin row the copy covers is the boundary the origin
+        # transcript had reached — the rows the copy skipped between its own
+        # rows are the ones the user removed.
+        boundary = 0
+        for index, origin_message in enumerate(origin_messages):
+            row_id = _state_db_row_identity(origin_message)
+            if row_id is not None and str(row_id) in copy_row_ids:
+                boundary = index + 1
+        if boundary:
+            return boundary
+
+    # No row identity on either side: match the copy against the origin by
+    # content identity and take the LAST origin row the copy covers.  That is
+    # the boundary the origin transcript had reached — the rows between the
+    # copy's rows are the ones the user removed, and the copy's own turns do
+    # not move the boundary backwards.
+    copy_keys = {
+        _session_message_merge_key(message)
+        for message in current_messages
+    }
+    boundary = 0
+    for index, origin_message in enumerate(origin_messages):
+        if _session_message_merge_key(origin_message) in copy_keys:
+            boundary = index + 1
+    if boundary:
+        return boundary
+
+    # Nothing matched: the copy's own length is the only boundary available.
+    return len(current_messages)
+
+
+def _merge_new_origin_rows_by_row_frontier(
+    current_messages, origin_messages, frontier, position_boundary=None,
+):
+    """Admit exactly the origin rows a truncated copy has not seen yet.
+
+    #9369: a claimed copy that the user truncated is no longer a contiguous
+    prefix of the origin transcript, so the prefix check cannot decide what is
+    new.  The durable state.db row id can: ``frontier`` is the last origin
+    row the copy had reached when it was truncated.
+
+    Three properties matter here, and each one is a separate failure mode:
+
+    * the rows the user REMOVED are never re-admitted — they sit at or below
+      the frontier, which names the position the origin transcript had
+      reached when the copy was truncated;
+    * a genuinely new origin row is admitted EXACTLY ONCE — rows already
+      present in the copy are matched by row id, so a second refresh does not
+      append the same row again (the reason a row COUNT cannot be used here:
+      the origin transcript keeps growing, so a count keeps pointing at
+      rows the previous refresh already appended);
+    * a divergent WebUI-owned turn is never overwritten — the copy's own
+      turns carry no origin row id, and they are kept in place.
+
+    The copy's order is preserved: the retained rows keep their positions and
+    the newly admitted origin rows are appended in origin order.
+
+    ``position_boundary`` is the fallback authority for origin rows that carry
+    no durable row id at all (an origin reader that cannot supply one): those
+    rows are placed by POSITION, so the boundary is the position the origin
+    transcript had reached when the copy was truncated.  Row identity stays
+    the authority whenever it is available, because a position cannot survive
+    the transcript shrinking.
+    """
+    current_messages = list(current_messages or [])
+    origin_messages = list(origin_messages or [])
+    if not origin_messages:
+        return current_messages
+
+    # The rows the copy already holds, by durable origin row id.  This is the
+    # authority for "already admitted" — it survives the copy's own
+    # truncation and it keeps growing as the refresh admits new origin rows,
+    # so a later refresh cannot append the same row twice.
+    admitted_row_ids = {
+        str(row_id)
+        for message in current_messages
+        if (row_id := _state_db_row_identity(message)) is not None
+    }
+
+    # The copy keeps every row it holds: a WebUI-owned turn carries no origin
+    # row id, so the refresh must not claim it, replace it or reorder it away,
+    # and an origin row the copy already holds (below the frontier, or
+    # admitted by an earlier refresh) keeps its position.
+    kept = list(current_messages)
+
+    for index, message in enumerate(origin_messages):
+        row_id = _state_db_row_identity(message)
+        if row_id is None or frontier is None:
+            # No proven identity for this origin row (or no row-id frontier at
+            # all): fall back to the position the origin transcript had
+            # reached.  Admitting a row must not resurrect a removed one, so
+            # it is placed strictly after that boundary.
+            if position_boundary is None or index < position_boundary:
+                continue
+            kept.append(message)
+            continue
+        if int(row_id) <= int(frontier):
+            continue
+        if str(row_id) in admitted_row_ids:
+            continue
+        kept.append(message)
+        admitted_row_ids.add(str(row_id))
+
+    return kept
+
+
+def _read_cli_session_messages_with_row_identity(sid, *, profile=None):
+    """Read the origin transcript WITH its durable state.db row ids.
+
+    #9369: the refresh decides what is new by row identity, so it needs the
+    row ids on the origin rows.  A reader that does not know the
+    ``include_row_identity`` keyword — an integration that substitutes its own
+    origin reader — is still supported: the refresh falls back to the plain
+    read and then has no row identity to work with, which is handled
+    downstream rather than crashing the chat-start path.
+    """
+    try:
+        return get_cli_session_messages(
+            sid,
+            profile=profile,
+            include_row_identity=True,
+        )
+    except TypeError:
+        return get_cli_session_messages(sid, profile=profile)
+
+
 def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False, for_chat: bool = False):
     """Get a session, materializing from CLI/agent metadata if not in WebUI store.
 
@@ -7201,12 +7381,61 @@ def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False,
         ):
             raise PermissionError("read-only subagent child session")
         if refresh_cli_messages and getattr(s, "is_cli_session", False):
-            latest_messages = get_cli_session_messages(
+            # #9369: read the origin transcript WITH its durable row ids.
+            # Row identity is the authority for "which origin rows this copy
+            # has already admitted": the truncated copy is no longer a
+            # contiguous prefix of the origin transcript, and a row COUNT is a
+            # position in a transcript that keeps growing (so it would
+            # re-admit rows the previous refresh already appended).
+            latest_messages = _read_cli_session_messages_with_row_identity(
                 sid,
                 profile=getattr(s, "profile", None),
             )
             current_messages = list(getattr(s, "messages", None) or [])
-            if (
+            legacy_count = getattr(s, "truncation_state_db_row_count", None)
+            frontier = getattr(s, "truncation_state_db_row_frontier", None)
+            if frontier is None and legacy_count is not None:
+                # A sidecar written before the frontier field existed carries
+                # only the legacy row COUNT marker.  Translate that position
+                # into the same row-id frontier, so those sessions keep the
+                # fix instead of falling back to the prefix check that
+                # resurrects the removed rows.
+                frontier = _state_db_row_frontier_from_count(
+                    latest_messages,
+                    legacy_count,
+                )
+            if frontier is not None or legacy_count is not None:
+                # Marked (truncated) copy: admit exactly the origin rows the
+                # copy has not seen yet, judged by row identity.  The frontier
+                # is an absolute row id, so it stays correct when the origin
+                # transcript shrinks (a count would move backwards with it
+                # and re-admit the removed rows).
+                #
+                # When no row identity can be proven on the origin rows at all
+                # (a reader that cannot supply one), the legacy count is the
+                # boundary and the rows are placed by POSITION.
+                s.messages = _merge_new_origin_rows_by_row_frontier(
+                    current_messages, latest_messages, frontier,
+                    position_boundary=(
+                        legacy_count
+                        if legacy_count is not None
+                        else _admitted_origin_row_count(
+                            current_messages, latest_messages,
+                        )
+                    ),
+                )
+                # Keep the legacy count marker in step with what the copy now
+                # holds, for readers that still consume it.  It only ever
+                # grows: the frontier, not this count, decides what is new.
+                _admitted = _admitted_origin_row_count(
+                    s.messages, latest_messages,
+                )
+                _prev_count = getattr(s, "truncation_state_db_row_count", None)
+                if _admitted is not None and (
+                    _prev_count is None or int(_prev_count) < int(_admitted)
+                ):
+                    s.truncation_state_db_row_count = int(_admitted)
+            elif (
                 latest_messages
                 and len(latest_messages) >= len(current_messages)
                 and _session_messages_have_prefix(latest_messages, current_messages)
@@ -14552,6 +14781,7 @@ from api.models import (
     _merge_session_display_metadata,
     _session_message_merge_key,
     _session_messages_have_prefix,
+    _state_db_row_identity,
     _session_message_visible_key,
     _message_timestamp_as_float,
     _persisted_session_meta_prefix,

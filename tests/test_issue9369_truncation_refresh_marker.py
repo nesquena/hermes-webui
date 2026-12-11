@@ -1,0 +1,783 @@
+"""Regression coverage for #9369 — undo/edit on a claimed CLI/TUI conversation
+is reversed by the next chat-start refresh.
+
+Root cause: ``_get_or_materialize_session(refresh_cli_messages=True)`` replaces
+the WebUI copy with the full state.db transcript whenever the copy is a prefix
+of it. A truncated copy is still a prefix, so the removed rows return.
+
+Fix: record the durable state.db row id the truncated copy had reached
+(``truncation_state_db_row_frontier``) and, on refresh, admit exactly the
+origin rows the copy has not seen yet, judged by row identity.  Row identity —
+not a row COUNT — is the authority, because the origin transcript keeps
+growing: a count keeps pointing at rows a previous refresh already appended,
+and a truncated copy is no longer a contiguous prefix of the origin
+transcript, so the prefix check cannot decide what is new.
+
+These tests drive the real truncate helper, the real session save/reload and
+the real refresh — not an internal helper in isolation.
+"""
+from __future__ import annotations
+
+import api.models as models
+import api.routes as routes
+from api.models import SESSIONS, Session
+
+
+class _FakeHandler:
+    def __init__(self, body: bytes = b"{}"):
+        self.headers = {
+            "Content-Length": str(len(body)),
+            "Content-Type": "application/json",
+        }
+        self.rfile = __import__("io").BytesIO(body)
+        self.wfile = __import__("io").BytesIO()
+
+    def send_response(self, *_a):
+        pass
+
+    def send_header(self, *_a):
+        pass
+
+    def end_headers(self):
+        pass
+
+
+def _capture_post(monkeypatch, body):
+    captured: dict = {}
+    monkeypatch.setattr(routes, "_check_csrf", lambda handler: True)
+    monkeypatch.setattr(routes, "read_body", lambda handler: body)
+
+    def _j(handler, payload, status=200, extra_headers=None, **_kw):
+        captured["payload"] = payload
+        captured["status"] = status
+        return True
+
+    def _bad(handler, msg, status=400, **_kw):
+        captured["payload"] = {"error": msg}
+        captured["status"] = status
+        return True
+
+    monkeypatch.setattr(routes, "j", _j)
+    monkeypatch.setattr(routes, "bad", _bad)
+    return captured
+
+
+def _seed_claimed_session(tmp_path, monkeypatch, sid, *, profile="default"):
+    """Seed a session that looks like a claimed CLI/TUI conversation.
+
+    The sidecar has ``is_cli_session=True`` and carries source markers, but the
+    messages are a truncated prefix of the state.db transcript.
+    """
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    monkeypatch.setattr(models, "SESSION_DIR", session_dir)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", session_dir / "_index.json")
+    monkeypatch.setattr(routes, "SESSION_DIR", session_dir)
+    monkeypatch.setattr(routes, "SESSION_INDEX_FILE", session_dir / "_index.json")
+    SESSIONS.clear()
+
+    session = Session(
+        session_id=sid,
+        title="claimed",
+        workspace=str(tmp_path),
+        messages=[],
+        profile=profile,
+    )
+    session.is_cli_session = True
+    session.source_tag = "hermes-tui"
+    session.raw_source = "hermes-tui"
+    session.session_source = "tui"
+    return session, session_dir
+
+
+def _state_db_row(row_id, role, content, timestamp):
+    """Build a state.db-projected row with a durable row id."""
+    return {
+        "role": role,
+        "content": content,
+        "timestamp": timestamp,
+        "_state_db_row_id": row_id,
+    }
+
+
+def _contents(messages):
+    return [m.get("content") for m in messages]
+
+
+def _install_origin_rows(monkeypatch, rows):
+    """Serve *rows* as the origin (state.db) transcript for the refresh."""
+    monkeypatch.setattr(
+        routes,
+        "get_cli_session_messages",
+        lambda _sid, *, profile=None, include_row_identity=False: list(rows),
+    )
+    monkeypatch.setattr(routes, "_get_active_profile_name", lambda: "default")
+
+
+def _install_origin_reader(monkeypatch, rows):
+    """Serve *rows* as the origin transcript to the truncate helper too.
+
+    The truncate helper reads the origin transcript to record the row
+    frontier, so the reader has to answer the same transcript the refresh
+    will see.
+    """
+    def _reader(_sid, *, profile=None, include_row_identity=False):
+        return [dict(row) for row in rows]
+
+    monkeypatch.setattr(
+        "api.models.get_cli_session_messages",
+        _reader,
+    )
+    monkeypatch.setattr(routes, "get_cli_session_messages", _reader)
+
+
+def _reload_from_disk():
+    """Drop the in-memory cache so the next refresh reloads the saved copy."""
+    SESSIONS.clear()
+
+
+def _truncate(session, keep):
+    """Run the REAL truncate helper on *session*."""
+    from api.session_ops import truncate_session_at_keep
+
+    truncate_session_at_keep(session, keep)
+
+
+def test_truncation_records_state_db_row_count(tmp_path, monkeypatch):
+    """#9369: truncate_session_at_keep stamps the state.db row count at
+    truncation time.
+    """
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, "trunc-marker")
+    session.messages = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "second", 3.0),
+        _state_db_row(4, "assistant", "reply second", 4.0),
+    ]
+
+    # Mock the state.db read so truncate sees 4 rows.
+    monkeypatch.setattr(
+        "api.session_ops._state_db_row_count_for_session",
+        lambda _sid, *, profile=None: 4,
+    )
+
+    _truncate(session, 2)
+
+    assert session.truncation_state_db_row_count == 4
+    assert len(session.messages) == 2
+
+
+def test_truncation_records_state_db_row_frontier(tmp_path, monkeypatch):
+    """#9369: truncate_session_at_keep records the durable state.db row id the
+    retained copy had reached — the frontier that decides which origin rows
+    are still new.
+    """
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, "trunc-frontier")
+    session.messages = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "second", 3.0),
+        _state_db_row(4, "assistant", "reply second", 4.0),
+    ]
+    monkeypatch.setattr(
+        "api.session_ops._state_db_row_count_for_session",
+        lambda _sid, *, profile=None: 4,
+    )
+    _install_origin_reader(monkeypatch, list(session.messages))
+
+    _truncate(session, 2)
+
+    # The frontier names the position the ORIGIN transcript had reached when
+    # the copy was truncated — rows 1-4 — so the rows the user removed (3-4)
+    # are exactly the ones the refresh must not re-admit.
+    assert session.truncation_state_db_row_frontier == 4
+
+
+def test_refresh_respects_truncation_marker_and_appends_only_newer_rows(
+    tmp_path, monkeypatch,
+):
+    """#9369: chat-start refresh appends only rows newer than the truncation
+    marker; truncated rows stay gone, genuinely new origin rows arrive.
+    """
+    sid = "claimed-undo-9369"
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    # The WebUI copy was truncated to 2 rows, then the origin added 2 more.
+    session.messages = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+    ]
+    session.truncation_state_db_row_frontier = 4
+    session.save()
+    _reload_from_disk()  # ensure _get_or_materialize_session reloads from disk
+
+    state_db_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "second (truncated)", 3.0),
+        _state_db_row(4, "assistant", "reply second (truncated)", 4.0),
+        _state_db_row(5, "user", "third (new)", 5.0),
+        _state_db_row(6, "assistant", "reply third (new)", 6.0),
+    ]
+    _install_origin_rows(monkeypatch, state_db_rows)
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+
+    assert len(result.messages) == 4
+    assert result.messages[0]["content"] == "first"
+    assert result.messages[1]["content"] == "reply first"
+    assert result.messages[2]["content"] == "third (new)"
+    assert result.messages[3]["content"] == "reply third (new)"
+    # The truncated rows are NOT resurrected.
+    assert not any("truncated" in m["content"] for m in result.messages)
+
+
+def test_refresh_without_truncation_marker_replaces_with_full_transcript(
+    tmp_path, monkeypatch,
+):
+    """#9369 control: when no truncation marker is present, the refresh keeps
+    its existing behaviour and replaces the copy with the full state.db
+    transcript.
+    """
+    sid = "claimed-no-trunc-9369"
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    session.messages = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+    ]
+    # No truncation marker — this is a fresh claim, not a truncated one.
+    session.save()
+
+    state_db_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "second", 3.0),
+        _state_db_row(4, "assistant", "reply second", 4.0),
+    ]
+    _install_origin_rows(monkeypatch, state_db_rows)
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+
+    assert len(result.messages) == 4
+    assert result.messages[2]["content"] == "second"
+    assert result.messages[3]["content"] == "reply second"
+
+
+def test_refresh_with_marker_but_no_newer_rows_keeps_truncated_copy(
+    tmp_path, monkeypatch,
+):
+    """#9369: when the origin has not added any rows after the truncation, the
+    refresh keeps the truncated copy unchanged.
+    """
+    sid = "claimed-no-new-9369"
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    session.messages = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+    ]
+    session.truncation_state_db_row_frontier = 4
+    session.save()
+    _reload_from_disk()  # ensure _get_or_materialize_session reloads from disk
+
+    state_db_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "second (truncated)", 3.0),
+        _state_db_row(4, "assistant", "reply second (truncated)", 4.0),
+    ]
+    _install_origin_rows(monkeypatch, state_db_rows)
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+
+    assert len(result.messages) == 2
+    assert result.messages[0]["content"] == "first"
+    assert result.messages[1]["content"] == "reply first"
+
+
+# ---------------------------------------------------------------------------
+# Maintainer review (2026-12-01): repeated marked refreshes must admit each
+# genuinely new origin row exactly once.
+# ---------------------------------------------------------------------------
+
+
+def _claim_and_truncate(tmp_path, monkeypatch, sid, origin_rows, keep):
+    """Seed a claimed copy, truncate it with the real helper and persist it."""
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    session.messages = [dict(row) for row in origin_rows]
+    monkeypatch.setattr(
+        "api.session_ops._state_db_row_count_for_session",
+        lambda _sid, *, profile=None: len(origin_rows),
+    )
+    _install_origin_reader(monkeypatch, origin_rows)
+    _truncate(session, keep)
+    session.save()
+    _reload_from_disk()
+    return session
+
+
+def test_repeated_marked_refresh_admits_each_new_origin_row_exactly_once(
+    tmp_path, monkeypatch,
+):
+    """#9369 review: after a truncation the copy is NOT a contiguous prefix of
+    the origin transcript any more.  Two successive origin additions must both
+    arrive — once each — across a save/reload boundary.
+    """
+    sid = "claimed-repeat-9369"
+    origin_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "second (truncated)", 3.0),
+        _state_db_row(4, "assistant", "reply second (truncated)", 4.0),
+    ]
+    _claim_and_truncate(tmp_path, monkeypatch, sid, origin_rows, 2)
+
+    # First origin addition (rows 5-6).
+    origin_rows = origin_rows + [
+        _state_db_row(5, "user", "third (new)", 5.0),
+        _state_db_row(6, "assistant", "reply third (new)", 6.0),
+    ]
+    _install_origin_rows(monkeypatch, origin_rows)
+
+    first = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    assert _contents(first.messages) == [
+        "first",
+        "reply first",
+        "third (new)",
+        "reply third (new)",
+    ], _contents(first.messages)
+
+    # Save and reload the refreshed copy, then let the origin add rows 7-8.
+    first.save()
+    _reload_from_disk()
+
+    origin_rows = origin_rows + [
+        _state_db_row(7, "user", "fourth (new)", 7.0),
+        _state_db_row(8, "assistant", "reply fourth (new)", 8.0),
+    ]
+    _install_origin_rows(monkeypatch, origin_rows)
+
+    second = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+
+    assert _contents(second.messages) == [
+        "first",
+        "reply first",
+        "third (new)",
+        "reply third (new)",
+        "fourth (new)",
+        "reply fourth (new)",
+    ], _contents(second.messages)
+    # The truncated rows stay gone across both refreshes.
+    assert not any("truncated" in (m.get("content") or "") for m in second.messages)
+    # Each new origin row arrived exactly once.
+    assert _contents(second.messages).count("third (new)") == 1
+    assert _contents(second.messages).count("fourth (new)") == 1
+
+
+def test_repeated_marked_refresh_is_idempotent_without_new_origin_rows(
+    tmp_path, monkeypatch,
+):
+    """#9369 review: a marked refresh with no newer origin rows is a no-op —
+    it must not duplicate rows and must not resurrect truncated rows.
+    """
+    sid = "claimed-repeat-noop-9369"
+    origin_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "second (truncated)", 3.0),
+        _state_db_row(4, "assistant", "reply second (truncated)", 4.0),
+    ]
+    _claim_and_truncate(tmp_path, monkeypatch, sid, origin_rows, 2)
+
+    origin_rows = origin_rows + [
+        _state_db_row(5, "user", "third (new)", 5.0),
+        _state_db_row(6, "assistant", "reply third (new)", 6.0),
+    ]
+    _install_origin_rows(monkeypatch, origin_rows)
+
+    first = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    first.save()
+    _reload_from_disk()
+
+    # No newer origin rows this time.
+    second = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+
+    assert _contents(second.messages) == [
+        "first",
+        "reply first",
+        "third (new)",
+        "reply third (new)",
+    ], _contents(second.messages)
+
+
+def test_marked_refresh_preserves_divergent_webui_owned_turn(
+    tmp_path, monkeypatch,
+):
+    """#9369 review: the marked refresh must not overwrite a genuinely
+    divergent WebUI-owned turn — the protection that
+    ``_session_messages_have_prefix`` provides for untruncated copies.
+    """
+    sid = "claimed-divergent-9369"
+    origin_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "second (truncated)", 3.0),
+        _state_db_row(4, "assistant", "reply second (truncated)", 4.0),
+    ]
+    session = _claim_and_truncate(tmp_path, monkeypatch, sid, origin_rows, 2)
+    # A WebUI-owned turn that diverges from the origin transcript.
+    session.messages = list(session.messages) + [
+        {
+            "role": "assistant",
+            "content": "webui owned divergence",
+            "timestamp": 99.0,
+        }
+    ]
+    session.save()
+    _reload_from_disk()
+
+    origin_rows = origin_rows + [
+        _state_db_row(5, "user", "third (new)", 5.0),
+        _state_db_row(6, "assistant", "reply third (new)", 6.0),
+    ]
+    _install_origin_rows(monkeypatch, origin_rows)
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+
+    contents = _contents(result.messages)
+    assert "webui owned divergence" in contents, contents
+    # The divergent WebUI-owned turn is preserved, not overwritten.
+    assert contents.index("webui owned divergence") < contents.index("third (new)"), contents
+
+
+def test_truncate_then_refresh_keeps_new_origin_rows_across_reload(
+    tmp_path, monkeypatch,
+):
+    """#9369: end-to-end through the real truncate helper, the real session
+    save/reload and the real refresh — the origin rows added after the
+    truncation reach the copy and stay there after a reload.
+    """
+    sid = "claimed-e2e-9369"
+    origin_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "second (truncated)", 3.0),
+        _state_db_row(4, "assistant", "reply second (truncated)", 4.0),
+    ]
+    _claim_and_truncate(tmp_path, monkeypatch, sid, origin_rows, 2)
+
+    origin_rows = origin_rows + [
+        _state_db_row(5, "user", "third (new)", 5.0),
+        _state_db_row(6, "assistant", "reply third (new)", 6.0),
+    ]
+    _install_origin_rows(monkeypatch, origin_rows)
+
+    refreshed = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    assert _contents(refreshed.messages) == [
+        "first",
+        "reply first",
+        "third (new)",
+        "reply third (new)",
+    ], _contents(refreshed.messages)
+
+    # The refreshed copy persists the new rows and the marker.
+    refreshed.save()
+    _reload_from_disk()
+
+    reloaded = routes._get_or_materialize_session(sid)
+    assert _contents(reloaded.messages) == [
+        "first",
+        "reply first",
+        "third (new)",
+        "reply third (new)",
+    ], _contents(reloaded.messages)
+
+
+def test_truncation_frontier_survives_save_and_reload(tmp_path, monkeypatch):
+    """#9369: the row frontier is persisted with the session, so the refresh
+    that runs in a later process still knows where the copy stopped.
+    """
+    sid = "claimed-persist-9369"
+    origin_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "second (truncated)", 3.0),
+        _state_db_row(4, "assistant", "reply second (truncated)", 4.0),
+    ]
+    _claim_and_truncate(tmp_path, monkeypatch, sid, origin_rows, 2)
+
+    reloaded = routes._get_or_materialize_session(sid)
+    assert getattr(reloaded, "truncation_state_db_row_frontier", None) == 4
+
+
+def test_legacy_count_only_marker_still_blocks_resurrection(
+    tmp_path, monkeypatch,
+):
+    """#9369: a sidecar written before the frontier field existed carries only
+    the legacy row COUNT marker.  It must still keep the removed rows out
+    instead of falling back to the prefix check that resurrects them.
+    """
+    sid = "claimed-legacy-count-9369"
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    session.messages = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+    ]
+    # The legacy marker only: the count of origin rows the copy had reached.
+    session.truncation_state_db_row_count = 4
+    assert getattr(session, "truncation_state_db_row_frontier", None) is None
+    session.save()
+    _reload_from_disk()
+
+    origin_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "second (truncated)", 3.0),
+        _state_db_row(4, "assistant", "reply second (truncated)", 4.0),
+        _state_db_row(5, "user", "third (new)", 5.0),
+        _state_db_row(6, "assistant", "reply third (new)", 6.0),
+    ]
+    _install_origin_rows(monkeypatch, origin_rows)
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+
+    assert _contents(result.messages) == [
+        "first",
+        "reply first",
+        "third (new)",
+        "reply third (new)",
+    ], _contents(result.messages)
+
+
+def test_untruncated_divergent_copy_is_not_refreshed(tmp_path, monkeypatch):
+    """#9369: the divergence protection for an UNTRUNCATED claimed copy is
+    unchanged — a copy that is no longer a prefix of the origin transcript is
+    left alone, so a genuinely divergent WebUI-owned turn is never replaced.
+    """
+    sid = "claimed-divergent-untruncated-9369"
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    session.messages = [
+        _state_db_row(1, "user", "first", 1.0),
+        {"role": "assistant", "content": "webui owned divergence", "timestamp": 9.0},
+    ]
+    session.save()
+    _reload_from_disk()
+
+    origin_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+    ]
+    _install_origin_rows(monkeypatch, origin_rows)
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+
+    assert _contents(result.messages) == [
+        "first",
+        "webui owned divergence",
+    ], _contents(result.messages)
+
+
+def test_unmarked_refresh_still_rejects_divergent_webui_turn(
+    tmp_path, monkeypatch,
+):
+    """#9369: without a truncation marker the existing prefix guard remains in
+    force — an unmarked copy that diverges from the origin transcript is left
+    alone.
+    """
+    sid = "claimed-unmarked-divergent-9369"
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    session.messages = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        {"role": "user", "content": "WEBUI OWNED TURN", "timestamp": 4.5},
+    ]
+    session.save()
+    _reload_from_disk()
+
+    origin_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "second", 3.0),
+        _state_db_row(4, "assistant", "reply second", 4.0),
+    ]
+    _install_origin_rows(monkeypatch, origin_rows)
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+
+    assert _contents(result.messages) == [
+        "first",
+        "reply first",
+        "WEBUI OWNED TURN",
+    ], _contents(result.messages)
+
+
+def test_marked_refresh_survives_an_origin_transcript_that_shrinks(
+    tmp_path, monkeypatch,
+):
+    """#9369: the frontier is an absolute row id, so it stays correct when the
+    origin transcript SHRINKS (compression, or a re-stitched continuation).
+
+    A position-based marker would move backwards with the transcript and
+    re-admit the rows the user removed; the row id does not.
+    """
+    sid = "claimed-shrink-9369"
+    origin_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "second (truncated)", 3.0),
+        _state_db_row(4, "assistant", "reply second (truncated)", 4.0),
+    ]
+    _claim_and_truncate(tmp_path, monkeypatch, sid, origin_rows, 2)
+
+    # First origin addition (rows 5-6).
+    origin_rows = origin_rows + [
+        _state_db_row(5, "user", "third (new)", 5.0),
+        _state_db_row(6, "assistant", "reply third (new)", 6.0),
+    ]
+    _install_origin_rows(monkeypatch, origin_rows)
+
+    first = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    assert _contents(first.messages) == [
+        "first",
+        "reply first",
+        "third (new)",
+        "reply third (new)",
+    ], _contents(first.messages)
+    first.save()
+    _reload_from_disk()
+
+    # The origin transcript shrinks back to its first four rows.
+    origin_rows = origin_rows[:4]
+    _install_origin_rows(monkeypatch, origin_rows)
+
+    second = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+
+    # The removed rows stay gone, and the rows already admitted stay.
+    assert _contents(second.messages) == [
+        "first",
+        "reply first",
+        "third (new)",
+        "reply third (new)",
+    ], _contents(second.messages)
+    assert not any(
+        "truncated" in (m.get("content") or "") for m in second.messages
+    )
+
+
+# ---------------------------------------------------------------------------
+# Negative controls: bare text resemblance is never proof of row identity.
+# A genuinely new origin row must survive even when its text resembles a row
+# the copy already holds, and a removed row must not come back even when the
+# copy's remaining rows resemble it.
+# ---------------------------------------------------------------------------
+
+
+def test_new_origin_row_resembling_a_held_row_is_still_admitted(
+    tmp_path, monkeypatch,
+):
+    """#9369: a new origin row whose text resembles a row the copy holds must
+    still be admitted — text resemblance is not row identity.
+    """
+    sid = "claimed-resembling-new-9369"
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    session.messages = [
+        _state_db_row(1, "user", "please deploy the release", 1.0),
+    ]
+    session.truncation_state_db_row_frontier = 1
+    session.save()
+    _reload_from_disk()
+
+    origin_rows = [
+        _state_db_row(1, "user", "please deploy the release", 1.0),
+        _state_db_row(2, "assistant", "please deploy the release now", 2.0),
+    ]
+    _install_origin_rows(monkeypatch, origin_rows)
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+
+    assert _contents(result.messages) == [
+        "please deploy the release",
+        "please deploy the release now",
+    ], _contents(result.messages)
+
+
+def test_user_prose_resembling_an_older_row_does_not_absorb_the_new_row(
+    tmp_path, monkeypatch,
+):
+    """#9369 negative control: user prose that merely resembles an older row
+    must not absorb the genuinely newer origin row.
+    """
+    sid = "claimed-resembling-prose-9369"
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    session.messages = [
+        _state_db_row(1, "user", "status of the token budget", 1.0),
+    ]
+    session.truncation_state_db_row_frontier = 1
+    session.save()
+    _reload_from_disk()
+
+    origin_rows = [
+        _state_db_row(1, "user", "status of the token budget", 1.0),
+        _state_db_row(
+            2, "user",
+            "status of the token budget and the release branch", 2.0,
+        ),
+    ]
+    _install_origin_rows(monkeypatch, origin_rows)
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+
+    assert _contents(result.messages) == [
+        "status of the token budget",
+        "status of the token budget and the release branch",
+    ], _contents(result.messages)
+
+
+def test_removed_row_resembling_a_newer_row_is_not_resurrected(
+    tmp_path, monkeypatch,
+):
+    """#9369 negative control on the removal side: a removed origin row must
+    not come back, even when the copy's remaining rows resemble it.
+
+    The copy held origin rows 1-4 and the user truncated it to rows 1-2, so
+    rows 3-4 are the removed ones.  The origin added row 5 before the
+    truncation and rows 6-7 after it: row 5 was beyond the frontier the copy
+    had reached and must arrive, rows 3-4 must not.
+    """
+    sid = "claimed-resembling-removed-9369"
+    origin_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "removed turn", 3.0),
+        _state_db_row(4, "assistant", "reply removed", 4.0),
+        _state_db_row(5, "user", "brand new turn", 5.0),
+    ]
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    # The copy held rows 1-4; the origin had already added row 5.
+    session.messages = [dict(row) for row in origin_rows[:4]]
+    monkeypatch.setattr(
+        "api.session_ops._state_db_row_count_for_session",
+        lambda _sid, *, profile=None: len(origin_rows),
+    )
+    _install_origin_reader(monkeypatch, origin_rows)
+    _truncate(session, 2)
+    session.save()
+    _reload_from_disk()
+
+    # The origin adds two more rows after the truncation.
+    origin_rows = origin_rows + [
+        _state_db_row(6, "assistant", "reply brand new", 6.0),
+        _state_db_row(7, "user", "newest turn", 7.0),
+    ]
+    _install_origin_rows(monkeypatch, origin_rows)
+
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+
+    contents = _contents(result.messages)
+    assert contents == [
+        "first",
+        "reply first",
+        "brand new turn",
+        "reply brand new",
+        "newest turn",
+    ], contents
+    assert "removed turn" not in contents
+    assert "reply removed" not in contents
