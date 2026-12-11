@@ -3892,6 +3892,12 @@ const LOCALES = {
     pb_save: 'Salva',
     pb_updated: 'Impostazioni progetto salvate',
     pb_update_failed: 'Impossibile salvare le impostazioni del progetto: ',
+    spoken_summary_label: 'Spoken summary',
+    settings_label_voice_mode_summary: 'Voice mode summary',
+    settings_voice_summary_off: 'Off',
+    settings_voice_summary_short: 'Short',
+    settings_voice_summary_detailed: 'Detailed',
+    settings_desc_voice_mode_summary: 'In voice mode, end the reply with a spoken summary and show it below the full answer. Only the summary is read aloud; the chat keeps the full technical answer. Detailed allows a longer summary, still without code, tables, paths, or URLs.',
   },
 
   ja: {
@@ -5828,6 +5834,12 @@ const LOCALES = {
     pb_save: '保存',
     pb_updated: 'プロジェクト設定を保存しました',
     pb_update_failed: 'プロジェクト設定を保存できませんでした: ',
+    spoken_summary_label: 'Spoken summary',
+    settings_label_voice_mode_summary: 'Voice mode summary',
+    settings_voice_summary_off: 'Off',
+    settings_voice_summary_short: 'Short',
+    settings_voice_summary_detailed: 'Detailed',
+    settings_desc_voice_mode_summary: 'In voice mode, end the reply with a spoken summary and show it below the full answer. Only the summary is read aloud; the chat keeps the full technical answer. Detailed allows a longer summary, still without code, tables, paths, or URLs.',
   },
 
   ru: {
@@ -7746,6 +7758,12 @@ const LOCALES = {
     pb_save: 'Сохранить',
     pb_updated: 'Настройки проекта сохранены',
     pb_update_failed: 'Не удалось сохранить настройки проекта: ',
+    spoken_summary_label: 'Spoken summary',
+    settings_label_voice_mode_summary: 'Voice mode summary',
+    settings_voice_summary_off: 'Off',
+    settings_voice_summary_short: 'Short',
+    settings_voice_summary_detailed: 'Detailed',
+    settings_desc_voice_mode_summary: 'In voice mode, end the reply with a spoken summary and show it below the full answer. Only the summary is read aloud; the chat keeps the full technical answer. Detailed allows a longer summary, still without code, tables, paths, or URLs.',
   },
 
   es: {
@@ -9622,6 +9640,12 @@ const LOCALES = {
     pb_save: 'Guardar',
     pb_updated: 'Ajustes del proyecto guardados',
     pb_update_failed: 'No se pudieron guardar los ajustes del proyecto: ',
+    spoken_summary_label: 'Spoken summary',
+    settings_label_voice_mode_summary: 'Voice mode summary',
+    settings_voice_summary_off: 'Off',
+    settings_voice_summary_short: 'Short',
+    settings_voice_summary_detailed: 'Detailed',
+    settings_desc_voice_mode_summary: 'In voice mode, end the reply with a spoken summary and show it below the full answer. Only the summary is read aloud; the chat keeps the full technical answer. Detailed allows a longer summary, still without code, tables, paths, or URLs.',
   },
 
   de: {
@@ -11552,6 +11576,12 @@ const LOCALES = {
     usage_settings_tip: 'Hinweis: Kostenschätzungen sind Näherungswerte.',
     usage_total: 'Tokens gesamt',
     usage_unknown: 'unbekannt',
+    spoken_summary_label: 'Spoken summary',
+    settings_label_voice_mode_summary: 'Voice mode summary',
+    settings_voice_summary_off: 'Off',
+    settings_voice_summary_short: 'Short',
+    settings_voice_summary_detailed: 'Detailed',
+    settings_desc_voice_mode_summary: 'In voice mode, end the reply with a spoken summary and show it below the full answer. Only the summary is read aloud; the chat keeps the full technical answer. Detailed allows a longer summary, still without code, tables, paths, or URLs.',
   },
 
   zh: {
@@ -13417,6 +13447,12 @@ const LOCALES = {
     pb_save: '保存',
     pb_updated: '项目设置已保存',
     pb_update_failed: '项目设置保存失败：',
+    spoken_summary_label: 'Spoken summary',
+    settings_label_voice_mode_summary: 'Voice mode summary',
+    settings_voice_summary_off: 'Off',
+    settings_voice_summary_short: 'Short',
+    settings_voice_summary_detailed: 'Detailed',
+    settings_desc_voice_mode_summary: 'In voice mode, end the reply with a spoken summary and show it below the full answer. Only the summary is read aloud; the chat keeps the full technical answer. Detailed allows a longer summary, still without code, tables, paths, or URLs.',
   },
 
   // Traditional Chinese (zh-Hant)
@@ -15352,6 +15388,12 @@ const LOCALES = {
     pb_save: '儲存',
     pb_updated: '專案設定已儲存',
     pb_update_failed: '專案設定儲存失敗：',
+    spoken_summary_label: 'Spoken summary',
+    settings_label_voice_mode_summary: 'Voice mode summary',
+    settings_voice_summary_off: 'Off',
+    settings_voice_summary_short: 'Short',
+    settings_voice_summary_detailed: 'Detailed',
+    settings_desc_voice_mode_summary: 'In voice mode, end the reply with a spoken summary and show it below the full answer. Only the summary is read aloud; the chat keeps the full technical answer. Detailed allows a longer summary, still without code, tables, paths, or URLs.',
   },
 
   pt: {
@@ -17095,6 +17137,12 @@ const LOCALES = {
     pb_save: 'Salvar',
     pb_updated: 'Configurações do projeto salvas',
     pb_update_failed: 'Não foi possível salvar as configurações do projeto: ',
+    spoken_summary_label: 'Spoken summary',
+    settings_label_voice_mode_summary: 'Voice mode summary',
+    settings_voice_summary_off: 'Off',
+    settings_voice_summary_short: 'Short',
+    settings_voice_summary_detailed: 'Detailed',
+    settings_desc_voice_mode_summary: 'In voice mode, end the reply with a spoken summary and show it below the full answer. Only the summary is read aloud; the chat keeps the full technical answer. Detailed allows a longer summary, still without code, tables, paths, or URLs.',
   },
   ko: {
     composer_placeholder_read_only: 'WebUI에서 읽기 전용',
@@ -19015,6 +19063,12 @@ const LOCALES = {
     pb_save: '저장',
     pb_updated: '프로젝트 설정이 저장되었습니다',
     pb_update_failed: '프로젝트 설정을 저장하지 못했습니다: ',
+    spoken_summary_label: 'Spoken summary',
+    settings_label_voice_mode_summary: 'Voice mode summary',
+    settings_voice_summary_off: 'Off',
+    settings_voice_summary_short: 'Short',
+    settings_voice_summary_detailed: 'Detailed',
+    settings_desc_voice_mode_summary: 'In voice mode, end the reply with a spoken summary and show it below the full answer. Only the summary is read aloud; the chat keeps the full technical answer. Detailed allows a longer summary, still without code, tables, paths, or URLs.',
   },
 
   fr: {
@@ -20916,6 +20970,12 @@ const LOCALES = {
     pb_save: 'Enregistrer',
     pb_updated: 'Paramètres du projet enregistrés',
     pb_update_failed: 'Impossible d’enregistrer les paramètres du projet : ',
+    spoken_summary_label: 'Spoken summary',
+    settings_label_voice_mode_summary: 'Voice mode summary',
+    settings_voice_summary_off: 'Off',
+    settings_voice_summary_short: 'Short',
+    settings_voice_summary_detailed: 'Detailed',
+    settings_desc_voice_mode_summary: 'In voice mode, end the reply with a spoken summary and show it below the full answer. Only the summary is read aloud; the chat keeps the full technical answer. Detailed allows a longer summary, still without code, tables, paths, or URLs.',
   },
 
   cs: {
@@ -22807,6 +22867,12 @@ const LOCALES = {
     pb_save: 'Uložit',
     pb_updated: 'Nastavení projektu bylo uloženo',
     pb_update_failed: 'Nastavení projektu se nepodařilo uložit: ',
+    spoken_summary_label: 'Spoken summary',
+    settings_label_voice_mode_summary: 'Voice mode summary',
+    settings_voice_summary_off: 'Off',
+    settings_voice_summary_short: 'Short',
+    settings_voice_summary_detailed: 'Detailed',
+    settings_desc_voice_mode_summary: 'In voice mode, end the reply with a spoken summary and show it below the full answer. Only the summary is read aloud; the chat keeps the full technical answer. Detailed allows a longer summary, still without code, tables, paths, or URLs.',
   },
   tr: {
     composer_placeholder_read_only: 'WebUI’de salt okunur',
@@ -24733,6 +24799,12 @@ const LOCALES = {
     pb_save: 'Kaydet',
     pb_updated: 'Proje ayarları kaydedildi',
     pb_update_failed: 'Proje ayarları kaydedilemedi: ',
+    spoken_summary_label: 'Spoken summary',
+    settings_label_voice_mode_summary: 'Voice mode summary',
+    settings_voice_summary_off: 'Off',
+    settings_voice_summary_short: 'Short',
+    settings_voice_summary_detailed: 'Detailed',
+    settings_desc_voice_mode_summary: 'In voice mode, end the reply with a spoken summary and show it below the full answer. Only the summary is read aloud; the chat keeps the full technical answer. Detailed allows a longer summary, still without code, tables, paths, or URLs.',
   },
   pl: {
     composer_placeholder_read_only: 'Tylko do odczytu w WebUI',
@@ -26659,6 +26731,12 @@ const LOCALES = {
     pb_save: 'Zapisz',
     pb_updated: 'Ustawienia projektu zapisane',
     pb_update_failed: 'Nie udało się zapisać ustawień projektu: ',
+    spoken_summary_label: 'Spoken summary',
+    settings_label_voice_mode_summary: 'Voice mode summary',
+    settings_voice_summary_off: 'Off',
+    settings_voice_summary_short: 'Short',
+    settings_voice_summary_detailed: 'Detailed',
+    settings_desc_voice_mode_summary: 'In voice mode, end the reply with a spoken summary and show it below the full answer. Only the summary is read aloud; the chat keeps the full technical answer. Detailed allows a longer summary, still without code, tables, paths, or URLs.',
   },
   vi: {
     composer_placeholder_read_only: 'Chỉ đọc trong WebUI',
@@ -28584,6 +28662,12 @@ const LOCALES = {
     pb_save: 'Lưu',
     pb_updated: 'Đã lưu cài đặt dự án',
     pb_update_failed: 'Không thể lưu cài đặt dự án: ',
+    spoken_summary_label: 'Spoken summary',
+    settings_label_voice_mode_summary: 'Voice mode summary',
+    settings_voice_summary_off: 'Off',
+    settings_voice_summary_short: 'Short',
+    settings_voice_summary_detailed: 'Detailed',
+    settings_desc_voice_mode_summary: 'In voice mode, end the reply with a spoken summary and show it below the full answer. Only the summary is read aloud; the chat keeps the full technical answer. Detailed allows a longer summary, still without code, tables, paths, or URLs.',
   },
 
 };

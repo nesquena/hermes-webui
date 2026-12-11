@@ -12933,7 +12933,7 @@ function speakMessage(btn){
   stopTTS();
 
   const row=btn?btn.closest('[data-raw-text]'):null;
-  const text=_ttsSourceForRow(row);
+  const text=(typeof _ttsSourceForRow==='function')?_ttsSourceForRow(row):String((row&&row.dataset&&(row.dataset.speechText||row.dataset.rawText))||'');
   if(!text) return;
 
   const clean=_stripForTTS(text);
@@ -13310,7 +13310,7 @@ function autoReadLastAssistant(){
   const rows=document.querySelectorAll('.msg-row[data-role="assistant"], .assistant-segment[data-raw-text]');
   if(!rows.length) return;
   const last=rows[rows.length-1];
-  const text=_ttsSourceForRow(last);
+  const text=(typeof _ttsSourceForRow==='function')?_ttsSourceForRow(last):String((last&&last.dataset&&(last.dataset.speechText||last.dataset.rawText))||'');
   if(!text.trim()) return;
   const clean=_stripForTTS(text);
   if(!clean) return;
@@ -23368,7 +23368,14 @@ function renderMessages(options){
         if(isLastTextPart&&statusHtml){
           orderedSeg.insertAdjacentHTML('beforeend', statusHtml);
         }
-        _insertSegmentBlock(orderedSeg, `${isLastTextPart?filesHtml:''}<div class="msg-body">${(typeof m!=='undefined'&&m&&m._media_snapshots&&typeof m._media_snapshots==='object')?_stampMediaSnapshots(partBodyHtml,m._media_snapshots):partBodyHtml}</div>${partSpeechHtml}${isLastTextPart?footHtml:''}`);
+        _insertSegmentBlock(orderedSeg, `${isLastTextPart?filesHtml:''}<div class="msg-body">${(typeof m!=='undefined'&&m&&m._media_snapshots&&typeof m._media_snapshots==='object')?_stampMediaSnapshots(partBodyHtml,m._media_snapshots):partBodyHtml}</div>${isLastTextPart?footHtml:''}`);
+        const _partSpeechText=(isLastTextPart&&typeof m!=='undefined'&&m&&!m._live&&typeof m.speech==='string')?String(m.speech).trim():'';
+        if(_partSpeechText){
+          const _partSpeechHtml=_spokenSummaryHtml(_partSpeechText);
+          const _speechBody=orderedSeg.querySelector&&orderedSeg.querySelector('.msg-body');
+          if(_speechBody) _speechBody.insertAdjacentHTML('afterend',_partSpeechHtml);
+          else orderedSeg.insertAdjacentHTML('beforeend',_partSpeechHtml);
+        }
         blocks.appendChild(orderedSeg);
         if(!firstSeg) firstSeg=orderedSeg;
       });
@@ -23426,15 +23433,25 @@ function renderMessages(options){
       else if(window._showThinking!==false) seg.insertAdjacentHTML('beforeend', _thinkingCardHtml(thinkingText));
     }
     const hasVisibleBody=!!(String(content||'').trim()||filesHtml||recoveryHtml);
-    const speechText=(!isUser&&!m._live&&!messageBelongsInWorklog&&m&&typeof m.speech==='string')
+    const speechText=(typeof m!=='undefined'&&m&&m.role!=='user'&&!m._live&&typeof m.speech==='string')
       ?String(m.speech).trim():'';
     const speechHtml=speechText?_spokenSummaryHtml(speechText):'';
     if(speechText) seg.dataset.speechText=speechText;
     if(statusHtml){
       seg.insertAdjacentHTML('beforeend', statusHtml);
-      if(hasVisibleBody) _insertSegmentBlock(seg, `${filesHtml}<div class="msg-body">${bodyHtml}</div>${speechHtml}${footHtml}`);
+      if(hasVisibleBody) _insertSegmentBlock(seg, `${filesHtml}<div class="msg-body">${bodyHtml}</div>${footHtml}`);
+      if(speechHtml){
+        const _speechBody=seg.querySelector&&seg.querySelector('.msg-body');
+        if(_speechBody) _speechBody.insertAdjacentHTML('afterend',speechHtml);
+        else seg.insertAdjacentHTML('beforeend',speechHtml);
+      }
     }else if(hasVisibleBody){
-      _insertSegmentBlock(seg, `${filesHtml}<div class="msg-body">${bodyHtml}</div>${speechHtml}${footHtml}`);
+      _insertSegmentBlock(seg, `${filesHtml}<div class="msg-body">${bodyHtml}</div>${footHtml}`);
+      if(speechHtml){
+        const _speechBody=seg.querySelector&&seg.querySelector('.msg-body');
+        if(_speechBody) _speechBody.insertAdjacentHTML('afterend',speechHtml);
+        else seg.insertAdjacentHTML('beforeend',speechHtml);
+      }
     }else if(!(thinkingText&&window._showThinking!==false&&!isSimplifiedToolCalling())){
       seg.classList.add('assistant-segment-anchor');
     }
