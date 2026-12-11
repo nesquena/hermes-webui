@@ -5846,36 +5846,40 @@ def _title_notification_block_end(value: str) -> int:
     request; "the last bracket" runs past the close and eats a human's own
     ``[WARN]``. Brackets in the output are arbitrary text and are NOT assumed to
     balance, so the close is located structurally instead: the formatter appends
-    exactly one ``]`` after the output and a block never contains a blank line,
-    so the close is the last character of the block — the text before the
-    block's blank-line separator, or the whole value when there is no separator.
+    exactly one ``]`` after the output, and every bracket the output opens is
+    either closed inside the output or still open at the append point. The
+    close is therefore the LAST ``]`` no output bracket is open at. A human
+    request glued onto the same line keeps its own paired brackets
+    (``Explain [WARN]``) out of that candidate set, so a suffix ending in a
+    bracket survives; only an UNPAIRED ``]`` in the request can still shadow
+    the close, and that shape is not textually decidable.
     """
     head = _TITLE_OUTPUT_BLOCK_HEAD_RE.match(value)
     if head:
         limit = min(len(value), head.end() + _TITLE_BLOCK_SCAN_LIMIT)
         separator = _TITLE_BLOCK_SEPARATOR_RE.search(value, head.end())
         window_end = separator.start() if separator else limit
-        stripped = value[head.end():window_end].rstrip()
-        if stripped.endswith(']'):
-            return head.end() + len(stripped)
-        # The block was cut by a human's text glued onto the same line, so its
-        # close is not the window's last character (``y] why does this ...``).
-        # Only here does a bracket scan apply: the close is a ``]`` with no
-        # unclosed ``[`` before it, and a ``[`` the output opened but never
-        # closed (``grep [``, a ``_truncate`` cut list) cannot supply one.
+        last_close = -1
+        first_balanced_close = -1
         depth = 0
-        first_close = -1
         for index in range(head.end(), window_end):
             char = value[index]
             if char == '[':
                 depth += 1
             elif char == ']':
                 if depth == 0:
-                    return index + 1
-                depth -= 1
-                if first_close < 0:
-                    first_close = index + 1
-        return first_close
+                    last_close = index + 1
+                else:
+                    depth -= 1
+                    if first_balanced_close < 0:
+                        first_balanced_close = index + 1
+        if last_close > 0:
+            return last_close
+        # An output that opens a ``[`` and never closes it (``grep [``, a
+        # ``_truncate`` cut list) swallows the formatter's ``]`` into a pair, so
+        # no unpaired close exists; the formatter's ``]`` is the first one that
+        # balances the output's open bracket.
+        return first_balanced_close
     for pattern in _TITLE_SIMPLE_BLOCK_RES:
         head = pattern.match(value)
         if head:

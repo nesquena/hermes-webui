@@ -808,3 +808,87 @@ def test_an_unmatched_bracket_watch_match_keeps_the_request_after_a_blank_line()
         'Repair the build configuration',
         'ok',
     )
+
+
+# --- a human suffix that itself ends in a bracket ----------------------------
+# Review on #9398 (round 5). The round-4 fast path read "the block's last
+# character is ``]``" as the formatter's close, so a request glued onto the
+# same line lost its own trailing bracket: ``y] Explain [WARN]`` was consumed
+# whole and the selector returned ``('', '')``. The close is the LAST ``]`` no
+# output bracket is open at, so the human's paired ``[WARN]`` is not a
+# candidate and the suffix survives.
+
+_BRACKET_SUFFIX_COMPLETION = (
+    '[IMPORTANT: Background process proc_title_review completed (exit_code=0).\n'
+    'Command: build\n'
+    'Output:\ny] Explain [WARN]'
+)
+_BRACKET_SUFFIX_WATCH_MATCH = (
+    '[IMPORTANT: Background process proc_title_review matched watch pattern "boom".\n'
+    'Command: build\n'
+    'Matched output:\ny] Explain [WARN]'
+)
+_BRACKET_SUFFIX_REQUEST = 'Explain [WARN]'
+_BRACKET_SUFFIX_ANSWER = 'Because the linter is strict.'
+
+
+def test_a_completion_suffix_ending_in_a_bracket_survives_the_selector():
+    messages = [
+        {'role': 'user', 'content': _BRACKET_SUFFIX_COMPLETION},
+        {'role': 'assistant', 'content': _BRACKET_SUFFIX_ANSWER},
+    ]
+    assert streaming._title_exchange_for_unresolved_title(messages) == (
+        _BRACKET_SUFFIX_REQUEST,
+        _BRACKET_SUFFIX_ANSWER,
+    )
+
+
+def test_a_watch_match_suffix_ending_in_a_bracket_survives_the_selector():
+    messages = [
+        {'role': 'user', 'content': _BRACKET_SUFFIX_WATCH_MATCH},
+        {'role': 'assistant', 'content': _BRACKET_SUFFIX_ANSWER},
+    ]
+    assert streaming._title_exchange_for_unresolved_title(messages) == (
+        _BRACKET_SUFFIX_REQUEST,
+        _BRACKET_SUFFIX_ANSWER,
+    )
+
+
+def _manual_title_for(monkeypatch, row, session_id):
+    """Run the real manual caller and return its (title, status) plus input."""
+    captured = {}
+
+    def _fake_aux(user_text, assistant_text, **kwargs):
+        captured['user_text'] = user_text
+        return 'Bracket Suffix Fix', 'llm_aux', ''
+
+    monkeypatch.setattr(profiles_api, 'profile_env_for_background_worker', lambda *a, **k: _ProfileEnv())
+    monkeypatch.setattr(streaming, '_aux_title_generation_enabled', lambda: True)
+    monkeypatch.setattr(streaming, '_generate_llm_session_title_via_aux', _fake_aux)
+
+    session = MagicMock()
+    session.session_id = session_id
+    session.messages = [
+        {'role': 'user', 'content': row},
+        {'role': 'assistant', 'content': _BRACKET_SUFFIX_ANSWER},
+    ]
+    title, status, _raw = streaming.generate_session_title_for_session(session)
+    return (title, status), captured
+
+
+def test_a_completion_suffix_ending_in_a_bracket_survives_manual_regeneration(monkeypatch):
+    (title, status), captured = _manual_title_for(
+        monkeypatch, _BRACKET_SUFFIX_COMPLETION, 'title-bracket-suffix-completion'
+    )
+    assert status != 'empty_user_message'
+    assert (title, status) == ('Bracket Suffix Fix', 'llm_aux')
+    assert captured['user_text'] == _BRACKET_SUFFIX_REQUEST
+
+
+def test_a_watch_match_suffix_ending_in_a_bracket_survives_manual_regeneration(monkeypatch):
+    (title, status), captured = _manual_title_for(
+        monkeypatch, _BRACKET_SUFFIX_WATCH_MATCH, 'title-bracket-suffix-watch-match'
+    )
+    assert status != 'empty_user_message'
+    assert (title, status) == ('Bracket Suffix Fix', 'llm_aux')
+    assert captured['user_text'] == _BRACKET_SUFFIX_REQUEST
