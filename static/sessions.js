@@ -9221,7 +9221,7 @@ function _serverTzOptions() {
   return { timeZone: `Etc/GMT${sign}${parseInt(m[2])}` };
 }
 
-function _formatInServerTz(date, options) {
+function _formatInServerTz(date, options, locale) {
   // Format `date` in the server's wall-clock timezone, including correct
   // handling of fractional-hour offsets that Etc/GMT cannot express.
   //
@@ -9231,6 +9231,13 @@ function _formatInServerTz(date, options) {
   //
   // Uses the browser timezone when _serverTz is absent, UTC, or malformed.
   // Reuse Intl formatters for the repeated options in message footers.
+  //
+  // `locale` (optional) is the BCP 47 tag the output should be rendered in
+  // — the interface language, not the browser's default. It only selects the
+  // *language* (month names, day periods, ordering); the wall clock is
+  // decided by the server offset above and is never affected by it. An
+  // absent or invalid tag falls back to `undefined`, i.e. the browser
+  // default, so a bad tag can never throw a RangeError out of a render path.
   let adjusted = date;
   let opts = options;
   const m = _serverTz && _serverTz !== '+0000' && _serverTz !== '-0000'
@@ -9241,12 +9248,17 @@ function _formatInServerTz(date, options) {
     adjusted = new Date(date.getTime() + offsetMin * 60 * 1000);
     opts = { ...options, timeZone: 'UTC' };
   }
+  const tag = (typeof locale === 'string' && locale.trim()) ? locale.trim() : null;
+  let loc = undefined;
+  if (tag) {
+    try { new Intl.DateTimeFormat(tag); loc = tag; } catch (_) { loc = undefined; }
+  }
   // Keep Date's invalid-date and unusual options semantics on the native path.
   // Intl reads non-enumerable options too, which a spread copy would drop.
   if (isNaN(adjusted.getTime()) || (opts !== undefined &&
       (opts === null || Object.getPrototypeOf(opts) !== Object.prototype ||
        Object.getOwnPropertyNames(opts).some(k => !Object.prototype.propertyIsEnumerable.call(opts, k))))) {
-    return adjusted.toLocaleString(undefined, opts);
+    return adjusted.toLocaleString(loc, opts);
   }
   opts = { ...opts };
   // toLocaleString defaults to BOTH date and time; DateTimeFormat defaults
@@ -9256,7 +9268,7 @@ function _formatInServerTz(date, options) {
     Object.assign(opts, {year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'numeric',second:'numeric'});
   }
   const fmt = typeof _intlFormatter === 'function'
-    ? _intlFormatter(undefined, opts) : new Intl.DateTimeFormat(undefined, opts);
+    ? _intlFormatter(loc, opts) : new Intl.DateTimeFormat(loc, opts);
   return fmt.format(adjusted);
 }
 
@@ -9344,7 +9356,17 @@ function _formatSessionDate(timestampMs, nowMs) {
   const now = new Date(nowMs);
   const options = {month:'short', day:'numeric'};
   if (date.getFullYear() !== now.getFullYear()) options.year = 'numeric';
-  return date.toLocaleDateString(undefined, options);
+  // Use the interface locale (_locale._speech) so the sidebar matches the
+  // transcript separators and message footer timestamps.  Validate the tag
+  // the same way _formatInServerTz does — an invalid or missing tag must
+  // degrade to the browser default, never throw a RangeError.
+  const tag = (typeof _locale !== 'undefined' && _locale && _locale._speech)
+    ? String(_locale._speech).trim() : '';
+  let loc;
+  if (tag) {
+    try { new Intl.DateTimeFormat(tag); loc = tag; } catch (_) { loc = undefined; }
+  }
+  return date.toLocaleDateString(loc, options);
 }
 
 function _formatRelativeSessionTime(timestampMs, nowMs) {
