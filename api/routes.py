@@ -73,10 +73,18 @@ from api.session_events import (
 )
 from api.gateway_restart import restart_active_profile_gateway
 from api.shares import (
+    ShareBuildCancelled,
     ShareLinkOwnedElsewhere,
+    ShareSnapshotSuperseded,
+    SHARE_OWNED_ELSEWHERE_MESSAGE,
+    _link_owned_by_other_conversation,
+    begin_share_build,
     build_share_snapshot,
+    end_share_build,
     load_share,
     revoke_share,
+    share_build_is_current,
+    stored_share_generation,
     revoke_share_owned_by,
     write_share_snapshot,
 )
@@ -7501,6 +7509,33 @@ def _resolve_share_session_pair(sid: str, handler):
         if reason == "was_webui" or synth is None:
             raise KeyError(sid) from None
         return synth, None, cli_meta
+
+
+def _share_snapshot_source_for_session(sid: str, snapshot_session, *, cli_meta: dict | None = None):
+    """The session a public share snapshot is built from.
+
+    The transcript comes from the resolved snapshot session's own view: a raw
+    messaging session has no WebUI sidecar to read messages from, and building
+    the snapshot from the sidecar instead would lose that transcript (#8255
+    review, second round). When a sidecar does exist, its newest state is the
+    fresher source, so it is preferred.
+
+    #8797: this runs BEFORE the share lock is taken. The snapshot build is the
+    slow part of a share, and holding the lock across it starved a revoke of
+    the same session until the 5s bound expired (503 "Session busy"). The
+    build is a pure read of the conversation, so doing it outside the lock
+    changes what is published (a snapshot taken a moment earlier) and not
+    what is persisted: the persist patches only the share fields.
+    """
+    current = _reload_session_for_share(sid)
+    if current is not None:
+        source = copy.copy(current)
+        source.messages = _share_snapshot_messages_for_session(
+            current,
+            cli_meta=cli_meta,
+        )
+        return source
+    return snapshot_session
 
 
 def _reload_session_for_share(sid: str):
@@ -20397,121 +20432,181 @@ def handle_post(handler, parsed) -> bool:
             snapshot_session, stored_session, cli_meta = _resolve_share_session_pair(sid, handler)
         except KeyError:
             return bad(handler, "Session not found", 404)
-        # #8255 review (second round): build the snapshot from the session as it
-        # is INSIDE the lock. A writer that saves while the snapshot is being
-        # built used to be reverted, because the snapshot was taken before the
-        # lock and the persist saved that older state back. The lock now covers
-        # the build as well, so the published snapshot and the persisted state
-        # are the same state.
-        share_lock = _get_session_share_lock(sid)
-        if not share_lock.acquire(timeout=SHARE_SESSION_LOCK_TIMEOUT_SECONDS):
-            return bad(handler, "Session busy, try again", 503)
+        # #8797: the snapshot build is the slow part of a share -- redaction,
+        # media embedding and a large transcript take seconds -- and holding the
+        # per-session share lock across it starves a revoke of the same session
+        # until the 5s bound expires (503 "Session busy"). Build it BEFORE the
+        # lock, then take the lock only for the state read, the token
+        # resolution, the publish and the share-field persist.
+        #
+        # The #8255 guarantee that a writer which finishes during the build is
+        # not reverted does NOT depend on the build being inside the lock: the
+        # persist patches only share_token/share_created_at into the sidecar
+        # (#8255 review, third round) instead of saving the whole session, so a
+        # conversation write that landed during the build is never written back
+        # over. What the lock still guarantees is the token authority: the
+        # durable sidecar's token, the resident token as its fallback and the
+        # revoked-token check are resolved against the state under the lock, so
+        # a revoked token is never republished and a create never orphans the
+        # link it is refreshing.
+        # #8797 follow-up: the publish is monotonic per conversation. The
+        # generation this build will publish under is reserved AND its active
+        # ticket registered BEFORE the slow work. A later build therefore
+        # carries a larger generation, and a successful revoke cancels every
+        # ticket that was already active for this conversation -- including a
+        # build that began without a live token. The stored-generation re-read
+        # at publish remains the snapshot-level fence for newer publishes.
+        #
+        # Registration shares the counter's lock, so a revoke cannot slip
+        # between reservation and registration. Both structures are
+        # process-local: a restart drops every in-flight build, and the seed
+        # from the stored snapshot puts the next value strictly above it.
+        build_token = str(getattr(stored_session, "share_token", "") or "").strip()
+        build = begin_share_build(sid, stored_share_generation(build_token))
+        build_generation = build.generation
         try:
-            # Re-read inside the lock: saving the object resolved before the wait
-            # would revert a title rename or an appended message that landed while
-            # this request was blocked.
-            # Never the resident object itself: the pre-save mirror skips its
-            # source, so a pair set here would be the resident's own change
-            # until the commit, and an eviction before it keeps it (#8735).
-            persisted_session = _reload_session_for_share(sid) or (
-                copy.copy(stored_session) if stored_session is not None else None
+            snapshot_source = _share_snapshot_source_for_session(
+                sid,
+                snapshot_session,
+                cli_meta=cli_meta,
             )
-            if persisted_session is None:
-                persisted_session = _build_share_metadata_sidecar(
-                    sid,
-                    snapshot_session,
-                    cli_meta=cli_meta,
-                )
             try:
-                # The transcript still comes from the resolved snapshot session: a
-                # raw messaging session has no WebUI sidecar to read messages
-                # from, and building the snapshot from the sidecar instead would
-                # lose that transcript (#8255 review, second round). What changed
-                # is WHERE the snapshot is built: inside the lock, and from the
-                # newest state, so a writer that saves during the snapshot I/O is
-                # not reverted by the persist.
-                current = _reload_session_for_share(sid)
-                if current is not None:
-                    snapshot_source = copy.copy(current)
-                    snapshot_source.messages = _share_snapshot_messages_for_session(
-                        current,
-                        cli_meta=cli_meta,
-                    )
-                else:
-                    snapshot_source = snapshot_session
                 snapshot = build_share_snapshot(snapshot_source)
             except ValueError as exc:
                 return bad(handler, str(exc), 400)
-            # A writer may have saved while the snapshot was being built. Re-read
-            # once more so the state we persist is the newest one, not the copy
-            # that was current when the snapshot started (#8255 review, second
-            # round: a writer that saves during the snapshot I/O was reverted).
-            refreshed = _reload_session_for_share(sid)
-            if refreshed is not None:
-                persisted_session = refreshed
-            # Create side of #8255: reuse the token the durable sidecar already
-            # records instead of minting a new one, otherwise the previous snapshot
-            # stays live and unreachable by revoke.
-            durable_token = str(getattr(persisted_session, "share_token", "") or "").strip()
-            if not durable_token:
-                # A checkpoint can commit the live session without a token after
-                # this request read the sidecar, while the published snapshot is
-                # still live. Reuse the resident token instead of minting a
-                # second one that would orphan that link (#8255 review, third
-                # round).
-                durable_token = _resident_share_token(sid)
-            # A token whose link was revoked must never be reused: republishing
-            # it makes the old URL readable again for anyone who kept it, and no
-            # new link is ever issued (#8399 review). The sidecar can still name
-            # one after a revoke whose write was lost, or when this request
-            # resolved a copy that predates the revoke, so the token has to prove
-            # it is live before the snapshot writer may keep it.
-            if durable_token and load_share(durable_token) is None:
-                durable_token = ""
+            share_lock = _get_session_share_lock(sid)
+            if not share_lock.acquire(timeout=SHARE_SESSION_LOCK_TIMEOUT_SECONDS):
+                return bad(handler, "Session busy, try again", 503)
             try:
-                share_meta = write_share_snapshot(
-                    snapshot,
-                    token=durable_token,
-                    source_session_id=sid,
+                # Re-read inside the lock: saving the object resolved before the wait
+                # would revert a title rename or an appended message that landed while
+                # this request was blocked.
+                # Never the resident object itself: the pre-save mirror skips its
+                # source, so a pair set here would be the resident's own change
+                # until the commit, and an eviction before it keeps it (#8735).
+                persisted_session = _reload_session_for_share(sid) or (
+                    copy.copy(stored_session) if stored_session is not None else None
                 )
-            except ShareLinkOwnedElsewhere as exc:
-                return bad(handler, str(exc), 409)  # #8734: nothing was written
-            persisted_session.share_token = share_meta["share_token"]
-            persisted_session.share_created_at = share_meta["share_created_at"]
-            # Update the live cached copy BEFORE the durable save (#8255 review,
-            # second round): a streaming checkpoint that serializes the live
-            # session between the save and the mirror would write
-            # ``share_token: None`` back over the sidecar, leaving a published
-            # link that revoke can no longer reach.
-            mirrored = _mirror_share_fields_to_cached_session(sid, persisted_session)
-            # Persist only the two share fields: saving this detached copy would
-            # restore the title and transcript it was built from, reverting a
-            # writer that finished while the snapshot was built (#8255 review,
-            # third round).
-            try:
-                _persist_share_fields(
-                    sid,
-                    persisted_session,
-                    share_token=share_meta["share_token"],
-                    share_created_at=share_meta["share_created_at"],
-                    mirrored=mirrored,
-                    delete_generation=delete_generation,
-                )
-            except KeyError:
-                # #8864: deleted during this request. Take down the link it just
-                # published, so it stays dead if a sidecar with this id comes back.
-                # A revoke that fails is logged, like the delete's late-share
-                # revoke; the request still answers 404 and never returns the token.
-                try:
-                    if not revoke_share_owned_by(share_meta["share_token"], sid):
-                        logger.warning("Failed to revoke the share minted for deleted session %s", sid)
-                except Exception:
-                    logger.warning(
-                        "Failed to revoke the share minted for deleted session %s", sid, exc_info=True,
+                if persisted_session is None:
+                    persisted_session = _build_share_metadata_sidecar(
+                        sid,
+                        snapshot_session,
+                        cli_meta=cli_meta,
                     )
-                return bad(handler, "Session not found", 404)
+                # Create side of #8255: reuse the token the durable sidecar already
+                # records instead of minting a new one, otherwise the previous snapshot
+                # stays live and unreachable by revoke.
+                durable_token = str(getattr(persisted_session, "share_token", "") or "").strip()
+                if not durable_token:
+                    # A checkpoint can commit the live session without a token after
+                    # this request read the sidecar, while the published snapshot is
+                    # still live. Reuse the resident token instead of minting a
+                    # second one that would orphan that link (#8255 review, third
+                    # round).
+                    durable_token = _resident_share_token(sid)
+                # A token whose link was revoked must never be reused: republishing
+                # it makes the old URL readable again for anyone who kept it, and no
+                # new link is ever issued (#8399 review). The sidecar can still name
+                # one after a revoke whose write was lost, or when this request
+                # resolved a copy that predates the revoke, so the token has to prove
+                # it is live before the snapshot writer may keep it.
+                if durable_token and load_share(durable_token) is None:
+                    durable_token = ""
+                # #8734: a link that belongs to another conversation is refused as
+                # such. The ownership answer must come before the generation fence:
+                # both refuse with 409, but the caller is told the reason that
+                # actually applies to its link.
+                existing_share = load_share(durable_token) if durable_token else None
+                if existing_share is not None and _link_owned_by_other_conversation(
+                    existing_share, sid
+                ):
+                    return bad(handler, SHARE_OWNED_ELSEWHERE_MESSAGE, 409)
+                # #8797 follow-up: the build's ticket is cancelled by any
+                # successful revoke of this conversation, even when the build
+                # began without a live token. The stored-generation re-read
+                # remains the snapshot-level fence for a newer publish or a
+                # revoked live link. Either signal makes this build stale.
+                if not share_build_is_current(build) or stored_share_generation(build_token) > build_generation:
+                    return bad(
+                        handler,
+                        "A newer share was published for this conversation; please retry",
+                        409,
+                    )
+                # The snapshot carries the generation this build reserved before
+                # its slow work. The writer compares it against the stored
+                # snapshot's own generation, which is the second half of the same
+                # fence: even a caller that skipped the re-read above cannot
+                # replace a newer published snapshot.
+                snapshot["share_generation"] = build_generation
+                try:
+                    share_meta = write_share_snapshot(
+                        snapshot,
+                        token=durable_token,
+                        source_session_id=sid,
+                        build=build,
+                    )
+                except ShareBuildCancelled:
+                    # #9411: the ticket was rechecked inside the write's own
+                    # lock, so a revoke that landed while this build was being
+                    # prepared refuses it here instead of letting it publish a
+                    # fresh link after the revoke succeeded.
+                    return bad(
+                        handler,
+                        "The share was revoked while it was being prepared; please retry",
+                        409,
+                    )
+                except ShareLinkOwnedElsewhere as exc:
+                    return bad(handler, str(exc), 409)  # #8734: nothing was written
+                except ShareSnapshotSuperseded:
+                    # A newer snapshot is already published under this token. This
+                    # build is older, so it must not replace the newer one, and it
+                    # must not answer with a link it did not publish either.
+                    return bad(
+                        handler,
+                        "A newer share was published for this conversation; please retry",
+                        409,
+                    )
+                persisted_session.share_token = share_meta["share_token"]
+                persisted_session.share_created_at = share_meta["share_created_at"]
+                # The generation was created and advanced before this write, so
+                # every build that read an older value is already stale (#8797
+                # follow-up); nothing to advance after a successful publish.
+                # Update the live cached copy BEFORE the durable save (#8255 review,
+                # second round): a streaming checkpoint that serializes the live
+                # session between the save and the mirror would write
+                # ``share_token: None`` back over the sidecar, leaving a published
+                # link that revoke can no longer reach.
+                mirrored = _mirror_share_fields_to_cached_session(sid, persisted_session)
+                # Persist only the two share fields: saving this detached copy would
+                # restore the title and transcript it was built from, reverting a
+                # writer that finished while the snapshot was built (#8255 review,
+                # third round).
+                try:
+                    _persist_share_fields(
+                        sid,
+                        persisted_session,
+                        share_token=share_meta["share_token"],
+                        share_created_at=share_meta["share_created_at"],
+                        mirrored=mirrored,
+                        delete_generation=delete_generation,
+                    )
+                except KeyError:
+                    # #8864: deleted during this request. Take down the link it just
+                    # published, so it stays dead if a sidecar with this id comes back.
+                    # A revoke that fails is logged, like the delete's late-share
+                    # revoke; the request still answers 404 and never returns the token.
+                    try:
+                        if not revoke_share_owned_by(share_meta["share_token"], sid):
+                            logger.warning("Failed to revoke the share minted for deleted session %s", sid)
+                    except Exception:
+                        logger.warning(
+                            "Failed to revoke the share minted for deleted session %s", sid, exc_info=True,
+                        )
+                    return bad(handler, "Session not found", 404)
+            finally:
+                share_lock.release()
         finally:
-            share_lock.release()
+            end_share_build(build)
         _publish_session_list_changed(
             "session_share_create",
             profile=getattr(persisted_session, "profile", None),
@@ -20592,6 +20687,11 @@ def handle_post(handler, parsed) -> bool:
                     return bad(handler, str(exc), 409)  # #8734: the link and both pairs are untouched
                 if load_share(token) is not None:
                     return bad(handler, "Share link could not be revoked", 500)
+            # #8797 follow-up: the revoke itself bumped the snapshot's own
+            # generation under the share lock (see revoke_share), so every
+            # build that reserved an older value is stale and cannot publish
+            # over the revoked link when it reaches its own publish step.
+            # There is no second counter to advance here.
             # A writer may have saved while the revoke was reading the snapshot
             # store. Re-read so the state we persist is the newest one, not the
             # copy that was current when the token was resolved (#8255 review,
