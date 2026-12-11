@@ -187,14 +187,6 @@ def _provider_error_stable_id_conflicted(row) -> bool:
     return len(values) > 1
 
 
-def _provider_error_api_content_matches(left, right) -> bool:
-    left_present = isinstance(left, dict) and left.get("api_content") not in (None, "")
-    right_present = isinstance(right, dict) and right.get("api_content") not in (None, "")
-    if left_present != right_present:
-        return False
-    return not left_present or left.get("api_content") == right.get("api_content")
-
-
 def _provider_error_row_is_dismissible(row) -> bool:
     """Classify only terminal provider failures at the mutation owner."""
     if not isinstance(row, dict):
@@ -669,8 +661,6 @@ def project_provider_error_dismissal_capabilities(session, projected: dict) -> d
             continue
         entry = matches.popleft()
         projected_counts[match_key] -= 1
-        if not _provider_error_api_content_matches(message, entry["row"]):
-            continue
         source_row = entry["row"]
         payload = _provider_error_reference_payload(
             viewed_id, entry["session_id"], revision,
