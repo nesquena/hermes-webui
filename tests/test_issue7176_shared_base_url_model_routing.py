@@ -182,6 +182,7 @@ def test_shared_url_entry_with_own_key_keeps_its_live_models(monkeypatch, own_ke
         return _FakeResponse({"data": [{"id": i} for i in ids]})
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(cfg_mod, "_open_catalog_probe", fake_urlopen)
     monkeypatch.setattr(
         cfg_mod.socket, "getaddrinfo",
         lambda *a, **k: [(None, None, None, None, ("93.184.216.34", 0))],
