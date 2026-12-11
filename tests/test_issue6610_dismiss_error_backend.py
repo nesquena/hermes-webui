@@ -801,7 +801,8 @@ def test_failed_gateway_cleanup_persists_recovered_prompt_without_index(tmp_path
     assert reloaded.messages[0]["content"] == "draft"
 
 
-def test_gateway_terminal_error_is_durable_and_projects_a_reference(tmp_path, monkeypatch):
+@pytest.mark.parametrize("structured", [False, True])
+def test_gateway_terminal_error_is_durable_and_projects_a_reference(tmp_path, monkeypatch, structured):
     from api import gateway_chat, models
 
     monkeypatch.setattr(models, "SESSION_DIR", tmp_path)
@@ -829,7 +830,9 @@ def test_gateway_terminal_error_is_durable_and_projects_a_reference(tmp_path, mo
             str(tmp_path),
             "test-model",
             None,
-            "Gateway returned HTTP 502.",
+            {"label": "Gateway request failed", "type": "gateway_http_error", "message": "Gateway returned HTTP 502.", "hint": "Check Gateway health."} if structured else "Gateway returned HTTP 502.",
+            persisted_model="saved-model",
+            persisted_model_provider="saved-provider",
             error_classification_override={
                 "label": "Gateway request failed",
                 "type": "gateway_http_error",
@@ -837,7 +840,10 @@ def test_gateway_terminal_error_is_durable_and_projects_a_reference(tmp_path, mo
             },
         )
     assert payload["terminal_session_persisted"] is True
-    row = models.Session.load(session.session_id).messages[-1]
+    reloaded = models.Session.load(session.session_id)
+    assert (reloaded.model, reloaded.model_provider) == ("saved-model", "saved-provider")
+    assert payload["message"] == "Gateway returned HTTP 502."
+    row = reloaded.messages[-1]
     assert row["_provider_error_type"] == "gateway_http_error"
     projected = payload["session"]["messages"][-1]
     assert re.fullmatch(r"[0-9a-f]{64}", projected["_provider_error_dismiss_ref"])
