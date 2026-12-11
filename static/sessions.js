@@ -9282,7 +9282,7 @@ function _isoOffsetMinutes(iso) {
   return min;
 }
 
-function _formatInIsoTz(date, options) {
+function _formatInIsoTz(date, options, locale) {
   // Format `date` in the wall-clock zone its own ISO string carries.
   //
   // The agent serialises cron `next_run_at` / `last_run_at` with the
@@ -9304,6 +9304,15 @@ function _formatInIsoTz(date, options) {
   // Returns null when the input carries no usable offset (naive string,
   // non-string, unparseable), so the caller can fall back to its own
   // resolver instead of silently rendering the wrong zone.
+  //
+  // `locale` (optional) is the BCP 47 tag the output should be rendered in
+  // — the interface language, not the browser's default. It only selects the
+  // *language* (month names, day periods, ordering); the wall clock is
+  // decided by the string's own offset above and is never affected by it. An
+  // absent or invalid tag falls back to `undefined`, i.e. the browser
+  // default, so a bad tag can never throw a RangeError out of a render path.
+  // The caller supplies the tag because this file also runs on pages that
+  // never load i18n.js, where the interface locale global does not exist.
   const iso = typeof date === 'string' ? date
     : (date && typeof date === 'object' && typeof date.iso === 'string') ? date.iso
     : null;
@@ -9311,9 +9320,14 @@ function _formatInIsoTz(date, options) {
   if (offsetMin === null || !Number.isFinite(offsetMin)) return null;
   const instant = new Date(iso.trim());
   if (Number.isNaN(instant.getTime())) return null;
-  if (offsetMin === 0) return instant.toLocaleString(undefined, { ...options, timeZone: 'UTC' });
+  const tag = (typeof locale === 'string' && locale.trim()) ? locale.trim() : null;
+  let loc = undefined;
+  if (tag) {
+    try { new Intl.DateTimeFormat(tag); loc = tag; } catch (_) { loc = undefined; }
+  }
+  if (offsetMin === 0) return instant.toLocaleString(loc, { ...options, timeZone: 'UTC' });
   const adjusted = new Date(instant.getTime() + offsetMin * 60 * 1000);
-  return adjusted.toLocaleString(undefined, { ...options, timeZone: 'UTC' });
+  return adjusted.toLocaleString(loc, { ...options, timeZone: 'UTC' });
 }
 
 function _localDayOrdinal(timestampMs) {

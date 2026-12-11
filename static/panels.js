@@ -1555,8 +1555,17 @@ function _renderCronDetail(job){
   // render it in the browser zone exactly like the pre-fix panel did
   // (`new Date(value).toLocaleString()`) — a naive string has no
   // trustworthy server offset to apply, so the panel always renders.
+  //
+  // The third argument is the interface locale tag (`_locale._speech`, the
+  // BCP 47 tag `setLocale()` applied) so the rendered month names / day
+  // periods speak the interface language instead of the browser's default.
+  // It never touches the wall clock, which the ISO offset above decides.
+  // Guarded with `typeof` because panels.js/sessions.js also run on pages
+  // that never load i18n.js, where `_locale` is not declared at all.
   const _isoTz = (typeof _formatInIsoTz === 'function') ? _formatInIsoTz : () => null;
-  const _fmtDate = (value) => _isoTz(value) || new Date(value).toLocaleString();
+  const _cronLoc = (typeof _locale !== 'undefined' && _locale)
+    ? String(_locale._speech || '').trim() : '';
+  const _fmtDate = (value) => _isoTz(value, undefined, _cronLoc) || new Date(value).toLocaleString();
   const nextRun = job.next_run_at ? _fmtDate(job.next_run_at) : t('not_available');
   const lastRun = job.last_run_at ? _fmtDate(job.last_run_at) : t('never');
   const schedule = job.schedule_display || (job.schedule && job.schedule.expression) || '';
