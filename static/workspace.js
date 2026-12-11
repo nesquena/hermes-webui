@@ -1082,7 +1082,7 @@ async function _refetchDirListing(path,isCurrent=()=>true){
       if(!firstData) firstData=data;
       entries.push(...(data.entries||[]));
       cursor=data.cursor||null;
-    }while(cursor&&entries.length<(S._dirWanted[path]||0));
+    }while(cursor&&entries.length<Math.max(S._dirWanted[path]||0,(cache[path]||[]).length));
     _storeDirListing(path,{entries,cursor});
     delete S._dirWanted[path];
     return firstData;
