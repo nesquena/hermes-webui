@@ -645,7 +645,7 @@ def test_a_hidden_sidebar_is_a_collapsed_one_or_a_closed_drawer():
     ]
     boot = (Path(__file__).resolve().parent.parent / "static" / "boot.js").read_text(encoding="utf-8")
     assert "function _isDesktopWidth(){" in boot
-    assert "window.matchMedia('(min-width:641px)').matches" in boot
+    assert "(min-width:641px) and (not ((max-height: 600px) and (pointer: coarse)))" in boot
 
 
 def test_a_resize_reveals_the_menu_row_that_has_focus():
