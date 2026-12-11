@@ -4167,11 +4167,28 @@ _LAUNCH_TERMINAL_ENV_OWNER: Optional[str] = None
 
 
 def _capture_launch_terminal_env() -> dict:
-    """Freeze the process's TERMINAL_* env; the first capture wins."""
+    """Freeze the launch process's TERMINAL_* env; the first capture wins.
+
+    Reads the LAUNCH environment (``api.profiles._INITIAL_PROCESS_ENV`` —
+    os.environ as the process started), NOT the live ``os.environ``: by the
+    time this module imports, ``init_profile_state()`` has already loaded the
+    owning profile's ``.env`` and the config-bridged ``TERMINAL_*`` defaults
+    into os.environ, and freezing those FILE-derived values as "env-only
+    launch policy" would let a stale snapshot outvote the profile's own files
+    forever after an edit + profile-switch cycle (review of #7861, round 4).
+    ctl.sh's Hermes-.env loader skips TERMINAL_* keys for the same reason;
+    only launcher-set values (systemd / op run / a launcher bridge) belong.
+    """
     global _LAUNCH_TERMINAL_ENV_SNAPSHOT, _LAUNCH_TERMINAL_ENV_OWNER
     if not _LAUNCH_TERMINAL_ENV_SNAPSHOT:
+        try:
+            from api.profiles import _INITIAL_PROCESS_ENV as _launch_env
+
+            _launch_env = dict(_launch_env)
+        except Exception:
+            _launch_env = {}
         _LAUNCH_TERMINAL_ENV_SNAPSHOT = {
-            k: v for k, v in os.environ.items() if k.startswith("TERMINAL_")
+            k: v for k, v in _launch_env.items() if k.startswith("TERMINAL_")
         }
         try:
             from api.profiles import get_process_profile_home
@@ -4204,11 +4221,14 @@ def _frozen_launch_terminal_env() -> dict:
     return dict(_LAUNCH_TERMINAL_ENV_SNAPSHOT)
 
 
-# Freeze at import: this module loads during app startup, before any streaming
-# turn can mirror a profile's runtime env into os.environ — the last moment
-# ambient environ is provably the launch process's own. (The multiplexed
-# gateway freezes at first-secondary-home instead; the WebUI's first turn may
-# itself be a routed profile, so import time is the equivalent point.)
+# Freeze at import: this module loads during app startup, after api.profiles
+# has pinned the process owner (init_profile_state() runs in api.config's
+# import tail) but before any streaming turn can mirror a profile's runtime
+# env into os.environ. The snapshot reads _INITIAL_PROCESS_ENV, so the freeze
+# point only governs the owner capture — the launch env itself does not move.
+# (The multiplexed gateway freezes at first-secondary-home instead; the
+# WebUI's first turn may itself be a routed profile, so import time is the
+# equivalent point.)
 _capture_launch_terminal_env()
 
 
