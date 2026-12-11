@@ -7,7 +7,10 @@ def test_streaming_initializes_one_run_journal_writer_per_stream():
     src = Path("api/streaming.py").read_text(encoding="utf-8")
     worker_idx = src.index("def _run_agent_streaming(")
     cancel_idx = src.index("cancel_event = threading.Event()", worker_idx)
-    register_idx = src.index("register_active_run(")
+    # Anchor this to the worker: ``unregister_active_run(`` in any earlier
+    # helper contains ``register_active_run(`` as a substring, so a global
+    # search would measure an unrelated call site (#7862 round 23).
+    register_idx = src.index("register_active_run(", worker_idx)
     writer_idx = src.index("RunJournalWriter(session_id, stream_id)", register_idx)
 
     assert "from api.run_journal import RunJournalWriter" in src
