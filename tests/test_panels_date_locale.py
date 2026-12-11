@@ -281,7 +281,16 @@ def test_no_bare_date_tolocalestring_in_the_touched_helpers():
     """
     offenders = []
     for source in (PANELS_JS_SRC, COMMANDS_JS_SRC):
-        for name in PANEL_FNS + ["_formatStatusTimestamp"]:
+        for name in PANEL_FNS + [
+            "_formatStatusTimestamp",
+            # Review (greptile-apps, 2026-12-11): these four helpers render
+            # dates too; without them in the audit, reverting any one fix
+            # stays green.
+            "_loadCronDetailRuns",
+            "_renderExternalNotesSources",
+            "_renderMemoryDetail",
+            "_renderGatewayStatus",
+        ]:
             try:
                 body = _body(source, name)
             except ValueError:
@@ -360,3 +369,207 @@ def test_logs_status_source_passes_the_locale_to_the_byte_count():
     assert re.search(r"bytes\.toLocaleString\(_loc\)", fn), (
         "the byte count must render in the interface locale"
     )
+
+
+# ---------------------------------------------------------------------------
+# The four remaining date paths named in review (greptile-apps, 2026-12-11)
+#
+# Each helper is driven through node with its real body, the browser default
+# pinned to en-US and the interface locale injected as ``_locale._speech``.
+# A helper that drops its ``_loc`` argument falls back to the English browser
+# default and these assertions go red.
+# ---------------------------------------------------------------------------
+
+_CRON_RUNS_STUBS = """
+var _currentCronDetail = { id: 'job1' };
+var _els = { cronDetailRuns: { innerHTML: '' } };
+function $(id) { return _els[id] || null; }
+function esc(s) { return String(s); }
+function t(k) { return k; }
+function jsArg(v) { return JSON.stringify(v); }
+function _cronDetailMatches() { return true; }
+function _cronOutputTitle() { return 'Runs'; }
+function _isCronScriptJob() { return false; }
+function _formatCronRunUsageStrip() { return ''; }
+function _cronExpansionGet() { return false; }
+function _cronRunExpandKey() { return 'k'; }
+function api() {
+  return Promise.resolve({
+    runs: [{ filename: '2026-09-24T09-00-00.md', size: 120, modified: 1790240400 }],
+    total: 1,
+  });
+}
+"""
+
+_CRON_RUNS_BODY = """
+(async () => {
+  await _loadCronDetailRuns('job1', 'key1');
+  process.stdout.write(JSON.stringify({ html: _els.cronDetailRuns.innerHTML }));
+})().catch((err) => { console.error(err); process.exit(1); });
+"""
+
+
+@needs_node
+def test_cron_run_list_renders_the_locale_date_in_the_row():
+    """Review (greptile-apps, 2026-12-11): the row showed ``ts`` from the
+    filename while the locale-formatted ``dateStr`` was computed and never
+    inserted -- the run-list surface named in the PR stayed English."""
+    fn = _extract_function(PANELS_JS_SRC, "_loadCronDetailRuns").replace(
+        "function _loadCronDetailRuns", "async function _loadCronDetailRuns", 1
+    )
+    out = _run_js(_CRON_RUNS_BODY, speech_tag="de-DE", prelude=_CRON_RUNS_STUBS + fn)
+    html = out["html"]
+    assert DE_SEPT_24 in html, html
+    assert "AM" not in html, html
+    # The raw filename timestamp stays available as the hover title.
+    assert 'title="2026-09-24T09-00-00"' in html, html
+
+
+@needs_node
+def test_cron_run_list_falls_back_to_the_browser_without_locale():
+    fn = _extract_function(PANELS_JS_SRC, "_loadCronDetailRuns").replace(
+        "function _loadCronDetailRuns", "async function _loadCronDetailRuns", 1
+    )
+    out = _run_js(_CRON_RUNS_BODY, speech_tag=None, prelude=_CRON_RUNS_STUBS + fn)
+    assert EN_SEPT_24 in out["html"], out["html"]
+
+
+_EXTERNAL_NOTES_STUBS = """
+var _notesSourcesData = {
+  sources: [{ name: 'joplin', label: 'Joplin', active: true, tool_count: 0, tools: [] }],
+  recent_ai_notes: [{ source: 'joplin', id: 'n1', title: 'Note one', updated_time: 1790240400000 }],
+};
+var _notesSelectedSource = 'joplin';
+var _notesSearchError = '';
+var _notesSearchResults = [];
+var _notesPreviewNote = null;
+var _notesSearchLoading = false;
+var _memoryMode = 'read';
+var _els = {
+  memoryDetailTitle: { textContent: '' },
+  memoryDetailBody: { innerHTML: '', style: {} },
+  memoryDetailEmpty: { style: {} },
+};
+function $(id) { return _els[id] || null; }
+function esc(s) { return String(s); }
+function t(k, v) { return v === undefined ? k : v; }
+function li() { return ''; }
+function jsArg(v) { return JSON.stringify(v); }
+function renderMd(s) { return s; }
+function _setMemoryHeaderButtons() {}
+"""
+
+_EXTERNAL_NOTES_BODY = """
+_renderExternalNotesSources();
+process.stdout.write(JSON.stringify({ html: _els.memoryDetailBody.innerHTML }));
+"""
+
+
+@needs_node
+def test_external_notes_recent_ai_timestamps_follow_the_interface_locale():
+    fn = _extract_function(PANELS_JS_SRC, "_renderExternalNotesSources")
+    out = _run_js(
+        _EXTERNAL_NOTES_BODY, speech_tag="de-DE", prelude=_EXTERNAL_NOTES_STUBS + fn
+    )
+    html = out["html"]
+    assert DE_SEPT_24 in html, html
+    assert "AM" not in html, html
+
+
+@needs_node
+def test_external_notes_timestamps_fall_back_to_browser_without_locale():
+    fn = _extract_function(PANELS_JS_SRC, "_renderExternalNotesSources")
+    out = _run_js(
+        _EXTERNAL_NOTES_BODY, speech_tag=None, prelude=_EXTERNAL_NOTES_STUBS + fn
+    )
+    assert EN_SEPT_24 in out["html"], out["html"]
+
+
+_MEMORY_DETAIL_STUBS = """
+var _memoryData = {};
+var _memoryMode = 'read';
+var _els = {
+  memoryDetailTitle: { textContent: '' },
+  memoryDetailBody: { innerHTML: '', style: {} },
+  memoryDetailEmpty: { style: {} },
+};
+function $(id) { return _els[id] || null; }
+function esc(s) { return String(s); }
+function t(k, v) { return v === undefined ? k : v; }
+function renderMd(s) { return s; }
+function _memorySectionMeta() { return {}; }
+function _memorySectionLabel() { return 'Memory'; }
+function _memorySectionContent() { return 'body text'; }
+function _memorySectionMtime() { return 1790240400; }
+function _memorySectionPath() { return '/tmp/memory.md'; }
+function _memorySectionEmpty() { return ''; }
+function _setMemoryHeaderButtons() {}
+function _renderExternalNotesSources() {}
+"""
+
+_MEMORY_DETAIL_BODY = """
+_renderMemoryDetail('preferences');
+process.stdout.write(JSON.stringify({ html: _els.memoryDetailBody.innerHTML }));
+"""
+
+
+@needs_node
+def test_memory_detail_mtime_follows_the_interface_locale():
+    fn = _extract_function(PANELS_JS_SRC, "_renderMemoryDetail")
+    out = _run_js(
+        _MEMORY_DETAIL_BODY, speech_tag="de-DE", prelude=_MEMORY_DETAIL_STUBS + fn
+    )
+    html = out["html"]
+    assert DE_SEPT_24 in html, html
+    assert "AM" not in html, html
+
+
+@needs_node
+def test_memory_detail_mtime_falls_back_to_browser_without_locale():
+    fn = _extract_function(PANELS_JS_SRC, "_renderMemoryDetail")
+    out = _run_js(
+        _MEMORY_DETAIL_BODY, speech_tag=None, prelude=_MEMORY_DETAIL_STUBS + fn
+    )
+    assert EN_SEPT_24 in out["html"], out["html"]
+
+
+_GATEWAY_STATUS_STUBS = """
+var _els = { gatewayStatusCard: { innerHTML: '' } };
+function $(id) { return _els[id] || null; }
+function esc(s) { return String(s); }
+function t(k, v) { return v === undefined ? k : v; }
+function _gatewayActionControls() { return ''; }
+function _gatewayStatusReason() { return ''; }
+function _gatewayLockNote() { return ''; }
+function _gatewayActionButton() { return ''; }
+"""
+
+_GATEWAY_STATUS_BODY = """
+_renderGatewayStatus({
+  configured: true,
+  running: true,
+  platforms: [],
+  last_active: '2026-09-24T09:00:00Z',
+});
+process.stdout.write(JSON.stringify({ html: _els.gatewayStatusCard.innerHTML }));
+"""
+
+
+@needs_node
+def test_gateway_last_active_follows_the_interface_locale():
+    fn = _extract_function(PANELS_JS_SRC, "_renderGatewayStatus")
+    out = _run_js(
+        _GATEWAY_STATUS_BODY, speech_tag="de-DE", prelude=_GATEWAY_STATUS_STUBS + fn
+    )
+    html = out["html"]
+    assert DE_SEPT_24 in html, html
+    assert "AM" not in html, html
+
+
+@needs_node
+def test_gateway_last_active_falls_back_to_browser_without_locale():
+    fn = _extract_function(PANELS_JS_SRC, "_renderGatewayStatus")
+    out = _run_js(
+        _GATEWAY_STATUS_BODY, speech_tag=None, prelude=_GATEWAY_STATUS_STUBS + fn
+    )
+    assert EN_SEPT_24 in out["html"], out["html"]
