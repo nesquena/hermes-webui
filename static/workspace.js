@@ -1117,6 +1117,10 @@ async function _loadMoreDir(path){
   }
 }
 
+function _workspaceDirectoryIsVisible(path,current,expanded){
+  return path===current||!!expanded&&path.split('/').every((_,i,parts)=>{const prefix=parts.slice(0,i+1).join('/');return prefix===current||current.startsWith(prefix+'/')||expanded.has(prefix);});
+}
+
 async function loadDir(path, opts={}){
   const preservePreview=!!(opts&&opts.preservePreview);
   const refreshExpanded=!!(opts&&opts.refreshExpanded);
@@ -1139,8 +1143,8 @@ async function loadDir(path, opts={}){
     if(!path||path==='.'||refreshExpanded){
       if(typeof _syncWorkspaceBirthtimeSupportScope==='function') _syncWorkspaceBirthtimeSupportScope((S.session&&S.session.workspace)||'');
       for(const [cachedPath,entries] of Object.entries(S._dirCache)) S._dirWanted[cachedPath]=Math.max(S._dirWanted[cachedPath]||0,entries.length);
-      S._dirCache={...S._dirCache};
       _restoreExpandedDirs();  // restore per-workspace expanded state after root and refresh resets
+      S._dirCache=Object.fromEntries(Object.entries(S._dirCache).filter(([dirPath])=>_workspaceDirectoryIsVisible(dirPath,path||'.',S._expandedDirs)));
     }
     S.currentDir=path||'.';
     cache=S._dirCache;
