@@ -539,6 +539,30 @@ def _all_profiles_enabled(parsed_url) -> bool:
     return _all_profiles_query_flag(parsed_url) and not _is_isolated_profile_mode()
 
 
+_SESSIONS_PROFILE_QUERY_PARAM = "sessions_profile"
+
+
+def _sessions_profile_query(parsed_url) -> str | None:
+    """Return the profile an all-profiles session list is narrowed to, or None.
+
+    ``/api/sessions?all_profiles=1&sessions_profile=<name>`` lists one
+    profile's sessions (any profile, not only the request's) and still returns
+    the per-profile ``profile_counts`` of the aggregate. The browser's
+    per-window profile filter uses it. Fails closed: a malformed or unknown
+    name raises ``ValueError`` (answered with 400) instead of silently listing
+    every profile.
+    """
+    raw = parse_qs(parsed_url.query).get(_SESSIONS_PROFILE_QUERY_PARAM, [""])[0].strip()
+    if not raw:
+        return None
+    from api.profiles import _PROFILE_ID_RE
+    from api.window_profile import _profile_exists
+
+    if not (raw == "default" or _PROFILE_ID_RE.fullmatch(raw)) or not _profile_exists(raw):
+        raise ValueError("Unknown sessions_profile")
+    return raw
+
+
 def _query_flag(parsed_url, name: str) -> bool:
     """Return True for a truthy query flag value."""
     qs = parse_qs(parsed_url.query)
@@ -575,6 +599,34 @@ def _session_visible_to_active_profile(session_profile, handler=None) -> bool:
     if not isinstance(session_profile, str):
         session_profile = None
     return _profiles_match(session_profile, active_profile)
+
+
+def _handle_session_delegates(handler, parsed):
+    """``GET /api/session/delegates``: read-only live view of a session's delegates.
+
+    Ownership fails closed: an unknown or unverifiable session is 404, one that
+    belongs to another profile is 409 ``session_profile_mismatch``. The logs are
+    read from the owning (= the request's) profile home only.
+    """
+    sid = parse_qs(parsed.query).get("session_id", [""])[0].strip()
+    if not sid:
+        return bad(handler, "Missing session_id")
+    try:
+        owner = get_session_profile_readonly(sid)
+    except (KeyError, ValueError):
+        return bad(handler, "Session not found", 404)
+    if not _session_visible_to_active_profile(owner, handler):
+        return _session_profile_mismatch_response(handler, sid, owner)
+    from api.delegation_live import session_delegates
+    from api.models import _get_profile_home
+
+    try:
+        session = get_session(sid)
+        messages = list(getattr(session, "messages", None) or [])
+    except KeyError:
+        return bad(handler, "Session not found", 404)
+    home = _get_profile_home(owner or _get_active_profile_name())
+    return j(handler, session_delegates(sid, home=home, messages=messages))
 
 
 def _project_workspaces(proj) -> list:
@@ -2908,6 +2960,7 @@ def _session_list_cache_key(
     archived_limit: int | None = None,
     archived_offset: int = 0,
     show_claude_code_sessions: bool = True,
+    scope_profile: str | None = None,
 ) -> tuple:
     return _route_session_list_cache_key(
         active_profile=active_profile,
@@ -2924,7 +2977,10 @@ def _session_list_cache_key(
         sidebar_source=sidebar_source,
         archived_limit=archived_limit,
         archived_offset=archived_offset,
-    ) + (bool(show_claude_code_sessions),)
+    ) + (bool(show_claude_code_sessions),) + (
+        # Appended last: the cache module unpacks the leading fields by position.
+        (_sidebar_profile_group_key(scope_profile),) if scope_profile else ()
+    )
 
 _ROUTE_SESSION_LIST_CACHE_DYNAMIC_EXPORTS = {
     "_SESSIONS_CACHE_ALL_PROFILES_INVALIDATION_VERSION",
@@ -3238,6 +3294,7 @@ def _build_session_list_cache_payload(
     archived_limit: int | None = None,
     archived_offset: int = 0,
     diag=None,
+    scope_profile: str | None = None,
 ) -> dict:
     diag_stage = diag.stage if diag is not None else lambda *_a, **_k: None
 
@@ -3598,7 +3655,26 @@ def _build_session_list_cache_payload(
     # source. Filter first so the dedupe operates only within the active
     # profile's rows.
     diag_stage("profile_scope")
+    profile_counts = None
     if all_profiles:
+        # Per-profile tab counts for the sidebar profile filter. Each profile
+        # is counted through the same pipeline as its own narrowed list, so a
+        # tab's count matches what selecting it shows.
+        profile_counts = _sidebar_profile_tab_counts(
+            merged,
+            sidebar_source=sidebar_source,
+            show_cli_sessions=show_cli_sessions,
+            show_previous_messaging_sessions=show_previous_messaging_sessions,
+            visible_only=visible_only,
+            exclude_hidden=exclude_hidden,
+            has_visible_messages=_session_has_server_visible_messages,
+        )
+    if all_profiles and scope_profile:
+        # Narrowed to one profile, scoped BEFORE the profile-blind messaging
+        # dedupe below, exactly like the active-profile scope.
+        scoped = [s for s in merged if _profiles_match(s.get("profile"), scope_profile)]
+        other_profile_count = len(merged) - len(scoped)
+    elif all_profiles:
         scoped = merged
         other_profile_count = 0
     else:
@@ -3763,6 +3839,8 @@ def _build_session_list_cache_payload(
         "all_profiles": all_profiles,
         "active_profile": active_profile,
         "other_profile_count": other_profile_count,
+        "profile_counts": profile_counts,
+        "sessions_profile": _sidebar_profile_group_key(scope_profile) if (all_profiles and scope_profile) else None,
         "settings": {
             "show_cli_sessions": show_cli_sessions,
             "show_previous_messaging_sessions": show_previous_messaging_sessions,
@@ -3812,6 +3890,12 @@ def _session_list_payload_to_response(payload: dict) -> dict:
         "server_time": time.time(),
         "server_tz": time.strftime("%z"),
     }
+    if isinstance(payload.get("profile_counts"), dict):
+        response["profile_counts"] = {
+            str(k): int(v) for k, v in payload["profile_counts"].items()
+        }
+    if payload.get("sessions_profile"):
+        response["sessions_profile"] = str(payload["sessions_profile"])
     if "webui_session_count" in payload:
         response["webui_session_count"] = int(payload.get("webui_session_count", 0))
     if "cli_session_count" in payload:
@@ -14016,6 +14100,49 @@ def _sidebar_delegation_parent(row: dict, rows_by_id: dict) -> dict | None:
     return None
 
 
+def _sidebar_profile_tab_counts(
+    rows,
+    *,
+    sidebar_source: str | None,
+    show_cli_sessions: bool,
+    show_previous_messaging_sessions: bool,
+    visible_only: bool,
+    exclude_hidden: bool,
+    has_visible_messages,
+) -> dict[str, int]:
+    """Count each profile's non-archived sidebar rows for the profile filter tabs.
+
+    ``rows`` is the merged all-profiles list. Every profile group (renamed-root
+    aliases folded) runs through the same steps as a list narrowed to that
+    profile: messaging dedupe, CLI cap, visible-row and hidden filters, then the
+    requested source bucket (WebUI or CLI). Groups with no rows are omitted.
+    """
+    groups: dict[str, list[dict]] = {}
+    for row in rows:
+        if isinstance(row, dict):
+            groups.setdefault(_sidebar_profile_group_key(row.get("profile")), []).append(row)
+    by_profile = _sidebar_rows_by_profile(rows)
+    counts: dict[str, int] = {}
+    for group, group_rows in groups.items():
+        visible = _keep_latest_messaging_session_per_source(
+            [s for s in group_rows if not s.get("archived")],
+            show_previous_messaging_sessions=show_previous_messaging_sessions,
+        )
+        if show_cli_sessions:
+            visible = _cap_recent_cli_sessions(visible)
+        if visible_only:
+            visible = [s for s in visible if has_visible_messages(s)]
+        if exclude_hidden:
+            visible = [s for s in visible if not s.get("default_hidden")]
+        if sidebar_source in ("webui", "cli"):
+            want_cli = sidebar_source == "cli"
+            rows_by_id = by_profile.get(group, {})
+            visible = [s for s in visible if _sidebar_display_is_cli(s, rows_by_id) == want_cli]
+        if visible:
+            counts[group] = len(visible)
+    return counts
+
+
 def _sidebar_rows_by_profile(rows) -> dict[str, dict[str, dict]]:
     """Per-profile id → row maps for the sidebar bucket derivation (#8141).
 
@@ -19075,6 +19202,9 @@ def handle_get(handler, parsed) -> bool:
             profile = None
         return j(handler, session_delegation_status(sid, profile=profile))
 
+    if parsed.path == "/api/session/delegates":
+        return _handle_session_delegates(handler, parsed)
+
     if parsed.path == "/api/session/yolo":
         sid = parse_qs(parsed.query).get("session_id", [""])[0]
         if not sid:
@@ -19119,6 +19249,10 @@ def handle_get(handler, parsed) -> bool:
             agent_session_source_filter = settings.get("agent_session_source_filter")
             active_profile = profiles_api.get_active_profile_name()
             all_profiles = _all_profiles_enabled(parsed)
+            try:
+                scope_profile = _sessions_profile_query(parsed) if all_profiles else None
+            except ValueError:
+                return bad(handler, "Unknown sessions_profile", 400)
             include_archived = _query_flag(parsed, "include_archived")
             exclude_hidden = _query_flag(parsed, "exclude_hidden")
             archived_limit = _query_positive_int(parsed, "archived_limit", default=None, maximum=2000)
@@ -19144,6 +19278,7 @@ def handle_get(handler, parsed) -> bool:
                 sidebar_source=sidebar_source,
                 archived_limit=archived_limit,
                 archived_offset=archived_offset,
+                scope_profile=scope_profile,
             )
             # Keep the visible /api/sessions contract unchanged even though the
             # heavy lifting now lives in the cache builder: profile scoping via
@@ -19168,6 +19303,7 @@ def handle_get(handler, parsed) -> bool:
                     archived_limit=archived_limit,
                     archived_offset=archived_offset,
                     diag=diag,
+                    scope_profile=scope_profile,
                 ),
                 diag=diag,
             )

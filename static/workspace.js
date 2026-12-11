@@ -269,7 +269,10 @@ function _workspaceRouteForPath(path, kind, opts={}){
   const base=(typeof document!=='undefined'&&document.baseURI)||(typeof location!=='undefined'&&location.href)||'';
   if(!base||!/^https?:\/\//i.test(base)) return route;
   const rel=route.startsWith('/') ? route.slice(1) : route;
-  return new URL(rel, base).href;
+  const href=new URL(rel, base).href;
+  // The browser loads these URLs itself (img/iframe src, download, new tab), so
+  // they carry this window's profile as a query parameter, not a header.
+  return (typeof HermesWindowProfile!=='undefined'&&HermesWindowProfile) ? HermesWindowProfile.withProfile(href) : href;
 }
 
 function _workspaceRouteForPathRel(path, kind, opts={}){
