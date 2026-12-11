@@ -3844,7 +3844,7 @@ def resolve_model_provider(model_id: str, *, explicitly_picked: bool = False) ->
                 _custom_provider_slug_key(provider_hint),
             )
             if entry is not None:
-                base_url = str(entry.get('base_url') or '').strip() or None
+                base_url = _custom_record_base_url(entry)
             else:
                 base_url = _get_provider_base_url(provider_hint)
         else:

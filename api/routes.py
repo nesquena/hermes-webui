@@ -10154,7 +10154,10 @@ def _context_length_lookup_inputs_for_model(
                 effective_provider = entry_slug
             if not effective_base_url and entry_base:
                 effective_base_url = entry_base
-            if not effective_api_key and not caller_key_only:
+            if not effective_api_key and not caller_key_only and not (
+                # #8982: a row that declares an endpoint but no usable string URL owns none.
+                _context_lookup_record_declares_endpoint(entry) and not _context_lookup_record_urls(entry)
+            ):
                 effective_api_key = _custom_provider_api_key_for_context(entry, effective_provider or entry_slug)
                 effective_api_key_owned = _context_lookup_owned_origins(*_context_lookup_record_urls(entry))
             custom_context_length = _models_config_context_length(models_cfg, bare_model or model_for_lookup)

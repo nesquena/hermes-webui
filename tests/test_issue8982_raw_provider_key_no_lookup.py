@@ -192,3 +192,111 @@ def test_key_selection_withholds_the_key_for_every_endpoint_field(monkeypatch, f
            "providers": {"relay": {field: 123, "api_key": _KEY, "models": [_MODEL]}}, "custom_providers": []}
     _apply(monkeypatch, cfg)
     assert routes._context_length_config_api_key_and_owner("relay", cfg) == ("", frozenset())
+
+
+# --- legacy custom_providers rows reached under their raw name, and ``custom:<name>`` sessions ----------------
+
+
+def _legacy_cfg(record_url, *, absent=False, active="openai"):
+    """A legacy ``custom_providers[]`` row that lists the model, while another provider is active."""
+    row = {"name": "side", "api_key": _KEY, "model": _MODEL}
+    if not absent:
+        row["base_url"] = record_url
+    return {"model": {"provider": active}, "providers": {}, "custom_providers": [row]}
+
+
+def _hydrate_as(model, provider):
+    model, provider, base_url, api_key = routes._session_context_length_lookup_state(model, provider)
+    routes._resolve_context_length_for_session_model(
+        model, provider, base_url=base_url, api_key=api_key,
+        caller_key_only=routes._session_context_lookup_uses_chat_route(provider),
+    )
+
+
+def _switch_as(model, provider):
+    session = types.SimpleNamespace(
+        model="issue8982-previous-model", model_provider=provider, last_used_model=None,
+        gateway_routing=None, gateway_routing_history=[], context_length=4096,
+        threshold_tokens=1, last_prompt_tokens=1,
+    )
+    assert routes._invalidate_session_route_state_if_changed(session, model=model, provider=provider)
+
+
+AS_CALLERS = {"hydration": _hydrate_as, "model-switch": _switch_as}
+LEGACY_ROUTES = {
+    "listed": (_MODEL, "side", "openai"),
+    "slash-openai": ("side/issue8982-unlisted", "side", "openai"),
+    "slash-openrouter": ("side/issue8982-unlisted", "side", "openrouter"),
+}
+
+
+@pytest.mark.parametrize("caller", sorted(AS_CALLERS))
+@pytest.mark.parametrize("route", sorted(LEGACY_ROUTES))
+@pytest.mark.parametrize("malformed", _MALFORMED, ids=["int", "float", "list"])
+def test_malformed_legacy_row_under_its_raw_name_gives_no_key(monkeypatch, caller, route, malformed):
+    model, provider, active = LEGACY_ROUTES[route]
+    _apply(monkeypatch, _legacy_cfg(malformed, active=active))
+    calls = _install_recorder(monkeypatch)
+    AS_CALLERS[caller](model, provider)
+    assert len(calls) == 1, calls
+    assert not calls[0]["api_key"], calls[0]
+
+
+# Master's lookup for well-formed legacy rows: (provider, URL, key sent). The fold must leave every row
+# unchanged. Master already sends an endpoint-less row's own key with no URL on some routes; that is
+# master's behaviour, not something the fold adds, and it stays as it was.
+_LEGACY_CONTROLS = {
+    ("absent", "listed", "hydration"): ("side", "", True),
+    ("absent", "listed", "model-switch"): ("side", "", True),
+    ("absent", "slash-openai", "hydration"): ("custom:side", "", False),
+    ("absent", "slash-openai", "model-switch"): ("side", "", False),
+    ("absent", "slash-openrouter", "hydration"): ("openrouter", "", False),
+    ("absent", "slash-openrouter", "model-switch"): ("side", "", True),
+    ("valid", "listed", "hydration"): ("side", _GOOD_URL, True),
+    ("valid", "listed", "model-switch"): ("side", _GOOD_URL, True),
+    ("valid", "slash-openai", "hydration"): ("custom:side", _GOOD_URL, True),
+    ("valid", "slash-openai", "model-switch"): ("side", _GOOD_URL, True),
+    ("valid", "slash-openrouter", "hydration"): ("openrouter", "", False),
+    ("valid", "slash-openrouter", "model-switch"): ("side", _GOOD_URL, True),
+}
+
+
+@pytest.mark.parametrize("shape, route, caller", sorted(_LEGACY_CONTROLS))
+def test_well_formed_legacy_rows_look_up_exactly_as_master_did(monkeypatch, shape, route, caller):
+    model, provider, active = LEGACY_ROUTES[route]
+    _apply(monkeypatch, _legacy_cfg(_GOOD_URL, absent=shape == "absent", active=active))
+    calls = _install_recorder(monkeypatch)
+    AS_CALLERS[caller](model, provider)
+    assert len(calls) == 1, calls
+    got = (calls[0]["provider"], calls[0]["base_url"] or "", bool(calls[0]["api_key"]))
+    assert got == _LEGACY_CONTROLS[(shape, route, caller)], calls[0]
+    if got[2]:
+        assert calls[0]["api_key"] == _KEY, calls[0]
+
+
+def _custom_cfg(kind, record_url):
+    if kind == "providers":
+        return {"model": {"provider": "openai"},
+                "providers": {"relay": {"base_url": record_url, "api_key": _KEY, "models": [_MODEL]}},
+                "custom_providers": []}
+    return {"model": {"provider": "openai"}, "providers": {},
+            "custom_providers": [{"name": "relay", "base_url": record_url, "api_key": _KEY, "model": _MODEL}]}
+
+
+@pytest.mark.parametrize("caller", sorted(AS_CALLERS))
+@pytest.mark.parametrize("kind", ["providers", "legacy"])
+@pytest.mark.parametrize("malformed", _MALFORMED, ids=["int", "float", "list"])
+def test_custom_session_on_a_malformed_record_gets_no_url_and_no_key(monkeypatch, caller, kind, malformed):
+    """A ``custom:<name>`` session reaches the resolver's ``@custom:`` hint path, which must read the
+    record's endpoint as absent too, not stringify it into a URL."""
+    _apply(monkeypatch, _custom_cfg(kind, malformed))
+    calls = _install_recorder(monkeypatch)
+    AS_CALLERS[caller](_MODEL, "custom:relay")
+    assert len(calls) == 1, calls
+    assert (calls[0]["base_url"] or "", bool(calls[0]["api_key"])) == ("", False), calls[0]
+
+
+@pytest.mark.parametrize("malformed", _MALFORMED, ids=["int", "float", "list"])
+def test_custom_hint_resolves_a_malformed_legacy_row_without_an_endpoint(monkeypatch, malformed):
+    _apply(monkeypatch, _custom_cfg("legacy", malformed))
+    assert config.resolve_model_provider(f"@custom:relay:{_MODEL}") == (_MODEL, "custom:relay", None)
