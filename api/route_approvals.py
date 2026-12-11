@@ -715,6 +715,86 @@ def gateway_pending_mirrors(session_key: str) -> list[dict]:
         ]
 
 
+def _pending_approval_row(session_key: str, entry: dict, mirror_token: str = "") -> dict:
+    """Project one pending entry into the aggregate row shape (#9111).
+
+    ``mirror_token`` is the entry's ``_gateway_mirror_token``. Like the browser
+    owner capture, ``run_id`` and ``mirror_token`` go into ``respond`` only as a
+    pair; an entry without ``approval_id`` cannot be answered exactly, so it
+    gets ``respond: None`` instead of a body the route would resolve FIFO.
+    """
+    approval_id = str(entry.get("approval_id") or "").strip()
+    run_id = str(entry.get("run_id") or "").strip()
+    mirror_token = str(mirror_token or "").strip()
+    keys = entry.get("pattern_keys")
+    if not isinstance(keys, list):
+        keys = [entry["pattern_key"]] if entry.get("pattern_key") else []
+    respond = None
+    if approval_id:
+        respond = {"session_id": session_key, "approval_id": approval_id}
+        if run_id and mirror_token:
+            respond["run_id"] = run_id
+            respond["mirror_token"] = mirror_token
+    return {
+        "session_id": session_key,
+        "approval_id": approval_id or None,
+        "command": str(entry.get("command") or ""),
+        "description": str(entry.get("description") or ""),
+        "pattern_key": entry.get("pattern_key"),
+        "pattern_keys": list(keys),
+        "run_id": run_id or None,
+        "mirror_token": mirror_token or None,
+        "respond": respond,
+    }
+
+
+def pending_approvals_snapshot() -> list[dict]:
+    """Return every pending approval across sessions, in session queue order.
+
+    Read-only aggregate for ``GET /api/approval/pending/all`` (#9111). Each
+    session goes through the same ``reconcile_gateway_pending_mirror_locked``
+    pass as the per-session lookup (purging stale mirrors and minting ids), so a
+    Gateway producer that already has a ``_pending`` mirror is listed once,
+    through its mirror. Producers with no mirror (a session known only to
+    ``_gateway_queues``, or a non-head producer) are listed from their own
+    data. Nothing is popped, resolved or notified. The caller must filter rows
+    by session visibility before exposing them.
+    """
+    rows: list[dict] = []
+    with _lock:
+        session_keys = [k for k in _pending if isinstance(k, str) and k]
+        session_keys += [
+            k for k in _gateway_queues
+            if isinstance(k, str) and k and k not in session_keys and _gateway_queues.get(k)
+        ]
+        for session_key in session_keys:
+            reconcile_gateway_pending_mirror_locked(session_key)
+            queue = _pending.get(session_key)
+            entries = queue if isinstance(queue, list) else [queue] if queue else []
+            listed_ids: set[str] = set()
+            listed_tokens: set[str] = set()
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                token = str(entry.get(_GATEWAY_MIRROR_TOKEN) or "").strip()
+                if token:
+                    listed_tokens.add(token)
+                approval_id = str(entry.get("approval_id") or "").strip()
+                if approval_id:
+                    listed_ids.add(approval_id)
+                rows.append(_pending_approval_row(session_key, entry, token))
+            for producer in _gateway_queues.get(session_key) or []:
+                data = getattr(producer, "data", None)
+                if not isinstance(data, dict) or not data:
+                    continue
+                token = str(data.get(_GATEWAY_ENTRY_DATA_TOKEN_KEY) or "").strip()
+                approval_id = str(data.get("approval_id") or "").strip()
+                if (token and token in listed_tokens) or (approval_id and approval_id in listed_ids):
+                    continue
+                rows.append(_pending_approval_row(session_key, data))
+    return rows
+
+
 def claim_gateway_approval_relay_owner(session_key: str, run_id: str, approval_id: str) -> bool:
     """Claim the single-flight relay owner for one `(session, run)` pair."""
     session_key = str(session_key or "").strip()
