@@ -11985,11 +11985,12 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                         # Skip the live /v1/models probe when an allowlist
                         # exists — the curated list wins and probe failures
                         # should not surface as a user-facing diagnostic in
-                        # that case. Still respect any pre-warm result that
-                        # ``auto_detected_models_by_provider`` already
-                        # populated (cheap to keep).
-                        if _live_models is None:
-                            _live_models = []
+                        # that case. A pre-warm result (the active endpoint's
+                        # live catalog) must not widen the allowlist either:
+                        # an explicit `discover_models: false` pins the picker
+                        # to the configured models even when the shared
+                        # base_url was probed for another consumer.
+                        _live_models = []
                     elif _live_models is None:
                         _live_models, _live_error = _read_custom_endpoint_models(
                             _cp_base_url,
