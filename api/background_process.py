@@ -97,33 +97,36 @@ def _gate_config_view(profile_home) -> dict:
     """The config dict the notifications gate reads for ``profile_home``.
 
     Two sources, one owner each:
-      * No profile home, or the supported resolution rules pick the ambient /
-        in-memory config: ``get_config_for_profile_home`` unchanged — that
-        path preserves in-memory test/runtime overrides and the process-bound
-        ``${VAR}`` view, and is never re-expanded here.
-      * A config file under the owning profile's home: read through
-        ``api.profiles.load_profile_config`` so values resolve against the
-        owning profile's ``.env`` binding, parsed fresh.
-    ``api.config.isolated_profile_config_path`` (the reader's own source
-    picker) decides which file the isolated read would use, so the supported
-    ``HERMES_CONFIG_PATH`` rules still apply. A nonexistent home is ``{}`` —
-    profiles are islands, never an ambient fallback.
+      * No profile home: ``get_config_for_profile_home`` unchanged (the
+        ambient/in-memory view, with its in-memory overrides and the
+        process-bound ``${VAR}`` view, never re-expanded here).
+      * A known owning profile: the file the supported resolution rules pick
+        for it (``api.config.isolated_profile_config_path``, so the
+        ``HERMES_CONFIG_PATH`` rules still apply), parsed fresh and expanded
+        under the owning profile's ``.env`` binding with no process-env
+        fallback. This holds even when that file is the one the server
+        process itself loaded: the in-memory view is process-bound, so an
+        owner read through it could resolve a ``${VAR}`` against the
+        server's environment instead of the owner's (#9540).
+    A nonexistent home is ``{}`` — profiles are islands, never an ambient
+    fallback.
     """
     from api.config import get_config_for_profile_home
 
     if profile_home:
         try:
-            from api.config import _get_config_path, isolated_profile_config_path
+            from api.config import _load_yaml_config_file_raw, isolated_profile_config_path
+            from api.profiles import expand_profile_config
 
             source = isolated_profile_config_path(profile_home)
             if source is None:
                 return {}
-            if Path(source) != Path(_get_config_path()):
-                from api.profiles import load_profile_config
-
-                expanded = load_profile_config(Path(source).parent)
-                if isinstance(expanded, dict):
-                    return expanded
+            raw = _load_yaml_config_file_raw(Path(source))
+            if not isinstance(raw, dict) or not raw:
+                return {}
+            expanded = expand_profile_config(profile_home, raw)
+            if isinstance(expanded, dict):
+                return expanded
         except Exception:
             # Fail open: an unresolvable owner reads through the ambient
             # resolver like the gate did before this repair.
