@@ -1892,6 +1892,32 @@ def _provider_models_are_discovered_catalog(provider_cfg: object) -> bool:
     )
 
 
+def _provider_models_are_pinned_allowlist(provider_cfg: object) -> bool:
+    """True when ``models:`` is a hand-curated allowlist that live discovery must not widen.
+
+    Mirrors ``api.routes._custom_provider_allowlist_ids`` so the ``/api/models``
+    catalog and the ``/api/models/live`` route agree on what counts as a pin:
+
+    * a list-shaped ``models`` is a plain allowlist;
+    * a dict-shaped mapping is per-model *metadata* written by the Hermes setup
+      flow (``hermes_cli/model_switch.py::_save_custom_provider``) — its keys must
+      not narrow the picker to the saved default — unless the provider explicitly
+      opts out with ``discover_models: false``;
+    * a discovered catalog (``models_discovered: true`` without the opt-out)
+      defers to the live probe and is never a pin.
+    """
+    if not isinstance(provider_cfg, dict):
+        return False
+    if _provider_models_are_discovered_catalog(provider_cfg):
+        return False
+    models = provider_cfg.get("models")
+    if isinstance(models, list):
+        return len(models) > 0
+    if isinstance(models, dict):
+        return len(models) > 0 and not _provider_discover_allowed(provider_cfg)
+    return False
+
+
 def _configured_model_options(raw_models: object) -> list[dict[str, str]]:
     """Return picker option rows from supported config allowlist shapes."""
     labels: dict[str, str] = {}
@@ -11982,13 +12008,21 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                     _live_models = auto_detected_models_by_provider.get(_slug)
                     _live_error = None
                     if _cp_has_configured_models:
-                        # Skip the live /v1/models probe when an allowlist
-                        # exists — the curated list wins and probe failures
-                        # should not surface as a user-facing diagnostic in
-                        # that case. Still respect any pre-warm result that
-                        # ``auto_detected_models_by_provider`` already
-                        # populated (cheap to keep).
-                        if _live_models is None:
+                        # Skip the live /v1/models probe when configured
+                        # models exist — probe failures should not surface as
+                        # a user-facing diagnostic in that case. A pre-warm
+                        # result (the active endpoint's live catalog) must not
+                        # widen an explicit allowlist either: an explicit
+                        # `discover_models: false` pins the picker to the
+                        # configured models even when the shared base_url was
+                        # probed for another consumer. A dict-shaped ``models``
+                        # without that opt-out is per-model metadata, not a
+                        # pin, so it keeps the pre-warm (same rule as the
+                        # ``/api/models/live`` route).
+                        if (
+                            _provider_models_are_pinned_allowlist(_cp)
+                            or _live_models is None
+                        ):
                             _live_models = []
                     elif _live_models is None:
                         _live_models, _live_error = _read_custom_endpoint_models(
