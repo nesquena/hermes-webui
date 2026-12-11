@@ -321,7 +321,10 @@ class TestFrontendWiring:
     def test_cmd_steer_calls_endpoint(self):
         idx = self.cmds.find("async function cmdSteer(")
         assert idx >= 0
-        body = self.cmds[idx:idx + 600]
+        # #7781 review 2026-11-30: cmdSteer grew (it now resolves a
+        # plugin-qualified command), so take the whole function body instead
+        # of a fixed character window.
+        body = _source_between(self.cmds, "async function cmdSteer(", "\nfunction _steerFailureMessageKey(")
         # Should call _trySteer (which calls the endpoint), not directly cancelStream
         assert "_trySteer" in body, "cmdSteer must delegate to _trySteer"
 
@@ -360,13 +363,31 @@ class TestFrontendWiring:
         idx = cmds.find("async function _trySteer(")
         assert idx >= 0
         body = _source_between(cmds, "async function _trySteer(", "\nasync function cmdTitle")
-        assert "const ownerSid=(typeof S!=='undefined'&&S.session&&S.session.session_id)||null;" in body
-        assert "const pendingFilesSnapshot=typeof S!=='undefined'&&Array.isArray(S.pendingFiles)?[...S.pendingFiles]:[];" in body
+        # #7781 review 2026-12-04: _trySteer accepts the owner the CALLER
+        # captured before its own network await (opts.owner). The captured
+        # session/run/files are authoritative when present; without opts.owner
+        # the pre-existing live-state behaviour is unchanged. The intent of
+        # this test is unchanged — the steer must use a CAPTURED owner and
+        # CAPTURED files, never whatever is live at upload time — so the
+        # assertion tracks the new contract instead of the old literal.
+        assert "const _owner=opts&&opts.owner?opts.owner:null;" in body
+        # The captured owner is authoritative when the caller supplies one …
+        assert "const ownerSid=(_owner&&_owner.sid)" in body
+        assert "const ownerStreamId=(_owner&&_owner.streamId!=null)" in body
+        assert "const pendingFilesSnapshot=(_owner&&Array.isArray(_owner.files))" in body
+        # … and the live state is the fallback for callers that do not.
+        assert "S.session&&S.session.session_id)||null);" in body
+        assert "Array.isArray(S.pendingFiles)?[...S.pendingFiles]:[]);" in body
         assert "steerText=await _steerTextWithPendingFiles(originalMsg,ownerSid,pendingFilesSnapshot)" in body
         assert "body:JSON.stringify({session_id:ownerSid,text:steerText})" in body, (
             "steer endpoint must receive the captured owner session id and attachment-enriched text"
         )
-        assert "_clearComposerDraft(ownerSid,_steerRestoreText(originalMsg,explicitSteer),pendingFilesSnapshot)" in body
+        # #7781: every draft/indicator/recovery surface now uses the SHORT
+        # restore text (``opts.restoreText``), which defaults to the submitted
+        # text — a busy plugin-skill steer passes the typed command while the
+        # wire payload carries the directive + skill body.
+        assert "const restoreMsg=String(opts&&opts.restoreText!=null?opts.restoreText:originalMsg).trim();" in body
+        assert "_clearComposerDraft(ownerSid,_steerRestoreText(restoreMsg,explicitSteer),pendingFilesSnapshot)" in body
         assert "if(_steerOwnerIsCurrent(ownerSid))" in body
         assert "S.pendingFiles=_remaining" in body, "accepted steer should clear the delivered files (by identity) after paths are injected"
 
@@ -396,8 +417,9 @@ class TestFrontendWiring:
         assert "_steerSetComposerStatusForOwner(ownerSid,t('uploading')||'Uploading…')" in steer_helpers
         assert "_steerSetComposerStatusForOwner(ownerSid,'')" in steer_helpers
         assert "function _steerIndicatorText" in steer_helpers
-        assert "_showSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot))" in try_body, (
-            "visible steer indicator must use original text or a file-only display label, not attachment tool instructions"
+        assert "_showSteerIndicator(_steerIndicatorText(restoreMsg,pendingFilesSnapshot))" in try_body, (
+            "visible steer indicator must use the short restore text or a file-only display label, "
+            "not attachment tool instructions or the assembled skill payload"
         )
         assert "_showSteerIndicator(steerText)" not in try_body
 
