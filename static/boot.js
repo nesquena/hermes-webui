@@ -2331,7 +2331,8 @@ window.renderTranscript=function(container, messages, opts){
     const rows=document.querySelectorAll('.msg-row[data-role="assistant"], .assistant-segment[data-raw-text]');
     if(!rows.length){ _startListening(); return; }
     const last=rows[rows.length-1];
-    const rawText=last.dataset.rawText||'';
+    const speechText=String(last.dataset.speechText||'').trim();
+    const rawText=speechText||last.dataset.rawText||'';
     if(!rawText.trim()){ _startListening(); return; }
 
     // Strip for TTS (reuse existing helper if available)

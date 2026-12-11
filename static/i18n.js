@@ -42,6 +42,7 @@ const LOCALES = {
     voice_error: 'Voice not supported in this browser',
     voice_mode_active: 'Voice mode on',
     voice_mode_off: 'Voice mode off',
+    spoken_summary_label: 'Spoken summary',
     session_imported: 'Session imported',
     session_new_tab_other_profile: 'This session belongs to another profile. Open it from the current tab instead.',
     sessions_source_webui: 'WebUI sessions ({0})',
