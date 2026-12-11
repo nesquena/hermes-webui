@@ -3072,7 +3072,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       return;
     }
     _streamEndRecoveryTimer=null;
-    const status=await _restoreSettledSession(source,{status:true});
+    const status=await _restoreSettledSession(source,{status:true,allowUnmarkedShorterTerminalSnapshot:true});
     if(status==='restored'){
       _clearStreamEndRecovery();
       return;
@@ -7499,7 +7499,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       // live DOM/inflight state remains projected and can duplicate Thinking or
       // assistant content until a later session switch. Settle from the persisted
       // session before closing so the pane converges on canonical state.
-      const status=await _restoreSettledSession(source,{status:true});
+      const status=await _restoreSettledSession(source,{status:true,allowUnmarkedShorterTerminalSnapshot:true});
       if(status==='restored'){
         return;
       }
@@ -8047,6 +8047,22 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     }
     return `${m.role}|${ts}|${body.slice(0,160)}`;
   }
+  // Full-authoritative identity for the shorter-snapshot decisions in
+  // _restoreSettledSession. Unlike _messageIdentityKey (which truncates body to
+  // 160 chars for the lenient ephemeral carry-forward), this key compares the
+  // COMPLETE content: rows sharing role/timestamp/first-160-chars but differing
+  // later must not count as a matching prefix, or a divergent authoritative
+  // tail would be masked and a stale visible reply preserved.
+  function _messageAuthoritativeKey(m){
+    if(!m||!m.role) return '';
+    const ts=m._ts||m.timestamp||'';
+    let body='';
+    if(typeof m.content==='string') body=m.content;
+    else if(Array.isArray(m.content)){
+      try{ body=m.content.map(p=>(p&&typeof p==='object')?(p.text||p.input_text||'')||'':String(p||'')).join(''); }catch(_){ body=''; }
+    }
+    return `${m.role}|${ts}|${body}`;
+  }
   const _EPHEMERAL_TURN_FIELDS=['_turnUsage','_turnDuration','_turnTps','_gatewayRouting','_statusCard','_anchor_stream_id','_anchor_activity_scene'];
   function _isHistoricalAnchorActivityScene(scene){
     if(!scene||typeof scene!=='object') return false;
@@ -8256,6 +8272,15 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     const isCurrent=options&&typeof options.isCurrent==='function'?options.isCurrent:null;
     if(isCurrent&&!isCurrent()) return returnStatus?'stale':false;
     const preserveVisibleOnShorterTerminalSnapshot=!!(options&&options.preserveVisibleOnShorterTerminalSnapshot);
+    const allowUnmarkedShorterTerminalSnapshot=!!(options&&options.allowUnmarkedShorterTerminalSnapshot);
+    // A missing generation counts as 0 on both sides: only equal generations may
+    // keep the browser's longer transcript. Another tab's Undo/truncate bumps the
+    // server generation and must win, otherwise rows it deliberately removed stay
+    // on screen and the focus refresh reports "unchanged".
+    const _normTranscriptGeneration=(value)=>{
+      const n=Number(value);
+      return Number.isSafeInteger(n)&&n>0?n:0;
+    };
     if(_isActiveSession() && S.activeStreamId!==streamId){
       _closeSource(source);
       return returnStatus?'stale':false;
@@ -8295,6 +8320,9 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       if(isActiveSession){
         S.activeStreamId=null;
         clearLiveToolCards();if(!assistantText)removeThinking();
+        const _visibleTranscriptGeneration=_normTranscriptGeneration(S.session&&S.session.transcript_generation);
+        const _settledTranscriptGeneration=_normTranscriptGeneration(session.transcript_generation);
+        const _generationMatches=_visibleTranscriptGeneration===_settledTranscriptGeneration;
         S.session=session;
         const _nextMsgs3018=(session.messages||[]).filter(m=>m&&m.role);
         const _currentMessages=Array.isArray(S.messages)?S.messages:[];
@@ -8317,10 +8345,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         const _stagedMatchesCurrentPrefix=(
           _stagedMessages.length>0 &&
           _stagedMessages.length<_currentVisibleMessages.length &&
-          _currentVisibleEndsWithTerminalMarker &&
+          (_currentVisibleEndsWithTerminalMarker||allowUnmarkedShorterTerminalSnapshot) &&
           _stagedMessages.every((message, idx)=>{
-            const stagedKey=_messageIdentityKey(message);
-            const currentKey=_messageIdentityKey(_currentVisibleMessages[idx]);
+            const stagedKey=_messageAuthoritativeKey(message);
+            const currentKey=_messageAuthoritativeKey(_currentVisibleMessages[idx]);
             return !!stagedKey && stagedKey===currentKey;
           })
         );
@@ -8336,10 +8364,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           _stagedMessages.length>0 &&
           _stagedSuffixStart>=0 &&
           _stagedMessages.length<_currentVisibleMessages.length &&
-          _currentVisibleEndsWithTerminalMarker &&
+          (_currentVisibleEndsWithTerminalMarker||allowUnmarkedShorterTerminalSnapshot) &&
           _stagedMessages.every((message, idx)=>{
-            const stagedKey=_messageIdentityKey(message);
-            const currentKey=_messageIdentityKey(_currentVisibleMessages[_stagedSuffixStart+idx]);
+            const stagedKey=_messageAuthoritativeKey(message);
+            const currentKey=_messageAuthoritativeKey(_currentVisibleMessages[_stagedSuffixStart+idx]);
             return !!stagedKey && stagedKey===currentKey;
           })
         );
@@ -8351,7 +8379,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         // splices at the wrong offset and silently drops/duplicates rows
         // (#7628). Never prefer prefix when truncation is active.
         const _truncatedRecovery=(typeof _messagesTruncated!=='undefined'&&!!_messagesTruncated)||(typeof _oldestIdx!=='undefined'&&!!(_oldestIdx>0));
-        const _preserveCurrentTranscript=preserveVisibleOnShorterTerminalSnapshot&&(_truncatedRecovery?_stagedMatchesCurrentSuffix:_stagedMatchesCurrentPrefix);
+        const _preserveCurrentTranscript=(preserveVisibleOnShorterTerminalSnapshot||allowUnmarkedShorterTerminalSnapshot)&&_generationMatches&&(_truncatedRecovery?_stagedMatchesCurrentSuffix:_stagedMatchesCurrentPrefix);
         const _resolvedMessages=_preserveCurrentTranscript
           ? [..._stagedMessages,..._currentVisibleMessages.slice(_truncatedRecovery?_stagedSuffixStart+_stagedMessages.length:_stagedMessages.length)]
           : _stagedMessages;
