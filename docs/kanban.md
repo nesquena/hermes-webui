@@ -28,7 +28,7 @@ because the dispatcher/`claim_task` protocol owns `claim_lock`,
 | Surface | Location | Statuses offered |
 | --- | --- | --- |
 | Drag a card between columns (desktop only — HTML5 drag, no touch drag) | `static/panels.js` | any column |
-| Detail-view status buttons (the touch path: phone/tablet) | `static/panels.js:3868` | triage, todo, scheduled, ready, blocked, review, done, archived, plus Block / Unblock |
+| Detail-view status buttons (the touch path: phone/tablet) | `static/panels.js` | only the moves the current status can legally make (see below), plus a contextual Block / Unblock |
 | Sidebar bulk status select | `static/index.html:237` | scheduled, ready, blocked, review, done, archived |
 | Task editor modal | `static/panels.js:3484` | triage, todo, ready |
 | Dispatcher (claim) | Hermes Agent | ready → running |
@@ -37,6 +37,30 @@ All of those funnel into `_patch_task()` (`api/kanban_bridge.py:380`), which
 switches on the target status and calls the matching Agent verb. The bulk
 endpoint does the same per id (`api/kanban_bridge.py:719`), so a multi-select
 move to Scheduled is refused exactly like a single-card move would be.
+
+### What the detail view offers
+
+`_kanbanStatusActionsFor()` (`static/panels.js`) mirrors — it never replaces —
+the Agent's guards when choosing which buttons to render:
+
+| Target | Offered from |
+| --- | --- |
+| triage / todo / ready | any status (bridge direct write) |
+| archived | any status (`archive_task`) |
+| scheduled | todo, ready, running, blocked (`schedule_task`) |
+| review | ready, running (`request_review`) |
+| done | running, ready, blocked, review (`complete_task`) |
+| Block (contextual) | ready, running (`block_task`) |
+| Unblock (contextual) | blocked, scheduled (`unblock_task`, parent re-gated) |
+
+The card's current status is never offered as a target. A move the Agent would
+refuse is not rendered at all, so there is no dead button; the server-side
+guards remain authoritative for every other client. Moving into Scheduled or
+Blocked asks for an optional note first — cancelling it sends **no** request at
+all, and an empty note leaves `reason` out of the payload entirely (the bridge
+never synthesizes one). The note is context for the next reader, not a wake
+timer: nothing in the UI schedules or resumes a run. Detail buttons, drag-drop
+and the bulk select share that policy.
 
 ## Scheduled
 
@@ -59,7 +83,10 @@ send. The `scheduled` branch (`api/kanban_bridge.py:458`) then:
    by the Agent with `outcome="scheduled"` rather than left orphaned;
 3. passes `reason` only when the caller actually sent one, so a plain status
    move never synthesizes a run record that never happened and never
-   overwrites the task's latest worker summary.
+   overwrites the task's latest worker summary. The UI asks for that reason as
+   an optional note before writing (cancelling sends nothing); the same policy
+   applies to Block. A note is context for the next reader — it does not set a
+   wake-up time and does not resume the card.
 
 ### Leaving Scheduled
 
