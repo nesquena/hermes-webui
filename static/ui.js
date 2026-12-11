@@ -27190,8 +27190,6 @@ function renderFileTree(opts={}){
       hadFocus: !!(prevTreeFocus&&prevTreeFocus.hadFocus), focusTo: $('workspaceFilesTab'),
     });
   };
-  // Cache current dir entries
-  S._dirCache[S.currentDir||'.']=S.entries;
   // Show empty-state when no workspace is set or the directory is empty (#703)
   const emptyEl=$('wsEmptyState');
   const hasWorkspace=!!(S.session&&S.session.workspace);
@@ -27207,12 +27205,13 @@ function renderFileTree(opts={}){
   if(emptyEl) emptyEl.style.display='none';
   box.style.display='';
   const visibleEntries=_workspaceEntriesForRender(S.entries);
-  if(!visibleEntries.length){
+  if(!visibleEntries.length&&!_dirListCursors.get(S.entries)){
     if(emptyEl){emptyEl.textContent=t('workspace_empty_dir');emptyEl.style.display='flex';}
     treeEmptied();
     return;
   }
   _renderTreeItems(box, visibleEntries, 0);
+  _renderLoadMore(box,S.currentDir||'.',0);
   // The container must be a TREE, not a set of loose divs: without role=tree a
   // screen reader neither announces it nor offers its own navigation, and
   // without a name the user does not know what they entered. Called after EVERY
@@ -27307,21 +27306,24 @@ function _remapWorkspaceCachesAfterMove(oldPath,newPath,isDir){
         S._expandedDirs.add(newPath+expandedPath.slice(oldPath.length));
       }
     }
-    if(S._dirCache[oldPath]){
-      S._dirCache[newPath]=S._dirCache[oldPath];
-      delete S._dirCache[oldPath];
-    }
     for(const cachePath of Object.keys(S._dirCache)){
-      if(cachePath.startsWith(oldPath+'/')){
-        const remapped=newPath+cachePath.slice(oldPath.length);
-        S._dirCache[remapped]=S._dirCache[cachePath];
-        delete S._dirCache[cachePath];
+      if(cachePath!==oldPath&&!cachePath.startsWith(oldPath+'/')) continue;
+      const remapped=newPath+cachePath.slice(oldPath.length);
+      const entries=S._dirCache[cachePath];
+      const partial=!!_dirListCursors.get(entries);
+      delete S._dirCache[cachePath];
+      for(const entry of entries){
+        if(entry.path===oldPath||entry.path.startsWith(oldPath+'/')) entry.path=newPath+entry.path.slice(oldPath.length);
       }
+      if(partial){
+        S._dirWanted[remapped]=Math.max(S._dirWanted[remapped]||0,entries.length);
+        _refetchDirListing(remapped).then(()=>renderFileTree()).catch(()=>{});
+      }else S._dirCache[remapped]=entries;
     }
     if(typeof _saveExpandedDirs==='function')_saveExpandedDirs();
   }
-  delete S._dirCache[_workspaceParentDir(oldPath)];
-  delete S._dirCache[_workspaceParentDir(newPath)];
+  _dropDirListing(_workspaceParentDir(oldPath));
+  _dropDirListing(_workspaceParentDir(newPath));
   if(typeof _previewCurrentPath!=='undefined'&&_previewCurrentPath){
     if(_previewCurrentPath===oldPath)_previewCurrentPath=newPath;
     else if(_previewCurrentPath.startsWith(oldPath+'/'))_previewCurrentPath=newPath+_previewCurrentPath.slice(oldPath.length);
@@ -27405,6 +27407,22 @@ function _treeRowRenamed(oldPath, newName){
   const box=$('fileTree');
   const row=box&&box.querySelector(`[data-a11y-tree-path="${CSS.escape(oldPath)}"]`);
   if(row) row.dataset.a11yTreePath=_workspaceJoinTargetPath(_workspaceParentDir(oldPath), newName);
+}
+
+function _renderLoadMore(container,path,depth){
+  const entries=S._dirCache[path];
+  if(!entries||!_dirListCursors.get(entries)) return false;
+  const row=document.createElement('div');
+  const busy=(S._dirBusy.get(path)||0)>0;
+  row.className='file-item file-load-more';
+  row.style.paddingLeft=(8+depth*16)+'px';
+  row.textContent=t('workspace_load_more').replace('{count}',String(entries.length));
+  row.setAttribute('aria-disabled',busy?'true':'false');
+  row.onclick=(event)=>{event.stopPropagation();_loadMoreDir(path);};
+  row.onkeydown=(event)=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();event.stopPropagation();_loadMoreDir(path);}};
+  if(typeof a11yTreeRow==='function') a11yTreeRow(row,{level:depth+1,path:(path==='.'?'':path)+'//more'});
+  container.appendChild(row);
+  return true;
 }
 
 function _renderTreeItems(container, entries, depth){
@@ -27530,17 +27548,10 @@ function _renderTreeItems(container, entries, depth){
               })});
               showToast(t('renamed_to')+newName);
               _treeRowRenamed(item.path,newName);
-              // Update expanded dirs cache key if renaming a directory
-              if(isDirLike&&S._expandedDirs){
-                S._expandedDirs.delete(item.path);
-                const parent=item.path.includes('/')?item.path.substring(0,item.path.lastIndexOf('/')):'.';
-                const newPath=parent==='.'?newName:parent+'/'+newName;
-                S._expandedDirs.add(newPath);
-                if(S._dirCache[item.path]){S._dirCache[newPath]=S._dirCache[item.path];delete S._dirCache[item.path];}
-                if(typeof _saveExpandedDirs==='function')_saveExpandedDirs();
-              }
-              // Invalidate cache and re-render
-              delete S._dirCache[S.currentDir];
+              const parent=item.path.includes('/')?item.path.substring(0,item.path.lastIndexOf('/')):'.';
+              const newPath=parent==='.'?newName:parent+'/'+newName;
+              _remapWorkspaceCachesAfterMove(item.path,newPath,isDirLike);
+              _dropDirListing(S.currentDir);
               await loadDir(S.currentDir);
             }catch(err){showToast(t('rename_failed')+err.message);}
           }
@@ -27606,9 +27617,8 @@ function _renderTreeItems(container, entries, depth){
           // Fetch children if not cached
           if(!S._dirCache[item.path]){
             try{
-              const data=await api(_workspaceRouteForPath(item.path, 'list'));
-              S._dirCache[item.path]=data.entries||[];
-            }catch(e2){S._dirCache[item.path]=[];}
+              await _refetchDirListing(item.path);
+            }catch(e2){console.warn('workspace folder',e2);}
           }
           renderFileTree();
         }
@@ -27674,7 +27684,7 @@ function _renderTreeItems(container, entries, depth){
       const children=_workspaceEntriesForRender(S._dirCache[item.path]||[]);
       if(children.length){
         _renderTreeItems(container, children, depth+1);
-      }else{
+      }else if(!(S._dirCache[item.path]&&_dirListCursors.get(S._dirCache[item.path]))){
         const empty=document.createElement('div');
         empty.className='file-item file-empty';
         empty.style.paddingLeft=(8+(depth+1)*16)+'px';
@@ -27685,6 +27695,7 @@ function _renderTreeItems(container, entries, depth){
         if(typeof a11yTreeRow==='function') a11yTreeRow(empty,{level:depth+2,disabled:true,path:item.path+'/'});
         container.appendChild(empty);
       }
+      _renderLoadMore(container,item.path,depth+1);
     }
   }
 }
@@ -27721,7 +27732,7 @@ async function deleteWorkspaceDir(relPath, name){
     showToast(t('deleted')+name);
     // Remove from expanded dirs cache
     if(S._expandedDirs){S._expandedDirs.delete(relPath);if(typeof _saveExpandedDirs==='function')_saveExpandedDirs();}
-    delete S._dirCache[relPath];
+    _dropDirListing(relPath);
     await loadDir(S.currentDir);
   }catch(e){setStatus(t('delete_failed')+e.message);}
 }
@@ -27894,16 +27905,10 @@ async function _inlineRenameFileItem(item){
     if(_sessionLeftScreen(session)){await _refreshTreeAfterOffscreenWrite(session);return;}
     showToast(t('renamed_to')+newName);
     _treeRowRenamed(item.path,newName);
-    // Update expanded dirs cache key if renaming a directory
-    if(isDirLike&&S._expandedDirs){
-      S._expandedDirs.delete(item.path);
-      const parent=item.path.includes('/')?item.path.substring(0,item.path.lastIndexOf('/')):'.';
-      const newPath=parent==='.'?newName:parent+'/'+newName;
-      S._expandedDirs.add(newPath);
-      if(S._dirCache[item.path]){S._dirCache[newPath]=S._dirCache[item.path];delete S._dirCache[item.path];}
-      if(typeof _saveExpandedDirs==='function')_saveExpandedDirs();
-    }
-    delete S._dirCache[S.currentDir];
+    const parent=item.path.includes('/')?item.path.substring(0,item.path.lastIndexOf('/')):'.';
+    const newPath=parent==='.'?newName:parent+'/'+newName;
+    _remapWorkspaceCachesAfterMove(item.path,newPath,isDirLike);
+    _dropDirListing(S.currentDir);
     await loadDir(S.currentDir);
   }catch(err){showToast(t('rename_failed')+err.message);}
 }
@@ -27958,7 +27963,7 @@ async function promptNewFile(targetDir = S.currentDir || '.'){
     // Same as deleteWorkspaceDir: never open the new file in the pane now on screen.
     if(_sessionLeftScreen(session)){await _refreshTreeAfterOffscreenWrite(session);return;}
     showToast(t('created')+name.trim());
-    delete S._dirCache[targetDir || '.'];
+    _dropDirListing(targetDir || '.');
     await loadDir(S.currentDir);
     openFile(relPath);
   }catch(e){setStatus(t('create_failed')+e.message);}
@@ -27995,7 +28000,7 @@ async function promptNewFolder(targetDir = S.currentDir || '.'){
     // conversation now on screen.
     if(_sessionLeftScreen(session)){await _refreshTreeAfterOffscreenWrite(session);return;}
     showToast(t('folder_created')+name.trim());
-    delete S._dirCache[targetDir || '.'];
+    _dropDirListing(targetDir || '.');
     await loadDir(S.currentDir);
     const absPath=session.workspace?(targetDir==='.'?`${session.workspace}/${name.trim()}`:`${session.workspace}/${targetDir}/${name.trim()}`):null;
     if(absPath){

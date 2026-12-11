@@ -278,6 +278,7 @@ function _workspaceRouteForPathRel(path, kind, opts={}){
   const grant = _workspaceEscapeGrantForPath(normalizedPath);
   const sessionId = encodeURIComponent(S.session.session_id);
   const params = new URLSearchParams({session_id:S.session.session_id, path:normalizedPath || '.'});
+  if(kind === 'list' && opts.cursor) params.set('cursor', opts.cursor);
   if(grant){
     params.set('token', grant.token);
     if(kind === 'raw' && opts.download) params.set('download', '1');
@@ -286,7 +287,7 @@ function _workspaceRouteForPathRel(path, kind, opts={}){
     if(kind === 'read') return `/api/escape/file/read?${params.toString()}`;
     if(kind === 'raw') return `/api/escape/file/raw?${params.toString()}`;
   }
-  if(kind === 'list') return `/api/list?session_id=${sessionId}&path=${encodeURIComponent(normalizedPath || '.')}`;
+  if(kind === 'list') return `/api/list?${params.toString()}`;
   if(kind === 'read') return `/api/file?session_id=${sessionId}&path=${encodeURIComponent(normalizedPath || '.')}`;
   if(kind === 'raw'){
     const extra = [];
@@ -1037,6 +1038,78 @@ function clearWorkspaceTreeSkeleton(){
   if(tree.querySelector('.skeleton-tree')) tree.innerHTML = '';
 }
 
+const _dirListCursors=new WeakMap();
+S._dirWanted={};
+S._dirBusy=new Map();
+S._dirFetch=new Map();
+let _dirWantedScope='';
+
+function _dropDirListing(path){
+  const entries=S._dirCache[path];
+  if(entries) S._dirWanted[path]=Math.max(S._dirWanted[path]||0,entries.length);
+  delete S._dirCache[path];
+}
+function _storeDirListing(path,data){
+  const entries=data.entries||[];
+  S._dirCache[path]=entries;
+  if(data.cursor) _dirListCursors.set(entries,data.cursor);
+  if(path===S.currentDir) S.entries=entries;
+}
+function _dirBusyChange(map,path,delta){
+  const count=(map.get(path)||0)+delta;
+  if(count>0) map.set(path,count); else map.delete(path);
+}
+async function _refetchDirListing(path,isCurrent=()=>true){
+  const sessionId=S.session&&S.session.session_id, treeGen=_wsTreeGen, cache=S._dirCache;
+  const busy=S._dirBusy, fetches=S._dirFetch, token={};
+  fetches.set(path,token);
+  _dirBusyChange(busy,path,1);
+  const owned=()=>S.session&&S.session.session_id===sessionId&&treeGen===_wsTreeGen&&S._dirCache===cache&&fetches.get(path)===token&&isCurrent();
+  try{
+    let entries=[], cursor=null, data, firstData;
+    do{
+      if(!owned()) return null;
+      const route=_workspaceRouteForPath(path,'list',{cursor})||`/api/list?session_id=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(path||'.')}`;
+      data=await api(route);
+      if(!owned()) return null;
+      if(!firstData) firstData=data;
+      entries.push(...(data.entries||[]));
+      cursor=data.cursor||null;
+    }while(cursor&&entries.length<(S._dirWanted[path]||0));
+    _storeDirListing(path,{entries,cursor});
+    delete S._dirWanted[path];
+    return firstData;
+  }finally{
+    _dirBusyChange(busy,path,-1);
+    if(fetches.get(path)===token) fetches.delete(path);
+  }
+}
+async function _loadMoreDir(path){
+  const entries=S._dirCache[path], cursor=entries&&_dirListCursors.get(entries);
+  if(!cursor||(S._dirBusy.get(path)||0)) return;
+  const sessionId=S.session&&S.session.session_id, treeGen=_wsTreeGen, cache=S._dirCache, busy=S._dirBusy;
+  _dirBusyChange(busy,path,1);
+  const owned=()=>S.session&&S.session.session_id===sessionId&&treeGen===_wsTreeGen&&S._dirCache===cache&&cache[path]===entries;
+  renderFileTree();
+  try{
+    const data=await api(_workspaceRouteForPath(path,'list',{cursor}));
+    if(!owned()) return;
+    const paths=new Set(entries.map(entry=>entry.path));
+    const combined=entries.concat((data.entries||[]).filter(entry=>!paths.has(entry.path)));
+    _storeDirListing(path,{entries:combined,cursor:data.cursor});
+  }catch(e){
+    if(e&&e.status===400&&owned()){
+      _dropDirListing(path);
+      try{await _refetchDirListing(path);}catch(reloadError){showToast(reloadError.message,5000,'error');}
+    }else if(owned()){
+      showToast(e.message,5000,'error');
+    }
+  }finally{
+    _dirBusyChange(busy,path,-1);
+    if(S.session&&S.session.session_id===sessionId&&treeGen===_wsTreeGen&&S._dirCache===cache) renderFileTree();
+  }
+}
+
 async function loadDir(path, opts={}){
   const preservePreview=!!(opts&&opts.preservePreview);
   const refreshExpanded=!!(opts&&opts.refreshExpanded);
@@ -1050,21 +1123,26 @@ async function loadDir(path, opts={}){
   // A root refresh renders twice (partial, then complete). This object owns
   // the keyboard position carried between the two; every exit drops it.
   let refill=null;
+  const wantedScope=sessionId+'\n'+treeGen;
+  if(_dirWantedScope!==wantedScope){
+    _dirWantedScope=wantedScope;
+    S._dirWanted={}; S._dirBusy=new Map(); S._dirFetch=new Map(); S._dirCache={};
+  }
   try{
     if(!path||path==='.'||refreshExpanded){
       if(typeof _syncWorkspaceBirthtimeSupportScope==='function') _syncWorkspaceBirthtimeSupportScope((S.session&&S.session.workspace)||'');
+      for(const cachedPath of Object.keys(S._dirCache)) _dropDirListing(cachedPath);
       S._dirCache={};
       _restoreExpandedDirs();  // restore per-workspace expanded state after root and refresh resets
     }
     S.currentDir=path||'.';
-    const data=await api(
-      _workspaceRouteForPath(path, 'list') ||
-      `/api/list?session_id=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(path||'.')}`
-    );
-    if(!S.session||S.session.session_id!==sessionId||treeGen!==_wsTreeGen)return;
+    const cache=S._dirCache;
+    const isCurrent=()=>!!S.session&&S.session.session_id===sessionId&&treeGen===_wsTreeGen&&S._dirCache===cache;
+    const data=await _refetchDirListing(S.currentDir,isCurrent);
+    if(!data||!isCurrent())return;
     if(data.workspace_recovered&&data.workspace){
       S.session.workspace=String(data.workspace);
-      S._dirCache={};
+      S._dirWanted={};
       _restoreExpandedDirs();
       if(typeof syncWorkspaceDisplays==='function')syncWorkspaceDisplays();
       if(typeof syncTerminalButton==='function')syncTerminalButton();
@@ -1078,7 +1156,7 @@ async function loadDir(path, opts={}){
     // paths are workspace-relative, so the folder shown does not matter.
     const treeScope=[sessionId,treeGen,(S.session&&S.session.workspace)||''].join('\n');
     if(refillsExpanded) refill={};
-    S.entries=data.entries||[];renderBreadcrumb();renderFileTree({partial:refill,scope:treeScope});
+    renderBreadcrumb();renderFileTree({partial:refill,scope:treeScope});
     // #2673 — refresh Artifacts tab when its source data (the file tree) updates.
     if(typeof renderSessionArtifacts==='function') renderSessionArtifacts();
     // Pre-fetch contents of restored expanded dirs so they render without a second click
@@ -1087,13 +1165,8 @@ async function loadDir(path, opts={}){
       const expanded=S._expandedDirs||new Set();
       const pending=[...expanded].filter(dirPath=>!S._dirCache[dirPath]);
       if(pending.length){
-        const results=await Promise.all(pending.map(dirPath=>
-          api(_workspaceRouteForPath(dirPath, 'list'))
-            .then(dc=>({dirPath,entries:dc.entries||[]}))
-            .catch(()=>({dirPath,entries:[]}))
-        ));
-        if(!S.session||S.session.session_id!==sessionId||treeGen!==_wsTreeGen)return;
-        for(const {dirPath,entries} of results) S._dirCache[dirPath]=entries;
+        await Promise.all(pending.map(dirPath=>_refetchDirListing(dirPath,isCurrent).catch(()=>null)));
+        if(!isCurrent())return;
       }
       if(expanded.size>0)renderFileTree({completesRefill:refill,scope:treeScope});
     }

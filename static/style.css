@@ -7940,3 +7940,7 @@ html[data-conversation-outline="enabled"] #outlineToggleBtn:not([hidden]){displa
 /* Settings field highlight (mirrors msg-question-highlight / _highlightQuestionRow pattern) */
 .settings-field-highlight { animation: settings-field-pulse 1.6s ease-out; }
 @keyframes settings-field-pulse { 0% { box-shadow: 0 0 0 0 var(--focus-ring); } 35% { box-shadow: 0 0 0 4px var(--focus-ring); } 100% { box-shadow: 0 0 0 0 rgba(0, 0, 0, 0); } }
+
+.file-load-more { color: var(--muted); cursor: pointer; }
+.file-load-more:hover, .file-load-more:focus { color: var(--accent); }
+.file-load-more[aria-disabled="true"] { cursor: wait; opacity: .6; }

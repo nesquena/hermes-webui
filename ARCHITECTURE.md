@@ -455,9 +455,9 @@ safe_resolve(root, requested):
     - Raises ValueError on path traversal (../../etc/passwd)
 
 list_dir(workspace, rel='.'):
-    - Calls safe_resolve, then iterdir()
-    - Sorts: directories first, then files, case-insensitive alpha within each group
-    - Returns up to 200 entries with {name, path, type, size}
+    - Resolves and enumerates the directory with the existing containment checks
+    - Sorts symlinks, directories, and files by rank, then case-insensitive name and original name
+    - Returns the first 200 entries; list_dir_page accepts a signed cursor for later pages
 
 read_file_content(workspace, rel):
     - Calls safe_resolve
