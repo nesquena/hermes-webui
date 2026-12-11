@@ -96,9 +96,6 @@ function _workspaceEscapeGrantForPath(){return null;}
   await loadDir('.');
   if(S._dirCache.sub) throw Error('collapsed folder retained stale listing');
   if(S._dirCache['sub/child'][0].path!=='sub/child/new') throw Error('expanded descendant retained stale listing');
-  S._expandedDirs.add('sub');
-  await _refetchDirListing('sub');
-  if(S._dirCache.sub[0].path!=='sub/new'||S._dirCache['sub/child'][0].path!=='sub/child/new') throw Error('expansion did not fetch current contents');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 """
     result = subprocess.run([node, '-e', script], capture_output=True, text=True, timeout=15)

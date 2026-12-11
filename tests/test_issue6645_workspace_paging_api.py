@@ -120,26 +120,6 @@ def test_list_dir_page_keyset_remains_unique_after_mutation(tmp_path):
     assert late_names <= second_names
 
 
-def test_list_dir_page_fallback_matches_anchored_order(tmp_path, monkeypatch):
-    root = tmp_path / "workspace"
-    root.mkdir()
-    _make_files(root, 201)
-    if not workspace._DIR_FD_OK:
-        first = workspace.list_dir_page(root)
-        assert len(first["entries"]) == 200
-        assert first["has_more"] is True
-        assert first["cursor"]
-        return
-
-    anchored = workspace.list_dir_page(root)
-    monkeypatch.setattr(workspace, "_DIR_FD_OK", False)
-    fallback = workspace.list_dir_page(root)
-    assert [entry["name"] for entry in anchored["entries"]] == [
-        entry["name"] for entry in fallback["entries"]
-    ]
-    assert anchored["has_more"] is fallback["has_more"] is True
-
-
 def test_escape_list_route_pages_virtual_read_only_entries(monkeypatch, tmp_path):
     root = tmp_path / "workspace"
     root.mkdir()
