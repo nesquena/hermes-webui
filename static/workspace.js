@@ -1130,7 +1130,7 @@ async function loadDir(path, opts={}){
                              // rejected here instead of painting the wrong profile's files.
   // A root refresh renders twice (partial, then complete). This object owns
   // the keyboard position carried between the two; every exit drops it.
-  let refill=null;
+  let refill=null,cache=null;
   const wantedScope=sessionId+'\n'+treeGen;
   if(_dirWantedScope!==wantedScope){
     _dirWantedScope=wantedScope;
@@ -1139,18 +1139,18 @@ async function loadDir(path, opts={}){
   try{
     if(!path||path==='.'||refreshExpanded){
       if(typeof _syncWorkspaceBirthtimeSupportScope==='function') _syncWorkspaceBirthtimeSupportScope((S.session&&S.session.workspace)||'');
-      for(const cachedPath of Object.keys(S._dirCache)) _dropDirListing(cachedPath);
-      S._dirCache={};
+      for(const [cachedPath,entries] of Object.entries(S._dirCache)) S._dirWanted[cachedPath]=Math.max(S._dirWanted[cachedPath]||0,entries.length);
+      S._dirCache={...S._dirCache};
       _restoreExpandedDirs();  // restore per-workspace expanded state after root and refresh resets
     }
     S.currentDir=path||'.';
-    const cache=S._dirCache;
+    cache=S._dirCache;
     const isCurrent=()=>!!S.session&&S.session.session_id===sessionId&&treeGen===_wsTreeGen&&S._dirCache===cache;
     const data=await _refetchDirListing(S.currentDir,isCurrent);
     if(!data||!isCurrent())return;
     if(data.workspace_recovered&&data.workspace){
       S.session.workspace=String(data.workspace);
-      S._dirWanted={};
+      S._dirWanted={}; for(const cachedPath of Object.keys(cache)) if(cachedPath!==S.currentDir) delete cache[cachedPath];
       _restoreExpandedDirs();
       if(typeof syncWorkspaceDisplays==='function')syncWorkspaceDisplays();
       if(typeof syncTerminalButton==='function')syncTerminalButton();
@@ -1171,9 +1171,9 @@ async function loadDir(path, opts={}){
     // (parallelized — avoids serial waterfall when multiple dirs are expanded)
     if(!path||path==='.'||refreshExpanded){
       const expanded=S._expandedDirs||new Set();
-      const pending=[...expanded].filter(dirPath=>!S._dirCache[dirPath]);
+      const pending=[...expanded].filter(dirPath=>dirPath!==S.currentDir);
       if(pending.length){
-        await Promise.all(pending.map(dirPath=>_refetchDirListing(dirPath,isCurrent).catch(()=>null)));
+        await Promise.all(pending.map(dirPath=>_refetchDirListing(dirPath,isCurrent).catch(e=>{if(isCurrent())showToast(e.message,5000,'error');})));
         if(!isCurrent())return;
       }
       if(expanded.size>0)renderFileTree({completesRefill:refill,scope:treeScope});
@@ -1205,7 +1205,7 @@ async function loadDir(path, opts={}){
       showToast(t('external_link_grant_expired') || t('file_open_failed'), 5000, 'error');
       return;
     }
-    console.warn('loadDir',e);
+    console.warn('loadDir',e); if(S.session&&S.session.session_id===sessionId&&treeGen===_wsTreeGen&&S._dirCache===cache)showToast(e.message,5000,'error');
   }finally{
     // Aborted (session/workspace changed), failed, or nothing left to refill:
     // a carried position must not reach a later, unrelated refill.
