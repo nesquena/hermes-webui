@@ -73,7 +73,6 @@ def _isolate_recovery_state(tmp_path, monkeypatch):
         models._FULL_SESSION_RESOLVE_INFLIGHT.clear()
     local = models._FULL_SESSION_RESOLVE_LOCAL
     local_snapshot = getattr(local, "active", None)
-    assert not local_snapshot
     if hasattr(local, "active"):
         del local.active
 

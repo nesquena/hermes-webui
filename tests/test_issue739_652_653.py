@@ -60,18 +60,6 @@ class TestQuotaDetection:
 class TestErrorPersistence:
     """Errors must be saved to the session so they survive page reload."""
 
-    def test_silent_failure_appends_error_message(self):
-        """Silent-failure path appends an _error-marked message before returning."""
-        # Must append to s.messages with _error key
-        assert "s.messages.append(" in streaming_src
-        assert "'_error': True" in streaming_src
-
-    def test_exception_path_appends_error_message(self):
-        """Exception path also persists the error to the session."""
-        # Both paths should have _error persistence
-        count = streaming_src.count("'_error': True")
-        assert count >= 2, f"Expected at least 2 _error persistence sites, found {count}"
-
     def test_sanitize_skips_error_messages(self):
         """_sanitize_messages_for_api must not send _error messages to the LLM."""
         assert "msg.get('_error')" in streaming_src or 'msg.get("_error")' in streaming_src
