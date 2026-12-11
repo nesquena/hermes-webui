@@ -9094,6 +9094,39 @@ function _setApprovalControlsDisabled(choice, disabled) {
   });
 }
 
+// The scopes an approval offered, as the backend's _scope_offered_by_entry reads
+// them (#9128). A missing flag means an older producer: keep the scope.
+//   session:   offered unless allow_session is false or the smart gate denied.
+//   permanent: offered only when the effective session scope is available and
+//              allow_permanent is not false.
+function _approvalOfferedScopes(pending) {
+  const entry = (pending && typeof pending === "object") ? pending : {};
+  const session = entry.allow_session !== false && !entry.smart_denied;
+  return {
+    session,
+    permanent: session && entry.allow_permanent !== false,
+  };
+}
+
+// Hide an answer the approval never offered, so the card only shows choices
+// that will actually happen. The backend keeps enforcing the same limits;
+// this only makes the card truthful (#9128).
+function _syncApprovalScopeButtons(pending) {
+  const scopes = _approvalOfferedScopes(pending);
+  const hide = (id, hidden) => {
+    const btn = $(id);
+    if (!btn) return;
+    btn.hidden = !!hidden;
+    if (hidden) {
+      btn.setAttribute("aria-hidden", "true");
+    } else {
+      btn.removeAttribute("aria-hidden");
+    }
+  };
+  hide("approvalBtnSession", !scopes.session);
+  hide("approvalBtnAlways", !scopes.permanent);
+}
+
 function showApprovalForSession(sid, pending, pendingCount) {
   if (!pending) return;
   pending._session_id = sid;
@@ -9157,6 +9190,9 @@ function showApprovalCard(pending, pendingCount) {
     responding ? (_approvalResponding.controlChoice || _approvalResponding.choice) : null,
     responding,
   );
+  // Hide an answer this approval never offered, so the card only offers choices
+  // that will actually happen (#9128).
+  _syncApprovalScopeButtons(pending);
   _setPromptFlyoutHidden(card, false);
   card.classList.add("visible");
   _syncApprovalCollapseButton(card);

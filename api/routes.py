@@ -35269,13 +35269,27 @@ def _resolve_approval_legacy(sid: str, approval_id: str, choice: str, run_id: st
     all_keys = [k for k in keys_from_pending if k]
     if scope in ("session", "always") and all_keys:
         with _session_profile_grant_scope(sid) as in_profile:
-            if in_profile and persist_grant_choice is not None and scope == "session":
-                # A session answer uses the Agent's own grant.
-                persist_grant_choice(sid, scope, all_keys)
+            if in_profile and persist_grant_choice is not None:
+                # A session AND an "always" answer both use the Agent's own grant
+                # path (#9128). The Agent's save reconciles with the file and only
+                # ADDS (`on_disk | (patterns - baseline)`), so an entry the operator
+                # removed from command_allowlist by hand stays removed — the same
+                # guarantee its own "always" answers give. Content-scanner keys
+                # remain session-only, as in the agent-less path below.
+                if scope == "always":
+                    scanner_keys = [k for k in all_keys if str(k).startswith("tirith:")]
+                    permanent_keys = [k for k in all_keys if not str(k).startswith("tirith:")]
+                    for k in scanner_keys:
+                        approve_session(sid, k)
+                    if permanent_keys:
+                        persist_grant_choice(sid, scope, permanent_keys)
+                else:
+                    persist_grant_choice(sid, scope, all_keys)
             elif in_profile and APPROVAL_BRIDGE["agent"]:
-                # With an Agent bound, a WebUI-held "always" is granted for this session
-                # only: a WebUI-side save can't be combined safely with the Agent's own
-                # save of command_allowlist. It is asked again in a later session.
+                # An Agent without a reconciling keys-shaped save path (v2026.9.24
+                # takes tuples and lacks live disk sync) cannot safely own this
+                # save. Keep a WebUI-held "always" as a session grant; it is asked
+                # again in a later session.
                 for k in all_keys:
                     approve_session(sid, k)
             elif in_profile:
