@@ -98,6 +98,26 @@ def test_dismissed_provider_error_updates_visible_count_and_index(tmp_path, monk
     assert next(row for row in index if row["session_id"] == session.session_id)["visible_message_count"] == 2
 
 
+def test_sidebar_count_recovers_after_dismissal_index_write_failure(tmp_path, monkeypatch):
+    from api import models
+    from api.session_ops import apply_provider_error_dismissal, provider_error_dismissal_plan
+
+    monkeypatch.setattr(models, "SESSION_DIR", tmp_path)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", tmp_path / "index.json")
+    session = models.Session(session_id="issue6610-index-recovery", workspace=tmp_path, messages=[{"role": "user", "content": "prompt"}, _message(id="failure")], source_tag="webui", session_source="webui", raw_source="webui")
+    session.save(touch_updated_at=False)
+    plan = provider_error_dismissal_plan(session, 1)
+    with patch.object(models, "_write_session_index", side_effect=OSError("index unavailable")):
+        apply_provider_error_dismissal(session, plan.dismiss_ref)
+    assert models.Session.load(session.session_id).messages[1]["_dismissed"] is True
+    with models.LOCK:
+        models.SESSIONS.pop(session.session_id, None)
+    with patch.object(models, "_persisted_session_ids_snapshot", return_value={session.session_id}):
+        sidebar = models.all_sessions(include_lineage_metadata=False)
+    row = next(row for row in sidebar if row["session_id"] == session.session_id)
+    assert row["visible_message_count"] == 1
+
+
 @pytest.mark.parametrize("initial", [None, False])
 def test_forced_save_failure_restores_exact_absent_or_false_marker(initial):
     from api.session_ops import ProviderErrorDismissalUnavailable, apply_provider_error_dismissal
