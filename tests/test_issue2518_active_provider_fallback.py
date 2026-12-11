@@ -41,6 +41,33 @@ def _read(rel_path: str) -> str:
     return (REPO_ROOT / rel_path).read_text(encoding="utf-8")
 
 
+NEW_SESSION_MARKER = "async function newSession(flash, options={}){"
+
+
+def _new_session_body() -> str:
+    """Return newSession()'s brace-matched body.
+
+    A bounded slice is used elsewhere in this module only because those
+    assertions look at the top of the function. Asserts that reach further
+    down (the #2518 fallback assignment) must not depend on a character
+    count: newSession() grows with every unrelated fix, and a fixed window
+    silently fails the contract check when an earlier statement is added.
+    """
+    src = _read("static/sessions.js")
+    idx = src.find(NEW_SESSION_MARKER)
+    assert idx != -1, "newSession() must be defined in static/sessions.js"
+    brace = idx + len(NEW_SESSION_MARKER) - 1
+    depth = 0
+    for pos in range(brace, len(src)):
+        if src[pos] == "{":
+            depth += 1
+        elif src[pos] == "}":
+            depth -= 1
+            if depth == 0:
+                return src[idx:pos + 1]
+    raise AssertionError("newSession() body not closed")
+
+
 # ---------------------------------------------------------------------------
 # Client-side: source-shape check that the fallback is wired in newSession().
 # ---------------------------------------------------------------------------
@@ -92,11 +119,25 @@ class TestClientFallbackSourceShape:
     def test_issue_referenced_in_source(self):
         """Future readers should be able to trace this back to the issue."""
         src = _read("static/sessions.js")
-        idx = src.find("async function newSession(flash, options={}){")
-        # Window covers the model-fallback region of newSession(); the function
-        # has grown over time (e.g. pre-session toolset staging #4490), so keep
-        # the window comfortably larger than the fallback block it guards.
-        body = src[idx:idx + 7000]
+        marker = "async function newSession(flash, options={}){"
+        idx = src.find(marker)
+        assert idx >= 0, "newSession() not found in static/sessions.js"
+        # Semantic function boundary (brace-matched body), not a fixed-size
+        # window: insertions earlier in newSession() must not push the
+        # fallback provenance comment out of view.
+        brace = idx + len(marker) - 1
+        depth = 0
+        end = None
+        for pos in range(brace, len(src)):
+            if src[pos] == "{":
+                depth += 1
+            elif src[pos] == "}":
+                depth -= 1
+                if depth == 0:
+                    end = pos
+                    break
+        assert end is not None, "newSession() body not closed"
+        body = src[idx:end + 1]
         assert "#2518" in body, (
             "newSession()'s fallback comment should reference #2518 so the "
             "follow-up provenance survives future refactors."
@@ -209,16 +250,14 @@ def _provider_assignment_in_new_session() -> str:
             || (_bareModel ? (window._activeProvider || (S.session && S.session.model_provider)) : null)
             || null;
 
-    Both lines live in the same 4000-char slice of newSession()'s
-    function body, so the helper can read them as a single contract
-    unit. Anchors on the ``=`` of the assignment (not a prose mention
-    in a comment) and on the guard declaration so future comments
-    referencing ``reqBody.model_provider`` cannot confuse it.
+    Both lines live in the same ``newSession()`` body, so the helper reads
+    them as a single contract unit. Anchors on the ``=`` of the assignment
+    (not a prose mention in a comment) and on the guard declaration so
+    future comments referencing ``reqBody.model_provider`` cannot confuse
+    it. The body is brace-matched, so unrelated insertions earlier in
+    ``newSession()`` cannot push the assignment out of view.
     """
-    src = _read("static/sessions.js")
-    idx = src.find("async function newSession(flash, options={}){")
-    assert idx != -1, "newSession() must be defined in static/sessions.js"
-    body = src[idx : idx + 12000]
+    body = _new_session_body()
     guard_start = body.find("const _bareModel")
     assert guard_start != -1, (
         "newSession() must declare a 'const _bareModel' guard for the "

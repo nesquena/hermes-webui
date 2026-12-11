@@ -1934,19 +1934,39 @@ function _steerIndicatorText(originalMsg, filesSnapshot){
   return names.length?`Attached files: ${names.join(', ')}`:'Attached files';
 }
 
+// Persist the restored payload and report what actually happened.
+// Returns { saved, rev }:
+//  - saved is true only when the payload reached the draft store. A rejected
+//    POST is routed through _handleComposerDraftPostFailure and reported false,
+//    so New Chat's departing save still writes a payload that only lives in
+//    memory instead of skipping it.
+//  - rev is the draft revision this payload owns, read synchronously right
+//    after _saveComposerDraftNow bumps it and before the POST settles. A user
+//    edit made while the POST is in flight bumps the revision again; the
+//    restored payload must keep its own identity, never adopt that newer draft's.
 async function _steerPersistDraftForOwner(ownerSid, originalMsg, explicitSteer, filesSnapshot){
-  if(!ownerSid||typeof _saveComposerDraftNow!=='function') return false;
+  if(!ownerSid||typeof _saveComposerDraftNow!=='function') return {saved:false,rev:_steerDraftRevision(ownerSid)};
   const persistedText = _steerRestoreText(originalMsg,explicitSteer);
   const persistedFiles = Array.isArray(filesSnapshot) ? [...filesSnapshot] : [];
+  let rev=_steerDraftRevision(ownerSid);
   try{
     const result = _saveComposerDraftNow(ownerSid,persistedText,persistedFiles);
-    if(result&&typeof result.catch==='function'){
-      return result.catch((error)=>_handleComposerDraftPostFailure(error,ownerSid,persistedText,persistedFiles));
+    // The revision bump for THIS payload happens synchronously inside
+    // _saveComposerDraftNow, before its POST await.
+    rev=_steerDraftRevision(ownerSid);
+    if(result&&typeof result.then==='function'){
+      try{
+        await result;
+        return {saved:true,rev};
+      }catch(error){
+        _handleComposerDraftPostFailure(error,ownerSid,persistedText,persistedFiles);
+        return {saved:false,rev};
+      }
     }
-    return result;
+    return {saved:true,rev};
   }catch(error){
     _handleComposerDraftPostFailure(error,ownerSid,persistedText,persistedFiles);
-    return false;
+    return {saved:false,rev};
   }
 }
 
@@ -1979,6 +1999,27 @@ function _steerOwnedPayloadMatches(owned, text, files){
 function _steerDraftIsRetiring(sid, text, files){
   const owned=_steerRetiringBySid.get(sid);
   return !!owned&&owned.rev===_steerDraftRevision(sid)&&_steerOwnedPayloadMatches(owned,text,files);
+}
+
+// True when an uncertain steer still owns the departing composer's payload, so
+// a New Chat departing save must leave it alone: re-saving would bump the draft
+// revision (breaking the revision identity retire checks) or write the empty
+// post-submit composer snapshot over a newer saved draft. The steer response
+// path persists/retires the owned payload itself, and the restore path now
+// records whether that persist succeeded (`owned.saved`): only a definite
+// success makes the payload durable. An owned payload that never reached the
+// store (`saved` false or absent) is saved normally instead of being skipped. A
+// visible payload that is neither the restored owned draft nor the cleared
+// in-flight composer is newer user input and is saved normally.
+function _steerOwnsDepartingDraft(sid, text, files){
+  if(_steerDraftIsRetiring(sid,text,files))return true;
+  const entries=_steerUncertainBySid.get(sid);
+  if(!entries||!entries.size)return false;
+  for(const entry of entries){
+    if(entry.owned&&entry.owned.saved===true&&_steerOwnedPayloadMatches(entry.owned,text,files))return true;
+    if(!entry.settled&&!String(text||'').trim())return true;
+  }
+  return false;
 }
 
 function _steerUncertainDrop(sid, entry){
@@ -2302,6 +2343,11 @@ async function _trySteer(msg, explicitSteer){
   const restoreText=_steerRestoreText(originalMsg,explicitSteer);
   // A draft saved or typed during the request is newer than the steer: keep it.
   let restored=_steerDraftRevision(ownerSid)===inflight.rev;
+  // Whether the restored payload reached the draft store, and the revision it
+  // owns. New Chat's departing save skips a payload an uncertain steer owns, so
+  // "owned" alone is not proof of durability: persist here and carry the
+  // outcome in the owned entry.
+  let restoredPersist=null;
   if(_steerOwnerIsCurrent(ownerSid)&&applyCurrentFailure){
     const inp=$('msg');
     if(inp&&inp.value&&inp.value!==restoreText)restored=false;
@@ -2309,14 +2355,23 @@ async function _trySteer(msg, explicitSteer){
       inp.value=restoreText;
       if(typeof _noteComposerDraftPayload==='function')_noteComposerDraftPayload(ownerSid,restoreText,pendingFilesSnapshot);
       if(typeof autoResize==='function')autoResize();
+      // The autosave debounce is shared with the chat opened next; a New Chat
+      // keystroke cancels it before it fires, so persist the restored text now.
+      if(typeof _steerPersistDraftForOwner==='function'){
+        restoredPersist=await _steerPersistDraftForOwner(ownerSid,originalMsg,explicitSteer,pendingFilesSnapshot);
+      }
     }
     if(typeof renderTray==='function')renderTray();
-  }else if(restored){
-    await _steerPersistDraftForOwner(ownerSid,originalMsg,explicitSteer,pendingFilesSnapshot);
+  }else if(restored&&typeof _steerPersistDraftForOwner==='function'){
+    restoredPersist=await _steerPersistDraftForOwner(ownerSid,originalMsg,explicitSteer,pendingFilesSnapshot);
   }
   if(uncertain){
-    // rev identifies the restored draft itself; later saves are newer drafts.
-    inflight.owned=restored?{text:restoreText,files:pendingFilesSnapshot,rev:_steerDraftRevision(ownerSid)}:null;
+    // rev names the payload this steer restored, captured by the persist helper
+    // before its POST settled: an edit during that await is a newer draft the
+    // old steer does not own. saved is true only on an actual successful save.
+    const ownedSaved=!!(restoredPersist&&restoredPersist.saved===true);
+    const ownedRev=(restoredPersist&&typeof restoredPersist.rev==='number')?restoredPersist.rev:_steerDraftRevision(ownerSid);
+    inflight.owned=restored?{text:restoreText,files:pendingFilesSnapshot,rev:ownedRev,saved:ownedSaved}:null;
     inflight.settled=true;
     // A leftover or run end may have arrived during the draft persist above.
     if((inflight.delivered||inflight.ended)&&_steerUncertainDrop(ownerSid,inflight)){
