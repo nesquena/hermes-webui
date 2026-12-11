@@ -7,6 +7,7 @@ These checks establish browser selection/request behavior, not Agent behavior.
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -23,6 +24,9 @@ PANELS = (ROOT / "static" / "panels.js").read_text(encoding="utf-8")
 
 
 def _board_loader_case(body):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required for the production-function checks")
     functions = "\n".join(
         extract_function(PANELS, name, prefix=prefix)
         for name, prefix in (
@@ -65,7 +69,7 @@ let api = async path => path === '/api/kanban/boards'
         path = Path(directory) / "board-loader.cjs"
         path.write_text(script, encoding="utf-8")
         result = subprocess.run(
-            ["node", str(path)], capture_output=True, text=True, check=True, timeout=30
+            [node, str(path)], capture_output=True, text=True, check=True, timeout=30
         )
     return json.loads(result.stdout)
 
