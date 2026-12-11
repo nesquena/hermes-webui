@@ -10083,7 +10083,9 @@ def _context_length_lookup_inputs_for_model(
         matching = [
             provider_cfg
             for provider_key, provider_cfg in providers_cfg.items()
-            if isinstance(provider_cfg, dict) and _providers_match_for_context(provider_key, effective_provider)
+            if isinstance(provider_cfg, dict)
+            and api_config._raw_provider_record_enabled(provider_cfg)
+            and _providers_match_for_context(provider_key, effective_provider)
         ]
         if matching:
             if not effective_base_url:
