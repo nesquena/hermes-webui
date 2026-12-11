@@ -16,6 +16,7 @@ import math
 import os
 import threading
 from dataclasses import dataclass
+from collections import Counter, defaultdict, deque
 from contextlib import ExitStack, nullcontext
 from bisect import bisect_left
 from pathlib import Path
@@ -213,15 +214,13 @@ def _provider_error_row_is_dismissible(row) -> bool:
     if provider_type:
         return provider_type in {
             "error", "quota_exhausted", "rate_limit", "auth_mismatch", "model_not_found",
-            "no_response", "credential_pool_empty", "gateway_error", "gateway_http_error",
+            "no_response", "credential_pool_empty", "provider_unroutable", "gateway_error", "gateway_http_error",
             "gateway_auth_error", "gateway_empty_response",
         }
-    if "provider_details" not in row:
-        return False
     return not str(row.get("content") or "").strip().lower().startswith(
         ("**task cancelled:", "**task canceled:", "**response interrupted:",
          "**connection interrupted:", "**tool iteration limit reached:",
-         "**context compression exhausted:")
+         "**context compression exhausted:", "**conversation changed during compression:")
     )
 
 
@@ -634,31 +633,32 @@ def project_provider_error_dismissal_capabilities(session, projected: dict) -> d
         entries, revision = _provider_error_owner_entries(session, projection_cache=True)
     except ProviderErrorDismissalUnavailable:
         return result
-    used: set[tuple[str, int]] = set()
+    def key(row):
+        api_content = row.get("api_content")
+        api_digest = _provider_error_row_digest({"api_content": api_content}) if api_content not in (None, "") else None
+        return _provider_error_stable_id(row), _provider_error_reference_digest(row), api_digest
+
+    candidates = defaultdict(deque)
+    for entry in entries:
+        if _provider_error_row_is_dismissible(entry["row"]):
+            candidates[key(entry["row"])].append(entry)
+    eligible_messages = [message for message in messages if _provider_error_row_is_dismissible(message)]
+    projected_counts = Counter(key(message) for message in eligible_messages)
     viewed_id = str(getattr(session, "session_id", "") or "")
-    for message in messages:
-        if not isinstance(message, dict):
+    for message in eligible_messages:
+        match_key = key(message)
+        stable_id = match_key[0]
+        matches = candidates[match_key]
+        if not matches:
             continue
-        stable_id = _provider_error_stable_id(message)
-        digest = _provider_error_reference_digest(message)
-        candidates = [
-            entry
-            for entry in entries
-            if (entry["session_id"], entry["index"]) not in used
-            and _provider_error_row_is_dismissible(entry["row"])
-            and entry["row_digest"] == digest
-            and entry["stable_id"] == stable_id
-            and _provider_error_api_content_matches(message, entry["row"])
-        ]
-        if not candidates:
+        if stable_id is None and projected_counts[match_key] != len(matches):
             continue
-        if stable_id is None and len(candidates) != 1:
+        if stable_id is not None and len(matches) != 1:
             continue
-        if stable_id is not None:
-            if len(candidates) != 1:
-                continue
-        entry = candidates[0]
-        used.add((entry["session_id"], entry["index"]))
+        entry = matches.popleft()
+        projected_counts[match_key] -= 1
+        if not _provider_error_api_content_matches(message, entry["row"]):
+            continue
         source_row = entry["row"]
         payload = _provider_error_reference_payload(
             viewed_id, entry["session_id"], revision,

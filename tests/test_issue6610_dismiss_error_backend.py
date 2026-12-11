@@ -144,6 +144,46 @@ def test_control_imported_busy_and_ambiguous_rows_have_no_capability():
     assert provider_error_dismissal_ref(unknown, 0) is None
 
 
+def test_legacy_and_unroutable_provider_errors_are_dismissible():
+    from api.session_ops import provider_error_dismissal_ref
+
+    legacy = {"role": "assistant", "content": "**Rate limit reached:** Try again", "_error": True}
+    assert provider_error_dismissal_ref(_FakeSession([legacy]), 0)
+    assert provider_error_dismissal_ref(_FakeSession([_message(_provider_error_type="provider_unroutable")]), 0)
+    stale = {"role": "assistant", "content": "**Conversation changed during compression:** Try again", "_error": True}
+    assert provider_error_dismissal_ref(_FakeSession([stale]), 0) is None
+
+
+def test_identical_legacy_errors_in_compressed_lineage_keep_their_owners():
+    from api.session_ops import apply_provider_error_dismissal, project_provider_error_dismissal_capabilities
+
+    row = {"role": "assistant", "content": "**Rate limit reached:** Try again", "_error": True, "timestamp": 7}
+    parent = _FakeSession([copy.deepcopy(row)], session_id="legacy-parent")
+    parent.pre_compression_snapshot = True
+    child = _FakeSession([{"role": "user", "content": "retry"}, copy.deepcopy(row)], session_id="legacy-child", parent_session_id=parent.session_id)
+    with patch("api.session_ops.get_session", return_value=parent):
+        tail = project_provider_error_dismissal_capabilities(child, {"messages": copy.deepcopy(child.messages)})
+        assert "_provider_error_dismiss_ref" not in tail["messages"][-1]
+        projected = project_provider_error_dismissal_capabilities(child, {"messages": copy.deepcopy(parent.messages + child.messages)})
+        first, last = projected["messages"][0], projected["messages"][-1]
+        assert first["_provider_error_dismiss_ref"] != last["_provider_error_dismiss_ref"]
+        plan = apply_provider_error_dismissal(child, last["_provider_error_dismiss_ref"])
+    assert plan.owner_session_id == child.session_id
+    assert child.messages[-1]["_dismissed"] is True
+    assert not parent.messages[0].get("_dismissed")
+
+
+def test_projection_does_not_compare_unrelated_rows():
+    from api import session_ops
+
+    rows = [{"role": "user", "content": str(i)} for i in range(20)] + [_message(id="error")]
+    session = _FakeSession(rows)
+    with patch.object(session_ops, "_provider_error_row_is_dismissible", wraps=session_ops._provider_error_row_is_dismissible) as matches:
+        projected = session_ops.project_provider_error_dismissal_capabilities(session, {"messages": copy.deepcopy(rows)})
+    assert projected["messages"][-1]["_provider_error_dismiss_ref"]
+    assert matches.call_count <= 2 * len(rows)
+
+
 def test_blank_sidecar_source_uses_state_db_webui_authority():
     from api.session_ops import provider_error_dismissal_ref
 
