@@ -1277,6 +1277,22 @@ if(typeof document!=='undefined'){
 // setBusy(true) is only called after the first await inside send().
 let _sendInProgress = false;
 let _sendInProgressSid = null;  // session_id of the in-flight send
+// #9498: admission is per chat. The pair above is the lock of the chat sending
+// now. A send from another chat moves a lock already bound to chat A (A's
+// /api/chat/start still pending) into this set and takes the pair itself, so
+// text typed in B is never queued into A. A lock that is not bound yet (the
+// send is still creating its chat or resolving a slash command) never moves
+// and keeps blocking every chat, as before.
+const _parkedSendSids = new Set();
+function _sendInProgressFor(sid){
+  return !!sid&&((_sendInProgress&&sid===_sendInProgressSid)||_parkedSendSids.has(sid));
+}
+function _focusSendLockOn(sid){
+  if(_sendInProgress&&_sendInProgressSid&&_sendInProgressSid!==sid){
+    _parkedSendSids.add(_sendInProgressSid);_sendInProgress=false;_sendInProgressSid=null;
+  }
+  if(!_sendInProgress&&sid&&_parkedSendSids.delete(sid)){_sendInProgress=true;_sendInProgressSid=sid;}
+}
 // #7855 (round 6): there is deliberately NO shared continuation-ID slot here.
 // Round 5 kept one for the lock holder so a concurrent requeue could carry the
 // goal forward, and that is exactly how a genuine user turn stole the goal: it
@@ -1607,6 +1623,10 @@ async function send(){
   // Reject concurrent invocations early — before any await yields control.
   // If a send is already in-flight (e.g. queue drain), re-queue the message
   // instead of silently dropping it.
+  // #9498: only a send of the chat on screen (or one still creating its chat)
+  // holds this lock here; a send bound to another chat steps aside first.
+  if(typeof _focusSendLockOn==='function') _focusSendLockOn(S.session&&S.session.session_id||null);
+  let _sendLockSid=null;  // the chat this invocation's lock is bound to, once known
   if (_sendInProgress) {
     const _text=_composerTextWithPendingSelections().trim();
     // Use the in-flight session's sid, not the currently viewed session,
@@ -2028,8 +2048,56 @@ async function send(){
   }
   if(!S.session){await newSession(false,{pickerClaimEpoch:_sendProjectPickerClaim});}
 
+  // #9498: the slash-command metadata lookups above can outlast a switch to
+  // another chat. This send must not then bind to the chat on screen: that chat
+  // may have a parked lock of its own, which this invocation's error path and
+  // `finally` would release while its start is still pending. So stop here,
+  // posting nothing. The lock this invocation took is still unbound, so the
+  // `finally` releases only that. The issuing chat's composer text is left to
+  // the normal draft saves; a restored continuation token this send took is not
+  // re-bound.
+  if(_slashOwner.sid&&S.session.session_id!==_slashOwner.sid) return;
+  // A send that began with no chat open has no issuing chat to compare, but it
+  // must not bind to a chat whose own start is still pending either. Queue its
+  // text into that chat instead, as a send entering now would be: the user has
+  // opened it, and with no issuing chat no draft save keeps the text. Opening
+  // the chat may have put its own draft in the composer, so clear the composer
+  // only while it still shows this text. (Slash sends carry no files.)
+  if(typeof _sendInProgressFor==='function'&&_sendInProgressFor(S.session.session_id)){
+    const _heldSid=S.session.session_id;
+    const _heldModel=_chatPayloadModelState();
+    // /moa and bundle commands have replaced `text` by now. Queue the command
+    // as typed (the snapshot taken before any rewrite), so the drain runs it as
+    // a command and the comparison below matches what the composer shows. Keep
+    // this send's continuation token on the entry, as the entry queue does, so
+    // the drain re-posts it as a continuation.
+    const _heldText=_failedSendDraftText;
+    const _heldEntry={text:_heldText,files:[],model:_heldModel.model,model_provider:_heldModel.model_provider,profile:S.activeProfile||'default'};
+    if(_goalContinuationId) _heldEntry.goal_continuation_id=_goalContinuationId;
+    queueSessionMessage(_heldSid,_heldEntry);
+    const _msgEl=$('msg');
+    if(_msgEl&&_msgEl.value.trim()===_heldText){
+      // The chat's saved draft may hold this same text, and it is in the queue
+      // now, so retire that copy too: otherwise removing the entry and reloading
+      // brings it back. Clear it only if the server draft still equals this text
+      // (compare-and-clear), never unconditionally: while the chat is still
+      // loading, the textarea can show this text before the chat's own,
+      // different draft is restored, and that draft must be kept.
+      const _heldDraftText=_msgEl.value;
+      if(typeof _clearComposerDraftIfUnchanged==='function'){
+        const _heldDraftRev=typeof _composerDraftRevision==='function'?_composerDraftRevision(_heldSid):0;
+        void _clearComposerDraftIfUnchanged(_heldSid,_heldDraftText,[],_heldDraftRev);
+      }
+      _msgEl.value=''; autoResize(); hideCmdDropdown();
+    }
+    updateQueueBadge(_heldSid);
+    showToast(`Queued: "${_heldText.slice(0,40)}${_heldText.length>40?'…':''}"`,2000);
+    return;
+  }
+
   const activeSid=S.session.session_id;
   _sendInProgressSid=activeSid;
+  _sendLockSid=activeSid;
   // #9237: the uploads and forced-skill directive below can await while the
   // user switches chats. Keep the issuing chat's transcript and payload
   // context so its turn neither lands in nor borrows from the chat on screen.
@@ -2469,7 +2537,12 @@ async function send(){
   if(_ownerOnScreenAfterStart) attachLiveStream(activeSid, streamId, uploadedNames);
   else if(INFLIGHT[activeSid]){ INFLIGHT[activeSid].streamId=streamId; INFLIGHT[activeSid].reattach=true; }
 
-  }finally{ _sendInProgress=false; _sendInProgressSid=null; }
+  }finally{
+    // #9498: release only this invocation's lock. If it stepped aside for
+    // another chat it is parked, and the pair belongs to that chat's send.
+    if(_sendLockSid&&_sendInProgressSid!==_sendLockSid) _parkedSendSids.delete(_sendLockSid);
+    else{ _sendInProgress=false; _sendInProgressSid=null; }
+  }
 }
 
 async function startRegeneration(sessionId, regenerationRevision){
@@ -3296,9 +3369,22 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   let _anchorReasoningFlushed=false;
   let _anchorLocalSeq=0;
   if(_anchorRegistryMap&&_anchorRegistry) _anchorRegistryMap.set(streamId,_anchorRegistry);
+  // Owner token (#9622): a reattach to the same stream reuses this registry
+  // object, so each attach records its own token here and only the newest
+  // attach may delete the entry, from its explicit cleanups and from its
+  // backstop chain below. An older closure's pending cleanup (e.g. the 120 s
+  // give-up cleanup after failed reconnect probes) then cannot drop the
+  // registry from under a reattached stream that is still running. Declared
+  // before anything can schedule a cleanup.
+  const _anchorBackstopOwners=(typeof window!=='undefined'&&typeof WeakMap!=='undefined')
+    ? (window._liveAnchorBackstopOwners=window._liveAnchorBackstopOwners||new WeakMap())
+    : null;
+  const _anchorBackstopToken={};
+  if(_anchorBackstopOwners&&_anchorRegistry) _anchorBackstopOwners.set(_anchorRegistry,_anchorBackstopToken);
   function _scheduleAnchorRegistryCleanup(delayMs=600000){
     if(!_anchorRegistryMap||!_anchorRegistry) return;
     setTimeout(()=>{
+      if(_anchorBackstopOwners&&_anchorBackstopOwners.get(_anchorRegistry)!==_anchorBackstopToken) return;
       if(_anchorRegistryMap.get(streamId)===_anchorRegistry) _anchorRegistryMap.delete(streamId);
     },delayMs);
   }
@@ -3307,7 +3393,40 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   // (incl. external ones like sidebar cancelSessionStream() that bypass the
   // in-closure SSE handlers). Explicit terminal-path calls above just expire it
   // sooner; this guarantees window._liveAnchorRegistries can't grow unbounded.
-  _scheduleAnchorRegistryCleanup(600000);
+  // Liveness fence (#9622): a turn can legitimately run past the backstop
+  // delay, and deleting a live stream's registry stops new tool rows from
+  // projecting. So each tick re-arms while this stream is still live (the
+  // active stream, or still owning INFLIGHT[activeSid]) and deletes once it
+  // is terminal, externally cancelled or no longer owned. _streamFinalized is
+  // deliberately not an end signal here: closeLiveStream()'s dispose() sets it
+  // on a closure that is merely detached (session switch, or a reattach that
+  // reuses this registry) while the stream keeps running. The terminal paths
+  // that set only _streamFinalized (settled restore, stream error) also clear
+  // S.activeStreamId/INFLIGHT, so the ownership checks below let go there. The
+  // identity check ends this closure's chain as soon as the entry has been
+  // deleted (e.g. by an explicit terminal cleanup) or replaced by another
+  // registry object. A reattach reuses the registry, so only the newest
+  // attach's chain stays armed (owner token above): a superseded closure stops
+  // at its next tick, so its chain outlives the reattach by at most one
+  // backstop delay. A detached closure that still owns the token (session
+  // switch with no reattach) keeps re-arming for as long as its stream stays
+  // live, so it is not bounded by the old one-shot backstop.
+  function _anchorStreamStillLive(){
+    if(_terminalStateReached) return false;
+    if(typeof S!=='undefined'&&S&&S.activeStreamId===streamId) return true;
+    const inflight=(typeof INFLIGHT!=='undefined'&&INFLIGHT)?INFLIGHT[activeSid]:null;
+    return !!(inflight&&String(inflight.streamId||'')===String(streamId));
+  }
+  function _scheduleAnchorRegistryBackstop(delayMs){
+    if(!_anchorRegistryMap||!_anchorRegistry) return;
+    setTimeout(()=>{
+      if(_anchorRegistryMap.get(streamId)!==_anchorRegistry) return;
+      if(_anchorBackstopOwners&&_anchorBackstopOwners.get(_anchorRegistry)!==_anchorBackstopToken) return;
+      if(_anchorStreamStillLive()){ _scheduleAnchorRegistryBackstop(delayMs); return; }
+      _anchorRegistryMap.delete(streamId);
+    },delayMs);
+  }
+  _scheduleAnchorRegistryBackstop(600000);
   // Applying an event and painting it are separate outcomes. Reasoning uses the
   // optional holder to decide whether a temporary visible fallback is needed.
   function _applyToAnchor(sourceEventType, rawEventData, sseEvent, renderOutcome, options={}){
@@ -6506,7 +6625,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         LIVE_STREAMS[activeSid]===live&&live.source.readyState===1&&
         S.session&&S.session.session_id===activeSid&&S.activeStreamId===streamId&&
         INFLIGHT[activeSid]===request.inflight&&
-        !(typeof _sendInProgress!=='undefined'&&_sendInProgress&&activeSid===_sendInProgressSid);
+        !(typeof _sendInProgressFor==='function'&&_sendInProgressFor(activeSid));
       pending=request;
       // Give the independently delivered terminal frame a short handoff window,
       // then use canonical session recovery even if the transport stays OPEN.
@@ -11092,6 +11211,14 @@ function attachBtwStream(parentSid, streamId, question){
   let btwRow=null;
   let _streamDone=false;
   function _ensureBtwRow(){
+    // The bubble is appended to #msgInner, which belongs to whichever session
+    // is on screen. A /btw answer is ephemeral and belongs only to the session
+    // that asked the question, so every caller (token, done) has to refuse to
+    // paint into a different chat. Switching back while the stream is still
+    // live re-creates the bubble on the next token from the accumulated
+    // `answer`; `done` closes the stream, so a completed answer does not come
+    // back when the chat is revisited.
+    if(!(S.session&&S.session.session_id===parentSid)) return;
     if(btwRow&&btwRow.isConnected) return;
     const inner=$('msgInner');
     if(!inner) return;
