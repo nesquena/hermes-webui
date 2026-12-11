@@ -6,6 +6,21 @@ Structured transitions use the Agent's own verbs; the claim-aware direct
 write `_set_status_direct()` (`api/kanban_bridge.py:281`) still covers `triage`,
 `todo` and some moves to `ready`. Scheduled (#7900) is covered in detail below.
 
+## Board selection across tabs
+
+Each open WebUI tab owns its selected board. The shared last-viewed preference
+and server current-board pointer initialize a tab's selection; an SSE update or
+polling refresh does not adopt a later selection from another tab or the CLI.
+Explicitly choosing a board still updates those shared startup hints.
+
+The default board is an explicit selection too: its requests carry
+`board=default` so a server-side switch cannot silently redirect its reads or
+actions. Creation and successful archival update the local selection using the
+same explicit slugs. Refresh still validates named boards against the board
+list; if the selected board was removed or archived, the tab uses the server's
+valid fallback (normally default). A failed listing leaves selection unchanged
+and can be retried.
+
 ## Columns
 
 `BOARD_COLUMNS` (`api/kanban_bridge.py:32`) fixes the board order:

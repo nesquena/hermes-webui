@@ -89,7 +89,7 @@ const document = {{
     return _run_node(source)
 
 
-def test_default_board_real_dispatch_sends_boardless_post_when_confirmed():
+def test_unresolved_board_real_dispatch_sends_boardless_post_when_confirmed():
     result = _run_dispatcher_case("runKanbanDispatcher", None, True)
     assert result["confirmCalls"], "expected confirmation dialog"
     assert result["apiCalls"] == [
@@ -97,7 +97,7 @@ def test_default_board_real_dispatch_sends_boardless_post_when_confirmed():
     ]
 
 
-def test_default_board_preview_dispatch_stays_dry_run_and_boardless():
+def test_unresolved_board_preview_dispatch_stays_dry_run_and_boardless():
     result = _run_dispatcher_case("nudgeKanbanDispatcher", None, True)
     assert result["confirmCalls"] == []
     assert result["apiCalls"] == [
@@ -109,6 +109,16 @@ def test_named_board_real_dispatch_preserves_board_parameter():
     result = _run_dispatcher_case("runKanbanDispatcher", "qa", True)
     assert result["apiCalls"] == [
         {"path": "/api/kanban/dispatch?max=8&board=qa", "method": "POST", "body": None},
+    ]
+
+
+@pytest.mark.parametrize("preview", [False, True])
+def test_resolved_default_dispatch_is_explicitly_scoped(preview):
+    function = "nudgeKanbanDispatcher" if preview else "runKanbanDispatcher"
+    result = _run_dispatcher_case(function, "default", True)
+    prefix = "dry_run=1&" if preview else ""
+    assert result["apiCalls"] == [
+        {"path": "/api/kanban/dispatch?" + prefix + "max=8&board=default", "method": "POST", "body": None},
     ]
 
 
