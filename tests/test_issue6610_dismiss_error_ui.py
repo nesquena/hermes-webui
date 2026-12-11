@@ -70,6 +70,37 @@ console.log(JSON.stringify({provider:_messageIsRenderable({role:'assistant',cont
     assert result == {"provider": False, "ordinary": True, "imported": False, "visibleError": True, "button": ""}
 
 
+def test_terminal_provider_error_offers_dismissal_when_stream_becomes_idle():
+    playwright_api = pytest.importorskip("playwright.sync_api")
+    from tests.test_extension_turn_lifecycle import HARNESS_HTML, MESSAGES_JS, SUPPORT_SCRIPTS, UI_JS, _MOCK_EVENT_SOURCE, _STABILIZE_UNRELATED_UI
+
+    with playwright_api.sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+        page = browser.new_page()
+        page.route("**/*", lambda route: route.fulfill(status=200, content_type="text/html", body=HARNESS_HTML))
+        page.add_init_script(_MOCK_EVENT_SOURCE)
+        page.goto("http://harness.test/", wait_until="domcontentloaded")
+        for script in SUPPORT_SCRIPTS:
+            page.add_script_tag(content=script)
+        page.add_script_tag(content=UI_JS)
+        page.add_script_tag(content=MESSAGES_JS)
+        page.evaluate(_STABILIZE_UNRELATED_UI)
+        page.evaluate("""async () => {
+          const sid='session-a', stream='stream-a', ref='a'.repeat(64);
+          S.session={session_id:sid,active_stream_id:stream};
+          S.messages=[]; S.toolCalls=[]; S.activeStreamId=stream; S.busy=true;
+          const container=document.createElement('div'); container.id='dismiss-test'; document.body.append(container);
+          renderMessages=()=>{container.innerHTML=S.messages.map(m=>_providerErrorDismissalButtonHtml(m,false)).join('');};
+          attachLiveStream(sid,stream,[]);
+          await MockEventSource.instances.at(-1).emit('apperror',{
+            type:'error',message:'provider failed',session_id:sid,
+            session:{session_id:sid,active_stream_id:null,messages:[{role:'assistant',content:'provider failed',_error:true,_provider_error_type:'error',_provider_error_dismiss_ref:ref}]}
+          });
+        }""")
+        assert page.locator("#dismiss-test .msg-dismiss-error-btn").count() == 1
+        browser.close()
+
+
 def test_real_dom_dismissal_posts_only_reference_and_honors_localized_focus_contract():
     playwright_api = pytest.importorskip("playwright.sync_api")
     source = (ROOT / "static/ui.js").read_text(encoding="utf-8")

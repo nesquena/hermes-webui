@@ -7662,8 +7662,9 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           new_session_id:d.new_session_id||d.continuation_session_id||null,
         },e);
       }
+      if(S.session&&eventMatchesCurrent) S.activeStreamId=null;
+      _setActivePaneIdleIfOwner();
       if(S.session&&eventMatchesCurrent){
-        S.activeStreamId=null;
         _scheduleAnchorRegistryCleanup();
         clearLiveToolCards();if(!assistantText)removeThinking();
         let isRecoveryControlMessage=false;
@@ -7748,7 +7749,6 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         const _errTitle=(typeof _allSessions!=='undefined'&&_allSessions.find(s=>s.session_id===activeSid)||{}).title||null;
         trackBackgroundError(activeSid,_errTitle,d.message||'Error');
       }
-      _setActivePaneIdleIfOwner();
       renderSessionList(); // clear streaming indicator immediately on apperror
       _dispatchExtensionTurnLifecycle(_extensionErrorType,activeSid,streamId,{
         status:d.status||d.type||(_extensionErrorType==='turn:cancel'?'cancelled':'error'),
