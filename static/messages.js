@@ -2202,7 +2202,11 @@ async function send(){
   S.toolCalls=[];  // clear tool calls from previous turn
   clearLiveToolCards();  // clear any leftover live cards from last turn
   try{
-    S.messages.push(userMsg);renderMessages();setBusy(true);
+    // #8643: busy before the optimistic render, so the just-pushed user row
+    // never paints Edit while the turn it belongs to is already running.
+    // Rendering first left the idle-styled row — and its dead Edit — on screen
+    // until the first stream event re-rendered at busy.
+    S.messages.push(userMsg);setBusy(true);renderMessages();
     if(S.session&&!S.session.pending_started_at) S.session.pending_started_at=Date.now()/1000;
     if(typeof ensureLiveWorklogShell==='function') ensureLiveWorklogShell();
     else appendThinking('',{pending:true});
@@ -2440,7 +2444,9 @@ async function send(){
     if(!_approvalSessionId || _approvalSessionId===activeSid) hideApprovalCard(true);removeThinking();
     if(!_clarifySessionId || _clarifySessionId===activeSid) hideClarifyCard(true, 'terminal');
     S.messages.push({role:'assistant',content:`**Error:** ${errMsg}`});
-    _queueDrainSid=activeSid;renderMessages();setBusy(false);setComposerStatus(`Error: ${errMsg}`);
+    // #8643: clear busy first (as the regeneration failure terminal does) so
+    // the error row paints as an idle final answer, with Regenerate.
+    _queueDrainSid=activeSid;setBusy(false);renderMessages();setComposerStatus(`Error: ${errMsg}`);
     // #5472: the send was rejected before the turn was durably started, so the
     // composer text + attachments (cleared at send time) would otherwise be
     // lost. Put back the ORIGINAL captured draft (not the mutated /moa/bundle
@@ -2559,7 +2565,12 @@ async function startRegeneration(sessionId, regenerationRevision){
   const retained=Object.assign({},snapshot[userIndex],{_pending:true});
   S.messages=snapshot.slice(0,userIndex+1);
   S.messages[userIndex]=retained;
-  renderMessages();setBusy(true);
+  // #8643: set busy BEFORE the optimistic render. Rendering first painted the
+  // idle action bar (Edit on the pending user row) and nothing re-renders
+  // until the stream attaches, so the button sat on screen — tappable, and
+  // refused by editMessage()/regenerateResponse() on S.busy — for the whole
+  // /api/chat/start round-trip. Paint the state the turn is actually in.
+  setBusy(true);renderMessages();
   if(typeof ensureLiveWorklogShell==='function')ensureLiveWorklogShell();
   else if(typeof appendThinking==='function')appendThinking('',{pending:true});
   try{
@@ -2585,7 +2596,15 @@ async function startRegeneration(sessionId, regenerationRevision){
     if(S.session&&S.session.session_id===sid){
       S.messages=snapshot;delete INFLIGHT[sid];
       if(typeof clearInflightState==='function')clearInflightState(sid);
-      removeThinking();renderMessages();setBusy(false);setComposerStatus('');
+      // #8643: clear busy BEFORE rebuilding the restored transcript. Rendering
+      // first painted the running-turn action bar — the busy predicate omits
+      // Edit on the pending user row and Regenerate on the turn's final
+      // assistant row — and setBusy(false) only touches the composer, so the
+      // restored idle transcript kept the button-less footer until some
+      // unrelated re-render. Availability has to follow the real state
+      // transition (busy → idle), so the flag moves first. Same ordering as
+      // the send() failure terminal.
+      removeThinking();setBusy(false);renderMessages();setComposerStatus('');
     }
     throw error;
   }
@@ -2704,6 +2723,90 @@ function closeOtherLiveStreams(activeSid){
   for(const sid of Object.keys(LIVE_STREAMS)){
     if(sid!==activeSid) closeLiveStream(sid);
   }
+}
+
+// #8668 follow-up (greptile): the sidebar Stop closes the local SSE transport
+// before the backend's terminal `cancel` event can arrive, so that event's
+// embedded session snapshot — the one carrying cancel_stream()'s captured
+// partials — is never adopted. The partial answer then lives only in the
+// INFLIGHT entry and the live DOM, both of which the Stop clears; repainting
+// from the stale S.messages silently erases it. cancel_stream() persists the
+// cancelled turn (partials + cancel marker, active_stream_id cleared) before
+// answering the HTTP cancel, so reload that snapshot and adopt it BEFORE the
+// idle repaint.
+async function adoptCancelledSessionSnapshot(sid){
+  if(!sid||typeof api!=='function') return false;
+  if(!S.session||S.session.session_id!==sid) return false;
+  // Preserve the loaded history width (greptile #8668 review P2): the old
+  // fixed 30-row tail replaced the WHOLE transcript, so a user who had paged
+  // older rows in lost them on Stop. Request at least the loaded width plus a
+  // small margin for the cancelled turn's own additions; fall back to the bare
+  // full transcript when that exceeds the server ceiling, exactly like the
+  // same-session reload path.
+  const previousOldest=(typeof _oldestIdx==='number')?_oldestIdx:0;
+  const loadedCount=Array.isArray(S.messages)?S.messages.length:0;
+  const wantLimit=Math.max(30, loadedCount+10);
+  const bounded=(typeof _msgLimitMax==='number'&&wantLimit<=_msgLimitMax)?wantLimit:null;
+  const limitParam=bounded?`&msg_limit=${bounded}&expand_renderable=1`:'';
+  let payload=null;
+  try{
+    const data=await api(`/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0${limitParam}`);
+    payload=data&&data.session;
+    // The tail window can still start after the currently loaded history (the
+    // cancelled turn appended more rows than the margin); adopting it would
+    // drop already-visible rows. Re-read the full transcript in that case.
+    if(payload&&previousOldest>0&&Number(payload._messages_offset||0)>previousOldest){
+      const full=await api(`/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0`);
+      if(full&&full.session) payload=full.session;
+    }
+  }catch(_){ return false; }
+  if(!payload||typeof payload!=='object') return false;
+  // Same guards as the terminal cancel handler's snapshot adapter: reject a
+  // mismatched session and a view the user has already switched away from.
+  if(payload.session_id&&payload.session_id!==sid) return false;
+  if(!S.session||S.session.session_id!==sid) return false;
+  // A newer turn can take the pane while this read is in flight: the idle
+  // release schedules a queued send after 120ms and the user can also send
+  // again. The idle snapshot is only authoritative if the pane is still idle
+  // with no new stream owner — otherwise adopting it would replace the new
+  // turn's transcript and clear its thinking view (greptile #8668 review P1).
+  if(S.busy||S.activeStreamId) return false;
+  // A snapshot whose turn is still active has not captured the cancellation
+  // yet; adopting it would erase the partial exactly like the plain repaint.
+  if(payload.active_stream_id) return false;
+  S.session=payload;
+  const nextMsgs=(payload.messages||[]).filter(m=>m&&m.role);
+  if(typeof _adoptRegenerationRevision==='function') _adoptRegenerationRevision(payload);
+  if(typeof _messagesTruncated!=='undefined') _messagesTruncated=!!payload._messages_truncated;
+  if(typeof _oldestIdx!=='undefined') _oldestIdx=payload._messages_offset||0;
+  // `_carryForwardEphemeralTurnFields` is defined inside attachLiveStream and
+  // exposed on window; the bare identifier is not resolvable from this scope.
+  const _carryForward=(typeof window!=='undefined'&&typeof window._carryForwardEphemeralTurnFields==='function')
+    ? window._carryForwardEphemeralTurnFields
+    : null;
+  S.messages=_carryForward?_carryForward(S.messages||[], nextMsgs):nextMsgs;
+  if(typeof _hydrateTodosFromSession==='function') _hydrateTodosFromSession(S.session);
+  if(typeof clearLiveToolCards==='function') clearLiveToolCards();
+  if(typeof removeThinking==='function') removeThinking();
+  if(typeof _markSessionViewed==='function') _markSessionViewed(sid, payload.message_count??S.messages.length);
+  return true;
+}
+
+// Bounded: cancel_stream() writes the snapshot before it answers, so the first
+// read normally wins; the retries only absorb a slow reload. Give up — keeping
+// the live output, no repaint — when the user switched away or a drained
+// queued turn took the pane over (repainting then would clobber its live turn).
+async function adoptCancelledSessionSnapshotThenRepaint(sid){
+  for(const delay of [0,150,450]){
+    if(delay) await new Promise(resolve=>setTimeout(resolve,delay));
+    if(!S.session||S.session.session_id!==sid) return false;
+    if(S.busy) return false;
+    if(await adoptCancelledSessionSnapshot(sid)){
+      if(typeof renderMessages==='function') renderMessages({preserveScroll:true});
+      return true;
+    }
+  }
+  return false;
 }
 
 function _dispatchExtensionTurnLifecycle(type,sessionId,streamId,details={}){
@@ -2958,6 +3061,23 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       if(typeof setStatus==='function') setStatus('');
     }
   }
+
+  // #8643 follow-up (review P2): a terminal rebuild must be painted from the
+  // IDLE state. renderMessages() derives the action bar from S.busy, so a
+  // rebuild that still sees S.busy===true paints the running-turn footer (no
+  // Edit, no Regenerate) — and the idle clear that follows the rebuild only
+  // touches the composer, never the transcript, so the settled transcript kept
+  // the button-less footer until some unrelated re-render.
+  //
+  // This clears ONLY the flag, deliberately NOT via setBusy(false): that
+  // drains one queued message, and the drain must happen exactly once — in
+  // the owner-aware _setActivePaneIdleIfOwner() call that follows the
+  // rebuild. The owner test is the same 3-way OR as that helper's (v0.51.12
+  // #1753), so a background session's terminal event still cannot idle the
+  // visible pane. Keep the two owner tests in sync.
+  function _clearActivePaneBusyForTerminalRender(){
+    if(_isActiveSession()||!S.session||!INFLIGHT[S.session.session_id])S.busy=false;
+  }
   function persistInflightState(){
     const inflight=INFLIGHT[activeSid];
     if(!inflight||typeof saveInflightState!=='function') return;
@@ -3060,6 +3180,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     if(_isActiveSession()){
       S.activeStreamId=null;
       clearLiveToolCards();if(!assistantText)removeThinking();
+      // #8643 (review P2): the terminal rebuild must be painted idle, or the
+      // settled transcript keeps the running-turn footer (no Edit/Regenerate).
+      // The drain stays with _setActivePaneIdleIfOwner() below.
+      _clearActivePaneBusyForTerminalRender();
       renderMessages({preserveScroll:true});
     }
     renderSessionList();
@@ -7742,6 +7866,11 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           })();
         } else {
           _markSessionViewed((S.session&&S.session.session_id)||activeSid, S.messages.length);
+          // #8643 (review P2): paint the settled error transcript from the IDLE
+          // state, so its action bar offers Edit/Regenerate. The idle clear
+          // itself (and the queue drain) stays with _setActivePaneIdleIfOwner()
+          // below — this only moves the flag, so the drain still happens once.
+          _clearActivePaneBusyForTerminalRender();
           renderMessages({preserveScroll:true});
         }
       }else if(typeof trackBackgroundError==='function'){
@@ -7826,15 +7955,20 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       // even though the backend was still producing tokens; the settled response
       // then reappeared later from sidecar/replay. Keep the live DOM/state intact
       // during this retry window and only surface an error after all probes fail.
+      // Sidebar settlement can retire this stream while a probe is in flight.
+      // Only the current stream may retry or change the visible composer.
+      const _ownsReconnect=()=>!_terminalStateReached&&!_streamFinalized&&
+        _isSessionCurrentPane(activeSid)&&S.activeStreamId===streamId;
+      const _reconnectRestoreOptions={preserveVisibleOnShorterTerminalSnapshot:true,isCurrent:_ownsReconnect};
       if(!_reconnectAttempted && streamId){
         _reconnectAttempted=true;
         const _retryDelays=[1500,3000,5000,8000,12000,20000];
         setComposerStatus(`Reconnecting… (1/${_retryDelays.length})`);
         const _probeReconnect=async(attempt=0)=>{
-          if(_terminalStateReached || _streamFinalized) return;
-          if(!_isSessionCurrentPane(activeSid)) return;
+          if(!_ownsReconnect()) return;
           try{
             const st=await api(`/api/chat/stream/status?stream_id=${encodeURIComponent(streamId)}`);
+            if(!_ownsReconnect()) return;
             if(st&&st.active){
               setComposerStatus('Reconnected',1000);
               _wireSSE(new EventSource(new URL(`api/chat/stream?stream_id=${encodeURIComponent(streamId)}${_runJournalReplayParams()}`,document.baseURI||location.href).href,{withCredentials:true}));
@@ -7846,9 +7980,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
               return;
             }
           }catch(_){
-            if(_deferStreamErrorIfOffline()) return;
+            if(!_ownsReconnect()||_deferStreamErrorIfOffline()) return;
           }
-          if(await _restoreSettledSession(source, {preserveVisibleOnShorterTerminalSnapshot:true})) return;
+          if(await _restoreSettledSession(source, _reconnectRestoreOptions)) return;
+          if(!_ownsReconnect()) return;
           if(_deferStreamErrorIfOffline()) return;
           if(_deferStreamErrorIfPageHidden(source)) return;
           const nextDelay=_retryDelays[attempt+1];
@@ -7869,7 +8004,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             // the UI stuck on "Restoring session…" forever. Fall through to
             // _handleStreamError after 8s.
             _restoreTimedOut=true;
-            if(!_terminalStateReached&&!_streamFinalized){
+            if(_ownsReconnect()){
               if(_deferStreamErrorIfOffline()) return;
               if(_deferStreamErrorIfPageHidden(source)) return;
               _flushReasoningToAnchor();
@@ -7878,7 +8013,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             }
           },8000);
           try{
-            if(await _restoreSettledSession(source, {preserveVisibleOnShorterTerminalSnapshot:true})){
+            if(await _restoreSettledSession(source, _reconnectRestoreOptions)){
               if(_restoreTimedOut) return; // timer already fired _handleStreamError
               clearTimeout(_restoreTimer);
               return;
@@ -7890,7 +8025,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           }
           if(_restoreTimedOut) return; // timer already fired _handleStreamError
           clearTimeout(_restoreTimer);
-          if(_terminalStateReached||_streamFinalized) return;
+          if(!_ownsReconnect()) return;
           if(_deferStreamErrorIfOffline()) return;
           if(_deferStreamErrorIfPageHidden(source)) return;
           _flushReasoningToAnchor();
@@ -7900,7 +8035,8 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         setTimeout(()=>{void _probeReconnect(0);},_retryDelays[0]);
         return;
       }
-      if(await _restoreSettledSession(source, {preserveVisibleOnShorterTerminalSnapshot:true})) return;
+      if(await _restoreSettledSession(source, _reconnectRestoreOptions)) return;
+      if(!_ownsReconnect()) return;
       if(_deferStreamErrorIfOffline()) return;
       if(_deferStreamErrorIfPageHidden(source)) return;
       _flushReasoningToAnchor();
@@ -8382,6 +8518,13 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         if(typeof _messageRenderableMessageCount==='function'&&typeof _messageRenderWindowSize!=='undefined'){
           _messageRenderWindowSize=Math.max(typeof _currentMessageRenderWindowSize==='function'?_currentMessageRenderWindowSize():50, _messageRenderableMessageCount());
         }
+        // #8668 review 2026-11-18: paint the recovered transcript from the
+        // IDLE state. S.busy is still true here — the idle clear below runs
+        // AFTER this render — and renderMessages derives Edit/Regenerate from
+        // it, so the successful recovery painted a button-less footer that
+        // the later composer-only clear never repaired. This clears ONLY the
+        // flag: the queue drain stays with _setActivePaneIdleIfOwner() below.
+        S.busy=false;
         syncTopbar();renderMessages({preserveScroll:true});
         if(typeof _restoreMessageRenderWindowAfterSettledRender==='function') _restoreMessageRenderWindowAfterSettledRender();
         if(typeof projectSessionArtifactsForOwner==='function') projectSessionArtifactsForOwner(completedSid);
@@ -8448,6 +8591,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       clearLiveToolCards();if(!assistantText)removeThinking();
       _ensureSingleTerminalStreamErrorMarker(S.messages);
       _attachProjectedAnchorSceneToLastAssistant(S.messages);
+      // #8643 (review P2): the interrupted transcript is a terminal state, so
+      // its rebuild must be painted idle (Edit/Regenerate available). The
+      // drain stays with _setActivePaneIdleIfOwner() below.
+      _clearActivePaneBusyForTerminalRender();
       renderMessages({preserveScroll:true});
       // If they were following the stream, force the viewport to the bottom after
       // the recovery render so they see the interruption notice in place instead
