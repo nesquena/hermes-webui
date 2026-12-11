@@ -1629,6 +1629,14 @@ function _chatStartRequestHeaders(key){
   return {'Content-Type':'application/json','Idempotency-Key':key};
 }
 
+function _voiceSummarySendRequested(){
+  try{
+    if(typeof window._voiceModeActive!=='function'||!window._voiceModeActive()) return null;
+    const mode=localStorage.getItem('hermes-voice-mode-summary');
+    return (mode==='short'||mode==='detailed')?mode:null;
+  }catch(_){ return null; }
+}
+
 async function send(){
   if(S.session&&S.session.chat_read_only_reason){
     return;
@@ -2350,6 +2358,7 @@ async function send(){
       explicit_model_pick:_explicitPick||undefined,
       attachments:uploaded.length?uploaded:undefined,
       moa_config:_pendingMoaConfig?true:undefined,
+      voice_summary:_voiceSummarySendRequested()||undefined,
       // #7855: the admission token for a continuation being drained from the
       // queue (kept through edits/combines/late sends). Bound to THIS send
       // invocation, so it is absent on a genuine user turn — which is exactly

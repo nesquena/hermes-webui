@@ -30584,11 +30584,13 @@ def _active_stream_blocks_chat_start(session, stream_id: str | None) -> bool:
     return _pending_turn_in_registration_window(session)
 
 
-def _local_agent_worker_kwargs(*, model_provider, goal_related: bool, moa_config) -> dict:
+def _local_agent_worker_kwargs(*, model_provider, goal_related: bool, moa_config, voice_summary=None) -> dict:
     """Build kwargs shared by both launch sites for the in-process worker."""
     kwargs = {"model_provider": model_provider, "goal_related": goal_related}
     if moa_config:
         kwargs["moa_config"] = moa_config
+    if voice_summary:
+        kwargs["voice_summary"] = voice_summary
     return kwargs
 
 
@@ -31062,6 +31064,7 @@ def _start_chat_stream_for_session(
     rearm_deferred_wakeup: bool = False,
     consumed_claimed_by_dispatch: bool = False,
     on_admitted=None,
+    voice_summary: str | None = None,
 ):
     """Persist pending state, register an SSE channel, and start an agent turn.
 
@@ -31316,6 +31319,7 @@ def _start_chat_stream_for_session(
                             model_provider=model_provider,
                             goal_related=goal_related,
                             moa_config=moa_config,
+                            voice_summary=voice_summary,
                         )
                     if backend_is_gateway:
                         from api.gateway_chat import _mark_gateway_run_starting
@@ -31569,6 +31573,7 @@ def _start_run(
     rearm_deferred_wakeup: bool = False,
     consumed_claimed_by_dispatch: bool = False,
     on_admitted=None,
+    voice_summary: str | None = None,
 ):
     """Shared start-run helper for /api/chat/start and start_session_turn.
 
@@ -31664,6 +31669,7 @@ def _start_run(
                 rearm_deferred_wakeup=rearm_deferred_wakeup,
                 consumed_claimed_by_dispatch=consumed_claimed_by_dispatch,
                 on_admitted=on_admitted,
+                voice_summary=voice_summary,
             )
 
         def _legacy_adapter_factory():
@@ -31718,6 +31724,7 @@ def _start_run(
         rearm_deferred_wakeup=rearm_deferred_wakeup,
         consumed_claimed_by_dispatch=consumed_claimed_by_dispatch,
         on_admitted=on_admitted,
+        voice_summary=voice_summary,
     )
 
 
@@ -32938,6 +32945,11 @@ def _handle_chat_start(handler, body, diag=None):
             "diag": diag,
             "gateway_chat_enabled": gateway_chat_enabled,
             "regeneration": regeneration,
+            "voice_summary": (
+                body.get("voice_summary")
+                if body.get("voice_summary") in ("short", "detailed")
+                else None
+            ),
             # #7855: the server-issued continuation ID travels with the browser's
             # queued continuation through inline edits and combines; admission
             # is by ID, never by text, so an edited/late/combined continuation
