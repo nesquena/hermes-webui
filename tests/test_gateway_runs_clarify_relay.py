@@ -603,6 +603,40 @@ def test_status_republished_generation_replaces_outdated_clarify_card(_endpoint)
     assert calls[0][1] == {"request_id": "clar-a", "execution_generation": 4, "answer": "blue"}
 
 
+def test_live_republished_generation_replaces_outdated_clarify_card(_endpoint):
+    """A live clarify.request at a newer generation replaces the old card at the queue head."""
+    events = []
+    _relay([_request("clar-a", 3), _request("clar-a", 4)], events)
+    new_cid = clarify.gateway_run_clarify_id(RUN, "clar-a", 4)
+    assert clarify.gateway_run_prompt_keys(SID, RUN) == {("clar-a", 4)}
+    assert clarify.get_pending(SID)["clarify_id"] == new_cid
+    cards = [d for e, d in events if e == "clarify"]
+    assert cards[-1]["clarify_id"] == new_cid and cards[-1]["pending_count"] == 1
+    calls, ctx = _gateway_post({"run_id": RUN, "status": "resolved", "prompt_id": "clar-a"})
+    with ctx:
+        out = _respond({"session_id": SID, "response": "blue"})
+    assert out["status"] == 200
+    assert calls[0][1] == {"request_id": "clar-a", "execution_generation": 4, "answer": "blue"}
+
+
+def test_late_older_generation_never_hides_newer_clarify_card(_endpoint):
+    """An older generation arriving after its replacement is dropped, not queued ahead of it."""
+    events = []
+    _relay([_request("clar-a", 4), _request("clar-a", 3)], events)
+    new_cid = clarify.gateway_run_clarify_id(RUN, "clar-a", 4)
+    assert clarify.gateway_run_prompt_keys(SID, RUN) == {("clar-a", 4)}
+    assert clarify.get_pending(SID)["clarify_id"] == new_cid
+    assert [d["clarify_id"] for e, d in events if e == "clarify"] == [new_cid]
+
+
+def test_generation_replacement_keeps_other_prompts_and_runs(_endpoint):
+    _relay([_request("clar-a", 3), _request("clar-b", 3, question="Other?")], [])
+    _relay([_request("clar-a", 3)], [], run_id="run-other")
+    _relay([_request("clar-a", 5)], [])
+    assert clarify.gateway_run_prompt_keys(SID, RUN) == {("clar-b", 3), ("clar-a", 5)}
+    assert clarify.gateway_run_prompt_keys(SID, "run-other") == {("clar-a", 3)}
+
+
 @pytest.mark.parametrize("outcome", [
     _http_error(409, "stale_generation"),
     {"run_id": RUN, "status": "already_resolved", "prompt_id": "clar-a"},

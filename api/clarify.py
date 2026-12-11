@@ -144,10 +144,19 @@ def submit_pending(
     either lands before the clear (and is cleared) or is refused here (None).
     """
     data = _with_timeout_metadata(data)
+    superseded: list[_ClarifyEntry] = []
     with _lock:
         if cancel_event is not None and cancel_event.is_set():
             return None
         gw_queue = _gateway_queues.setdefault(session_key, [])
+        fenced = _fence_gateway_run_generation_locked(gw_queue, data)
+        if fenced is None:
+            # An older generation of a prompt whose newer generation is
+            # already queued: never replace or hide the newer card.
+            return None
+        if len(fenced) != len(gw_queue):
+            superseded = [entry for entry in gw_queue if entry not in fenced]
+            gw_queue[:] = fenced
         # De-duplicate while unresolved: if the most recent pending clarify is
         # semantically identical, reuse it instead of stacking duplicates.
         if gw_queue:
@@ -190,12 +199,42 @@ def submit_pending(
         # Notify SSE subscribers from inside _lock for ordering guarantees.
         _clarify_sse_notify(session_key, dict(gw_queue[0].data), len(gw_queue))
     publish_session_list_changed("attention_pending")
+    for old in superseded:
+        old.event.set()
     if cb:
         try:
             cb(data)
         except Exception:
             pass
     return entry
+
+
+def _fence_gateway_run_generation_locked(queue: list, data: dict) -> list | None:
+    """Queue without older generations of this Gateway run prompt (caller holds ``_lock``).
+
+    A Runs API prompt republished at a newer ``execution_generation`` replaces
+    its older cards; None when a newer generation is already queued, so a late
+    older generation is dropped instead of hiding the newer one.
+    """
+    run_id = str(data.get("_gateway_run_id") or "")
+    prompt_id = str(data.get("_gateway_prompt_id") or "")
+    generation = data.get("_gateway_execution_generation")
+    if not run_id or not prompt_id or type(generation) is not int:
+        return queue
+    kept = []
+    for entry in queue:
+        queued_generation = entry.data.get("_gateway_execution_generation")
+        if (
+            str(entry.data.get("_gateway_run_id") or "") == run_id
+            and str(entry.data.get("_gateway_prompt_id") or "") == prompt_id
+            and type(queued_generation) is int
+        ):
+            if queued_generation > generation:
+                return None
+            if queued_generation < generation:
+                continue
+        kept.append(entry)
+    return kept
 
 
 def get_pending(session_key: str) -> dict | None:
@@ -301,7 +340,9 @@ def submit_gateway_run_pending(
     ``owner`` is the (base_url, api_key) of the Gateway the prompt was read
     from. It is kept on the server-side entry only, so an answer can be
     delivered to exactly that Gateway. Returns ``(head, total)``, or None when
-    the run was stopped (``cancel_event`` set) and nothing was published.
+    the run was stopped (``cancel_event`` set) or a newer generation of the
+    same prompt is already queued, and nothing was published. A newer
+    generation replaces the prompt's older cards under the same lock.
     """
     clarify_id = str(data.get("clarify_id") or "")
     with _lock:
