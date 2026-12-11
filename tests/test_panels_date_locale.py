@@ -289,3 +289,74 @@ def test_no_bare_date_tolocalestring_in_the_touched_helpers():
             if re.search(r"\.toLocaleString\(\s*\)", body):
                 offenders.append(name)
     assert offenders == [], offenders
+
+
+# ---------------------------------------------------------------------------
+# Logs panel status line: the byte count must not mix languages with the date
+# ---------------------------------------------------------------------------
+
+_LOGS_STUBS = """
+var _lastLogsLines = [];
+var _logsSeverityFilter = 'all';
+var _els = { logsOutput: { innerHTML: '' }, logsStatus: { textContent: '' } };
+function $(id) { return _els[id] || null; }
+function esc(s) { return String(s); }
+function t(k) { return k; }
+function _filteredLogsLines() { return []; }
+function _logLineSeverityClass() { return ''; }
+function _syncLogsWrap() {}
+function _selectedLogsTail() { return 200; }
+"""
+
+_LOGS_BODY = """
+_renderLogs({ lines: [], total_bytes: 1234567, mtime: 1789722000, tail: 200 });
+process.stdout.write(JSON.stringify({ status: _els.logsStatus.textContent }));
+"""
+
+
+@needs_node
+def test_logs_status_byte_count_follows_the_interface_locale():
+    """Review (chaitanya-y20, 2026-12-04): the byte count sat next to an
+    already-localised date while still using the browser default, so a German
+    interface on an English browser rendered the mixed
+    "1,234,567 bytes · 18.9.2026, 09:00:00".
+
+    Both halves of the status line must come from the interface locale.
+    """
+    fn = _extract_function(PANELS_JS_SRC, "_renderLogs")
+    out = _run_js(
+        _LOGS_BODY, speech_tag="de-DE", prelude=_LOGS_STUBS + fn
+    )
+    status = out["status"]
+    # German groups thousands with a dot: 1.234.567, not 1,234,567.
+    assert "1.234.567 bytes" in status, status
+    assert "1,234,567" not in status, status
+    # The date next to it is German too -- the whole line is one language.
+    assert "18.9.2026" in status, status
+    assert "AM" not in status, status
+
+
+@needs_node
+def test_logs_status_byte_count_falls_back_to_browser_without_locale():
+    fn = _extract_function(PANELS_JS_SRC, "_renderLogs")
+    out = _run_js(_LOGS_BODY, speech_tag=None, prelude=_LOGS_STUBS + fn)
+    status = out["status"]
+    assert "1,234,567 bytes" in status, status
+    assert "9/18/2026" in status, status
+
+
+@needs_node
+def test_logs_status_byte_count_survives_an_invalid_locale():
+    fn = _extract_function(PANELS_JS_SRC, "_renderLogs")
+    out = _run_js(_LOGS_BODY, speech_tag="xx-XX", prelude=_LOGS_STUBS + fn)
+    status = out["status"]
+    assert "1,234,567 bytes" in status, status
+
+
+def test_logs_status_source_passes_the_locale_to_the_byte_count():
+    """The live statement must pass ``_loc`` -- a source-level companion to
+    the behaviour test above (a bare call is the defect)."""
+    fn = _extract_function(PANELS_JS_SRC, "_renderLogs")
+    assert re.search(r"bytes\.toLocaleString\(_loc\)", fn), (
+        "the byte count must render in the interface locale"
+    )
