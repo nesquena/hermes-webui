@@ -1099,8 +1099,8 @@ async function _loadMoreDir(path){
     _storeDirListing(path,{entries:combined,cursor:data.cursor});
   }catch(e){
     if(e&&e.status===400&&owned()){
-      _dropDirListing(path);
-      try{await _refetchDirListing(path);}catch(reloadError){showToast(reloadError.message,5000,'error');}
+      S._dirWanted[path]=Math.max(S._dirWanted[path]||0,entries.length);
+      try{await _refetchDirListing(path,owned);}catch(reloadError){showToast(reloadError.message,5000,'error');}
     }else if(owned()){
       showToast(e.message,5000,'error');
     }

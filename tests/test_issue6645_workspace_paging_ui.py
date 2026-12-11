@@ -46,3 +46,39 @@ function api(url){requests.push(url);return new Promise(resolve=>replies.push(re
 '''
     result = subprocess.run([node, '-e', program], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize('path', ['.', 'folder'])
+def test_rejected_cursor_keeps_listing_when_reload_fails(path):
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node is unavailable')
+    functions = SOURCE[SOURCE.index('const _dirListCursors='):SOURCE.index('async function loadDir(')]
+    program = '''
+const S={session:{session_id:'s'},currentDir:'.',_dirCache:{}};
+let _wsTreeGen=1, calls=0, notices=[];
+function renderFileTree(){}
+function showToast(message){notices.push(message);}
+function _workspaceRouteForPath(path,kind,opts){return opts.cursor||'first';}
+async function api(){
+  calls++;
+  if(calls===1) throw Object.assign(new Error('expired'),{status:400});
+  if(calls===2) throw new Error('offline');
+  if(calls===3) throw Object.assign(new Error('expired'),{status:400});
+  return {entries:[{path:'replacement'}],cursor:null};
+}
+''' + functions + '''
+(async()=>{
+  const path=PATH;
+  _storeDirListing(path,{entries:[{path:'kept'}],cursor:'old'});
+  const original=S._dirCache[path];
+  await _loadMoreDir(path);
+  if(S._dirCache[path]!==original||original[0].path!=='kept'||_dirListCursors.get(original)!=='old') throw Error('failed reload lost listing or retry');
+  if(path==='.'&&S.entries!==original) throw Error('root listing changed');
+  if(notices.join(',')!=='offline') throw Error('missing reload error');
+  await _loadMoreDir(path);
+  if(S._dirCache[path][0].path!=='replacement'||_dirListCursors.get(S._dirCache[path])) throw Error('retry did not publish replacement');
+})().catch(e=>{console.error(e);process.exitCode=1;});
+'''.replace('PATH', repr(path))
+    result = subprocess.run([node, '-e', program], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
