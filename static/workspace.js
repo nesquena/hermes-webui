@@ -684,14 +684,22 @@ function projectSessionArtifactsForOwner(sessionId){
   return true;
 }
 
-async function _workspacePathExists(path){
+async function _workspacePathExists(path,isCurrent=()=>true){
   if(!S.session||!path) return false;
   const parts=String(path).replace(/\\/g,'/').split('/').filter(Boolean);
   const name=parts.pop();
   if(!name) return false;
   const dir=parts.length?parts.join('/'):'.';
-  const data=await api(`/api/list?session_id=${encodeURIComponent(S.session.session_id)}&path=${encodeURIComponent(dir)}`);
-  return (data.entries||[]).some(entry=>entry&&((entry.path===path)||entry.name===name));
+  const url=`/api/list?session_id=${encodeURIComponent(S.session.session_id)}&path=${encodeURIComponent(dir)}`;
+  let cursor=null;
+  do{
+    if(!isCurrent()) return false;
+    const data=await api(url+(cursor?`&cursor=${encodeURIComponent(cursor)}`:''));
+    if(!isCurrent()) return false;
+    if((data.entries||[]).some(entry=>entry&&((entry.path===path)||entry.name===name))) return true;
+    cursor=data.cursor||null;
+  }while(cursor);
+  return false;
 }
 
 /**
@@ -919,7 +927,7 @@ async function openArtifactPath(path){
     &&(artGen===null||artWsGen===null
       ||(typeof _previewOpenOwned==='function'&&_previewOpenOwned(artGen,artSid,artWsGen)));
   try{
-    const exists=await _workspacePathExists(rel);
+    const exists=await _workspacePathExists(rel,()=>_artifactClickOwned()&&_dismissalUnchanged());
     if(!_artifactClickOwned()||!_dismissalUnchanged()) return false;
     if(!exists){
       setStatus(t('file_open_failed'));

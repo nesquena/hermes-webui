@@ -124,3 +124,24 @@ def test_missing_artifact_still_reports_failure():
         {".": ["readme.md"], "src": ["report.pdf"]},
     )
     assert calls[-1] == {"status": "file_open_failed"}, calls
+
+def test_artifact_paging_stops_after_workspace_switch():
+    path_exists = _extract_function(WORKSPACE_JS, '_workspacePathExists')
+    open_artifact = _extract_function(WORKSPACE_JS, 'openArtifactPath')
+    driver = '''
+const S={session:{session_id:'s',workspace:'/ws'}};
+let _artifactClickGen=0, _previewOpenGen=0, _wsTreeGen=0, calls=0, opened=0;
+function _previewOpenOwned(gen,sid,wsgen){return gen===_previewOpenGen&&sid===S.session.session_id&&wsgen===_wsTreeGen;}
+function switchWorkspacePanelTab(){}
+function setStatus(){throw Error('stale click reported an error');}
+function t(key){return key;}
+async function openFile(){opened++;return true;}
+async function api(){calls++;_wsTreeGen++;return {entries:[],cursor:'next'};}
+''' + path_exists + open_artifact + '''
+(async()=>{
+  if(await openArtifactPath('/ws/dir/target.txt')) throw Error('stale click succeeded');
+  if(calls!==1||opened) throw Error('stale click continued');
+})().catch(e=>{console.error(e);process.exitCode=1;});
+'''
+    result = subprocess.run([NODE, '-e', driver], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr

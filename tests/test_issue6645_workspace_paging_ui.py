@@ -82,3 +82,31 @@ async function api(){
 '''.replace('PATH', repr(path))
     result = subprocess.run([node, '-e', program], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+def test_artifact_lookup_follows_pages_and_stops_when_ownership_changes():
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node is unavailable')
+    start = SOURCE.index('async function _workspacePathExists(')
+    end = SOURCE.index('\n}\n', start) + 2
+    program = '''
+const S={session:{session_id:'session'}};
+let calls=[], owned=true, scenario='found';
+async function api(url){
+  calls.push(url);
+  if(scenario==='retired') owned=false;
+  if(calls.length===1) return {entries:[{name:'first'}],cursor:'next +/'};
+  return {entries:[{name:'target.txt',path:'dir/target.txt'}],cursor:null};
+}
+''' + SOURCE[start:end] + '''
+(async()=>{
+  if(!await _workspacePathExists('dir/target.txt',()=>owned)) throw Error('later file missing');
+  if(calls.length!==2||!calls[1].includes('cursor=next%20%2B%2F')) throw Error('cursor missing or unescaped');
+  calls=[]; scenario='retired';
+  if(await _workspacePathExists('dir/target.txt',()=>owned)) throw Error('stale lookup succeeded');
+  if(calls.length!==1) throw Error('stale lookup continued');
+})().catch(e=>{console.error(e);process.exitCode=1;});
+'''
+    result = subprocess.run([node, '-e', program], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
