@@ -71,6 +71,7 @@ function extractFunc(name) {
 }
 eval(extractFunc('_matchBacktickFenceLine'));
 eval(extractFunc('_isBacktickFenceClose'));
+eval(extractFunc('_foldTableSoftBreaks'));
 eval(extractFunc('_mediaTokenParts'));
 eval(extractFunc('renderMd'));
 
@@ -1162,3 +1163,40 @@ class TestRendererGateRegressions7618:
         out = _render(driver_path, "  | a | b |\n  |---|---|\n  | x<br>y | z |")
         assert "<table>" in out
         assert "x<br>y" in out
+
+
+class TestTableSoftBreakFold:
+    """A blank line emitted INSIDE a table row must not kill the table.
+
+    Models sometimes write an ID mask as ``110101\\n\\n****01011234`` inside a
+    cell. GFM ends a table at the first blank line, so that row renders with an
+    empty cell and every remaining row spills out as a stray paragraph of raw
+    ``| ... |`` text. ``_foldTableSoftBreaks`` re-joins the blank line only
+    while the block still reads as a table; these cases drive the real
+    renderMd().
+    """
+
+    def test_id_mask_split_by_blank_line_keeps_one_table(self, driver_path):
+        src = (
+            "| 项目 | 结果 |\n"
+            "|---|---|\n"
+            "| 匹配到的条目 | **第 576 行 `110101\n"
+            "\n"
+            "****01011234`** |\n"
+            "| 唯一性 | 全库仅此一条 |\n"
+        )
+        out = _render(driver_path, src)
+        assert out.count("<table>") == 1
+        assert out.count("<tr>") == 3  # header + 2 data rows
+        assert "<code>110101****01011234</code>" in out
+        # Every row stays inside the single table: nothing spills out after it.
+        assert out.strip().endswith("</table>")
+
+    def test_blank_line_after_table_before_prose_still_ends_table(self, driver_path):
+        """Refusal guard: a legitimate table end must not be folded away."""
+        out = _render(
+            driver_path,
+            "| a | b |\n|---|---|\n| 1 | 2 |\n\n普通段落，没有管道。\n",
+        )
+        assert out.count("<table>") == 1
+        assert "普通段落" in out
