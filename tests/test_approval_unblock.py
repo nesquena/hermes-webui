@@ -27,8 +27,14 @@ try:
         _gateway_queues,
         _gateway_notify_cbs,
         _lock,
-        _ApprovalEntry,
-        submit_pending,
+    )
+    # _ApprovalEntry moved out of tools.approval into tools.approval_gateway_wait
+    # (#9008). Import it from the new home and fall back to the old one so the
+    # module still imports against older agent checkouts.
+    # Agent v0.23.6 moved it again, to approval.gateway_wait.
+    from api.agent_compat import agent_attr
+    _ApprovalEntry = agent_attr(
+        "tools.approval", "_ApprovalEntry", ("tools.approval_gateway_wait", "approval.gateway_wait")
     )
     # has_pending and pop_pending were removed from tools.approval when the
     # agent renamed has_pending -> has_blocking_approval (gateway queue check)

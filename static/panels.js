@@ -88,7 +88,7 @@ function syncAppTitlebar() {
       if (sourceLabel) {
         const badge = document.createElement('span');
         badge.className = 'topbar-source-badge';
-        badge.textContent = sourceLabel + (S.session && S.session.read_only ? ' · read-only' : '');
+        badge.textContent = sourceLabel + (S.session && (S.session.read_only || S.session.chat_read_only_reason) ? ' · read-only' : '');
         subEl.appendChild(document.createTextNode(' '));
         subEl.appendChild(badge);
       }
@@ -339,7 +339,8 @@ function _resyncChatSidebarAfterPanelSwitch() {
     // rebuilds rows, which is correct for normal list refreshes but hostile to
     // this one-shot panel-transition repair.
     if (typeof _sessionActionMenu !== 'undefined' && _sessionActionMenu) return;
-    renderSessionListFromCache();
+    if (typeof _repaintSidebarForBackgroundChurn === 'function') _repaintSidebarForBackgroundChurn();
+    else if (typeof renderSessionListFromCache === 'function') renderSessionListFromCache();
   };
   if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
   else run();
@@ -1045,10 +1046,269 @@ async function loadCronGatewayNotice() {
   }
 }
 
-async function loadCrons(animate) {
+// #2316: Scripts subtab -- list and read-only view of the profile's
+// ~/.hermes/scripts/ directory. Read-only is the first slice.
+//
+// #7685 finding 3: the pane is PROFILE-OWNED. Every reply is published only
+// if the request was issued for the profile and generation that are still
+// current (the same discipline switchProfile() applies to the conversation
+// list and workspace tree), and an accepted profile switch clears the rows
+// immediately so a newer profile never shows an earlier profile's scripts.
+let _scriptsOwnerProfile='';
+let _scriptsRequestSeq=0;
+let _scriptsLastDir=null;
+// ── #7685 finding 4/5: a transition GENERATION the switch paths bump. A
+// reply's owner key can still equal the current active profile while the
+// switch is in flight (the caller flips S.activeProfile optimistically), so
+// publication must also match this generation. Both switch paths share
+// _invalidateScriptsForProfileSwitch()/_refreshScriptsAfterProfileSwitch()
+// and no path may duplicate the clear/refresh logic below.
+let _scriptsInvalidateSeq=0;
+// Set by the invalidate helper when the Scripts pane was the visible subtab,
+// so the accepted switch can refresh it for the new owner instead of leaving
+// it empty.
+let _scriptsSwitchNeedsRefresh=false;
+
+function _scriptsOwnerKey(){
+  // The server resolves the list against the active profile, so the client's
+  // notion of "who is active" is what ownership means here.
+  return (typeof S!=='undefined'&&S&&S.activeProfile)||'default';
+}
+
+function clearScriptsList(){
+  // Used by the profile-switch path: drop the previous owner's rows without
+  // issuing a fetch that would race the switch.
+  const box=$('scriptsList');
+  if(box) box.innerHTML='';
+  _scriptsOwnerProfile='';
+  _scriptsLastDir=null;
+}
+
+// Shared invalidate: called at the START of EVERY switch path (canonical
+// switchToProfile and the alternate session-load switch). It empties the
+// pane immediately and bumps the generation so a reply still on the wire
+// (success OR error) is refused at publication, so the old profile's rows
+// can neither stay up nor overwrite the new owner's.
+function _invalidateScriptsForProfileSwitch(){
+  _scriptsSwitchNeedsRefresh = _currentTasksSubtab === 'scripts';
+  ++_scriptsInvalidateSeq;
+  clearScriptsList();
+}
+
+// Shared refresh: called when a switch is ACCEPTED (new owner is now the
+// current profile) AND when a switch is REFUSED (we are still on the old
+// profile — restoring beats leaving the pane blank, #7685 finding 5).
+//
+// #7685 finding 1 (MUST-FIX): the refresh decision is made HERE, from the
+// subtab's visibility AT THIS MOMENT, not from a flag captured at switch
+// start. Opening Scripts while a switch is still pending used to leave the
+// flag false, so nothing repainted the pane for the new owner.
+//
+// The load is silent-on-error ONLY when the pane is not visible: a background
+// switch refresh must not paint a banner over a pane we are deliberately
+// repopulating, but a VISIBLE pane that fails to reload must keep showing
+// "Could not load scripts." instead of going blank (#7685 finding 2).
+function _refreshScriptsAfterProfileSwitch(){
+  if (_currentTasksSubtab !== 'scripts') return;
+  _scriptsSwitchNeedsRefresh = false;
+  if (typeof loadScriptsList !== 'function') return;
+  // `silent` is false for a visible pane so a failed reload keeps its error
+  // state; the pane is dimmed while the load is in flight.
+  loadScriptsList(false, false);
+}
+
+// The publication gate every Scripts reply must pass. A reply is current
+// only if the owner it was issued for is STILL the active profile AND no
+// switch has invalidated the pane since AND no newer request superseded it.
+function _scriptsReplyIsCurrent(owner, gen, seq){
+  return owner===_scriptsOwnerKey() && gen===_scriptsInvalidateSeq && seq===_scriptsRequestSeq;
+}
+
+async function loadScriptsList(animate, silent){
+  const box=$('scriptsList');
+  if(!box) return;
+  const owner=_scriptsOwnerKey();
+  const gen=_scriptsInvalidateSeq;
+  const seq=++_scriptsRequestSeq;
+  // The dim belongs to the NEWEST request, whichever one that is. Setting it
+  // only on the animate arm let a superseded request's late reply clear a
+  // newer request's dim (or leave a held request stuck at half opacity when
+  // the newer refresh never animated). A stale reply must return without
+  // touching opacity — the newest request owns it (#7685 opacity fix).
+  if(box) box.style.opacity=animate?'0.5':'';
+  let data;
+  try{
+    data=await api('/api/scripts/list');
+  }catch(_e){
+    // Late reply for a superseded owner/generation, or a silent background
+    // refresh: do not paint either way.
+    if(!_scriptsReplyIsCurrent(owner,gen,seq)){ return; }
+    if(animate) box.style.opacity='';
+    if(!silent){
+      box.innerHTML=`<div style="padding:12px;color:var(--muted);font-size:12px">${esc(t('scripts_load_failed')||'Could not load scripts.')}</div>`;
+    }
+    return;
+  }
+  // Stale-owner guard: a profile switch (or a newer request) superseded this
+  // one while it was in flight. Publishing would overwrite the current
+  // owner's result with the previous profile's scripts (or an error).
+  if(!_scriptsReplyIsCurrent(owner,gen,seq)){ return; }
+  if(animate) box.style.opacity='';
+  // The main column's Scripts copy says the panel lists this profile's
+  // scripts. On a capability refusal it has to agree with the panel instead
+  // of promising a listing (#7685 release review). Only while the Scripts
+  // tab is showing: the Jobs tab owns that copy otherwise.
+  const mainSub=$('taskDetailEmptySub');
+  const scriptsPane=$('scriptsList');
+  if(mainSub&&scriptsPane&&!scriptsPane.hidden){
+    const subKey=data.unavailable?'scripts_unavailable':'scripts_detail_empty_sub';
+    mainSub.setAttribute('data-i18n',subKey);
+    mainSub.textContent=t(subKey)||(data.unavailable
+      ?'Scripts are unavailable on this platform.'
+      :'This panel lists the scripts in this profile. To view or edit one, open the file on the server.');
+  }
+  const dirCaption=data.directory?`<div class="scripts-dir-caption">${esc(data.directory)}</div>`:'';
+  // A capability refusal is NOT an empty profile: the platform could not
+  // serve the listing at all. Say so instead of showing the empty state.
+  if(data.unavailable){
+    box.innerHTML=`<div style="padding:12px;color:var(--muted);font-size:12px">${esc(t('scripts_unavailable')||'Scripts are unavailable on this platform.')}</div>`;
+    _scriptsLastDir=null;
+    return;
+  }
+  if(!data.exists){
+    box.innerHTML=`<div style="padding:12px;color:var(--muted);font-size:12px">${esc(t('scripts_no_directory')||'No scripts directory yet.')}</div>`;
+    _scriptsLastDir=null;
+    return;
+  }
+  if(!data.scripts.length){
+    box.innerHTML=dirCaption+`<div style="padding:12px;color:var(--muted);font-size:12px">${esc(t('scripts_empty')||'No scripts in this profile yet.')}</div>`;
+    _scriptsLastDir=data.directory||null;
+    return;
+  }
+  _scriptsLastDir=data.directory||null;
+  box.innerHTML=dirCaption+data.scripts.map(s=>_renderScriptItem(s)).join('');
+}
+
+function _renderScriptItem(s){
+  const name=esc(s.name||'');
+  const desc=s.description?`<div class="scripts-item-desc">${esc(s.description)}</div>`:'';
+  const size=s.size!=null?`<span class="scripts-item-size">${_formatScriptSize(s.size)}</span>`:'';
+  return `<div class="scripts-item" data-script-name="${name}">
+    <div class="scripts-item-head">
+      <span class="scripts-item-name" title="${name}">${name}</span>
+      ${size}
+    </div>
+    ${desc}
+  </div>`;
+}
+
+function _formatScriptSize(bytes){
+  if(bytes==null) return '';
+  if(bytes<1024) return `${bytes} B`;
+  if(bytes<1024*1024) return `${Math.round(bytes/1024)} KB`;
+  return `${(bytes/1024/1024).toFixed(1)} MB`;
+}
+
+let _currentTasksSubtab='jobs';
+function switchTasksSubtab(name){
+  if(name!=='jobs'&&name!=='scripts') return;
+  _currentTasksSubtab=name;
+  // Attribute gate for the jobs-only gateway notice: the notice sets an
+  // inline `display`, so CSS hides it on the Scripts tab via the attribute
+  // selector (#7685 UX review).
+  const panel=$('panelTasks');
+  if(panel) panel.dataset.tasksSubtab=name;
+  const titleEl=$('tasksPanelTitle');
+  if(titleEl){
+    const titleKey=name==='scripts'?'cron_tab_scripts':'scheduled_jobs';
+    titleEl.setAttribute('data-i18n',titleKey);
+    titleEl.textContent=t(titleKey)||(name==='scripts'?'Scripts':'Scheduled jobs');
+  }
+  // The shared Refresh button reloads the active tab (refreshTasksPanel), so
+  // its tooltip and accessible name follow the tab too (#7685 UX review).
+  const refreshBtn=$('cronRefreshBtn');
+  if(refreshBtn){
+    const refreshLabel=name==='scripts'?'Refresh script list':'Refresh job list';
+    refreshBtn.setAttribute('data-tooltip',refreshLabel);
+    refreshBtn.setAttribute('aria-label',refreshLabel);
+  }
+  const jobsBtn=$('tasksTabJobs');
+  const scriptsBtn=$('tasksTabScripts');
+  if(jobsBtn) jobsBtn.classList.toggle('active',name==='jobs');
+  if(scriptsBtn) scriptsBtn.classList.toggle('active',name==='scripts');
+  if(jobsBtn) jobsBtn.setAttribute('aria-selected',String(name==='jobs'));
+  if(scriptsBtn) scriptsBtn.setAttribute('aria-selected',String(name==='scripts'));
+  const cronList=$('cronList');
+  const scriptsList=$('scriptsList');
+  if(cronList) cronList.hidden=(name!=='jobs');
+  if(scriptsList) scriptsList.hidden=(name!=='scripts');
+  // The Scripts tab is a read-only browse of the profile's scripts
+  // directory: there is no "create" action there, so the shared "New job"
+  // button would offer a job action that has nothing to do with the tab
+  // (#7685 open item). Hide it for the whole Scripts tab rather than
+  // relabelling it -- a "New script" button would be a lie, because the
+  // panel cannot create a script either.
+  const newJobBtn=$('cronNewJobBtn');
+  if(newJobBtn) newJobBtn.hidden=(name==='scripts');
+  // The main column's empty state belongs to the Jobs tab: it names a
+  // scheduled job and points at the job detail. On the Scripts tab the
+  // list itself IS the content (a script row is not selectable -- there is
+  // no script detail view yet), so the empty state has to say what the
+  // panel actually offers instead of promising a selection that cannot
+  // happen.
+  const emptyTitle=$('taskDetailEmptyTitle');
+  const emptySub=$('taskDetailEmptySub');
+  if(emptyTitle){
+    const key=name==='scripts'?'scripts_detail_empty_title':'tasks_empty_title';
+    emptyTitle.setAttribute('data-i18n',key);
+    emptyTitle.textContent=t(key)||(name==='scripts'?'Scripts':'Select a scheduled job');
+  }
+  if(emptySub){
+    const key=name==='scripts'?'scripts_detail_empty_sub':'tasks_empty_sub';
+    emptySub.setAttribute('data-i18n',key);
+    emptySub.textContent=t(key)||(name==='scripts'
+      ?'This panel lists the scripts in this profile. To view or edit one, open the file on the server.'
+      :'Pick a job from the sidebar to view its details and runs, or create a new one.');
+  }
+  if(name==='scripts') loadScriptsList(true);
+}
+
+// The panel Refresh button reloads whatever subtab is active (#7685 UX
+// review must-fix 3): Scripts refreshes the script list, Jobs the cron list.
+function refreshTasksPanel(){
+  if(_currentTasksSubtab==='scripts') loadScriptsList(true);
+  else loadCrons(true);
+}
+
+let _cronLoadGeneration = 0;  // monotonically bumped per loadCrons() entry; stale loads bail
+let _cronAcceptedLoadGeneration = 0;  // latest load that published _cronList
+let _cronLatestLoadSettled = Promise.resolve();  // lets save completion await a superseding reader
+let _cronDetailRefreshKey = null;  // explicit refresh intent survives a superseding poll
+
+async function loadCrons(animate, options) {
+  const background = !!(options && options.background);
+  const hasDetailRefreshKey = !!(options && Object.prototype.hasOwnProperty.call(options, 'detailRefreshKey'));
+  const requestedDetailRefreshKey = hasDetailRefreshKey ? options.detailRefreshKey : null;
   const box = $('cronList');
   const refreshBtn = $('cronRefreshBtn');
   loadCronGatewayNotice();
+  // #6767 stale-refresh guard: loadCrons() is async, and both the poller and
+  // switchPanel('tasks') can fire it. If a request started earlier resolves
+  // after a newer one (e.g. the poller fired, then the user reopened the panel
+  // and switchPanel started a fresh load), applying the older response would
+  // overwrite the newer list/detail with stale data. Bump a generation token
+  // at entry and bail once a superseded request realises it is no longer the
+  // latest, so only the newest render wins.
+  const _cronLoadSeq = ++_cronLoadGeneration;
+  let _resolveCronLoadSettled;
+  const _cronLoadSettled = new Promise(resolve => { _resolveCronLoadSettled = resolve; });
+  _cronLatestLoadSettled = _cronLoadSettled;
+  if (!background) {
+    _cronDetailRefreshKey = hasDetailRefreshKey
+      ? (requestedDetailRefreshKey || null)
+      : (_currentCronDetail && _cronMode !== 'create' && _cronMode !== 'edit'
+          ? _currentCronDetailKey : null);
+  }
   if (animate && refreshBtn) {
     refreshBtn.style.opacity = '0.5';
     refreshBtn.disabled = true;
@@ -1057,12 +1317,16 @@ async function loadCrons(animate) {
     await loadCronProfiles();
     const allProfilesQS = _showAllCronProfiles ? '?all_profiles=1' : '';
     const data = await api('/api/crons' + allProfilesQS);
+    if (_cronLoadSeq !== _cronLoadGeneration) return data;  // callers still need their fetched jobs
+    _cronAcceptedLoadGeneration = _cronLoadSeq;
     _cronList = data.jobs || [];
     _cronOtherProfileCount = Number(data.other_profile_count || 0);
     if (_showAllCronProfiles && !_cronList.some(job => job && job.read_only)) {
       _showAllCronProfiles = false;
       _cronOtherProfileCount = 0;
     }
+    // Capture after the await: the reader may have scrolled during the request.
+    const listScrollTop = background ? box.scrollTop : 0;
     box.innerHTML = '';
     // Partition active vs paused so paused jobs don't drown the list (#4026).
     // _cronList stays the single source of truth — only the render is split,
@@ -1108,7 +1372,8 @@ async function loadCrons(animate) {
       box.innerHTML = `<div style="padding:16px;color:var(--muted);font-size:12px">${esc(emptyText)}</div>`;
       _appendCronProfileToggle(box);
       if (_cronMode !== 'create' && _cronMode !== 'edit') _clearCronDetail();
-      return;
+      _cronDetailRefreshKey = null;
+      return data;
     }
     for (const entry of _activeJobs) _appendCronItem(box, entry);
     if (_pausedJobs.length) {
@@ -1133,14 +1398,36 @@ async function loadCrons(animate) {
       box.appendChild(details);
     }
     _appendCronProfileToggle(box);
-    // Re-render current detail with fresh data if we have one and we're not in a form
+    // Background polls update unread markers without discarding loaded output
+    // or collapsing a run the user is reading.
     if (_currentCronDetail && _cronMode !== 'create' && _cronMode !== 'edit') {
       const refreshed = _cronList.find(j => _cronJobKey(j) === _currentCronDetailKey);
-      if (refreshed) _renderCronDetail(refreshed);
+      const differentDetailSelected = hasDetailRefreshKey && _currentCronDetailKey !== requestedDetailRefreshKey;
+      const selectedDetailRefreshPending = background && _cronDetailRefreshKey === _currentCronDetailKey;
+      if (refreshed && !selectedDetailRefreshPending &&
+          (differentDetailSelected || background)) {
+        const runs = $('cronDetailRuns');
+        if (runs) runs.classList.toggle('has-new-run', !!(refreshed && !refreshed.read_only && _cronNewJobIds.has(String(refreshed.id))));
+      }
+      else if (refreshed) _renderCronDetail(refreshed);
       else _clearCronDetail();
     }
-  } catch(e) { box.innerHTML = `<div style="padding:12px;color:var(--accent);font-size:12px">${esc(t('error_prefix'))}${esc(e.message)}</div>`; }
+    _cronDetailRefreshKey = null;
+    if (background) box.scrollTop = listScrollTop;
+    return data;
+  } catch(e) {
+    if (_cronLoadSeq !== _cronLoadGeneration) return;
+    // Retry one foreground read when a poll displaced an explicit refresh.
+    // Foreground failures do not recurse, and cancelled/hidden views do not retry.
+    if (background && _currentPanel === 'tasks' && _currentCronDetail &&
+        _cronDetailRefreshKey === _currentCronDetailKey &&
+        _cronMode !== 'create' && _cronMode !== 'edit') {
+      return await loadCrons(false);
+    }
+    box.innerHTML = `<div style="padding:12px;color:var(--accent);font-size:12px">${esc(t('error_prefix'))}${esc(e.message)}</div>`;
+  }
   finally {
+    _resolveCronLoadSettled();
     if (animate && refreshBtn) {
       refreshBtn.style.opacity = '';
       refreshBtn.disabled = false;
@@ -1237,6 +1524,10 @@ function _cronAgentPromptCardHtml(job){
 }
 
 function _renderCronDetail(job){
+  // A same-selection presentation redraw (e.g. Prompt expansion) is not
+  // authoritative fresh data and must not cancel a pending action refresh.
+  // loadCrons consumes that intent after applying the latest list response.
+  if (_currentCronDetailKey !== _cronJobKey(job)) _cronDetailRefreshKey = null;
   _currentCronDetail = job;
   _currentCronDetailKey = _cronJobKey(job);
   const title = $('taskDetailTitle');
@@ -1499,6 +1790,7 @@ async function _loadRunContent(jobId, filename, runId){
 function openCronDetail(jobOrId, el){
   const job = _findCronJob(jobOrId);
   if (!job) return;
+  const refreshPending = typeof _cronDetailRefreshKey !== 'undefined' && !!_cronDetailRefreshKey;
   const detailKey = _cronJobKey(job);
   document.querySelectorAll('.cron-item').forEach(e => e.classList.remove('active'));
   const target = el || $(_cronItemId(job));
@@ -1511,11 +1803,16 @@ function openCronDetail(jobOrId, el){
   _editingCronId = null;
   _stopCronWatch();
   _renderCronDetail(job);
+  // A pending action refresh belongs to the visible selection. Retarget it so
+  // the next authoritative load updates this detail without starting a request
+  // for every selection change.
+  if (refreshPending) _cronDetailRefreshKey = detailKey;
   if (!job.read_only) _checkCronWatchOnDetail(job.id, detailKey);
   _closeMobileSidebarAfterPanelSelection();
 }
 
 function _clearCronDetail(){
+  _cronDetailRefreshKey = null;
   _currentCronDetail = null;
   _currentCronDetailKey = '';
   _cronMode = 'empty';
@@ -1639,7 +1936,6 @@ let _cronSelectedSkills=[];
 let _cronIsDuplicate = false;
 let _cronSkillsCache=null;
 let _cronProfilesCache=null;
-let _cronDeliveryOptionsCache=null;
 
 function openCronCreate(){
   if (typeof switchPanel === 'function' && _currentPanel !== 'tasks') switchPanel('tasks');
@@ -1774,7 +2070,7 @@ function _renderCronForm({ name, schedule, prompt, deliver, profile, toast_notif
         <div class="detail-form-row">
           <label for="cronFormDeliver">${esc(t('cron_deliver_label') || 'Deliver output to')}</label>
           <select id="cronFormDeliver">
-            <option value="" disabled>loading...</option>
+            <option value="${esc(deliver || 'local')}" selected>loading...</option>
           </select>
         </div>
         <div class="detail-form-row">
@@ -1824,29 +2120,35 @@ async function _populateCronDeliverOptions(selectedValue, isEdit) {
   var sel = $('cronFormDeliver');
   if (!sel) return;
   sel.disabled = true;
+  // #9058: the list depends on the active profile's enabled platform plugins, so it is
+  // fetched for every form instead of cached for the page (a profile switch does not reload).
+  var requestedProfile = S.activeProfile || 'default';
   try {
-    if (!_cronDeliveryOptionsCache) {
-      var res = await api('/api/crons/delivery-options');
-      _cronDeliveryOptionsCache = res && res.platforms ? res.platforms : [];
+    var res = await api('/api/crons/delivery-options');
+    if ($('cronFormDeliver') !== sel) return;  // this form was replaced; its successor fills itself
+    if ((S.activeProfile || 'default') !== requestedProfile) {
+      // The profile changed while the request was in flight: refill for the current one.
+      return _populateCronDeliverOptions(selectedValue, isEdit);
     }
+    var options = res && res.platforms ? res.platforms : [];
     sel.innerHTML = '';
-    for (var i = 0; i < _cronDeliveryOptionsCache.length; i++) {
-      var p = _cronDeliveryOptionsCache[i];
+    for (var i = 0; i < options.length; i++) {
+      var p = options[i];
       var opt = document.createElement('option');
       opt.value = p.value;
       opt.textContent = p.label;
       if (p.value === selectedValue) opt.selected = true;
       sel.appendChild(opt);
     }
-    if (selectedValue && !sel.querySelector('option[value="' + CSS.escape(selectedValue) + '"]')) {
-      var opt = document.createElement('option');
-      opt.value = selectedValue;
-      opt.textContent = selectedValue + ' *';
-      opt.selected = true;
-      sel.prepend(opt);
-    }
   } catch (e) {
     sel.innerHTML = '<option value="local">Local (save output only)</option>';
+  }
+  if (selectedValue && !sel.querySelector('option[value="' + CSS.escape(selectedValue) + '"]')) {
+    var opt = document.createElement('option');
+    opt.value = selectedValue;
+    opt.textContent = selectedValue + ' *';
+    opt.selected = true;
+    sel.prepend(opt);
   }
   sel.disabled = false;
 }
@@ -1972,7 +2274,8 @@ function cancelCronForm(){
   if (_cronPreFormDetail) {
     const snap = _cronPreFormDetail;
     _cronPreFormDetail = null;
-    _renderCronDetail(snap);
+    const accepted = _cronList.find(job => _cronJobKey(job) === _cronJobKey(snap));
+    _renderCronDetail(accepted || snap);
     return;
   }
   _cronPreFormDetail = null;
@@ -2026,6 +2329,58 @@ async function saveCronForm(){
   errEl.style.display='none';
   if(!schedule){errEl.textContent=t('cron_schedule_required_example');errEl.style.display='';return;}
   if(!isNoAgent && !prompt){errEl.textContent=t('cron_prompt_required');errEl.style.display='';return;}
+  // Save completion owns only this form/view. Navigation or a replacement
+  // form must not be undone by either the write or its subsequent list read.
+  const formMode = _cronMode;
+  const formPanel = _currentPanel;
+  const formDetailKey = _currentCronDetailKey;
+  const formStillCurrent = () => $('cronFormError') === errEl &&
+    _currentPanel === formPanel && _cronMode === formMode && _currentCronDetailKey === formDetailKey;
+  const acceptedJobForCurrentForm = async (data, savedId) => {
+    if (!formStillCurrent()) return null;
+    const savedJob = () => {
+      if (!formStillCurrent()) return null;
+      return savedId
+        ? (_cronList.find(job => job.id === savedId) || null)
+        : (_cronList[_cronList.length - 1] || null);
+    };
+    if (data && data.jobs === _cronList) {
+      const job = savedJob();
+      if (job) return job;
+    }
+    // A completion poll can supersede this save's list request. If its accepted
+    // response has not landed yet, take one foreground read so the still-current
+    // form completes from the authoritative list rather than remaining saveable.
+    const recoveryGeneration = _cronLoadGeneration + 1;
+    data = await loadCrons(false, {detailRefreshKey: formDetailKey});
+    if (!formStillCurrent()) return null;
+    if (data && data.jobs === _cronList) {
+      const job = savedJob();
+      if (job) return job;
+    }
+    // The recovery read can itself be superseded. Await a bounded number of
+    // later readers instead of starting an unbounded chain of foreground reads.
+    // Each accepted reader publishes both its generation and _cronList.
+    let waitedFor = null;
+    for (let i = 0; i < 4 && formStillCurrent(); i++) {
+      if (_cronAcceptedLoadGeneration > recoveryGeneration) {
+        const job = savedJob();
+        if (job) return job;
+      }
+      const latestSettlement = _cronLatestLoadSettled;
+      if (!latestSettlement || latestSettlement === waitedFor) break;
+      waitedFor = latestSettlement;
+      await latestSettlement;
+    }
+    if (_cronAcceptedLoadGeneration > recoveryGeneration) {
+      const job = savedJob();
+      if (job) return job;
+    }
+    // The write already succeeded. Do not leave Create/Edit available for a
+    // duplicate submission when bounded list reconciliation could not settle it.
+    if (formStillCurrent()) _clearCronDetail();
+    return null;
+  };
   try{
     const modelEl = $('cronFormModel');
     const modelLoaded = !!(modelEl && modelEl.dataset.loaded === '1');
@@ -2051,14 +2406,24 @@ async function saveCronForm(){
         }
         // else: select not yet populated — omit model/provider to preserve saved value
       }
-      await api('/api/crons/update', {method:'POST', body: JSON.stringify(updates)});
       const editedId = _editingCronId;
-      _editingCronId = null;
-      _cronPreFormDetail = null;
+      await api('/api/crons/update', {method:'POST', body: JSON.stringify(updates)});
       showToast(t('cron_job_updated'));
-      await loadCrons();
-      const job = _cronList && _cronList.find(j => j.id === editedId);
-      if (job) openCronDetail(job);
+      const saveViewCurrent = formStillCurrent();
+      if (!saveViewCurrent && _currentPanel !== 'tasks') return;
+      // Cancel returns an edit form to the same job's read view. That visible
+      // detail must receive the successful write; other navigation stays quiet.
+      const editedDetailShown = !saveViewCurrent && _cronMode === 'read' &&
+        !!_currentCronDetail && _currentCronDetailKey === formDetailKey;
+      const data = await loadCrons(false, {
+        background: !saveViewCurrent && !editedDetailShown,
+        detailRefreshKey: formDetailKey,
+      });
+      // A background refresh keeps a newer selection/output untouched. Only the
+      // still-current form may auto-open its saved job from the accepted list.
+      if (!saveViewCurrent) return;
+      const job = await acceptedJobForCurrentForm(data, editedId);
+      if (job && formStillCurrent()) openCronDetail(job);
       return;
     }
     const body={schedule,prompt,deliver,profile: profile, toast_notifications: toastNotifications, badge_notifications: badgeNotifications};
@@ -2078,13 +2443,20 @@ async function saveCronForm(){
       body.provider = _cronPreFormDetail.provider || null;
     }
     const res = await api('/api/crons/create',{method:'POST',body:JSON.stringify(body)});
-    _cronPreFormDetail = null;
-    _cronIsDuplicate = false;
     showToast(t('cron_job_created'));
-    await loadCrons();
     const newId = res && (res.id || (res.job && res.job.id));
-    if (newId) openCronDetail(newId);
-    else if (_cronList && _cronList.length) openCronDetail(_cronList[_cronList.length - 1]);
+    const saveViewCurrent = formStillCurrent();
+    if (!saveViewCurrent && _currentPanel !== 'tasks') return;
+    const data = await loadCrons(false, {
+      background: !saveViewCurrent,
+      detailRefreshKey: formDetailKey,
+    });
+    if (!saveViewCurrent) return;
+    const job = await acceptedJobForCurrentForm(data, newId);
+    if (job && formStillCurrent()) {
+      _cronIsDuplicate = false;
+      openCronDetail(job);
+    }
   }catch(e){
     errEl.textContent=t('error_prefix')+e.message;errEl.style.display='';
   }
@@ -3090,8 +3462,11 @@ async function bulkUpdateKanban(){
   const status = $('kanbanBulkStatus') ? $('kanbanBulkStatus').value : '';
   if (!ids.length || !status) return;
   try {
-    await api('/api/kanban/tasks/bulk' + _kanbanBoardQuery(), {method: 'POST', body: JSON.stringify({ids, status})});
-    showToast(t('kanban_bulk_action'));
+    const res = await api('/api/kanban/tasks/bulk' + _kanbanBoardQuery(), {method: 'POST', body: JSON.stringify({ids, status})});
+    // The endpoint answers 200 with a per-card result; a refused card must not read as success.
+    const refused = (res && Array.isArray(res.results)) ? res.results.filter(r => r && r.ok === false) : [];
+    if (refused.length) showToast(t('kanban_bulk_refused', refused.length, ids.length, refused[0].error || ''), 'error');
+    else showToast(t('kanban_bulk_action'));
     await loadKanban(true);
   } catch(e) { showToast(t('kanban_unavailable') + ': ' + (e.message || e), 'error'); }
 }
@@ -3867,7 +4242,10 @@ function _kanbanRenderTaskDetail(data){
   // touch/tablet user can move a task INTO the Scheduled column. It reuses
   // _kanbanColumnLabel + the same PATCH path, which the bridge routes through
   // the Agent's schedule_task() verb.
-  const statusButtons = ['triage', 'todo', 'scheduled', 'ready', 'blocked', 'done', 'archived'].map(status =>
+  // 'review' is the touch path INTO the Review column for the same reason;
+  // the bridge routes it through request_review() so the reviewer handoff
+  // keeps its provenance instead of becoming a raw status write.
+  const statusButtons = ['triage', 'todo', 'scheduled', 'ready', 'blocked', 'review', 'done', 'archived'].map(status =>
     `<button class="btn secondary" onclick="updateKanbanTask(${jsArg(task.id)},{status:'${status}'})">${esc(_kanbanColumnLabel(status))}</button>`
   ).join('') + `<button class="btn secondary" onclick="blockKanbanTask(${jsArg(task.id)})">${esc(t('kanban_block'))}</button><button class="btn secondary" onclick="unblockKanbanTask(${jsArg(task.id)})">${esc(t('kanban_unblock'))}</button>`;
   return `<div class="kanban-task-preview-header">
@@ -4514,6 +4892,9 @@ async function copyLogsAll() {
 }
 
 // ── Insights panel ──
+// Latest-request generation counter: an older /api/insights response that
+// resolves after a newer request must not overwrite the newer render.
+let _insightsReqToken = 0;
 const STATIC_MODEL_HEALTH_ROWS = [
   {id:'openai/gpt-5.4-mini', provider:'OpenAI', inputCostPerM:0.25, outputCostPerM:2.00, replacement:'Default economical general-purpose model'},
   {id:'openai/gpt-5.4', provider:'OpenAI', inputCostPerM:2.00, outputCostPerM:10.00, replacement:'Use for complex synthesis; fall back to Mini for routine turns'},
@@ -4547,23 +4928,113 @@ async function loadInsights(animate) {
     refreshBtn.disabled = true;
   }
   const period = ($('insightsPeriod') || {}).value || '30';
+  // Re-cap the custom-range pickers on every refresh: a tab left open across
+  // midnight otherwise keeps yesterday as `max` and today stays unselectable
+  // (greptile P2, 2026-10-15T22:36:54Z, static/panels.js:4604).
+  _insightsSyncDateLimits();
+  const qs = new URLSearchParams();
+  if (period === 'custom') {
+    const startEl = $('insightsStart');
+    const endEl = $('insightsEnd');
+    const startVal = startEl && startEl.value;
+    const endVal = endEl && endEl.value;
+    // Send RAW YYYY-MM-DD strings, not browser-local epoch seconds: the
+    // server interprets them in ITS OWN timezone, so a browser in another
+    // timezone can never shift the selected calendar day.
+    if (startVal) qs.set('start', startVal);
+    if (endVal) qs.set('end', endVal);
+  } else {
+    qs.set('days', period);
+  }
+  // Latest-request guard: date inputs fire one load per change; a slower
+  // earlier response must never overwrite a newer range.  Each call takes
+  // its own token; only the newest token may render.
+  const reqToken = ++_insightsReqToken;
   try {
     const [data, wikiStatus, skillUsage] = await Promise.all([
-      api(`/api/insights?days=${period}`),
+      api(`/api/insights?${qs.toString()}`),
       api('/api/wiki/status').catch(err => ({status:'error', error: err.message || String(err)})),
       api('/api/skills/usage').catch(() => ({usage:{}, skill_names:[], total_invocations:0, unique_skills_used:0})),
     ]);
+    if (reqToken !== _insightsReqToken) return;
     _renderInsights(data, box, wikiStatus, skillUsage);
     if (typeof _syncSystemHealthMonitorVisibility === 'function') _syncSystemHealthMonitorVisibility();
     if (typeof pollSystemHealth === 'function') void pollSystemHealth();
   } catch(e) {
+    if (reqToken !== _insightsReqToken) return;
     box.innerHTML = `<div style="color:var(--accent);font-size:12px">${esc(t('error_prefix') + e.message)}</div>`;
   } finally {
-    if (animate && refreshBtn) {
+    // Restore the refresh button when THIS request is the latest, regardless
+    // of whether it initiated the animation.  A superseding NON-animated
+    // request (e.g. a date change while an animated refresh is in flight)
+    // owns the shared control now; gating restoration on `animate` would
+    // leave the button permanently disabled after A(superseded)->B(latest).
+    if (refreshBtn && reqToken === _insightsReqToken) {
       refreshBtn.style.opacity = '';
       refreshBtn.disabled = false;
     }
   }
+}
+
+// A future bound is not a servable window: cap both date controls at today so
+// the platform picker cannot offer dates the server will reject (#6970).
+// Lives in one helper because the cap must be recomputed whenever it could have
+// aged: entering Custom, every refresh, and whenever a picker is opened. Writing
+// it only from insightsPeriodChange left a panel that stayed open across
+// midnight with yesterday as the cap, so today was unselectable until the user
+// detoured through a preset (greptile P2, 2026-10-15T22:36:54Z,
+// static/panels.js:4604).
+//
+// Write `max` ONLY when the value actually changes.  Assigning it
+// unconditionally re-set the `<input type="date">` control on every segment
+// edit (the inputs run loadInsights() from onchange, which calls this helper),
+// and Chromium drops the in-progress segment editor when `max` is written -
+// even to the same string - so typing "09012026" into the month/day/year
+// segments ended with both fields empty and the request losing its range
+// (maintainer re-gate, 2026-10-16T01:48:06Z).
+function _insightsSyncDateLimits() {
+  const startEl = $('insightsStart');
+  const endEl = $('insightsEnd');
+  if (!startEl || !endEl) return;
+  const today = _toDateLocal(new Date());
+  if (startEl.max !== today) startEl.max = today;
+  if (endEl.max !== today) endEl.max = today;
+}
+
+function insightsPeriodChange() {
+  const sel = $('insightsPeriod');
+  const customWrap = $('insightsCustomRange');
+  if (!sel || !customWrap) return;
+  const isCustom = sel.value === 'custom';
+  customWrap.style.display = isCustom ? 'flex' : 'none';
+  if (isCustom) {
+    // Default the range to the last 30 calendar days only when the user
+    // hasn't already picked a custom range — so Custom(A/B) → preset →
+    // Custom still shows A/B instead of silently erasing it.
+    const startEl = $('insightsStart');
+    const endEl = $('insightsEnd');
+    _insightsSyncDateLimits();
+    if (startEl && endEl && !startEl.value && !endEl.value) {
+      const end = new Date();
+      const start = new Date();
+      start.setDate(start.getDate() - 29);  // inclusive: start..today = 30 days
+      endEl.value = _toDateLocal(end);
+      startEl.value = _toDateLocal(start);
+    }
+  }
+  loadInsights();
+}
+
+function insightsRangeInputs() {
+  // Each date change is its own request generation; the guard in
+  // loadInsights() drops any stale in-flight response.
+  _insightsReqToken++;
+  loadInsights();
+}
+
+function _toDateLocal(d) {
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
 function _formatLlmWikiTimestamp(value) {
@@ -4740,7 +5211,8 @@ async function _openWikiBrowser() {
  *   31–90 days → 2-day buckets
  *   91–180 days → 3-day buckets
  *   181–365 days → 8-day buckets
- * Result is always <= ~52 bars.
+ *   >365 days → dynamic (ceil(len/52)) to keep chart bounded
+ * Result is always <= ~52 bars (tested up to 5 calendar years ≈1826 days).
  * Each bucket row has:
  *   - label: short label for axis (e.g. MM-DD or MM-DD–MM-DD)
  *   - title: full tooltip title (e.g. 2026-01-01 – 2026-01-05)
@@ -4752,7 +5224,7 @@ function _bucketDailyTokensForChart(rows) {
   const len = rows.length;
   if (len <= 30) return rows;  // per-day resolution for 7/30-day ranges
 
-  // Target <= 75 bars; derive bucket size
+  // Target <= 52 bars; derive bucket size
   let bucketSize;
   if (len <= 90) {
     bucketSize = 2;
@@ -4761,7 +5233,7 @@ function _bucketDailyTokensForChart(rows) {
   } else if (len <= 365) {
     bucketSize = 8;  // <=52 bars for 365 days (ceil(365/8)=46)
   } else {
-    bucketSize = 8;  // fallback for >365 (shouldn't occur in practice)
+    bucketSize = Math.ceil(len / 52);  // 5-year ≈1826 → 36 → 51 bars, preserves invariant
   }
 
   const result = [];
@@ -4849,8 +5321,9 @@ function _renderInsights(d, box, wikiStatus, skillUsage) {
         const showLabel = idx === 0 || idx === chartRows.length - 1 || idx % labelEvery === 0;
         const titleDate = r.title || r.date;
         const cacheRead = Number(r.cache_read_tokens || 0);
-        // Bounded daily cache hit rate: reads / (input + reads), 0-100%.
-        const cacheDenom = input + cacheRead;
+        // Daily cache hit rate: reads over the full prompt total. The server
+        // already counts cache reads and writes inside input_tokens.
+        const cacheDenom = input;
         const cacheStr = (cacheRead > 0 && cacheDenom > 0)
           ? ` · ${Math.min(100, Math.round((cacheRead / cacheDenom) * 100))}% ${t('insights_model_cache')}`
           : '';
@@ -4926,32 +5399,69 @@ function _renderInsights(d, box, wikiStatus, skillUsage) {
       </div>
     </div>`;
 
-  box.innerHTML = `
-    ${_renderSystemHealthPanel()}
-    ${_renderLlmWikiStatus(wikiStatus)}
-    ${_renderSkillUsage(skillUsage)}
-    <div class="insights-grid">
-      ${overviewCards.map(c => `<div class="insights-stat"><div class="insights-stat-icon">${c.icon}</div><div class="insights-stat-info"><div class="insights-stat-value">${c.value}</div><div class="insights-stat-label">${esc(c.label)}</div></div></div>`).join('')}
-    </div>
-    ${dailyHtml}
-    ${modelHealthHtml}
-    <div class="insights-row insights-usage-grid">
-      ${tokenCards}
-      ${modelsHtml}
-    </div>
-    ${dowHtml}
-    ${hodHtml}
-    <div style="text-align:center;color:var(--muted);font-size:10px;margin-top:12px;opacity:.6">${esc(t('insights_footer').replace('{days}', d.period_days))}</div>
-  `;
+  const periodSel = $('insightsPeriod');
+  // The server tells us which window it ACTUALLY served: "custom" means a
+  // real absolute window was queried (after swap/clamp/DST/5yr-cap), while
+  // "trailing" means the request fell back to the trailing days-window (e.g.
+  // an all-future or fully-invalid custom range).  Never trust the raw
+  // selector/inputs for a range that the server rejected and replaced - that
+  // would render a future/invalid range while the cards/chart show the
+  // trailing query (Greptile P1: 'custom range normalizes to trailing').
+  // Selective fall-back disclosure (#6970 UX r1): the selector says "custom"
+  // but the server served a trailing window instead (an all-future or
+  // fully-invalid range).  Say so right next to the inputs - the footer that
+  // carries the served window sits below the fold.
+  const fellBack = !!(periodSel && periodSel.value === 'custom' && d.mode !== 'custom');
+  const rangeNoteEl = $('insightsRangeNote');
+  if (rangeNoteEl) {
+    rangeNoteEl.textContent = fellBack
+      ? t('insights_range_fallback').replace('{days}', d.period_days)
+      : '';
+    rangeNoteEl.classList.toggle('is-visible', fellBack);
+  }
+  for (const dateEl of [$('insightsStart'), $('insightsEnd')]) {
+    if (!dateEl) continue;
+    if (fellBack) dateEl.setAttribute('aria-invalid', 'true');
+    else dateEl.removeAttribute('aria-invalid');
+  }
+  const isCustomRange = periodSel && periodSel.value === 'custom' && d.mode === 'custom';
+  // The server reports the EFFECTIVE calendar window it actually queried
+  // (after swap, DST alignment, and the 5-year cap).  Use it verbatim; the
+  // trailing footer shows the literal day count instead.
+  const effStart = isCustomRange && d.effective_start;
+  const effEnd = isCustomRange && d.effective_end;
+  const rangeLabel = isCustomRange
+    ? (effStart && effEnd ? t('insights_footer_range').replace('{start}', effStart).replace('{end}', effEnd) : t('insights_footer').replace('{days}', d.period_days))
+    : t('insights_footer').replace('{days}', d.period_days);
+    box.innerHTML = `
+      ${_renderSystemHealthPanel()}
+      ${_renderLlmWikiStatus(wikiStatus)}
+      ${_renderSkillUsage(skillUsage)}
+      <div class="insights-grid">
+        ${overviewCards.map(c => `<div class="insights-stat"><div class="insights-stat-icon">${c.icon}</div><div class="insights-stat-info"><div class="insights-stat-value">${c.value}</div><div class="insights-stat-label">${esc(c.label)}</div></div></div>`).join('')}
+      </div>
+      ${dailyHtml}
+      ${modelHealthHtml}
+      <div class="insights-row insights-usage-grid">
+        ${tokenCards}
+        ${modelsHtml}
+      </div>
+      ${dowHtml}
+      ${hodHtml}
+      <div style="text-align:center;color:var(--muted);font-size:10px;margin-top:12px;opacity:.6">${esc(rangeLabel)}</div>
+    `;
 }
 
 async function clearConversation() {
-  if(!S.session) return;
+  // Bound to the conversation on screen when Clear was clicked.
+  const session=S.session;
+  if(!session) return;
   const _clrMsg=await showConfirmDialog({title:t('clear_conversation_title'),message:t('clear_conversation_message'),confirmLabel:t('clear'),danger:true,focusCancel:true});
-  if(!_clrMsg) return;
+  if(!_clrMsg||_sessionLeftScreen(session)) return;
   try {
     const data = await api('/api/session/clear', {method:'POST',
-      body: JSON.stringify({session_id: S.session.session_id})});
+      body: JSON.stringify({session_id: session.session_id})});
+    if(_sessionLeftScreen(session)) return;
     S.session = data.session;
     S.messages = [];
     S.toolCalls = [];
@@ -4983,6 +5493,7 @@ async function loadSkills() {
   try {
     const data = await api('/api/skills');
     _skillsData = data.skills || [];
+    _skillsData.profile = data.profile;  // #9077: owner the writes echo back
     // Prune collapsed state to only keep categories present in fresh data,
     // avoiding stale keys when categories are renamed or removed server-side.
     const liveCats = new Set(_skillsData.map(s => s.category || '(general)'));
@@ -5023,6 +5534,10 @@ function renderSkills(skills) {
     cats[cat].push(s);
   }
   const box = $('skillsList');
+  // #9077: these rows belong to the profile this list was served for. The
+  // toggles carry that owner, so a click on rows still shown while the cached
+  // list is cleared (profile switch, reload after a refusal) can't send none.
+  const owner = skills ? skills.profile : undefined;
   box.innerHTML = '';
   if (!filtered.length) { box.innerHTML = `<div style="padding:12px;color:var(--muted);font-size:12px">${esc(t('skills_no_match'))}</div>`; return; }
   for (const [cat, items] of Object.entries(cats).sort()) {
@@ -5045,7 +5560,7 @@ function renderSkills(skills) {
       toggle.title = isDisabled ? t('skill_disabled') : t('skill_enabled');
       toggle.addEventListener('click', (ev) => {
         ev.stopPropagation();
-        toggleSkill(skill.name, !isDisabled);
+        toggleSkill(skill.name, !isDisabled, owner);
       });
       const nameEl = document.createElement('span');
       nameEl.className = 'skill-name';
@@ -5066,12 +5581,12 @@ function filterSkills() {
 }
 
 
-async function toggleSkill(name, currentlyEnabled) {
+async function toggleSkill(name, currentlyEnabled, owner) {
   const newEnabled = !currentlyEnabled;
   try {
     const result = await api('/api/skills/toggle', {
       method: 'POST',
-      body: JSON.stringify({ name, enabled: newEnabled })
+      body: JSON.stringify({ name, enabled: newEnabled, expected_profile: owner })
     });
     if (result && result.ok) {
       if (_skillsData) {
@@ -5084,7 +5599,8 @@ async function toggleSkill(name, currentlyEnabled) {
       setStatus((result && result.error) || t('skill_toggle_failed'));
     }
   } catch(e) {
-    setStatus(t('skill_toggle_failed') + e.message);
+    showToast(t('skill_toggle_failed') + e.message, 'error');
+    if (e && e.status === 409) { _skillsData = null; await loadSkills(); }  // #9077: reload the stale list
   }
 }
 
@@ -5593,9 +6109,9 @@ function _renderMemoryEdit(section) {
       <form class="detail-form" onsubmit="event.preventDefault(); submitMemorySave();">
         <div class="detail-form-row">
           <label for="memEditContent">${esc(t('memory_notes_label'))}</label>
-          <textarea id="memEditContent" rows="20" spellcheck="false">${esc(content)}</textarea>
+          <textarea id="memEditContent" rows="20" spellcheck="false" data-profile="${esc((_memoryData && _memoryData.profile) || '')}">${esc(content)}</textarea>
         </div>
-        <div id="memEditError" class="detail-form-error" style="display:none"></div>
+        <div id="memEditError" class="detail-form-error" role="alert" style="display:none"></div>
       </form>
     </div>`;
   body.style.display = '';
@@ -5700,12 +6216,19 @@ async function submitMemorySave() {
   if (!ta) return;
   if (errEl) errEl.style.display = 'none';
   try {
-    await api('/api/memory/write', {method:'POST', body: JSON.stringify({section: _currentMemorySection, content: ta.value})});
+    // #9077: expected_profile = the profile this editor's content was loaded for.
+    await api('/api/memory/write', {method:'POST', body: JSON.stringify({section: _currentMemorySection, content: ta.value,
+      expected_profile: (ta.dataset && ta.dataset.profile) || undefined})});
     showToast(t('memory_saved'));
     await loadMemory(true);
     _renderMemoryDetail(_currentMemorySection);
   } catch(e) {
-    if (errEl) { errEl.textContent = t('error_prefix') + e.message; errEl.style.display = ''; }
+    if (errEl) {
+      errEl.textContent = t('error_prefix') + e.message; errEl.style.display = '';
+      // Phones: keep the error in view above the soft keyboard (#9077).
+      if (typeof errEl.scrollIntoView === 'function') errEl.scrollIntoView({block: 'nearest'});
+    }
+    if (e && e.status === 409) await loadMemory(true);  // refresh; the open editor keeps the typed text
   }
 }
 
@@ -6201,10 +6724,6 @@ function renderWorkspacesPanel(workspaces){
 
     panel.appendChild(row);
   }
-  const hint=document.createElement('div');
-  hint.style.cssText='font-size:11px;color:var(--muted);padding:8px 0';
-  hint.textContent=t('workspace_paths_validated_hint');
-  panel.appendChild(hint);
   // Re-render detail if we have one cached and we're not in a form
   if (_currentWorkspaceDetail && _workspaceMode !== 'create' && _workspaceMode !== 'edit') {
     const refreshed = workspaces.find(w => w.path === _currentWorkspaceDetail.path);
@@ -6498,7 +7017,7 @@ async function promptWorkspacePath(){
       // System-minted session (#6022): worktree:false is explicit so a config
       // worktree default can't leak a worktree from a workspace prompt.
       const r=await api('/api/session/new',{method:'POST',body:JSON.stringify({workspace:ws,worktree:false})});
-      if(r&&r.session){S._pendingSessionToolsets=null;S.session=r.session;S.messages=[];if(typeof syncTopbar==='function')syncTopbar();if(typeof renderMessages==='function')renderMessages();if(typeof renderSessionList==='function')await renderSessionList();}
+      if(r&&r.session){S._pendingSessionToolsets=null;S.session=r.session;if(typeof _applyYoloState==='function')_applyYoloState(r.session.session_id,false,{reset:true});S.messages=[];if(typeof syncTopbar==='function')syncTopbar();if(typeof renderMessages==='function')renderMessages();if(typeof renderSessionList==='function')await renderSessionList();}
     }catch(e){showToast(t('workspace_switch_failed')+e.message);return;}
     if(!S.session)return;
   }
@@ -6526,6 +7045,38 @@ async function promptWorkspacePath(){
   }
 }
 
+// #8514 (review): one place decides what a workspace transition does to the open
+// preview, and it answers with unsaved TEXT rather than with what is on screen.
+// `_previewDirty` is deliberately false for a closed panel, so gating a
+// transition on it let a hidden edit cross into another workspace, where the
+// session's next Save resolved its relative path against the new tree and wrote
+// A's text into B's same-named file.
+//   - different workspace + unsaved text  → ask, and honour Cancel before the
+//     session workspace is mutated or a new chat is created;
+//   - different workspace + clean editor  → drop the editor silently (it belongs
+//     to the tree we are leaving, so it must not stay savable);
+//   - same workspace (in-place refresh / directory navigation) → leave the
+//     preview alone: loadDir() preserves its hidden edits, nothing to warn about.
+async function _settlePreviewForWorkspaceSwitch(targetWs){
+  const cur=(S.session&&S.session.workspace)||'';
+  const target=targetWs||cur;
+  if(!cur||!target||String(target)===String(cur)) return true;
+  if(typeof _previewNeedsDiscardPrompt==='function'&&_previewNeedsDiscardPrompt()){
+    const discard=await showConfirmDialog({
+      title:t('discard_file_edits_title'),
+      message:t('discard_file_edits_message'),
+      confirmLabel:t('discard'),
+      danger:true
+    });
+    if(!discard) return false;
+  }
+  if(typeof _previewBelongsToWorkspace==='function'&&!_previewBelongsToWorkspace(target)){
+    if(typeof cancelEditMode==='function')cancelEditMode();
+    if(typeof clearPreview==='function')clearPreview({keepPanelOpen:true});
+  }
+  return true;
+}
+
 async function switchToWorkspace(path,name){
   // Opus review Q6: if called from blank page, auto-create a session bound to
   // the requested workspace so the switch doesn't silently no-op.
@@ -6536,7 +7087,7 @@ async function switchToWorkspace(path,name){
       // System-minted session (#6022): explicit worktree:false — a workspace
       // switch from a blank page is not deliberate New Chat intent.
       const r=await api('/api/session/new',{method:'POST',body:JSON.stringify({workspace:ws,worktree:false})});
-      if(r&&r.session){S._pendingSessionToolsets=null;S.session=r.session;S.messages=[];if(typeof syncTopbar==='function')syncTopbar();if(typeof renderMessages==='function')renderMessages();if(typeof renderSessionList==='function')await renderSessionList();}
+      if(r&&r.session){S._pendingSessionToolsets=null;S.session=r.session;if(typeof _applyYoloState==='function')_applyYoloState(r.session.session_id,false,{reset:true});S.messages=[];if(typeof syncTopbar==='function')syncTopbar();if(typeof renderMessages==='function')renderMessages();if(typeof renderSessionList==='function')await renderSessionList();}
     }catch(e){if(typeof setStatus==='function')setStatus(t('switch_failed')+e.message);return;}
     if(!S.session)return;
   }
@@ -6557,17 +7108,8 @@ async function switchToWorkspace(path,name){
     S.session && S.session.workspace && path && path!==S.session.workspace &&
     Array.isArray(S.messages) && S.messages.length>0
   ){
-    if(typeof _previewDirty!=='undefined'&&_previewDirty){
-      const discard=await showConfirmDialog({
-        title:t('discard_file_edits_title'),
-        message:t('discard_file_edits_message'),
-        confirmLabel:t('discard'),
-        danger:true
-      });
-      if(!discard)return;
-      if(typeof cancelEditMode==='function')cancelEditMode();
-      if(typeof clearPreview==='function')clearPreview();
-    }
+    if(typeof _settlePreviewForWorkspaceSwitch==='function'
+       && !(await _settlePreviewForWorkspaceSwitch(path))) return;
     closeWsDropdown();
     // Bind the new chat to the selected workspace via the one-shot flag newSession() reads.
     S._profileSwitchWorkspace=path;
@@ -6580,17 +7122,8 @@ async function switchToWorkspace(path,name){
     showToast(t('workspace_switched_new_chat',name||getWorkspaceFriendlyName(path)));
     return;
   }
-  if(typeof _previewDirty!=='undefined'&&_previewDirty){
-    const discard=await showConfirmDialog({
-      title:t('discard_file_edits_title'),
-      message:t('discard_file_edits_message'),
-      confirmLabel:t('discard'),
-      danger:true
-    });
-    if(!discard)return;
-    if(typeof cancelEditMode==='function')cancelEditMode();
-    if(typeof clearPreview==='function')clearPreview();
-  }
+  if(typeof _settlePreviewForWorkspaceSwitch==='function'
+     && !(await _settlePreviewForWorkspaceSwitch(path))) return;
   const composerDd=(typeof $==='function')?$('composerWsDropdown'):null;
   const restoreComposerFocusTarget=(composerDd&&composerDd.classList.contains('open')&&typeof _getComposerWorkspaceFocusTarget==='function')
     ? _getComposerWorkspaceFocusTarget()
@@ -6726,6 +7259,27 @@ function _openProfileDropdownShell(){
 }
 
 async function _profileSwitchPanelLoad(){
+  _resetProfileScopedPanelState();
+  if (_currentPanel === 'skills') await loadSkills();
+  if (_currentPanel === 'memory') await loadMemory();
+  if (_currentPanel === 'tasks') await loadCrons();
+  if (_currentPanel === 'kanban') await loadKanban();
+  if (_currentPanel === 'profiles') await loadProfilesPanel();
+  if (_currentPanel === 'workspaces') await loadWorkspacesPanel();
+}
+
+// Synchronous half of the profile-switch panel reset: drops the previous
+// profile's Tasks state (detail, edit id, pre-form snapshot, duplicate flag,
+// cross-profile view, cached list and rendered rows, cron skill cache) without
+// any network. Shared by the canonical switch
+// (through _profileSwitchPanelLoad) and the session-load switch in
+// sessions.js (#9069), which must not leave a Duplicate/Edit form that would
+// write the previous profile's job under the new profile's cookie.
+function _resetProfileScopedPanelState(){
+  // Retire any loadCrons() still in flight for the previous profile (#6767
+  // latest-wins). With Tasks hidden no newer load supersedes it, and its reply
+  // would otherwise publish that profile's writable rows under this one.
+  ++_cronLoadGeneration;
   // Cross-profile cron visibility is an active-profile opt-in; never carry it
   // into the next profile when the Tasks panel wasn't the visible panel.
   _showAllCronProfiles = false;
@@ -6734,12 +7288,18 @@ async function _profileSwitchPanelLoad(){
   _editingCronId = null;
   _cronIsDuplicate = false;
   _clearCronDetail();
-  if (_currentPanel === 'skills') await loadSkills();
-  if (_currentPanel === 'memory') await loadMemory();
-  if (_currentPanel === 'tasks') await loadCrons();
-  if (_currentPanel === 'kanban') await loadKanban();
-  if (_currentPanel === 'profiles') await loadProfilesPanel();
-  if (_currentPanel === 'workspaces') await loadWorkspacesPanel();
+  // #9080: the previous profile's rows stayed rendered (and clickable, their
+  // handlers holding that profile's jobs) until the new /api/crons reply
+  // landed, so Duplicate + Save on one created it in this profile. Drop the
+  // cached list (an empty array: its readers call .find on it) and the rows.
+  _cronList = [];
+  // typeof-tolerant like the counter ops in switchToProfile: frontend test
+  // harnesses eval this helper in isolation, without ui.js's $().
+  const cronListBox = typeof $ === 'function' ? $('cronList') : null;
+  if (cronListBox) cronListBox.innerHTML = '';
+  // The cron form's skill autocomplete cache is per profile too; the next
+  // Duplicate/Edit form open refetches /api/skills for this profile.
+  _cronSkillsCache = null;
 }
 
 // ── Tab-visibility reconciliation guard ────────────────────────────────────
@@ -7233,6 +7793,15 @@ async function switchToProfile(name) {
   // context change where dismissing those transient affordances is correct.
   if (typeof _renamingSid !== 'undefined' && _renamingSid) _renamingSid = null;
   if (typeof closeSessionActionMenu === 'function') closeSessionActionMenu();
+  // #7685 finding 3/4/5: drop the previous profile's Scripts rows now.
+  // Without this the next profile kept showing the earlier profile's scripts
+  // until the user clicked the subtab, and a late reply from the old owner
+  // could then overwrite the new one's list. The shared invalidate helper
+  // bumps the pane's transition generation so requests already in flight are
+  // refused at publication, and marks the visible pane for refresh.
+  if (typeof _invalidateScriptsForProfileSwitch === 'function') {
+    _invalidateScriptsForProfileSwitch();
+  }
   // Determine whether the current session must be replaced instead of being
   // retagged in place. A session with messages/active runtime belongs to the
   // current profile. After the profile-switch POST returns, we also treat an
@@ -7250,6 +7819,7 @@ async function switchToProfile(name) {
     sessionInProgress = true;
   }
   const _workspaceVisibleAtStart = typeof _workspacePanelMode !== 'undefined' && _workspacePanelMode !== 'closed';
+  let _reasoningSwitchHeld = false;
   // Stale-snapshot guard ownership for THIS switch: armed the instant
   // S.activeProfile changes (see below), handed to the settings reconciliation
   // on success, released in `finally` on every other exit. The counter arms are
@@ -7283,8 +7853,16 @@ async function switchToProfile(name) {
     // red error while the real switch completes and renders. The catch block below is
     // the single source of truth for switch failure and is gated on _switchGen, so the
     // error surfaces ONLY when the CURRENT switch genuinely fails (@rodboev review, #4662).
+    // Effort saves queued in the previous profile must go out under its cookie.
+    if (typeof _beginReasoningProfileSwitch === 'function') {
+      _reasoningSwitchHeld = true;
+      await _beginReasoningProfileSwitch();
+    }
     const data = await api('/api/profile/switch', { method: 'POST', body: JSON.stringify({ name }), timeoutToast: false });
     if (_switchGen !== _profileSwitchGeneration) return false;
+    // A retained empty-composer pick belongs to the old profile's providers; keeping it
+    // would make New Chat / Send post the old profile's model (#6506 gate).
+    if (typeof _clearEmptyComposerModelOverride === 'function') _clearEmptyComposerModelOverride();
     S.activeProfile = data.active || name;
     S.activeProfileIsDefault = !!data.is_default;
     // The switch's optimistic chip already claims the new profile, but the
@@ -7302,6 +7880,33 @@ async function switchToProfile(name) {
     if (typeof _tabVisReconcilePending === 'number') _tabVisReconcilePending++;
     if (typeof _resetCronUnreadForProfileSwitch === 'function') {
       _resetCronUnreadForProfileSwitch();
+    }
+    // #9080: the server serves the new profile from here on, so drop the previous
+    // profile's Tasks rows/list/detail/form state NOW, as the session-load switch
+    // does at accept. Waiting for _profileSwitchPanelLoad() at the end left the
+    // old rows clickable across the awaited session-list render below, and a
+    // Duplicate + Save in that window created the old profile's job in this one.
+    // The later call there is idempotent (and retires any Tasks load started
+    // in between before reloading a visible panel).
+    if (typeof _resetProfileScopedPanelState === 'function') _resetProfileScopedPanelState();
+    // #7685 finding 3/4/5: the switch is accepted, so the Scripts pane's
+    // owner is now this profile. If it was the visible subtab, refresh it for
+    // the new owner (its rows were cleared at switch start). The load's own
+    // owner/generation gate drops any still-in-flight reply from the old
+    // owner.
+    //
+    // #7685 finding 1 (MUST-FIX): invalidate AGAIN here, at accept. The
+    // canonical switch does not change S.activeProfile until its POST
+    // returns, so a list load issued while the switch was PENDING captured
+    // the OLD owner key and passed its gate — it repainted the previous
+    // profile's rows under the new profile. Bumping the generation at accept
+    // retires that in-flight reply, and the refresh below repopulates the
+    // pane for the owner that is now current.
+    if (typeof _invalidateScriptsForProfileSwitch === 'function') {
+      _invalidateScriptsForProfileSwitch();
+    }
+    if (typeof _refreshScriptsAfterProfileSwitch === 'function') {
+      _refreshScriptsAfterProfileSwitch();
     }
     // #7509: the slash-skill caches hold the previous profile's disabled-filtered
     // /api/skills payload, so drop them once the switch has actually succeeded —
@@ -7518,13 +8123,21 @@ async function switchToProfile(name) {
         loadDir('.');
       } else if (_workspaceVisibleAtStart && typeof clearWorkspaceTreeSkeleton === 'function') {
         // No workspace to restore on the (still-current) previous profile —
-        // clear the up-front workspace skeleton so it doesn't strand on a switch
+        // clear the up-front workspace skeleton so it can't strand on a switch
         // failure, mirroring the success-path no-workspace handling (#4662).
         clearWorkspaceTreeSkeleton();
+      }
+      // #7685 finding 5: the Scripts pane was cleared at switch start but the
+      // switch never took effect, so the old profile is still active. Restore
+      // it for that profile instead of leaving the pane blank. The refresh is
+      // silent-on-error so a failed restore cannot paint a spurious banner.
+      if (typeof _refreshScriptsAfterProfileSwitch === 'function') {
+        _refreshScriptsAfterProfileSwitch();
       }
     }
     return false;
   } finally {
+    if (_reasoningSwitchHeld) _endReasoningProfileSwitch();
     // Always remove loading indicator regardless of success or failure
     if (_switchGen === _profileSwitchGeneration && _chip) { _chip.classList.remove('switching'); _chip.disabled = false; }
     if (_switchGen === _profileSwitchGeneration && _titlebarBtn) { _titlebarBtn.classList.remove('switching'); _titlebarBtn.disabled = false; }
@@ -8914,7 +9527,11 @@ if(typeof window!=='undefined') window._pickChatActivityDisplayMode=_pickChatAct
 function _pickTransparentEventTimestamps(enabled){
   _syncTransparentEventTimestampsControl(enabled,window._chatActivityDisplayMode);
   if(typeof clearMessageRenderCache==='function') clearMessageRenderCache();
-  if(typeof renderMessages==='function') renderMessages({preserveScroll:true});
+  // Reconcile both preserved live rows and settled history immediately. A full
+  // transcript rebuild can restore a structurally-ahead live turn unchanged.
+  if(typeof _syncTransparentEventTimestampVisibility==='function'){
+    document.querySelectorAll('#msgInner .transparent-event-row').forEach(_syncTransparentEventTimestampVisibility);
+  }
   _scheduleAppearanceAutosave();
 }
 if(typeof window!=='undefined') window._pickTransparentEventTimestamps=_pickTransparentEventTimestamps;
@@ -9046,14 +9663,29 @@ const _SETTINGS_SPEECH_STORAGE_KEYS={
   voice_silence_ms:'hermes-voice-silence-ms',
   raw_audio_mode:'hermes-raw-audio-mode',
 };
+const _SETTINGS_SPEECH_CONTROL_IDS={
+  raw_audio_mode:'settingsRawAudio',
+  tts_enabled:'settingsTtsEnabled',
+  tts_auto_read:'settingsTtsAutoRead',
+  voice_mode_button:'settingsVoiceModeEnabled',
+  tts_engine:'settingsTtsEngine',
+  tts_voice:'settingsTtsVoice',
+  tts_rate:'settingsTtsRate',
+  tts_pitch:'settingsTtsPitch',
+};
 let _settingsSpeechPersistedKeys=new Set();
 let _settingsSpeechLocalStorageKeys=new Set();
 let _settingsSpeechChangedKeys=new Set();
+let _settingsSpeechDesiredValues={};
+let _settingsSpeechRefusedKeys=new Set();
+let _unappliedSpeechServerValues={};
 
 function _captureSpeechPreferenceOwnership(settings){
   _settingsSpeechPersistedKeys=new Set(Array.isArray(settings&&settings.persisted_speech_keys)?settings.persisted_speech_keys:[]);
   _settingsSpeechLocalStorageKeys=new Set();
   _settingsSpeechChangedKeys=new Set();
+  _settingsSpeechDesiredValues={};
+  _settingsSpeechRefusedKeys=new Set();
   Object.entries(_SETTINGS_SPEECH_STORAGE_KEYS).forEach(([settingKey,storageKey])=>{
     try{if(localStorage.getItem(storageKey)!==null) _settingsSpeechLocalStorageKeys.add(settingKey);}catch(_){}
   });
@@ -9063,18 +9695,143 @@ function _speechPreferenceIsOwned(settingKey){
   return _settingsSpeechPersistedKeys.has(settingKey)||_settingsSpeechLocalStorageKeys.has(settingKey)||_settingsSpeechChangedKeys.has(settingKey);
 }
 
-function _markSpeechPreferenceChanged(settingKey){
+function _markSpeechPreferenceChanged(settingKey,desiredValue,writeRefused){
   _settingsSpeechChangedKeys.add(settingKey);
+  if(desiredValue!==undefined){
+    _settingsSpeechDesiredValues[settingKey]=desiredValue;
+  }else{
+    try{
+      const controlId=_SETTINGS_SPEECH_CONTROL_IDS[settingKey];
+      const el=(typeof $==='function'&&controlId)?$(controlId):null;
+      if(el){
+        if(settingKey==='raw_audio_mode'||settingKey==='tts_enabled'||settingKey==='tts_auto_read'||settingKey==='voice_mode_button'||settingKey==='voice_continuous') _settingsSpeechDesiredValues[settingKey]=!!el.checked;
+        else if(el.value!==undefined) _settingsSpeechDesiredValues[settingKey]=(settingKey==='tts_rate'||settingKey==='tts_pitch')?parseFloat(el.value):el.value;
+      }
+    }catch(_){}
+  }
+  if(writeRefused!==undefined){
+    if(writeRefused) _settingsSpeechRefusedKeys.add(settingKey);
+    else _settingsSpeechRefusedKeys.delete(settingKey);
+  }else{
+    if(_settingsLastStorageWriteRefused) _settingsSpeechRefusedKeys.add(settingKey);
+    else _settingsSpeechRefusedKeys.delete(settingKey);
+  }
+}
+
+// #8708: every Settings localStorage write is a best-effort mirror of the
+// server-authoritative value. `/api/settings` stays the durable source, so a
+// refused write (quota exceeded, storage disabled in some private-mode
+// browsers) must never abort hydration nor the rest of a control's onchange
+// handler. Catch it here, report the first refusal once, and keep going.
+// #8749: return whether the mirror actually landed. Hydration needs that
+// outcome to decide between the server value and the cache value the runtime
+// consumers in boot.js actually read.
+let _settingsStorageWriteRefusedWarned=false;
+let _settingsLastStorageWriteRefused=false;
+function _writeSettingsStorageMirror(storageKey,value){
+  try{
+    localStorage.setItem(storageKey,String(value));
+    _settingsLastStorageWriteRefused=false;
+    return true;
+  }catch(e){
+    _settingsLastStorageWriteRefused=true;
+    if(!_settingsStorageWriteRefusedWarned){
+      _settingsStorageWriteRefusedWarned=true;
+      console.warn('[settings] localStorage write refused; server value not applied to this browser cache',storageKey,e);
+    }
+    return false;
+  }
 }
 
 function _syncSpeechPreferenceCache(settingKey,value){
   if(!_speechPreferenceIsOwned(settingKey)) return;
   const storageKey=_SETTINGS_SPEECH_STORAGE_KEYS[settingKey];
-  if(storageKey) localStorage.setItem(storageKey,String(value));
+  if(storageKey) return _writeSettingsStorageMirror(storageKey,value);
+}
+
+// The note is its own line under the control's whole .settings-field row:
+// inside the control's flex parent it squeezed a slider track or a checkbox label.
+function _unappliedNoteHost(controlEl){
+  const row=typeof controlEl.closest==='function'?controlEl.closest('.settings-field'):null;
+  return (row&&row!==controlEl&&typeof row.appendChild==='function')?row:controlEl.parentElement;
+}
+
+function _findUnappliedSpeechNote(controlEl){
+  if(!controlEl) return null;
+  const host=_unappliedNoteHost(controlEl);
+  if(host && typeof host.querySelector==='function'){
+    const found=host.querySelector('.settings-unapplied-note');
+    if(found) return found;
+  }
+  // `children` is an HTMLCollection in the browser, so avoid Array#find.
+  if(controlEl.children && controlEl.children.length){
+    for(let i=0;i<controlEl.children.length;i++){
+      const child=controlEl.children[i];
+      if(child&&child.className==='settings-unapplied-note') return child;
+    }
+  }
+  return null;
+}
+
+function _setControlUnappliedNote(controlEl,isUnapplied){
+  if(!controlEl || typeof controlEl !== 'object') return;
+  const noteText=typeof t==='function'?t('settings_unapplied_note'):'settings_unapplied_note';
+  if(isUnapplied){
+    controlEl.title=noteText;
+    if(controlEl.dataset) controlEl.dataset.unapplied='true';
+    let note=_findUnappliedSpeechNote(controlEl);
+    const host=_unappliedNoteHost(controlEl);
+    if(!note && host && typeof host.appendChild==='function'){
+      note=document.createElement('span');
+      note.className='settings-unapplied-note';
+      note.style.fontSize='11px';
+      note.style.color='var(--muted)';
+      note.style.marginTop='4px';
+      host.appendChild(note);
+    }
+    if(!note && typeof controlEl.appendChild==='function'){
+      // Inputs cannot take children; keep the title/dataset note if the row is
+      // not in the DOM yet instead of letting the insertion abort hydration.
+      try{
+        note=document.createElement('span');
+        note.className='settings-unapplied-note';
+        controlEl.appendChild(note);
+      }catch(_){note=null;}
+    }
+    if(note){
+      note.textContent='('+noteText+')';
+      if(note.dataset) note.dataset.unapplied='true';
+      if(note.style) note.style.display='block';
+    }
+    controlEl.unappliedNote=note;
+  }else{
+    if(controlEl.title===noteText) controlEl.title='';
+    if(controlEl.dataset) delete controlEl.dataset.unapplied;
+    const note=controlEl.unappliedNote||_findUnappliedSpeechNote(controlEl);
+    if(note){
+      if(typeof note.remove==='function') note.remove();
+      else if(note.style) note.style.display='none';
+    }
+    delete controlEl.unappliedNote;
+  }
+}
+
+function _speechValuesEqual(a,b){
+  const hasNumber=typeof a==='number'||typeof b==='number';
+  if(hasNumber&&Number.isFinite(Number(a))&&Number.isFinite(Number(b))) return Number(a)===Number(b);
+  return String(a)===String(b);
 }
 
 function _setOwnedSpeechPayload(payload,settingKey,value){
-  if(_speechPreferenceIsOwned(settingKey)) payload[settingKey]=value;
+  if(!_speechPreferenceIsOwned(settingKey)) return;
+  if(!_settingsSpeechChangedKeys.has(settingKey) && Object.prototype.hasOwnProperty.call(_unappliedSpeechServerValues,settingKey)){
+    // #8749: the mirror write was refused, so the UI value is the stale cache
+    // (or the runtime fallback), not the durable server value. Omit the key
+    // from unrelated saves; the server keeps what it already has. Only an
+    // explicit user edit (_settingsSpeechChangedKeys) may replace it.
+    return;
+  }
+  payload[settingKey]=value;
 }
 
 function _preferencesPayloadFromUi(){
@@ -9087,6 +9844,8 @@ function _preferencesPayloadFromUi(){
   if(showUsageCb) payload.show_token_usage=showUsageCb.checked;
   const showQuotaChipCb=$('settingsShowQuotaChip');
   if(showQuotaChipCb) payload.show_quota_chip=showQuotaChipCb.checked;
+  const quotaChipWindowSel=$('settingsQuotaChipWindow');
+  if(quotaChipWindowSel) payload.quota_chip_window=_normalizeQuotaChipWindow(quotaChipWindowSel.value);
   const showConversationOutlineCb=$('settingsShowConversationOutline');
   if(showConversationOutlineCb) payload.show_conversation_outline=showConversationOutlineCb.checked;
   const hideSuggestionsCb=$('settingsHideSuggestions');
@@ -9106,6 +9865,8 @@ function _preferencesPayloadFromUi(){
   if(showTpsCb) payload.show_tps=showTpsCb.checked;
   const fadeTextCb=$('settingsFadeTextEffect');
   if(fadeTextCb) payload.fade_text_effect=fadeTextCb.checked;
+  const screenReaderModeCb=$('settingsScreenReaderMode');
+  if(screenReaderModeCb) payload.screen_reader_mode=screenReaderModeCb.checked;
   const terminalAutoExpandCb=$('settingsTerminalAutoExpand');
   if(terminalAutoExpandCb) payload.terminal_auto_expand_on_output=terminalAutoExpandCb.checked;
   const workspaceTodosTabCb=$('settingsWorkspaceTodosTab');
@@ -9239,8 +10000,10 @@ function _setPreferencesAutosaveStatus(state,owner){
 
 function _rememberPreferencesSaved(payload){
   if(!payload) return;
-  if(payload.send_key!==undefined) localStorage.setItem('hermes-pref-send_key',payload.send_key);
-  if(payload.language!==undefined) localStorage.setItem('hermes-pref-language',payload.language);
+  // #8749: these run before the autosave timer is armed. A refused write must
+  // not throw here, or the Settings change never reaches the server.
+  if(payload.send_key!==undefined) _writeSettingsStorageMirror('hermes-pref-send_key',payload.send_key);
+  if(payload.language!==undefined) _writeSettingsStorageMirror('hermes-pref-language',payload.language);
 }
 
 function _applyWorkspaceTodosTabVisibility(){
@@ -9280,6 +10043,9 @@ function _schedulePreferencesAutosave(){
 async function _autosavePreferencesSettings(payload){
   try{
     const saved=await _enqueueSettingsPost({method:'POST',body:JSON.stringify(payload)});
+    if(payload&&payload.screen_reader_mode!==undefined){
+      setScreenReaderMode(saved&&saved.screen_reader_mode);
+    }
     if(payload&&payload.terminal_auto_expand_on_output!==undefined){
       window._terminalAutoExpandOnOutput=!!(saved&&saved.terminal_auto_expand_on_output);
     }
@@ -9508,7 +10274,7 @@ async function loadSettingsPanel(){
     if(skinSel) skinSel.value=skinVal;
     if(typeof _buildSkinPicker==='function') _buildSkinPicker(skinVal);
     const fontSizeVal=settings.font_size||localStorage.getItem('hermes-font-size')||'default';
-    localStorage.setItem('hermes-font-size',fontSizeVal);
+    _writeSettingsStorageMirror('hermes-font-size',fontSizeVal);
     if(typeof _applyFontSize==='function') _applyFontSize(fontSizeVal);
     const fontSizeSel=$('settingsFontSize');
     if(fontSizeSel) fontSizeSel.value=fontSizeVal;
@@ -9813,7 +10579,25 @@ async function loadSettingsPanel(){
       window._showQuotaChip=showQuotaChipCb.checked;
       showQuotaChipCb.addEventListener('change',()=>{
         window._showQuotaChip=showQuotaChipCb.checked;
-        if(typeof refreshProviderQuotaIndicator==='function') refreshProviderQuotaIndicator();
+        if(typeof refreshProviderQuotaIndicator==='function'){
+          const provider=(typeof _currentQuotaProvider==='function')
+            ? _currentQuotaProvider()
+            : ((typeof S!=='undefined'&&S&&S.session&&S.session.model_provider)||null);
+          void refreshProviderQuotaIndicator(provider);
+        }
+        _schedulePreferencesAutosave();
+      },{once:false});
+    }
+    const quotaChipWindowSel=$('settingsQuotaChipWindow');
+    if(quotaChipWindowSel){
+      quotaChipWindowSel.value=_normalizeQuotaChipWindow(settings.quota_chip_window);
+      window._quotaChipWindow=quotaChipWindowSel.value;
+      // Only meaningful while the chip is shown; the saved choice is kept either way.
+      quotaChipWindowSel.disabled=showQuotaChipCb?!showQuotaChipCb.checked:false;
+      if(showQuotaChipCb){showQuotaChipCb.addEventListener('change',function(){quotaChipWindowSel.disabled=!showQuotaChipCb.checked;},{once:false});}
+      quotaChipWindowSel.addEventListener('change',()=>{
+        window._quotaChipWindow=_normalizeQuotaChipWindow(quotaChipWindowSel.value);
+        if(typeof refreshProviderQuotaIndicator==='function') refreshProviderQuotaIndicator(typeof _currentQuotaProvider==='function'?_currentQuotaProvider():undefined);
         _schedulePreferencesAutosave();
       },{once:false});
     }
@@ -9887,6 +10671,8 @@ async function loadSettingsPanel(){
     }
     const terminalAutoExpandCb=$('settingsTerminalAutoExpand');
     if(terminalAutoExpandCb){terminalAutoExpandCb.checked=!!settings.terminal_auto_expand_on_output;window._terminalAutoExpandOnOutput=terminalAutoExpandCb.checked;terminalAutoExpandCb.addEventListener('change',_schedulePreferencesAutosave,{once:false});}
+    const screenReaderModeCb=$('settingsScreenReaderMode');
+    if(screenReaderModeCb){screenReaderModeCb.checked=!!settings.screen_reader_mode;setScreenReaderMode(screenReaderModeCb.checked);screenReaderModeCb.addEventListener('change',_schedulePreferencesAutosave,{once:false});}
     const workspaceTodosTabCb=$('settingsWorkspaceTodosTab');
     if(workspaceTodosTabCb){
       workspaceTodosTabCb.checked=!!settings.workspace_todos_tab;
@@ -9979,13 +10765,72 @@ async function loadSettingsPanel(){
         : []
     );
     _captureSpeechPreferenceOwnership(settings);
-    const _speechSetting=function(key,storageKey,fallback,kind){
+    const _SETTINGS_SPEECH_CONTROL_IDS={
+      raw_audio_mode:'settingsRawAudio',
+      tts_enabled:'settingsTtsEnabled',
+      tts_auto_read:'settingsTtsAutoRead',
+      voice_mode_button:'settingsVoiceModeEnabled',
+      tts_engine:'settingsTtsEngine',
+      tts_voice:'settingsTtsVoice',
+      tts_rate:'settingsTtsRate',
+      tts_pitch:'settingsTtsPitch',
+    };
+    // boot.js applies these directly from the server payload before/while the
+    // panel hydrates, so their effective runtime value is the server value even
+    // when the localStorage mirror is refused. Everything else is read back from
+    // localStorage by the boot consumers.
+    const _SETTINGS_SPEECH_SERVER_APPLIED_KEYS=new Set(['raw_audio_mode']);
+    _unappliedSpeechServerValues={};
+    const _speechSetting=function(key,storageKey,fallback,controlEl){
+      const el=(controlEl&&typeof controlEl==='object')?controlEl:(typeof $==='function'&&_SETTINGS_SPEECH_CONTROL_IDS[key]?$(_SETTINGS_SPEECH_CONTROL_IDS[key]):null);
       const stored=localStorage.getItem(storageKey);
-      if(settings&&persistedSpeechKeys.has(key)) return settings[key];
+      if(_settingsSpeechChangedKeys.has(key)){
+        // A later re-population (for example `voiceschanged` re-running
+        // `_populateTtsVoices`) must not resurrect the unapplied state or
+        // overwrite the user's explicit choice with the stale server value.
+        const hasDesired=Object.prototype.hasOwnProperty.call(_settingsSpeechDesiredValues,key);
+        const desired=hasDesired?_settingsSpeechDesiredValues[key]:(stored===null?fallback:stored);
+        const isRefused=_settingsSpeechRefusedKeys.has(key);
+        if(el) _setControlUnappliedNote(el,isRefused);
+        return desired;
+      }
+      if(settings&&persistedSpeechKeys.has(key)){
+        // #5435 contract: if(settings&&persistedSpeechKeys.has(key)) return settings[key];
+        // #8749 extends it: that return is now gated on whether the mirror
+        // write landed. When the browser refuses the write, the runtime
+        // consumers in boot.js keep reading the old cache entry, so the
+        // control must show that effective value (and carry a note) instead of
+        // pretending the server value applied. The server value is kept out of
+        // unrelated saves until the user edits the control.
+        const serverVal=settings[key];
+        const mirrorOk=_writeSettingsStorageMirror(storageKey,serverVal);
+        if(mirrorOk){
+          if(el) _setControlUnappliedNote(el,false);
+          return serverVal;
+        }
+        if(_SETTINGS_SPEECH_SERVER_APPLIED_KEYS.has(key)&&serverVal!==undefined){
+          // boot.js already applied this value in memory (raw audio), so the
+          // refused cache write did not leave the control divergent and an
+          // unrelated save may still send it.
+          if(el) _setControlUnappliedNote(el,false);
+          return serverVal;
+        }
+        // The server value did not reach this browser's runtime; remember it so
+        // unrelated saves omit the key instead of persisting the stale cache.
+        _unappliedSpeechServerValues[key]=serverVal;
+        const effective=stored===null?fallback:stored;
+        const effectiveMatchesServer=_speechValuesEqual(effective,serverVal);
+        if(el) _setControlUnappliedNote(el,!effectiveMatchesServer);
+        // The runtime consumers read localStorage (or their fallback when no
+        // cache entry exists), so `effective` is what the control must show
+        // while the refused write leaves the server value unapplied here.
+        return effective;
+      }
+      if(el) _setControlUnappliedNote(el,false);
       return stored===null?fallback:stored;
     };
-    const _speechBool=function(key,storageKey,fallback){
-      const value=_speechSetting(key,storageKey,fallback,'bool');
+    const _speechBool=function(key,storageKey,fallback,controlEl){
+      const value=_speechSetting(key,storageKey,fallback,controlEl);
       return value===true||value==='true';
     };
     const rawAudioCb=$('settingsRawAudio');
@@ -9993,8 +10838,10 @@ async function loadSettingsPanel(){
       rawAudioCb.checked=_speechBool('raw_audio_mode','hermes-raw-audio-mode',false);
       rawAudioCb.onchange=function(){
         _markSpeechPreferenceChanged('raw_audio_mode');
+        delete _unappliedSpeechServerValues['raw_audio_mode'];
+        _setControlUnappliedNote(this,false);
         if(typeof window._applyRawAudioModePreference==='function') window._applyRawAudioModePreference(this.checked);
-        else localStorage.setItem('hermes-raw-audio-mode',this.checked?'true':'false');
+        else _writeSettingsStorageMirror('hermes-raw-audio-mode',this.checked?'true':'false');
         _schedulePreferencesAutosave();
       };
     }
@@ -10004,9 +10851,28 @@ async function loadSettingsPanel(){
     _syncSpeechPreferenceCache('voice_silence_ms',Number.isFinite(voiceSilence)&&voiceSilence>=200?String(voiceSilence):'1800');
     // TTS settings use /api/settings as the durable source and localStorage as the runtime cache.
     const ttsEnabledCb=$('settingsTtsEnabled');
-    if(ttsEnabledCb){ttsEnabledCb.checked=_speechBool('tts_enabled','hermes-tts-enabled',false);ttsEnabledCb.onchange=function(){_markSpeechPreferenceChanged('tts_enabled');localStorage.setItem('hermes-tts-enabled',this.checked?'true':'false');_applyTtsEnabled(this.checked);_schedulePreferencesAutosave();};}
+    if(ttsEnabledCb){
+      ttsEnabledCb.checked=_speechBool('tts_enabled','hermes-tts-enabled',false);
+      ttsEnabledCb.onchange=function(){
+        _markSpeechPreferenceChanged('tts_enabled');
+        delete _unappliedSpeechServerValues['tts_enabled'];
+        _setControlUnappliedNote(this,false);
+        _writeSettingsStorageMirror('hermes-tts-enabled',this.checked?'true':'false');
+        _applyTtsEnabled(this.checked);
+        _schedulePreferencesAutosave();
+      };
+    }
     const ttsAutoReadCb=$('settingsTtsAutoRead');
-    if(ttsAutoReadCb){ttsAutoReadCb.checked=_speechBool('tts_auto_read','hermes-tts-auto-read',false);ttsAutoReadCb.onchange=function(){_markSpeechPreferenceChanged('tts_auto_read');localStorage.setItem('hermes-tts-auto-read',this.checked?'true':'false');_schedulePreferencesAutosave();};}
+    if(ttsAutoReadCb){
+      ttsAutoReadCb.checked=_speechBool('tts_auto_read','hermes-tts-auto-read',false);
+      ttsAutoReadCb.onchange=function(){
+        const mirrorOk=_writeSettingsStorageMirror('hermes-tts-auto-read',this.checked?'true':'false');
+        _markSpeechPreferenceChanged('tts_auto_read');
+        delete _unappliedSpeechServerValues['tts_auto_read'];
+        _setControlUnappliedNote(this,!mirrorOk);
+        _schedulePreferencesAutosave();
+      };
+    }
     // Voice-mode button visibility (#1488).
     // Toggling re-applies immediately via the boot.js helper so the user sees
     // the audio-waveform button appear/disappear without a reload.
@@ -10017,8 +10883,10 @@ async function loadSettingsPanel(){
     if(voiceModeCb){
       voiceModeCb.checked=_speechBool('voice_mode_button','hermes-voice-mode-button',false);
       voiceModeCb.onchange=function(){
+        const mirrorOk=_writeSettingsStorageMirror('hermes-voice-mode-button',this.checked?'true':'false');
         _markSpeechPreferenceChanged('voice_mode_button');
-        localStorage.setItem('hermes-voice-mode-button',this.checked?'true':'false');
+        delete _unappliedSpeechServerValues['voice_mode_button'];
+        _setControlUnappliedNote(this,!mirrorOk);
         if(typeof window._applyVoiceModePref==='function') window._applyVoiceModePref();
         if(typeof window._applyComposerFooterVisibilitySettings==='function') window._applyComposerFooterVisibilitySettings();
         _schedulePreferencesAutosave();
@@ -10048,8 +10916,10 @@ async function loadSettingsPanel(){
       ttsEngineSel.value=saved;
       _syncSpeechPreferenceCache('tts_engine',saved);
       ttsEngineSel.onchange=function(){
+        const mirrorOk=_writeSettingsStorageMirror('hermes-tts-engine',this.value);
         _markSpeechPreferenceChanged('tts_engine');
-        localStorage.setItem('hermes-tts-engine',this.value);
+        delete _unappliedSpeechServerValues['tts_engine'];
+        _setControlUnappliedNote(this,!mirrorOk);
         window._populateTtsVoices();
         _schedulePreferencesAutosave();
       };
@@ -10126,6 +10996,9 @@ async function loadSettingsPanel(){
           ttsVoiceSel.appendChild(opt);
         });
       }
+      // Sync only to an offered voice: a value with no option blanks the native
+      // select (selectedIndex -1) instead of keeping its labelled default.
+      if(Array.from(ttsVoiceSel.options||[]).some(o=>o.value===current)) ttsVoiceSel.value=current;
     };
     if(ttsVoiceSel&&'speechSynthesis' in window){
       window._populateTtsVoices();
@@ -10133,7 +11006,13 @@ async function loadSettingsPanel(){
         const engine=localStorage.getItem('hermes-tts-engine')||'browser';
         if(engine==='browser') window._populateTtsVoices();
       },{once:false});
-      ttsVoiceSel.onchange=function(){_markSpeechPreferenceChanged('tts_voice');localStorage.setItem('hermes-tts-voice',this.value);_schedulePreferencesAutosave();};
+      ttsVoiceSel.onchange=function(){
+        const mirrorOk=_writeSettingsStorageMirror('hermes-tts-voice',this.value);
+        _markSpeechPreferenceChanged('tts_voice');
+        delete _unappliedSpeechServerValues['tts_voice'];
+        _setControlUnappliedNote(this,!mirrorOk);
+        _schedulePreferencesAutosave();
+      };
     }
     // TTS rate/pitch sliders
     const ttsRateSlider=$('settingsTtsRate');
@@ -10143,7 +11022,14 @@ async function loadSettingsPanel(){
       ttsRateSlider.value=(savedRate===null||savedRate===undefined)?'1':String(savedRate);
       if(ttsRateValue) ttsRateValue.textContent=parseFloat(ttsRateSlider.value).toFixed(1)+'x';
       _syncSpeechPreferenceCache('tts_rate',ttsRateSlider.value);
-      ttsRateSlider.oninput=function(){_markSpeechPreferenceChanged('tts_rate');if(ttsRateValue)ttsRateValue.textContent=parseFloat(this.value).toFixed(1)+'x';localStorage.setItem('hermes-tts-rate',this.value);_schedulePreferencesAutosave();};
+      ttsRateSlider.oninput=function(){
+        const mirrorOk=_writeSettingsStorageMirror('hermes-tts-rate',this.value);
+        _markSpeechPreferenceChanged('tts_rate');
+        delete _unappliedSpeechServerValues['tts_rate'];
+        _setControlUnappliedNote(this,!mirrorOk);
+        if(ttsRateValue)ttsRateValue.textContent=parseFloat(this.value).toFixed(1)+'x';
+        _schedulePreferencesAutosave();
+      };
     }
     const ttsPitchSlider=$('settingsTtsPitch');
     const ttsPitchValue=$('settingsTtsPitchValue');
@@ -10152,7 +11038,14 @@ async function loadSettingsPanel(){
       ttsPitchSlider.value=(savedPitch===null||savedPitch===undefined)?'1':String(savedPitch);
       if(ttsPitchValue) ttsPitchValue.textContent=parseFloat(ttsPitchSlider.value).toFixed(1);
       _syncSpeechPreferenceCache('tts_pitch',ttsPitchSlider.value);
-      ttsPitchSlider.oninput=function(){_markSpeechPreferenceChanged('tts_pitch');if(ttsPitchValue)ttsPitchValue.textContent=parseFloat(this.value).toFixed(1);localStorage.setItem('hermes-tts-pitch',this.value);_schedulePreferencesAutosave();};
+      ttsPitchSlider.oninput=function(){
+        const mirrorOk=_writeSettingsStorageMirror('hermes-tts-pitch',this.value);
+        _markSpeechPreferenceChanged('tts_pitch');
+        delete _unappliedSpeechServerValues['tts_pitch'];
+        _setControlUnappliedNote(this,!mirrorOk);
+        if(ttsPitchValue)ttsPitchValue.textContent=parseFloat(this.value).toFixed(1);
+        _schedulePreferencesAutosave();
+      };
     }
     const notifCb=$('settingsNotificationsEnabled');
     if(notifCb){notifCb.checked=!!settings.notifications_enabled;notifCb.addEventListener('change',_schedulePreferencesAutosave,{once:false});}
@@ -11672,6 +12565,8 @@ function _buildProviderQuotaCard(status){
   const card=document.createElement('div');
   const state=(status.status||'unavailable').replace(/[^a-z0-9_-]/gi,'').toLowerCase()||'unavailable';
   card.className='provider-quota-card provider-quota-card-'+state;
+  // No provider configured is a neutral state, not a failure: keep its message muted.
+  if(!status.provider) card.classList.add('provider-quota-card-neutral');
   const accountLimits=status.account_limits||null;
   const providerBase=status.display_name||status.provider||t('provider_quota_active_provider');
   const provider=(accountLimits&&accountLimits.plan)?`${providerBase} · ${accountLimits.plan}`:providerBase;
@@ -11679,7 +12574,9 @@ function _buildProviderQuotaCard(status){
   let body='';
   if(accountLimits&&(status.status==='available'||accountLimits.pool)){
     const windows=Array.isArray(accountLimits.windows)?accountLimits.windows:[];
-    const details=Array.isArray(accountLimits.details)&&!accountLimits.pool?accountLimits.details:[];
+    // A pool snapshot's own details only repeat the breakdown below; usage-API details
+    // (e.g. credit balance) are the account's and stay visible next to the pool.
+    const details=Array.isArray(accountLimits.details)&&(!accountLimits.pool||accountLimits.source==='usage_api')?accountLimits.details:[];
     const windowHtml=windows.map(w=>{
       const used=_formatProviderQuotaPercent(w&&w.used_percent);
       const reset=_formatProviderQuotaReset(w&&w.reset_at);
@@ -11700,6 +12597,9 @@ function _buildProviderQuotaCard(status){
     const poolHtml=_buildProviderQuotaPoolBreakdown(accountLimits);
     body=windowHtml+detailHtml+poolHtml;
     if(!body) body=`<div class="provider-quota-message">${esc(status.message||t('provider_quota_account_limits_loaded'))}</div>`;
+    // A pool breakdown shown next to a failure reflects locally recorded credential
+    // state, not the failed check: keep the failure message visible above it.
+    else if(status.status!=='available'&&status.message) body=`<div class="provider-quota-message">${esc(status.message)}</div>`+body;
   }else if(status.status==='available'&&quota){
     body=`
       <div class="provider-quota-metric"><span>${esc(t('provider_quota_metric_remaining'))}</span><strong>${esc(_formatProviderQuotaMoney(quota.limit_remaining))}</strong></div>
@@ -12594,6 +13494,7 @@ function _applySavedSettingsUi(saved, body, opts){
   window._simplifiedToolCalling=true;
   _syncChatActivityDisplayModeControl(body.chat_activity_display_mode);
   _syncTransparentEventTimestampsControl(body.transparent_stream_event_timestamps, body.chat_activity_display_mode);
+  setScreenReaderMode(saved&&saved.screen_reader_mode!==undefined?saved.screen_reader_mode:body.screen_reader_mode);
   window._terminalAutoExpandOnOutput=!!body.terminal_auto_expand_on_output;
   window._workspaceTodosTab=!!body.workspace_todos_tab;
   if(typeof _applyWorkspaceTodosTabVisibility==='function') _applyWorkspaceTodosTabVisibility();
@@ -12715,7 +13616,7 @@ async function checkUpdatesNow(channelOverride){
       const parts=[];
       const formatUpdatePart=(typeof _formatUpdateTargetStatus==='function')
         ? _formatUpdateTargetStatus
-        : ((label,info)=>info&&info.behind>0?label+': '+info.behind:null);
+        : ((label,info)=>info&&info.behind>0?label+': '+info.behind+' update'+(info.behind>1?'s':''):null);
       const webuiPart=formatUpdatePart('WebUI',data.webui);
       const agentPart=formatUpdatePart('Agent',data.agent);
       if(webuiPart) parts.push(webuiPart);
@@ -12740,7 +13641,9 @@ async function checkUpdatesNow(channelOverride){
       // The target whose tag is shown. Its own release arrow may already name the tag (#6859 Fable r1).
       const tagOwner=(data.webui&&data.webui.latest_tag)?data.webui:data.agent;
       if(parts.length){
-        let txt=t('settings_updates_available').replace('{count}',parts.join(', '));
+        // Each part already carries its own count and unit ("WebUI: 2 releases"), so the
+        // template only wraps the list and must not add another unit (#8283).
+        let txt=t('settings_updates_available_targets',parts.join(', '));
         if(manualInstruction) txt+=' · '+manualInstruction;
         if(noGitParts.length) txt+=' · '+t('settings_update_no_git');
         if(tagInfo&&!_updateTargetArrowNamesTag(tagOwner,tagInfo)) txt += ' ' + t('settings_latest_tag_suffix').replace('{0}', tagInfo);
@@ -13331,10 +14234,12 @@ async function saveSettings(andClose){
     }
   }
   body.show_quota_chip=showQuotaChip===true;
+  body.quota_chip_window=_normalizeQuotaChipWindow(($('settingsQuotaChipWindow')||{}).value);
   body.show_conversation_outline=showConversationOutline===true;
   body.show_busy_placeholder_hint=showBusyPlaceholderHint===true;
   body.show_tps=showTps;
   body.fade_text_effect=fadeTextEffect;
+  body.screen_reader_mode=!!($('settingsScreenReaderMode')||{}).checked;
   body.terminal_auto_expand_on_output=!!($('settingsTerminalAutoExpand')||{}).checked;
   body.workspace_todos_tab=!!window._workspaceTodosTab;
   body.api_redact_enabled=!!($('settingsApiRedact')||{}).checked;
@@ -13627,6 +14532,7 @@ async function _runCronPollTick(){
       }
       // _cronUnreadCount is derived from _cronNewJobIds.size in updateCronBadge.
       updateCronBadge();
+      if (_currentPanel === 'tasks' && $('cronList')) loadCrons(false, { background: true });
     }
   }catch(e){}
   finally{ _cronPollInFlight=false; }
@@ -13789,9 +14695,9 @@ function toggleMcpServer(name, enabled){
       _refreshMcpToolsetsCatalog();
       showToast(t(enabled?'mcp_enabled_toast':'mcp_disabled_toast',name));
     }
-    else showToast(t('mcp_toggle_failed'),'error');
+    else showToast(t('mcp_toggle_failed'),null,'error');
     loadMcpServers();
-  }).catch(()=>{showToast(t('mcp_toggle_failed'),'error');loadMcpServers();});
+  }).catch(()=>{showToast(t('mcp_toggle_failed'),null,'error');loadMcpServers();});
 }
 function _refreshMcpToolsetsCatalog(payload){
   if(typeof window.invalidateToolsetsCatalog==='function') window.invalidateToolsetsCatalog(payload);
@@ -13971,7 +14877,43 @@ function _gatewayActionButton(action){
   const labels={start:t('gateway_start'),stop:t('gateway_stop'),restart:t('gateway_restart')};
   return `<button class="sm-btn gateway-action-btn" data-gateway-action="${esc(action)}" onclick="_gatewayAction(${jsArg(action)})" ${_gatewayActionInFlight?'disabled':''} style="padding:5px 10px;font-size:12px">${esc(labels[action]||action)}</button>`;
 }
+function _gatewayLockNote(kind,bodyHtml){
+  const icon=typeof li==='function'?`<span style="display:inline-flex;flex-shrink:0;margin-top:2px">${li('lock',12)}</span>`:'';
+  return `<div class="gateway-external-note" data-gateway-note="${esc(kind)}" style="display:flex;align-items:flex-start;gap:6px;margin-top:10px;font-size:12px;line-height:1.45;color:var(--muted)">${icon}<span>${bodyHtml}</span></div>`;
+}
+function _gatewayLocalUnprovenNoteHtml(lifecycle){
+  // The exact one-time start command comes from the server (it adds
+  // `--profile <name>` for a named profile, like the Start button does).
+  // Escape the whole translation first, then put the escaped command, wrapped
+  // in inline code, at the locale's {cmd} placeholder. Only static markup and
+  // escaped text are added after esc(), so the note stays XSS-safe.
+  const raw=lifecycle&&lifecycle.start_command;
+  const command=(typeof raw==='string'&&raw.trim())?raw:'hermes gateway start';
+  const codeStyle='font-family:var(--font-mono,monospace);font-size:11px;background:var(--code-bg);padding:1px 5px;border-radius:4px;white-space:pre-wrap;overflow-wrap:anywhere';
+  // Keep each `--flag` whole when the chip wraps: a break inside `--profile`
+  // left a bare `--` at the line end, which reads as the end-of-options marker.
+  // The pattern only matches `--` plus letters/hyphens in the already escaped
+  // text, so it cannot touch an entity or markup.
+  const cmdHtml=esc(command).replace(/(^|\s)(--[a-z][a-z-]*)/g,'$1<span style="white-space:nowrap">$2</span>');
+  return esc(t('gateway_local_unproven')).split('{cmd}').join(`<code style="${codeStyle}">${cmdHtml}</code>`);
+}
 function _gatewayActionControls(r){
+  // Lifecycle actions drive the LOCAL `hermes gateway` CLI. Offer them only when
+  // the server proved that CLI controls the Gateway shown here (#8391); a remote
+  // or unproven Gateway stays read-only. Missing capability fails closed.
+  const lifecycle=(r&&r.lifecycle&&typeof r.lifecycle==='object')?r.lifecycle:null;
+  const managed=!!(lifecycle&&lifecycle.managed===true);
+  if(!managed){
+    // A loopback Gateway WebUI has not yet seen running for this profile, and
+    // that is not running now: most likely this machine's own Gateway, stopped
+    // since before the upgrade. Point at the one-time CLI start that proves it.
+    // A RUNNING unproven loopback Gateway (e.g. a Docker port map) really is
+    // managed elsewhere, so it keeps the external note.
+    if(lifecycle&&lifecycle.reason==='local_gateway_unproven'&&!(r&&r.running)){
+      return _gatewayLockNote('local_unproven',_gatewayLocalUnprovenNoteHtml(lifecycle));
+    }
+    return _gatewayLockNote('external',esc(t('gateway_external_managed')));
+  }
   const actions=(r&&r.running)?['stop','restart']:['start'];
   return `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px">${actions.map(_gatewayActionButton).join('')}</div>`;
 }
@@ -14000,7 +14942,16 @@ function _renderGatewayStatus(r){
       return `<span style="display:inline-flex;align-items:center;gap:4px;padding:3px 10px;background:var(--code-bg);border:1px solid var(--border2);border-radius:12px;font-size:12px;font-weight:500">${icon} ${esc(p.label)}</span>`;
     }).join(' ');
   }
-  const lastActive=r.last_active?`<span style="font-size:11px;color:var(--muted)">${esc(t('gateway_last_active'))}: ${esc(new Date(r.last_active).toLocaleString())}</span>`:'';
+  // #8621: the card shows one separator, and it is the one the translator
+  // chose. A label that already ends in a colon keeps it -- a full-width "：",
+  // or a French " : " -- and only a label with no colon gets the template's
+  // ": ". An ASCII colon is followed by a space, a full-width one is not.
+  const _laLabel=t('gateway_last_active');
+  const _laSep=/([：:])\s*$/u.exec(_laLabel);
+  const _laText=_laSep
+    ? _laLabel.slice(0,_laSep.index)+_laSep[1]+(_laSep[1]===':'?' ':'')
+    : _laLabel+': ';
+  const lastActive=r.last_active?`<span style="font-size:11px;color:var(--muted)">${esc(_laText)}${esc(new Date(r.last_active).toLocaleString())}</span>`:'';
   const sessionInfo=r.session_count?`<span style="font-size:11px;color:var(--muted)">${r.session_count} ${esc(r.session_count!==1?t('gateway_sessions'):t('gateway_session'))}</span>`:'';
   card.innerHTML=`<div style="display:flex;align-items:center;gap:6px;margin-bottom:8px"><span style="width:8px;height:8px;border-radius:50%;background:#22c55e;display:inline-block"></span><span style="font-size:13px;font-weight:500;color:#22c55e">${esc(t('gateway_running'))}</span></div>${badges?`<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px">${badges}</div>`:''}<div style="display:flex;gap:12px">${sessionInfo}${lastActive}</div>${_gatewayActionControls(r)}`;
 }

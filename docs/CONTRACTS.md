@@ -23,6 +23,11 @@ contributor guidance; it does not change runtime behavior or CI gates.
 
 ## Runtime, durability, and state contracts
 
+- [`docs/architecture/model-picker-routing.md`](architecture/model-picker-routing.md):
+  current contract for provider-scoped model identity, exact OpenRouter route
+  matching, overflow promotion, routed fallback, and selected-row rendering.
+  Start here before changing model-picker deduplication, restoration, or live
+  catalog merging.
 - [`docs/remote-workspaces.md`](remote-workspaces.md):
   architecture contract for remote terminal workspaces (SSH/Docker), target-side
   POSIX path preservation against macOS synthetic firmlink expansion, and
@@ -76,6 +81,10 @@ contributor guidance; it does not change runtime behavior or CI gates.
   while an agent run is active. Start here for busy-composer behavior, pending
   queued messages, interrupt replacement, steer visibility, or leftover-steer
   recovery changes.
+- [`docs/architecture/run-journal-after-seq-index.md`](architecture/run-journal-after-seq-index.md):
+  current derived-index lifecycle for `after_seq` replay reads: when the bounded
+  offset index is used, which checks invalidate it, how append-only growth extends
+  it, and why failed-appends and regrowth require checkpoint-content validation.
 - [`docs/rfcs/README.md`](rfcs/README.md): RFC conventions and current RFC index.
 - [`docs/rfcs/session-sse-contract-v1.md`](rfcs/session-sse-contract-v1.md):
   proposed contract vocabulary, cursor/resume semantics, replay identity, snapshot
@@ -122,6 +131,15 @@ contributor guidance; it does not change runtime behavior or CI gates.
   retarget or transient resolve fallback is always observed on the next call.
   Start here before widening this cache's scope or adding a similar
   call-scoped cache elsewhere (#7636).
+- [`docs/architecture/session-archive-cross-profile.md`](architecture/session-archive-cross-profile.md):
+  current contract for `POST /api/session/archive`: the request fields
+  (`all_profiles` plus the required validated `profile` owner claim), the rule
+  that the route owns its own profile boundary because it is exempt from the
+  generic request-session guard (so an archived foreign session stays
+  restorable), the invariant that a refused archive never mutates the sidecar,
+  the profile-limit matrix, and the 400/403/404/409 failure responses.
+  Start here before changing the archive handler, the all-profiles archive
+  path, or session profile-visibility rules (#7549, #7731).
 - [`docs/architecture/session-channel-lifecycle.md`](architecture/session-channel-lifecycle.md):
   current contract for the per-session SSE channel and the per-turn stream lifecycle: the state
   layers and their authoritative writers, the writer-side subscriber-liveness signal plus the
@@ -130,6 +148,10 @@ contributor guidance; it does not change runtime behavior or CI gates.
   launch-phase claim that covers registration-to-admission, and the lock discipline
   (`STREAMS_LOCK → ACTIVE_RUNS_LOCK`). Start here before changing subscriber liveness, channel
   collection, stream registration, or orphan reclaim (#7302).
+
+- [`docs/architecture/async-delegation-ledger-owner.md`](architecture/async-delegation-ledger-owner.md):
+  owner-ledger resolution and the claim-bound ACK/release/retry/replay scope for
+  async-delegation completions (#7214).
 
 When a change touches streaming, recovery, replay, compression, context
 reconstruction, cancellation, approval/clarify, session metadata, or run state,
@@ -263,6 +285,9 @@ does not match the touched subsystem.
   failures.
 - [`docs/EXTENSIONS.md`](EXTENSIONS.md): administrator-controlled WebUI
   extension injection.
+- [`docs/scripts-panel.md`](scripts-panel.md): the Tasks panel's Scripts
+  subtab — the active profile's `~/.hermes/scripts/` directory, the
+  read-only endpoints, and the containment rules.
 
 ## Quick redline checklist
 
