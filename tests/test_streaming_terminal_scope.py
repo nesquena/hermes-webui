@@ -258,9 +258,15 @@ def test_launch_env_only_policy_survives_scope_binding(tmp_path, monkeypatch):
         # the import-time freeze, so the capture records alpha as the owner.
         monkeypatch.setattr(api_profiles, "_PROCESS_PROFILE_HOME", str(launch_home))
 
-        # The launch process's env-only policy, present before any turn ran.
-        monkeypatch.setenv("TERMINAL_ENV", "ssh")
-        monkeypatch.setenv("TERMINAL_SSH_HOST", "bridge-host")
+        # The launch process's env-only policy, present before any turn ran:
+        # modeled on _INITIAL_PROCESS_ENV (the process-start env), NOT the
+        # live os.environ (round 4 — the live environ may already carry
+        # file-derived profile values at freeze time).
+        monkeypatch.setattr(
+            api_profiles,
+            "_INITIAL_PROCESS_ENV",
+            {"TERMINAL_ENV": "ssh", "TERMINAL_SSH_HOST": "bridge-host"},
+        )
         streaming._capture_launch_terminal_env()
 
         # A sibling turn mutates the shared environ AFTER the freeze: the
@@ -336,8 +342,11 @@ def test_process_wide_switch_does_not_inherit_launch_policy(tmp_path, monkeypatc
         # alpha: the owner pin is set at startup, BEFORE the import-time
         # freeze, so the capture records alpha as the snapshot's owner.
         monkeypatch.setattr(api_profiles, "_PROCESS_PROFILE_HOME", str(launch_home))
-        monkeypatch.setenv("TERMINAL_ENV", "ssh")
-        monkeypatch.setenv("TERMINAL_SSH_HOST", "prod.example")
+        monkeypatch.setattr(
+            api_profiles,
+            "_INITIAL_PROCESS_ENV",
+            {"TERMINAL_ENV": "ssh", "TERMINAL_SSH_HOST": "prod.example"},
+        )
         streaming._capture_launch_terminal_env()
 
         # switch_profile(..., process_wide=True) re-pins the owner to beta.
@@ -373,6 +382,110 @@ def test_process_wide_switch_does_not_inherit_launch_policy(tmp_path, monkeypatc
             ), "return to the captured owner lost the launch ssh host"
         finally:
             streaming._reset_streaming_terminal_scope(scope_mod2, token2, installed2)
+    finally:
+        os.environ.pop("TERMINAL_ENV", None)
+        os.environ.pop("TERMINAL_SSH_HOST", None)
+        streaming._LAUNCH_TERMINAL_ENV_SNAPSHOT.clear()
+        streaming._LAUNCH_TERMINAL_ENV_SNAPSHOT.update(_saved_snapshot)
+        streaming._LAUNCH_TERMINAL_ENV_OWNER = _saved_owner
+
+
+@pytest.mark.skipif(not HAS_SCOPE, reason="requires scope machinery")
+def test_file_derived_terminal_values_are_not_frozen_as_launch_policy(
+    tmp_path, monkeypatch
+):
+    """Review of #7861, round 4 ([CORE] must-fix): the frozen launch snapshot
+    must capture the LAUNCHER's TERMINAL_* env, not the live os.environ. By
+    the time api.streaming imports, init_profile_state() has already loaded
+    the owning profile's .env (and the config-bridged defaults) into
+    os.environ — with the live-environ capture those FILE-derived values were
+    frozen as "env-only launch policy" and then outvoted the profile's own
+    files forever: removing TERMINAL_ENV from .env and switching profiles
+    away and back kept routing the owner's turns to the old backend and host.
+    With the launch-env capture the snapshot stays empty here, and the
+    owner's policy follows its files again."""
+    import api.profiles as api_profiles
+    import api.streaming as streaming
+
+    alpha = tmp_path / "alpha"
+    alpha.mkdir()
+    (alpha / "config.yaml").write_text(
+        "model:\n  default: test-model\n", encoding="utf-8"
+    )  # no terminal: section — alpha's ssh policy comes from its own .env
+    (alpha / ".env").write_text(
+        "TERMINAL_ENV=ssh\nTERMINAL_SSH_HOST=old.example\n", encoding="utf-8"
+    )
+    beta = tmp_path / "beta"
+    beta.mkdir()  # no terminal settings of its own
+
+    # The launcher set no TERMINAL_* at all...
+    monkeypatch.setattr(api_profiles, "_INITIAL_PROCESS_ENV", {})
+    # ...but init_profile_state() already loaded alpha's .env into the live
+    # environ before the import-time freeze. This is exactly the state the
+    # old live-environ capture froze as "env-only launch policy".
+    monkeypatch.setenv("TERMINAL_ENV", "ssh")
+    monkeypatch.setenv("TERMINAL_SSH_HOST", "old.example")
+
+    _saved_snapshot = dict(streaming._LAUNCH_TERMINAL_ENV_SNAPSHOT)
+    _saved_owner = streaming._LAUNCH_TERMINAL_ENV_OWNER
+    streaming._LAUNCH_TERMINAL_ENV_SNAPSHOT.clear()  # deterministic first capture
+    try:
+        monkeypatch.setattr(api_profiles, "_PROCESS_PROFILE_HOME", str(alpha))
+        streaming._capture_launch_terminal_env()
+
+        # THE regression: file-derived values must not be frozen as launch
+        # policy (the old capture read the live environ and froze them).
+        assert streaming._LAUNCH_TERMINAL_ENV_SNAPSHOT == {}, (
+            "file-derived TERMINAL_* values were frozen as env-only launch "
+            f"policy: {streaming._LAUNCH_TERMINAL_ENV_SNAPSHOT}"
+        )
+        assert streaming._LAUNCH_TERMINAL_ENV_OWNER == os.path.realpath(str(alpha))
+
+        # The owner's ssh policy still works — resolved from its own FILES.
+        scope_mod, token, installed = streaming._set_streaming_terminal_scope(
+            str(alpha)
+        )
+        try:
+            assert installed
+            assert terminal_scope.terminal_env("TERMINAL_ENV", "local") == "ssh", (
+                "owner's .env terminal policy no longer resolves under the scope"
+            )
+        finally:
+            streaming._reset_streaming_terminal_scope(scope_mod, token, installed)
+
+        # The owner edits its files (drop the .env policy) and a process-wide
+        # switch cycles alpha -> beta -> alpha. The stale live environ values
+        # are still present (init loaded them once; a file edit does not
+        # rewrite os.environ), but the empty snapshot must not re-impose them.
+        (alpha / ".env").write_text("", encoding="utf-8")
+        monkeypatch.setattr(api_profiles, "_PROCESS_PROFILE_HOME", str(beta))
+        scope_b, token_b, installed_b = streaming._set_streaming_terminal_scope(
+            str(beta)
+        )
+        try:
+            assert installed_b
+            assert terminal_scope.terminal_env("TERMINAL_ENV", "local") != "ssh", (
+                "beta turn resolved a TERMINAL_ENV that exists in neither its "
+                "files nor the launch env"
+            )
+        finally:
+            streaming._reset_streaming_terminal_scope(scope_b, token_b, installed_b)
+
+        monkeypatch.setattr(api_profiles, "_PROCESS_PROFILE_HOME", str(alpha))
+        scope_a2, token_a2, installed_a2 = streaming._set_streaming_terminal_scope(
+            str(alpha)
+        )
+        try:
+            assert installed_a2
+            assert terminal_scope.terminal_env("TERMINAL_ENV", "local") == "local", (
+                "owner's edited file policy lost to the stale frozen overlay "
+                "(file-derived values captured as launch policy)"
+            )
+            assert terminal_scope.terminal_env("TERMINAL_SSH_HOST", "") != (
+                "old.example"
+            ), "owner's edited file policy lost the host change"
+        finally:
+            streaming._reset_streaming_terminal_scope(scope_a2, token_a2, installed_a2)
     finally:
         os.environ.pop("TERMINAL_ENV", None)
         os.environ.pop("TERMINAL_SSH_HOST", None)
