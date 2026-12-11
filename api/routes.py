@@ -3562,6 +3562,11 @@ def _build_session_list_cache_payload(
         deduped_cli = []
     diag_stage("sort_sessions")
     merged = webui_sessions + deduped_cli
+    _webui_copy_keys = {
+        (_sidebar_profile_group_key(s.get("profile")), s.get("session_id"))
+        for s in webui_sessions
+        if isinstance(s, dict) and s.get("session_id")
+    }
     merged.sort(
         key=lambda s: s.get("last_message_at") or s.get("updated_at", 0) or 0,
         reverse=True,
@@ -3671,6 +3676,13 @@ def _build_session_list_cache_payload(
         item = dict(row)
         if row.get("session_id"):
             item["sidebar_is_cli_session"] = bool(_sidebar_bucket_is_cli(row))
+            # Display-only flag so the browser's lineage resolver can distinguish
+            # an external-source session that is still outside the WebUI store
+            # from one that has already been imported into it.
+            item["sidebar_has_webui_copy"] = (
+                _sidebar_profile_group_key(row.get("profile")),
+                row.get("session_id"),
+            ) in _webui_copy_keys
             # #8791: the canonical profile group (renamed-root aliases folded),
             # so the browser keeps one profile's rows together without the
             # profile roster, which may not have loaded yet.
