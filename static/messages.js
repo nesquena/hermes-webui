@@ -4335,16 +4335,28 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     }
     return undefined;
   }
+  function _anchorSceneUserRowOpensTurn(message){
+    if(!message||message.role!=='user') return false;
+    // Mirrors the server's _is_in_turn_user_control_row: mid-turn instructions are
+    // user rows too, and stopping on one truncates the turn's settled rows.
+    if(message.display_kind==='steer') return false;
+    if(message._verification_stop_synthetic||message._pre_verify_synthetic) return false;
+    const text=typeof message.content==='string'?message.content:'';
+    if(text.trimStart().startsWith('[CONTEXT COMPACTION')) return false;
+    return true;
+  }
   function _completeSettledAnchorSceneForTurn(messages, lastAsstIndex, projectedScene){
     if(!Array.isArray(messages)||lastAsstIndex<0) return projectedScene;
     const lastAsst=messages[lastAsstIndex];
     if(!lastAsst||lastAsst.role!=='assistant') return projectedScene;
     let turnStart=-1;
     for(let idx=lastAsstIndex-1;idx>=0;idx-=1){
-      if(messages[idx]&&messages[idx].role==='user'){
-        turnStart=idx;
-        break;
-      }
+      // Mid-turn /steer instructions, scaffolding prompts and compaction markers
+      // are user rows but not this turn's start; skipping them keeps the settled
+      // rows produced before them inside the Worklog.
+      if(!_anchorSceneUserRowOpensTurn(messages[idx])) continue;
+      turnStart=idx;
+      break;
     }
     const base=(projectedScene&&typeof projectedScene==='object')?projectedScene:{};
     const sceneMode=base.mode==='transparent_stream'||base.mode==='hide_all_activity' ? base.mode : _anchorSceneActiveMode();
@@ -4609,7 +4621,67 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       || (Array.isArray(scene&&scene.side_effects)&&scene.side_effects.length)
     );
   }
-  function _attachProjectedAnchorSceneToLastAssistant(messages, targetMessage=null, targetIndex=null){
+  // The settled Worklog scene belongs to exactly one assistant turn, and only
+  // the server knows which one. `done` carries `anchor_target`, resolved from
+  // this turn's checkpoint row, so the browser must never infer ownership from
+  // list position: a background wakeup, a cron delivery or another tab can
+  // commit a turn between the stream's last chunk and `done`, and the live
+  // answer is not in the transcript yet. Both "last assistant" and any
+  // pre-settle scan therefore land on a different turn.
+  function _anchorSceneMessageTimestampValue(message){
+    if(!message||typeof message!=='object') return '';
+    const ts=message._ts;
+    if(ts!==undefined&&ts!==null&&ts!=='') return ts;
+    const fallback=message.timestamp;
+    if(fallback===undefined||fallback===null) return '';
+    return fallback;
+  }
+  function _anchorSceneServerTargetIndex(messages, hint, streamId){
+    if(!Array.isArray(messages)||!hint||typeof hint!=='object') return -1;
+    const hintStream=typeof hint.stream_id==='string'?hint.stream_id:'';
+    if(!hintStream||!streamId||hintStream!==String(streamId)) return -1;
+    const wantedTs=hint.assistant_timestamp;
+    const hasWantedTs=wantedTs!==undefined&&wantedTs!==null&&wantedTs!=='';
+    let tsMatches=0;
+    if(hasWantedTs){
+      const wanted=String(wantedTs);
+      let match=-1;
+      for(let idx=0;idx<messages.length;idx+=1){
+        const message=messages[idx];
+        if(!message||message.role!=='assistant') continue;
+        const raw=_anchorSceneMessageTimestampValue(message);
+        if(raw==='') continue;
+        if(String(raw)!==wanted) continue;
+        match=idx;
+        tsMatches+=1;
+      }
+      if(tsMatches===1) return match;
+    }
+    // The index is only addressable when the server sent a real number AND the
+    // rendered list is exactly the payload (no prefix merge, no offset). A
+    // candidate that carries a DIFFERENT non-empty timestamp is a conflict, not
+    // a rewrite: never accept it, because that row belongs to another turn.
+    // When multiple rows share the same integer-second timestamp (e.g., error
+    // settlement appending a _partial and an _error row inside one second),
+    // disambiguate only on an unshifted payload where the exact index carries
+    // that same timestamp.
+    const index=hint.assistant_message_index;
+    const hintCount=hint.message_count;
+    if(typeof index!=='number'||!Number.isInteger(index)||index<0||index>=messages.length) return -1;
+    if(typeof hintCount!=='number'||!Number.isInteger(hintCount)||hintCount!==messages.length) return -1;
+    const candidate=messages[index];
+    if(!candidate||candidate.role!=='assistant') return -1;
+    if(hasWantedTs){
+      const candidateTs=_anchorSceneMessageTimestampValue(candidate);
+      if(tsMatches>1){
+        if(candidateTs===''||String(candidateTs)!==String(wantedTs)) return -1;
+      }else if(candidateTs!==''&&String(candidateTs)!==String(wantedTs)){
+        return -1;
+      }
+    }
+    return index;
+  }
+  function _attachProjectedAnchorSceneToLastAssistant(messages, targetMessage=null, targetIndex=null, options=null){
     if(!_anchorRegistry||!Array.isArray(messages)) return false;
     let lastAsst=targetMessage;
     let lastAsstIndex=Number.isInteger(targetIndex)?targetIndex:-1;
@@ -4626,6 +4698,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       }
     }
     if(!lastAsst) return false;
+    // A row already owned by another stream settled with THAT stream's scene.
+    // Overwriting it moves the other turn's Worklog onto this one.
+    const ownedStreamId=String(lastAsst._anchor_stream_id||'');
+    if(ownedStreamId&&streamId&&ownedStreamId!==streamId) return false;
     const projectedScene=_projectLiveAnchorActivityScene();
     const scene=_completeSettledAnchorSceneForTurn(messages,lastAsstIndex,projectedScene);
     const hasOwnedOutcomes=_anchorSceneHasOwnedOutcomes(scene);
@@ -4633,6 +4709,11 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       const hasWorklogRows=_anchorSceneHasWorklogWorthyRows(scene);
       const shouldPersistScene=hasWorklogRows||scene.mode==='hide_all_activity'||hasOwnedOutcomes;
       if(!shouldPersistScene) return false;
+      // Read the option positionally: harnesses and legacy callers may invoke this
+      // with three arguments (or a rewritten signature), and the default must stay
+      // "persist".
+      const _attachOptions=arguments.length>3?arguments[3]:null;
+      const persist=!(_attachOptions&&_attachOptions.persist===false);
       let sceneKey='';
       try{ sceneKey=JSON.stringify(scene); }catch(_){ sceneKey=''; }
       if(
@@ -4643,7 +4724,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       lastAsst._anchor_stream_id=streamId;
       lastAsst._anchor_activity_scene=scene;
       lastAsst._anchor_scene_persist_key=sceneKey;
-      _persistSettledAnchorScene(lastAsst, scene, lastAsstIndex);
+      // Render-only call sites (error/cancel/recovery) keep the in-memory fold but
+      // must not POST: another turn can own the row they picked, and the server
+      // stores the record against whatever index it resolves.
+      if(persist) _persistSettledAnchorScene(lastAsst, scene, lastAsstIndex);
       return hasWorklogRows;
     }
     return false;
@@ -4654,10 +4738,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     if(!target||target.role!=='assistant') return '';
     let turnStart=0;
     for(let idx=targetIndex-1;idx>=0;idx-=1){
-      if(messages[idx]&&messages[idx].role==='user'){
-        turnStart=idx;
-        break;
-      }
+      // Owned by the same rule as the settled scene: control rows continue the turn.
+      if(!_anchorSceneUserRowOpensTurn(messages[idx])) continue;
+      turnStart=idx;
+      break;
     }
     let hasStableOwnerSignal=false;
     const ownerRows=[];
@@ -4718,7 +4802,9 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         }
       }
     }
-    return _attachProjectedAnchorSceneToLastAssistant(S.messages,currentTarget,targetIndex);
+    // Render-only: this retry is scheduled from the apperror handler, whose target
+    // is picked positionally. Another turn can own that row, so it must never POST.
+    return _attachProjectedAnchorSceneToLastAssistant(S.messages,currentTarget,targetIndex,{persist:false});
   }
   function _upsertAnchorProcessProse(displayText, options={}){
     const text=String(displayText||'').trim();
@@ -7342,7 +7428,13 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
               }
             }
           }
-          _attachProjectedAnchorSceneToLastAssistant(S.messages);
+          // Server-authoritative scene owner for THIS stream (see
+          // _anchorSceneServerTargetIndex). No provable target means no attach:
+          // the turn falls back to plain prose instead of stamping another one.
+          const _settledAnchorTargetIndex=_anchorSceneServerTargetIndex(S.messages,d.anchor_target,_settledStreamId||streamId);
+          if(_settledAnchorTargetIndex>=0){
+            _attachProjectedAnchorSceneToLastAssistant(S.messages,S.messages[_settledAnchorTargetIndex],_settledAnchorTargetIndex);
+          }
           const hasMessageToolMetadata=S.messages.some(m=>{
             if(!m||m.role!=='assistant') return false;
             const hasTc=Array.isArray(m.tool_calls)&&m.tool_calls.length>0;
@@ -7700,7 +7792,12 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             // before attaching the projected scene (#7628).
             if(typeof _messagesTruncated!=='undefined') _messagesTruncated=!!d.session._messages_truncated;
             if(typeof _oldestIdx!=='undefined') _oldestIdx=d.session._messages_offset||0;
-            _attachProjectedAnchorSceneToLastAssistant(_nextMsgs3018);
+            const _errAnchorTargetIndex=(typeof _anchorSceneServerTargetIndex==='function')?_anchorSceneServerTargetIndex(_nextMsgs3018,d.anchor_target,streamId):-1;
+            if(_errAnchorTargetIndex>=0){
+              _attachProjectedAnchorSceneToLastAssistant(_nextMsgs3018,_nextMsgs3018[_errAnchorTargetIndex],_errAnchorTargetIndex);
+            }else{
+              _attachProjectedAnchorSceneToLastAssistant(_nextMsgs3018,null,null,{persist:false});
+            }
             S.messages=_carryForwardEphemeralTurnFields(S.messages||[], _nextMsgs3018);
             if(S.session&&S.session.session_id){
               try{localStorage.setItem('hermes-webui-session',S.session.session_id);}catch(_){}
@@ -7709,7 +7806,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           } else {
             const recovery=(d.compression_recovery&&typeof d.compression_recovery==='object')?d.compression_recovery:null;
             S.messages.push({role:'assistant',content:`**${label}:** ${d.message}${hint}`,provider_details:details,provider_details_label:detailsLabel,_compressionRecovery:recovery||undefined});
-            _attachProjectedAnchorSceneToLastAssistant(S.messages);
+            _attachProjectedAnchorSceneToLastAssistant(S.messages,null,null,{persist:false});
           }
           if(!isRecoveryControlMessage){
             _anchorRetryTarget=[...S.messages].reverse().find(m=>m&&m.role==='assistant')||null;
@@ -7717,7 +7814,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           }
         }catch(_){
           S.messages.push({role:'assistant',content:'**Error:** An error occurred. Check server logs.'});
-          _attachProjectedAnchorSceneToLastAssistant(S.messages);
+          _attachProjectedAnchorSceneToLastAssistant(S.messages,null,null,{persist:false});
         }
         if(_anchorRetryTarget&&_anchorRetryIndex>=0){
           const _retryTarget=_anchorRetryTarget;
@@ -7964,7 +8061,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         // persisting the projected scene (#7310/#7625/#7628).
         if(typeof _messagesTruncated!=='undefined') _messagesTruncated=!!sessionPayload._messages_truncated;
         if(typeof _oldestIdx!=='undefined') _oldestIdx=sessionPayload._messages_offset||0;
-        _attachProjectedAnchorSceneToLastAssistant(_nextMsgs3018);
+        _attachProjectedAnchorSceneToLastAssistant(_nextMsgs3018,null,null,{persist:false});
         S.messages=_carryForwardEphemeralTurnFields(S.messages||[], _nextMsgs3018);
         if(typeof _hydrateTodosFromSession==='function') _hydrateTodosFromSession(S.session);
         clearLiveToolCards();if(!assistantText)removeThinking();
@@ -8010,7 +8107,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
               ?`The WebUI server stopped this run before ${cancelAgentName} finished; you did not cancel it. No provider failure occurred.`
               :`The run was cancelled by the user before ${cancelAgentName} finished. No provider failure occurred.`;
             S.messages.push({role:'assistant',content:`**Task cancelled:** ${_cancelDetailText}\n\n*${_cancelHint}*`,provider_details:_cancelDetail,provider_details_label:'Cancellation details',_error:true});
-            _attachProjectedAnchorSceneToLastAssistant(S.messages);
+            _attachProjectedAnchorSceneToLastAssistant(S.messages,null,null,{persist:false});
             renderMessages({preserveScroll:true});
             if(_wasFollowingAtCancelFb && typeof scrollToBottom==='function') scrollToBottom();
             _markSessionViewed(activeSid, S.messages.length);
@@ -8264,7 +8361,8 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       // Bounded tail: a bare reload used to pull and re-redact the whole
       // transcript on every stream-end settle/reconnect recovery (#7310/#7625).
       // The Load-earlier paging gate is restored from the response below.
-      const data=await api(`/api/session?session_id=${encodeURIComponent(activeSid)}&messages=1&resolve_model=0&msg_limit=30&expand_renderable=1`,options&&options.requestOptions||{});
+      const _restoreStreamParam=streamId?`&stream_id=${encodeURIComponent(streamId)}`:'';
+      const data=await api(`/api/session?session_id=${encodeURIComponent(activeSid)}&messages=1&resolve_model=0&msg_limit=30&expand_renderable=1${_restoreStreamParam}`,options&&options.requestOptions||{});
       if(isCurrent&&!isCurrent()) return returnStatus?'stale':false;
       // Opus #2852 race-fix: if a late `done` event ran the finalize path while
       // we were awaiting the network roundtrip, bail out — done already settled.
@@ -8356,7 +8454,12 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           ? [..._stagedMessages,..._currentVisibleMessages.slice(_truncatedRecovery?_stagedSuffixStart+_stagedMessages.length:_stagedMessages.length)]
           : _stagedMessages;
         S.messages=_filterRecoveryControlMessages(_resolvedMessages || []);
-        _attachProjectedAnchorSceneToLastAssistant(S.messages);
+        const _restoredAnchorTargetIndex=(typeof _anchorSceneServerTargetIndex==='function')?_anchorSceneServerTargetIndex(S.messages,data&&data.anchor_target,streamId):-1;
+        if(_restoredAnchorTargetIndex>=0){
+          _attachProjectedAnchorSceneToLastAssistant(S.messages,S.messages[_restoredAnchorTargetIndex],_restoredAnchorTargetIndex);
+        }else{
+          _attachProjectedAnchorSceneToLastAssistant(S.messages,null,null,{persist:false});
+        }
         if(typeof _hydrateTodosFromSession==='function') _hydrateTodosFromSession(S.session);
         const _markerOnlyAssistantError=_replaceMarkerOnlyAssistantWithStreamError(S.messages);
         if(_markerOnlyAssistantError&&typeof showToast==='function') showToast('No response received after context compression. Please retry.',5000,'error');
@@ -8447,7 +8550,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       },null);
       clearLiveToolCards();if(!assistantText)removeThinking();
       _ensureSingleTerminalStreamErrorMarker(S.messages);
-      _attachProjectedAnchorSceneToLastAssistant(S.messages);
+      _attachProjectedAnchorSceneToLastAssistant(S.messages,null,null,{persist:false});
       renderMessages({preserveScroll:true});
       // If they were following the stream, force the viewport to the bottom after
       // the recovery render so they see the interruption notice in place instead

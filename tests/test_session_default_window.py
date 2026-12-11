@@ -133,7 +133,7 @@ def test_settle_refreshes_paging_before_anchor_persist():
     """Anchor persist reads _oldestIdx; a bounded tail must refresh it first (#7628)."""
     restore = _restore_settled_session_body()
     offset_idx = restore.index("_oldestIdx=session._messages_offset||0")
-    attach_idx = restore.index("_attachProjectedAnchorSceneToLastAssistant(S.messages);")
+    attach_idx = restore.index("_attachProjectedAnchorSceneToLastAssistant(S.messages,null,null,{persist:false});")
     assert offset_idx < attach_idx
 
 
@@ -141,7 +141,7 @@ def test_cancel_refreshes_paging_before_anchor_persist():
     """Cancel recovery has the same persist-before-offset trap as settle (#7628)."""
     cancel = _apply_cancel_session_payload_body()
     offset_idx = cancel.index("_oldestIdx=sessionPayload._messages_offset||0")
-    attach_idx = cancel.index("_attachProjectedAnchorSceneToLastAssistant(_nextMsgs3018);")
+    attach_idx = cancel.index("_attachProjectedAnchorSceneToLastAssistant(_nextMsgs3018,null,null,{persist:false});")
     assert offset_idx < attach_idx
 
 
@@ -170,7 +170,7 @@ def test_apperror_embedded_session_refreshes_paging_before_anchor_persist():
     end = _MESSAGES_JS.index("source.addEventListener('warning'", start)
     block = _MESSAGES_JS[start:end]
     offset_idx = block.index("_oldestIdx=d.session._messages_offset||0")
-    attach_idx = block.index("_attachProjectedAnchorSceneToLastAssistant(_nextMsgs3018);")
+    attach_idx = block.index("_attachProjectedAnchorSceneToLastAssistant(_nextMsgs3018,null,null,{persist:false});")
     assert offset_idx < attach_idx
 
 

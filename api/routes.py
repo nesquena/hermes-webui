@@ -5751,7 +5751,11 @@ def _anchor_scene_candidate_matches_scene(candidate, scene) -> bool:
         return True
     final_key = _anchor_scene_text_key(scene.get("final_answer") or "")
     if not final_key:
-        return True
+        # A scene without a final answer (error/cancel/disconnect) cannot prove
+        # which assistant row it belongs to. The caller only reaches this guard
+        # after the message_ref missed, so an index hit here is a guess — refuse
+        # it rather than persist this stream's Worklog onto another turn.
+        return False
     candidate_key = _anchor_scene_text_key(_anchor_scene_message_text(candidate))
     if not candidate_key:
         return False
@@ -7145,7 +7149,20 @@ def _handle_session_anchor_scene(handler, body):
                 scene["turn_duration"] = duration
         ref = _assistant_anchor_scene_message_ref(message)
         records = dict(_anchor_scene_records(s))
-        records[ref or f"index:{idx}"] = {
+        record_key = ref or f"index:{idx}"
+        existing = records.get(record_key)
+        incoming_stream_id = str(body.get("stream_id") or "")
+        existing_stream_id = (
+            str((existing or {}).get("stream_id") or "")
+            if isinstance(existing, dict)
+            else ""
+        )
+        if existing_stream_id and incoming_stream_id and existing_stream_id != incoming_stream_id:
+            # Another stream already settled this row. Replacing the record would
+            # move that turn's Worklog onto this one (two tabs, a wakeup keeping a
+            # started stream alive, a retried send).
+            return bad(handler, "Assistant message already owns another stream's scene", 409)
+        records[record_key] = {
             "version": "anchor_activity_scene_record_v1",
             "message_index": idx,
             "message_ref": ref,
@@ -17626,6 +17643,7 @@ def _handle_session_get(handler, parsed) -> bool:
     # still running" log. Idempotent — finish() no-ops if already called.
     query = parse_qs(parsed.query)
     sid = query.get("session_id", [""])[0]
+    requested_stream_id = str(query.get("stream_id", [""])[0] or "").strip()
     if not sid:
         if _diag: _diag.finish()
         return j(handler, {"error": "session_id is required"}, status=400)
@@ -18190,10 +18208,37 @@ def _handle_session_get(handler, parsed) -> bool:
             )
             if revision:
                 raw["regeneration_revision"] = revision
+        _settled_anchor_target = None
+        if (
+            load_messages
+            and requested_stream_id
+            and getattr(s, "active_stream_id", None) != requested_stream_id
+        ):
+            from api.streaming import resolve_settled_anchor_scene_target_for_window
+            _settled_anchor_target = resolve_settled_anchor_scene_target_for_window(
+                sid,
+                requested_stream_id,
+                _truncated_msgs,
+                message_offset=_messages_offset,
+            )
+            if (
+                _settled_anchor_target is None
+                and getattr(s, "session_id", None)
+                and s.session_id != sid
+            ):
+                _settled_anchor_target = resolve_settled_anchor_scene_target_for_window(
+                    s.session_id,
+                    requested_stream_id,
+                    _truncated_msgs,
+                    message_offset=_messages_offset,
+                )
         redact = public_session_projection(raw)
         _t5 = _time.monotonic()
         if _diag: _diag.stage("t5_after_redact")
-        resp = j(handler, {"session": redact})
+        _session_response = {"session": redact}
+        if _settled_anchor_target is not None:
+            _session_response["anchor_target"] = _settled_anchor_target
+        resp = j(handler, _session_response)
         _t6 = _time.monotonic()
         if _diag: _diag.stage("t6_after_json_write")
         _total_ms = (_t6 - _t0) * 1000
