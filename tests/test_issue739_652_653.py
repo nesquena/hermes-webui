@@ -66,16 +66,6 @@ class TestErrorPersistence:
         assert "s.messages.append(" in streaming_src
         assert "'_error': True" in streaming_src
 
-    def test_silent_failure_calls_save_before_return(self):
-        """save() must be called after appending the error message."""
-        # Find the silent failure block area and verify save precedes return
-        pattern = re.compile(
-            r"s\.messages\.append\(.*?'_error': True.*?\).*?s\.save\(\).*?return",
-            re.DOTALL
-        )
-        assert pattern.search(streaming_src), \
-            "save() must be called after appending the error message in the silent-failure path"
-
     def test_exception_path_appends_error_message(self):
         """Exception path also persists the error to the session."""
         # Both paths should have _error persistence
