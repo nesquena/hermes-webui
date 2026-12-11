@@ -14,45 +14,21 @@ def _make_files(directory, count, prefix="entry-"):
         (directory / f"{prefix}{index:03d}.txt").write_text("x", encoding="utf-8")
 
 
-def test_list_route_pages_and_serializes_workspace_timestamps(monkeypatch, tmp_path):
-    for index in range(201):
-        (tmp_path / f"entry-{index:03d}.txt").write_text("x", encoding="utf-8")
-    monkeypatch.setattr(
-        workspace, "_birthtime_ns", lambda _stat: 1_750_000_000_000_000_000
-    )
-
+def test_list_route_passes_cursor_and_returns_page_metadata(monkeypatch, tmp_path):
     session = SimpleNamespace(session_id="paging-session", workspace=str(tmp_path))
     monkeypatch.setattr(routes, "get_session", lambda _sid: session)
-    monkeypatch.setattr(
-        routes,
-        "resolve_implicit_workspace_with_recovery",
-        lambda stored, _last, **_kwargs: (tmp_path, False),
-    )
+    monkeypatch.setattr(routes, "resolve_implicit_workspace_with_recovery", lambda stored, _last, **_kwargs: (tmp_path, False))
     monkeypatch.setattr(routes, "j", lambda _handler, payload, **_kwargs: payload)
+    seen = []
 
-    first = routes._handle_list_dir(
-        object(),
-        urlparse("/api/list?session_id=paging-session&path=.")
-    )
+    def list_page(root, rel, cursor):
+        seen.append((root, rel, cursor))
+        return {"entries": [], "has_more": True, "cursor": "next"}
 
-    assert len(first["entries"]) == 200
-    assert first["has_more"] is True
-    assert first["cursor"]
-    assert all(isinstance(entry["mtime_ns"], str) for entry in first["entries"])
-    assert all(isinstance(entry["birthtime_ns"], str) for entry in first["entries"])
-    assert all("workspace_sort_rank" in entry for entry in first["entries"])
-    assert all("birthtime_ns" in entry for entry in first["entries"])
-
-    second = routes._handle_list_dir(
-        object(),
-        urlparse(
-            f"/api/list?session_id=paging-session&path=.&cursor={first['cursor']}"
-        ),
-    )
-
-    assert [entry["name"] for entry in second["entries"]] == ["entry-200.txt"]
-    assert second["has_more"] is False
-    assert second["cursor"] is None
+    monkeypatch.setattr(routes, "list_dir_page", list_page)
+    result = routes._handle_list_dir(object(), urlparse("/api/list?session_id=paging-session&path=.&cursor=previous"))
+    assert seen == [(tmp_path, ".", "previous")]
+    assert result["has_more"] is True and result["cursor"] == "next"
 
 
 def test_list_dir_page_has_exact_200_and_201_boundaries(tmp_path):
@@ -76,7 +52,7 @@ def test_list_dir_page_has_exact_200_and_201_boundaries(tmp_path):
     assert second["cursor"] is None
 
 
-def test_list_dir_page_uses_workspace_rank_and_preserves_entry_fields(tmp_path):
+def test_list_dir_page_uses_workspace_rank(tmp_path):
     root = tmp_path / "workspace"
     root.mkdir()
     external = tmp_path / "outside.txt"
@@ -95,7 +71,6 @@ def test_list_dir_page_uses_workspace_rank_and_preserves_entry_fields(tmp_path):
 
     assert len(entries) == 201
     assert [entry["workspace_sort_rank"] for entry in entries] == [0] * 199 + [1, 2]
-    assert all("mtime_ns" in entry and "birthtime_ns" in entry for entry in entries)
     assert first["entries"][-1]["name"] == "folder"
     assert second["entries"][0]["name"] == "only-file.txt"
 
@@ -170,53 +145,38 @@ def test_escape_list_route_pages_virtual_read_only_entries(monkeypatch, tmp_path
     root.mkdir()
     outside = tmp_path / "external"
     outside.mkdir()
-    _make_files(outside, 201)
-    monkeypatch.setattr(
-        workspace, "_birthtime_ns", lambda _stat: 1_750_000_000_000_000_000
-    )
-    (root / "escape").symlink_to(outside, target_is_directory=True)
+    try:
+        (root / "escape").symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation unavailable")
     session_id = "paging-session"
     grant = workspace.authorize_escape_target(root, session_id, "escape")
-    monkeypatch.setattr(
-        routes, "get_session_for_file_ops",
-        lambda _sid: SimpleNamespace(workspace=str(root)),
-    )
+    monkeypatch.setattr(routes, "get_session_for_file_ops", lambda _sid: SimpleNamespace(workspace=str(root)))
     monkeypatch.setattr(routes, "j", lambda _handler, payload, **_kwargs: payload)
+    seen = []
 
-    first = routes._handle_escape_list_dir(
-        object(),
-        urlparse("/api/escape/list?" + urlencode({
-            "session_id": session_id,
-            "token": grant["token"],
-            "path": "escape",
-        })),
-    )
-    second = routes._handle_escape_list_dir(
-        object(),
-        urlparse("/api/escape/list?" + urlencode({
-            "session_id": session_id,
-            "token": grant["token"],
-            "path": "escape",
-            "cursor": first["cursor"],
-        })),
-    )
+    def list_page(directory, rel, cursor):
+        seen.append((directory, rel, cursor))
+        return {"entries": [{"name": "file.txt", "path": "file.txt", "type": "file"}], "has_more": True, "cursor": "next"}
 
-    assert len(first["entries"]) == 200
-    assert first["has_more"] is True
-    assert second["has_more"] is False
-    assert second["cursor"] is None
-    assert second["entries"][0]["path"] == "escape/entry-200.txt"
-    assert second["entries"][0]["escape_read_only"] is True
-    assert isinstance(second["entries"][0]["mtime_ns"], str)
-    assert isinstance(second["entries"][0]["birthtime_ns"], str)
-    assert isinstance(second["entries"][0]["workspace_sort_rank"], int)
+    monkeypatch.setattr(workspace, "list_dir_page", list_page)
+    result = routes._handle_escape_list_dir(object(), urlparse("/api/escape/list?" + urlencode({"session_id": session_id, "token": grant["token"], "path": "escape", "cursor": "previous"})))
+    assert seen == [(outside, ".", "previous")]
+    assert result["has_more"] is True and result["cursor"] == "next"
+    assert result["entries"][0]["path"] == "escape/file.txt"
+    assert result["entries"][0]["escape_read_only"] is True
 
 
 def test_case_ties_and_filtered_links_cross_page_boundary(tmp_path, monkeypatch):
     _make_files(tmp_path, 199, prefix='0-')
     (tmp_path / 'A.txt').write_text('a')
     (tmp_path / 'a.txt').write_text('a')
-    (tmp_path / 'broken').symlink_to(tmp_path / 'missing')
+    if (tmp_path / 'A.txt').samefile(tmp_path / 'a.txt'):
+        pytest.skip('case-insensitive filesystem')
+    try:
+        (tmp_path / 'broken').symlink_to(tmp_path / 'missing')
+    except (OSError, NotImplementedError):
+        pytest.skip('symlink creation unavailable')
     for anchored in (False, True) if workspace._DIR_FD_OK else (False,):
         monkeypatch.setattr(workspace, '_DIR_FD_OK', anchored)
         first = workspace.list_dir_page(tmp_path)

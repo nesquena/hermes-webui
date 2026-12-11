@@ -1,5 +1,6 @@
 """Exercise directory paging state with the production browser functions."""
 from pathlib import Path
+import json
 import shutil
 import subprocess
 
@@ -8,6 +9,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = (ROOT / 'static' / 'workspace.js').read_text(encoding='utf-8')
+NODE = shutil.which('node')
 
 
 def test_page_ownership_and_refresh():
@@ -38,13 +40,13 @@ function api(url){requests.push(url);return new Promise(resolve=>replies.push(re
   S._dirWanted['.']=3;
   const refill=_refetchDirListing('.');
   replies.shift()({entries:[{path:'a'},{path:'b'}],cursor:'next'});
-  await Promise.resolve();
+  while(!replies.length) await new Promise(resolve=>setImmediate(resolve));
   replies.shift()({entries:[{path:'c'}],cursor:null});
   await refill;
   if(S.entries.length!==3||S._dirWanted['.']) throw Error('refill failed');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 '''
-    result = subprocess.run([node, '-e', program], capture_output=True, text=True)
+    result = subprocess.run([node, '-e', program], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
 
 
@@ -80,7 +82,7 @@ async function api(){
   if(S._dirCache[path][0].path!=='replacement'||_dirListCursors.get(S._dirCache[path])) throw Error('retry did not publish replacement');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 '''.replace('PATH', repr(path))
-    result = subprocess.run([node, '-e', program], capture_output=True, text=True)
+    result = subprocess.run([node, '-e', program], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
 
 
@@ -104,5 +106,48 @@ async function api(url){
   if(calls.length!==2||!calls[1].includes('cursor=next%20%2B%2F')) throw Error('cursor missing or unescaped');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 '''
-    result = subprocess.run([node, '-e', program], capture_output=True, text=True)
+    result = subprocess.run([node, '-e', program], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize('failed_path', ['.', 'folder'])
+def test_failed_refill_keeps_loaded_pages_usable(failed_path):
+    if not NODE:
+        pytest.skip('Node is unavailable')
+    paging = SOURCE[SOURCE.index('const _dirListCursors='):SOURCE.index('function refreshWorkspacePanel(')]
+    script = '''
+const S={session:{session_id:'sid',workspace:'/workspace'},currentDir:'.',_dirCache:{},_expandedDirs:new Set(['folder'])};
+let _wsTreeGen=0;
+function _restoreExpandedDirs(){}
+function _workspaceRouteForPath(path,kind,opts={}){return path+':'+(opts.cursor||'first');}
+function _workspaceEscapeGrantForPath(){return null;}
+function renderBreadcrumb(){}
+function renderFileTree(){}
+function renderSessionArtifacts(){}
+function _refreshGitBadge(){}
+function refreshOpenPreviewIfMutated(){}
+function showToast(){}
+function t(key){return key;}
+async function api(route){
+  const [path,cursor]=route.split(':');
+  if(cursor==='old') return {entries:[{path:'added'}],cursor:null};
+  if(path===FAILED){
+    if(cursor==='first') return {entries:Array.from({length:200},(_,i)=>({path:'new'+i})),cursor:'second'};
+    throw Error('offline');
+  }
+  return {entries:[{path:'other'}],cursor:null};
+}
+''' + paging + '''
+(async()=>{
+  _dirWantedScope='sid\\n0';
+  const old=Array.from({length:201},(_,i)=>({path:'old'+i}));
+  _storeDirListing(FAILED,{entries:old,cursor:'old'});
+  await loadDir('.', {preservePreview:true});
+  if(S._dirCache[FAILED]!==old||_dirListCursors.get(old)!=='old') throw Error('refresh lost usable listing');
+  await _loadMoreDir(FAILED);
+  if(S._dirCache[FAILED].length!==202) throw Error('load more no longer works');
+})().catch(e=>{console.error(e);process.exitCode=1;});
+'''
+    script = script.replace('FAILED', json.dumps(failed_path))
+    result = subprocess.run([NODE, '-e', script], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
