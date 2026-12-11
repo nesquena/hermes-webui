@@ -1344,6 +1344,11 @@ const LOCALES = {
     // Composer voice-mode pref (#1488)
     settings_label_voice_mode: 'Hands-free voice mode button',
     settings_desc_voice_mode: 'Show the voice-mode button (audio waveform) next to the dictation mic. Lets you speak naturally — Hermes auto-sends after a pause and reads replies aloud. Requires a browser that supports both speech recognition and TTS.',
+    settings_label_voice_mode_summary: 'Voice mode summary',
+    settings_voice_summary_off: 'Off',
+    settings_voice_summary_short: 'Short',
+    settings_voice_summary_detailed: 'Detailed',
+    settings_desc_voice_mode_summary: 'In voice mode, end the reply with a spoken summary and show it below the full answer. Only the summary is read aloud; the chat keeps the full technical answer. Detailed allows a longer summary, still without code, tables, paths, or URLs.',
     settings_label_raw_audio: 'Send raw audio instead of transcribing',
     settings_desc_raw_audio: 'Record and send the original audio file to the agent instead of converting it to text first. The agent can then transcribe it or process the raw audio (emotion, background noise, custom STT). Like Telegram\'s voice message behavior.',
     voice_send_raw: 'Send raw audio',

@@ -4033,6 +4033,7 @@ function _mirrorSpeechSettingsFromServer(s){
     voice_continuous:false,
     voice_silence_ms:1800,
     raw_audio_mode:false,
+    voice_mode_summary:'off',
   };
   const cachedValue=(storageKey)=>{
     try{return localStorage.getItem(storageKey);}catch(_){return null;}
@@ -4071,6 +4072,7 @@ function _mirrorSpeechSettingsFromServer(s){
     ['tts_rate','hermes-tts-rate'],
     ['tts_pitch','hermes-tts-pitch'],
     ['voice_silence_ms','hermes-voice-silence-ms'],
+    ['voice_mode_summary','hermes-voice-mode-summary'],
   ].forEach(([settingKey,storageKey])=>{
     if(hasServerValue(settingKey)){
       try{localStorage.setItem(storageKey,String(resolveScalar(settingKey,storageKey)));}catch(_){}

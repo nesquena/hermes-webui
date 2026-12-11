@@ -24,6 +24,7 @@ SPEECH_DEFAULTS = {
     "voice_continuous": False,
     "voice_silence_ms": 1800,
     "raw_audio_mode": False,
+    "voice_mode_summary": "off",
 }
 PERSISTED_SPEECH_KEYS_FIELD = "persisted_speech_keys"
 
@@ -103,6 +104,7 @@ def test_settings_api_round_trips_speech_preferences():
         "voice_continuous": True,
         "voice_silence_ms": "2400",
         "raw_audio_mode": True,
+        "voice_mode_summary": "detailed",
     }
     try:
         saved, status = post("/api/settings", payload)
@@ -120,6 +122,7 @@ def test_settings_api_round_trips_speech_preferences():
         assert saved["voice_continuous"] is True
         assert saved["voice_silence_ms"] == 2400
         assert saved["raw_audio_mode"] is True
+        assert saved["voice_mode_summary"] == "detailed"
         assert saved[PERSISTED_SPEECH_KEYS_FIELD] == sorted(payload)
         for key in payload:
             expected = saved[key]
@@ -225,6 +228,7 @@ def test_invalid_speech_settings_preserve_previous_values_and_unrelated_settings
         "tts_rate": 1.2,
         "tts_pitch": 1.1,
         "voice_silence_ms": 2200,
+        "voice_mode_summary": "short",
     }
     try:
         saved, status = post("/api/settings", valid)
@@ -239,6 +243,7 @@ def test_invalid_speech_settings_preserve_previous_values_and_unrelated_settings
                 "tts_rate": "nan",
                 "tts_pitch": 3,
                 "voice_silence_ms": 199,
+                "voice_mode_summary": "verbose",
                 "show_tps": not original_show_tps,
             },
         )
@@ -259,6 +264,7 @@ def test_backend_schema_contains_typed_speech_validation():
     assert '"tts_pitch": (0.0, 2.0)' in CONFIG_PY
     assert "_SETTINGS_TTS_ENGINE_RE" in CONFIG_PY
     assert 'k == "tts_voice"' in CONFIG_PY
+    assert '"voice_mode_summary": {"off", "short", "detailed"}' in CONFIG_PY
 
 
 def test_boot_mirrors_server_settings_before_tts_apply_and_preserves_failure_fallback():
@@ -284,6 +290,7 @@ def test_boot_mirrors_server_settings_before_tts_apply_and_preserves_failure_fal
         "hermes-voice-continuous",
         "hermes-voice-silence-ms",
         "hermes-raw-audio-mode",
+        "hermes-voice-mode-summary",
     ]:
         assert storage_key in BOOT_JS
     assert "window._applyRawAudioModePreference" in BOOT_JS
@@ -414,6 +421,7 @@ def test_settings_panel_persists_speech_fields_and_keeps_immediate_cache_writes(
         "hermes-voice-continuous",
         "hermes-voice-silence-ms",
         "hermes-raw-audio-mode",
+        "hermes-voice-mode-summary",
     ]:
         assert storage_key in panel_block or storage_key in payload_block
     assert "_speechSetting('tts_engine','hermes-tts-engine','browser')" in panel_block
