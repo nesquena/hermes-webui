@@ -38,7 +38,7 @@ ensure_home() {
 
 _apply_env_file_safely() {
   local env_file="$1"
-  # Optional 2nd arg "skip-terminal": do not export TERMINAL_* keys. Passed
+  # Optional 2nd arg "1": do not export TERMINAL_* keys. Passed
   # by _load_hermes_dotenv only: the Hermes home .env is profile territory,
   # and its terminal policy must reach the WebUI through the profile scope
   # builder rather than masquerade as launch configuration in the process

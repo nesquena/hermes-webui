@@ -4170,7 +4170,9 @@ def _capture_launch_terminal_env() -> dict:
     """Freeze the launch process's TERMINAL_* env; the first capture wins.
 
     Reads the LAUNCH environment (``api.profiles._INITIAL_PROCESS_ENV`` —
-    os.environ as the process started), NOT the live ``os.environ``: by the
+    os.environ at api.profiles import: the launcher environment plus the
+    repo .env bootstrap, before any profile .env is applied), NOT the live
+    ``os.environ``: by the
     time this module imports, ``init_profile_state()`` has already loaded the
     owning profile's ``.env`` and the config-bridged ``TERMINAL_*`` defaults
     into os.environ, and freezing those FILE-derived values as "env-only
@@ -4178,6 +4180,9 @@ def _capture_launch_terminal_env() -> dict:
     forever after an edit + profile-switch cycle (review of #7861, round 4).
     ctl.sh's Hermes-.env loader skips TERMINAL_* keys for the same reason;
     only launcher-set values (systemd / op run / a launcher bridge) belong.
+    Known exception: the self-update restart re-execs with the live environ,
+    so a successor launched that way re-freezes the predecessor's
+    file-derived values (follow-up).
     """
     global _LAUNCH_TERMINAL_ENV_SNAPSHOT, _LAUNCH_TERMINAL_ENV_OWNER
     if not _LAUNCH_TERMINAL_ENV_SNAPSHOT:
@@ -15603,6 +15608,14 @@ def _run_agent_streaming(
             _profile_home,
         )
         _streaming_hermes_home_override_ctx = _set_streaming_hermes_home_override(_profile_home)
+        # #8517 all-r2 finding 2: the override set here is held until the outermost
+        # finally, across construction AND run_conversation (memory hooks, built-in
+        # MEMORY.md writes). A construction-time scope alone does not cover the turn,
+        # and a cached agent runs no constructor at all, so the decision is made once
+        # for the whole turn: when the override is not set or not effective, every
+        # construction below builds without memory (not cached, unless the Agent has
+        # no override at all: construct_profile_scoped_agent) and a memory-enabled
+        # cached agent is not reused for this turn.
         _turn_memory_reason = turn_memory_reason(
             _profile_home, override_installed=bool(_streaming_hermes_home_override_ctx[2]),
         )

@@ -200,14 +200,19 @@ Per-turn terminal policy scope (agents that expose tools.terminal_scope):
     home that owned it at capture: a process-wide profile switch means
     the new owner's policy comes from its own files, not the previous
     deployment's env (the snapshot is owner-anchored; switching back
-    restores it). The snapshot captures the launch environment
-    (_INITIAL_PROCESS_ENV, os.environ as the process started), never the
-    live environ: by scope-bind time the owning profile's .env and
+    restores it). The snapshot captures the process-start environment
+    (_INITIAL_PROCESS_ENV: os.environ at api.profiles import — the launcher
+    environment plus the repo .env bootstrap, before any profile .env is
+    applied), never the live environ at scope-bind time: by then the owning
+    profile's .env and
     config-derived TERMINAL_* values are already loaded there, and freezing
     those would let a stale snapshot outvote the profile's own files after
     an edit + profile-switch cycle. ctl.sh's Hermes-.env loader skips
     TERMINAL_* keys for the same reason; the repo .env loader keeps them
-    (that file is launch configuration). On agents without the scope
+    (that file is launch configuration). One known exception: the in-app
+    self-update restart re-execs with the live environ, so a successor
+    process launched that way re-freezes the predecessor's file-derived
+    values (follow-up, not covered here). On agents without the scope
     machinery the env mirror above
     remains the only mechanism (unchanged fallback); on a profile whose
     policy files cannot be read the agent's fail-closed refusal scope
