@@ -7215,6 +7215,18 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           const _preSettleMessagesTruncated=(typeof _messagesTruncated!=='undefined')&&!!_messagesTruncated;
           const _preSettle=Array.isArray(S.messages)?S.messages:[];
           S.session=d.session;S.messages=_carryForwardEphemeralTurnFields(S.messages||[], d.session.messages||[]);if(typeof _adoptRegenerationRevision==='function')_adoptRegenerationRevision(d.session);if(typeof _messagesTruncated!=='undefined')_messagesTruncated=!!d.session._messages_truncated;
+          // #8989 — the settled payload embeds the FULL transcript, so adopting it
+          // un-bounds a deliberately truncated session (rows 53 -> 1,064 on ~1,100
+          // messages). Keep the "loaded + appended" window a same-session reload
+          // asks for, sliced off the settled tail with its absolute offset; nothing
+          // is sent to the server and only resident rows are windowed.
+          const _doneTailWindow=(typeof _boundedDoneTailWindow==='function')
+            ? _boundedDoneTailWindow(_preSettleSession,_preSettleOldestIdx,_preSettleMessagesTruncated,_preSettle,d.session)
+            : null;
+          if(_doneTailWindow){
+            // Re-run the #3018 carry-forward on the windowed slice.
+            S.messages=_carryForwardEphemeralTurnFields(_preSettle,_doneTailWindow.messages);
+          }
           if(_pendingTitleUpdates.has(completedSid)){
             applySessionTitleUpdate(completedSid, _pendingTitleUpdates.get(completedSid), {expectedCurrent:_pendingTitleExpectedCurrent.get(completedSid)});
             _pendingTitleUpdates.delete(completedSid);
@@ -7228,10 +7240,11 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           const _doneAdoption=(typeof _doneResidentMergeOptions==='function')
             ? _adoptDoneSnapshotMessages(_preSettle,S.messages,_doneFinalAnswer,_doneMergeOptions)
             : _adoptDoneSnapshotMessages(_preSettle,S.messages,_doneFinalAnswer);
-          const _doneOffsetIsValid=!_doneMergeOptions||_doneMergeOptions.offsetIsValid;
           const _doneOffset=_doneMergeOptions?_doneMergeOptions.offset:d.session._messages_offset;
           S.messages=_doneAdoption.messages;
-          if(_doneAdoption.mergedResidentPrefix){
+          if(typeof _adoptDonePagingCursor==='function'){
+            _adoptDonePagingCursor(!!(_doneTailWindow&&_doneTailWindow.authoritativeOffset===false),_doneAdoption,_preSettleOldestIdx,_preSettleMessagesTruncated,!_doneMergeOptions||_doneMergeOptions.offsetIsValid,_doneOffset);
+          }else if(_doneAdoption.mergedResidentPrefix){
             // #4720: the merged array still starts at the resident origin, not
             // the settled tail's offset. Preserve that coordinate before hydrate.
             if(typeof _oldestIdx!=='undefined')_oldestIdx=_preSettleOldestIdx==null?0:_preSettleOldestIdx;
@@ -7243,10 +7256,14 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           }else if(typeof _oldestIdx!=='undefined'){
             _oldestIdx=!_doneAdoption.snapshotAdopted
               ? (_preSettleOldestIdx==null?0:_preSettleOldestIdx)
-              : (_doneOffsetIsValid?(_doneOffset||0):0);
+              : ((!_doneMergeOptions||_doneMergeOptions.offsetIsValid)?(_doneOffset||0):0);
             if(!_doneAdoption.snapshotAdopted&&typeof _messagesTruncated!=='undefined') _messagesTruncated=_preSettleMessagesTruncated;
           }
           S.messages=_filterRecoveryControlMessages(S.messages || []);
+          // #8994-R3 — stamp settled-row provenance before any tool summary
+          // attaches, so ownership resolves by absolute transcript coordinate.
+          if(typeof _stampDoneSettledProvenance==='function')
+            _stampDoneSettledProvenance(d.session);
           if(typeof _hydrateTodosFromSession==='function') _hydrateTodosFromSession(S.session);
           if(typeof clearVisibleMessageRowCache==='function') clearVisibleMessageRowCache();
           if(S.session&&S.session.session_id){
@@ -7351,8 +7368,14 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             return hasTc||hasPartialTc||hasTu;
           });
           if(!hasMessageToolMetadata&&d.session.tool_calls&&d.session.tool_calls.length){
-            S.toolCalls=d.session.tool_calls.map(tc=>tc);
-            S.toolCalls=_mergeSettledToolCallsWithLiveMetadata(d.session.tool_calls);
+            // #8994-F1/#8994-R3 — the session summaries' assistant_msg_idx is an
+            // ABSOLUTE transcript coordinate; the renderer reads it as a
+            // RESIDENT index. Rebase by settled-row provenance.
+            const _settledFull=Array.isArray(d.session.messages)?d.session.messages:[];
+            const _remapped=typeof _remapDoneToolCallsToResident==='function'
+              ? _remapDoneToolCallsToResident(d.session.tool_calls,_settledFull,S.messages||[],_settledPayloadAbsOrigin(d.session))
+              : d.session.tool_calls;
+            S.toolCalls=_mergeSettledToolCallsWithLiveMetadata(_remapped);
           } else {
             if(hasMessageToolMetadata) S._settledLiveToolMetadata=S.toolCalls.map(tc=>({...tc,done:true}));
             S.toolCalls=hasMessageToolMetadata?[]:S.toolCalls.map(tc=>({...tc,done:true}));
@@ -8191,6 +8214,401 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       }
     }
     return pre.slice(0,anchor).concat(settled);
+  }
+  // #8994-R3 — settled-row provenance. `d.session.tool_calls` carries
+  // FULL-transcript assistant indices while the card renderer resolves
+  // S.toolCalls' assistant_msg_idx against the RESIDENT array. Content
+  // identity cannot bridge the two coordinate spaces: tool-only assistant
+  // rows (empty content / missing timestamp) all collapse onto one identity
+  // key, so a window-external owner can alias an unrelated resident row, and
+  // two genuinely distinct rows that share a key are both dropped as
+  // "ambiguous". Stamp every settled row with the ABSOLUTE transcript
+  // coordinate it was produced at, then resolve each summary against that
+  // stamp — ownership by provenance, never by position or content.
+  //
+  // The stamp is written under a stable string key (not a Symbol) so a row
+  // that survives into the resident array keeps its provenance across the
+  // settle, and so a row the settle did NOT produce is distinguishable from
+  // one it did (a missing stamp ⇒ ownership unprovable ⇒ the card is
+  // dropped rather than guessed onto a neighbour).
+  const _SETTLED_PROVENANCE_KEY='_8994SettledProvenance';
+  let _settledProvenanceSource=null;
+  // The absolute transcript index of a settled payload's first row. The `done`
+  // event always embeds the FULL transcript (api/streaming.py::
+  // _session_payload_with_full_messages), so its origin is 0 and the
+  // session-level summaries' `assistant_msg_idx` are absolute transcript
+  // coordinates. A payload that demonstrably starts at a later transcript row
+  // carries a non-zero origin, and the server marks that with
+  // `_messages_truncated` — a paginated GET, not the `done` settle. Derive the
+  // origin from the payload's own truncation flag instead of trusting a
+  // leftover offset field.
+  function _settledPayloadAbsOrigin(dSession){
+    if(!dSession||typeof dSession!=='object') return 0;
+    if(dSession._messages_truncated!==true) return 0;
+    const off=dSession._messages_offset;
+    if(!Number.isSafeInteger(off)||off<=0) return 0;
+    return off;
+  }
+  // Stamp the settled payload's rows with their absolute transcript
+  // coordinate. `settledFull` is the payload's own message array; `absOrigin`
+  // is the absolute index of its first row: 0 when the server sent the whole
+  // transcript, the server's `_messages_offset` when it sent a window. Rows
+  // are stamped in place, so the resident array (a slice of these very rows)
+  // carries the stamp with them.
+  function _stampDoneSettledProvenance(settledFull,absOrigin){
+    if(settledFull&&!Array.isArray(settledFull)&&typeof settledFull==='object'){
+      // Session-shaped call: derive the payload and its origin from the
+      // session the `done` event delivered.
+      const dSession=settledFull;
+      return _stampDoneSettledProvenance(
+        Array.isArray(dSession.messages)?dSession.messages:null,
+        _settledPayloadAbsOrigin(dSession)
+      );
+    }
+    if(!Array.isArray(settledFull)) return null;
+    const origin=Number.isSafeInteger(absOrigin)&&absOrigin>0?absOrigin:0;
+    if(_settledProvenanceSource===settledFull) {
+      // Same payload stamped before: keep the existing absolute coordinates
+      // rather than re-stamping them from a different origin.
+      let already=true;
+      for(let i=0;i<settledFull.length;i++){
+        const row=settledFull[i];
+        if(!row||typeof row!=='object') continue;
+        if(!row[_SETTLED_PROVENANCE_KEY]){ already=false; break; }
+      }
+      if(already) return settledFull;
+    }
+    let turnStart=0;
+    for(let i=0;i<settledFull.length;i++){
+      const row=settledFull[i];
+      if(!row||typeof row!=='object') continue;
+      if(row.role==='user') turnStart=i;
+      const toolIds=[];
+      if(Array.isArray(row.tool_calls)){
+        for(const call of row.tool_calls){
+          const tid=call&&(call.id||call.call_id||call.tool_use_id);
+          if(tid) toolIds.push(tid);
+        }
+      }
+      row[_SETTLED_PROVENANCE_KEY]={absIdx:origin+i,turnStart:origin+turnStart,toolIds:toolIds};
+    }
+    _settledProvenanceSource=settledFull;
+    return settledFull;
+  }
+  function _settledRowAbsIdx(row){
+    if(!row||typeof row!=='object') return -1;
+    const prov=row[_SETTLED_PROVENANCE_KEY];
+    return (prov&&Number.isSafeInteger(prov.absIdx))?prov.absIdx:-1;
+  }
+  // #8994-F1/#8994-R3 — rebase settled session-level tool summaries from the
+  // FULL-transcript coordinate space into the RESIDENT array. Ownership is
+  // established from the settled-row provenance stamped before adoption; a
+  // card whose owner was evicted by the bounded window or removed by the
+  // recovery filter is dropped rather than guessed onto a nearby row. Returns
+  // [] when nothing can be proven.
+  //
+  // `absOrigin` is the absolute transcript index of settledFull[0] (0 for a
+  // full-transcript payload, the server's `_messages_offset` for a paginated
+  // one). The card's `assistant_msg_idx` is an ABSOLUTE coordinate, so it is
+  // resolved against the absolute coordinate stamped on each resident row.
+  function _remapDoneToolCallsToResident(toolCalls, settledFull, resident, absOrigin){
+    if(!Array.isArray(toolCalls)||!toolCalls.length) return [];
+    if(!Array.isArray(settledFull)||!Array.isArray(resident)) return toolCalls.slice();
+    const origin=Number.isSafeInteger(absOrigin)&&absOrigin>0?absOrigin:0;
+    // The done listener stamps before attaching; stamping here too keeps direct
+    // callers (harnesses / older entry points) on the same ownership contract.
+    if(typeof _stampDoneSettledProvenance==='function'){
+      _stampDoneSettledProvenance(settledFull,origin);
+    }
+    // ABSOLUTE coordinate → resident position. One coordinate must be visible
+    // at exactly one position; a duplicate means no unique owner is on screen.
+    const residentByAbsIdx=new Map();
+    const ambiguousAbsIdx=new Set();
+    for(let i=0;i<resident.length;i++){
+      const row=resident[i];
+      if(!row||typeof row!=='object') continue;
+      const rowAbsIdx=_settledRowAbsIdx(row);
+      if(rowAbsIdx<0) continue;
+      if(!residentByAbsIdx.has(rowAbsIdx)) residentByAbsIdx.set(rowAbsIdx,i);
+      else ambiguousAbsIdx.add(rowAbsIdx);
+    }
+    const out=[];
+    for(const tc of toolCalls){
+      if(!tc||typeof tc!=='object') continue;
+      const absIdx=typeof tc.toolIdx==='number'?tc.toolIdx:parseInt(tc.assistant_msg_idx,10);
+      if(!Number.isFinite(absIdx)||absIdx<0) continue;
+      // The owner row inside the settled payload, in ABSOLUTE coordinates.
+      const settledIdx=absIdx-origin;
+      if(settledIdx<0||settledIdx>=settledFull.length) continue;
+      const owner=settledFull[settledIdx];
+      if(!owner||owner.role!=='assistant') continue;
+      // No provenance (a row this settle did not produce) or provenance that
+      // disagrees with the card's coordinate ⇒ ownership cannot be proven.
+      if(_settledRowAbsIdx(owner)!==absIdx) continue;
+      if(ambiguousAbsIdx.has(absIdx)) continue;
+      const localIdx=residentByAbsIdx.get(absIdx);
+      if(typeof localIdx!=='number'||localIdx<0) continue; // evicted / filtered out
+      const next={...tc};
+      // Keep both spellings of the owner index in the resident coordinate
+      // space; two aliases that disagree are exactly the ambiguity this
+      // helper exists to remove.
+      if(typeof next.toolIdx==='number') next.toolIdx=localIdx;
+      next.assistant_msg_idx=localIdx;
+      out.push(next);
+    }
+    return out;
+  }
+  if(typeof window!=='undefined'){
+    window._remapDoneToolCallsToResident=_remapDoneToolCallsToResident;
+  }
+  // #8989 — a settled `done` payload embeds the FULL transcript
+  // (api/streaming.py::_session_payload_with_full_messages), so the wholesale
+  // adoption in the `done` listener silently converts a bounded tail window into
+  // a fully loaded session. Every later transcript re-render, height-cache sync
+  // and scroll computation then runs over the whole history instead of the
+  // window the session was opened with, and it stays that way until a reload:
+  // measured on a ~1,100-message session the resident row count went 53 -> 1,064
+  // and the transcript scroll height 3,744px -> 110,616px the moment the reply
+  // settled (a re-render took 156ms vs 22ms on a 1,714-message copy).
+  //
+  // When the resident window was already truncated, keep it bounded: slice the
+  // settled transcript to the width a same-session reload would ask for — the
+  // same rule _messageReloadLimitForSession() (static/sessions.js) applies, and
+  // the same shape as #7925's widening re-fetch (`max(heldLen, message_count -
+  // _oldestIdx, 30)`): how many rows were already loaded plus how many this turn
+  // appended. The absolute offset / truncation flag of the slice are reported so
+  // Load-earlier paging (_loadOlderMessages, msg_before=_oldestIdx) keeps
+  // working. A reader who intentionally loaded older history keeps it: the width
+  // never shrinks below what is already resident, and the server msg_limit
+  // ceiling is deliberately NOT applied here — it clamps *requested* windows,
+  // while this path issues no request and clamping down would drop resident rows
+  // (the #7925 failure mode).
+  //
+  // Returns null whenever there is nothing to protect: an empty settled snapshot
+  // (the #6112 guard owns that), a settled payload that is already a bounded
+  // window (positive _messages_offset or an explicit truncation flag — the
+  // _mergeResidentPrefix path owns that), a settled transcript that already fits
+  // inside the window (nothing to trim), or a resident window that was never
+  // truncated (the whole transcript is resident already).
+  //
+  // Optional-helper contract, same as _doneResidentMergeOptions: the caller
+  // guards the call with `typeof`, so harnesses that predate this helper keep
+  // the previous behaviour instead of failing to load.
+  // #8994 — the `done` listener side of the coordinate contract. The settle
+  // window bounds MEMORY only and publishes NO paging coordinate
+  // (`authoritativeOffset:false`): its own offset would be an index into this
+  // payload's raw array, while `msg_before` / `_messages_offset` on
+  // GET /api/session index the server's display merge array (lineage parent
+  // rows, sidecar stitch rows and state.db rows included). The two arrays need
+  // not have the same length, so an offset derived from this payload's length
+  // is a coordinate in the wrong space — paging with it starts the server's
+  // page from a different origin than the resident window and the rows between
+  // the two are skipped outright (reproduced at 80 skipped rows).
+  //
+  // So the listener keeps the last server-issued `_oldestIdx` together with the
+  // Load-earlier gate state, and `_doneResidentMergeOptions()` sees the
+  // untouched full payload, whose offset is 0 by the same contract that made
+  // the payload's origin 0. Adopting the payload's own offset would either
+  // publish a raw-array coordinate as a display-array cursor or collapse a live
+  // pager to origin 0.
+  //
+  // The done handler keeps only one-line pointers to this block: the #4970
+  // regression test slices the handler with a FIXED 18000-character window and
+  // asserts `clearLiveToolCards({preserveDom:true})` falls inside it, so
+  // commentary added inside the handler pushes that call out of the window.
+  // #8994 — the `done` listener side of the coordinate contract, kept OUT of
+  // the handler so the handler stays thin. The settle window bounds MEMORY only
+  // and publishes NO paging coordinate (`authoritativeOffset:false`): its own
+  // offset would be an index into this payload's raw array, while `msg_before` /
+  // `_messages_offset` on GET /api/session index the server's display merge
+  // array (lineage parent rows, sidecar stitch rows and state.db rows included).
+  // The two arrays need not have the same length, so an offset derived from this
+  // payload's length is a coordinate in the wrong space — paging with it starts
+  // the server's page from a different origin than the resident window and the
+  // rows between the two are skipped outright (reproduced at 80 skipped rows).
+  //
+  // So when the window bounded the resident array, the cursor keeps the last
+  // server-issued display coordinate and the Load-earlier gate keeps its previous
+  // state. Adopting the payload's own offset would either publish a raw-array
+  // coordinate as a display-array cursor or collapse a live pager to origin 0.
+  //
+  // The handler keeps only a one-line call: the #4970 regression test slices the
+  // handler with a FIXED 18000-character window and asserts
+  // `clearLiveToolCards({preserveDom:true})` falls inside it, so logic and
+  // commentary added inside the handler push that call out of the window.
+  //
+  // Optional-helper contract, same as the others: the caller guards with
+  // `typeof` and falls back to the previous branches, so harnesses that predate
+  // this helper keep working.
+  function _adoptDonePagingCursor(windowBounded,adoption,preSettleOldestIdx,preSettleMessagesTruncated,offsetIsValid,doneOffset){
+    if(windowBounded){
+      if(typeof _oldestIdx!=='undefined')_oldestIdx=preSettleOldestIdx==null?0:preSettleOldestIdx;
+      if(typeof _messagesTruncated!=='undefined')_messagesTruncated=preSettleOldestIdx>0;
+      return;
+    }
+    if(adoption&&adoption.mergedResidentPrefix){
+      // #4720: the merged array still starts at the resident origin, not the
+      // settled tail's offset. Preserve that coordinate before hydrate.
+      if(typeof _oldestIdx!=='undefined')_oldestIdx=preSettleOldestIdx==null?0:preSettleOldestIdx;
+      // Completeness belongs to the selected merged window, not to either input
+      // independently. An origin-zero merge is already the full transcript even
+      // when the settled input was a bounded tail; a positive-origin merge still
+      // needs Load earlier / load-all.
+      if(typeof _messagesTruncated!=='undefined')_messagesTruncated=preSettleOldestIdx>0;
+      return;
+    }
+    if(typeof _oldestIdx==='undefined')return;
+    _oldestIdx=!(adoption&&adoption.snapshotAdopted)
+      ? (preSettleOldestIdx==null?0:preSettleOldestIdx)
+      : (offsetIsValid?(doneOffset||0):0);
+    if(!(adoption&&adoption.snapshotAdopted)&&typeof _messagesTruncated!=='undefined') _messagesTruncated=preSettleMessagesTruncated;
+  }
+  if(typeof window!=='undefined'){
+    window._adoptDonePagingCursor=_adoptDonePagingCursor;
+  }
+  function _boundedDoneTailWindow(preSettleSession,preSettleOldestIdx,preSettleMessagesTruncated,preSettleMessages,dSession){
+    if(!dSession||!Array.isArray(dSession.messages)||!dSession.messages.length) return null;
+    const residentOrigin=Number(preSettleOldestIdx);
+    const residentBounded=preSettleMessagesTruncated===true||(Number.isFinite(residentOrigin)&&residentOrigin>0);
+    if(!residentBounded) return null;
+    if(dSession._messages_truncated===true) return null;
+    const settledOffsetRaw=dSession._messages_offset;
+    if(settledOffsetRaw!=null&&Number(settledOffsetRaw)>0) return null;
+    const settled=dSession.messages;
+    const pre=Array.isArray(preSettleMessages)?preSettleMessages:[];
+    const loadedMessageCount=pre.length;
+    // Renderable floor, same filter as the fallback in
+    // _currentLoadedRenderableMessageCount(): tool rows never consume the
+    // visible-message budget. Counted from the resident array (not the live DOM)
+    // so the window is deterministic at settle time.
+    let loadedRenderableCount=0;
+    for(const m of pre){
+      if(m&&m.role&&m.role!=='tool') loadedRenderableCount++;
+    }
+    const previousMessageCount=Math.max(0,Number(preSettleSession&&preSettleSession.message_count)||0);
+    const currentMessageCount=Math.max(0,Number(dSession.message_count)||0);
+    const appendedMessageCount=Math.max(0,currentMessageCount-previousMessageCount);
+    // #8994 — `pre` is NOT a raw transcript span. The settle that produced it
+    // already ran _filterRecoveryControlMessages() (the `done` listener's final
+    // filter), so supported legacy recovery rows the reader never saw are
+    // missing from `pre.length` while residentOrigin still points at the raw
+    // origin.
+    //
+    // The window's WIDTH must never be narrower than what is already resident:
+    // evicting a row the reader can see is a visible regression regardless of
+    // which coordinate space the cursor lives in. `loadedMessageCount +
+    // appendedMessageCount` is that floor, and it holds in every case —
+    // including when the resident array is shorter than the raw span its
+    // origin points into.
+    //
+    // `trustedRawSpan` (previousMessageCount - residentOrigin) is kept as an
+    // additional WIDENING term only. It must not be the sole authority: the
+    // cursor is now the last server-issued display coordinate and is NOT
+    // advanced by a settle, so across consecutive settlements
+    // `previousMessageCount - residentOrigin` grows past the resident array
+    // while still being measured from an origin the window no longer starts
+    // at. Taken alone it can also be NARROWER than the resident array (filtered
+    // rows shrink `pre` while the origin stays), which is what evicted
+    // ordinary resident rows on the second settle.
+    let trustedRawSpan=0;
+    const preGeneration=preSettleSession?preSettleSession.transcript_generation:null;
+    if(
+      typeof preSettleOldestIdx==='number'&&Number.isSafeInteger(preSettleOldestIdx)&&
+      preSettleOldestIdx>0&&preSettleOldestIdx<previousMessageCount&&
+      Number.isSafeInteger(previousMessageCount)&&Number.isSafeInteger(currentMessageCount)&&
+      currentMessageCount>=previousMessageCount&&
+      Number.isSafeInteger(preGeneration)&&Number.isSafeInteger(dSession.transcript_generation)&&
+      preGeneration===dSession.transcript_generation
+    ){
+      trustedRawSpan=previousMessageCount-preSettleOldestIdx;
+    }
+    // #8994 — anchor the width on where the resident array ACTUALLY starts in
+    // the settled transcript, not on any coordinate. The resident rows are the
+    // payload's own row objects (the slice keeps them), so the first resident
+    // row can be located by identity; everything from it to the end of the
+    // settled array is exactly "what the reader already had, plus what this
+    // turn appended". This is coordinate-free, so it cannot drift when the
+    // cursor and the payload live in different arrays.
+    //
+    // Only a UNIQUE anchor is trusted. A resident row whose identity appears
+    // more than once in the settled array (repeated content) cannot prove where
+    // the resident window begins; guessing would risk evicting visible rows, so
+    // the width falls back to the resident cardinality floor, which can only
+    // ever be narrower by the rows a filter already removed — never by evicting
+    // a row that is still resident.
+    let residentAnchoredWidth=0;
+    if(pre.length){
+      const firstKey=(typeof _residentMergeIdentityKey==='function')
+        ? _residentMergeIdentityKey(pre[0])
+        : '';
+      if(firstKey){
+        let matches=0,anchorIdx=-1;
+        for(let i=0;i<settled.length;i++){
+          if((typeof _residentMergeIdentityKey==='function')&&_residentMergeIdentityKey(settled[i])===firstKey){
+            matches++;
+            if(anchorIdx<0) anchorIdx=i;
+          }
+        }
+        if(matches===1&&anchorIdx>=0){
+          residentAnchoredWidth=settled.length-anchorIdx;
+        }
+      }
+    }
+    // #8994 — the send path's optimistic user row (`_pending:true`) is already
+    // counted in `pre.length` AND is re-emitted by the settle as the first row
+    // of the appended slice (`currentMessageCount - previousMessageCount`
+    // covers the whole turn, whose first row is that same optimistic row).
+    // Summing both counts it twice, which starts the window one raw row before
+    // the server-issued display cursor: Load earlier's `msg_before=<cursor>`
+    // page then re-serves that already-resident row and prepending duplicates
+    // it. Subtract the structural overlap — the send path's own `_pending`
+    // stamp plus the row role — never text equality: legitimate repeated
+    // transcript text is a real history and must never be deduplicated.
+    let pendingEchoCount=0;
+    if(appendedMessageCount>0&&pre.length){
+      const appendedStart=settled.length-appendedMessageCount;
+      for(let k=0;k<pre.length&&appendedStart+k<settled.length;k++){
+        const preRow=pre[pre.length-1-k];
+        const settledRow=settled[appendedStart+k];
+        if(!preRow||preRow._pending!==true||preRow.role!=='user') break;
+        if(!settledRow||settledRow.role!=='user') break;
+        pendingEchoCount++;
+      }
+    }
+    // Floor constant is owned by static/sessions.js and reached through the
+    // shared classic-script scope; the static fallback mirrors _MSG_LIMIT_MAX's
+    // documented convention for harnesses that load messages.js alone.
+    const initialLimit=(typeof _INITIAL_MSG_LIMIT==='number'&&_INITIAL_MSG_LIMIT>0)?_INITIAL_MSG_LIMIT:30;
+    const width=Math.max(initialLimit,loadedRenderableCount,loadedMessageCount+appendedMessageCount-pendingEchoCount,trustedRawSpan+appendedMessageCount,residentAnchoredWidth);
+    if(settled.length<=width) return null;
+    const messages=settled.slice(settled.length-width);
+    // #8994 — this slice is an IN-MEMORY bound only. It must NOT publish a
+    // paging coordinate: `offset` here is an index into the `done` payload's
+    // own array (the RAW persisted transcript), while `msg_before` /
+    // `_messages_offset` on GET /api/session index the DISPLAY merge array
+    // (`_all_msgs` — lineage parent rows, sidecar stitch rows and state.db
+    // rows included). The two arrays are not the same array and need not have
+    // the same length, so an offset derived from this payload's length is a
+    // coordinate in the wrong space: paging with it starts the server's page
+    // from a different origin than the resident window and the rows between
+    // the two are skipped outright (reproduced at 80 skipped rows).
+    //
+    // So the window reports `authoritativeOffset:false` and carries NO
+    // `_messages_offset` / `_messages_truncated` of its own. The caller keeps
+    // the last server-issued `_oldestIdx` — the display-array coordinate the
+    // server itself handed us — and leaves the Load-earlier gate as it was.
+    // `_doneResidentMergeOptions()` therefore sees the untouched full payload,
+    // whose offset is 0 by the same contract that made the payload's origin 0.
+    return {
+      messages:messages,
+      authoritativeOffset:false,
+      session:Object.assign({},dSession,{
+        messages:messages,
+      }),
+    };
+  }
+  if(typeof window!=='undefined'){
+    window._boundedDoneTailWindow=_boundedDoneTailWindow;
   }
   function _doneResidentMergeOptions(preSettleSession,preSettleOldestIdx,dSession){
     const preGeneration=preSettleSession&&preSettleSession.transcript_generation;
