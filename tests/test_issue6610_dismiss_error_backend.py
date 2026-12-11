@@ -64,10 +64,10 @@ def test_dismissal_changes_only_owner_and_uses_private_save_flags():
     assert session.messages[1]["_dismissed"] is True
     assert session.messages[0]["content"] == "prompt" and session.messages[2]["content"] == "later"
     save.assert_called_once_with(touch_updated_at=False, skip_index=True)
-    assert session.updated_at == 11.0
 
 
-def test_dismissed_provider_error_updates_visible_count_and_index(tmp_path, monkeypatch):
+@pytest.mark.parametrize("index_fails", [False, True])
+def test_dismissed_provider_error_updates_visible_count_and_index(tmp_path, monkeypatch, index_fails):
     from api import models
     from api.session_ops import apply_provider_error_dismissal, provider_error_dismissal_plan
 
@@ -87,35 +87,29 @@ def test_dismissed_provider_error_updates_visible_count_and_index(tmp_path, monk
         raw_source="webui",
     )
     session.save(touch_updated_at=False)
+    original_updated_at = session.updated_at
     plan = provider_error_dismissal_plan(session, 1)
-    apply_provider_error_dismissal(session, plan.dismiss_ref)
+    if index_fails:
+        with patch.object(models, "_write_session_index", side_effect=OSError("index unavailable")):
+            apply_provider_error_dismissal(session, plan.dismiss_ref)
+    else:
+        apply_provider_error_dismissal(session, plan.dismiss_ref)
 
     reloaded = models.Session.load(session.session_id)
+    assert reloaded.updated_at == original_updated_at
     assert reloaded.compact()["message_count"] == 3
     assert reloaded.compact()["visible_message_count"] == 2
     assert reloaded.messages[1]["_dismissed"] is True
-    index = json.loads((tmp_path / "index.json").read_text(encoding="utf-8"))
-    assert next(row for row in index if row["session_id"] == session.session_id)["visible_message_count"] == 2
-
-
-def test_sidebar_count_recovers_after_dismissal_index_write_failure(tmp_path, monkeypatch):
-    from api import models
-    from api.session_ops import apply_provider_error_dismissal, provider_error_dismissal_plan
-
-    monkeypatch.setattr(models, "SESSION_DIR", tmp_path)
-    monkeypatch.setattr(models, "SESSION_INDEX_FILE", tmp_path / "index.json")
-    session = models.Session(session_id="issue6610-index-recovery", workspace=tmp_path, messages=[{"role": "user", "content": "prompt"}, _message(id="failure")], source_tag="webui", session_source="webui", raw_source="webui")
-    session.save(touch_updated_at=False)
-    plan = provider_error_dismissal_plan(session, 1)
-    with patch.object(models, "_write_session_index", side_effect=OSError("index unavailable")):
-        apply_provider_error_dismissal(session, plan.dismiss_ref)
-    assert models.Session.load(session.session_id).messages[1]["_dismissed"] is True
-    with models.LOCK:
-        models.SESSIONS.pop(session.session_id, None)
-    with patch.object(models, "_persisted_session_ids_snapshot", return_value={session.session_id}):
-        sidebar = models.all_sessions(include_lineage_metadata=False)
-    row = next(row for row in sidebar if row["session_id"] == session.session_id)
-    assert row["visible_message_count"] == 1
+    if index_fails:
+        with models.LOCK:
+            models.SESSIONS.pop(session.session_id, None)
+        with patch.object(models, "_persisted_session_ids_snapshot", return_value={session.session_id}):
+            sidebar = models.all_sessions(include_lineage_metadata=False)
+        row = next(row for row in sidebar if row["session_id"] == session.session_id)
+    else:
+        index = json.loads((tmp_path / "index.json").read_text(encoding="utf-8"))
+        row = next(row for row in index if row["session_id"] == session.session_id)
+    assert row["visible_message_count"] == 2
 
 
 @pytest.mark.parametrize("initial", [None, False])
@@ -204,38 +198,20 @@ def test_projection_does_not_compare_unrelated_rows():
     assert matches.call_count <= 2 * len(rows)
 
 
-def test_blank_sidecar_source_uses_state_db_webui_authority():
+@pytest.mark.parametrize(("sidecar_source", "state_source", "allowed"), [
+    (None, "webui", True),
+    ("webui", "subagent", False),
+    ("webui", "api_server", True),
+    (None, "api_server", False),
+    ("fork", "webui", True),
+])
+def test_provider_error_source_authority(sidecar_source, state_source, allowed):
     from api.session_ops import provider_error_dismissal_ref
 
     session = _FakeSession([_message()])
-    session.session_source = session.raw_source = session.source_tag = None
-    with patch("api.routes._state_db_session_source", return_value="webui"):
-        assert provider_error_dismissal_ref(session, 0)
-
-
-def test_sidecar_source_conflict_with_state_db_fails_closed():
-    from api.session_ops import provider_error_dismissal_ref
-
-    session = _FakeSession([_message()])
-    with patch("api.routes._state_db_session_source", return_value="subagent"):
-        assert provider_error_dismissal_ref(session, 0) is None
-
-
-def test_webui_sidecar_source_is_compatible_with_gateway_state_db_source():
-    from api.session_ops import provider_error_dismissal_ref
-
-    session = _FakeSession([_message()])
-    with patch("api.routes._state_db_session_source", return_value="api_server"):
-        assert provider_error_dismissal_ref(session, 0)
-
-
-def test_gateway_state_db_source_without_webui_sidecar_provenance_fails_closed():
-    from api.session_ops import provider_error_dismissal_ref
-
-    session = _FakeSession([_message()])
-    session.session_source = session.raw_source = session.source_tag = None
-    with patch("api.routes._state_db_session_source", return_value="api_server"):
-        assert provider_error_dismissal_ref(session, 0) is None
+    session.session_source = session.raw_source = session.source_tag = sidecar_source
+    with patch("api.routes._state_db_session_source", return_value=state_source):
+        assert bool(provider_error_dismissal_ref(session, 0)) is allowed
 
 
 def test_webui_chat_start_persists_gateway_ownership_marker(tmp_path, monkeypatch):
@@ -279,15 +255,6 @@ def test_dismiss_route_accepts_webui_sidecar_over_gateway_state_source():
         patch.object(routes, "_state_db_session_source", return_value="api_server"),
     ):
         assert routes._dismiss_error_source_rejection(session.session_id, None) is None
-
-
-def test_fork_source_remains_authoritative_over_webui_state_mirror():
-    from api.session_ops import provider_error_dismissal_ref
-
-    session = _FakeSession([_message()])
-    session.session_source = session.raw_source = session.source_tag = "fork"
-    with patch("api.routes._state_db_session_source", return_value="webui"):
-        assert provider_error_dismissal_ref(session, 0)
 
 
 def test_missing_compression_parent_fails_closed_without_key_error():
@@ -401,7 +368,8 @@ def test_dismissed_projection_uses_existing_marker_and_reference_only():
     assert "_provider_error_dismissed" not in row
 
 
-def test_unsaved_dismissed_marker_is_not_projected(tmp_path, monkeypatch):
+@pytest.mark.parametrize("unsaved_row", [False, True])
+def test_unsaved_changes_are_not_projected(tmp_path, monkeypatch, unsaved_row):
     from api import models
     from api.session_ops import project_provider_error_dismissal_capabilities
 
@@ -409,18 +377,21 @@ def test_unsaved_dismissed_marker_is_not_projected(tmp_path, monkeypatch):
     session = models.Session(
         session_id="issue6610-unsaved-marker",
         workspace=tmp_path,
-        messages=[_message()],
+        messages=[] if unsaved_row else [_message()],
         source_tag="webui",
     )
     session.save(touch_updated_at=False, skip_index=True)
     loaded = models.Session.load(session.session_id)
-    loaded.messages[0]["_dismissed"] = True
+    if unsaved_row:
+        loaded.messages.append(_message())
+    else:
+        loaded.messages[0]["_dismissed"] = True
     projected = project_provider_error_dismissal_capabilities(
         loaded,
         {"messages": copy.deepcopy(loaded.messages)},
     )
     assert projected["messages"][0].get("_dismissed") is None
-    assert projected["messages"][0]["_provider_error_dismiss_ref"]
+    assert bool(projected["messages"][0].get("_provider_error_dismiss_ref")) is not unsaved_row
 
 
 def test_fresh_get_keeps_dismissal_when_projection_read_overlaps_commit(
@@ -504,7 +475,9 @@ def test_fresh_get_keeps_dismissal_when_projection_read_overlaps_commit(
     assert fresh["messages"][0]["_dismissed"] is True
 
 
-def test_compression_lineage_projects_and_mutates_the_physical_owner():
+@pytest.mark.parametrize("aliased_lock", [False, True])
+def test_compression_lineage_projects_and_mutates_the_physical_owner(aliased_lock):
+    from api import config
     from api.session_ops import apply_provider_error_dismissal, project_provider_error_dismissal_capabilities
 
     parent = _FakeSession([_message("parent")], session_id="parent-session")
@@ -516,7 +489,17 @@ def test_compression_lineage_projects_and_mutates_the_physical_owner():
             {"messages": copy.deepcopy(parent.messages + child.messages)},
         )
         ref = projected["messages"][0]["_provider_error_dismiss_ref"]
-        plan = apply_provider_error_dismissal(child, ref)
+        if aliased_lock:
+            lock = config._get_session_agent_lock(parent.session_id)
+            config._alias_session_agent_lock(parent.session_id, child.session_id, lock)
+            try:
+                plan = apply_provider_error_dismissal(child, ref)
+            finally:
+                with config.SESSION_AGENT_LOCKS_LOCK:
+                    config.SESSION_AGENT_LOCKS.pop(parent.session_id, None)
+                    config.SESSION_AGENT_LOCKS.pop(child.session_id, None)
+        else:
+            plan = apply_provider_error_dismissal(child, ref)
     assert plan.owner_session_id == parent.session_id
     assert parent.messages[0]["_dismissed"] is True
     assert child.messages[0].get("_dismissed") is None
@@ -541,32 +524,8 @@ def test_cumulative_compression_child_owns_rows_replayed_from_parent():
     assert projected["messages"][1]["_provider_error_dismiss_ref"]
 
 
-def test_compression_lineage_deduplicates_aliased_agent_locks():
-    from api import config
-    from api.session_ops import apply_provider_error_dismissal, project_provider_error_dismissal_capabilities
-
-    parent = _FakeSession([_message("parent")], session_id="parent-lock")
-    parent.pre_compression_snapshot = True
-    child = _FakeSession([_message("child")], session_id="child-lock", parent_session_id=parent.session_id)
-    with patch("api.session_ops.get_session", side_effect=lambda sid: parent if sid == parent.session_id else child):
-        projected = project_provider_error_dismissal_capabilities(
-            child,
-            {"messages": copy.deepcopy(parent.messages + child.messages)},
-        )
-        ref = projected["messages"][0]["_provider_error_dismiss_ref"]
-        lock = config._get_session_agent_lock(parent.session_id)
-        config._alias_session_agent_lock(parent.session_id, child.session_id, lock)
-        try:
-            plan = apply_provider_error_dismissal(child, ref)
-        finally:
-            with config.SESSION_AGENT_LOCKS_LOCK:
-                config.SESSION_AGENT_LOCKS.pop(parent.session_id, None)
-                config.SESSION_AGENT_LOCKS.pop(child.session_id, None)
-    assert plan.owner_session_id == parent.session_id
-
-
 def test_compressed_fork_continuation_keeps_fork_parent_owner():
-    from api.session_ops import project_provider_error_dismissal_capabilities
+    from api.session_ops import apply_provider_error_dismissal, project_provider_error_dismissal_capabilities
 
     parent = _FakeSession([_message("parent")], session_id="fork-parent")
     parent.pre_compression_snapshot = True
@@ -582,7 +541,10 @@ def test_compressed_fork_continuation_keeps_fork_parent_owner():
             child,
             {"messages": copy.deepcopy(parent.messages + child.messages)},
         )
-    assert projected["messages"][0]["_provider_error_dismiss_ref"]
+        plan = apply_provider_error_dismissal(child, projected["messages"][0]["_provider_error_dismiss_ref"])
+    assert plan.owner_session_id == parent.session_id
+    assert parent.messages[0]["_dismissed"] is True
+    assert not child.messages[0].get("_dismissed")
 
 
 def test_settlement_restores_producer_snapshot_before_a_later_unrelated_save():
@@ -664,42 +626,28 @@ def test_repeated_identical_provider_errors_receive_distinct_durable_identity():
     assert first.dismiss_ref != second.dismiss_ref
 
 
-def test_settlement_rolls_back_sidecar_when_index_write_fails(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", ["index_rollback", "duplicate", "rollback_unavailable"])
+def test_settlement_after_persistence_failure(tmp_path, monkeypatch, failure):
     from api import models
     from api.session_ops import settle_provider_error_session
 
     monkeypatch.setattr(models, "SESSION_DIR", tmp_path)
-    session = models.Session(
-        session_id="issue6610-producer-index",
-        workspace=tmp_path,
-        messages=[{"role": "user", "content": "prompt"}],
-        source_tag="webui",
-    )
+    original = [_message(id="same-row")] if failure == "duplicate" else [{"role": "user", "content": "prompt"}]
+    session = models.Session(session_id="issue6610-settlement-failure", workspace=tmp_path, messages=copy.deepcopy(original), source_tag="webui")
     session.save(touch_updated_at=False, skip_index=True)
     loaded = models.Session.load(session.session_id)
-    with patch.object(models, "_write_session_index", side_effect=OSError("index unavailable")):
-        assert settle_provider_error_session(loaded, _message()) is False
-    assert models.Session.load(session.session_id).messages == [{"role": "user", "content": "prompt"}]
-
-
-def test_settlement_does_not_confuse_preexisting_duplicate_with_new_commit(tmp_path, monkeypatch):
-    from api import models
-    from api.session_ops import settle_provider_error_session
-
-    monkeypatch.setattr(models, "SESSION_DIR", tmp_path)
-    row = _message(id="same-row")
-    session = models.Session(
-        session_id="issue6610-preexisting-duplicate",
-        workspace=tmp_path,
-        messages=[row],
-        source_tag="webui",
-    )
-    session.save(touch_updated_at=False, skip_index=True)
-    loaded = models.Session.load(session.session_id)
-    with patch.object(loaded, "save", side_effect=OSError("save unavailable")), \
-         patch("api.session_ops._restore_provider_error_sidecar", return_value=False):
-        assert settle_provider_error_session(loaded, _message(id="same-row")) is False
-    assert len(loaded.messages) == 1
+    if failure == "duplicate":
+        with patch.object(loaded, "save", side_effect=OSError("save unavailable")), patch("api.session_ops._restore_provider_error_sidecar", return_value=False):
+            assert settle_provider_error_session(loaded, _message(id="same-row")) is False
+        assert loaded.messages == original
+    elif failure == "rollback_unavailable":
+        with patch.object(models, "_write_session_index", side_effect=OSError("index unavailable")), patch("api.session_ops._restore_provider_error_sidecar", return_value=False):
+            assert settle_provider_error_session(loaded, _message()) is True
+        assert models.Session.load(session.session_id).messages[-1]["_error"] is True
+    else:
+        with patch.object(models, "_write_session_index", side_effect=OSError("index unavailable")):
+            assert settle_provider_error_session(loaded, _message()) is False
+        assert models.Session.load(session.session_id).messages == original
 
 
 def test_corrupt_original_sidecar_can_confirm_a_committed_producer_row(tmp_path, monkeypatch):
@@ -718,7 +666,8 @@ def test_corrupt_original_sidecar_can_confirm_a_committed_producer_row(tmp_path,
     assert len(json.loads(session.path.read_text(encoding="utf-8"))["messages"]) == 1
 
 
-def test_dismissal_replace_then_raise_returns_success_when_disk_commit_survives(tmp_path, monkeypatch):
+@pytest.mark.parametrize("corrupt_original", [False, True])
+def test_dismissal_replace_then_raise_returns_success_when_disk_commit_survives(tmp_path, monkeypatch, corrupt_original):
     from api import models
     from api.session_ops import apply_provider_error_dismissal, provider_error_dismissal_plan
 
@@ -732,6 +681,8 @@ def test_dismissal_replace_then_raise_returns_success_when_disk_commit_survives(
     session.save(touch_updated_at=False, skip_index=True)
     loaded = models.Session.load(session.session_id)
     plan = provider_error_dismissal_plan(loaded, 0)
+    if corrupt_original:
+        session.path.write_text("{broken", encoding="utf-8")
     original_replace = models._safe_replace
 
     def replace_then_raise(src, dst):
@@ -743,52 +694,6 @@ def test_dismissal_replace_then_raise_returns_success_when_disk_commit_survives(
         result = apply_provider_error_dismissal(loaded, plan.dismiss_ref)
     assert result.dismiss_ref == plan.dismiss_ref
     assert models.Session.load(session.session_id).messages[0]["_dismissed"] is True
-
-
-def test_dismissal_corrupt_original_can_confirm_a_committed_marker(tmp_path, monkeypatch):
-    from api import models
-    from api.session_ops import apply_provider_error_dismissal, provider_error_dismissal_plan
-
-    monkeypatch.setattr(models, "SESSION_DIR", tmp_path)
-    session = models.Session(
-        session_id="issue6610-dismiss-corrupt",
-        workspace=tmp_path,
-        messages=[_message()],
-        source_tag="webui",
-    )
-    session.save(touch_updated_at=False, skip_index=True)
-    loaded = models.Session.load(session.session_id)
-    plan = provider_error_dismissal_plan(loaded, 0)
-    session.path.write_text("{broken", encoding="utf-8")
-    original_replace = models._safe_replace
-
-    def replace_then_raise(src, dst):
-        original_replace(src, dst)
-        raise OSError("post-replace failure")
-
-    with patch.object(models, "_safe_replace", side_effect=replace_then_raise), \
-         patch("api.session_ops._restore_provider_error_sidecar", return_value=False):
-        result = apply_provider_error_dismissal(loaded, plan.dismiss_ref)
-    assert result.dismiss_ref == plan.dismiss_ref
-
-
-def test_settlement_keeps_committed_sidecar_when_rollback_is_unavailable(tmp_path, monkeypatch):
-    from api import models
-    from api.session_ops import settle_provider_error_session
-
-    monkeypatch.setattr(models, "SESSION_DIR", tmp_path)
-    session = models.Session(
-        session_id="issue6610-producer-rollback",
-        workspace=tmp_path,
-        messages=[{"role": "user", "content": "prompt"}],
-        source_tag="webui",
-    )
-    session.save(touch_updated_at=False, skip_index=True)
-    loaded = models.Session.load(session.session_id)
-    with patch.object(models, "_write_session_index", side_effect=OSError("index unavailable")), \
-         patch("api.session_ops._restore_provider_error_sidecar", return_value=False):
-        assert settle_provider_error_session(loaded, _message()) is True
-    assert models.Session.load(session.session_id).messages[-1]["_error"] is True
 
 
 def test_failed_terminal_cleanup_materializes_pending_prompt_and_clears_runtime_state():
@@ -893,7 +798,7 @@ def test_gateway_terminal_error_is_durable_and_projects_a_reference(tmp_path, mo
             {"label": "Gateway request failed", "type": "gateway_http_error", "message": "Gateway returned HTTP 502.", "hint": "Check Gateway health."} if structured else "Gateway returned HTTP 502.",
             persisted_model="saved-model",
             persisted_model_provider="saved-provider",
-            error_classification_override={
+            error_classification_override=None if structured else {
                 "label": "Gateway request failed",
                 "type": "gateway_http_error",
                 "hint": "Check Gateway health.",
@@ -970,27 +875,6 @@ def test_projection_cache_returns_detached_rows(tmp_path, monkeypatch):
     assert second[0]["row"]["content"] == "provider failed"
 
 
-def test_projection_ignores_unsaved_in_memory_provider_error(tmp_path, monkeypatch):
-    from api import models
-    from api.session_ops import project_provider_error_dismissal_capabilities
-
-    monkeypatch.setattr(models, "SESSION_DIR", tmp_path)
-    session = models.Session(
-        session_id="issue6610-unsaved-projection",
-        workspace=tmp_path,
-        messages=[],
-        source_tag="webui",
-    )
-    session.save(touch_updated_at=False, skip_index=True)
-    loaded = models.Session.load(session.session_id)
-    loaded.messages.append(_message())
-    projected = project_provider_error_dismissal_capabilities(
-        loaded,
-        {"messages": copy.deepcopy(loaded.messages)},
-    )
-    assert "_provider_error_dismiss_ref" not in projected["messages"][0]
-
-
 def test_route_accepts_only_capability_reference():
     import api.routes as routes
     session = _FakeSession([_message()])
@@ -1007,6 +891,12 @@ def test_route_accepts_only_capability_reference():
          patch.object(routes, "bad", side_effect=response), patch("api.config._evict_session_agent"):
         assert routes.handle_post(handler, urlparse("/api/session/message/dismiss-error")) is True
     assert captured["status"] == 200 and captured["data"] == {"ok": True}
+    assert session.messages[0]["_dismissed"] is True
+    body["message_index"] = 0
+    with patch.object(routes, "read_body", return_value=body), patch.object(routes, "_check_csrf", return_value=True), \
+         patch.object(routes, "_guard_request_session_visibility", return_value=True), patch.object(routes, "bad", side_effect=response):
+        assert routes.handle_post(handler, urlparse("/api/session/message/dismiss-error")) is True
+    assert captured["status"] == 400
 
 
 def test_public_projection_contains_only_reference_and_no_private_owner_fields():

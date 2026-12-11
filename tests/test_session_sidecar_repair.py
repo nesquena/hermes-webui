@@ -240,6 +240,7 @@ def _journal_gateway_terminal_save_failure(
         terminal_error,
     )
     assert payload["terminal_session_persisted"] is False
+    assert "session" not in payload
 
     writer = RunJournalWriter(live_session.session_id, stream_id)
     if partial_text:
@@ -900,10 +901,10 @@ class TestNonEmptyMessagesPendingCleared:
         assert "no agent output was recovered" not in error_msgs[0]["content"]
 
     @pytest.mark.parametrize("sidecar_shape", ["non_empty", "core", "empty"])
-    def test_gateway_terminal_error_cold_recovery_keeps_turn_identity_and_order(
+    def test_failed_gateway_terminal_save_recovers_partial_and_interruption(
         self, hermes_home, monkeypatch, tmp_path, sidecar_shape,
     ):
-        """The exact producer payload must cold-recover after partial output in every branch."""
+        """A failed producer save retains the prompt and partial output without replaying its error."""
         sid = f"gateway_terminal_cold_{sidecar_shape}"
         stream_id = f"{sid}_stream"
         repeated_error = {
@@ -979,19 +980,19 @@ class TestNonEmptyMessagesPendingCleared:
     @pytest.mark.parametrize(
         "malformed_field",
         [
+            "valid",
             "session_id",
             "run_id",
             "seq",
             "event_id",
             "payload_session_id",
             "embedded_session_id",
-            "later_terminal_event_id",
         ],
     )
     def test_gateway_terminal_error_rejects_foreign_or_malformed_identity(
         self, hermes_home, monkeypatch, tmp_path, malformed_field,
     ):
-        """A journal path is not proof that the event envelope or payload owns the turn."""
+        """An injected legacy payload recovers only when its envelope owns the turn."""
         sid = f"gateway_terminal_bad_{malformed_field}"
         stream_id = f"{sid}_stream"
         stale = _make_session(
@@ -1013,10 +1014,6 @@ class TestNonEmptyMessagesPendingCleared:
             stale,
             live_messages=stale.messages,
         )
-        if malformed_field == "later_terminal_event_id":
-            RunJournalWriter(sid, stream_id).append_sse_event(
-                "apperror", _payload,
-            )
         journal_path = (
             models.SESSION_DIR
             / "_run_journal"
@@ -1053,8 +1050,6 @@ class TestNonEmptyMessagesPendingCleared:
         elif malformed_field == "embedded_session_id":
             if terminal["payload"].get("session"):
                 terminal["payload"]["session"].pop("session_id", None)
-        else:
-            terminal["event_id"] = "foreign_run:999"
         journal_path.write_text(
             "".join(
                 json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
@@ -1065,27 +1060,16 @@ class TestNonEmptyMessagesPendingCleared:
         models.SESSIONS.pop(sid, None)
 
         recovered = models.get_session(sid)
-        assert terminal_message["content"] not in [
-            message.get("content") for message in recovered.messages
-        ]
-        assert any(
-            message.get("type") == "interrupted"
-            for message in recovered.messages
-        )
+        contents = [message.get("content") for message in recovered.messages]
+        assert (terminal_message["content"] in contents) is (malformed_field == "valid")
+        if malformed_field != "valid":
+            assert any(message.get("type") == "interrupted" for message in recovered.messages)
 
-    @pytest.mark.parametrize(
-        ("later_event_name", "expected_error"),
-        [
-            ("apperror", None),
-            ("done", None),
-            ("cancel", None),
-            ("stream_end", None),
-        ],
-    )
-    def test_gateway_terminal_error_uses_authoritative_latest_terminal_event(
-        self, hermes_home, monkeypatch, tmp_path, later_event_name, expected_error,
+    @pytest.mark.parametrize("later_event_name", ["apperror", "done", "cancel", "stream_end"])
+    def test_failed_gateway_terminal_save_stays_absent_after_later_terminal_event(
+        self, hermes_home, monkeypatch, tmp_path, later_event_name,
     ):
-        """Later terminal evidence supersedes an older error, except transport-only stream_end."""
+        """A later terminal event must not recreate the unsaved provider error."""
         sid = f"gateway_terminal_latest_{later_event_name}"
         stream_id = f"{sid}_stream"
         stale = _make_session(
@@ -1098,9 +1082,10 @@ class TestNonEmptyMessagesPendingCleared:
         )
         stale.pending_user_message = "Current gateway request"
         stale.pending_started_at = time.time() - 120
+        monkeypatch.setattr(config, "SERVER_START_TIME", stale.pending_started_at + 1)
         stale.active_stream_id = stream_id
         stale.save()
-        payload, first_terminal, first_message = _journal_gateway_terminal_save_failure(
+        payload, _first_terminal, first_message = _journal_gateway_terminal_save_failure(
             monkeypatch,
             stale,
             live_messages=stale.messages,
@@ -1108,11 +1093,10 @@ class TestNonEmptyMessagesPendingCleared:
 
         writer = RunJournalWriter(sid, stream_id)
         later_payload = {"session_id": sid}
-        later_terminal = None
         if later_event_name == "apperror":
             later_payload = json.loads(json.dumps(payload))
             later_payload.pop("session", None)
-            later_terminal = writer.append_sse_event("apperror", later_payload)
+            writer.append_sse_event("apperror", later_payload)
         else:
             writer.append_sse_event(later_event_name, later_payload)
         models.SESSIONS.pop(sid, None)
@@ -1124,21 +1108,12 @@ class TestNonEmptyMessagesPendingCleared:
             if message.get("_error") is True
             and message.get("type") != "interrupted"
         ]
-        if expected_error is None:
-            assert first_message["content"] not in recovered_error_contents
-        else:
-            assert recovered_error_contents == [expected_error]
-            expected_event_id = (
-                later_terminal["event_id"]
-                if later_terminal is not None
-                else first_terminal["event_id"]
-            )
-            assert recovered.messages[-1].get("_recovered_event_id") == expected_event_id
+        assert first_message["content"] not in recovered_error_contents
 
     def test_late_gateway_terminal_journal_replaces_pending_retry_marker(
         self, hermes_home, monkeypatch, tmp_path,
     ):
-        """A journal that appears after first repair must still recover its specific error."""
+        """A late failed-save journal replaces the pending retry with an interruption."""
         sid = "gateway_terminal_late_journal"
         stream_id = f"{sid}_stream"
         stale = _make_session(
