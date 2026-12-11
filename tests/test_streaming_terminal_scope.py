@@ -20,7 +20,10 @@ scope-aware terminal_env() and get_hermes_home() must still resolve A.
 
 Degrades to skip on agents lacking the scope machinery.
 """
+import json
 import os
+import subprocess
+import sys
 import textwrap
 import threading
 from pathlib import Path
@@ -492,6 +495,92 @@ def test_file_derived_terminal_values_are_not_frozen_as_launch_policy(
         streaming._LAUNCH_TERMINAL_ENV_SNAPSHOT.clear()
         streaming._LAUNCH_TERMINAL_ENV_SNAPSHOT.update(_saved_snapshot)
         streaming._LAUNCH_TERMINAL_ENV_OWNER = _saved_owner
+
+
+def test_import_chain_captures_launch_env_not_profile_files(tmp_path):
+    """The ordering invariant behind the round-4 fix, exercised through the
+    REAL import chain in a child interpreter: api.profiles captures
+    _INITIAL_PROCESS_ENV before any profile .env / config-bridge write lands
+    in os.environ, so the import-time snapshot holds the launcher's
+    TERMINAL_ENV only — never the .env's TERMINAL_SSH_HOST. Guards against a
+    future import-order regression that moves a TERMINAL_* write ahead of
+    api.profiles (which would silently re-freeze file-derived values)."""
+    repo_root = Path(__file__).resolve().parents[1]
+    agent_root = Path(terminal_scope.__file__).resolve().parents[1]
+    home = tmp_path / "home"
+    (home / ".hermes").mkdir(parents=True)
+    try:
+        (home / ".hermes" / "hermes-agent").symlink_to(
+            agent_root, target_is_directory=True
+        )
+    except OSError:
+        pytest.skip("cannot symlink the agent checkout into the sandbox home")
+    base = tmp_path / "base"
+    alpha = base / "profiles" / "alpha"
+    alpha.mkdir(parents=True)
+    (base / "active_profile").write_text("alpha", encoding="utf-8")
+    (alpha / ".env").write_text(
+        "TERMINAL_ENV=ssh\nTERMINAL_SSH_HOST=old.example\n", encoding="utf-8"
+    )
+    (alpha / "config.yaml").write_text(
+        "model:\n  default: test-model\n", encoding="utf-8"
+    )
+    state = tmp_path / "state"
+    state.mkdir()
+    sandbox_tmp = tmp_path / "tmp"
+    sandbox_tmp.mkdir()
+    result_file = tmp_path / "capture_probe.json"
+
+    # Launcher-shaped hermetic child (the moral equivalent of env -i): the
+    # only TERMINAL_* key in the child's environment is the launcher-set one.
+    child_env = {
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "TERM": "dumb",
+        "TMPDIR": str(sandbox_tmp),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONHASHSEED": "0",
+        "PYTHONPATH": str(repo_root),
+        "HOME": str(home),
+        "HERMES_BASE_HOME": str(base),
+        "HERMES_HOME": str(alpha),
+        "HERMES_WEBUI_STATE_DIR": str(state),
+        "HERMES_DISABLE_LAZY_INSTALLS": "1",
+        "HERMES_WEBUI_AGENT_DIR": str(agent_root),
+        "TERMINAL_ENV": "ssh",  # launcher-set policy, as systemd would
+        "PR7861_CAPTURE_PROBE_OUT": str(result_file),
+    }
+
+    probe = textwrap.dedent(
+        """\
+        import json, os
+        import api.profiles, api.streaming
+        payload = {
+            "initial": {k: v for k, v in api.profiles._INITIAL_PROCESS_ENV.items()
+                        if k.startswith("TERMINAL_")},
+            "snapshot": dict(api.streaming._LAUNCH_TERMINAL_ENV_SNAPSHOT),
+            "live_ssh_host": os.environ.get("TERMINAL_SSH_HOST", ""),
+        }
+        with open(os.environ["PR7861_CAPTURE_PROBE_OUT"], "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        """
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        cwd=repo_root,
+        env=child_env,
+        capture_output=True,
+        text=True,
+        timeout=240,
+    )
+    assert proc.returncode == 0, proc.stderr[-4000:]
+    payload = json.loads(result_file.read_text(encoding="utf-8"))
+    assert payload["initial"] == {"TERMINAL_ENV": "ssh"}, payload
+    assert payload["snapshot"] == {"TERMINAL_ENV": "ssh"}, payload
+    # Anti-vacuity: prove the child really loaded the profile's .env — the
+    # host value must be present in the LIVE environ (init_profile_state
+    # loads it during the import) yet absent from the snapshot.
+    assert payload["live_ssh_host"] == "old.example", payload
 
 
 @pytest.mark.skipif(not HAS_SCOPE, reason="requires scope machinery")

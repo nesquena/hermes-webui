@@ -32,6 +32,13 @@ def run_ctl(
     load_dotenv: bool = False,
 ):
     merged = os.environ.copy()
+    # The launch environment under test must not inherit TERMINAL_* keys from
+    # the pytest process: any earlier test that imports api.streaming
+    # in-process leaves the profile bridge's terminal defaults in os.environ,
+    # and the Hermes-.env skip under test would then be invisible behind them
+    # (false "leak" failures in combined/sharded runs).
+    for _tk in [k for k in merged if k.startswith("TERMINAL_")]:
+        merged.pop(_tk, None)
     for key in (
         "HERMES_WEBUI_HOST",
         "HERMES_WEBUI_PORT",
