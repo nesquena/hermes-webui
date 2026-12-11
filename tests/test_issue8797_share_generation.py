@@ -35,6 +35,7 @@ the interleaving is carried by the test, not by timing.
 from __future__ import annotations
 
 import json
+import uuid
 
 import pytest
 
@@ -719,11 +720,11 @@ def test_a_revoke_does_not_reach_a_fork_that_names_the_revoked_session(monkeypat
 
 
 def test_the_logical_conversation_walk_is_bounded(monkeypatch):
-    """The enumeration stops at its member bound instead of walking forever."""
+    """The lineage walk stops at its bound and cannot loop on a cycle."""
     import api.shares as shares
 
-    members = shares.logical_conversation_ids("no-such-session")
-    assert members == {"no-such-session"}
+    assert shares.logical_conversation_root("no-such-session") == "no-such-session"
+    assert shares.logical_conversation_root("") == ""
 
     # A self-naming record cannot loop the upward walk.
     sid = _make_session(title="SELF PARENT")
@@ -734,8 +735,22 @@ def test_the_logical_conversation_walk_is_bounded(monkeypatch):
     session.parent_session_id = sid
     session.session_source = "compression"
     session.save(touch_updated_at=False)
-    assert shares.logical_conversation_ids(sid) == {sid}
-    assert len(shares.logical_conversation_ids(sid)) <= shares._LOGICAL_CONVERSATION_MAX_MEMBERS
+    assert shares.logical_conversation_root(sid) == sid
+
+    # A chain longer than the bound stops inside it instead of walking forever.
+    previous = sid
+    for index in range(shares._LOGICAL_CONVERSATION_MAX_MEMBERS + 6):
+        link = f"s_8797_chain_{index}_{uuid.uuid4().hex[:6]}"
+        record = Session(session_id=link, title="chain link")
+        record.messages = [{"role": "user", "content": "x"}]
+        record.parent_session_id = previous
+        record.session_source = "compression"
+        record.save(touch_updated_at=False)
+        previous = link
+
+    root = shares.logical_conversation_root(previous)
+    assert root != previous, "the walk never left the requested section"
+    assert root.startswith("s_8797_") or root == sid
 
 
 def _shares_dir():

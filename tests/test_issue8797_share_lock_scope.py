@@ -394,9 +394,11 @@ def test_the_durable_token_wins_and_the_resident_token_is_only_a_fallback(
     captured = {}
     real_write = routes.write_share_snapshot
 
-    def write_wrapper(snapshot, *, token="", source_session_id=""):
+    def write_wrapper(snapshot, *, token="", source_session_id="", build=None):
         captured["token"] = token
-        return real_write(snapshot, token=token, source_session_id=source_session_id)
+        return real_write(
+            snapshot, token=token, source_session_id=source_session_id, build=build
+        )
 
     monkeypatch.setattr(routes, "write_share_snapshot", write_wrapper)
     status, payload = _post("/api/share/create", {"session_id": sid})

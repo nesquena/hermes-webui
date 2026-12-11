@@ -182,10 +182,12 @@ def test_create_keeps_a_write_that_lands_after_the_final_reload(
     sid = _make_session()
     real_write = routes.write_share_snapshot
 
-    def write_wrapper(snapshot, *, token="", source_session_id=""):
+    def write_wrapper(snapshot, *, token="", source_session_id="", build=None):
         # The handler has already re-read the sidecar; this write lands after it.
         _concurrent_write(sid)
-        return real_write(snapshot, token=token, source_session_id=source_session_id)
+        return real_write(
+            snapshot, token=token, source_session_id=source_session_id, build=build
+        )
 
     monkeypatch.setattr(routes, "write_share_snapshot", write_wrapper)
 
@@ -258,9 +260,11 @@ def test_create_reuses_the_resident_token_when_the_sidecar_lost_it(
     captured = {}
     real_write = routes.write_share_snapshot
 
-    def write_wrapper(snapshot, *, token="", source_session_id=""):
+    def write_wrapper(snapshot, *, token="", source_session_id="", build=None):
         captured["token"] = token
-        return real_write(snapshot, token=token, source_session_id=source_session_id)
+        return real_write(
+            snapshot, token=token, source_session_id=source_session_id, build=build
+        )
 
     monkeypatch.setattr(routes, "write_share_snapshot", write_wrapper)
 

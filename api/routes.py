@@ -73,6 +73,7 @@ from api.session_events import (
 )
 from api.gateway_restart import restart_active_profile_gateway
 from api.shares import (
+    ShareBuildCancelled,
     ShareLinkOwnedElsewhere,
     ShareSnapshotSuperseded,
     SHARE_OWNED_ELSEWHERE_MESSAGE,
@@ -20507,6 +20508,17 @@ def handle_post(handler, parsed) -> bool:
                         snapshot,
                         token=durable_token,
                         source_session_id=sid,
+                        build=build,
+                    )
+                except ShareBuildCancelled:
+                    # #9411: the ticket was rechecked inside the write's own
+                    # lock, so a revoke that landed while this build was being
+                    # prepared refuses it here instead of letting it publish a
+                    # fresh link after the revoke succeeded.
+                    return bad(
+                        handler,
+                        "The share was revoked while it was being prepared; please retry",
+                        409,
                     )
                 except ShareLinkOwnedElsewhere as exc:
                     return bad(handler, str(exc), 409)  # #8734: nothing was written

@@ -1104,6 +1104,15 @@ class ShareSnapshotSuperseded(Exception):
     """
 
 
+class ShareBuildCancelled(Exception):
+    """A revoke of this conversation cancelled the build while it was running.
+
+    The ticket is rechecked inside the snapshot write's own lock (#9411), so the
+    refusal is ordered against every successful revoke: a build a revoke caught
+    never publishes, whichever of the two reached the writer first.
+    """
+
+
 SHARE_OWNED_ELSEWHERE_MESSAGE = "This share link belongs to another conversation, so nothing was changed."
 _COMPRESSION_MARKERS = ("pre_compression_snapshot", "pre_compression_continuation_session_id")
 
@@ -1131,14 +1140,68 @@ _SHARE_BUILDS: dict[str, set["_ShareBuild"]] = {}
 
 
 class _ShareBuild:
-    """One in-flight snapshot build and its revocation state."""
+    """One in-flight snapshot build and its revocation state.
 
-    __slots__ = ("session_id", "generation", "cancelled")
+    ``root`` is the top of the compression chain the build belongs to, resolved
+    when the build starts (outside every lock). It is the key a revoke compares
+    against, so a build running under a continuation and a revoke issued on its
+    parent (or the reverse) name the same conversation without either side
+    scanning the session store (#9411).
+    """
 
-    def __init__(self, session_id: str, generation: int):
+    __slots__ = ("session_id", "generation", "cancelled", "root")
+
+    def __init__(self, session_id: str, generation: int, root: str = ""):
         self.session_id = session_id
         self.generation = generation
         self.cancelled = False
+        self.root = root or session_id
+
+
+#: The bound on how far a lineage walk follows a compression chain.
+#:
+#: A chain is as long as its conversation, and every continuation adds one link.
+#: The cap keeps a pathological or corrupt session store from turning a revoke
+#: into an unbounded read: past it the walk returns the section it reached, which
+#: still covers every chain a real conversation builds.
+_LOGICAL_CONVERSATION_MAX_MEMBERS = 64
+
+
+def logical_conversation_root(session_id: str) -> str:
+    """The topmost session id of the compression chain ``session_id`` belongs to.
+
+    A share link is published for a conversation, and compression continues that
+    same conversation under a NEW session id: the continuation inherits its
+    parent's link (see :func:`_link_owned_by_other_conversation`), so every
+    section of one chain is one logical conversation. Canonicalising each section
+    to the chain's root is what lets a revoke reach a build running under ANY
+    other section -- in either direction -- without scanning the session store:
+    a partial directory scan both missed continuations that sort past its bound
+    and read thousands of unrelated transcripts under the share lock (#9411).
+
+    Forks are excluded: a fork names a source session but is a separate
+    conversation with its own link (:func:`_chain_parent`), so it is its own
+    root.
+
+    Walks UP only, one sidecar per link, bounded by
+    :data:`_LOGICAL_CONVERSATION_MAX_MEMBERS`. An unreadable record stops the
+    walk rather than failing the revoke, and a cycle cannot loop it.
+    """
+    sid = str(session_id or "").strip()
+    if not sid:
+        return ""
+    current = sid
+    seen = {sid}
+    for _ in range(_LOGICAL_CONVERSATION_MAX_MEMBERS):
+        record = _session_record(current)
+        if not isinstance(record, dict):
+            break
+        parent = str(_chain_parent(record) or "").strip()
+        if not parent or parent in seen:
+            break
+        seen.add(parent)
+        current = parent
+    return current
 
 
 def _reserve_share_generation_locked(stored_generation: int = 0) -> int:
@@ -1165,15 +1228,26 @@ def reserve_share_generation(stored_generation: int = 0) -> int:
         return _reserve_share_generation_locked(stored_generation)
 
 
-def begin_share_build(session_id: str, stored_generation: int = 0) -> _ShareBuild:
+def begin_share_build(
+    session_id: str, stored_generation: int = 0, *, root: str = ""
+) -> _ShareBuild:
     """Reserve a generation and register an in-flight build atomically.
 
     Registration shares the counter's lock so a revoke cannot slip between
     reservation and registration and miss a build that was already starting.
+
+    ``root`` defaults to the top of this session's compression chain, resolved
+    here BEFORE the fence lock: that walk reads sidecars, and a revoke must never
+    wait on it. Callers that already resolved it pass it in.
     """
     sid = str(session_id or "").strip()
+    anchor = str(root or "").strip()
+    if not anchor and sid:
+        anchor = logical_conversation_root(sid)
     with _SHARE_FENCE_LOCK:
-        build = _ShareBuild(sid, _reserve_share_generation_locked(stored_generation))
+        build = _ShareBuild(
+            sid, _reserve_share_generation_locked(stored_generation), anchor or sid
+        )
         if sid:
             _SHARE_BUILDS.setdefault(sid, set()).add(build)
         return build
@@ -1198,101 +1272,43 @@ def share_build_is_current(build: _ShareBuild) -> bool:
         return active is not None and build in active
 
 
-#: The two bounds an enumeration of a logical conversation walks within.
-#:
-#: A compression chain is as long as its conversation, and every continuation
-#: adds one link. These caps keep a pathological or corrupt session store from
-#: turning a revoke into an unbounded read: past them the enumeration returns
-#: what it found so far, which still covers the chain a real conversation builds.
-_LOGICAL_CONVERSATION_MAX_MEMBERS = 64
-_LOGICAL_CONVERSATION_MAX_SCAN = 2000
+def _has_active_share_builds() -> bool:
+    with _SHARE_FENCE_LOCK:
+        return bool(_SHARE_BUILDS)
 
 
-def logical_conversation_ids(session_id: str) -> set[str]:
-    """Every session id that forms one logical conversation with ``session_id``.
-
-    A share link is published for a conversation, and compression continues that
-    same conversation under a NEW session id: the continuation inherits its
-    parent's link (see :func:`_link_owned_by_other_conversation`), so the two
-    ids are two sections of one logical conversation. A revoke must reach
-    builds running under either id, which is why this enumeration exists.
-    Forks are excluded on both walks -- a fork names a source session but is a
-    separate conversation with its own link (:func:`_chain_parent`).
-
-    The walk is bounded: up to :data:`_LOGICAL_CONVERSATION_MAX_MEMBERS` ids and
-    :data:`_LOGICAL_CONVERSATION_MAX_SCAN` sidecars are inspected. Unreadable
-    records are skipped rather than failing the revoke.
-    """
-    sid = str(session_id or "").strip()
-    if not sid:
-        return set()
-    members = {sid}
-
-    # Up the chain: each record names the parent it continues, and a fork names
-    # its source but is not a link of the chain.
-    current = sid
-    for _ in range(_LOGICAL_CONVERSATION_MAX_MEMBERS):
-        record = _session_record(current)
-        if not isinstance(record, dict):
-            break
-        parent = str(_chain_parent(record) or "").strip()
-        if not parent or parent in members:
-            break
-        members.add(parent)
-        current = parent
-
-    # Down the chain: a continuation names the section it continued. One pass
-    # over the stored sidecars builds the child-of map, then the walk expands it.
-    try:
-        from api import models
-
-        paths = sorted(models.SESSION_DIR.glob("*.json"))[:_LOGICAL_CONVERSATION_MAX_SCAN]
-    except Exception:
-        logger.debug("Failed to enumerate the sidecars of a share conversation", exc_info=True)
-        return members
-
-    children_by_parent: dict[str, set[str]] = {}
-    for path in paths:
-        try:
-            record = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if not isinstance(record, dict):
-            continue
-        child = str(record.get("session_id") or path.stem or "").strip()
-        parent = str(_chain_parent(record) or "").strip()
-        if child and parent and child != parent:
-            children_by_parent.setdefault(parent, set()).add(child)
-
-    frontier = list(members)
-    while frontier and len(members) < _LOGICAL_CONVERSATION_MAX_MEMBERS:
-        next_frontier = []
-        for parent in frontier:
-            for child in children_by_parent.get(parent, ()):
-                if child not in members and len(members) < _LOGICAL_CONVERSATION_MAX_MEMBERS:
-                    members.add(child)
-                    next_frontier.append(child)
-        frontier = next_frontier
-    return members
-
-
-def invalidate_share_builds(session_id: str) -> None:
+def invalidate_share_builds(session_id: str, *, root: str = "") -> None:
     """Cancel builds already in flight for one conversation, not future ones.
 
     The conversation here is the logical one a share link represents, not the
-    single session id the request named: a compression continuation inherits
-    its parent's link, so a revoke issued on either section must also invalidate
-    the builds already running under the other one (#8797 follow-up,
-    per-conversation contract). Enumerate OUTSIDE the fence lock -- that walk
-    reads sidecars, and the lock must stay short.
+    single session id the request named: a compression continuation inherits its
+    parent's link, so a revoke issued on either section must also invalidate the
+    builds already running under the other one (#8797 follow-up, per-conversation
+    contract).
+
+    Only ACTIVE builds are inspected. That map holds the requests currently in
+    flight, so a revoke with nothing building costs one dict lookup and reads no
+    transcript at all -- the previous version walked the session store while
+    holding ``_SHARE_LOCK``, blocking every other publish and revoke on unrelated
+    conversation history (#9411 review). Each build records its chain root when
+    it starts, so the comparison below is memory-only and reaches a build under
+    any section of the chain, whichever section the revoke was issued on.
+
+    ``root`` is the caller's already-resolved chain root. This function never
+    reads a sidecar: when the caller has no root it falls back to the request's
+    own session id, which still cancels that section's builds.
     """
-    members = logical_conversation_ids(session_id)
-    if not members:
+    sid = str(session_id or "").strip()
+    if not sid:
         return
+    if not _has_active_share_builds():
+        return
+    anchor = str(root or "").strip() or sid
     with _SHARE_FENCE_LOCK:
-        for member in members:
-            for build in tuple(_SHARE_BUILDS.get(member, ())):
-                build.cancelled = True
+        for builds in _SHARE_BUILDS.values():
+            for build in tuple(builds):
+                if build.session_id == sid or build.root == anchor:
+                    build.cancelled = True
 
 
 def stored_share_generation(token: str) -> int:
@@ -1396,7 +1412,13 @@ def _normalized_share_generation(value) -> int:
     return parsed if parsed > 0 else 0
 
 
-def write_share_snapshot(snapshot: dict, *, token: str = "", source_session_id: str = "") -> dict:
+def write_share_snapshot(
+    snapshot: dict,
+    *,
+    token: str = "",
+    source_session_id: str = "",
+    build: "_ShareBuild | None" = None,
+) -> dict:
     """Persist a prebuilt share snapshot under ``token`` (or a fresh one).
 
     Split out of :func:`create_or_refresh_share` so the caller can build the
@@ -1417,12 +1439,24 @@ def write_share_snapshot(snapshot: dict, *, token: str = "", source_session_id: 
     that reaches this writer without going through the route (or with a token
     the route resolved differently) still cannot replace a snapshot published
     under a newer generation. A revoked snapshot is a separate rule (#8399):
-    the tombstone is kept and a fresh token is minted. The route refuses an
-    in-flight build whose live token was revoked, or whose active build ticket
-    was cancelled by a successful revoke, before it ever gets here.
+    the tombstone is kept and a fresh token is minted -- but only for a build
+    that is still current. A build whose ticket was cancelled by a successful
+    revoke is refused inside this same lock, so it can neither mint a
+    replacement link nor revive a revoked one.
     """
     share_generation = _normalized_share_generation(snapshot.get("share_generation"))
     with _SHARE_LOCK:
+        # The final ticket check belongs to this locked step, not only to the
+        # caller's pre-check (#9411). The route checks the ticket under a
+        # PER-SESSION lock; a revoke of another section of the same conversation
+        # takes ``_SHARE_LOCK`` instead, so it can cancel this build in between.
+        # Without this recheck the cancelled build publishes anyway: with no
+        # token it mints a fresh link, and with a now-revoked token the tombstone
+        # branch below mints one too -- both readable after a successful revoke.
+        if build is not None and not share_build_is_current(build):
+            raise ShareBuildCancelled(
+                "the share was revoked while the snapshot was being prepared"
+            )
         _ensure_share_dir()
         token = str(token or "").strip()
         existing = None
@@ -1570,6 +1604,12 @@ def revoke_share_owned_by(token: str, session_id: str) -> bool:
         path = _share_path(token)
     except ValueError:
         return True  # nothing can be stored under an invalid token
+    # Resolve the chain root BEFORE taking the share lock (#9411): that walk
+    # reads sidecars, and a revoke must not block every other publish while it
+    # does. Skipped entirely when nothing is building -- the common case.
+    chain_root = (
+        logical_conversation_root(session_id) if _has_active_share_builds() else ""
+    )
     with _SHARE_LOCK:
         try:
             raw = path.read_text(encoding="utf-8")
@@ -1602,7 +1642,7 @@ def revoke_share_owned_by(token: str, session_id: str) -> bool:
         except Exception:
             logger.warning("Failed to revoke share snapshot %s", path, exc_info=True)
             return False
-        invalidate_share_builds(session_id)
+        invalidate_share_builds(session_id, root=chain_root)
     return True
 
 
@@ -1611,6 +1651,11 @@ def revoke_share(session) -> bool:
     if not token:
         return False
     session_id = str(getattr(session, "session_id", "") or "").strip()
+    # Same as revoke_share_owned_by: the chain walk happens before the lock, and
+    # only when a build is actually in flight (#9411).
+    chain_root = (
+        logical_conversation_root(session_id) if _has_active_share_builds() else ""
+    )
     with _SHARE_LOCK:
         try:
             path = _share_path(token)
@@ -1633,5 +1678,5 @@ def revoke_share(session) -> bool:
                 _share_generation_of(payload)
             )
             _write_json_atomic(path, payload)
-            invalidate_share_builds(session_id)
+            invalidate_share_builds(session_id, root=chain_root)
     return True
