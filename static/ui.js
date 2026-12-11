@@ -27415,7 +27415,7 @@ function _renderLoadMore(container,path,depth){
   const row=document.createElement('div');
   const busy=(S._dirBusy.get(path)||0)>0;
   row.className='file-item file-load-more';
-  row.style.paddingLeft=(8+depth*16)+'px';
+  row.style.marginLeft=(8+depth*16)+'px';
   row.textContent=t('workspace_load_more').replace('{count}',String(entries.length));
   row.setAttribute('aria-disabled',busy?'true':'false');
   row.onclick=(event)=>{event.stopPropagation();_loadMoreDir(path);};
