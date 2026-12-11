@@ -2542,6 +2542,12 @@ async function send(){
     // another chat it is parked, and the pair belongs to that chat's send.
     if(_sendLockSid&&_sendInProgressSid!==_sendLockSid) _parkedSendSids.delete(_sendLockSid);
     else{ _sendInProgress=false; _sendInProgressSid=null; }
+    // #7681 finding 6: clear the optimistic turn-bump marker when this send ends,
+    // without wiping another chat's marker if this invocation was parked (#9498).
+    if(typeof _optimisticTurnBumpSid!=='undefined'&&(!_sendLockSid||_optimisticTurnBumpSid===_sendLockSid)){
+      _optimisticTurnBumpSid=null;
+      if(typeof _optimisticTurnBumpBase!=='undefined') _optimisticTurnBumpBase=null;
+    }
   }
 }
 
