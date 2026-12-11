@@ -3725,14 +3725,14 @@ def resolve_model_provider(model_id: str, *, explicitly_picked: bool = False) ->
                 return _finalize(
                     model_id,
                     _active_custom_slug,
-                    (_active_owner.get('base_url') or '').strip() or None,
+                    _custom_record_base_url(_active_owner),
                 )
         for entry in custom_providers:
             if not isinstance(entry, dict):
                 continue
             entry_model = (entry.get('model') or '').strip()
             entry_name = (entry.get('name') or '').strip()
-            entry_base_url = (entry.get('base_url') or '').strip()
+            entry_base_url = _custom_record_base_url(entry) or ''
             entry_model_ids = set()
             if entry_model:
                 entry_model_ids.add(entry_model)
@@ -3857,7 +3857,7 @@ def resolve_model_provider(model_id: str, *, explicitly_picked: bool = False) ->
                 _custom_provider_slug_key(provider_hint),
             )
             if entry is not None:
-                base_url = str(entry.get('base_url') or '').strip() or None
+                base_url = _custom_record_base_url(entry)
             else:
                 base_url = _get_provider_base_url(provider_hint)
         else:
@@ -3909,8 +3909,8 @@ def resolve_model_provider(model_id: str, *, explicitly_picked: bool = False) ->
                 for _entry in _custom_cfg:
                     if isinstance(_entry, dict) and _entry.get("name", "").strip() == prefix:
                         _slug = _custom_provider_slug_from_name(prefix)
-                        _base = (_entry.get("base_url") or "").strip()
-                        return _finalize(model_id, _slug, _base or None)
+                        _base = _custom_record_base_url(_entry)
+                        return _finalize(model_id, _slug, _base)
 
         # If a custom endpoint base_url is configured, don't reroute through OpenRouter
         # just because the model name contains a slash (e.g. google/gemma-4-26b-a4b).
@@ -4053,10 +4053,22 @@ def resolve_model_provider(model_id: str, *, explicitly_picked: bool = False) ->
 
 
 def _custom_record_base_url(record: object) -> str | None:
-    """Return a custom record's OWN endpoint, or None when it declares none."""
+    """Return a custom record's OWN endpoint, or None when it declares none.
+
+    Only a ``str`` declares an endpoint. ``base_url`` comes from YAML, where a
+    bare ``123`` parses as an ``int`` (#8982): coercing it with ``str()`` turned
+    a broken setting into the endpoint ``"123"``, so the record still counted as
+    endpoint-owning and its credential travelled with that non-URL to
+    ``get_model_context_length()``. A non-string value is not an endpoint, so it
+    is reported exactly like an absent one and the merge refuses the route
+    before any credential is paired with a URL nobody declared.
+    """
     if not isinstance(record, dict):
         return None
-    return str(record.get("base_url") or "").strip() or None
+    raw_base_url = record.get("base_url")
+    if not isinstance(raw_base_url, str):
+        return None
+    return raw_base_url.strip() or None
 
 
 def _resolve_custom_record_key(
