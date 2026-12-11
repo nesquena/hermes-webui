@@ -38,6 +38,13 @@ ensure_home() {
 
 _apply_env_file_safely() {
   local env_file="$1"
+  # Optional 2nd arg "skip-terminal": do not export TERMINAL_* keys. Passed
+  # by _load_hermes_dotenv only: the Hermes home .env is profile territory,
+  # and its terminal policy must reach the WebUI through the profile scope
+  # builder rather than masquerade as launch configuration in the process
+  # environment (review of #7861, round 4). The repo .env loader passes no
+  # flag: that file IS launch configuration.
+  local skip_terminal="${2:-0}"
   local line key value
   while IFS= read -r line || [[ -n "${line}" ]]; do
     line="${line#${line%%[![:space:]]*}}"
@@ -55,6 +62,9 @@ _apply_env_file_safely() {
     case "${key}" in
       UID | GID | EUID | EGID | PPID) continue ;;
     esac
+    if [[ "${skip_terminal}" == "1" && "${key}" == TERMINAL_* ]]; then
+      continue
+    fi
 
     value="${value#${value%%[![:space:]]*}}"
     if [[ "${value}" =~ ^\"(([^\"\\]|\\.)*)\"([[:space:]]*\#.*)?[[:space:]]*$ ]]; then
@@ -160,7 +170,9 @@ _load_hermes_dotenv() {
     fi
   done < "${hermes_env}"
 
-  _apply_env_file_safely "${hermes_env}"
+  # "1" skips TERMINAL_* keys: see _apply_env_file_safely — the profile
+  # .env's terminal policy must not enter the launch environment.
+  _apply_env_file_safely "${hermes_env}" 1
 
   local assignment
   if [[ ${#preserved[@]} -gt 0 ]]; then
