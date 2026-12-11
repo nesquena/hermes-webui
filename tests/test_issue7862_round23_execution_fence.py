@@ -27,9 +27,6 @@ durable registry, real ``fcntl.flock``), reusing the round-22 worker.
 
 from __future__ import annotations
 
-import time
-from pathlib import Path
-
 import pytest
 
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
