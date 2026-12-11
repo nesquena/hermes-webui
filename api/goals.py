@@ -306,6 +306,26 @@ class _LegacyProfileGoalManager:
         self._save(self._state)
         self._state = None
 
+    def _save_judged(self, state, identity) -> bool:
+        """Write a judged state back only over the same still-active goal.
+
+        The judge runs unlocked; a /goal clear or replacement that landed
+        meanwhile wins (mirrors the native manager's compare-and-set save).
+        """
+        from api.config import _get_session_agent_lock
+
+        with _get_session_agent_lock(self.session_id):
+            current = self._load()
+            if (
+                current is None
+                or current.status != "active"
+                or (current.goal, current.created_at) != identity
+            ):
+                self._state = current
+                return False
+            self._save(state)
+            return True
+
     def evaluate_after_turn(self, last_response: str, *, user_initiated: bool = True) -> Dict[str, Any]:
         state = self._state
         if state is None or state.status != "active":
@@ -318,6 +338,15 @@ class _LegacyProfileGoalManager:
                 "message": "",
             }
 
+        identity = (state.goal, state.created_at)
+        superseded = {
+            "status": None,
+            "should_continue": False,
+            "continuation_prompt": None,
+            "verdict": "inactive",
+            "reason": "goal changed during evaluation",
+            "message": "",
+        }
         state.turns_used += 1
         state.last_turn_at = time.time()
 
@@ -332,7 +361,8 @@ class _LegacyProfileGoalManager:
 
         if verdict == "done":
             state.status = "done"
-            self._save(state)
+            if not self._save_judged(state, identity):
+                return superseded
             return {
                 "status": "done",
                 "should_continue": False,
@@ -345,7 +375,8 @@ class _LegacyProfileGoalManager:
         if state.turns_used >= state.max_turns:
             state.status = "paused"
             state.paused_reason = f"turn budget exhausted ({state.turns_used}/{state.max_turns})"
-            self._save(state)
+            if not self._save_judged(state, identity):
+                return superseded
             return {
                 "status": "paused",
                 "should_continue": False,
@@ -358,7 +389,8 @@ class _LegacyProfileGoalManager:
                 ),
             }
 
-        self._save(state)
+        if not self._save_judged(state, identity):
+            return superseded
         return {
             "status": "active",
             "should_continue": True,
@@ -974,11 +1006,45 @@ def _hold_while_delegations_run(
     }
 
 
-def _decision_from_evaluated_state(mgr: Any, state: Any) -> Optional[Dict[str, Any]]:
+def _pause_current_goal(
+    session_id: str, profile_home: str | Path | None, goal_identity: Any, reason: str
+) -> bool:
+    """Pause the goal only if it is still the same active goal; return whether it did.
+
+    /goal clear|pause|resume|set run under the per-session lock, and managers
+    cache state at load, so reload under that lock and compare (goal,
+    created_at): a stale manager's pause would resurrect a cleared goal or
+    pause a replacement.
+    """
+    from api.config import _get_session_agent_lock
+
+    with _get_session_agent_lock(session_id):
+        fresh = _manager(session_id, profile_home=profile_home)
+        if fresh is None:
+            return False
+        current = getattr(fresh, "state", None)
+        if (
+            current is None
+            or not fresh.is_active()
+            or (getattr(current, "goal", None), getattr(current, "created_at", None)) != tuple(goal_identity)
+        ):
+            return False
+        fresh.pause(reason=reason)
+        return True
+
+
+def _decision_from_evaluated_state(
+    mgr: Any,
+    state: Any,
+    *,
+    session_id: str = "",
+    profile_home: str | Path | None = None,
+) -> Optional[Dict[str, Any]]:
     """Reconstruct the native decision from a GoalState already updated in-turn.
 
     Returns ``None`` when the decision cannot be reconstructed faithfully;
-    the caller then does not adopt the persisted state.
+    the caller then does not adopt the persisted state. With *session_id*, a
+    budget pause is re-checked against the current goal under the session lock.
     """
     status = str(getattr(state, "status", "") or "").strip()
     verdict = str(getattr(state, "last_verdict", "") or "continue").strip() or "continue"
@@ -1106,7 +1172,18 @@ def _decision_from_evaluated_state(mgr: Any, state: Any) -> Optional[Dict[str, A
     if max_turns > 0 and turns_used >= max_turns:
         budget_reason = f"turn budget exhausted ({turns_used}/{max_turns})"
         try:
-            mgr.pause(reason=budget_reason)
+            if session_id:
+                # /goal clear or a replacement may have landed since *mgr* was
+                # loaded: pause only the same goal, still active, under the lock.
+                if not _pause_current_goal(
+                    session_id,
+                    profile_home,
+                    (getattr(state, "goal", None), getattr(state, "created_at", None)),
+                    budget_reason,
+                ):
+                    return _inactive()
+            else:
+                mgr.pause(reason=budget_reason)
         except Exception:
             return None
         return {
@@ -1618,6 +1695,65 @@ def settle_goal_continuation_after_turn(
         )
 
 
+class _JudgedSaveGuard:
+    """Make a native GoalManager's post-judge writes conditional on the live goal.
+
+    The judge runs unlocked. Native ``_save`` writes the cached state back whole
+    (its ``unless_replaced`` compare-and-set, when present, ignores a same-goal
+    ``cleared`` row), so a /goal clear or replacement that lands mid-judge would
+    be overwritten. Each write re-reads the row under the per-session lock that
+    /goal clear|pause|resume hold and is skipped unless the same goal is active.
+    """
+
+    def __init__(self, target: Any, session_id: str, identity: Any, load_goal: Any):
+        self.target = target
+        self.session_id = session_id
+        self.identity = tuple(identity)
+        self.load_goal = load_goal
+        self.superseded = False
+        self._original = target._save
+        target._save = self._guarded_save
+
+    def _guarded_save(self, *args, **kwargs):
+        from api.config import _get_session_agent_lock
+
+        if not self.superseded:
+            with _get_session_agent_lock(self.session_id):
+                current = self.load_goal(getattr(self.target, "session_id", self.session_id))
+                if (
+                    current is not None
+                    and getattr(current, "status", None) == "active"
+                    and (getattr(current, "goal", None), getattr(current, "created_at", None)) == self.identity
+                ):
+                    return self._original(*args, **kwargs)
+                self.superseded = True
+        return getattr(self.target, "_state", None)
+
+    def restore(self) -> None:
+        # The discarded manager's cache is not reloaded here: outside the
+        # profile scope ``load_goal`` could read another profile's row.
+        try:
+            del self.target._save
+        except AttributeError:
+            pass
+
+
+def _guard_judged_save(target: Any, session_id: str, identity: Any) -> Optional[_JudgedSaveGuard]:
+    """Guard *target*'s writes during one evaluation (native managers only).
+
+    ``_LegacyProfileGoalManager`` re-checks in ``_save_judged`` itself.
+    """
+    if identity is None or isinstance(target, _LegacyProfileGoalManager):
+        return None
+    if not callable(getattr(target, "_save", None)) or "_save" in vars(target):
+        return None
+    try:
+        from hermes_cli.goals import load_goal  # type: ignore
+    except Exception:
+        return None
+    return _JudgedSaveGuard(target, session_id, identity, load_goal)
+
+
 def evaluate_goal_after_turn(
     session_id: str,
     last_response: str,
@@ -1661,7 +1797,9 @@ def evaluate_goal_after_turn(
             and state is not None
             and float(getattr(state, "last_turn_at", 0.0) or 0.0) >= float(min_evaluated_at)
         ):
-            decision = _decision_from_evaluated_state(mgr, state)
+            decision = _decision_from_evaluated_state(
+                mgr, state, session_id=sid, profile_home=profile_home
+            )
             if decision is not None:
                 return _hold_while_delegations_run(
                     _goal_decision_payload(decision, state),
@@ -1710,7 +1848,21 @@ def evaluate_goal_after_turn(
             goal_identity = (getattr(state, "goal", None), getattr(state, "created_at", None))
         except Exception:
             goal_identity = None
-        decision = mgr.evaluate_after_turn(str(last_response or ""), **eval_kwargs)
+        guard = _guard_judged_save(getattr(mgr, "_manager", mgr), sid, goal_identity)
+        try:
+            decision = mgr.evaluate_after_turn(str(last_response or ""), **eval_kwargs)
+        finally:
+            if guard is not None:
+                guard.restore()
+        if guard is not None and guard.superseded:
+            return {
+                "status": None,
+                "should_continue": False,
+                "continuation_prompt": None,
+                "verdict": "inactive",
+                "reason": "goal changed during evaluation",
+                "message": "",
+            }
     except Exception as exc:
         logger.debug("goal evaluation failed for session=%s: %s", sid, exc)
         return {
