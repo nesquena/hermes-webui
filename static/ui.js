@@ -27411,7 +27411,7 @@ function _treeRowRenamed(oldPath, newName){
 
 function _renderLoadMore(container,path,depth){
   const entries=S._dirCache[path];
-  if(!entries||!_dirListCursors.get(entries)) return false;
+  if(!entries||!_dirListCursors.get(entries)) return;
   const row=document.createElement('div');
   const busy=(S._dirBusy.get(path)||0)>0;
   row.className='file-item file-load-more';
@@ -27422,7 +27422,6 @@ function _renderLoadMore(container,path,depth){
   row.onkeydown=(event)=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();event.stopPropagation();_loadMoreDir(path);}};
   if(typeof a11yTreeRow==='function') a11yTreeRow(row,{level:depth+1,path:(path==='.'?'':path)+'//more'});
   container.appendChild(row);
-  return true;
 }
 
 function _renderTreeItems(container, entries, depth){

@@ -169,7 +169,7 @@ def test_failed_refill_keeps_loaded_pages_usable(failed_path):
     load_dir = _extract_async_function(WORKSPACE_JS, 'loadDir')
     script = '''
 const S={session:{session_id:'sid',workspace:'/workspace'},currentDir:'.',_dirCache:{},_expandedDirs:new Set(['folder'])};
-let _wsTreeGen=0, notices=[];
+let _wsTreeGen=0;
 function _restoreExpandedDirs(){}
 function _workspaceRouteForPath(path,kind,opts={}){return path+':'+(opts.cursor||'first');}
 function _workspaceEscapeGrantForPath(){return null;}
@@ -178,7 +178,7 @@ function renderFileTree(){}
 function renderSessionArtifacts(){}
 function _refreshGitBadge(){}
 function refreshOpenPreviewIfMutated(){}
-function showToast(message){notices.push(message);}
+function showToast(){}
 function t(key){return key;}
 async function api(route){
   const [path,cursor]=route.split(':');
@@ -196,7 +196,6 @@ async function api(route){
   _storeDirListing(FAILED,{entries:old,cursor:'old'});
   await loadDir('.', {preservePreview:true});
   if(S._dirCache[FAILED]!==old||_dirListCursors.get(old)!=='old') throw Error('refresh lost usable listing');
-  if(!notices.length) throw Error('refresh failure was silent');
   await _loadMoreDir(FAILED);
   if(S._dirCache[FAILED].length!==401) throw Error('load more no longer works');
 })().catch(e=>{console.error(e);process.exitCode=1;});

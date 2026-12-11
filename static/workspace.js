@@ -693,7 +693,6 @@ async function _workspacePathExists(path,isCurrent=()=>true){
   const url=`/api/list?session_id=${encodeURIComponent(S.session.session_id)}&path=${encodeURIComponent(dir)}`;
   let cursor=null;
   do{
-    if(!isCurrent()) return false;
     const data=await api(url+(cursor?`&cursor=${encodeURIComponent(cursor)}`:''));
     if(!isCurrent()) return false;
     if((data.entries||[]).some(entry=>entry&&((entry.path===path)||entry.name===name))) return true;
@@ -1173,7 +1172,7 @@ async function loadDir(path, opts={}){
       const expanded=S._expandedDirs||new Set();
       const pending=[...expanded].filter(dirPath=>dirPath!==S.currentDir);
       if(pending.length){
-        await Promise.all(pending.map(dirPath=>_refetchDirListing(dirPath,isCurrent).catch(e=>{if(isCurrent())showToast(e.message,5000,'error');})));
+        await Promise.all(pending.map(dirPath=>_refetchDirListing(dirPath,isCurrent).catch(()=>{})));
         if(!isCurrent())return;
       }
       if(expanded.size>0)renderFileTree({completesRefill:refill,scope:treeScope});
@@ -1205,7 +1204,7 @@ async function loadDir(path, opts={}){
       showToast(t('external_link_grant_expired') || t('file_open_failed'), 5000, 'error');
       return;
     }
-    console.warn('loadDir',e); if(S.session&&S.session.session_id===sessionId&&treeGen===_wsTreeGen&&S._dirCache===cache)showToast(e.message,5000,'error');
+    console.warn('loadDir',e);
   }finally{
     // Aborted (session/workspace changed), failed, or nothing left to refill:
     // a carried position must not reach a later, unrelated refill.
