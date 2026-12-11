@@ -9101,6 +9101,12 @@ def _static_models_catalog_without_live_probes() -> dict:
 # only changes when the user adds/removes credentials, which is rare; a 24h TTL
 # is plenty safe and ensures get_available_models() cold paths are fast.
 _CREDENTIAL_POOL_CACHE: dict[tuple[str, str], tuple[float, "CredentialPool"]] = {}  # noqa: F821  forward-ref string annotation, resolved at runtime  # (profile_tag, pid) -> (ts, pool)
+# Auth-store fingerprint recorded when each pool was cached. The agent rewrites
+# auth.json when it refreshes an OAuth token (Claude access tokens rotate every
+# few hours), so a cached pool is only reused while the file is unchanged;
+# otherwise quota/provider callers keep handing out a rotated-away token until
+# the TTL expires (#9578).
+_CREDENTIAL_POOL_CACHE_AUTH_FP: dict[tuple[str, str], tuple[int, int, int] | None] = {}
 
 
 def _credential_pool_profile_tag() -> str:
@@ -9118,6 +9124,52 @@ def _credential_pool_profile_tag() -> str:
         return str(_get_auth_store_path())
     except Exception:
         return ""
+
+
+def _credential_pool_auth_fingerprint() -> tuple[int, int, int] | None:
+    """Return cheap change-detection metadata for the active auth store."""
+    try:
+        st = Path(_get_auth_store_path()).stat()
+    except Exception:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def _cached_credential_pool(cache_key: tuple[str, str]):
+    """Return ``(hit, pool)`` for a credential-pool cache entry.
+
+    An entry is a hit only while it is younger than the TTL and the active
+    auth store has not been rewritten since it was cached.
+    """
+    cached = _CREDENTIAL_POOL_CACHE.get(cache_key)
+    if cached is None:
+        return False, None
+    cp_ts, cp_pool = cached
+    if (time.time() - cp_ts) >= 86400.0:
+        return False, None
+    if _CREDENTIAL_POOL_CACHE_AUTH_FP.get(cache_key) != _credential_pool_auth_fingerprint():
+        return False, None
+    return True, cp_pool
+
+
+def _load_credential_pool_cached(cache_key: tuple[str, str], load_pool):
+    """Return the cached pool for *cache_key*, reloading it when stale."""
+    hit, pool = _cached_credential_pool(cache_key)
+    if hit:
+        return pool
+    # The auth store can change during the load: load_pool() may persist
+    # seeded entries itself, or the agent may rotate a token mid-read. Reload
+    # once so the loader's own write settles, and always record the
+    # fingerprint read *before* the kept load, so a rotation that lands after
+    # the read makes the next lookup reload instead of trusting a stale pool.
+    for _attempt in range(2):
+        fp_before = _credential_pool_auth_fingerprint()
+        pool = load_pool(cache_key[1])
+        if _credential_pool_auth_fingerprint() == fp_before:
+            break
+    _CREDENTIAL_POOL_CACHE[cache_key] = (time.time(), pool)
+    _CREDENTIAL_POOL_CACHE_AUTH_FP[cache_key] = fp_before
+    return pool
 
 
 def _pool_entry_payloads(provider_id: str) -> list[dict[str, Any]]:
@@ -9152,19 +9204,8 @@ def _pool_entry_payloads(provider_id: str) -> list[dict[str, Any]]:
         from agent.credential_pool import load_pool as _load_pool
 
         _ck = (_credential_pool_profile_tag(), _pid)
-        _cached = _CREDENTIAL_POOL_CACHE.get(_ck)
-        if _cached is not None:
-            _cp_ts, _cp_pool = _cached
-            if (time.time() - _cp_ts) < 86400.0:
-                _all_entries = _cp_pool.entries() if _cp_pool is not None and hasattr(_cp_pool, "entries") else []
-            else:
-                _cp_pool = _load_pool(_pid)
-                _CREDENTIAL_POOL_CACHE[_ck] = (time.time(), _cp_pool)
-                _all_entries = _cp_pool.entries() if _cp_pool is not None and hasattr(_cp_pool, "entries") else []
-        else:
-            _cp_pool = _load_pool(_pid)
-            _CREDENTIAL_POOL_CACHE[_ck] = (time.time(), _cp_pool)
-            _all_entries = _cp_pool.entries() if _cp_pool is not None and hasattr(_cp_pool, "entries") else []
+        _cp_pool = _load_credential_pool_cached(_ck, _load_pool)
+        _all_entries = _cp_pool.entries() if _cp_pool is not None and hasattr(_cp_pool, "entries") else []
     except ImportError:
         return []
 
@@ -11285,21 +11326,8 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                             # Check credential pool cache first (profile-scoped key
                             # so a pool loaded under another profile can't leak in).
                             _ck = (_credential_pool_profile_tag(), _pid)
-                            _cached = _CREDENTIAL_POOL_CACHE.get(_ck)
-                            if _cached is not None:
-                                _cp_ts, _cp_pool = _cached
-                                if (time.time() - _cp_ts) < 86400.0:
-                                    _all_entries = _cp_pool.entries()
-                                else:
-                                    _lp_t0 = time.monotonic()
-                                    _cp_pool = _load_pool(_pid)
-                                    _CREDENTIAL_POOL_CACHE[_ck] = (time.time(), _cp_pool)
-                                    _all_entries = _cp_pool.entries()
-                            else:
-                                _lp_t0 = time.monotonic()
-                                _cp_pool = _load_pool(_pid)
-                                _CREDENTIAL_POOL_CACHE[_ck] = (time.time(), _cp_pool)
-                                _all_entries = _cp_pool.entries()
+                            _cp_pool = _load_credential_pool_cached(_ck, _load_pool)
+                            _all_entries = _cp_pool.entries()
                             _explicit = [
                                 e for e in _all_entries
                                 if not _is_ambient_gh_cli_entry(
