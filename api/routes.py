@@ -57,7 +57,10 @@ from api.agent_sessions import (
     open_state_db_readonly,
     read_session_lineage_report,
 )
-from api.compression_anchor import visible_messages_for_anchor
+from api.compression_anchor import (
+    is_context_compression_marker,
+    visible_messages_for_anchor,
+)
 from api.process_event_utils import is_hidden_transcript_row
 from api.compression_recovery import (
     COMPRESSION_RECOVERY_ACTION_START_FOCUSED,
@@ -37863,6 +37866,93 @@ def _is_messages_refresh_prefix_match(existing_messages: list, fresh_messages: l
     return True
 
 
+def _is_messages_refresh_compression_match(existing_messages: list, fresh_messages: list) -> bool:
+    """Return True when fresh_messages is a context-compaction assembly of existing_messages.
+
+    ``ContextCompressor._assemble_compressed`` produces ``head + summary + tail``
+    (or ``head + tail`` when role alternation forces the summary to be merged into
+    the first retained tail row as a carrier). Both shapes are shorter than the
+    pre-compaction transcript and are never a prefix of it.
+
+    Refuses:
+    - Any shorter transcript with no compaction marker or merged carrier (plain
+      truncation is not proof of compaction).
+    - Any assembly where ``head`` diverges from the stored prefix, ``tail`` is
+      empty or overlaps ``head``, or ``tail`` does not match the stored suffix.
+    """
+    if not isinstance(existing_messages, list) or not isinstance(fresh_messages, list):
+        return False
+    if not (0 < len(fresh_messages) < len(existing_messages)):
+        return False
+
+    from api.session_ops import _MERGED_SUMMARY_DELIMITER, _is_merged_compression_carrier
+
+    handoff_idx = None
+    is_carrier = False
+    for idx, row in enumerate(fresh_messages):
+        if is_context_compression_marker(row):
+            handoff_idx = idx
+            break
+    if handoff_idx is None:
+        for idx, row in enumerate(fresh_messages):
+            if _is_merged_compression_carrier(row):
+                handoff_idx = idx
+                is_carrier = True
+                break
+    if handoff_idx is None:
+        return False
+
+    head = fresh_messages[:handoff_idx]
+    tail = fresh_messages[handoff_idx:] if is_carrier else fresh_messages[handoff_idx + 1:]
+    if not tail:
+        return False
+
+    for idx, head_row in enumerate(head):
+        if _normalize_message_for_import_refresh(head_row) != _normalize_message_for_import_refresh(existing_messages[idx]):
+            return False
+
+    start = len(existing_messages) - len(tail)
+    if start < len(head):
+        return False
+
+    def _extract_text(message: object) -> str:
+        if not isinstance(message, dict):
+            return ""
+        content = message.get("content")
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return "\n".join(
+                str(part.get("text") or part.get("content") or "")
+                for part in content
+                if isinstance(part, dict)
+            )
+        return ""
+
+    def _normalize_tail_row(message: object) -> object:
+        normalized = _normalize_message_for_import_refresh(message)
+        if isinstance(normalized, dict):
+            normalized.pop("_compaction_tail", None)
+        return normalized
+
+    for idx, tail_row in enumerate(tail):
+        stored_row = existing_messages[start + idx]
+        if is_carrier and idx == 0:
+            if not _is_merged_compression_carrier(tail_row):
+                return False
+            carrier_text = _extract_text(tail_row)
+            if _MERGED_SUMMARY_DELIMITER not in carrier_text:
+                return False
+            before_delimiter = carrier_text.split(_MERGED_SUMMARY_DELIMITER, 1)[0]
+            stored_text = _extract_text(stored_row)
+            if not stored_text or stored_text not in before_delimiter:
+                return False
+        elif _normalize_tail_row(tail_row) != _normalize_tail_row(stored_row):
+            return False
+
+    return True
+
+
 def _import_cli_existing_session_refusal(
     handler, sid, session_profile, *, allow_all_profiles, requested_profile,
 ) -> bool:
@@ -37970,18 +38060,25 @@ def _handle_session_import_cli(handler, body):
             profile=(cli_meta or {}).get("profile") or refresh_profile,
         )
         changed = False
-        if fresh_msgs and len(fresh_msgs) > len(existing.messages):
-            # Prefix-equality guard: only extend if existing messages are a prefix of
-            # the fresh CLI messages. Prevents silently dropping WebUI-added messages
-            # on hybrid sessions (user sent messages via WebUI while CLI continued).
-            if _is_messages_refresh_prefix_match(existing.messages, fresh_msgs):
-                existing.messages = fresh_msgs
-                changed = True
-        elif fresh_msgs and _is_cli_tool_metadata_enrichment(existing.messages, fresh_msgs):
-            # Same row count, richer payload: rebuild sidecars imported before
-            # CLI tool metadata was preserved (#1772).
-            existing.messages = fresh_msgs
-            changed = True
+        if fresh_msgs:
+            if len(fresh_msgs) > len(existing.messages):
+                # Prefix-equality guard: only extend if existing messages are a prefix of
+                # the fresh CLI messages. Prevents silently dropping WebUI-added messages
+                # on hybrid sessions (user sent messages via WebUI while CLI continued).
+                if _is_messages_refresh_prefix_match(existing.messages, fresh_msgs):
+                    existing.messages = fresh_msgs
+                    changed = True
+            elif len(fresh_msgs) == len(existing.messages):
+                # Same row count, richer payload: rebuild sidecars imported before
+                # CLI tool metadata was preserved (#1772).
+                if _is_cli_tool_metadata_enrichment(existing.messages, fresh_msgs):
+                    existing.messages = fresh_msgs
+                    changed = True
+            else:
+                # Compression case: fresh messages are a context-compaction assembly
+                if _is_messages_refresh_compression_match(existing.messages, fresh_msgs):
+                    existing.messages = fresh_msgs
+                    changed = True
         if cli_meta:
             # A subagent child must never be flipped to CLI-classified /
             # writable on an existing-session refresh either (#5307).
