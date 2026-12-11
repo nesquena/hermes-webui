@@ -1216,7 +1216,7 @@ def accept_goal_continuation_admission(
 
 
 def confirm_goal_continuation_worker_launch(
-    session_id: str, attempt_id: str, stream_id: str = ""
+    session_id: str, attempt_id: str, stream_id: str = "", *, consumed: bool = False
 ) -> bool:
     """The worker's LAST ownership proof, taken as it starts executing.
 
@@ -1249,6 +1249,18 @@ def confirm_goal_continuation_worker_launch(
 
     An ordinary start that consumed nothing answers True without taking the
     cross-process lock (the round-15 BRICK contract).
+
+    Known boundary (review round 2, "unstarted continuation is lost"): the
+    discharge lands here and the worker's ``worker_started`` row lands in the
+    TURN JOURNAL, so the two cannot be committed atomically — a process killed
+    between them leaves an intent that neither table describes. This is the
+    pre-existing "a successful launch consumes the intent" rule, not something
+    this proof introduces: on the round-22 head the route discharged the
+    handoff right after ``thr.start()`` and a restore before any execution
+    evidence already recovered 0. The proof only NARROWS the window (from a
+    cross-thread gap to two adjacent statements in the worker). Closing it
+    completely needs one recoverable transition spanning both files, which is
+    a separate change.
     """
     from api.config import PENDING_GOAL_CONTINUATION_RECORDS
 
@@ -1259,10 +1271,19 @@ def confirm_goal_continuation_worker_launch(
         return False
     with _LOCK:
         if (sid, attempt) not in _CONTINUATION_HANDOFF_TOKENS:
-            if _attempt_has_live_receipt_unlocked(sid, attempt):
+            # #7862 round 23 (review round 2, "expired receipt permits
+            # duplicate execution"): the route's OWN consumed state is the
+            # provenance that cannot expire. A peer's takeover can merge this
+            # process's handoff away, and the attempt's receipt is then just an
+            # aged entry the sweep may drop — so a missing token plus a swept
+            # receipt used to read as "genuinely ordinary" and let this worker
+            # run the very continuation the peer already claimed. Callers that
+            # consumed a continuation say so explicitly.
+            if consumed or _attempt_has_live_receipt_unlocked(sid, attempt):
                 logger.error(
                     "Goal continuation worker launch for session %s (attempt %s) "
-                    "was consumed and then revoked; its worker must not run",
+                    "consumed a continuation but no longer owns its admission "
+                    "durably; its worker must not run",
                     sid,
                     attempt,
                 )

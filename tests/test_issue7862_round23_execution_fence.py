@@ -62,9 +62,136 @@ _EXTRA_COMMANDS = r'''            elif cmd == "confirm":
                             args["sid"],
                             args["attempt"],
                             args.get("stream", ""),
+                            consumed=bool(args.get("consumed", False)),
                         )
                     )
                 )
+            elif cmd == "sweep_receipts":
+                # Force the age-based sweep with ttl=0: the receipt of an
+                # attempt whose handoff is already discharged becomes
+                # collectable, which is the state the finding names.
+                with store._LOCK:
+                    swept = store._sweep_expired_receipts_unlocked(ttl_seconds=-1)
+                _reply(swept=int(swept))
+            elif cmd == "refuse_taken_over":
+                # Drive the REAL refusal path (journal + session settle).
+                import api.streaming as streaming
+
+                streaming._refuse_taken_over_goal_worker(
+                    args["stream"], args["sid"], args.get("attempt", "")
+                )
+                _reply(ok=True)
+            elif cmd == "session_errors":
+                import api.models as models
+
+                loaded = models.Session.load(args["sid"])
+                _reply(
+                    errors=[
+                        m
+                        for m in ((loaded.messages if loaded else None) or [])
+                        if isinstance(m, dict) and m.get("_error")
+                    ],
+                    pending=(
+                        None
+                        if loaded is None
+                        else {
+                            "active_stream_id": getattr(loaded, "active_stream_id", None),
+                            "pending_user_message": getattr(
+                                loaded, "pending_user_message", None
+                            ),
+                            "pending_started_at": getattr(
+                                loaded, "pending_started_at", None
+                            ),
+                        }
+                    ),
+                )
+            elif cmd == "make_stream":
+                from api.config import STREAMS, STREAMS_LOCK, create_stream_channel
+
+                channel = create_stream_channel()
+                with STREAMS_LOCK:
+                    STREAMS[args["stream"]] = channel
+                _reply(ok=True)
+            elif cmd == "run_events":
+                from api.run_journal import read_run_events
+
+                result = read_run_events(
+                    args["sid"],
+                    args["stream"],
+                    session_dir=Path(os.environ["GC_WORKER_STATE_DIR"]) / "sessions",
+                )
+                events = (result or {}).get("events") or []
+                _reply(
+                    events=[
+                        {"event": e.get("event"), "event_id": e.get("event_id")}
+                        for e in events
+                        if isinstance(e, dict)
+                    ]
+                )
+            elif cmd == "fake_pending_session":
+                import api.models as models
+
+                session_dir = Path(os.environ["GC_WORKER_STATE_DIR"]) / "sessions"
+                session_dir.mkdir(parents=True, exist_ok=True)
+                models.SESSION_DIR = session_dir
+                index = session_dir / "_index.json"
+                models.SESSION_INDEX_FILE = index
+                session = models.Session(
+                    session_id=args["sid"],
+                    title="Goal continuation",
+                    workspace=str(session_dir / "ws"),
+                    model="test-model",
+                    model_provider="test-provider",
+                    messages=[{"role": "user", "content": "earlier", "timestamp": 1}],
+                )
+                session.active_stream_id = args["stream"]
+                session.pending_user_message = "run the next step"
+                session.pending_started_at = 1
+                session.save()
+                _reply(ok=True)
+            elif cmd == "subscribe_stream":
+                # Subscribe BEFORE the refusal: the refusal releases the stream
+                # registry, so the channel must be captured while it exists.
+                from api.config import peek_stream
+
+                channel = peek_stream(args["stream"])
+                if channel is None:
+                    _reply(ok=False)
+                else:
+                    subscribed, _snap = channel.subscribe_with_snapshot()
+                    _STATE["subscribed:%s" % args["stream"]] = subscribed
+                    _reply(ok=True)
+            elif cmd == "drain_subscribed":
+                subscribed = _STATE.get("subscribed:%s" % args["stream"])
+                frames = []
+                while subscribed is not None:
+                    try:
+                        item = subscribed.get_nowait()
+                    except Exception:
+                        break
+                    frames.append(
+                        [str(item[0]), item[1] if len(item) > 1 else None]
+                    )
+                _reply(frames=frames)
+            elif cmd == "drain_stream":
+                from api.config import peek_stream
+
+                channel = peek_stream(args["stream"])
+                frames = []
+                if channel is not None:
+                    if hasattr(channel, "subscribe_with_snapshot"):
+                        src, _snap = channel.subscribe_with_snapshot()
+                    else:
+                        src = channel
+                    while True:
+                        try:
+                            item = src.get_nowait()
+                        except Exception:
+                            break
+                        frames.append(
+                            [str(item[0]), item[1] if len(item) > 1 else None]
+                        )
+                _reply(frames=frames)
             elif cmd == "route_launch_fenced":
                 import threading
 
@@ -448,3 +575,101 @@ class TestProductionWiring:
             "expected the ordinary start and the regeneration start to hand the "
             f"attempt to their in-process worker; found {len(handed)}"
         )
+
+
+# ── review round 2 on the round-23 code ───────────────────────────────────
+
+
+class TestRound2Findings:
+    """The three P1s filed against the round-23 code itself."""
+
+    def test_a_consumed_attempt_with_a_swept_receipt_is_refused(self, procs):
+        """Aged receipt + merged-away handoff must not read as an ordinary turn.
+
+        A peer's takeover merges this process's handoff away, and the attempt's
+        receipt is only an aged entry the sweep may drop. Treating "no token,
+        no receipt" as an ordinary turn let this worker run the continuation
+        the peer already claimed.
+        """
+        sid = "sess-r23-swept-receipt"
+        owner = procs("owner")
+        try:
+            assert owner.call(
+                "arm_consume", sid=sid, prompt=PROMPT, attempt="att-A"
+            )["outcome"] == "committed"
+            assert owner.call("bind", sid=sid, attempt="att-A", stream="stream-A")["ok"]
+            assert owner.call("accept", sid=sid, attempt="att-A", stream="stream-A")["ok"]
+            # The launch discharges the handoff; the receipt is still there.
+            assert owner.call(
+                "confirm", sid=sid, attempt="att-A", stream="stream-A", consumed=True
+            )["ok"] is True
+            before = owner.call("dump")
+            assert any(
+                k.startswith(f"{sid}\x00") for k in before["memory_receipts"]
+            ), f"the consume left no receipt to age out: {before['memory_receipts']}"
+            assert owner.call("sweep_receipts")["swept"] >= 1, (
+                "the schedule could not age the receipt out: nothing to test"
+            )
+            after = owner.call("dump")
+            assert not any(
+                k.startswith(f"{sid}\x00") for k in after["memory_receipts"]
+            ), f"the sweep did not remove this attempt's receipt: {after['memory_receipts']}"
+            assert not any(
+                k.startswith(f"{sid}\x00") for k in after["memory_handoffs"]
+            ), f"the discharge left a handoff behind: {after['memory_handoffs']}"
+
+            assert owner.call(
+                "confirm", sid=sid, attempt="att-A", stream="stream-A", consumed=True
+            )["ok"] is False, (
+                "a worker whose continuation was consumed ran as an ordinary turn "
+                "once its receipt aged out: it would execute the peer's turn"
+            )
+            # The same call for a start that consumed nothing stays ordinary.
+            assert owner.call(
+                "confirm", sid=sid, attempt="att-A", stream="stream-A", consumed=False
+            )["ok"] is True
+        finally:
+            owner.close()
+
+    def test_the_refusal_is_journalled_and_settles_the_session(self, procs):
+        """The refusal is a terminal outcome, not a live-only frame.
+
+        The route already answered 200 for this stream id. If the browser missed
+        the frame, a reconnect must find the refusal in the run journal, and the
+        session must not be left holding the launch's pending markers.
+        """
+        sid = "sess-r23-refusal"
+        stream = "stream-r23-refusal"
+        owner = procs("owner")
+        try:
+            assert owner.call("fake_pending_session", sid=sid, stream=stream)["ok"]
+            assert owner.call("make_stream", stream=stream)["ok"]
+            assert owner.call("subscribe_stream", stream=stream)["ok"]
+            assert owner.call(
+                "refuse_taken_over", sid=sid, stream=stream, attempt="att-A"
+            )["ok"]
+
+            frames = owner.call("drain_subscribed", stream=stream)["frames"]
+            kinds = [f[0] for f in frames]
+            assert "apperror" in kinds, (
+                f"the takeover refusal never reached the live channel: {kinds}"
+            )
+            payload = next(f[1] for f in frames if f[0] == "apperror")
+            assert payload.get("type") == "goal_continuation_takeover", payload
+
+            events = owner.call("run_events", sid=sid, stream=stream)["events"]
+            assert any(
+                e.get("event") == "apperror" and e.get("event_id")
+                for e in events
+            ), (
+                "the refusal was not journalled with an event id: a browser that "
+                f"missed the live frame cannot replay it ({events})"
+            )
+
+            state = owner.call("session_errors", sid=sid)
+            assert len(state["errors"]) == 1, state
+            assert state["pending"]["active_stream_id"] is None, state
+            assert state["pending"]["pending_user_message"] is None, state
+            assert state["pending"]["pending_started_at"] is None, state
+        finally:
+            owner.close()

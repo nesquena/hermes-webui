@@ -6,15 +6,23 @@ from api.streaming import _compact_for_echo_compare
 def test_streaming_initializes_one_run_journal_writer_per_stream():
     src = Path("api/streaming.py").read_text(encoding="utf-8")
     worker_idx = src.index("def _run_agent_streaming(")
-    cancel_idx = src.index("cancel_event = threading.Event()", worker_idx)
+    # #7862 round 23: the takeover-refusal helper also builds a RunJournalWriter
+    # (for the stream it closes), so the "one writer per stream" count has to be
+    # scoped to the worker body — the two paths never build one for the same
+    # turn.
+    worker_body_end = src.find("\ndef ", worker_idx + 10)
+    worker_src = src[worker_idx:worker_body_end if worker_body_end != -1 else len(src)]
+    cancel_idx = worker_src.index("cancel_event = threading.Event()")
     # Anchor this to the worker: ``unregister_active_run(`` in any earlier
     # helper contains ``register_active_run(`` as a substring, so a global
     # search would measure an unrelated call site (#7862 round 23).
-    register_idx = src.index("register_active_run(", worker_idx)
-    writer_idx = src.index("RunJournalWriter(session_id, stream_id)", register_idx)
+    register_idx = worker_src.index("register_active_run(")
+    writer_idx = worker_src.index(
+        "RunJournalWriter(session_id, stream_id)", register_idx
+    )
 
     assert "from api.run_journal import RunJournalWriter" in src
-    assert src.count("RunJournalWriter(session_id, stream_id)") == 1
+    assert worker_src.count("RunJournalWriter(session_id, stream_id)") == 1
     # The cancellation signal must exist before the run becomes visible, not
     # be recreated after journal setup (which may overlap an accepted Stop).
     assert cancel_idx < register_idx < writer_idx
