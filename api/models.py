@@ -10106,6 +10106,28 @@ def all_sessions(
                         logger.debug("Failed to persist recovered sidebar index rows")
             _diag_stage(diag, "all_sessions.refresh_sidecar_metadata")
             index_message_counts = _index_message_count_map(index)
+            # A held-aside archived row can still be the lineage ancestor of a
+            # live row: _stale_snapshot_metadata_refresh_ids groups snapshots
+            # with their visible lineage, and a snapshot whose only visible
+            # relative is that archived ancestor would otherwise skip its
+            # stale-count repair and drop out of the sidebar and search.
+            # Rejoin the referenced ancestors before grouping, normalising the
+            # ids the way _sidebar_lineage_root_id does. Held rows never carry
+            # lineage fields themselves, so one pass over the rows that
+            # reference them is complete. They are not refresh candidates, so
+            # their sidecars are not read; as on master, the refresh may only
+            # stat one that looks stale.
+            lineage_reference_ids = set()
+            for row in index_map.values():
+                explicit_root = str(row.get('_lineage_root_id') or '').strip()
+                if explicit_root:
+                    lineage_reference_ids.add(explicit_root)
+                if row.get('parent_session_id'):
+                    lineage_reference_ids.add(str(row.get('parent_session_id')))
+            for row in archived_index_rows:
+                sid = row.get('session_id')
+                if sid and sid not in index_map and str(sid) in lineage_reference_ids:
+                    index_map[sid] = row
             refreshed_index_rows = _refresh_index_rows_from_sidecar_metadata(
                 list(index_map.values()),
                 index_message_counts=index_message_counts,
