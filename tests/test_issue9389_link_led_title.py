@@ -769,3 +769,107 @@ def test_a_bare_two_label_name_off_the_known_suffixes_is_kept():
 
     assert _is_url_shaped_title("example.company") is False
     assert _is_generic_fallback_title("example.company") is False
+
+
+# ── review round 5: the fallback stripper must use the same host rule ───────
+#
+# `_is_bare_host_name` keeps a code name (`Promise.all`, `os.path`) as a usable
+# title, but `_strip_bare_host` still removed every `word.word`, so an opener
+# that only said `Promise.all` lost its fallback title entirely. Both sides now
+# share one host predicate; these tests pin the fallback side and the agreement
+# between the two.
+
+
+@pytest.mark.parametrize("title", CODE_NAME_TITLES + FILE_SUFFIX_TITLES)
+def test_the_fallback_stripper_keeps_a_code_name(title):
+    """A code name is text, not a link: the tally must still see its letters."""
+    from api.streaming import _strip_links_for_script_tally
+
+    assert _strip_links_for_script_tally(title) == title, (
+        f"{title!r} is a code name or a filename, not a host"
+    )
+
+
+@pytest.mark.parametrize(
+    "title", HOST_TITLES_WITH_EVIDENCE + ["example.com", "example.org"]
+)
+def test_the_fallback_stripper_still_removes_a_host(title):
+    """The same rule still removes real hosts, evidence or known suffix."""
+    from api.streaming import _strip_links_for_script_tally
+
+    assert _strip_links_for_script_tally(title) == "", (
+        f"{title!r} is a host; its characters must not vote"
+    )
+
+
+@pytest.mark.parametrize("title", CODE_NAME_TITLES)
+def test_a_code_name_still_produces_a_fallback_title(title):
+    """With the title model unavailable, a code topic must still get a name."""
+    from api.streaming import _fallback_title_from_exchange, _is_generic_fallback_title
+
+    got = _fallback_title_from_exchange(title, "")
+    assert got, f"{title!r} is a code topic; the fallback must still name it"
+    assert _is_generic_fallback_title(got) is False
+
+
+def test_the_stripper_and_the_title_rule_agree_on_hosts():
+    """One host policy: whatever the stripper removes whole, the title rule refuses."""
+    from api.streaming import _is_url_shaped_title, _strip_links_for_script_tally
+
+    for name in CODE_NAME_TITLES + FILE_SUFFIX_TITLES:
+        assert _strip_links_for_script_tally(name) == name
+        assert _is_url_shaped_title(name) is False
+    for name in HOST_TITLES_WITH_EVIDENCE:
+        assert _strip_links_for_script_tally(name) == ""
+        assert _is_url_shaped_title(name) is True
+
+
+# ── review round 5: a UUID is an id, not a topic ────────────────────────────
+#
+# `_words_from_link_segment` split a hyphenated segment before asking whether
+# it was an id, so a UUID lost only its last block and the remaining hex blocks
+# (`6ba7b810 9dad 11d1 80b4`) passed the word check and became a chat name.
+
+UUID_SEGMENT = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+
+
+def test_a_uuid_segment_is_not_word_like():
+    from api.streaming import _words_from_link_segment
+
+    assert _words_from_link_segment(UUID_SEGMENT) == ""
+
+
+def test_a_uuid_is_not_a_usable_link_label():
+    from api.streaming import _is_usable_link_label
+
+    assert _is_usable_link_label(UUID_SEGMENT) is False
+
+
+@pytest.mark.parametrize(
+    "opener",
+    [
+        f"https://chatgpt.com/c/{UUID_SEGMENT}",
+        f"https://example.com/c/{UUID_SEGMENT}",
+        f"https://notion.so/team/{UUID_SEGMENT}",
+    ],
+)
+def test_a_link_whose_only_topic_is_a_uuid_has_no_fallback_title(opener):
+    """Leaving the title unsettled beats naming the chat after an id."""
+    from api.streaming import _fallback_title_from_exchange
+
+    assert _fallback_title_from_exchange(opener, "") is None
+
+
+@pytest.mark.parametrize(
+    "segment,expected",
+    [
+        ("how-to-merge-two-dicts", "how to merge two dicts"),
+        ("Q4-Roadmap-3f2a9c1b7d8e4f5a9b0c1d2e3f4a5b6c", "Q4 Roadmap"),
+        ("fix-uuid-parsing", "fix uuid parsing"),
+    ],
+)
+def test_a_separated_word_segment_is_still_word_like(segment, expected):
+    """The UUID guard must not reject ordinary hyphenated slugs."""
+    from api.streaming import _words_from_link_segment
+
+    assert _words_from_link_segment(segment) == expected

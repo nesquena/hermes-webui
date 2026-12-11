@@ -5977,7 +5977,7 @@ _LINK_FILE_SUFFIXES = frozenset({
 _BARE_HOST_RE = re.compile(
     r'\b(?P<host>(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?\.)+'
     r'(?P<suffix>[a-zA-Z]{2,}))(?![a-zA-Z0-9-])'
-    r'(?::\d+)?(?P<path>/[^' + _LINK_STOP_CHARS + r']*)?',
+    r'(?P<port>:\d+)?(?P<path>/[^' + _LINK_STOP_CHARS + r']*)?',
     re.IGNORECASE,
 )
 
@@ -6003,18 +6003,34 @@ _LINK_HOST_SUFFIXES = frozenset({
 })
 
 
+def _is_host_match(match: 're.Match[str]') -> bool:
+    """True when a bare-host regex match is a host rather than prose (#9389).
+
+    One rule for the user-side stripper, the link-topic finder and the
+    title-side refusal, so they cannot drift apart:
+
+    - a filename shape with no path (`Node.js`, `config.yaml`) is text;
+    - a bare `word.word` (`Promise.all`, `os.path`) is ambiguous, so it needs
+      a known host suffix before it is a host;
+    - 3+ labels, a path or a port is host evidence on its own.
+    """
+    suffix = (match.group('suffix') or '').lower()
+    has_path = bool(match.group('path'))
+    has_port = bool(match.groupdict().get('port'))
+    if not has_path and suffix in _LINK_FILE_SUFFIXES:
+        return False
+    if has_path or has_port or match.group('host').count('.') >= 2:
+        return True
+    return suffix in _LINK_HOST_SUFFIXES
+
+
 def _strip_bare_host(match: 're.Match[str]') -> str:
-    """Replace a bare host, keeping a filename that only looks like one."""
-    if (
-        not match.group('path')
-        and match.group('suffix').lower() in _LINK_FILE_SUFFIXES
-    ):
-        return match.group(0)
-    return ' '
+    """Replace a bare host, keeping a filename or code name that looks like one."""
+    return ' ' if _is_host_match(match) else match.group(0)
 
 
 def _is_bare_host_name(text: str) -> bool:
-    """True when *text* is exactly a bare host, filename exceptions aside.
+    """True when *text* is exactly a bare host, filename/code-name exceptions aside.
 
     The complete-host boundary is the same one the user-side stripper uses:
     `example.com` inside `example.company` is not a complete host. A filename
@@ -6026,16 +6042,12 @@ def _is_bare_host_name(text: str) -> bool:
     name carries extra evidence: three or more labels, a path, or a port. With
     no extra evidence the suffix has to be a known host suffix; otherwise the
     name is a code name or a product name and stays a usable title (#9389).
+
+    Both this predicate and `_strip_bare_host` delegate to `_is_host_match`, so
+    the fallback stripper keeps exactly the names this rule keeps (#9389).
     """
     m = _BARE_HOST_ONLY_RE.match(str(text or '').strip())
-    if not m:
-        return False
-    suffix = m.group('suffix').lower()
-    if not m.group('path') and suffix in _LINK_FILE_SUFFIXES:
-        return False
-    if m.group('path') or m.group('port') or m.group('host').count('.') >= 2:
-        return True
-    return suffix in _LINK_HOST_SUFFIXES
+    return bool(m and _is_host_match(m))
 
 
 def _strip_links_for_script_tally(text: str) -> str:
@@ -6096,6 +6108,20 @@ _LINK_NOISE_SEGMENTS = {
 }
 
 
+# A canonical 8-4-4-4-12 UUID is an id, never a topic. Splitting it on `-`
+# leaves hex blocks that can pass the word check (`6ba7b810 9dad 11d1 80b4`),
+# so it has to be refused before the split (#9389).
+_UUID_SHAPE_RE = re.compile(
+    r'\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z',
+    re.IGNORECASE,
+)
+
+
+def _is_uuid_shaped(token: str) -> bool:
+    """True for a canonical UUID: an opaque id, never a topic name."""
+    return bool(_UUID_SHAPE_RE.match(str(token or '').strip()))
+
+
 def _is_opaque_link_token(token: str) -> bool:
     """True for ids that name nothing: long hex/base36 blobs and digit runs."""
     low = str(token or '').lower()
@@ -6117,6 +6143,7 @@ def _is_usable_link_label(label: str) -> bool:
         len(low) >= 2
         and low not in _LINK_NOISE_SEGMENTS
         and not _is_opaque_link_token(low)
+        and not _is_uuid_shaped(low)
         and bool(re.search(r'[A-Za-z]', label))
     )
 
@@ -6131,6 +6158,8 @@ def _words_from_link_segment(segment: str) -> str:
     opaque id or platform scaffolding, not a topic.
     """
     seg = str(segment or '')
+    if _is_uuid_shaped(seg):
+        return ''
     if '-' not in seg and '_' not in seg:
         return ''
     parts = [part for part in re.split(r'[-_]+', seg) if part]
@@ -6204,9 +6233,10 @@ def _first_link_topic(text: str) -> str:
         # produced no topic at all.
         #
         # A filename that only looks like a host (`README.md`, `config.yaml`)
-        # is not a link, so it must not claim the first link's topic.
+        # is not a link, so it must not claim the first link's topic. The same
+        # host predicate as the stripper decides (#9389).
         for cand in _BARE_HOST_RE.finditer(s):
-            if not cand.group('path') and cand.group('suffix').lower() in _LINK_FILE_SUFFIXES:
+            if not _is_host_match(cand):
                 continue
             m = cand
             break
@@ -7658,7 +7688,11 @@ def _fallback_title_from_exchange(user_text: str, assistant_text: str) -> Option
     if any(k in combined for k in ('issue', 'github', 'pr')) and any(k in combined for k in ('triage', 'bug', 'review')):
         return 'GitHub Issue Triage'
 
-    head = re.split(r'[.!?\n]', _strip_links_for_script_tally(user_text))[0].strip()
+    # Split sentences on terminal punctuation only when it ends a sentence
+    # (followed by whitespace or the end of the text). A dot between
+    # identifier characters is a code name — `Promise.all`, `os.path` — and
+    # splitting there loses the topic the opener is about (#9389).
+    head = re.split(r'[.!?](?=\s|$)|\n', _strip_links_for_script_tally(user_text))[0].strip()
     if not head:
         # A link-only opener carries no prose. Name the topic from the link
         # itself instead of splitting the URL into "https www" (#9389).
