@@ -31117,6 +31117,29 @@ def _start_chat_stream_for_session(
     journal_event = {}
     while True:
         with session_lock:
+            # #9404: the session was resolved OUTSIDE this lock, and the LRU
+            # eviction can drop that object in between. A concurrent writer on
+            # the same conversation (a rename, a draft) then publishes a
+            # DIFFERENT object for the same id, so admitting the turn on the
+            # outside-resolved object splits the session's identity: the
+            # admitted object carries the turn while the worker's later
+            # get_session() resolves the other one, whose active_stream_id is
+            # not this stream -- the writeback is skipped as stale and the
+            # turn never reaches the sidecar. Re-resolve the canonical object
+            # under the lock (the same helper the rename/draft routes use,
+            # #7738) so admission and settlement share one object, and that
+            # object carries the metadata a concurrent writer saved meanwhile.
+            _admitted = None
+            try:
+                _admitted = _resolve_session_under_lock(s.session_id, s)
+            except KeyError:
+                # The session is gone (deleted, or an unreadable metadata-only
+                # stub). Keep the outside object: the admission below reports
+                # the refusal, exactly as it did before this re-resolve.
+                _admitted = None
+            _canonical = _admitted is not None
+            if _canonical:
+                s = _admitted
             locked_stream_id = getattr(s, "active_stream_id", None)
             if locked_stream_id:
                 if _active_stream_blocks_chat_start(s, locked_stream_id):
@@ -31219,6 +31242,22 @@ def _start_chat_stream_for_session(
                         stream_id=stream_id,
                         source=source,
                     )
+                    # #9404: the admitted object must be the one the cache
+                    # holds, or the worker's get_session() resolves a second
+                    # object for this id -- one without this turn's
+                    # active_stream_id, so the settlement writeback is skipped
+                    # as stale and the turn never reaches the sidecar. The
+                    # re-resolve above returns the CACHE RESIDENT when there
+                    # is one (already published); it returns a fresh object
+                    # only when the session was evicted in the gap, and that
+                    # one has to be published so the worker resolves it too.
+                    # The pending state is saved and active_stream_id is set,
+                    # so this object is not evictable.
+                    if _canonical and isinstance(s, Session):
+                        with LOCK:
+                            _resident = SESSIONS.get(s.session_id)
+                        if _resident is not s:
+                            _publish_saved_session(s.session_id, s)
                     diag.stage("turn_journal_submitted") if diag else None
                     try:
                         from api.turn_journal import append_turn_journal_event
@@ -32485,7 +32524,15 @@ def _is_silent_control_message(message) -> bool:
 
 
 def _restore_chat_start_compression_recovery(session, recovery, cleanup_result=None):
-    """Restore recovery metadata without replacing an unreadable backup."""
+    """Restore recovery metadata without replacing an unreadable backup.
+
+    #9404: only the two recovery fields are written, and they are written onto
+    the CURRENT authoritative object under the session lock. Saving the caller's
+    object instead re-publishes everything it still carries, so a rename or
+    draft a concurrent writer saved while this turn was being admitted is lost
+    on a failed launch -- the launch-failure cleanup has already restored that
+    object, and this restore would overwrite it.
+    """
     session.compression_recovery = recovery
     session.recommended_recovery_action = recovery.get("recommended_action")
     if cleanup_result and cleanup_result.get("backup_provenance") is not None:
@@ -32500,7 +32547,7 @@ def _restore_chat_start_compression_recovery(session, recovery, cleanup_result=N
                     exc_info=True,
                 )
                 return None
-        return _save_chat_start_compression_recovery(session)
+        return _save_chat_start_compression_recovery(session, recovery=recovery)
     backup_path = Path(session.path).with_suffix(".json.bak")
     try:
         backup_path.read_bytes()
@@ -32513,10 +32560,49 @@ def _restore_chat_start_compression_recovery(session, recovery, cleanup_result=N
             exc_info=True,
         )
         return None
-    return _save_chat_start_compression_recovery(session)
+    return _save_chat_start_compression_recovery(session, recovery=recovery)
 
 
-def _save_chat_start_compression_recovery(session):
+def _save_chat_start_compression_recovery(session, *, recovery=None):
+    """Persist the restored recovery fields on the object the lock resolves.
+
+    The caller's object is only a fallback for a session that no longer resolves
+    (deleted, or an unreadable metadata-only stub): saving it then is the
+    pre-existing behaviour and is not reached for a live session.
+    """
+    sid = str(getattr(session, "session_id", "") or "").strip()
+    target = session
+    if sid:
+        try:
+            with _get_session_agent_lock(sid):
+                try:
+                    canonical = get_session(sid)
+                except KeyError:
+                    canonical = None
+                if canonical is not None:
+                    if recovery is not None:
+                        canonical.compression_recovery = recovery
+                        canonical.recommended_recovery_action = recovery.get(
+                            "recommended_action"
+                        )
+                    target = canonical
+                try:
+                    target.save()
+                except Exception as restore_err:
+                    logger.exception(
+                        "failed to restore compression recovery after chat start rejection for %s",
+                        sid,
+                    )
+                    return restore_err
+                return None
+        except Exception as lock_err:
+            logger.debug(
+                "Falling back to the caller object for compression recovery restore of %s",
+                sid,
+                exc_info=True,
+            )
+            if isinstance(lock_err, Exception) and target is not session:
+                return lock_err
     try:
         session.save()
     except Exception as restore_err:
@@ -32815,10 +32901,24 @@ def _handle_chat_start(handler, body, diag=None):
         # the model/provider changes, since the streaming side recomputes and
         # compares). This survives same-model follow-up sends (the onchange marker
         # is one-shot) yet can't outlive a real switch.
+        # #9404: this handler mutates the session object it resolved OUTSIDE the
+        # session lock, but the admission re-resolves the canonical object under
+        # that lock. Anything written here is therefore INTENT, not state: it has
+        # to be re-applied to the admitted object (on_admitted, under the lock)
+        # or the canonical object -- the one that actually gets saved -- never
+        # sees it. Never copy the outside object over the canonical one: that
+        # would drop whatever a concurrent writer saved meanwhile.
+        _admitted_intents = []
         try:
             if explicit_model_pick and regeneration is None:
                 from api.models import model_explicit_pick_signature as _mk_sig
-                s.model_explicit_pick_signature = _mk_sig(model, model_provider)
+                _pick_signature = _mk_sig(model, model_provider)
+                s.model_explicit_pick_signature = _pick_signature
+                _admitted_intents.append(
+                    lambda admitted, _sig=_pick_signature: setattr(
+                        admitted, "model_explicit_pick_signature", _sig
+                    )
+                )
         except Exception:
             pass
         catalog_profile_provider = _pp_provider
@@ -32907,6 +33007,15 @@ def _handle_chat_start(handler, body, diag=None):
             start_run_kwargs["moa_config"] = moa_config
         recovery_cleared_for_start = None
         recovery_restore_error = None
+        def _apply_admitted_intents(admitted, _stream_id=None):
+            # Runs under the session lock on the CANONICAL object, before the
+            # pending state is saved, so the intents publish atomically with
+            # the admitted turn. A launch that then fails rolls them back
+            # through the pre-launch snapshot, which the launch-failure cleanup
+            # restores onto the canonical object it resolves itself.
+            for _intent in _admitted_intents:
+                _intent(admitted)
+
         def _restore_cleared_recovery():
             if recovery_cleared_for_start is None:
                 return None
@@ -32919,6 +33028,16 @@ def _handle_chat_start(handler, body, diag=None):
         if recovery and regeneration is None:
             recovery_cleared_for_start = copy.deepcopy(recovery)
             clear_compression_recovery(s)
+            # #9404: the admission re-resolves the canonical object under the
+            # session lock, so clearing the outside object is not enough -- the
+            # canonical one still carries the stale record and is the object
+            # that gets saved. Re-apply the clear to whatever object is admitted
+            # (on_admitted runs under the lock, before the pending state is
+            # saved). It is a targeted field clear, never a copy of the stale
+            # object, so concurrent metadata a writer saved in the gap survives.
+            _admitted_intents.append(lambda admitted: clear_compression_recovery(admitted))
+
+        start_run_kwargs["on_admitted"] = _apply_admitted_intents
         try:
             response = _start_run(
                 s,
