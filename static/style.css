@@ -2143,7 +2143,7 @@
   .dashboard-external-badge{position:absolute;right:5px;top:5px;width:9px;height:9px;border-radius:2px;border:1px solid var(--accent);background:var(--sidebar);box-shadow:0 0 0 2px var(--sidebar);opacity:.95;}
   .dashboard-external-badge::after{content:'';position:absolute;right:-2px;top:-2px;width:5px;height:5px;border-top:1.5px solid var(--accent);border-right:1.5px solid var(--accent);}
   .sidebar-nav .dashboard-external-badge{right:8px;top:7px;width:8px;height:8px;}
-  @media(min-width:641px){.rail{display:flex;}.sidebar > .sidebar-nav{display:none;}}
+  @media (min-width:641px) and (not ((max-height: 600px) and (pointer: coarse))) {.rail{display:flex;}.sidebar > .sidebar-nav{display:none;}}
   /* Sidebar navigation tabs */
   .sidebar-nav{display:flex;border-bottom:1px solid var(--border);flex-shrink:0;padding:6px 8px 0;gap:2px;}
   .nav-tab{flex:1;padding:10px 4px 8px;font-size:20px;text-align:center;cursor:pointer;color:var(--muted);border:none;background:none;transition:color .15s;border-bottom:2px solid transparent;white-space:nowrap;overflow:hidden;position:relative;display:flex;align-items:center;justify-content:center;}
@@ -3137,13 +3137,10 @@
     .rightpanel{flex-shrink:1;min-width:180px;}
   }
 
-  /* Sidebar collapse breakpoint matches `_isDesktopWidth()` (min-width:641px) so
-     clicking the active rail icon in the tablet-portrait band (641–900px) actually
-     produces a visual change rather than silently flipping a class while CSS sits
-     out at @901. The rail itself becomes visible at min-width:641px, so any width
-     where the user can click the rail should also be a width where the collapse
-     rule applies. :not(.mobile-open) excludes the slide-in overlay below 641px. */
-  @media(min-width:641px){
+  /* Sidebar collapse breakpoint matches `_isDesktopWidth()`. A short coarse
+     screen stays on the phone drawer, so the desktop column must not apply
+     there. :not(.mobile-open) excludes the slide-in overlay. */
+  @media (min-width:641px) and (not ((max-height: 600px) and (pointer: coarse))) {
     .layout.sidebar-collapsed .sidebar:not(.mobile-open){width:0 !important;min-width:0;opacity:0;transform:translateX(-14px);border-right-color:transparent;pointer-events:none;overflow:hidden;visibility:hidden;transition:width .24s cubic-bezier(.22,1,.36,1),opacity .18s ease,transform .24s cubic-bezier(.22,1,.36,1),border-color .24s ease,visibility 0s linear .2s;}
     .layout.sidebar-collapsed .sidebar .resize-handle{display:none;}
     /* #7364 a11y: the collapsed sidebar is 0px + opacity:0 but still in the
@@ -3838,8 +3835,27 @@ body.tts-enabled .msg-tts-btn{display:inline-flex;align-items:center;}
    overlay) through 900px and only becomes an in-flow resizable pane at
    min-width:901px — otherwise it would sit in-flow at 300px next to the
    sidebar and squeeze the chat. */
-@media(min-width:641px){
+@media (min-width:641px) and (not ((max-height: 600px) and (pointer: coarse))) {
   .sidebar{position:relative;}
+}
+/* hwc: phone-landscape — same exclusion as _isDesktopWidth(). The max-width:640px
+   drawer does not match a wide short screen, and the desktop rules above must
+   not leave that screen with an in-flow sidebar and no way to dismiss it. */
+@media (max-height: 600px) and (pointer: coarse) {
+  .rail{display:none;}
+  .sidebar > .sidebar-nav{display:flex;}
+  .sidebar{position:fixed;left:0;top:0;bottom:0;width:100vw;max-width:none;z-index:200;box-sizing:border-box;
+    transform:translateX(-100%);
+    transition:transform .25s ease,visibility 0s linear .25s;
+    visibility:hidden;pointer-events:none;
+    will-change:transform;}
+  .sidebar.mobile-open{transform:translateX(0);visibility:visible;pointer-events:auto;transition:transform .25s ease,visibility 0s linear 0s;}
+  .sidebar .resize-handle{display:none;}
+  .app-titlebar-hamburger,.app-titlebar-spacer{display:flex;}
+  .mobile-overlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,.5);
+    z-index:199;-webkit-tap-highlight-color:transparent;}
+  .mobile-overlay.visible{display:none;}
+  .pwa-sidebar-edge-guard{display:block;position:fixed;left:0;top:calc(52px + var(--app-titlebar-safe-top));bottom:0;width:24px;z-index:198;background:transparent;pointer-events:none;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent;}
 }
 @media(min-width:901px){
   .rightpanel{position:relative;}

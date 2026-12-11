@@ -6,14 +6,13 @@ from pathlib import Path
 BOOT = (Path(__file__).resolve().parents[1] / "static" / "boot.js").read_text(encoding="utf-8")
 
 _HEIGHT = "(max-height: 600px) and (pointer: coarse)"
+_DESKTOP = "(min-width:641px) and (not ((max-height: 600px) and (pointer: coarse)))"
 
 
-def test_height_query_follows_the_first_match_media():
+def test_desktop_query_excludes_short_coarse_screens():
     start = BOOT.index("function _isDesktopWidth")
     body = BOOT[start : BOOT.index("function _isSidebarCollapsed", start)]
     assert _HEIGHT in body
-    first = body.index("matchMedia(")
-    assert body.index(_HEIGHT) > first
     assert "startBrowserLiveStage" not in body
     found = re.search(
         r"function\s+_isDesktopWidth[^}]*?matchMedia\('([^']+)'\)",
@@ -21,4 +20,7 @@ def test_height_query_follows_the_first_match_media():
         re.DOTALL,
     )
     assert found is not None
-    assert found.group(1).replace(" ", "") == "(min-width:641px)"
+    assert found.group(1).replace(" ", "") == _DESKTOP.replace(" ", "")
+    phone = BOOT[BOOT.index("function _isPhoneWidthViewport"):BOOT.index("function _isTouchKeyboardViewport")]
+    assert _HEIGHT in phone
+    assert "max-width: 640px" in phone
