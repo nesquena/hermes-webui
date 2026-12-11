@@ -39,12 +39,6 @@
 
 - **Live tool rows keep appearing in agent turns that run longer than 10 minutes (#9631, fixes #9622).** `attachLiveStream()` armed a one-shot backstop that removed the stream's live anchor registry 10 minutes after attach, even while the turn was still running. After that, new tool rows stopped painting in Transparent Stream and Compact Worklog until a refresh, while prose and thinking kept rendering through the fallback. The backstop now re-arms while the stream is still live (it is the active stream, or still owns the session's in-flight entry, and hasn't reached a terminal state) and removes the registry once the stream ends, is cancelled from the sidebar or is no longer owned. Only the newest attach of a stream may remove the registry, so a cleanup left over from an earlier connection (for example after failed reconnect attempts) can't drop it from under a reattached stream that is still running. Thanks to @KyukiBlade for the report and the original patch.
 
-- **Cron: Duplicate no longer says the copy is still active when another writer already removed it (#9619, follow-up to #9613).** On Agents with no cross-process jobs lock (v2026.6.5 and older), another process writing the job file could drop the just-created copy before WebUI paused it. The cleanup removal then found nothing to remove, so Duplicate wrongly said the copy was created but could not be paused, and logged an error. After a failed removal, WebUI now checks with the Agent's `get_job()`. If the copy is gone, it asks you to refresh the task list and pause or delete the copy if it reappears, since another stale writer can still restore it, and it logs a warning instead of an error. If that check fails, it keeps the active-copy message.
-
-- **Docker: `:latest` moves only on stable releases again (#9614, refs #8757).** The release workflow's `docker/metadata-action` step used the action's default `latest=auto`, which adds `latest` to every `type=match` tag. So each `exp-v*` release also moved `:latest` to the newest experimental image, though docs/docker.md documents `:latest` as stable. The step now sets `flavor: latest=false`, so `latest` comes only from the explicit stable rule. Experimental releases publish their version tag and `:experimental`, and stable releases publish their version tag and `:latest`, as before.
-
-- **Cron: Duplicate's paused-copy fallback is safer on older Agents (#9613, follow-up to #9606).**
-
   - On Agents v2026.6.19 to v2026.7.7.2, which can't create a job paused, WebUI now holds the Agent's own jobs lock across the create and the pause, so the gateway's due scan can't see the copy while it's briefly active. Agents older than v2026.6.19 have no such lock; that remaining window of a few milliseconds is documented.
 
   - If the pause fails and removing the copy fails too, the error is logged and the message says the copy exists and needs pausing or deleting, instead of "it was not saved".
@@ -52,8 +46,6 @@
   - Jobs created paused now get the pause reason "Created paused from the WebUI" on every path.
 
   - More tests pin that only a JSON `false` pauses (`null`, `0`, `""` and `"false"` create an active job) and that a pause that leaves the job active is caught.
-
-- **Cron: a duplicated job is now created paused, as the page says (#9606, fixes #9601).** Before, Duplicate saved the copy active, so it ran on its schedule alongside the original. Jobs created the normal way still start active.
 
   - Any non-blank arena setting in the launch environment is the operator's and wins whatever its value: a `MALLOC_ARENA_MAX` variable, or a `glibc.malloc.arena_max` item in `GLIBC_TUNABLES`. WebUI applies nothing on top of it.
 
@@ -346,14 +338,6 @@
 
 ### Internal
 
-- **Tests: the gateway terminal-provider-error test keeps the sandboxed Hermes home (#9627, refs #9619).** `test_gateway_runs_api_classifies_terminal_provider_error` replaced the whole environment with its three gateway settings, which also dropped the test sandbox's `HERMES_HOME`. When an earlier test had unloaded the Agent's modules, the error classifier re-imported one during the run, resolved the real Hermes home and tripped the suite's guard against writing there, so the test errored at teardown depending on test order. The test now sets only its gateway settings and removes the five variables that could otherwise reach it from the environment: the gateway key and read timeout, the `API_SERVER_KEY` fallback, and the two prefill sources. Test-only; no app code changes.
-
-- **Tests: the Docker `:latest` checks now test behaviour, not text (#9621, follow-up to #9614).** The flavor check now reads the step's flavor the way docker/metadata-action v5 does (one record per line, comma-separated fields, trimmed `key=value`) and requires the last `latest` value to be `false`, so an added `latest=auto` line fails it while `latest = false` passes. The channel check now runs the release workflow's own "Detect release channel" script under bash for a stable tag, an experimental tag and a branch, so an added branch or a flipped `else` that would mark experimental releases stable fails it. Test-only.
-
-- **MCP: the ledger error keeps the real cause on Agents whose store module predates `get_runtime_store` (#9608, refs #9600).** On those Agents a failed `tools.mcp_tool` import is again the logged cause, rather than the store module's missing function. An `AttributeError` raised inside `get_runtime_store()` itself stays its own cause. The home-name test guard now also reads the code's syntax tree, so imports from `tools.mcp`, relative `import_module` calls and names built by joining strings are caught too.
-
-- **MCP: the log names the real reason the runtime ledger couldn't load (#9600, refs #9560).** When the Agent has no MCP runtime store module, the error's cause is still the failed `tools.mcp_tool` import. Any other store failure, such as a missing dependency inside the store, is now logged as its own cause instead of being hidden behind that import. The message and error type are unchanged. A test also checks that only `api/mcp_runtime.py` names the Agent's MCP function modules, whatever the lookup style.
-
 - **CI lint gate:** the ruff diff gate keeps the full history when it fetches `origin/master`, so it diffs against the real merge-base instead of reporting upstream findings as introduced by the PR. Thanks @happy5318.
 
 - **The local full test suite passes in the release sandbox (test-only).** Twenty-one tests failed only because of the host: no package index, the worktree's git dir hidden from git, `HOME=/tmp`, unmapped supplementary groups, no network route for Chromium, a process-wide truststore injection, and two newer-Agent shape changes. They now pass there, or skip with the missing condition named (package index, spare group, Agent org skill mirror). No product code changes, and CI still runs the packaging tests.
@@ -371,6 +355,28 @@
 - **Test suite reads static assets as UTF-8 so it runs on Windows.** 34 test files that opened `static/` assets without an explicit encoding now pass `encoding="utf-8"`, so the suite no longer fails under a non-UTF-8 default locale (Windows `cp1252`). Two method signatures over-matched by the encoding sweep were reverted. Assertions are unchanged. Thanks @mo7al876any. (#5537)
 
 - **Added regression coverage for messaging clear-watermark semantics.** New test locks the watermark behavior so a future change can't silently regress it. Thanks @rodboev. (#5589, #5572)
+
+## [v0.52.796] — 2026-12-11
+
+### Fixed
+
+- **Cron: Duplicate no longer says the copy is still active when another writer already removed it (#9619, follow-up to #9613).** On Agents with no cross-process jobs lock (v2026.6.5 and older), another process writing the job file could drop the just-created copy before WebUI paused it. The cleanup removal then found nothing to remove, so Duplicate wrongly said the copy was created but could not be paused, and logged an error. After a failed removal, WebUI now checks with the Agent's `get_job()`. If the copy is gone, it asks you to refresh the task list and pause or delete the copy if it reappears, since another stale writer can still restore it, and it logs a warning instead of an error. If that check fails, it keeps the active-copy message.
+
+- **Docker: `:latest` moves only on stable releases again (#9614, refs #8757).** The release workflow's `docker/metadata-action` step used the action's default `latest=auto`, which adds `latest` to every `type=match` tag. So each `exp-v*` release also moved `:latest` to the newest experimental image, though docs/docker.md documents `:latest` as stable. The step now sets `flavor: latest=false`, so `latest` comes only from the explicit stable rule. Experimental releases publish their version tag and `:experimental`, and stable releases publish their version tag and `:latest`, as before.
+
+- **Cron: Duplicate's paused-copy fallback is safer on older Agents (#9613, follow-up to #9606).**
+
+- **Cron: a duplicated job is now created paused, as the page says (#9606, fixes #9601).** Before, Duplicate saved the copy active, so it ran on its schedule alongside the original. Jobs created the normal way still start active.
+
+### Internal
+
+- **Tests: the gateway terminal-provider-error test keeps the sandboxed Hermes home (#9627, refs #9619).** `test_gateway_runs_api_classifies_terminal_provider_error` replaced the whole environment with its three gateway settings, which also dropped the test sandbox's `HERMES_HOME`. When an earlier test had unloaded the Agent's modules, the error classifier re-imported one during the run, resolved the real Hermes home and tripped the suite's guard against writing there, so the test errored at teardown depending on test order. The test now sets only its gateway settings and removes the five variables that could otherwise reach it from the environment: the gateway key and read timeout, the `API_SERVER_KEY` fallback, and the two prefill sources. Test-only; no app code changes.
+
+- **Tests: the Docker `:latest` checks now test behaviour, not text (#9621, follow-up to #9614).** The flavor check now reads the step's flavor the way docker/metadata-action v5 does (one record per line, comma-separated fields, trimmed `key=value`) and requires the last `latest` value to be `false`, so an added `latest=auto` line fails it while `latest = false` passes. The channel check now runs the release workflow's own "Detect release channel" script under bash for a stable tag, an experimental tag and a branch, so an added branch or a flipped `else` that would mark experimental releases stable fails it. Test-only.
+
+- **MCP: the ledger error keeps the real cause on Agents whose store module predates `get_runtime_store` (#9608, refs #9600).** On those Agents a failed `tools.mcp_tool` import is again the logged cause, rather than the store module's missing function. An `AttributeError` raised inside `get_runtime_store()` itself stays its own cause. The home-name test guard now also reads the code's syntax tree, so imports from `tools.mcp`, relative `import_module` calls and names built by joining strings are caught too.
+
+- **MCP: the log names the real reason the runtime ledger couldn't load (#9600, refs #9560).** When the Agent has no MCP runtime store module, the error's cause is still the failed `tools.mcp_tool` import. Any other store failure, such as a missing dependency inside the store, is now logged as its own cause instead of being hidden behind that import. The message and error type are unchanged. A test also checks that only `api/mcp_runtime.py` names the Agent's MCP function modules, whatever the lookup style.
 
 ## [v0.52.786] — 2026-12-09
 
