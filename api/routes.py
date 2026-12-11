@@ -2718,6 +2718,7 @@ def _try_run_cron_via_trigger(job, profile_home) -> bool:
         from cron.jobs import get_ticker_heartbeat_age, trigger_job
 
         get_job = getattr(cron_jobs, "get_job", None)
+        update_job = getattr(cron_jobs, "update_job", None)
 
         with store_scope():
             age = get_ticker_heartbeat_age()
@@ -2751,7 +2752,8 @@ def _try_run_cron_via_trigger(job, profile_home) -> bool:
         )
         return True
 
-    # Once queued, never run the subprocess too: a slow ticker may still claim the trigger.
+    queued_marker = triggered.get("manual_run_at") if isinstance(triggered, dict) else None
+
     try:
         result_timeout = _cron_subprocess_result_timeout_seconds(job)
         queued_at = time.monotonic()
@@ -2778,12 +2780,51 @@ def _try_run_cron_via_trigger(job, profile_home) -> bool:
             now = time.monotonic()
             if claimed_at is None:
                 if now - queued_at >= _CRON_TRIGGER_CLAIM_TIMEOUT_S:
+                    # Atomically check under the cross-process jobs lock whether the ticker
+                    # claimed our trigger at the deadline; if still unclaimed, cancel/revert
+                    # it before falling back to subprocess so the run executes without double-fire.
+                    with store_scope(), _cron_agent_jobs_lock():
+                        try:
+                            latest = latest_execution(job_id)
+                        except Exception:
+                            latest = None
+                        if (
+                            isinstance(latest, dict)
+                            and latest.get("id") != baseline_id
+                            and latest.get("status") != "missed"
+                        ):
+                            if latest.get("status") not in ("claimed", "running"):
+                                return True
+                            claimed_at = time.monotonic()
+                            continue
+                        if get_job is not None:
+                            current = get_job(job_id)
+                            if current is None:
+                                return True
+                            if current.get("fire_claim"):
+                                claimed_at = time.monotonic()
+                                continue
+                            if queued_marker is not None and (
+                                current.get("manual_run_at") != queued_marker
+                                or current.get("next_run_at") != queued_marker
+                            ):
+                                return True
+                            if update_job is not None:
+                                update_job(
+                                    job_id,
+                                    {
+                                        "next_run_at": current.get("manual_run_restore_at"),
+                                        "manual_run_at": None,
+                                        "manual_run_restore_at": None,
+                                        "manual_run_prompt": None,
+                                    },
+                                )
                     logger.warning(
-                        "Manual cron run for %s queued via trigger was not claimed within %.1fs; leaving it queued for the ticker",
+                        "Manual cron run for %s queued via trigger was not claimed within %.1fs; cancelled trigger and falling back to subprocess",
                         job_id,
                         now - queued_at,
                     )
-                    return True
+                    return False
             elif now - claimed_at >= result_timeout:
                 logger.warning(
                     "Manual cron run for %s still running in scheduler after %.1fs; releasing WebUI watcher",
