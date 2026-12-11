@@ -30525,6 +30525,13 @@ def _start_regeneration_stream_locked(
             goal_related=goal_related,
             moa_config=moa_config,
         )
+        # #7862 round 23: the in-process worker takes its own custody proof as
+        # it starts and discharges the handoff there; the route no longer does.
+        _worker_attempt = (
+            goal_continuation_attempt_id if goal_continuation_admitted else ""
+        )
+        if _worker_attempt:
+            worker_kwargs["goal_continuation_attempt"] = _worker_attempt
 
     def _gated_worker():
         release_worker.wait()
@@ -31370,30 +31377,31 @@ def _start_chat_stream_for_session(
                         discard_goal_continuation_rollback_receipt(
                             s.session_id, _current_goal_continuation_attempt_id()
                         )
-                        # #7862 round 7: the durable handoff is discharged by
-                        # the same outcome, so a later cold restore cannot
-                        # resurrect a continuation that already ran.
-                        # #7862 re-gate CORE (Oct 10): the outcome is CONSUMED
-                        # here too -- the reviewer read this same unchecked
-                        # settlement on the regeneration path. The stream
-                        # identity is bound INSIDE
-                        # ``_start_regeneration_stream_locked`` (round 3:
-                        # before its gated worker is released), so a failed
-                        # settlement stays reconcilable; report it instead of
-                        # acknowledging a clean response.
-                        _regen_handoff_settled = discard_goal_continuation_handoff(
-                            s.session_id, _current_goal_continuation_attempt_id()
-                        )
-                        if not _regen_handoff_settled:
-                            logger.error(
-                                "Session %s: the goal-continuation admission "
-                                "for attempt %s launched a regeneration but "
-                                "its durable discharge did not commit; "
-                                "recovery will reconcile against the recorded "
-                                "stream identity",
-                                s.session_id,
-                                _current_goal_continuation_attempt_id(),
+                        # #7862 round 23 (review, "accepted worker can be
+                        # duplicated"): the durable handoff is discharged by the
+                        # WORKER, inside ``confirm_goal_continuation_worker_launch``
+                        # — the same snapshot in which it proves ownership. A
+                        # route-side discharge here would let a takeover land
+                        # between the write and the gated worker's release with
+                        # nothing left to refuse it.
+                        #
+                        # The gateway backend executes in another process and
+                        # never takes that in-process proof, so it keeps the
+                        # route-side discharge.
+                        if backend_is_gateway:
+                            _regen_handoff_settled = discard_goal_continuation_handoff(
+                                s.session_id, _current_goal_continuation_attempt_id()
                             )
+                            if not _regen_handoff_settled:
+                                logger.error(
+                                    "Session %s: the goal-continuation admission "
+                                    "for attempt %s launched a regeneration but "
+                                    "its durable discharge did not commit; "
+                                    "recovery will reconcile against the recorded "
+                                    "stream identity",
+                                    s.session_id,
+                                    _current_goal_continuation_attempt_id(),
+                                )
                     return regeneration_response
                 stream_id = uuid.uuid4().hex
                 from api.session_ops import snapshot_session_state
@@ -31498,6 +31506,17 @@ def _start_chat_stream_for_session(
                             goal_related=goal_related,
                             moa_config=moa_config,
                         )
+                        # #7862 round 23: the in-process worker takes its own
+                        # custody proof as it starts and discharges the handoff
+                        # there (see the discharge note below). Only a
+                        # continuation this start actually consumed has one.
+                        _worker_attempt = (
+                            goal_continuation_attempt_id
+                            if consumed_goal_continuation
+                            else ""
+                        )
+                        if _worker_attempt:
+                            worker_kwargs["goal_continuation_attempt"] = _worker_attempt
                     if backend_is_gateway:
                         from api.gateway_chat import _mark_gateway_run_starting
 
@@ -31586,34 +31605,36 @@ def _start_chat_stream_for_session(
                     # receipt out of the registry, whose rejected-start
                     # rollback then degraded to a bare marker the store
                     # refuses to match.
-                    # #7862 round 7: the launch SUCCEEDED, so this attempt's
-                    # durable handoff has no consumer either. Leaving it behind
-                    # would make a later cold restore resurrect a continuation
-                    # that already ran; discharge it exactly like the receipt.
-                    # #7862 re-gate CORE (Oct 10): the discharge's outcome is
-                    # CONSUMED now. A failed settlement after a live launch
-                    # must not be acknowledged as a clean 200: the stream is
-                    # running, so the admission is recorded with its stream id
-                    # above and a cold restore refuses to re-adopt it — but the
-                    # operator still needs to know the settlement did not land,
-                    # because a restart before the next successful discharge
-                    # leaves the reconciliation to that startup path.
-                    _handoff_settled = discard_goal_continuation_handoff(
-                        s.session_id, goal_continuation_attempt_id
-                    )
+                    # #7862 round 23 (review, "accepted worker can be
+                    # duplicated"): the durable handoff is NO LONGER discharged
+                    # here. The in-process worker discharges it inside
+                    # ``confirm_goal_continuation_worker_launch`` — the same
+                    # snapshot in which it proves it still owns the admission.
+                    # A discharge at this point would let a peer's takeover
+                    # land between this write and the worker's first
+                    # instruction with nothing left to refuse the launch, which
+                    # is exactly the duplicate-worker window.
+                    #
+                    # The gateway backend runs its turn in another process and
+                    # never takes that in-process proof, so it keeps the
+                    # route-side discharge.
+                    if backend_is_gateway:
+                        _handoff_settled = discard_goal_continuation_handoff(
+                            s.session_id, goal_continuation_attempt_id
+                        )
+                        if not _handoff_settled:
+                            logger.error(
+                                "Session %s: the goal-continuation admission for "
+                                "attempt %s launched under stream %s but its durable "
+                                "discharge did not commit; recovery will reconcile "
+                                "against the recorded stream identity",
+                                s.session_id,
+                                _current_goal_continuation_attempt_id(),
+                                stream_id,
+                            )
                     discard_goal_continuation_rollback_receipt(
                         s.session_id, goal_continuation_attempt_id
                     )
-                    if not _handoff_settled:
-                        logger.error(
-                            "Session %s: the goal-continuation admission for "
-                            "attempt %s launched under stream %s but its durable "
-                            "discharge did not commit; recovery will reconcile "
-                            "against the recorded stream identity",
-                            s.session_id,
-                            _current_goal_continuation_attempt_id(),
-                            stream_id,
-                        )
                 except Exception as exc:
                     if backend_is_gateway and stream_id:
                         try:

@@ -480,7 +480,12 @@ class TestLaunchPathsRefuseOnUnboundStreamIdentity:
         src = _re.sub(r"\s+", " ", open(routes.__file__, encoding="utf-8").read())
         regen = _re.search(r"def _start_regeneration_stream_locked\(", src)
         assert regen is not None
-        regen_scope = src[regen.start(): regen.start() + 9000]
+        # #7862 round 23: the function grew (the launch-proof / discharge
+        # notes), so scope it to the next top-level route function instead of a
+        # fixed character window that silently drops the release.
+        next_route = src.find("def _start_chat_stream_for_session(", regen.start())
+        assert next_route > regen.start()
+        regen_scope = src[regen.start(): next_route]
         # The attempt identity is threaded into the regeneration launch.
         assert _re.search(r"goal_continuation_attempt_id\s*[:=]", regen_scope), (
             "the regeneration path never receives the admission's attempt "

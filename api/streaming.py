@@ -14343,6 +14343,43 @@ def _refresh_cached_agent_primary_runtime_snapshot(agent) -> None:
             rt['is_anthropic_oauth'] = getattr(agent, '_is_anthropic_oauth')
 
 
+def _refuse_taken_over_goal_worker(stream_id: str, session_id: str) -> None:
+    """Close a stream whose goal-continuation worker lost custody before it ran.
+
+    #7862 round 23 (review, "accepted worker can be duplicated"): the route has
+    already answered 200 with this stream id, so the browser is waiting on SSE.
+    The turn never started here -- another process owns the continuation -- so
+    emit the terminal frame and release every registry instead of leaving the
+    client on a turn that will not come.
+    """
+    payload = {
+        "error": (
+            "This goal continuation was taken over by another turn before this "
+            "worker started, so it was not run twice."
+        ),
+        "error_type": "goal_continuation_takeover",
+        "session_id": session_id,
+        "stream_id": stream_id,
+    }
+    q = peek_stream(stream_id)
+    if q is not None:
+        try:
+            item = (
+                ("apperror", payload, None)
+                if hasattr(q, "subscribe_with_snapshot")
+                else ("apperror", payload)
+            )
+            q.put_nowait(item)
+        except Exception:
+            logger.debug(
+                "Failed to publish the takeover frame for stream %s",
+                stream_id,
+                exc_info=True,
+            )
+    unregister_active_run(stream_id)
+    release_stream_owned_registries(stream_id, session_id=session_id)
+
+
 def _run_agent_streaming(
     session_id,
     msg_text,
@@ -14355,11 +14392,18 @@ def _run_agent_streaming(
     model_provider=None,
     goal_related=False,
     moa_config=None,
+    goal_continuation_attempt=None,
 ):
     """Run agent in background thread, writing SSE events to STREAMS[stream_id].
 
     When ephemeral=True, session mutations are skipped — used by /btw to get
     a streaming answer without persisting to the parent session.
+
+    ``goal_continuation_attempt`` names the durable goal-continuation attempt
+    this worker was launched for. When set, the worker takes its own custody
+    proof as it starts (``confirm_goal_continuation_worker_launch``) and refuses
+    to execute if a peer took the continuation over while this process was
+    frozen — see #7862 round 23.
     """
     _turn_route_model = model
     _turn_route_provider = model_provider
@@ -14404,6 +14448,36 @@ def _run_agent_streaming(
         # pre-start cancellation otherwise strands it for the process lifetime.
         release_stream_owned_registries(stream_id, session_id=session_id)
         return
+    if goal_continuation_attempt:
+        # #7862 round 23 (review, "accepted worker can be duplicated"): the
+        # acceptance stamp is a TIME, and a time cannot tell a dead owner from
+        # a FROZEN one. An owner suspended between the acceptance and
+        # ``thr.start()`` for longer than the reclaim window looks exactly like
+        # a crash, so a peer adopts the continuation and spends it — and this
+        # worker used to launch anyway, running the same intent twice.
+        #
+        # The worker therefore takes its own custody proof HERE, as it starts
+        # executing: the call revalidates the durable admission and discharges
+        # it in the SAME snapshot, so a takeover that completed while this
+        # process was frozen is visible and the launch is refused. This call is
+        # now the discharge; the routes no longer discharge after
+        # ``thr.start()``.
+        from api.goal_continuation_store import (
+            confirm_goal_continuation_worker_launch,
+        )
+
+        if not confirm_goal_continuation_worker_launch(
+            session_id, goal_continuation_attempt, stream_id
+        ):
+            logger.error(
+                "Session %s: the goal-continuation admission for attempt %s was "
+                "taken over before its worker started; stream %s must not run",
+                session_id,
+                goal_continuation_attempt,
+                stream_id,
+            )
+            _refuse_taken_over_goal_worker(stream_id, session_id)
+            return
     try:
         run_journal = RunJournalWriter(session_id, stream_id)
     except Exception:

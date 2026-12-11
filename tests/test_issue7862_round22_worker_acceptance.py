@@ -127,11 +127,18 @@ _EXTRA_COMMANDS = r'''            elif cmd == "accept":
                 session.save()
 
                 captured = []
+                # #7862 round 23: the route no longer performs a durable
+                # discharge after the launch (the WORKER does, inside its own
+                # custody proof), so the route can return before this thread is
+                # scheduled. Wait for the recorder instead of relying on that
+                # side work to yield the GIL.
+                worker_called = threading.Event()
                 routes._agent_runtime_barrier_response = lambda **kw: None
                 routes.webui_gateway_chat_enabled = lambda _cfg: False
 
                 def _recorder(session_id, msg, model, workspace, stream_id, attachments, **kwargs):
                     captured.append(kwargs)
+                    worker_called.set()
 
                 routes._run_agent_streaming = _recorder
 
@@ -189,6 +196,7 @@ _EXTRA_COMMANDS = r'''            elif cmd == "accept":
                     finally:
                         routes.accept_goal_continuation_admission = real_accept
                         routes._prepare_chat_start_session_for_stream = real_prepare
+                        worker_called.wait(2.0)
                         outcome["workers"] = list(captured)
                         outcome["stream_id"] = (
                             outcome.get("stream_id")
@@ -228,11 +236,18 @@ _EXTRA_COMMANDS = r'''            elif cmd == "accept":
                 plan = plan_regeneration(session, lock_held=True)
 
                 captured = []
+                # #7862 round 23: the route no longer performs a durable
+                # discharge after the launch (the WORKER does, inside its own
+                # custody proof), so the route can return before this thread is
+                # scheduled. Wait for the recorder instead of relying on that
+                # side work to yield the GIL.
+                worker_called = threading.Event()
                 routes._agent_runtime_barrier_response = lambda **kw: None
                 routes.webui_gateway_chat_enabled = lambda _cfg: False
 
                 def _recorder(session_id, msg, model, workspace, stream_id, attachments, **kwargs):
                     captured.append(kwargs)
+                    worker_called.set()
 
                 routes._run_agent_streaming = _recorder
 
@@ -287,6 +302,7 @@ _EXTRA_COMMANDS = r'''            elif cmd == "accept":
                     finally:
                         routes.accept_goal_continuation_admission = real_accept
                         routes._prepare_chat_start_session_for_stream = real_prepare
+                        worker_called.wait(2.0)
                         outcome["workers"] = list(captured)
                         outcome["stream_id"] = (
                             outcome.get("stream_id")

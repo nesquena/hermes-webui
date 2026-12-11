@@ -1215,6 +1215,129 @@ def accept_goal_continuation_admission(
         return False
 
 
+def confirm_goal_continuation_worker_launch(
+    session_id: str, attempt_id: str, stream_id: str = ""
+) -> bool:
+    """The worker's LAST ownership proof, taken as it starts executing.
+
+    #7862 round 23 (review, "accepted worker can be duplicated"): round 22
+    made the ACCEPTANCE a durable ownership event, so a restore refuses to
+    adopt a handoff whose acceptance is inside the reclaim window. But an
+    acceptance is a TIME, and a time cannot tell a dead owner from a FROZEN
+    one: an owner that stops between
+    ``accept_goal_continuation_admission`` and ``thr.start()`` for longer than
+    the window (a suspended process, a closed laptop lid, a peer whose clock
+    runs ahead) reads exactly like a crash. The peer then adopts the
+    continuation and spends it -- and the owner launches its worker with no
+    check left to fail.
+
+    Time can only decide WHEN recovery is allowed; it can never authorise an
+    execution. The execution needs its own proof, taken at the moment the
+    worker is admitted:
+
+    * custody is revalidated against the durable registry, with the same
+      checks as ``goal_continuation_attempt_owns_admission``;
+    * on success the handoff is DISCHARGED in the SAME snapshot, so the
+      launch and the spending of the intent cannot be split by a peer's
+      restore. This is the discharge now: the routes no longer perform one
+      after ``thr.start()`` / after releasing a gated worker.
+
+    False means the worker must not run: the admission was taken over,
+    adopted into a claimable record, discharged by a peer, rebound to another
+    stream, or the ownership cannot be proven at all. Never raises into the
+    chat path.
+
+    An ordinary start that consumed nothing answers True without taking the
+    cross-process lock (the round-15 BRICK contract).
+    """
+    from api.config import PENDING_GOAL_CONTINUATION_RECORDS
+
+    sid = str(session_id or "").strip()
+    attempt = str(attempt_id or "").strip()
+    stream = str(stream_id or "").strip()
+    if not sid or not attempt:
+        return False
+    with _LOCK:
+        if (sid, attempt) not in _CONTINUATION_HANDOFF_TOKENS:
+            if _attempt_has_live_receipt_unlocked(sid, attempt):
+                logger.error(
+                    "Goal continuation worker launch for session %s (attempt %s) "
+                    "was consumed and then revoked; its worker must not run",
+                    sid,
+                    attempt,
+                )
+                return False
+            # Nothing consumed for this attempt: a genuinely ordinary turn.
+            return True
+    try:
+        with _registry_transaction():
+            _merge_disk_state_unlocked()
+            token = _CONTINUATION_HANDOFF_TOKENS.get((sid, attempt))
+            if token is None:
+                # A peer discharged or adopted it between the lock-free
+                # pre-check and this transaction: this worker lost custody.
+                logger.error(
+                    "Goal continuation worker launch for session %s (attempt %s) "
+                    "no longer owns its admission durably; its worker must not run",
+                    sid,
+                    attempt,
+                )
+                return False
+            if token.get("_handoff_adopted_into_record"):
+                # A restore converted the handoff into a claimable record: a
+                # conversion anchor is not custody (round 20).
+                logger.error(
+                    "Goal continuation worker launch for session %s (attempt %s) "
+                    "was converted into a claimable record by a restore; its "
+                    "worker must not run",
+                    sid,
+                    attempt,
+                )
+                return False
+            bound_stream = str(token.get("_handoff_stream_id") or "")
+            if stream and bound_stream and bound_stream != stream:
+                logger.error(
+                    "Goal continuation worker launch for session %s (attempt %s) "
+                    "is bound to stream %s, not %s; its worker must not run",
+                    sid,
+                    attempt,
+                    bound_stream,
+                    stream,
+                )
+                return False
+            # Custody proven: the launch IS the discharge, in one snapshot.
+            discharged = dict(token)
+            _CONTINUATION_HANDOFF_TOKENS.pop((sid, attempt), None)
+            if _write_registry_unlocked(
+                PENDING_GOAL_CONTINUATION_RECORDS,
+                context=f"handoff-worker-launch sid={sid} attempt={attempt}",
+            ):
+                # No token left, so the "withhold from disk" marker has nothing
+                # left to describe.
+                _ADOPTED_HANDOFF_SESSIONS.discard(sid)
+                return True
+            # The snapshot did not land: keep memory honest with disk and
+            # refuse the launch. A launch whose discharge cannot be recorded
+            # would be a spent admission a cold restore could still adopt.
+            _CONTINUATION_HANDOFF_TOKENS[(sid, attempt)] = discharged
+            logger.warning(
+                "Goal continuation worker launch for session %s (attempt %s) "
+                "could not durably discharge its admission; the launch is "
+                "refused and recovery reconciles at the next startup",
+                sid,
+                attempt,
+            )
+            return False
+    except _RegistryLockUnavailable:
+        logger.error(
+            "Goal continuation worker launch for session %s (attempt %s) could "
+            "not be confirmed: the cross-process lock is unavailable",
+            sid,
+            attempt,
+        )
+        return False
+
+
 def _record_continuation_handoff_unlocked(sid: str, record: dict, attempt_id: str) -> None:
     """Store a durable handoff for one start attempt; callers hold ``_LOCK``.
 

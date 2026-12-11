@@ -386,16 +386,25 @@ class TestRegistryToSessionHandoffIsCrashReconcilable:
         )
         thr_m = _first_match(stripped, r"thr\.start\(\)\s*")
         assert thr_m is not None
-        tail = stripped[thr_m.end():thr_m.end() + 500]
-        assert "discard_goal_continuation_handoff(" in tail, (
-            "a successful launch must discharge the durable handoff"
+        # #7862 round 23: the route-side gateway discharge (a few strings long)
+        # now sits between the launch and the receipt settlement, so the window
+        # has to cover it.
+        tail = stripped[thr_m.end():thr_m.end() + 1500]
+        # #7862 round 23 (review, "accepted worker can be duplicated"): the
+        # durable handoff is no longer discharged HERE. The in-process worker
+        # spends it inside ``confirm_goal_continuation_worker_launch`` — the
+        # same snapshot that proves it still owns the admission — so the route
+        # settles the receipt and hands the attempt to the worker that now owns
+        # the discharge. A route-side discharge would let a takeover land
+        # between this write and the worker's first instruction with nothing
+        # left to refuse the launch.
+        assert "discard_goal_continuation_rollback_receipt(" in tail, (
+            "a successful launch must still settle this attempt's receipt"
         )
-        # ...and it must come BEFORE the receipt discard, so a launch cannot
-        # leave the turn's durable owner behind while already running it.
-        assert (
-            tail.index("discard_goal_continuation_handoff(")
-            < tail.index("discard_goal_continuation_rollback_receipt(")
-        ), "the handoff must be discharged with the receipt, not after it"
+        assert '"goal_continuation_attempt"' in scope, (
+            "a consumed continuation must be handed to the worker that now "
+            "owns the discharge"
+        )
 
         # A held-live attempt must report liveness, so the sweep cannot age it
         # out while the start is still in flight.
