@@ -623,12 +623,20 @@ def apply_provider_error_dismissal(session, dismiss_ref: str, *, lock_held: bool
     return plan
 
 
+def _provider_error_projection_needed(projected) -> bool:
+    messages = projected.get("messages") if isinstance(projected, dict) else None
+    return isinstance(messages, list) and any(
+        isinstance(m, dict) and (m.get("_error") is True or "_provider_error_dismiss_ref" in m or "_provider_error_dismissed" in m)
+        for m in messages
+    )
+
+
 def project_provider_error_dismissal_capabilities(session, projected: dict) -> dict:
     """Add only detached public references to an already-scrubbed projection."""
-    result = copy.deepcopy(projected) if isinstance(projected, dict) else {}
-    messages = result.get("messages")
-    if not isinstance(messages, list):
-        return result
+    if not _provider_error_projection_needed(projected):
+        return projected
+    result = copy.deepcopy(projected)
+    messages = result["messages"]
     for message in messages:
         if isinstance(message, dict):
             message.pop("_provider_error_dismiss_ref", None)
