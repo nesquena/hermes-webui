@@ -48,12 +48,15 @@ def _install_trigger_fakes(
     calls,
     trigger_result="DEFAULT",
     trigger_error=None,
+    live_job="UNSET",
 ):
     cron_pkg = types.ModuleType("cron")
     cron_pkg.__path__ = []
 
     cron_jobs = types.ModuleType("cron.jobs")
     cron_jobs.get_ticker_heartbeat_age = lambda: heartbeat_age
+    if live_job != "UNSET":
+        cron_jobs.get_job = lambda job_id: live_job
 
     def _trigger(job_id):
         calls.append(("trigger", job_id))
@@ -329,6 +332,124 @@ def test_post_claim_timeout_starts_at_claim_time_not_queue_time(monkeypatch):
     poll_count = sum(1 for c in calls if c[0] == "poll")
     # 1 baseline + 4 polls means it stayed alive past claim and observed completion.
     assert poll_count == 5
+
+
+@pytest.mark.parametrize(
+    "job_doc",
+    [
+        {"id": "job-paused", "enabled": False, "state": "paused", "paused_at": "2026-12-10T00:00:00Z", "paused_reason": "maint"},
+        {"id": "job-disabled", "enabled": False, "state": "scheduled"},
+        {"id": "job-half-paused", "enabled": True, "state": "paused"},
+        {"id": "job-terminal", "enabled": False, "state": "completed"},
+    ],
+)
+def test_non_active_job_bypasses_trigger_queue_to_preserve_state(monkeypatch, job_doc):
+    import api.routes as routes
+
+    calls = []
+    _install_trigger_fakes(monkeypatch, heartbeat_age=5.0, rows=[], calls=calls)
+    monkeypatch.setattr(
+        routes,
+        "_run_cron_job_in_profile_subprocess",
+        lambda job, home: calls.append(("subprocess", job["id"])) or (True, "out", "ok", None),
+    )
+
+    routes._mark_cron_running(job_doc["id"])
+    routes._run_cron_tracked(job_doc)
+
+    assert ("trigger", job_doc["id"]) not in calls
+    assert ("subprocess", job_doc["id"]) in calls
+    assert routes._is_cron_running(job_doc["id"]) == (False, 0.0)
+
+
+def test_concurrently_paused_job_bypasses_trigger_queue_under_lock(monkeypatch):
+    import api.routes as routes
+
+    calls = []
+    paused_live = {
+        "id": "job-race",
+        "enabled": False,
+        "state": "paused",
+        "paused_at": "2026-12-10T00:00:00Z",
+        "paused_reason": "paused mid-dispatch",
+    }
+    _install_trigger_fakes(
+        monkeypatch,
+        heartbeat_age=5.0,
+        rows=[],
+        calls=calls,
+        live_job=paused_live,
+    )
+    monkeypatch.setattr(
+        routes,
+        "_run_cron_job_in_profile_subprocess",
+        lambda job, home: calls.append(("subprocess", job["id"])) or (True, "out", "ok", None),
+    )
+
+    routes._mark_cron_running("job-race")
+    # Caller snapshot was active, but live persisted state was paused before trigger_job.
+    routes._run_cron_tracked({"id": "job-race", "enabled": True, "state": "scheduled"})
+
+    assert ("trigger", "job-race") not in calls
+    assert ("subprocess", "job-race") in calls
+    assert routes._is_cron_running("job-race") == (False, 0.0)
+
+
+def test_paused_job_manual_run_preserves_persisted_state_with_live_ticker(tmp_path, monkeypatch):
+    """Real caller (_handle_cron_run -> _run_cron_tracked) + real cron.jobs producer."""
+    cron_jobs = pytest.importorskip("cron.jobs")
+    pytest.importorskip("cron.executions")
+    import api.profiles as profiles
+    import api.routes as routes
+
+    home = (tmp_path / "home").resolve()
+    (home / "cron").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(profiles, "get_active_hermes_home", lambda: home)
+    monkeypatch.setattr(routes, "_profile_home_for_cron_job", lambda job: home)
+    monkeypatch.setattr(routes, "_event_profile_for_cron_job", lambda job: None)
+
+    with profiles.cron_store_scope_for_home(home):
+        created = cron_jobs.create_job(prompt="ping", schedule="every 1h", name="Paused check")
+        job_id = created["id"]
+        paused = cron_jobs.pause_job(job_id, reason="maintenance")
+        cron_jobs.record_ticker_heartbeat()
+
+    ran = []
+    done = threading.Event()
+    orig_mark_done = routes._mark_cron_done
+
+    def _capture_subprocess(job, execution_profile_home):
+        ran.append((job["id"], execution_profile_home))
+        return True, "manual output", "ok", None
+
+    def _notify_done(jid):
+        try:
+            return orig_mark_done(jid)
+        finally:
+            if jid == job_id:
+                done.set()
+
+    monkeypatch.setattr(routes, "_run_cron_job_in_profile_subprocess", _capture_subprocess)
+    monkeypatch.setattr(routes, "_mark_cron_done", _notify_done)
+
+    h = _StatusHandler("/api/crons/run")
+    with profiles.cron_store_scope_for_home(home):
+        routes._handle_cron_run(h, {"job_id": job_id})
+
+    assert h.status == 200
+    assert h.payload()["ok"] is True
+    assert done.wait(5.0), "manual cron worker did not complete"
+    assert ran == [(job_id, home)]
+
+    with profiles.cron_store_scope_for_home(home):
+        after = cron_jobs.get_job(job_id)
+
+    assert after is not None
+    assert after["enabled"] is False
+    assert after["state"] == "paused"
+    assert after["paused_at"] == paused["paused_at"]
+    assert after["paused_reason"] == "maintenance"
+    assert after.get("manual_run_at") is None
 
 
 def test_cron_execution_running_handles_bad_timestamp_and_missing_cron_dir(tmp_path, monkeypatch):
