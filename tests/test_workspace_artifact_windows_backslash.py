@@ -136,7 +136,7 @@ function switchWorkspacePanelTab(){}
 function setStatus(){throw Error('stale click reported an error');}
 function t(key){return key;}
 async function openFile(){opened++;return true;}
-async function api(){calls++;_wsTreeGen++;return {entries:[],cursor:'next'};}
+async function api(){calls++;if(calls===1){_wsTreeGen++;return {entries:[],cursor:'next'};}return {entries:[{name:'target.txt'}],cursor:null};}
 ''' + path_exists + open_artifact + '''
 (async()=>{
   if(await openArtifactPath('/ws/dir/target.txt')) throw Error('stale click succeeded');

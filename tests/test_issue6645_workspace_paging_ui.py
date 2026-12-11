@@ -12,7 +12,7 @@ SOURCE = (ROOT / 'static' / 'workspace.js').read_text(encoding='utf-8')
 NODE = shutil.which('node')
 
 
-def test_page_ownership_and_refresh():
+def test_load_more_deduplicates_drops_stale_results_and_refills():
     node = shutil.which('node')
     if not node:
         pytest.skip('Node is unavailable')
@@ -72,11 +72,14 @@ async function api(){
 ''' + functions + '''
 (async()=>{
   const path=PATH;
+  _storeDirListing('.',{entries:[{path:'root'}]});
+  const root=S.entries;
   _storeDirListing(path,{entries:[{path:'kept'}],cursor:'old'});
   const original=S._dirCache[path];
   await _loadMoreDir(path);
   if(S._dirCache[path]!==original||original[0].path!=='kept'||_dirListCursors.get(original)!=='old') throw Error('failed reload lost listing or retry');
   if(path==='.'&&S.entries!==original) throw Error('root listing changed');
+  if(path!=='.'&&S.entries!==root) throw Error('nested listing replaced root');
   if(notices.join(',')!=='offline') throw Error('missing reload error');
   await _loadMoreDir(path);
   if(S._dirCache[path][0].path!=='replacement'||_dirListCursors.get(S._dirCache[path])) throw Error('retry did not publish replacement');
@@ -117,12 +120,12 @@ def test_failed_refill_keeps_loaded_pages_usable(failed_path):
     paging = SOURCE[SOURCE.index('const _dirListCursors='):SOURCE.index('function refreshWorkspacePanel(')]
     script = '''
 const S={session:{session_id:'sid',workspace:'/workspace'},currentDir:'.',_dirCache:{},_expandedDirs:new Set(['folder'])};
-let _wsTreeGen=0;
+let _wsTreeGen=0, renders=0;
 function _restoreExpandedDirs(){}
 function _workspaceRouteForPath(path,kind,opts={}){return path+':'+(opts.cursor||'first');}
 function _workspaceEscapeGrantForPath(){return null;}
 function renderBreadcrumb(){}
-function renderFileTree(){}
+function renderFileTree(){renders++;}
 function renderSessionArtifacts(){}
 function _refreshGitBadge(){}
 function refreshOpenPreviewIfMutated(){}
@@ -144,6 +147,7 @@ async function api(route){
   _storeDirListing(FAILED,{entries:old,cursor:'old'});
   await loadDir('.', {preservePreview:true});
   if(S._dirCache[FAILED]!==old||_dirListCursors.get(old)!=='old') throw Error('refresh lost usable listing');
+  if(FAILED==='folder'&&renders!==2) throw Error('failed expanded refill interrupted the refresh');
   await _loadMoreDir(FAILED);
   if(S._dirCache[FAILED].length!==202) throw Error('load more no longer works');
 })().catch(e=>{console.error(e);process.exitCode=1;});

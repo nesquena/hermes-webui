@@ -387,13 +387,13 @@ function _workspaceEscapeGrantForPath(){return null;}
   const pending=loadDir('.');
   while(!release) await Promise.resolve();
   const before=renders;
-  _wsTreeGen++;
+  if(scenario==='session') S.session={session_id:'new'}; else _wsTreeGen++;
   release({entries:[{path:'stale'}]});
   await pending;
-  if(renders!==before||S._dirCache.folder||scenario==='root'&&S.entries.length) throw Error('stale profile response was published');
+  if(renders!==before||S._dirCache.folder||scenario!=='expanded'&&S.entries.length) throw Error('stale profile response was published');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 """
-        for scenario in ('root', 'expanded'):
+        for scenario in ('root', 'expanded', 'session'):
             result = subprocess.run([node, '-e', "const scenario=" + repr(scenario) + ";\n" + script], capture_output=True, text=True, timeout=15)
             assert result.returncode == 0, result.stderr
 

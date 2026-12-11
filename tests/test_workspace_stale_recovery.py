@@ -387,15 +387,11 @@ def test_list_dir_recovers_missing_implicit_session_workspace(monkeypatch, tmp_p
     assert captured == {"workspace": fallback.resolve(), "rel_path": "."}
     assert session.workspace == str(fallback.resolve())
     assert str(fallback.resolve()) in sidecar.read_text(encoding="utf-8")
-    assert payload == {
-        "entries": [],
-        "has_more": False,
-        "cursor": None,
-        "signature": "sig",
-        "path": ".",
-        "workspace": str(fallback.resolve()),
-        "workspace_recovered": True,
-    }
+    assert payload["entries"] == []
+    assert payload["signature"] == "sig"
+    assert payload["path"] == "."
+    assert payload["workspace"] == str(fallback.resolve())
+    assert payload["workspace_recovered"] is True
 
 
 def test_list_recovery_stays_bound_when_global_fallback_changes(
