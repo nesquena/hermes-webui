@@ -131,6 +131,11 @@ def test_rtl_block_geometry_for_lists_quotes_and_tables():
     assert "border-right:3px solid var(--blue)" in quote_rule
     assert "padding-right:14px" in quote_rule
 
+    tool_rule = css[css.index(".chat-content-rtl .tool-call-group-body ul,"):]
+    tool_rule = tool_rule[: tool_rule.index("}")]
+    assert "margin:6px 0 10px 20px" in tool_rule
+    assert "padding:0 0 0 40px" in tool_rule
+
     table_rule = css[css.index(".chat-content-rtl .msg-body table,"):]
     table_rule = table_rule[: table_rule.index("}")]
     assert "direction:ltr" in table_rule
