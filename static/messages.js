@@ -2348,6 +2348,7 @@ async function send(){
     // pick. (#3739/#3737, Codex catch)
     if(_pendingPickMatch && typeof _clearPendingSessionModel==='function') _clearPendingSessionModel(activeSid);
     explicitPickForPostStart=_explicitPick;
+    const _voiceSummaryModeForSend=(typeof _voiceSummarySendRequested==='function'?_voiceSummarySendRequested():null);
     const startData=await api('/api/chat/start',{method:'POST',body:JSON.stringify({
       session_id:activeSid,message:msgText,
       // S.session.model remains authoritative; the helper only resolves a
@@ -2358,7 +2359,7 @@ async function send(){
       explicit_model_pick:_explicitPick||undefined,
       attachments:uploaded.length?uploaded:undefined,
       moa_config:_pendingMoaConfig?true:undefined,
-      voice_summary:(typeof _voiceSummarySendRequested==='function'?_voiceSummarySendRequested():null)||undefined,
+      voice_summary:_voiceSummaryModeForSend||undefined,
       // #7855: the admission token for a continuation being drained from the
       // queue (kept through edits/combines/late sends). Bound to THIS send
       // invocation, so it is absent on a genuine user turn — which is exactly
@@ -2374,6 +2375,9 @@ async function send(){
     }),...(_chatStartHeaders?{headers:_chatStartHeaders,inFlightRetryMs:120000}:{})});
     _pendingMoaConfig=null;
     postStartData = startData;
+    if(_voiceSummaryModeForSend&&typeof window!=='undefined'&&typeof window._voiceModeNoteTurnStarted==='function'){
+      window._voiceModeNoteTurnStarted(activeSid);
+    }
   }catch(e){
     const errMsg=String((e&&e.message)||'');
     // #9237: the user switched chats while /api/chat/start was in flight. The

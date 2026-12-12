@@ -2093,6 +2093,7 @@ window.renderTranscript=function(container, messages, opts){
   window._applyVoiceModePref = _applyVoiceModePref;
 
   let _voiceModeState='idle'; // idle | listening | thinking | speaking
+  let _voiceTurnWatch=null;
   let _recognition=null;
   let _silenceTimer=null;
   // Capture the session id at thinking-time so the TTS callback won't read
@@ -2318,6 +2319,44 @@ window.renderTranscript=function(container, messages, opts){
     _recognition=null;
     // send() is global from boot.js
     if(typeof send==='function') send();
+    _voiceTurnWatchStart();
+  }
+
+  function _voiceTurnWatchStop(){
+    if(_voiceTurnWatch){ clearInterval(_voiceTurnWatch); _voiceTurnWatch=null; }
+  }
+
+  function _voiceTurnWatchStart(){
+    _voiceTurnWatchStop();
+    let ticks=0;
+    _voiceTurnWatch=setInterval(()=>{
+      ticks++;
+      if(!_voiceModeActive||_voiceModeState!=='thinking'){ _voiceTurnWatchStop(); return; }
+      // 480 * 250ms = 120s. If the agent never settles, release the mic rather
+      // than leaving voice mode permanently stuck in 'thinking'.
+      if(ticks>480){ _voiceTurnWatchStop(); if(_voiceModeActive) _startListening(); return; }
+      const rows=document.querySelectorAll('.msg-row[data-role="assistant"], .assistant-segment[data-raw-text]');
+      const last=rows.length?rows[rows.length-1]:null;
+      if(!last) return;
+      const speech=String(last.dataset.speechText||'').trim();
+      const raw=String(last.dataset.rawText||'').trim();
+      const busy=(typeof S!=='undefined')?!!S.busy:false;
+      // A live stream without a settled spoken summary is not ready yet.
+      if(!speech&&busy) return;
+      const marker=speech||raw;
+      if(!marker) return;
+      if(last.dataset.voiceTurnSpoken===marker){ _voiceTurnWatchStop(); return; }
+      _voiceTurnWatchStop();
+      last.dataset.voiceTurnSpoken=marker;
+      _speakResponse({rearm:true});
+    },250);
+  }
+
+  function _voiceModeNoteTurnStarted(sid){
+    if(!_voiceModeActive) return;
+    _voiceModeThinkingSid=sid||((typeof S!=='undefined'&&S.session)?S.session.session_id:null);
+    _setState('thinking');
+    _voiceTurnWatchStart();
   }
 
   function _speakResponse(opts){
@@ -2656,8 +2695,18 @@ window.renderTranscript=function(container, messages, opts){
   window.autoReadLastAssistant=function(){
     const rows=document.querySelectorAll('.msg-row[data-role="assistant"], .assistant-segment[data-raw-text]');
     const last=rows.length?rows[rows.length-1]:null;
-    const hasSpeech=!!(last&&String(last.dataset.speechText||'').trim());
-    if(_voiceModeActive&&(_voiceModeState==='thinking'||hasSpeech)){
+    const speech=last?String(last.dataset.speechText||'').trim():'';
+    const raw=last?String(last.dataset.rawText||'').trim():'';
+    const marker=speech||raw;
+    const hasSpeech=!!speech;
+    const busy=(typeof S!=='undefined')?!!S.busy:false;
+    // The watchdog may already own this turn. Never re-enter speech while the
+    // utterance is playing; a second _speakResponse() stops the first playback
+    // and is exactly the 'audio starts then cuts out' failure.
+    if(_voiceModeActive&&_voiceModeState==='speaking') return;
+    if(_voiceModeActive&&last&&marker&&last.dataset.voiceTurnSpoken===marker) return;
+    if(_voiceModeActive&&last&&marker&&(hasSpeech||busy===false)){
+      last.dataset.voiceTurnSpoken=marker;
       const rearm=(_voiceModeState==='thinking'||_voiceModeState==='listening');
       clearTimeout(_silenceTimer);
       if(typeof _recognition!=='undefined'&&_recognition){
@@ -2672,6 +2721,7 @@ window.renderTranscript=function(container, messages, opts){
       }
       return;
     }
+    if(_voiceModeActive&&!last) return;
     if(_origAutoRead) _origAutoRead.apply(this,arguments);
   };
 
@@ -2697,6 +2747,7 @@ window.renderTranscript=function(container, messages, opts){
 
   function _deactivate(){
     _voiceModeActive=false;
+    _voiceTurnWatchStop();
     try{ localStorage.removeItem('hermes-voice-mode-active'); }catch(_){}
     _voiceModeState='idle';
     _voiceModeThinkingSid=null;
@@ -2742,6 +2793,7 @@ window.renderTranscript=function(container, messages, opts){
   window._voiceModeActive=()=>_voiceModeActive;
   window._voiceModeDeactivate=_deactivate;
   window._voiceModeImmediateSend=_voiceModeSend;
+  window._voiceModeNoteTurnStarted=_voiceModeNoteTurnStarted;
   _restoreVoiceModeActive();
 })();
 function _currentSessionIsReusableEmptyChat(){
