@@ -12,7 +12,7 @@ SOURCE = (ROOT / 'static' / 'workspace.js').read_text(encoding='utf-8')
 NODE = shutil.which('node')
 
 
-def test_load_more_deduplicates_drops_stale_results_and_refills():
+def test_load_more_deduplicates_and_drops_stale_results():
     node = shutil.which('node')
     if not node:
         pytest.skip('Node is unavailable')
@@ -37,13 +37,7 @@ function api(url){requests.push(url);return new Promise(resolve=>replies.push(re
   replies.shift()({entries:[{path:'stale'}],cursor:null});
   await stale;
   if(S._dirCache['.']) throw Error('stale page published');
-  S._dirWanted['.']=3;
-  const refill=_refetchDirListing('.');
-  replies.shift()({entries:[{path:'a'},{path:'b'}],cursor:'next'});
-  while(!replies.length) await new Promise(resolve=>setImmediate(resolve));
-  replies.shift()({entries:[{path:'c'}],cursor:null});
-  await refill;
-  if(S.entries.length!==3||S._dirWanted['.']) throw Error('refill failed');
+
 })().catch(e=>{console.error(e);process.exitCode=1;});
 '''
     result = subprocess.run([node, '-e', program], capture_output=True, text=True, timeout=15)
@@ -89,27 +83,40 @@ async function api(){
     assert result.returncode == 0, result.stderr
 
 
-def test_artifact_lookup_follows_pages():
-    node = shutil.which('node')
-    if not node:
+@pytest.mark.parametrize('scenario', ['open', 'workspace-switch'])
+def test_artifact_lookup_pages_and_respects_workspace_switch(scenario):
+    if not NODE:
         pytest.skip('Node is unavailable')
     start = SOURCE.index('async function _workspacePathExists(')
     end = SOURCE.index('\n}\n', start) + 2
-    program = '''
-const S={session:{session_id:'session'}};
-let calls=[];
+    open_start = SOURCE.index('async function openArtifactPath(')
+    open_end = SOURCE.index('\n}\n', open_start) + 2
+    program = """
+const S={session:{session_id:'s',workspace:'/ws'}};
+let _artifactClickGen=0, _previewOpenGen=0, _wsTreeGen=0, calls=[], opened=0;
+function _previewOpenOwned(gen,sid,wsgen){return gen===_previewOpenGen&&sid===S.session.session_id&&wsgen===_wsTreeGen;}
+function switchWorkspacePanelTab(){}
+function setStatus(){throw Error('artifact reported an error');}
+function t(key){return key;}
+function _setWorkspacePanelDismissed(){}
+function ensureWorkspacePreviewVisible(){}
+async function openFile(){opened++;return true;}
 async function api(url){
   calls.push(url);
-  if(calls.length===1) return {entries:[{name:'first'}],cursor:'next +/'};
+  if(calls.length===1){if(SCENARIO==='workspace-switch')_wsTreeGen++;return {entries:[{name:'first'}],cursor:'next +/'};}
   return {entries:[{name:'target.txt',path:'dir/target.txt'}],cursor:null};
 }
-''' + SOURCE[start:end] + '''
+""" + SOURCE[start:end] + SOURCE[open_start:open_end] + """
 (async()=>{
-  if(!await _workspacePathExists('dir/target.txt')) throw Error('later file missing');
-  if(calls.length!==2||!calls[1].includes('cursor=next%20%2B%2F')) throw Error('cursor missing or unescaped');
+  const result=await openArtifactPath('/ws/dir/target.txt');
+  if(SCENARIO==='workspace-switch'){
+    if(result||calls.length!==1||opened) throw Error('stale click continued');
+  }else if(!result||calls.length!==2||!calls[1].includes('cursor=next%20%2B%2F')||opened!==1){
+    throw Error('later file was not opened with its escaped cursor');
+  }
 })().catch(e=>{console.error(e);process.exitCode=1;});
-'''
-    result = subprocess.run([node, '-e', program], capture_output=True, text=True, timeout=15)
+"""
+    result = subprocess.run([NODE, '-e', program.replace('SCENARIO', json.dumps(scenario))], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
 
 

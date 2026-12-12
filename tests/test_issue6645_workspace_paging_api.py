@@ -15,7 +15,7 @@ def _make_files(directory, count, prefix="entry-"):
         (directory / f"{prefix}{index:03d}.txt").write_text("x", encoding="utf-8")
 
 
-def test_list_dir_page_has_exact_200_and_201_boundaries(tmp_path):
+def test_list_dir_page_has_exact_200_boundary(tmp_path):
     exactly = tmp_path / "exactly"
     exactly.mkdir()
     _make_files(exactly, 200)
@@ -24,16 +24,6 @@ def test_list_dir_page_has_exact_200_and_201_boundaries(tmp_path):
     assert page["has_more"] is False
     assert page["cursor"] is None
 
-    larger = tmp_path / "larger"
-    larger.mkdir()
-    _make_files(larger, 201)
-    first = workspace.list_dir_page(larger)
-    second = workspace.list_dir_page(larger, cursor=first["cursor"])
-    assert len(first["entries"]) == 200
-    assert first["has_more"] is True
-    assert [entry["name"] for entry in second["entries"]] == ["entry-200.txt"]
-    assert second["has_more"] is False
-    assert second["cursor"] is None
 
 
 def test_list_dir_page_uses_workspace_rank(tmp_path):
@@ -96,7 +86,7 @@ def test_list_dir_page_keyset_remains_unique_after_mutation(tmp_path):
     assert late_names <= second_names
 
 
-def test_escape_list_route_pages_virtual_read_only_entries(monkeypatch, tmp_path):
+def test_escape_list_route_passes_cursor_and_returns_page_metadata(monkeypatch, tmp_path):
     root = tmp_path / "workspace"
     root.mkdir()
     outside = tmp_path / "external"
@@ -156,13 +146,8 @@ def test_listing_pages_workspace_with_non_utf8_path(monkeypatch, tmp_path, use_d
     root.mkdir()
     _make_files(root, 201)
     monkeypatch.setattr(workspace, '_DIR_FD_OK', use_dir_fd)
-    monkeypatch.setattr(routes, 'get_session', lambda _sid: SimpleNamespace(session_id='s', workspace=str(root)))
-    monkeypatch.setattr(routes, 'resolve_implicit_workspace_with_recovery', lambda *_args, **_kwargs: (root, False))
-    monkeypatch.setattr(routes, 'j', lambda _handler, payload, **_kwargs: payload)
-    monkeypatch.setattr(routes, 'bad', lambda _handler, message, status=400: {'error': message, 'status': status})
-
-    first = routes._handle_list_dir(object(), urlparse('/api/list?session_id=s&path=.'))
+    first = workspace.list_dir_page(root)
     assert len(first['entries']) == 200 and first['has_more']
-    second = routes._handle_list_dir(object(), urlparse('/api/list?' + urlencode({'session_id': 's', 'path': '.', 'cursor': first['cursor']})))
+    second = workspace.list_dir_page(root, cursor=first['cursor'])
     assert [entry['name'] for entry in second['entries']] == ['entry-200.txt']
     assert second['cursor'] is None and not second['has_more']

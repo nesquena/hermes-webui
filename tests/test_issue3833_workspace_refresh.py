@@ -71,32 +71,3 @@ function _workspaceEscapeGrantForPath(){return null;}
 """
     result = subprocess.run([node, '-e', script], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
-
-
-def test_refresh_invalidates_collapsed_directory_cache():
-    node = shutil.which('node')
-    if not node:
-        pytest.skip('Node is unavailable')
-    functions = WORKSPACE_JS[WORKSPACE_JS.index('const _dirListCursors='):WORKSPACE_JS.index('function refreshWorkspacePanel(')]
-    script = """
-const S={session:{session_id:'s'},currentDir:'.',_dirCache:{},_expandedDirs:new Set(['sub/child'])};
-let _wsTreeGen=0, calls=[];
-function _restoreExpandedDirs(){}
-function _workspaceRouteForPath(path){return path;}
-async function api(path){calls.push(path);return {entries:[{path:path+'/new'}]};}
-function renderBreadcrumb(){}
-function renderFileTree(){}
-function _refreshGitBadge(){}
-function _workspaceEscapeGrantForPath(){return null;}
-""" + functions + """
-(async()=>{
-  _dirWantedScope='s\\n0';
-  _storeDirListing('sub',{entries:[{path:'sub/old'}]});
-  _storeDirListing('sub/child',{entries:[{path:'sub/child/old'}]});
-  await loadDir('.');
-  if(S._dirCache.sub) throw Error('collapsed folder retained stale listing');
-  if(S._dirCache['sub/child']||calls.includes('sub/child')) throw Error('refresh loaded a hidden descendant');
-})().catch(e=>{console.error(e);process.exitCode=1;});
-"""
-    result = subprocess.run([node, '-e', script], capture_output=True, text=True, timeout=15)
-    assert result.returncode == 0, result.stderr

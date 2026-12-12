@@ -607,7 +607,7 @@ def test_list_dir_preserves_remote_workspace_rejection(
 
     def fake_list_dir(*_args):
         calls["list_dir"] += 1
-        return []
+        raise AssertionError("an invalid workspace must not be listed")
 
     monkeypatch.setattr(routes, "get_last_workspace", fallback)
     monkeypatch.setattr(routes, "list_dir_page", fake_list_dir)
