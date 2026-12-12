@@ -1,5 +1,6 @@
 """Voice mode summary: extraction, settle attachment, and prompt variants."""
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -226,3 +227,46 @@ def test_session_payload_carries_speech(isolated_sessions):
 
     assert payload["messages"][-1]["content"] == "Technical answer."
     assert payload["messages"][-1]["speech"] == "Spoken version."
+
+def test_prompt_contains_exact_opening_fence():
+    prompt = _webui_ephemeral_system_prompt(None, None, None, voice_summary="short")
+
+    assert "```voice-summary" in prompt
+    assert "opening line is exactly ```voice-summary" in prompt
+
+
+def test_mid_body_example_fence_does_not_hijack_final_summary():
+    content = """Here is the shape:
+
+```voice-summary
+<the spoken summary>
+```
+
+Then the technical explanation.
+
+```voice-summary
+The real spoken summary.
+```"""
+    expected = """Here is the shape:
+
+```voice-summary
+<the spoken summary>
+```
+
+Then the technical explanation."""
+    messages = [_user(), _assistant(content)]
+
+    speech = _extract_voice_summary_from_result(messages, enabled=True)
+
+    assert speech == "The real spoken summary."
+    assert messages[-1]["content"] == expected
+
+
+def test_voice_mode_active_state_is_persisted_for_refresh():
+    boot = (Path(__file__).resolve().parent.parent / "static" / "boot.js").read_text(encoding="utf-8")
+
+    assert "hermes-voice-mode-active" in boot
+    assert "_restoreVoiceModeActive" in boot
+    assert "localStorage.setItem('hermes-voice-mode-active','true')" in boot
+    assert "localStorage.removeItem('hermes-voice-mode-active')" in boot
+    assert "localStorage.getItem('hermes-voice-mode-active')" in boot

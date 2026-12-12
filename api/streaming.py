@@ -1633,7 +1633,12 @@ WebUI progress guidance:
 _WEBUI_VOICE_SUMMARY_PROMPT = """
 Voice mode output (this turn only):
 - The user is listening to your reply through text-to-speech.
-- After your complete answer, end with a fenced code block tagged voice-summary.
+- After your complete answer, end with a fenced code block whose opening line is exactly ```voice-summary (three backticks and the tag together on one line).
+- Put the spoken summary on the following lines, then close with a line containing only three backticks.
+- Exact shape (do not copy the angle brackets):
+```voice-summary
+<the spoken summary>
+```
 - The block must be the last content in your reply. Nothing may follow it.
 - Write it in the user's language. No markdown, lists, code, tables, URLs, file paths, or non-essential numbers.
 - Keep every warning, approval request, refusal, and next step in the block.
@@ -3154,9 +3159,30 @@ def _annotate_media_snapshots_for_settled_messages(messages) -> None:
         logger.debug("Media snapshot annotation failed during settle", exc_info=True)
 
 
-_VOICE_SUMMARY_FENCE_RE = re.compile(
-    r"(?is)(?:^|\n)[ \t]*```[ \t]*voice-summary[ \t]*\r?\n(.*?)\r?\n[ \t]*```[ \t]*\s*\Z"
-)
+def _voice_summary_from_tail(content):
+    """Return (speech, answer) for a final voice-summary fence, or None.
+
+    Only the final fenced block is considered. A mid-body example that
+    happens to be tagged voice-summary must not capture the tail of the
+    answer; walking back from the final closing fence is structural.
+    """
+    text = content.rstrip()
+    lines = text.splitlines()
+    if not lines or lines[-1].strip() != "```":
+        return None
+    for index in range(len(lines) - 2, -1, -1):
+        stripped = lines[index].strip()
+        if not stripped.startswith("```"):
+            continue
+        tag = stripped[3:].strip()
+        if tag != "voice-summary":
+            return None
+        speech = "\n".join(lines[index + 1:-1]).strip()
+        answer = "\n".join(lines[:index]).rstrip()
+        if not speech or not answer:
+            return None
+        return speech, answer
+    return None
 
 
 def _extract_voice_summary_from_result(result_messages, *, enabled=False):
@@ -3174,11 +3200,10 @@ def _extract_voice_summary_from_result(result_messages, *, enabled=False):
         content = message.get("content")
         if not isinstance(content, str) or not content.strip():
             continue
-        match = _VOICE_SUMMARY_FENCE_RE.search(content)
-        if not match:
+        parsed = _voice_summary_from_tail(content)
+        if not parsed:
             return None
-        speech = match.group(1).strip()
-        stripped = content[:match.start()].rstrip()
+        speech, stripped = parsed
         if not speech or not stripped:
             return None
         message["content"] = stripped

@@ -2083,7 +2083,10 @@ window.renderTranscript=function(container, messages, opts){
   function _applyVoiceModePref(){
     const enabled = _voiceModePrefEnabled();
     modeBtn.style.display = enabled ? '' : 'none';
-    if(!enabled && _voiceModeActive) _deactivate();
+    if(!enabled){
+      try{ localStorage.removeItem('hermes-voice-mode-active'); }catch(_){}
+      if(_voiceModeActive) _deactivate();
+    }
   }
   _applyVoiceModePref();
   // Expose so the settings pane can re-apply immediately on toggle.
@@ -2656,6 +2659,7 @@ window.renderTranscript=function(container, messages, opts){
       return;
     }
     _voiceModeActive=true;
+    try{ localStorage.setItem('hermes-voice-mode-active','true'); }catch(_){}
     modeBtn.classList.add('active');
     _setButtonTooltip(modeBtn, t('voice_mode_toggle_active'));
     showToast(t('voice_mode_active'),1500);
@@ -2671,6 +2675,7 @@ window.renderTranscript=function(container, messages, opts){
 
   function _deactivate(){
     _voiceModeActive=false;
+    try{ localStorage.removeItem('hermes-voice-mode-active'); }catch(_){}
     _voiceModeState='idle';
     _voiceModeThinkingSid=null;
     _browserTtsSuppressNextErrorRearm=false;
@@ -2690,6 +2695,18 @@ window.renderTranscript=function(container, messages, opts){
     autoResize();
   }
 
+  function _restoreVoiceModeActive(){
+    if(!_voiceModePrefEnabled()) return;
+    if(_micOriginNeedsSecureContext()) return;
+    let saved=false;
+    try{ saved=localStorage.getItem('hermes-voice-mode-active')==='true'; }catch(_){ return; }
+    if(!saved) return;
+    _voiceModeActive=true;
+    modeBtn.classList.add('active');
+    _setButtonTooltip(modeBtn, t('voice_mode_toggle_active'));
+    _setState('idle');
+  }
+
   modeBtn.onclick=()=>{
     if(_voiceModeActive){
       _deactivate();
@@ -2703,6 +2720,7 @@ window.renderTranscript=function(container, messages, opts){
   window._voiceModeActive=()=>_voiceModeActive;
   window._voiceModeDeactivate=_deactivate;
   window._voiceModeImmediateSend=_voiceModeSend;
+  _restoreVoiceModeActive();
 })();
 function _currentSessionIsReusableEmptyChat(){
   if(!S.session) return false;
