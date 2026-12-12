@@ -13685,6 +13685,7 @@ async function checkUpdatesNow(channelOverride){
 let _auxProviders=[];       // cached provider list from /api/models
 let _auxTasks=[];           // sanitized auxiliary task configs from /api/model/auxiliary
 let _auxOriginalConfig=null; // snapshot of initial config for dirty detection
+let _auxSupportsSessionModel=false;
 const AUX_SESSION_MODEL='__session_model__';
 let _mainAdvancedConfig=null; // current advanced config for the default chat model
 
@@ -13819,10 +13820,11 @@ function _onAuxProviderChange(taskKey,providers){
  const modelSel=$('aux-model-'+taskKey);
  if(!provSel||!modelSel) return;
  const provider=provSel.value;
+ const useSessionModel=_auxSupportsSessionModel&&provider===AUX_SESSION_MODEL;
  _buildAuxModelOptions(modelSel,provider===AUX_SESSION_MODEL?'auto':provider,providers,'');
- modelSel.disabled=provider===AUX_SESSION_MODEL;
+ modelSel.disabled=useSessionModel;
  const advancedBtn=$('aux-advanced-'+taskKey);
- if(advancedBtn) advancedBtn.disabled=provider===AUX_SESSION_MODEL&&!_auxOriginalConfig?.[taskKey]?.uses_session_model;
+ if(advancedBtn) advancedBtn.disabled=useSessionModel&&!_auxOriginalConfig?.[taskKey]?.uses_session_model;
  _markAuxDirty();
 }
 
@@ -13909,7 +13911,7 @@ function _mainModelSupportsServiceTier(cfg){
 function _openAuxAdvancedOptions(taskCfg,cfg){
  const isMain=taskCfg==='__main__';
  const taskKey=isMain?'__main__':(taskCfg&&typeof taskCfg==='object'&&typeof taskCfg.task==='string'?taskCfg.task:typeof taskCfg==='string'?taskCfg:'');
- const useSessionModel=!isMain&&$('aux-prov-'+taskKey)?.value===AUX_SESSION_MODEL;
+ const useSessionModel=!isMain&&_auxSupportsSessionModel&&$('aux-prov-'+taskKey)?.value===AUX_SESSION_MODEL;
  const slot=isMain?{task:taskKey,label:(t('settings_label_model')||'Default model')}:_auxTaskLabelFromMeta(taskKey,taskCfg);
  const overlay=_ensureAuxAdvancedModal();
  overlay.dataset.task=taskKey;
@@ -13967,7 +13969,7 @@ function _openAuxAdvancedOptions(taskCfg,cfg){
    }
    try{
     const assignment={scope:isMain?'main':'auxiliary',task:isMain?'':taskKey,provider,model,advanced};
-    if(!isMain&&provSel) assignment.use_session_model=useSessionModel;
+    if(!isMain&&provSel&&_auxSupportsSessionModel) assignment.use_session_model=useSessionModel;
     await api('/api/model/set',{method:'POST',body:JSON.stringify(assignment)});
     if(typeof showToast==='function') showToast(isMain?(t('settings_main_advanced_saved')||'Main model options saved'):(t('settings_aux_advanced_saved')||'Auxiliary options saved'));
     overlay.style.display='none';
@@ -14064,6 +14066,7 @@ async function _loadAuxiliaryModels(){
    api('/api/model/auxiliary').catch(()=>null),
    api('/api/models').catch(()=>null),
   ]);
+  _auxSupportsSessionModel=auxData?.supports_session_model===true;
   // Build provider list from /api/models groups
   // /api/models returns: { groups: [{ provider: str, provider_id: str, models: [{id,label}] }] }
   const groups=(modelsData&&modelsData.groups)||[];
@@ -14098,7 +14101,7 @@ async function _loadAuxiliaryModels(){
    provSel.id='aux-prov-'+task.task;
    provSel.style.cssText=_auxSelectStyle();
    _buildAuxProviderOptions(provSel,_auxProviders,cfg.provider);
-   if(auxData?.supports_session_model||cfg.uses_session_model){
+   if(_auxSupportsSessionModel){
     const sessionOpt=document.createElement('option');
     sessionOpt.value=AUX_SESSION_MODEL;
     sessionOpt.textContent=t('settings_aux_use_session_model');
@@ -14113,7 +14116,7 @@ async function _loadAuxiliaryModels(){
    modelSel.id='aux-model-'+task.task;
    modelSel.style.cssText=_auxSelectStyle();
    const canonicalModel=_buildAuxModelOptions(modelSel,cfg.provider,_auxProviders,cfg.model);
-   modelSel.disabled=cfg.uses_session_model;
+   modelSel.disabled=_auxSupportsSessionModel&&cfg.uses_session_model;
    if(canonicalModel!==cfg.model) needsCanonicalSave=true;
    modelSel.addEventListener('change',()=>_onAuxModelChange(task.task));
    row.appendChild(modelSel);
@@ -14169,12 +14172,14 @@ async function _applyAuxModels(){
   const provSel=$('aux-prov-'+task.task);
   const modelSel=$('aux-model-'+task.task);
   if(!provSel) continue;
-  const useSessionModel=provSel.value===AUX_SESSION_MODEL;
-  const provider=useSessionModel?'auto':provSel.value;
+  const selectedSessionModel=provSel.value===AUX_SESSION_MODEL;
+  const useSessionModel=_auxSupportsSessionModel&&selectedSessionModel;
+  const provider=selectedSessionModel?'auto':provSel.value;
   const model=(modelSel&&modelSel.value!=='__custom__')?(modelSel.value||''):'';
   const orig=_auxOriginalConfig?.[task.task]||{provider:'auto',model:''};
+  const originalSessionModel=_auxSupportsSessionModel&&!!orig.uses_session_model;
   // Only save if changed
-  if(useSessionModel!==!!orig.uses_session_model||provider!==orig.provider||model!==orig.model){
+  if(useSessionModel!==originalSessionModel||provider!==orig.provider||model!==orig.model){
    try{
     const assignment={scope:'auxiliary',task:task.task,provider,model,use_session_model:useSessionModel};
     await api('/api/model/set',{method:'POST',body:JSON.stringify(assignment)});
