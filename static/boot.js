@@ -2659,11 +2659,17 @@ window.renderTranscript=function(container, messages, opts){
     const hasSpeech=!!(last&&String(last.dataset.speechText||'').trim());
     if(_voiceModeActive&&(_voiceModeState==='thinking'||hasSpeech)){
       const rearm=(_voiceModeState==='thinking'||_voiceModeState==='listening');
+      clearTimeout(_silenceTimer);
       if(typeof _recognition!=='undefined'&&_recognition){
         try{_recognition.abort();}catch(_){}
+        _recognition=null;
+        // Android Chrome can drop speechSynthesis.speak() when it lands in the
+        // same tick as SpeechRecognition.abort(); let audio focus settle first.
+        _setState('speaking');
+        setTimeout(()=>{ if(_voiceModeActive) _speakResponse({rearm}); }, 250);
+      }else{
+        _speakResponse({rearm});
       }
-      clearTimeout(_silenceTimer);
-      _speakResponse({rearm});
       return;
     }
     if(_origAutoRead) _origAutoRead.apply(this,arguments);
