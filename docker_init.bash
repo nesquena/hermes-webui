@@ -540,6 +540,65 @@ _agent_stage_prev=/app/hermes-agent-src.previous
 _agent_venv_journal=/app/.agent-venv-rebuild
 _venv_helper=/app/scripts/docker_venv_python.py
 
+# ── Opt-in Agent extras (#8849) ─────────────────────────────────────────────
+# The staged Agent's curated `[all]` extra deliberately leaves provider extras
+# (firecrawl, exa, parallel-web, ...) out of the default image: they are
+# opt-in. A two-container WebUI runs the Agent from /app/venv, and the Agent's
+# lazy install refuses to run from an interpreter outside its selected
+# dependency environment, so those backends can never be installed after a
+# container is recreated. HERMES_WEBUI_AGENT_EXTRAS names the selection the
+# operator wants; only extras the staged Agent itself declares are accepted
+# (never an arbitrary pip package), and an unset value keeps the historical
+# `[all]`-only install byte for byte.
+#
+# Prints the normalised, comma-separated selection on stdout, or "" when the
+# value is unset/blank. Returns non-zero with the reason on stderr when the
+# value cannot be validated; no caller then reaches uv with it.
+agent_extras_selection() {
+  _aes_pyproject="${1:-}"
+  _aes_raw="${HERMES_WEBUI_AGENT_EXTRAS:-}"
+  # Whitespace-only is unset, matching how the rest of this script treats a
+  # blank environment variable.
+  case "$_aes_raw" in
+    *[![:space:]]*) ;;
+    *) printf ''; return 0 ;;
+  esac
+  if ! command -v python3 >/dev/null 2>&1 || [ -z "${_venv_helper:-}" ] || [ ! -f "$_venv_helper" ]; then
+    echo "!! HERMES_WEBUI_AGENT_EXTRAS is set but the validator is not available at ${_venv_helper:-<unset>}; refusing an unvalidated selection" >&2
+    return 1
+  fi
+  if [ -z "$_aes_pyproject" ] || [ ! -f "$_aes_pyproject" ]; then
+    echo "!! HERMES_WEBUI_AGENT_EXTRAS is set but the staged Agent's pyproject.toml is not readable at ${_aes_pyproject:-<unknown>}; refusing an unvalidated selection" >&2
+    return 1
+  fi
+  if ! _aes_selection="$(python3 "$_venv_helper" --agent-extras "$_aes_pyproject" "$_aes_raw")"; then
+    echo "!! HERMES_WEBUI_AGENT_EXTRAS=$_aes_raw is not a valid selection of the staged Agent's extras" >&2
+    return 1
+  fi
+  printf '%s' "$_aes_selection"
+}
+
+# Record the identity (selection + staged pyproject.toml bytes) of a successful
+# selected-extras install (#8849). Written into the active venv only after the
+# install succeeds: a failed install leaves the previous stamp (or none), so
+# the next cached restart retries instead of trusting a half-installed venv.
+# Best-effort — a write failure costs one reinstall on the next start, never a
+# failed install.
+write_agent_extras_stamp() {
+  _waes_pyproject="$1"
+  _waes_selection="$2"
+  [ -n "$_waes_selection" ] || return 0
+  [ -n "${VIRTUAL_ENV:-}" ] || return 0
+  [ -n "${_venv_helper:-}" ] && [ -f "$_venv_helper" ] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  _waes_identity="$(python3 "$_venv_helper" --extras-identity "$_waes_pyproject" "$_waes_selection" 2>/dev/null)" || return 0
+  [ -n "$_waes_identity" ] || return 0
+  if ! printf '%s\n' "$_waes_identity" > "${VIRTUAL_ENV}/.agent-extras-installed" 2>/dev/null; then
+    echo "!! WARNING: could not record the selected Agent extras identity in ${VIRTUAL_ENV}/.agent-extras-installed; the next start will reinstall them"
+  fi
+  return 0
+}
+
 # Install the staged hermes-agent (editable, every extra) into $VIRTUAL_ENV with
 # the agent's own `[tool.uv] override-dependencies` (#8524). `uv pip install`
 # never reads a project's [tool.uv] table, and since Agent v0.22.5 the agent's
@@ -549,6 +608,14 @@ _venv_helper=/app/scripts/docker_venv_python.py
 # being produced falls back to that plain install, exactly as before.
 install_staged_agent() {
   _isa_src="$1"
+  _isa_extras=""
+  # An unset selection prints empty and the historical install runs verbatim;
+  # anything that cannot be validated refuses to reach uv (#8849).
+  if _isa_extras="$(agent_extras_selection "$_isa_src/pyproject.toml")"; then
+    [ -z "$_isa_extras" ] || echo "-- Installing selected Agent extras: $_isa_extras"
+  else
+    return 1
+  fi
   _isa_overrides=""
   if [ -f "$_venv_helper" ] && [ -f "$_isa_src/pyproject.toml" ]; then
     # TMPDIR first; then the stage's parent (/app, already written to here), for
@@ -571,12 +638,28 @@ install_staged_agent() {
   if [ -n "$_isa_overrides" ]; then
     echo "-- Applying hermes-agent's [tool.uv] override-dependencies ($(grep -c . "$_isa_overrides") entries)"
     _isa_rc=0
-    uv pip install -e "$_isa_src[all]" --overrides "$_isa_overrides" \
-      --trusted-host pypi.org --trusted-host files.pythonhosted.org || _isa_rc=$?
+    if [ -n "$_isa_extras" ]; then
+      uv pip install -e "$_isa_src[all,$_isa_extras]" --overrides "$_isa_overrides" \
+        --trusted-host pypi.org --trusted-host files.pythonhosted.org || _isa_rc=$?
+    else
+      uv pip install -e "$_isa_src[all]" --overrides "$_isa_overrides" \
+        --trusted-host pypi.org --trusted-host files.pythonhosted.org || _isa_rc=$?
+    fi
     rm -f "$_isa_overrides"
-    return "$_isa_rc"
+  else
+    _isa_rc=0
+    if [ -n "$_isa_extras" ]; then
+      uv pip install -e "$_isa_src[all,$_isa_extras]" --trusted-host pypi.org --trusted-host files.pythonhosted.org || _isa_rc=$?
+    else
+      uv pip install -e "$_isa_src[all]" --trusted-host pypi.org --trusted-host files.pythonhosted.org || _isa_rc=$?
+    fi
   fi
-  uv pip install -e "$_isa_src[all]" --trusted-host pypi.org --trusted-host files.pythonhosted.org
+  if [ "$_isa_rc" -eq 0 ]; then
+    # Only a successful install may record the identity the cached-restart
+    # check trusts; a failed install leaves the previous stamp (or none).
+    write_agent_extras_stamp "$_isa_src/pyproject.toml" "$_isa_extras"
+  fi
+  return "$_isa_rc"
 }
 
 # Install WebUI's requirements and the staged agent into $VIRTUAL_ENV. Returns
@@ -699,6 +782,96 @@ ensure_hindsight_client_docker_dependency() {
   fi
 }
 
+# Keep this outside the .deps_installed fast-restart guard so a cached
+# two-container venv re-converges when HERMES_WEBUI_AGENT_EXTRAS or the staged
+# dependency inputs change, or when no successful install identity exists yet
+# (for example, a venv from an image built before the selection existed) (#8849).
+#
+# Convergence evidence is the identity recorded by the last successful install:
+# the normalised selection plus a digest of the staged pyproject.toml. A matching
+# stamp is trusted without probing package presence, so manually removed packages
+# are not self-healed while the recorded inputs are unchanged. A changed
+# selection, changed staged inputs, or a missing stamp reinstalls the selection
+# (editable, together with [all], carrying the same [tool.uv] overrides as a fresh
+# install); a stale extra that is no longer selected is deliberately left alone
+# — it stays importable but unused, and removing it would add a reparsing decision
+# to every cached start.
+#
+# Failure semantics match the rest of the script: the normal startup path runs
+# with no argument and treats a failure as fatal (error_exit); a venv rebuild
+# calls `soft` and a failure returns non-zero so the rebuild rolls back to the
+# previous venv instead of committing an incomplete one. Returns 0 when there
+# is no selection or the recorded identity matches, without touching uv.
+#
+# $1 = "soft" (rebuild rollback) or empty (startup). The staged copy is the
+# same writable stage the [all] install uses ($_stage_src), never the
+# read-only mounted source; on a fast restart install_venv_dependencies was
+# skipped, so it falls back to the stage root this script exports.
+ensure_agent_extras_docker_dependencies() {
+  _aer_mode="${1:-}"
+  _stage_src="${_stage_src:-${_agent_stage:-/app/hermes-agent-src}}"
+  if [ -z "${HERMES_WEBUI_AGENT_EXTRAS:-}" ]; then
+    # No selection: clear a stale identity (a selection that was removed),
+    # so a later re-selection cannot trust the old stamp.
+    rm -f "${VIRTUAL_ENV:-/app/venv}/.agent-extras-installed" 2>/dev/null || true
+    return 0
+  fi
+  if ! _aer_selection="$(agent_extras_selection "${_stage_src}/pyproject.toml")"; then
+    # Refuse on the startup path; a rebuild must roll back rather than commit
+    # a venv whose selection it could not even validate.
+    if [ "$_aer_mode" = soft ] || [ "$_aer_mode" = reduced ]; then
+      echo "!! Failed to validate HERMES_WEBUI_AGENT_EXTRAS; keeping the current virtual environment"
+      return 1
+    fi
+    error_exit "Failed to validate HERMES_WEBUI_AGENT_EXTRAS"
+  fi
+  [ -n "$_aer_selection" ] || return 0
+  echo ""; echo "== Checking selected Agent extras: $_aer_selection"
+  if ! command -v python3 >/dev/null 2>&1 || [ -z "${_venv_helper:-}" ] || [ ! -f "$_venv_helper" ]; then
+    # Without the helper there is no identity to compare. In every non-fatal
+    # mode the venv is already usable as-is (cached or rolled-back), so this is
+    # a warning, not a startup abort.
+    if [ "$_aer_mode" = soft ] || [ "$_aer_mode" = reduced ]; then
+      echo "!! Cannot verify the selected Agent extras without ${_venv_helper:-the venv helper}; leaving the current virtual environment"
+      return 1
+    fi
+    error_exit "Cannot verify the selected Agent extras without ${_venv_helper:-the venv helper}"
+  fi
+  # Convergence evidence is the recorded identity of a successful install
+  # (selection + staged pyproject.toml bytes), not a per-distribution
+  # `uv pip show`: a nested requirement such as `hermes-agent[termux]` names
+  # the already-installed root package, so its bare presence cannot prove the
+  # nested extras resolved. Only a successful install writes the stamp, and a
+  # changed selection or changed pyproject forces a reinstall (#8849 review).
+  _aer_identity=""
+  if ! _aer_identity="$(python3 "$_venv_helper" --extras-identity "${_stage_src}/pyproject.toml" "$_aer_selection" 2>/dev/null)"; then
+    if [ "$_aer_mode" = soft ] || [ "$_aer_mode" = reduced ]; then
+      echo "!! Could not read the selected extras' identity; leaving the current virtual environment"
+      return 1
+    fi
+    error_exit "Could not read the selected extras' identity"
+  fi
+  _aer_expected="${_aer_identity:-}"
+  _aer_recorded=""
+  if [ -f "${VIRTUAL_ENV:-/app/venv}/.agent-extras-installed" ]; then
+    _aer_recorded="$(cat "${VIRTUAL_ENV:-/app/venv}/.agent-extras-installed" 2>/dev/null || true)"
+  fi
+  if [ -n "$_aer_expected" ] && [ "$_aer_recorded" = "$_aer_expected" ]; then
+    echo "-- Selected Agent extras already installed (identity matches)"
+    return 0
+  fi
+  echo "-- Selected Agent extras not converged; installing"
+  _aer_install_rc=0
+  install_staged_agent "$_stage_src" || _aer_install_rc=$?
+  if [ "$_aer_install_rc" -ne 0 ]; then
+    if [ "$_aer_mode" = soft ] || [ "$_aer_mode" = reduced ]; then
+      echo "!! Failed to install the selected Agent extras; keeping the current virtual environment"
+      return 1
+    fi
+    error_exit "Failed to install the selected Agent extras"
+  fi
+}
+
 # The journal is the transaction's provenance: it is written before anything is
 # moved ("pending") and flipped to "committed" before the old copies are
 # deleted. Recovery acts only on what a journal says this script did; a
@@ -817,7 +990,7 @@ rebuild_agent_venv() {
   fi
   if [ "$_rv_ok" = 1 ]; then
     echo "-- Installing dependencies into the replacement virtual environment"
-    if install_venv_dependencies && ensure_hindsight_client_docker_dependency soft && commit_agent_venv_rebuild; then
+    if install_venv_dependencies && ensure_hindsight_client_docker_dependency soft && ensure_agent_extras_docker_dependencies soft && commit_agent_venv_rebuild; then
       return 0
     fi
     echo "!! Could not finish installing the replacement virtual environment."
@@ -868,6 +1041,10 @@ if [ "$_venv_action" = "rebuild" ]; then
       echo "!! Kept the existing virtual environment: a venv on Python $_venv_python could not be built and installed"
       echo "!! (no network, or uv downloads disabled?). The agent will not import until it can be."
       _venv_action="reuse"
+      # A rollback leaves the OLD venv in place: its selected extras (if any)
+      # may not be installable either, and that must not abort startup. The
+      # post-guard extras check reads this flag and degrades to a warning.
+      _agent_venv_reduced=1
       ;;
     *) error_exit "Failed to restore the previous virtual environment after a failed rebuild" ;;
   esac
@@ -907,6 +1084,15 @@ else
 fi
 
 ensure_hindsight_client_docker_dependency
+
+# A rebuild that rolled back already reported "the agent will not import" and
+# startup must continue on the old venv; the extras retry must then warn rather
+# than abort (#8113 reduced-mode boot guarantee).
+if [ "${_agent_venv_reduced:-0}" = 1 ]; then
+  ensure_agent_extras_docker_dependencies reduced || true
+else
+  ensure_agent_extras_docker_dependencies
+fi
 
 # #8113 readiness: before #8113 the container reached "listening on
 # https://0.0.0.0:8787" and /health 200 while the agent was unimportable, so a
