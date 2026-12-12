@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 STATIC = ROOT / "static"
 KEY = "settings_desc_composer_situational_controls"
 EN_SENTENCE = "YOLO can't be hidden while it's on; turning its chip off here shrinks it to ⚡."
-LOCALES = {"en", "it", "ja", "ru", "es", "de", "zh", "zh-Hant", "pt", "ko", "fr", "cs", "tr", "pl", "vi"}
+LOCALES = {"en", "it", "ja", "ru", "es", "de", "zh", "zh-Hant", "pt", "ko", "fr", "cs", "tr", "pl", "vi", "ar"}
 
 
 def _read(name):
