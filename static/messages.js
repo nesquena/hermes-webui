@@ -2321,7 +2321,11 @@ async function send(){
       const freshRowIdentity=!!lastUserIdentity&&lastUserIdentity!==_preSendLastUserIdentity;
       const countAdvanced=_preSendMessageCount!==null&&reloadedMessageCount!==null&&reloadedMessageCount>_preSendMessageCount;
       const identityComparable=!!_preSendLastUserIdentity&&!!lastUserIdentity;
-      const freshMatchingUser=(identityComparable?freshRowIdentity:(freshRowIdentity||countAdvanced))
+      // A paginated pre-send tail can omit the previous user row entirely. In
+      // that case a wider recovery read revealing it is not fresh evidence;
+      // only the authoritative full-history count advancing past the pre-send
+      // count can attribute a committed row to this Send.
+      const freshMatchingUser=(identityComparable?freshRowIdentity:countAdvanced)
         &&sentText&&lastUserText===sentText&&lastUserKey!==_preSendLastUserKey;
       if(freshActiveStream||freshMatchingUser){
         delete INFLIGHT[activeSid];

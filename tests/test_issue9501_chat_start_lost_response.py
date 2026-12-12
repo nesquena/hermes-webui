@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from api.routes import _message_window_for_display
 from tests import test_issue9237_forced_skill_retry as send_harness
 
 
@@ -44,6 +45,13 @@ const fetchCalls = [];
 const admissions = [];
 const serverSession = {messages: [], activeStreamId: null, messageCount: 0, pendingUserMessage: ''};
 const MODE = __MODE__;
+const WINDOWED_FIXTURE = __WINDOWED_FIXTURE__;
+if(WINDOWED_FIXTURE){
+  serverSession.messages = WINDOWED_FIXTURE.full.map(row => ({...row}));
+  serverSession.messageCount = serverSession.messages.length;
+  S.session.message_count = serverSession.messageCount;
+  S.messages = WINDOWED_FIXTURE.tail.map(row => ({...row}));
+}
 if(['repeat-missing','normalized-missing','repeat-success'].includes(MODE)){
   const priorText = MODE === 'normalized-missing' ? 'go on' : 'continue';
   serverSession.messages.push(
@@ -84,10 +92,13 @@ async function fetch(url, opts){
   if(fetchCalls.length === 1){
     if(!MODE.endsWith('missing')){
       admissions.push({session_id: body.session_id, message: body.message});
-      serverSession.messages.push({role: 'user', content: body.message, timestamp:100 + serverSession.messageCount});
-      serverSession.messageCount += 1;
-      serverSession.activeStreamId = MODE.startsWith('active') ? 'stream-1' : null;
-      serverSession.pendingUserMessage = MODE.startsWith('active') ? body.message : '';
+      const deferredPending = MODE.includes('deferred');
+      if(!deferredPending){
+        serverSession.messages.push({role: 'user', content: body.message, timestamp:100 + serverSession.messageCount});
+        serverSession.messageCount += 1;
+      }
+      serverSession.activeStreamId = MODE.includes('active') ? 'stream-1' : null;
+      serverSession.pendingUserMessage = MODE.includes('active') ? body.message : '';
     }
     if(MODE === 'success') return jsonResponse(200, {stream_id: 'stream-' + fetchCalls.length});
     // In the admitted modes the server accepted POST 1, but the connection reset
@@ -130,8 +141,31 @@ async function loadSession(sid, opts){
     return harness[:start] + production_transport + harness[end:]
 
 
+def _windowed_repeat_fixture(normalized=False):
+    target = "go on" if normalized else "continue"
+    full = [
+        {"role": "user", "content": target, "timestamp": 1},
+        {"role": "assistant", "content": "done", "timestamp": 2},
+    ]
+    full.extend(
+        {"role": "assistant", "content": f"tail filler {index}", "timestamp": 3 + index}
+        for index in range(30)
+    )
+    tail, offset = _message_window_for_display(full, msg_limit=30, expand_renderable=True)
+    assert tail
+    assert offset > 0
+    assert len(tail) < len(full)
+    assert not any(row.get("role") == "user" and row.get("content") == target for row in tail)
+    return {"full": full, "tail": tail, "offset": offset}
+
+
 def _run_browser_send(mode, *steps):
-    harness = _production_api_harness().replace("__MODE__", json.dumps(mode))
+    fixture = None
+    if mode.startswith("windowed-repeat"):
+        fixture = _windowed_repeat_fixture(False)
+    elif mode.startswith("windowed-normalized"):
+        fixture = _windowed_repeat_fixture(True)
+    harness = _production_api_harness().replace("__MODE__", json.dumps(mode)).replace("__WINDOWED_FIXTURE__", json.dumps(fixture))
     script = (
         harness.replace("__STEPS__", json.dumps(list(steps)))
         .replace("__EDITOR__", json.dumps(send_harness.EDITOR))
@@ -203,6 +237,41 @@ def test_unadmitted_normalized_text_collision_does_not_count_older_exchange():
     assert result["admissions"] == []
     assert result["composer"] == "go   on"
     assert any(row.get("role") == "assistant" and "Error:" in row.get("content", "") for row in result["messages"])
+
+
+def test_windowed_unadmitted_exact_repeat_does_not_count_revealed_older_row():
+    result = _run_browser_send("windowed-repeat-missing", {"type": "continue"}, {"send": True})
+
+    assert result["admissions"] == []
+    assert result["composer"] == "continue"
+    assert any(row.get("role") == "assistant" and "Error:" in row.get("content", "") for row in result["messages"])
+
+
+def test_windowed_unadmitted_normalized_repeat_does_not_count_revealed_older_row():
+    result = _run_browser_send("windowed-normalized-missing", {"type": "go   on"}, {"send": True})
+
+    assert result["admissions"] == []
+    assert result["composer"] == "go   on"
+    assert any(row.get("role") == "assistant" and "Error:" in row.get("content", "") for row in result["messages"])
+
+
+def test_windowed_admitted_repeat_is_fresh_when_authoritative_count_advances():
+    result = _run_browser_send("windowed-repeat-finished", {"type": "continue"}, {"send": True})
+
+    assert len(result["admissions"]) == 1
+    assert result["composer"] == ""
+    assert [call["args"] for call in result["calls"] if call["name"] == "loadSession"] == [["A", True]]
+    assert not any(row.get("role") == "assistant" and "Error:" in row.get("content", "") for row in result["messages"])
+
+
+def test_deferred_matching_pending_stream_accepts_without_committed_user_row():
+    result = _run_browser_send("deferred-active", {"type": "hello"}, {"send": True})
+
+    assert len(result["admissions"]) == 1
+    assert result["composer"] == ""
+    assert [call["args"] for call in result["calls"] if call["name"] == "loadSession"] == [["A", True]]
+    assert [call["args"] for call in result["calls"] if call["name"] == "attachLiveStream"] == [["A", "stream-1"]]
+    assert not any(row.get("role") == "assistant" and "Error:" in row.get("content", "") for row in result["messages"])
 
 
 def test_reload_failure_keeps_uncertain_send_out_of_the_composer():
