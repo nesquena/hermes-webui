@@ -302,5 +302,5 @@ def test_send_arms_voice_turn_watch_and_assets_cache_bust():
 
     assert "_voiceModeNoteTurnStarted" in messages
     assert "_voiceSummaryModeForSend" in messages
-    assert "boot.js?v=__WEBUI_VERSION__&vc=2" in index
-    assert "messages.js?v=__WEBUI_VERSION__&vc=2" in index
+    assert "boot.js?v=__WEBUI_VERSION__&vc=3" in index
+    assert "messages.js?v=__WEBUI_VERSION__&vc=3" in index

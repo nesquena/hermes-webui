@@ -2181,6 +2181,33 @@ window.renderTranscript=function(container, messages, opts){
     if(!_voiceModeActive||_voiceModeState!=='speaking') return;
     _scheduleVoiceMicRearm(500);
   };
+  function _splitBrowserTtsText(text, maxLen){
+    const clean=String(text||'').replace(/\s+/g,' ').trim();
+    if(!clean) return [];
+    const max=Math.max(80,maxLen||180);
+    const sentences=clean.match(/[^.!?]+[.!?]+(?:["')\]}]+)?|[^.!?]+$/g)||[clean];
+    const chunks=[];
+    let current='';
+    const flush=()=>{ if(current.trim()) chunks.push(current.trim()); current=''; };
+    const splitLong=(sentence)=>{
+      let line='';
+      for(const word of sentence.split(/\s+/)){
+        if(line&&(line.length+1+word.length)>max){ chunks.push(line); line=word; }
+        else line=line?line+' '+word:word;
+      }
+      if(line) chunks.push(line);
+    };
+    for(const raw of sentences){
+      const sentence=raw.trim();
+      if(!sentence) continue;
+      if(sentence.length>max){ flush(); splitLong(sentence); continue; }
+      if(current&&(current.length+1+sentence.length)>max) flush();
+      current=current?current+' '+sentence:sentence;
+    }
+    flush();
+    return chunks;
+  }
+
   function _armBrowserTtsRecovery(clean, rate){
     // Capture this turn's generation: if a replacement playback claims a new
     // one, these recovery timers are stale and must never reopen the mic.
@@ -2197,17 +2224,20 @@ window.renderTranscript=function(container, messages, opts){
       _clearBrowserTtsRecovery();
       _startListening();
     },watchdogMs);
-    _browserTtsKeepAlive=setInterval(()=>{
-      if(!_voiceModeActive||_voiceModeState!=='speaking'||_ttsGeneration!==_gen){
-        _clearBrowserTtsRecovery();
-        return;
-      }
-      if(!speechSynthesis.speaking) return;
-      try{
-        speechSynthesis.pause();
-        speechSynthesis.resume();
-      }catch(_){}
-    },10000);
+    const _androidTts=/Android/i.test((typeof navigator!=='undefined'&&navigator.userAgent)||'');
+    if(!_androidTts){
+      _browserTtsKeepAlive=setInterval(()=>{
+        if(!_voiceModeActive||_voiceModeState!=='speaking'||_ttsGeneration!==_gen){
+          _clearBrowserTtsRecovery();
+          return;
+        }
+        if(!speechSynthesis.speaking) return;
+        try{
+          speechSynthesis.pause();
+          speechSynthesis.resume();
+        }catch(_){}
+      },10000);
+    }
   }
 
   function _setState(state){
@@ -2623,46 +2653,50 @@ window.renderTranscript=function(container, messages, opts){
       });
       return;
     }
-    const utter=new SpeechSynthesisUtterance(clean);
-
-    // Apply saved voice preferences
+    // Chrome (especially Android) truncates a single utterance at roughly
+    // 200-250 chars. Speak sentence-sized chunks sequentially so the whole
+    // summary is heard, then re-arm only after the final chunk.
+    const chunks=_splitBrowserTtsText(clean,180);
+    if(!chunks.length){ _resumeOrIdle(); return; }
     const savedVoice=localStorage.getItem('hermes-tts-voice');
     const voices=speechSynthesis.getVoices();
-    if(savedVoice&&voices.length){
-      const match=voices.find(v=>v.name===savedVoice);
-      if(match) utter.voice=match;
-    }
+    const voiceMatch=(savedVoice&&voices.length)?voices.find(v=>v.name===savedVoice):null;
     const savedRate=parseFloat(localStorage.getItem('hermes-tts-rate'));
-    if(!isNaN(savedRate)) utter.rate=Math.min(2,Math.max(0.5,savedRate));
+    const ttsRate=!isNaN(savedRate)?Math.min(2,Math.max(0.5,savedRate)):1;
     const savedPitch=parseFloat(localStorage.getItem('hermes-tts-pitch'));
-    if(!isNaN(savedPitch)) utter.pitch=Math.min(2,Math.max(0,savedPitch));
-
-    utter.onend=()=>{
-      // A stale utterance (replaced/stopped) must not resume listening under
-      // a newer playback — it would see state==='speaking' and reopen the mic.
-      if(_ttsGeneration!==_voiceGenStart) return;
+    const ttsPitch=!isNaN(savedPitch)?Math.min(2,Math.max(0,savedPitch)):1;
+    const _finishBrowser=()=>{
       _browserTtsSuppressNextErrorRearm=false;
       _clearBrowserTtsRecovery();
-      // After speaking, go back to listening only when this turn owned a mic.
       if(_rearm) _scheduleVoiceMicRearm(500); else _setState('idle');
     };
-    utter.onerror=()=>{
+    const _speakChunk=(idx)=>{
       if(_ttsGeneration!==_voiceGenStart) return;
-      _clearBrowserTtsRecovery();
-      if(_browserTtsSuppressNextErrorRearm){
-        _browserTtsSuppressNextErrorRearm=false;
-        return;
-      }
-      _finishVoiceSpeech(1000);
+      if(idx>=chunks.length){ _finishBrowser(); return; }
+      const utter=new SpeechSynthesisUtterance(chunks[idx]);
+      if(voiceMatch) utter.voice=voiceMatch;
+      utter.rate=ttsRate;
+      utter.pitch=ttsPitch;
+      utter.onend=()=>{
+        // A stop/replacement invalidates the generation; never chain a new
+        // utterance under newer playback.
+        if(_ttsGeneration!==_voiceGenStart) return;
+        _speakChunk(idx+1);
+      };
+      utter.onerror=()=>{
+        if(_ttsGeneration!==_voiceGenStart) return;
+        _clearBrowserTtsRecovery();
+        if(_browserTtsSuppressNextErrorRearm){
+          _browserTtsSuppressNextErrorRearm=false;
+          return;
+        }
+        _finishVoiceSpeech(1000);
+      };
+      try{ speechSynthesis.speak(utter); }
+      catch(_){ _finishBrowser(); }
     };
-
-    _armBrowserTtsRecovery(clean, utter.rate);
-    try{
-      speechSynthesis.speak(utter);
-    }catch(_){
-      _clearBrowserTtsRecovery();
-      _finishVoiceSpeech(1000);
-    }
+    _armBrowserTtsRecovery(clean, ttsRate);
+    _speakChunk(0);
   }
 
   // Hook into response completion — observe when the agent finishes
