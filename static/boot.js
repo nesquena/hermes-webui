@@ -4194,6 +4194,8 @@ window._mirrorSpeechSettingsFromServer=_mirrorSpeechSettingsFromServer;
       }
     }
     window._sessionJumpButtonsEnabled=!!s.session_jump_buttons;
+    window._showContextUsageBar=!!s.show_context_usage_bar;
+    if(typeof _applyContextUsageBarVisibility==='function') _applyContextUsageBarVisibility();
     window._renderUserMarkdown=!!s.render_user_markdown;
     // JSON/YAML structured code-block default view (#484): auto | on | off,
     // plus the 'auto'-mode line threshold (sanitized int 1..1000, fallback 10).
@@ -4299,6 +4301,8 @@ window._mirrorSpeechSettingsFromServer=_mirrorSpeechSettingsFromServer;
     window._workspaceTodosTab=false;
     if(typeof _applyWorkspaceTodosTabVisibility==='function') _applyWorkspaceTodosTabVisibility();
     window._sessionJumpButtonsEnabled=false;
+    window._showContextUsageBar=false;
+    if(typeof _applyContextUsageBarVisibility==='function') _applyContextUsageBarVisibility();
     window._structuredCodeDefaultView='auto';
     window._structuredCodeAutoTreeLines=10;
     window._sidebarDensity='compact';

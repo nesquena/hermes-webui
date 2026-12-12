@@ -9473,6 +9473,7 @@ function _appearancePayloadFromUi(){
       : 'compact_worklog',
     transparent_stream_event_timestamps: transparentEventTimestamps ? transparentEventTimestamps.checked : true,
     session_jump_buttons: !!($('settingsSessionJumpButtons')||{}).checked,
+    show_context_usage_bar: !!($('settingsContextUsageBar')||{}).checked,
     session_endless_scroll: !!($('settingsSessionEndlessScroll')||{}).checked,
     auto_scroll_follow: !!($('settingsAutoScrollFollow')||{}).checked,
     render_user_markdown: !!($('settingsRenderUserMarkdown')||{}).checked,
@@ -10304,6 +10305,17 @@ async function loadSettingsPanel(){
         document.documentElement.dataset.workspacePanel=open?'open':'closed';
         if(open&&_workspacePanelMode==='closed') openWorkspacePanel('browse');
         else if(!open&&_workspacePanelMode!=='closed') toggleWorkspacePanel(false);
+      };
+    }
+    const contextUsageBarCb=$('settingsContextUsageBar');
+    if(contextUsageBarCb){
+      contextUsageBarCb.checked=!!settings.show_context_usage_bar;
+      window._showContextUsageBar=contextUsageBarCb.checked;
+      if(typeof _applyContextUsageBarVisibility==='function') _applyContextUsageBarVisibility();
+      contextUsageBarCb.onchange=function(){
+        window._showContextUsageBar=this.checked;
+        if(typeof _applyContextUsageBarVisibility==='function') _applyContextUsageBarVisibility();
+        _scheduleAppearanceAutosave();
       };
     }
     const endlessScrollCb=$('settingsSessionEndlessScroll');
@@ -14210,6 +14222,7 @@ async function saveSettings(andClose){
   body.skin=skin;
   body.font_size=fontSize;
   body.session_jump_buttons=!!($('settingsSessionJumpButtons')||{}).checked;
+  body.show_context_usage_bar=!!($('settingsContextUsageBar')||{}).checked;
   body.session_endless_scroll=!!($('settingsSessionEndlessScroll')||{}).checked;
   body.chat_activity_display_mode=((($('settingsChatActivityDisplayMode')||{}).value==='transparent_stream')
     ||(($('settingsChatActivityDisplayMode')||{}).value==='hide_all_activity'))

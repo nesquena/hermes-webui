@@ -8,7 +8,8 @@ Full parity with the CLI experience - everything you can do from a terminal, you
 Layout: three-panel. Left sidebar for sessions and navigation, center for chat,
 right for workspace file browsing. Model, profile, and workspace controls live in
 the **composer footer** — always visible while composing. A circular context ring
-shows token usage at a glance. All settings and session tools are in the
+shows token usage at a glance, with an optional thin horizontal usage bar available
+in Settings → Appearance. All settings and session tools are in the
 **Hermes Control Center** (launcher at the sidebar bottom).
 
 Setup Hermes so you can access it natively on every device:
