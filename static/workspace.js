@@ -1,4 +1,25 @@
 async function api(path,opts={}){
+  // #7435: opt-in for keyed POST /api/chat/start. A retry that reaches the server
+  // while the first attempt is still being admitted waits there, then gets
+  // 409 idempotency_in_flight. Failing the caller then would let it start the same
+  // request again under a new key, so ask again with the SAME opts (same key, same
+  // body) after Retry-After until the server replays the admitted result, runs the
+  // request after the first attempt released the key, or inFlightRetryMs runs out.
+  // Any other error, including 409 idempotency_conflict, is thrown at once.
+  if(opts&&Number(opts.inFlightRetryMs)>0){
+    const {inFlightRetryMs,...rest}=opts;
+    const deadline=Date.now()+Number(inFlightRetryMs);
+    for(;;){
+      try{ return await api(path,rest); }
+      catch(e){
+        let body=null;
+        try{ body=(e&&e.status===409&&e.body)?JSON.parse(e.body):null; }catch(_){ body=null; }
+        if(!body||body.code!=='idempotency_in_flight'||Date.now()>=deadline) throw e;
+        const waitS=Math.min(5,Math.max(1,Number(body.retry_after_seconds)||1));
+        await new Promise(resolve=>setTimeout(resolve,waitS*1000));
+      }
+    }
+  }
   // Strip leading slash so URL resolves relative to location.href (supports subpath mounts)
   const rel = path.startsWith('/') ? path.slice(1) : path;
   const url=new URL(rel,document.baseURI||location.href);

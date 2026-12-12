@@ -476,3 +476,52 @@ locally and want browser-originated chat to use the same runtime/tool path as
 messaging surfaces. Attachments, cancellation, approvals, and clarify prompts
 still follow WebUI's current compatibility path and may not match every messaging
 surface until the runtime-adapter migration is complete.
+
+## Retrying `POST /api/chat/start` safely (`Idempotency-Key`)
+
+A client that loses the response to `POST /api/chat/start` cannot tell whether
+its turn was admitted, and a plain retry can start the same turn twice. Native,
+mobile and automation clients can make the retry safe by sending one
+`Idempotency-Key` header per logical Send and repeating it, unchanged, on every
+retry of that Send. The browser does this on both of its `chat/start` calls
+(a new message and a regeneration).
+
+```http
+POST /api/chat/start
+Content-Type: application/json
+Idempotency-Key: 5f0c2a8e-4b1d-4c3e-9a77-1d2e3f405162
+
+{"session_id": "...", "message": "..."}
+```
+
+- **Key:** 1 to 200 printable ASCII characters, no spaces (a UUID is ideal).
+  Generate a new key for every new Send. A present but malformed key is
+  refused with `400` and code `idempotency_key_invalid`. Without the header the
+  route behaves exactly as before.
+- **Scope:** the key is scoped to the active profile and the request's
+  `session_id`, and bound to a fingerprint of the whole JSON body. Retry with
+  the byte-identical body.
+- **Replay:** a retry whose earlier attempt admitted a turn gets the original
+  JSON (`session_id`, `stream_id`, `turn_id`, …) and status back with
+  `"replayed_from_idempotency_key": true`, and no second turn starts. That
+  includes the case where the first turn has already finished. Reattach with
+  `GET /api/chat/stream?stream_id=<id>` as usual.
+- **Not admitted:** only an admitted turn is recorded. If the first attempt was
+  refused or failed (for example `409` for an active stream, or `503` while the
+  server drains), the retry runs as a fresh request and gets its own answer.
+- **Same key, different body:** `409` with code `idempotency_conflict`. No turn
+  starts.
+- **Concurrent duplicate:** a retry that arrives while the first attempt is still
+  being admitted waits up to 10 seconds and then replays its result. If the
+  first attempt is still undecided after that, the retry gets `409` with code
+  `idempotency_in_flight`, `retry_after_seconds: 1` and a `Retry-After: 1`
+  header. Retry with the same key.
+- **Retention:** recorded admissions are kept in WebUI process memory for 15
+  minutes (at most 1024, least recently used evicted first). After that, or
+  after a WebUI restart, the key is forgotten and a retry with it runs as a new
+  request. Durable replay across restarts is a planned follow-up (#7782).
+
+The check runs before any session work and before a Gateway-backed turn is
+forwarded, so a duplicate never reaches the Gateway. The key is not forwarded to
+the Gateway; WebUI already sends its own per-stream `Idempotency-Key` on the
+Gateway's `/v1/runs` admission.
