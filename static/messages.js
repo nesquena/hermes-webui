@@ -2314,6 +2314,10 @@ async function send(){
     const _pendingPickMatch=_pendingPick
       && _pendingPick.model===_modelState.model
       && String(_pendingPick.model_provider||'')===String(_modelState.model_provider||'');
+    // #7435: one Idempotency-Key per Send. Guarded like the other helpers send() calls,
+    // so harnesses that cut send() alone still run.
+    const _chatStartHeaders=(typeof _chatStartRequestHeaders==='function'&&typeof _newChatStartIdempotencyKey==='function')
+      ?_chatStartRequestHeaders(_newChatStartIdempotencyKey()):null;
     // ── Persisted cross-provider pick (#3737 follow-up) ──
     // The onchange marker is consumed after the first send, so subsequent sends
     // lose explicit_model_pick and the server "repairs" the model back to the
@@ -2336,9 +2340,6 @@ async function send(){
     // pick. (#3739/#3737, Codex catch)
     if(_pendingPickMatch && typeof _clearPendingSessionModel==='function') _clearPendingSessionModel(activeSid);
     explicitPickForPostStart=_explicitPick;
-    // Guarded like the other helpers send() calls, so harnesses that cut send() alone still run.
-    const _chatStartHeaders=(typeof _chatStartRequestHeaders==='function'&&typeof _newChatStartIdempotencyKey==='function')
-      ?_chatStartRequestHeaders(_newChatStartIdempotencyKey()):null;
     const startData=await api('/api/chat/start',{method:'POST',body:JSON.stringify({
       session_id:activeSid,message:msgText,
       // S.session.model remains authoritative; the helper only resolves a
