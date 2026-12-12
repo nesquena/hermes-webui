@@ -210,11 +210,10 @@ Per-turn terminal policy scope (agents that expose tools.terminal_scope):
     there, and freezing those would let a stale snapshot outvote the
     profile's own files after an edit + profile-switch cycle. ctl.sh's
     Hermes-.env loader skips TERMINAL_* keys for the same reason; the repo
-    .env loader keeps them (that file is launch configuration). One known
-    exception: the in-app self-update restart re-execs with the live
-    environ, so a successor
-    process launched that way re-freezes the predecessor's file-derived
-    values (follow-up, not covered here). On agents without the scope
+    .env loader keeps them (that file is launch configuration). The in-app
+    self-update restart strips profile-.env TERMINAL_* keys from the
+    environment before re-exec, so the successor process captures
+    launcher-set values only as well. On agents without the scope
     machinery the env mirror above remains the only mechanism (unchanged
     fallback); on a profile whose
     policy files cannot be read the agent's fail-closed refusal scope
