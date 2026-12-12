@@ -4182,9 +4182,9 @@ def _capture_launch_terminal_env() -> dict:
     only launcher-set values (systemd / op run / a launcher bridge) belong.
     The self-update restart aligns TERMINAL_* with the launcher environment
     before re-exec (api/updates.py), so a successor launched that way also
-    captures launcher-set values only; when the owner has switched away
-    from the boot home, those values are stripped so the loan is not
-    transferred to the new owner.
+    captures launcher-set values only; when the live owner has moved off
+    the owner recorded at capture time, those values are stripped so the
+    loan is not transferred to the new owner.
     """
     global _LAUNCH_TERMINAL_ENV_SNAPSHOT, _LAUNCH_TERMINAL_ENV_OWNER
     if not _LAUNCH_TERMINAL_ENV_SNAPSHOT:

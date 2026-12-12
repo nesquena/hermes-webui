@@ -2669,14 +2669,16 @@ def _align_terminal_env_with_launcher_before_reexec() -> None:
     overwrote a launcher-set key: the launcher value is put back instead of
     losing that key across the self-update.
 
-    The launch env is a loan to the boot-time owner (the comment on
-    _capture_launch_terminal_env in api/streaming.py). A process-wide
-    switch re-pins the owner and persists through os.execv via HERMES_HOME,
-    so a plain restore would let the successor capture the launcher values
-    as the NEW owner's policy. When the owner has moved off the boot home
-    (api.profiles._INITIAL_HERMES_HOME), launcher-set keys are stripped
-    too: the successor's snapshot stays empty and the new owner's turns
-    bind its own files.
+    The launch env is a loan to the owner recorded at capture time
+    (_LAUNCH_TERMINAL_ENV_OWNER in api/streaming.py, pinned when this
+    process started). A process-wide switch re-pins the live owner and
+    persists through os.execv via HERMES_HOME, so a plain restore would let
+    the successor capture the launcher values as the NEW owner's policy.
+    When the live owner has moved off the recorded loan owner,
+    launcher-set keys are stripped too: the successor's snapshot stays
+    empty and the new owner's turns bind its own files. When the recorded
+    owner is unknown, the launcher set is kept (the plain-relaunch
+    approximation).
     """
     try:
         import api.profiles as _profiles
@@ -2684,15 +2686,23 @@ def _align_terminal_env_with_launcher_before_reexec() -> None:
     except Exception:
         logger.debug("restart: api.profiles unavailable; no TERMINAL_* alignment")
         return
-    boot_home = getattr(_profiles, "_INITIAL_HERMES_HOME", "")
-    try:
-        current = os.path.realpath(str(_profiles.get_process_profile_home()))
-    except Exception:
-        logger.debug("restart: process owner unavailable; keeping launcher set")
-        current = None
-    switched = bool(boot_home) and current is not None and (
-        os.path.realpath(os.path.expanduser(str(boot_home))) != current
-    )
+    loan_owner = None
+    _streaming = sys.modules.get("api.streaming")
+    if _streaming is not None:
+        loan_owner = getattr(_streaming, "_LAUNCH_TERMINAL_ENV_OWNER", None)
+    else:
+        # Never import api.streaming here: the restart thread must reach
+        # execv quickly, and a cold import pulls the whole app graph. The
+        # server always has it loaded; without it, keep the launcher set
+        # (the plain-relaunch approximation).
+        logger.debug("restart: api.streaming not loaded; keeping launcher set")
+    switched = False
+    if loan_owner:
+        try:
+            current = os.path.realpath(str(_profiles.get_process_profile_home()))
+            switched = os.path.realpath(str(loan_owner)) != current
+        except Exception:
+            logger.debug("restart: process owner unavailable; keeping launcher set")
     launcher_keys = {} if switched else {
         key: value for key, value in launch_env.items()
         if key.startswith("TERMINAL_")

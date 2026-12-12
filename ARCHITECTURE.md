@@ -214,7 +214,7 @@ Per-turn terminal policy scope (agents that expose tools.terminal_scope):
     self-update restart aligns TERMINAL_* with the launcher environment
     before re-exec (restoring launcher-set values, stripping the rest), so
     the successor process captures launcher-set values only as well; when
-    the process owner has switched away from the boot home, the
+    the live owner has moved off the owner recorded at capture time, the
     launcher-set values are stripped too, so the loan is not transferred
     to the new owner. On
     agents without the scope
