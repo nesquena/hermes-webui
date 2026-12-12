@@ -306,3 +306,35 @@ def test_send_arms_voice_turn_watch_and_assets_cache_bust():
     assert "_voiceSummaryModeForSend" in messages
     assert "boot.js?v=__WEBUI_VERSION__&vc=3" in index
     assert "messages.js?v=__WEBUI_VERSION__&vc=3" in index
+
+
+def test_fallback_voice_summary_when_model_omits_fence():
+    result_messages = [
+        _user("question"),
+        _assistant(
+            "**Water** is blue because it absorbs red light.\n\n"
+            "| Color | Behavior |\n|---|---|\n| red | absorbed |\n| blue | scattered |\n\n"
+            "Rocks are hard because their minerals form rigid crystal lattices. "
+            "That structure resists deformation."
+        ),
+    ]
+    session = SimpleNamespace(messages=[], context_messages=[])
+
+    _settle_result_messages(
+        session,
+        [],
+        [],
+        result_messages,
+        "question",
+        "webui",
+        None,
+        voice_summary="short",
+    )
+
+    final = session.messages[-1]
+    assert final["role"] == "assistant"
+    assert final["content"].startswith("**Water**")
+    assert final["speech"]
+    assert final["speech_kind"] == "voice_summary"
+    assert "| Color |" not in final["speech"]
+    assert "absorbs red light" in final["speech"]

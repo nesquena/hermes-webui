@@ -3210,6 +3210,60 @@ def _extract_voice_summary_from_result(result_messages, *, enabled=False):
     return None
 
 
+def _fallback_voice_summary_from_result(result_messages, mode):
+    """Build a conservative spoken summary when the model omits the fence.
+
+    Voice mode must not silently lose its spoken summary just because the
+    model ignored the output contract. Keep the full answer untouched and
+    attach a plain-prose summary made from its opening sentences. Tables,
+    code, links, headings, and markup are removed first.
+    """
+    if not mode or not isinstance(result_messages, list):
+        return None
+    content = None
+    for message in reversed(result_messages):
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        text = message.get("content")
+        if isinstance(text, str) and text.strip():
+            content = text
+            break
+    if not content:
+        return None
+
+    text = re.sub(r"```[\s\S]*?```", " ", content)
+    text = re.sub(r"`[^`]*`", " ", text)
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    # Drop markdown table rows (including the separator row).
+    text = "\n".join(
+        line for line in text.splitlines()
+        if not line.lstrip().startswith("|")
+    )
+    text = re.sub(r"^[#>*_~-]+\s*", "", text, flags=re.MULTILINE)
+    text = re.sub(r"[*_~#>]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return None
+
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    limit = 4 if mode == "short" else 8
+    max_chars = 420 if mode == "short" else 1100
+    parts = []
+    used = 0
+    for sentence in sentences:
+        sentence = sentence.strip()
+        if not sentence:
+            continue
+        if parts and (len(parts) >= limit or used + len(sentence) + 1 > max_chars):
+            break
+        parts.append(sentence)
+        used += len(sentence) + 1
+    if not parts:
+        return None
+    return " ".join(parts).strip()
+
+
 def _attach_voice_summary_to_display(messages, speech):
     """Attach the spoken summary to the current turn's final assistant display row."""
     if not speech:
@@ -3250,6 +3304,10 @@ def _settle_result_messages(
     voice_summary_text = _extract_voice_summary_from_result(
         result_messages, enabled=bool(voice_summary)
     )
+    if voice_summary and not voice_summary_text:
+        voice_summary_text = _fallback_voice_summary_from_result(
+            result_messages, voice_summary
+        )
     # Call-scoped protection (#7237 review blocker 1, nesquena-hermes
     # 2026-09-28): the protected-row set returned by _dedupe_replayed_
     # context_messages never leaves this call frame.
