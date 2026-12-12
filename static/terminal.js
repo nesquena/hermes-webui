@@ -15,6 +15,7 @@ const TERMINAL_UI={
   resizing:false,
   resizeStartY:0,
   resizeStartHeight:0,
+  sourceCloseTimer:null,
   lastAppliedTheme:null,
   lastAppliedFontFamily:null,
   fontFitFrame:null,
@@ -549,6 +550,15 @@ function focusComposerTerminalInput(){
   if(TERMINAL_UI.term)TERMINAL_UI.term.focus();
 }
 
+// The delayed close after 'terminal_closed' belongs to the stream that ended.
+// Without an owner, a restart/reopen inside the 260 ms window gets torn down by
+// the previous shell's timer. Cancel it whenever a new stream takes the pane.
+function _cancelScheduledTerminalClose(){
+  if(TERMINAL_UI.sourceCloseTimer===null)return;
+  clearTimeout(TERMINAL_UI.sourceCloseTimer);
+  TERMINAL_UI.sourceCloseTimer=null;
+}
+
 function _connectTerminalOutput(){
   const sid=_terminalSessionId();
   if(!sid)return;
@@ -573,7 +583,15 @@ function _connectTerminalOutput(){
     if(TERMINAL_UI.term)TERMINAL_UI.term.writeln('\r\n[terminal closed]\r\n');
     try{if(source&&source.readyState!==2)source.close();}catch(_){}
     TERMINAL_UI.source=null;
-    setTimeout(()=>closeComposerTerminal(null,{skipApi:true}),260);
+    // Owner-guarded: this scheduled close belongs to the source that just ended.
+    // A restart or reopen within the delay installs a new source, which must not
+    // be torn down by the previous shell's timer.
+    _cancelScheduledTerminalClose();
+    TERMINAL_UI.sourceCloseTimer=setTimeout(()=>{
+      TERMINAL_UI.sourceCloseTimer=null;
+      if(TERMINAL_UI.source)return;
+      closeComposerTerminal(null,{skipApi:true});
+    },260);
   });
   source.addEventListener('terminal_error',ev=>{
     if(TERMINAL_UI.source!==source)return;
@@ -743,6 +761,7 @@ function _disposeXterm(){
 
 async function closeComposerTerminal(sessionId,opts){
   opts=opts||{};
+  _cancelScheduledTerminalClose();
   const sid=sessionId||TERMINAL_UI.sessionId||_terminalSessionId();
   if(TERMINAL_UI.source){
     try{if(TERMINAL_UI.source&&TERMINAL_UI.source.readyState!==2)TERMINAL_UI.source.close();}catch(_){}
@@ -777,6 +796,9 @@ async function closeComposerTerminal(sessionId,opts){
 
 async function restartComposerTerminal(){
   if(!TERMINAL_UI.open||TERMINAL_UI.collapsed)return;
+  // A shell that already exited may have a delayed close queued; it must not
+  // fire against the replacement stream.
+  _cancelScheduledTerminalClose();
   if(TERMINAL_UI.source){
     try{if(TERMINAL_UI.source&&TERMINAL_UI.source.readyState!==2)TERMINAL_UI.source.close();}catch(_){}
     TERMINAL_UI.source=null;
