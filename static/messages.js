@@ -3119,6 +3119,26 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     _reasoningRenderPending=false;
     const text=String(liveReasoningText||'').trim();
     if(!text) return;
+    // Short-fragment guard for a BOUNDARY segment's first paint. A `tool` event
+    // or an `interim_assistant` event clears the accumulator, and the provider's
+    // very first chunk after that boundary is frequently only 1-2 characters
+    // ("行。", "家", "列表"). Painting that alone rendered a Thinking card holding
+    // a single character, which reads as a broken/truncated card. Defer it: keep
+    // the pending flag armed so the next chunk (usually <0.3s later) carries the
+    // real text into the card.
+    //
+    // Only boundary segments are guarded. The turn's own first segment paints
+    // immediately (#5720 requires it), and it is not the reported symptom. Once
+    // a boundary segment has painted, later short chunks append normally — the
+    // guard must never stall a card that already holds text.
+    //
+    // The `_streamFinalized` escape keeps a genuinely 1-2 character segment from
+    // being swallowed when the turn ends before a second chunk arrives.
+    if(_reasoningBoundarySegment && !_streamFinalized && text.length<_REASONING_FRAGMENT_MIN_CHARS){
+      _reasoningRenderPending=true;
+      return;
+    }
+    _reasoningBoundarySegment=false;
     const active=_isActiveSession()&&S.activeStreamId===streamId;
     const opts={deferRender:_streamFinalized||!active};
     if(!_upsertAnchorReasoning(text, opts)&&!opts.deferRender){
@@ -3314,6 +3334,19 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   // the final answer or the response to render twice.
   let _streamFinalized=false;
   let _reasoningRenderPending=false;
+  // Set when a boundary (a `tool` event or an `interim_assistant` event) has
+  // cleared the accumulator, so the NEXT reasoning chunk opens a fresh segment.
+  // Only a boundary-created segment guards its first paint: the provider's first
+  // chunk after a boundary is frequently 1-2 characters ("行。", "家", "列表")
+  // and painting it alone produced a Thinking card holding a single character.
+  // The turn's own first segment is NOT guarded — #5720 requires that opener to
+  // paint immediately, and it is not the reported symptom.
+  let _reasoningBoundarySegment=false;
+  // Minimum length for a boundary segment's first paint to be worth its own card.
+  // Observed post-boundary openers are 1-2 chars; the chunk carrying real text
+  // arrives within ~0.3s. Deliberately low so a short-but-real opener (e.g.
+  // "Plan" at 4 chars) still paints.
+  const _REASONING_FRAGMENT_MIN_CHARS=3;
   let _pendingRafHandle=null;
   let _streamFadeVisibleText='';
   let _streamFadeLastTickMs=0;
@@ -6745,6 +6778,9 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       if(reasoningEcho) _stripLiveReasoningEcho(visible);
       _flushPendingReasoningRender();
       liveReasoningText='';
+      // Interim prose also ends the reasoning segment: the next reasoning chunk
+      // opens a boundary segment whose first paint is guarded.
+      _reasoningBoundarySegment=true;
       if(alreadyStreamed){
         if(!S.session||S.session.session_id!==activeSid){
           recordActivityBoundary();
@@ -6853,6 +6889,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       // tool cards. Close the current live card before appending a tool row.
       if(typeof finalizeThinkingCard==='function') finalizeThinkingCard();
       liveReasoningText='';
+      // A tool event closes the current thinking card; the next reasoning chunk
+      // opens a boundary segment whose first paint is guarded against 1-2
+      // character fragments.
+      _reasoningBoundarySegment=true;
       const oldRow=$('toolRunningRow');if(oldRow)oldRow.remove();
       const pendingDisplayText=segmentStart===0
         ? (_parseStreamState().displayText||'')
