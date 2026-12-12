@@ -2498,8 +2498,17 @@ def _cron_jobs_cross_profile(active_profile: str) -> tuple[list[dict], list[dict
             if not is_active:
                 continue
             raise
+        storage_paused = None
+        if is_active and jobs:
+            # The native health check stages a temporary write. Read-only profiles must stay untouched.
+            try:
+                from cron.store_health import probe_report
+                storage_paused = probe_report(home / "cron") is not None
+            except Exception:
+                logger.debug("Cron storage health is unavailable for the active profile")
         for job in jobs:
             row = dict(job)
+            row["storage_paused"] = storage_paused
             row["owner_profile"] = owner_profile
             row["read_only"] = not is_active
             if is_active:
