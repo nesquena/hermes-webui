@@ -1,5 +1,6 @@
 """Regression tests for first-class WebUI /goal command parity."""
 
+import importlib
 import io
 import json
 import re
@@ -14,6 +15,30 @@ COMMANDS_JS = (REPO_ROOT / "static" / "commands.js").read_text(encoding="utf-8")
 MESSAGES_JS = (REPO_ROOT / "static" / "messages.js").read_text(encoding="utf-8")
 ROUTES_PY = (REPO_ROOT / "api" / "routes.py").read_text(encoding="utf-8")
 STREAMING_PY = (REPO_ROOT / "api" / "streaming.py").read_text(encoding="utf-8")
+
+
+def _native_goal_impl(monkeypatch):
+    """Return the Agent module that defines ``GoalManager``, with its checkout on sys.path.
+
+    Agent 1e22223f ("refactor(goals): /goal becomes the hermes_cli/goals/ package") moved
+    ``hermes_cli/goals.py`` to ``hermes_cli/goals/manager.py``. ``hermes_cli.goals`` is now a
+    facade re-exporting the public API, while the private ``_DB_CACHE`` and the ``judge_goal``
+    global that ``GoalManager`` calls stay in ``hermes_cli.goals.manager``. On older Agents the
+    defining module is ``hermes_cli.goals`` itself. Clear and patch there, where the names are
+    looked up; the facade has no ``_DB_CACHE``, and patching its ``judge_goal`` reaches no
+    ``GoalManager`` call.
+
+    The checkout is the nearest parent holding ``hermes_state.py`` (the sibling top-level
+    module these tests import), not ``goals.__file__.parents[1]``: on the package that is
+    ``hermes_cli/``, not the checkout.
+    """
+    native_goals = pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    impl = importlib.import_module(native_goals.GoalManager.__module__)
+    here = Path(impl.__file__).resolve()
+    checkout = next((p for p in here.parents if (p / "hermes_state.py").is_file()), None)
+    assert checkout is not None, f"no Agent checkout (hermes_state.py) above {here}"
+    monkeypatch.syspath_prepend(str(checkout))
+    return impl
 
 
 def test_goal_command_payload_matches_gateway_controls(monkeypatch):
@@ -132,12 +157,11 @@ def test_has_active_goal_reports_only_active_state(monkeypatch):
 def test_profile_goal_evaluation_supports_native_judge_contract(monkeypatch, tmp_path):
     """Profile goals accept the current five-field native judge result."""
     from api import goals as webui_goals
-    native_goals = pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    native_goals = _native_goal_impl(monkeypatch)
 
     judge = lambda *args, **kwargs: ("continue", "work remains", False, None, False)
     monkeypatch.setattr(webui_goals, "judge_goal", judge)
     monkeypatch.setattr(native_goals, "judge_goal", judge)
-    monkeypatch.syspath_prepend(str(Path(native_goals.__file__).resolve().parents[1]))
     from hermes_constants import get_hermes_home
 
     original_home = get_hermes_home()
@@ -171,7 +195,7 @@ def test_profile_goal_evaluation_supports_native_judge_contract(monkeypatch, tmp
 def test_profile_goal_evaluation_preserves_native_wait_semantics(monkeypatch, tmp_path):
     """Profile goals park when the native judge returns a wait directive."""
     from api import goals as webui_goals
-    native_goals = pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    native_goals = _native_goal_impl(monkeypatch)
 
     judge = lambda *args, **kwargs: (
         "wait",
@@ -182,7 +206,6 @@ def test_profile_goal_evaluation_preserves_native_wait_semantics(monkeypatch, tm
     )
     monkeypatch.setattr(webui_goals, "judge_goal", judge)
     monkeypatch.setattr(native_goals, "judge_goal", judge)
-    monkeypatch.syspath_prepend(str(Path(native_goals.__file__).resolve().parents[1]))
     webui_goals._DB_CACHE.clear()
     native_goals._DB_CACHE.clear()
     __import__("hermes_state")
@@ -205,9 +228,8 @@ def test_profile_goal_evaluation_preserves_native_wait_semantics(monkeypatch, tm
 def test_profile_goal_context_isolated_across_threads(monkeypatch, tmp_path):
     """Concurrent profiles with the same session id cannot cross-write goals."""
     from api import goals as webui_goals
-    native_goals = pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    native_goals = _native_goal_impl(monkeypatch)
 
-    monkeypatch.syspath_prepend(str(Path(native_goals.__file__).resolve().parents[1]))
     from hermes_constants import get_hermes_home
 
     original_home = get_hermes_home()
@@ -248,14 +270,13 @@ def test_profile_goal_context_isolated_across_threads(monkeypatch, tmp_path):
 def test_profile_goal_falls_back_when_session_db_path_is_frozen(monkeypatch, tmp_path):
     """A context API alone cannot make an import-time SessionDB path profile-safe."""
     from api import goals as webui_goals
-    native_goals = pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
     # Ensure the agent dir is on sys.path before importing the sibling top-level
     # `hermes_state` module. importorskip("hermes_cli.goals") can succeed from a
     # cached sys.modules entry even after a prior shard test stripped the agent
     # dir from sys.path, but the bare `import hermes_state` below is uncached and
     # would then fail with ModuleNotFoundError under full-suite ordering (every
     # other test in this file already does this prepend).
-    monkeypatch.syspath_prepend(str(Path(native_goals.__file__).resolve().parents[1]))
+    native_goals = _native_goal_impl(monkeypatch)
     import hermes_state
 
     frozen_db_path = tmp_path / "frozen-home" / "state.db"
@@ -291,9 +312,8 @@ def test_profile_goal_falls_back_when_session_db_path_is_frozen(monkeypatch, tmp
 def test_profile_goal_context_resets_when_native_call_raises(monkeypatch, tmp_path):
     """A failed delegated call cannot leak its profile into the next task."""
     from api import goals as webui_goals
-    native_goals = pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    _native_goal_impl(monkeypatch)
 
-    monkeypatch.syspath_prepend(str(Path(native_goals.__file__).resolve().parents[1]))
     from hermes_constants import (
         get_hermes_home,
         reset_hermes_home_override,
