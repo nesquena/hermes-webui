@@ -2239,6 +2239,9 @@ window.renderTranscript=function(container, messages, opts){
     _recognition.onstart=()=>{ _finalText=''; };
 
     _recognition.onresult=(event)=>{
+      // A late result from a recognizer that was aborted for TTS must not
+      // write into the composer or schedule another send.
+      if(_voiceModeState!=='listening') return;
       // Reset silence timer on any result
       clearTimeout(_silenceTimer);
       let interim='';
@@ -2273,9 +2276,11 @@ window.renderTranscript=function(container, messages, opts){
     _recognition.onerror=(event)=>{
       clearTimeout(_silenceTimer);
       if(event.error==='no-speech'||event.error==='aborted'){
-        // Restart if still active
-        if(_voiceModeActive){
-          setTimeout(()=>{ if(_voiceModeActive) _startListening(); },800);
+        // Restart only if the recognizer still owns the listening state.
+        // Aborting for TTS fires 'aborted' after we switch to speaking; that
+        // must not reopen the mic underneath the playback.
+        if(_voiceModeActive&&_voiceModeState==='listening'){
+          setTimeout(()=>{ if(_voiceModeActive&&_voiceModeState==='listening') _startListening(); },800);
         }
         return;
       }
@@ -2285,9 +2290,9 @@ window.renderTranscript=function(container, messages, opts){
         showToast(messageKey?t(messageKey):t('mic_error')+event.error);
         return;
       }
-      // Other errors — try to restart
-      if(_voiceModeActive){
-        setTimeout(()=>{ if(_voiceModeActive) _startListening(); },1500);
+      // Other errors — try to restart only while still listening.
+      if(_voiceModeActive&&_voiceModeState==='listening'){
+        setTimeout(()=>{ if(_voiceModeActive&&_voiceModeState==='listening') _startListening(); },1500);
       }
     };
 
@@ -2315,8 +2320,11 @@ window.renderTranscript=function(container, messages, opts){
     if(typeof send==='function') send();
   }
 
-  function _speakResponse(){
+  function _speakResponse(opts){
     if(!_voiceModeActive) return;
+    const _rearm=!(opts&&opts.rearm===false);
+    const _resumeOrIdle=()=>{ if(_rearm) _startListening(); else _setState('idle'); };
+    const _finishVoiceSpeech=(delay)=>{ if(_rearm) _scheduleVoiceMicRearm(delay); else _setState('idle'); };
     // Bail out if the user navigated to a different session between send and
     // stream completion. The patched autoReadLastAssistant fires globally;
     // without this guard it would TTS-read the wrong session's last assistant
@@ -2324,7 +2332,7 @@ window.renderTranscript=function(container, messages, opts){
     const currentSid=(typeof S!=='undefined'&&S.session)?S.session.session_id:null;
     if(_voiceModeThinkingSid && currentSid && currentSid!==_voiceModeThinkingSid){
       _voiceModeThinkingSid=null;
-      _startListening();
+      _resumeOrIdle();
       return;
     }
     _voiceModeThinkingSid=null;
@@ -2332,11 +2340,11 @@ window.renderTranscript=function(container, messages, opts){
 
     // Find last assistant message
     const rows=document.querySelectorAll('.msg-row[data-role="assistant"], .assistant-segment[data-raw-text]');
-    if(!rows.length){ _startListening(); return; }
+    if(!rows.length){ _resumeOrIdle(); return; }
     const last=rows[rows.length-1];
     const speechText=String(last.dataset.speechText||'').trim();
     const rawText=speechText||last.dataset.rawText||'';
-    if(!rawText.trim()){ _startListening(); return; }
+    if(!rawText.trim()){ _resumeOrIdle(); return; }
 
     // Strip for TTS (reuse existing helper if available)
     let clean=rawText;
@@ -2353,7 +2361,7 @@ window.renderTranscript=function(container, messages, opts){
         .replace(/\n/g,' ')
         .trim();
     }
-    if(!clean){ _startListening(); return; }
+    if(!clean){ _resumeOrIdle(); return; }
 
     // Canonical replacement boundary — the same stop/start boundary as
     // autoReadLastAssistant()/speakMessage(). Entering voice-mode speech
@@ -2396,27 +2404,27 @@ window.renderTranscript=function(container, messages, opts){
             URL.revokeObjectURL(url);
             if(!_owns()) return;
             _ttsSpeaking=false;
-            _scheduleVoiceMicRearm(500);
+            _finishVoiceSpeech(500);
           };
           audio.onerror=function(){
             if(_playingEdgeAudio===audio) _playingEdgeAudio=null;
             URL.revokeObjectURL(url);
             if(!_owns()) return;
             _ttsSpeaking=false;
-            _scheduleVoiceMicRearm(1000);
+            _finishVoiceSpeech(1000);
           };
           audio.play().catch(function(){
             if(_playingEdgeAudio===audio) _playingEdgeAudio=null;
             URL.revokeObjectURL(url);
             if(!_owns()) return;
             _ttsSpeaking=false;
-            _scheduleVoiceMicRearm(1000);
+            _finishVoiceSpeech(1000);
           });
         })
         .catch(function(){
           if(!_owns()) return;
           _ttsSpeaking=false;
-          _scheduleVoiceMicRearm(1000);
+          _finishVoiceSpeech(1000);
         });
       return;
     }
@@ -2445,27 +2453,27 @@ window.renderTranscript=function(container, messages, opts){
           URL.revokeObjectURL(url);
           if(!_owns()) return;
           _ttsSpeaking=false;
-          _scheduleVoiceMicRearm(500);
+          _finishVoiceSpeech(500);
         };
         audio.onerror = () => {
           if(_playingEdgeAudio===audio) _playingEdgeAudio=null;
           URL.revokeObjectURL(url);
           if(!_owns()) return;
           _ttsSpeaking=false;
-          _scheduleVoiceMicRearm(1000);
+          _finishVoiceSpeech(1000);
         };
         audio.play().catch(e => {
           if(_playingEdgeAudio===audio) _playingEdgeAudio=null;
           URL.revokeObjectURL(url);
           if(!_owns()) return;
           _ttsSpeaking=false;
-          _scheduleVoiceMicRearm(1000);
+          _finishVoiceSpeech(1000);
         });
       })
       .catch(() => {
         if(!_owns()) return;
         _ttsSpeaking=false;
-        _scheduleVoiceMicRearm(1000);
+        _finishVoiceSpeech(1000);
       });
       return;
     }
@@ -2496,27 +2504,27 @@ window.renderTranscript=function(container, messages, opts){
           URL.revokeObjectURL(url);
           if(!_owns()) return;
           _ttsSpeaking=false;
-          _scheduleVoiceMicRearm(500);
+          _finishVoiceSpeech(500);
         };
         audio.onerror = () => {
           if(_playingEdgeAudio===audio) _playingEdgeAudio=null;
           URL.revokeObjectURL(url);
           if(!_owns()) return;
           _ttsSpeaking=false;
-          _scheduleVoiceMicRearm(1000);
+          _finishVoiceSpeech(1000);
         };
         audio.play().catch(() => {
           if(_playingEdgeAudio===audio) _playingEdgeAudio=null;
           URL.revokeObjectURL(url);
           if(!_owns()) return;
           _ttsSpeaking=false;
-          _scheduleVoiceMicRearm(1000);
+          _finishVoiceSpeech(1000);
         });
       })
       .catch(() => {
         if(!_owns()) return;
         _ttsSpeaking=false;
-        _scheduleVoiceMicRearm(1000);
+        _finishVoiceSpeech(1000);
       });
       return;
     }
@@ -2552,27 +2560,27 @@ window.renderTranscript=function(container, messages, opts){
           URL.revokeObjectURL(url);
           if(!_owns()) return;
           _ttsSpeaking=false;
-          _scheduleVoiceMicRearm(500);
+          _finishVoiceSpeech(500);
         };
         audio.onerror = () => {
           if(_playingEdgeAudio===audio) _playingEdgeAudio=null;
           URL.revokeObjectURL(url);
           if(!_owns()) return;
           _ttsSpeaking=false;
-          _scheduleVoiceMicRearm(1000);
+          _finishVoiceSpeech(1000);
         };
         audio.play().catch(e => {
           if(_playingEdgeAudio===audio) _playingEdgeAudio=null;
           URL.revokeObjectURL(url);
           if(!_owns()) return;
           _ttsSpeaking=false;
-          _scheduleVoiceMicRearm(1000);
+          _finishVoiceSpeech(1000);
         });
       })
       .catch(() => {
         if(!_owns()) return;
         _ttsSpeaking=false;
-        _scheduleVoiceMicRearm(1000);
+        _finishVoiceSpeech(1000);
       });
       return;
     }
@@ -2596,8 +2604,8 @@ window.renderTranscript=function(container, messages, opts){
       if(_ttsGeneration!==_voiceGenStart) return;
       _browserTtsSuppressNextErrorRearm=false;
       _clearBrowserTtsRecovery();
-      // After speaking, go back to listening
-      _scheduleVoiceMicRearm(500);
+      // After speaking, go back to listening only when this turn owned a mic.
+      if(_rearm) _scheduleVoiceMicRearm(500); else _setState('idle');
     };
     utter.onerror=()=>{
       if(_ttsGeneration!==_voiceGenStart) return;
@@ -2606,7 +2614,7 @@ window.renderTranscript=function(container, messages, opts){
         _browserTtsSuppressNextErrorRearm=false;
         return;
       }
-      _scheduleVoiceMicRearm(1000);
+      _finishVoiceSpeech(1000);
     };
 
     _armBrowserTtsRecovery(clean, utter.rate);
@@ -2614,7 +2622,7 @@ window.renderTranscript=function(container, messages, opts){
       speechSynthesis.speak(utter);
     }catch(_){
       _clearBrowserTtsRecovery();
-      _scheduleVoiceMicRearm(1000);
+      _finishVoiceSpeech(1000);
     }
   }
 
@@ -2646,8 +2654,16 @@ window.renderTranscript=function(container, messages, opts){
   // own speak-and-resume flow instead of the default auto-read.
   const _origAutoRead=(typeof autoReadLastAssistant==='function')?autoReadLastAssistant:null;
   window.autoReadLastAssistant=function(){
-    if(_voiceModeActive&&_voiceModeState==='thinking'){
-      _speakResponse();
+    const rows=document.querySelectorAll('.msg-row[data-role="assistant"], .assistant-segment[data-raw-text]');
+    const last=rows.length?rows[rows.length-1]:null;
+    const hasSpeech=!!(last&&String(last.dataset.speechText||'').trim());
+    if(_voiceModeActive&&(_voiceModeState==='thinking'||hasSpeech)){
+      const rearm=(_voiceModeState==='thinking'||_voiceModeState==='listening');
+      if(typeof _recognition!=='undefined'&&_recognition){
+        try{_recognition.abort();}catch(_){}
+      }
+      clearTimeout(_silenceTimer);
+      _speakResponse({rearm});
       return;
     }
     if(_origAutoRead) _origAutoRead.apply(this,arguments);

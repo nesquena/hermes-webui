@@ -270,3 +270,17 @@ def test_voice_mode_active_state_is_persisted_for_refresh():
     assert "localStorage.setItem('hermes-voice-mode-active','true')" in boot
     assert "localStorage.removeItem('hermes-voice-mode-active')" in boot
     assert "localStorage.getItem('hermes-voice-mode-active')" in boot
+
+def test_auto_read_speaks_summary_for_non_mic_turns():
+    boot = (Path(__file__).resolve().parent.parent / "static" / "boot.js").read_text(encoding="utf-8")
+    override = boot.split("window.autoReadLastAssistant=function(){", 1)[1]
+    override = override.split("if(_origAutoRead)", 1)[0]
+    assert "dataset.speechText" in override
+    assert "_speakResponse" in override
+
+
+def test_speak_response_rearm_is_optional():
+    boot = (Path(__file__).resolve().parent.parent / "static" / "boot.js").read_text(encoding="utf-8")
+    fn = boot.split("function _speakResponse(opts)", 1)[1].split("\n  }", 1)[0]
+    assert "_rearm" in fn
+    assert "if(_rearm)" in fn
