@@ -169,6 +169,7 @@ function saveInflightState(){}
 function clearInflightState(){}
 function queueSessionMessage(sid, payload){
   rec('queueSessionMessage', sid, payload && payload.text);
+  rec('queueAgentMessage', sid, payload && payload.agent_message);
   (QUEUE[sid] = QUEUE[sid] || []).push(payload);
 }
 async function _trySteer(text){ rec('_trySteer', text); }
@@ -187,7 +188,7 @@ let plan = [];
 async function api(url, opts){
   if(url !== '/api/chat/start') throw new Error('unexpected api ' + url);
   const body = JSON.parse(opts.body);
-  starts.push({session_id: body.session_id, message: body.message, goal: body.goal_continuation_id});
+  starts.push({session_id: body.session_id, message: body.message, agent_message: body.agent_message, goal: body.goal_continuation_id});
   const step = plan.shift() || {};
   if(step.typeDuring !== undefined){
     input.value = step.typeDuring;
@@ -251,7 +252,7 @@ __SEND__
       const next = (QUEUE[S.session.session_id] || []).shift();
       if(next){
         input.value = next.text || '';
-        await send({goalContinuationId: next.goal_continuation_id || ''});
+        await send({goalContinuationId: next.goal_continuation_id || '', agentMessage: next.agent_message || ''});
         await tick();
       }
     } else if(step.send){
@@ -332,7 +333,9 @@ def test_off_screen_conflict_queues_the_whole_message_with_its_skill_as_master()
     result = _run(*_fail_off_screen())
     (first,) = result["starts"]
     assert first["session_id"] == "A"
-    assert _skill_count(first["message"]) == 1
+    # #5896: the visible/persisted message stays raw; the skill block is the
+    # model-facing text carried beside it.
+    assert _skill_count(first["agent_message"]) == 1
     assert first["message"].endswith("hello")
     # One queued copy for A: exactly the message that was posted, skill and text.
     assert _calls(result, "queueSessionMessage") == [["A", first["message"]]]
@@ -348,7 +351,8 @@ def test_off_screen_conflict_queued_copy_drains_with_the_skill_once():
     first, drained = result["starts"]
     assert drained["session_id"] == "A"
     assert drained["message"] == first["message"]
-    assert _skill_count(drained["message"]) == 1
+    assert drained["agent_message"] == first["agent_message"]
+    assert _skill_count(drained["agent_message"]) == 1
 
 
 @pytest.mark.parametrize("skill", [None, WRITER], ids=["plain", "with-skill"])
@@ -363,7 +367,7 @@ def test_off_screen_conflict_keeps_a_newer_draft_saved_in_the_issuing_chat(skill
     assert result["drafts"]["A"]["text"] == "follow-up"
     assert _calls(result, "queueSessionMessage") == [["A", first["message"]]]
     if skill:
-        assert _skill_count(first["message"]) == 1 and first["message"].endswith("first")
+        assert _skill_count(first["agent_message"]) == 1 and first["message"].endswith("first")
     else:
         assert first["message"] == "first"
     assert _calls(result, "loadSession") == [["A"]]
@@ -402,7 +406,8 @@ def test_control_on_screen_conflict_still_queues_the_skill_message():
     result = _run(_use(WRITER), _type("hello"), _send(start="409-conflict"))
     queued = _calls(result, "queueSessionMessage")
     assert len(queued) == 1 and queued[0][0] == "A"
-    assert _skill_count(queued[0][1]) == 1
+    assert queued[0][1] == "hello"
+    assert _skill_count(_calls(result, "queueAgentMessage")[0][1]) == 1
 
 
 # ── the on-screen restore is unchanged ──────────────────────────────────────

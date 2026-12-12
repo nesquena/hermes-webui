@@ -426,8 +426,14 @@ class TestFrontendWiring:
         # Round 5 (CORE): the ID must reach send() as an ARGUMENT. Publishing it
         # to a module slot let any concurrent send read it, which is how a
         # genuine user turn consumed the pending goal.
-        assert "send({goalContinuationId:next.goal_continuation_id||''})" in self._ui(), (
+        ui = self._ui()
+        call_start = ui.find("send({goalContinuationId:next.goal_continuation_id||''")
+        assert call_start != -1, (
             "the queue drain must pass the entry's continuation ID into send()"
+        )
+        call = ui[call_start:ui.index("}", call_start)]
+        assert "agentMessage:next.agent_message||''" in call, (
+            "the drained entry must carry the model-facing text of the posted turn"
         )
 
     def test_send_binds_the_id_from_its_argument(self):

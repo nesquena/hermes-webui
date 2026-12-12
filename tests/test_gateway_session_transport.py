@@ -300,6 +300,185 @@ def test_display_projection_keeps_native_identity_without_inventing_merge_id():
     assert "id" not in rows[0]  # state.db cold reads do not synthesize this either
 
 
+def test_canonical_display_restores_the_raw_skill_command():
+    """The Gateway stores the model-facing expansion as prompt.submit.text, so
+    its display history shows the expansion. The WebUI transcript must keep the
+    raw `/skill ...` command on this turn (#5896 re-gate)."""
+    rows = sessions.display_history({"display_messages": [
+        {"role": "user", "text": "older question"},
+        {"role": "assistant", "text": "older answer"},
+        {"role": "user", "text": "EXPANSION"},
+        {"role": "assistant", "text": "answer"},
+    ]})
+    sessions.restore_raw_display_turn(rows, "EXPANSION", "/my-skill do x")
+    assert [row["content"] for row in rows] == [
+        "older question", "older answer", "/my-skill do x", "answer",
+    ]
+    # No skill turn: the display history is left untouched.
+    plain = sessions.display_history({"display_messages": [
+        {"role": "user", "text": "plain question"},
+    ]})
+    sessions.restore_raw_display_turn(plain, None, None)
+    assert plain[0]["content"] == "plain question"
+
+    # Native multimodal content keeps its image parts; only the text part is
+    # replaced with the raw command.
+    rich = [{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "EXPANSION"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ],
+    }]
+    sessions.restore_raw_display_turn(rich, "EXPANSION", "/my-skill do x")
+    assert rich[0]["content"][0] == {"type": "text", "text": "/my-skill do x"}
+    assert rich[0]["content"][1]["type"] == "image_url"
+
+
+def test_raw_skill_pairs_keep_spellings_in_order():
+    """Native identity decides which turn owns a recorded raw command; the
+    expansion text is only used when the correspondence is unambiguous."""
+    pairs = sessions.raw_skill_pairs([
+        {"role": "user", "content": "EXPANSION", "_skill_raw_user_text": "/my_skill x", "row_id": 3},
+        {"role": "assistant", "content": "answer"},
+        {"role": "user", "content": "EXPANSION", "_skill_raw_user_text": "/my-skill x", "row_id": 5},
+    ])
+    assert pairs == [
+        {"identity": ("row_id", "3"), "expansion": "EXPANSION", "raw": "/my_skill x"},
+        {"identity": ("row_id", "5"), "expansion": "EXPANSION", "raw": "/my-skill x"},
+    ]
+
+    # Equal text, distinct identities: each row keeps its own spelling, and the
+    # ordinary row with the same text is left alone.
+    rows = [
+        {"role": "user", "content": "EXPANSION", "row_id": 1},
+        {"role": "assistant", "content": "answer", "row_id": 2},
+        {"role": "user", "content": "EXPANSION", "row_id": 3},
+        {"role": "user", "content": "EXPANSION", "row_id": 5},
+    ]
+    assert sessions.occurrence_aligned_raw_texts(rows, pairs) == {
+        2: "/my_skill x", 3: "/my-skill x",
+    }
+
+    # Legacy rows without identity: two equal rows leave the correspondence
+    # ambiguous, so neither is rewritten.
+    ambiguous = [
+        {"role": "user", "content": "EXPANSION"},
+        {"role": "user", "content": "EXPANSION"},
+    ]
+    legacy = [{"identity": None, "expansion": "EXPANSION", "raw": "/only x"}]
+    assert sessions.occurrence_aligned_raw_texts(ambiguous, legacy) == {}
+
+    # One row, one pair: unambiguous, so the legacy row is repaired.
+    single = [
+        {"role": "user", "content": "HELLO"},
+        {"role": "user", "content": "EXPANSION"},
+    ]
+    assert sessions.occurrence_aligned_raw_texts(single, legacy) == {1: "/only x"}
+
+
+def test_canonical_adoption_keeps_each_turns_own_skill_spelling(monkeypatch):
+    """#5896 re-gate: `/my_skill x` then `/my-skill x` resolve to the SAME
+    expansion, so a text-keyed expansion->raw map rewrites both saved rows
+    with one spelling. The canonical Gateway adoption must give every row the
+    command its own turn sent, and keep the model-context link per turn."""
+    import queue as _queue
+
+    import api.gateway_chat as gateway_chat
+    from api.config import STREAMS, STREAMS_LOCK
+    from api.models import Session
+
+    expansion = "EXPANSION-BODY"
+    session = Session(session_id="canonical-skill-spelling", workspace="/tmp")
+    session.messages = [
+        {"role": "user", "content": "/my_skill x", "timestamp": 1.0},
+        {"role": "assistant", "content": "older", "timestamp": 2.0},
+    ]
+    session.context_messages = [
+        {"role": "user", "content": expansion, "timestamp": 1.0, "row_id": 1},
+        {"role": "assistant", "content": "older", "timestamp": 2.0, "row_id": 2},
+        {
+            "role": "user",
+            "content": expansion,
+            "timestamp": 3.0,
+            "_skill_raw_user_text": "/my_skill x",
+            "row_id": 3,
+        },
+        {"role": "assistant", "content": "older two", "timestamp": 4.0, "row_id": 4},
+    ]
+    session.pending_user_message = "/my-skill x"
+    session.active_stream_id = "stream-canonical-spelling"
+
+    snapshot = {
+        "display_messages": [
+            {"role": "user", "text": expansion, "row_id": 1, "timestamp": 1.0},
+            {"role": "assistant", "text": "older", "row_id": 2, "timestamp": 2.0},
+            {"role": "user", "text": expansion, "row_id": 3, "timestamp": 3.0},
+            {"role": "assistant", "text": "older two", "row_id": 4, "timestamp": 4.0},
+            {"role": "user", "text": expansion, "row_id": 5, "timestamp": 5.0},
+            {"role": "assistant", "text": "answer", "row_id": 6, "timestamp": 6.0},
+        ],
+        "messages": [
+            {"role": "user", "content": expansion, "row_id": 1, "timestamp": 1.0},
+            {"role": "assistant", "content": "older", "row_id": 2, "timestamp": 2.0},
+            {"role": "user", "content": expansion, "row_id": 3, "timestamp": 3.0},
+            {"role": "assistant", "content": "older two", "row_id": 4, "timestamp": 4.0},
+            {"role": "user", "content": expansion, "row_id": 5, "timestamp": 5.0},
+            {"role": "assistant", "content": "answer", "row_id": 6, "timestamp": 6.0},
+        ],
+        "info": {"model": "test-model", "provider": None},
+    }
+
+    stream_id = "stream-canonical-spelling"
+    with STREAMS_LOCK:
+        STREAMS[stream_id] = _queue.Queue()
+
+    monkeypatch.setattr(
+        sessions, "run_session", lambda *a, **k: ("answer", {}, snapshot)
+    )
+    monkeypatch.setattr(sessions, "configured", lambda *a, **k: True)
+    monkeypatch.setattr(
+        sessions,
+        "config_for_session",
+        lambda _shape: {"webui_gateway_session_transport": "local"},
+    )
+    monkeypatch.setattr(gateway_chat, "get_session", lambda _sid: session)
+    monkeypatch.setattr(gateway_chat, "_stream_writeback_is_current", lambda *a, **k: True)
+    monkeypatch.setattr(gateway_chat, "_gateway_use_runs_api_enabled", lambda _cfg: True)
+    monkeypatch.setattr(
+        gateway_chat, "_gateway_reasoning_effort_for_request", lambda *a, **k: None
+    )
+    monkeypatch.setattr(Session, "save", lambda *_a, **_k: None)
+
+    try:
+        gateway_chat._run_gateway_chat_streaming(
+            session_id="canonical-skill-spelling",
+            msg_text="/my-skill x",
+            model="test-model",
+            workspace="/tmp",
+            stream_id=stream_id,
+            agent_message=expansion,
+        )
+    finally:
+        with STREAMS_LOCK:
+            STREAMS.pop(stream_id, None)
+
+    user_rows = [
+        row["content"] for row in session.messages if row.get("role") == "user"
+    ]
+    # The ordinary earlier message keeps its text; each skill turn keeps the
+    # command it actually sent, matched by row identity.
+    assert user_rows == [expansion, "/my_skill x", "/my-skill x"], user_rows
+    context_rows = [
+        row for row in session.context_messages if row.get("role") == "user"
+    ]
+    assert [row.get("_skill_raw_user_text") for row in context_rows] == [
+        None,
+        "/my_skill x",
+        "/my-skill x",
+    ], context_rows
+
+
 def test_distinct_clarification_ids_do_not_collapse_equal_questions():
     from api import clarify
     sid = "canonical-clarify-identity-test"
@@ -1112,3 +1291,69 @@ def test_cancel_route_keeps_recovery_when_no_run_id_is_published(protocol, monke
 
     assert not worker.is_alive(), "the relay did not finish after the submission was released"
     assert "error" not in outcome, outcome.get("error")
+
+def test_run_session_carries_model_text_into_the_session_request(monkeypatch):
+    """#5896 re-gate: the Gateway session RPC must send the model-facing text
+    (the resolved skill expansion) in `session_request.text`, not the raw
+    `/skill …` command. Removing the `model_text` forwarding fails here."""
+    from types import SimpleNamespace
+
+    captured = {}
+
+    class FakeRelay:
+        def __init__(self, session_id, stream_id, home, request, emit, cancel, record,
+                     connector=None, *, recovering=False):
+            captured["request"] = request
+            self.snapshot = None
+
+        async def run(self):
+            return "ok", {}
+
+    monkeypatch.setattr(sessions, "SessionRelay", FakeRelay)
+    monkeypatch.setattr(
+        sessions, "config_for_session",
+        lambda _cfg: {"webui_gateway_session_transport": "local"},
+    )
+    monkeypatch.setattr("api.profiles.get_hermes_home_for_profile", lambda _p: "/tmp")
+
+    sessions.run_session(
+        SimpleNamespace(profile="default", session_id="s1"),
+        "stream",
+        "/skill-a x",
+        emit=None, cancel=None, record=None,
+        model_text="EXPANSION",
+    )
+
+    assert captured["request"]["text"] == "EXPANSION"
+
+
+def test_run_session_keeps_raw_text_when_no_model_text(monkeypatch):
+    """A non-skill turn still sends its text unchanged."""
+    from types import SimpleNamespace
+
+    captured = {}
+
+    class FakeRelay:
+        def __init__(self, session_id, stream_id, home, request, emit, cancel, record,
+                     connector=None, *, recovering=False):
+            captured["request"] = request
+            self.snapshot = None
+
+        async def run(self):
+            return "ok", {}
+
+    monkeypatch.setattr(sessions, "SessionRelay", FakeRelay)
+    monkeypatch.setattr(
+        sessions, "config_for_session",
+        lambda _cfg: {"webui_gateway_session_transport": "local"},
+    )
+    monkeypatch.setattr("api.profiles.get_hermes_home_for_profile", lambda _p: "/tmp")
+
+    sessions.run_session(
+        SimpleNamespace(profile="default", session_id="s1"),
+        "stream",
+        "hello",
+        emit=None, cancel=None, record=None,
+    )
+
+    assert captured["request"]["text"] == "hello"

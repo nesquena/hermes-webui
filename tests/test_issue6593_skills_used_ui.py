@@ -509,10 +509,11 @@ def test_active_stream_conflict_keeps_resolved_use_payload():
           assert.strictEqual(queued.length,1);
           assert.strictEqual(queued[0].sid,'A');
           assert.strictEqual(queued[0].payload.files.length,0);
-          assert.ok(queued[0].payload.text.includes('/use writer'));
-          assert.ok(queued[0].payload.text.includes('[FORCED SKILL CONTEXT: writer]'));
-          assert.ok(queued[0].payload.text.includes('follow the guide'));
-          assert.ok(queued[0].payload.text.endsWith('hello'));
+          assert.strictEqual(queued[0].payload.text,'hello');
+          assert.ok(queued[0].payload.agent_message.includes('/use writer'));
+          assert.ok(queued[0].payload.agent_message.includes('[FORCED SKILL CONTEXT: writer]'));
+          assert.ok(queued[0].payload.agent_message.includes('follow the guide'));
+          assert.ok(queued[0].payload.agent_message.endsWith('hello'));
           assert.strictEqual(_forcedSkillDirectivePending,null);
         })().catch(error=>{console.error(error);process.exit(1);});
         """
