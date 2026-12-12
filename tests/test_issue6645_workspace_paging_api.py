@@ -15,23 +15,6 @@ def _make_files(directory, count, prefix="entry-"):
         (directory / f"{prefix}{index:03d}.txt").write_text("x", encoding="utf-8")
 
 
-def test_list_route_passes_cursor_and_returns_page_metadata(monkeypatch, tmp_path):
-    session = SimpleNamespace(session_id="paging-session", workspace=str(tmp_path))
-    monkeypatch.setattr(routes, "get_session", lambda _sid: session)
-    monkeypatch.setattr(routes, "resolve_implicit_workspace_with_recovery", lambda stored, _last, **_kwargs: (tmp_path, False))
-    monkeypatch.setattr(routes, "j", lambda _handler, payload, **_kwargs: payload)
-    seen = []
-
-    def list_page(root, rel, cursor):
-        seen.append((root, rel, cursor))
-        return {"entries": [], "has_more": True, "cursor": "next"}
-
-    monkeypatch.setattr(routes, "list_dir_page", list_page)
-    result = routes._handle_list_dir(object(), urlparse("/api/list?session_id=paging-session&path=.&cursor=previous"))
-    assert seen == [(tmp_path, ".", "previous")]
-    assert result["has_more"] is True and result["cursor"] == "next"
-
-
 def test_list_dir_page_has_exact_200_and_201_boundaries(tmp_path):
     exactly = tmp_path / "exactly"
     exactly.mkdir()

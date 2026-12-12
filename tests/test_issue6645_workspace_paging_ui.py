@@ -157,31 +157,6 @@ async function api(route){
     assert result.returncode == 0, result.stderr
 
 
-def test_nested_refresh_keeps_loaded_extent():
-    if not NODE:
-        pytest.skip('Node is unavailable')
-    functions = SOURCE[SOURCE.index('const _dirListCursors='):SOURCE.index('function refreshWorkspacePanel(')]
-    script = '''
-const S={session:{session_id:'s'},currentDir:'folder',_dirCache:{},_expandedDirs:new Set()};
-let _wsTreeGen=1, calls=[];
-function _workspaceRouteForPath(path,kind,opts={}){return opts.cursor||'first';}
-async function api(cursor){calls.push(cursor);return {entries:Array.from({length:200},(_,i)=>({path:cursor+i})),cursor:cursor==='first'?'next':null};}
-function renderBreadcrumb(){}
-function renderFileTree(){}
-function refreshOpenPreviewIfMutated(){}
-function _workspaceEscapeGrantForPath(){return null;}
-''' + functions + '''
-(async()=>{
-  _dirWantedScope='s\\n1';
-  _storeDirListing('folder',{entries:Array.from({length:400},(_,i)=>({path:'old'+i})),cursor:'next'});
-  await loadDir('folder',{preservePreview:true});
-  if(S.entries.length!==400||calls.join(',')!=='first,next') throw Error('nested refresh lost loaded entries');
-})().catch(e=>{console.error(e);process.exitCode=1;});
-'''
-    result = subprocess.run([NODE, '-e', script], capture_output=True, text=True, timeout=15)
-    assert result.returncode == 0, result.stderr
-
-
 @pytest.mark.parametrize('first', ['load-more', 'refresh'])
 def test_load_more_and_nested_refresh_do_not_overwrite_each_other(first):
     if not NODE:

@@ -1651,7 +1651,7 @@ def _workspace_cursor(key, target, identity, token=None):
             raise ValueError()
         data = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
         value = data['k']
-        if data['v'] != 1 or not isinstance(value, list) or len(value) != 3 or type(value[0]) is not int or value[0] not in (0, 1, 2) or not all(isinstance(v, str) for v in value[1:]) or value[1] != value[2].lower():
+        if data['v'] != 1 or not isinstance(value, list) or len(value) != 3 or type(value[0]) is not int or value[0] not in (0, 1, 2) or not all(isinstance(v, str) for v in value[1:]):
             raise ValueError()
         return tuple(value)
     except (ValueError, TypeError, KeyError, UnicodeError):
