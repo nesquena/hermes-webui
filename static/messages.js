@@ -11214,11 +11214,15 @@ function attachBtwStream(parentSid, streamId, question){
     // The bubble is appended to #msgInner, which belongs to whichever session
     // is on screen. A /btw answer is ephemeral and belongs only to the session
     // that asked the question, so every caller (token, done) has to refuse to
-    // paint into a different chat. Switching back while the stream is still
-    // live re-creates the bubble on the next token from the accumulated
-    // `answer`; `done` closes the stream, so a completed answer does not come
-    // back when the chat is revisited.
-    if(!(S.session&&S.session.session_id===parentSid)) return;
+    // paint into a different chat. A bare session-id comparison is not enough:
+    // loadSession() replaces #msgInner with the loading placeholder while
+    // S.session still points at the session being left, so an answer for A
+    // would land on top of B's placeholder. `_isSessionCurrentPane()` also
+    // rejects a pane whose destination session is still loading. Switching
+    // back while the stream is still live re-creates the bubble on the next
+    // token from the accumulated `answer`; `done` closes the stream, so a
+    // completed answer does not come back when the chat is revisited.
+    if(!_isSessionCurrentPane(parentSid)) return;
     if(btwRow&&btwRow.isConnected) return;
     const inner=$('msgInner');
     if(!inner) return;
@@ -11254,7 +11258,7 @@ function attachBtwStream(parentSid, streamId, question){
       const d=JSON.parse(e.data);
       if(d.answer&&!answer) answer=d.answer;
     }catch(_){}
-    if(S.session&&S.session.session_id===parentSid) _ensureBtwRow();
+    if(_isSessionCurrentPane(parentSid)) _ensureBtwRow();
     if(btwRow&&btwRow.isConnected){
       const ansEl=btwRow.querySelector('.msg-btw-answer');
       if(ansEl) ansEl.innerHTML=renderMd(answer||t('btw_no_answer'));
