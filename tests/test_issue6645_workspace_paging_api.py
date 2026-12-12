@@ -15,38 +15,44 @@ def _make_files(directory, count, prefix="entry-"):
         (directory / f"{prefix}{index:03d}.txt").write_text("x", encoding="utf-8")
 
 
-def test_list_dir_page_has_exact_200_boundary(tmp_path):
-    exactly = tmp_path / "exactly"
-    exactly.mkdir()
-    _make_files(exactly, 200)
-    page = workspace.list_dir_page(exactly)
-    assert len(page["entries"]) == 200
-    assert page["has_more"] is False
-    assert page["cursor"] is None
-
-
-
-def test_list_dir_page_uses_workspace_rank(tmp_path):
-    root = tmp_path / "workspace"
-    root.mkdir()
-    external = tmp_path / "outside.txt"
-    external.write_text("x", encoding="utf-8")
-    try:
-        for index in range(199):
-            (root / f"link-{index:03d}").symlink_to(external)
-    except OSError:
-        pytest.skip("symlink creation unavailable")
-    (root / "folder").mkdir()
-    (root / "only-file.txt").write_text("x", encoding="utf-8")
-
-    first = workspace.list_dir_page(root)
-    second = workspace.list_dir_page(root, cursor=first["cursor"])
-    entries = first["entries"] + second["entries"]
-
-    assert len(entries) == 201
-    assert second["entries"][0]["workspace_sort_rank"] == 2
-    assert first["entries"][-1]["name"] == "folder"
-    assert second["entries"][0]["name"] == "only-file.txt"
+@pytest.mark.parametrize('use_dir_fd', [False, True])
+@pytest.mark.parametrize('case', ['rank', 'case-ties'])
+def test_page_boundary_preserves_order(monkeypatch, tmp_path, use_dir_fd, case):
+    if use_dir_fd and not workspace._DIR_FD_OK:
+        pytest.skip('anchored directory enumeration unavailable')
+    monkeypatch.setattr(workspace, '_DIR_FD_OK', use_dir_fd)
+    if case == 'rank':
+        root = tmp_path / 'workspace'
+        root.mkdir()
+        external = tmp_path / 'outside.txt'
+        external.write_text('x', encoding='utf-8')
+        try:
+            for index in range(199):
+                (root / f'link-{index:03d}').symlink_to(external)
+        except (OSError, NotImplementedError):
+            pytest.skip('symlink creation unavailable')
+        (root / 'folder').mkdir()
+        (root / 'only-file.txt').write_text('x', encoding='utf-8')
+        first = workspace.list_dir_page(root)
+        second = workspace.list_dir_page(root, cursor=first['cursor'])
+        assert len(first['entries'] + second['entries']) == 201
+        assert first['entries'][-1]['name'] == 'folder'
+        assert second['entries'][0]['name'] == 'only-file.txt'
+        assert second['entries'][0]['workspace_sort_rank'] == 2
+    else:
+        _make_files(tmp_path, 199, prefix='0-')
+        (tmp_path / 'A.txt').write_text('a')
+        (tmp_path / 'a.txt').write_text('a')
+        if (tmp_path / 'A.txt').samefile(tmp_path / 'a.txt'):
+            pytest.skip('case-insensitive filesystem')
+        try:
+            (tmp_path / 'broken').symlink_to(tmp_path / 'missing')
+        except (OSError, NotImplementedError):
+            pytest.skip('symlink creation unavailable')
+        first = workspace.list_dir_page(tmp_path)
+        second = workspace.list_dir_page(tmp_path, cursor=first['cursor'])
+        assert first['entries'][-1]['name'] == 'A.txt'
+        assert [entry['name'] for entry in second['entries']] == ['a.txt']
 
 
 def test_list_dir_page_validates_signed_directory_cursor(tmp_path):
@@ -111,24 +117,6 @@ def test_escape_list_route_passes_cursor_and_returns_page_metadata(monkeypatch, 
     assert result["has_more"] is True and result["cursor"] == "next"
 
 
-def test_case_ties_and_filtered_links_cross_page_boundary(tmp_path, monkeypatch):
-    _make_files(tmp_path, 199, prefix='0-')
-    (tmp_path / 'A.txt').write_text('a')
-    (tmp_path / 'a.txt').write_text('a')
-    if (tmp_path / 'A.txt').samefile(tmp_path / 'a.txt'):
-        pytest.skip('case-insensitive filesystem')
-    try:
-        (tmp_path / 'broken').symlink_to(tmp_path / 'missing')
-    except (OSError, NotImplementedError):
-        pytest.skip('symlink creation unavailable')
-    for anchored in (False, True) if workspace._DIR_FD_OK else (False,):
-        monkeypatch.setattr(workspace, '_DIR_FD_OK', anchored)
-        first = workspace.list_dir_page(tmp_path)
-        second = workspace.list_dir_page(tmp_path, cursor=first['cursor'])
-        assert first['entries'][-1]['name'] == 'A.txt'
-        assert [entry['name'] for entry in second['entries']] == ['a.txt']
-
-
 def test_list_route_rejects_bad_cursor(monkeypatch, tmp_path):
     session = SimpleNamespace(session_id='s', workspace=str(tmp_path))
     monkeypatch.setattr(routes, 'get_session', lambda _sid: session)
@@ -137,15 +125,20 @@ def test_list_route_rejects_bad_cursor(monkeypatch, tmp_path):
     assert routes._handle_list_dir(object(), urlparse('/api/list?session_id=s&cursor=garbage'))[0] == 400
 
 
-@pytest.mark.skipif(os.name != 'posix', reason='non-UTF-8 path bytes require POSIX')
 @pytest.mark.parametrize('use_dir_fd', [False, True])
-def test_listing_pages_workspace_with_non_utf8_path(monkeypatch, tmp_path, use_dir_fd):
+@pytest.mark.parametrize('non_utf8', [False, True])
+def test_listing_page_boundaries_with_workspace_paths(monkeypatch, tmp_path, use_dir_fd, non_utf8):
     if use_dir_fd and not workspace._DIR_FD_OK:
         pytest.skip('anchored directory enumeration unavailable')
-    root = tmp_path / os.fsdecode(b'workspace-\xff')
+    if non_utf8 and os.name != 'posix':
+        pytest.skip('non-UTF-8 path bytes require POSIX')
+    root = tmp_path / (os.fsdecode(b'workspace-\xff') if non_utf8 else 'workspace')
     root.mkdir()
-    _make_files(root, 201)
+    _make_files(root, 200)
     monkeypatch.setattr(workspace, '_DIR_FD_OK', use_dir_fd)
+    exact = workspace.list_dir_page(root)
+    assert len(exact['entries']) == 200 and not exact['has_more'] and exact['cursor'] is None
+    (root / 'entry-200.txt').write_text('x', encoding='utf-8')
     first = workspace.list_dir_page(root)
     assert len(first['entries']) == 200 and first['has_more']
     second = workspace.list_dir_page(root, cursor=first['cursor'])

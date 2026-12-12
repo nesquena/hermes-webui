@@ -513,7 +513,7 @@ def _check(page, name, workspace):
         fail("could not expand alpha for the refresh check")
 
     # A second Right while the listing is still loading must not collapse it.
-    page.evaluate("() => { delete S._dirCache['alpha']; }")
+    page.evaluate("() => { _dropDirListing('alpha'); }")
     page.route("**/api/list?*", lambda route: (time.sleep(0.6), route.continue_()))
     page.focus(ROW_SEL.format("alpha"))
     page.keyboard.press("ArrowRight")
@@ -557,7 +557,7 @@ def _check(page, name, workspace):
     # moving, so the completing render still brings focus back to the nested
     # row. Deterministic: listings wait on barriers released from the test.
     page.evaluate(HOLD_FETCH_JS)
-    page.evaluate("() => { delete S._dirCache['beta']; window.__hold('path=beta'); }")
+    page.evaluate("() => { _dropDirListing('beta'); window.__hold('path=beta'); }")
     # The delayed expansion of beta starts first, by its real row handler.
     page.evaluate("() => document.querySelector('#fileTree [data-a11y-tree-path=\"beta\"]').click()")
     page.focus(ROW_SEL.format("alpha/inner.txt"))

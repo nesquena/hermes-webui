@@ -39,12 +39,3 @@ def test_refresh_workspace_panel_reloads_current_directory_with_expanded_refresh
     compact = body.replace(" ", "")
     assert "consttargetDir=S.currentDir||'.';" in compact
     assert "loadDir(targetDir,{refreshExpanded:true});" in compact
-
-
-def test_load_dir_can_refresh_all_expanded_descendants_when_requested():
-    block = _function_block(WORKSPACE_JS, "loadDir")
-    compact = block.replace(" ", "")
-    assert "constrefreshExpanded=!!(opts&&opts.refreshExpanded);" in compact
-    assert "if(!path||path==='.'||refreshExpanded){" in compact
-    assert "constexpanded=S._expandedDirs||newSet();" in compact
-    assert "await_refetchExpandedDirs(isCurrent);" in compact

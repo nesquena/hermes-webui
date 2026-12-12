@@ -12,22 +12,27 @@ SOURCE = (ROOT / 'static' / 'workspace.js').read_text(encoding='utf-8')
 NODE = shutil.which('node')
 
 
-def test_load_more_deduplicates_and_drops_stale_results():
+@pytest.mark.parametrize('is_escape', [False, True])
+def test_load_more_deduplicates_and_drops_stale_results(is_escape):
     node = shutil.which('node')
     if not node:
         pytest.skip('Node is unavailable')
     functions = SOURCE[SOURCE.index('const _dirListCursors='):SOURCE.index('async function loadDir(')]
+    normalize = SOURCE[SOURCE.index('function _normalizeWorkspaceRelPath('):SOURCE.index('function _isSameOrChildPath(')]
+    routes = SOURCE[SOURCE.index('function _workspaceRouteForPath('):SOURCE.index('async function authorizeWorkspaceEscapeNavigation(')]
     program = '''
 const S={session:{session_id:'s'},currentDir:'.',_dirCache:{}};
 let _wsTreeGen=1, requests=[], replies=[];
 function renderFileTree(){}
 function showToast(){throw new Error('unexpected toast');}
-function _workspaceRouteForPath(path,kind,opts){return opts.cursor||'first';}
+function _workspaceEscapeGrantForPath(){return ESCAPE?{token:'grant'}:null;}
 function api(url){requests.push(url);return new Promise(resolve=>replies.push(resolve));}
-''' + functions + '''
+''' + normalize + routes + functions + '''
 (async()=>{
-  _storeDirListing('.',{entries:[{path:'a'}],cursor:'next'});
+  _storeDirListing('.',{entries:[{path:'a'}],cursor:'next +/'});
   const loading=_loadMoreDir('.');
+  const url=new URL(requests[0],'http://example.test');
+  if(url.searchParams.get('cursor')!=='next +/'||url.pathname!==(ESCAPE?'/api/escape/list':'/api/list')) throw Error('cursor did not reach the list route');
   replies.shift()({entries:[{path:'a'},{path:'b'}],cursor:null});
   await loading;
   if(S.entries.map(x=>x.path).join(',')!=='a,b') throw Error('append or deduplication failed');
@@ -40,7 +45,7 @@ function api(url){requests.push(url);return new Promise(resolve=>replies.push(re
 
 })().catch(e=>{console.error(e);process.exitCode=1;});
 '''
-    result = subprocess.run([node, '-e', program], capture_output=True, text=True, timeout=15)
+    result = subprocess.run([node, '-e', program.replace('ESCAPE', 'true' if is_escape else 'false')], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
 
 
@@ -142,7 +147,7 @@ async function api(route){
   const [path,cursor]=route.split(':');
   if(cursor==='old') return {entries:[{path:'added'}],cursor:null};
   if(path===FAILED){
-    if(cursor==='first') return {entries:Array.from({length:200},(_,i)=>({path:'new'+i})),cursor:'second'};
+    if(cursor==='first') return {entries:[{path:'new0'}],cursor:'second'};
     throw Error('offline');
   }
   return {entries:[{path:'other'}],cursor:null};
@@ -150,13 +155,13 @@ async function api(route){
 ''' + paging + '''
 (async()=>{
   _dirWantedScope='sid\\n0';
-  const old=Array.from({length:201},(_,i)=>({path:'old'+i}));
+  const old=[{path:'old0'},{path:'old1'}];
   _storeDirListing(FAILED,{entries:old,cursor:'old'});
   await loadDir('.', {preservePreview:true});
   if(S._dirCache[FAILED]!==old||_dirListCursors.get(old)!=='old') throw Error('refresh lost usable listing');
   if(FAILED==='folder'&&renders!==2) throw Error('failed expanded refill interrupted the refresh');
   await _loadMoreDir(FAILED);
-  if(S._dirCache[FAILED].length!==202) throw Error('load more no longer works');
+  if(S._dirCache[FAILED].length!==3) throw Error('load more no longer works');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 '''
     script = script.replace('FAILED', json.dumps(failed_path))
@@ -182,7 +187,7 @@ function _workspaceEscapeGrantForPath(){return null;}
 ''' + functions + '''
 (async()=>{
   _dirWantedScope='s\\n1';
-  _storeDirListing('folder',{entries:Array.from({length:200},(_,i)=>({path:'old'+i})),cursor:'next'});
+  _storeDirListing('folder',{entries:[{path:'old0'}],cursor:'next'});
   const more=_loadMoreDir('folder');
   const refresh=loadDir('folder',{preservePreview:true});
   const extra=requests.find(r=>r.cursor==='next');
@@ -191,17 +196,17 @@ function _workspaceEscapeGrantForPath(){return null;}
   if(FIRST==='load-more'){
     extra.resolve({entries:[{path:'extra'}],cursor:null});
     await more;
-    initial.resolve({entries:Array.from({length:200},(_,i)=>({path:'fresh'+i})),cursor:'next'});
+    initial.resolve({entries:[{path:'fresh0'}],cursor:'next'});
     if(!await Promise.race([nextRequest.then(()=>true),refresh.then(()=>false)])) throw Error('refresh overwrote the newly loaded page');
     requests[2].resolve({entries:[{path:'extra'}],cursor:null});
     await refresh;
-    if(S.entries.length!==201||S.entries[200].path!=='extra') throw Error('refresh overwrote the newly loaded page');
+    if(S.entries.length!==2||S.entries[1].path!=='extra') throw Error('refresh overwrote the newly loaded page');
   }else{
-    initial.resolve({entries:Array.from({length:200},(_,i)=>({path:'fresh'+i})),cursor:'next'});
+    initial.resolve({entries:[{path:'fresh0'}],cursor:'next'});
     await refresh;
     extra.resolve({entries:[{path:'stale'}],cursor:null});
     await more;
-    if(S.entries.length!==200||S.entries[0].path!=='fresh0'||_dirListCursors.get(S.entries)!=='next') throw Error('stale load-more overwrote the refresh');
+    if(S.entries.length!==1||S.entries[0].path!=='fresh0'||_dirListCursors.get(S.entries)!=='next') throw Error('stale load-more overwrote the refresh');
   }
 })().catch(e=>{console.error(e);process.exitCode=1;});
 '''.replace('FIRST', json.dumps(first))
@@ -209,7 +214,7 @@ function _workspaceEscapeGrantForPath(){return null;}
     assert result.returncode == 0, result.stderr
 
 
-def test_hidden_expanded_folder_refills_only_after_parent_reopens():
+def _check_hidden_expanded_folder_refills_only_after_parent_reopens():
     if not NODE:
         pytest.skip('Node is unavailable')
     ui = (ROOT / 'static' / 'ui.js').read_text(encoding='utf-8')
@@ -230,8 +235,8 @@ async function api(route){
   calls.push(route);
   if(route==='.:first') return {entries:[{path:'parent'}],cursor:null};
   if(route==='parent:first') return {entries:[{path:'parent/child'}],cursor:null};
-  if(route==='parent/child:first') return {entries:Array.from({length:200},(_,i)=>({path:'parent/child/'+i})),cursor:'next'};
-  if(route==='parent/child:next') return {entries:[{path:'parent/child/200'}],cursor:null};
+  if(route==='parent/child:first') return {entries:[{path:'parent/child/0'}],cursor:'next'};
+  if(route==='parent/child:next') return {entries:[{path:'parent/child/1'}],cursor:null};
   throw Error('unexpected route '+route);
 }
 function renderBreadcrumb(){}
@@ -242,7 +247,7 @@ function _refreshGitBadge(){}
 (async()=>{
   _dirWantedScope='s\\n1';
   _storeDirListing('parent',{entries:[{path:'parent/child'}]});
-  _storeDirListing('parent/child',{entries:Array.from({length:201},(_,i)=>({path:'parent/child/'+i})),cursor:'next'});
+  _storeDirListing('parent/child',{entries:[{path:'parent/child/0'},{path:'parent/child/1'}],cursor:'next'});
   await loadDir('.',{preservePreview:true});
   if(calls.some(route=>route.startsWith('parent/child:'))) throw Error('refresh fetched hidden child');
   calls=[]; renders=[];
@@ -250,8 +255,8 @@ function _refreshGitBadge(){}
 ''' + expand_handler + '''
   await el.onclick({stopPropagation(){}});
   if(calls.slice().sort().join(',')!==['parent:first','parent/child:first','parent/child:next'].sort().join(',')) throw Error('reopening did not refill the visible child: '+calls);
-  if(S._dirCache['parent/child'].length!==201) throw Error('reopening lost loaded child entries');
-  if(renders.length!==1||renders[0]!==201) throw Error('tree rendered before the child finished refilling');
+  if(S._dirCache['parent/child'].length!==2) throw Error('reopening lost loaded child entries');
+  if(renders.length!==1||renders[0]!==2) throw Error('tree rendered before the child finished refilling');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 '''
     result = subprocess.run([NODE, '-e', script], capture_output=True, text=True, timeout=15)
@@ -299,7 +304,7 @@ function row(path){
     assert result.returncode == 0, result.stderr
 
 
-def test_nested_refresh_refills_descendants_and_skips_siblings():
+def _check_nested_refresh_refills_descendants_and_skips_siblings():
     if not NODE:
         pytest.skip('Node is unavailable')
     functions = SOURCE[SOURCE.index('const _dirListCursors='):SOURCE.index('function refreshWorkspacePanel(')]
@@ -308,9 +313,10 @@ const S={session:{session_id:'s'},currentDir:'a',_dirCache:{},_expandedDirs:new 
 let _wsTreeGen=1, calls=[];
 function _restoreExpandedDirs(){}
 function _workspaceRouteForPath(path,kind,opts={}){return path+':'+(opts.cursor||'first');}
-async function api(route){calls.push(route);return {entries:[{path:route+'/file'}],cursor:null};}
+async function api(route){calls.push(route);return {entries:[{path:route+'/file'}],cursor:route==='b:first'?'next':null};}
 function renderBreadcrumb(){}
 function renderFileTree(){}
+function _refreshGitBadge(){}
 function refreshOpenPreviewIfMutated(){}
 function _workspaceEscapeGrantForPath(){return null;}
 ''' + functions + '''
@@ -318,12 +324,23 @@ function _workspaceEscapeGrantForPath(){return null;}
   _dirWantedScope='s\\n1';
   _storeDirListing('a',{entries:[{path:'a/file'}]});
   _storeDirListing('a/child',{entries:[{path:'a/child/old'}]});
-  for(const path of ['b','c']) _storeDirListing(path,{entries:Array.from({length:201},(_,i)=>({path:path+'/'+i})),cursor:'next'});
+  for(const path of ['b','c']) _storeDirListing(path,{entries:[{path:path+'/0'},{path:path+'/1'}],cursor:'next'});
   await loadDir('a',{refreshExpanded:true,preservePreview:true});
   if(calls.join(',')!=='a:first,a/child:first') throw Error('refresh read the wrong folders: '+calls);
   if(S._dirCache['a/child'][0].path!=='a/child:first/file') throw Error('expanded child kept stale entries');
-  if(S._dirCache.b||S._dirCache.c||S._dirWanted.b!==201||S._dirWanted.c!==201) throw Error('unrelated folder extents were not retained for later');
+  if(S._dirCache.b||S._dirCache.c) throw Error('unrelated folders stayed cached');
+  calls=[];
+  await loadDir('.',{preservePreview:true});
+  if(!calls.includes('b:first')||!calls.includes('b:next')||S._dirCache.b.length!==2) throw Error('returning to root lost the loaded sibling extent');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 '''
     result = subprocess.run([NODE, '-e', script], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize('scenario', ['collapsed-parent', 'nested-siblings'])
+def test_refresh_refills_only_visible_folders(scenario):
+    if scenario == 'collapsed-parent':
+        _check_hidden_expanded_folder_refills_only_after_parent_reopens()
+    else:
+        _check_nested_refresh_refills_descendants_and_skips_siblings()

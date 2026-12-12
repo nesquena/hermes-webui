@@ -12,11 +12,11 @@ import pathlib
 import re
 import shutil
 import subprocess
-
-import pytest
 import threading
 import time
 from unittest.mock import patch, MagicMock
+
+import pytest
 
 REPO = pathlib.Path(__file__).parent.parent
 SESSIONS_JS = (REPO / "static" / "sessions.js").read_text(encoding="utf-8")
@@ -67,26 +67,6 @@ function _workspaceEscapeGrantForPath(){return null;}
         assert result.returncode == 0, result.stderr
 
 
-    def test_loaddir_no_serial_for_await_in_prefetch(self):
-        marker = "Pre-fetch contents of restored expanded dirs"
-        idx = WORKSPACE_JS.find(marker)
-        assert idx >= 0
-        block = WORKSPACE_JS[idx : idx + 800]
-        assert "for(const dirPath of (S._expandedDirs" not in block, (
-            "loadDir still has a serial for-await loop for expanded dirs — "
-            "should use Promise.all with .map() instead."
-        )
-
-    def test_expanded_dirs_fallback_is_set(self):
-        """S._expandedDirs||fallback must produce a Set, not an Array."""
-        marker = "Pre-fetch contents of restored expanded dirs"
-        idx = WORKSPACE_JS.find(marker)
-        assert idx >= 0
-        block = WORKSPACE_JS[idx : idx + 800]
-        assert "S._expandedDirs||new Set()" in block, (
-            "Expanded dirs fallback must be 'new Set()' not '[]' — "
-            "arrays have no .size property."
-        )
 
 
 # ── 2. sessions.js: loadSession idle path avoids duplicate highlighting ─

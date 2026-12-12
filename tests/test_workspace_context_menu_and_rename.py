@@ -339,26 +339,22 @@ function openFile(){}
 """ + workspace[start:end] + '\nasync ' + self._slice_function(name) + """
 (async()=>{
   await CREATE('sub');
-  if(!reloaded||request.body.path!=='sub/new') throw Error('target was not created and refreshed');
+  if(!reloaded||request.body.path!=='sub/new'||request.url!==ENDPOINT) throw Error('target was not created and refreshed');
 })().catch(e=>{console.error(e);process.exitCode=1;});
-""".replace('CREATE', name)
+""".replace('CREATE', name).replace('ENDPOINT', repr('/api/file/create' if name == 'promptNewFile' else '/api/file/create-dir'))
         result = subprocess.run([node, '-e', script], capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_prompt_new_file_posts_to_create_endpoint(self):
         body = self._slice_function("promptNewFile")
         self.assertIn("showPromptDialog", body)
-        self.assertIn("/api/file/create", body)
         self.assertIn("_workspaceCreateTargetLabel", body)
-        self.assertIn("_workspaceJoinTargetPath", body)
         self._assert_created_item_invalidates_target("promptNewFile")
 
     def test_prompt_new_folder_posts_to_create_dir_endpoint(self):
         body = self._slice_function("promptNewFolder")
         self.assertIn("showPromptDialog", body)
-        self.assertIn("/api/file/create-dir", body)
         self.assertIn("_workspaceCreateTargetLabel", body)
-        self.assertIn("_workspaceJoinTargetPath", body)
         self._assert_created_item_invalidates_target("promptNewFolder")
 
     def test_dead_workspace_session_helper_removed(self):
