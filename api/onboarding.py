@@ -803,6 +803,16 @@ def _provider_oauth_authenticated(provider: str, hermes_home: "Path") -> bool:
 
 def _status_from_runtime(cfg: dict, imports_ok: bool) -> dict:
     provider = _extract_current_provider(cfg)
+    # Existing configs written before #6894 still select ``mistralai``.  The
+    # setup catalog now uses the canonical ``mistral`` key, so readiness must
+    # interpret the saved selector through the same canonical setup metadata
+    # rather than treating it as an unknown provider.  Keep the raw selector
+    # for the returned current_provider field.
+    setup_provider = (
+        _canonicalise_provider_id(provider)
+        if _is_mistral_provider_identity(provider)
+        else provider
+    )
     model = _extract_current_model(cfg)
     base_url = _extract_current_base_url(cfg)
     env_values = _load_env_file(_get_active_hermes_home() / ".env")
@@ -813,8 +823,8 @@ def _status_from_runtime(cfg: dict, imports_ok: bool) -> dict:
 
     if provider_configured:
         try:
-            meta = _SUPPORTED_PROVIDER_SETUPS.get(provider, {})
-            if provider in _SUPPORTED_PROVIDER_SETUPS:
+            meta = _SUPPORTED_PROVIDER_SETUPS.get(setup_provider, {})
+            if setup_provider in _SUPPORTED_PROVIDER_SETUPS:
                 # key_optional providers (lmstudio, ollama, custom) are ready as
                 # soon as the user has saved a provider+model+base_url; an api_key
                 # is allowed but not required.  The agent runtime substitutes a
@@ -833,10 +843,10 @@ def _status_from_runtime(cfg: dict, imports_ok: bool) -> dict:
                     if meta.get("requires_base_url"):
                         provider_ready = bool(
                             base_url
-                            and _provider_api_key_present(provider, cfg, env_values)
+                            and _provider_api_key_present(setup_provider, cfg, env_values)
                         )
                     else:
-                        provider_ready = _provider_api_key_present(provider, cfg, env_values)
+                        provider_ready = _provider_api_key_present(setup_provider, cfg, env_values)
                     if not provider_ready and meta.get("oauth_provider"):
                         provider_ready = _provider_oauth_authenticated(
                             str(meta.get("oauth_provider")), _get_active_hermes_home()
@@ -847,8 +857,8 @@ def _status_from_runtime(cfg: dict, imports_ok: bool) -> dict:
                 # xai, etc.).  Check both: api key presence first (covers the majority of
                 # third-party providers), then OAuth auth.json.
                 provider_ready = (
-                    _provider_api_key_present(provider, cfg, env_values)
-                    or _provider_oauth_authenticated(provider, _get_active_hermes_home())
+                    _provider_api_key_present(setup_provider, cfg, env_values)
+                    or _provider_oauth_authenticated(setup_provider, _get_active_hermes_home())
                 )
         except AmbiguousCustomProviderError as exc:
             # Two enabled records claim this provider identity: onboarding cannot
@@ -871,7 +881,7 @@ def _status_from_runtime(cfg: dict, imports_ok: bool) -> dict:
         state = "ready"
         note_key = "onboarding_notice_system_ready"
         provider_name = _PROVIDER_DISPLAY.get(
-            provider, provider.title() if provider else "Hermes"
+            setup_provider, setup_provider.title() if setup_provider else "Hermes"
         )
         note = f"Hermes is minimally configured and ready to chat via {provider_name}."
     elif ambiguity_message:
@@ -880,16 +890,16 @@ def _status_from_runtime(cfg: dict, imports_ok: bool) -> dict:
         note = ambiguity_message
     elif provider_configured:
         state = "provider_incomplete"
-        if provider == "custom" and not base_url:
+        if setup_provider == "custom" and not base_url:
             note_key = "onboarding_notice_custom_base_url_required"
             note = (
                 "Hermes has a saved provider/model selection, but the custom "
                 "provider still needs a base URL. Add the API key too if that "
                 "server requires one."
             )
-        elif provider not in _SUPPORTED_PROVIDER_SETUPS:
+        elif setup_provider not in _SUPPORTED_PROVIDER_SETUPS:
             note_key = "onboarding_notice_provider_auth_required"
-            note_args = [provider]
+            note_args = [setup_provider]
             # OAuth / unsupported provider: avoid misleading "API key" wording.
             note = (
                 f"Provider '{provider}' is configured but not yet authenticated. "
