@@ -548,6 +548,8 @@ class TestScheduleRestart:
         )
         # Model the launcher env: TERMINAL_ENV is launcher-set and survives.
         monkeypatch.setattr(profiles, "_INITIAL_PROCESS_ENV", {"TERMINAL_ENV": "ssh"})
+        # Pin the owner to the boot home: no process-wide switch ran here.
+        monkeypatch.setattr(profiles, "_PROCESS_PROFILE_HOME", None)
         monkeypatch.setenv("TERMINAL_ENV", "ssh")
 
         captured_env = {}
@@ -631,6 +633,8 @@ class TestScheduleRestart:
             "_INITIAL_PROCESS_ENV",
             {"TERMINAL_ENV": "ssh", "TERMINAL_BACKEND": "local"},
         )
+        # Pin the owner to the boot home: no process-wide switch ran here.
+        monkeypatch.setattr(profiles, "_PROCESS_PROFILE_HOME", None)
         monkeypatch.setenv("TERMINAL_ENV", "docker")        # profile overwrote
         monkeypatch.setenv("TERMINAL_BACKEND", "local")     # launcher, untouched
         monkeypatch.setenv("TERMINAL_CWD", "/tmp/turn-ws")  # turn-mirror value
@@ -681,6 +685,74 @@ class TestScheduleRestart:
                 f"leaked: TERMINAL_CWD={captured_env.get('TERMINAL_CWD')!r}"
             )
             assert captured_env.get("TERMINAL_BACKEND") == "local"
+            assert "TERMINAL_SSH_HOST" not in captured_env
+        finally:
+            os.environ.pop("TERMINAL_SSH_HOST", None)
+            for key, value in ambient.items():
+                if os.environ.get(key) != value:
+                    os.environ[key] = value
+
+    def test_reexec_after_owner_switch_strips_launcher_keys(self, monkeypatch, tmp_path):
+        """A process-wide switch must not hand the launcher env to the new owner.
+
+        The launch snapshot is a loan to the boot-time owner (the comment on
+        _capture_launch_terminal_env in api/streaming.py): a process-wide
+        switch re-pins the owner and the gate hides the snapshot from the new
+        owner within this process. A self-update re-exec would defeat that
+        gate: _set_hermes_home persists the switch through os.environ
+        (HERMES_HOME), so the successor's capture-time owner IS the
+        switched-to home and a plain restore would freeze the launcher
+        values as its policy. The alignment therefore strips launcher-set
+        keys too when the owner has moved off the boot home.
+        """
+        import api.profiles as profiles
+        import api.updates as upd
+
+        boot_home = tmp_path / "boot"      # the launcher's home (owner A)
+        boot_home.mkdir()
+        new_home = tmp_path / "switched"   # profile B: no terminal policy
+        new_home.mkdir()
+        (new_home / ".env").write_text(
+            "TERMINAL_SSH_HOST=old.example\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(profiles, "_INITIAL_PROCESS_ENV", {"TERMINAL_ENV": "ssh"})
+        monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME", str(boot_home))
+        # The process-wide switch ran: owner re-pinned, HERMES_HOME persists
+        # into the successor through the inherited environment.
+        monkeypatch.setattr(profiles, "_PROCESS_PROFILE_HOME", str(new_home))
+        monkeypatch.setenv("HERMES_HOME", str(new_home))
+        monkeypatch.setenv("TERMINAL_ENV", "ssh")
+
+        captured_env = {}
+
+        def fake_execv(exe, args):
+            captured_env.update(dict(os.environ))
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr(upd, "_wait_until_restart_safe", lambda *a, **k: {"restart_blocked": False})
+        monkeypatch.setattr(os, "execv", fake_execv)
+        monkeypatch.setattr(profiles, "_loaded_profile_env_keys", set())
+
+        seeded = {"TERMINAL_ENV", "HERMES_HOME"}
+        ambient = {
+            key: os.environ[key]
+            for key in os.environ
+            if key.startswith("TERMINAL_") and key not in seeded
+        }
+        profiles._reload_dotenv(new_home)
+        assert os.environ["TERMINAL_SSH_HOST"] == "old.example"
+        try:
+            upd._schedule_restart(delay=0.05)
+            deadline = time.monotonic() + 5.0
+            while not captured_env and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert captured_env, "restart thread never reached os.execv"
+
+            assert "TERMINAL_ENV" not in captured_env, (
+                "launcher-set keys must not transfer to the switched-to owner; "
+                f"leaked: TERMINAL_ENV={captured_env.get('TERMINAL_ENV')!r}"
+            )
             assert "TERMINAL_SSH_HOST" not in captured_env
         finally:
             os.environ.pop("TERMINAL_SSH_HOST", None)

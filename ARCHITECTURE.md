@@ -213,7 +213,10 @@ Per-turn terminal policy scope (agents that expose tools.terminal_scope):
     .env loader keeps them (that file is launch configuration). The in-app
     self-update restart aligns TERMINAL_* with the launcher environment
     before re-exec (restoring launcher-set values, stripping the rest), so
-    the successor process captures launcher-set values only as well. On
+    the successor process captures launcher-set values only as well; when
+    the process owner has switched away from the boot home, the
+    launcher-set values are stripped too, so the loan is not transferred
+    to the new owner. On
     agents without the scope
     machinery the env mirror above remains the only mechanism (unchanged
     fallback); on a profile whose

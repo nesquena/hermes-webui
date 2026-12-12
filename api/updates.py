@@ -2668,6 +2668,15 @@ def _align_terminal_env_with_launcher_before_reexec() -> None:
     (api.profiles._INITIAL_PROCESS_ENV) also covers a profile .env that
     overwrote a launcher-set key: the launcher value is put back instead of
     losing that key across the self-update.
+
+    The launch env is a loan to the boot-time owner (the comment on
+    _capture_launch_terminal_env in api/streaming.py). A process-wide
+    switch re-pins the owner and persists through os.execv via HERMES_HOME,
+    so a plain restore would let the successor capture the launcher values
+    as the NEW owner's policy. When the owner has moved off the boot home
+    (api.profiles._INITIAL_HERMES_HOME), launcher-set keys are stripped
+    too: the successor's snapshot stays empty and the new owner's turns
+    bind its own files.
     """
     try:
         import api.profiles as _profiles
@@ -2675,7 +2684,16 @@ def _align_terminal_env_with_launcher_before_reexec() -> None:
     except Exception:
         logger.debug("restart: api.profiles unavailable; no TERMINAL_* alignment")
         return
-    launcher_keys = {
+    boot_home = getattr(_profiles, "_INITIAL_HERMES_HOME", "")
+    try:
+        current = os.path.realpath(str(_profiles.get_process_profile_home()))
+    except Exception:
+        logger.debug("restart: process owner unavailable; keeping launcher set")
+        current = None
+    switched = bool(boot_home) and current is not None and (
+        os.path.realpath(os.path.expanduser(str(boot_home))) != current
+    )
+    launcher_keys = {} if switched else {
         key: value for key, value in launch_env.items()
         if key.startswith("TERMINAL_")
     }
@@ -2692,7 +2710,8 @@ def _align_terminal_env_with_launcher_before_reexec() -> None:
     if dropped or restored:
         logger.info(
             "restart: TERMINAL_* aligned with launcher env before re-exec "
-            "(dropped: %s; restored: %s)",
+            "(owner switched: %s; dropped: %s; restored: %s)",
+            switched,
             ", ".join(sorted(dropped)) or "none",
             ", ".join(sorted(restored)) or "none",
         )
