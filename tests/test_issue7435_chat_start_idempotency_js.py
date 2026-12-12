@@ -132,7 +132,7 @@ _GUARDED_MINT = (
     r"const {var}=\(typeof _chatStartRequestHeaders==='function'&&typeof _newChatStartIdempotencyKey==='function'\)"
     r"\s*\?_chatStartRequestHeaders\(_newChatStartIdempotencyKey\(\)\):null;"
 )
-_HEADERS_SPREAD = r"\.\.\.\((\w+)\?\{headers:\1\}:\{\}\)"
+_HEADERS_SPREAD = r"\.\.\.\((\w+)\?\{headers:\1,inFlightRetryMs:(\d+)\}:\{\}\)"
 
 
 def test_both_chat_start_call_sites_send_a_key_minted_once_per_invocation():
@@ -148,6 +148,7 @@ def test_both_chat_start_call_sites_send_a_key_minted_once_per_invocation():
         m = re.search(_HEADERS_SPREAD, call)
         assert m, f"{header} must send the Idempotency-Key header: {call[:80]}"
         var = m.group(1)
+        assert int(m.group(2)) >= 60000, "keyed chat/start must keep asking while the first attempt is admitted"
         mints = [x.group(0) for x in re.finditer(_GUARDED_MINT.replace("{var}", var), fn)]
         assert len(mints) == 1, f"{header} must mint exactly one key per invocation"
         assert fn.index(mints[0]) < fn.index(call), "the key is minted before the request"
@@ -258,3 +259,159 @@ def test_guarded_helpers_are_defined_top_level_so_the_guard_always_sends_the_key
     for header in ("\nfunction _newChatStartIdempotencyKey(", "\nfunction _chatStartRequestHeaders("):
         assert src.count(header) == 1, header
         assert src.index(header) < src.index("\nasync function send(){"), header
+
+
+# ── Undecided admission (409 idempotency_in_flight) ────────────────────────────
+# A retry that reaches the server while the first attempt is still being admitted
+# gets 409 idempotency_in_flight. If the Send failed there, the draft would come
+# back and sending it again would mint a NEW key, so the same message could start
+# twice. Keyed chat/start therefore keeps asking with the same key and body.
+
+_IN_FLIGHT = {"error": "still being processed", "code": "idempotency_in_flight", "retry_after_seconds": 1}
+_CONFLICT = {"error": "different request", "code": "idempotency_conflict"}
+_REPLAY = {"stream_id": "stream-1", "session_id": "s1", "replayed_from_idempotency_key": True}
+
+
+def _scripted_prelude(steps: list) -> str:
+    """A fake fetch that answers each attempt from ``steps``: "neterr" or {"status", "body"}."""
+    return textwrap.dedent(
+        f"""
+        global.document={{baseURI:'http://example.test/'}};
+        global.location={{href:'http://example.test/',pathname:'/',search:''}};
+        global.window={{location:global.location}};
+        global.showToast=()=>{{}};
+        const calls=[];
+        const steps={json.dumps(steps)};
+        global.fetch=async(url,opts)=>{{
+          calls.push({{url:String(url),headers:Object.assign({{}},opts&&opts.headers),body:opts&&opts.body}});
+          const step=steps[Math.min(calls.length,steps.length)-1];
+          if(step==='neterr') throw new TypeError('Failed to fetch');
+          const text=JSON.stringify(step.body);
+          return {{ok:step.status<300,status:step.status,statusText:'',headers:{{get:()=> 'application/json'}},
+                  json:async()=>step.body,text:async()=>text}};
+        }};
+        """
+    )
+
+
+def _run_api(steps: list, opts_js: str, timeout: float = 15.0) -> dict:
+    script = (
+        _scripted_prelude(steps)
+        + _api()
+        + textwrap.dedent(
+            f"""
+            const t0=Date.now();
+            api('/api/chat/start',{opts_js}).then(data=>{{
+              console.log(JSON.stringify({{ok:true,data,calls,ms:Date.now()-t0}}));
+            }}).catch(err=>{{
+              let code=null; try{{code=JSON.parse(err.body).code;}}catch(_){{}}
+              console.log(JSON.stringify({{ok:false,status:err.status||null,code,calls,ms:Date.now()-t0}}));
+            }});
+            """
+        )
+    )
+    return _node(script, timeout=timeout)
+
+
+_KEYED_OPTS = (
+    "{method:'POST',body:JSON.stringify({session_id:'s1',message:'hello'}),"
+    "headers:{'Content-Type':'application/json','Idempotency-Key':'webui-k1'},inFlightRetryMs:120000}"
+)
+
+
+def test_in_flight_answer_is_asked_again_with_the_same_key_and_body_until_replayed():
+    out = _run_api(["neterr", {"status": 409, "body": _IN_FLIGHT}, {"status": 200, "body": _REPLAY}], _KEYED_OPTS)
+    assert out["ok"], out
+    assert out["data"]["replayed_from_idempotency_key"] is True
+    assert len(out["calls"]) == 3
+    assert {c["headers"]["Idempotency-Key"] for c in out["calls"]} == {"webui-k1"}
+    assert {c["body"] for c in out["calls"]} == {json.dumps({"session_id": "s1", "message": "hello"}, separators=(",", ":"))}
+    assert all(c["headers"]["Content-Type"] == "application/json" for c in out["calls"])
+    assert out["ms"] >= 900, "Retry-After (1s) is honoured before asking again"
+
+
+def test_conflict_is_not_retried():
+    out = _run_api([{"status": 409, "body": _CONFLICT}, {"status": 200, "body": _REPLAY}], _KEYED_OPTS)
+    assert not out["ok"] and out["status"] == 409 and out["code"] == "idempotency_conflict"
+    assert len(out["calls"]) == 1
+
+
+def test_in_flight_gives_up_after_the_bounded_wait():
+    opts = _KEYED_OPTS.replace("inFlightRetryMs:120000", "inFlightRetryMs:1")
+    out = _run_api([{"status": 409, "body": _IN_FLIGHT}, {"status": 200, "body": _REPLAY}], opts)
+    assert not out["ok"] and out["code"] == "idempotency_in_flight"
+    assert len(out["calls"]) == 1
+
+
+def test_requests_without_the_option_keep_todays_behaviour():
+    opts = _KEYED_OPTS.replace(",inFlightRetryMs:120000", "")
+    out = _run_api([{"status": 409, "body": _IN_FLIGHT}, {"status": 200, "body": _REPLAY}], opts)
+    assert not out["ok"] and out["code"] == "idempotency_in_flight"
+    assert len(out["calls"]) == 1
+
+
+def test_send_chat_start_waits_out_an_undecided_admission_with_one_key():
+    src = _src(MESSAGES_JS)
+    send_fn = _function(src, "async function send(")
+    call = [c for _pos, c in _chat_start_calls(send_fn)][0]
+    m = re.search(_HEADERS_SPREAD, call)
+    assert m, call[:80]
+    var = m.group(1)
+    run_body = json.dumps(
+        f"with(scope){{ const {var}=_chatStartRequestHeaders(_newChatStartIdempotencyKey()); return {call}; }}"
+    )
+    script = (
+        _scripted_prelude(["neterr", {"status": 409, "body": _IN_FLIGHT}, {"status": 200, "body": _REPLAY}])
+        + _api()
+        + "\n"
+        + _helpers()
+        + textwrap.dedent(
+            f"""
+            Object.assign(globalThis,{{api,_newChatStartIdempotencyKey,_chatStartRequestHeaders}});
+            const locals={{
+              activeSid:'s1', msgText:'hello', uploaded:[], S:{{session:{{workspace:'/w',profile:'default'}},activeProfile:'default'}},
+              _modelState:{{model:'m',model_provider:'p'}}, _ownerOnScreenBeforeStart:true,
+              _ownerWorkspace:'/w', _ownerProfile:'default', _explicitPick:false,
+              _pendingMoaConfig:null, _goalContinuationId:'',
+            }};
+            const scope=new Proxy(locals,{{has:()=>true,get:(t,k)=>k===Symbol.unscopables?undefined:(k in t?t[k]:globalThis[k])}});
+            new Function('scope',{run_body})(scope).then(data=>{{
+              console.log(JSON.stringify({{data,calls}}));
+            }}).catch(err=>{{console.error(String(err&&err.stack||err));process.exit(2);}});
+            """
+        )
+    )
+    out = _node(script, timeout=15.0)
+    assert out["data"]["stream_id"] == "stream-1"
+    assert len(out["calls"]) == 3
+    keys = [c["headers"].get("Idempotency-Key") for c in out["calls"]]
+    assert keys[0] and len(set(keys)) == 1, keys
+    assert len({c["body"] for c in out["calls"]}) == 1
+
+
+def test_regeneration_waits_out_an_undecided_admission_with_one_key():
+    src = _src(MESSAGES_JS)
+    script = (
+        _scripted_prelude([{"status": 409, "body": _IN_FLIGHT}, {"status": 200, "body": _REPLAY}])
+        + _api()
+        + "\n"
+        + _helpers()
+        + "\n"
+        + _function(src, "async function startRegeneration(")
+        + textwrap.dedent(
+            """
+            global.S={session:{session_id:'s1'},messages:[{role:'user',content:'q'},{role:'assistant',content:'a'}]};
+            global.INFLIGHT={};
+            global.renderMessages=()=>{};global.setBusy=()=>{};global.markInflight=()=>{};
+            global.attachLiveStream=()=>{};global.removeThinking=()=>{};global.setComposerStatus=()=>{};
+            startRegeneration('s1','rev-1').then(()=>{
+              console.log(JSON.stringify({calls,active:S.activeStreamId}));
+            }).catch(err=>{console.error(String(err&&err.stack||err));process.exit(2);});
+            """
+        )
+    )
+    out = _node(script, timeout=15.0)
+    assert out["active"] == "stream-1"
+    assert len(out["calls"]) == 2
+    keys = [c["headers"].get("Idempotency-Key") for c in out["calls"]]
+    assert keys[0] and keys[0] == keys[1], keys

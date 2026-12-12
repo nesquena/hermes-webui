@@ -2362,7 +2362,7 @@ async function send(){
       // server can tell "genuine turn" from "pre-upgrade tab that must still
       // get marker admission".
       goal_continuation_id:_goalContinuationId||''
-    }),...(_chatStartHeaders?{headers:_chatStartHeaders}:{})});
+    }),...(_chatStartHeaders?{headers:_chatStartHeaders,inFlightRetryMs:120000}:{})});
     _pendingMoaConfig=null;
     postStartData = startData;
   }catch(e){
@@ -2594,7 +2594,7 @@ async function startRegeneration(sessionId, regenerationRevision){
       ?_chatStartRequestHeaders(_newChatStartIdempotencyKey()):null;
     const response=await api('/api/chat/start',{method:'POST',body:JSON.stringify({
       session_id:sid,regenerate:true,regeneration_revision:regenerationRevision
-    }),...(_chatStartHeaders?{headers:_chatStartHeaders}:{})});
+    }),...(_chatStartHeaders?{headers:_chatStartHeaders,inFlightRetryMs:120000}:{})});
     if(!S.session||S.session.session_id!==sid)return;
     const streamId=response&&response.stream_id;
     if(!streamId)throw new Error('Regeneration did not start a stream.');
