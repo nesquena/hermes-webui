@@ -16,6 +16,13 @@ import threading
 _LOCAL_SOURCES = frozenset({"cli", "tui", "desktop", "gui", "local", "acp"})
 _MESSAGING_SOURCES = frozenset({"telegram", "discord", "slack", "whatsapp", "signal",
                                "matrix", "mattermost", "teams", "line", "feishu"})
+#: The source the Agent's Gateway admission writes for a conversation created
+#: through the Gateway API, and the only one it will continue.
+GATEWAY_OWNED_SOURCE = "api_server"
+#: The source the in-process WebUI runtime writes. The Gateway refuses to
+#: continue such a row (Agent ``gateway/session_api.py``), so under the Gateway
+#: backend such a conversation is not continuable here.
+IN_PROCESS_SOURCE = "webui"
 _CONNECTIONS = {}
 _LOCK = threading.Lock()
 PREFIX = "session:"
@@ -33,6 +40,51 @@ def external_session(session):
     source = str(session.get("raw_source") or session.get("source_tag")
                  or session.get("session_source") or "").strip().lower()
     return session.get("session_source") != "fork" and source in _LOCAL_SOURCES | _MESSAGING_SOURCES
+
+
+def state_db_session_origin(session) -> str:
+    """Return the owning profile's ``sessions.source`` for this session.
+
+    The WebUI sidecar records no source for its OWN conversations: a
+    conversation created by the in-process runtime has null ``raw_source`` /
+    ``source_tag`` / ``session_source``, exactly like one the Gateway created.
+    The authoritative origin is therefore the Agent's own ``state.db`` row --
+    the same fact the Gateway's admission checks (Agent
+    ``gateway/session_api.py`` refuses to continue a row whose source is not
+    ``api_server``).
+
+    Returns "" when the origin cannot be proven: a missing row (a brand-new
+    conversation has none until its first turn), an unreadable database, or an
+    unsafe session id. An unknown origin is NEVER reported as "in-process" --
+    guessing would mark a fresh Gateway conversation read-only.
+    """
+    sid = str(session.get("session_id") or "").strip()
+    if not sid:
+        return ""
+    try:
+        from api.models import is_safe_session_id
+
+        if not is_safe_session_id(sid):
+            return ""
+    except Exception:
+        return ""
+    # A malformed sidecar can carry a non-string profile (an int, a list, a
+    # dict). The profile resolver rejects those, and this read must never be
+    # the reason a request 500s: an unresolvable owner means an UNKNOWN
+    # origin, which stays writable.
+    profile = session.get("profile")
+    if not isinstance(profile, str):
+        profile = None
+    try:
+        from api.agent_sessions import read_session_source
+        from api.profiles import get_hermes_home_for_profile
+    except Exception:
+        return ""
+    try:
+        db_path = Path(get_hermes_home_for_profile(profile)) / "state.db"
+        return read_session_source(db_path, sid)
+    except Exception:
+        return ""
 
 
 def display_history(snapshot):
@@ -59,7 +111,16 @@ def config_for_session(session):
     """
     from api.config import get_config_for_profile_home
     from api.profiles import get_hermes_home_for_profile
-    home = get_hermes_home_for_profile(session.get("profile"))
+    # A malformed sidecar can carry a non-string profile (an int, a list, a
+    # dict). The profile resolver rejects those, and this resolver must never
+    # be the reason a request 500s: an unresolvable owner means the ambient
+    # config, exactly as a session with no profile resolves.
+    profile = session.get("profile")
+    if not isinstance(profile, str):
+        profile = None
+    home = get_hermes_home_for_profile(profile)
+    if not home:
+        return {}
     is_root = Path(home).resolve() == Path(get_hermes_home_for_profile("default")).resolve()
     return get_config_for_profile_home(home, isolate_config_override=is_root)
 
