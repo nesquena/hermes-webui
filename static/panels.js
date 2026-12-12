@@ -4269,11 +4269,36 @@ function _kanbanRenderTaskDetail(data){
     </div>`;
 }
 
+// Unsent text in the open task's detail form survives a re-render of the same
+// task (a live worker event or an action on that task), so a background
+// refresh cannot erase a comment the reader is still typing.
+const KANBAN_DETAIL_DRAFT_FIELDS = ['kanbanCommentInput', 'kanbanDependencyInput'];
+function _kanbanCaptureDetailDrafts(){
+  const active = document.activeElement;
+  return KANBAN_DETAIL_DRAFT_FIELDS.map(id => {
+    const el = document.getElementById(id);
+    if (!el || (!el.value && el !== active)) return null;
+    return {id, value: el.value, focused: el === active, start: el.selectionStart, end: el.selectionEnd, height: el.style.height};
+  }).filter(Boolean);
+}
+function _kanbanRestoreDetailDrafts(drafts){
+  for (const draft of drafts || []) {
+    const el = document.getElementById(draft.id);
+    if (!el) continue;
+    el.value = draft.value;
+    if (draft.height) el.style.height = draft.height;
+    if (!draft.focused) continue;
+    el.focus({preventScroll: true});
+    try { el.setSelectionRange(draft.start, draft.end); } catch(_) {}
+  }
+}
+
 async function loadKanbanTask(taskId){
   if (!taskId) return;
   try {
     const data = await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + _kanbanBoardQuery());
     try { data.log = await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + '/log' + _kanbanBoardQuery({tail: 65536})); } catch(e) { data.log = {}; }
+    const sameTask = _kanbanCurrentTaskId === taskId;
     _kanbanCurrentTaskId = taskId;
     const task = data.task || {};
     const title = _kanbanTaskTitle(task);
@@ -4284,8 +4309,10 @@ async function loadKanbanTask(taskId){
     }
     const preview = $('kanbanTaskPreview');
     if (preview) {
+      const drafts = sameTask ? _kanbanCaptureDetailDrafts() : [];
       preview.style.display = '';
       preview.innerHTML = _kanbanRenderTaskDetail(data);
+      _kanbanRestoreDetailDrafts(drafts);
     }
     _closeMobileSidebarAfterPanelSelection();
     showToast(`${t('kanban_task')}: ${title}`);
