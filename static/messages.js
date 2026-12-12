@@ -7221,7 +7221,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             _pendingTitleExpectedCurrent.delete(completedSid);
           }
           const _doneMergeOptions=(typeof _doneResidentMergeOptions==='function')
-            ? _doneResidentMergeOptions(_preSettleSession,_preSettleOldestIdx,d.session)
+            ? _doneResidentMergeOptions(_preSettleSession,_preSettleOldestIdx,d.session,_preSettleMessagesTruncated)
             : null;
           // #6112 settle guard. The options helper is optional in older isolated
           // harnesses; when absent, the adoption stub keeps its legacy contract.
@@ -7240,6 +7240,12 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             // transcript even when the settled input was a bounded tail; a
             // positive-origin merge still needs Load earlier / load-all.
             if(typeof _messagesTruncated!=='undefined')_messagesTruncated=_preSettleOldestIdx>0;
+          }else if(_doneAdoption.preservedResidentWindow){
+            // Full unpaginated `done` payload settled over a truncated tail window:
+            // keep the reader's resident paging origin and Load-earlier gate intact
+            // instead of expanding the pane to the entire session history.
+            if(typeof _oldestIdx!=='undefined')_oldestIdx=_doneAdoption.windowOldestIdx;
+            if(typeof _messagesTruncated!=='undefined')_messagesTruncated=true;
           }else if(typeof _oldestIdx!=='undefined'){
             _oldestIdx=!_doneAdoption.snapshotAdopted
               ? (_preSettleOldestIdx==null?0:_preSettleOldestIdx)
@@ -7690,6 +7696,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           if(isRecoveryControlMessage){
             if(typeof showToast==='function') showToast('Stream recovery signal received. Restoring transcript...',3500,'error');
           } else if(d.session&&typeof d.session==='object'){
+            const _preErrSession=S.session;
+            const _preErrMessages=Array.isArray(S.messages)?S.messages:[];
+            const _preErrOldestIdx=(typeof _oldestIdx!=='undefined')?_oldestIdx:0;
+            const _preErrTruncated=(typeof _messagesTruncated!=='undefined')&&!!_messagesTruncated;
             S.session=d.session;
             // #9101: a compression rotation installs the continuation (an
             // existing session): drop the old id's YOLO view, read the new one.
@@ -7702,6 +7712,14 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             if(typeof _oldestIdx!=='undefined') _oldestIdx=d.session._messages_offset||0;
             _attachProjectedAnchorSceneToLastAssistant(_nextMsgs3018);
             S.messages=_carryForwardEphemeralTurnFields(S.messages||[], _nextMsgs3018);
+            if(typeof _sliceFullSnapshotToResidentWindow==='function'){
+              const _errWindow=_sliceFullSnapshotToResidentWindow(_preErrSession,_preErrMessages,_preErrOldestIdx,_preErrTruncated,d.session,S.messages);
+              if(_errWindow){
+                S.messages=_errWindow.messages;
+                if(typeof _oldestIdx!=='undefined') _oldestIdx=_errWindow.oldestIdx;
+                if(typeof _messagesTruncated!=='undefined') _messagesTruncated=_errWindow.truncated;
+              }
+            }
             if(S.session&&S.session.session_id){
               try{localStorage.setItem('hermes-webui-session',S.session.session_id);}catch(_){}
               if(typeof _setActiveSessionUrl==='function') _setActiveSessionUrl(S.session.session_id);
@@ -7956,6 +7974,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           && !((typeof _isMessageReaderUnpinned==='function')
             ? _isMessageReaderUnpinned()
             : (typeof _messageUserUnpinned!=='undefined' && _messageUserUnpinned));
+        const _preCancelSession=S.session;
+        const _preCancelMessages=Array.isArray(S.messages)?S.messages:[];
+        const _preCancelOldestIdx=(typeof _oldestIdx!=='undefined')?_oldestIdx:0;
+        const _preCancelTruncated=(typeof _messagesTruncated!=='undefined')&&!!_messagesTruncated;
         S.session=sessionPayload;
         const _nextMsgs3018=(sessionPayload.messages||[]).filter(m=>m&&m.role);
         if(typeof _adoptRegenerationRevision==='function')_adoptRegenerationRevision(sessionPayload);
@@ -7966,6 +7988,14 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         if(typeof _oldestIdx!=='undefined') _oldestIdx=sessionPayload._messages_offset||0;
         _attachProjectedAnchorSceneToLastAssistant(_nextMsgs3018);
         S.messages=_carryForwardEphemeralTurnFields(S.messages||[], _nextMsgs3018);
+        if(typeof _sliceFullSnapshotToResidentWindow==='function'){
+          const _cancelWindow=_sliceFullSnapshotToResidentWindow(_preCancelSession,_preCancelMessages,_preCancelOldestIdx,_preCancelTruncated,sessionPayload,S.messages);
+          if(_cancelWindow){
+            S.messages=_cancelWindow.messages;
+            if(typeof _oldestIdx!=='undefined') _oldestIdx=_cancelWindow.oldestIdx;
+            if(typeof _messagesTruncated!=='undefined') _messagesTruncated=_cancelWindow.truncated;
+          }
+        }
         if(typeof _hydrateTodosFromSession==='function') _hydrateTodosFromSession(S.session);
         clearLiveToolCards();if(!assistantText)removeThinking();
         _markSessionViewed(activeSid, sessionPayload.message_count ?? S.messages.length);
@@ -8192,7 +8222,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     }
     return pre.slice(0,anchor).concat(settled);
   }
-  function _doneResidentMergeOptions(preSettleSession,preSettleOldestIdx,dSession){
+  function _doneResidentMergeOptions(preSettleSession,preSettleOldestIdx,dSession,preSettleMessagesTruncated){
     const preGeneration=preSettleSession&&preSettleSession.transcript_generation;
     const doneGeneration=dSession&&dSession.transcript_generation;
     const offsetRaw=dSession&&dSession._messages_offset;
@@ -8209,8 +8239,31 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       (dSession&&dSession._messages_truncated===true)||(Number.isFinite(offset)&&offset>0)
     )&&offsetIsValid&&countIsValid;
     const generationMatches=Number.isSafeInteger(preGeneration)&&Number.isSafeInteger(doneGeneration)&&preGeneration===doneGeneration;
+    const sameSession=!!(
+      preSettleSession&&dSession&&
+      preSettleSession.session_id&&
+      dSession.session_id===preSettleSession.session_id
+    );
+    const generationCompatible=(preGeneration==null&&doneGeneration==null)||generationMatches;
+    const unpaginatedFull=!!(
+      dSession&&
+      dSession._messages_truncated!==true&&
+      length>0&&
+      countIsValid&&
+      (offsetRaw==null?(!countPresent||(offsetIsValid&&offset===0)):(offsetIsValid&&offset===0))
+    );
+    const allowResidentWindowSlice=!!(
+      preSettleMessagesTruncated===true&&
+      sameSession&&
+      generationCompatible&&
+      unpaginatedFull&&
+      Number.isSafeInteger(preSettleOldestIdx)&&
+      preSettleOldestIdx>0&&
+      length>0
+    );
     return {
       allowResidentPrefixMerge:bounded&&generationMatches,
+      allowResidentWindowSlice:allowResidentWindowSlice,
       residentMergeWindow:{
         residentOrigin:preSettleOldestIdx,
         settledOffset:offset,
@@ -8226,25 +8279,83 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     const adopted=settled.length>0;
     let messages=(adopted||!pre.length)?settled:pre;
     let mergedResidentPrefix=false;
+    let preservedResidentWindow=false;
+    let windowOldestIdx=0;
     if(options&&options.allowResidentPrefixMerge===true){
       const merged=_mergeResidentPrefix(pre,settled,options.residentMergeWindow||null);
       if(merged){messages=merged;mergedResidentPrefix=true;}
+    }else if(options&&options.allowResidentWindowSlice===true){
+      const origin=options.residentMergeWindow&&options.residentMergeWindow.residentOrigin;
+      if(Number.isSafeInteger(origin)&&origin>0&&pre.length>0&&settled.length>0){
+        let sliceIdx=-1;
+        const preFirstKey=_messageIdentityKey(pre[0]);
+        if(origin<settled.length&&preFirstKey&&preFirstKey===_messageIdentityKey(settled[origin])){
+          sliceIdx=origin;
+        }else if(typeof _residentMergeIdentityKey==='function'){
+          // Shifted coordinate space: merged display sessions (state.db +
+          // sidecar, or compression continuations) can have `anchor < origin`,
+          // while backfilled/inserted prefix rows (e.g. compaction-demoted tool
+          // rows) can shift `pre[0]` forward so `anchor > origin`. Locate
+          // `pre[0]` by unique finite-timestamp identity anywhere in `settled`.
+          const preAnchorKey=_residentMergeIdentityKey(pre[0]);
+          if(preAnchorKey){
+            let anchor=-1,matches=0;
+            for(let i=0;i<settled.length;i++){
+              if(_residentMergeIdentityKey(settled[i])===preAnchorKey){anchor=i;matches++;}
+            }
+            if(matches===1&&anchor>0) sliceIdx=anchor;
+          }
+        }
+        if(sliceIdx>0){
+          messages=settled.slice(sliceIdx);
+          preservedResidentWindow=true;
+          windowOldestIdx=Math.max(origin,sliceIdx);
+        }
+      }
     }
     const answer=String(finalAnswer||'').trim();
-    if(!answer) return {adopted:adopted,snapshotAdopted:adopted,messages:messages,mergedResidentPrefix};
+    if(!answer) return {adopted:adopted,snapshotAdopted:adopted,messages:messages,mergedResidentPrefix,preservedResidentWindow,windowOldestIdx};
     // Once a prefix is retained, an older repeat must not satisfy the current
     // turn. Restrict these checks to the suffix after the latest user boundary.
     let currentTurnStart=0;
     for(let i=0;i<messages.length;i++) if(messages[i]&&messages[i].role==='user') currentTurnStart=i;
     const currentTurnMessages=messages.slice(currentTurnStart);
-    if(_finalAnswerIsInTranscript(currentTurnMessages,answer)) return {adopted:adopted,snapshotAdopted:adopted,messages:messages,mergedResidentPrefix};
+    if(_finalAnswerIsInTranscript(currentTurnMessages,answer)) return {adopted:adopted,snapshotAdopted:adopted,messages:messages,mergedResidentPrefix,preservedResidentWindow,windowOldestIdx};
     // #6112: if the snapshot already ends this turn in a usable final assistant
     // row (e.g. the Agent rewrote the answer before persisting), keep the
     // snapshot and do not append the streamed copy — re-attach only when that
     // row is absent.
-    if(_snapshotHasUsableFinalAssistantRow(currentTurnMessages)) return {adopted:adopted,snapshotAdopted:adopted,messages:messages,mergedResidentPrefix};
-    if(!messages.length) return {adopted:adopted,snapshotAdopted:adopted,messages:messages,mergedResidentPrefix};
-    return {adopted:true,snapshotAdopted:adopted,messages:messages.concat([{role:'assistant',content:String(finalAnswer)}]),mergedResidentPrefix};
+    if(_snapshotHasUsableFinalAssistantRow(currentTurnMessages)) return {adopted:adopted,snapshotAdopted:adopted,messages:messages,mergedResidentPrefix,preservedResidentWindow,windowOldestIdx};
+    if(!messages.length) return {adopted:adopted,snapshotAdopted:adopted,messages:messages,mergedResidentPrefix,preservedResidentWindow,windowOldestIdx};
+    return {adopted:true,snapshotAdopted:adopted,messages:messages.concat([{role:'assistant',content:String(finalAnswer)}]),mergedResidentPrefix,preservedResidentWindow,windowOldestIdx};
+  }
+  function _sliceFullSnapshotToResidentWindow(preSession, preMessages, preOldestIdx, preTruncated, nextSession, settledMessages){
+    if(preTruncated!==true||!Number.isSafeInteger(preOldestIdx)||preOldestIdx<=0) return null;
+    const pre=Array.isArray(preMessages)?preMessages:[];
+    const settled=Array.isArray(settledMessages)?settledMessages:[];
+    if(!pre.length||!settled.length) return null;
+    const opts=_doneResidentMergeOptions(preSession,preOldestIdx,nextSession,true);
+    if(!opts||opts.allowResidentWindowSlice!==true) return null;
+    let sliceIdx=-1;
+    const preFirstKey=_messageIdentityKey(pre[0]);
+    if(preOldestIdx<settled.length&&preFirstKey&&preFirstKey===_messageIdentityKey(settled[preOldestIdx])){
+      sliceIdx=preOldestIdx;
+    }else if(typeof _residentMergeIdentityKey==='function'){
+      const preAnchorKey=_residentMergeIdentityKey(pre[0]);
+      if(preAnchorKey){
+        let anchor=-1,matches=0;
+        for(let i=0;i<settled.length;i++){
+          if(_residentMergeIdentityKey(settled[i])===preAnchorKey){anchor=i;matches++;}
+        }
+        if(matches===1&&anchor>0) sliceIdx=anchor;
+      }
+    }
+    if(sliceIdx<=0) return null;
+    return {
+      messages:settled.slice(sliceIdx),
+      oldestIdx:Math.max(preOldestIdx,sliceIdx),
+      truncated:true,
+    };
   }
   if(typeof window!=='undefined'){
     window._adoptDoneSnapshotMessages=_adoptDoneSnapshotMessages;
