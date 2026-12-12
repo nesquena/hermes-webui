@@ -304,8 +304,8 @@ def test_send_arms_voice_turn_watch_and_assets_cache_bust():
 
     assert "_voiceModeNoteTurnStarted" in messages
     assert "_voiceSummaryModeForSend" in messages
-    assert "boot.js?v=__WEBUI_VERSION__&vc=3" in index
-    assert "messages.js?v=__WEBUI_VERSION__&vc=3" in index
+    assert "boot.js?v=__WEBUI_VERSION__&vc=5" in index
+    assert "messages.js?v=__WEBUI_VERSION__&vc=5" in index
 
 
 def test_fallback_voice_summary_when_model_omits_fence():
@@ -338,3 +338,27 @@ def test_fallback_voice_summary_when_model_omits_fence():
     assert final["speech_kind"] == "voice_summary"
     assert "| Color |" not in final["speech"]
     assert "absorbs red light" in final["speech"]
+
+
+def test_voice_mode_picker_long_press_markup_and_gesture():
+    root = Path(__file__).resolve().parent.parent
+    index = (root / "static" / "index.html").read_text(encoding="utf-8")
+    boot = (root / "static" / "boot.js").read_text(encoding="utf-8")
+    css = (root / "static" / "style.css").read_text(encoding="utf-8")
+
+    assert 'id="voiceModePicker"' in index
+    assert 'data-value="off"' in index
+    assert 'data-value="short"' in index
+    assert 'data-value="detailed"' in index
+    assert 'aria-haspopup="listbox"' in index
+    assert 'aria-controls="voiceModePicker"' in index
+
+    assert "function _voicePickerDown(event)" in boot
+    assert "setTimeout(function(){" in boot
+    assert "},450);" in boot
+    assert "function _voicePickerOptionAt" in boot
+    assert "function _applyVoiceSummaryMode" in boot
+    assert "api('/api/settings',{method:'POST'" in boot
+    assert "if(_voicePickerSuppressClick)" in boot
+    assert "function _voicePickerCancel" in boot
+    assert "voice-mode-picker-option" in css

@@ -2066,6 +2066,7 @@ window.renderTranscript=function(container, messages, opts){
   const label=$('voiceModeLabel');
   const micBtn=$('btnMic');
   const ta=$('msg');
+  const summaryPicker=$('voiceModePicker');
 
   if(!modeBtn||!bar||!indicator||!label) return;
 
@@ -2079,6 +2080,10 @@ window.renderTranscript=function(container, messages, opts){
     catch(_){ return false; }
   }
   let _voiceModeActive=false;
+  let _voicePickerTimer=null;
+  let _voicePickerPress=null;
+  let _voicePickerOpen=false;
+  let _voicePickerSuppressClick=false;
 
   function _applyVoiceModePref(){
     const enabled = _voiceModePrefEnabled();
@@ -2091,6 +2096,160 @@ window.renderTranscript=function(container, messages, opts){
   _applyVoiceModePref();
   // Expose so the settings pane can re-apply immediately on toggle.
   window._applyVoiceModePref = _applyVoiceModePref;
+
+  function _voiceSummaryModeValue(){
+    try{
+      const value=localStorage.getItem('hermes-voice-mode-summary');
+      return (value==='short'||value==='detailed')?value:'off';
+    }catch(_){ return 'off'; }
+  }
+
+  function _voiceSummaryModeLabel(value){
+    const keys={off:'settings_voice_summary_off',short:'settings_voice_summary_short',detailed:'settings_voice_summary_detailed'};
+    const label=(typeof t==='function')?t(keys[value]):value;
+    return label||value;
+  }
+
+  function _syncVoiceSummaryPicker(){
+    if(!summaryPicker) return;
+    const current=_voiceSummaryModeValue();
+    summaryPicker.querySelectorAll('.voice-mode-picker-option').forEach(function(option){
+      const selected=option.dataset.value===current;
+      option.classList.toggle('selected',selected);
+      option.classList.remove('drag-over');
+      option.setAttribute('aria-selected',selected?'true':'false');
+    });
+  }
+
+  function _applyVoiceSummaryMode(value){
+    if(value!=='off'&&value!=='short'&&value!=='detailed') return;
+    try{ localStorage.setItem('hermes-voice-mode-summary',value); }catch(_){}
+    const select=document.getElementById('settingsVoiceModeSummary');
+    if(select) select.value=value;
+    _syncVoiceSummaryPicker();
+    const title=(typeof t==='function')?t('settings_label_voice_mode_summary'):'Voice mode summary';
+    if(typeof showToast==='function') showToast(title+': '+_voiceSummaryModeLabel(value),1500);
+    try{
+      if(typeof api==='function'){
+        const request=api('/api/settings',{method:'POST',body:JSON.stringify({voice_mode_summary:value})});
+        if(request&&typeof request.catch==='function') request.catch(function(){});
+      }else if(typeof fetch==='function'){
+        fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({voice_mode_summary:value})}).catch(function(){});
+      }
+    }catch(_){}
+  }
+
+  function _voicePickerOptionAt(x,y){
+    if(typeof document==='undefined'||typeof document.elementFromPoint!=='function') return null;
+    const element=document.elementFromPoint(x,y);
+    return element&&element.closest?element.closest('.voice-mode-picker-option'):null;
+  }
+
+  function _voicePickerHighlight(option){
+    if(!summaryPicker) return;
+    summaryPicker.querySelectorAll('.voice-mode-picker-option').forEach(function(item){
+      item.classList.toggle('drag-over',item===option);
+    });
+  }
+
+  function _openVoicePicker(){
+    if(!summaryPicker||_voicePickerOpen) return;
+    _voicePickerOpen=true;
+    _syncVoiceSummaryPicker();
+    summaryPicker.hidden=false;
+    summaryPicker.style.visibility='hidden';
+    const buttonRect=modeBtn.getBoundingClientRect();
+    const pickerRect=summaryPicker.getBoundingClientRect();
+    const left=Math.round(Math.min(Math.max(8,buttonRect.left),Math.max(8,window.innerWidth-pickerRect.width-8)));
+    let top=Math.round(buttonRect.top-pickerRect.height-10);
+    if(top<8) top=Math.round(Math.min(window.innerHeight-pickerRect.height-8,buttonRect.bottom+10));
+    summaryPicker.style.left=left+'px';
+    summaryPicker.style.top=top+'px';
+    summaryPicker.style.visibility='';
+    modeBtn.setAttribute('aria-expanded','true');
+  }
+
+  function _closeVoicePicker(){
+    if(!summaryPicker) return;
+    _voicePickerOpen=false;
+    summaryPicker.hidden=true;
+    modeBtn.setAttribute('aria-expanded','false');
+    summaryPicker.querySelectorAll('.voice-mode-picker-option').forEach(function(option){
+      option.classList.remove('drag-over');
+    });
+  }
+
+  function _voicePickerDown(event){
+    if(!summaryPicker) return;
+    if(event.pointerType==='mouse'&&event.button!==0) return;
+    _voicePickerPress={id:event.pointerId,x:event.clientX,y:event.clientY};
+    clearTimeout(_voicePickerTimer);
+    try{ modeBtn.setPointerCapture(event.pointerId); }catch(_){}
+    _voicePickerTimer=setTimeout(function(){
+      _voicePickerTimer=null;
+      if(!_voicePickerPress) return;
+      _voicePickerSuppressClick=true;
+      _openVoicePicker();
+    },450);
+  }
+
+  function _voicePickerMove(event){
+    if(!_voicePickerPress||event.pointerId!==_voicePickerPress.id) return;
+    if(!_voicePickerOpen){
+      const dx=event.clientX-_voicePickerPress.x;
+      const dy=event.clientY-_voicePickerPress.y;
+      if(Math.sqrt(dx*dx+dy*dy)>10){
+        clearTimeout(_voicePickerTimer);
+        _voicePickerTimer=null;
+        _voicePickerPress=null;
+      }
+      return;
+    }
+    if(event.cancelable) event.preventDefault();
+    _voicePickerHighlight(_voicePickerOptionAt(event.clientX,event.clientY));
+  }
+
+  function _voicePickerUp(event){
+    if(!_voicePickerPress||event.pointerId!==_voicePickerPress.id) return;
+    clearTimeout(_voicePickerTimer);
+    _voicePickerTimer=null;
+    const wasOpen=_voicePickerOpen;
+    const option=wasOpen?_voicePickerOptionAt(event.clientX,event.clientY):null;
+    const value=option?option.dataset.value:null;
+    _voicePickerPress=null;
+    if(wasOpen){
+      _closeVoicePicker();
+      _voicePickerSuppressClick=true;
+      setTimeout(function(){ _voicePickerSuppressClick=false; },700);
+      if(value) _applyVoiceSummaryMode(value);
+    }
+  }
+
+  function _voicePickerCancel(){
+    if(_voicePickerTimer){ clearTimeout(_voicePickerTimer); _voicePickerTimer=null; }
+    _voicePickerPress=null;
+    if(_voicePickerOpen){
+      _closeVoicePicker();
+      _voicePickerSuppressClick=true;
+      setTimeout(function(){ _voicePickerSuppressClick=false; },700);
+    }
+  }
+
+  function _initVoiceSummaryPicker(){
+    if(!summaryPicker) return;
+    _syncVoiceSummaryPicker();
+    modeBtn.addEventListener('pointerdown',_voicePickerDown);
+    window.addEventListener('pointermove',_voicePickerMove,{passive:false});
+    window.addEventListener('pointerup',_voicePickerUp);
+    window.addEventListener('pointercancel',_voicePickerCancel);
+    modeBtn.addEventListener('contextmenu',function(event){ event.preventDefault(); });
+    summaryPicker.addEventListener('click',function(event){
+      if(event.target.closest('.voice-mode-picker-option')) event.preventDefault();
+    });
+    document.addEventListener('pointerdown',function(event){
+      if(_voicePickerOpen&&event.target!==modeBtn&&!summaryPicker.contains(event.target)) _closeVoicePicker();
+    },true);
+  }
 
   let _voiceModeState='idle'; // idle | listening | thinking | speaking
   let _voiceTurnWatch=null;
@@ -2815,6 +2974,7 @@ window.renderTranscript=function(container, messages, opts){
   }
 
   modeBtn.onclick=()=>{
+    if(_voicePickerSuppressClick){ _voicePickerSuppressClick=false; return; }
     if(_voiceModeActive){
       _deactivate();
       showToast(t('voice_mode_off'),1500);
@@ -2829,6 +2989,7 @@ window.renderTranscript=function(container, messages, opts){
   window._voiceModeImmediateSend=_voiceModeSend;
   window._voiceModeNoteTurnStarted=_voiceModeNoteTurnStarted;
   _restoreVoiceModeActive();
+  _initVoiceSummaryPicker();
 })();
 function _currentSessionIsReusableEmptyChat(){
   if(!S.session) return false;
