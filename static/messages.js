@@ -1606,6 +1606,29 @@ function _setComposerAfterCliOnlyExplainer(value,owner){
   }
 }
 
+// #7435/#9501: one Idempotency-Key per chat/start intent. api() retries a POST
+// after a network error with the same opts, so every attempt of one Send carries
+// the same key and the server replays the admitted turn instead of starting a
+// second one. randomUUID needs a secure context; plain-HTTP LAN origins still
+// have getRandomValues.
+function _newChatStartIdempotencyKey(){
+  const c=(typeof crypto!=='undefined'&&crypto)?crypto:null;
+  try{ if(c&&typeof c.randomUUID==='function') return 'webui-'+c.randomUUID(); }catch(_){ }
+  let hex='';
+  try{
+    if(c&&typeof c.getRandomValues==='function'){
+      for(const b of c.getRandomValues(new Uint8Array(16))) hex+=b.toString(16).padStart(2,'0');
+    }
+  }catch(_){ hex=''; }
+  if(!hex) for(let i=0;i<4;i++) hex+=Math.floor(Math.random()*0x100000000).toString(16).padStart(8,'0');
+  return 'webui-'+Date.now().toString(36)+'-'+hex;
+}
+
+function _chatStartRequestHeaders(key){
+  // api() drops its default headers when opts.headers is set, so keep the JSON type.
+  return {'Content-Type':'application/json','Idempotency-Key':key};
+}
+
 async function send(){
   if(S.session&&S.session.chat_read_only_reason){
     return;
@@ -2313,6 +2336,7 @@ async function send(){
     // pick. (#3739/#3737, Codex catch)
     if(_pendingPickMatch && typeof _clearPendingSessionModel==='function') _clearPendingSessionModel(activeSid);
     explicitPickForPostStart=_explicitPick;
+    const _chatStartIdempotencyKey=_newChatStartIdempotencyKey();
     const startData=await api('/api/chat/start',{method:'POST',body:JSON.stringify({
       session_id:activeSid,message:msgText,
       // S.session.model remains authoritative; the helper only resolves a
@@ -2335,7 +2359,7 @@ async function send(){
       // server can tell "genuine turn" from "pre-upgrade tab that must still
       // get marker admission".
       goal_continuation_id:_goalContinuationId||''
-    })});
+    }),headers:_chatStartRequestHeaders(_chatStartIdempotencyKey)});
     _pendingMoaConfig=null;
     postStartData = startData;
   }catch(e){
@@ -2563,9 +2587,10 @@ async function startRegeneration(sessionId, regenerationRevision){
   if(typeof ensureLiveWorklogShell==='function')ensureLiveWorklogShell();
   else if(typeof appendThinking==='function')appendThinking('',{pending:true});
   try{
+    const _chatStartIdempotencyKey=_newChatStartIdempotencyKey();
     const response=await api('/api/chat/start',{method:'POST',body:JSON.stringify({
       session_id:sid,regenerate:true,regeneration_revision:regenerationRevision
-    })});
+    }),headers:_chatStartRequestHeaders(_chatStartIdempotencyKey)});
     if(!S.session||S.session.session_id!==sid)return;
     const streamId=response&&response.stream_id;
     if(!streamId)throw new Error('Regeneration did not start a stream.');
