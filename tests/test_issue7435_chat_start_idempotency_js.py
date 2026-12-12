@@ -337,10 +337,21 @@ def test_conflict_is_not_retried():
 
 
 def test_in_flight_gives_up_after_the_bounded_wait():
+    # Every answer is in-flight, so the only way out is the bound. With a 1 ms bound the
+    # deadline may or may not have passed when the first answer lands (same clock tick),
+    # so one more Retry-After round is allowed, but never more.
     opts = _KEYED_OPTS.replace("inFlightRetryMs:120000", "inFlightRetryMs:1")
-    out = _run_api([{"status": 409, "body": _IN_FLIGHT}, {"status": 200, "body": _REPLAY}], opts)
-    assert not out["ok"] and out["code"] == "idempotency_in_flight"
-    assert len(out["calls"]) == 1
+    out = _run_api([{"status": 409, "body": _IN_FLIGHT}], opts)
+    assert not out["ok"] and out["status"] == 409 and out["code"] == "idempotency_in_flight"
+    assert 1 <= len(out["calls"]) <= 2, len(out["calls"])
+    assert {c["headers"]["Idempotency-Key"] for c in out["calls"]} == {"webui-k1"}
+
+
+def test_retry_after_is_clamped_to_five_seconds():
+    slow = dict(_IN_FLIGHT, retry_after_seconds=30)
+    out = _run_api([{"status": 409, "body": slow}, {"status": 200, "body": _REPLAY}], _KEYED_OPTS, timeout=20.0)
+    assert out["ok"] and len(out["calls"]) == 2
+    assert 4500 <= out["ms"] < 9000, out["ms"]
 
 
 def test_requests_without_the_option_keep_todays_behaviour():
