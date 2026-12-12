@@ -2336,7 +2336,9 @@ async function send(){
     // pick. (#3739/#3737, Codex catch)
     if(_pendingPickMatch && typeof _clearPendingSessionModel==='function') _clearPendingSessionModel(activeSid);
     explicitPickForPostStart=_explicitPick;
-    const _chatStartIdempotencyKey=_newChatStartIdempotencyKey();
+    // Guarded like the other helpers send() calls, so harnesses that cut send() alone still run.
+    const _chatStartHeaders=(typeof _chatStartRequestHeaders==='function'&&typeof _newChatStartIdempotencyKey==='function')
+      ?_chatStartRequestHeaders(_newChatStartIdempotencyKey()):null;
     const startData=await api('/api/chat/start',{method:'POST',body:JSON.stringify({
       session_id:activeSid,message:msgText,
       // S.session.model remains authoritative; the helper only resolves a
@@ -2359,7 +2361,7 @@ async function send(){
       // server can tell "genuine turn" from "pre-upgrade tab that must still
       // get marker admission".
       goal_continuation_id:_goalContinuationId||''
-    }),headers:_chatStartRequestHeaders(_chatStartIdempotencyKey)});
+    }),...(_chatStartHeaders?{headers:_chatStartHeaders}:{})});
     _pendingMoaConfig=null;
     postStartData = startData;
   }catch(e){
@@ -2587,10 +2589,11 @@ async function startRegeneration(sessionId, regenerationRevision){
   if(typeof ensureLiveWorklogShell==='function')ensureLiveWorklogShell();
   else if(typeof appendThinking==='function')appendThinking('',{pending:true});
   try{
-    const _chatStartIdempotencyKey=_newChatStartIdempotencyKey();
+    const _chatStartHeaders=(typeof _chatStartRequestHeaders==='function'&&typeof _newChatStartIdempotencyKey==='function')
+      ?_chatStartRequestHeaders(_newChatStartIdempotencyKey()):null;
     const response=await api('/api/chat/start',{method:'POST',body:JSON.stringify({
       session_id:sid,regenerate:true,regeneration_revision:regenerationRevision
-    }),headers:_chatStartRequestHeaders(_chatStartIdempotencyKey)});
+    }),...(_chatStartHeaders?{headers:_chatStartHeaders}:{})});
     if(!S.session||S.session.session_id!==sid)return;
     const streamId=response&&response.stream_id;
     if(!streamId)throw new Error('Regeneration did not start a stream.');

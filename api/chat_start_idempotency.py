@@ -179,7 +179,9 @@ def run_chat_start(handler, body, start, *, profile=None, diag=None):
     """Run ``start()`` (the chat/start handler) under the Idempotency-Key contract."""
     headers = getattr(handler, "headers", None)
     raw_key = headers.get(IDEMPOTENCY_HEADER) if headers is not None else None
-    if raw_key is None:
+    if not isinstance(raw_key, str):
+        # Absent. Real HTTP header values are always strings; anything else (a
+        # handler without real headers) is treated as no key: a plain call.
         return start()
     try:
         try:

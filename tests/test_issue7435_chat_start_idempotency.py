@@ -506,3 +506,22 @@ def test_expired_key_runs_as_a_new_request(chat_start_world):
     assert later.status == 200
     assert "replayed_from_idempotency_key" not in later.payload()
     assert len(starts) == 2
+
+
+def test_non_string_header_value_is_treated_as_no_key():
+    """Real HTTP header values are strings; a handler whose headers yield anything else
+    (e.g. a test double) gets today's plain call, not a 400 and not a claim."""
+    from api import chat_start_idempotency as cs
+
+    class _Headers:
+        def get(self, name, default=None):
+            return object()
+
+    class _Handler:
+        headers = _Headers()
+
+    sentinel = object()
+    before = len(cs.CHAT_START_IDEMPOTENCY)
+    assert cs.run_chat_start(_Handler(), {"session_id": "s1", "message": "m"}, lambda: sentinel) is sentinel
+    assert len(cs.CHAT_START_IDEMPOTENCY) == before
+

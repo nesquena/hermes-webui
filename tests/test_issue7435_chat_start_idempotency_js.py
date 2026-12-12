@@ -128,6 +128,13 @@ def _api() -> str:
     return _function(_src(WORKSPACE_JS), "async function api(")
 
 
+_GUARDED_MINT = (
+    r"const {var}=\(typeof _chatStartRequestHeaders==='function'&&typeof _newChatStartIdempotencyKey==='function'\)"
+    r"\s*\?_chatStartRequestHeaders\(_newChatStartIdempotencyKey\(\)\):null;"
+)
+_HEADERS_SPREAD = r"\.\.\.\((\w+)\?\{headers:\1\}:\{\}\)"
+
+
 def test_both_chat_start_call_sites_send_a_key_minted_once_per_invocation():
     src = _src(MESSAGES_JS)
     calls = _chat_start_calls(src)
@@ -138,10 +145,10 @@ def test_both_chat_start_call_sites_send_a_key_minted_once_per_invocation():
         inside = [c for pos, c in calls if fn_start <= pos < fn_start + len(fn)]
         assert len(inside) == 1, header
         call = inside[0]
-        m = re.search(r"headers:_chatStartRequestHeaders\((\w+)\)", call)
+        m = re.search(_HEADERS_SPREAD, call)
         assert m, f"{header} must send the Idempotency-Key header: {call[:80]}"
         var = m.group(1)
-        mints = re.findall(rf"\bconst {var}=_newChatStartIdempotencyKey\(\);", fn)
+        mints = [x.group(0) for x in re.finditer(_GUARDED_MINT.replace("{var}", var), fn)]
         assert len(mints) == 1, f"{header} must mint exactly one key per invocation"
         assert fn.index(mints[0]) < fn.index(call), "the key is minted before the request"
         assert "retries:" not in call, "api()'s default retries are what this key makes safe"
@@ -151,12 +158,14 @@ def test_send_chat_start_call_reuses_one_key_across_api_retries():
     src = _src(MESSAGES_JS)
     send_fn = _function(src, "async function send(")
     call = [c for _pos, c in _chat_start_calls(send_fn)][0]
-    m = re.search(r"headers:_chatStartRequestHeaders\((\w+)\)", call)
+    m = re.search(_HEADERS_SPREAD, call)
     assert m, "send() must pass the Idempotency-Key header to api()"
     var = m.group(1)
     # Evaluate the real call expression with send()'s locals supplied by a
     # permissive scope, so the test follows the call as it evolves.
-    run_body = json.dumps(f"with(scope){{ const {var}=_newChatStartIdempotencyKey(); return {call}; }}")
+    run_body = json.dumps(
+        f"with(scope){{ const {var}=_chatStartRequestHeaders(_newChatStartIdempotencyKey()); return {call}; }}"
+    )
     script = (
         _PRELUDE
         + _api()
@@ -240,3 +249,12 @@ def test_key_generator_is_unique_and_server_valid_without_secure_context(crypto_
     keys = _node(script)["keys"]
     assert len(set(keys)) == len(keys) == 200
     assert all(KEY_RE.match(k) for k in keys), keys[:3]
+
+
+def test_guarded_helpers_are_defined_top_level_so_the_guard_always_sends_the_key():
+    """send()/startRegeneration() guard the helpers (so JS harnesses that cut send() alone still run);
+    in the shipped file both helpers are top-level functions, so the real app always sends the key."""
+    src = _src(MESSAGES_JS)
+    for header in ("\nfunction _newChatStartIdempotencyKey(", "\nfunction _chatStartRequestHeaders("):
+        assert src.count(header) == 1, header
+        assert src.index(header) < src.index("\nasync function send(){"), header
