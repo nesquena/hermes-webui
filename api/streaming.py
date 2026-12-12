@@ -4180,9 +4180,9 @@ def _capture_launch_terminal_env() -> dict:
     forever after an edit + profile-switch cycle (review of #7861, round 4).
     ctl.sh's Hermes-.env loader skips TERMINAL_* keys for the same reason;
     only launcher-set values (systemd / op run / a launcher bridge) belong.
-    The self-update restart strips profile-.env TERMINAL_* keys from the
-    environment before re-exec (api/updates.py), so a successor launched
-    that way also captures launcher-set values only.
+    The self-update restart aligns TERMINAL_* with the launcher environment
+    before re-exec (api/updates.py), so a successor launched that way also
+    captures launcher-set values only.
     """
     global _LAUNCH_TERMINAL_ENV_SNAPSHOT, _LAUNCH_TERMINAL_ENV_OWNER
     if not _LAUNCH_TERMINAL_ENV_SNAPSHOT:
