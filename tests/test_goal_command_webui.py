@@ -1303,6 +1303,317 @@ def test_goal_endpoint_refuses_gate_without_kickoff_or_goal_change(monkeypatch, 
     assert not hasattr(session, "model_explicit_pick_signature")
 
 
+# ── /subgoal tests ──────────────────────────────────────────────────────────
+
+
+def test_subgoal_command_payload_add_list_remove_clear(monkeypatch, tmp_path):
+    """The backend helper mirrors gateway /subgoal add/list/remove/clear."""
+    from api import goals as webui_goals
+    pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    webui_goals.goal_command_payload("sid-subgoal", "ship the feature")
+
+    # Add two criteria.
+    added1 = webui_goals.subgoal_command_payload("sid-subgoal", "add type hints")
+    assert added1["ok"] is True
+    assert added1["action"] == "add"
+    assert added1["message_key"] == "subgoal_added"
+    assert added1["message_args"] == [1, "add type hints"]
+    assert "Added subgoal 1: add type hints" in added1["message"]
+
+    added2 = webui_goals.subgoal_command_payload("sid-subgoal", "write docs")
+    assert added2["message_args"] == [2, "write docs"]
+
+    # Bare /subgoal lists criteria.
+    listed = webui_goals.subgoal_command_payload("sid-subgoal", "")
+    assert listed["ok"] is True
+    assert listed["action"] == "list"
+    assert "ship the feature" in listed["message"]
+    assert "1. add type hints" in listed["message"]
+    assert "2. write docs" in listed["message"]
+
+    # Remove by index.
+    removed = webui_goals.subgoal_command_payload("sid-subgoal", "remove 1")
+    assert removed["ok"] is True
+    assert removed["action"] == "remove"
+    assert removed["message_key"] == "subgoal_removed"
+    assert removed["message_args"] == [1, "add type hints"]
+
+    # Clear remaining.
+    cleared = webui_goals.subgoal_command_payload("sid-subgoal", "clear")
+    assert cleared["ok"] is True
+    assert cleared["action"] == "clear"
+    assert cleared["message_key"] == "subgoal_cleared"
+    # Only the count crosses the wire; each locale owns its plural form.
+    assert cleared["message_args"] == [1]
+
+    # Parent goal is still intact.
+    state = webui_goals._manager("sid-subgoal").state
+    assert state.goal == "ship the feature"
+    assert state.subgoals == []
+
+
+def test_subgoal_command_payload_no_goal_error(monkeypatch, tmp_path):
+    """Without an active goal every subcommand returns no_goal."""
+    from api import goals as webui_goals
+    pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    for args in ("", "add something", "remove 1", "clear"):
+        payload = webui_goals.subgoal_command_payload("sid-nogoal", args)
+        assert payload["ok"] is False
+        assert payload["error"] == "no_goal"
+        assert payload["message_key"] == "goal_no_goal"
+
+
+def test_subgoal_command_payload_invalid_index_errors(monkeypatch, tmp_path):
+    """remove with a bad index returns invalid_index and changes nothing."""
+    from api import goals as webui_goals
+    pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    webui_goals.goal_command_payload("sid-badidx", "ship the feature")
+    webui_goals.subgoal_command_payload("sid-badidx", "criterion one")
+
+    not_int = webui_goals.subgoal_command_payload("sid-badidx", "remove abc")
+    assert not_int["ok"] is False
+    assert not_int["error"] == "invalid_index"
+    assert not_int["message_key"] == "subgoal_remove_not_int"
+
+    out_of_range = webui_goals.subgoal_command_payload("sid-badidx", "remove 5")
+    assert out_of_range["ok"] is False
+    assert out_of_range["error"] == "invalid_index"
+    assert out_of_range["message_key"] == "subgoal_remove_out_of_range"
+    assert out_of_range["message_args"] == [1]
+
+    no_rest = webui_goals.subgoal_command_payload("sid-badidx", "remove")
+    assert no_rest["ok"] is False
+    assert no_rest["error"] == "usage"
+    assert no_rest["message_key"] == "subgoal_usage_remove"
+
+    # State is untouched.
+    state = webui_goals._manager("sid-badidx").state
+    assert state.subgoals == ["criterion one"]
+
+
+def test_subgoal_command_payload_persists_after_reopen(monkeypatch, tmp_path):
+    """Subgoals survive a manager reload (state.db round-trip)."""
+    from api import goals as webui_goals
+    pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    webui_goals.goal_command_payload("sid-persist", "ship the feature")
+    webui_goals.subgoal_command_payload("sid-persist", "add type hints")
+    webui_goals.subgoal_command_payload("sid-persist", "write docs")
+
+    # Fresh manager instance reads the same state from disk.
+    mgr = webui_goals._manager("sid-persist")
+    assert mgr.state.subgoals == ["add type hints", "write docs"]
+    assert mgr.state.goal == "ship the feature"
+
+
+def test_subgoal_command_payload_named_profile_isolation(monkeypatch, tmp_path):
+    """Subgoals on profile A are invisible to profile B."""
+    from api import goals as webui_goals
+    native_goals = pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    monkeypatch.syspath_prepend(str(Path(native_goals.__file__).resolve().parents[1]))
+    webui_goals._DB_CACHE.clear()
+    native_goals._DB_CACHE.clear()
+    __import__("hermes_state")
+
+    home_a = tmp_path / "profile-a"
+    home_b = tmp_path / "profile-b"
+
+    webui_goals.goal_command_payload("shared-session", "goal-a", profile_home=home_a)
+    webui_goals.goal_command_payload("shared-session", "goal-b", profile_home=home_b)
+    webui_goals.subgoal_command_payload("shared-session", "criterion-a", profile_home=home_a)
+
+    state_a = webui_goals.goal_state_snapshot("shared-session", profile_home=home_a)
+    state_b = webui_goals.goal_state_snapshot("shared-session", profile_home=home_b)
+    assert state_a.subgoals == ["criterion-a"]
+    assert state_b.subgoals == []
+
+    listed_a = webui_goals.subgoal_command_payload("shared-session", "", profile_home=home_a)
+    listed_b = webui_goals.subgoal_command_payload("shared-session", "", profile_home=home_b)
+    assert "1. criterion-a" in listed_a["message"]
+    assert "1. criterion-a" not in listed_b["message"]
+
+
+def test_subgoal_command_payload_parent_goal_budget_stream_unchanged(monkeypatch, tmp_path):
+    """Adding a subgoal never replaces the parent goal, changes the budget, or starts a stream."""
+    from api import goals as webui_goals
+    pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    webui_goals.goal_command_payload("sid-parent", "ship the feature")
+    before = webui_goals.goal_state_snapshot("sid-parent")
+    before_stream = getattr(before, "active_stream_id", None)
+
+    payload = webui_goals.subgoal_command_payload("sid-parent", "add type hints")
+
+    assert payload["ok"] is True
+    assert "kickoff_prompt" not in payload or not payload["kickoff_prompt"]
+    assert "stream_id" not in payload
+
+    after = webui_goals.goal_state_snapshot("sid-parent")
+    assert after.goal == before.goal
+    assert after.max_turns == before.max_turns
+    assert after.turns_used == before.turns_used
+    assert after.status == before.status
+    assert getattr(after, "active_stream_id", None) == before_stream
+
+
+def test_subgoal_command_payload_older_manager_returns_unsupported(monkeypatch, tmp_path):
+    """A manager without subgoal methods returns explicit unsupported, not a state change."""
+    from api import goals as webui_goals
+
+    class OldGoalManager:
+        def __init__(self, session_id, default_max_turns=20):
+            self.state = SimpleNamespace(
+                goal="ship it", status="active", turns_used=0, max_turns=20,
+                last_verdict=None, last_reason=None, paused_reason=None,
+            )
+
+        def has_goal(self):
+            return True
+
+    monkeypatch.setattr(webui_goals, "GoalManager", OldGoalManager)
+    monkeypatch.setattr(webui_goals, "_default_max_turns", lambda: 20)
+
+    payload = webui_goals.subgoal_command_payload("sid-old", "add criterion")
+    assert payload["ok"] is False
+    assert payload["error"] == "unsupported"
+    assert "not supported by the installed Agent version" in payload["message"]
+
+
+def test_subgoal_endpoint_runner_owned_returns_unsupported(monkeypatch, tmp_path):
+    """Runner-owned goals refuse /subgoal explicitly (no silent local fallback)."""
+    from api import goals as webui_goals
+    from api import routes
+
+    class FakeGoalManager:
+        def __init__(self, session_id, default_max_turns=20):
+            self.state = SimpleNamespace(
+                goal="ship it", status="active", turns_used=0, max_turns=20,
+                last_verdict=None, last_reason=None, paused_reason=None,
+            )
+
+        def has_goal(self):
+            return True
+
+    class FakeSession:
+        session_id = "sid-runner"
+        profile = "default"
+        workspace = str(tmp_path)
+        model = "gpt-5.5"
+        model_provider = "openai-codex"
+        messages = []
+        context_messages = []
+        pending_user_message = None
+        active_stream_id = None
+
+    monkeypatch.setenv("HERMES_WEBUI_RUNTIME_ADAPTER", "runner-local")
+    monkeypatch.setattr(webui_goals, "GoalManager", FakeGoalManager)
+    monkeypatch.setattr(routes, "get_session", lambda sid: FakeSession())
+    monkeypatch.setattr(routes, "j", lambda handler, payload, status=200, **kwargs: {"status": status, "payload": payload})
+
+    result = routes._handle_subgoal_command(
+        object(), {"session_id": "sid-runner", "args": "add criterion"}
+    )
+
+    assert result["status"] == 501
+    assert result["payload"]["ok"] is False
+    assert result["payload"]["status"] == "unsupported"
+    assert "not supported by the runner backend" in result["payload"]["error"]
+
+
+def test_subgoal_endpoint_add_dispatches_and_returns_payload(monkeypatch, tmp_path):
+    """POST /api/subgoal validates session/profile and returns the subgoal payload."""
+    from api import goals as webui_goals
+    from api import routes
+
+    class FakeState:
+        goal = "ship the feature"
+        status = "active"
+        turns_used = 0
+        max_turns = 20
+        last_verdict = None
+        last_reason = None
+        paused_reason = None
+        subgoals = ["criterion one"]
+
+    class FakeGoalManager:
+        def __init__(self, session_id, default_max_turns=20):
+            self.state = FakeState()
+
+        def has_goal(self):
+            return True
+
+        def add_subgoal(self, text):
+            self.state.subgoals.append(text)
+            return text
+
+        def remove_subgoal(self, index_1based):
+            idx = int(index_1based) - 1
+            if idx < 0 or idx >= len(self.state.subgoals):
+                raise IndexError("index out of range")
+            return self.state.subgoals.pop(idx)
+
+        def clear_subgoals(self):
+            prev = len(self.state.subgoals)
+            self.state.subgoals = []
+            return prev
+
+        def render_subgoals(self):
+            return "\n".join(f"- {i}. {t}" for i, t in enumerate(self.state.subgoals, 1))
+
+        def status_line(self):
+            return f"⊙ Goal (active, 0/20 turns): {self.state.goal}"
+
+    class FakeSession:
+        session_id = "sid-subgoal-route"
+        profile = "default"
+        workspace = str(tmp_path)
+        model = "gpt-5.5"
+        model_provider = "openai-codex"
+        messages = []
+        context_messages = []
+        pending_user_message = None
+        active_stream_id = None
+
+    monkeypatch.setattr(webui_goals, "GoalManager", FakeGoalManager)
+    monkeypatch.setattr(routes, "get_session", lambda sid: FakeSession())
+    monkeypatch.setattr(routes, "j", lambda handler, payload, status=200, **kwargs: {"status": status, "payload": payload})
+
+    result = routes._handle_subgoal_command(
+        object(), {"session_id": "sid-subgoal-route", "args": "add type hints"}
+    )
+
+    assert result["status"] == 200
+    assert result["payload"]["ok"] is True
+    assert result["payload"]["action"] == "add"
+    assert "kickoff_prompt" not in result["payload"]
+    assert "stream_id" not in result["payload"]
+
+
+def test_frontend_has_subgoal_slash_command_and_route():
+    """The /subgoal slash command and /api/subgoal route are wired."""
+    assert "{name:'subgoal'" in COMMANDS_JS
+    assert "subArgs:['remove','clear']" in COMMANDS_JS
+    assert "function cmdSubgoal" in COMMANDS_JS
+    assert "api('/api/subgoal'" in COMMANDS_JS
+    assert 'if parsed.path == "/api/subgoal"' in ROUTES_PY
+    assert "return _handle_subgoal_command(handler, body)" in ROUTES_PY
+    assert "subgoal_command_payload" in ROUTES_PY
+    # /subgoal is a busy-safe control: it must pass through while a stream runs.
+    _passthrough = re.search(
+        r"if\(_pc&&\[([^\]]*)\]\.includes\(_pc\.name\)\)", MESSAGES_JS
+    )
+    assert _passthrough, "busy-command passthrough list not found in messages.js"
+    assert "'subgoal'" in _passthrough.group(1)
+
+
 def test_goal_endpoint_stores_inline_contract_and_kicks_off_with_contract(monkeypatch, tmp_path):
     """POST /api/goal with contract lines stores the contract and starts the first turn with it."""
     from api import goals as webui_goals
@@ -1352,3 +1663,232 @@ def test_goal_endpoint_stores_inline_contract_and_kicks_off_with_contract(monkey
     assert state.goal == "Ship the export endpoint"
     assert state.contract.verification.startswith("uv run pytest tests/test_export.py passes")
     assert state.contract.stop_when == "the schema needs a migration"
+
+
+# --- Round 6: review findings on the /subgoal surface ---------------------
+
+
+def test_legacy_profile_goal_manager_judges_and_continues_with_subgoals(monkeypatch, tmp_path):
+    """A legacy goal's /subgoal criteria reach BOTH the judge and the continuation prompt.
+
+    Saving criteria is not support: if the judge never sees them the goal can be
+    reported done with every criterion unmet, and if the continuation prompt omits
+    them the agent never works toward them.
+    """
+    from api import goals as webui_goals
+
+    pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    monkeypatch.setattr(webui_goals, "_native_profile_context_api", lambda _home: None)
+    judged = []
+
+    def fake_judge(goal, response, **kwargs):
+        judged.append((goal, list(kwargs.get("subgoals") or [])))
+        return "continue", "not yet", False, None, False
+
+    monkeypatch.setattr(webui_goals, "judge_goal", fake_judge)
+    webui_goals.goal_command_payload("sid-legacy-sub", "ship the feature", profile_home=tmp_path)
+    webui_goals.subgoal_command_payload("sid-legacy-sub", "write the migration", profile_home=tmp_path)
+    webui_goals.subgoal_command_payload("sid-legacy-sub", "update the docs", profile_home=tmp_path)
+
+    mgr = webui_goals._manager("sid-legacy-sub", profile_home=tmp_path)
+    result = mgr.evaluate_after_turn("working on it")
+
+    assert judged[0] == ("ship the feature", ["write the migration", "update the docs"])
+    prompt = result["continuation_prompt"]
+    assert "write the migration" in prompt
+    assert "update the docs" in prompt
+
+
+def test_legacy_subgoal_edit_survives_concurrent_turn_evaluation(monkeypatch, tmp_path):
+    """A /subgoal write landing mid-judge is not clobbered by the turn snapshot.
+
+    The legacy fallback stores the whole goal as one meta row, so the turn manager
+    must merge the stored criteria before writing back (and still persist its own
+    turn counter).
+    """
+    from api import goals as webui_goals
+
+    pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    monkeypatch.setattr(webui_goals, "_native_profile_context_api", lambda _home: None)
+    webui_goals.goal_command_payload("sid-legacy-race", "ship the feature", profile_home=tmp_path)
+
+    def fake_judge(goal, response, **kwargs):
+        # Simulates the user running /subgoal while this turn is being judged.
+        webui_goals.subgoal_command_payload("sid-legacy-race", "added mid-turn", profile_home=tmp_path)
+        return "continue", "not yet", False, None, False
+
+    monkeypatch.setattr(webui_goals, "judge_goal", fake_judge)
+    mgr = webui_goals._manager("sid-legacy-race", profile_home=tmp_path)
+    mgr.evaluate_after_turn("working")
+
+    state = webui_goals._manager("sid-legacy-race", profile_home=tmp_path).state
+    assert state.subgoals == ["added mid-turn"]
+    assert state.turns_used == 1
+
+
+def test_subgoal_payload_reports_unsupported_when_state_lacks_subgoals(monkeypatch):
+    """Every verb — including a bare listing — answers unsupported on an older GoalState.
+
+    The legacy fallback defines the four methods regardless of the installed Agent,
+    so a method-only capability check would let a bare /subgoal claim success while
+    remove/clear reported no_goal.
+    """
+    from api import goals as webui_goals
+
+    class NoSubgoalState:
+        goal = "ship the feature"
+        status = "active"
+        turns_used = 0
+        max_turns = 20
+
+    class LegacyNoSubgoals:
+        def __init__(self):
+            self.state = NoSubgoalState()
+
+        def has_goal(self):
+            return True
+
+        def status_line(self):
+            return "⊙ Goal: ship the feature"
+
+        def add_subgoal(self, text):
+            raise RuntimeError("installed Agent does not support subgoals")
+
+        def remove_subgoal(self, index):
+            raise RuntimeError("installed Agent does not support subgoals")
+
+        def clear_subgoals(self):
+            raise RuntimeError("installed Agent does not support subgoals")
+
+        def render_subgoals(self):
+            return "(no subgoals)"
+
+    monkeypatch.setattr(webui_goals, "_manager", lambda *a, **k: LegacyNoSubgoals())
+
+    for args in ("", "a criterion", "remove 1", "clear"):
+        payload = webui_goals.subgoal_command_payload("sid-nosub", args)
+        assert payload["ok"] is False, args
+        assert payload["error"] == "unsupported", args
+
+
+def test_subgoal_cleared_locales_do_not_embed_english_noun():
+    """Every locale owns its own clear wording; the server sends only the count."""
+    i18n = (REPO_ROOT / "static" / "i18n.js").read_text(encoding="utf-8")
+    rows = [line for line in i18n.splitlines() if "subgoal_cleared:" in line]
+    assert len(rows) >= 15, rows
+    for row in rows:
+        assert "(count, noun)" not in row, row
+        assert "${noun}" not in row, row
+
+
+def test_readme_documents_subgoal_command():
+    """The user-facing workflow is documented next to /goal."""
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "/subgoal remove <index>" in readme
+    assert "/subgoal clear" in readme
+    assert "never start a run" in readme
+
+
+def test_legacy_goal_does_not_finish_against_stale_criteria(monkeypatch, tmp_path):
+    """A 'done' judged before a mid-turn /subgoal add must not close the goal.
+
+    The judge only saw the criteria that existed when it started; reporting done
+    would leave the criterion added during the call permanently unevaluated.
+    """
+    from api import goals as webui_goals
+
+    pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    monkeypatch.setattr(webui_goals, "_native_profile_context_api", lambda _home: None)
+    webui_goals.goal_command_payload("sid-legacy-late", "ship the feature", profile_home=tmp_path)
+    webui_goals.subgoal_command_payload("sid-legacy-late", "first criterion", profile_home=tmp_path)
+
+    def fake_judge(goal, response, **kwargs):
+        # The user adds a criterion while the judge runs, then the judge — which
+        # only saw the first one — answers done.
+        webui_goals.subgoal_command_payload(
+            "sid-legacy-late", "added while judging", profile_home=tmp_path
+        )
+        return "done", "looks complete", False, None, False
+
+    monkeypatch.setattr(webui_goals, "judge_goal", fake_judge)
+    mgr = webui_goals._manager("sid-legacy-late", profile_home=tmp_path)
+    result = mgr.evaluate_after_turn("finished")
+
+    assert result["status"] == "active"
+    assert result["should_continue"] is True
+    assert result["verdict"] == "continue"
+    state = webui_goals._manager("sid-legacy-late", profile_home=tmp_path).state
+    assert state.status == "active"
+    assert state.subgoals == ["first criterion", "added while judging"]
+
+
+def test_legacy_goal_still_finishes_when_criteria_are_unchanged(monkeypatch, tmp_path):
+    """Control: a done verdict with a stable criteria list still closes the goal."""
+    from api import goals as webui_goals
+
+    pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    monkeypatch.setattr(webui_goals, "_native_profile_context_api", lambda _home: None)
+    webui_goals.goal_command_payload("sid-legacy-done", "ship the feature", profile_home=tmp_path)
+    webui_goals.subgoal_command_payload("sid-legacy-done", "only criterion", profile_home=tmp_path)
+
+    def fake_judge(goal, response, **kwargs):
+        return "done", "looks complete", False, None, False
+
+    monkeypatch.setattr(webui_goals, "judge_goal", fake_judge)
+    mgr = webui_goals._manager("sid-legacy-done", profile_home=tmp_path)
+    result = mgr.evaluate_after_turn("finished")
+
+    assert result["status"] == "done"
+    assert result["verdict"] == "done"
+    state = webui_goals._manager("sid-legacy-done", profile_home=tmp_path).state
+    assert state.status == "done"
+    assert state.subgoals == ["only criterion"]
+
+
+def test_finish_helper_refuses_when_stored_criteria_changed(monkeypatch, tmp_path):
+    """The done helper compares against the stored row, not the in-memory copy."""
+    from api import goals as webui_goals
+
+    pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    monkeypatch.setattr(webui_goals, "_native_profile_context_api", lambda _home: None)
+    webui_goals.goal_command_payload("sid-finish", "ship the feature", profile_home=tmp_path)
+    webui_goals.subgoal_command_payload("sid-finish", "first criterion", profile_home=tmp_path)
+
+    mgr = webui_goals._manager("sid-finish", profile_home=tmp_path)
+    state = mgr.state
+
+    # A criterion lands after the judge snapshot but before the completion write.
+    webui_goals.subgoal_command_payload("sid-finish", "landed late", profile_home=tmp_path)
+
+    assert mgr._finish_if_criteria_unchanged(state, ["first criterion"], "looks complete") is False
+    assert state.status == "active"
+    stored = webui_goals._manager("sid-finish", profile_home=tmp_path).state
+    assert stored.status == "active"
+    assert stored.subgoals == ["first criterion", "landed late"]
+
+
+def test_finish_helper_saves_under_the_state_lock(monkeypatch, tmp_path):
+    """The criteria comparison and the completion write must share one lock.
+
+    Comparing outside the lock leaves a window where /subgoal adds a criterion
+    between the read and the save; the save would then persist it together with
+    status="done", so the goal stops without judging it.
+    """
+    from api import goals as webui_goals
+
+    pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    monkeypatch.setattr(webui_goals, "_native_profile_context_api", lambda _home: None)
+    webui_goals.goal_command_payload("sid-lock", "ship the feature", profile_home=tmp_path)
+    webui_goals.subgoal_command_payload("sid-lock", "only criterion", profile_home=tmp_path)
+
+    mgr = webui_goals._manager("sid-lock", profile_home=tmp_path)
+    state = mgr.state
+    observed = []
+
+    def spy_save(s):
+        observed.append(webui_goals._GOAL_STATE_LOCK.locked())
+
+    monkeypatch.setattr(mgr, "_save", spy_save)
+
+    assert mgr._finish_if_criteria_unchanged(state, ["only criterion"], "ok") is True
+    assert observed == [True], "the completion save must run while the state lock is held"

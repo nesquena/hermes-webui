@@ -6,12 +6,21 @@ import copy
 import logging
 import re
 import secrets
+import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
+
+# Serializes the read-modify-write cycles on a legacy profile goal row. The
+# legacy fallback stores the whole GoalState as one meta row, so an
+# evaluate_after_turn() write landing between a /subgoal read and its write
+# would resurrect the older snapshot and drop the criterion (and the reverse
+# order would lose turn counters). Every mutation below re-reads inside this
+# lock and only then writes back.
+_GOAL_STATE_LOCK = threading.Lock()
 
 try:  # Exposed as a module attribute so tests can monkeypatch it directly.
     from hermes_cli.goals import (  # type: ignore
@@ -36,6 +45,11 @@ try:  # Older hermes-agent builds predate inline completion contracts.
 except Exception:  # pragma: no cover - depends on installed hermes-agent
     CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE = ""  # type: ignore
     parse_contract = None  # type: ignore
+
+try:  # Older hermes-agent builds predate /subgoal continuation prompts.
+    from hermes_cli.goals import CONTINUATION_PROMPT_WITH_SUBGOALS_TEMPLATE  # type: ignore
+except Exception:  # pragma: no cover - depends on installed hermes-agent
+    CONTINUATION_PROMPT_WITH_SUBGOALS_TEMPLATE = ""  # type: ignore
 
 GoalManager = _NativeGoalManager  # type: ignore
 
@@ -195,6 +209,21 @@ def _state_has_contract(state: Any) -> bool:
     return contract is not None and not contract.is_empty()
 
 
+def _render_extra_criteria(subgoals) -> str:
+    """Match the native GoalManager wording when folding criteria into a contract."""
+    return "\n".join(
+        f"- Extra criterion {i}: {text}" for i, text in enumerate(subgoals, start=1)
+    )
+
+
+def _render_subgoals_block(state: Any, subgoals) -> str:
+    """Numbered criteria block, using the Agent helper when the state has one."""
+    render = getattr(state, "render_subgoals_block", None)
+    if callable(render):
+        return str(render())
+    return "\n".join(f"- {i}. {text}" for i, text in enumerate(subgoals, start=1))
+
+
 class _LegacyProfileGoalManager:
     """Explicit-DB fallback for Hermes versions without profile context."""
 
@@ -235,6 +264,24 @@ class _LegacyProfileGoalManager:
             db.set_meta(_meta_key(self.session_id), state.to_json())
         except Exception as exc:
             logger.debug("GoalManager profile set_meta failed: %s", exc)
+
+    def _save_merging_subgoals(self, state) -> None:
+        """Persist a turn-evaluation snapshot without clobbering /subgoal edits.
+
+        A judge call can run for many seconds. A /subgoal add that lands inside
+        that window writes a newer row; saving our pre-judge copy verbatim would
+        delete the criterion. Re-read under the lock and carry the stored
+        criteria forward before writing.
+        """
+        with _GOAL_STATE_LOCK:
+            fresh = self._load()
+            if (
+                fresh is not None
+                and hasattr(fresh, "subgoals")
+                and hasattr(state, "subgoals")
+            ):
+                state.subgoals = list(fresh.subgoals)
+            self._save(state)
 
     def is_active(self) -> bool:
         return self._state is not None and self._state.status == "active"
@@ -298,6 +345,93 @@ class _LegacyProfileGoalManager:
         self._save(self._state)
         self._state = None
 
+    # --- /subgoal user controls (parity with native GoalManager) ---------
+
+    def _require_goal(self):
+        if self._state is None or not self.has_goal():
+            raise RuntimeError("no active goal")
+        return self._state
+
+    def _mutate_subgoals(self, mutate):
+        """Apply one /subgoal edit against the freshest stored snapshot.
+
+        Re-reads inside the lock so a concurrent evaluate_after_turn() write
+        cannot be clobbered by a stale in-memory copy (and vice versa). Falls
+        back to the in-memory state when the profile DB is unavailable, which
+        is the pre-existing behaviour for DB-less callers.
+        """
+        with _GOAL_STATE_LOCK:
+            fresh = self._load()
+            state = fresh if fresh is not None else self._state
+            if state is None or state.status not in ("active", "paused"):
+                raise RuntimeError("no active goal")
+            if not hasattr(state, "subgoals"):
+                raise RuntimeError("installed Agent does not support subgoals")
+            result = mutate(state)
+            self._save(state)
+            self._state = state
+            return result
+
+    def add_subgoal(self, text: str) -> str:
+        text = (text or "").strip()
+        if not text:
+            raise ValueError("subgoal text is empty")
+
+        def _append(state):
+            state.subgoals.append(text)
+            return text
+
+        return self._mutate_subgoals(_append)
+
+    def remove_subgoal(self, index_1based: int) -> str:
+        def _remove(state):
+            idx = int(index_1based) - 1
+            if idx < 0 or idx >= len(state.subgoals):
+                raise IndexError(f"index out of range (1..{len(state.subgoals)})")
+            return state.subgoals.pop(idx)
+
+        return self._mutate_subgoals(_remove)
+
+    def clear_subgoals(self) -> int:
+        def _clear(state):
+            prev = len(state.subgoals)
+            state.subgoals = []
+            return prev
+
+        return self._mutate_subgoals(_clear)
+
+    def render_subgoals(self) -> str:
+        if self._state is None:
+            return "(no active goal)"
+        subgoals = getattr(self._state, "subgoals", None)
+        if not subgoals:
+            return "(no subgoals — use /subgoal <text> to add criteria)"
+        return "\n".join(f"- {i}. {text}" for i, text in enumerate(subgoals, start=1))
+
+    def _finish_if_criteria_unchanged(self, state, judged_subgoals, reason: str) -> bool:
+        """Close the goal only if no criterion changed since the judge started.
+
+        The comparison and the completion write share the same lock that guards
+        /subgoal mutations. Doing the compare outside the lock leaves a window
+        where an add lands between the read and the save: the save would then
+        persist the new criterion together with ``status="done"``, and the goal
+        would stop without ever judging it.
+        """
+        with _GOAL_STATE_LOCK:
+            fresh = self._load()
+            latest = (
+                list(getattr(fresh, "subgoals", []) or [])
+                if fresh is not None
+                else list(getattr(state, "subgoals", []) or [])
+            )
+            if latest != judged_subgoals:
+                return False
+            state.status = "done"
+            state.last_verdict = "done"
+            state.last_reason = reason
+            self._save(state)
+            return True
+
     def evaluate_after_turn(self, last_response: str, *, user_initiated: bool = True) -> Dict[str, Any]:
         state = self._state
         if state is None or state.status != "active":
@@ -313,31 +447,53 @@ class _LegacyProfileGoalManager:
         state.turns_used += 1
         state.last_turn_at = time.time()
 
+        # Snapshot exactly what the judge is about to see. A /subgoal edit that
+        # lands while the judge runs is not part of its verdict, so a "done" it
+        # returns must not be trusted against the newer list.
+        judged_subgoals = list(getattr(state, "subgoals", []) or [])
         if judge_goal is None:
             verdict, reason = "continue", "goal judge unavailable"
         else:
             # Judge against the parsed contract too: state.goal holds only the headline.
-            contract_kwargs = {"contract": state.contract} if _state_has_contract(state) else {}
-            verdict, reason, *_ = judge_goal(state.goal, str(last_response or ""), **contract_kwargs)
-        state.last_verdict = verdict
-        state.last_reason = reason
+            # /subgoal criteria must reach the judge as well, otherwise a legacy
+            # goal loop can report done without ever evaluating them.
+            judge_kwargs: Dict[str, Any] = (
+                {"contract": state.contract} if _state_has_contract(state) else {}
+            )
+            if judged_subgoals:
+                judge_kwargs["subgoals"] = judged_subgoals
+            try:
+                verdict, reason, *_ = judge_goal(state.goal, str(last_response or ""), **judge_kwargs)
+            except TypeError:
+                # Pre-/subgoal Agent builds do not accept the keyword.
+                judge_kwargs.pop("subgoals", None)
+                verdict, reason, *_ = judge_goal(state.goal, str(last_response or ""), **judge_kwargs)
 
         if verdict == "done":
-            state.status = "done"
-            self._save(state)
-            return {
-                "status": "done",
-                "should_continue": False,
-                "continuation_prompt": None,
-                "verdict": "done",
-                "reason": reason,
-                "message": f"✓ Goal achieved: {reason}",
-            }
+            # The judge answered against ``judged_subgoals``. Closing the goal is
+            # only valid if the stored criteria still match, and that comparison
+            # plus the save must be atomic against /subgoal writes — otherwise an
+            # add can slip between the read and the write and be persisted
+            # together with status="done", never judged.
+            if self._finish_if_criteria_unchanged(state, judged_subgoals, reason):
+                return {
+                    "status": "done",
+                    "should_continue": False,
+                    "continuation_prompt": None,
+                    "verdict": "done",
+                    "reason": reason,
+                    "message": f"✓ Goal achieved: {reason}",
+                }
+            verdict = "continue"
+            reason = "criteria changed while judging; re-evaluating next turn"
+
+        state.last_verdict = verdict
+        state.last_reason = reason
 
         if state.turns_used >= state.max_turns:
             state.status = "paused"
             state.paused_reason = f"turn budget exhausted ({state.turns_used}/{state.max_turns})"
-            self._save(state)
+            self._save_merging_subgoals(state)
             return {
                 "status": "paused",
                 "should_continue": False,
@@ -350,7 +506,7 @@ class _LegacyProfileGoalManager:
                 ),
             }
 
-        self._save(state)
+        self._save_merging_subgoals(state)
         return {
             "status": "active",
             "should_continue": True,
@@ -363,11 +519,22 @@ class _LegacyProfileGoalManager:
     def next_continuation_prompt(self) -> Optional[str]:
         if not self._state or self._state.status != "active":
             return None
-        if _state_has_contract(self._state) and CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE:
+        state = self._state
+        subgoals = list(getattr(state, "subgoals", []) or [])
+        if _state_has_contract(state) and CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE:
+            contract_block = state.contract.render_block()
+            if subgoals:
+                # Fold criteria into the contract block exactly as the native
+                # GoalManager does, so both prompt paths carry them.
+                contract_block = f"{contract_block}\n{_render_extra_criteria(subgoals)}"
             return CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE.format(
-                goal=self._state.goal, contract_block=self._state.contract.render_block()
+                goal=state.goal, contract_block=contract_block
             )
-        return CONTINUATION_PROMPT_TEMPLATE.format(goal=self._state.goal)
+        if subgoals and CONTINUATION_PROMPT_WITH_SUBGOALS_TEMPLATE:
+            return CONTINUATION_PROMPT_WITH_SUBGOALS_TEMPLATE.format(
+                goal=state.goal, subgoals_block=_render_subgoals_block(state, subgoals)
+            )
+        return CONTINUATION_PROMPT_TEMPLATE.format(goal=state.goal)
 
 
 def _manager(session_id: str, *, profile_home: str | Path | None = None):
@@ -710,6 +877,216 @@ def goal_command_payload(
         state=state,
         # The first turn gets the whole text so it starts under the contract too.
         kickoff_prompt=text if set_kwargs else state.goal,
+    )
+
+
+def _manager_has_subgoal_support(mgr: Any) -> bool:
+    """True when the manager AND its state expose the /subgoal surface.
+
+    The method check alone is not enough: the WebUI legacy fallback defines all
+    four methods regardless of the installed Agent, while an older GoalState has
+    no ``subgoals`` field. In that combination ``remove``/``clear`` would raise
+    unsupported (reported as no_goal) yet a bare listing would claim success —
+    two contradictory answers about the same command. Require both layers.
+    """
+    if not all(
+        callable(getattr(mgr, name, None))
+        for name in ("add_subgoal", "remove_subgoal", "clear_subgoals", "render_subgoals")
+    ):
+        return False
+    state = getattr(mgr, "state", None)
+    return state is not None and hasattr(state, "subgoals")
+
+
+def subgoal_command_payload(
+    session_id: str,
+    args: str = "",
+    *,
+    profile_home: str | Path | None = None,
+) -> Dict[str, Any]:
+    """Return the WebUI response payload for a /subgoal command.
+
+    Mirrors the gateway /subgoal semantics (``gateway/slash_commands_goals.py``):
+    - /subgoal (no args) lists the active goal's criteria
+    - /subgoal <text> appends a criterion to the active goal
+    - /subgoal remove <index> removes a criterion by 1-based index
+    - /subgoal clear removes all criteria (parent goal stays)
+
+    Subgoals are criteria appended to an EXISTING goal; they never replace the
+    parent goal, never change the turn budget, and never kick off a model turn.
+    The agent reads them at the next turn boundary.
+    """
+    sid = str(session_id or "").strip()
+    if not sid:
+        return _payload(ok=False, action="error", error="missing_session", message="session_id required")
+
+    mgr = _manager(sid, profile_home=profile_home)
+    if mgr is None:
+        return _payload(ok=False, action="error", error="unavailable", message="Goals unavailable on this session.")
+
+    if not mgr.has_goal():
+        return _payload(
+            ok=False,
+            action="error",
+            error="no_goal",
+            message="No active goal. Set one with /goal <text>.",
+            message_key="goal_no_goal",
+        )
+
+    if not _manager_has_subgoal_support(mgr):
+        return _payload(
+            ok=False,
+            action="error",
+            error="unsupported",
+            message="Subgoals are not supported by the installed Agent version.",
+        )
+
+    text = str(args or "").strip()
+
+    # Bare /subgoal: list criteria (never raises).
+    if not text:
+        try:
+            status_line = str(mgr.status_line() or "")
+        except Exception:
+            status_line = ""
+        try:
+            subgoals_block = str(mgr.render_subgoals() or "")
+        except Exception:
+            subgoals_block = "(subgoals unavailable)"
+        message = f"{status_line}\n{subgoals_block}" if status_line else subgoals_block
+        return _payload(action="list", message=message, state=getattr(mgr, "state", None))
+
+    tokens = text.split(None, 1)
+    verb = tokens[0].lower()
+    rest = tokens[1].strip() if len(tokens) > 1 else ""
+
+    if verb == "remove":
+        if not rest:
+            return _payload(
+                ok=False,
+                action="remove",
+                error="usage",
+                message="Usage: /subgoal remove <index>",
+                message_key="subgoal_usage_remove",
+                state=getattr(mgr, "state", None),
+            )
+        try:
+            idx = int(rest.split()[0])
+        except ValueError:
+            return _payload(
+                ok=False,
+                action="remove",
+                error="invalid_index",
+                message="Subgoal index must be an integer.",
+                message_key="subgoal_remove_not_int",
+                state=getattr(mgr, "state", None),
+            )
+        try:
+            removed = mgr.remove_subgoal(idx)
+        except IndexError:
+            count = len(getattr(getattr(mgr, "state", None), "subgoals", []) or [])
+            return _payload(
+                ok=False,
+                action="remove",
+                error="invalid_index",
+                message=f"Subgoal index out of range (1..{count}).",
+                message_key="subgoal_remove_out_of_range",
+                message_args=[count],
+                state=getattr(mgr, "state", None),
+            )
+        except RuntimeError as exc:
+            if "no active goal" in str(exc):
+                return _payload(
+                    ok=False,
+                    action="remove",
+                    error="no_goal",
+                    message="No active goal.",
+                    message_key="goal_no_goal",
+                )
+            return _payload(
+                ok=False,
+                action="remove",
+                error="unsupported",
+                message="Subgoals are not supported by the installed Agent version.",
+            )
+        return _payload(
+            action="remove",
+            message=f"Removed subgoal {idx}: {removed}",
+            message_key="subgoal_removed",
+            message_args=[idx, removed],
+            state=getattr(mgr, "state", None),
+        )
+
+    if verb == "clear":
+        try:
+            prev = mgr.clear_subgoals()
+        except RuntimeError as exc:
+            if "no active goal" in str(exc):
+                return _payload(
+                    ok=False,
+                    action="clear",
+                    error="no_goal",
+                    message="No active goal.",
+                    message_key="goal_no_goal",
+                )
+            return _payload(
+                ok=False,
+                action="clear",
+                error="unsupported",
+                message="Subgoals are not supported by the installed Agent version.",
+            )
+        if not prev:
+            return _payload(
+                action="clear",
+                message="No subgoals to clear.",
+                message_key="subgoal_none_to_clear",
+                state=getattr(mgr, "state", None),
+            )
+        noun = "subgoal" if prev == 1 else "subgoals"
+        return _payload(
+            action="clear",
+            message=f"Cleared {prev} {noun}.",
+            message_key="subgoal_cleared",
+            # Only the count crosses the wire: each locale owns its own plural
+            # form, so an English noun here would leak into translated sentences.
+            message_args=[prev],
+            state=getattr(mgr, "state", None),
+        )
+
+    # /subgoal <text>: append a criterion.
+    try:
+        added = mgr.add_subgoal(text)
+    except ValueError as exc:
+        return _payload(
+            ok=False,
+            action="add",
+            error="invalid_subgoal",
+            message=f"Invalid subgoal: {exc}",
+            state=getattr(mgr, "state", None),
+        )
+    except RuntimeError as exc:
+        if "no active goal" in str(exc):
+            return _payload(
+                ok=False,
+                action="add",
+                error="no_goal",
+                message="No active goal. Set one with /goal <text>.",
+                message_key="goal_no_goal",
+            )
+        return _payload(
+            ok=False,
+            action="add",
+            error="unsupported",
+            message="Subgoals are not supported by the installed Agent version.",
+        )
+    state = getattr(mgr, "state", None)
+    idx = len(getattr(state, "subgoals", []) or []) if state is not None else 0
+    return _payload(
+        action="add",
+        message=f"Added subgoal {idx}: {added}",
+        message_key="subgoal_added",
+        message_args=[idx, added],
+        state=state,
     )
 
 

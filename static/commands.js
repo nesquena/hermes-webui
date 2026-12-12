@@ -27,6 +27,7 @@ const COMMANDS=[
   {name:'use',       desc:t('cmd_use'),      fn:cmdUse,      arg:'<skill-name>', subArgs:'skills', noEcho:true},
   {name:'stop',      desc:t('cmd_stop'),     fn:cmdStop,      noEcho:true},
   {name:'goal',      desc:t('cmd_goal'),     fn:cmdGoal,      arg:'[status|pause|resume|clear|<text>]', subArgs:['status','pause','resume','clear']},
+  {name:'subgoal',   desc:t('cmd_subgoal'),  fn:cmdSubgoal,   arg:'[remove <i>|clear|<text>]', subArgs:['remove','clear']},
   {name:'queue',     desc:t('cmd_queue'),    fn:cmdQueue,     arg:'<message>', noEcho:true},
   {name:'interrupt', desc:t('cmd_interrupt'), fn:cmdInterrupt, arg:'<message>', noEcho:true},
   {name:'steer',     desc:t('cmd_steer'),    fn:cmdSteer,     arg:'<message>', noEcho:true},
@@ -1703,6 +1704,59 @@ async function cmdGoal(args){
     // the goal-set text from the step that succeeded.
     try{const body=JSON.parse((e&&e.body)||'');if(body&&body.error==='unsupported_gate'&&body.message)err=String(body.message);}catch(_){}
     S.messages.push({role:'assistant',content:`**Goal command failed:** ${err}`,_ts:Date.now()/1000,_error:true});
+    renderMessages({preserveScroll:true});
+    showToast(err,3000);
+  }
+}
+
+async function cmdSubgoal(args){
+  if(!S.session){await newSession();}
+  if(!S.session||!S.session.session_id){showToast(t('no_active_session'));return;}
+  const activeSid=S.session.session_id;
+  const _ownSession=()=>!!S.session&&S.session.session_id===activeSid;
+  try{
+    const r=await api('/api/subgoal',{method:'POST',body:JSON.stringify({
+      session_id:activeSid,
+      args:args||'',
+      profile:S.activeProfile||S.session.profile||'default',
+    })});
+    // The request can outlive the chat that issued it: never paint the reply
+    // into whichever conversation happens to be open when it lands.
+    if(!_ownSession()) return;
+    const msg = (() => {
+      const raw = String((r && r.message) || '').trim();
+      const key = String((r && r.message_key) || '').trim();
+      const margs = Array.isArray(r && r.message_args) ? r.message_args : [];
+      if (raw.includes('\n')) return raw;
+      if (key && typeof t === 'function') {
+        const translated = String(t(key, ...margs));
+        if (translated && translated !== key) return translated;
+      }
+      return raw;
+    })();
+    if(msg){
+      S.messages.push({role:'assistant',content:msg,_ts:Date.now()/1000,_goalStatus:true,_transient:true});
+      renderMessages({preserveScroll:true});
+      showToast(msg.split('\n')[0],2600);
+    }
+  }catch(e){
+    if(!_ownSession()) return;
+    // api() surfaces the response's machine error code (`no_goal`,
+    // `invalid_index`, `unsupported`) ahead of its prose, so read the JSON body
+    // for the same translated message the success path would show.
+    let err=String((e&&e.message)||e||'Subgoal command failed');
+    try{
+      const body=JSON.parse((e&&e.body)||'');
+      if(body&&typeof body==='object'){
+        const key=String(body.message_key||'').trim();
+        const margs=Array.isArray(body.message_args)?body.message_args:[];
+        let friendly='';
+        if(key&&typeof t==='function'){const translated=String(t(key,...margs));if(translated&&translated!==key)friendly=translated;}
+        if(!friendly&&body.message)friendly=String(body.message);
+        if(friendly)err=friendly;
+      }
+    }catch(_){}
+    S.messages.push({role:'assistant',content:`**Subgoal command failed:** ${err}`,_ts:Date.now()/1000,_error:true});
     renderMessages({preserveScroll:true});
     showToast(err,3000);
   }
