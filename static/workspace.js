@@ -1118,12 +1118,12 @@ async function _loadMoreDir(path){
 }
 
 function _workspaceDirectoryIsVisible(path,current,expanded){
-  return path===current||!!expanded&&path.split('/').every((_,i,parts)=>{const prefix=parts.slice(0,i+1).join('/');return prefix===current||current.startsWith(prefix+'/')||expanded.has(prefix);});
+  const prefix=current==='.'?'':current+'/'; return path===current||!!expanded&&path.startsWith(prefix)&&path.slice(prefix.length).split('/').every((_,i,parts)=>expanded.has(prefix+parts.slice(0,i+1).join('/')));
 }
 
-async function _refetchExpandedDirs(isCurrent=()=>true,missingOnly=false){
+async function _refetchExpandedDirs(isCurrent=()=>true,missingOnly=false,scope=null){
   const expanded=S._expandedDirs||new Set();
-  const pending=[...expanded].filter(dirPath=>dirPath!==S.currentDir&&_workspaceDirectoryIsVisible(dirPath,S.currentDir,expanded)&&(!missingOnly||!S._dirCache[dirPath]));
+  const pending=[...expanded].filter(dirPath=>dirPath!==S.currentDir&&(!scope||dirPath===scope||dirPath.startsWith(scope+'/'))&&_workspaceDirectoryIsVisible(dirPath,S.currentDir,expanded)&&(!missingOnly||!S._dirCache[dirPath]));
   await Promise.all(pending.map(dirPath=>_refetchDirListing(dirPath,isCurrent).catch(()=>{})));
 }
 

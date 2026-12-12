@@ -27613,7 +27613,7 @@ function _renderTreeItems(container, entries, depth){
         }else{
           S._expandedDirs.add(item.path);
           if(typeof _saveExpandedDirs==='function')_saveExpandedDirs();
-          await _refetchExpandedDirs(()=>S._expandedDirs.has(item.path),true);
+          await _refetchExpandedDirs(()=>S._expandedDirs.has(item.path),true,item.path);
           renderFileTree();
         }
       };

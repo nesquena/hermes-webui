@@ -256,3 +256,72 @@ function _refreshGitBadge(){}
 '''
     result = subprocess.run([NODE, '-e', script], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize('first', ['a', 'b'])
+def test_overlapping_sibling_expansions_keep_each_folder_owned(first):
+    if not NODE:
+        pytest.skip('Node is unavailable')
+    ui = (ROOT / 'static' / 'ui.js').read_text(encoding='utf-8')
+    end = ui.index('}else if(isExternalLink){', ui.index('function _renderTreeItems('))
+    start = ui.rindex('    if(isDirLike){', 0, end)
+    expand_handler = ui[start:end] + '}'
+    functions = SOURCE[SOURCE.index('const _dirListCursors='):SOURCE.index('function refreshWorkspacePanel(')]
+    script = '''
+const S={session:{session_id:'s'},currentDir:'.',_dirCache:{},_expandedDirs:new Set()};
+let _wsTreeGen=1, requests=[];
+function _workspaceRouteForPath(path){return path;}
+function api(path){return new Promise(resolve=>requests.push({path,resolve}));}
+function _saveExpandedDirs(){}
+function _bindWorkspaceMoveDropTarget(){}
+function _bindWorkspaceOsUploadDropTarget(){}
+function renderFileTree(){}
+''' + functions + '''
+function row(path){
+  const item={path}, el={}, isDirLike=true, isReadOnlyEscape=false;
+''' + expand_handler + '''
+  return el;
+}
+(async()=>{
+  const a=row('a'), b=row('b'), event={stopPropagation(){}};
+  const openA=a.onclick(event), openB=b.onclick(event);
+  await b.onclick(event);
+  const release=path=>requests.filter(r=>r.path===path).forEach(r=>r.resolve({entries:[{path:path+'/file'}],cursor:null}));
+  release(FIRST);
+  await Promise.resolve();
+  release(FIRST==='a'?'b':'a');
+  await Promise.all([openA,openB]);
+  if(!S._expandedDirs.has('a')||!S._dirCache.a||S._dirCache.a[0].path!=='a/file') throw Error('expanded a falsely appears empty after b was closed');
+  if(S._expandedDirs.has('b')||S._dirCache.b) throw Error('collapsed b published its result');
+})().catch(e=>{console.error(e);process.exitCode=1;});
+'''.replace('FIRST', json.dumps(first))
+    result = subprocess.run([NODE, '-e', script], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+
+
+def test_nested_refresh_skips_expanded_siblings():
+    if not NODE:
+        pytest.skip('Node is unavailable')
+    functions = SOURCE[SOURCE.index('const _dirListCursors='):SOURCE.index('function refreshWorkspacePanel(')]
+    script = '''
+const S={session:{session_id:'s'},currentDir:'a',_dirCache:{},_expandedDirs:new Set(['a','b','c'])};
+let _wsTreeGen=1, calls=[];
+function _restoreExpandedDirs(){}
+function _workspaceRouteForPath(path,kind,opts={}){return path+':'+(opts.cursor||'first');}
+async function api(route){calls.push(route);return {entries:[{path:route+'/file'}],cursor:null};}
+function renderBreadcrumb(){}
+function renderFileTree(){}
+function refreshOpenPreviewIfMutated(){}
+function _workspaceEscapeGrantForPath(){return null;}
+''' + functions + '''
+(async()=>{
+  _dirWantedScope='s\\n1';
+  _storeDirListing('a',{entries:[{path:'a/file'}]});
+  for(const path of ['b','c']) _storeDirListing(path,{entries:Array.from({length:201},(_,i)=>({path:path+'/'+i})),cursor:'next'});
+  await loadDir('a',{refreshExpanded:true,preservePreview:true});
+  if(calls.join(',')!=='a:first') throw Error('refresh read unrelated folders: '+calls);
+  if(S._dirCache.b||S._dirCache.c||S._dirWanted.b!==201||S._dirWanted.c!==201) throw Error('unrelated folder extents were not retained for later');
+})().catch(e=>{console.error(e);process.exitCode=1;});
+'''
+    result = subprocess.run([NODE, '-e', script], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
