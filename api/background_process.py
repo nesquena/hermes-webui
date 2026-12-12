@@ -103,7 +103,7 @@ def _gate_config_view(profile_home) -> dict:
       * A known owning profile: the file the supported resolution rules pick
         for it (``api.config.isolated_profile_config_path``, so the
         ``HERMES_CONFIG_PATH`` rules still apply), parsed fresh and expanded
-        under the owning profile's ``.env`` binding with no process-env
+        under the owning profile's env-file binding with no process-env
         fallback. This holds even when that file is the one the server
         process itself loaded: the in-memory view is process-bound, so an
         owner read through it could resolve a ``${VAR}`` against the
