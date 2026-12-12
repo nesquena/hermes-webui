@@ -6,7 +6,9 @@ got lighter than its open tint.
 import re
 from pathlib import Path
 
-STYLE_CSS = (Path(__file__).resolve().parents[1] / "static" / "style.css").read_text(encoding="utf-8")
+ROOT = Path(__file__).resolve().parents[1]
+STYLE_CSS = (ROOT / "static" / "style.css").read_text(encoding="utf-8")
+UI_JS = (ROOT / "static" / "ui.js").read_text(encoding="utf-8")
 
 
 def _mix_percent(selector_block: str) -> int:
@@ -28,3 +30,27 @@ def test_hovering_an_expanded_row_brightens_it():
     assert STYLE_CSS.index('.transparent-event-row[data-expanded="1"]:hover,') > STYLE_CSS.index(
         ".transparent-event-row:hover,\n.transparent-event-row:focus-within{"
     )
+
+
+def test_transparent_completion_reconciles_existing_row_in_place():
+    append_start = UI_JS.index("function appendLiveToolCard(")
+    transparent_start = UI_JS.index("if(isTransparentStream())", append_start)
+    nontransparent_start = UI_JS.index("if(anchor)", transparent_start)
+    transparent_branch = UI_JS[transparent_start:nontransparent_start]
+    assert "_refreshTransparentLiveRow(existing,replacement,{preserveEventAt:replacementTs});" in transparent_branch
+    assert "existing.replaceWith(replacement)" not in transparent_branch
+
+
+def test_transparent_status_slot_reserves_completion_width():
+    block = _rule(".transparent-event-status{")
+    assert "min-width:44px;" in block
+    assert "text-align:center;" in block
+
+
+def test_transparent_row_refresh_tracks_and_restores_control_focus():
+    assert "focusKey='detail:'" in UI_JS
+    assert "focusKey='copy'" in UI_JS
+    assert "focusKey='more'" in UI_JS
+    assert "focusKey='header'" in UI_JS
+    assert "function _restoreTransparentLiveRowFocus(" in UI_JS
+    assert "_restoreTransparentLiveRowFocus(existing,preservedState.focusKey)" in UI_JS

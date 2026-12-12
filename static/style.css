@@ -4659,6 +4659,8 @@ body.resizing .sidebar{transition:none!important;}
 .transparent-event-status{
   flex-shrink:0;
   order:5;
+  min-width:44px;
+  text-align:center;
   color:var(--muted);
   opacity:.64;
   font-size:10px;
