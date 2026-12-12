@@ -2615,6 +2615,35 @@ def test_reconcile_and_dedup_keep_a_later_owner_behind_an_idless_token_owner():
     )
 
 
+def test_reconcile_and_dedup_keep_multiple_owners_behind_an_idless_token_owner():
+    """A third repeated prompt is independent of both retained owner shapes."""
+    from api.streaming import _deduplicate_context_messages
+    from api.streaming import _reconcile_prefix_occurrence_ownership
+
+    history = [
+        *copy.deepcopy(_P3_IDLESS_TOKEN_THEN_OWNER_HISTORY),
+        {"role": "user", "content": "higher", "timestamp": 104.0, "id": 5},
+        {"role": "assistant", "content": "guess 90", "timestamp": 105.0, "id": 6},
+    ]
+    reconciled = _reconcile_prefix_occurrence_ownership(
+        copy.deepcopy(history),
+        [],
+        {"token": "current:200", "text": "lower"},
+    )
+    expected = [(None, "historical:100"), (3, None), (5, None)]
+    assert _user_owner_pairs(reconciled) == expected, (
+        f"the reconcile dropped a repeated owner: {_user_owner_pairs(reconciled)}"
+    )
+    deduped = _deduplicate_context_messages(copy.deepcopy(reconciled))
+    assert _user_owner_pairs(deduped) == expected, (
+        "the third valid owner must be independent of both the id-less token "
+        f"owner and id 3; got {_user_owner_pairs(deduped)}"
+    )
+    assert _contents(deduped) == [
+        "higher", "guess 50", "higher", "guess 75", "higher", "guess 90"
+    ], f"the complete three-turn context must survive; got {_contents(deduped)}"
+
+
 def test_sync_chat_keeps_a_later_owner_behind_an_idless_token_owner(
     tmp_path, monkeypatch
 ):

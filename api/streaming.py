@@ -10288,20 +10288,21 @@ def _deduplicate_context_messages(messages, protected_rows=None):
             # negative or non-integer id fails safely to this legacy collapse.
             stable_id, stable_valid = _stable_message_ownership_id(msg)
             kept_ids = seen_stable_by_key.get(key) or [None]
-            kept_owned = [value for value in kept_ids if value is not None]
             independently_owned = (
                 stable_valid
                 and stable_id is not None
-                and all(other is not None and other != stable_id for other in kept_ids)
-            )
-            if not independently_owned and not (
-                stable_valid
-                and stable_id is not None
-                and not kept_owned
-                and _idless_turn_owner_grants_independence(
-                    key, msg, idless_turn_owners_by_key
+                # A retained id-less owner does not collide with a valid id,
+                # but it still needs the token/clock proof below. Every
+                # retained VALID id must be distinct from the incoming one.
+                and all(other is None or other != stable_id for other in kept_ids)
+                and (
+                    all(other is not None for other in kept_ids)
+                    or _idless_turn_owner_grants_independence(
+                        key, msg, idless_turn_owners_by_key
+                    )
                 )
-            ):
+            )
+            if not independently_owned:
                 continue
             kept_ids.append(stable_id)
         if key is not None and key not in seen:
