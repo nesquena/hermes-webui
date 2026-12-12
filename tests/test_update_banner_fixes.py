@@ -526,6 +526,70 @@ class TestScheduleRestart:
             "process recompiles from fresh source"
         )
 
+    def test_reexec_drops_profile_dotenv_terminal_keys(self, monkeypatch, tmp_path):
+        """The restart must drop profile-.env TERMINAL_* keys before re-exec.
+
+        os.execv() and the Windows detached spawn both hand the live process
+        environment to the successor. api.profiles._reload_dotenv() records
+        the keys a profile .env wrote into that environment
+        (_loaded_profile_env_keys), so without a strip the successor's
+        launch-policy capture (_capture_launch_terminal_env) freezes a
+        file-derived TERMINAL_* value as env-only launch policy. Launcher-set
+        TERMINAL_* keys are absent from the record and must survive.
+        """
+        import api.profiles as profiles
+        import api.updates as upd
+
+        home = tmp_path / "home"
+        home.mkdir()
+        (home / ".env").write_text(
+            "TERMINAL_SSH_HOST=old.example\nOTHER_SETTING=keep-me\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("TERMINAL_ENV", "ssh")  # launcher-set
+
+        captured_env = {}
+
+        def fake_execv(exe, args):
+            captured_env.update(dict(os.environ))
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr(upd, "_wait_until_restart_safe", lambda *a, **k: {"restart_blocked": False})
+        monkeypatch.setattr(os, "execv", fake_execv)
+        # Isolate the record: pop nothing from ambient env at reload entry.
+        monkeypatch.setattr(profiles, "_loaded_profile_env_keys", set())
+
+        profiles._reload_dotenv(home)
+        # Live poison: the .env value IS in the environment the successor
+        # would inherit, and the record knows both keys.
+        assert os.environ["TERMINAL_SSH_HOST"] == "old.example"
+        assert profiles._loaded_profile_env_keys >= {
+            "TERMINAL_SSH_HOST",
+            "OTHER_SETTING",
+        }
+
+        try:
+            upd._schedule_restart(delay=0.05)
+            deadline = time.monotonic() + 5.0
+            while not captured_env and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert captured_env, "restart thread never reached os.execv"
+
+            assert "TERMINAL_SSH_HOST" not in captured_env, (
+                "profile-.env TERMINAL_* keys must be dropped before re-exec; "
+                f"leaked into successor env: TERMINAL_SSH_HOST="
+                f"{captured_env.get('TERMINAL_SSH_HOST')!r}"
+            )
+            assert captured_env.get("TERMINAL_ENV") == "ssh", (
+                "launcher-set TERMINAL_* keys must survive the restart"
+            )
+            assert captured_env.get("OTHER_SETTING") == "keep-me", (
+                "non-TERMINAL profile keys are not this strip's concern"
+            )
+        finally:
+            os.environ.pop("OTHER_SETTING", None)
+            os.environ.pop("TERMINAL_SSH_HOST", None)
+
 
 class TestApplyUpdateRestartSafety:
     """Self-update must not re-exec while WebUI-owned runs are active (unless forced, #7293)."""
