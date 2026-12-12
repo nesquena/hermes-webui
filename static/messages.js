@@ -7662,8 +7662,9 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           new_session_id:d.new_session_id||d.continuation_session_id||null,
         },e);
       }
+      if(S.session&&eventMatchesCurrent) S.activeStreamId=null;
+      _setActivePaneIdleIfOwner();
       if(S.session&&eventMatchesCurrent){
-        S.activeStreamId=null;
         _scheduleAnchorRegistryCleanup();
         clearLiveToolCards();if(!assistantText)removeThinking();
         let isRecoveryControlMessage=false;
@@ -7708,7 +7709,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             }
           } else {
             const recovery=(d.compression_recovery&&typeof d.compression_recovery==='object')?d.compression_recovery:null;
-            S.messages.push({role:'assistant',content:`**${label}:** ${d.message}${hint}`,provider_details:details,provider_details_label:detailsLabel,_compressionRecovery:recovery||undefined});
+            S.messages.push({role:'assistant',content:`**${label}:** ${d.message}${hint}`,provider_details:details,provider_details_label:detailsLabel,_compressionRecovery:recovery||undefined,_provider_error_type:d.type||'error',_error:true});
             _attachProjectedAnchorSceneToLastAssistant(S.messages);
           }
           if(!isRecoveryControlMessage){
@@ -7748,7 +7749,6 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         const _errTitle=(typeof _allSessions!=='undefined'&&_allSessions.find(s=>s.session_id===activeSid)||{}).title||null;
         trackBackgroundError(activeSid,_errTitle,d.message||'Error');
       }
-      _setActivePaneIdleIfOwner();
       renderSessionList(); // clear streaming indicator immediately on apperror
       _dispatchExtensionTurnLifecycle(_extensionErrorType,activeSid,streamId,{
         status:d.status||d.type||(_extensionErrorType==='turn:cancel'?'cancelled':'error'),
