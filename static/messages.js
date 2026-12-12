@@ -228,6 +228,17 @@ function _deferStreamErrorIfOffline(){
 document.addEventListener('visibilitychange', _markActiveSessionViewedOnReturn);
 window.addEventListener('focus', _markActiveSessionViewedOnReturn);
 
+function _interimCollapseShowLabel(count){
+  const n=Number(count)||0;
+  const key=n===1?'show_earlier_update_one':'show_earlier_updates';
+  const label=typeof t==='function'?t(key,n):'';
+  if(label&&label!==key) return label;
+  return n===1?'Show 1 earlier update':'Show '+n+' earlier updates';
+}
+function _interimCollapseHideLabel(){
+  const label=typeof t==='function'?t('interim_updates_collapse'):'';
+  return label&&label!=='interim_updates_collapse'?label:'Collapse';
+}
 // Delegated click handler for the interim-progress-note collapse toggle (#2403).
 // Delegation (not a per-element listener) is required because the live turn's
 // DOM is snapshotted/restored via outerHTML/innerHTML on session switch
@@ -247,13 +258,13 @@ function _interimCollapseDelegatedClick(e){
   if(hidden.length){
     hidden.forEach(el=>el.classList.remove('interim-collapsed'));
     toggle.dataset.expanded='1';
-    toggle.textContent='Collapse';
+    toggle.textContent=_interimCollapseHideLabel();
   } else {
     const all=Array.from(blocks.querySelectorAll('[data-interim="1"]'));
     const rehide=all.slice(0,all.length-threshold);
     rehide.forEach(el=>el.classList.add('interim-collapsed'));
     toggle.dataset.expanded='';
-    toggle.textContent='Show '+rehide.length+' earlier update'+(rehide.length===1?'':'s');
+    toggle.textContent=_interimCollapseShowLabel(rehide.length);
   }
 }
 document.addEventListener('click', _interimCollapseDelegatedClick);
@@ -6808,7 +6819,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
               toHide.forEach(el=>el.classList.add('interim-collapsed'));
             }
             const stillHidden=blocks.querySelectorAll('[data-interim="1"].interim-collapsed').length;
-            if(stillHidden) toggle.textContent='Show '+stillHidden+' earlier update'+(stillHidden===1?'':'s');
+            if(stillHidden) toggle.textContent=_interimCollapseShowLabel(stillHidden);
           }
         }
       }
