@@ -1121,6 +1121,12 @@ function _workspaceDirectoryIsVisible(path,current,expanded){
   return path===current||!!expanded&&path.split('/').every((_,i,parts)=>{const prefix=parts.slice(0,i+1).join('/');return prefix===current||current.startsWith(prefix+'/')||expanded.has(prefix);});
 }
 
+async function _refetchExpandedDirs(isCurrent=()=>true,missingOnly=false){
+  const expanded=S._expandedDirs||new Set();
+  const pending=[...expanded].filter(dirPath=>dirPath!==S.currentDir&&_workspaceDirectoryIsVisible(dirPath,S.currentDir,expanded)&&(!missingOnly||!S._dirCache[dirPath]));
+  await Promise.all(pending.map(dirPath=>_refetchDirListing(dirPath,isCurrent).catch(()=>{})));
+}
+
 async function loadDir(path, opts={}){
   const preservePreview=!!(opts&&opts.preservePreview);
   const refreshExpanded=!!(opts&&opts.refreshExpanded);
@@ -1174,11 +1180,8 @@ async function loadDir(path, opts={}){
     // (parallelized — avoids serial waterfall when multiple dirs are expanded)
     if(!path||path==='.'||refreshExpanded){
       const expanded=S._expandedDirs||new Set();
-      const pending=[...expanded].filter(dirPath=>dirPath!==S.currentDir);
-      if(pending.length){
-        await Promise.all(pending.map(dirPath=>_refetchDirListing(dirPath,isCurrent).catch(()=>{})));
-        if(!isCurrent())return;
-      }
+      await _refetchExpandedDirs(isCurrent);
+      if(!isCurrent())return;
       if(expanded.size>0)renderFileTree({completesRefill:refill,scope:treeScope});
     }
     if(!preservePreview&&typeof clearPreview==='function'){

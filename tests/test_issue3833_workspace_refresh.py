@@ -95,7 +95,7 @@ function _workspaceEscapeGrantForPath(){return null;}
   _storeDirListing('sub/child',{entries:[{path:'sub/child/old'}]});
   await loadDir('.');
   if(S._dirCache.sub) throw Error('collapsed folder retained stale listing');
-  if(S._dirCache['sub/child'][0].path!=='sub/child/new') throw Error('expanded descendant retained stale listing');
+  if(S._dirCache['sub/child']||calls.includes('sub/child')) throw Error('refresh loaded a hidden descendant');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 """
     result = subprocess.run([node, '-e', script], capture_output=True, text=True, timeout=15)

@@ -27613,12 +27613,7 @@ function _renderTreeItems(container, entries, depth){
         }else{
           S._expandedDirs.add(item.path);
           if(typeof _saveExpandedDirs==='function')_saveExpandedDirs();
-          // Fetch children if not cached
-          if(!S._dirCache[item.path]){
-            try{
-              await _refetchDirListing(item.path);
-            }catch(e2){console.warn('workspace folder',e2);}
-          }
+          await _refetchExpandedDirs(()=>S._expandedDirs.has(item.path),true);
           renderFileTree();
         }
       };

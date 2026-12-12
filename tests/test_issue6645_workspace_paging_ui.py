@@ -200,3 +200,52 @@ function _workspaceEscapeGrantForPath(){return null;}
 '''.replace('FIRST', json.dumps(first))
     result = subprocess.run([NODE, '-e', script], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
+
+
+def test_hidden_expanded_folder_refills_only_after_parent_reopens():
+    if not NODE:
+        pytest.skip('Node is unavailable')
+    ui = (ROOT / 'static' / 'ui.js').read_text(encoding='utf-8')
+    end = ui.index('}else if(isExternalLink){', ui.index('function _renderTreeItems('))
+    start = ui.rindex('    if(isDirLike){', 0, end)
+    expand_handler = ui[start:end] + '}'
+    functions = SOURCE[SOURCE.index('const _dirListCursors='):SOURCE.index('function refreshWorkspacePanel(')]
+    script = '''
+const S={session:{session_id:'s'},currentDir:'.',_dirCache:{},_expandedDirs:new Set(['parent/child'])};
+let _wsTreeGen=1, calls=[], renders=[];
+function _restoreExpandedDirs(){}
+function _saveExpandedDirs(){}
+function _bindWorkspaceMoveDropTarget(){}
+function _bindWorkspaceOsUploadDropTarget(){}
+function _workspaceEscapeGrantForPath(){return null;}
+function _workspaceRouteForPath(path,kind,opts={}){return path+':'+(opts.cursor||'first');}
+async function api(route){
+  calls.push(route);
+  if(route==='.:first') return {entries:[{path:'parent'}],cursor:null};
+  if(route==='parent:first') return {entries:[{path:'parent/child'}],cursor:null};
+  if(route==='parent/child:first') return {entries:Array.from({length:200},(_,i)=>({path:'parent/child/'+i})),cursor:'next'};
+  if(route==='parent/child:next') return {entries:[{path:'parent/child/200'}],cursor:null};
+  throw Error('unexpected route '+route);
+}
+function renderBreadcrumb(){}
+function renderFileTree(){renders.push((S._dirCache['parent/child']||[]).length);}
+function refreshOpenPreviewIfMutated(){}
+function _refreshGitBadge(){}
+''' + functions + '''
+(async()=>{
+  _dirWantedScope='s\\n1';
+  _storeDirListing('parent',{entries:[{path:'parent/child'}]});
+  _storeDirListing('parent/child',{entries:Array.from({length:201},(_,i)=>({path:'parent/child/'+i})),cursor:'next'});
+  await loadDir('.',{preservePreview:true});
+  if(calls.some(route=>route.startsWith('parent/child:'))) throw Error('refresh fetched hidden child');
+  calls=[]; renders=[];
+  const item={path:'parent'}, el={}, isDirLike=true, isReadOnlyEscape=false;
+''' + expand_handler + '''
+  await el.onclick({stopPropagation(){}});
+  if(calls.slice().sort().join(',')!==['parent:first','parent/child:first','parent/child:next'].sort().join(',')) throw Error('reopening did not refill the visible child: '+calls);
+  if(S._dirCache['parent/child'].length!==201) throw Error('reopening lost loaded child entries');
+  if(renders.length!==1||renders[0]!==201) throw Error('tree rendered before the child finished refilling');
+})().catch(e=>{console.error(e);process.exitCode=1;});
+'''
+    result = subprocess.run([NODE, '-e', script], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
