@@ -109,7 +109,7 @@ def _gate_config_view(profile_home) -> dict:
         owner read through it could resolve a ``${VAR}`` against the
         server's environment instead of the owner's (#9540).
     A nonexistent home is ``{}`` — profiles are islands, never an ambient
-    fallback.
+    fallback. So is a known owner whose file cannot be read (fail open).
     """
     from api.config import get_config_for_profile_home
 
@@ -128,12 +128,15 @@ def _gate_config_view(profile_home) -> dict:
             if isinstance(expanded, dict):
                 return expanded
         except Exception:
-            # Fail open: an unresolvable owner reads through the ambient
-            # resolver like the gate did before this repair.
+            # Fail open like master: an owner whose config cannot be read
+            # keeps its wake. Never substitute the process-wide config: it is
+            # not the owner's view and can say ``off`` where the owner's
+            # own file says on (#9540).
             logger.debug(
-                "owning-profile config view unavailable; reading ambient",
+                "owning-profile config view unavailable; assuming on",
                 exc_info=True,
             )
+        return {}
     return get_config_for_profile_home(profile_home, isolate_config_override=True) or {}
 
 
