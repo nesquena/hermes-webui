@@ -21079,7 +21079,21 @@ def handle_post(handler, parsed) -> bool:
                 # the agent cache signature.
                 # #7776 Finding 2: capture the CLI source identity before the
                 # lock so the lock-held Session.load() cannot drop it on save.
-                _reasoning_cli_meta = _lookup_cli_session_metadata(session_id) or {}
+                #
+                # perf(#9290): skip the projection for a WebUI-native chat.
+                # `_session_requires_cli_metadata_lookup` covers the in-memory
+                # markers (is_cli_session, read_only, source_tag, ...). A legacy
+                # imported sidecar can lack every one of those markers, so also
+                # consult the state.db `sessions.source` column: a row whose
+                # source is "webui" is positively native and needs no CLI
+                # re-stamp; any other value (including "", missing row, or an
+                # unknown source) keeps the conservative lookup.
+                _reasoning_cli_meta = {}
+                if (
+                    _session_requires_cli_metadata_lookup(reasoning_session)
+                    or _state_db_session_source(session_id) != "webui"
+                ):
+                    _reasoning_cli_meta = _lookup_cli_session_metadata(session_id) or {}
                 with _get_session_agent_lock(session_id):
                     # #7881: the resolve and the effort write hold the
                     # persistence lock every Session.save() of this id takes.
