@@ -3772,6 +3772,14 @@
 /* ── Slash command autocomplete dropdown ── */
 .cmd-dropdown{display:none;position:absolute;left:0;right:0;bottom:calc(100% + 4px);width:auto;max-width:100%;background:var(--surface);border:1px solid var(--border2);border-radius:10px;box-shadow:0 -8px 24px rgba(0,0,0,.4);z-index:200;max-height:240px;overflow-y:auto;}
 .cmd-dropdown.open{display:block;}
+.composer-mention-dropdown{position:absolute;left:10px;bottom:calc(100% + 5px);width:min(380px,calc(100% - 20px));max-height:min(320px,48vh);overflow-y:auto;padding:5px;border:1px solid var(--border2);border-radius:11px;background:var(--surface);box-shadow:0 -8px 24px rgba(0,0,0,.34);z-index:220;}
+.composer-mention-dropdown[hidden]{display:none;}
+.composer-mention-section{padding:7px 9px 4px;color:var(--muted);font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;}
+.composer-mention-option{display:flex;width:100%;align-items:center;gap:9px;padding:8px 9px;border:0;border-radius:7px;background:transparent;color:var(--text);text-align:left;cursor:pointer;font:inherit;}
+.composer-mention-option:hover,.composer-mention-option[aria-selected="true"]{background:var(--accent-bg);color:var(--accent-text);}
+.composer-mention-option-main{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;}
+.composer-mention-option-detail{flex:0 0 auto;color:var(--muted);font-size:10px;}
+.composer-mention-empty{padding:10px;color:var(--muted);font-size:12px;}
 .cmd-item{padding:8px 14px;cursor:pointer;transition:background .12s;}
 .cmd-item:hover{background:rgba(255,255,255,.07);}
 .cmd-item.selected{background:var(--accent-bg);outline:1px solid var(--accent-bg-strong);}

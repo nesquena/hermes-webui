@@ -627,6 +627,7 @@
       <div id="composerSelectionChips" class="composer-selection-chips" hidden aria-live="polite"></div>
       <div class="composer-box" id="composerBox">
         <div class="cmd-dropdown" id="cmdDropdown"></div>
+        <div class="composer-mention-dropdown" id="composerMentionDropdown" role="listbox" aria-label="Profiles and recent chats" hidden></div>
         <div class="drop-hint" id="dropHint">
           <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
           <span id="dropHintText">Drop files to attach</span>
@@ -637,7 +638,7 @@
           <span class="voice-mode-indicator" id="voiceModeIndicator"></span>
           <span class="voice-mode-label" id="voiceModeLabel"></span>
         </div>
-        <textarea id="msg" rows="1" enterkeyhint="enter" placeholder="Message Hermes…"></textarea>
+        <textarea id="msg" rows="1" enterkeyhint="enter" aria-controls="composerMentionDropdown" aria-autocomplete="list" placeholder="Message Hermes…"></textarea>
         <div id="composerChatReadOnlyNotice" class="composer-chat-read-only" hidden>
           <span id="composerChatReadOnlyReason" role="status"></span>
           <a id="composerChatReadOnlyHelp" href="https://github.com/nesquena/hermes-webui/blob/master/docs/advanced-chat-setup.md#gateway-session-connection" target="_blank" rel="noopener noreferrer" data-i18n="composer_read_only_connection" hidden>How to connect</a>
