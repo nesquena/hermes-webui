@@ -561,6 +561,17 @@ class TestScheduleRestart:
         # Isolate the record: pop nothing from ambient env at reload entry.
         monkeypatch.setattr(profiles, "_loaded_profile_env_keys", set())
 
+        # Snapshot ambient TERMINAL_* keys BEFORE the profile load: the
+        # daemon thread runs in this process before teardown, so its real
+        # pops are undone for genuine ambient keys, but profile-loaded keys
+        # stay excluded from that restoration (cleanup targets, not
+        # ambient state).
+        seeded = {"TERMINAL_ENV"}
+        ambient = {
+            key: os.environ[key]
+            for key in os.environ
+            if key.startswith("TERMINAL_") and key not in seeded
+        }
         profiles._reload_dotenv(home)
         # Live poison: the .env value IS in the environment the successor
         # would inherit, and the record knows both keys.
@@ -570,14 +581,6 @@ class TestScheduleRestart:
             "OTHER_SETTING",
         }
 
-        # Snapshot ambient TERMINAL_* keys so the strip's real pops can be
-        # undone: the daemon thread runs in this process before teardown.
-        seeded = {"TERMINAL_ENV"}
-        ambient = {
-            key: os.environ[key]
-            for key in os.environ
-            if key.startswith("TERMINAL_") and key not in seeded
-        }
         try:
             upd._schedule_restart(delay=0.05)
             deadline = time.monotonic() + 5.0
@@ -642,6 +645,17 @@ class TestScheduleRestart:
         monkeypatch.setattr(os, "execv", fake_execv)
         monkeypatch.setattr(profiles, "_loaded_profile_env_keys", set())
 
+        # Snapshot ambient TERMINAL_* keys BEFORE the profile load: the
+        # daemon thread runs in this process before teardown, so its real
+        # pops are undone for genuine ambient keys, but profile-loaded keys
+        # stay excluded from that restoration (cleanup targets, not
+        # ambient state).
+        seeded = {"TERMINAL_ENV", "TERMINAL_BACKEND", "TERMINAL_CWD"}
+        ambient = {
+            key: os.environ[key]
+            for key in os.environ
+            if key.startswith("TERMINAL_") and key not in seeded
+        }
         profiles._reload_dotenv(home)
         # Live poison: the profile overwrote the launcher key, and the
         # mirror key sits in the environment the successor would inherit.
@@ -651,12 +665,6 @@ class TestScheduleRestart:
             "TERMINAL_SSH_HOST",
         }
 
-        seeded = {"TERMINAL_ENV", "TERMINAL_BACKEND", "TERMINAL_CWD"}
-        ambient = {
-            key: os.environ[key]
-            for key in os.environ
-            if key.startswith("TERMINAL_") and key not in seeded
-        }
         try:
             upd._schedule_restart(delay=0.05)
             deadline = time.monotonic() + 5.0
@@ -675,6 +683,7 @@ class TestScheduleRestart:
             assert captured_env.get("TERMINAL_BACKEND") == "local"
             assert "TERMINAL_SSH_HOST" not in captured_env
         finally:
+            os.environ.pop("TERMINAL_SSH_HOST", None)
             for key, value in ambient.items():
                 if os.environ.get(key) != value:
                     os.environ[key] = value
