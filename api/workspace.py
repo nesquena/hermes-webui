@@ -1639,8 +1639,8 @@ def _workspace_cursor(key, target, identity, token=None):
     from api.auth import _signing_key
 
     def signature(payload):
-        binding = f"workspace-list-cursor:{target}\n{identity}\n{payload}"
-        return hmac.new(_signing_key(), binding.encode(), hashlib.sha256).hexdigest()
+        binding = b"workspace-list-cursor:" + os.fsencode(target) + f"\n{identity}\n{payload}".encode()
+        return hmac.new(_signing_key(), binding, hashlib.sha256).hexdigest()
 
     if token is None:
         payload = base64.urlsafe_b64encode(json.dumps({'v': 1, 'k': key}, separators=(',', ':')).encode()).decode().rstrip('=')

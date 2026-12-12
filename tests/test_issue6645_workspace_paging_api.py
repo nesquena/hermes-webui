@@ -1,5 +1,6 @@
 """Regression coverage for paginated workspace directory listings."""
 
+import os
 from types import SimpleNamespace
 from urllib.parse import urlencode, urlparse
 
@@ -161,3 +162,24 @@ def test_list_route_rejects_bad_cursor(monkeypatch, tmp_path):
     monkeypatch.setattr(routes, 'resolve_implicit_workspace_with_recovery', lambda *_args, **_kwargs: (tmp_path, False))
     monkeypatch.setattr(routes, 'bad', lambda _handler, message, status=400: (status, message))
     assert routes._handle_list_dir(object(), urlparse('/api/list?session_id=s&cursor=garbage'))[0] == 400
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='non-UTF-8 path bytes require POSIX')
+@pytest.mark.parametrize('use_dir_fd', [False, True])
+def test_listing_pages_workspace_with_non_utf8_path(monkeypatch, tmp_path, use_dir_fd):
+    if use_dir_fd and not workspace._DIR_FD_OK:
+        pytest.skip('anchored directory enumeration unavailable')
+    root = tmp_path / os.fsdecode(b'workspace-\xff')
+    root.mkdir()
+    _make_files(root, 201)
+    monkeypatch.setattr(workspace, '_DIR_FD_OK', use_dir_fd)
+    monkeypatch.setattr(routes, 'get_session', lambda _sid: SimpleNamespace(session_id='s', workspace=str(root)))
+    monkeypatch.setattr(routes, 'resolve_implicit_workspace_with_recovery', lambda *_args, **_kwargs: (root, False))
+    monkeypatch.setattr(routes, 'j', lambda _handler, payload, **_kwargs: payload)
+    monkeypatch.setattr(routes, 'bad', lambda _handler, message, status=400: {'error': message, 'status': status})
+
+    first = routes._handle_list_dir(object(), urlparse('/api/list?session_id=s&path=.'))
+    assert len(first['entries']) == 200 and first['has_more']
+    second = routes._handle_list_dir(object(), urlparse('/api/list?' + urlencode({'session_id': 's', 'path': '.', 'cursor': first['cursor']})))
+    assert [entry['name'] for entry in second['entries']] == ['entry-200.txt']
+    assert second['cursor'] is None and not second['has_more']
