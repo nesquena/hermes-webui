@@ -2655,34 +2655,46 @@ def _purge_agent_pycache(repo_dir: Path) -> None:
         pass
 
 
-def _drop_profile_terminal_keys_before_reexec() -> None:
-    """Remove profile-.env TERMINAL_* keys from the environment pre-exec.
+def _align_terminal_env_with_launcher_before_reexec() -> None:
+    """Align TERMINAL_* in the environment with the launcher set pre-exec.
 
     os.execv() and the Windows detached spawn both hand the live process
-    environment to the successor. api.profiles._reload_dotenv() records the
-    keys a profile .env wrote into that environment
-    (_loaded_profile_env_keys); without this strip the successor's
-    launch-policy capture (_capture_launch_terminal_env in api/streaming.py)
-    would freeze such a file-derived value as "env-only launch policy" for
-    the new process. Launcher-set TERMINAL_* keys are not in the record and
-    survive; non-TERMINAL profile keys are out of scope here.
+    environment to the successor, and the successor's launch-policy capture
+    (_capture_launch_terminal_env in api/streaming.py) freezes whatever it
+    finds there. By restart time the live environ can hold non-launch
+    TERMINAL_* values: profile-.env keys (recorded by
+    api.profiles._reload_dotenv), config-bridged defaults, and turn-mirror
+    values written while a streaming turn runs. Restoring the launcher set
+    (api.profiles._INITIAL_PROCESS_ENV) also covers a profile .env that
+    overwrote a launcher-set key: the launcher value is put back instead of
+    losing that key across the self-update.
     """
     try:
         import api.profiles as _profiles
-        loaded = _profiles._loaded_profile_env_keys
+        launch_env = _profiles._INITIAL_PROCESS_ENV
     except Exception:
-        logger.debug("restart: api.profiles unavailable; no TERMINAL_* strip")
+        logger.debug("restart: api.profiles unavailable; no TERMINAL_* alignment")
         return
-    dropped = [
-        key for key in os.environ
-        if key.startswith("TERMINAL_") and key in loaded
-    ]
-    for key in dropped:
-        os.environ.pop(key, None)
-    if dropped:
+    launcher_keys = {
+        key: value for key, value in launch_env.items()
+        if key.startswith("TERMINAL_")
+    }
+    live_keys = {key for key in os.environ if key.startswith("TERMINAL_")}
+    dropped, restored = [], []
+    for key in live_keys | set(launcher_keys):
+        want = launcher_keys.get(key)
+        if want is None:
+            if os.environ.pop(key, None) is not None:
+                dropped.append(key)
+        elif os.environ.get(key) != want:
+            os.environ[key] = want
+            restored.append(key)
+    if dropped or restored:
         logger.info(
-            "restart: dropped profile-.env TERMINAL_* key(s) before re-exec: %s",
-            ", ".join(sorted(dropped)),
+            "restart: TERMINAL_* aligned with launcher env before re-exec "
+            "(dropped: %s; restored: %s)",
+            ", ".join(sorted(dropped)) or "none",
+            ", ".join(sorted(restored)) or "none",
         )
 
 
@@ -2756,10 +2768,10 @@ def _schedule_restart(delay: float = 2.0) -> None:
             if _AGENT_DIR is not None:
                 _purge_agent_pycache(Path(_AGENT_DIR))
             _purge_agent_pycache(REPO_ROOT)
-            # The successor inherits this process's live environment; drop
-            # profile-.env TERMINAL_* keys so the new process's launch-policy
-            # capture stays launcher-only (#7861 round 4).
-            _drop_profile_terminal_keys_before_reexec()
+            # The successor inherits this process's live environment; align
+            # TERMINAL_* with the launcher set so the new process's
+            # launch-policy capture stays launcher-only (#7861 round 4).
+            _align_terminal_env_with_launcher_before_reexec()
             try:
                 # Re-exec into the just-pulled image.
                 #
