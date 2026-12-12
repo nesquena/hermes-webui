@@ -284,3 +284,23 @@ def test_speak_response_rearm_is_optional():
     fn = boot.split("function _speakResponse(opts)", 1)[1].split("\n  }", 1)[0]
     assert "_rearm" in fn
     assert "if(_rearm)" in fn
+
+
+def test_voice_turn_watchdog_recovers_without_done_hook():
+    boot = (Path(__file__).resolve().parent.parent / "static" / "boot.js").read_text(encoding="utf-8")
+
+    assert "_voiceTurnWatchStart" in boot
+    assert "voiceTurnSpoken" in boot
+    # A second auto-read must not cancel the watchdog's utterance.
+    assert "if(_voiceModeActive&&_voiceModeState==='speaking') return;" in boot
+
+
+def test_send_arms_voice_turn_watch_and_assets_cache_bust():
+    root = Path(__file__).resolve().parent.parent
+    messages = (root / "static" / "messages.js").read_text(encoding="utf-8")
+    index = (root / "static" / "index.html").read_text(encoding="utf-8")
+
+    assert "_voiceModeNoteTurnStarted" in messages
+    assert "_voiceSummaryModeForSend" in messages
+    assert "boot.js?v=__WEBUI_VERSION__&vc=2" in index
+    assert "messages.js?v=__WEBUI_VERSION__&vc=2" in index
