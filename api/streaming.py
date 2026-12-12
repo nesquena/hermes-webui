@@ -4144,7 +4144,7 @@ def _resolve_streaming_terminal_scope_module():
         if hasattr(_ts, "install_profile_terminal_scope") and hasattr(_ts, "reset_terminal_scope"):
             return _ts
     except Exception:
-        pass
+        logger.debug("tools.terminal_scope present but failed to import", exc_info=True)
     return None
 
 
@@ -4152,7 +4152,7 @@ def _resolve_streaming_terminal_scope_module():
 # environ mutation can run. A deployment launched with an env-only terminal
 # policy (TERMINAL_ENV=ssh from systemd / op run / a launcher bridge) has no
 # file to rebuild that policy from; this snapshot is the only way a bound
-# scope can keep it. Mirrors tui_gateway/launch_terminal_policy.py in the
+# scope can keep it. Mirrors tui_gateway/launch_profile_policy.py in the
 # Hermes agent (first capture wins, never re-read from ambient state).
 #
 # The snapshot is a LOAN to the home that owned the process at capture time
@@ -4191,6 +4191,9 @@ def _capture_launch_terminal_env() -> dict:
 
             _launch_env = dict(_launch_env)
         except Exception:
+            logger.debug(
+                "api.profiles._INITIAL_PROCESS_ENV unavailable", exc_info=True
+            )
             _launch_env = {}
         _LAUNCH_TERMINAL_ENV_SNAPSHOT = {
             k: v for k, v in _launch_env.items() if k.startswith("TERMINAL_")
@@ -4231,9 +4234,9 @@ def _frozen_launch_terminal_env() -> dict:
 # import tail) but before any streaming turn can mirror a profile's runtime
 # env into os.environ. The snapshot reads _INITIAL_PROCESS_ENV, so the freeze
 # point only governs the owner capture — the launch env itself does not move.
-# (The multiplexed gateway freezes at first-secondary-home instead; the
-# WebUI's first turn may itself be a routed profile, so import time is the
-# equivalent point.)
+# (The agent's launch_profile_policy mirror freezes eagerly at host startup
+# when multiple profile homes are servable; the WebUI's first turn may
+# itself be a routed profile, so import time is the equivalent point.)
 _capture_launch_terminal_env()
 
 
@@ -4276,9 +4279,9 @@ def _set_streaming_terminal_scope(profile_home: str, turn_overlay: Optional[dict
     deployment started with an env-only terminal policy (TERMINAL_ENV=ssh from
     systemd / op run / a launcher bridge) has no file to rebuild that policy
     from, so a file-built scope would silently downgrade it to the default
-    backend. The launch TERMINAL_* environment is therefore frozen once at
-    module import — before any per-turn environ mutation can run — and
-    overlaid ONLY when this turn's home IS the process-owning home. Routed
+    backend. The launch TERMINAL_* environment is therefore captured once
+    (from the process-start environment — see _capture_launch_terminal_env)
+    and overlaid ONLY when this turn's home IS the process-owning home. Routed
     secondary homes keep the no-overlay call: they must not borrow the launch
     profile's env policy. Live os.environ is never read at turn entry (a
     sibling turn may be mirroring its values there — the exact race the
