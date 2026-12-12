@@ -5903,6 +5903,12 @@ function _dropStaleLiveModelOptions(provider, freshValues, sel){
         const isLive=(opt.dataset&&opt.dataset.live==='1')
           || opt.title==='Live model — fetched from provider';
         if(!isLive||opt===selected) continue;
+        // #6919 (Gate RED fold): judge the option by its OWN provider, not only
+        // by its group. The append path can file a sibling provider's live row
+        // in this group by label match (`openai` rows in "OpenAI Codex"); this
+        // payload says nothing about that provider's membership, so keep it.
+        const ownProvider=String((opt.dataset&&opt.dataset.provider)||'');
+        if(ownProvider&&ownProvider.toLowerCase()!==String(provider).toLowerCase()) continue;
         // A live replacement that stands in for a static catalog row (the bare
         // twin was deduped away) must survive: the catalog still offers it.
         if(opt.dataset&&opt.dataset.catalogOrigin==='1') continue;

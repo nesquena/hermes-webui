@@ -737,6 +737,34 @@ def test_reconcile_still_drops_a_live_only_option():
 
 
 @pytest.mark.skipif(NODE is None, reason="node not on PATH")
+def test_reconcile_in_a_mixed_group_prunes_only_its_own_provider_options():
+    """#6919 (Gate RED fold): the label match can file a sibling provider's live
+    row (`openai`) in the "OpenAI Codex" group. An openai-codex reconcile must
+    judge each option by its own provider: drop its own stale live row, keep
+    the sibling's row and the static catalog row in the same group."""
+    result = _replay_add_live("""
+  const codex=_el('optgroup',{label:'OpenAI Codex',dataset:{provider:'openai-codex'}});
+  codex.appendChild(_mk('codex-static',''));
+  const sel=_makeSelect([codex],null);
+  _addLiveModelsToSelect('openai-codex',[{id:'codex-old',label:'Old'}],sel,{reconcile:true},true);
+  _addLiveModelsToSelect('openai',[{id:'orchard-openai',label:'Orchard'}],sel);
+  const mixed=codex.children.map(o=>[o.value,o.dataset.provider||'']);
+  _addLiveModelsToSelect('openai-codex',[{id:'codex-new',label:'New'}],sel,{reconcile:true},true);
+  process.stdout.write(JSON.stringify({mixed:mixed,after:codex.children.map(o=>o.value)}));
+""")
+    assert ["orchard-openai", "openai"] in result["mixed"] and ["codex-old", "openai-codex"] in result["mixed"], (
+        f"setup: both providers' live rows must share the codex group — got {result['mixed']}"
+    )
+    assert "codex-old" not in result["after"], (
+        f"the provider's own stale live row must still be pruned — got {result['after']}"
+    )
+    assert {"codex-static", "orchard-openai", "codex-new"} <= set(result["after"]), (
+        "the sibling provider's row and the static catalog row must survive the "
+        f"reconcile — got {result['after']}"
+    )
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
 def test_removed_live_models_are_dropped_from_the_settings_picker():
     """#6919 (Greptile follow-up): Refresh Models must also remove live options
     the provider has since dropped, otherwise they stay selectable forever and
