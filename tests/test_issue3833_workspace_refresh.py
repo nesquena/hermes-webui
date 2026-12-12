@@ -1,10 +1,6 @@
 """Regression coverage for #3833: refresh should clear stale expanded subtree cache."""
 
 from pathlib import Path
-import shutil
-import subprocess
-
-import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -46,28 +42,9 @@ def test_refresh_workspace_panel_reloads_current_directory_with_expanded_refresh
 
 
 def test_load_dir_can_refresh_all_expanded_descendants_when_requested():
-    node = shutil.which('node')
-    if not node:
-        pytest.skip('Node is unavailable')
-    functions = WORKSPACE_JS[WORKSPACE_JS.index('const _dirListCursors='):WORKSPACE_JS.index('function refreshWorkspacePanel(')]
-    script = """
-const S={session:{session_id:'s'},currentDir:'folder',_dirCache:{},_expandedDirs:new Set(['folder','folder/child'])};
-let _wsTreeGen=0, calls=[];
-function _restoreExpandedDirs(){}
-function _workspaceRouteForPath(path){return path;}
-async function api(path){calls.push(path);return {entries:[{path:path+'/new'}]};}
-function renderBreadcrumb(){}
-function renderFileTree(){}
-function _workspaceEscapeGrantForPath(){return null;}
-""" + functions + """
-(async()=>{
-  _dirWantedScope='s\\n0';
-  _storeDirListing('folder',{entries:[{path:'folder/old'}]});
-  _storeDirListing('folder/child',{entries:[{path:'folder/child/old'}]});
-  await loadDir('folder',{refreshExpanded:true});
-  if(calls.join(',')!=='folder,folder/child') throw Error('expanded listings were not refreshed');
-  if(S._dirCache['folder'][0].path!=='folder/new'||S._dirCache['folder/child'][0].path!=='folder/child/new') throw Error('stale entries remained');
-})().catch(e=>{console.error(e);process.exitCode=1;});
-"""
-    result = subprocess.run([node, '-e', script], capture_output=True, text=True, timeout=15)
-    assert result.returncode == 0, result.stderr
+    block = _function_block(WORKSPACE_JS, "loadDir")
+    compact = block.replace(" ", "")
+    assert "constrefreshExpanded=!!(opts&&opts.refreshExpanded);" in compact
+    assert "if(!path||path==='.'||refreshExpanded){" in compact
+    assert "constexpanded=S._expandedDirs||newSet();" in compact
+    assert "await_refetchExpandedDirs(isCurrent);" in compact

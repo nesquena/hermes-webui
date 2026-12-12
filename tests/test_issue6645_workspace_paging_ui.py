@@ -299,12 +299,12 @@ function row(path){
     assert result.returncode == 0, result.stderr
 
 
-def test_nested_refresh_skips_expanded_siblings():
+def test_nested_refresh_refills_descendants_and_skips_siblings():
     if not NODE:
         pytest.skip('Node is unavailable')
     functions = SOURCE[SOURCE.index('const _dirListCursors='):SOURCE.index('function refreshWorkspacePanel(')]
     script = '''
-const S={session:{session_id:'s'},currentDir:'a',_dirCache:{},_expandedDirs:new Set(['a','b','c'])};
+const S={session:{session_id:'s'},currentDir:'a',_dirCache:{},_expandedDirs:new Set(['a','a/child','b','c'])};
 let _wsTreeGen=1, calls=[];
 function _restoreExpandedDirs(){}
 function _workspaceRouteForPath(path,kind,opts={}){return path+':'+(opts.cursor||'first');}
@@ -317,9 +317,11 @@ function _workspaceEscapeGrantForPath(){return null;}
 (async()=>{
   _dirWantedScope='s\\n1';
   _storeDirListing('a',{entries:[{path:'a/file'}]});
+  _storeDirListing('a/child',{entries:[{path:'a/child/old'}]});
   for(const path of ['b','c']) _storeDirListing(path,{entries:Array.from({length:201},(_,i)=>({path:path+'/'+i})),cursor:'next'});
   await loadDir('a',{refreshExpanded:true,preservePreview:true});
-  if(calls.join(',')!=='a:first') throw Error('refresh read unrelated folders: '+calls);
+  if(calls.join(',')!=='a:first,a/child:first') throw Error('refresh read the wrong folders: '+calls);
+  if(S._dirCache['a/child'][0].path!=='a/child:first/file') throw Error('expanded child kept stale entries');
   if(S._dirCache.b||S._dirCache.c||S._dirWanted.b!==201||S._dirWanted.c!==201) throw Error('unrelated folder extents were not retained for later');
 })().catch(e=>{console.error(e);process.exitCode=1;});
 '''

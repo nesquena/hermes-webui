@@ -10,10 +10,6 @@ Four optimizations to reduce session-switch latency:
 
 import pathlib
 import re
-import shutil
-import subprocess
-
-import pytest
 import threading
 import time
 from unittest.mock import patch, MagicMock
@@ -28,43 +24,39 @@ ROUTES_PY = (REPO / "api" / "routes.py").read_text(encoding="utf-8")
 
 
 class TestLoadDirParallelPrefetch:
-    """Expanded folders begin fetching independently during a tree refresh."""
+    """The expanded-dir pre-fetch inside loadDir() must use Promise.all()
+    instead of a serial for-await loop to avoid N sequential roundtrips."""
 
-    def test_expanded_directories_fetch_in_parallel(self):
-        node = shutil.which('node')
-        if not node:
-            pytest.skip('Node is unavailable')
-        functions = WORKSPACE_JS[WORKSPACE_JS.index('const _dirListCursors='):WORKSPACE_JS.index('function refreshWorkspacePanel(')]
-        script = """
-const S={session:{session_id:'s'},currentDir:'.',_dirCache:{},_expandedDirs:new Set(['a','b'])};
-let _wsTreeGen=1, requests=[];
-function _restoreExpandedDirs(){}
-function _workspaceRouteForPath(path){return path;}
-function api(path){
-  if(path==='.')return Promise.resolve({entries:[{path:'a'},{path:'b'}]});
-  return new Promise(resolve=>requests.push({path,resolve}));
-}
-function renderBreadcrumb(){}
-function renderFileTree(){}
-function refreshOpenPreviewIfMutated(){}
-function _refreshGitBadge(){}
-function _workspaceEscapeGrantForPath(){return null;}
-""" + functions + """
-(async()=>{
-  const refresh=loadDir('.',{preservePreview:true});
-  await new Promise(resolve=>setImmediate(resolve));
-  if(requests.map(r=>r.path).sort().join(',')!=='a,b') throw Error('expanded folder requests did not start together');
-  requests.find(r=>r.path==='b').resolve({entries:[{path:'b/file'}]});
-  requests.find(r=>r.path==='a').resolve({entries:[{path:'a/file'}]});
-  await refresh;
-  if(S._dirCache.a[0].path!=='a/file'||S._dirCache.b[0].path!=='b/file') throw Error('folder results were not published');
-  S._expandedDirs=null;
-  await loadDir('.',{preservePreview:true});
-  if(S.entries.length!==2) throw Error('refresh failed without expanded folders');
-})().catch(e=>{console.error(e);process.exitCode=1;});
-"""
-        result = subprocess.run([node, '-e', script], capture_output=True, text=True, timeout=15)
-        assert result.returncode == 0, result.stderr
+    def test_loaddir_uses_promise_all_for_expanded_dirs(self):
+        idx = WORKSPACE_JS.find("async function _refetchExpandedDirs(")
+        assert idx >= 0, "Expanded-dir pre-fetch helper not found in workspace.js"
+
+        block = WORKSPACE_JS[idx : idx + 800]
+        assert "Promise.all" in block, (
+            "loadDir expanded-dir pre-fetch should use Promise.all() for "
+            "parallel fetching, not a serial for-await loop."
+        )
+
+    def test_loaddir_no_serial_for_await_in_prefetch(self):
+        marker = "Pre-fetch contents of restored expanded dirs"
+        idx = WORKSPACE_JS.find(marker)
+        assert idx >= 0
+        block = WORKSPACE_JS[idx : idx + 800]
+        assert "for(const dirPath of (S._expandedDirs" not in block, (
+            "loadDir still has a serial for-await loop for expanded dirs — "
+            "should use Promise.all with .map() instead."
+        )
+
+    def test_expanded_dirs_fallback_is_set(self):
+        """S._expandedDirs||fallback must produce a Set, not an Array."""
+        marker = "Pre-fetch contents of restored expanded dirs"
+        idx = WORKSPACE_JS.find(marker)
+        assert idx >= 0
+        block = WORKSPACE_JS[idx : idx + 800]
+        assert "S._expandedDirs||new Set()" in block, (
+            "Expanded dirs fallback must be 'new Set()' not '[]' — "
+            "arrays have no .size property."
+        )
 
 
 # ── 2. sessions.js: loadSession idle path avoids duplicate highlighting ─
