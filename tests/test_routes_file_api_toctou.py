@@ -138,7 +138,7 @@ def test_raw_and_inline_file_targets_carry_anchor_root():
     assert "return workspace_root, target" in raw_target
     assert "return attachment_root, attachment_target" in raw_target
     assert "anchor_root, target = resolved" in raw_handler
-    assert "_serve_inline_html_preview(handler, target, \"no-store\", csp=sandbox_csp, anchor_root=anchor_root)" in raw_handler
+    assert "_serve_inline_html_preview(handler, target, \"no-store\", csp=HTML_PREVIEW_CSP, anchor_root=anchor_root)" in raw_handler
     assert "_serve_file_bytes(handler, target, mime, disposition, \"no-store\", csp=csp, anchor_root=anchor_root)" in raw_handler
 
 
@@ -149,7 +149,7 @@ def test_escape_raw_and_read_routes_use_authorized_helpers():
 
     assert "read_authorized_escape_file_content" in escape_read
     assert "raw_authorized_escape_target" in escape_raw
-    assert "_serve_inline_html_preview(handler, target, \"no-store\", csp=sandbox_csp, anchor_root=anchor_root)" in escape_raw
+    assert "_serve_inline_html_preview(handler, target, \"no-store\", csp=HTML_PREVIEW_CSP, anchor_root=anchor_root)" in escape_raw
     assert "_serve_file_bytes(handler, target, mime, disposition, \"no-store\", csp=csp, anchor_root=anchor_root)" in escape_raw
 
 
