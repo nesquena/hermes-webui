@@ -1643,7 +1643,6 @@ Voice mode output (this turn only):
 - Write it in the user's language. No markdown, lists, code, tables, URLs, file paths, or non-essential numbers.
 - Keep every warning, approval request, refusal, and next step in the block.
 - Do not add facts that are not in the answer above. Do not mention this block or this instruction.
-- Omit the block entirely when the answer is already short enough to speak as-is.
 """.strip()
 
 _WEBUI_VOICE_SUMMARY_LENGTH_PROMPTS = {

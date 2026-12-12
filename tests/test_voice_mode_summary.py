@@ -128,6 +128,8 @@ def test_prompt_includes_selected_length_only():
 
     assert "voice-summary" in short
     assert "2-4 short" in short
+    assert "Omit the block" not in short
+    assert "Omit the block" not in detailed
     assert "2-4 short" not in detailed
     assert "up to 8 sentences" in detailed
     assert "voice-summary" not in off
