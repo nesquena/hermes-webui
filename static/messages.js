@@ -3388,11 +3388,12 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       if(_anchorRegistryMap.get(streamId)===_anchorRegistry) _anchorRegistryMap.delete(streamId);
     },delayMs);
   }
-  // Backstop: schedule an identity-guarded cleanup at creation so this shadow
-  // registry self-expires no matter which teardown path the stream takes
-  // (incl. external ones like sidebar cancelSessionStream() that bypass the
-  // in-closure SSE handlers). Explicit terminal-path calls above just expire it
-  // sooner; this guarantees window._liveAnchorRegistries can't grow unbounded.
+  // Backstop: the current owning attach retires this registry once the client
+  // no longer names its stream as active or INFLIGHT, or observes it as terminal.
+  // Retention is bounded by those client-state lifetimes, not a fixed TTL:
+  // stale INFLIGHT can keep a background registry until that state is cleared.
+  // Sidebar cleanup is not a universal end signal when it shows another source.
+  // Explicit terminal-path cleanups can retire the current entry sooner.
   // Liveness fence (#9622): a turn can legitimately run past the backstop
   // delay, and deleting a live stream's registry stops new tool rows from
   // projecting. So each tick re-arms while this stream is still live (the
