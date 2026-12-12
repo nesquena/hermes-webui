@@ -5956,6 +5956,49 @@ def _script_counts(text: str) -> dict:
     return counts
 
 
+# Links are not conversation text. A single URL can carry thirty Latin
+# characters the user never typed as words, enough to flip the script tally in
+# `_dominant_script()` away from the language the message is actually written
+# in (#9389). These patterns strip links, bare domains and e-mail addresses
+# from the *user side only*: the title side keeps every character, because a
+# title that is a URL must stay invalid. Text without a link is returned
+# untouched.
+_URL_WITH_SCHEME_RE = re.compile(r'https?://[^\s<>"\'`]+', re.IGNORECASE)
+_WWW_HOST_RE = re.compile(r'(?<![\w@])www\.[^\s<>"\'`]+', re.IGNORECASE)
+_EMAIL_ADDRESS_RE = re.compile(r'[\w.+-]+@[\w-]+(?:\.[\w-]+)+')
+# A bare host only counts as a link when its suffix is a real TLD, so dotted
+# product names (`Node.js`) and abbreviations (`e.g.`) stay prose. The suffix
+# list is matched case-sensitively and the leading label must start a word.
+_HOST_SUFFIXES = (
+    'com', 'org', 'net', 'edu', 'gov', 'io', 'dev', 'ai', 'co', 'me', 'app',
+    'sh', 'gg', 'so', 'xyz', 'info', 'cn', 'kr', 'jp', 'ru', 'de', 'uk', 'fr',
+    'br',
+)
+_HOST_SUFFIX_RE = '|'.join(_HOST_SUFFIXES)
+_BARE_HOST_RE = re.compile(
+    r'(?<![\w@.-])[A-Za-z0-9][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+)*\.'
+    r'(?:' + _HOST_SUFFIX_RE + r')(?:/[^\s<>"\'`]*)?'
+)
+
+
+def _strip_urls_for_script(text: str) -> str:
+    """Remove links, bare domains and e-mail addresses from *text*.
+
+    Used to decide which writing script a conversation started in (#9389) and
+    to keep a URL's first dot from ending the "sentence" the local fallback
+    title is built from. Only the user side is measured this way. Returns
+    ``text`` unchanged when it carries none of these shapes.
+    """
+    value = str(text or '')
+    if not value:
+        return value
+    value = _EMAIL_ADDRESS_RE.sub(' ', value)
+    value = _URL_WITH_SCHEME_RE.sub(' ', value)
+    value = _WWW_HOST_RE.sub(' ', value)
+    value = _BARE_HOST_RE.sub(' ', value)
+    return value
+
+
 def _dominant_script(text: str) -> str:
     """Return a coarse writing-script bucket for *text*, or '' when undecidable.
 
@@ -6572,7 +6615,14 @@ def _title_language_mismatch(user_text: str, title: str) -> bool:
     # contains CJK — i.e. the title is genuinely mixed, not pure drift.
     # A pure-Latin title for a CJK conversation is still rejected.
     # Unrelated scripts (Cyrillic, Arabic, Greek …) are always flagged.
-    user_script = _dominant_script(user_text)
+    # Links are stripped before the tally: a link-heavy opener would otherwise
+    # count its URLs as Latin and reject a correct non-Latin title (#9389).
+    script_source = _strip_urls_for_script(user_text)
+    if sum(_script_counts(script_source).values()) < 2:
+        # No prose survived the strip (link-only opener). Measure the raw text
+        # as before, so removing links never switches the guard off.
+        script_source = user_text
+    user_script = _dominant_script(script_source)
     if user_script and _script_drift(candidate, user_script):
         return True
 
@@ -7351,7 +7401,13 @@ def _fallback_title_from_exchange(user_text: str, assistant_text: str) -> Option
     if any(k in combined for k in ('issue', 'github', 'pr')) and any(k in combined for k in ('triage', 'bug', 'review')):
         return 'GitHub Issue Triage'
 
-    head = re.split(r'[.!?\n]', user_text)[0].strip()
+    # A link's first dot is not the end of a sentence: `https://www.example.com/x`
+    # used to split into `https://www` and yield the title `https www` (#9389).
+    # Clean the links out first; prose-only openers are unaffected.
+    head_source = _strip_urls_for_script(user_text)
+    if not head_source.strip():
+        return 'Conversation topic'
+    head = re.split(r'[.!?\n]', head_source)[0].strip()
     if not head:
         return None
 
@@ -7384,9 +7440,30 @@ def _fallback_title_from_exchange(user_text: str, assistant_text: str) -> Option
     return 'Conversation topic'
 
 
+_GENERIC_FALLBACK_TITLES = {'conversation topic'}
+
+# A fallback title that is only a scheme and host fragments is not a topic: it
+# is what a link-led opener turns into when nothing strips the URL (#9389).
+# `https`, `www`, `https www`, `https github` are all rejected here; a title
+# that merely *mentions* a tool ("Uber bloqueou minha conta") is not.
+_URL_SHAPED_FALLBACK_RE = re.compile(
+    r'^(?:'
+    r'(?:https?://|www\.)\S*'          # a URL, or a `www.` host
+    r'|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:' + _HOST_SUFFIX_RE + r')(?:/\S*)?'  # a bare host
+    r'|(?:https?|www)(?:[\s.]+[a-z0-9-]+){0,2}'  # `https`, `https www`, `https github`
+    r')$'
+)
+
+
 def _is_generic_fallback_title(title) -> bool:
     """Return True for low-information fallback labels that should not be persisted."""
-    return str(title or '').strip().lower() in {'conversation topic'}
+    text = str(title or '').strip()
+    lowered = text.lower()
+    if lowered in _GENERIC_FALLBACK_TITLES:
+        return True
+    if not lowered:
+        return False
+    return bool(_URL_SHAPED_FALLBACK_RE.match(lowered))
 
 
 # Internal title-generation statuses are diagnostics, not user-facing text.
