@@ -37,8 +37,9 @@ def run_ctl(
     # in-process leaves the profile bridge's terminal defaults in os.environ,
     # and the Hermes-.env skip under test would then be invisible behind them
     # (false "leak" failures in combined/sharded runs).
-    for _tk in [k for k in merged if k.startswith("TERMINAL_")]:
-        merged.pop(_tk, None)
+    merged = {
+        k: v for k, v in merged.items() if not k.startswith("TERMINAL_")
+    }
     for key in (
         "HERMES_WEBUI_HOST",
         "HERMES_WEBUI_PORT",

@@ -20,6 +20,7 @@ scope-aware terminal_env() and get_hermes_home() must still resolve A.
 
 Degrades to skip on agents lacking the scope machinery.
 """
+import contextvars
 import json
 import os
 import subprocess
@@ -498,23 +499,23 @@ def test_file_derived_terminal_values_are_not_frozen_as_launch_policy(
 
 
 def test_import_chain_captures_launch_env_not_profile_files(tmp_path):
-    """The ordering invariant behind the round-4 fix, exercised through the
-    REAL import chain in a child interpreter: api.profiles captures
-    _INITIAL_PROCESS_ENV before any profile .env / config-bridge write lands
-    in os.environ, so the import-time snapshot holds the launcher's
-    TERMINAL_ENV only — never the .env's TERMINAL_SSH_HOST. Guards against a
-    future import-order regression that moves a TERMINAL_* write ahead of
-    api.profiles (which would silently re-freeze file-derived values)."""
+    """The ordering invariant behind the round-4 fix, exercised through a
+    production-shaped import order in a child interpreter: in the default
+    launch shape api.config's module body runs BEFORE api.profiles is first
+    imported (server.py -> api.routes -> api.agent_runtime -> api.config,
+    which lazily imports api.profiles), so the probe imports api.config
+    first. api.profiles captures _INITIAL_PROCESS_ENV before any profile
+    .env / config-bridge write lands in os.environ, so the import-time
+    snapshot holds the launcher's TERMINAL_ENV only — never the .env's
+    TERMINAL_SSH_HOST. Guards against a regression that writes TERMINAL_*
+    into api.config's body or any module imported ahead of api.profiles
+    (which would silently re-freeze file-derived values)."""
     repo_root = Path(__file__).resolve().parents[1]
     agent_root = Path(terminal_scope.__file__).resolve().parents[1]
+    # No $HOME/.hermes/hermes-agent link needed: the child's agent discovery
+    # is pinned explicitly via HERMES_WEBUI_AGENT_DIR below.
     home = tmp_path / "home"
-    (home / ".hermes").mkdir(parents=True)
-    try:
-        (home / ".hermes" / "hermes-agent").symlink_to(
-            agent_root, target_is_directory=True
-        )
-    except OSError:
-        pytest.skip("cannot symlink the agent checkout into the sandbox home")
+    home.mkdir()
     base = tmp_path / "base"
     alpha = base / "profiles" / "alpha"
     alpha.mkdir(parents=True)
@@ -554,7 +555,7 @@ def test_import_chain_captures_launch_env_not_profile_files(tmp_path):
     probe = textwrap.dedent(
         """\
         import json, os
-        import api.profiles, api.streaming
+        import api.config, api.streaming, api.profiles
         payload = {
             "initial": {k: v for k, v in api.profiles._INITIAL_PROCESS_ENV.items()
                         if k.startswith("TERMINAL_")},
@@ -571,9 +572,14 @@ def test_import_chain_captures_launch_env_not_profile_files(tmp_path):
         env=child_env,
         capture_output=True,
         text=True,
-        timeout=240,
+        timeout=20,
     )
     assert proc.returncode == 0, proc.stderr[-4000:]
+    if not result_file.exists():
+        pytest.fail(
+            "capture probe exited 0 but wrote no result; stderr:\n"
+            f"{proc.stderr[-2000:]}"
+        )
     payload = json.loads(result_file.read_text(encoding="utf-8"))
     assert payload["initial"] == {"TERMINAL_ENV": "ssh"}, payload
     assert payload["snapshot"] == {"TERMINAL_ENV": "ssh"}, payload
@@ -770,7 +776,6 @@ def test_scope_reaches_context_copying_worker(tmp_path, monkeypatch):
     installed the scope inside the reading thread itself — it did not prove
     parent-to-worker propagation."""
     import api.streaming as streaming
-    import contextvars
 
     home_a = _seed_profile_home(tmp_path, "alpha", backend="docker")
 
