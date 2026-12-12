@@ -5219,13 +5219,19 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   function _parseStreamState(){
     return _extractInlineThinkingFromContent(_stripXmlToolCalls(assistantText), liveReasoningText, {streaming:true});
   }
-  function _renderLiveThinking(parsed){
-    if(_reasoningRenderPending){_flushPendingReasoningRender();return;}
-    if(window._showThinking===false){removeThinking();return;}
+  function _renderLiveThinking(parsed, options){
+    if(_reasoningRenderPending){_flushPendingReasoningRender();return '';}
+    if(window._showThinking===false){removeThinking();return '';}
     const text=(parsed&&parsed.thinkingText)||'';
     if(text||(parsed&&parsed.inThinking)){
-      _updateLiveThinkingCard(text||'Thinking…');
-      return;
+      const cardText=text||'Thinking…';
+      // An Anchor scene owner paints thinking from the registry, so the card call
+      // is only a full scene repaint. Hand it back when the caller repaints the
+      // scene later in the same frame anyway.
+      if(options&&options.deferAnchorScene&&typeof isLiveAnchorActivitySceneOwner==='function'&&
+          isLiveAnchorActivitySceneOwner(streamId)) return cardText;
+      _updateLiveThinkingCard(cardText);
+      return '';
     }
     // Only remove thinking if we're not in an active reasoning phase.
     // When reasoningText is set but liveReasoningText was just reset (post-tool),
@@ -6548,7 +6554,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       _lastRenderMs=performance.now();
       const parsed=_cachedParsed&&_cachedParsedText===assistantText&&_cachedParsedReasoning===liveReasoningText ? _cachedParsed : _parseStreamState();
       _cachedParsed=null;
-      _renderLiveThinking(parsed);
+      const deferredThinkingText=_renderLiveThinking(parsed,{deferAnchorScene:true});
       const displayText = segmentStart===0
         ? parsed.displayText                          // first segment: uses think-tag stripping
         : _stripXmlToolCalls(assistantText.slice(segmentStart));
@@ -6583,7 +6589,9 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         }
         if(typeof _syncLiveWorklogReasonsForAnchor==='function') _syncLiveWorklogReasonsForAnchor(assistantRow, displayText);
       }
-      if(anchorProcessText) _upsertAnchorProcessProse(anchorProcessText);
+      let anchorSceneRendered=false;
+      if(anchorProcessText) anchorSceneRendered=!!_upsertAnchorProcessProse(anchorProcessText);
+      if(deferredThinkingText&&!anchorSceneRendered) _updateLiveThinkingCard(deferredThinkingText);
       scrollIfPinned();
       _throttledSnapshotLiveTurn();
     };

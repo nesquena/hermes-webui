@@ -511,7 +511,7 @@ def test_transparent_anchor_prose_receives_revealed_fade_text():
             "const caughtUp=_renderStreamingFadeMarkdown(displayText)",
             "if(_shouldUseLiveProseFade())",
             "anchorProcessText=_streamFadeDomText||''",
-            "if(anchorProcessText) _upsertAnchorProcessProse(anchorProcessText)",
+            "if(anchorProcessText) anchorSceneRendered=!!_upsertAnchorProcessProse(anchorProcessText)",
         ],
     )
     assert render_section.index("let anchorProcessText=displayText") < render_section.index("if(assistantBody){")
@@ -519,7 +519,7 @@ def test_transparent_anchor_prose_receives_revealed_fade_text():
         "_upsertAnchorProcessProse(anchorProcessText)"
     )
     assert render_section.index("if(assistantBody){") < render_section.rindex(
-        "if(anchorProcessText) _upsertAnchorProcessProse(anchorProcessText)"
+        "if(anchorProcessText) anchorSceneRendered=!!_upsertAnchorProcessProse(anchorProcessText)"
     )
 
 
