@@ -494,8 +494,8 @@ def _check(page, name, workspace):
             fail("Space did not collapse beta")
 
     # ── An end-of-turn refresh keeps focus on a nested row ───────────────────
-    # loadDir('.') clears the folder listings, renders, then renders again once
-    # they load; focus must come back to the nested row, not the top.
+    # loadDir('.') retains the folder listing while it reloads; focus stays on
+    # the nested row through both renders.
     page.focus(ROW_SEL.format("alpha"))
     page.keyboard.press("ArrowRight")
     if _wait_until(page, "() => !!document.querySelector('#fileTree [data-a11y-tree-path=\"alpha/inner.txt\"]')"):
@@ -513,7 +513,7 @@ def _check(page, name, workspace):
         fail("could not expand alpha for the refresh check")
 
     # A second Right while the listing is still loading must not collapse it.
-    page.evaluate("() => { delete S._dirCache['alpha']; }")
+    page.evaluate("() => { _dropDirListing('alpha'); }")
     page.route("**/api/list?*", lambda route: (time.sleep(0.6), route.continue_()))
     page.focus(ROW_SEL.format("alpha"))
     page.keyboard.press("ArrowRight")
@@ -528,38 +528,40 @@ def _check(page, name, workspace):
     _wait_until(page, "() => !document.querySelector('#fileTree [data-a11y-tree-path=\"alpha/inner.txt\"]')")
 
     # A key pressed between the two renders of a refresh wins over the
-    # remembered position: the second render must not pull focus back.
+    # retained position: the second render must not pull focus back.
     page.focus(ROW_SEL.format("alpha"))
     page.keyboard.press("ArrowRight")
     _wait_until(page, "() => !!document.querySelector('#fileTree [data-a11y-tree-path=\"alpha/inner.txt\"]')")
     page.focus(ROW_SEL.format("alpha/inner.txt"))
-    page.route("**/api/list?*path=alpha*", lambda route: (time.sleep(1.0), route.continue_()))
-    page.evaluate("() => { window.__refresh = loadDir('.', {preservePreview: true}); }")
-    if not _wait_until(page, "() => !document.querySelector('#fileTree [data-a11y-tree-path=\"alpha/inner.txt\"]')", timeout_ms=3000):
-        fail("the refresh did not render a partial tree first")
-    else:
-        landed = _focused(page)
-        page.keyboard.press("ArrowDown")
-        page.wait_for_timeout(100)
-        moved_to = _focused(page)
-        page.evaluate("() => window.__refresh")
-        _wait_until(page, "() => !!document.querySelector('#fileTree [data-a11y-tree-path=\"alpha/inner.txt\"]')", timeout_ms=4000)
-        page.wait_for_timeout(200)
-        if _focused(page) != moved_to:
-            fail(f"partial render put focus on {landed}, ArrowDown moved it to {moved_to}, "
-                 f"but the completing render moved it to {_focused(page)}")
-    page.unroute("**/api/list?*path=alpha*")
+    page.evaluate(HOLD_FETCH_JS)
+    page.evaluate("() => { window.__hold('path=alpha'); window.__refresh = loadDir('.', {preservePreview: true}); }")
+    if not _wait_until(page, "() => window.__held('path=alpha') >= 1", timeout_ms=3000):
+        fail("the refresh did not request alpha's listing")
+    if _focused(page) != "row:alpha/inner.txt":
+        fail(f"the refresh lost the retained row's focus: {_focused(page)}")
+    landed = _focused(page)
+    page.keyboard.press("ArrowDown")
+    page.wait_for_timeout(100)
+    moved_to = _focused(page)
+    page.evaluate("() => window.__release('path=alpha')")
+    page.evaluate("() => window.__refresh")
+    _wait_until(page, "() => !!document.querySelector('#fileTree [data-a11y-tree-path=\"alpha/inner.txt\"]')", timeout_ms=4000)
+    page.wait_for_timeout(200)
+    if _focused(page) != moved_to:
+        fail(f"refresh kept focus on {landed}, ArrowDown moved it to {moved_to}, "
+             f"but the completing render moved it to {_focused(page)}")
+    page.evaluate("() => window.__unhold()")
 
     # A folder listing that lands between the two renders of a root refresh
     # renders the tree once more (new row objects) - that is not the user
     # moving, so the completing render still brings focus back to the nested
     # row. Deterministic: listings wait on barriers released from the test.
     page.evaluate(HOLD_FETCH_JS)
-    page.evaluate("() => { delete S._dirCache['beta']; window.__hold('path=beta'); }")
+    page.evaluate("() => { _dropDirListing('beta'); window.__hold('path=beta'); }")
     # The delayed expansion of beta starts first, by its real row handler.
     page.evaluate("() => document.querySelector('#fileTree [data-a11y-tree-path=\"beta\"]').click()")
     page.focus(ROW_SEL.format("alpha/inner.txt"))
-    page.evaluate("() => { window.__hold('path=alpha');"
+    page.evaluate("() => { _dropDirListing('alpha'); window.__hold('path=alpha');"
                   " window.__refresh = loadDir('.', {preservePreview: true}); }")
     if not _wait_until(page, "() => !document.querySelector('#fileTree [data-a11y-tree-path=\"alpha/inner.txt\"]')", timeout_ms=3000):
         fail("the refresh with a pending folder did not render a partial tree first")
@@ -580,7 +582,7 @@ def _check(page, name, workspace):
     # Control: moving off the fallback row and back during the gap is the
     # user's choice, so the completing render leaves focus where they are.
     page.focus(ROW_SEL.format("alpha/inner.txt"))
-    page.evaluate("() => { window.__hold('path=alpha');"
+    page.evaluate("() => { _dropDirListing('alpha'); window.__hold('path=alpha');"
                   " window.__refresh = loadDir('.', {preservePreview: true}); }")
     # The row after alpha/inner.txt (beta) is the partial render's fallback.
     if not _wait_for_focus(page, "row:beta", 3000):
@@ -605,7 +607,7 @@ def _check(page, name, workspace):
             fail("alpha/inner.txt is not shown before a refresh check")
             return False
         page.focus(ROW_SEL.format("alpha/inner.txt"))
-        page.evaluate("() => { window.__hold('path=alpha');"
+        page.evaluate("() => { _dropDirListing('alpha'); window.__hold('path=alpha');"
                       " window.__refresh = loadDir('.', {preservePreview: true}); }")
         if not _wait_for_focus(page, "row:beta", 3000):
             fail(f"the partial render put focus on {_focused(page)}, not beta")
@@ -695,9 +697,9 @@ def _check(page, name, workspace):
                  f"back on alpha/inner.txt: {_row(page, 'alpha/inner.txt')}")
         page.evaluate("() => window.__unhold()")
 
-    # Two overlapping refreshes, in both completion orders: the newer one joins
-    # the carried position, so whichever shows the original row first restores
-    # it, and the other completing later does not move focus again.
+    # Two overlapping refreshes, in both completion orders: the newer request
+    # owns the cache. An older response cannot publish its listing, and the
+    # newer response restores the carried position.
     if _start_held_refresh():
         page.evaluate("() => { window.__refresh2 = loadDir('.', {preservePreview: true}); }")
         if not _wait_until(page, "() => window.__held('path=alpha') >= 2", timeout_ms=3000):
@@ -705,14 +707,12 @@ def _check(page, name, workspace):
         else:
             page.evaluate("() => window.__releaseFirst('path=alpha')")
             page.evaluate("() => window.__refresh")
-            if not _wait_for_focus(page, "row:alpha/inner.txt", 3000):
-                fail(f"the older refresh completed first but left focus on {_focused(page)}, "
-                     f"not alpha/inner.txt")
+            if _focused(page) != "row:beta":
+                fail(f"the superseded refresh changed focus to {_focused(page)}")
             page.evaluate("() => window.__release('path=alpha')")
             page.evaluate("() => window.__refresh2")
-            page.wait_for_timeout(200)
-            if _focused(page) != "row:alpha/inner.txt":
-                fail(f"the newer refresh completing last moved focus to {_focused(page)}")
+            if not _wait_for_focus(page, "row:alpha/inner.txt", 3000):
+                fail(f"the newer refresh completing last left focus on {_focused(page)}")
     page.evaluate("() => window.__unhold()")
 
     # The refresh that completes first cannot show the original row (its

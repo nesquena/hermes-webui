@@ -278,6 +278,7 @@ function _workspaceRouteForPathRel(path, kind, opts={}){
   const grant = _workspaceEscapeGrantForPath(normalizedPath);
   const sessionId = encodeURIComponent(S.session.session_id);
   const params = new URLSearchParams({session_id:S.session.session_id, path:normalizedPath || '.'});
+  if(kind === 'list' && opts.cursor) params.set('cursor', opts.cursor);
   if(grant){
     params.set('token', grant.token);
     if(kind === 'raw' && opts.download) params.set('download', '1');
@@ -286,7 +287,7 @@ function _workspaceRouteForPathRel(path, kind, opts={}){
     if(kind === 'read') return `/api/escape/file/read?${params.toString()}`;
     if(kind === 'raw') return `/api/escape/file/raw?${params.toString()}`;
   }
-  if(kind === 'list') return `/api/list?session_id=${sessionId}&path=${encodeURIComponent(normalizedPath || '.')}`;
+  if(kind === 'list') return `/api/list?${params.toString()}`;
   if(kind === 'read') return `/api/file?session_id=${sessionId}&path=${encodeURIComponent(normalizedPath || '.')}`;
   if(kind === 'raw'){
     const extra = [];
@@ -683,14 +684,21 @@ function projectSessionArtifactsForOwner(sessionId){
   return true;
 }
 
-async function _workspacePathExists(path){
+async function _workspacePathExists(path,isCurrent=()=>true){
   if(!S.session||!path) return false;
   const parts=String(path).replace(/\\/g,'/').split('/').filter(Boolean);
   const name=parts.pop();
   if(!name) return false;
   const dir=parts.length?parts.join('/'):'.';
-  const data=await api(`/api/list?session_id=${encodeURIComponent(S.session.session_id)}&path=${encodeURIComponent(dir)}`);
-  return (data.entries||[]).some(entry=>entry&&((entry.path===path)||entry.name===name));
+  const url=`/api/list?session_id=${encodeURIComponent(S.session.session_id)}&path=${encodeURIComponent(dir)}`;
+  let cursor=null;
+  do{
+    const data=await api(url+(cursor?`&cursor=${encodeURIComponent(cursor)}`:''));
+    if(!isCurrent()) return false;
+    if((data.entries||[]).some(entry=>entry&&((entry.path===path)||entry.name===name))) return true;
+    cursor=data.cursor||null;
+  }while(cursor);
+  return false;
 }
 
 /**
@@ -918,7 +926,7 @@ async function openArtifactPath(path){
     &&(artGen===null||artWsGen===null
       ||(typeof _previewOpenOwned==='function'&&_previewOpenOwned(artGen,artSid,artWsGen)));
   try{
-    const exists=await _workspacePathExists(rel);
+    const exists=await _workspacePathExists(rel,()=>_artifactClickOwned()&&_dismissalUnchanged());
     if(!_artifactClickOwned()||!_dismissalUnchanged()) return false;
     if(!exists){
       setStatus(t('file_open_failed'));
@@ -1037,6 +1045,88 @@ function clearWorkspaceTreeSkeleton(){
   if(tree.querySelector('.skeleton-tree')) tree.innerHTML = '';
 }
 
+const _dirListCursors=new WeakMap();
+S._dirWanted={};
+S._dirBusy=new Map();
+S._dirFetch=new Map();
+let _dirWantedScope='';
+
+function _dropDirListing(path){
+  const entries=S._dirCache[path];
+  if(entries) S._dirWanted[path]=Math.max(S._dirWanted[path]||0,entries.length);
+  delete S._dirCache[path];
+}
+function _storeDirListing(path,data){
+  const entries=data.entries||[];
+  S._dirCache[path]=entries;
+  if(data.cursor) _dirListCursors.set(entries,data.cursor);
+  if(path===S.currentDir) S.entries=entries;
+}
+function _dirBusyChange(map,path,delta){
+  const count=(map.get(path)||0)+delta;
+  if(count>0) map.set(path,count); else map.delete(path);
+}
+async function _refetchDirListing(path,isCurrent=()=>true){
+  const sessionId=S.session&&S.session.session_id, treeGen=_wsTreeGen, cache=S._dirCache;
+  const busy=S._dirBusy, fetches=S._dirFetch, token={};
+  fetches.set(path,token);
+  _dirBusyChange(busy,path,1);
+  const owned=()=>S.session&&S.session.session_id===sessionId&&treeGen===_wsTreeGen&&S._dirCache===cache&&fetches.get(path)===token&&isCurrent();
+  try{
+    let entries=[], cursor=null, data, firstData;
+    do{
+      if(!owned()) return null;
+      const route=_workspaceRouteForPath(path,'list',{cursor})||`/api/list?session_id=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(path||'.')}`;
+      data=await api(route);
+      if(!owned()) return null;
+      if(!firstData) firstData=data;
+      entries.push(...(data.entries||[]));
+      cursor=data.cursor||null;
+    }while(cursor&&entries.length<Math.max(S._dirWanted[path]||0,(cache[path]||[]).length));
+    _storeDirListing(path,{entries,cursor});
+    delete S._dirWanted[path];
+    return firstData;
+  }finally{
+    _dirBusyChange(busy,path,-1);
+    if(fetches.get(path)===token) fetches.delete(path);
+  }
+}
+async function _loadMoreDir(path){
+  const entries=S._dirCache[path], cursor=entries&&_dirListCursors.get(entries);
+  if(!cursor||(S._dirBusy.get(path)||0)) return;
+  const sessionId=S.session&&S.session.session_id, treeGen=_wsTreeGen, cache=S._dirCache, busy=S._dirBusy;
+  _dirBusyChange(busy,path,1);
+  const owned=()=>S.session&&S.session.session_id===sessionId&&treeGen===_wsTreeGen&&S._dirCache===cache&&cache[path]===entries;
+  renderFileTree();
+  try{
+    const data=await api(_workspaceRouteForPath(path,'list',{cursor}));
+    if(!owned()) return;
+    const paths=new Set(entries.map(entry=>entry.path));
+    const combined=entries.concat((data.entries||[]).filter(entry=>!paths.has(entry.path)));
+    _storeDirListing(path,{entries:combined,cursor:data.cursor});
+  }catch(e){
+    if(e&&e.status===400&&owned()){
+      S._dirWanted[path]=Math.max(S._dirWanted[path]||0,entries.length);
+      try{await _refetchDirListing(path,owned);}catch(reloadError){showToast(reloadError.message,5000,'error');}
+    }else if(owned()){
+      showToast(e.message,5000,'error');
+    }
+  }finally{
+    _dirBusyChange(busy,path,-1);
+    if(S.session&&S.session.session_id===sessionId&&treeGen===_wsTreeGen&&S._dirCache===cache) renderFileTree();
+  }
+}
+
+function _workspaceDirectoryIsVisible(path,current,expanded){
+  const prefix=current==='.'?'':current+'/'; return path===current||!!expanded&&path.startsWith(prefix)&&path.slice(prefix.length).split('/').every((_,i,parts)=>expanded.has(prefix+parts.slice(0,i+1).join('/')));
+}
+
+async function _refetchExpandedDirs(isCurrent=()=>true,missingOnly=false,scope=null){
+  const expanded=S._expandedDirs||new Set();
+  const pending=[...expanded].filter(dirPath=>dirPath!==S.currentDir&&(!scope||dirPath===scope||dirPath.startsWith(scope+'/'))&&_workspaceDirectoryIsVisible(dirPath,S.currentDir,expanded)&&(!missingOnly||!S._dirCache[dirPath]));
+  await Promise.all(pending.map(dirPath=>_refetchDirListing(dirPath,isCurrent).catch(()=>{})));
+}
+
 async function loadDir(path, opts={}){
   const preservePreview=!!(opts&&opts.preservePreview);
   const refreshExpanded=!!(opts&&opts.refreshExpanded);
@@ -1049,22 +1139,27 @@ async function loadDir(path, opts={}){
                              // rejected here instead of painting the wrong profile's files.
   // A root refresh renders twice (partial, then complete). This object owns
   // the keyboard position carried between the two; every exit drops it.
-  let refill=null;
+  let refill=null,cache=null;
+  const wantedScope=sessionId+'\n'+treeGen;
+  if(_dirWantedScope!==wantedScope){
+    _dirWantedScope=wantedScope;
+    S._dirWanted={}; S._dirBusy=new Map(); S._dirFetch=new Map(); S._dirCache={};
+  }
   try{
     if(!path||path==='.'||refreshExpanded){
       if(typeof _syncWorkspaceBirthtimeSupportScope==='function') _syncWorkspaceBirthtimeSupportScope((S.session&&S.session.workspace)||'');
-      S._dirCache={};
+      for(const [cachedPath,entries] of Object.entries(S._dirCache)) S._dirWanted[cachedPath]=Math.max(S._dirWanted[cachedPath]||0,entries.length);
       _restoreExpandedDirs();  // restore per-workspace expanded state after root and refresh resets
+      S._dirCache=Object.fromEntries(Object.entries(S._dirCache).filter(([dirPath])=>_workspaceDirectoryIsVisible(dirPath,path||'.',S._expandedDirs)));
     }
     S.currentDir=path||'.';
-    const data=await api(
-      _workspaceRouteForPath(path, 'list') ||
-      `/api/list?session_id=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(path||'.')}`
-    );
-    if(!S.session||S.session.session_id!==sessionId||treeGen!==_wsTreeGen)return;
+    cache=S._dirCache;
+    const isCurrent=()=>!!S.session&&S.session.session_id===sessionId&&treeGen===_wsTreeGen&&S._dirCache===cache;
+    const data=await _refetchDirListing(S.currentDir,isCurrent);
+    if(!data||!isCurrent())return;
     if(data.workspace_recovered&&data.workspace){
       S.session.workspace=String(data.workspace);
-      S._dirCache={};
+      S._dirWanted={}; for(const cachedPath of Object.keys(cache)) if(cachedPath!==S.currentDir) delete cache[cachedPath];
       _restoreExpandedDirs();
       if(typeof syncWorkspaceDisplays==='function')syncWorkspaceDisplays();
       if(typeof syncTerminalButton==='function')syncTerminalButton();
@@ -1078,23 +1173,15 @@ async function loadDir(path, opts={}){
     // paths are workspace-relative, so the folder shown does not matter.
     const treeScope=[sessionId,treeGen,(S.session&&S.session.workspace)||''].join('\n');
     if(refillsExpanded) refill={};
-    S.entries=data.entries||[];renderBreadcrumb();renderFileTree({partial:refill,scope:treeScope});
+    renderBreadcrumb();renderFileTree({partial:refill,scope:treeScope});
     // #2673 — refresh Artifacts tab when its source data (the file tree) updates.
     if(typeof renderSessionArtifacts==='function') renderSessionArtifacts();
     // Pre-fetch contents of restored expanded dirs so they render without a second click
     // (parallelized — avoids serial waterfall when multiple dirs are expanded)
     if(!path||path==='.'||refreshExpanded){
       const expanded=S._expandedDirs||new Set();
-      const pending=[...expanded].filter(dirPath=>!S._dirCache[dirPath]);
-      if(pending.length){
-        const results=await Promise.all(pending.map(dirPath=>
-          api(_workspaceRouteForPath(dirPath, 'list'))
-            .then(dc=>({dirPath,entries:dc.entries||[]}))
-            .catch(()=>({dirPath,entries:[]}))
-        ));
-        if(!S.session||S.session.session_id!==sessionId||treeGen!==_wsTreeGen)return;
-        for(const {dirPath,entries} of results) S._dirCache[dirPath]=entries;
-      }
+      await _refetchExpandedDirs(isCurrent);
+      if(!isCurrent())return;
       if(expanded.size>0)renderFileTree({completesRefill:refill,scope:treeScope});
     }
     if(!preservePreview&&typeof clearPreview==='function'){

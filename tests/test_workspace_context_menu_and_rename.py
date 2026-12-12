@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import subprocess
 import unittest
 
 
@@ -313,21 +315,47 @@ class WorkspaceTargetedCreateContextMenuTests(unittest.TestCase):
         body = self._slice_function("promptNewFolder")
         self.assertRegex(body, r"function\s+promptNewFolder\(\s*targetDir\s*=\s*S\.currentDir\s*\|\|\s*'\.'\s*\)")
 
+    def _assert_created_item_invalidates_target(self, name):
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('Node is unavailable')
+        workspace = _read(os.path.join(BASE_DIR, 'static', 'workspace.js'))
+        start = workspace.index('function _dropDirListing(')
+        end = workspace.index('\n}\n', start) + 2
+        script = """
+const S={session:{session_id:'s',workspace:'/workspace'},currentDir:'.',_dirCache:{sub:[{path:'sub/a'},{path:'sub/b'}]},_dirWanted:{}};
+let request, reloaded=false;
+function _workspaceCreateTargetLabel(path){return path;}
+function _workspaceJoinTargetPath(path,name){return path+'/'+name;}
+function _sessionLeftScreen(){return false;}
+function t(key){return key;}
+function showToast(){}
+function setStatus(message){throw Error(message);}
+async function showPromptDialog(){return 'new';}
+async function showConfirmDialog(){return false;}
+async function api(url,opts){request={url,body:JSON.parse(opts.body)};return {};}
+async function loadDir(){if(S._dirCache.sub||S._dirWanted.sub!==2)throw Error('target listing was not invalidated with its loaded count');reloaded=true;}
+function openFile(){}
+""" + workspace[start:end] + '\nasync ' + self._slice_function(name) + """
+(async()=>{
+  await CREATE('sub');
+  if(!reloaded||request.body.path!=='sub/new'||request.url!==ENDPOINT) throw Error('target was not created and refreshed');
+})().catch(e=>{console.error(e);process.exitCode=1;});
+""".replace('CREATE', name).replace('ENDPOINT', repr('/api/file/create' if name == 'promptNewFile' else '/api/file/create-dir'))
+        result = subprocess.run([node, '-e', script], capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_prompt_new_file_posts_to_create_endpoint(self):
         body = self._slice_function("promptNewFile")
         self.assertIn("showPromptDialog", body)
-        self.assertIn("/api/file/create", body)
         self.assertIn("_workspaceCreateTargetLabel", body)
-        self.assertIn("_workspaceJoinTargetPath", body)
-        self.assertIn("delete S._dirCache[targetDir || '.'];", body)
+        self._assert_created_item_invalidates_target("promptNewFile")
 
     def test_prompt_new_folder_posts_to_create_dir_endpoint(self):
         body = self._slice_function("promptNewFolder")
         self.assertIn("showPromptDialog", body)
-        self.assertIn("/api/file/create-dir", body)
         self.assertIn("_workspaceCreateTargetLabel", body)
-        self.assertIn("_workspaceJoinTargetPath", body)
-        self.assertIn("delete S._dirCache[targetDir || '.'];", body)
+        self._assert_created_item_invalidates_target("promptNewFolder")
 
     def test_dead_workspace_session_helper_removed(self):
         self.assertNotIn("function _ensureWorkspaceSessionForCreate", self.src)

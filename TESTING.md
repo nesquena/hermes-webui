@@ -2660,3 +2660,7 @@ An Agent fix that makes the test pass produces strict XPASS, requiring removal
 of the xfail and revalidation of genuine legacy resets across later parent
 reopens. A timestamp-only WebUI workaround cannot recover provenance after the
 Agent has written the marker and cleared the parent's end fields.
+
+### Large workspace directories
+
+In an isolated workspace, create a folder with 1,000 files. Expand it in the Files pane at desktop and narrow widths, load multiple pages with the pointer and keyboard, and refresh the tree. Confirm the loaded rows remain visible and opening a later file works.
