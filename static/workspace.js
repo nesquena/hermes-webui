@@ -1054,6 +1054,16 @@ async function loadDir(path, opts={}){
     if(!path||path==='.'||refreshExpanded){
       if(typeof _syncWorkspaceBirthtimeSupportScope==='function') _syncWorkspaceBirthtimeSupportScope((S.session&&S.session.workspace)||'');
       S._dirCache={};
+      // Keep this on S rather than a module-scoped variable: extraction
+      // harnesses execute loadDir() without the surrounding module scope.
+      const currentWorkspace=(S.session&&S.session.workspace)||null;
+      if(S._lastWorkspaceFilterPath===undefined)S._lastWorkspaceFilterPath=null;
+      if(S._lastWorkspaceFilterPath!==null&&currentWorkspace!==S._lastWorkspaceFilterPath){
+        S.workspaceTreeFilter='';
+        if(S._filterCollapsedDirs instanceof Set)S._filterCollapsedDirs.clear();
+        if(typeof _syncWorkspaceTreeFilterUI==='function')_syncWorkspaceTreeFilterUI();
+      }
+      S._lastWorkspaceFilterPath=currentWorkspace;
       _restoreExpandedDirs();  // restore per-workspace expanded state after root and refresh resets
     }
     S.currentDir=path||'.';
