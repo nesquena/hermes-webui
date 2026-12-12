@@ -16785,6 +16785,11 @@ def _run_agent_streaming(
                         _close_evicted_agent_at_session_boundary(_evicted_sid, _evicted_agent)
                     except Exception:
                         logger.debug("Failed to close evicted agent for session %s", _evicted_sid, exc_info=True)
+                    try:
+                        from api.state_sync import end_reopened_session
+                        end_reopened_session(_evicted_sid)
+                    except Exception:
+                        logger.debug("Failed to end reopened claimed session %s", _evicted_sid, exc_info=True)
                     logger.debug('[webui] Evicted LRU agent from cache: %s', _evicted_sid)
                 logger.debug('[webui] Created new agent for session %s', session_id)
 
@@ -17092,6 +17097,14 @@ def _run_agent_streaming(
             _run_conversation_projected_history = _agent_replay_settle_projection(
                 _run_conversation_kwargs.get("conversation_history") or []
             )
+            # #9365: the first real turn reopens an ended claimed Desktop/TUI/CLI
+            # row before the Agent writes this turn into it.
+            if str(getattr(s, 'raw_source', None) or getattr(s, 'source_tag', None) or '').strip().lower() not in ('', 'webui'):
+                try:
+                    from api.state_sync import reopen_claimed_session
+                    reopen_claimed_session(session_id, profile=getattr(s, 'profile', None))
+                except Exception:
+                    logger.debug("Failed to reopen claimed session %s", session_id, exc_info=True)
             result = agent.run_conversation(**_run_conversation_kwargs)
             _remember_pending_steer_result(result)
             # #7237 review round-N+1 residual (nesquena-hermes, 2026-09-28):
