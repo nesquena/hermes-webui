@@ -304,8 +304,8 @@ def test_send_arms_voice_turn_watch_and_assets_cache_bust():
 
     assert "_voiceModeNoteTurnStarted" in messages
     assert "_voiceSummaryModeForSend" in messages
-    assert "boot.js?v=__WEBUI_VERSION__&vc=5" in index
-    assert "messages.js?v=__WEBUI_VERSION__&vc=5" in index
+    assert "boot.js?v=__WEBUI_VERSION__&vc=10" in index
+    assert "messages.js?v=__WEBUI_VERSION__&vc=10" in index
 
 
 def test_fallback_voice_summary_when_model_omits_fence():
@@ -361,4 +361,8 @@ def test_voice_mode_picker_long_press_markup_and_gesture():
     assert "api('/api/settings',{method:'POST'" in boot
     assert "if(_voicePickerSuppressClick)" in boot
     assert "function _voicePickerCancel" in boot
+    assert "if(value==='off'&&_voiceModeActive) _deactivate();" in boot
+    assert "_voicePickerTouchStart" in boot
+    assert "_voicePickerTouchEnd" in boot
+    assert "if(event.cancelable) event.preventDefault();" in boot
     assert "voice-mode-picker-option" in css

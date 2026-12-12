@@ -2129,6 +2129,8 @@ window.renderTranscript=function(container, messages, opts){
     _syncVoiceSummaryPicker();
     const title=(typeof t==='function')?t('settings_label_voice_mode_summary'):'Voice mode summary';
     if(typeof showToast==='function') showToast(title+': '+_voiceSummaryModeLabel(value),1500);
+    // Long-press Off is also the explicit exit gesture for voice mode.
+    if(value==='off'&&_voiceModeActive) _deactivate();
     try{
       if(typeof api==='function'){
         const request=api('/api/settings',{method:'POST',body:JSON.stringify({voice_mode_summary:value})});
@@ -2182,6 +2184,9 @@ window.renderTranscript=function(container, messages, opts){
   function _voicePickerDown(event){
     if(!summaryPicker) return;
     if(event.pointerType==='mouse'&&event.button!==0) return;
+    // Touch is handled by touch events below: Chrome may cancel a captured
+    // pointer as soon as the finger starts dragging, which closes the menu.
+    if(event.pointerType==='touch') return;
     _voicePickerPress={id:event.pointerId,x:event.clientX,y:event.clientY};
     clearTimeout(_voicePickerTimer);
     try{ modeBtn.setPointerCapture(event.pointerId); }catch(_){}
@@ -2225,7 +2230,10 @@ window.renderTranscript=function(container, messages, opts){
     }
   }
 
-  function _voicePickerCancel(){
+  function _voicePickerCancel(event){
+    // A touch pointercancel belongs to the browser taking over the gesture;
+    // the touchmove/touchend pair still owns selection, so do not close it.
+    if(event&&event.pointerType==='touch'&&_voicePickerPress&&_voicePickerPress.touch) return;
     if(_voicePickerTimer){ clearTimeout(_voicePickerTimer); _voicePickerTimer=null; }
     _voicePickerPress=null;
     if(_voicePickerOpen){
@@ -2235,14 +2243,87 @@ window.renderTranscript=function(container, messages, opts){
     }
   }
 
+  function _voicePickerTouchStart(event){
+    if(!summaryPicker||_voicePickerOpen) return;
+    if(!event.touches||event.touches.length!==1) return;
+    const touch=event.changedTouches&&event.changedTouches[0]||event.touches[0];
+    if(!touch) return;
+    // Own the touch gesture: suppress native scroll, text selection, and the
+    // browser long-press menu while we decide between tap and drag-select.
+    if(event.cancelable) event.preventDefault();
+    _voicePickerPress={id:'touch',x:touch.clientX,y:touch.clientY,touch:true};
+    clearTimeout(_voicePickerTimer);
+    _voicePickerTimer=setTimeout(function(){
+      _voicePickerTimer=null;
+      if(!_voicePickerPress||!_voicePickerPress.touch) return;
+      _voicePickerSuppressClick=true;
+      _openVoicePicker();
+    },450);
+  }
+
+  function _voicePickerTouchMove(event){
+    if(!_voicePickerPress||!_voicePickerPress.touch) return;
+    const touch=event.touches&&event.touches[0];
+    if(!touch) return;
+    if(!_voicePickerOpen){
+      const dx=touch.clientX-_voicePickerPress.x;
+      const dy=touch.clientY-_voicePickerPress.y;
+      if(Math.sqrt(dx*dx+dy*dy)>10){
+        clearTimeout(_voicePickerTimer);
+        _voicePickerTimer=null;
+        _voicePickerPress=null;
+      }
+      return;
+    }
+    if(event.cancelable) event.preventDefault();
+    _voicePickerHighlight(_voicePickerOptionAt(touch.clientX,touch.clientY));
+  }
+
+  function _voicePickerTouchEnd(event){
+    if(!_voicePickerPress||!_voicePickerPress.touch) return;
+    clearTimeout(_voicePickerTimer);
+    _voicePickerTimer=null;
+    const touch=event.changedTouches&&event.changedTouches[0]||event.touches&&event.touches[0];
+    const wasOpen=_voicePickerOpen;
+    const option=wasOpen&&touch?_voicePickerOptionAt(touch.clientX,touch.clientY):null;
+    const value=option?option.dataset.value:null;
+    _voicePickerPress=null;
+    if(wasOpen){
+      if(event.cancelable) event.preventDefault();
+      _closeVoicePicker();
+      _voicePickerSuppressClick=true;
+      setTimeout(function(){ _voicePickerSuppressClick=false; },700);
+      if(value) _applyVoiceSummaryMode(value);
+    }else{
+      // touchstart was preventDefault()'d, so no synthetic click will follow;
+      // invoke the normal toggle directly, then suppress any stray click.
+      if(event.cancelable) event.preventDefault();
+      try{ if(typeof modeBtn.onclick==='function') modeBtn.onclick(); }catch(_){}
+      _voicePickerSuppressClick=true;
+      setTimeout(function(){ _voicePickerSuppressClick=false; },500);
+    }
+  }
+
+  function _voicePickerTouchCancel(){
+    if(!_voicePickerPress||!_voicePickerPress.touch) return;
+    _voicePickerCancel();
+  }
+
   function _initVoiceSummaryPicker(){
     if(!summaryPicker) return;
     _syncVoiceSummaryPicker();
     modeBtn.addEventListener('pointerdown',_voicePickerDown);
+    modeBtn.addEventListener('touchstart',_voicePickerTouchStart,{passive:false});
     window.addEventListener('pointermove',_voicePickerMove,{passive:false});
     window.addEventListener('pointerup',_voicePickerUp);
     window.addEventListener('pointercancel',_voicePickerCancel);
+    window.addEventListener('touchmove',_voicePickerTouchMove,{passive:false});
+    window.addEventListener('touchend',_voicePickerTouchEnd);
+    window.addEventListener('touchcancel',_voicePickerTouchCancel);
     modeBtn.addEventListener('contextmenu',function(event){ event.preventDefault(); });
+    document.addEventListener('contextmenu',function(event){
+      if(_voicePickerOpen||_voicePickerPress) event.preventDefault();
+    },true);
     summaryPicker.addEventListener('click',function(event){
       if(event.target.closest('.voice-mode-picker-option')) event.preventDefault();
     });
