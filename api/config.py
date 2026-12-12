@@ -512,6 +512,8 @@ _cfg_cache = {}
 _cfg_lock = threading.Lock()
 _cfg_mtime: float = 0.0  # last known mtime of config.yaml; 0 = never loaded
 _cfg_path: Path | None = None  # active config.yaml path for the disk-loaded cache
+_cfg_file_identity: tuple[Path, tuple[int, int] | None] | None = None
+_cfg_file_identity_path: Path | None = None
 _cfg_fingerprint: str | None = None  # serialized snapshot from the last disk load
 
 
@@ -563,6 +565,101 @@ def _get_config_path() -> Path:
         return get_active_hermes_home() / "config.yaml"
     except ImportError:
         return _DEFAULT_HERMES_HOME / "config.yaml"
+
+
+def _config_file_identity(path: Path | None) -> tuple[Path, tuple[int, int] | None] | None:
+    """Capture an immutable file identity for *path* at the current point in time.
+
+    Returns ``(resolved_path, (st_dev, st_ino))`` when the target exists with a
+    valid file index, ``(resolved_path, None)`` when it does not exist yet (or
+    ``st_ino == 0``), or ``None`` when *path* is ``None`` or cannot be resolved
+    (for example, a cyclic symlink).
+    """
+    if path is None:
+        return None
+    stat_key: tuple[int, int] | None = None
+    try:
+        st = os.stat(path)
+        if st.st_ino != 0:
+            stat_key = (st.st_dev, st.st_ino)
+    except OSError:
+        pass
+    try:
+        resolved = Path(path).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError):
+        return None
+    return (resolved, stat_key)
+
+
+def _same_config_target(
+    a: tuple[Path, tuple[int, int] | None] | None,
+    b: tuple[Path, tuple[int, int] | None] | None,
+) -> bool:
+    """Return True if two captured identities refer to the same logical config target.
+
+    Matches when both resolve to the same canonical path (preserving equivalence
+    across relative/symlink aliases and atomic in-place replacements that mint a
+    new inode at the same target) OR when both exist on disk with the same
+    ``(st_dev, st_ino)`` (hardlink aliases).
+    """
+    if a is None or b is None:
+        return False
+    a_path, a_stat = a
+    b_path, b_stat = b
+    if a_path == b_path:
+        return True
+    if a_stat is not None and b_stat is not None:
+        return a_stat == b_stat
+    return False
+
+
+def _same_config_file(a: Path | None, b: Path | None) -> bool:
+    """Return True if *a* and *b* refer to the same config file.
+
+    Uses ``os.path.samefile`` when both paths exist (handling symlinks,
+    relative paths, ``..``, and redundant separators) and falls back to
+    resolved-path equality when either path does not exist on disk yet.
+    """
+    if a is None or b is None:
+        return False
+    if a == b:
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        pass
+    try:
+        return Path(a).expanduser().resolve(strict=False) == Path(b).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError):
+        return False
+
+
+def _matches_cached_config_file(config_path: Path | None) -> bool:
+    """Return True if *config_path* still refers to the same logical config target.
+
+    Compares against the canonical target/stat identity captured when
+    ``_refresh_config_cache`` loaded ``_cfg_path`` (so retargeting a symlink
+    invalidates the cache, while atomic replacement of the same target does not
+    masquerade as a profile/path switch). If ``_cfg_path`` was rebound or
+    restored externally (e.g. by test fixtures), falls back to
+    ``_same_config_file``.
+    """
+    if _cfg_path is None or config_path is None:
+        return False
+    if _cfg_file_identity_path is _cfg_path:
+        return _same_config_target(_cfg_file_identity, _config_file_identity(config_path))
+    return _same_config_file(_cfg_path, config_path)
+
+
+def _cached_config_disk_stale(config_path: Path | None, current_mtime: float) -> bool:
+    """Return True if the on-disk version of the same target changed since load."""
+    if current_mtime != _cfg_mtime:
+        return True
+    if _cfg_file_identity_path is _cfg_path and _cfg_file_identity is not None and config_path is not None:
+        current_identity = _config_file_identity(config_path)
+        if current_identity is not None and _cfg_file_identity[1] != current_identity[1]:
+            return True
+    return False
 
 
 _WEBUI_SESSION_SAVE_MODES = {"deferred", "eager"}
@@ -627,8 +724,8 @@ def reload_config_if_stale() -> None:
             current_mtime = config_path.stat().st_mtime
         except OSError:
             current_mtime = 0.0
-        path_changed = _cfg_path != config_path
-        mtime_stale = current_mtime != _cfg_mtime
+        path_changed = not _matches_cached_config_file(config_path)
+        mtime_stale = _cached_config_disk_stale(config_path, current_mtime)
         if not _cfg_cache or path_changed or (mtime_stale and not _cfg_has_in_memory_overrides()):
             _refresh_config_cache(config_path)
             if path_changed:
@@ -642,8 +739,8 @@ def get_config() -> dict:
         current_mtime = config_path.stat().st_mtime
     except OSError:
         current_mtime = 0.0
-    path_changed = _cfg_path != config_path
-    mtime_stale = current_mtime != _cfg_mtime
+    path_changed = not _matches_cached_config_file(config_path)
+    mtime_stale = _cached_config_disk_stale(config_path, current_mtime)
     if not _cfg_cache or path_changed or (mtime_stale and not _cfg_has_in_memory_overrides()):
         reload_config_if_stale()
     # When a test (or runtime caller) has rebound ``cfg`` to a different dict
@@ -667,8 +764,8 @@ def get_config_snapshot() -> dict:
             current_mtime = config_path.stat().st_mtime
         except OSError:
             current_mtime = 0.0
-        path_changed = _cfg_path != config_path
-        mtime_stale = current_mtime != _cfg_mtime
+        path_changed = not _matches_cached_config_file(config_path)
+        mtime_stale = _cached_config_disk_stale(config_path, current_mtime)
         if not _cfg_cache or path_changed or (mtime_stale and not _cfg_has_in_memory_overrides()):
             _refresh_config_cache(config_path)
         try:
@@ -719,15 +816,22 @@ def _refresh_config_cache(config_path: Path | None = None) -> None:
     Callers must hold _cfg_lock when invoking this helper because it mutates
     shared state.
     """
-    global _cfg_mtime, _cfg_path, _cfg_fingerprint
+    global _cfg_mtime, _cfg_path, _cfg_file_identity, _cfg_file_identity_path, _cfg_fingerprint
     if config_path is None:
         config_path = _get_config_path()
     _cfg_cache.clear()
-    # Remember the old mtime so we can tell whether config actually changed
-    # vs. first-ever load (mtime == 0.0, e.g. server start or profile switch).
+    # Remember the old mtime and file identity so we can tell whether the same
+    # config actually changed vs. first-ever load (mtime == 0.0) or switching
+    # to a different config file.
     _old_cfg_mtime = _cfg_mtime
-    _old_cfg_path = _cfg_path
+    _old_cfg_identity = (
+        _cfg_file_identity
+        if _cfg_file_identity_path is _cfg_path
+        else _config_file_identity(_cfg_path)
+    )
     _cfg_path = config_path
+    _cfg_file_identity = _config_file_identity(config_path)
+    _cfg_file_identity_path = config_path
     _cfg_mtime = 0.0
     try:
         if config_path.exists():
@@ -787,7 +891,7 @@ def _refresh_config_cache(config_path: Path | None = None) -> None:
     # on a path change (per-client profile switch leaves the old profile's
     # mtime) -- preserving the disk cache so the next restart
     # still hits the fast path without a cold run.
-    if _old_cfg_mtime != 0.0 and _old_cfg_path == config_path:
+    if _old_cfg_mtime != 0.0 and _same_config_target(_old_cfg_identity, _cfg_file_identity):
         _delete_models_cache_on_disk()
 
 
@@ -797,16 +901,16 @@ def reload_config() -> None:
         _refresh_config_cache(_get_config_path())
 
 
-# Memoized parse cache for _load_yaml_config_file, keyed on (resolved path,
-# st_mtime_ns, st_size). yaml.safe_load on an ~800-line / 24KB config.yaml costs
+# Memoized parse cache for _load_yaml_config_file, keyed on (path,
+# st_dev, st_ino, st_mtime_ns, st_size). yaml.safe_load on an ~800-line / 24KB config.yaml costs
 # ~125ms of pure-Python parsing, and hot read paths (e.g. GET /api/reasoning ->
 # get_reasoning_status) call this on every request. Without a cache, a UI sync
 # storm turns into a YAML-reparse storm (#4650). We cache the RAW parsed dict and
 # re-run _expand_env_vars() on every call: env expansion is cheap, always returns
 # a fresh structure (so callers that read-modify-save the result never corrupt the
 # cache), and keeps ${VAR} references live against the current os.environ. The
-# (mtime_ns, size) key means any on-disk edit (including by _save_yaml_config_file)
-# is picked up on the next read.
+# (st_dev, st_ino, mtime_ns, size) key means any on-disk edit, atomic replacement,
+# or symlink retarget (even with identical mtime/size) is picked up on the next read.
 _yaml_file_cache: dict[str, tuple] = {}
 _yaml_file_cache_lock = threading.Lock()
 
@@ -838,14 +942,15 @@ def _detached_copy(value, _active=None):
 
 def _load_yaml_config_file_raw(config_path: Path, *, _copy: bool = True) -> dict:
     """Return the RAW (un-env-expanded) parsed config dict, memoized on
-    (resolved path, st_mtime_ns, st_size). Shared parse core for
+    (path, st_dev, st_ino, st_mtime_ns, st_size). Shared parse core for
     _load_yaml_config_file() and reload_config(): the former runs the helper's
     own per-call env expansion on the result; the latter must run expansion
     under its own process-env-pinned thread context (#798), so it takes the raw
     dict and expands it itself. Either way the file is parsed at most once per
-    (mtime, size) — a UI sync storm can't turn into a YAML-reparse storm (#4650),
-    and an unchanged config.yaml isn't reparsed on the profile-switch hot path
-    (#4662 Phase 2).
+    (st_dev, st_ino, mtime, size) — a UI sync storm can't turn into a YAML-reparse
+    storm (#4650), an unchanged config.yaml isn't reparsed on the profile-switch
+    hot path (#4662 Phase 2), and atomic replacements or retargeted symlinks still
+    invalidate the cache even with identical mtime and size.
 
     By default returns a deep copy so a caller can never mutate the shared cache
     entry (greptile #4741). Internal callers that immediately pass the result
@@ -864,7 +969,7 @@ def _load_yaml_config_file_raw(config_path: Path, *, _copy: bool = True) -> dict
         return {}
 
     cache_key = str(config_path)
-    stat_key = (st.st_mtime_ns, st.st_size)
+    stat_key = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
     with _yaml_file_cache_lock:
         cached = _yaml_file_cache.get(cache_key)
         if cached is not None and cached[0] == stat_key:
@@ -11003,8 +11108,8 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
     except OSError:
         _current_path = _get_config_path()
         _current_mtime = 0.0
-    path_changed = _current_path != _cfg_path
-    mtime_stale = _current_mtime != _cfg_mtime
+    path_changed = not _matches_cached_config_file(_current_path)
+    mtime_stale = _cached_config_disk_stale(_current_path, _current_mtime)
     if path_changed or (mtime_stale and not _cfg_has_in_memory_overrides()):
         reload_config_if_stale()
     # ── COLD PATH helper ─────────────────────────────────────────────────────
