@@ -115,7 +115,7 @@ def test_store_failures_never_raise(monkeypatch):
         def get_session(self, session_id):
             raise RuntimeError("locked")
 
-    monkeypatch.setattr(state_sync, "_REOPENED_CLAIMS", {"sid": "default"})
+    monkeypatch.setattr(state_sync, "_REOPENED_CLAIMS", {"sid": ("default", None)})
     monkeypatch.setattr(state_sync, "_get_state_db", lambda profile=None: _Broken({}, []))
     assert state_sync.reopen_claimed_session("sid") is False
     assert state_sync.end_reopened_session("sid") is False
@@ -169,7 +169,7 @@ def test_real_agent_store_reopens_then_ends_a_claimed_row(tmp_path, monkeypatch)
 
 
 def test_streaming_reopens_before_the_agent_writes_the_turn():
-    reopen = STREAMING_SRC.index("reopen_claimed_session(session_id, profile=getattr(s, 'profile', None))")
+    reopen = STREAMING_SRC.index("reopen_claimed_session(session_id, profile=getattr(s, 'profile', None), agent=agent)")
     first_run = STREAMING_SRC.index("result = agent.run_conversation(**_run_conversation_kwargs)")
     assert reopen < first_run
     gate = STREAMING_SRC.rfind("if str(getattr(s, 'raw_source', None)", 0, reopen)
@@ -179,7 +179,7 @@ def test_streaming_reopens_before_the_agent_writes_the_turn():
 def test_lru_cache_eviction_ends_a_reopened_row():
     assert STREAMING_SRC.count("end_reopened_session(") == 1
     lru_close = STREAMING_SRC.index("_close_evicted_agent_at_session_boundary(_evicted_sid, _evicted_agent)")
-    end = STREAMING_SRC.index("end_reopened_session(_evicted_sid)")
+    end = STREAMING_SRC.index("end_reopened_session(_evicted_sid, agent=_evicted_agent)")
     assert 0 < end - lru_close < 400
 
 
@@ -231,7 +231,7 @@ def evict_env(monkeypatch):
     import api.session_lifecycle as lifecycle
 
     ended = []
-    monkeypatch.setattr(state_sync, "end_reopened_session", lambda sid: ended.append(sid) or True)
+    monkeypatch.setattr(state_sync, "end_reopened_session", lambda sid, agent=None: ended.append(sid) or True)
     monkeypatch.setattr(lifecycle, "has_uncommitted_work", lambda sid: False)
     with config.ACTIVE_RUNS_LOCK:
         saved_runs = dict(config.ACTIVE_RUNS)
@@ -291,3 +291,28 @@ def test_intervening_end_is_preserved_and_never_claimed(tmp_path, monkeypatch, r
         assert state_sync.end_reopened_session("claimed") is False
     finally:
         origin.close()
+
+
+def test_delayed_eviction_cannot_end_a_replacement_agents_turn(fake_store):
+    rows, calls, _ = fake_store
+    rows["sid"] = _row("local")
+    old, new = _EvictAgent(), _EvictAgent()
+    assert state_sync.reopen_claimed_session("sid", agent=old)
+    # During the old agent's memory commit a new turn finds the row open.
+    assert not state_sync.reopen_claimed_session("sid", agent=new)
+    assert not state_sync.end_reopened_session("sid", agent=old)
+    assert rows["sid"]["ended_at"] is None
+    assert state_sync.end_reopened_session("sid", agent=new)
+    assert calls.count(("end", "sid", "lru_evict")) == 1
+
+
+def test_registered_turn_blocks_eviction_before_reopen(fake_store, monkeypatch):
+    import api.config as config
+
+    rows, _, _ = fake_store
+    rows["sid"] = _row("local")
+    old = _EvictAgent()
+    assert state_sync.reopen_claimed_session("sid", agent=old)
+    monkeypatch.setitem(config.ACTIVE_RUNS, "next-turn", {"session_id": "sid"})
+    assert not state_sync.end_reopened_session("sid", agent=old)
+    assert rows["sid"]["ended_at"] is None

@@ -33,6 +33,7 @@ import ntpath
 import os
 import sys
 import threading
+import weakref
 from pathlib import Path
 from typing import Optional
 
@@ -112,18 +113,30 @@ class _StoreStateDB:
         Only the SQLite Agent with this writer contract can safely participate.
         Never substitute an unconditional reopen on an unknown backend.
         """
-        from types import SimpleNamespace
-
         from persistence.sqlite.conversation._store.sessions import reopen_session
         from persistence.sqlite.conversation.sessions import SQLiteSessionRepository
 
         sessions = self._handle.sessions
         if not isinstance(sessions, SQLiteSessionRepository):
             return False
-        holder = sessions._store.holder()
+        return _guarded_reopen(sessions._store.holder(), reopen_session, session_id, observed)
+
+    def end_session(self, session_id, end_reason):
+        return self._handle.sessions.end(session_id, end_reason)
+
+
+def _guarded_reopen(holder, reopen, session_id, observed):
+    """Wrap the Agent's reopen callback, including all its bookkeeping, in a conditional write."""
+    expected = tuple(observed.get(k) for k in ("source", "started_at", "ended_at", "end_reason"))
+
+    class ConditionalWriter:
         reopened = False
 
-        def guarded_write(apply_reopen):
+        def __getattr__(self, name):
+            # Legacy SessionDB invokes its queue and unarchive helpers on self.
+            return getattr(holder, name)
+
+        def _execute_write(self, apply_reopen):
             def check_and_apply(conn):
                 current = conn.execute(
                     "SELECT source, started_at, ended_at, end_reason FROM sessions WHERE id = ?",
@@ -134,18 +147,25 @@ class _StoreStateDB:
                 apply_reopen(conn)
                 return True
 
-            nonlocal reopened
-            reopened = holder._execute_write(check_and_apply)
+            self.reopened = holder._execute_write(check_and_apply)
 
-        expected = tuple(observed.get(k) for k in ("source", "started_at", "ended_at", "end_reason"))
-        # A per-call adapter keeps all of the Agent's queue, reset-child and
-        # unarchive bookkeeping in the same transaction, without patching the
-        # process-shared holder or opening a second SQLite writer.
-        reopen_session(SimpleNamespace(_execute_write=guarded_write), session_id)
-        return reopened
+    # Only this call sees the adapter. Never patch a shared SQLite holder.
+    writer = ConditionalWriter()
+    reopen(writer, session_id)
+    return writer.reopened
 
-    def end_session(self, session_id, end_reason):
-        return self._handle.sessions.end(session_id, end_reason)
+
+def _reopen_if_unchanged(db, session_id, row):
+    conditional = getattr(db, "reopen_session_if_unchanged", None)
+    if callable(conditional):
+        return conditional(session_id, row)
+    if not callable(getattr(db, "_execute_write", None)):
+        return False
+    from hermes_state import SessionDB
+
+    if not isinstance(db, SessionDB) or not callable(getattr(SessionDB, "reopen_session", None)):
+        return False
+    return _guarded_reopen(db, SessionDB.reopen_session, session_id, row)
 
 
 def _open_state_db(db_path: Path):
@@ -564,12 +584,30 @@ _REOPENABLE_END_REASONS = frozenset({
 # The Agent's automatic eviction stamp: the next real turn on any surface reopens it.
 _WEBUI_EVICTION_END_REASON = "lru_evict"
 
-# session_id -> profile of claimed rows this process reopened and has not ended yet.
+# A weak owner identifies the cached agent without keeping an evicted one alive.
 _REOPENED_CLAIMS: dict = {}
-_REOPENED_CLAIMS_LOCK = threading.Lock()
+_CLAIM_LOCKS = weakref.WeakValueDictionary()
+_CLAIM_LOCKS_GUARD = threading.Lock()
 
 
-def reopen_claimed_session(session_id: str, profile: Optional[str] = None) -> bool:
+def _claim_lock(session_id):
+    with _CLAIM_LOCKS_GUARD:
+        return _CLAIM_LOCKS.setdefault(session_id, threading.Lock())
+
+
+def reopen_claimed_session(session_id: str, profile: Optional[str] = None, *, agent=None) -> bool:
+    # Serialize admission with the final DB write of an eviction. If admission
+    # wins, transfer an existing open claim before any fallible DB operation.
+    profile = profile or "default"
+    owner = weakref.ref(agent) if agent is not None else None
+    with _claim_lock(session_id):
+        previous = _REOPENED_CLAIMS.get(session_id)
+        if previous and previous[0] == profile:
+            _REOPENED_CLAIMS[session_id] = (profile, owner)
+        return _reopen_claimed_session(session_id, profile, owner)
+
+
+def _reopen_claimed_session(session_id, profile, owner):
     """Reopen an ended foreign (Desktop/TUI/CLI) state.db row before a WebUI turn writes to it.
 
     Only an existing row whose ``source`` is not ``webui`` and whose end reason is in
@@ -581,22 +619,18 @@ def reopen_claimed_session(session_id: str, profile: Optional[str] = None) -> bo
     """
     if not session_id:
         return False
-    profile = profile or "default"
     db = _get_state_db(profile=profile)
     if not db:
         return False
     try:
-        if not callable(getattr(db, "reopen_session_if_unchanged", None)):
-            return False
         row = db.get_session(session_id)
         if not row or row.get("source") not in {"local", "tui", "cli", "desktop"} or row.get("ended_at") is None:
             return False
         if row.get("end_reason") not in _REOPENABLE_END_REASONS:
             return False
-        if db.reopen_session_if_unchanged(session_id, row) is not True:
+        if _reopen_if_unchanged(db, session_id, row) is not True:
             return False
-        with _REOPENED_CLAIMS_LOCK:
-            _REOPENED_CLAIMS[session_id] = profile
+        _REOPENED_CLAIMS[session_id] = (profile, owner)
         return True
     except Exception:
         _log_sync_failure("claimed session reopen", session_id)
@@ -608,7 +642,25 @@ def reopen_claimed_session(session_id: str, profile: Optional[str] = None) -> bo
             logger.debug("Failed to close state.db")
 
 
-def end_reopened_session(session_id: str) -> bool:
+def end_reopened_session(session_id: str, *, agent=None) -> bool:
+    with _claim_lock(session_id):
+        claim = _REOPENED_CLAIMS.get(session_id)
+        if claim is None:
+            return False
+        profile, owner = claim
+        if agent is not None and (owner is None or owner() is not agent):
+            return False
+        # A worker may have registered while memory cleanup was in progress.
+        # A later admission must pass the same claim lock before running.
+        from api.config import ACTIVE_RUNS, ACTIVE_RUNS_LOCK
+
+        with ACTIVE_RUNS_LOCK:
+            if any((run or {}).get("session_id") == session_id for run in ACTIVE_RUNS.values()):
+                return False
+        return _end_reopened_session(session_id, profile)
+
+
+def _end_reopened_session(session_id, profile):
     """End a claimed row this process reopened, once WebUI releases its agent for it.
 
     The claim is dropped only once its outcome is settled: the row was ended here,
@@ -617,10 +669,6 @@ def end_reopened_session(session_id: str) -> bool:
     A state.db open/write failure keeps the claim so the next release retries.
     Returns True when the row was ended.
     """
-    with _REOPENED_CLAIMS_LOCK:
-        profile = _REOPENED_CLAIMS.get(session_id)
-    if profile is None:
-        return False
     db = _get_state_db(profile=profile)
     if not db:
         return False
@@ -629,8 +677,7 @@ def end_reopened_session(session_id: str) -> bool:
         ended = bool(row) and row.get("ended_at") is None
         if ended:
             db.end_session(session_id, _WEBUI_EVICTION_END_REASON)
-        with _REOPENED_CLAIMS_LOCK:
-            _REOPENED_CLAIMS.pop(session_id, None)
+        _REOPENED_CLAIMS.pop(session_id, None)
         return ended
     except Exception:
         _log_sync_failure("claimed session end", session_id)

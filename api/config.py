@@ -14612,7 +14612,7 @@ def _evict_session_agent(session_id: str) -> None:
     # row its first turn reopened (the over-cap LRU loop does the same).
     try:
         from api.state_sync import end_reopened_session
-        end_reopened_session(session_id)
+        end_reopened_session(session_id, agent=agent)
     except Exception:
         logger.debug("Failed to end reopened claimed session %s", session_id, exc_info=True)
     if agent is None:

@@ -16786,7 +16786,7 @@ def _run_agent_streaming(
                         logger.debug("Failed to close evicted agent for session %s", _evicted_sid, exc_info=True)
                     try:
                         from api.state_sync import end_reopened_session
-                        end_reopened_session(_evicted_sid)
+                        end_reopened_session(_evicted_sid, agent=_evicted_agent)
                     except Exception:
                         logger.debug("Failed to end reopened claimed session %s", _evicted_sid, exc_info=True)
                     logger.debug('[webui] Evicted LRU agent from cache: %s', _evicted_sid)
@@ -17101,7 +17101,7 @@ def _run_agent_streaming(
             if str(getattr(s, 'raw_source', None) or getattr(s, 'source_tag', None) or '').strip().lower() not in ('', 'webui'):
                 try:
                     from api.state_sync import reopen_claimed_session
-                    reopen_claimed_session(session_id, profile=getattr(s, 'profile', None))
+                    reopen_claimed_session(session_id, profile=getattr(s, 'profile', None), agent=agent)
                 except Exception:
                     logger.debug("Failed to reopen claimed session %s", session_id, exc_info=True)
             result = agent.run_conversation(**_run_conversation_kwargs)
