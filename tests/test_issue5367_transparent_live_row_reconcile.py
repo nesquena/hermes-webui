@@ -1299,8 +1299,8 @@ eval(extractFunc('_anchorSceneToolRenderSignature'));
 eval(extractFunc('_anchorSceneDataRowKey'));
 eval(extractFunc('_renderLiveAnchorActivitySceneTransparent'));
 
-const firstScene = { version:'activity_scene_v1', activity_rows:[{ row_id:'row-tool', role:'tool', source_event_type:'tool_delta', toolName:'old_tool' }] };
-const secondScene = { version:'activity_scene_v1', activity_rows:[{ row_id:'row-tool', role:'tool', source_event_type:'tool_delta', toolName:'fresh_tool' }] };
+const firstScene = { version:'activity_scene_v1', activity_rows:[{ row_id:'row-tool', role:'tool', source_event_type:'tool', toolName:'old_tool' }] };
+const secondScene = { version:'activity_scene_v1', activity_rows:[{ row_id:'row-tool', role:'tool', source_event_type:'tool_complete', toolName:'fresh_tool' }] };
 _renderLiveAnchorActivitySceneTransparent('stream-1', firstScene, { sessionId:'session-1' });
 const row = turn.querySelector('.transparent-event-row[data-anchor-row-id="row-tool"]');
 row.innerHTMLSetCount = 0;
@@ -1316,6 +1316,8 @@ _renderLiveAnchorActivitySceneTransparent('stream-1', secondScene, { sessionId:'
 
 process.stdout.write(JSON.stringify({
   innerHTMLSetCount: row.innerHTMLSetCount,
+  sameRow: row === turn.querySelector('.transparent-event-row[data-anchor-row-id="row-tool"]'),
+  completedSource: row.getAttribute('data-anchor-source-event-type'),
   ownToolName: row._tcData && row._tcData.name,
   headerClickSurvived: header.onclick === headerClick,
   copyClickSurvived: copy.onclick === copyClick,
@@ -1326,6 +1328,8 @@ process.stdout.write(JSON.stringify({
 """
     data = _run_node_script(script, str(ROOT / "static" / "ui.js"))
     assert data["innerHTMLSetCount"] == 0
+    assert data["sameRow"] is True
+    assert data["completedSource"] == "tool_complete"
     assert data["ownToolName"] == "fresh_tool"
     assert data["headerClickSurvived"] is True
     assert data["copyClickSurvived"] is True

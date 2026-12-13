@@ -18490,7 +18490,11 @@ function _anchorSceneToolRenderSignature(row, opts){
 function _anchorSceneDataRowKey(row, streamId){
   const id=String(row.row_id||row.local_id||'').trim();
   if(!id) return '';
-  return `${String(streamId||'').trim()}\u0000${id}\u0000${String(row.role||'activity').trim()}\u0000${String(row.source_event_type||'').trim()}`;
+  const role=String(row.role||'activity').trim();
+  const source=String(row.source_event_type||'').trim();
+  // Completion changes the event metadata, but belongs to the same tool row.
+  const identity=role==='tool' && source==='tool_complete' ? 'tool' : source;
+  return `${String(streamId||'').trim()}\u0000${id}\u0000${role}\u0000${identity}`;
 }
 function _anchorScenePlaceChildren(parent, nodes){
   let next=null;
@@ -18922,7 +18926,7 @@ function _renderLiveAnchorActivitySceneTransparent(streamId, scene, opts){
         preserveEventAt:!rowEventTs&&existing.getAttribute?existing.getAttribute('data-event-at'):null,
       })
       : node;
-    if(existing) preserveByKey.delete(key);
+    if(renderedNode === existing) preserveByKey.delete(key);
     if(!renderedNode) continue;
     if(signature) renderedNode._anchorToolRenderSignature=signature;
     renderedRows.push(renderedNode);
@@ -18958,21 +18962,18 @@ function _renderLiveAnchorActivitySceneTransparent(streamId, scene, opts){
 
 function _transparentLiveRowKey(node, streamId){
   if(!node || !node.getAttribute) return '';
-  const rowId = String(node.getAttribute('data-anchor-row-id') || '').trim();
-  if(!rowId) return '';
-  const rowStreamId = String(streamId || node.getAttribute('data-anchor-stream-id') || '').trim();
-  const rowRole = String(node.getAttribute('data-anchor-row-role') || 'activity').trim();
-  const rowSource = String(node.getAttribute('data-anchor-source-event-type') || '').trim();
-  return `${rowStreamId}\u0000${rowId}\u0000${rowRole}\u0000${rowSource}`;
+  return _anchorSceneDataRowKey({
+    row_id: node.getAttribute('data-anchor-row-id'),
+    role: node.getAttribute('data-anchor-row-role'),
+    source_event_type: node.getAttribute('data-anchor-source-event-type'),
+  }, streamId || node.getAttribute('data-anchor-stream-id'));
 }
 
 function _transparentLiveRowsCompatible(existing, candidate){
   if(!existing || !candidate) return false;
-  return !!(
-    existing.getAttribute('data-anchor-row-id') === candidate.getAttribute('data-anchor-row-id') &&
-    existing.getAttribute('data-anchor-row-role') === candidate.getAttribute('data-anchor-row-role') &&
-    existing.getAttribute('data-anchor-source-event-type') === candidate.getAttribute('data-anchor-source-event-type')
-  );
+  const key = _transparentLiveRowKey(existing);
+  return !!key && key === _transparentLiveRowKey(candidate) &&
+    existing.getAttribute('data-session-id') === candidate.getAttribute('data-session-id');
 }
 
 function _transparentLiveRowAttributePairs(node){

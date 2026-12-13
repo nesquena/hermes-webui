@@ -54,3 +54,10 @@ def test_transparent_row_refresh_tracks_and_restores_control_focus():
     assert "focusKey='header'" in UI_JS
     assert "function _restoreTransparentLiveRowFocus(" in UI_JS
     assert "_restoreTransparentLiveRowFocus(existing,preservedState.focusKey)" in UI_JS
+
+
+def test_completed_card_keeps_the_running_indicator_slot():
+    dot = _rule("\n.tool-card-running-dot{")
+    slot = _rule(".transparent-event-row .tool-card:not(.tool-card-running) > .tool-card-header::before{")
+    width = re.search(r"width:(\d+px)", dot).group(1)
+    assert f"flex:0 0 {width};" in slot
