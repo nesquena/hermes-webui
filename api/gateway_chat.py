@@ -2434,26 +2434,27 @@ def _gateway_personality_config_for_session(session) -> dict:
     rather than the ambient one, so an unusable owner degrades to "no
     personality" instead of "someone else's personality".
 
-    The reader is called with ``isolate_config_override=True`` because the
-    owner-isolation contract is stronger than the reader's default ambient
-    fast path: with the flag off, a session whose owner home matches the
-    active one is answered by ``get_config()`` — and that resolver honours an
-    authoritative ``HERMES_CONFIG_PATH``, so an UNRELATED override file (root's,
-    another profile's) can supply a same-named personality definition for a
-    home that never defined it. That flag alone still preserves the root
-    profile's external-override authority for endpoint/settings reads, so the
-    personality reader also passes ``allow_root_config_override=False``. The
-    definitions therefore always come from the owner home's own file, including
-    for root/default sessions.
+    The reader is ``api.profiles.load_profile_config``: it reads only the
+    owner's ``config.yaml`` and expands ``${VAR}`` references under that
+    profile's ``profile_env_binding`` with process-environment fallback
+    blocked. That is stricter than the endpoint/settings resolver, which keeps
+    its ambient ``HERMES_CONFIG_PATH`` authority. Personality definitions
+    therefore always come from the owner home's own file and environment,
+    including for root/default sessions.
     """
+    from pathlib import Path
+
     from api import profiles as _profiles
-    from api.config import get_config_for_profile_home
+    from api.config import _apply_config_defaults
 
     try:
         home = _profiles.get_hermes_home_for_profile(str(getattr(session, "profile", None) or ""))
-        cfg = get_config_for_profile_home(
-            home, isolate_config_override=True, allow_root_config_override=False,
-        )
+        if not Path(home).expanduser().exists():
+            return {}
+        cfg = _profiles.load_profile_config(home)
+        if not isinstance(cfg, dict):
+            return {}
+        _apply_config_defaults(cfg)
     except Exception:
         logger.debug(
             "gateway personality: could not read the config owned by session profile %r; "
@@ -2461,7 +2462,7 @@ def _gateway_personality_config_for_session(session) -> dict:
             getattr(session, "profile", None), exc_info=True,
         )
         return {}
-    return cfg if isinstance(cfg, dict) else {}
+    return cfg
 
 
 def _settle_delegation_reservation(session_id, stream_id, accepted: bool) -> None:

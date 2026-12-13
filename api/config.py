@@ -903,16 +903,12 @@ _AMBIENT_CONFIG = object()
 
 def _profile_home_config_source(
     profile_home: "Path | str | None", *, isolate_config_override: bool = False,
-    allow_root_config_override: bool = True,
 ):
     """Pick the config file :func:`get_config_for_profile_home` reads.
 
     Returns ``_AMBIENT_CONFIG`` for the ambient ``get_config()`` (whose file is
     ``_get_config_path()``), ``None`` for a missing profile home, or the
-    profile's own ``config.yaml``. ``allow_root_config_override=False`` is for
-    owner-scoped instruction reads that must ignore an external
-    ``HERMES_CONFIG_PATH`` even for the root profile; endpoint/settings readers
-    keep the default root-override authority.
+    profile's own ``config.yaml``.
     """
     if not profile_home:
         return _AMBIENT_CONFIG
@@ -942,8 +938,7 @@ def _profile_home_config_source(
         # An external override is the root profile's config whichever named
         # profile is process-active, unless it lives under a named profile home.
         if (
-            isolate_config_override and allow_root_config_override
-            and override_path is not None
+            isolate_config_override and override_path is not None
             and target == root_home
             and not override_path.is_relative_to(_cfg_safe_resolve(root_home / "profiles"))
         ):
@@ -983,7 +978,6 @@ def _profile_home_config_source(
 
 def get_config_for_profile_home(
     profile_home: "Path | str | None", *, isolate_config_override: bool = False,
-    allow_root_config_override: bool = True,
 ) -> dict:
     """Return the config dict for an explicit profile home directory.
 
@@ -1006,10 +1000,7 @@ def get_config_for_profile_home(
     outside its own home, even when request-local context selects that profile;
     in that mode the root profile always uses an override that is not under
     ``<root>/profiles``, whichever named profile is process-active.
-    Owner-scoped instruction readers (currently Gateway personalities) also
-    pass ``allow_root_config_override=False`` so even the root profile reads
-    its own file instead of an external override. Settings/workspace callers
-    retain their ambient read/write authority.
+    Settings/workspace callers retain their ambient read/write authority.
     When the session's profile home diverges from the ambient path or its
     isolated override check rejects the ambient file, we read the profile file
     directly — a pure read with no global cache mutation, so it is race-free
@@ -1019,8 +1010,7 @@ def get_config_for_profile_home(
     config (profiles-are-islands).
     """
     source = _profile_home_config_source(
-        profile_home, isolate_config_override=isolate_config_override,
-        allow_root_config_override=allow_root_config_override,
+        profile_home, isolate_config_override=isolate_config_override
     )
     if source is _AMBIENT_CONFIG:
         return get_config()

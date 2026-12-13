@@ -52,8 +52,11 @@ def _cfg(personalities):
 
 
 def _pin_config(monkeypatch, cfg):
-    """Make every get_config() in the worker resolve to this dict."""
+    """Make ambient and owner-bound config reads resolve to this dict."""
+    from api import profiles as profiles_mod
+
     monkeypatch.setattr(api_config, "get_config", lambda: cfg)
+    monkeypatch.setattr(profiles_mod, "load_profile_config", lambda home, env=None: cfg)
 
 
 def _pin_personality_owner(monkeypatch, name_homes, home_configs):
@@ -81,19 +84,13 @@ def _pin_personality_owner(monkeypatch, name_homes, home_configs):
 
     monkeypatch.setattr(profiles_mod, "get_hermes_home_for_profile", _home_for)
 
-    def _reader_for_home(
-        home, isolate_config_override=False, allow_root_config_override=True,
-    ):
-        # The double already models an ISOLATED read (home -> that home's own
-        # config), so the flags change nothing here -- but they MUST be
-        # accepted: the production personality reader passes
-        # isolate_config_override=True and allow_root_config_override=False,
-        # and a signature mismatch would raise TypeError, which that reader's
-        # broad handler would swallow as an unreadable owner instead of
-        # surfacing the test-time error.
+    def _loader_for_home(home, env=None):
+        # The double models the canonical owner-bound loader: home -> that
+        # home's own config. Accept the optional env argument so a signature
+        # mismatch cannot be swallowed as an unreadable owner.
         return home_configs.get(str(home), {})
 
-    monkeypatch.setattr(api_config, "get_config_for_profile_home", _reader_for_home)
+    monkeypatch.setattr(profiles_mod, "load_profile_config", _loader_for_home)
 
 
 # ── shared resolver ─────────────────────────────────────────────────────────
@@ -329,8 +326,9 @@ def test_gateway_turn_picks_up_personality_config_changes_next_turn(tmp_path, mo
     assert "First definition." in system_prompt
 
     # Same session, personalities edited in place: the NEXT turn must use the
-    # new value (no cached prompt, no stale personality).
-    personalities["terse"] = "Second definition."
+    # new value (no cached prompt, no stale personality). The canonical loader
+    # returns a fresh dict, so mutate the dict the fixture actually returns.
+    cfg["agent"]["personalities"]["terse"] = "Second definition."
     system_prompt, _ = _gateway_turn(
         tmp_path, monkeypatch, cfg, "terse", tag="live", session=session, spy=spy
     )
@@ -636,6 +634,34 @@ def test_gateway_turn_default_owner_uses_owned_config_with_external_override(
     assert spy[-1]["personality"] == "OWNED_BASE_EXTERNAL_CONTROL_CANARY"
     assert "OWNED_BASE_EXTERNAL_CONTROL_CANARY" in system_prompt
     assert "EXTERNAL_ROOT_OVERRIDE_PERSONALITY_CANARY" not in system_prompt
+
+
+def test_gateway_turn_named_owner_expands_personality_from_owner_env(tmp_path, monkeypatch):
+    """A named owner's ``${VAR}`` resolves from its `.env`, never the server process."""
+    base = _real_loader_base(tmp_path, monkeypatch, "default")
+    owner_home = base / "profiles" / "owner-a"
+    owner_home.mkdir(parents=True, exist_ok=True)
+    (owner_home / ".env").write_text(
+        "PERSONALITY_TEXT=OWNED_PROFILE_ENV_PERSONALITY_CANARY\n", encoding="utf-8",
+    )
+    (owner_home / "config.yaml").write_text(
+        "agent:\n"
+        "  personalities:\n"
+        "    same-name: ${PERSONALITY_TEXT}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PERSONALITY_TEXT", "FOREIGN_PROCESS_ENV_PERSONALITY_CANARY")
+    api_config.reload_config()
+    spy = []
+
+    system_prompt, _ = _gateway_turn(
+        tmp_path, monkeypatch, {}, "same-name",
+        tag="owner-env-binding", spy=spy, profile="owner-a",
+    )
+
+    assert spy[-1]["personality"] == "OWNED_PROFILE_ENV_PERSONALITY_CANARY"
+    assert "OWNED_PROFILE_ENV_PERSONALITY_CANARY" in system_prompt
+    assert "FOREIGN_PROCESS_ENV_PERSONALITY_CANARY" not in system_prompt
 
 
 def test_gateway_turn_override_inside_owner_home_still_resolves(tmp_path, monkeypatch):
