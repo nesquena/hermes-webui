@@ -244,6 +244,24 @@ def test_fingerprint_is_order_insensitive_and_body_sensitive():
     assert a != c
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [{"ignored_metadata": "\ud800"}, {"ignored_metadata": {"\ud800": "x"}}, {"message": "a\udfffb"}],
+    ids=["surrogate-value", "surrogate-object-key", "surrogate-in-message"],
+)
+def test_fingerprint_accepts_a_lone_surrogate_and_stays_lossless(extra):
+    # json.loads() turns a "\ud800" escape into a lone surrogate str; the fingerprint
+    # must not raise on it (that broke keyed requests master accepts, #9658 RM first gate).
+    body = {"session_id": "s", "message": "hi", **extra}
+    fp = idem.request_fingerprint(body)
+    assert fp == idem.request_fingerprint(json.loads(json.dumps(body)))
+    other = {**body, "session_id": "s2"}
+    assert fp != idem.request_fingerprint(other)
+    # Lossless: a different lone surrogate is a different body.
+    swapped = json.loads(json.dumps(body).replace("\\ud800", "\\ud801").replace("\\udfff", "\\udffe"))
+    assert swapped != body and fp != idem.request_fingerprint(swapped)
+
+
 # ---------------------------------------------------------------------------
 # Route-level tests through routes.handle_post -> _handle_chat_start
 # ---------------------------------------------------------------------------
@@ -367,6 +385,29 @@ def test_keyed_retry_replays_the_admitted_response_and_starts_no_turn(chat_start
     assert replayed.pop("replayed_from_idempotency_key") is True
     assert replayed == original
     assert original["stream_id"] == "stream-1" and original["turn_id"] == "turn-1"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"ignored_metadata": "\ud800"}, {"ignored_metadata": {"\ud800": "ordinary"}}],
+    ids=["surrogate-in-ignored-value", "surrogate-in-ignored-object-key"],
+)
+def test_keyed_body_with_a_lone_surrogate_starts_and_replays_like_master(chat_start_world, extra):
+    """A body master accepts must not become a 500 just because it carries a key (#9658 RM first gate).
+
+    The wire body holds an escaped surrogate ("\\ud800"); json.loads() makes it a lone
+    surrogate str in a field _handle_chat_start ignores.
+    """
+    post, starts = chat_start_world["post"], chat_start_world["starts"]
+    body = {**_body(), **extra}
+    unkeyed = post(body)
+    assert unkeyed.status == 200 and len(starts) == 1
+    first = post(body, {"Idempotency-Key": "webui-surrogate-1"})
+    retry = post(body, {"Idempotency-Key": "webui-surrogate-1"})
+    assert first.status == retry.status == 200
+    assert len(starts) == 2, "the keyed request starts once; its retry replays"
+    assert retry.payload().pop("replayed_from_idempotency_key") is True
+    assert first.payload()["stream_id"] == "stream-2"
 
 
 def test_distinct_keys_are_distinct_sends(chat_start_world):

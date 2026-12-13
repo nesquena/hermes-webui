@@ -337,14 +337,78 @@ def test_conflict_is_not_retried():
 
 
 def test_in_flight_gives_up_after_the_bounded_wait():
-    # Every answer is in-flight, so the only way out is the bound. With a 1 ms bound the
-    # deadline may or may not have passed when the first answer lands (same clock tick),
-    # so one more Retry-After round is allowed, but never more.
+    # Every answer is in-flight, so the only way out is the bound. The deadline is also
+    # checked after the Retry-After wait, so with a 1 ms bound the wait always spends it
+    # and no second POST is ever sent.
     opts = _KEYED_OPTS.replace("inFlightRetryMs:120000", "inFlightRetryMs:1")
     out = _run_api([{"status": 409, "body": _IN_FLIGHT}], opts)
     assert not out["ok"] and out["status"] == 409 and out["code"] == "idempotency_in_flight"
-    assert 1 <= len(out["calls"]) <= 2, len(out["calls"])
+    assert len(out["calls"]) == 1, len(out["calls"])
     assert {c["headers"]["Idempotency-Key"] for c in out["calls"]} == {"webui-k1"}
+
+
+def _run_api_controlled_clock(wait_advance_ms: int, opts_js: str) -> dict:
+    """Run the real api() with a controlled clock: each Retry-After wait (a 1000-5000 ms
+    timer) fires at once and advances Date.now() by ``wait_advance_ms``, the way a tab
+    suspended mid-wait sees a late timer. Every other timer (per-attempt abort) never
+    fires. The first answer is in-flight; any later one replays."""
+    script = (
+        textwrap.dedent(
+            f"""
+            global.document={{baseURI:'http://example.test/'}};
+            global.location={{href:'http://example.test/',pathname:'/',search:''}};
+            global.window={{location:global.location}};
+            global.showToast=()=>{{}};
+            const t0=1700000000000; let now=t0; Date.now=()=>now;
+            let seq=0; const pending=new Map();
+            global.setTimeout=(cb,ms)=>{{
+              const id=++seq; pending.set(id,cb);
+              if(Number(ms)>=1000&&Number(ms)<=5000) queueMicrotask(()=>{{
+                if(!pending.has(id)) return; pending.delete(id); now+={wait_advance_ms}; cb();
+              }});
+              return id;
+            }};
+            global.clearTimeout=id=>pending.delete(id);
+            const calls=[];
+            global.fetch=async(url,opts)=>{{
+              calls.push({{at:now-t0,headers:Object.assign({{}},opts&&opts.headers),body:opts&&opts.body}});
+              const body=calls.length===1?{json.dumps(_IN_FLIGHT)}:{json.dumps(_REPLAY)};
+              const status=calls.length===1?409:200;
+              return {{ok:status<300,status,statusText:'',headers:{{get:()=> 'application/json'}},
+                      json:async()=>body,text:async()=>JSON.stringify(body)}};
+            }};
+            """
+        )
+        + _api()
+        + textwrap.dedent(
+            f"""
+            api('/api/chat/start',{opts_js}).then(data=>{{
+              console.log(JSON.stringify({{ok:true,data,calls,elapsed:now-t0}}));
+            }}).catch(err=>{{
+              let code=null; try{{code=JSON.parse(err.body).code;}}catch(_){{}}
+              console.log(JSON.stringify({{ok:false,status:err.status||null,code,calls,elapsed:now-t0}}));
+            }});
+            """
+        )
+    )
+    return _node(script)
+
+
+def test_wait_that_outlasts_the_budget_sends_no_further_post():
+    # #9658 RM first gate: a Retry-After wait delivered 960 s late (suspended tab) must
+    # not be followed by another POST past the 120 s budget; the in-flight error stands.
+    out = _run_api_controlled_clock(960000, _KEYED_OPTS)
+    assert not out["ok"] and out["status"] == 409 and out["code"] == "idempotency_in_flight", out
+    assert len(out["calls"]) == 1, out["calls"]
+    assert out["elapsed"] >= 120000
+
+
+def test_wait_within_the_budget_still_asks_again_with_the_same_key_and_body():
+    out = _run_api_controlled_clock(1000, _KEYED_OPTS)
+    assert out["ok"] and out["data"]["replayed_from_idempotency_key"] is True, out
+    assert len(out["calls"]) == 2
+    assert {c["headers"]["Idempotency-Key"] for c in out["calls"]} == {"webui-k1"}
+    assert len({c["body"] for c in out["calls"]}) == 1
 
 
 def test_retry_after_is_clamped_to_five_seconds():

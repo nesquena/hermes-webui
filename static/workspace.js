@@ -17,6 +17,10 @@ async function api(path,opts={}){
         if(!body||body.code!=='idempotency_in_flight'||Date.now()>=deadline) throw e;
         const waitS=Math.min(5,Math.max(1,Number(body.retry_after_seconds)||1));
         await new Promise(resolve=>setTimeout(resolve,waitS*1000));
+        // The wait itself can outlast the budget (e.g. a suspended tab delivers the
+        // timer late): never send another POST past the deadline; give up with the
+        // in-flight answer we already have.
+        if(Date.now()>=deadline) throw e;
       }
     }
   }

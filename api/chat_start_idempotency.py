@@ -155,8 +155,14 @@ def validate_key(raw) -> str:
 
 
 def request_fingerprint(body) -> str:
-    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    # ensure_ascii=True keeps the canonical form pure ASCII, so it always encodes.
+    # json.loads() accepts a lone UTF-16 surrogate escape (e.g. "\ud800") in any value
+    # or object key, and the route accepts such a body without a key. With
+    # ensure_ascii=False the str would hold the bare surrogate and .encode("utf-8")
+    # would raise before the turn starts, so a key would turn an accepted request into
+    # a 500. The escaped form is still lossless: distinct bodies stay distinct.
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str)
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
 
 
 def record_admission(response, status) -> None:
