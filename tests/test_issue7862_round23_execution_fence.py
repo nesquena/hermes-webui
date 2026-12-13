@@ -107,6 +107,22 @@ _EXTRA_COMMANDS = r'''            elif cmd == "confirm":
                         }
                     ),
                 )
+            elif cmd == "sidebar_row":
+                import api.models as models
+
+                session_dir = Path(os.environ["GC_WORKER_STATE_DIR"]) / "sessions"
+                models.SESSION_DIR = session_dir
+                models.SESSION_INDEX_FILE = session_dir / "_index.json"
+                models.SESSIONS.clear()
+                rows = models.all_sessions(
+                    include_lineage_metadata=False, sidebar_metadata_only=True
+                )
+                _reply(
+                    row=next(
+                        (row for row in rows if row.get("session_id") == args["sid"]),
+                        None,
+                    )
+                )
             elif cmd == "make_stream":
                 from api.config import STREAMS, STREAMS_LOCK, create_stream_channel
 
@@ -731,6 +747,17 @@ class TestRound2Findings:
                 "refuse_taken_over", sid=sid, stream=stream, attempt="att-A"
             )["ok"]
 
+            from api.run_journal import RunJournalWriter
+
+            RunJournalWriter(
+                sid, stream, session_dir=owner.state_dir / "sessions"
+            ).append_sse_event("stream_end", {"session_id": sid})
+            events = owner.call("run_events", sid=sid, stream=stream)["events"]
+            assert any(
+                e.get("event") == "apperror" for e in events
+            ), events
+            assert events[-1].get("event") == "stream_end", events
+
             peer = procs("peer")
             assert peer.call("restore")["restored"] == 1, (
                 "the refusal's journal rows made a never-started worker look "
@@ -739,6 +766,76 @@ class TestRound2Findings:
             dump = peer.call("dump")
             assert sid in dump["records"], dump
             assert not any(k.startswith(sid + "\x00") for k in dump["handoffs"]), dump
+        finally:
+            for worker in (peer, owner):
+                if worker is not None:
+                    worker.close()
+
+    def test_a_stream_end_without_refusal_is_execution_evidence(self, procs):
+        """A lone transport close still proves the worker reached execution.
+
+        The round-3 refusal repair excluded ``stream_end`` when it followed
+        only a takeover refusal. The predicate also excluded a journal whose
+        ONLY row was ``stream_end``, so a worker whose ``worker_started`` write
+        failed became claimable again on cold restore.
+        """
+        sid = "sess-r23-stream-end-only"
+        stream = "stream-r23-end-only"
+        owner = procs("owner")
+        peer = None
+        try:
+            assert owner.call(
+                "arm_consume", sid=sid, prompt=PROMPT, attempt="att-A"
+            )["outcome"] == "committed"
+            assert owner.call(
+                "bind", sid=sid, attempt="att-A", stream=stream
+            )["ok"]
+            assert owner.call(
+                "reage_handoff",
+                sid=sid,
+                attempt="att-A",
+                minted_at=time.time() - _TTL - 60,
+            )["ok"]
+
+            from api.run_journal import RunJournalWriter
+
+            RunJournalWriter(
+                sid, stream, session_dir=owner.state_dir / "sessions"
+            ).append_sse_event("stream_end", {"session_id": sid})
+            events = owner.call("run_events", sid=sid, stream=stream)["events"]
+            assert [e.get("event") for e in events] == ["stream_end"], events
+
+            peer = procs("peer")
+            assert peer.call("restore")["restored"] == 0, (
+                "a lone stream_end was treated as a never-started worker, so "
+                "cold recovery made an executed continuation claimable again"
+            )
+            dump = peer.call("dump")
+            assert sid not in dump["records"], dump
+        finally:
+            for worker in (peer, owner):
+                if worker is not None:
+                    worker.close()
+
+    def test_the_refusal_updates_the_sidebar_index_after_eviction(self, procs):
+        """A fresh process must list the refused stream as settled, not pending."""
+        sid = "sess-r23-refusal-index"
+        stream = "stream-r23-refusal-index"
+        owner = procs("owner")
+        peer = None
+        try:
+            assert owner.call("fake_pending_session", sid=sid, stream=stream)["ok"]
+            assert owner.call("make_stream", stream=stream)["ok"]
+            assert owner.call(
+                "refuse_taken_over", sid=sid, stream=stream, attempt="att-A"
+            )["ok"]
+
+            peer = procs("peer")
+            row = peer.call("sidebar_row", sid=sid)["row"]
+            assert row is not None, "the refused session disappeared from the sidebar"
+            assert row.get("active_stream_id") is None, row
+            assert row.get("pending_user_message") is None, row
+            assert row.get("has_pending_user_message") is False, row
         finally:
             for worker in (peer, owner):
                 if worker is not None:

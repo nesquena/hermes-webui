@@ -14429,28 +14429,37 @@ def _refuse_taken_over_goal_worker(
 
         # Follow the #7881 lock order: resolve first, then persist -> LOCK.
         # LOCK is deliberately non-reentrant, so neither get_session() nor an
-        # indexing save may run while it is held.
+        # indexing write may run while it is held. The sidecar is settled under
+        # LOCK; the sidebar projection is published after LOCK is released but
+        # still under the per-session persistence lock.
         try:
             resolved = get_session(session_id)
         except KeyError:
             resolved = None
-        with _session_persist_lock(session_id), LOCK:
-            s = SESSIONS.get(session_id) or resolved
-            if s is not None and getattr(s, "active_stream_id", None) == stream_id:
-                s.active_stream_id = None
-                s.pending_user_message = None
-                s.pending_attachments = []
-                s.pending_started_at = None
-                s.pending_user_source = None
-                s.messages.append(
-                    {
-                        "role": "assistant",
-                        "content": f"**Goal continuation taken over:** {message}",
-                        "timestamp": int(time.time()),
-                        "_error": True,
-                    }
-                )
-                s.save(skip_index=True)
+        settled = None
+        with _session_persist_lock(session_id):
+            with LOCK:
+                s = SESSIONS.get(session_id) or resolved
+                if s is not None and getattr(s, "active_stream_id", None) == stream_id:
+                    s.active_stream_id = None
+                    s.pending_user_message = None
+                    s.pending_attachments = []
+                    s.pending_started_at = None
+                    s.pending_user_source = None
+                    s.messages.append(
+                        {
+                            "role": "assistant",
+                            "content": f"**Goal continuation taken over:** {message}",
+                            "timestamp": int(time.time()),
+                            "_error": True,
+                        }
+                    )
+                    s.save(skip_index=True)
+                    settled = s
+            if settled is not None:
+                from api.models import _write_session_index
+
+                _write_session_index(updates=[settled])
     except Exception:
         logger.debug(
             "Failed to settle the session after a takeover refusal for stream %s",

@@ -3003,14 +3003,15 @@ def _stream_executed_durably(session_id: str, stream_id: str) -> bool:
                     return True
                 if _is_goal_continuation_takeover_refusal(event):
                     continue
-                if event.get("event") == "stream_end" and not any(
+                if event.get("event") == "stream_end" and any(
                     isinstance(prior, dict)
-                    and not _is_goal_continuation_takeover_refusal(prior)
+                    and _is_goal_continuation_takeover_refusal(prior)
                     for prior in events[:index]
                 ):
                     # Transport closure after a refusal carries no execution
-                    # evidence either. Any real worker row before it still
-                    # counts through the loop above.
+                    # evidence either. A lone stream_end still proves the
+                    # worker ran, and any real worker row before it counts
+                    # through the loop above.
                     continue
                 return True
             if result.get("malformed"):
