@@ -439,6 +439,19 @@ if _AGENT_DIR is not None:
     if str(_AGENT_DIR) not in sys.path:
         sys.path.append(str(_AGENT_DIR))
     _HERMES_FOUND = True
+    # Agent v0.23.6 moved many modules (tools.async_delegation ->
+    # agent.subagents.background, tools.mcp_tool -> tools.mcp.client, ...) and
+    # serves the old names only through its compat finder, which it installs on
+    # the first import of one of its old-path shim files. Install it here, once,
+    # so WebUI's old-name imports do not depend on what was imported before them.
+    # Agents without hermes_agent.compat are untouched; on any other Agent this
+    # is the same finder its own shims install.
+    try:
+        from api.agent_compat import install_agent_module_aliases
+
+        install_agent_module_aliases()
+    except Exception:
+        logger.warning("Hermes Agent module-move aliases unavailable", exc_info=True)
 else:
     _HERMES_FOUND = False
 
