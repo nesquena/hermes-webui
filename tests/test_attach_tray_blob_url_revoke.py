@@ -34,6 +34,10 @@ def _run(script: str) -> dict:
         for name in ("_IMAGE_EXTS", "_SVG_EXTS", "_AUDIO_EXTS", "_VIDEO_EXTS")
     )
     media_kind = _extract(ui, "function _mediaKindForName(", "function _mediaSpeedControlsHtml(")
+    from tests.js_source_extract import extract_function
+
+    open_image = extract_function(ui, "_openImgLightbox")
+    close_image = extract_function(ui, "_closeImgLightbox")
     source = f"""
 let seq = 0;
 const live = new Set();
@@ -59,7 +63,9 @@ const tray = {{
     return this.children.filter(c => c.dataset.blobUrl);
   }},
 }};
-const document = {{createElement: () => makeChip()}};
+const document = {{createElement: () => makeChip(), removeEventListener() {{}}}};
+{open_image}
+{close_image}
 const $ = id => (id === 'attachTray' ? tray : null);
 const esc = s => String(s);
 const li = () => '';
@@ -112,3 +118,22 @@ tray.children[1].btn.onclick();
 """)
     assert out["chips"] == 2
     assert len(out["live"]) == 2
+
+
+def test_open_tray_image_remains_readable_until_lightbox_closes():
+    result = _run("""
+let dialog;
+function _openImgLightboxWithNav(src) {
+  dialog = {src, parentNode: {removeChild(){}}, style: {}};
+  return dialog;
+}
+S.pendingFiles = [f('photo.png')];
+renderTray();
+const chip = tray.children[0];
+_openImgLightbox({src: chip.dataset.blobUrl, closest: s => s === '.attach-tray' ? tray : chip});
+S.pendingFiles = [];
+renderTray();
+if (!live.has(dialog.src) || live.size !== 1) throw Error('open image is unavailable');
+_closeImgLightbox(dialog);
+""")
+    assert result["live"] == []
