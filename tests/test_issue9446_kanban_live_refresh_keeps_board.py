@@ -158,3 +158,40 @@ process.stdout.write(JSON.stringify(result));
     assert result["consolidated"] == {"boardLeft": 808, "readyTop": 120, "triageTop": 0}
     assert result["profileSwitch"] == {"boardLeft": 0, "readyTop": 0}
     assert result["boardSwitch"] == {"boardLeft": 0, "readyTop": 0}
+
+
+def test_live_refresh_never_sends_an_old_card_action_to_a_new_board():
+    source = "\n".join([
+        _body("_scheduleKanbanRefresh"), _body("_kanbanBoardQuery"),
+        _body("closeKanbanTaskDetail"),
+        *(_body(name, "async function") for name in ("loadKanban", "loadKanbanBoards", "blockKanbanTask")),
+    ])
+    if "function _kanbanScrollScope(" in PANELS:
+        source += "\n" + _body("_kanbanScrollScope")
+    result = _run(source + r"""
+const board = {innerHTML: 'alpha-task', dataset: {kanbanScrollScope:'default\u0000alpha'}, querySelectorAll:()=>[]};
+const $ = id => id === 'kanbanBoard' ? board : null;
+const document = {getElementById: id => id === 'kanbanBoardSwitcher' ? {} : null};
+let _kanbanCurrentBoard = 'alpha', _kanbanBoard = {columns:[]}, _kanbanBoardsList;
+let _kanbanLatestEventId = 1, _kanbanCurrentTaskId = null;
+let _kanbanRefreshScheduled = false, _kanbanRefreshPendingTaskIds = new Set();
+let _currentPanel = 'kanban', refresh;
+const setTimeout = fn => { refresh = fn; };
+const esc = s => s, t = s => s;
+const _kanbanGetSavedBoard = () => 'alpha', _kanbanSetSavedBoard = () => {};
+const _renderKanbanBoardMenu = () => {};
+const actions = [];
+const showToast = () => {};
+async function api(url, opts) {
+  if (url === '/api/kanban/boards') return {boards:[{slug:'beta'}], current:'beta'};
+  if (opts && opts.method === 'POST') { actions.push(url); return; }
+  if (url !== '/api/kanban/config?board=beta') throw Error(url);
+  // The board list resolved before beta's data. Click the old card if still offered.
+  if (board.innerHTML === 'alpha-task') blockKanbanTask('alpha-task');
+  console.log(JSON.stringify({board:_kanbanCurrentBoard, actions}));
+  return new Promise(()=>{});
+}
+_scheduleKanbanRefresh([{task_id:'alpha-task'}]);
+refresh();
+""")
+    assert result == {"board": "beta", "actions": []}

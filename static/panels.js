@@ -3222,9 +3222,11 @@ async function loadKanban(animate){
     // tab archived the previous board, /boards can fall back to default instead
     // of leaving config/board pinned to a ghost slug.
     await loadKanbanBoards();
+    const requestScope = _kanbanScrollScope();
     const config = await api('/api/kanban/config' + _kanbanBoardQuery());
     let assignees = null;
     try { assignees = await api('/api/kanban/assignees' + _kanbanBoardQuery()); } catch(e) { assignees = null; }
+    if (requestScope !== _kanbanScrollScope()) return;
     _kanbanApplyConfigDefaults(config);
     const filters = _kanbanCurrentFilters();
     const params = new URLSearchParams();
@@ -3235,6 +3237,7 @@ async function loadKanban(animate){
     if (_kanbanCurrentBoard) params.set('board', _kanbanCurrentBoard);
     const path = '/api/kanban/board' + (params.toString() ? '?' + params.toString() : '');
     const data = await api(path);
+    if (requestScope !== _kanbanScrollScope()) return;
     if (data && data.changed === false && _kanbanBoard) { _kanbanRenderBoard(); return; }
     _kanbanBoard = data || {columns: []};
     if ((!_kanbanBoard.columns || !_kanbanBoard.columns.length) && config && config.columns) {
@@ -3251,6 +3254,7 @@ async function loadKanban(animate){
     _kanbanSetSelectOptions($('kanbanAssigneeFilter'), _kanbanBoard.assignees || (assignees && assignees.assignees) || (config && config.assignees), 'kanban_all_assignees');
     _kanbanSetSelectOptions($('kanbanTenantFilter'), _kanbanBoard.tenants, 'kanban_all_tenants');
     await loadKanbanStats();
+    if (requestScope !== _kanbanScrollScope()) return;
     // Note: PR #1828 (v0.51.20) moved the boards refresh to the start of
     // loadKanban() so the active board is resolved BEFORE board-scoped
     // requests fire. The previous tail-of-function refresh has been removed
@@ -4448,7 +4452,20 @@ async function loadKanbanBoards(){
   } else if (saved) {
     _kanbanSetSavedBoard('default');
   }
+  const board = $('kanbanBoard');
+  const previousScope = board && board.dataset.kanbanScrollScope;
   _kanbanCurrentBoard = (active === 'default') ? null : active;
+  // An archived board or another tab's selection can change the destination
+  // during a live refresh. Retire the old controls before the next await.
+  if (previousScope && previousScope !== _kanbanScrollScope()) {
+    _kanbanBoard = null;
+    _kanbanLatestEventId = 0;
+    closeKanbanTaskDetail();
+    board.innerHTML = '';
+    const list = $('kanbanList');
+    if (list) list.innerHTML = '';
+    delete board.dataset.kanbanScrollScope;
+  }
   // Keep the switcher visible because it is also the default-board settings path.
   switcher.hidden = false;
   // Update the toggle label/icon
