@@ -347,11 +347,18 @@ def test_in_flight_gives_up_after_the_bounded_wait():
     assert {c["headers"]["Idempotency-Key"] for c in out["calls"]} == {"webui-k1"}
 
 
-def _run_api_controlled_clock(wait_advance_ms: int, opts_js: str) -> dict:
+def _run_api_controlled_clock(
+    wait_advance_ms: int, opts_js: str, steps: list | None = None, net_retry_advance_ms: int | None = None
+) -> dict:
     """Run the real api() with a controlled clock: each Retry-After wait (a 1000-5000 ms
     timer) fires at once and advances Date.now() by ``wait_advance_ms``, the way a tab
-    suspended mid-wait sees a late timer. Every other timer (per-attempt abort) never
-    fires. The first answer is in-flight; any later one replays."""
+    suspended mid-wait sees a late timer. With ``net_retry_advance_ms`` the inner
+    network-error retry delay (350 or 700 ms) fires the same way; every other timer
+    (per-attempt abort) never fires. ``steps`` answers each POST in turn ("neterr" or
+    {"status", "body"}; the last repeats). Default: in-flight, then a replay."""
+    if steps is None:
+        steps = [{"status": 409, "body": _IN_FLIGHT}, {"status": 200, "body": _REPLAY}]
+    net_adv = "null" if net_retry_advance_ms is None else str(int(net_retry_advance_ms))
     script = (
         textwrap.dedent(
             f"""
@@ -360,20 +367,23 @@ def _run_api_controlled_clock(wait_advance_ms: int, opts_js: str) -> dict:
             global.window={{location:global.location}};
             global.showToast=()=>{{}};
             const t0=1700000000000; let now=t0; Date.now=()=>now;
-            let seq=0; const pending=new Map();
+            let seq=0; const pending=new Map(); const netAdv={net_adv};
             global.setTimeout=(cb,ms)=>{{
-              const id=++seq; pending.set(id,cb);
-              if(Number(ms)>=1000&&Number(ms)<=5000) queueMicrotask(()=>{{
-                if(!pending.has(id)) return; pending.delete(id); now+={wait_advance_ms}; cb();
+              const id=++seq; pending.set(id,cb); ms=Number(ms);
+              const adv=(ms>=1000&&ms<=5000)?{wait_advance_ms}:((netAdv!==null&&ms>=300&&ms<1000)?netAdv:null);
+              if(adv!==null) queueMicrotask(()=>{{
+                if(!pending.has(id)) return; pending.delete(id); now+=adv; cb();
               }});
               return id;
             }};
             global.clearTimeout=id=>pending.delete(id);
             const calls=[];
+            const steps={json.dumps(steps)};
             global.fetch=async(url,opts)=>{{
               calls.push({{at:now-t0,headers:Object.assign({{}},opts&&opts.headers),body:opts&&opts.body}});
-              const body=calls.length===1?{json.dumps(_IN_FLIGHT)}:{json.dumps(_REPLAY)};
-              const status=calls.length===1?409:200;
+              const step=steps[Math.min(calls.length,steps.length)-1];
+              if(step==='neterr') throw new TypeError('Failed to fetch');
+              const body=step.body, status=step.status;
               return {{ok:status<300,status,statusText:'',headers:{{get:()=> 'application/json'}},
                       json:async()=>body,text:async()=>JSON.stringify(body)}};
             }};
@@ -386,7 +396,8 @@ def _run_api_controlled_clock(wait_advance_ms: int, opts_js: str) -> dict:
               console.log(JSON.stringify({{ok:true,data,calls,elapsed:now-t0}}));
             }}).catch(err=>{{
               let code=null; try{{code=JSON.parse(err.body).code;}}catch(_){{}}
-              console.log(JSON.stringify({{ok:false,status:err.status||null,code,calls,elapsed:now-t0}}));
+              console.log(JSON.stringify({{ok:false,status:err.status||null,code,
+                name:(err&&err.name)||null,calls,elapsed:now-t0}}));
             }});
             """
         )
@@ -409,6 +420,38 @@ def test_wait_within_the_budget_still_asks_again_with_the_same_key_and_body():
     assert len(out["calls"]) == 2
     assert {c["headers"]["Idempotency-Key"] for c in out["calls"]} == {"webui-k1"}
     assert len({c["body"] for c in out["calls"]}) == 1
+
+
+_INFLIGHT_NETERR_REPLAY = [{"status": 409, "body": _IN_FLIGHT}, "neterr", {"status": 200, "body": _REPLAY}]
+
+
+def test_late_network_retry_inside_the_in_flight_loop_sends_no_post_past_the_deadline():
+    # #9658 RM first gate, round 2: in-flight 409, an on-time wait, then the next POST
+    # gets a network error whose 350 ms retry timer fires 960 s late. The inner retry
+    # obeys the loop's deadline: no third POST (past the budget, and past the server's
+    # key TTL, where a second turn could start); the network error is thrown.
+    out = _run_api_controlled_clock(1000, _KEYED_OPTS, _INFLIGHT_NETERR_REPLAY, net_retry_advance_ms=960000)
+    assert not out["ok"] and out["name"] == "TypeError", out
+    assert len(out["calls"]) == 2, out["calls"]
+    assert all(c["at"] < 120000 for c in out["calls"])
+    assert out["elapsed"] >= 120000
+
+
+def test_on_time_network_retry_inside_the_in_flight_loop_still_replays():
+    out = _run_api_controlled_clock(1000, _KEYED_OPTS, _INFLIGHT_NETERR_REPLAY, net_retry_advance_ms=350)
+    assert out["ok"] and out["data"]["replayed_from_idempotency_key"] is True, out
+    assert len(out["calls"]) == 3
+    assert {c["headers"]["Idempotency-Key"] for c in out["calls"]} == {"webui-k1"}
+    assert len({c["body"] for c in out["calls"]}) == 1
+
+
+def test_late_network_retry_of_the_first_keyed_post_is_not_sent_past_the_deadline():
+    # The same bound covers the first POST's own network retry when the caller opted
+    # into the in-flight loop (without the option, api() keeps today's retries).
+    out = _run_api_controlled_clock(1000, _KEYED_OPTS, ["neterr", {"status": 200, "body": _REPLAY}],
+                                    net_retry_advance_ms=960000)
+    assert not out["ok"] and out["name"] == "TypeError", out
+    assert len(out["calls"]) == 1, out["calls"]
 
 
 def test_retry_after_is_clamped_to_five_seconds():

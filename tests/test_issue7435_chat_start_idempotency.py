@@ -262,6 +262,16 @@ def test_fingerprint_accepts_a_lone_surrogate_and_stays_lossless(extra):
     assert swapped != body and fp != idem.request_fingerprint(swapped)
 
 
+def test_fingerprint_keeps_a_non_bmp_character_apart_from_the_same_pair_as_lone_surrogates():
+    # read_body() decodes raw bytes with surrogatepass, so "\xed\xa0\x80\xed\xb0\x80" in a
+    # body is two lone surrogates, a different body from U+10000 ("\xf0\x90\x80\x80").
+    # ASCII escaping wrote both as "\ud800\udc00" (#9658 review 6318646052).
+    astral = {"session_id": "s", "message": "hi", "note": "\U00010000"}
+    pair = {"session_id": "s", "message": "hi", "note": "\ud800\udc00"}
+    assert astral != pair and len(pair["note"]) == 2
+    assert idem.request_fingerprint(astral) != idem.request_fingerprint(pair)
+
+
 # ---------------------------------------------------------------------------
 # Route-level tests through routes.handle_post -> _handle_chat_start
 # ---------------------------------------------------------------------------
@@ -274,8 +284,8 @@ class _Handler:
     case-insensitive message type the real server hands to the routes.
     """
 
-    def __init__(self, body: dict, headers: dict | None = None):
-        raw = json.dumps(body).encode("utf-8")
+    def __init__(self, body: dict | bytes, headers: dict | None = None):
+        raw = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
         lines = [f"Content-Length: {len(raw)}", "Content-Type: application/json"]
         for name, value in (headers or {}).items():
             lines.append(f"{name}: {value}")
@@ -408,6 +418,42 @@ def test_keyed_body_with_a_lone_surrogate_starts_and_replays_like_master(chat_st
     assert len(starts) == 2, "the keyed request starts once; its retry replays"
     assert retry.payload().pop("replayed_from_idempotency_key") is True
     assert first.payload()["stream_id"] == "stream-2"
+
+
+_RAW_PREFIX = b'{"session_id":"sess-7435","message":"hello there","goal_continuation_id":"","note":'
+
+
+def test_same_key_with_a_non_bmp_character_then_the_raw_surrogate_pair_is_a_conflict(chat_start_world):
+    """Two different raw bodies must not share a key's replay (#9658 review 6318646052)."""
+    post, starts = chat_start_world["post"], chat_start_world["starts"]
+    astral = _RAW_PREFIX + b'"\xf0\x90\x80\x80"}'
+    pair = _RAW_PREFIX + b'"\xed\xa0\x80\xed\xb0\x80"}'
+    assert (post(astral).status, post(pair).status) == (200, 200), "both accepted without a key"
+    first = post(astral, {"Idempotency-Key": "webui-astral-1"})
+    second = post(pair, {"Idempotency-Key": "webui-astral-1"})
+    assert first.status == 200
+    assert second.status == 409 and second.payload()["code"] == "idempotency_conflict", second.payload()
+    assert len(starts) == 3
+
+
+def test_keyed_and_unkeyed_agree_at_the_deepest_nesting_the_route_accepts(chat_start_world):
+    """On Python 3.11 json.dumps reaches the recursion limit one level before json.loads:
+    a keyed body at the deepest accepted nesting must start like the unkeyed one, not 500."""
+    post = chat_start_world["post"]
+
+    def raw(depth):
+        return _RAW_PREFIX + b"[" * depth + b"]" * depth + b"}"
+
+    lo, hi = 1, 20000  # unkeyed: 200 at lo, 400 (decoder recursion) at hi
+    assert post(raw(lo)).status == 200 and post(raw(hi)).status == 400
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        lo, hi = (mid, hi) if post(raw(mid)).status == 200 else (lo, mid)
+    for depth in range(lo - 2, lo + 2):
+        unkeyed = post(raw(depth)).status
+        keyed = post(raw(depth), {"Idempotency-Key": f"webui-deep-{depth}"}).status
+        assert keyed == unkeyed, (depth, lo, unkeyed, keyed)
+        assert unkeyed == (200 if depth <= lo else 400)
 
 
 def test_distinct_keys_are_distinct_sends(chat_start_world):

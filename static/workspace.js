@@ -10,7 +10,9 @@ async function api(path,opts={}){
     const {inFlightRetryMs,...rest}=opts;
     const deadline=Date.now()+Number(inFlightRetryMs);
     for(;;){
-      try{ return await api(path,rest); }
+      // _deadlineAt: the inner call's own network-error retries obey the same
+      // deadline, so one bound governs every POST this loop sends.
+      try{ return await api(path,{...rest,_deadlineAt:deadline}); }
       catch(e){
         let body=null;
         try{ body=(e&&e.status===409&&e.body)?JSON.parse(e.body):null; }catch(_){ body=null; }
@@ -34,10 +36,14 @@ async function api(path,opts={}){
   const retryTimeouts=opts.retryTimeouts===true;
   const retryStatuses=Array.isArray(opts.retryStatuses)?opts.retryStatuses.map(Number).filter(Number.isFinite):[];
   const retryDelayMs=Object.prototype.hasOwnProperty.call(opts,'retryDelayMs')?Math.max(0,Number(opts.retryDelayMs)||0):350;
+  const deadlineAt=(typeof opts._deadlineAt==='number'&&Number.isFinite(opts._deadlineAt))?opts._deadlineAt:null;
   // Retry up to 2 times on network errors (e.g. stale keep-alive after long idle).
   // Callers may opt into retrying timeouts / transient server statuses for idempotent GETs.
   let lastErr;
   for(let attempt=0;attempt<maxAttempts;attempt++){
+    // Set by the in-flight loop above: a retry whose delay ran past its deadline
+    // (e.g. a suspended tab firing the timer late) is not sent.
+    if(attempt>0&&deadlineAt!==null&&Date.now()>=deadlineAt) throw lastErr;
     let controller=null;
     let timeoutId=null;
     let didTimeout=false;
@@ -52,6 +58,7 @@ async function api(path,opts={}){
       delete fetchOpts.retryTimeouts;
       delete fetchOpts.retryStatuses;
       delete fetchOpts.retryDelayMs;
+      delete fetchOpts._deadlineAt;
       delete fetchOpts.statusOnly;
 
       const useTimeout=Number.isFinite(Number(timeoutMs))&&Number(timeoutMs)>0;

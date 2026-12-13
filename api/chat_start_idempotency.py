@@ -24,6 +24,8 @@ Contract (see docs/advanced-chat-setup.md):
   at most ``MAX_ENTRIES`` recorded admissions and evicts the least recently used.
 * A present but malformed key is ``400 idempotency_key_invalid``. A request with
   no key keeps exactly the previous behaviour.
+* A body whose fingerprint cannot be computed (nested too deeply for
+  ``json.dumps``) runs as a plain request, as if it had no key.
 
 The header name, error codes and replay marker follow the durable design proposed
 in PR #7782 by @chhxbchhxb, so that store can later replace this one without a
@@ -155,14 +157,16 @@ def validate_key(raw) -> str:
 
 
 def request_fingerprint(body) -> str:
-    # ensure_ascii=True keeps the canonical form pure ASCII, so it always encodes.
-    # json.loads() accepts a lone UTF-16 surrogate escape (e.g. "\ud800") in any value
-    # or object key, and the route accepts such a body without a key. With
-    # ensure_ascii=False the str would hold the bare surrogate and .encode("utf-8")
-    # would raise before the turn starts, so a key would turn an accepted request into
-    # a 500. The escaped form is still lossless: distinct bodies stay distinct.
-    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str)
-    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+    # The canonical JSON keeps every code point as itself (ensure_ascii=False) and
+    # "surrogatepass" encodes a lone UTF-16 surrogate too. read_body() decodes raw
+    # bytes with surrogatepass, so a body can hold lone surrogates in any value or
+    # object key, and the route accepts it without a key: the fingerprint must not
+    # raise on one. It must also stay injective: with ensure_ascii=True a character
+    # outside the BMP and the same pair sent as two lone surrogates both became
+    # "\ud800\udc00", so two different bodies shared a fingerprint. Generalized UTF-8
+    # (surrogatepass) maps every code point to its own bytes, so they stay apart.
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+    return hashlib.sha256(canonical.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def record_admission(response, status) -> None:
@@ -202,9 +206,16 @@ def run_chat_start(handler, body, start, *, profile=None, diag=None):
         except Exception:
             profile_name = ""
         store = CHAT_START_IDEMPOTENCY
+        try:
+            fingerprint = request_fingerprint(body)
+        except (RecursionError, ValueError, TypeError):
+            # A body json.loads() accepted that json.dumps() cannot serialize: on
+            # Python 3.11 the encoder reaches the recursion limit one nesting level
+            # before the decoder. Run it as a plain request, exactly as without a key.
+            return start()
         if diag:
             diag.stage("idempotency_claim")
-        claim = store.claim((profile_name, sid, key), request_fingerprint(body), wait_seconds=IN_FLIGHT_WAIT_SECONDS)
+        claim = store.claim((profile_name, sid, key), fingerprint, wait_seconds=IN_FLIGHT_WAIT_SECONDS)
         if claim.outcome == "replay":
             return j(handler, {**(claim.response or {}), REPLAY_MARKER: True}, status=int(claim.status or 200))
         if claim.outcome == "conflict":
