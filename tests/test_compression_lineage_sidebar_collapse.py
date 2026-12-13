@@ -22,7 +22,8 @@ from api import models
 
 
 def _row(sid, *, parent=None, msgs=10, ts=1.0, snapshot=False, live=False,
-         source=None, reexposed_snapshot=False):
+         source=None, reexposed_snapshot=False, end_reason=None, profile=None,
+         segments=None):
     row = {
         "session_id": sid,
         "message_count": msgs,
@@ -34,6 +35,12 @@ def _row(sid, *, parent=None, msgs=10, ts=1.0, snapshot=False, live=False,
         row["parent_session_id"] = parent
     if source:
         row["session_source"] = source
+    if end_reason:
+        row["end_reason"] = end_reason
+    if profile:
+        row["profile"] = profile
+    if segments:
+        row["_compression_segment_count"] = segments
     if live:
         row["active_stream_id"] = "stream-1"
     if reexposed_snapshot:
@@ -86,7 +93,7 @@ def test_chain_of_three_keeps_only_the_tip():
 
 def test_tip_is_the_newest_segment_not_the_fullest():
     rows = [
-        _row("older-but-fatter", msgs=99, ts=10.0),
+        _row("older-but-fatter", msgs=99, ts=10.0, end_reason="compression"),
         _row("newer-tip", parent="older-but-fatter", msgs=5, ts=20.0),
     ]
     _collapse(rows)
@@ -96,7 +103,7 @@ def test_tip_is_the_newest_segment_not_the_fullest():
 def test_collapse_leaves_no_internal_flag_on_survivors():
     rows = [
         _row("tip", parent="mid", msgs=30, ts=30.0),
-        _row("mid", msgs=20, ts=20.0),
+        _row("mid", msgs=20, ts=20.0, end_reason="compression"),
     ]
     _collapse(rows)
     assert all("_superseded_compression_segment" not in r for r in rows)
@@ -105,7 +112,7 @@ def test_collapse_leaves_no_internal_flag_on_survivors():
 def test_live_row_exempts_its_whole_lineage():
     rows = [
         _row("tip", parent="mid", msgs=30, ts=30.0, live=True),
-        _row("mid", msgs=20, ts=20.0),
+        _row("mid", msgs=20, ts=20.0, end_reason="compression"),
     ]
     _collapse(rows)
     assert _ids(_visible(rows)) == ["mid", "tip"]
@@ -114,7 +121,7 @@ def test_live_row_exempts_its_whole_lineage():
 def test_pending_turn_exempts_its_whole_lineage():
     rows = [
         _row("tip", parent="mid", msgs=30, ts=30.0),
-        _row("mid", msgs=20, ts=20.0),
+        _row("mid", msgs=20, ts=20.0, end_reason="compression"),
     ]
     rows[1]["pending_user_message"] = "half-typed turn"
     _collapse(rows)
@@ -124,7 +131,7 @@ def test_pending_turn_exempts_its_whole_lineage():
 def test_branch_fork_is_its_own_lineage():
     rows = [
         _row("forked", parent="base", msgs=30, ts=30.0, source="fork"),
-        _row("base", msgs=20, ts=20.0),
+        _row("base", msgs=20, ts=20.0, end_reason="compression"),
     ]
     _collapse(rows)
     assert _ids(_visible(rows)) == ["base", "forked"]
@@ -155,7 +162,7 @@ def test_unrelated_sessions_are_untouched():
 def test_empty_lineage_segments_do_not_trigger_collapse():
     rows = [
         _row("tip", parent="empty", msgs=5, ts=5.0),
-        _row("empty", msgs=0, ts=4.0),
+        _row("empty", msgs=0, ts=4.0, end_reason="compression"),
     ]
     _collapse(rows)
     assert _ids(rows) == ["empty", "tip"]
@@ -165,7 +172,43 @@ def test_env_kill_switch_disables_the_collapse(monkeypatch):
     monkeypatch.setenv("HERMES_WEBUI_COLLAPSE_LINEAGE", "0")
     rows = [
         _row("tip", parent="mid", msgs=30, ts=30.0),
-        _row("mid", msgs=20, ts=20.0),
+        _row("mid", msgs=20, ts=20.0, end_reason="compression"),
     ]
     _collapse(rows)
     assert _ids(_visible(rows)) == ["mid", "tip"]
+
+
+def test_a_lineage_without_compression_evidence_is_untouched():
+    """An ordinary parent/child pair is not a compression lineage.
+
+    A delegated child whose ``relationship_type`` has not been enriched yet looks
+    like a plain row naming its parent. Collapsing there dropped the parent and
+    stranded the child in neither sidebar group (#8791).
+    """
+    rows = [
+        _row("kid", parent="parent", msgs=2, ts=20.0),
+        _row("parent", msgs=2, ts=10.0),
+    ]
+    _collapse(rows)
+    assert _ids(_visible(rows)) == ["kid", "parent"]
+
+
+def test_two_profiles_sharing_a_lineage_root_keep_their_own_tips():
+    """One profile's tip must never be flagged in the other's place (#8791)."""
+    rows = [
+        _row("beta-tip", msgs=2, ts=50.0, profile="beta", segments=2),
+        _row("alpha-tip", msgs=2, ts=20.0, profile="default", segments=2),
+    ]
+    _collapse(rows)
+    assert _ids(_visible(rows)) == ["alpha-tip", "beta-tip"]
+
+
+def test_collapse_stays_inside_one_profile():
+    rows = [
+        _row("beta-mid", msgs=2, ts=40.0, profile="beta", end_reason="compression"),
+        _row("beta-tip", parent="beta-mid", msgs=2, ts=50.0, profile="beta"),
+        _row("alpha-mid", msgs=2, ts=10.0, profile="default", end_reason="compression"),
+        _row("alpha-tip", parent="alpha-mid", msgs=2, ts=20.0, profile="default"),
+    ]
+    _collapse(rows)
+    assert _ids(_visible(rows)) == ["alpha-tip", "beta-tip"]

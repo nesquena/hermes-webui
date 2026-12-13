@@ -8353,6 +8353,45 @@ def _sidebar_surface_key(session: dict) -> str:
     return ''
 
 
+def _sidebar_profile_scope_key(session: dict) -> str:
+    """Return the profile a sidebar row's lineage belongs to.
+
+    Mirrors ``api.routes._sidebar_profile_group_key``: empty/``None`` and any
+    renamed-root alias collapse onto ``'default'`` so a root profile's legacy
+    rows still group with their own conversation. Everything else keeps its own
+    name, because two profiles can hold the same lineage root id and must not
+    collapse against each other under "All profiles" (#8791).
+    """
+    name = str(session.get('profile') or 'default') or 'default'
+    if name == 'default':
+        return 'default'
+    try:
+        from api.profiles import _is_root_profile
+        if _is_root_profile(name):
+            return 'default'
+    except Exception:
+        logger.debug("sidebar lineage: root-profile alias lookup failed", exc_info=True)
+    return name
+
+
+def _has_compression_boundary(session: dict) -> bool:
+    """True when a row carries evidence that its lineage was compacted.
+
+    A superseded segment is only ever produced by compression, and a lineage
+    without compression evidence is an ordinary parent/child pair — typically a
+    delegated child whose ``relationship_type`` has not been enriched yet. Those
+    must never collapse: dropping the parent strands the child in the sidebar.
+    """
+    if str(session.get('end_reason') or '').strip().lower() == 'compression':
+        return True
+    if session.get('pre_compression_snapshot'):
+        return True
+    try:
+        return int(session.get('_compression_segment_count') or 0) >= 2
+    except (TypeError, ValueError):
+        return False
+
+
 def _collapse_superseded_compression_segments_for_sidebar(sessions: list[dict]) -> list[dict]:
     """Keep one sidebar row per compression lineage.
 
@@ -8371,10 +8410,15 @@ def _collapse_superseded_compression_segments_for_sidebar(sessions: list[dict]) 
     that survives only in a superseded segment stays findable. Nothing is deleted:
     the rows stay in the index and remain openable by session id.
 
+    A group is one profile, one surface and one lineage root — the complete
+    identity of the conversation, so neither another profile's tip nor the same
+    thread's Telegram projection can be flagged in its place.
+
     Deliberately conservative — a lineage is left completely untouched when
-    ``_prefer_fuller_snapshots_for_sidebar`` re-exposed a fuller snapshot, or when
-    any row in it is streaming / holding a pending turn. Those are exactly the
-    cases where hiding a row could hide the only reachable copy of a message.
+    ``_prefer_fuller_snapshots_for_sidebar`` re-exposed a fuller snapshot, when
+    any row in it is streaming / holding a pending turn, and when the lineage
+    shows no compression boundary at all. Those are exactly the cases where
+    hiding a row could hide the only reachable copy of a message.
 
     Set ``HERMES_WEBUI_COLLAPSE_LINEAGE=0`` to disable without a code revert.
     """
@@ -8389,7 +8433,7 @@ def _collapse_superseded_compression_segments_for_sidebar(sessions: list[dict]) 
         for session in sessions
         if session.get('session_id')
     }
-    groups: dict[tuple[str, str], list[dict]] = {}
+    groups: dict[tuple[str, str, str], list[dict]] = {}
     for session in sessions:
         sid = str(session.get('session_id') or '')
         source = session.get('source_tag') or session.get('source')
@@ -8400,21 +8444,24 @@ def _collapse_superseded_compression_segments_for_sidebar(sessions: list[dict]) 
             # explicit "show me everything" surface, and its counts are asserted
             # by the sidebar tests.
             continue
+        key = (_sidebar_profile_scope_key(session), _sidebar_surface_key(session))
         if str(session.get('session_source') or '').strip().lower() == 'fork':
             # A /branch fork starts a new conversation, not a compression segment.
-            groups.setdefault((sid, _sidebar_surface_key(session)), []).append(session)
+            groups.setdefault((*key, sid), []).append(session)
             continue
         # _sidebar_lineage_root_id walks the visible rows' parent links, so a
         # lineage whose intermediate segments are hidden from the list keeps them
         # in separate groups and is deliberately left alone (it is not a
         # compression continuation the model layer recognises).
         root = _sidebar_lineage_root_id(session, sessions_by_id)
-        groups.setdefault((root, _sidebar_surface_key(session)), []).append(session)
+        groups.setdefault((*key, root), []).append(session)
 
     for group in groups.values():
         if any(_has_live_sidebar_state(session) for session in group):
             continue
         if any(session.get('_show_pre_compression_snapshot') for session in group):
+            continue
+        if not any(_has_compression_boundary(session) for session in group):
             continue
         messageful = [
             session for session in group
@@ -8434,6 +8481,7 @@ def _collapse_superseded_compression_segments_for_sidebar(sessions: list[dict]) 
             if session is not tip:
                 session['_superseded_compression_segment'] = True
     return sessions
+
 
 
 def _strip_sidebar_internal_flags(sessions: list[dict]) -> None:
