@@ -114,7 +114,12 @@ def test_removing_a_chip_releases_every_discarded_url():
     out = _run("""
 S.pendingFiles = [f('a.png'), f('b.png'), f('c.png')];
 renderTray();
+const discarded = [...live];
 tray.children[1].btn.onclick();
+if (discarded.some(url => live.has(url))) throw Error('discarded preview still live');
+for (const chip of tray.children) {
+  if (!live.has(chip.dataset.blobUrl)) throw Error('replacement preview missing');
+}
 """)
     assert out["chips"] == 2
     assert len(out["live"]) == 2
