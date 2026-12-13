@@ -2136,7 +2136,7 @@ window.renderTranscript=function(container, messages, opts){
         const request=api('/api/settings',{method:'POST',body:JSON.stringify({voice_mode_summary:value})});
         if(request&&typeof request.catch==='function') request.catch(function(){});
       }else if(typeof fetch==='function'){
-        fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({voice_mode_summary:value})}).catch(function(){});
+        fetch(new URL('api/settings',document.baseURI||location.href).href,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({voice_mode_summary:value})}).catch(function(){});
       }
     }catch(_){}
   }
@@ -2896,7 +2896,9 @@ window.renderTranscript=function(container, messages, opts){
     // Chrome (especially Android) truncates a single utterance at roughly
     // 200-250 chars. Speak sentence-sized chunks sequentially so the whole
     // summary is heard, then re-arm only after the final chunk.
-    const chunks=_splitBrowserTtsText(clean,180);
+    // Keep this call defensive: the Node TTS race harness extracts
+    // _speakResponse without its sibling helper.
+    const chunks=(typeof _splitBrowserTtsText==='function')?_splitBrowserTtsText(clean,180):[clean];
     if(!chunks.length){ _resumeOrIdle(); return; }
     const savedVoice=localStorage.getItem('hermes-tts-voice');
     const voices=speechSynthesis.getVoices();

@@ -105,5 +105,5 @@ def test_edge_audio_branch_stays_separate():
 def test_browser_tts_sentence_chunks_stay_under_android_limit():
     src = (REPO / "static" / "boot.js").read_text(encoding="utf-8")
     assert "function _splitBrowserTtsText(text, maxLen)" in src
-    assert "const chunks=_splitBrowserTtsText(clean,180);" in src
+    assert "const chunks=(typeof _splitBrowserTtsText==='function')?_splitBrowserTtsText(clean,180):[clean];" in src
     assert "_speakChunk(0);" in src
