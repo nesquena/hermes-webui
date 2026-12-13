@@ -2995,7 +2995,10 @@ function _kanbanLaneNames(columns){
 
 function _kanbanRenderColumn(col){
   const tasks = col.tasks || [];
-  return `<section class="kanban-column" data-status="${esc(col.name)}" data-kanban-status="${esc(col.name)}" ondragover="allowKanbanDrop(event)" ondragenter="event.currentTarget.classList.add('drop-target')" ondragleave="clearKanbanDrop(event)" ondrop="dropKanbanTask(event, ${jsArg(col.name)})">
+  // #8282: an empty column is still a drop target but no longer reserves a
+  // full 260px of board width — see the .kanban-column.is-empty rule.
+  const emptyClass = tasks.length ? '' : ' is-empty';
+  return `<section class="kanban-column${emptyClass}" data-status="${esc(col.name)}" data-kanban-status="${esc(col.name)}" ondragover="allowKanbanDrop(event)" ondragenter="event.currentTarget.classList.add('drop-target')" ondragleave="clearKanbanDrop(event)" ondrop="dropKanbanTask(event, ${jsArg(col.name)})">
       <div class="kanban-column-head">
         <span>${esc(_kanbanColumnLabel(col.name))}</span>
         <span class="kanban-count">${tasks.length}</span>
@@ -3034,6 +3037,176 @@ function clearKanbanFilters(){
   loadKanban(true);
 }
 
+// #8282: seven columns overflow the default viewport and Scheduled sits ahead
+// of Ready, so the first painted board can open on Triage/Todo with Ready
+// off-screen. Anchor the horizontal position ONCE per board so Ready is
+// discoverable on first paint. A refresh must never re-run the anchor — that
+// would yank the board back from under whoever is reading it — so the anchor
+// key is remembered and the previous scrollLeft is restored instead.
+let _kanbanAnchoredBoard = null;
+// loadKanban(true) blanks #kanbanBoard with a loading placeholder before the
+// real render, which takes the scroll containers (and their scrollLeft) with
+// it. Remember the last known position so that blanking cannot reset the
+// reader to the far left. null means "no position saved yet" (first paint or a
+// board switch) — 0 is a real, deliberate position and must not be treated as
+// absent, or a reader parked at the far left gets yanked back by the anchor.
+let _kanbanLastScrollLeft = null;
+// Profile lanes scroll independently. Keep their positions by lane key so a
+// positive offset in one lane never becomes every lane's refresh position.
+let _kanbanLastScrollPositions = new Map();
+
+// Profile lanes nest each lane's columns in its own .kanban-board, so the
+// element that actually scrolls is not always #kanbanBoard. Pick whichever
+// containers overflow — the board itself in the consolidated view, the lane
+// boards when lanes are on (the default).
+function _kanbanScrollTargets(board){
+  if (!board) return [];
+  const inner = typeof board.querySelectorAll === 'function'
+    ? Array.from(board.querySelectorAll('.kanban-board'))
+    : [];
+  const overflowing = inner.filter(el => el.scrollWidth > el.clientWidth + 1);
+  if (overflowing.length) return overflowing;
+  return board.scrollWidth > board.clientWidth + 1 ? [board] : [];
+}
+
+// Every element that can scroll the columns: the board itself in the
+// consolidated view, each lane board when lanes are on.
+function _kanbanAllScrollHosts(board){
+  if (!board) return [];
+  const inner = typeof board.querySelectorAll === 'function'
+    ? Array.from(board.querySelectorAll('.kanban-board'))
+    : [];
+  return [board, ...inner];
+}
+
+// One entry per independently scrolling profile lane. The consolidated view
+// has no lane sections and is handled by the existing scalar path.
+function _kanbanLaneScrollHosts(board){
+  if (!board || typeof board.querySelectorAll !== 'function') return [];
+  return Array.from(board.querySelectorAll('.kanban-profile-lane')).map(lane => {
+    const host = typeof lane.querySelector === 'function' ? lane.querySelector('.kanban-board') : null;
+    const laneName = lane.dataset && lane.dataset.kanbanLane != null ? String(lane.dataset.kanbanLane) : '';
+    return {key: 'lane:' + laneName, el: host || lane};
+  }).filter(entry => entry.el);
+}
+
+function _kanbanBoardScrollPositions(board){
+  if (!board) return null;
+  if (typeof board.querySelector === 'function' && !board.querySelector('.kanban-column')) return null;
+  const lanes = _kanbanLaneScrollHosts(board);
+  const hosts = lanes.length ? lanes : [{key: 'consolidated', el: board}];
+  const positions = new Map();
+  hosts.forEach(({key, el}) => positions.set(key, Number(el.scrollLeft) || 0));
+  return positions;
+}
+
+function _kanbanAnchorScrollHost(host){
+  if (!host || !host.clientWidth) return false;
+  const ready = host.querySelector('.kanban-column[data-status="ready"]');
+  if (!ready) return false;
+  const hostRect = host.getBoundingClientRect();
+  const readyRect = ready.getBoundingClientRect();
+  if (readyRect.left >= hostRect.left && readyRect.right <= hostRect.right) return true;
+  const gap = 12;
+  host.scrollLeft = Math.max(0, host.scrollLeft + (readyRect.left - hostRect.left) - gap);
+  return true;
+}
+
+// Read the horizontal position the reader is actually at.
+// Returns null when there is no rendered column tree to read (the loading
+// placeholder replaced it, or the first paint has not happened yet) so callers
+// can fall back to the remembered value instead of inventing a 0. A returned 0
+// is a real position: the reader deliberately scrolled all the way left.
+function _kanbanBoardScrollPosition(board){
+  if (!board) return null;
+  if (typeof board.querySelector === 'function' && !board.querySelector('.kanban-column')) return null;
+  for (const el of _kanbanAllScrollHosts(board)) {
+    if (el.scrollLeft > 0) return el.scrollLeft;
+  }
+  return 0;
+}
+
+// Snapshot before a destructive innerHTML swap. Keeping a deliberate 0 is the
+// whole point: `live || last` used to turn "scrolled to the far left" into the
+// stale anchor position and the refresh jumped the reader back.
+function _kanbanRememberBoardScroll(board){
+  const live = _kanbanBoardScrollPosition(board);
+  if (live !== null) _kanbanLastScrollLeft = live;
+  const positions = _kanbanBoardScrollPositions(board);
+  if (positions) _kanbanLastScrollPositions = positions;
+  return live;
+}
+
+function _kanbanApplyBoardScroll(board, prevScroll, prevPositions){
+  if (!board) return;
+  const key = _kanbanCurrentBoard || '__default__';
+  const targets = _kanbanScrollTargets(board);
+  const laneHosts = _kanbanLaneScrollHosts(board);
+  const laneMode = laneHosts.length > 0;
+  const anchorKey = key + (laneMode ? ':lanes' : ':flat');
+  // Only the same board AND view mode preserves the reader's position;
+  // switching boards (or toggling lane grouping) starts from a fresh anchor.
+  if (_kanbanAnchoredBoard === anchorKey) {
+    if (laneMode) {
+      laneHosts.forEach(({key: laneKey, el}) => {
+        const saved = prevPositions && typeof prevPositions.get === 'function'
+          ? prevPositions.get(laneKey) : undefined;
+        if (saved !== undefined && saved !== null) el.scrollLeft = saved;
+        else _kanbanAnchorScrollHost(el);
+      });
+      _kanbanLastScrollPositions = _kanbanBoardScrollPositions(board) || prevPositions || new Map();
+      _kanbanLastScrollLeft = _kanbanBoardScrollPosition(board);
+      return;
+    }
+    // innerHTML swaps can clamp scrollLeft when the column mix changes, so
+    // write the previous position back. Write every candidate host rather than
+    // re-detecting overflow here: a just-swapped tree may not have laid out
+    // yet, and a missed host is exactly how a refresh used to jump to zero.
+    // prevScroll === 0 is a deliberate position, not "nothing to restore".
+    if (prevScroll !== null) {
+      _kanbanAllScrollHosts(board).forEach(el => { el.scrollLeft = prevScroll; });
+      _kanbanLastScrollLeft = prevScroll;
+    }
+    return;
+  }
+  // Fresh anchor territory (first paint, board switch or view-mode switch):
+  // any remembered position belongs to the previous context.
+  _kanbanLastScrollLeft = null;
+  _kanbanLastScrollPositions = new Map();
+  if (!board.clientWidth) return; // not laid out yet — try on the next render
+  if (laneMode) {
+    let laidOut = true;
+    laneHosts.forEach(({el}) => {
+      if (!el.clientWidth) laidOut = false;
+      else _kanbanAnchorScrollHost(el);
+    });
+    if (!laidOut) return;
+    _kanbanAnchoredBoard = anchorKey;
+    _kanbanLastScrollPositions = _kanbanBoardScrollPositions(board) || new Map();
+    _kanbanLastScrollLeft = _kanbanBoardScrollPosition(board);
+    return;
+  }
+  if (!targets.length) { _kanbanAnchoredBoard = anchorKey; return; }
+  const host = targets[0];
+  const hostRect = host.getBoundingClientRect();
+  const ready = host.querySelector('.kanban-column[data-status="ready"]');
+  if (!ready) return;
+  const readyRect = ready.getBoundingClientRect();
+  if (readyRect.left >= hostRect.left && readyRect.right <= hostRect.right) {
+    _kanbanAnchoredBoard = anchorKey;
+    return;
+  }
+  // Land Ready flush against the viewport edge minus the board gap so the
+  // columns to its left stay visibly present — no new navigation control.
+  const gap = 12;
+  const shift = (readyRect.left - hostRect.left) - gap;
+  _kanbanAllScrollHosts(board).forEach(el => {
+    el.scrollLeft = Math.max(0, el.scrollLeft + shift);
+  });
+  _kanbanAnchoredBoard = anchorKey;
+  _kanbanLastScrollLeft = _kanbanBoardScrollPosition(board);
+}
+
 function _kanbanRenderBoard(){
   const board = $('kanbanBoard');
   if (!board) return;
@@ -3051,7 +3224,14 @@ function _kanbanRenderBoard(){
     board.innerHTML = unfilteredTotal > 0 ? _kanbanHiddenByFiltersHtml() : _kanbanEmptyBoardHtml();
     return;
   }
+  // A live 0 is the reader's real position; only a null (loading placeholder /
+  // pre-first-paint) falls back to the remembered value.
+  const liveScroll = _kanbanBoardScrollPosition(board);
+  const prevScroll = liveScroll !== null ? liveScroll : _kanbanLastScrollLeft;
+  const livePositions = _kanbanBoardScrollPositions(board);
+  const prevPositions = livePositions || _kanbanLastScrollPositions;
   board.innerHTML = _kanbanLanesByProfile ? _kanbanRenderProfileLanes(columns) : columns.map(_kanbanRenderColumn).join('');
+  _kanbanApplyBoardScroll(board, prevScroll, prevPositions);
 }
 
 function _kanbanCard(task, status){
@@ -3184,7 +3364,14 @@ async function loadKanban(animate){
   const board = $('kanbanBoard');
   const list = $('kanbanList');
   try {
-    if (animate && board) board.innerHTML = `<div style="padding:16px;color:var(--muted);font-size:13px">${esc(t('loading'))}</div>`;
+    if (animate && board) {
+      // Snapshot the reader's horizontal position BEFORE the placeholder
+      // replaces the columns — the placeholder destroys the scroll containers,
+      // and a refresh must not send the board back to the far left (#8282).
+      // A deliberate 0 is snapshotted as 0, not dropped.
+      _kanbanRememberBoardScroll(board);
+      board.innerHTML = `<div style="padding:16px;color:var(--muted);font-size:13px">${esc(t('loading'))}</div>`;
+    }
     // Resolve the active board before board-scoped requests. If another CLI or
     // tab archived the previous board, /boards can fall back to default instead
     // of leaving config/board pinned to a ghost slug.
@@ -3461,8 +3648,23 @@ async function bulkUpdateKanban(){
   const ids = _kanbanSelectedTaskIds();
   const status = $('kanbanBulkStatus') ? $('kanbanBulkStatus').value : '';
   if (!ids.length || !status) return;
+  const board = _kanbanCurrentBoard;
+  // Bulk uses the same note policy as the detail view and drag-drop: ask once,
+  // send the same reason for every card, and send nothing when cancelled.
+  let reason = '';
+  if (_kanbanTransitionNeedsNote(status)) {
+    const note = await _kanbanNotePrompt({status: String(status).trim().toLowerCase(), bulk: ids.length});
+    if (note === null) return;
+    // A live refresh may have switched boards while the dialog was open. The
+    // selected ids belong to the original board, never the newly active one.
+    if (_kanbanCurrentBoard !== board) return;
+    const raw = typeof note === 'string' ? note : '';
+    reason = raw.trim() ? raw : '';
+  }
+  const payload = {ids, status};
+  if (reason) payload.reason = reason;
   try {
-    const res = await api('/api/kanban/tasks/bulk' + _kanbanBoardQuery(), {method: 'POST', body: JSON.stringify({ids, status})});
+    const res = await api('/api/kanban/tasks/bulk' + _kanbanBoardQuery(), {method: 'POST', body: JSON.stringify(payload)});
     // The endpoint answers 200 with a per-card result; a refused card must not read as success.
     const refused = (res && Array.isArray(res.results)) ? res.results.filter(r => r && r.ok === false) : [];
     if (refused.length) showToast(t('kanban_bulk_refused', refused.length, ids.length, refused[0].error || ''), 'error');
@@ -3472,8 +3674,14 @@ async function bulkUpdateKanban(){
 }
 
 async function blockKanbanTask(taskId){
+  // The note is context for whoever reads the card next; it is not a wake
+  // timer. Cancelling the prompt must not touch the server at all.
+  const board = _kanbanCurrentBoard;
+  const note = await _kanbanNotePrompt({status: 'blocked'});
+  if (note === null) return;
+  if (_kanbanCurrentBoard !== board) return;
   try {
-    await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + '/block' + _kanbanBoardQuery(), {method: 'POST', body: JSON.stringify({reason: 'blocked from WebUI'})});
+    await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + '/block' + _kanbanBoardQuery(), {method: 'POST', body: JSON.stringify(_kanbanReasonOnlyBody(note))});
     await loadKanbanTask(taskId);
     await loadKanban(true);
   } catch(e) { showToast(t('kanban_unavailable') + ': ' + (e.message || e), 'error'); }
@@ -4161,13 +4369,151 @@ async function submitKanbanTaskModal(){
   }
 }
 
+// ── Kanban transition affordances (#8282) ──────────────────────────────
+// Every status move is routed by the bridge through the Agent's own verb, and
+// each verb owns its guard: schedule_task() takes todo/ready/running/blocked,
+// request_review() takes ready/running, complete_task() takes
+// running/ready/blocked/review, block_task() takes ready/running and
+// unblock_task() takes blocked/scheduled. Those guards remain authoritative
+// (disabling a button must never replace server validation) — this table only
+// stops the detail view from advertising a move the server is known to refuse.
+// triage / todo / ready and archived carry no source guard in the bridge:
+// the first three go through _set_status_direct() and archived through
+// archive_task().
+const KANBAN_MOVE_SOURCES = {
+  scheduled: ['todo', 'ready', 'running', 'blocked'],
+  review: ['ready', 'running'],
+  done: ['ready', 'running', 'blocked', 'review'],
+};
+const KANBAN_UNGUARDED_MOVES = ['triage', 'todo', 'ready', 'archived'];
+const KANBAN_BLOCK_SOURCES = ['ready', 'running'];
+const KANBAN_UNBLOCK_SOURCES = ['blocked', 'scheduled'];
+
+// Transitions that carry context into the card's history. The note is context
+// for the next reader (and lands in the run/event summary) — it is explicitly
+// NOT a wake timer: nothing here schedules, resumes or unparks a run.
+const KANBAN_NOTE_STATUSES = ['scheduled', 'blocked'];
+
+function _kanbanTransitionNeedsNote(status){
+  return KANBAN_NOTE_STATUSES.includes(String(status || '').trim().toLowerCase());
+}
+
+// Accessible explanation for a move that does something non-obvious. A
+// transition the card cannot make is not rendered at all, so this hint is the
+// only place the re-gating / context semantics become discoverable.
+function _kanbanMoveHint(status, current){
+  if (status === 'ready' && (current === 'blocked' || current === 'scheduled')) {
+    return t('kanban_move_regated');
+  }
+  if (status === 'scheduled' || status === 'blocked') return t('kanban_move_context');
+  return '';
+}
+
+function _kanbanStatusActionsFor(task){
+  const current = String((task && task.status) || '').trim().toLowerCase();
+  const moves = [];
+  ['triage', 'todo', 'scheduled', 'ready', 'review', 'done', 'archived'].forEach(status => {
+    if (status === current) return;
+    // _patch_task() refuses these direct moves from review. They are unguarded
+    // from other statuses, so the restriction belongs to the source status.
+    if (current === 'review' && ['triage', 'todo', 'ready'].includes(status)) return;
+    const sources = KANBAN_MOVE_SOURCES[status];
+    if (sources) { if (sources.includes(current)) moves.push(status); return; }
+    if (KANBAN_UNGUARDED_MOVES.includes(status)) moves.push(status);
+  });
+  return {
+    current,
+    moves,
+    block: KANBAN_BLOCK_SOURCES.includes(current),
+    unblock: KANBAN_UNBLOCK_SOURCES.includes(current),
+  };
+}
+
+// A note the user actually typed, or nothing at all: an omitted reason must
+// stay absent rather than being replaced by a UI-authored placeholder that
+// would then masquerade as the worker's own summary. The typed text is sent
+// verbatim — only an all-whitespace note counts as "omitted".
+function _kanbanTransitionBody(status, note){
+  const body = {status};
+  const raw = typeof note === 'string' ? note : '';
+  if (raw.trim()) body.reason = raw;
+  return body;
+}
+
+function _kanbanReasonOnlyBody(note){
+  const raw = typeof note === 'string' ? note : '';
+  return raw.trim() ? {reason: raw} : {};
+}
+
+// Collect the optional transition note. Resolves with the typed string (which
+// may be empty) or null when the user cancels — a null result means the caller
+// must send no request at all.
+function _kanbanNotePrompt(opts){
+  const cfg = opts || {};
+  const status = String(cfg.status || '').trim().toLowerCase();
+  const targetLabel = _kanbanColumnLabel(status);
+  const title = cfg.title || String(t('kanban_note_title')).replace('{0}', targetLabel);
+  const hint = cfg.hint || t('kanban_note_hint');
+  return new Promise(resolve => {
+    if (typeof document === 'undefined' || !document.body) { resolve(''); return; }
+    const opener = document.activeElement;
+    const overlay = document.createElement('div');
+    overlay.className = 'kanban-note-overlay';
+    overlay.innerHTML = `<div class="kanban-note-card" role="dialog" aria-modal="true" aria-labelledby="kanbanNoteTitle" aria-describedby="kanbanNoteHint">
+        <div class="kanban-note-title" id="kanbanNoteTitle">${esc(title)}</div>
+        <div class="kanban-note-hint" id="kanbanNoteHint">${esc(hint)}</div>
+        <textarea id="kanbanNoteInput" class="kanban-note-input" rows="3" aria-describedby="kanbanNoteHint"></textarea>
+        <div class="kanban-note-actions">
+          <button type="button" class="btn secondary kanban-note-cancel">${esc(t('cancel'))}</button>
+          <button type="button" class="btn primary kanban-note-submit">${esc(t('kanban_note_submit'))}</button>
+        </div>
+      </div>`;
+    let settled = false;
+    let focusCleanup = () => {};
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      focusCleanup();
+      document.removeEventListener('keydown', onKey, true);
+      if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+      if (opener && typeof opener.focus === 'function' && opener.isConnected !== false) {
+        try { opener.focus(); } catch(_) {}
+      }
+      resolve(value);
+    };
+    const onKey = event => {
+      if (event.key === 'Escape') { event.preventDefault(); finish(null); }
+    };
+    const input = overlay.querySelector('#kanbanNoteInput');
+    overlay.querySelector('.kanban-note-cancel').addEventListener('click', () => finish(null));
+    overlay.querySelector('.kanban-note-submit').addEventListener('click', () => finish(input ? input.value : ''));
+    document.addEventListener('keydown', onKey, true);
+    document.body.appendChild(overlay);
+    if (typeof _trapModalFocus === 'function') focusCleanup = _trapModalFocus(overlay);
+    if (input) { try { input.focus(); } catch(_) {} }
+  });
+}
+
 async function updateKanbanTask(taskId, patch, opts){
   if (!taskId || !patch) return;
+  const o = opts || {};
+  const requested = String(patch.status || '').trim().toLowerCase();
+  const board = _kanbanCurrentBoard;
+  let body = patch;
+  // Detail button, drag-drop and the quick card actions all funnel here, so
+  // the note policy is identical across entry points. A card carrying an
+  // explicit reason in the patch was already collected upstream.
+  if (requested && _kanbanTransitionNeedsNote(requested) && o.skipNote !== true && !Object.prototype.hasOwnProperty.call(patch, 'reason')) {
+    const note = await _kanbanNotePrompt({status: requested});
+    if (note === null) return;
+    if (_kanbanCurrentBoard !== board) return;
+    body = Object.assign({}, patch, _kanbanTransitionBody(requested, note));
+  }
   try {
     const openDetail = !opts || opts.openDetail !== false;
     const updated = await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + _kanbanBoardQuery(), {
       method: 'PATCH',
-      body: JSON.stringify(patch),
+      body: JSON.stringify(body),
     });
     await loadKanban(true);
     if (openDetail) await loadKanbanTask((updated && updated.task && updated.task.id) || taskId);
@@ -4245,9 +4591,37 @@ function _kanbanRenderTaskDetail(data){
   // 'review' is the touch path INTO the Review column for the same reason;
   // the bridge routes it through request_review() so the reviewer handoff
   // keeps its provenance instead of becoming a raw status write.
-  const statusButtons = ['triage', 'todo', 'scheduled', 'ready', 'blocked', 'review', 'done', 'archived'].map(status =>
-    `<button class="btn secondary" onclick="updateKanbanTask(${jsArg(task.id)},{status:'${status}'})">${esc(_kanbanColumnLabel(status))}</button>`
-  ).join('') + `<button class="btn secondary" onclick="blockKanbanTask(${jsArg(task.id)})">${esc(t('kanban_block'))}</button><button class="btn secondary" onclick="unblockKanbanTask(${jsArg(task.id)})">${esc(t('kanban_unblock'))}</button>`;
+  // Which of those moves a given card actually offers is decided by
+  // _kanbanStatusActionsFor() (see #8282 below): a move the Agent's verb is
+  // known to refuse is not rendered, and Block/Unblock are contextual — they
+  // appear only from the statuses those verbs accept.
+  // Ordinary status moves and the contextual Block/Unblock pair are rendered
+  // as two sibling groups in ONE flex flow (#8282): the guard table decides
+  // which moves even exist for this card's current status, so the row no
+  // longer advertises contradictory actions, and the contextual pair stops
+  // being pushed onto its own line by eight unguarded buttons. Screen readers
+  // still get the split via role="group"; display:contents keeps the buttons
+  // in the same wrapping row. Touch sizing is unchanged — nothing here
+  // shrinks padding to buy a line.
+  const actions = _kanbanStatusActionsFor(task);
+  const moveButtons = actions.moves.map(status => {
+    const hint = _kanbanMoveHint(status, actions.current);
+    const titleAttr = hint ? ` title="${esc(hint)}"` : '';
+    return `<button class="btn secondary kanban-status-move" data-kanban-target="${status}" onclick="updateKanbanTask(${jsArg(task.id)},{status:'${status}'})"${titleAttr}>${esc(_kanbanColumnLabel(status))}</button>`;
+  }).join('');
+  const contextualButtons = [];
+  if (actions.block) {
+    const hint = t('kanban_move_blocked') || 'Marks this card blocked and records your note as context';
+    contextualButtons.push(`<button class="btn secondary kanban-action--contextual" data-kanban-action="block" onclick="blockKanbanTask(${jsArg(task.id)})" title="${esc(hint)}">${esc(t('kanban_block'))}</button>`);
+  }
+  if (actions.unblock) {
+    const hint = t('kanban_move_unblock') || 'Restores this card; parent tasks are re-checked before it leaves Blocked or Scheduled';
+    contextualButtons.push(`<button class="btn secondary kanban-action--contextual" data-kanban-action="unblock" onclick="unblockKanbanTask(${jsArg(task.id)})" title="${esc(hint)}">${esc(t('kanban_unblock'))}</button>`);
+  }
+  const statusButtons = `<div class="kanban-status-group" role="group" aria-label="${esc(t('kanban_status_moves') || 'Status moves')}">${moveButtons}</div>`
+    + (contextualButtons.length
+      ? `<div class="kanban-status-group kanban-status-group--contextual" role="group" aria-label="${esc(t('kanban_contextual_actions') || 'Contextual actions')}">${contextualButtons.join('')}</div>`
+      : '');
   return `<div class="kanban-task-preview-header">
       <button class="btn secondary kanban-back-btn" onclick="closeKanbanTaskDetail()">${esc(t('kanban_back_to_board'))}</button>
       <div class="kanban-task-preview-title">${esc(title)}</div>

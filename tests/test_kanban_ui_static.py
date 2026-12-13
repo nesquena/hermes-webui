@@ -364,6 +364,17 @@ def test_kanban_task_modal_focus_trap_is_installed_and_removed():
     assert "_kanbanTaskModalFocusCleanup = null;" in close_body
 
 
+def test_kanban_note_prompt_traps_focus_and_restores_the_opener():
+    """The note dialog must keep Tab inside and return focus when it closes."""
+    match = re.search(r"function _kanbanNotePrompt\([^)]*\)\{(.*?)\n\}", PANELS, re.DOTALL)
+    assert match, "_kanbanNotePrompt() not found"
+    body = match.group(1)
+    assert "document.activeElement" in body, "the opener was not captured"
+    assert "_trapModalFocus(overlay)" in body, "the shared focus trap is not installed"
+    assert "focusCleanup" in body, "the focus trap is not cleaned up on close"
+    assert ".focus()" in body, "focus is not returned to the opener"
+
+
 def test_kanban_board_modal_focus_trap_is_installed_and_removed():
     """Board modal open calls should install focus trap and close should tear it down."""
     create_board_match = re.search(r"function openKanbanCreateBoard\(\)\{(.*?)\n\}", PANELS, re.DOTALL)
@@ -1495,11 +1506,16 @@ def _detail_status_buttons(task_status="todo"):
 
 def test_kanban_detail_status_buttons_offer_scheduled():
     """Touch users enter Scheduled from the detail-view status buttons (the
-    board's cards have no touch drag), so the button array must offer it right
+    board's cards have no touch drag), so the button list must offer it right
     after ``todo`` — mirroring the board's column order — and the label must be
     the real ``en`` bundle value for ``kanban_status_scheduled``.
+
+    #8282: a card is no longer offered a move to the status it already has,
+    so a **To do** card's moves are triage → scheduled → ready: scheduled
+    still sits immediately after Triage and ahead of Ready, mirroring the
+    board's column order, without the no-op To do button.
     """
-    buttons = _detail_status_buttons()
+    buttons = _detail_status_buttons(task_status="todo")
     statuses = []
     for button in buttons:
         match = re.search(r"status:'(\w+)'", button["onclick"])
@@ -1512,17 +1528,41 @@ def test_kanban_detail_status_buttons_offer_scheduled():
         "the detail view is the only way a touch user can enter Scheduled — "
         f"status buttons were {names}"
     )
-    # 'running' stays out (dispatcher-owned); 'scheduled' sits between todo and ready.
-    assert names.index("scheduled") == names.index("todo") + 1, (
-        f"Scheduled must follow Todo to mirror column order, got {names}"
+    # 'running' stays out (dispatcher-owned); 'scheduled' precedes 'ready'.
+    assert names.index("scheduled") == names.index("triage") + 1, (
+        f"Scheduled must follow Triage to mirror column order, got {names}"
+    )
+    assert names.index("scheduled") < names.index("ready"), (
+        f"Scheduled must stay ahead of Ready on the board, got {names}"
     )
     assert "running" not in names
+    assert "todo" not in names, "the card's current status is not a move target"
     assert dict(statuses)["scheduled"] == _en_i18n_values(
         "kanban_status_scheduled"
     )["kanban_status_scheduled"], "button label must come from kanban_status_scheduled"
-    # Block/Unblock keep their dedicated verbs after the status buttons.
-    assert "blockKanbanTask" in buttons[-2]["onclick"]
-    assert "unblockKanbanTask" in buttons[-1]["onclick"]
+
+
+def test_kanban_detail_block_unblock_are_contextual():
+    """#8282: Block and Unblock are offered only from the statuses their verbs
+    accept (block_task: ready/running, unblock_task: blocked/scheduled) and are
+    rendered after the status moves as their own group."""
+    # startswith, not `in`: "unblockKanbanTask" contains "blockKanbanTask".
+    def has(buttons, verb):
+        return any(b["onclick"].startswith(verb) for b in buttons)
+
+    ready = _detail_status_buttons(task_status="ready")
+    assert has(ready, "blockKanbanTask"), "Ready must offer Block"
+    assert not has(ready, "unblockKanbanTask"), "Ready must not offer Unblock"
+
+    blocked = _detail_status_buttons(task_status="blocked")
+    assert has(blocked, "unblockKanbanTask"), "Blocked must offer Unblock"
+    assert not has(blocked, "blockKanbanTask"), "Blocked must not offer Block"
+    # The contextual pair is rendered last, after the ordinary status moves.
+    assert blocked[-1]["onclick"].startswith("unblockKanbanTask")
+
+    done = _detail_status_buttons(task_status="done")
+    assert not has(done, "blockKanbanTask")
+    assert not has(done, "unblockKanbanTask")
 
 
 def _bulk_status_options():
