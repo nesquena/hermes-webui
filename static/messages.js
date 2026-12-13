@@ -6723,6 +6723,34 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     }};
     _bindSidebarIdleRecovery(LIVE_STREAMS[activeSid]);
 
+    // #9221: per-connection turn-start notice. "Already produced output" is
+    // checked when the warning arrives so a worker that crosses the deadline
+    // and then starts a moment later never leaves the restart advice on screen.
+    // Kept inline (not a module-level helper): upstream tests extract this
+    // function's source and eval it alone, so any external helper would be a
+    // ReferenceError there.
+    let _turnStartNoticeShown = false;
+    const _turnStartNotice = {
+      timeout(message, hasOutput) {
+        if (_turnStartNoticeShown || hasOutput) return;
+        _turnStartNoticeShown = true;
+        try { if (typeof setComposerStatus === 'function') setComposerStatus(String(message || '')); } catch (_) { }
+      },
+      progress() {
+        if (!_turnStartNoticeShown) return;
+        _turnStartNoticeShown = false;
+        try { if (typeof setComposerStatus === 'function') setComposerStatus(''); } catch (_) { }
+      },
+      get showing() { return _turnStartNoticeShown; },
+    };
+    const _turnStreamHasOutput = () => {
+      if (assistantRow) return true;
+      if (String(assistantText || '').length) return true;
+      if (String(liveReasoningText || '').length) return true;
+      const _inflight = INFLIGHT[activeSid];
+      return !!(_inflight && Array.isArray(_inflight.toolCalls) && _inflight.toolCalls.length);
+    };
+
     // Note on #631 Bug B: the original PR description stated the server
     // "replays buffered token events" on reconnect, and proposed resetting
     // the accumulators here so the re-sent tokens wouldn't double the prefix.
@@ -6740,6 +6768,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
 
     source.addEventListener('token',e=>{
       if(_terminalStateReached||_streamFinalized) return;
+      _turnStartNotice.progress();
       const d=JSON.parse(e.data);
       assistantText+=d.text;
       syncInflightAssistantMessage();
@@ -6764,6 +6793,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
 
     source.addEventListener('interim_assistant',e=>{
       if(_terminalStateReached||_streamFinalized) return;
+      _turnStartNotice.progress();
       const d=JSON.parse(e.data);
       const visible=String(d&&d.text?d.text:'').trim();
       const alreadyStreamed=!!(d&&d.already_streamed);
@@ -6849,6 +6879,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     source.addEventListener('reasoning',e=>{
       if(_terminalStateReached||_streamFinalized) return;
       if(!_ownsActiveStreamOrBackground()) return;
+      _turnStartNotice.progress();
       const d=JSON.parse(e.data);
       const text=d.text||'';
       reasoningText += text;
@@ -6865,6 +6896,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     source.addEventListener('tool',e=>{
       if(_terminalStateReached||_streamFinalized) return;
       if(!S.session||S.session.session_id!==activeSid||S.activeStreamId!==streamId) return;
+      _turnStartNotice.progress();
       const d=JSON.parse(e.data);
       if(d.name==='clarify') return;
       _completeAutomaticCompressionOnLiveProgress(activeSid);
@@ -7807,6 +7839,8 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       if(!S.session||S.session.session_id!==activeSid) return;
       try{
         const d=JSON.parse(e.data);
+        // #9221: clear the turn-start warning once output starts.
+        if(d.type==='turn_start_timeout'){_turnStartNotice.timeout(d.message,_turnStreamHasOutput());return;}
         if(d.type==='approval_gateway_unsupported'){
           if(typeof showToast==='function') showToast(typeof t==='function'?t('approval_gateway_unsupported_label'):'Approvals not supported',4000,'warning');
           return;
