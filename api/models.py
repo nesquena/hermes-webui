@@ -8010,11 +8010,31 @@ def _configured_default_ownership_for_profile(profile, model, model_provider):
     default_model, default_provider = _profile_default_model_state(profile)
     if not default_provider or not model or str(model).strip() != str(default_model).strip():
         return "not-applicable"
-    if str(model_provider or "").strip() != str(default_provider or "").strip():
-        return "not-applicable"
     try:
         from api import config as _cfg
+        from api.profiles import get_hermes_home_for_profile
 
+        profile_cfg = _cfg.get_config_for_profile_home(
+            get_hermes_home_for_profile(profile), isolate_config_override=True,
+        )
+        default_keys = _cfg._configured_default_provider_identity_keys(
+            default_provider, profile_cfg,
+        )
+        requested_keys = _cfg._configured_default_provider_identity_keys(
+            model_provider, profile_cfg,
+        )
+    except Exception:
+        # Preserve the exact-spelling fast path if profile config is unavailable;
+        # a different explicit pick must still bypass the ownership signal.
+        if str(model_provider or "").strip() != str(default_provider or "").strip():
+            return "not-applicable"
+    else:
+        # ``or-general`` and the catalog's ``custom:or-general`` are one
+        # identity. Compare through the same resolver used by the catalog,
+        # not through the raw configured spelling.
+        if not default_keys or not requested_keys or not (default_keys & requested_keys):
+            return "not-applicable"
+    try:
         signal = _cfg.get_cached_configured_default_ownership(profile)
     except Exception:
         return "unknown"

@@ -131,7 +131,53 @@ def test_session_ownership_applies_only_to_the_profiles_configured_pair(monkeypa
     assert calls == ["work"]
     assert models._configured_default_ownership_for_profile("work", "other-model", "or-general") == "not-applicable"
     assert models._configured_default_ownership_for_profile("work", MODEL, "openrouter") == "not-applicable"
+    assert models._configured_default_ownership_for_profile("work", MODEL, "custom:other") == "not-applicable"
     assert calls == ["work"]
+
+
+@pytest.mark.parametrize(
+    "state, expected_provider",
+    [
+        ("owned", "custom:or-general"),
+        ("known-mismatch", None),
+        ("unknown", None),
+    ],
+)
+def test_session_create_helper_accepts_the_catalog_provider_id(
+    monkeypatch, tmp_path, state, expected_provider
+):
+    """The catalog's resolved custom id names the configured raw provider."""
+    import api.profiles as profiles
+
+    monkeypatch.setattr(
+        models, "_profile_default_model_state", lambda profile=None: (MODEL, "or-general")
+    )
+    monkeypatch.setattr(profiles, "get_hermes_home_for_profile", lambda profile=None: tmp_path)
+    monkeypatch.setattr(
+        config,
+        "get_config_for_profile_home",
+        lambda *args, **kwargs: {},
+    )
+    monkeypatch.setattr(
+        config,
+        "get_cached_configured_default_ownership",
+        lambda profile=None: {
+            "model": MODEL,
+            "provider": "or-general",
+            "resolved_provider": "custom:or-general",
+            "state": state,
+        },
+    )
+    monkeypatch.setattr(
+        routes,
+        "_session_model_state_from_request",
+        lambda model, provider: (model, provider),
+    )
+    monkeypatch.setattr(routes, "get_active_profile_name", lambda: "work")
+
+    assert routes._session_create_model_state(
+        {"profile": "work", "model": MODEL, "model_provider": "custom:or-general"}
+    ) == (MODEL, expected_provider)
 
 
 @pytest.mark.parametrize("state", ["owned", "known-mismatch", "unknown"])
