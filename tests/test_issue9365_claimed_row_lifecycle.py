@@ -24,9 +24,12 @@ class _FakeDB:
         row = self.rows.get(session_id)
         return dict(row) if row else None
 
-    def reopen_session(self, session_id):
+    def reopen_session_if_unchanged(self, session_id, observed):
+        if self.rows.get(session_id) != observed:
+            return False
         self.calls.append(("reopen", session_id))
         self.rows[session_id].update(ended_at=None, end_reason=None)
+        return True
 
     def end_session(self, session_id, end_reason):
         self.calls.append(("end", session_id, end_reason))
@@ -118,16 +121,17 @@ def test_store_failures_never_raise(monkeypatch):
     assert state_sync.end_reopened_session("sid") is False
 
 
-def test_store_interface_adapter_forwards_the_agent_lifecycle_verbs():
+def test_unconditional_only_store_never_reopens_or_claims(monkeypatch):
     calls = []
-    sessions = types.SimpleNamespace(
-        reopen=lambda sid: calls.append(("reopen", sid)),
-        end=lambda sid, reason: calls.append(("end", sid, reason)),
+    db = types.SimpleNamespace(
+        get_session=lambda sid: _row("local"),
+        reopen_session=lambda sid: calls.append(sid),
+        close=lambda: None,
     )
-    db = state_sync._StoreStateDB(types.SimpleNamespace(sessions=sessions))
-    db.reopen_session("a")
-    db.end_session("a", "lru_evict")
-    assert calls == [("reopen", "a"), ("end", "a", "lru_evict")]
+    monkeypatch.setattr(state_sync, "_get_state_db", lambda profile=None: db)
+    monkeypatch.setattr(state_sync, "_REOPENED_CLAIMS", {})
+    assert not state_sync.reopen_claimed_session("sid")
+    assert not calls and not state_sync._REOPENED_CLAIMS
 
 
 def test_real_agent_store_reopens_then_ends_a_claimed_row(tmp_path, monkeypatch):
@@ -258,3 +262,32 @@ def test_explicit_drop_during_a_live_run_keeps_the_row_open(evict_env):
     config.register_active_run("stream-9365", session_id="claimed-evict")
     config._evict_session_agent("claimed-evict")
     assert ended == []
+
+
+@pytest.mark.parametrize("reason", ["compression", "session_reset", "tui_shutdown"])
+def test_intervening_end_is_preserved_and_never_claimed(tmp_path, monkeypatch, reason):
+    state = pytest.importorskip("hermes_state")
+    path = tmp_path / "state.db"
+    origin = state.SessionDB(path)
+    bridge = open_agent_store(path)
+    read = bridge.get_session
+    monkeypatch.setattr(state_sync, "_REOPENED_CLAIMS", {})
+    try:
+        origin.create_session("claimed", source="local")
+        origin.end_session("claimed", "tui_shutdown")
+
+        def read_then_replace_end(sid):
+            observed = read(sid)
+            origin.reopen_session(sid)
+            origin.end_session(sid, reason)
+            assert origin.get_session(sid)["ended_at"] != observed["ended_at"]
+            return observed
+
+        monkeypatch.setattr(bridge, "get_session", read_then_replace_end)
+        monkeypatch.setattr(state_sync, "_get_state_db", lambda profile=None: bridge)
+        assert state_sync.reopen_claimed_session("claimed") is False
+        row = origin.get_session("claimed")
+        assert row["ended_at"] is not None and row["end_reason"] == reason
+        assert state_sync.end_reopened_session("claimed") is False
+    finally:
+        origin.close()

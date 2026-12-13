@@ -105,8 +105,44 @@ class _StoreStateDB:
     def set_session_title(self, session_id, title):
         return self._handle.sessions.set_title(session_id, title)
 
-    def reopen_session(self, session_id):
-        return self._handle.sessions.reopen(session_id)
+    def reopen_session_if_unchanged(self, session_id, observed):
+        """Run the Agent's reopen callback under its own BEGIN IMMEDIATE.
+
+        The public reopen verb has no conditional form for automatic ends.
+        Only the SQLite Agent with this writer contract can safely participate.
+        Never substitute an unconditional reopen on an unknown backend.
+        """
+        from types import SimpleNamespace
+
+        from persistence.sqlite.conversation._store.sessions import reopen_session
+        from persistence.sqlite.conversation.sessions import SQLiteSessionRepository
+
+        sessions = self._handle.sessions
+        if not isinstance(sessions, SQLiteSessionRepository):
+            return False
+        holder = sessions._store.holder()
+        reopened = False
+
+        def guarded_write(apply_reopen):
+            def check_and_apply(conn):
+                current = conn.execute(
+                    "SELECT source, started_at, ended_at, end_reason FROM sessions WHERE id = ?",
+                    (session_id,),
+                ).fetchone()
+                if current is None or tuple(current) != expected:
+                    return False
+                apply_reopen(conn)
+                return True
+
+            nonlocal reopened
+            reopened = holder._execute_write(check_and_apply)
+
+        expected = tuple(observed.get(k) for k in ("source", "started_at", "ended_at", "end_reason"))
+        # A per-call adapter keeps all of the Agent's queue, reset-child and
+        # unarchive bookkeeping in the same transaction, without patching the
+        # process-shared holder or opening a second SQLite writer.
+        reopen_session(SimpleNamespace(_execute_write=guarded_write), session_id)
+        return reopened
 
     def end_session(self, session_id, end_reason):
         return self._handle.sessions.end(session_id, end_reason)
@@ -540,8 +576,8 @@ def reopen_claimed_session(session_id: str, profile: Optional[str] = None) -> bo
     ``_REOPENABLE_END_REASONS`` is reopened; WebUI-owned rows, open rows and sealed or
     boundary ends are left untouched. Returns True when the row was reopened, and then
     remembers it so ``end_reopened_session`` can end it at the WebUI session boundary.
-    The read and the Agent's ``reopen`` are two calls: the storage interface has no
-    reopen-if-reason verb, so an end its origin stamps in between is not detected.
+    The conditional writer verifies the observed generation under the storage
+    write lock. An unavailable writer or a newer end leaves the row unclaimed.
     """
     if not session_id:
         return False
@@ -550,14 +586,15 @@ def reopen_claimed_session(session_id: str, profile: Optional[str] = None) -> bo
     if not db:
         return False
     try:
-        if not hasattr(db, "reopen_session"):
+        if not callable(getattr(db, "reopen_session_if_unchanged", None)):
             return False
         row = db.get_session(session_id)
-        if not row or row.get("source") == "webui" or row.get("ended_at") is None:
+        if not row or row.get("source") not in {"local", "tui", "cli", "desktop"} or row.get("ended_at") is None:
             return False
         if row.get("end_reason") not in _REOPENABLE_END_REASONS:
             return False
-        db.reopen_session(session_id)
+        if db.reopen_session_if_unchanged(session_id, row) is not True:
+            return False
         with _REOPENED_CLAIMS_LOCK:
             _REOPENED_CLAIMS[session_id] = profile
         return True
