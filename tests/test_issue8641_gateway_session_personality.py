@@ -24,6 +24,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import pytest
+
 import api.gateway_chat as gateway_chat
 import api.models as models
 import api.streaming as streaming
@@ -79,13 +81,16 @@ def _pin_personality_owner(monkeypatch, name_homes, home_configs):
 
     monkeypatch.setattr(profiles_mod, "get_hermes_home_for_profile", _home_for)
 
-    def _reader_for_home(home, isolate_config_override=False):
+    def _reader_for_home(
+        home, isolate_config_override=False, allow_root_config_override=True,
+    ):
         # The double already models an ISOLATED read (home -> that home's own
-        # config), so the flag changes nothing here -- but it MUST be
+        # config), so the flags change nothing here -- but they MUST be
         # accepted: the production personality reader passes
-        # isolate_config_override=True, and a signature mismatch would raise
-        # TypeError, which that reader's broad handler would swallow as an
-        # unreadable owner instead of surfacing the test-time error.
+        # isolate_config_override=True and allow_root_config_override=False,
+        # and a signature mismatch would raise TypeError, which that reader's
+        # broad handler would swallow as an unreadable owner instead of
+        # surfacing the test-time error.
         return home_configs.get(str(home), {})
 
     monkeypatch.setattr(api_config, "get_config_for_profile_home", _reader_for_home)
@@ -570,6 +575,67 @@ def test_gateway_turn_default_owner_ignores_unrelated_config_override(tmp_path, 
     assert "Final visible assistant replies" in system_prompt
     assert "Connected Platforms:" in system_prompt
     assert "Delivery options for scheduled tasks:" in system_prompt
+
+
+def test_gateway_turn_default_owner_ignores_external_config_override(tmp_path, monkeypatch):
+    """Cross-owner, real loader: root/default never borrows an external override.
+
+    ``isolate_config_override=True`` still preserves the root profile's external
+    ``HERMES_CONFIG_PATH`` for endpoint/settings reads. Personality ownership is
+    stricter: the selected definition must come from the root home itself, even
+    when the external file defines the same name. On frozen master this passes
+    because no personality is carried; the pre-repair integration fails it.
+    """
+    base = _real_loader_base(tmp_path, monkeypatch, "default")
+    _write_owned_personality(base, "OWNED_BASE_PERSONALITY_CANARY")
+    external = tmp_path / "mounted" / "config.yaml"
+    external.parent.mkdir(parents=True, exist_ok=True)
+    external.write_text(
+        "agent:\n"
+        "  personalities:\n"
+        "    same-name: EXTERNAL_ROOT_OVERRIDE_PERSONALITY_CANARY\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_CONFIG_PATH", str(external))
+    api_config.reload_config()
+    spy = []
+
+    system_prompt, _ = _gateway_turn(
+        tmp_path, monkeypatch, {}, "same-name",
+        tag="external-root-override", spy=spy, profile="default",
+    )
+
+    assert "EXTERNAL_ROOT_OVERRIDE_PERSONALITY_CANARY" not in system_prompt
+    assert spy[-1]["personality"] != "EXTERNAL_ROOT_OVERRIDE_PERSONALITY_CANARY"
+
+
+@pytest.mark.parametrize("active_profile", ["default", "owner-a"])
+def test_gateway_turn_default_owner_uses_owned_config_with_external_override(
+    tmp_path, monkeypatch, active_profile
+):
+    """Positive control: strict root ownership still carries the root definition."""
+    base = _real_loader_base(tmp_path, monkeypatch, active_profile)
+    _write_owned_personality(base, "OWNED_BASE_EXTERNAL_CONTROL_CANARY")
+    external = tmp_path / "mounted" / "config.yaml"
+    external.parent.mkdir(parents=True, exist_ok=True)
+    external.write_text(
+        "agent:\n"
+        "  personalities:\n"
+        "    same-name: EXTERNAL_ROOT_OVERRIDE_PERSONALITY_CANARY\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_CONFIG_PATH", str(external))
+    api_config.reload_config()
+    spy = []
+
+    system_prompt, _ = _gateway_turn(
+        tmp_path, monkeypatch, {}, "same-name",
+        tag=f"external-root-owned-{active_profile}", spy=spy, profile="default",
+    )
+
+    assert spy[-1]["personality"] == "OWNED_BASE_EXTERNAL_CONTROL_CANARY"
+    assert "OWNED_BASE_EXTERNAL_CONTROL_CANARY" in system_prompt
+    assert "EXTERNAL_ROOT_OVERRIDE_PERSONALITY_CANARY" not in system_prompt
 
 
 def test_gateway_turn_override_inside_owner_home_still_resolves(tmp_path, monkeypatch):
