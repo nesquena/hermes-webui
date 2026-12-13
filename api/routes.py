@@ -10005,9 +10005,9 @@ def _context_length_lookup_inputs_for_model(
     matching base URL is supplied. WebUI also owns ``providers.<provider>.models``
     overrides, so normalize those here and keep route/session-save/SSE aligned.
 
-    ``caller_key_only``: the caller already decided the key (GET /api/session's
-    chat-route lookup, #8928): use ``api_key`` or no key, and never select one
-    from config. Every other output (URL fill, context overrides) is unchanged.
+    ``caller_key_only``: the chat route owns the URL and key (#8928).
+    Use the caller's pair or none. A matching ``providers`` record may
+    supply a context override, but cannot supply a missing route endpoint.
     """
     model_for_lookup = str(model or "").strip()
     if not model_for_lookup:
@@ -10088,7 +10088,7 @@ def _context_length_lookup_inputs_for_model(
             and _providers_match_for_context(provider_key, effective_provider)
         ]
         if matching:
-            if not effective_base_url:
+            if not effective_base_url and not caller_key_only:
                 effective_base_url = str(matching[0].get("base_url") or "").strip()
             provider_context_length = _models_config_context_length(
                 matching[0].get("models"),

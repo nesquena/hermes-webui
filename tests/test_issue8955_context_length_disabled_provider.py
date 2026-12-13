@@ -12,6 +12,30 @@ CTX_DISABLED = 11111
 CTX_ENABLED = 22222
 
 
+@pytest.mark.parametrize("exact_first", [True, False])
+@pytest.mark.parametrize("disabled_has_url", [True, False])
+def test_refused_custom_route_does_not_borrow_case_twin_endpoint(exact_first, disabled_has_url):
+    disabled = {"enabled": False, "api_key": "K2"}
+    if disabled_has_url:
+        disabled["base_url"] = URL_DISABLED
+    rows = [("custom:s", disabled), ("Custom:S", {"base_url": URL_ENABLED, "api_key": "KX"})]
+    if not exact_first:
+        rows.reverse()
+
+    lookup = _context_length_lookup_inputs_for_model(
+        MODEL, "custom:s", cfg={"model": {"provider": "custom:s"}, "providers": dict(rows)}, caller_key_only=True
+    )
+    assert (lookup.base_url, lookup.api_key) == ("", "")
+
+
+def test_routed_custom_session_keeps_caller_endpoint_and_key():
+    lookup = _context_length_lookup_inputs_for_model(
+        MODEL, "custom:s", cfg={"providers": {"Custom:S": {"base_url": URL_DISABLED}}},
+        base_url=URL_ENABLED, api_key="KX", caller_key_only=True,
+    )
+    assert (lookup.base_url, lookup.api_key) == (URL_ENABLED, "KX")
+
+
 def _lookup(providers: dict, provider: str):
     return _context_length_lookup_inputs_for_model(
         MODEL,
