@@ -15267,6 +15267,10 @@ def _reconcile_api_content_sidecars(sidecar_messages: list, state_messages: list
     state_replies = _reply_bucket(full_state)
 
     def _reply_pair_compatible(target, source) -> bool:
+        # Equal visible text (often empty) cannot establish which invocation
+        # followed a repeated prompt. Leave tool turns to stronger anchors.
+        if target.get("tool_calls") or source.get("tool_calls"):
+            return False
         target_api_content = _session_message_api_content_key(target)
         source_api_content = _session_message_api_content_key(source)
         return _message_identity_compatible(target, source) and (

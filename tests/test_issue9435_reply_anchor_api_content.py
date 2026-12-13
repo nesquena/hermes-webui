@@ -12,7 +12,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-from api.models import merge_session_messages_append_only
+import pytest
+
+from api.models import merge_session_messages_append_only, state_db_delta_after_context
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PROMPT = "Repeat this synthetic prompt."
@@ -49,6 +51,25 @@ def test_issue9435_repeated_prompts_keep_payloads_on_their_own_occurrence():
 
     assert [message["role"] for message in merged] == ["user", "assistant"] * 2
     assert [merged[0]["api_content"], merged[2]["api_content"]] == ["wire-1", "wire-2"]
+
+
+@pytest.mark.parametrize("reconcile", [merge_session_messages_append_only, state_db_delta_after_context])
+@pytest.mark.parametrize("other_call", [
+    None,
+    {"id": "b", "function": {"name": "list", "arguments": "{}"}},
+    {"id": "a", "function": {"name": "read", "arguments": "{}"}},
+    {"id": "a", "function": {"name": "list", "arguments": '{"limit":2}'}},
+])
+def test_conflicting_tool_replies_cannot_anchor_a_prompt(reconcile, other_call):
+    sidecar = _turn(100.9, 105.5, reply="")
+    state = _turn(101.1, 105.1, reply="", api_content=WIRE, row_id=1)
+    sidecar[1]["tool_calls"] = [{"id": "a", "function": {"name": "list", "arguments": "{}"}}]
+    if other_call:
+        state[1]["tool_calls"] = [other_call]
+
+    reconcile(sidecar, state)
+
+    assert "api_content" not in sidecar[0]
 
 
 def test_issue9435_reply_outside_same_second_is_not_an_anchor():
