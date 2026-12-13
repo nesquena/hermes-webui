@@ -32,6 +32,14 @@ def run_ctl(
     load_dotenv: bool = False,
 ):
     merged = os.environ.copy()
+    # The launch environment under test must not inherit TERMINAL_* keys from
+    # the pytest process: any earlier test that imports api.streaming
+    # in-process leaves the profile bridge's terminal defaults in os.environ,
+    # and the Hermes-.env skip under test would then be invisible behind them
+    # (false "leak" failures in combined/sharded runs).
+    merged = {
+        k: v for k, v in merged.items() if not k.startswith("TERMINAL_")
+    }
     for key in (
         "HERMES_WEBUI_HOST",
         "HERMES_WEBUI_PORT",
@@ -549,3 +557,126 @@ def test_logs_supports_non_following_line_count(tmp_path):
 
     assert result.returncode == 0
     assert result.stdout == "two\nthree\n"
+
+
+def write_env_probe_python(path: Path) -> None:
+    """Fake python that logs select launch-env vars for the dotenv tests."""
+    path.write_text(
+        textwrap.dedent(
+            """
+            #!/usr/bin/env bash
+            env | grep -E '^(TERMINAL_ENV|TERMINAL_SSH_HOST|HERMES_DOTENV_PROBE)=' >> "${FAKE_PYTHON_LOG}" || true
+            trap 'exit 0' TERM INT
+            while true; do sleep 0.1; done
+            """
+        ).lstrip(),
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+
+
+def test_hermes_dotenv_skips_terminal_keys(tmp_path):
+    """Review of #7861, round 4, part 2: _load_hermes_dotenv must NOT export
+    TERMINAL_* keys from the Hermes home .env into the launch environment.
+    The profile .env's terminal policy reaches the WebUI through the profile
+    scope builder; exported into the launch env it would be frozen as
+    "env-only launch policy" and outvote the profile's own files after a
+    file edit + profile-switch cycle. Non-terminal keys still load (config
+    ${VAR} resolution depends on them)."""
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    _seed_ctl_repo(repo_root)
+    (repo_root / "bootstrap.py").write_text("# fake bootstrap target\n", encoding="utf-8")
+
+    hermes_home = tmp_path / ".hermes"
+    hermes_home.mkdir()
+    (hermes_home / ".env").write_text(
+        "TERMINAL_ENV=ssh\nTERMINAL_SSH_HOST=old.example\nHERMES_DOTENV_PROBE=ok\n",
+        encoding="utf-8",
+    )
+
+    fake_python = tmp_path / "env-probe-python"
+    fake_log = tmp_path / "env-probe.log"
+    write_env_probe_python(fake_python)
+
+    result = run_ctl(
+        tmp_path,
+        "start",
+        env={
+            "HERMES_WEBUI_PYTHON": str(fake_python),
+            "FAKE_PYTHON_LOG": str(fake_log),
+            "HERMES_WEBUI_CTL_ALLOW_LAUNCHD_CONFLICT": "1",
+            # Hermetic on machines where a real WebUI (systemd unit or manual
+            # run) is serving 8787.
+            "HERMES_WEBUI_CTL_ALLOW_SYSTEMD_CONFLICT": "1",
+            "HERMES_WEBUI_CTL_ALLOW_PORT_CONFLICT": "1",
+        },
+        repo_root=repo_root,
+        load_dotenv=True,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    pid = wait_for_pid_file(tmp_path / ".hermes" / "webui.pid")
+    try:
+        log_text = wait_for_file_text(fake_log, contains="HERMES_DOTENV_PROBE=ok")
+        assert "TERMINAL_ENV=" not in log_text, (
+            "Hermes home .env TERMINAL_* leaked into the launch environment: "
+            f"{log_text}"
+        )
+        assert "TERMINAL_SSH_HOST=" not in log_text
+    finally:
+        stop = run_ctl(tmp_path, "stop", repo_root=repo_root)
+        assert stop.returncode == 0, stop.stderr + stop.stdout
+        _kill_tree(pid)
+        assert_process_exits(pid)
+
+
+def test_repo_dotenv_terminal_keys_still_launch(tmp_path):
+    """The asymmetry half: the repo .env IS launch configuration, so its
+    TERMINAL_* keys keep loading, and they outrank the Hermes home .env's
+    skipped terminal keys (repo .env loads first, the shell value wins from
+    then on)."""
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    _seed_ctl_repo(repo_root)
+    (repo_root / "bootstrap.py").write_text("# fake bootstrap target\n", encoding="utf-8")
+    (repo_root / ".env").write_text("TERMINAL_ENV=docker\n", encoding="utf-8")
+
+    hermes_home = tmp_path / ".hermes"
+    hermes_home.mkdir()
+    (hermes_home / ".env").write_text(
+        "TERMINAL_ENV=ssh\nHERMES_DOTENV_PROBE=ok\n",
+        encoding="utf-8",
+    )
+
+    fake_python = tmp_path / "env-probe-python"
+    fake_log = tmp_path / "env-probe.log"
+    write_env_probe_python(fake_python)
+
+    result = run_ctl(
+        tmp_path,
+        "start",
+        env={
+            "HERMES_WEBUI_PYTHON": str(fake_python),
+            "FAKE_PYTHON_LOG": str(fake_log),
+            "HERMES_WEBUI_CTL_ALLOW_LAUNCHD_CONFLICT": "1",
+            # Hermetic on machines where a real WebUI (systemd unit or manual
+            # run) is serving 8787.
+            "HERMES_WEBUI_CTL_ALLOW_SYSTEMD_CONFLICT": "1",
+            "HERMES_WEBUI_CTL_ALLOW_PORT_CONFLICT": "1",
+        },
+        repo_root=repo_root,
+        load_dotenv=True,
+    )
+    assert result.returncode == 0, result.stderr + result.stdout
+    pid = wait_for_pid_file(tmp_path / ".hermes" / "webui.pid")
+    try:
+        log_text = wait_for_file_text(fake_log, contains="TERMINAL_ENV=docker")
+        assert "TERMINAL_ENV=ssh" not in log_text, (
+            "Hermes home .env terminal value overrode the repo .env launch policy"
+        )
+        assert "HERMES_DOTENV_PROBE=ok" in log_text
+    finally:
+        stop = run_ctl(tmp_path, "stop", repo_root=repo_root)
+        assert stop.returncode == 0, stop.stderr + stop.stdout
+        _kill_tree(pid)
+        assert_process_exits(pid)
