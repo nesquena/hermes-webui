@@ -127,7 +127,10 @@ def _mv_supports_no_target_directory() -> bool:
     with tempfile.TemporaryDirectory() as tmp:
         src, dst = Path(tmp) / "src", Path(tmp) / "dst"
         src.mkdir()
-        result = subprocess.run(["mv", "-T", str(src), str(dst)], capture_output=True, timeout=20, check=False)
+        try:
+            result = subprocess.run(["mv", "-T", str(src), str(dst)], capture_output=True, timeout=20, check=False)
+        except OSError:
+            return False
         return result.returncode == 0 and dst.is_dir() and not src.exists()
 
 
