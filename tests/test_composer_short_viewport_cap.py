@@ -85,6 +85,39 @@ def test_tall_viewport_keeps_200px_cap(browser, width, height, mobile):
     assert abs(m["textarea"] - 200) <= 0.5, m
 
 
+@pytest.mark.parametrize("fallback", [False, True], ids=["native", "fallback"])
+def test_single_row_fits_at_extra_large_font(browser, fallback):
+    page = browser.new_page(viewport={"width": 844, "height": 160})
+    try:
+        page.goto(BASE + "/", wait_until="domcontentloaded")
+        page.wait_for_selector("#msg", state="attached")
+        result = page.evaluate("""async fallback => {
+          const ta = document.getElementById('msg');
+          document.documentElement.dataset.fontSize = 'xlarge';
+          if (fallback) {
+            ta.style.fieldSizing = 'fixed';
+            const supports = CSS.supports.bind(CSS);
+            CSS.supports = (prop, ...args) => prop !== 'field-sizing' && supports(prop, ...args);
+          }
+          ta.value = 'a';
+          autoResize();
+          await document.fonts.ready;
+          autoResize();
+          const observer = new MutationObserver(() => {});
+          observer.observe(ta, {attributeFilter: ['style']});
+          ta.value += 'b';
+          autoResize();
+          return {font: getComputedStyle(ta).fontSize, sizing: getComputedStyle(ta).fieldSizing,
+                  scroll: ta.scrollHeight, client: ta.clientHeight, writes: observer.takeRecords().length};
+        }""", fallback)
+        assert result["font"] == "20px"
+        assert result["sizing"] == ("fixed" if fallback else "content")
+        assert result["scroll"] == result["client"], result
+        assert result["writes"] == 0, result
+    finally:
+        page.close()
+
+
 def test_ios_keyboard_inset_tightens_cap(browser):
     # iOS keeps 100dvh at full height while the keyboard is up; boot.js reports
     # the occluded band through --keyboard-bottom-inset instead.

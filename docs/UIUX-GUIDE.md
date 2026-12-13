@@ -172,8 +172,9 @@ it through the appropriate Control Center panel instead of squeezing the footer.
 ### Composer sizing
 
 The composer grows with its content up to a 200px cap, tightened to 30% of the
-visible height (`100dvh` minus `--keyboard-bottom-inset`) on short viewports so
-Send stays on screen in landscape and with a software keyboard open. Where the
+visible height (`100dvh` minus `--keyboard-bottom-inset`) on short viewports,
+with room for at least one line of text plus padding. This leaves more room for
+Send, though attachments and other controls can still fill the viewport. Where the
 browser supports `field-sizing: content` (the stylesheet sets it on `textarea#msg`, with
 `field-sizing: fixed` while the placeholder shows) CSS owns that; everywhere else
 the JavaScript fallback (`autoResize()` in `static/messages.js`) measures, and it
