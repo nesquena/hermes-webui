@@ -9304,6 +9304,14 @@ function _formatInIsoTz(date, options) {
   // Returns null when the input carries no usable offset (naive string,
   // non-string, unparseable), so the caller can fall back to its own
   // resolver instead of silently rendering the wrong zone.
+  //
+  // #9204 follow-up: the *language* comes from the interface
+  // (`_locale._speech`, the BCP 47 tag setLocale() applies), not from the
+  // browser default. An absent or invalid tag falls back to `undefined`
+  // (browser default) so it can never throw a RangeError out of the render.
+  let loc;
+  const tag = (typeof _locale === 'undefined' || !_locale) ? '' : String(_locale._speech || '').trim();
+  if (tag) { try { new Intl.DateTimeFormat(tag); loc = tag; } catch (_) { loc = undefined; } }
   const iso = typeof date === 'string' ? date
     : (date && typeof date === 'object' && typeof date.iso === 'string') ? date.iso
     : null;
@@ -9311,9 +9319,9 @@ function _formatInIsoTz(date, options) {
   if (offsetMin === null || !Number.isFinite(offsetMin)) return null;
   const instant = new Date(iso.trim());
   if (Number.isNaN(instant.getTime())) return null;
-  if (offsetMin === 0) return instant.toLocaleString(undefined, { ...options, timeZone: 'UTC' });
+  if (offsetMin === 0) return instant.toLocaleString(loc, { ...options, timeZone: 'UTC' });
   const adjusted = new Date(instant.getTime() + offsetMin * 60 * 1000);
-  return adjusted.toLocaleString(undefined, { ...options, timeZone: 'UTC' });
+  return adjusted.toLocaleString(loc, { ...options, timeZone: 'UTC' });
 }
 
 function _localDayOrdinal(timestampMs) {

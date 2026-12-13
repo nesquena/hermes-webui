@@ -36,7 +36,9 @@ This file covers:
 """
 
 import json
+import os
 import pathlib
+import re
 import shutil
 import subprocess
 import textwrap
@@ -78,21 +80,41 @@ _ISO_OFFSET_FN = _extract_function(SESSIONS_JS, "_isoOffsetMinutes")
 _FORMAT_IN_ISO_FN = _extract_function(SESSIONS_JS, "_formatInIsoTz")
 
 
-def _run_js(script_body: str, tz: str = "UTC") -> dict:
+def _run_js(script_body: str, tz: str = "UTC", speech_tag="ABSENT") -> dict:
     """Run a script body in node against the REAL sessions.js helpers.
 
     ``tz`` is pinned (not inherited from the CI machine) so the assertions
     below are about the ISO offset, never about the environment's zone.
+
+    ``speech_tag`` is injected as ``_locale._speech`` -- the interface
+    language the panel must render in.  ``None`` leaves ``_locale``
+    undefined (a page where i18n.js never booted) and the sentinel
+    ``"ABSENT"`` leaves the global untouched, which is what the older
+    offset-only tests rely on.
     """
+    if speech_tag == "ABSENT":
+        locale_prelude = ""
+    elif speech_tag is None:
+        locale_prelude = "var _locale = undefined;"
+    else:
+        locale_prelude = "var _locale = { _speech: %s };" % json.dumps(speech_tag)
+
     script = textwrap.dedent(
         f"""
         process.env.TZ = '{tz}';
+        {locale_prelude}
         {_ISO_OFFSET_FN}
         {_FORMAT_IN_ISO_FN}
         {script_body}
         """
     )
-    proc = subprocess.run(["node", "-e", script], check=True, capture_output=True, text=True)
+    # LC_ALL pins the BROWSER default (what a bare toLocaleString() resolves
+    # to), so "the output is German" can only come from the interface tag.
+    env = dict(os.environ)
+    env.update({"LC_ALL": "en_US.UTF-8", "LANG": "en_US.UTF-8", "TZ": tz})
+    proc = subprocess.run(
+        ["node", "-e", script], check=True, capture_output=True, text=True, env=env
+    )
     return json.loads(proc.stdout)
 
 
@@ -316,7 +338,69 @@ def test_panels_js_prefers_iso_offset_over_server_tz():
     # ...and keep the pre-fix browser-zone render for naive values (a value
     # with no offset has no trustworthy server offset to apply), so the
     # panel never double-shifts a naive value through the server tz.
-    assert "new Date(value).toLocaleString()" in detail
+    #
+    # The fallback must still be a bare-argument-less render in the BROWSER
+    # zone OR an explicit interface-locale render -- never a server-tz shift.
+    # Asserted on the live statement, not on the surrounding prose: the
+    # comment above it mentions the pre-fix spelling, and a source-string
+    # assertion that matches that comment pins the comment, not behaviour.
+    assert re.search(
+        r"const _fmtDate = \(value\) => _isoTz\(value\) \|\| "
+        r"new Date\(value\)\.toLocaleString\((?:_fmtLoc)?\);",
+        detail,
+    ), "the naive fallback must render via toLocaleString(), not a tz shift"
+
+
+@needs_node
+def test_panels_js_naive_fallback_follows_the_interface_locale():
+    """The naive fallback is a BEHAVIOUR, pinned by driving it through node.
+
+    Review (chaitanya-y20, 2026-12-04): the previous assertion
+    ``"new Date(value).toLocaleString()" in detail`` only passed because a
+    DOC COMMENT still spelled the pre-fix expression -- rewording the comment
+    turned the test red while the code was untouched, and deleting the
+    fallback entirely would have kept it green.  Drive the real expression
+    with ``_locale`` set instead.
+    """
+    fmt_expr = _extract_fmt_date_expr(PANELS_JS)
+    script_body = textwrap.dedent(
+        f"""
+        {fmt_expr}
+        const out = {{
+          naive:          _fmtDate('2026-09-24T09:00:00'),
+          browserDefault: new Date('2026-09-24T09:00:00').toLocaleString(),
+          explicit:       _fmtDate('2026-09-24T09:00:00-03:00'),
+        }};
+        process.stdout.write(JSON.stringify(out));
+        """
+    )
+    result = _run_js(tz="UTC", speech_tag="de-DE", script_body=script_body)
+    # German interface on an English browser: the naive fallback renders in
+    # the interface language, not the browser default.
+    assert "24.9.2026" in result["naive"], result["naive"]
+    assert "AM" not in result["naive"], result["naive"]
+    # Control: the browser default is still English, so the German output
+    # above can only have come from the interface tag.
+    assert "AM" in result["browserDefault"], result["browserDefault"]
+    # The offset-carrying path still reads its wall clock from the string.
+    assert "9:00" in result["explicit"] or "09:00" in result["explicit"], result["explicit"]
+
+
+@needs_node
+def test_panels_js_naive_fallback_survives_a_missing_or_invalid_locale():
+    """A missing / invalid interface tag must fall back, never throw."""
+    fmt_expr = _extract_fmt_date_expr(PANELS_JS)
+    script_body = textwrap.dedent(
+        f"""
+        {fmt_expr}
+        process.stdout.write(JSON.stringify({{
+          naive: _fmtDate('2026-09-24T09:00:00'),
+        }}));
+        """
+    )
+    for speech_tag in (None, "xx-XX", "de_DE"):
+        result = _run_js(tz="UTC", speech_tag=speech_tag, script_body=script_body)
+        assert "9/24/2026" in result["naive"], (speech_tag, result["naive"])
 
 
 def test_panels_js_falls_back_when_helper_out_of_scope():
