@@ -23,10 +23,8 @@ not on the request echo.
 
 from __future__ import annotations
 
-import importlib
 import io
 import json
-import sys
 from pathlib import Path
 
 import pytest
@@ -167,11 +165,21 @@ def test_falls_back_to_pause_job_when_create_job_lacks_paused(tmp_cron_dir, monk
     real_pause = cron_jobs.pause_job
     calls = []
 
-    def create_without_paused(**kwargs):
-        # Signature-level probe: this wrapper exposes no ``paused`` parameter,
-        # exactly like an older Agent.
-        assert "paused" not in kwargs
-        return real_create(**kwargs)
+    # An explicit signature without ``paused`` and without ``**kwargs``, the
+    # way an older Agent's create_job() looks. ``**kwargs`` would count as
+    # accepting ``paused`` (the route probes the signature), so it would
+    # exercise the create path instead of the pause_job fallback.
+    def create_without_paused(prompt, schedule, name=None, deliver="local",
+                              skills=None, model=None, provider=None):
+        return real_create(
+            prompt=prompt,
+            schedule=schedule,
+            name=name,
+            deliver=deliver,
+            skills=skills or [],
+            model=model,
+            provider=provider,
+        )
 
     def pause_spy(job_id, reason=None):
         calls.append(job_id)
