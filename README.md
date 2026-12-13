@@ -965,3 +965,17 @@ Configurable assistant display name, thinking/reasoning block display, and a log
 ```
 git@github.com:nesquena/hermes-webui.git
 ```
+
+## Two-Container Deployments: Manual Cron "Run Now"
+
+In split Docker setups (Web UI and Agent/Gateway in separate containers), a manual Run Now from the Web UI can fail with:
+
+> GatewayClientError: Gateway connection failed; no local fallback
+
+Cause: the Web UI container dials the gateway loopback WebSocket (127.0.0.1), which points at itself, not the Agent container.
+
+Recommended behavior: queue the run into the gateway’s in-process ticker instead of dialing from the Web UI container:
+- If `get_ticker_heartbeat_age() < 180s`, call `trigger_job(job_id)` and return `{ status: "queued", next_run_at }`.
+- The gateway claims and executes the run; in `executions.db` the row shows `source=builtin` and an empty `error`.
+
+Persistence note: `/app` is re-populated from `/apptoo` on container start. Place handler changes in `/apptoo` and mirror to `/app` on boot via an idempotent root-only hook.
