@@ -15254,30 +15254,39 @@ def _reconcile_api_content_sidecars(sidecar_messages: list, state_messages: list
     source_index_by_id = {id(message): index for index, message in enumerate(state)}
     full_state = [message for message in state_messages or () if isinstance(message, dict)]
 
-    def _reply_bucket(messages):
+    def _reply_index(messages):
         buckets = {}
+        identities = set()
         for position, message in enumerate(messages):
+            if _message_sidecar_role(message) != "assistant":
+                continue
+            for identity in (_stable_message_identity_details, _state_db_row_identity_details):
+                value, valid = identity(message)
+                if valid and value is not None:
+                    identities.add((identity, value))
             timestamp = _message_exact_timestamp(message)
-            if _message_sidecar_role(message) == "assistant" and timestamp is not None:
+            if timestamp is not None:
                 second = _normalized_message_timestamp_for_key(timestamp)
                 buckets.setdefault(second, []).append(position)
-        return buckets
+        return buckets, identities
 
-    sidecar_replies = _reply_bucket(sidecar)
-    state_replies = _reply_bucket(full_state)
+    sidecar_replies, sidecar_ids = _reply_index(sidecar)
+    state_replies, state_ids = _reply_index(full_state)
+    shared_reply_ids = sidecar_ids & state_ids
 
     def _reply_pair_compatible(target, source) -> bool:
         # Equal visible text (often empty) cannot establish which invocation
         # followed a repeated prompt. Leave tool turns to stronger anchors.
         if target.get("tool_calls") or source.get("tool_calls"):
             return False
-        target_api_content = _session_message_api_content_key(target)
-        source_api_content = _session_message_api_content_key(source)
-        return _message_identity_compatible(target, source) and (
-            target_api_content is None
-            or source_api_content is None
-            or target_api_content == source_api_content
-        )
+        # A reply identified on both sides belongs to that occurrence even
+        # when clock skew puts its counterpart outside the current second.
+        for identity in (_stable_message_identity_details, _state_db_row_identity_details):
+            left, _ = identity(target)
+            right, _ = identity(source)
+            if left != right and ((identity, left) in shared_reply_ids or (identity, right) in shared_reply_ids):
+                return False
+        return _message_private_identity_compatible(target, source) and _visible_content_compatible(target, source)
 
     for position, source_message in enumerate(full_state[:-1]):
         source_index = source_index_by_id.get(id(source_message))

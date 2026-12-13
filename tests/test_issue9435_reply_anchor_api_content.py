@@ -199,3 +199,15 @@ def test_issue9435_persisted_session_get_returns_one_user_turn(tmp_path):
         "all": [200, ["user", "assistant"]],
         "30": [200, ["user", "assistant"]],
     }
+
+
+@pytest.mark.parametrize("reconcile", [merge_session_messages_append_only, state_db_delta_after_context])
+@pytest.mark.parametrize("identity", ["id", "_state_db_row_id"])
+def test_shared_reply_identity_outside_bucket_blocks_wrong_repeat(reconcile, identity):
+    sidecar = _turn(103.9, 105.1) + _turn(105.2, 106.1)
+    state = _turn(103.8, 104.9) + _turn(104.95, 105.95, api_content=WIRE)
+    sidecar[3][identity] = state[3][identity] = 42
+
+    reconcile(sidecar, state)
+
+    assert "api_content" not in sidecar[0]
