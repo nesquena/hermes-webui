@@ -18,18 +18,23 @@ STREAMING_PY = (REPO_ROOT / "api" / "streaming.py").read_text(encoding="utf-8")
 
 
 def _native_goal_impl(monkeypatch):
-    """Return the Agent module defining ``GoalManager``, with its checkout on sys.path.
+    """Return the Agent module that defines ``GoalManager``, with its checkout on sys.path.
 
-    Newer Agents split ``hermes_cli.goals`` into a facade over
-    ``hermes_cli.goals.manager``. The private cache and the ``judge_goal`` global
-    used by ``GoalManager`` live in the defining module, not the facade. Older
-    Agents still define both in ``hermes_cli.goals`` itself.
+    Agent 1e22223f ("refactor(goals): /goal becomes the hermes_cli/goals/ package") moved
+    ``hermes_cli/goals.py`` to ``hermes_cli/goals/manager.py``. ``hermes_cli.goals`` is now a
+    facade re-exporting the public API, while the private ``_DB_CACHE`` and the ``judge_goal``
+    global that ``GoalManager`` calls stay in ``hermes_cli.goals.manager``. On older Agents the
+    defining module is ``hermes_cli.goals`` itself. Clear and patch there, where the names are
+    looked up; the facade has no ``_DB_CACHE``, and patching its ``judge_goal`` reaches no
+    ``GoalManager`` call.
+
+    The checkout is the nearest parent holding ``hermes_state.py`` (the sibling top-level
+    module these tests import), not ``goals.__file__.parents[1]``: on the package that is
+    ``hermes_cli/``, not the checkout.
     """
     native_goals = pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
     impl = importlib.import_module(native_goals.GoalManager.__module__)
-    impl_file = getattr(impl, "__file__", None)
-    assert impl_file, f"goal implementation has no __file__: {impl.__name__}"
-    here = Path(impl_file).resolve()
+    here = Path(impl.__file__).resolve()
     checkout = next((p for p in here.parents if (p / "hermes_state.py").is_file()), None)
     assert checkout is not None, f"no Agent checkout (hermes_state.py) above {here}"
     monkeypatch.syspath_prepend(str(checkout))
@@ -294,13 +299,13 @@ def test_profile_goal_context_isolated_across_threads(monkeypatch, tmp_path):
 def test_profile_goal_falls_back_when_session_db_path_is_frozen(monkeypatch, tmp_path):
     """A context API alone cannot make an import-time SessionDB path profile-safe."""
     from api import goals as webui_goals
-    native_goals = _native_goal_impl(monkeypatch)
     # Ensure the agent dir is on sys.path before importing the sibling top-level
     # `hermes_state` module. importorskip("hermes_cli.goals") can succeed from a
     # cached sys.modules entry even after a prior shard test stripped the agent
     # dir from sys.path, but the bare `import hermes_state` below is uncached and
     # would then fail with ModuleNotFoundError under full-suite ordering (every
     # other test in this file already does this prepend).
+    native_goals = _native_goal_impl(monkeypatch)
     import hermes_state
 
     frozen_db_path = tmp_path / "frozen-home" / "state.db"
