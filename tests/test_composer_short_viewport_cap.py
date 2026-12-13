@@ -91,6 +91,7 @@ def test_single_row_fits_at_extra_large_font(browser, fallback):
     try:
         page.goto(BASE + "/", wait_until="domcontentloaded")
         page.wait_for_selector("#msg", state="attached")
+        page.wait_for_function("() => S._bootReady")
         result = page.evaluate("""async fallback => {
           const ta = document.getElementById('msg');
           document.documentElement.dataset.fontSize = 'xlarge';
