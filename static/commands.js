@@ -901,7 +901,7 @@ function _looksLikeVersionedModel(query){
 // straight to _bestModelMatch / _nearestModelSuggestion. Also returns a
 // value->provider_id map so an extras-only winner can be injected with the right
 // provider. (#3368)
-function _buildModelCandidates(sel,groups){
+function _buildModelCandidates(sel,groups,responseUnfilteredGroups){
   const options=[];
   const providerMap={};
   if(Array.isArray(groups)&&groups.length){
@@ -915,6 +915,29 @@ function _buildModelCandidates(sel,groups){
       for(const m of (Array.isArray(g.models)?g.models:[])) push(m);
       for(const m of (Array.isArray(g.extra_models)?g.extra_models:[])) push(m);
     }
+  }
+  // #7777 re-gate finding 5: fold in the UNFILTERED identities so an explicit
+  // `/model <name>` can resolve a model the picker policy hid. The response the
+  // command JUST fetched is authoritative — the global below may be empty
+  // (picker never loaded) or stale (a policy change since it was primed), and
+  // resolving against it made the same query succeed or fail depending on
+  // which page had rendered first. The global stays as a fallback for callers
+  // that only have the last-rendered catalog (fetch failed).
+  const responseUnfiltered=Array.isArray(responseUnfilteredGroups)?responseUnfilteredGroups:[];
+  const globalUnfiltered=(typeof window!=='undefined'&&window&&Array.isArray(window._unfilteredModelGroups))
+    ?window._unfilteredModelGroups:[];
+  const unfiltered=responseUnfiltered.length?responseUnfiltered:globalUnfiltered;
+  for(const g of unfiltered){
+    const pid=(g&&g.provider_id)||'';
+    const push=m=>{
+      if(!m||!m.id) return;
+      if(!options.some(o=>o.value===m.id)){
+        options.push({value:m.id,textContent:m.label||m.id});
+        if(pid&&!(m.id in providerMap)) providerMap[m.id]=pid;
+      }
+    };
+    for(const m of (Array.isArray(g.models)?g.models:[])) push(m);
+    for(const m of (Array.isArray(g.extra_models)?g.extra_models:[])) push(m);
   }
   if(!options.length&&sel){
     for(const o of Array.from(sel.options||[])) options.push({value:o.value,textContent:o.textContent});
@@ -1036,7 +1059,11 @@ async function cmdModel(args){
       }
     }
   } catch(_){/* non-critical, fall through to fuzzy match */}
-  const {options:candidates,providerMap}=_buildModelCandidates(sel,modelsData&&modelsData.groups);
+  const {options:candidates,providerMap}=_buildModelCandidates(
+    sel,
+    modelsData&&modelsData.groups,
+    modelsData&&modelsData._unfiltered_groups
+  );
   const aliasRoute=aliasTarget?_resolveModelAliasTarget(candidates,providerMap,aliasTarget):null;
   // A provider-qualified alias is authoritative. For ordinary text, first try an
   // exact match within the active provider's optgroup, then retain the existing
@@ -1107,10 +1134,23 @@ async function cmdModel(args){
   // provider before selecting so onchange() persists the correct model+provider
   // end-to-end. _ensureModelOptionInDropdown reuses the existing option when one
   // is already rendered. (#3368)
+  //
+  // #7777 round-3 SHOULD-FIX 3: an EXPLICIT `/model <name>` pick is a user
+  // instruction, not a picker re-injection, so the per-provider picker exclude
+  // policy must not veto it. Without the opt-out below an excluded model made
+  // `_ensureModelOptionInDropdown` return null, and:
+  //   * the model was not injected, so the picker snapped back to the previous
+  //     row and `onchange` persisted THAT model — a switch that never happened;
+  //   * an alias target got the same treatment and then reported
+  //     "switched to @openai:gpt-x" while the session silently stayed on
+  //     `gpt-keep`.
+  // The backend still resolves an excluded model when it is requested
+  // explicitly, so honouring the request here is consistent with the server.
   const hasOption=Array.from(sel.options||[]).some(o=>o.value===match);
   const matchProvider=(aliasRoute&&aliasRoute.provider)||providerMap[match]||null;
   if((aliasRoute||!hasOption) && typeof _ensureModelOptionInDropdown==='function'){
-    _ensureModelOptionInDropdown(match,sel,matchProvider);
+    _ensureModelOptionInDropdown(match,sel,matchProvider,
+      {allowExcludedForActiveSession:true,explicitModelCommand:true});
   }else{
     sel.value=match;
   }

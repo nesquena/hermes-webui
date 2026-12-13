@@ -584,7 +584,14 @@ class TestCmdModelFullCatalogWiring:
 
     # Uses the module-scoped commands_src fixture above.
     def test_builds_candidates_from_catalog_groups(self, commands_src):
-        assert "_buildModelCandidates(sel,modelsData&&modelsData.groups)" in commands_src
+        assert "modelsData&&modelsData.groups" in commands_src
+        # #7777 review 6192467822: the command must hand the builder the
+        # unfiltered identities from the response it just fetched, not rely on
+        # a global another page may have primed.
+        assert "modelsData&&modelsData._unfiltered_groups" in commands_src, (
+            "the candidate builder must receive the fetched response's "
+            "unfiltered groups so an explicit /model resolves them"
+        )
 
     def test_helper_reads_models_and_extra_models(self, commands_src):
         idx = commands_src.find("function _buildModelCandidates")
@@ -602,4 +609,9 @@ class TestCmdModelFullCatalogWiring:
     def test_injects_option_for_extras_only_winner(self, commands_src):
         # An extras-only match isn't a rendered <option>; cmdModel must inject it
         # (with provider) before selecting, or sel.value=match silently no-ops.
-        assert "_ensureModelOptionInDropdown(match,sel,matchProvider)" in commands_src
+        # #7777 SHOULD-FIX 3: the call also passes `allowExcludedForActiveSession`
+        # so an explicit `/model` pick bypasses the picker-exclude policy, and
+        # `explicitModelCommand` marks the intent.
+        assert "_ensureModelOptionInDropdown(match,sel,matchProvider," in commands_src
+        assert "allowExcludedForActiveSession" in commands_src
+        assert "explicitModelCommand:true" in commands_src
