@@ -60,14 +60,18 @@ function $(id) { return id === 'kanbanTaskPreview' ? preview : null; }
 function t(k) { return k; }
 function showToast() {}
 function _closeMobileSidebarAfterPanelSelection() {}
-function _kanbanBoardQuery() { return ''; }
+let board = 'ops';
+function _kanbanBoardQuery() { return '?board=' + board; }
 function _kanbanTaskTitle(task) { return task.title || task.id; }
 function _kanbanRenderTaskDetail(data) {
   return `<div data-task="${data.task.id}"><input id="kanbanDependencyInput"><textarea id="kanbanCommentInput"></textarea></div>`;
 }
+let finishPost;
 const posted = [];
 async function api(url, opts) {
-  if (opts && opts.method === 'POST') { posted.push(JSON.parse(opts.body)); return {ok: true}; }
+  if (opts && opts.method === 'POST') { posted.push(JSON.parse(opts.body));
+    if (finishPost) return new Promise((resolve, reject) => { finishPost = {resolve, reject}; });
+    return {ok: true}; }
   const m = url.match(/\/api\/kanban\/tasks\/([^/?]+)/);
   return {task: {id: decodeURIComponent(m[1]), title: 'Task'}};
 }
@@ -110,16 +114,17 @@ function snap() {
 """
 
 
-def _run():
+def _run(harness=HARNESS):
     source = "\n".join([
         _draft_fields_const(),
         extract_function(PANELS, "_kanbanCaptureDetailDrafts"),
         extract_function(PANELS, "_kanbanRestoreDetailDrafts"),
         extract_function(PANELS, "loadKanbanTask", prefix="async function"),
+        extract_function(PANELS, "addKanbanDependency", prefix="async function"),
         extract_function(PANELS, "addKanbanComment", prefix="async function"),
     ])
     result = subprocess.run(
-        [NODE, "-e", HARNESS.replace("__SOURCE__", source)],
+        [NODE, "-e", harness.replace("__SOURCE__", source)],
         capture_output=True, text=True, timeout=20,
     )
     assert result.returncode == 0, result.stderr
@@ -150,3 +155,30 @@ def test_opening_another_task_does_not_carry_the_draft_over():
     assert out["otherTask"]["comment"] == ""
     assert out["otherTask"]["dependency"] == ""
     assert out["otherTask"]["focused"] is None
+
+
+@pytest.mark.parametrize("field", ["kanbanCommentInput", "kanbanDependencyInput"])
+@pytest.mark.parametrize("action", ["refresh-first", "success-first", "edited", "failed", "other-task", "other-board"])
+def test_post_completion_only_clears_matching_draft(field, action):
+    scenario = HARNESS.split("  const out = {};")[0] + """
+      const field = __FIELD__, action = __ACTION__;
+      await loadKanbanTask('t_a');
+      fields[field].value = 't_parent';
+      finishPost = true;
+      const pending = field === 'kanbanCommentInput' ? addKanbanComment('t_a') : addKanbanDependency('t_a');
+      if (action !== 'success-first') await loadKanbanTask('t_a');
+      if (action === 'other-task') await loadKanbanTask('t_b');
+      if (action === 'other-board') board = 'new';
+      if (action.startsWith('other-')) fields[field].value = 't_parent';
+      if (action === 'edited') fields[field].value = 'new text';
+      if (action === 'failed') finishPost.reject(new Error('failed'));
+      else finishPost.resolve({});
+      await pending;
+      if (action === 'success-first') await loadKanbanTask('t_a');
+      console.log(JSON.stringify({value: fields[field].value, task: _kanbanCurrentTaskId}));
+    })();
+    """
+    result = _run(scenario.replace("__FIELD__", json.dumps(field)).replace("__ACTION__", json.dumps(action)))
+    expected = {"refresh-first": "", "success-first": "", "edited": "new text"}
+    assert result["value"] == expected.get(action, "t_parent")
+    assert result["task"] == ("t_b" if action == "other-task" else "t_a")

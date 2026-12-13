@@ -4178,12 +4178,17 @@ async function addKanbanComment(taskId){
   const input = document.getElementById('kanbanCommentInput');
   const body = input ? input.value.trim() : '';
   if (!taskId || !body) return;
+  const board = _kanbanBoardQuery();
+  const submitted = input.value;
   try {
-    await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + '/comments' + _kanbanBoardQuery(), {
+    await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + '/comments' + board, {
       method: 'POST',
       body: JSON.stringify({body}),
     });
-    if (input) input.value = '';
+    if (_kanbanCurrentTaskId !== taskId || _kanbanBoardQuery() !== board) return;
+    // A live detail refresh may have replaced the submitted input.
+    const current = document.getElementById('kanbanCommentInput');
+    if (current && current.value === submitted) current.value = '';
     await loadKanbanTask(taskId);
   } catch(e) { showToast(t('kanban_unavailable') + ': ' + (e.message || e), 'error'); }
 }
@@ -4196,17 +4201,22 @@ async function addKanbanDependency(taskId){
     showToast(t('kanban_dependency_self') || 'A task cannot depend on itself', 'error');
     return;
   }
+  const board = _kanbanBoardQuery();
+  const submitted = input.value;
   try {
     // "Add dependency" on task X means "X depends on linkTo" → linkTo is the
     // prerequisite (parent) that must complete before X (child). The backend
     // models a (parent_id, child_id) row as parent=prerequisite/child=dependent
     // (api/kanban_bridge.py), so linkTo is the parent and the current task is
     // the child. (#3797)
-    await api('/api/kanban/links' + _kanbanBoardQuery(), {
+    await api('/api/kanban/links' + board, {
       method: 'POST',
       body: JSON.stringify({parent_id: linkTo, child_id: taskId}),
     });
-    if (input) input.value = '';
+    if (_kanbanCurrentTaskId !== taskId || _kanbanBoardQuery() !== board) return;
+    // A live detail refresh may have replaced the submitted input.
+    const current = document.getElementById('kanbanDependencyInput');
+    if (current && current.value === submitted) current.value = '';
     await loadKanbanTask(taskId);
   } catch(e) { showToast(t('kanban_unavailable') + ': ' + (e.message || e), 'error'); }
 }
