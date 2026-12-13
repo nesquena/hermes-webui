@@ -12,6 +12,7 @@ import errno
 import io
 import gzip
 import json
+import math
 from api.sse_chunked import end_sse_headers
 import logging
 import mimetypes
@@ -24744,7 +24745,10 @@ def _content_search_wait_seconds():
         value = float(raw)
     except (TypeError, ValueError):
         return 20.0
-    if value < 1:
+    # ``float`` accepts "nan"/"inf". Both slip past ``value < 1``, and a NaN
+    # deadline never satisfies ``remaining <= 0``: a legacy search queued behind
+    # a stuck scan would then wait forever instead of returning what it has.
+    if not math.isfinite(value) or value < 1:
         return 20.0
     return min(value, 600.0)
 
