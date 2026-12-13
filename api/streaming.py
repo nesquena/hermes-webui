@@ -1746,6 +1746,53 @@ def _webui_session_personality_prompt(session, config_data: Optional[dict] = Non
         return None
 
 
+def _owner_bound_personality_config(session, fallback: Optional[dict]) -> Optional[dict]:
+    """Config that owns a session's personality definitions, env-bound.
+
+    The streaming worker reads ``_cfg`` with ``get_config_for_profile_home``,
+    whose ``${VAR}`` expansion runs on a detached thread with no profile
+    binding and therefore falls back to ``os.getenv``. A named profile's
+    personality must resolve against that profile's own ``.env`` (fail-closed,
+    #3961): a reference the owner does not define stays a literal instead of
+    borrowing a server or another profile's value.
+
+    Root/default sessions keep *fallback* -- the ambient reader is already
+    bound to the launch-time env snapshot (``api.paths.STARTUP_ENV``).
+    """
+    profile_name = str(getattr(session, "profile", None) or "").strip()
+    if not profile_name:
+        return fallback
+    try:
+        from api import profiles as _profiles
+        from api.config import _apply_config_defaults
+        if _profiles._is_root_profile(profile_name):
+            return fallback
+        home = _profiles.get_hermes_home_for_profile(profile_name)
+        cfg = _profiles.load_profile_config(home)
+        if not isinstance(cfg, dict):
+            return fallback
+        # Same shape the unbound reader returned: built-in personalities stay
+        # available to a named owner that defines only its own.
+        _apply_config_defaults(cfg)
+        return cfg
+    except Exception:
+        logger.debug(
+            "personality: could not read the config owned by session profile %r; "
+            "keeping the caller's config",
+            profile_name, exc_info=True,
+        )
+        return fallback
+
+
+def _resolve_session_personality_prompt(
+    session, fallback_cfg: Optional[dict] = None,
+) -> Optional[str]:
+    """Personality prompt for *session*, resolved under its owner's env binding."""
+    return _webui_session_personality_prompt(
+        session, config_data=_owner_bound_personality_config(session, fallback_cfg)
+    )
+
+
 def _webui_ephemeral_system_prompt(
     personality_prompt: Optional[str],
     surface_context: Optional[dict] = None,
@@ -16868,7 +16915,12 @@ def _run_agent_streaming(
             # (matches hermes-agent CLI behavior — passes via ephemeral_system_prompt).
             # #8641: shared with the Gateway-routed worker in api/gateway_chat.py,
             # which used to hard-code None here and drop the selection.
-            _personality_prompt = _webui_session_personality_prompt(s, config_data=_cfg)
+            # #8641 follow-up: resolve a NAMED profile's definition under that
+            # profile's own env binding. `_cfg` above is read with the unbound
+            # `get_config_for_profile_home` on this detached thread, so its
+            # `${VAR}` expansion falls back to os.getenv and can inject a
+            # server or another profile's value into the personality text.
+            _personality_prompt = _resolve_session_personality_prompt(s, _cfg)
             # Pass WebUI-only runtime guidance via ephemeral_system_prompt
             # (agent's own mechanism). This preserves any selected personality
             # while making long tool runs emit real user-visible interim text
