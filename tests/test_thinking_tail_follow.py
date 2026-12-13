@@ -880,6 +880,37 @@ const out={};
   out.s26_turn1_scroll=settled1.body.scrollTop;
 }
 
+// ── S27: a legacy boolean snapshot still restores (#8473 gate) ──
+// The snapshot map is allowed to carry a bare boolean — `false` means "this
+// card was closed". A restore that reads with a truthiness guard drops exactly
+// those and leaves the rebuilt card at its default open state.
+{
+  const live=makeThinkingRow('legacy boolean reasoning\nsecond line\nend', true);
+  live.body.clientHeight=200;
+  live.body.scrollHeight=1000;
+  live.body.scrollTop=300;
+
+  const state=_captureWorklogDetailDisclosureState(live.row);
+  let legacyKey=null;
+  for(const k of Array.from(state.keys())){
+    if(typeof k==='string'&&k.charAt(0)!=='_'){
+      legacyKey=k;
+      state.set(k, false);
+    }
+  }
+  out.s27_key_found=!!legacyKey;
+  out.s27_key_present=legacyKey?state.has(legacyKey):false;
+
+  const settled=makeThinkingRow('legacy boolean reasoning\nsecond line\nend', false);
+  settled.card.classList.add('open');
+  settled.body.clientHeight=200;
+  settled.body.scrollHeight=1400;
+  settled.body.scrollTop=0;
+
+  _restoreWorklogDetailDisclosureState(settled.row, state);
+  out.s27_open_after=settled.card.classList.contains('open');
+}
+
 console.log(JSON.stringify(out, null, 2));
 """
 
@@ -1219,4 +1250,13 @@ def test_thinking_card_turn_scoping_differentiates_identical_text():
     out = _run_scenarios()
     assert out["s26_turn0_scroll"] == 300
     assert out["s26_turn1_scroll"] == 0
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+def test_legacy_boolean_closed_snapshot_still_restores():
+    """#8473 gate: `false` is a real snapshot (closed), not a missing one."""
+    out = _run_scenarios()
+    assert out["s27_key_found"] is True
+    assert out["s27_key_present"] is True
+    assert out["s27_open_after"] is False
 

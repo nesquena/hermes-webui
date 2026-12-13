@@ -16387,7 +16387,13 @@ function _restoreWorklogDetailDisclosureState(root, state){
         }
       }
     }
-    if(!saved) return;
+    // Presence, not truthiness (#8473 gate): master guarded on `state.has(key)`,
+    // and a snapshot may legitimately BE a falsy value — the legacy boolean
+    // `false` means "this card was closed". Reading with `if(!saved) return`
+    // skipped those and left the rebuilt card in its default open state, which
+    // is the restoration regression the gate caught. The recovered key above is
+    // already in the map, so the feature still rides the same single read.
+    if(!key||!state.has(key)) return;
     const open=(saved&&typeof saved==='object'&&'open' in saved)?saved.open:saved;
     _setWorklogDetailDisclosureOpen(el, open);
     const scrollTop=(saved&&typeof saved==='object')?Number(saved.scrollTop):0;
