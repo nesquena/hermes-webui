@@ -1,0 +1,520 @@
+"""#9187: a turn or worker for another profile than the process's own reads Agent secrets from its own scope.
+
+WebUI runs the Agent in-process with multiplexing off. With no secret scope bound, the Agent's
+``get_secret()`` / ``get_env_value()`` read the server's ``os.environ``. At startup that env holds the root
+``.env`` (``init_profile_state`` -> ``_reload_dotenv``), and later values another profile's save wrote.
+Policy: named profiles inherit nothing from the root ``.env``. Shared values come from the launch env; a
+profile's own values come from its own ``.env``, and administrator-managed values win.
+
+These tests drive the real ``api.streaming._run_agent_streaming`` turn and the real
+``profile_env_for_background_worker``. Only the Agent class is a stand-in: its constructor, its
+``run_conversation`` and a tool thread that copies the context (as the Agent's tool executor does) read
+through the REAL Agent ``get_secret`` and ``get_env_value``. Synthetic values only; no network.
+"""
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import os
+import queue
+import sys
+import threading
+import types
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import MappingProxyType
+
+import pytest
+
+import api.config as config_mod
+import api.paths as paths
+import api.profiles as profiles
+import api.streaming as streaming
+
+try:
+    import inspect
+
+    import agent.secret_scope as SS
+    import hermes_constants as HC
+    from hermes_cli.config import get_env_value  # noqa: F401
+    _AGENT = (callable(getattr(SS, "build_profile_secret_scope", None))
+              and callable(getattr(HC, "set_hermes_home_override", None))
+              and hasattr(HC, "_PINNED_PROCESS_HERMES_HOME")
+              and "profile_home" in inspect.signature(SS.set_secret_scope).parameters)
+except Exception:
+    _AGENT = False
+try:
+    from hermes_cli.managed_scope import invalidate_managed_cache, load_managed_env  # noqa: F401
+    _MANAGED = _AGENT
+except Exception:
+    _MANAGED = False
+
+needs_agent = pytest.mark.skipif(not _AGENT, reason="Hermes Agent with stamped secret scopes not importable")
+
+SENTINEL = "named-turn-secret-scope test sentinel"
+ROOT_ENV = {"PROOF_ROOT_ONLY": "root-only-v", "PROOF_ROOT_LAUNCHED": "root-launched-v"}
+# The launch env: an operator export, a root .env value the launcher sourced, and keys the profile or
+# the managed scope also set. TERMINAL_* is process-global (get_secret reads it from os.environ).
+STARTUP = {"PROOF_LAUNCH_ONLY": "launch-v", "PROOF_ROOT_LAUNCHED": "root-launched-v",
+           "PROOF_OVERRIDDEN": "launch-over-v", "PROOF_MANAGED_OVER": "launch-m-v",
+           "TERMINAL_PROOF_GLOBAL": "launch-global-v"}
+ALPHA_ENV = {"ALPHA_OWN": "alpha-own-v", "PROOF_OVERRIDDEN": "alpha-over-v", "PROOF_MANAGED_OVER": "alpha-m-v"}
+MANAGED_ENV = {"PROOF_MANAGED_OVER": "managed-v"}
+SAVED = {"BETA_SAVED": "beta-saved-v"}  # left in os.environ by a save made as another profile
+PROBE = ("PROOF_ROOT_ONLY", "PROOF_ROOT_LAUNCHED", "PROOF_LAUNCH_ONLY", "ALPHA_OWN", "PROOF_OVERRIDDEN",
+         "PROOF_MANAGED_OVER", "BETA_SAVED")
+
+
+def _write_env(path: Path, values: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(f"{k}={v}\n" for k, v in values.items()), encoding="utf-8")
+
+
+@pytest.fixture
+def tree(tmp_path, monkeypatch):
+    """Root + alpha + beta homes, the root launch env, and the root .env loaded the way startup loads it."""
+    root = tmp_path / "home" / ".hermes"
+    homes = {"default": root, "alpha": root / "profiles" / "alpha", "beta": root / "profiles" / "beta",
+             "ws": tmp_path / "workspace"}
+    for p in homes.values():
+        p.mkdir(parents=True, exist_ok=True)
+    _write_env(root / ".env", ROOT_ENV)
+    _write_env(homes["alpha"] / ".env", ALPHA_ENV)
+    _write_env(homes["beta"] / ".env", {"BETA_OWN": "beta-own-v"})
+    for key in {*ROOT_ENV, *STARTUP, *ALPHA_ENV, *SAVED, "BETA_OWN", "HERMES_MANAGED_DIR"}:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setattr(paths, "STARTUP_ENV", MappingProxyType(dict(STARTUP)))
+    monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME", "")
+    monkeypatch.setattr(profiles, "_DEFAULT_HERMES_HOME", root)
+    monkeypatch.setattr(profiles, "_PROCESS_PROFILE_HOME", str(root))
+    monkeypatch.setattr(profiles, "_ROOT_ENV_LAUNCH_READINGS", {}, raising=False)
+    monkeypatch.setattr(profiles, "_loaded_profile_env_keys", set())
+    monkeypatch.setattr(profiles, "get_hermes_home_for_profile",
+                        lambda name: homes[name if name and name != "default" else "default"])
+    if _AGENT:
+        monkeypatch.setattr(HC, "_PINNED_PROCESS_HERMES_HOME", str(root))
+    for key, value in STARTUP.items():
+        monkeypatch.setenv(key, value)  # the launcher's exports
+    profiles._reload_dotenv(root)  # startup: init_profile_state loads the root .env into os.environ
+    assert os.environ.get("PROOF_ROOT_ONLY") == "root-only-v"
+    for key, value in SAVED.items():
+        monkeypatch.setenv(key, value)
+    return homes
+
+
+@pytest.fixture
+def managed(tmp_path, monkeypatch):
+    if not _MANAGED:
+        pytest.skip("this Agent has no administrator-managed scope")
+    d = tmp_path / "managed"
+    _write_env(d / ".env", MANAGED_ENV)
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(d))
+    invalidate_managed_cache()
+    yield d
+    invalidate_managed_cache()
+
+
+def _probe() -> dict:
+    from agent.secret_scope import get_secret
+    from hermes_cli.config import get_env_value
+    return {name: (get_secret(name), get_env_value(name)) for name in PROBE}
+
+
+def _secret(observed, name):
+    """The value a body read for *name*: get_secret and get_env_value must agree."""
+    got_secret, got_env_value = observed[name]
+    assert got_secret == got_env_value, (name, observed[name])
+    return got_secret
+
+
+# ── (a) unit: the shared launch layer, the mapping, bind/reset ────────────────────────────────────────
+
+def test_split_leaves_launcher_sourced_root_values_out_and_keeps_the_startup_reading(tree):
+    shared, root_keys, readers = profiles._shared_launch_env_split()
+    assert root_keys == {"PROOF_ROOT_LAUNCHED": 0}, "matched by the Agent's reading first"
+    assert "PROOF_ROOT_LAUNCHED" not in shared
+    assert shared["PROOF_LAUNCH_ONLY"] == "launch-v"
+    assert len(readers) == 3
+    # Settings changes the root value after startup: the launcher's export is still root's, not shared.
+    _write_env(tree["default"] / ".env", {"PROOF_ROOT_LAUNCHED": "changed-later"})
+    assert "PROOF_ROOT_LAUNCHED" not in profiles._shared_launch_env_split()[0]
+
+
+def test_split_reads_no_root_env_when_the_launcher_sourced_a_named_home(tree, monkeypatch):
+    monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME", str(tree["alpha"]))
+    monkeypatch.setattr(profiles, "_named_launch_home_readings", lambda: ())
+    shared, root_keys, _ = profiles._shared_launch_env_split()
+    assert root_keys == {}
+    assert shared["PROOF_ROOT_LAUNCHED"] == "root-launched-v", "an operator export equal to root's is kept"
+
+
+@needs_agent
+def test_mapping_is_the_launch_layer_under_the_profiles_own_scope(tree):
+    mapping = profiles.profile_secret_scope_mapping(tree["alpha"])
+    assert mapping["PROOF_LAUNCH_ONLY"] == "launch-v"
+    assert mapping["ALPHA_OWN"] == "alpha-own-v"
+    assert mapping["PROOF_OVERRIDDEN"] == "alpha-over-v", "the profile's own .env beats the launch env"
+    for absent in ("PROOF_ROOT_ONLY", "PROOF_ROOT_LAUNCHED", "BETA_SAVED", "BETA_OWN", "TERMINAL_PROOF_GLOBAL"):
+        assert absent not in mapping, absent
+
+
+@needs_agent
+def test_mapping_lets_the_managed_env_win(tree, managed):
+    assert profiles.profile_secret_scope_mapping(tree["alpha"])["PROOF_MANAGED_OVER"] == "managed-v"
+
+
+def test_removing_a_launch_layer_name_restores_it_and_own_only_names_go(tree):
+    """The removal forms an Agent refresh may use (pop, del, clear) keep the launch layer and the home stamp."""
+    mapping = profiles.profile_secret_scope_mapping(tree["alpha"])
+    assert mapping.pop("PROOF_OVERRIDDEN") == "alpha-over-v"
+    assert mapping["PROOF_OVERRIDDEN"] == "launch-over-v", "a dropped own value must reveal the launch value"
+    del mapping["PROOF_LAUNCH_ONLY"]
+    assert mapping["PROOF_LAUNCH_ONLY"] == "launch-v"
+    assert mapping.pop("ALPHA_OWN") == "alpha-own-v" and "ALPHA_OWN" not in mapping
+    assert mapping.pop("ALPHA_OWN", "gone") == "gone"
+    with pytest.raises(KeyError):
+        del mapping["ALPHA_OWN"]
+    mapping.clear()
+    assert mapping["PROOF_LAUNCH_ONLY"] == "launch-v" and mapping["HERMES_HOME"] == str(tree["alpha"])
+    assert "PROOF_ROOT_LAUNCHED" not in mapping and "ALPHA_OWN" not in mapping
+
+
+@needs_agent
+def test_bind_routes_another_profile_and_leaves_the_process_profile_alone(tree):
+    assert SS.current_secret_scope() is None
+    assert profiles.bind_routed_profile_secret_scope(str(tree["default"])) is None, "process home: no-op"
+    assert SS.get_secret("PROOF_ROOT_ONLY") == "root-only-v", "the process profile keeps os.environ"
+    handle = profiles.bind_routed_profile_secret_scope(str(tree["alpha"]))
+    try:
+        assert handle is not None
+        assert Path(SS.current_secret_scope_home()) == tree["alpha"]
+        assert SS.get_secret("PROOF_ROOT_ONLY") is None, "a routed miss must not read the root .env"
+        assert SS.get_secret("BETA_SAVED") is None
+        assert SS.get_secret("PROOF_LAUNCH_ONLY") == "launch-v"
+        assert SS.get_secret("ALPHA_OWN") == "alpha-own-v"
+    finally:
+        profiles.reset_routed_profile_secret_scope(handle)
+    assert SS.current_secret_scope() is None
+    profiles.reset_routed_profile_secret_scope(None)  # no-op
+
+
+def test_bind_is_a_no_op_without_an_agent_secret_scope(tree, monkeypatch):
+    monkeypatch.setattr(profiles, "_resolve_secret_scope_module", lambda: None)
+    assert profiles.bind_routed_profile_secret_scope(str(tree["alpha"])) is None
+
+
+# ── (b) background workers ─────────────────────────────────────────────────────────────────────────────
+
+@needs_agent
+def test_background_worker_routes_a_named_profile_and_keeps_the_process_profiles_mapping(tree, monkeypatch):
+    with profiles.profile_env_for_background_worker("alpha", "test worker", scope_skill_modules=False):
+        named = {n: SS.get_secret(n) for n in PROBE}
+        named_scope = dict(SS.current_secret_scope() or {})
+    assert named["PROOF_ROOT_ONLY"] is None and named["BETA_SAVED"] is None
+    assert named["PROOF_LAUNCH_ONLY"] == "launch-v", "a named worker lacked the shared launch layer"
+    assert named["ALPHA_OWN"] == "alpha-own-v"
+    assert named_scope["HERMES_HOME"] == str(tree["alpha"]), "#9084: the mapping names the home it was built for"
+    # alpha as the process profile (a saved active profile): master's mapping, exactly.
+    monkeypatch.setattr(profiles, "_PROCESS_PROFILE_HOME", str(tree["alpha"]))
+    monkeypatch.setattr(HC, "_PINNED_PROCESS_HERMES_HOME", str(tree["alpha"]))
+    expected = profiles.filter_runtime_env_for_gateway_parity(profiles.get_profile_runtime_env(tree["alpha"]))
+    expected["HERMES_HOME"] = str(tree["alpha"])
+    with profiles.profile_env_for_background_worker("alpha", "test worker", scope_skill_modules=False):
+        own_scope = dict(SS.current_secret_scope() or {})
+    assert own_scope == expected
+    assert SS.current_secret_scope() is None
+
+
+# ── (b) the real streaming turn ────────────────────────────────────────────────────────────────────────
+
+def _make_agent_cls(record, gate=None, on_construct=None):
+    class ProbeAgent:
+        def __init__(self, session_id=None, skip_memory=False, **kwargs):
+            self.session_id = session_id
+            self._memory_manager = None
+            if on_construct is not None:
+                on_construct()
+            record.setdefault(session_id, {})["construct"] = _probe()
+
+        def run_conversation(self, *args, **kwargs):
+            rec = record.setdefault(self.session_id, {})
+            rec["turn"] = _probe()
+            ctx = contextvars.copy_context()  # the Agent's tool executor propagates the context
+            with ThreadPoolExecutor(1) as pool:
+                rec["tool_thread"] = pool.submit(ctx.run, _probe).result()
+            if gate is not None and gate.get("sid") == self.session_id:
+                gate["entered"].set()
+                assert gate["release"].wait(30)
+                rec["after_concurrent"] = _probe()
+            raise RuntimeError(SENTINEL)
+
+    return ProbeAgent
+
+
+@pytest.fixture
+def run_turn(monkeypatch, tree):
+    sessions: dict = {}
+
+    class _FakeMeter:
+        def __getattr__(self, name):
+            if name == "get_interval":
+                return lambda: 11.0
+            if name == "get_stats":
+                return lambda *a, **k: {}
+            return lambda *a, **k: None
+
+    noop = lambda *a, **k: None  # noqa: E731
+    agent_box: dict = {}
+    monkeypatch.setattr(streaming, "register_active_run", noop)
+    monkeypatch.setattr(streaming, "update_active_run", noop)
+    monkeypatch.setattr(streaming, "get_session", lambda sid: sessions[sid])
+    monkeypatch.setattr(streaming, "_get_session_agent_lock", lambda sid: contextlib.nullcontext())
+    monkeypatch.setattr(streaming, "_prewarm_skill_tool_modules", lambda: None)
+    monkeypatch.setattr(streaming, "_install_streaming_cronjob_profile_wrapper", lambda: None)
+    monkeypatch.setattr(streaming, "_get_ai_agent", lambda: agent_box["cls"])
+    monkeypatch.setattr(streaming, "_build_session_db_for_stream", lambda path: None)
+    monkeypatch.setattr(streaming, "_materialize_pending_user_turn_before_error", noop)
+    monkeypatch.setattr(streaming, "_snapshot_and_append_partial_on_error", noop)
+    monkeypatch.setattr(streaming, "append_turn_journal_event_for_stream", noop)
+    monkeypatch.setattr(streaming, "meter", lambda: _FakeMeter())
+    monkeypatch.setattr(streaming, "RunJournalWriter", lambda *a, **k: None)
+    monkeypatch.setattr(streaming, "resolve_model_provider",
+                        lambda model_with_provider_context, explicitly_picked=None: (model_with_provider_context, None, None))
+    monkeypatch.setattr(streaming, "_runtime_preferred_base_url", lambda rt, provider, configured_base_url: configured_base_url)
+    monkeypatch.setattr(streaming, "_apply_profile_home_context_to_streaming_model",
+                        lambda model, provider_context, profile_home, has_profile: (model, provider_context, False))
+    monkeypatch.setattr(config_mod, "_resolve_cli_toolsets", lambda cfg: [])
+    monkeypatch.setattr(config_mod, "get_config_for_profile_home", lambda profile_home, **kwargs: {})
+    fake_mcp = types.ModuleType("tools.mcp_tool")
+    fake_mcp.discover_mcp_tools = lambda *a, **k: None
+    monkeypatch.setitem(sys.modules, "tools.mcp_tool", fake_mcp)
+    monkeypatch.setattr(profiles, "_skill_modules_support_profile_home", lambda profile_home: True)
+    monkeypatch.setattr(profiles, "snapshot_skill_home_modules", lambda: None)
+    monkeypatch.setattr(profiles, "patch_skill_home_modules", noop)
+    monkeypatch.setattr(profiles, "restore_skill_home_modules", noop)
+    monkeypatch.setattr(streaming, "_streaming_hermes_home_override_available", None)
+    monkeypatch.setattr(profiles, "_hermes_home_override_available", None)
+
+    def _run(*, profile, agent_cls, session_id=None):
+        agent_box["cls"] = agent_cls
+        session_id = session_id or f"ntss-{profile or 'root'}-{uuid.uuid4().hex[:8]}"
+        stream_id = f"{session_id}-stream"
+        workspace = tree["ws"]
+
+        class _Session:
+            def __init__(self):
+                self.session_id = session_id
+                self.workspace = str(workspace)
+                self.profile = profile
+                self.model = "gpt-4"
+                self.model_provider = "hermes"
+                self.messages = []
+                self.context_messages = []
+                self.path = str(workspace / f"{session_id}.json")
+                self.active_stream_id = stream_id
+                self.pending_user_message = None
+                self.pending_started_at = None
+                self.pending_user_source = None
+                self.pending_attachments = []
+
+            def save(self, *args, **kwargs):
+                return None
+
+        sessions[session_id] = _Session()
+        streaming.STREAMS[stream_id] = queue.Queue()
+        try:
+            streaming._run_agent_streaming(session_id=session_id, msg_text="hi", model="gpt-4",
+                                           workspace=str(workspace), stream_id=stream_id)
+        finally:
+            streaming.STREAMS.pop(stream_id, None)
+        return session_id
+
+    yield _run
+    with config_mod.SESSION_AGENT_CACHE_LOCK:
+        for sid in sessions:
+            config_mod.SESSION_AGENT_CACHE.pop(sid, None)
+
+
+def _assert_named_alpha(observed, *, managed_scope=False):
+    assert _secret(observed, "PROOF_ROOT_ONLY") is None, "the root .env reached a named profile"
+    assert _secret(observed, "PROOF_ROOT_LAUNCHED") is None, "a launcher-sourced root value reached a named profile"
+    assert _secret(observed, "BETA_SAVED") is None, "another profile's save reached a named profile"
+    assert _secret(observed, "PROOF_LAUNCH_ONLY") == "launch-v", "the shared launch env is missing"
+    assert _secret(observed, "ALPHA_OWN") == "alpha-own-v"
+    assert _secret(observed, "PROOF_OVERRIDDEN") == "alpha-over-v", "the profile's own .env must beat the launch env"
+    if managed_scope:
+        assert _secret(observed, "PROOF_MANAGED_OVER") == "managed-v", "the managed .env must win"
+
+
+@needs_agent
+def test_named_turn_resolves_from_its_own_scope_and_the_process_profile_turn_is_unchanged(tree, run_turn):
+    record: dict = {}
+    alpha = run_turn(profile="alpha", agent_cls=_make_agent_cls(record))
+    root = run_turn(profile=None, agent_cls=_make_agent_cls(record))
+    assert {"construct", "turn", "tool_thread"} <= set(record[alpha]), record.get(alpha)
+    for stage in ("construct", "turn", "tool_thread"):
+        _assert_named_alpha(record[alpha][stage])
+    for stage in ("construct", "turn", "tool_thread"):
+        assert _secret(record[root][stage], "PROOF_ROOT_ONLY") == "root-only-v", "the root turn lost its own .env"
+    assert SS.current_secret_scope() is None, "the turn left its secret scope bound"
+
+
+@needs_agent
+def test_named_turn_takes_the_managed_env_over_its_own_and_the_launch_env(tree, managed, run_turn):
+    record: dict = {}
+    alpha = run_turn(profile="alpha", agent_cls=_make_agent_cls(record))
+    for stage in ("construct", "turn", "tool_thread"):
+        _assert_named_alpha(record[alpha][stage], managed_scope=True)
+
+
+@needs_agent
+def test_root_turn_during_a_named_turn_keeps_root_values_and_the_named_turn_stays_routed(tree, run_turn):
+    record: dict = {}
+    gate = {"entered": threading.Event(), "release": threading.Event()}
+    gate["sid"] = f"ntss-alpha-{uuid.uuid4().hex[:8]}"
+    alpha_cls = _make_agent_cls(record, gate)
+    errors: list = []
+
+    def alpha_body():
+        try:
+            run_turn(profile="alpha", agent_cls=alpha_cls, session_id=gate["sid"])
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+            gate["entered"].set()
+
+    worker = threading.Thread(target=alpha_body, daemon=True)
+    worker.start()
+    assert gate["entered"].wait(60), "the named turn never reached run_conversation"
+    try:
+        assert not errors, errors
+        root = run_turn(profile=None, agent_cls=_make_agent_cls(record))
+    finally:
+        gate["release"].set()
+        worker.join(60)
+    assert not errors, errors
+    for stage in ("construct", "turn", "tool_thread"):
+        assert _secret(record[root][stage], "PROOF_ROOT_ONLY") == "root-only-v", \
+            "a concurrent named turn changed the root turn's values"
+    _assert_named_alpha(record[gate["sid"]]["turn"])
+    _assert_named_alpha(record[gate["sid"]]["after_concurrent"])
+
+
+# ── (c) a plugin secret-source reconcile inside a routed body ──────────────────────────────────────────
+# Plugin discovery (AIAgent tool setup, agent/agent_init.py) reconciles secret sources and then calls the
+# Agent's refresh_installed_secret_scope, which replaces the installed mapping in place with
+# owner_secret_scope(home): for a routed home the profile's own scope only. The routed mapping must come
+# back as profile_secret_scope_mapping(home): the launch layer kept, fresh own/source values on top.
+
+PLUGIN_SOURCE = "ntssgatesource"
+PLUGIN_KEY = "PROOF_PLUGIN_OWN"
+
+
+@pytest.fixture
+def plugin_source(tree, monkeypatch):
+    """A synthetic bulk secret source registered as a plugin and enabled in alpha's config. Yields the
+    values it supplies (mutable: clear it to revoke) and the Agent's real reconcile entry point."""
+    try:
+        from agent.secret_sources import registry
+        from agent.secret_sources.base import FetchResult, SecretSource
+        from hermes_cli.env_loader import reset_secret_source_cache
+        from hermes_cli.plugins import PluginManager
+    except Exception:
+        pytest.skip("this Agent has no plugin secret sources")
+    if not _AGENT or not hasattr(SS, "refresh_installed_secret_scope"):
+        pytest.skip("this Agent does not refresh an installed secret scope")
+    supplied = {PLUGIN_KEY: "plugin-v"}
+
+    class _Source(SecretSource):
+        name = PLUGIN_SOURCE
+        label = "Synthetic test source"
+        shape = "bulk"
+
+        def is_enabled(self, cfg):
+            return True
+
+        def fetch(self, cfg, home_path):
+            return FetchResult(secrets=dict(supplied))
+
+    (tree["alpha"] / "config.yaml").write_text(f"secrets:\n  {PLUGIN_SOURCE}:\n    enabled: true\n",
+                                               encoding="utf-8")
+    monkeypatch.delenv(PLUGIN_KEY, raising=False)
+    source = _Source()
+    previous = registry.snapshot_registration(PLUGIN_SOURCE)
+    assert registry.register_source(source, replace=True)
+    reset_secret_source_cache(tree["alpha"])
+
+    def reconcile():
+        PluginManager()._refresh_secret_sources_after_discovery()
+
+    try:
+        yield supplied, reconcile
+    finally:
+        registry.restore_registration(PLUGIN_SOURCE, source, previous)
+        if previous is None:
+            getattr(registry, "_SOURCE_ORIGINS", {}).pop(PLUGIN_SOURCE, None)
+            getattr(registry, "_BOOTSTRAP_DECLS", {}).pop((None, PLUGIN_SOURCE), None)
+        reset_secret_source_cache(tree["alpha"])
+
+
+def _assert_refreshed_alpha(observed, plugin):
+    assert plugin == "plugin-v", "the reconcile never refreshed the bound scope (the test proves nothing)"
+    _assert_named_alpha(observed)
+
+
+@needs_agent
+def test_a_plugin_refresh_in_a_routed_body_keeps_the_launch_layer_and_drops_revoked_values(tree, plugin_source):
+    supplied, reconcile = plugin_source
+    alpha = tree["alpha"]
+    home_token = HC.set_hermes_home_override(str(alpha))
+    handle = profiles.bind_routed_profile_secret_scope(str(alpha))
+    try:
+        assert handle is not None
+        _assert_named_alpha(_probe())
+        reconcile()
+        _assert_refreshed_alpha(_probe(), SS.get_secret(PLUGIN_KEY))
+        assert SS.current_secret_scope()["HERMES_HOME"] == str(alpha), "#9084: the refresh dropped the home stamp"
+        assert dict(SS.current_secret_scope()) == dict(profiles.profile_secret_scope_mapping(alpha))
+        # Revocation: the source stops supplying its value and alpha drops its override of a launch value.
+        supplied.clear()
+        _write_env(alpha / ".env", {k: v for k, v in ALPHA_ENV.items() if k != "PROOF_OVERRIDDEN"})
+        reconcile()
+        assert SS.get_secret(PLUGIN_KEY) is None, "a revoked source value survived the refresh"
+        assert SS.get_secret("PROOF_OVERRIDDEN") == "launch-over-v", "a dropped own value must reveal the launch value"
+        assert SS.get_secret("PROOF_LAUNCH_ONLY") == "launch-v"
+        assert SS.get_secret("PROOF_ROOT_ONLY") is None and SS.get_secret("PROOF_ROOT_LAUNCHED") is None
+        assert dict(SS.current_secret_scope()) == dict(profiles.profile_secret_scope_mapping(alpha))
+    finally:
+        profiles.reset_routed_profile_secret_scope(handle)
+        HC.reset_hermes_home_override(home_token)
+    assert SS.current_secret_scope() is None
+
+
+@needs_agent
+def test_a_plugin_refresh_in_a_named_background_worker_keeps_the_launch_layer(tree, plugin_source):
+    _, reconcile = plugin_source
+    with profiles.profile_env_for_background_worker("alpha", "test worker", scope_skill_modules=False):
+        reconcile()
+        observed, plugin = _probe(), SS.get_secret(PLUGIN_KEY)
+        home = SS.current_secret_scope().get("HERMES_HOME")
+    _assert_refreshed_alpha(observed, plugin)
+    assert home == str(tree["alpha"])
+    assert SS.current_secret_scope() is None
+
+
+@needs_agent
+def test_a_plugin_refresh_during_agent_construction_keeps_a_named_turns_launch_layer(tree, plugin_source, run_turn):
+    _, reconcile = plugin_source
+    record: dict = {}
+    plugin: dict = {}
+
+    def construct():
+        reconcile()  # AIAgent's tool setup runs plugin discovery, which reconciles secret sources
+        plugin["value"] = SS.get_secret(PLUGIN_KEY)
+
+    sid = run_turn(profile="alpha", agent_cls=_make_agent_cls(record, on_construct=construct))
+    assert {"construct", "turn", "tool_thread"} <= set(record[sid]), record.get(sid)
+    for stage in ("construct", "turn", "tool_thread"):
+        _assert_refreshed_alpha(record[sid][stage], plugin.get("value"))
+    assert SS.current_secret_scope() is None, "the turn left its secret scope bound"
