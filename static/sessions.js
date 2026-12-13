@@ -9228,11 +9228,7 @@ function _formatInServerTz(date, options, locale) {
     adjusted = new Date(date.getTime() + offsetMin * 60 * 1000);
     opts = { ...options, timeZone: 'UTC' };
   }
-  const tag = (typeof locale === 'string' && locale.trim()) ? locale.trim() : null;
-  let loc = undefined;
-  if (tag) {
-    try { new Intl.DateTimeFormat(tag); loc = tag; } catch (_) { loc = undefined; }
-  }
+  const loc = _validatedLocaleTag(locale);
   // Keep Date's invalid-date and unusual options semantics on the native path.
   // Intl reads non-enumerable options too, which a spread copy would drop.
   if (isNaN(adjusted.getTime()) || (opts !== undefined &&
@@ -9337,15 +9333,11 @@ function _formatSessionDate(timestampMs, nowMs) {
   const options = {month:'short', day:'numeric'};
   if (date.getFullYear() !== now.getFullYear()) options.year = 'numeric';
   // Use the interface locale (_locale._speech) so the sidebar matches the
-  // transcript separators and message footer timestamps.  Validate the tag
-  // the same way _formatInServerTz does — an invalid or missing tag must
-  // degrade to the browser default, never throw a RangeError.
-  const tag = (typeof _locale !== 'undefined' && _locale && _locale._speech)
-    ? String(_locale._speech).trim() : '';
-  let loc;
-  if (tag) {
-    try { new Intl.DateTimeFormat(tag); loc = tag; } catch (_) { loc = undefined; }
-  }
+  // transcript separators and message footer timestamps. The shared validator
+  // caches both valid and invalid tags; a bad tag degrades to the browser
+  // default, never a RangeError.
+  const loc = _validatedLocaleTag((typeof _locale !== 'undefined' && _locale && _locale._speech)
+    ? String(_locale._speech) : '');
   return date.toLocaleDateString(loc, options);
 }
 

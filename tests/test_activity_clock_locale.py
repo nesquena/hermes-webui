@@ -67,6 +67,7 @@ def _run_activity(
         f"""
         const _activityNowSeconds = () => 1700000000;
         {locale_prelude}
+        {_extract_function(UI_JS.read_text(encoding="utf-8"), "_validatedLocaleTag")}
         {_extract_function(UI_JS.read_text(encoding="utf-8"), "_intlFormatter")}
         {_extract_function(UI_JS.read_text(encoding="utf-8"), "_activityClockLabel")}
         {_extract_function(UI_JS.read_text(encoding="utf-8"), "_activityFullClockLabel")}
@@ -201,6 +202,7 @@ def test_explicit_locale_argument_overrides_the_interface_locale():
         f"""
         const _activityNowSeconds = () => 1700000000;
         var _locale = {{ _speech: 'de-DE' }};
+        {_extract_function(UI_JS.read_text(encoding="utf-8"), "_validatedLocaleTag")}
         {_extract_function(UI_JS.read_text(encoding="utf-8"), "_intlFormatter")}
         {_extract_function(UI_JS.read_text(encoding="utf-8"), "_activityClockLabel")}
         {_extract_function(UI_JS.read_text(encoding="utf-8"), "_activityFullClockLabel")}
@@ -243,6 +245,7 @@ def test_invalid_epoch_still_yields_an_empty_label():
         f"""
         const _activityNowSeconds = () => 1700000000;
         var _locale = {{ _speech: 'de-DE' }};
+        {_extract_function(UI_JS.read_text(encoding="utf-8"), "_validatedLocaleTag")}
         {_extract_function(UI_JS.read_text(encoding="utf-8"), "_intlFormatter")}
         {_extract_function(UI_JS.read_text(encoding="utf-8"), "_activityClockLabel")}
         {_extract_function(UI_JS.read_text(encoding="utf-8"), "_activityFullClockLabel")}

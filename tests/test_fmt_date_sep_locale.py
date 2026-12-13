@@ -61,7 +61,7 @@ def _run(fn_source: str) -> dict:
 
 
 def test_fmt_date_sep_today_yesterday_follow_locale():
-    fn = _extract_function(UI_JS.read_text(encoding="utf-8"), "_fmtDateSep")
+    fn = _fmt_date_sep_source()
     result = _run(fn)
     assert result["today"] == "LOCALE_TODAY"
     assert result["yesterday"] == "LOCALE_YESTERDAY"
@@ -98,7 +98,11 @@ ENGLISH_WEEKDAYS = {
 
 
 def _fmt_date_sep_source() -> str:
-    return _extract_function(UI_JS.read_text(encoding="utf-8"), "_fmtDateSep")
+    ui = UI_JS.read_text(encoding="utf-8")
+    return "\n".join([
+        _extract_function(ui, "_validatedLocaleTag"),
+        _extract_function(ui, "_fmtDateSep"),
+    ])
 
 
 def _run_sep(fn_source: str, *, speech_tag, browser_locale: str, offsets) -> dict:

@@ -151,7 +151,7 @@ def main() -> int:
             """(tag) => {
           const now = new Date();
           const older = new Date(now.getTime() - 40 * 86400000);
-          const sameDay = new Date(now.getTime() - 3 * 3600000);
+          const sameDay = new Date(now.getTime());
           const ts = d => Math.floor(d.getTime() / 1000);
           const olderTs = ts(older);
           const sameDayTs = ts(sameDay);

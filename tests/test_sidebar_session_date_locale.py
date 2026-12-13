@@ -22,6 +22,7 @@ import subprocess
 import textwrap
 
 REPO = pathlib.Path(__file__).parent.parent.resolve()
+UI_JS = REPO / "static" / "ui.js"
 SESSIONS_JS = REPO / "static" / "sessions.js"
 
 
@@ -45,14 +46,17 @@ def _sidebar_source() -> str:
     """Extract the sidebar date formatter and its direct dependencies."""
     src = SESSIONS_JS.read_text(encoding="utf-8")
     return "\n\n".join(
-        _extract_function(src, name)
-        for name in (
-            "_serverNowMs",
-            "_localDayOrdinal",
-            "_sessionCalendarBoundaries",
-            "_formatSessionDate",
-            "_formatRelativeSessionTime",
-        )
+        [_extract_function(UI_JS.read_text(encoding="utf-8"), "_validatedLocaleTag")]
+        + [
+            _extract_function(src, name)
+            for name in (
+                "_serverNowMs",
+                "_localDayOrdinal",
+                "_sessionCalendarBoundaries",
+                "_formatSessionDate",
+                "_formatRelativeSessionTime",
+            )
+        ]
     )
 
 

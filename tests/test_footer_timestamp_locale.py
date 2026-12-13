@@ -26,6 +26,8 @@ import textwrap
 REPO = pathlib.Path(__file__).parent.parent.resolve()
 UI_JS = REPO / "static" / "ui.js"
 SESSIONS_JS = REPO / "static" / "sessions.js"
+# 2026-03-15T12:00:00Z — deliberately far from a day boundary.
+PINNED_NOW_MS = 1773576000000
 
 
 def _extract_function(source: str, name: str) -> str:
@@ -49,6 +51,7 @@ def _footer_source() -> str:
     ui = UI_JS.read_text(encoding="utf-8")
     return "\n".join(
         [
+            _extract_function(ui, "_validatedLocaleTag"),
             _extract_function(ui, "_isSameLocalDay"),
             _extract_function(ui, "_formatMessageFooterTimestamp"),
         ]
@@ -90,11 +93,9 @@ def _run_footer(
     ``same_day`` selects the footer's two branches: a message from today
     renders "HH:MM" only, an older message renders "Mon, D, HH:MM".
 
-    ``now_ms`` pins the reference instant. Leave it unset for the
-    single-render checks; set it to the SAME value across calls whenever
-    several renderings are compared against each other -- otherwise each
-    call samples its own "now" and a run that crosses a minute boundary
-    makes two identical instants render different minute fields.
+    ``now_ms`` pins the reference instant *and* the formatter's ``new Date()``
+    clock. It defaults to a fixed instant far from a day boundary; callers may
+    override it to exercise boundary cases without depending on wall time.
 
     The returned row carries the footer text *and* reference renderings pinned
     to literal ``de-DE`` / ``en-US`` / ``ko-KR`` / ``ru-RU`` tags plus the
@@ -104,6 +105,8 @@ def _run_footer(
     would equal the browser reference and fail the "not browser" / "not the
     other language" checks.
     """
+    if now_ms is None:
+        now_ms = PINNED_NOW_MS
     if speech_tag is None:
         locale_prelude = "var _locale = undefined;"
     else:
@@ -114,21 +117,26 @@ def _run_footer(
         else "{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}"
     )
     ref_fn = "toLocaleTimeString" if same_day else "toLocaleString"
-    now_src = (
-        f"new Date({now_ms})" if now_ms is not None else "new Date()"
-    )
+    now_src = f"new Date({now_ms})"
     script = textwrap.dedent(
         f"""
+        // Freeze the clock the production formatter reads with new Date().
+        const RealDate = Date;
+        const pinnedNow = {now_ms};
+        Date = class extends RealDate {{
+          constructor(...args) {{ super(...(args.length ? args : [pinnedNow])); }}
+          static now() {{ return pinnedNow; }}
+        }};
         var _serverTz = {json.dumps(server_tz)};
         {locale_prelude}
         {_footer_source()}
         // _formatInServerTz lives in sessions.js; pull it in verbatim so the
         // real production formatter is exercised, not a re-implementation.
         {_extract_function(SESSIONS_JS.read_text(encoding="utf-8"), "_formatInServerTz")}
-        // Anchor the sample instant: same-day -> 3 hours ago, otherwise
-        // 40 days back, so the two footer branches are both reachable.
+        // Anchor the sample instant: same-day -> the pinned now itself, so
+        // even a 00:00 reference stays inside the day; otherwise 40 days back.
         const now = {now_src};
-        const tsVal = Math.floor((now.getTime() - ({"3600000" if same_day else "40 * 86400000"})) / 1000);
+        const tsVal = Math.floor((now.getTime() - ({"0" if same_day else "40 * 86400000"})) / 1000);
         const date = new Date(tsVal * 1000);
         const opts = {opts_src};
         const refs = {{}};
@@ -191,6 +199,20 @@ def test_german_interface_english_browser_same_day_message():
     )
     assert row["footer"] != refs["browser"], (
         f"{row['footer']!r} is the browser-default rendering"
+    )
+
+
+def test_same_day_sample_is_safe_just_after_midnight():
+    """The same-day fixture must not cross into yesterday at 00:30 UTC."""
+    row = _run_footer(
+        speech_tag="de-DE",
+        browser_locale="en_US.UTF-8",
+        server_tz="+0000",
+        same_day=True,
+        now_ms=1773534600000,  # 2026-03-15T00:30:00Z
+    )
+    assert row["footer"] == row["refs"]["de-DE"], (
+        f"{row['footer']!r} != same-day German {row['refs']['de-DE']!r}"
     )
 
 
@@ -357,6 +379,7 @@ def test_format_in_server_tz_still_works_without_a_locale_argument():
     script = textwrap.dedent(
         f"""
         var _serverTz = '+0000';
+        {_extract_function(UI_JS.read_text(encoding="utf-8"), "_validatedLocaleTag")}
         {_extract_function(SESSIONS_JS.read_text(encoding="utf-8"), "_formatInServerTz")}
         const d = new Date(1774749600000);
         const opts = {{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}};
