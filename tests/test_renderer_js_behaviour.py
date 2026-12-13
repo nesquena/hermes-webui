@@ -1221,3 +1221,33 @@ class TestTableSoftBreakFold:
         )
         assert out.count("<table>") == 1
         assert "普通段落" in out
+
+    def test_fenced_pre_example_keeps_its_blank_line(self, driver_path):
+        src = (
+            "```html\n"
+            "<pre>example</pre>\n"
+            "| a | b |\n"
+            "| 1 | 2 |\n"
+            "\n"
+            "| 3 | 4 |\n"
+            "```\n"
+        )
+        out = _render(driver_path, src)
+        assert "| 1 | 2 |\n\n| 3 | 4 |" in out, out
+
+    def test_table_after_fenced_pre_example_is_still_repaired(self, driver_path):
+        src = (
+            "```html\n"
+            "<pre>example</pre>\n"
+            "```\n"
+            "\n"
+            "| a | b |\n"
+            "|---|---|\n"
+            "| 1 | 2 |\n"
+            "\n"
+            "| 3 | 4 |\n"
+        )
+        out = _render(driver_path, src)
+        assert out.count("<table>") == 1, out
+        assert out.count("<tr>") == 3, out
+        assert "<td>3</td>" in out, out

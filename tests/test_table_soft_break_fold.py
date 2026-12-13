@@ -141,3 +141,42 @@ def test_prose_ending_with_pipe_after_a_complete_table_is_preserved():
 def test_raw_pre_block_is_untouched():
     doc = "<pre><code>\n| a | b |\n\n| 1 | 2 |\n</code></pre>\n"
     assert _fold(doc) == doc
+
+
+def test_fenced_pre_example_keeps_its_blank_line():
+    """Skipping a raw <pre> inside a fence must not reset the fence state."""
+    doc = (
+        "```html\n"
+        "<pre>example</pre>\n"
+        "| a | b |\n"
+        "| 1 | 2 |\n"
+        "\n"
+        "| 3 | 4 |\n"
+        "```\n"
+    )
+    assert _fold(doc) == doc
+
+
+def test_table_after_fenced_pre_example_is_still_repaired():
+    """The original closing fence must close, not open, the skipped example."""
+    doc = (
+        "```html\n"
+        "<pre>example</pre>\n"
+        "```\n"
+        "\n"
+        "| a | b |\n"
+        "|---|---|\n"
+        "| 1 | 2 |\n"
+        "\n"
+        "| 3 | 4 |\n"
+    )
+    assert _fold(doc) == (
+        "```html\n"
+        "<pre>example</pre>\n"
+        "```\n"
+        "\n"
+        "| a | b |\n"
+        "|---|---|\n"
+        "| 1 | 2 |\n"
+        "| 3 | 4 |\n"
+    )

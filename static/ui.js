@@ -10800,20 +10800,24 @@ function _stripVisibleAssistantEchoFromThinking(thinkingText, ...visibleTexts){
 //     the previous row, because the model meant one continuous cell
 // Anything else (heading, fence, prose, end of input) leaves the blank line
 // alone so a table can still legitimately end.
-function _foldTableSoftBreaks(input){
+function _foldTableSoftBreaks(input,fenceState){
   const text=String(input||'');
-  if(text.indexOf('\n\n')<0) return text;
+  // A state-carrying slice may contain only a fence delimiter, so it must
+  // still be scanned even when it has no blank line of its own.
+  if(text.indexOf('\n\n')<0&&!fenceState) return text;
+  const state=fenceState||{inFence:false,fenceLen:0};
   // Raw <pre> examples are literal text, not markdown tables. The renderer's
   // rawPreStash runs later, so protect these blocks before this fold can eat
-  // their blank lines.
+  // their blank lines. Recursive slices share fence state: a slice can begin
+  // inside a fenced example, and its closing fence must still close it.
   const preParts=text.split(/(<pre\b[^>]*>[\s\S]*?<\/pre>)/gi);
   if(preParts.length>1){
-    return preParts.map((part,index)=>index%2?part:_foldTableSoftBreaks(part)).join('');
+    return preParts.map((part,index)=>index%2?part:_foldTableSoftBreaks(part,state)).join('');
   }
   const lines=text.split('\n');
   const out=[];
   const isTableSeparator=line=>/^\s*\|[\s|:-]+\|\s*$/.test(line||'');
-  let inFence=false, fenceLen=0;
+  let inFence=state.inFence,fenceLen=state.fenceLen;
   for(let i=0;i<lines.length;i++){
     const line=lines[i];
     if(inFence){
@@ -10864,6 +10868,8 @@ function _foldTableSoftBreaks(input){
     out[out.length-1]=prev.replace(/[ \t]+$/,'')+next.trim();
     i=j;
   }
+  state.inFence=inFence;
+  state.fenceLen=fenceLen;
   return out.join('\n');
 }
 
