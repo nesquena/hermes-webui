@@ -10791,7 +10791,10 @@ function renderMd(raw){
   // ── Entity decode: must run FIRST so &gt; lines become > for the blockquote
   // pre-pass below. LLMs sometimes emit HTML-entity-encoded output; without this
   // a blockquote sent as "&gt; text" would never be recognised as a blockquote.
-  s=s.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&').replace(/&quot;/g,'"').replace(/&#39;/g,"'");
+  // Runs exactly once per input: decoding the result again turns "&amp;lt;" into
+  // a literal "<" and lets escaped markup render as markup.
+  const decodeEntities=value=>value.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&').replace(/&quot;/g,'"').replace(/&#39;/g,"'");
+  s=decodeEntities(s);
   // ── Blockquote pre-pass (must run BEFORE every other markdown pass) ────────
   // Group consecutive >-prefixed lines, strip the > prefix from each line,
   // recursively render the stripped content with the full pipeline, and
@@ -10920,7 +10923,7 @@ function renderMd(raw){
         // before this pass, so put their source text back here (the stash is
         // restored after this attribute is built) and drop any other stash token.
         const rawSrc=code.replace(/\n$/,'')
-          .replace(/\x00D(\d+)\x00/g,(_,i)=>decode('MEDIA:'+media_stash[+i]))
+          .replace(/\x00D(\d+)\x00/g,(_,i)=>decodeEntities('MEDIA:'+media_stash[+i]))
           .replace(/\x00[^\x00]*\x00/g,'').replace(/\x00/g,'');
         // Encode newlines as &#10; to prevent HTML attribute normalization
         // (browsers collapse \n to spaces inside attribute values).
