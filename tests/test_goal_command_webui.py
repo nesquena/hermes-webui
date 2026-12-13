@@ -41,35 +41,6 @@ def _native_goal_impl(monkeypatch):
     return impl
 
 
-def _native_subgoal_route(monkeypatch, tmp_path, session_id):
-    """Wire the real /api/subgoal handler to one disposable native profile."""
-    from api import routes
-
-    home = tmp_path / "profile"
-    sid = session_id
-
-    class FakeSession:
-        session_id = sid
-        profile = "default"
-        workspace = str(tmp_path)
-        model = "gpt-5.5"
-        model_provider = "openai-codex"
-        messages = []
-        context_messages = []
-        pending_user_message = None
-        active_stream_id = None
-
-    monkeypatch.setattr(routes, "get_session", lambda *_args, **_kwargs: FakeSession())
-    monkeypatch.setattr(
-        routes,
-        "j",
-        lambda _handler, payload, status=200, **_kwargs: {"status": status, "payload": payload},
-    )
-    monkeypatch.setattr("api.profiles.get_hermes_home_for_profile", lambda _profile: home)
-    monkeypatch.delenv("HERMES_WEBUI_RUNTIME_ADAPTER", raising=False)
-    return home
-
-
 def test_goal_command_payload_matches_gateway_controls(monkeypatch):
     """The backend command helper mirrors gateway /goal status/pause/resume/clear/set."""
     from api import goals as webui_goals
@@ -1486,6 +1457,35 @@ def test_subgoal_command_payload_named_profile_isolation(monkeypatch, tmp_path):
     listed_b = webui_goals.subgoal_command_payload("shared-session", "", profile_home=home_b)
     assert "1. criterion-a" in listed_a["message"]
     assert "1. criterion-a" not in listed_b["message"]
+
+
+def _native_subgoal_route(monkeypatch, tmp_path, session_id):
+    """Wire the real /api/subgoal handler to one disposable native profile."""
+    from api import routes
+
+    home = tmp_path / "profile"
+    sid = session_id
+
+    class FakeSession:
+        session_id = sid
+        profile = "default"
+        workspace = str(tmp_path)
+        model = "gpt-5.5"
+        model_provider = "openai-codex"
+        messages = []
+        context_messages = []
+        pending_user_message = None
+        active_stream_id = None
+
+    monkeypatch.setattr(routes, "get_session", lambda *_args, **_kwargs: FakeSession())
+    monkeypatch.setattr(
+        routes,
+        "j",
+        lambda _handler, payload, status=200, **_kwargs: {"status": status, "payload": payload},
+    )
+    monkeypatch.setattr("api.profiles.get_hermes_home_for_profile", lambda _profile: home)
+    monkeypatch.delenv("HERMES_WEBUI_RUNTIME_ADAPTER", raising=False)
+    return home
 
 
 @pytest.mark.parametrize("verdict", ["continue", "done"])
