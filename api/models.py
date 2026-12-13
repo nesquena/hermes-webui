@@ -7999,6 +7999,58 @@ def _profile_default_model_state(profile=None):
     return default_model or get_effective_default_model(), default_provider
 
 
+def _configured_default_ownership_for_profile(profile, model, model_provider):
+    """Return the cached tri-state verdict for a session-create model pair.
+
+    Explicit picks and every non-default pair are out of scope.  Only the
+    profile's own configured default may consult the bounded catalog signal;
+    a cache miss or profile mismatch is ``unknown`` and therefore cannot keep
+    the provider pin.
+    """
+    default_model, default_provider = _profile_default_model_state(profile)
+    if not default_provider or not model or str(model).strip() != str(default_model).strip():
+        return "not-applicable"
+    try:
+        from api import config as _cfg
+        from api.profiles import get_hermes_home_for_profile
+
+        profile_cfg = _cfg.get_config_for_profile_home(
+            get_hermes_home_for_profile(profile), isolate_config_override=True,
+        )
+        model_cfg = profile_cfg.get("model", {}) if isinstance(profile_cfg, dict) else {}
+        cfg_base_url = model_cfg.get("base_url", "") if isinstance(model_cfg, dict) else ""
+        resolved_default = _cfg._resolve_configured_provider_id(
+            default_provider, profile_cfg, base_url=cfg_base_url, model_id=default_model,
+        )
+        resolved_requested = _cfg._resolve_configured_provider_id(
+            model_provider, profile_cfg, base_url=cfg_base_url, model_id=default_model,
+        )
+    except Exception:
+        # Preserve the exact-spelling fast path if profile config is unavailable;
+        # a different explicit pick must still bypass the ownership signal.
+        if str(model_provider or "").strip() != str(default_provider or "").strip():
+            return "not-applicable"
+    else:
+        # Compare the same resolved ids the catalog exposes. This keeps raw
+        # ``or-general`` equal to ``custom:or-general`` without folding two
+        # distinct custom routes such as ``team_a`` and ``team-a`` together.
+        if str(resolved_default or "").strip().lower() != str(resolved_requested or "").strip().lower():
+            return "not-applicable"
+    try:
+        signal = _cfg.get_cached_configured_default_ownership(profile)
+    except Exception:
+        return "unknown"
+    if not isinstance(signal, dict):
+        return "unknown"
+    if (
+        str(signal.get("model") or "").strip() != str(default_model).strip()
+        or str(signal.get("provider") or "").strip() != str(default_provider).strip()
+    ):
+        return "unknown"
+    state = signal.get("state")
+    return state if state in {"owned", "known-mismatch", "unknown"} else "unknown"
+
+
 def _profile_default_reasoning_effort(profile=None):
     """Return the profile reasoning preference for a newly-created session."""
     try:

@@ -143,7 +143,16 @@ def test_disk_models_cache_still_loads_when_auth_and_config_sources_are_unchange
 
     # The disk-cache hit reconstructs `aliases` from current config (the save
     # path doesn't persist aliases); no config aliases here, so it's {}.
-    assert result == {**fresh_opencode, "aliases": {}}
+    assert result == {
+        **fresh_opencode,
+        "aliases": {},
+        "configured_default_ownership": {
+            "model": "glm-5.1",
+            "provider": "opencode-go",
+            "resolved_provider": "opencode-go",
+            "state": "unknown",
+        },
+    }
 
 
 def test_memory_models_cache_invalidates_when_static_catalog_changes(tmp_path, monkeypatch):

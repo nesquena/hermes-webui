@@ -51,7 +51,16 @@ def test_save_models_cache_to_disk_preserves_response_metadata(tmp_path, monkeyp
     # does not persist aliases on disk (keeps /model <alias> resolution working
     # on a disk-cache hit). No config aliases here, so it reconstructs to {}.
     loaded = config._load_models_cache_from_disk()
-    assert loaded == {**payload, "aliases": {}}
+    assert loaded == {
+        **payload,
+        "aliases": {},
+        "configured_default_ownership": {
+            "model": "gpt-5.4-mini",
+            "provider": "openai",
+            "resolved_provider": "openai",
+            "state": "unknown",
+        },
+    }
 
 
 def test_load_models_cache_from_disk_rejects_legacy_groups_only_cache(tmp_path, monkeypatch):
