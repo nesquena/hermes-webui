@@ -12,6 +12,8 @@ The pre-fix branch only skipped the probe when the pre-warm was absent
 the curated allowlist was silently replaced by the whole live catalog.
 """
 
+import pytest
+
 
 def _mock_named_catalog(monkeypatch, model_ids):
     """Mock the named-custom HTTP boundary, not the retired raw-ID producer."""
@@ -207,4 +209,137 @@ def test_discovered_mapping_with_explicit_optout_stays_pinned(monkeypatch, tmp_p
     ids = [m["id"] for m in group["models"]]
 
     assert ids == ["model-a", "model-b"]
+    assert requests == ["https://llm.example.com/v1/models"]
+
+
+def test_discover_false_without_models_keeps_only_singular_model(monkeypatch, tmp_path):
+    """`discover_models: false` disables discovery even without a plural `models:` field."""
+    provider_cfg = {
+        "name": "Custom LLM",
+        "base_url": "https://llm.example.com/v1",
+        "api_key": "***",
+        "model": "model-a",
+        "discover_models": False,
+    }
+    live_ids = ["model-a", "model-b", "model-c"]
+    config, requests = _setup_active_endpoint_provider(monkeypatch, tmp_path, provider_cfg, live_ids)
+
+    payload = config.get_available_models(force_refresh=True)
+    group = _provider_group(payload, "custom:custom-llm")
+
+    assert [m["id"] for m in group["models"]] == ["model-a"]
+    assert requests == ["https://llm.example.com/v1/models"]
+
+
+@pytest.mark.parametrize(
+    "models_value",
+    [
+        pytest.param('["model-a", "model-b"]', id="json-array-string"),
+        pytest.param("['model-a', 'model-b']", id="python-literal-string"),
+    ],
+)
+def test_serialized_allowlist_survives_active_endpoint_prewarm(monkeypatch, tmp_path, models_value):
+    """Stringified arrays are allowlists on `/api/models/live` and must pin `/api/models` too."""
+    provider_cfg = {
+        "name": "Custom LLM",
+        "base_url": "https://llm.example.com/v1",
+        "api_key": "***",
+        "models": models_value,
+    }
+    live_ids = ["model-a", "model-b", "model-c"]
+    config, requests = _setup_active_endpoint_provider(monkeypatch, tmp_path, provider_cfg, live_ids)
+
+    payload = config.get_available_models(force_refresh=True)
+    group = _provider_group(payload, "custom:custom-llm")
+
+    assert [m["id"] for m in group["models"]] == ["model-a", "model-b"]
+    assert requests == ["https://llm.example.com/v1/models"]
+
+
+def test_legacy_sentinel_keys_are_not_exposed_as_models(monkeypatch, tmp_path):
+    """Legacy in-mapping sentinels must not become selectable model IDs."""
+    provider_cfg = {
+        "name": "Custom LLM",
+        "base_url": "https://llm.example.com/v1",
+        "api_key": "***",
+        "discover_models": False,
+        "models": {
+            "model-a": {},
+            "__explicit_model_allowlist__": True,
+            "__discovered_model_catalog__": True,
+            " ": {},
+        },
+    }
+    live_ids = ["model-a", "model-b", "model-c"]
+    config, requests = _setup_active_endpoint_provider(monkeypatch, tmp_path, provider_cfg, live_ids)
+
+    payload = config.get_available_models(force_refresh=True)
+    group = _provider_group(payload, "custom:custom-llm")
+
+    assert [m["id"] for m in group["models"]] == ["model-a"]
+    assert requests == ["https://llm.example.com/v1/models"]
+
+
+def test_sentinel_only_pin_does_not_reinject_prewarmed_catalog(monkeypatch, tmp_path):
+    """A pin with no real IDs must not fall back to the pre-warmed live catalog."""
+    provider_cfg = {
+        "name": "Custom LLM",
+        "base_url": "https://llm.example.com/v1",
+        "api_key": "***",
+        "discover_models": False,
+        "models": {
+            "__explicit_model_allowlist__": True,
+            "__discovered_model_catalog__": True,
+        },
+    }
+    live_ids = ["model-a", "model-b", "model-c"]
+    config, requests = _setup_active_endpoint_provider(monkeypatch, tmp_path, provider_cfg, live_ids)
+
+    payload = config.get_available_models(force_refresh=True)
+
+    assert not any(
+        group.get("provider_id") == "custom:custom-llm"
+        for group in payload.get("groups", [])
+    )
+    assert requests == ["https://llm.example.com/v1/models"]
+
+
+def test_metadata_only_mapping_without_prewarm_keeps_static_catalog(monkeypatch, tmp_path):
+    """Native static catalogs must not gain a live probe when no pre-warm exists (#8428)."""
+    provider_cfg = {
+        "name": "Custom LLM",
+        "base_url": "https://llm.example.com/v1",
+        "api_key": "***",
+        "models": {"model-z": {"supports_vision": True}},
+    }
+    live_ids = ["model-a", "model-b", "model-c"]
+    config, requests = _setup_active_endpoint_provider(monkeypatch, tmp_path, provider_cfg, live_ids)
+    config.cfg["model"].pop("base_url")
+
+    payload = config.get_available_models(force_refresh=True)
+    group = _provider_group(payload, "custom:custom-llm")
+
+    assert [m["id"] for m in group["models"]] == ["model-z"]
+    assert requests == []
+
+
+def test_legacy_discovered_sentinel_without_prewarm_uses_live_catalog(monkeypatch, tmp_path):
+    """The legacy discovered-catalog sentinel must defer to live discovery like the entry flag."""
+    provider_cfg = {
+        "name": "Custom LLM",
+        "base_url": "https://llm.example.com/v1",
+        "api_key": "***",
+        "models": {
+            "model-a": {},
+            "__discovered_model_catalog__": True,
+        },
+    }
+    live_ids = ["model-a", "model-b", "model-c"]
+    config, requests = _setup_active_endpoint_provider(monkeypatch, tmp_path, provider_cfg, live_ids)
+    config.cfg["model"].pop("base_url")
+
+    payload = config.get_available_models(force_refresh=True)
+    group = _provider_group(payload, "custom:custom-llm")
+
+    assert [m["id"] for m in group["models"]] == live_ids
     assert requests == ["https://llm.example.com/v1/models"]
