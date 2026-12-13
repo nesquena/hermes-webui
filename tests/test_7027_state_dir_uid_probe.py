@@ -33,6 +33,7 @@ The startup-health half of this contract — a real container coming up on a
 host-owned state mount — is covered by the ``state-dir-uid`` job in
 ``.github/workflows/docker-smoke.yml``.
 """
+import re
 import shutil
 import subprocess
 import textwrap
@@ -163,15 +164,16 @@ class TestIdResolutionBehaviour:
             paths[name].mkdir(parents=True, exist_ok=True)
 
         block = self._extract_block(INIT_SH)
-        # Rewrite the block's absolute probe paths into the sandbox. Longest
-        # first so /app/data is not clipped by a shorter prefix.
-        for absolute, name in (
-            ("/home/hermeswebui/.hermes", "hermes_home"),
-            ("/opt/data", "opt_data"),
-            ("/app/data", "app_data"),
-            ("/workspace", "workspace"),
-        ):
-            block = block.replace(absolute, str(paths[name]))
+        # Replace only paths from the original block. A replacement's host
+        # path can itself contain /workspace (for example /workspace_own).
+        replacements = {
+            "/home/hermeswebui/.hermes": "hermes_home",
+            "/opt/data": "opt_data",
+            "/app/data": "app_data",
+            "/workspace": "workspace",
+        }
+        pattern = re.compile("|".join(re.escape(path) for path in replacements))
+        block = pattern.sub(lambda match: str(paths[replacements[match.group()]]), block)
 
         # `stat -c FMT PATH` stub: $2 is the format, $3 the path. Unknown paths
         # exit nonzero so the block's `|| echo ""` yields an empty detection.
@@ -275,6 +277,14 @@ class TestIdResolutionBehaviour:
             owners={"app_data": (1001, 1001), "workspace": (1024, 1024)},
             state_dir_env=False,
         )
+        assert out["RESULT_UID"] == "1001"
+        assert out["RESULT_GID"] == "1001"
+
+    def test_fixture_paths_with_workspace_prefix_are_not_rewritten_again(self, tmp_path):
+        """A host path containing /workspace must not be treated as a probe."""
+        nested = tmp_path / "workspace_own"
+        nested.mkdir()
+        out = self._run(nested, owners={"app_data": (1001, 1001)}, state_dir_env=False)
         assert out["RESULT_UID"] == "1001"
         assert out["RESULT_GID"] == "1001"
 
