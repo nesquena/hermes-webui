@@ -479,7 +479,8 @@ function _rememberComposerDraftPayloadState(sid, text, files) {
 // Immediate save used before session switches.
 function _saveComposerDraftNow(sid, text, files, goalContinuationId) {
   if (!sid) return Promise.resolve();
-  clearTimeout(_draftSaveTimer);
+  // The pending debounced save may belong to another session (e.g. offscreen /btw restore).
+  if (_draftSaveTimerSid === sid) clearTimeout(_draftSaveTimer);
   const normalizedText = String(text || '');
   const liveFiles = Array.isArray(files) ? files.filter(Boolean).slice() : [];
   const normalizedFiles = _composerDraftFilesForPersist(files);
