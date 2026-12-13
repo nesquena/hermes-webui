@@ -131,6 +131,13 @@ contributor guidance; it does not change runtime behavior or CI gates.
   retarget or transient resolve fallback is always observed on the next call.
   Start here before widening this cache's scope or adding a similar
   call-scoped cache elsewhere (#7636).
+- [`docs/architecture/per-window-profile.md`](architecture/per-window-profile.md):
+  current contract for per-window profile selection: the `window.name` pin,
+  the `X-Hermes-Profile` header and the GET/HEAD-only `window_profile` query
+  parameter, the `hermes_profile` cookie as the new-window default, and the
+  fail-closed rules under auth (`400 window_profile_invalid`,
+  `403 window_profile_forbidden`). Start here before changing how a request
+  picks its profile or the browser's profile switch paths.
 - [`docs/architecture/session-archive-cross-profile.md`](architecture/session-archive-cross-profile.md):
   current contract for `POST /api/session/archive`: the request fields
   (`all_profiles` plus the required validated `profile` owner claim), the rule
