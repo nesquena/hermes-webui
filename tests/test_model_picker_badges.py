@@ -62,6 +62,7 @@ def test_duplicate_slash_id_primary_badge_sticks_to_matching_provider_only():
     root = Path(__file__).resolve().parent.parent
     src = (root / "api" / "config.py").read_text(encoding="utf-8")
     start = src.index("def _build_configured_model_badges() -> dict[str, dict[str, str]]:")
+    start = src.rfind("\n", 0, start) + 1
     end = src.index("            return badges", start) + len("            return badges")
     fn_src = textwrap.dedent(src[start:end])
 
@@ -74,6 +75,9 @@ def test_duplicate_slash_id_primary_badge_sticks_to_matching_provider_only():
             {"provider": "Beta", "provider_id": "custom:beta", "models": [{"id": "@custom:beta:google/gemma-4-27b"}]},
         ],
         "_resolve_provider_alias": lambda provider: provider,
+        "_resolve_configured_provider_id": lambda provider, cfg=None: (
+            "custom:" + str(provider) if str(provider or "") in {"magpie", "beta"} else str(provider or "")
+        ),
     }
     exec(
         "def _norm_model_id(model_id):\n"
@@ -198,3 +202,90 @@ def test_ui_renders_model_badges_from_api_payload():
         "syncModelChip() must not reference composerModelBadge — the chip-projected "
         "badge was removed because it added too much width to the composer chip."
     )
+
+
+def _extract_badge_builder(scope):
+    import textwrap
+
+    root = Path(__file__).resolve().parent.parent
+    src = (root / "api" / "config.py").read_text(encoding="utf-8")
+    start = src.index("def _build_configured_model_badges() -> dict[str, dict[str, str]]:")
+    start = src.rfind("\n", 0, start) + 1
+    end = src.index("            return badges", start) + len("            return badges")
+    exec(textwrap.dedent(src[start:end]), scope)
+    return scope["_build_configured_model_badges"]
+
+
+def test_custom_fallback_uses_picker_provider_spelling_and_extra_models():
+    scope = {
+        "active_provider": None,
+        "default_model": "",
+        "cfg": {
+            "fallback_providers": [{"provider": "magpie", "model": "codex/gpt-6.1-sol"}],
+            "custom_providers": [{"name": "magpie", "base_url": "http://magpie.test/v1"}],
+        },
+        "groups": [
+            {
+                "provider": "Magpie",
+                "provider_id": "custom:magpie",
+                "models": [{"id": "@custom:magpie:any/gpt-6.1-sol"}],
+                "extra_models": [{"id": "@custom:magpie:codex/gpt-6.1-sol"}],
+            }
+        ],
+        "_resolve_configured_provider_id": config._resolve_configured_provider_id,
+    }
+    badges = _extract_badge_builder(scope)()
+
+    badge = badges.get("@custom:magpie:codex/gpt-6.1-sol")
+    assert badge and badge["label"] == "Fallback 1"
+    assert badge["provider"] == "custom:magpie"
+    assert badges.get("@custom:magpie:any/gpt-6.1-sol", {}).get("label") != "Fallback 1"
+
+
+def test_vendor_namespaces_do_not_collapse_to_same_provider_sibling():
+    scope = {
+        "active_provider": None,
+        "default_model": "",
+        "cfg": {
+            "fallback_providers": [{"provider": "magpie", "model": "codex/gpt-6.1-sol"}],
+            "custom_providers": [{"name": "magpie", "base_url": "http://magpie.test/v1"}],
+        },
+        "groups": [
+            {
+                "provider": "Magpie",
+                "provider_id": "custom:magpie",
+                "models": [
+                    {"id": "@custom:magpie:any/gpt-6.1-sol"},
+                    {"id": "@custom:magpie:auto/gpt-6.1-sol"},
+                ],
+                "extra_models": [],
+            }
+        ],
+        "_resolve_configured_provider_id": config._resolve_configured_provider_id,
+    }
+    badges = _extract_badge_builder(scope)()
+
+    assert "@custom:magpie:any/gpt-6.1-sol" not in badges
+    assert "@custom:magpie:auto/gpt-6.1-sol" not in badges
+    # The configured row may still be synthesized by the frontend from its raw
+    # candidates, but no visible sibling may inherit its badge.
+    assert badges["@custom:magpie:codex/gpt-6.1-sol"]["label"] == "Fallback 1"
+
+
+def test_provider_wrapper_is_peeled_before_vendor_namespace_matching():
+    scope = {
+        "active_provider": "openai",
+        "default_model": "openai/gpt-6.1-sol",
+        "cfg": {"fallback_providers": []},
+        "groups": [
+            {
+                "provider": "OpenAI",
+                "provider_id": "openai",
+                "models": [{"id": "@openai:openai/gpt-6.1-sol"}],
+                "extra_models": [],
+            }
+        ],
+        "_resolve_configured_provider_id": config._resolve_configured_provider_id,
+    }
+    badges = _extract_badge_builder(scope)()
+    assert badges["@openai:openai/gpt-6.1-sol"]["label"] == "Primary"
