@@ -727,21 +727,55 @@ the text's language, in this order:
 
 1. `tts.edge.voices.<lang>` from the active profile's `config.yaml` — an
    explicit per-language choice always wins (`<lang>` is `it` or `en`).
-2. A built-in per-language default: `it` → `it-IT-ElsaNeural`,
+2. `tts.edge.voice` — the single configured voice, with one exception: when
+   it speaks the *other* detected language (an `it-IT` voice for English
+   text, or an `en-*` voice for Italian text), step 3 is used instead. A voice
+   in any other language, or a `Multilingual` voice, is used for all text.
+3. A built-in per-language default: `it` → `it-IT-ElsaNeural`,
    `en` → `en-US-AvaNeural`.
-3. `tts.edge.voice` — the single configured voice. It applies to every
-   language, and it is where an inconclusive detection lands.
-4. `it-IT-ElsaNeural`.
+4. `en-US-AvaMultilingualNeural`.
 
-Language detection is a stopword **vote**: an `it`/`en` word list plus accented
-Italian letters, where a language needs at least two votes and a strict majority
-to win. Mixed text is therefore decided by that vote — the winner is used, a
-single language does not have to own the whole string. Only a tie, or a text too
-short to cast two votes, resolves to no language at all, and that is what falls
-through to steps 3–4. An explicit `voice` in the request overrides the whole
-chain, and the voice that comes out of it still has to pass the allowlist. A
-malformed `tts` block, or a `${VAR}` reference that did not resolve, is treated
-as absent and degrades to the built-in default rather than failing the request.
+Language detection is a stopword **vote**: an `it`/`en` word list plus the
+accented letters `à ì ò ù`, the Italian-only `-ché` conjunctions (`perché`,
+`poiché`, `finché`, ...) and the Italian-only ending `-zione`/`-zioni`, where
+a language needs at least two votes and a strict majority to win. The French
+`à`/`là`/`déjà`/`voilà`, and any other `é`/`è` inside a word, cast no vote. An
+apostrophe splits a word, so `c'è` and `dov'è` count the stopword `è`. The words
+Italian shares with French and Spanish (`la`, `le`, `un`, `una`, `con`) vote
+only as backup: when the text already has an Italian word that French and
+Spanish don't use (`ho`, `stata`, `nella`, `fatto`, `faccio`, `quando`, ..., a
+word with `à ì ò ù`, or `-zione`) and no French, Spanish or Portuguese word
+(`est`, `les`, `es`, `el`, `muy`, `não`, ...; never a word ordinary Italian
+uses, such as `su` or `tiene`). `il`, `lo`, `di`, `ma`, `come` and `cosa`
+are French or Spanish words too, so they vote but can't be
+that Italian word (`non` can when used as Italian pre-verbal negation, but not
+when French syntax uses it as an interjection before punctuation). Without
+such an Italian word, the shared words still vote when no other single
+language uses all of the text's weaker and shared words together: `il` with
+`con` ("Il test con la build."), but not `il` with `la` (also French), `lo`
+with `con` (also Spanish) or `come` with `una` (Spanish "Come una manzana.",
+where `come` is the verb "eats"). A `come` in a question without `¿` is read
+as the Italian "how", which Spanish spells `cómo` ("Come la vedi?", "Dimmi
+come va la build?"), unless an English word votes too, since `come` is also
+the English verb ("Can we come to LA?").
+Directly after
+an elision (`s'il`, `qu'il`, `d'un`) the weaker and shared words cast no vote
+at all, because French elides into them and Italian does not; an opening
+quotation mark is not an elision.
+Text in those languages therefore usually resolves to no
+language, while short Italian replies such as "Le modifiche sono pronte." or
+"Quando la build termina?" still vote Italian. Mixed text is
+decided by the vote — the winner is used, a single language does not have to
+own the whole string. A text in which no language reaches two votes and a
+strict majority (a tie, a very short text, or longer French or Spanish text
+that casts fewer than two votes) resolves to no language at all, and that
+skips steps 1 and 3. An explicit
+`voice` in the request overrides the whole chain and must be on the endpoint's
+Edge voice allowlist, or the request fails with `invalid voice`. A configured
+voice (steps 1 and 2) that is not on the allowlist, a malformed `tts` block, or
+a `${VAR}` reference that did not resolve, is treated as absent and degrades to
+the next step rather than failing the request. A voice skipped for the
+allowlist is named in a debug log line.
 
 ## Registering a custom TTS engine
 
