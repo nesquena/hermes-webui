@@ -18,14 +18,16 @@ SID, RID = "sess_idx", "run_idx"
 @pytest.fixture(autouse=True)
 def _clear_index():
     rj._after_seq_index.clear()
+    rj._after_seq_delete_gen.clear()
     yield
     rj._after_seq_index.clear()
+    rj._after_seq_delete_gen.clear()
 
 
-def _oracle(path, after_seq):
+def _oracle(path, after_seq, run_id=RID):
     events, malformed = rj._read_jsonl(path)
     events = [e for e in events if int(e.get("seq") or 0) > int(after_seq)]
-    return {"session_id": SID, "run_id": RID, "events": events, "malformed": malformed}
+    return {"session_id": SID, "run_id": run_id, "events": events, "malformed": malformed}
 
 
 def _row(seq, **extra):
@@ -324,49 +326,71 @@ def test_checkpoint_and_suffix_come_from_one_coherent_read(
         except BaseException as exc:
             thread_errors.append(exc)
 
-    if hold_suffix_read:
-        writer = threading.Thread(target=failed_append)
-        writer.start()
-        assert failed_append_parked.wait(20), (thread_errors, suffix_read_waiting.is_set())
-        release_failed_fsync.set()
-        writer.join(20)
-        assert not writer.is_alive()
-    else:
-        failed_append()
-    assert not thread_errors
-    assert path.read_bytes() == committed_prefix
-
-    rj.append_run_event(
-        SID, RID, "token", {"text": "committed 256", "pad": ""},
-        session_dir=tmp_path, created_at=0.0,
-    )
-    final_without_padding = (
-        len(committed_prefix)
-        + _event_line_len(256, "committed 256")
-        + _event_line_len(257, "committed 257")
-    )
-    padding = observed["size"] - final_without_padding
-    assert padding > 0
-    rj.append_run_event(
-        SID, RID, "token", {"text": "committed 257", "pad": "P" * padding},
-        session_dir=tmp_path, created_at=0.0,
-    )
-    assert path.stat().st_size == observed["size"]
-    rj.append_run_event(
-        SID, RID, "token", {"text": "committed 258", "pad": ""},
-        session_dir=tmp_path, created_at=0.0,
-    )
-    assert [event["seq"] for event in rj._read_jsonl(path)[0]][-3:] == [256, 257, 258]
-
-    if hold_suffix_read:
-        allow_suffix_read.set()
-        observed["reader"].join(20)
-        assert not observed["reader"].is_alive()
+    # Outer safety net: whatever fails between the inner cleanup blocks (an
+    # assertion on committed_prefix, a failed append), no reader may be left
+    # parked on its barrier waiting out its own timeout past teardown. Both
+    # events are released and every started thread is joined here.
+    try:
+        if hold_suffix_read:
+            writer = threading.Thread(target=failed_append)
+            writer.start()
+            try:
+                assert failed_append_parked.wait(20), (thread_errors, suffix_read_waiting.is_set())
+                release_failed_fsync.set()
+                writer.join(20)
+                assert not writer.is_alive()
+            finally:
+                # Prevent writer deadlock if assertions fail above. Do NOT set
+                # allow_suffix_read here: the reader must stay at its barrier
+                # until the main flow reaches the correct point below.
+                release_failed_fsync.set()
+        else:
+            failed_append()
         assert not thread_errors
-        assert len(replay_result) == 1
-        got = replay_result[0]
-    else:
-        got = rj.read_run_events(SID, RID, after_seq=256, session_dir=tmp_path)
+        assert path.read_bytes() == committed_prefix
+
+        rj.append_run_event(
+            SID, RID, "token", {"text": "committed 256", "pad": ""},
+            session_dir=tmp_path, created_at=0.0,
+        )
+        final_without_padding = (
+            len(committed_prefix)
+            + _event_line_len(256, "committed 256")
+            + _event_line_len(257, "committed 257")
+        )
+        padding = observed["size"] - final_without_padding
+        assert padding > 0
+        rj.append_run_event(
+            SID, RID, "token", {"text": "committed 257", "pad": "P" * padding},
+            session_dir=tmp_path, created_at=0.0,
+        )
+        assert path.stat().st_size == observed["size"]
+        rj.append_run_event(
+            SID, RID, "token", {"text": "committed 258", "pad": ""},
+            session_dir=tmp_path, created_at=0.0,
+        )
+        assert [event["seq"] for event in rj._read_jsonl(path)[0]][-3:] == [256, 257, 258]
+
+        if hold_suffix_read:
+            try:
+                allow_suffix_read.set()
+                observed["reader"].join(20)
+                assert not observed["reader"].is_alive()
+                assert not thread_errors
+                assert len(replay_result) == 1
+                got = replay_result[0]
+            finally:
+                # If assertions fail, the reader must not be left waiting.
+                allow_suffix_read.set()
+        else:
+            got = rj.read_run_events(SID, RID, after_seq=256, session_dir=tmp_path)
+    finally:
+        release_failed_fsync.set()
+        allow_suffix_read.set()
+        for name in ("writer", "reader"):
+            thread = observed.get(name)
+            if thread is not None:
+                thread.join(20)
     assert [event["seq"] for event in got["events"]] == [257, 258]
 
 
@@ -500,3 +524,294 @@ def test_delete_run_journal_evicts_after_seq_index_entries(tmp_path):
     # A no-op delete (already gone) reports False and still leaves no entry.
     assert rj.delete_run_journal(SID, session_dir=tmp_path) is False
     assert str(path) not in rj._after_seq_index
+
+
+def test_delete_during_indexed_read_does_not_leave_stale_entry(tmp_path, monkeypatch):
+    """A delete that lands while a REAL indexed read is mid-parse must not leave
+    a stale index entry.
+
+    The reader claims its path's delete fence before opening the file and
+    compares that SAME fence object at store time, so a delete that bumps the
+    generation in between makes the reader drop its entry. This drives the
+    production ``read_run_events`` call across the real ``delete_run_journal``
+    and asserts its actual store result — no hand-built fixture, so disabling
+    the production store guard makes this test fail.
+
+    The pause sits AFTER the held-handle signature check and BEFORE the parse
+    loop, i.e. inside the window the store guard alone covers. An earlier pause
+    point would let the signature check bail out first (a delete changes ctime),
+    so the guard would never run and the test would pass with it disabled.
+    """
+    path = rj._run_path(SID, RID, session_dir=tmp_path)
+    _write(path, "".join(_row(i) for i in range(1, 301)) + "bad\n" + _row(301))
+    # Prime the index so the paused read below takes the cached-prefix path.
+    rj.read_run_events(SID, RID, after_seq=0, session_dir=tmp_path)
+    key = str(path)
+    assert key in rj._after_seq_index
+
+    real_loads = json.loads
+    main_thread = threading.current_thread()
+    reader_paused = threading.Event()
+    release_reader = threading.Event()
+    read_result = []
+    thread_errors = []
+    paused = {"armed": False}
+
+    def loads_with_pause(s, *args, **kwargs):
+        # ``json.loads`` is first reached in the parse loop, which runs only
+        # AFTER the held-handle signature check passed — so the delete below
+        # lands inside the window the store guard alone covers. Pausing at the
+        # file read or the checkpoint bisect instead would let the signature
+        # check bail out first (a delete changes ctime) and the guard would
+        # never run, leaving this test green with the guard disabled.
+        if threading.current_thread() is not main_thread and not paused["armed"]:
+            paused["armed"] = True
+            reader_paused.set()
+            assert release_reader.wait(20), "test did not release the paused reader"
+        return real_loads(s, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", loads_with_pause)
+
+    def paused_read():
+        try:
+            read_result.append(
+                rj.read_run_events(SID, RID, after_seq=0, session_dir=tmp_path)
+            )
+        except BaseException as exc:  # surface thread failures in the test body
+            thread_errors.append(exc)
+
+    reader = threading.Thread(target=paused_read)
+    reader.start()
+    try:
+        assert reader_paused.wait(20), "reader never reached its paused read"
+        # The delete must find and bump the reader's LIVE fence without
+        # retiring it — popping it here would let the older reader compare
+        # equal again and republish its stale entry.
+        assert rj.delete_run_journal(SID, session_dir=tmp_path) is True
+        assert key in rj._after_seq_delete_gen, (
+            "an in-flight reader's fence must survive the delete"
+        )
+    finally:
+        # The reader must never be left parked if an assertion above failed.
+        release_reader.set()
+        reader.join(20)
+    assert not reader.is_alive()
+    assert not thread_errors, thread_errors
+    assert len(read_result) == 1
+    # The real store result: no stale entry republished after the deletion.
+    assert key not in rj._after_seq_index
+
+
+def test_cached_prefix_events_do_not_alias_the_index(tmp_path):
+    """A caller owns its response: mutating a malformed diagnostic served from
+    the CACHED prefix must not change a later indexed read.
+
+    Covers the ``dict(m)`` copy gap from #9372. The index stores no event
+    dictionaries, so an event-shaped assertion is vacuous; the diagnostic list
+    is non-empty here and the mutated dict comes from a second, cache-hit
+    response — a third response must still be unchanged.
+    """
+    path = rj._run_path(SID, RID, session_dir=tmp_path)
+    damaged = "{not json"
+    _write(
+        path,
+        "".join(_row(i) for i in range(1, 301))
+        + damaged + "\n"
+        + "".join(_row(i) for i in range(301, 601)),
+    )
+    # Prime the index from checkpoint 0 through EOF.
+    first = rj.read_run_events(SID, RID, after_seq=0, session_dir=tmp_path)
+    assert first == _oracle(path, 0)
+    assert str(path) in rj._after_seq_index
+    # Second read is a CACHE HIT: line 301 sits before the scanned suffix's
+    # checkpoint, so its diagnostic is served from the stored index list.
+    second = rj.read_run_events(SID, RID, after_seq=580, session_dir=tmp_path)
+    assert second == _oracle(path, 580)
+    assert len(second["malformed"]) == 1, "fixture must serve a non-empty cached diagnostic"
+    assert second["malformed"][0] == {"line": 301, "raw": damaged}
+    # Mutate the caller-owned dict from that cache-hit response.
+    second["malformed"][0]["raw"] = "caller_mutation"
+    second["malformed"][0]["line"] = -1
+    # A third response must be unchanged: the copy must have absorbed the edit.
+    third = rj.read_run_events(SID, RID, after_seq=580, session_dir=tmp_path)
+    assert third == _oracle(path, 580)
+    assert third["malformed"] == [{"line": 301, "raw": damaged}]
+    # Nothing stored in the index ever became the caller's dict.
+    cached = rj._after_seq_index[str(path)]
+    assert all(
+        m["raw"] != "caller_mutation" and m["line"] != -1
+        for m in cached["malformed"]
+    )
+    assert cached["malformed"] == [{"line": 301, "raw": damaged}]
+
+
+def test_malformed_budget_charges_per_entry_overhead(tmp_path, monkeypatch):
+    """The malformed-diagnostic budget must charge per-entry overhead, not
+    just raw bytes. A flood of tiny malformed rows must not stay under budget
+    while consuming many times their raw size in Python objects."""
+    # Set a small budget that would fit many tiny raw rows but few entries
+    # once per-entry overhead is charged.
+    monkeypatch.setattr(
+        rj, "_AFTER_SEQ_INDEX_MAX_MALFORMED_BYTES", 1000, raising=False
+    )
+    path = rj._run_path(SID, RID, session_dir=tmp_path)
+    # 50 two-byte malformed rows = 100 raw bytes (well under 1000),
+    # but 50 * (2 + 200) = 10100 effective bytes (well over 1000).
+    rows = "".join("x\n" for _ in range(50))
+    _write(path, rows)
+    rj.read_run_events(SID, RID, after_seq=0, session_dir=tmp_path)
+    # The path must NOT be cached: effective budget was exceeded.
+    assert str(path) not in rj._after_seq_index
+    # A second read still returns correct results (from full parse).
+    got = rj.read_run_events(SID, RID, after_seq=0, session_dir=tmp_path)
+    assert got == _oracle(path, 0)
+
+
+def test_repeated_read_delete_lifecycles_retire_delete_fences(tmp_path):
+    """Repeated distinct-path create -> indexed read -> successful delete
+    lifecycles must not accumulate delete-fence records.
+
+    Every journal file and index entry is gone at the end, so no fence can
+    still be needed: a registry that only ever grew would retain one record per
+    historical path for the process lifetime.
+    """
+    lifecycles = 80
+    for i in range(lifecycles):
+        run_id = f"run_{i}"
+        path = rj._run_path(SID, run_id, session_dir=tmp_path)
+        _write(path, "".join(_row(s) for s in range(1, 301)))
+        got = rj.read_run_events(SID, run_id, after_seq=250, session_dir=tmp_path)
+        assert got == _oracle(path, 250, run_id)
+        assert str(path) in rj._after_seq_index
+        assert rj.delete_run_journal(SID, session_dir=tmp_path) is True
+        # A confirmed deletion drops the cached entry...
+        assert str(path) not in rj._after_seq_index
+        # ...and retires its fence, since no reader can still publish through it.
+        assert str(path) not in rj._after_seq_delete_gen
+    # No historical path survives in either registry.
+    assert rj._after_seq_index == {}
+    assert rj._after_seq_delete_gen == {}
+
+
+def test_fences_do_not_accumulate_beyond_lru_capacity(tmp_path):
+    """Indexing more distinct paths than the LRU holds must not leave fences
+    behind for the evicted ones."""
+    distinct = rj._AFTER_SEQ_INDEX_MAX_PATHS * 3
+    for i in range(distinct):
+        run_id = f"lru_{i}"
+        path = rj._run_path(SID, run_id, session_dir=tmp_path)
+        _write(path, "".join(_row(s) for s in range(1, 301)))
+        rj.read_run_events(SID, run_id, after_seq=250, session_dir=tmp_path)
+    # The index itself stays LRU-bounded...
+    assert len(rj._after_seq_index) <= rj._AFTER_SEQ_INDEX_MAX_PATHS
+    # ...and the fence registry must stay bounded with it, not one record per
+    # historical path.
+    assert len(rj._after_seq_delete_gen) <= rj._AFTER_SEQ_INDEX_MAX_PATHS
+
+
+def test_lru_eviction_keeps_overlapping_readers_fenced(tmp_path, monkeypatch):
+    """A path evicted by the LRU while a reader still holds it must keep its
+    fence: popping that token would let the older reader compare equal again
+    and republish a stale entry after a delete."""
+    victim_path = rj._run_path(SID, "victim", session_dir=tmp_path)
+    _write(victim_path, "".join(_row(s) for s in range(1, 301)))
+    rj.read_run_events(SID, "victim", after_seq=0, session_dir=tmp_path)
+    victim_key = str(victim_path)
+    assert victim_key in rj._after_seq_index
+
+    real_open = builtins.open
+    reader_paused = threading.Event()
+    release_reader = threading.Event()
+    read_result = []
+    thread_errors = []
+    paused = {"armed": False, "thread": None}
+
+    def open_with_pause(file, *args, **kwargs):
+        # Arm the hook for the paused reader only: the main thread issues other
+        # reads of this same path (the re-publish read below) that must not park.
+        if (os.fspath(file) != os.fspath(victim_path) or not args or args[0] != "rb"
+                or paused["armed"] or paused["thread"] is None
+                or threading.current_thread() is not paused["thread"]):
+            return real_open(file, *args, **kwargs)
+        raw = real_open(file, *args, **kwargs)
+
+        class PausedReader:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return self._inner.__exit__(*exc)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+            def read(self, size=-1):
+                paused["armed"] = True
+                reader_paused.set()
+                assert release_reader.wait(20), "test did not release the paused reader"
+                return self._inner.read(size)
+
+        return PausedReader(raw)
+
+    monkeypatch.setattr(builtins, "open", open_with_pause)
+
+    def paused_read():
+        try:
+            read_result.append(
+                rj.read_run_events(SID, "victim", after_seq=0, session_dir=tmp_path)
+            )
+        except BaseException as exc:
+            thread_errors.append(exc)
+
+    reader = threading.Thread(target=paused_read)
+    paused["thread"] = reader
+    reader.start()
+    try:
+        assert reader_paused.wait(20), "reader never reached its paused read"
+        # The paused reader popped its own entry before parking, so the index no
+        # longer holds the victim. Re-publish it from the main thread and move it
+        # to the OLDEST LRU position, so the filler reads below genuinely evict
+        # it. Without this the LRU never evicts the victim and the absence
+        # assertions below would pass vacuously.
+        with rj._after_seq_index_lock:
+            republished = rj._after_seq_index.get(victim_key)
+            if republished is None:
+                republished = {"id": (victim_path.stat().st_dev, victim_path.stat().st_ino),
+                               "ctime": victim_path.stat().st_ctime_ns, "size": 0,
+                               "maxes": [float("-inf")], "offs": [0], "sigs": [b""],
+                               "_segment_hash": rj.hashlib.sha256(),
+                               "lines": [0], "malformed": [], "malformed_bytes": 0, "rows": 0}
+            rj._after_seq_index[victim_key] = republished
+            rj._after_seq_index.move_to_end(victim_key, last=False)
+        assert victim_key in rj._after_seq_index
+        # Drive enough distinct paths through the index to evict the victim's
+        # cached entry while its first reader is still in flight.
+        for i in range(rj._AFTER_SEQ_INDEX_MAX_PATHS + 8):
+            run_id = f"filler_{i}"
+            path = rj._run_path(SID, run_id, session_dir=tmp_path)
+            _write(path, "".join(_row(s) for s in range(1, 301)))
+            rj.read_run_events(SID, run_id, after_seq=250, session_dir=tmp_path)
+        # The victim was genuinely evicted by the LRU (not merely absent).
+        assert victim_key not in rj._after_seq_index
+        # The in-flight reader's fence must survive that eviction.
+        assert victim_key in rj._after_seq_delete_gen, (
+            "evicting a path a reader still holds must not retire its fence"
+        )
+        # A delete now must still be observable by that older reader.
+        assert rj.delete_run_journal(SID, session_dir=tmp_path) is True
+        assert victim_key in rj._after_seq_delete_gen, (
+            "an evicted path with a live reader must keep its fence through the delete"
+        )
+    finally:
+        release_reader.set()
+        reader.join(20)
+    assert not reader.is_alive()
+    assert not thread_errors, thread_errors
+    assert len(read_result) == 1
+    # The older reader must not republish its entry after the delete.
+    assert victim_key not in rj._after_seq_index
+    # Once no reader can publish through it, the fence is retired.
+    assert victim_key not in rj._after_seq_delete_gen
