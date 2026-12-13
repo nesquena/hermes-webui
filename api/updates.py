@@ -1716,6 +1716,78 @@ def _can_fast_forward_to(path, ref):
     return bool(ok)
 
 
+def _shallow_repository_state(path):
+    """Report whether ``path`` is a shallow checkout: True, False or None.
+
+    Reads the marker git itself consults -- the ``shallow`` file in the
+    repository's git directory -- instead of spawning a git process: callers of
+    the force-update path record every invocation, and asking this question must
+    not add one. An unresolvable git directory is reported as None so callers
+    stay fail-closed.
+    """
+    marker = path / '.git'
+    try:
+        if marker.is_dir():
+            git_dir = marker
+        elif marker.is_file():
+            text = marker.read_text(encoding='utf-8', errors='replace').strip()
+            match = re.match(r'gitdir:\s*(.+)$', text)
+            if not match:
+                return None
+            git_dir = Path(match.group(1).strip())
+            if not git_dir.is_absolute():
+                git_dir = path / git_dir
+        else:
+            return None
+        # A linked worktree keeps the marker in the repository it belongs to.
+        common = git_dir / 'commondir'
+        if common.is_file():
+            common_target = common.read_text(encoding='utf-8', errors='replace').strip()
+            if common_target:
+                common_dir = Path(common_target)
+                if not common_dir.is_absolute():
+                    common_dir = git_dir / common_dir
+                git_dir = common_dir
+        return (git_dir / 'shallow').exists()
+    except OSError:
+        return None
+
+
+def _ancestry_relation(path, ref):
+    """Classify HEAD against ``ref``: same, contains, past, diverged or unknown.
+
+    ``git merge-base --is-ancestor`` proves only the positive direction. A
+    depth-limited graph can hold both commits while hiding the edge that joins
+    them, so a negative answer is conclusive only on a complete repository; a
+    shallow one is deepened with a bounded, tagged fetch and re-asked. Anything
+    still unanswered is ``unknown`` so the caller can fail closed instead of
+    reading "could not decide" as "is not an ancestor".
+    """
+    if _head_contains_ref(path, ref):
+        return 'same' if _can_fast_forward_to(path, ref) else 'contains'
+    shallow = _shallow_repository_state(path)
+    if shallow is False:
+        return 'diverged'
+    if shallow is True:
+        # Bounded ladder: three rounds of fifty commits each, then give up
+        # rather than unshallowing an arbitrarily large history.
+        for _ in range(3):
+            _, deepen_ok = _run_git(
+                ['fetch', '--deepen=50', '--quiet', '--tags', 'origin'],
+                path,
+                timeout=_GIT_NETWORK_TIMEOUT,
+            )
+            if _head_contains_ref(path, ref):
+                return 'same' if _can_fast_forward_to(path, ref) else 'contains'
+            if _can_fast_forward_to(path, ref):
+                return 'past'
+            if _shallow_repository_state(path) is False:
+                return 'diverged'
+            if not deepen_ok:
+                break
+    return 'unknown'
+
+
 def _select_apply_compare_ref(path, channel=DEFAULT_UPDATE_CHANNEL, target=None):
     """Return the same remote ref family that the update check reports.
 
@@ -1741,6 +1813,15 @@ def _select_apply_compare_ref(path, channel=DEFAULT_UPDATE_CHANNEL, target=None)
     channel, and the AGENT repo (which is a separate project that legitimately
     tracks master past its tags) — keeps the historical branch fallthrough
     unchanged. This mirrors ``_check_repo_release``.
+
+    A DIVERGED stable checkout (HEAD neither contains the latest tag nor can
+    fast-forward to it) is NOT one of those "already on the stable line"
+    states: it is the opposite, so it must not report "no update" either.
+    The release target is the stable channel's answer for a diverged checkout,
+    and only the two genuinely up-to-date states produce ``None``. Returning
+    ``latest_tag`` ensures updates and force updates target the release rather
+    than falling through to ``origin/master``. The experimental channel and the
+    AGENT repo keep their branch fallthrough. See #8556.
     """
     channel = _normalize_channel(channel)
     suppress_stable_fallthrough = (channel == 'stable' and target == 'webui')
@@ -1762,7 +1843,6 @@ def _select_apply_compare_ref(path, channel=DEFAULT_UPDATE_CHANNEL, target=None)
         if (
             (behind == 0 and _head_is_past_latest_tag(path, current_tag, channel, stable_filter=stable_filter))
             or (behind > 0 and _head_contains_ref(path, latest_tag))
-            or (behind > 0 and not _can_fast_forward_to(path, latest_tag))
         ):
             # WebUI stable: "HEAD past/contains the latest stable tag" means
             # up-to-date on the promoted subset — NOT a signal to advance to
@@ -1770,6 +1850,17 @@ def _select_apply_compare_ref(path, channel=DEFAULT_UPDATE_CHANNEL, target=None)
             if suppress_stable_fallthrough:
                 return None
             # Experimental / agent: preserve the historical branch fallthrough.
+            pass
+        elif behind > 0 and not _can_fast_forward_to(path, latest_tag):
+            # Diverged local branch: HEAD is OFF the stable line — it neither
+            # contains the latest tag nor can fast-forward to it. Falling through
+            # to the branch comparison would advance a stable install onto
+            # origin/master (the experimental firehose), so return the latest
+            # stable tag when suppress_stable_fallthrough is true. The
+            # experimental channel and the AGENT repo keep their branch
+            # fallthrough (#8556).
+            if suppress_stable_fallthrough:
+                return latest_tag
             pass
         else:
             return latest_tag
@@ -1811,7 +1902,16 @@ def _channel_up_to_date_info(path, name, channel, current_tag, latest_tag=None):
 
 
 def _check_repo_release(path, name, channel=DEFAULT_UPDATE_CHANNEL):
-    """Check if a git repo is behind its latest published channel release tag."""
+    """Check if a git repo is behind its latest published channel release tag.
+
+    The release payload is the stable channel's answer for a diverged checkout,
+    and only the two genuinely up-to-date states produce None. When HEAD is
+    diverged (neither contains the latest tag nor can fast-forward to it),
+    stable WebUI falls through to the release-based payload below so the install
+    keeps the stable release target rather than falling through to
+    ``origin/master``. The experimental channel and the AGENT repo return None
+    to preserve their historical branch fallthrough.
+    """
     channel = _normalize_channel(channel)
     tags = _release_tags(path, channel)
     if not tags:
@@ -1904,10 +2004,18 @@ def _check_repo_release(path, name, channel=DEFAULT_UPDATE_CHANNEL):
     # Patch releases can land on a side branch while day-to-day installs track
     # main past an older tag. A positive tag-name gap then advertises an update
     # that `git pull --ff-only <latest-tag>` cannot reach.
+    #
+    # Unlike conditions 1-2 ("HEAD is on/past/contains the stable line", where
+    # "up to date" is truthful), this condition means HEAD is OFF that line: it
+    # neither contains the latest tag nor can fast-forward to it. For the
+    # experimental channel and the AGENT repo, return None to fall through to
+    # the branch comparison. For stable WebUI, the release payload is the
+    # channel's answer: do not return None, but fall through to the release
+    # payload below so the install keeps the stable release target instead of
+    # advertising origin/master (#8556).
     if behind > 0 and not _can_fast_forward_to(path, latest_tag):
-        if suppress_stable_fallthrough:
-            return _channel_up_to_date_info(path, name, channel, current_tag, latest_tag)
-        return None
+        if not suppress_stable_fallthrough:
+            return None
 
     remote_url, _ = _run_git(['remote', 'get-url', 'origin'], path)
     remote_url = _normalize_remote_url(remote_url)
@@ -3006,7 +3114,28 @@ def _apply_force_update_inner(target: str, channel) -> dict:
     # allowed. Refs on a divergent line (neither ancestor nor descendant) are
     # the legitimate force-update case (conflict/diverged recovery) and are
     # also allowed — the guard fires ONLY on a pure-ancestor rewind.
-    if _head_contains_ref(path, compare_ref) and not _can_fast_forward_to(path, compare_ref):
+    #
+    # Only a positive `git merge-base --is-ancestor` answer is proof. A
+    # depth-limited checkout can hold both the installed commit and the release
+    # while hiding the edge between them, so a negative answer there is not
+    # evidence of divergence -- and letting it authorize the reset below rewound
+    # a stable install whose HEAD already contained the release. The relation
+    # probe deepens the graph when it can and reports `unknown` when it cannot;
+    # unknown must never authorize a destructive reset.
+    relation = _ancestry_relation(path, compare_ref)
+    if relation == 'unknown':
+        return {
+            'ok': False,
+            'message': (
+                f'Cannot prove how HEAD relates to {compare_ref} for {target}: '
+                'the repository history is shallow or incomplete. Refusing to '
+                'reset and risk rewinding the checkout.'
+            ),
+            'target': target,
+            'channel': channel,
+            'indeterminate_ancestry': True,
+        }
+    if relation == 'contains':
         return {
             'ok': False,
             'message': (
