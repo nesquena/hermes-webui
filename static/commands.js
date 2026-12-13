@@ -511,6 +511,7 @@ async function _loadSlashSkillSubArgs(force=false){
   _slashSkillCachePromise=(async()=>{
     try{
       const data=await api('/api/skills');
+      if(data?.skills_unavailable) throw new Error('Skills unavailable');
       const values=[];
       for(const skill of (data&&data.skills)||[]){
         if(_isSkillDisabled(skill)) continue;
@@ -2830,6 +2831,7 @@ async function loadSkillCommands(force=false){
   _skillCommandLoadPromise=(async()=>{
     try{
       const data=await api('/api/skills');
+      if(data?.skills_unavailable) throw new Error('Skills unavailable');
       const deduped=new Map();
       for(const skill of (data&&data.skills)||[]){const entry=_buildSkillCommandEntry(skill);if(entry&&!deduped.has(entry.name))deduped.set(entry.name,entry);}
       // Bumped by a profile switch while we were awaiting: keep the cache empty
