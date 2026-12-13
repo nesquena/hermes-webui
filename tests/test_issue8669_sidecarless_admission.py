@@ -8,6 +8,8 @@ deleted-WebUI refusals are preserved.
 
 import io
 import json
+import sqlite3
+from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
@@ -267,3 +269,59 @@ def test_uploads_with_a_sidecar_do_not_materialize(env, monkeypatch, tmp_path, n
 def test_status_payload_is_json_serialisable(env):
     routes.handle_get(_Handler(), urlparse(f"/api/session/status?session_id={SID}"))
     json.dumps(env["body"])
+
+
+def test_slow_import_preserves_another_requests_pin(env, monkeypatch):
+    pinned = _session()
+    pinned.pinned = True
+    stored = {}
+
+    def load(sid):
+        return stored[sid]
+
+    def read_messages(sid, **kwargs):
+        # A faster request materializes and pins the same session during the read.
+        stored[sid] = pinned
+        return pinned.messages
+
+    monkeypatch.setattr(routes, "get_session", load)
+    monkeypatch.setattr(routes, "_is_subagent_child_session_id", lambda sid: False)
+    monkeypatch.setattr(routes, "_resolve_cli_import_metadata", lambda sid: META)
+    monkeypatch.setattr(routes, "get_cli_session_messages", read_messages)
+    monkeypatch.setattr(routes, "import_cli_session", _no("import over the pinned sidecar"))
+    assert routes._get_or_materialize_session(SID) is pinned
+    assert pinned.pinned
+
+
+def test_workspace_upload_materializes_recorded_cwd(env, monkeypatch, tmp_path):
+    import api.models as models
+
+    project = tmp_path / "project"
+    project.mkdir()
+    _upload_env(monkeypatch, tmp_path, "note.txt")
+    monkeypatch.setattr(routes, "_is_subagent_child_session_id", lambda sid: False)
+    db = tmp_path / "state.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, model TEXT, "
+                     "title TEXT, started_at REAL, message_count INTEGER, cwd TEXT)")
+        conn.execute("INSERT INTO sessions VALUES (?, 'local', 'test', 'Imported', 1, 1, ?)",
+                     (SID, str(project)))
+        conn.execute("CREATE TABLE messages (session_id TEXT, role TEXT, timestamp REAL, content TEXT)")
+        conn.execute("INSERT INTO messages VALUES (?, 'user', 1, 'test')", (SID,))
+    monkeypatch.setattr(models, "get_last_workspace", lambda **kw: str(tmp_path))
+    rows = models._load_cli_sessions_uncached(tmp_path, db, "default", include_claude_code=False)
+    monkeypatch.setattr(routes, "_lookup_cli_session_metadata", lambda sid: next(
+        row for row in rows if row["session_id"] == sid
+    ))
+    monkeypatch.setattr(routes, "get_cli_session_messages", lambda *a, **kw: _session().messages)
+    monkeypatch.setattr(models, "_clear_webui_zero_message_orphan_tombstone", lambda sid: None)
+    monkeypatch.setattr(models, "_clear_webui_deleted_session_tombstone", lambda sid: None)
+    monkeypatch.setattr(models, "SESSIONS", models.SESSIONS.copy())
+    monkeypatch.setattr(Session, "save", lambda self, **kw: None)
+    monkeypatch.setattr(upload, "resolve_trusted_workspace", lambda path, **kw: Path(path))
+
+    upload.handle_workspace_upload(_Handler("POST"))
+
+    assert env["status"] == 200, env
+    assert (project / "note.txt").read_bytes() == b"data"
+    assert not (tmp_path / "note.txt").exists()

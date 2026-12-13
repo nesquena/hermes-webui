@@ -7172,8 +7172,7 @@ def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False,
         KeyError: session not found in any store
         PermissionError: session is read-only (messaging/Claude Code)
     """
-    try:
-        s = get_session(sid)
+    def _stored_session(s):
         if for_chat:
             reason = gateway_session_chat_read_only_reason(vars(s))
             if reason:
@@ -7215,6 +7214,9 @@ def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False,
                 # WebUI-owned turns.
                 s.messages = list(latest_messages)
         return s
+
+    try:
+        return _stored_session(get_session(sid))
     except SessionFileNamesOtherSession:
         raise  # #9019: sid's file exists; never materialize over it
     except KeyError:
@@ -7292,16 +7294,30 @@ def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False,
         msgs = get_cli_session_messages(sid, profile=cli_meta.get("profile"))
         if not msgs:
             raise KeyError(sid)
-        s = import_cli_session(
-            sid,
-            cli_meta.get("title") or title_from(msgs, "CLI Session"),
-            msgs,
-            cli_meta.get("model") or "unknown",
-            profile=cli_meta.get("profile"),
-            created_at=cli_meta.get("created_at"),
-            updated_at=cli_meta.get("updated_at"),
-        )
-        _apply_source_meta(s)
+        # A competing cold import may already have saved and pinned the
+        # session while we read the transcript. Serialize creation with
+        # writers and apply the same ownership checks to the winning sidecar.
+        with _get_session_agent_lock(sid):
+            try:
+                existing = get_session(sid)
+            except SessionFileNamesOtherSession:
+                raise
+            except KeyError:
+                existing = None
+            if existing is None:
+                s = import_cli_session(
+                    sid,
+                    cli_meta.get("title") or title_from(msgs, "CLI Session"),
+                    msgs,
+                    cli_meta.get("model") or "unknown",
+                    profile=cli_meta.get("profile"),
+                    created_at=cli_meta.get("created_at"),
+                    updated_at=cli_meta.get("updated_at"),
+                    workspace=cli_meta.get("workspace") or cli_meta.get("cwd"),
+                )
+                _apply_source_meta(s)
+        if existing is not None:
+            return _stored_session(existing)
 
     return s
 
