@@ -219,14 +219,19 @@ def _rewind_next_run(home: Path, job_ids, seconds=30):
 @requires_paused_create
 @pytest.mark.parametrize("duplicate", [True, False])
 def test_script_job_duplicate_starts_paused_but_plain_create_runs(world, duplicate):
-    fields = {"no_agent": True, "script": "backup.sh", "prompt": ""}
+    workdir = world["beta"] / "project"
+    workdir.mkdir()
+    fields = {"no_agent": True, "script": "backup.sh", "prompt": "", "workdir": str(workdir)}
     if duplicate:
         fields["enabled"] = False
     status, payload = _create(**fields)
     assert status == 200, payload
+    assert _jobs_on_disk(world["base"]) == []
+    assert _jobs_on_disk(world["alpha"]) == []
     for job in (payload["job"], _job_on_disk(world["beta"], payload["job"]["id"])):
         assert job["no_agent"] is True
         assert job["script"] == "backup.sh"
+        assert job["workdir"] == str(workdir)
         if duplicate:
             _assert_paused(job)
         else:

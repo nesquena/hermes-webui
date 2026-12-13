@@ -13,11 +13,12 @@ import json
 import shutil
 import subprocess
 import sys
-import tempfile
 import types
 from pathlib import Path
 
 import pytest
+
+from tests.js_source_extract import extract_function
 
 ROOT = Path(__file__).resolve().parents[1]
 PANELS_JS = (ROOT / "static" / "panels.js").read_text(encoding="utf-8")
@@ -109,24 +110,6 @@ def test_agent_job_create_still_requires_prompt_and_sends_no_script_kwargs(monke
     assert not {"no_agent", "script", "workdir"} & set(kwargs)
 
 
-def _extract_function(src: str, name: str) -> str:
-    marker = f"function {name}("
-    start = src.find(marker)
-    assert start >= 0, f"{name} not found"
-    if src[max(0, start - 6):start] == "async ":
-        start -= 6
-    open_brace = src.find("{", src.find(")", start))
-    depth = 0
-    for idx in range(open_brace, len(src)):
-        if src[idx] == "{":
-            depth += 1
-        elif src[idx] == "}":
-            depth -= 1
-            if depth == 0:
-                return src[start: idx + 1]
-    raise AssertionError(f"{name} closing brace not found")
-
-
 _HARNESS = r"""
 const els = {};
 function el(id, props){ els[id] = Object.assign({id, style:{}, textContent:''}, props||{}); return els[id]; }
@@ -169,11 +152,9 @@ async function run(isDuplicate){
 def test_duplicate_of_script_job_posts_script_fields():
     if NODE is None:
         pytest.skip("node not on PATH")
-    script = _HARNESS.replace("__SAVE__", _extract_function(PANELS_JS, "saveCronForm"))
-    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as fh:
-        fh.write(script)
-        path = fh.name
-    out = subprocess.run([NODE, path], capture_output=True, text=True, timeout=30)
+    save = extract_function(PANELS_JS, "saveCronForm", prefix="async function")
+    script = _HARNESS.replace("__SAVE__", save)
+    out = subprocess.run([NODE], input=script, capture_output=True, text=True, timeout=30)
     assert out.returncode == 0, out.stderr
     creates = json.loads(out.stdout.strip().splitlines()[-1])["creates"]
 
