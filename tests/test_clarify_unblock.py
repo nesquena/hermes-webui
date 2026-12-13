@@ -179,3 +179,81 @@ class TestClarifyHTTPEndpoints:
 
         data2 = get(f"/api/clarify/pending?session_id={urllib.parse.quote(sid)}")
         assert data2["pending"] is None
+
+
+def test_hold_http_updates_only_the_identified_question():
+    sid = f"http-hold-{uuid.uuid4().hex}"
+    get(f"/api/clarify/inject_test?session_id={sid}")
+    pending = get(f"/api/clarify/pending?session_id={sid}")["pending"]
+    body = {"session_id": sid, "clarify_id": pending["clarify_id"]}
+    try:
+        assert post("/api/clarify/hold", {"session_id": sid})[1] == 400
+        assert post("/api/clarify/hold", {**body, "session_id": "other"})[1] == 409
+        assert post("/api/clarify/hold", {**body, "clarify_id": "old"})[1] == 409
+        assert get(f"/api/clarify/pending?session_id={sid}")["pending"] == pending
+        held, status = post("/api/clarify/hold", body)
+        assert status == 200
+        assert held["pending"] == dict(pending, held=True, can_hold=False, timeout_seconds=0, expires_at=0)
+        assert post("/api/clarify/hold", body) == (held, 200)
+        assert get(f"/api/clarify/pending?session_id={sid}")["pending"] == held["pending"]
+    finally:
+        post("/api/clarify/respond", {**body, "response": "done"})
+    assert post("/api/clarify/hold", body)[1] == 409
+
+
+@pytest.mark.parametrize("finish", ["answer", "stop", "teardown"])
+def test_hold_during_wait_survives_original_deadline(monkeypatch, finish):
+    import threading
+    from api import clarify, streaming
+
+    sid = f"hold-{uuid.uuid4().hex}"
+    entry = submit_pending(sid, {"question": "Wait?", "can_hold": True, "timeout_seconds": 1})
+    updates = clarify.sse_subscribe(sid)
+    cancel = threading.Event()
+    waits = []
+
+    def wait(timeout):
+        waits.append(timeout)
+        if len(waits) == 1:
+            assert clarify.hold_pending(sid, entry.clarify_id)
+            published = updates.get_nowait()
+            assert published["pending"]["held"]
+            assert published["pending_count"] == 1
+            assert not entry.event.is_set()
+            clock[0] += 2
+            return False
+        assert len(waits) == 2
+        if finish == "answer":
+            return clarify.resolve_clarify_by_id(sid, entry.clarify_id, "yes")
+        if finish == "stop":
+            cancel.set()
+            return False
+        unregister_gateway_notify(sid)
+        return entry.event.is_set()
+
+    clock = [entry.deadline - 0.5]
+    monkeypatch.setattr(clarify.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(entry.event, "wait", wait)
+    try:
+        result = streaming._await_clarify_response(entry, 1, cancel)
+        assert waits == [0.5, 1.0]
+        assert result == ("yes" if finish == "answer" else "", finish == "stop")
+    finally:
+        clarify.sse_unsubscribe(sid, updates)
+        clear_pending(sid)
+
+
+def test_hold_refuses_expired_unlimited_and_external_questions():
+    from api import clarify
+
+    sid = f"hold-{uuid.uuid4().hex}"
+    try:
+        expired = submit_pending(sid, {"question": "old", "can_hold": True, "timeout_seconds": 1})
+        expired.deadline = 0
+        unlimited = submit_pending(sid, {"question": "unlimited", "timeout_seconds": 0})
+        external = submit_pending(sid, {"question": "external", "timeout_seconds": 10})
+        for entry in (expired, unlimited, external):
+            assert clarify.hold_pending(sid, entry.clarify_id) is None
+        assert clarify.pending_count(sid) == 3
+    finally:
+        clear_pending(sid)
