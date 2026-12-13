@@ -15,6 +15,7 @@ NODE = shutil.which("node")
 pytestmark = pytest.mark.skipif(NODE is None, reason="node not on PATH")
 
 ANDROID_PHONE_UA = "Mozilla/5.0 (Android 14; Mobile; rv:160.0) Gecko/160.0 Firefox/160.0"
+IPHONE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148"
 ANDROID_TABLET_UA = "Mozilla/5.0 (Android 14; Tablet; rv:160.0) Gecko/160.0 Firefox/160.0"
 DESKTOP_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) Gecko/160.0 Firefox/160.0"
 
@@ -40,7 +41,6 @@ function extractFunc(name) {
 }
 
 const helpers = [
-  '_isPhoneUserAgent',
   '_hasFinePointerCoexisting',
   '_isTouchOnlyDevice',
   '_isTouchKeyboardViewport',
@@ -109,11 +109,12 @@ def _run_case(
     return json.loads(result.stdout)
 
 
-def test_android_phone_phantom_fine_pointer_still_gets_keyboard_inset(tmp_path):
+@pytest.mark.parametrize("user_agent", [ANDROID_PHONE_UA, IPHONE_UA], ids=["android", "iphone"])
+def test_phone_phantom_fine_pointer_still_gets_keyboard_inset(tmp_path, user_agent):
     """Gecko Android can report any-pointer:fine on a phone with no fine primary pointer."""
     result = _run_case(
         tmp_path,
-        user_agent=ANDROID_PHONE_UA,
+        user_agent=user_agent,
         touch_primary=True,
         any_fine=True,
         fine=False,
@@ -122,14 +123,15 @@ def test_android_phone_phantom_fine_pointer_still_gets_keyboard_inset(tmp_path):
     assert result["inset"] == "240px"
 
 
-def test_android_tablet_with_fine_pointer_does_not_get_keyboard_inset(tmp_path):
+@pytest.mark.parametrize("fine", [False, True])
+def test_android_tablet_with_fine_pointer_does_not_get_keyboard_inset(tmp_path, fine):
     """The tablet/hardware-pointer guard remains intact."""
     result = _run_case(
         tmp_path,
         user_agent=ANDROID_TABLET_UA,
         touch_primary=True,
         any_fine=True,
-        fine=True,
+        fine=fine,
     )
     assert result["keyboardViewport"] is False
     assert result["inset"] == ""
