@@ -234,6 +234,7 @@ def test_script_job_duplicate_starts_paused_but_plain_create_runs(world, duplica
             assert job["state"] == "scheduled"
 
 
+@requires_paused_create
 def test_enabled_false_creates_a_paused_job_that_is_never_due(world, monkeypatch):
     live = _cron_jobs()
     real_create, real_pause = live.create_job, live.pause_job
