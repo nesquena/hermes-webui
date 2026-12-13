@@ -1,6 +1,6 @@
 # Goal-continuation durability and recovery contract
 
-Current runtime contract for pending goal continuations across chat starts, worker admission, restarts, `/goal clear`, and session deletion. Start here before changing `api/goal_continuation_store.py`, continuation admission in `api/routes.py`, or takeover refusal in `api/streaming.py`.
+Current runtime contract for pending goal continuations across chat starts, worker admission, restarts, `/goal clear`, Clear conversation (`/api/session/clear`), and session deletion. Start here before changing `api/goal_continuation_store.py`, continuation admission in `api/routes.py`, or takeover refusal in `api/streaming.py`.
 
 ## State layers and ownership
 
@@ -55,7 +55,7 @@ An ordinary turn that consumed no continuation does not take the cross-process r
 
 Adoption is a conversion, not a copy. Publishing both the restored record and the original handoff would let the next restart adopt the same spent intent again. If the batch snapshot fails, every token converted during that restore is restored to its pre-adoption state and every adopted-session marker is cleared.
 
-A valid pending continuation has **no wall-clock expiry**. It remains claimable across refreshes and restarts until it is consumed or explicitly retired by `/goal clear` or session deletion.
+A valid pending continuation has **no wall-clock expiry**. It remains claimable across refreshes and restarts until it is consumed or explicitly retired by `/goal clear`, Clear conversation, or session deletion.
 
 ## Execution evidence and takeover refusal
 
@@ -72,7 +72,9 @@ A takeover refusal journals its terminal frame, settles the session only if the 
 
 ## Clear, delete, and late-rollback semantics
 
-`/goal clear` and session deletion retire the record, handoffs, and rollback receipts for the session and write a monotonic tombstone in the same snapshot. Restore compares record and handoff generations against that tombstone, so a late rejected-start rollback cannot resurrect a cleared intent.
+`/goal clear`, Clear conversation (`/api/session/clear`), and session deletion retire the record, handoffs, and rollback receipts for the session and write a monotonic tombstone in the same snapshot. Clear conversation performs the durable retirement before truncating the transcript; if the retirement snapshot fails, the route returns an error and does not acknowledge the clear. A session with no continuation state does not write a registry snapshot.
+
+Restore compares record and handoff generations against that tombstone, so a late rejected-start rollback cannot resurrect a cleared intent.
 
 Session deletion also writes the WebUI deleted-session tombstone. Startup recovery checks it even if the continuation registry's own retirement write failed, preventing a deleted session's intent from returning after a restart.
 
@@ -94,4 +96,5 @@ The spend ledger survives a successor's successful launch. It prevents an older 
 
 - `tests/test_issue7862_*.py` covers admission, rollback, cold restore, handoff conversion, batch rollback, worker fencing, refusal settlement, and sidebar projection.
 - `tests/test_issue7862_round9_handoff_lifecycle.py` is Python-only and must run without Node.
+- `tests/test_issue7862_round27_clear_conversation.py` proves Clear conversation retires intent before cold restore, skips registry writes for ordinary sessions, and refuses the clear when durable retirement fails.
 - Cross-process cases use independent interpreters over shared temporary state; same-interpreter reset tests are useful controls but do not replace fresh-process recovery evidence.

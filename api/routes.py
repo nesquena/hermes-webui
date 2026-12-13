@@ -22165,6 +22165,21 @@ def handle_post(handler, parsed) -> bool:
                 s = None
             if s is None:
                 return bad(handler, "Session not found", 404)
+            # #7862 round 27: Clear conversation is a terminal retirement path
+            # for goal intent too. Retire the durable record/handoffs/receipts
+            # before mutating the transcript; a failed snapshot must refuse the
+            # clear rather than acknowledge a conversation whose old goal can
+            # return on the next cold restore.
+            if session_has_registry_state(sid):
+                if not retire_pending_goal_continuation(sid, reason="cleared"):
+                    return bad(
+                        handler,
+                        "Failed to durably clear the pending goal continuation",
+                        500,
+                    )
+            from api.goals import clear_pending_goal_continuation
+
+            clear_pending_goal_continuation(sid)
             had_sidecar_messages = bool(s.messages or [])
             # Clear is a full truncate-to-empty: route through the SAME helper the
             # /api/session/truncate handler uses (single source of truth) so the
