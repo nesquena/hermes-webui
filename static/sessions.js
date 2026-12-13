@@ -8953,6 +8953,27 @@ function _stopContentSearchSSE(es){
     _contentSearchSSE=null;
   }
 }
+function _setContentSearchNotice(text){
+  // The legacy fallback can only answer partially (the endpoint cancels its scan
+  // after the wait budget). Without this line a truncated result set looks like
+  // the complete answer and the user misses conversations that were never scanned.
+  const box=$('sessionSearch');
+  if(!box) return;
+  let el=document.getElementById('contentSearchNotice');
+  if(!text){
+    if(el) el.remove();
+    return;
+  }
+  if(!el){
+    el=document.createElement('div');
+    el.id='contentSearchNotice';
+    el.className='content-search-notice';
+    el.style.cssText='margin:2px 8px 6px;font-size:11px;line-height:1.35;opacity:.75';
+    box.parentNode&&box.parentNode.insertBefore(el,box.nextSibling);
+  }
+  el.textContent=text;
+}
+
 function _mergeContentSearchResults(items, query, gen){
   // Ownership before content: a response from an abandoned attempt must never
   // contribute rows, even when its query text equals the current one.
@@ -8982,6 +9003,13 @@ async function _contentSearchFallback(query, gen){
     if(gen!==undefined && gen!==_contentSearchGen) return;
     if(_contentSearchQuery!==query) return;
     _mergeContentSearchResults(data.sessions, query, gen);
+    // ``partial`` means the scan was cancelled by the wait budget: say so instead
+    // of presenting the hits as the whole answer.
+    if(typeof _setContentSearchNotice==='function'){
+      _setContentSearchNotice(data&&data.partial
+        ? 'Search incomplete — only part of the sessions was scanned'
+        : '');
+    }
   } catch(e) { /* ignore */ }
 }
 function _startContentSearchSSE(query){
@@ -8989,6 +9017,7 @@ function _startContentSearchSSE(query){
   const gen = _bumpContentSearchGen();
   _contentSearchQuery = query;
   _contentSearchResults = [];
+  if(typeof _setContentSearchNotice==='function') _setContentSearchNotice('');
   if(typeof EventSource==='undefined'){ _contentSearchFallback(query, gen); return; }
   let es=null;
   try{
