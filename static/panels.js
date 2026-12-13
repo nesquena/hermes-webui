@@ -48,6 +48,17 @@ const APP_TITLEBAR_KEYS = {
 const MAIN_VIEW_PANELS = ['settings','skills','memory','tasks','kanban','workspaces','profiles','insights','logs','plugin'];
 const MAIN_VIEW_SIDEBAR_PANEL_FALLBACKS = { plugin: 'settings' };
 
+function _syncInstanceNameBadge(){
+  // #7611: surface the configured instance label in the app titlebar so an
+  // operator can tell two side-by-side deployments apart without leaving the
+  // tab. Hidden entirely when unset, so single-instance users see no change.
+  const el=document.getElementById('appTitlebarInstance');
+  if(!el) return;
+  const name=(typeof instanceDisplayName==='function')?instanceDisplayName():'';
+  el.textContent=name;
+  el.hidden=!name;
+}
+
 /**
  * Update the top app titlebar to reflect the current page or selected conversation.
  * On the chat panel, a selected session's title takes precedence over the page name.
@@ -72,6 +83,7 @@ function syncAppTitlebar() {
     mainText = key && typeof t === 'function' ? t(key) : (panel.charAt(0).toUpperCase() + panel.slice(1));
   }
 
+  _syncInstanceNameBadge();
   // Don't touch the element while an inline rename is in progress — replacing
   // the span with an input would fire a MutationObserver that calls
   // syncAppTitlebar again, destroying the input before the user finishes.
@@ -82,6 +94,7 @@ function syncAppTitlebar() {
     const bot = typeof assistantDisplayName === 'function' ? assistantDisplayName() : '';
     document.title = bot ? mainText + ' \u2014 ' + bot : mainText;
   }
+  if (typeof _applyInstanceTitle === 'function') _applyInstanceTitle(panel === 'chat' ? undefined : document.title);
   if (subEl) {
     if (subText) {
       subEl.textContent = subText;
@@ -9958,6 +9971,13 @@ function _enqueueSettingsPost(options){
     if(!saved||typeof saved!=='object'||Array.isArray(saved)){
       throw new Error('Invalid settings response');
     }
+    // Apply the canonical deployment label while the settings write is still
+    // in the queue. A follow-up model save can fail after settings are saved.
+    if(typeof saved.instance_name==='string'){
+      window._instanceName=saved.instance_name;
+      if(typeof _applyInstanceTitle==='function') _applyInstanceTitle();
+      _syncInstanceNameBadge();
+    }
     return saved;
   });
   _settingsPanelPostQueue=run.catch(()=>{});
@@ -14292,10 +14312,7 @@ async function saveSettings(andClose){
         // (#7865 re-gate).
         body.default_model_provider=modelState.model_provider||null;
         }catch(_modelErr){
-          // A 400 here (e.g. an ambiguous custom-provider slug collision: rename
-          // one provider) is user-fixable, not a partial success. Surface the
-          // message, abort before "settings saved", and retain dirty state so the
-          // user can fix and retry instead of the error being swallowed.
+          // Keep the form dirty and report the model error so the user can retry.
           const _msg=(_modelErr&&_modelErr.message)?_modelErr.message:'';
           if(typeof showToast==='function') showToast('Failed to update default model'+(_msg?(': '+_msg):''),6000,'error');
           return;
@@ -14335,10 +14352,7 @@ async function saveSettings(andClose){
         // (#7865 re-gate).
         body.default_model_provider=modelState.model_provider||null;
         }catch(_modelErr){
-          // A 400 here (e.g. an ambiguous custom-provider slug collision: rename
-          // one provider) is user-fixable, not a partial success. Surface the
-          // message, abort before "settings saved", and retain dirty state so the
-          // user can fix and retry instead of the error being swallowed.
+          // Keep the form dirty and report the model error so the user can retry.
           const _msg=(_modelErr&&_modelErr.message)?_modelErr.message:'';
           if(typeof showToast==='function') showToast('Failed to update default model'+(_msg?(': '+_msg):''),6000,'error');
           return;
