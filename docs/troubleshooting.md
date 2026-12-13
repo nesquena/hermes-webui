@@ -715,9 +715,24 @@ python3 -c "import agent.memory_manager as m; print('claim_instance:', callable(
 
 **Symptom.** A chat or a background job (for example title generation or compression) in a named profile reports a provider or tool as not configured, while the default profile works with the same key.
 
-**Why.** Named profiles don't read values that exist only in the default profile's `~/.hermes/.env`. A named profile reads its own `.env` (`~/.hermes/profiles/<name>/.env`) and the environment WebUI was launched with. A value a launcher such as `ctl.sh` loaded from the default profile's `.env` stays the default profile's. A named profile's background workers also read values from the launch environment, as its chats already did.
+**Why.** Named profiles don't read values that exist only in the default profile's `~/.hermes/.env`. A named profile reads its own `.env` (`~/.hermes/profiles/<name>/.env`) and the environment WebUI was launched with. A value a launcher such as `ctl.sh` loaded from the default profile's `.env` stays the default profile's, and a launch value identical to that file's value for the same key counts as the file's. The exception is the profile saved as active (`~/.hermes/active_profile`): the server runs as that profile, so it still reads those values. A named profile's background workers also read values from the launch environment, as its chats already did.
 
-**Fix.** Put values every profile should share in the launch environment (for example the service unit, `docker run -e`, or the shell that starts WebUI), or set them per profile in that profile's Settings or its own `.env`.
+**Diagnostic commands.** Replace `KEY_NAME` with the key the profile reports as missing. The first command prints a profile name; the others print a count, never a value.
+
+```bash
+cat ~/.hermes/active_profile 2>/dev/null                      # the profile saved as active (empty or missing: default)
+grep -cE '^(export )?KEY_NAME=' ~/.hermes/.env                  # in the default profile's .env?
+grep -cE '^(export )?KEY_NAME=' ~/.hermes/profiles/<name>/.env  # in the named profile's own .env?
+tr '\0' '\n' < /proc/<webui-pid>/environ | grep -c '^KEY_NAME='  # in WebUI's launch environment? (Linux)
+```
+
+**Fix.** Either:
+- set the value per profile, in that profile's Settings or its own `.env`; or
+- put values every profile should share in the launch environment (for example the service unit, `docker run -e`, or the shell that starts WebUI) **and remove them from the default profile's `.env`**. While the default profile's `.env` holds the same value for the key, the launch value counts as that file's and named profiles don't get it.
+
+For the shared route, restart WebUI afterwards: the launch environment, and the default profile's `.env` as this comparison sees it, are both read once at startup.
+
+**When to file a bug.** File a WebUI bug if a named profile still reports the key as missing when the value is in its own `.env` (or set in its Settings), or when it is in the launch environment and absent from the default profile's `.env`. Also file one if a named profile reads a value that exists only in another profile's `.env`.
 
 ---
 
