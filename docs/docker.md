@@ -552,7 +552,86 @@ scripts/docker_first_start_race.sh IMAGE [RACE_ROUNDS]
 
 Exit code 0 means every case passed. CI runs it in `docker-smoke.yml`.
 
-### 11. Agent cannot write into its own home (`HERMES_WRITE_SAFE_ROOT` mismatch) (#9053)
+### 11. Opt-in Agent extras (firecrawl / exa / parallel-web) missing after a container recreation (#8849)
+
+**Symptom**: With `web.backend: firecrawl` (or another opt-in provider) in
+`config.yaml`, web search and extract fail from the WebUI in the two-container
+setup, even though the same backend works in the agent container. Installing
+`firecrawl-py` into `/app/venv` by hand fixes it until the WebUI container is
+recreated — then it is gone again.
+
+**Cause**: `docker_init.bash` installs the staged Agent with only its curated
+`[all]` extra. Provider extras such as `firecrawl`, `exa` and `parallel-web`
+are deliberately outside `[all]` (they are opt-in), and the Agent's lazy
+install refuses to run from an interpreter outside its selected dependency
+environment. The WebUI server runs from `/app/venv`, so it can never install
+them itself, and container recreation drops anything installed by hand.
+
+**Fix**: Name the extras you selected in the **WebUI service** environment and
+recreate the container:
+
+```yaml
+services:
+  hermes-webui:
+    environment:
+      # Comma-separated Agent extras. Each value must be an extra the staged
+      # Agent declares in its own [project.optional-dependencies].
+      - HERMES_WEBUI_AGENT_EXTRAS=firecrawl,exa
+```
+
+The init script installs the staged Agent as `[all,<selection>]` (for example
+`[all,firecrawl,exa]`), carrying the Agent's `[tool.uv] override-dependencies`
+exactly as a plain install does. **Supported values** are the extra names the
+staged Agent itself declares — at Agent v0.22.5 that includes `firecrawl`,
+`exa`, `parallel-web`, `ddgs`, `anthropic`, `fal` and `edge-tts`. Every name is
+validated against that Agent's `pyproject.toml`: an unknown name, a pip
+requirement such as `firecrawl==4.53.2`, whitespace, a comma-spliced extra or
+a shell metacharacter is refused before uv runs, and the container exits with
+`Failed to validate HERMES_WEBUI_AGENT_EXTRAS`. The selection is never a
+channel for arbitrary pip packages. Leaving the variable empty (the default)
+keeps the historical `[all]`-only install byte for byte, so the default image
+does not grow every provider.
+
+**Cached restarts and config changes**: the extras check runs outside the
+`.deps_installed` fast-restart guard, like the Hindsight client dependency.
+A successful install records its identity — the normalised selection plus a
+digest of the staged Agent's `pyproject.toml` it resolved from — in
+`/app/venv/.agent-extras-installed`. A cached restart whose recorded identity
+matches the current selection and staged inputs skips the install entirely;
+a changed selection, a changed staged Agent source, or a venv from an image
+built before the selection existed reinstalls the selection. A bare
+`uv pip show` probe is deliberately not used as evidence: an extra may name
+the Agent's own root package (for example `termux-all` depends on
+`hermes-agent[termux]`), whose distribution is always present while the nested
+extras are missing. An extra you stop selecting is left installed (but
+unused); removing packages is deliberately not part of the cached path. A
+failed rebuild rolls back to the previous venv and keeps its reduced-mode
+boot: the post-guard extras retry only warns there, so a selection that cannot
+be installed never turns that boot into a failed start.
+
+**Read-only agent source mounts**: nothing here needs the agent source mount
+to be writable. The install reads the staged Agent's `pyproject.toml` and
+installs into `/app/venv` from the writable staged copy
+(`/app/hermes-agent-src`), exactly as the `[all]` install already does. Keep
+the WebUI-side agent source volume/bind mount read-only as the compose
+examples do; `HERMES_WEBUI_AGENT_EXTRAS` changes neither the mount nor the
+Agent PM guard on the agent side.
+
+**Verify** (the selected backend must import from the WebUI's own venv, and
+survive a restart and a recreation):
+
+```bash
+docker compose -f docker-compose.two-container.yml exec hermes-webui \
+  /app/venv/bin/python -c "import firecrawl"
+
+# Cached restart and recreation must both keep the selection working.
+docker compose -f docker-compose.two-container.yml restart hermes-webui
+docker compose -f docker-compose.two-container.yml up -d --force-recreate
+docker compose -f docker-compose.two-container.yml exec hermes-webui \
+  /app/venv/bin/python -c "import firecrawl"
+```
+
+### 12. Agent cannot write into its own home (`HERMES_WRITE_SAFE_ROOT` mismatch) (#9053)
 
 **Symptom**: In the two- or three-container setup, the agent runs fine but
 background writers that touch the shared home fail silently. The clearest
@@ -646,7 +725,7 @@ The two- and three-container setups use **named Docker volumes** (not bind mount
       └─────────────────────────┘
 ```
 
-The WebUI container doesn't ship with the agent's Python deps. At startup it copies the agent source from the shared volume into a writable stage (`/app/hermes-agent-src`) and installs it with `uv pip install -e "/app/hermes-agent-src[all]"`, passing the agent's own `[tool.uv] override-dependencies` as `--overrides` (since agent v0.22.5 its requirements only resolve with them, #8524). The WebUI mount is read-only; the agent container is the only writer.
+The WebUI container doesn't ship with the agent's Python deps. At startup it copies the agent source from the shared volume into a writable stage (`/app/hermes-agent-src`) and installs it with `uv pip install -e "/app/hermes-agent-src[all]"`, passing the agent's own `[tool.uv] override-dependencies` as `--overrides` (since agent v0.22.5 its requirements only resolve with them, #8524). Opt-in provider extras named by `HERMES_WEBUI_AGENT_EXTRAS` are appended to that install (`[all,<selection>]`; see [troubleshooting #11](#11-opt-in-agent-extras-firecrawl--exa--parallel-web-missing-after-a-container-recreation-8849)). The WebUI mount is read-only; the agent container is the only writer.
 
 ## Upgrading the agent container
 
@@ -719,7 +798,7 @@ volumes:
 2. ALL containers sharing the volume must run as the SAME UID/GID. Set `UID=$(id -u)` and `GID=$(id -g)` in `.env`.
 3. If you run Compose with sudo, do not rely on `${HOME}` defaults: `sudo` often changes `$HOME` to `/root`, so `${HERMES_HOME:-${HOME}/.hermes}` becomes `/root/.hermes`. Prefer running Docker as your user; otherwise pass absolute paths with `sudo -E`, for example `HERMES_HOME=/home/youruser/.hermes HERMES_WORKSPACE=/home/youruser/workspace sudo -E docker compose up -d`, and confirm the rendered bind mount with `docker compose config`.
 4. If your host `.env` is mode 0640, set `HERMES_SKIP_CHMOD=1` or `HERMES_HOME_MODE=0640` so the startup hook doesn't try to enforce 0600.
-5. If you also move `HERMES_HOME` inside the container (for example to a non-default path), override `HERMES_WRITE_SAFE_ROOT` to the same path in the same change — see [#9053 above](#11-agent-cannot-write-into-its-own-home-hermes_write_safe_root-mismatch-9053). The agent's write guard is a separate variable from the home path and does not follow `HERMES_HOME` on its own.
+5. If you also move `HERMES_HOME` inside the container (for example to a non-default path), override `HERMES_WRITE_SAFE_ROOT` to the same path in the same change — see [#9053 above](#12-agent-cannot-write-into-its-own-home-hermes_write_safe_root-mismatch-9053). The agent's write guard is a separate variable from the home path and does not follow `HERMES_HOME` on its own.
 
 ## Reference
 
@@ -744,7 +823,7 @@ volumes:
 - #569 — UID/GID detection priority order
 - #7027 — state dir probed before `/workspace` in UID/GID detection (see [#9 above](#9-failed-to-verify-state-directory--restart-loop-on-a-bind-mounted-state-dir-7027))
 - #8106: first-start ownership walks survive files the agent replaces in the shared home (see [#10 above](#10-fresh-webui-container-fails-its-first-start-restart-works-8106))
-- #9053 — compose overrode `HERMES_HOME` but not `HERMES_WRITE_SAFE_ROOT`, so the agent could not write into its own home (see [#11 above](#11-agent-cannot-write-into-its-own-home-hermes_write_safe_root-mismatch-9053))
+- #9053 — compose overrode `HERMES_HOME` but not `HERMES_WRITE_SAFE_ROOT`, so the agent could not write into its own home (see [#12 above](#12-agent-cannot-write-into-its-own-home-hermes_write_safe_root-mismatch-9053))
 
 If you hit a new failure mode not covered here, please [open an issue](https://github.com/nesquena/hermes-webui/issues/new) with:
 
