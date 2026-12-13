@@ -5410,6 +5410,35 @@ function _clearPendingSessionModel(sessionId){
   if(!sid) return;
   try{sessionStorage.removeItem(_pendingSessionModelKey(sid));}catch(_){}
 }
+// #9502: selection-ordering evidence for an in-flight chat start. Unlike the
+// one-shot pending-session marker above, this revision is not consumed when an
+// accepted session reload reapplies the pick; it lives only in memory because a
+// full page reload also discards the in-flight start response it orders against.
+function _rememberSessionModelSelectionRevision(sessionId, model, modelProvider, revision){
+  const sid=String(sessionId||'').trim();
+  const value=String(model||'').trim();
+  const seq=Number(revision);
+  if(!sid||!value||!Number.isFinite(seq)) return;
+  if(!S._sessionModelSelectionRevisions||typeof S._sessionModelSelectionRevisions!=='object'){
+    S._sessionModelSelectionRevisions={};
+  }
+  S._sessionModelSelectionRevisions[sid]={
+    revision:seq,
+    model:value,
+    model_provider:modelProvider?String(modelProvider):null,
+  };
+}
+function _readSessionModelSelectionRevision(sessionId){
+  const sid=String(sessionId||'').trim();
+  if(!sid||!S._sessionModelSelectionRevisions||typeof S._sessionModelSelectionRevisions!=='object') return null;
+  const entry=S._sessionModelSelectionRevisions[sid];
+  if(!entry||!Number.isFinite(Number(entry.revision))) return null;
+  return {
+    revision:Number(entry.revision),
+    model:String(entry.model||''),
+    model_provider:entry.model_provider?String(entry.model_provider):null,
+  };
+}
 // #5924: the recovery-send deliberate-pick signal. Returns {model, model_provider}
 // ONLY when the active session's own model is a genuine non-default pick vs the
 // profile default — the same signal send()'s persistent-pick path (_isCrossProviderPick)
