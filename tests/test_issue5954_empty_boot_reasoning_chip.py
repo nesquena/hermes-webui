@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import shutil
 from pathlib import Path
@@ -12,10 +13,11 @@ pytestmark = pytest.mark.skipif(NODE is None, reason="node is required for boot 
 
 def _boot_completion_branch() -> str:
     source = (Path(__file__).resolve().parents[1] / "static" / "boot.js").read_text(encoding="utf-8")
-    marker = "    if(S.session) syncTopbar();"
-    start = source.index(marker)
-    end = source.index("\n  }).catch(e=>", start)
-    return source[start:end]
+    head_match = re.search(r"^[ \t]*if\(S\.session\) syncTopbar\(\);\r?$", source, re.MULTILINE)
+    assert head_match is not None, "missing boot completion head marker (if(S.session) syncTopbar();)"
+    tail_match = re.search(r"^[ \t]*\}\)\.catch\(e=>", source[head_match.end():], re.MULTILINE)
+    assert tail_match is not None, "missing boot completion tail marker (}).catch(e=>)"
+    return source[head_match.start():head_match.end() + tail_match.start()].rstrip("\r\n")
 
 
 def _run_boot_branch() -> list[dict[str, int | str | None]]:
