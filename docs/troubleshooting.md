@@ -715,29 +715,19 @@ python3 -c "import agent.memory_manager as m; print('claim_instance:', callable(
 
 **Symptom.** A chat or a background job (for example title generation or compression) in a named profile reports a provider or tool as not configured, while the default profile works with the same key.
 
-**Why.** On Hermes Agent versions with stamped secret scopes, values the Agent reads for a named profile come from that profile's own `.env` (`~/.hermes/profiles/<name>/.env`) and the environment WebUI was launched with, not from values that exist only in the default profile's `~/.hermes/.env`. On older Agent versions a named profile's reads are unchanged and still include the default profile's values.
+**Why.** Named profiles no longer inherit keys from the default profile's `.env`. Each profile needs its own.
 
-When WebUI starts without `HERMES_HOME` (or with it pointing at the default home), a value a launcher such as `ctl.sh` loaded from the default profile's `.env` stays the default profile's, and so does a launch value identical to that file's value for the same key. The profile saved as active (`~/.hermes/active_profile`, as saved when WebUI started) is the exception: the server runs as that profile, so it still reads those values. A named profile's background workers also read values from the launch environment, as its chats already did.
-
-The provider list in a named profile's Settings shows only keys in that profile's own `.env` or Settings, and keys WebUI resolves itself (for example a custom provider's `key_env`) follow the same rule. A key that exists only in the launch environment shows there as not configured.
-
-**Diagnostic commands.** Replace `KEY_NAME` with the key the profile reports as missing, and use `$HERMES_HOME` in place of `~/.hermes` if you set it. The first command prints a profile name; the others print a count, never a value (a missing `.env` prints an error instead of a count).
+**Diagnostic commands.** Replace `KEY_NAME` with the key the profile reports as missing, and `~/.hermes` with your Hermes home if it is elsewhere. The first command prints the profile saved as active; the others print a count, never a value (a missing `.env` prints an error instead).
 
 ```bash
-cat ~/.hermes/active_profile 2>/dev/null   # the profile saved as active (empty or missing: default)
+cat ~/.hermes/active_profile 2>/dev/null
 grep -cE '^[[:space:]]*(export[[:space:]]+)?KEY_NAME[[:space:]]*=[[:space:]]*[^[:space:]#]' ~/.hermes/.env                  # set in the default profile's .env?
 grep -cE '^[[:space:]]*(export[[:space:]]+)?KEY_NAME[[:space:]]*=[[:space:]]*[^[:space:]#]' ~/.hermes/profiles/<name>/.env  # set in the named profile's own .env?
-tr '\0' '\n' < /proc/<webui-pid>/environ | grep -c '^KEY_NAME='           # in WebUI's launch environment? (Linux)
-ps eww -o command= -p <webui-pid> | tr ' ' '\n' | grep -c '^KEY_NAME='      # the same on macOS
 ```
 
-**Fix.** Either:
-- set the value per profile, in that profile's Settings or its own `.env`. This is the route that also makes the key show in that profile's Settings; or
-- for values the Agent reads, put values every profile should share in the launch environment (for example the service unit, `docker run -e`, or the shell that starts WebUI) **and remove them from the default profile's `.env`**. When WebUI starts without `HERMES_HOME`, a launch value identical to the default profile's `.env` value for that key counts as that file's, and named profiles don't get it. Settings and `key_env` keys still need the per-profile route.
+**Fix.** Add the key to the named profile's own `.env` (`~/.hermes/profiles/<name>/.env`), then restart WebUI.
 
-Restart WebUI after either change to the launch environment or the default profile's `.env`: both are read once at startup.
-
-**When to file a bug.** On an Agent with stamped secret scopes and after a restart, file a WebUI bug if a named profile's chat or background job still reports the key as missing when the value is in that profile's own `.env` (or set in its Settings). File one too if the Agent-read key is still missing when it is in the launch environment and absent from the default profile's `.env`. If a named profile reads a value that exists only in another profile's `.env`, report it privately through the repository's Security tab ("Report a vulnerability") rather than in a public issue.
+**When to file a bug.** File a WebUI bug if the key is in the profile's own `.env` or set in its Settings, WebUI was restarted, and the profile still reports the key as missing. If a named profile reads a value that exists only in another profile's `.env`, report it privately through the repository's Security tab ("Report a vulnerability") rather than in a public issue.
 
 ---
 
