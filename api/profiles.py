@@ -195,8 +195,8 @@ _INITIAL_HERMES_HOME_LAUNCHER_DOTENV = (
 _INITIAL_HERMES_HOME_SHELL_DOTENV = (
     _shell_sourced_dotenv_values(Path(_INITIAL_HERMES_HOME) / '.env') if _INITIAL_HERMES_HOME else {})
 _NAMED_LAUNCH_HOME_AGENT_READINGS: dict[str, dict[str, str]] = {}
-# The root .env as each launcher reading saw it at startup, per root .env path (_shared_launch_env_split()).
-_ROOT_ENV_LAUNCH_READINGS: dict[str, tuple[dict[str, str], ...]] = {}
+# The root .env as each reader first read it, per root .env path and reader (_shared_launch_env_split()).
+_ROOT_ENV_LAUNCH_READINGS: dict[str, dict] = {}
 _INITIAL_ISOLATED_PROFILE_OPT_IN = os.getenv('HERMES_WEBUI_ISOLATED_PROFILE', '').strip().lower()
 _ISOLATED_SYMLINK_WARNING_EMITTED = False
 _ISOLATED_PROFILE_SHAPE_WITHOUT_OPT_IN_WARNING_EMITTED = False
@@ -2582,18 +2582,21 @@ def _shared_launch_env_split() -> tuple[dict[str, str], dict[str, int], tuple]:
     unset or the root; ctl.sh sources ``${HERMES_HOME:-$HOME/.hermes}/.env``) the launch env holds that
     file's values, matched here by value against the file as the Agent reads it, as ctl.sh decodes it and as
     a shell's ``set -a; . file`` exports it (*readers*, in that order of preference). ``root_keys`` maps each
-    such key to the reading it matched; ``shared`` is the rest. The readings are the file as it was the first
-    time this process asked (``init_profile_state``, at startup): a value the launcher exported must stay
-    out of ``shared`` after Settings changes or removes it in the file."""
+    such key to the reading it matched; ``shared`` is the rest. Each reading is the file as it was the first
+    time this process read it that way (``init_profile_state``, at startup): a value the launcher exported must
+    stay out of ``shared`` after Settings changes or removes it in the file. Like ``_named_launch_home_readings()``,
+    WebUI's readings are kept from the first call; when WebUI's fallback reader stood in for the Agent's, its
+    reading is kept too (last in *readers*), and the Agent's is taken the first time its reader is available."""
     root_env = Path(_DEFAULT_HERMES_HOME) / '.env'
     readers = (_agent_env_file_reader(), _launcher_dotenv_values, _shell_sourced_dotenv_values)
     root_readings: tuple[dict[str, str], ...] = ()
     if not _INITIAL_HERMES_HOME or _is_root_profile_home(_INITIAL_HERMES_HOME):
-        root_readings = _ROOT_ENV_LAUNCH_READINGS.get(str(root_env)) or ()
-        if not root_readings:
-            root_readings = tuple(reader(root_env) for reader in readers)
-            if readers[0] is not _read_dotenv_values:  # like _named_launch_home_readings(): not WebUI's fallback
-                _ROOT_ENV_LAUNCH_READINGS[str(root_env)] = root_readings
+        recorded = _ROOT_ENV_LAUNCH_READINGS.setdefault(str(root_env), {})
+        readers += tuple(reader for reader in list(recorded) if reader not in readers)
+        for reader in readers:
+            if reader not in recorded:
+                recorded.setdefault(reader, reader(root_env))
+        root_readings = tuple(recorded[reader] for reader in readers)
         if not any(root_readings):
             logger.debug("No readable root .env values to leave out of the frozen launch env")
     launch_env = operator_env()

@@ -142,6 +142,58 @@ def test_split_leaves_launcher_sourced_root_values_out_and_keeps_the_startup_rea
     assert "PROOF_ROOT_LAUNCHED" not in profiles._shared_launch_env_split()[0]
 
 
+def _agent_reader():
+    """The Agent's ``.env`` reader when it is importable, else a stand-in: any reader but WebUI's fallback."""
+    try:
+        from agent.secret_scope import load_env_file
+    except Exception:
+        def load_env_file(path):
+            return profiles._shell_sourced_dotenv_values(path)
+    return load_env_file
+
+
+def test_split_keeps_the_startup_reading_when_the_agent_reader_arrives_after_webuis(tree, monkeypatch):
+    """At startup WebUI's fallback reader stands in for the Agent's (CI runs without the Agent). The launcher's
+    export of a root value stays root's after Settings rotates or removes it, for the shared layer and a named
+    profile's scope, before and after the Agent's reader becomes available."""
+    root_env = tree["default"] / ".env"
+    monkeypatch.setattr(profiles, "_agent_env_file_reader", lambda: profiles._read_dotenv_values)
+    shared, root_keys, readers = profiles._shared_launch_env_split()
+    assert readers[0] is profiles._read_dotenv_values and root_keys == {"PROOF_ROOT_LAUNCHED": 0}
+
+    def assert_launcher_value_stays_root(step):
+        shared, root_keys, readers = profiles._shared_launch_env_split()
+        assert "PROOF_ROOT_LAUNCHED" not in shared and "PROOF_ROOT_LAUNCHED" in root_keys, step
+        assert all(0 <= index < len(readers) for index in root_keys.values()), step
+        assert shared["PROOF_LAUNCH_ONLY"] == "launch-v", step
+        mapping = profiles.profile_secret_scope_mapping(tree["alpha"])
+        assert "PROOF_ROOT_LAUNCHED" not in mapping, step
+        assert mapping["PROOF_LAUNCH_ONLY"] == "launch-v" and mapping["ALPHA_OWN"] == "alpha-own-v", step
+        return readers
+
+    _write_env(root_env, {"PROOF_ROOT_LAUNCHED": "rotated-v"})
+    assert_launcher_value_stays_root("rotated, WebUI's reader")
+    _write_env(root_env, {})
+    assert_launcher_value_stays_root("removed, WebUI's reader")
+    agent_reader = _agent_reader()
+    monkeypatch.setattr(profiles, "_agent_env_file_reader", lambda: agent_reader)
+    assert_launcher_value_stays_root("removed, the Agent's reader")
+    _write_env(root_env, {"PROOF_ROOT_LAUNCHED": "rotated-again-v"})
+    readers = assert_launcher_value_stays_root("rotated again, the Agent's reader")
+    assert readers[0] is agent_reader and readers[-1] is profiles._read_dotenv_values, "WebUI's reading is kept"
+
+
+def test_split_with_the_agent_reader_from_the_first_call_keeps_its_startup_result(tree, monkeypatch):
+    agent_reader = _agent_reader()
+    monkeypatch.setattr(profiles, "_agent_env_file_reader", lambda: agent_reader)
+    first = profiles._shared_launch_env_split()
+    assert first[1] == {"PROOF_ROOT_LAUNCHED": 0}
+    assert first[2] == (agent_reader, profiles._launcher_dotenv_values, profiles._shell_sourced_dotenv_values)
+    for later in ({"PROOF_ROOT_LAUNCHED": "rotated-v"}, {}, ROOT_ENV):
+        _write_env(tree["default"] / ".env", later)
+        assert profiles._shared_launch_env_split() == first, later
+
+
 def test_split_reads_no_root_env_when_the_launcher_sourced_a_named_home(tree, monkeypatch):
     monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME", str(tree["alpha"]))
     monkeypatch.setattr(profiles, "_named_launch_home_readings", lambda: ())

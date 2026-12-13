@@ -711,6 +711,16 @@ python3 -c "import agent.memory_manager as m; print('claim_instance:', callable(
 
 ---
 
+## A named profile reports a key as missing that the default profile has
+
+**Symptom.** A chat or a background job (for example title generation or compression) in a named profile reports a provider or tool as not configured, while the default profile works with the same key.
+
+**Why.** Named profiles don't read values that exist only in the default profile's `~/.hermes/.env`. A named profile reads its own `.env` (`~/.hermes/profiles/<name>/.env`) and the environment WebUI was launched with. A value a launcher such as `ctl.sh` loaded from the default profile's `.env` stays the default profile's. A named profile's background workers also read values from the launch environment, as its chats already did.
+
+**Fix.** Put values every profile should share in the launch environment (for example the service unit, `docker run -e`, or the shell that starts WebUI), or set them per profile in that profile's Settings or its own `.env`.
+
+---
+
 ## Other troubleshooting
 
 This document grows over time. If a recurring failure mode isn't covered here yet, add it via PR. The format for each entry: **Symptom → Why → Diagnostic commands → Fix → When to file a bug**.
