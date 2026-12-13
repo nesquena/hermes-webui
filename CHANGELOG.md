@@ -39,8 +39,6 @@
 
 - **The slash-command suggestion list closes when focus leaves the composer (#9467).** Clicking the transcript, the sidebar, or another control used to leave `#cmdDropdown` floating over the page even though only the composer drives it, and a later Enter in the composer could pick the stale highlighted row. The composer's `blur` handler now hides the list and records the dismissal so a late skill-command load cannot re-open it, while keeping the draft intact and leaving the list open when switching windows or pressing its scrollbar. Typing again re-opens suggestions as usual. Thanks @RajPabnani03.
 
-- **Live tool rows keep appearing in agent turns that run longer than 10 minutes (#9631, fixes #9622).** `attachLiveStream()` armed a one-shot backstop that removed the stream's live anchor registry 10 minutes after attach, even while the turn was still running. After that, new tool rows stopped painting in Transparent Stream and Compact Worklog until a refresh, while prose and thinking kept rendering through the fallback. The backstop now re-arms while the stream is still live (it is the active stream, or still owns the session's in-flight entry, and hasn't reached a terminal state) and removes the registry once the stream ends, is cancelled from the sidebar or is no longer owned. Only the newest attach of a stream may remove the registry, so a cleanup left over from an earlier connection (for example after failed reconnect attempts) can't drop it from under a reattached stream that is still running. Thanks to @KyukiBlade for the report and the original patch.
-
   - On Agents v2026.6.19 to v2026.7.7.2, which can't create a job paused, WebUI now holds the Agent's own jobs lock across the create and the pause, so the gateway's due scan can't see the copy while it's briefly active. Agents older than v2026.6.19 have no such lock; that remaining window of a few milliseconds is documented.
 
   - If the pause fails and removing the copy fails too, the error is logged and the message says the copy exists and needs pausing or deleting, instead of "it was not saved".
@@ -357,6 +355,12 @@
 - **Test suite reads static assets as UTF-8 so it runs on Windows.** 34 test files that opened `static/` assets without an explicit encoding now pass `encoding="utf-8"`, so the suite no longer fails under a non-UTF-8 default locale (Windows `cp1252`). Two method signatures over-matched by the encoding sweep were reverted. Assertions are unchanged. Thanks @mo7al876any. (#5537)
 
 - **Added regression coverage for messaging clear-watermark semantics.** New test locks the watermark behavior so a future change can't silently regress it. Thanks @rodboev. (#5589, #5572)
+
+## [v0.52.797] — 2026-12-13
+
+### Fixed
+
+- **Live tool rows keep appearing in agent turns that run longer than 10 minutes (#9631, fixes #9622).** `attachLiveStream()` armed a one-shot backstop that removed the stream's live anchor registry 10 minutes after attach, even while the turn was still running. After that, new tool rows stopped painting in Transparent Stream and Compact Worklog until a refresh, while prose and thinking kept rendering through the fallback. The backstop now re-arms while the stream is still live (it is the active stream, or still owns the session's in-flight entry, and hasn't reached a terminal state) and removes the registry once the stream ends, is cancelled from the sidebar or is no longer owned. Only the newest attach of a stream may remove the registry, so a cleanup left over from an earlier connection (for example after failed reconnect attempts) can't drop it from under a reattached stream that is still running. Thanks to @KyukiBlade for the report and the original patch.
 
 ## [v0.52.796] — 2026-12-11
 
