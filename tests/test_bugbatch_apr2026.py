@@ -165,7 +165,8 @@ def test_590_transcribing_status_shown_before_fetch():
     assert transcribe_fn_start != -1, "_transcribeBlob not found in boot.js"
     fn_body = BOOT_JS[transcribe_fn_start:transcribe_fn_start + 600]
     status_pos = fn_body.find("setComposerStatus('Transcribing")
-    fetch_pos  = fn_body.find("await fetch(")
+    # The upload lives in the shared _postTranscription() transport (#9272).
+    fetch_pos  = fn_body.find("await _postTranscription(")
     assert status_pos != -1, (
         "setComposerStatus('Transcribing…') must be called before the fetch in _transcribeBlob"
     )

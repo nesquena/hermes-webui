@@ -89,6 +89,8 @@ global.fetch = async () => ({
 eval(extractFunc('_commitTranscript'));
 eval(extractFunc('_isServerSttUnavailable'));
 eval(extractFunc('_allowBrowserSttFallback'));
+eval(extractFunc('_postTranscription'));
+eval(extractFunc('_fallBackToBrowserStt'));
 eval(extractFunc('_transcribeBlob'));
 
 const blob = { type: 'audio/webm', size: 1024 };
