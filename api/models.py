@@ -1585,6 +1585,7 @@ def _read_metadata_json_prefix(path, max_prefix_bytes=_METADATA_PREFIX_MAX_BYTES
     # The Todo-specific allowance can clamp later reads below the geometric
     # stage size. Once such an object is unfinished, track only newly decoded
     # text so those smaller reads cannot reintroduce whole-prefix O(n²) scans.
+    extended_cap = max(max_prefix_bytes, _TODO_STATE_METADATA_PREFIX_MAX_BYTES)
     read_limit = max_prefix_bytes
     stage = min(_METADATA_PREFIX_FIRST_STAGE_BYTES, read_limit)
     decoder = codecs.getincrementaldecoder('utf-8')(errors='ignore')
@@ -1597,6 +1598,23 @@ def _read_metadata_json_prefix(path, max_prefix_bytes=_METADATA_PREFIX_MAX_BYTES
     todo_start_bytes = 0
     todo_bytes = 0
     todo_tracker = None
+
+    def open_todo_read_limit(todo_bytes_seen, current_bytes_read):
+        """Bound speculative lookahead while avoiding constant-size Todo reads."""
+        attributed_limit = max_prefix_bytes + todo_bytes_seen
+        remaining = attributed_limit - current_bytes_read
+        if remaining < _METADATA_PREFIX_FIRST_STAGE_BYTES:
+            # A Todo beginning near the ordinary ceiling otherwise leaves a
+            # constant one-byte (or similarly tiny) allowance on every pass.
+            # Grow from bytes already proven to belong to Todo, with at most
+            # one first-stage chunk of speculative lookahead. Completion and
+            # invalid-value paths reconcile that lookahead against exact bytes.
+            attributed_limit += min(
+                todo_bytes_seen,
+                _METADATA_PREFIX_FIRST_STAGE_BYTES,
+            )
+        return min(extended_cap, attributed_limit)
+
     with open(path, 'rb') as f:
         while bytes_read < read_limit:
             chunk = f.read(min(stage, read_limit - bytes_read))
@@ -1621,24 +1639,18 @@ def _read_metadata_json_prefix(path, max_prefix_bytes=_METADATA_PREFIX_MAX_BYTES
                     # is attributable to Todo. The next read may spend only the
                     # ordinary budget plus those bytes, never the full 8 MiB cap.
                     todo_bytes_seen = max(0, bytes_read - todo_start_bytes)
-                    read_limit = min(
-                        _TODO_STATE_METADATA_PREFIX_MAX_BYTES,
-                        max_prefix_bytes + todo_bytes_seen,
+                    read_limit = open_todo_read_limit(
+                        todo_bytes_seen,
+                        bytes_read,
                     )
-                    stage = min(
-                        stage * 2,
-                        _TODO_STATE_METADATA_PREFIX_MAX_BYTES,
-                    )
+                    stage = min(stage * 2, extended_cap)
                     continue
                 else:
                     buf = ''.join(decoded_parts)
                     todo_bytes = len(
                         buf[todo_start:todo_tracker.end].encode('utf-8')
                     )
-                    read_limit = min(
-                        _TODO_STATE_METADATA_PREFIX_MAX_BYTES,
-                        max_prefix_bytes + todo_bytes,
-                    )
+                    read_limit = min(extended_cap, max_prefix_bytes + todo_bytes)
                     todo_tracker = None
                     todo_complete = True
             buf = ''.join(decoded_parts)
@@ -1648,10 +1660,10 @@ def _read_metadata_json_prefix(path, max_prefix_bytes=_METADATA_PREFIX_MAX_BYTES
             if scenes_pos is not None and (stop_pos is None or scenes_pos < stop_pos):
                 stop_pos = scenes_pos
             if stop_pos is not None:
-                if todo_complete:
-                    prefix_bytes = len(buf[:stop_pos].encode('utf-8'))
-                    if prefix_bytes - todo_bytes > max_prefix_bytes:
-                        return None
+                prefix_bytes = len(buf[:stop_pos].encode('utf-8'))
+                allowed_todo_bytes = todo_bytes if todo_complete else 0
+                if prefix_bytes - allowed_todo_bytes > max_prefix_bytes:
+                    return None
                 break
 
             if not todo_complete:
@@ -1670,20 +1682,20 @@ def _read_metadata_json_prefix(path, max_prefix_bytes=_METADATA_PREFIX_MAX_BYTES
                                 todo_bytes_seen = max(
                                     0, bytes_read - todo_start_bytes
                                 )
-                                read_limit = min(
-                                    _TODO_STATE_METADATA_PREFIX_MAX_BYTES,
-                                    max_prefix_bytes + todo_bytes_seen,
+                                read_limit = open_todo_read_limit(
+                                    todo_bytes_seen,
+                                    bytes_read,
                                 )
                         else:
                             todo_bytes = len(
                                 buf[todo_start:todo_end].encode('utf-8')
                             )
                             read_limit = min(
-                                _TODO_STATE_METADATA_PREFIX_MAX_BYTES,
+                                extended_cap,
                                 max_prefix_bytes + todo_bytes,
                             )
                             todo_complete = True
-            stage = min(stage * 2, _TODO_STATE_METADATA_PREFIX_MAX_BYTES)
+            stage = min(stage * 2, extended_cap)
     if stop_pos is None:
         return None
     prefix = buf[:stop_pos].rstrip()

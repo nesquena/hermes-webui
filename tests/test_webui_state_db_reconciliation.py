@@ -1701,6 +1701,137 @@ def test_metadata_prefix_small_todo_keeps_unrelated_fields_on_ordinary_budget(
     assert models._read_metadata_json_prefix(path) is None
 
 
+def test_metadata_prefix_large_todo_at_ordinary_budget_edge_uses_bounded_reads(
+    monkeypatch,
+    tmp_path,
+):
+    """A valid large Todo at the last ordinary byte must not cause tiny reads."""
+    import builtins
+    import api.models as models
+
+    todo_state = {
+        "todos": [
+            {
+                "id": "large",
+                "content": "x" * (256 * 1024),
+                "status": "pending",
+            },
+        ],
+    }
+    todo_json = json.dumps(todo_state, separators=(",", ":"))
+    before_padding = '{"padding":"'
+    before_todo = '","todo_state":'
+    target_todo_start = models._METADATA_PREFIX_MAX_BYTES - 1
+    padding_size = target_todo_start - len(
+        f"{before_padding}{before_todo}".encode("utf-8")
+    )
+    raw = (
+        f"{before_padding}{'p' * padding_size}{before_todo}"
+        f'{todo_json},"messages":[]}}'
+    )
+    todo_start = raw.index(todo_json)
+    assert len(raw[:todo_start].encode("utf-8")) == target_todo_start
+
+    path = tmp_path / "large-todo-at-budget-edge.json"
+    path.write_text(raw, encoding="utf-8")
+    metrics = {"bytes_read": 0, "read_count": 0}
+    real_open = builtins.open
+
+    class _MeteredFile:
+        def __init__(self, handle):
+            self._handle = handle
+
+        def read(self, size=-1):
+            chunk = self._handle.read(size)
+            metrics["read_count"] += 1
+            metrics["bytes_read"] += len(chunk)
+            return chunk
+
+        def __enter__(self):
+            self._handle.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._handle.__exit__(*exc)
+
+    monkeypatch.setattr(
+        models,
+        "open",
+        lambda *args, **kwargs: _MeteredFile(real_open(*args, **kwargs)),
+        raising=False,
+    )
+
+    prefix = models._read_metadata_json_prefix(path)
+
+    assert prefix is not None
+    assert json.loads(prefix)["todo_state"] == todo_state
+    assert metrics["bytes_read"] <= (
+        models._METADATA_PREFIX_MAX_BYTES
+        + len(todo_json.encode("utf-8"))
+        + models._METADATA_PREFIX_FIRST_STAGE_BYTES
+    )
+    assert metrics["read_count"] <= 64
+
+
+def test_metadata_prefix_invalid_todo_cannot_return_an_oversized_prefix(tmp_path):
+    """Speculative Todo bytes cannot validate unrelated metadata after corruption."""
+    import api.models as models
+
+    todo_start = (
+        models._METADATA_PREFIX_MAX_BYTES
+        - models._METADATA_PREFIX_FIRST_STAGE_BYTES
+    )
+    before_padding = '{"padding":"'
+    before_todo = '","todo_state":'
+    padding_size = todo_start - len(f"{before_padding}{before_todo}".encode("utf-8"))
+    malformed_todo = (
+        '{"payload":"'
+        + "x" * (models._METADATA_PREFIX_FIRST_STAGE_BYTES + 1024)
+        + '"]'
+    )
+    raw = (
+        f"{before_padding}{'p' * padding_size}{before_todo}"
+        f'{malformed_todo},"messages":[]}}'
+    )
+    assert len(raw[: raw.index(malformed_todo)].encode("utf-8")) == todo_start
+    assert len(raw[: raw.index('"messages"')].encode("utf-8")) > (
+        models._METADATA_PREFIX_MAX_BYTES
+    )
+
+    path = tmp_path / "invalid-todo-oversized-prefix.json"
+    path.write_text(raw, encoding="utf-8")
+
+    assert models._read_metadata_json_prefix(path) is None
+
+
+def test_metadata_prefix_custom_budget_above_todo_cap_is_not_reduced(tmp_path):
+    """Todo detection must not lower a caller's larger ordinary byte budget."""
+    import api.models as models
+
+    custom_budget = 9 * 1024 * 1024
+    todo_start = 4 * 1024 * 1024
+    before_padding = '{"padding":"'
+    before_todo = '","todo_state":'
+    padding_size = todo_start - len(f"{before_padding}{before_todo}".encode("utf-8"))
+    todo_state = {"payload": "x" * (4 * 1024 * 1024 + 256 * 1024)}
+    todo_json = json.dumps(todo_state, separators=(",", ":"))
+    raw = (
+        f"{before_padding}{'p' * padding_size}{before_todo}"
+        f'{todo_json},"messages":[]}}'
+    )
+    messages_start = len(raw[: raw.index('"messages"')].encode("utf-8"))
+    assert models._TODO_STATE_METADATA_PREFIX_MAX_BYTES < messages_start
+    assert messages_start < custom_budget
+
+    path = tmp_path / "custom-budget-above-todo-cap.json"
+    path.write_text(raw, encoding="utf-8")
+
+    prefix = models._read_metadata_json_prefix(path, max_prefix_bytes=custom_budget)
+
+    assert prefix is not None
+    assert json.loads(prefix)["todo_state"] == todo_state
+
+
 @pytest.mark.parametrize(
     ("alignment", "boundary_delta"),
     [
@@ -1715,7 +1846,7 @@ def test_metadata_prefix_small_todo_never_spends_extended_budget_on_following_fi
     alignment,
     boundary_delta,
 ):
-    """A tiny Todo can extend physical reads only by its own serialized bytes."""
+    """A tiny Todo permits bounded lookahead only at the ordinary-budget edge."""
     import builtins
     import api.models as models
 
@@ -1827,9 +1958,16 @@ def test_metadata_prefix_small_todo_never_spends_extended_budget_on_following_fi
 
     assert models._read_metadata_json_prefix(session.path) is None
     assert metrics["open_count"] == 1
-    assert metrics["bytes_read"] <= models._METADATA_PREFIX_MAX_BYTES + todo_bytes
+    lookahead = (
+        min(todo_bytes, models._METADATA_PREFIX_FIRST_STAGE_BYTES)
+        if alignment == "start"
+        else 0
+    )
+    assert metrics["bytes_read"] <= (
+        models._METADATA_PREFIX_MAX_BYTES + todo_bytes + lookahead
+    )
     if alignment == "start":
-        assert metrics["read_count"] <= todo_bytes + 8
+        assert metrics["read_count"] <= 64
 
 
 def test_msg_limit_compression_child_prefix_miss_falls_back_before_parent_full_load(
