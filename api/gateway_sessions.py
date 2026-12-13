@@ -449,7 +449,11 @@ class SessionRelay:
                             text = result.get("final_response")
                             if not isinstance(text, str):
                                 raise SessionTransportError("Gateway did not return a durable completion receipt.")
-                            self.snapshot = await client.rpc("session.resume", session_id=self.canonical_session_id, display_projection=True)
+                            snapshot = await client.rpc("session.resume", session_id=self.canonical_session_id, display_projection=True)
+                            persisted_turn = result.get("persisted_turn")
+                            if isinstance(snapshot, dict) and isinstance(persisted_turn, dict):
+                                snapshot = {**snapshot, "persisted_turn": dict(persisted_turn)}
+                            self.snapshot = snapshot
                             return _adopt_gateway_stream_text(self.stream_id, text), receipt.get("usage") or {}
                         if receipt["status"] == "unknown":
                             raise SessionTransportDisconnected("Gateway turn outcome is unknown. Do not resend the message.")

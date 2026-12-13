@@ -98,6 +98,7 @@ function _anchorSceneFinalAnswerText(message){{ return message && (message.final
 function _anchorSceneRowsByMessageIndex(){{ return new Map(); }}
 function _anchorSceneMessageRef(message){{ return String(message && message.id || ''); }}
 function _anchorSceneTurnDurationForSettlement(_lastAsst, base){{ return base && base.turn_duration ? base.turn_duration : 0; }}
+eval(extractFunc('_anchorSceneUserRowOpensTurn'));
 eval(extractFunc('_completeSettledAnchorSceneForTurn'));
 """.format(
     src_path=json.dumps(str(ROOT / "static" / "messages.js")),

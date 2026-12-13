@@ -1513,7 +1513,10 @@ def test_slice6_live_shadow_feed_wires_anchor_scene_for_visible_order_handoff():
     assert "_applyToAnchor('done',{...d" not in done_body
     assert "_flushReasoningToAnchor();" in done_body
     assert "_scheduleAnchorRegistryCleanup();" in done_body
-    assert "_attachProjectedAnchorSceneToLastAssistant(S.messages);" in done_body
+    assert (
+        "_attachProjectedAnchorSceneToLastAssistant(S.messages,S.messages[_settledAnchorTargetIndex],_settledAnchorTargetIndex)"
+        in done_body
+    )
     attach_body = _function_body(src, "_attachProjectedAnchorSceneToLastAssistant")
     assert "lastAsst._anchor_stream_id=streamId" in attach_body
     assert "lastAsst._anchor_activity_scene=scene" in attach_body

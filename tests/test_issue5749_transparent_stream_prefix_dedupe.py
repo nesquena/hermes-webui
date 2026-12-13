@@ -108,6 +108,7 @@ eval(extractFunc('_anchorSceneSettleLiveRunningRow'));
 eval(extractFunc('_anchorSceneRowLooksLikeFinalAnswer'));
 eval(extractFunc('_anchorSceneRowTextOverlapsExisting'));
 eval(extractFunc('_anchorSceneMessageRowsHaveThinking'));
+eval(extractFunc('_anchorSceneUserRowOpensTurn'));
 eval(extractFunc('_completeSettledAnchorSceneForTurn'));
 function _anchorSceneActiveMode() {{ return 'transparent_stream'; }}
 function _anchorSceneFinalAnswerText(message) {{ return message && (message.final_answer || message.content || ''); }}
@@ -213,6 +214,7 @@ eval(extractFunc('_anchorSceneSettleLiveRunningRow'));
 eval(extractFunc('_anchorSceneRowLooksLikeFinalAnswer'));
 eval(extractFunc('_anchorSceneRowTextOverlapsExisting'));
 eval(extractFunc('_anchorSceneMessageRowsHaveThinking'));
+eval(extractFunc('_anchorSceneUserRowOpensTurn'));
 eval(extractFunc('_completeSettledAnchorSceneForTurn'));
 function _anchorSceneActiveMode() {{ return 'transparent_stream'; }}
 function _anchorSceneFinalAnswerText(message) {{ return message && (message.final_answer || message.content || ''); }}
@@ -296,6 +298,7 @@ eval(extractFunc('_anchorSceneSettleLiveRunningRow'));
 eval(extractFunc('_anchorSceneRowLooksLikeFinalAnswer'));
 eval(extractFunc('_anchorSceneRowTextOverlapsExisting'));
 eval(extractFunc('_anchorSceneMessageRowsHaveThinking'));
+eval(extractFunc('_anchorSceneUserRowOpensTurn'));
 eval(extractFunc('_completeSettledAnchorSceneForTurn'));
 function _anchorSceneActiveMode() {{ return 'transparent_stream'; }}
 function _anchorSceneFinalAnswerText(message) {{ return message && (message.final_answer || message.content || ''); }}
@@ -733,6 +736,7 @@ eval(extractFunc('_anchorSceneSettleLiveRunningRow'));
 eval(extractFunc('_anchorSceneRowLooksLikeFinalAnswer'));
 eval(extractFunc('_anchorSceneRowTextOverlapsExisting'));
 eval(extractFunc('_anchorSceneMessageRowsHaveThinking'));
+eval(extractFunc('_anchorSceneUserRowOpensTurn'));
 eval(extractFunc('_completeSettledAnchorSceneForTurn'));
 function _anchorSceneActiveMode() {{ return 'transparent_stream'; }}
 function _anchorSceneFinalAnswerText(message) {{ return message && (message.final_answer || message.content || ''); }}
