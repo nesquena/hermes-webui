@@ -8017,11 +8017,13 @@ def _configured_default_ownership_for_profile(profile, model, model_provider):
         profile_cfg = _cfg.get_config_for_profile_home(
             get_hermes_home_for_profile(profile), isolate_config_override=True,
         )
-        default_keys = _cfg._configured_default_provider_identity_keys(
-            default_provider, profile_cfg,
+        model_cfg = profile_cfg.get("model", {}) if isinstance(profile_cfg, dict) else {}
+        cfg_base_url = model_cfg.get("base_url", "") if isinstance(model_cfg, dict) else ""
+        resolved_default = _cfg._resolve_configured_provider_id(
+            default_provider, profile_cfg, base_url=cfg_base_url, model_id=default_model,
         )
-        requested_keys = _cfg._configured_default_provider_identity_keys(
-            model_provider, profile_cfg,
+        resolved_requested = _cfg._resolve_configured_provider_id(
+            model_provider, profile_cfg, base_url=cfg_base_url, model_id=default_model,
         )
     except Exception:
         # Preserve the exact-spelling fast path if profile config is unavailable;
@@ -8029,10 +8031,10 @@ def _configured_default_ownership_for_profile(profile, model, model_provider):
         if str(model_provider or "").strip() != str(default_provider or "").strip():
             return "not-applicable"
     else:
-        # ``or-general`` and the catalog's ``custom:or-general`` are one
-        # identity. Compare through the same resolver used by the catalog,
-        # not through the raw configured spelling.
-        if not default_keys or not requested_keys or not (default_keys & requested_keys):
+        # Compare the same resolved ids the catalog exposes. This keeps raw
+        # ``or-general`` equal to ``custom:or-general`` without folding two
+        # distinct custom routes such as ``team_a`` and ``team-a`` together.
+        if str(resolved_default or "").strip().lower() != str(resolved_requested or "").strip().lower():
             return "not-applicable"
     try:
         signal = _cfg.get_cached_configured_default_ownership(profile)

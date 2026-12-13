@@ -156,7 +156,9 @@ def test_session_create_helper_accepts_the_catalog_provider_id(
     monkeypatch.setattr(
         config,
         "get_config_for_profile_home",
-        lambda *args, **kwargs: {},
+        lambda *args, **kwargs: {
+            "custom_providers": [{"name": "Or General", "models": [MODEL]}],
+        },
     )
     monkeypatch.setattr(
         config,
@@ -178,6 +180,46 @@ def test_session_create_helper_accepts_the_catalog_provider_id(
     assert routes._session_create_model_state(
         {"profile": "work", "model": MODEL, "model_provider": "custom:or-general"}
     ) == (MODEL, expected_provider)
+
+
+def test_session_create_helper_keeps_distinct_custom_provider_routes(monkeypatch, tmp_path):
+    """Underscore folding must not merge two separately configured custom routes."""
+    import api.profiles as profiles
+
+    monkeypatch.setattr(
+        models, "_profile_default_model_state", lambda profile=None: (MODEL, "team_a")
+    )
+    monkeypatch.setattr(profiles, "get_hermes_home_for_profile", lambda profile=None: tmp_path)
+    monkeypatch.setattr(
+        config,
+        "get_config_for_profile_home",
+        lambda *args, **kwargs: {
+            "custom_providers": [
+                {"name": "team_a", "models": [MODEL]},
+                {"name": "team-a", "models": [MODEL]},
+            ],
+        },
+    )
+    monkeypatch.setattr(
+        config,
+        "get_cached_configured_default_ownership",
+        lambda profile=None: {
+            "model": MODEL,
+            "provider": "team_a",
+            "resolved_provider": "custom:team_a",
+            "state": "unknown",
+        },
+    )
+    monkeypatch.setattr(
+        routes,
+        "_session_model_state_from_request",
+        lambda model, provider: (model, provider),
+    )
+    monkeypatch.setattr(routes, "get_active_profile_name", lambda: "work")
+
+    assert routes._session_create_model_state(
+        {"profile": "work", "model": MODEL, "model_provider": "custom:team-a"}
+    ) == (MODEL, "custom:team-a")
 
 
 @pytest.mark.parametrize("state", ["owned", "known-mismatch", "unknown"])
