@@ -3239,6 +3239,8 @@ def _collapse_compression_lineage_rows(rows: list[dict]) -> list[dict]:
     if not rows:
         return rows
     flagged = _collapse_superseded_compression_segments_for_sidebar(rows)
+    for row in flagged:
+        row.pop('_lineage_collapse_exempt', None)
     return [row for row in flagged if not row.pop('_superseded_compression_segment', False)]
 
 
