@@ -2914,7 +2914,7 @@ let _sessionListLoadError=null;
 let _contentSearchResults=[];
 let _allSessions=[], _sidebarReferenceSessions=[];
 let _allSessionsScope={profile:'default',allProfiles:false,sidebarSource:'webui',excludeHidden:false};
-let _showAllProfiles=false, _profileSwitchListEmbargo=false, _cronPollGeneration=0;
+let _showAllProfiles=false, _sessionProfileFilter="", _profileSwitchListEmbargo=false, _cronPollGeneration=0;
 let _sessionListHasLoadedOnce=true;
 let _sessionListRefreshInFlight=false, _sessionListRefreshPendingRequest=null;
 const _SESSION_LIST_BOOT_TIMEOUT_MS=8000;

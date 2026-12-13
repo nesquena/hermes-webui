@@ -124,6 +124,7 @@ from api.helpers import (
     send_server_error,
 )
 from api.profiles import set_request_profile, clear_request_profile
+from api.window_profile import reject_window_profile
 from api.routes import handle_delete, handle_get, handle_patch, handle_post, handle_put, apply_cors_preflight_headers, fold_api_path
 from api.run_drain import RunAdmissionClosed, ShutdownDrain, send_admission_closed
 from api.startup import auto_install_agent_deps, fix_credential_permissions
@@ -395,6 +396,7 @@ class Handler(BaseHTTPRequestHandler):
             parsed = fold_api_path(self, urlparse(self.path))  # case-insensitive /api/ routing (#3943)
             # Body-pending-aware: a body-bearing GET failing auth would poison reuse (#7550).
             if not check_auth_or_close(self, parsed): return
+            if reject_window_profile(self): return  # per-window profile, after auth
             result = handle_get(self, parsed)
             if result is False:
                 return j(self, {'error': 'not found'}, status=404)
@@ -423,6 +425,7 @@ class Handler(BaseHTTPRequestHandler):
             parsed = fold_api_path(self, urlparse(self.path))  # case-insensitive /api/ routing (#3943)
             _is_csp_report_post = parsed.path == "/api/csp-report" and self.command == "POST"
             if not _is_csp_report_post and not check_auth_or_close(self, parsed): return
+            if not _is_csp_report_post and reject_window_profile(self): return  # after auth
             result = route_func(self, parsed)
             if result is False:
                 return j(self, {'error': 'not found'}, status=404)
