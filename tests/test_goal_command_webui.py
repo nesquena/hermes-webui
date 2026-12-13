@@ -1,5 +1,6 @@
 """Regression tests for first-class WebUI /goal command parity."""
 
+import importlib
 import io
 import json
 import re
@@ -14,6 +15,54 @@ COMMANDS_JS = (REPO_ROOT / "static" / "commands.js").read_text(encoding="utf-8")
 MESSAGES_JS = (REPO_ROOT / "static" / "messages.js").read_text(encoding="utf-8")
 ROUTES_PY = (REPO_ROOT / "api" / "routes.py").read_text(encoding="utf-8")
 STREAMING_PY = (REPO_ROOT / "api" / "streaming.py").read_text(encoding="utf-8")
+
+
+def _native_goal_impl(monkeypatch):
+    """Return the Agent module defining ``GoalManager``, with its checkout on sys.path.
+
+    Newer Agents split ``hermes_cli.goals`` into a facade over
+    ``hermes_cli.goals.manager``. The private cache and the ``judge_goal`` global
+    used by ``GoalManager`` live in the defining module, not the facade. Older
+    Agents still define both in ``hermes_cli.goals`` itself.
+    """
+    native_goals = pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    impl = importlib.import_module(native_goals.GoalManager.__module__)
+    impl_file = getattr(impl, "__file__", None)
+    assert impl_file, f"goal implementation has no __file__: {impl.__name__}"
+    here = Path(impl_file).resolve()
+    checkout = next((p for p in here.parents if (p / "hermes_state.py").is_file()), None)
+    assert checkout is not None, f"no Agent checkout (hermes_state.py) above {here}"
+    monkeypatch.syspath_prepend(str(checkout))
+    return impl
+
+
+def _native_subgoal_route(monkeypatch, tmp_path, session_id):
+    """Wire the real /api/subgoal handler to one disposable native profile."""
+    from api import routes
+
+    home = tmp_path / "profile"
+    sid = session_id
+
+    class FakeSession:
+        session_id = sid
+        profile = "default"
+        workspace = str(tmp_path)
+        model = "gpt-5.5"
+        model_provider = "openai-codex"
+        messages = []
+        context_messages = []
+        pending_user_message = None
+        active_stream_id = None
+
+    monkeypatch.setattr(routes, "get_session", lambda *_args, **_kwargs: FakeSession())
+    monkeypatch.setattr(
+        routes,
+        "j",
+        lambda _handler, payload, status=200, **_kwargs: {"status": status, "payload": payload},
+    )
+    monkeypatch.setattr("api.profiles.get_hermes_home_for_profile", lambda _profile: home)
+    monkeypatch.delenv("HERMES_WEBUI_RUNTIME_ADAPTER", raising=False)
+    return home
 
 
 def test_goal_command_payload_matches_gateway_controls(monkeypatch):
@@ -132,12 +181,11 @@ def test_has_active_goal_reports_only_active_state(monkeypatch):
 def test_profile_goal_evaluation_supports_native_judge_contract(monkeypatch, tmp_path):
     """Profile goals accept the current five-field native judge result."""
     from api import goals as webui_goals
-    native_goals = pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    native_goals = _native_goal_impl(monkeypatch)
 
     judge = lambda *args, **kwargs: ("continue", "work remains", False, None, False)
     monkeypatch.setattr(webui_goals, "judge_goal", judge)
     monkeypatch.setattr(native_goals, "judge_goal", judge)
-    monkeypatch.syspath_prepend(str(Path(native_goals.__file__).resolve().parents[1]))
     from hermes_constants import get_hermes_home
 
     original_home = get_hermes_home()
@@ -171,7 +219,7 @@ def test_profile_goal_evaluation_supports_native_judge_contract(monkeypatch, tmp
 def test_profile_goal_evaluation_preserves_native_wait_semantics(monkeypatch, tmp_path):
     """Profile goals park when the native judge returns a wait directive."""
     from api import goals as webui_goals
-    native_goals = pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    native_goals = _native_goal_impl(monkeypatch)
 
     judge = lambda *args, **kwargs: (
         "wait",
@@ -182,7 +230,6 @@ def test_profile_goal_evaluation_preserves_native_wait_semantics(monkeypatch, tm
     )
     monkeypatch.setattr(webui_goals, "judge_goal", judge)
     monkeypatch.setattr(native_goals, "judge_goal", judge)
-    monkeypatch.syspath_prepend(str(Path(native_goals.__file__).resolve().parents[1]))
     webui_goals._DB_CACHE.clear()
     native_goals._DB_CACHE.clear()
     __import__("hermes_state")
@@ -205,9 +252,8 @@ def test_profile_goal_evaluation_preserves_native_wait_semantics(monkeypatch, tm
 def test_profile_goal_context_isolated_across_threads(monkeypatch, tmp_path):
     """Concurrent profiles with the same session id cannot cross-write goals."""
     from api import goals as webui_goals
-    native_goals = pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    native_goals = _native_goal_impl(monkeypatch)
 
-    monkeypatch.syspath_prepend(str(Path(native_goals.__file__).resolve().parents[1]))
     from hermes_constants import get_hermes_home
 
     original_home = get_hermes_home()
@@ -248,14 +294,13 @@ def test_profile_goal_context_isolated_across_threads(monkeypatch, tmp_path):
 def test_profile_goal_falls_back_when_session_db_path_is_frozen(monkeypatch, tmp_path):
     """A context API alone cannot make an import-time SessionDB path profile-safe."""
     from api import goals as webui_goals
-    native_goals = pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    native_goals = _native_goal_impl(monkeypatch)
     # Ensure the agent dir is on sys.path before importing the sibling top-level
     # `hermes_state` module. importorskip("hermes_cli.goals") can succeed from a
     # cached sys.modules entry even after a prior shard test stripped the agent
     # dir from sys.path, but the bare `import hermes_state` below is uncached and
     # would then fail with ModuleNotFoundError under full-suite ordering (every
     # other test in this file already does this prepend).
-    monkeypatch.syspath_prepend(str(Path(native_goals.__file__).resolve().parents[1]))
     import hermes_state
 
     frozen_db_path = tmp_path / "frozen-home" / "state.db"
@@ -291,9 +336,8 @@ def test_profile_goal_falls_back_when_session_db_path_is_frozen(monkeypatch, tmp
 def test_profile_goal_context_resets_when_native_call_raises(monkeypatch, tmp_path):
     """A failed delegated call cannot leak its profile into the next task."""
     from api import goals as webui_goals
-    native_goals = pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
+    _native_goal_impl(monkeypatch)
 
-    monkeypatch.syspath_prepend(str(Path(native_goals.__file__).resolve().parents[1]))
     from hermes_constants import (
         get_hermes_home,
         reset_hermes_home_override,
@@ -1416,8 +1460,7 @@ def test_subgoal_command_payload_persists_after_reopen(monkeypatch, tmp_path):
 def test_subgoal_command_payload_named_profile_isolation(monkeypatch, tmp_path):
     """Subgoals on profile A are invisible to profile B."""
     from api import goals as webui_goals
-    native_goals = pytest.importorskip("hermes_cli.goals", reason="hermes-agent not installed")
-    monkeypatch.syspath_prepend(str(Path(native_goals.__file__).resolve().parents[1]))
+    native_goals = _native_goal_impl(monkeypatch)
     webui_goals._DB_CACHE.clear()
     native_goals._DB_CACHE.clear()
     __import__("hermes_state")
@@ -1438,6 +1481,196 @@ def test_subgoal_command_payload_named_profile_isolation(monkeypatch, tmp_path):
     listed_b = webui_goals.subgoal_command_payload("shared-session", "", profile_home=home_b)
     assert "1. criterion-a" in listed_a["message"]
     assert "1. criterion-a" not in listed_b["message"]
+
+
+@pytest.mark.parametrize("verdict", ["continue", "done"])
+def test_native_subgoal_edit_survives_concurrent_turn_evaluation(monkeypatch, tmp_path, verdict):
+    """The normal native manager retains a criterion accepted through the real handler."""
+    from api import goals as webui_goals
+    from api import routes
+
+    native_goals = _native_goal_impl(monkeypatch)
+    sid = f"sid-native-race-{verdict}"
+    home = _native_subgoal_route(monkeypatch, tmp_path, sid)
+    webui_goals._DB_CACHE.clear()
+    native_goals._DB_CACHE.clear()
+
+    webui_goals.goal_command_payload(sid, "ship the feature", profile_home=home)
+    webui_goals.subgoal_command_payload(sid, "first criterion", profile_home=home)
+    mgr = webui_goals._manager(sid, profile_home=home)
+    assert isinstance(mgr, webui_goals._ProfileGoalManager)
+
+    def fake_judge(goal, response, **kwargs):
+        # The slow judge must not hold the mutation lock.
+        assert not webui_goals._GOAL_STATE_LOCK.locked()
+        accepted = routes._handle_subgoal_command(
+            object(), {"session_id": sid, "args": "added while judging"}
+        )
+        assert accepted["status"] == 200
+        assert accepted["payload"]["ok"] is True
+        reason = "looks complete" if verdict == "done" else "not yet"
+        return verdict, reason, False, None, False
+
+    monkeypatch.setattr(native_goals, "judge_goal", fake_judge)
+    decision = mgr.evaluate_after_turn("finished")
+
+    state = webui_goals._manager(sid, profile_home=home).state
+    assert state.subgoals == ["first criterion", "added while judging"]
+    assert state.turns_used == 1
+    assert state.status == "active"
+    assert decision["status"] == "active"
+    assert decision["should_continue"] is True
+    assert decision["verdict"] == "continue"
+    assert "added while judging" in decision["continuation_prompt"]
+
+
+def test_native_subgoal_serial_remove_and_clear(monkeypatch, tmp_path):
+    """The native wrapper keeps ordinary add/list/remove/clear controls working."""
+    from api import goals as webui_goals
+
+    native_goals = _native_goal_impl(monkeypatch)
+    sid = "sid-native-serial"
+    home = _native_subgoal_route(monkeypatch, tmp_path, sid)
+    webui_goals._DB_CACHE.clear()
+    native_goals._DB_CACHE.clear()
+
+    webui_goals.goal_command_payload(sid, "ship the feature", profile_home=home)
+    assert webui_goals.subgoal_command_payload(sid, "first", profile_home=home)["ok"] is True
+    assert webui_goals.subgoal_command_payload(sid, "second", profile_home=home)["ok"] is True
+    assert webui_goals.subgoal_command_payload(sid, "remove 1", profile_home=home)["ok"] is True
+    assert webui_goals._manager(sid, profile_home=home).state.subgoals == ["second"]
+    assert webui_goals.subgoal_command_payload(sid, "clear", profile_home=home)["ok"] is True
+    state = webui_goals._manager(sid, profile_home=home).state
+    assert state.subgoals == []
+    assert state.goal == "ship the feature"
+
+
+def test_native_goal_preserves_wait_verdict_with_midjudge_criterion(monkeypatch, tmp_path):
+    """A native wait still parks the goal and retains a criterion added while judging."""
+    from api import goals as webui_goals
+    from api import routes
+
+    native_goals = _native_goal_impl(monkeypatch)
+    sid = "sid-native-wait-race"
+    home = _native_subgoal_route(monkeypatch, tmp_path, sid)
+    webui_goals._DB_CACHE.clear()
+    native_goals._DB_CACHE.clear()
+    webui_goals.goal_command_payload(sid, "ship the feature", profile_home=home)
+    webui_goals.subgoal_command_payload(sid, "first criterion", profile_home=home)
+
+    def fake_judge(*_args, **_kwargs):
+        accepted = routes._handle_subgoal_command(
+            object(), {"session_id": sid, "args": "added while judging"}
+        )
+        assert accepted["status"] == 200 and accepted["payload"]["ok"] is True
+        return "wait", "rate limited", False, {"seconds": 30}, False
+
+    monkeypatch.setattr(native_goals, "judge_goal", fake_judge)
+    decision = webui_goals._manager(sid, profile_home=home).evaluate_after_turn("working")
+
+    state = webui_goals._manager(sid, profile_home=home).state
+    assert state.status == "active"
+    assert state.waiting_until > 0
+    assert state.waiting_reason == "rate limited"
+    assert state.subgoals == ["first criterion", "added while judging"]
+    assert decision["verdict"] == "wait"
+    assert decision["should_continue"] is False
+
+
+def test_native_goal_preserves_blocked_verdict_with_midjudge_criterion(monkeypatch, tmp_path):
+    """A native blocked verdict still pauses instead of completing."""
+    from api import goals as webui_goals
+    from api import routes
+
+    native_goals = _native_goal_impl(monkeypatch)
+    sid = "sid-native-blocked-race"
+    home = _native_subgoal_route(monkeypatch, tmp_path, sid)
+    webui_goals._DB_CACHE.clear()
+    native_goals._DB_CACHE.clear()
+    webui_goals.goal_command_payload(sid, "ship the feature", profile_home=home)
+    webui_goals.subgoal_command_payload(sid, "first criterion", profile_home=home)
+
+    def fake_judge(*_args, **_kwargs):
+        accepted = routes._handle_subgoal_command(
+            object(), {"session_id": sid, "args": "added while judging"}
+        )
+        assert accepted["status"] == 200 and accepted["payload"]["ok"] is True
+        return "blocked", "needs input", False, None, False
+
+    monkeypatch.setattr(native_goals, "judge_goal", fake_judge)
+    decision = webui_goals._manager(sid, profile_home=home).evaluate_after_turn("working")
+
+    state = webui_goals._manager(sid, profile_home=home).state
+    assert state.status == "paused"
+    assert state.last_verdict == "blocked"
+    assert state.subgoals == ["first criterion", "added while judging"]
+    assert decision["status"] == "paused"
+    assert decision["verdict"] == "blocked"
+    assert decision["should_continue"] is False
+
+
+@pytest.mark.parametrize("verdict", ["continue", "done"])
+def test_native_goal_preserves_turn_budget_with_midjudge_criterion(monkeypatch, tmp_path, verdict):
+    """A native verdict at the turn limit still pauses and retains newer criteria."""
+    from api import goals as webui_goals
+    from api import routes
+
+    native_goals = _native_goal_impl(monkeypatch)
+    sid = "sid-native-budget-race"
+    home = _native_subgoal_route(monkeypatch, tmp_path, sid)
+    webui_goals._DB_CACHE.clear()
+    native_goals._DB_CACHE.clear()
+    mgr = webui_goals._manager(sid, profile_home=home)
+    mgr.set("ship the feature", max_turns=1)
+    webui_goals.subgoal_command_payload(sid, "first criterion", profile_home=home)
+
+    def fake_judge(*_args, **_kwargs):
+        accepted = routes._handle_subgoal_command(
+            object(), {"session_id": sid, "args": "added while judging"}
+        )
+        assert accepted["status"] == 200 and accepted["payload"]["ok"] is True
+        return verdict, "not yet", False, None, False
+
+    monkeypatch.setattr(native_goals, "judge_goal", fake_judge)
+    decision = webui_goals._manager(sid, profile_home=home).evaluate_after_turn("working")
+
+    state = webui_goals._manager(sid, profile_home=home).state
+    assert state.status == "paused"
+    assert state.turns_used == 1
+    assert "turn budget exhausted" in state.paused_reason
+    assert state.subgoals == ["first criterion", "added while judging"]
+    assert decision["status"] == "paused"
+    assert decision["should_continue"] is False
+
+
+def test_native_goal_still_finishes_when_criteria_are_unchanged(monkeypatch, tmp_path):
+    """Control: a stable native criteria list still permits a done verdict."""
+    from api import goals as webui_goals
+
+    native_goals = _native_goal_impl(monkeypatch)
+    sid = "sid-native-stable"
+    home = _native_subgoal_route(monkeypatch, tmp_path, sid)
+    webui_goals._DB_CACHE.clear()
+    native_goals._DB_CACHE.clear()
+
+    webui_goals.goal_command_payload(sid, "ship the feature", profile_home=home)
+    webui_goals.subgoal_command_payload(sid, "only criterion", profile_home=home)
+    mgr = webui_goals._manager(sid, profile_home=home)
+    assert isinstance(mgr, webui_goals._ProfileGoalManager)
+
+    monkeypatch.setattr(
+        native_goals,
+        "judge_goal",
+        lambda *_args, **_kwargs: ("done", "looks complete", False, None, False),
+    )
+    decision = mgr.evaluate_after_turn("finished")
+
+    state = webui_goals._manager(sid, profile_home=home).state
+    assert state.status == "done"
+    assert state.subgoals == ["only criterion"]
+    assert state.turns_used == 1
+    assert decision["status"] == "done"
+    assert decision["verdict"] == "done"
 
 
 def test_subgoal_command_payload_parent_goal_budget_stream_unchanged(monkeypatch, tmp_path):

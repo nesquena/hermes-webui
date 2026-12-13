@@ -203,6 +203,141 @@ class _ProfileGoalManager:
         self._manager._state = snapshot
         self._scoped(save_goal, self.session_id, snapshot)
 
+    def _load(self):
+        from hermes_cli.goals import load_goal  # type: ignore
+
+        return self._scoped(load_goal, self.session_id)
+
+    def _save(self, state) -> None:
+        from hermes_cli.goals import save_goal  # type: ignore
+
+        self._scoped(save_goal, self.session_id, state)
+
+    def _mutate_subgoals(self, mutate):
+        """Serialize native /subgoal edits with evaluation snapshot writes."""
+        with _GOAL_STATE_LOCK:
+            fresh = self._load()
+            if fresh is not None:
+                self._manager._state = fresh
+            state = self._manager.state
+            if state is None or state.status not in ("active", "paused"):
+                raise RuntimeError("no active goal")
+            if not hasattr(state, "subgoals"):
+                raise RuntimeError("installed Agent does not support subgoals")
+            result = mutate(state)
+            self._save(state)
+            return result
+
+    def add_subgoal(self, text: str) -> str:
+        text = (text or "").strip()
+        if not text:
+            raise ValueError("subgoal text is empty")
+
+        def _append(state):
+            state.subgoals.append(text)
+            return text
+
+        return self._mutate_subgoals(_append)
+
+    def remove_subgoal(self, index_1based: int) -> str:
+        def _remove(state):
+            idx = int(index_1based) - 1
+            if idx < 0 or idx >= len(state.subgoals):
+                raise IndexError(f"index out of range (1..{len(state.subgoals)})")
+            return state.subgoals.pop(idx)
+
+        return self._mutate_subgoals(_remove)
+
+    def clear_subgoals(self) -> int:
+        def _clear(state):
+            prev = len(state.subgoals)
+            state.subgoals = []
+            return prev
+
+        return self._mutate_subgoals(_clear)
+
+    def evaluate_after_turn(self, *args, **kwargs):
+        """Keep native judging semantics without overwriting newer /subgoal edits.
+
+        The native manager writes its whole in-memory snapshot after the slow
+        judge call. A WebUI /subgoal request uses a separate manager instance,
+        so that save can otherwise erase a criterion accepted during judging.
+        Temporarily guard the native save: merge the latest stored criteria
+        under the same short lock used by /subgoal mutations, and refuse a
+        ``done`` verdict when the criteria changed after the judge saw them.
+        The judge itself remains outside the lock.
+        """
+        native = self._manager
+        original_evaluate = native.evaluate_after_turn
+        original_save = native._save
+        had_instance_save = "_save" in native.__dict__
+        previous_instance_save = native.__dict__.get("_save")
+        completion_refused = False
+
+        def guarded_save():
+            nonlocal completion_refused
+            with _GOAL_STATE_LOCK:
+                from hermes_cli.goals import load_goal  # type: ignore
+
+                fresh = load_goal(self.session_id)
+                if fresh is None:
+                    return original_save()
+                if (
+                    native.state.status == "done"
+                    and list(getattr(fresh, "subgoals", []) or [])
+                    != list(getattr(native.state, "subgoals", []) or [])
+                ):
+                    completion_refused = True
+                    native.state.status = "active"
+                    native.state.last_verdict = "continue"
+                    native.state.last_reason = "criteria changed while judging; re-evaluating next turn"
+                native.state.subgoals = list(getattr(fresh, "subgoals", []) or [])
+                return original_save()
+
+        native._save = guarded_save
+        try:
+            decision = self._scoped(original_evaluate, *args, **kwargs)
+        finally:
+            if had_instance_save:
+                native._save = previous_instance_save
+            else:
+                del native._save
+
+        if not completion_refused:
+            return decision
+
+        state = native.state
+        reason = "criteria changed while judging; re-evaluating next turn"
+        if state.turns_used >= state.max_turns:
+            with _GOAL_STATE_LOCK:
+                fresh = self._load()
+                if fresh is not None:
+                    state.subgoals = list(getattr(fresh, "subgoals", []) or [])
+                state.status = "paused"
+                state.paused_reason = f"turn budget exhausted ({state.turns_used}/{state.max_turns})"
+                self._save(state)
+            return {
+                "status": "paused",
+                "should_continue": False,
+                "continuation_prompt": None,
+                "verdict": "continue",
+                "reason": reason,
+                "message": (
+                    f"⏸ Goal paused — {state.turns_used}/{state.max_turns} turns used. "
+                    "Use /goal resume to keep going, or /goal clear to stop."
+                ),
+            }
+        return {
+            "status": "active",
+            "should_continue": True,
+            "continuation_prompt": self._scoped(native.next_continuation_prompt),
+            "verdict": "continue",
+            "reason": reason,
+            "message": (
+                f"↻ Continuing toward goal ({state.turns_used}/{state.max_turns}): {reason}"
+            ),
+        }
+
 
 def _state_has_contract(state: Any) -> bool:
     contract = getattr(state, "contract", None)
