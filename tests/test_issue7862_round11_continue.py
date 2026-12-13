@@ -303,4 +303,3 @@ class TestTheRouteWiresTheContinueAdmission:
         assert _re.search(
             r"normalize_continuation_text\(msg\)\s*==\s*_CONTINUE_CONTROL", scope
         ), "the explicit path must be gated on the literal continue control"
-

@@ -48,14 +48,8 @@ rather than by mocking the loader.
 from __future__ import annotations
 
 import json
-import subprocess
 
 import pytest
-
-pytestmark = pytest.mark.skipif(
-    subprocess.run(["which", "node"], capture_output=True).returncode != 0,
-    reason="node not on PATH",
-)
 
 
 def _store():
