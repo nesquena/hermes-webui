@@ -15387,7 +15387,96 @@ def _build_visible_duplicate_lookup(visible_keys: set[tuple]) -> dict:
 _VISIBLE_DUPLICATE_FUZZY_MAX_KEYS = 1000
 
 
-def _matching_visible_duplicate(visible_key: tuple, visible_keys: set[tuple], lookup: dict | None = None):
+def _visible_duplicate_protocol_projection(
+    first_content: str,
+    second_content: str,
+) -> bool:
+    """Return whether the two texts are one row behind a protocol wrapper.
+
+    Three projections store a different text than the WebUI copy for one and
+    the same logical row:
+
+    * the compaction handoff card — state.db keeps the model-facing
+      instruction, the sidecar owns the visible card;
+    * the native-image payload — state.db keeps the visible text plus one
+      ``[screenshot]`` token per attached image;
+    * the model-facing ``[Workspace::v1: …]`` prompt wrapper — state.db keeps
+      the wrapper, the sidecar owns the bare prompt.
+
+    Each has a protocol marker that tells it apart from an ordinary
+    containment relation between two different rows.  A bare substring is NOT
+    such a marker: an ordinary user message can literally mention
+    ``[screenshot]``, and a newer row can contain an older row's text while
+    being a genuinely different row (#9368).  A projection is only proven
+    when the marker is *removed* and the remainder equals the other side
+    exactly.
+    """
+    if not first_content or not second_content:
+        return False
+    shorter, longer = sorted((first_content, second_content), key=len)
+    shorter_folded = " ".join(shorter.split())
+    longer_folded = " ".join(longer.split())
+    if not shorter_folded or shorter_folded == longer_folded:
+        return False
+
+    # The compaction handoff card is a synthetic artefact, so its own marker
+    # identifies it regardless of how much of the tail the other copy kept.
+    # BOTH sides must carry the SAME card marker though: a card next to an
+    # unrelated newer row is two different rows, not one row in two shapes
+    # (#9368).
+    if (
+        is_context_compression_marker({"role": "user", "content": longer})
+        and is_context_compression_marker({"role": "user", "content": shorter})
+        and " ".join(shorter_folded.split()[:3])
+        == " ".join(longer_folded.split()[:3])
+    ):
+        return True
+
+    # The native-image projection: state.db keeps the visible text with one
+    # ``[screenshot]`` token per attached image, followed by the Agent's
+    # queued notes.  The token has to sit exactly where the producer puts it —
+    # immediately after the visible text — so a ``[screenshot]`` merely
+    # mentioned inside user prose is not a projection (#9368).  The visible
+    # copy itself must not carry a token, otherwise a user message that
+    # happens to mention one would absorb a genuinely newer row.
+    if (
+        "[screenshot]" not in shorter_folded
+        and longer_folded.startswith(shorter_folded + " [screenshot]")
+    ):
+        return True
+
+    # The model-facing prompt wrapper: state.db keeps the workspace prefix
+    # that the sidecar does not.  Equality AFTER stripping is the proof; a
+    # bare containment is not.  Only ONE protocol layer may be stripped: a
+    # visible text that itself carries a prefix (a user who literally typed
+    # one) must not absorb a genuinely newer row (#9368).
+    from api.streaming import (
+        _LEGACY_WORKSPACE_PREFIX_RE,
+        _WORKSPACE_PREFIX_RE,
+        _strip_workspace_prefix,
+    )
+
+    stripped = " ".join(
+        _strip_workspace_prefix(longer, include_legacy=True).split()
+    )
+    if (
+        stripped == shorter_folded
+        and not _WORKSPACE_PREFIX_RE.match(shorter_folded)
+        and not _LEGACY_WORKSPACE_PREFIX_RE.match(shorter_folded)
+    ):
+        return True
+
+    return False
+
+
+def _matching_visible_duplicate(
+    visible_key: tuple,
+    visible_keys: set[tuple],
+    lookup: dict | None = None,
+    *,
+    allow_containment: bool = True,
+    allow_protocol_containment: bool = False,
+):
     if visible_key in visible_keys:
         return visible_key
     role = visible_key[0]
@@ -15429,7 +15518,24 @@ def _matching_visible_duplicate(visible_key: tuple, visible_keys: set[tuple], lo
         # for giant payloads.
         if max(len(content), len(existing_content)) > 200_000:
             continue
-        if content in existing_content or existing_content in content:
+        # #9368: raw containment is only replay evidence when the caller has
+        # aligned this row with the sidecar's visible sequence.  A genuinely
+        # newer row can contain an older row's text without being a replay.
+        # The one exception is a PROTOCOL PROJECTION: the same logical row
+        # stored by the two stores behind a wrapper (the compaction card, the
+        # native-image ``[screenshot]`` payload, the ``[Workspace::v1: …]``
+        # prompt prefix).  Those carry a marker that proves the pair, so they
+        # stay absorbable even where bare containment is refused.
+        shorter_len = min(len(content), len(existing_content))
+        if allow_protocol_containment and _visible_duplicate_protocol_projection(
+            content, existing_content
+        ):
+            return existing_key
+        if (
+            allow_containment
+            and shorter_len >= 10
+            and (content in existing_content or existing_content in content)
+        ):
             return existing_key
         if loose_content is None:
             loose_content = _loose_session_message_content(content)
@@ -15437,15 +15543,33 @@ def _matching_visible_duplicate(visible_key: tuple, visible_keys: set[tuple], lo
         if loose_existing is None:
             loose_existing = _loose_session_message_content(existing_content)
             loose_by_key[existing_key] = loose_existing
-        if loose_content and loose_existing and (
-            loose_content in loose_existing or loose_existing in loose_content
-        ):
-            return existing_key
+        if loose_content and loose_existing:
+            # The protocol projection is proven by the RAW text structure (the
+            # ``[screenshot]`` token, the workspace prefix).  The loose form
+            # tokenises those markers away, so it cannot carry the proof and
+            # must not re-open the containment that #9368 closed.
+            if (
+                allow_containment
+                and shorter_len >= 10
+                and (loose_content in loose_existing or loose_existing in loose_content)
+            ):
+                return existing_key
+            if loose_content == loose_existing:
+                return existing_key
     return None
 
 
-def _has_visible_duplicate(visible_key: tuple, visible_keys: set[tuple]) -> bool:
-    return _matching_visible_duplicate(visible_key, visible_keys) is not None
+def _has_visible_duplicate(
+    visible_key: tuple,
+    visible_keys: set[tuple],
+    *,
+    allow_containment: bool = True,
+) -> bool:
+    return _matching_visible_duplicate(
+        visible_key,
+        visible_keys,
+        allow_containment=allow_containment,
+    ) is not None
 
 
 def _sidecar_has_terminal_partial_error(sidecar_messages: list, *, live_only: bool = False) -> bool:
@@ -17048,7 +17172,9 @@ def _merge_session_messages_append_only_impl(
         if not post_cancel_state and state_replay_idx < len(sidecar_visible_sequence):
             expected_visible_key = sidecar_visible_sequence[state_replay_idx]
             if visible_key == expected_visible_key or _has_visible_duplicate(
-                visible_key, {expected_visible_key}
+                visible_key,
+                {expected_visible_key},
+                allow_containment=state_replay_idx > 0,
             ):
                 replays_sidecar_prefix = True
                 replay_target = sidecar_visible_messages[state_replay_idx]
@@ -17131,6 +17257,8 @@ def _merge_session_messages_append_only_impl(
             visible_key,
             sidecar_visible_keys,
             sidecar_visible_lookup,
+            allow_containment=False,
+            allow_protocol_containment=True,
         )
         if matched_visible_key is not None and not post_cancel_state:
             skipped_count = skipped_state_visible_counts.get(matched_visible_key, 0)
