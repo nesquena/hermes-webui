@@ -717,12 +717,12 @@ python3 -c "import agent.memory_manager as m; print('claim_instance:', callable(
 
 **Why.** Named profiles don't read values that exist only in the default profile's `~/.hermes/.env`. A named profile reads its own `.env` (`~/.hermes/profiles/<name>/.env`) and the environment WebUI was launched with. A value a launcher such as `ctl.sh` loaded from the default profile's `.env` stays the default profile's, and a launch value identical to that file's value for the same key counts as the file's. The exception is the profile saved as active (`~/.hermes/active_profile`): the server runs as that profile, so it still reads those values. A named profile's background workers also read values from the launch environment, as its chats already did.
 
-**Diagnostic commands.** Replace `KEY_NAME` with the key the profile reports as missing. The first command prints a profile name; the others print a count, never a value.
+**Diagnostic commands.** Replace `KEY_NAME` with the key the profile reports as missing. The first command prints a profile name; the others print a count (or nothing, if that `.env` doesn't exist), never a value. WebUI reads `active_profile` once at startup, so a change made since then takes effect only after a restart.
 
 ```bash
 cat ~/.hermes/active_profile 2>/dev/null                      # the profile saved as active (empty or missing: default)
-grep -cE '^(export )?KEY_NAME=' ~/.hermes/.env                  # in the default profile's .env?
-grep -cE '^(export )?KEY_NAME=' ~/.hermes/profiles/<name>/.env  # in the named profile's own .env?
+grep -csE '^[[:space:]]*(export[[:space:]]+)?KEY_NAME[[:space:]]*=' ~/.hermes/.env                  # in the default profile's .env?
+grep -csE '^[[:space:]]*(export[[:space:]]+)?KEY_NAME[[:space:]]*=' ~/.hermes/profiles/<name>/.env  # in the named profile's own .env?
 tr '\0' '\n' < /proc/<webui-pid>/environ | grep -c '^KEY_NAME='  # in WebUI's launch environment? (Linux)
 ```
 
@@ -732,7 +732,7 @@ tr '\0' '\n' < /proc/<webui-pid>/environ | grep -c '^KEY_NAME='  # in WebUI's la
 
 For the shared route, restart WebUI afterwards: the launch environment, and the default profile's `.env` as this comparison sees it, are both read once at startup.
 
-**When to file a bug.** File a WebUI bug if a named profile still reports the key as missing when the value is in its own `.env` (or set in its Settings), or when it is in the launch environment and absent from the default profile's `.env`. Also file one if a named profile reads a value that exists only in another profile's `.env`.
+**When to file a bug.** File a WebUI bug if a named profile still reports the key as missing when the value is in its own `.env` (or set in its Settings), or when it is in the launch environment and absent from the default profile's `.env`. (If WebUI is launched with `HERMES_HOME` pointing at a named profile, that profile's `.env` plays the default profile's part here.) If a named profile reads a value that exists only in another profile's `.env`, report it privately through the repository's Security tab ("Report a vulnerability") rather than in a public issue.
 
 ---
 
