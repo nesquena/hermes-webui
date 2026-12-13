@@ -96,9 +96,11 @@ class TestInterimCollapseHandlerStructure:
     def test_toggle_text_references_count(self):
         src = read("static/messages.js")
         fn = _extract_interim_handler(src)
-        # Toggle label must be dynamic: "Show N earlier update(s)"
-        assert "earlier update" in fn, (
-            "collapse toggle text must reference 'earlier update' so the count is visible"
+        # Toggle label must be dynamic and localized: "Show N earlier update(s)"
+        # resolves through the i18n helper with the live hidden count.
+        assert "_interimCollapseShowLabel(stillHidden)" in fn, (
+            "collapse toggle text must come from _interimCollapseShowLabel with the "
+            "hidden count so the label is localized and pluralized"
         )
 
     def test_attribute_set_before_flush(self):
