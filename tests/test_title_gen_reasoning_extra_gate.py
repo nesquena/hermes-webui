@@ -161,6 +161,12 @@ class TestAuxReasoningExtraRouteContract:
             ("custom", "gpt-5", "https://x.openai.azure.com/v1"),
             ("custom", "gpt-5", "https://x.services.ai.azure.com/v1"),
             ("custom", "gpt-5", "https://x.cognitiveservices.azure.com/v1"),
+            # A final dot names the same host, as in the Agent's _hostname_of().
+            ("custom", "gpt-5", "https://api.openai.com./v1"),
+            ("custom", "gpt-5", "https://x.openai.azure.com./v1"),
+            ("custom", "gpt-5", "https://x.services.ai.azure.com./v1"),
+            ("custom", "gpt-5", "https://x.cognitiveservices.azure.com./v1"),
+            ("custom", "anthropic/claude-sonnet-4.6", "https://openrouter.ai./api/v1"),
             (
                 "openrouter",
                 "anthropic/claude-sonnet-4.6",
@@ -192,6 +198,36 @@ class TestAuxReasoningExtraRouteContract:
         assert _route_rejects_reasoning_extra(
             'deepseek', 'deepseek-r1', 'https://proxy.example.test/api.openai.com/v1'
         ) is False
+
+    @pytest.mark.parametrize(('model', 'base_url'), (
+        ('gpt-5', 'https://api.openai.com.example/v1'),
+        ('gpt-5', 'https://x.openai.azure.com.example/v1'),
+        ('anthropic/claude-sonnet-4.6', 'https://openrouter.ai.example/api/v1'),
+    ))
+    def test_lookalike_hosts_are_not_strict_routes(self, model, base_url):
+        assert _route_rejects_reasoning_extra('custom', model, base_url) is False
+
+    @pytest.mark.parametrize(('model', 'base_url'), (
+        ('gpt-5-mini', 'https://api.openai.com./v1'),
+        ('anthropic/claude-sonnet-4.6', 'https://openrouter.ai./api/v1'),
+    ))
+    def test_strict_host_with_a_final_dot_omits_suppression_on_the_request(self, model, base_url):
+        captured = []
+
+        def call_llm(**kwargs):
+            captured.append(kwargs)
+            return {'choices': [{'message': {'content': 'Title'}, 'finish_reason': 'stop'}]}
+
+        with patch('api.streaming._get_aux_title_config', return_value={
+            'provider': 'custom', 'model': model, 'base_url': base_url,
+        }), patch('agent.auxiliary_client.call_llm', side_effect=call_llm, create=True):
+            generate_title_raw_via_aux('question', 'answer')
+
+        request = captured[-1]
+        assert (request['provider'], request['model'], request['base_url']) == (
+            'custom', model, base_url,
+        )
+        assert request['extra_body'] == _title_extra_body()
 
     def test_missing_route_fields_are_not_treated_as_resolved(self):
         assert _route_rejects_reasoning_extra('', '', '') is True
@@ -1347,6 +1383,19 @@ class TestResolvedAutoTitleTransportAndFallback:
             "custom", "MiniMax-M3", "https://relay.example/minimax.chat/v1"
         )
 
+    @pytest.mark.parametrize(("url", "verified"), (
+        # A final dot names the same host, as in the Agent's _hostname_of().
+        ("https://api.minimax.io./v1", True),
+        ("https://api.minimaxi.com./v1", True),
+        ("https://api.minimax.chat./v1", True),
+        ("https://edge.api.minimax.io./v1", True),
+        ("https://api.minimax.io.example/v1", False),
+        ("https://api.minimaxi.com.example./v1", False),
+    ))
+    def test_minimax_host_with_a_final_dot_is_verified(self, url, verified):
+        from api.streaming import _is_minimax_route
+        assert _is_minimax_route("custom", "MiniMax-M3", url) is verified
+
 
 def test_real_agent_auto_resolver_selects_configured_fallback():
     """Exercise the installed Agent's real fallback decision, not a mock of the resolver."""
@@ -1908,3 +1957,43 @@ class TestRealAgentTitleRouteOverHttp:
             assert (result, sent) == ((None, 'provider_name_ambiguous_aux'), [])
         else:
             assert (result, sent) == (('Wire Title', 'llm_aux'), [expected])
+
+
+
+class TestStrictHostWithAFinalDotOnTheWire:
+    """A strict host spelled with a final dot is the same host to the Agent.
+
+    The Agent reads ``api.openai.com.`` as ``api.openai.com`` (``_hostname_of()``)
+    and would project a requested reasoning-off as top-level
+    ``reasoning_effort: "none"`` on these custom routes. Only the SDK's create
+    call is answered here; nothing in the Agent is patched.
+    """
+
+    @pytest.mark.parametrize(('model', 'base_url'), (
+        ('gpt-5-mini', 'https://api.openai.com./v1'),
+        ('anthropic/claude-sonnet-4.6', 'https://openrouter.ai./api/v1'),
+    ))
+    def test_no_reasoning_control_reaches_the_sdk(self, real_agent_wire, monkeypatch, model, base_url):
+        from openai.resources.chat.completions import Completions
+        from openai.types.chat import ChatCompletion
+
+        sent = []
+
+        def create(_self, *args, **kwargs):
+            sent.append(kwargs)
+            return ChatCompletion.model_validate({
+                'id': 'title', 'object': 'chat.completion', 'created': 0, 'model': model,
+                'choices': [{'index': 0, 'finish_reason': 'stop',
+                             'message': {'role': 'assistant', 'content': 'Wire Title'}}],
+            })
+
+        monkeypatch.setattr(Completions, 'create', create)
+        real_agent_wire.write_config({'auxiliary': {'title_generation': {
+            'provider': 'custom', 'model': model, 'base_url': base_url, 'api_key': 'title-key',
+        }}})
+
+        assert generate_title_raw_via_aux('question', 'answer') == ('Wire Title', 'llm_aux')
+        assert len(sent) == 1
+        fields = ('reasoning', 'reasoning_effort', 'think', 'thinking', 'enable_thinking')
+        body = sent[0].get('extra_body') or {}
+        assert [f for f in fields if f in sent[0] or f in body] == []

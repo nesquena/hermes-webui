@@ -96,6 +96,19 @@ class TestTitleRequestKeepsReasoningControls:
         assert body.get('reasoning_split') is True
         assert body.get('reasoning') == REASONING_OFF
 
+    @pytest.mark.parametrize(('provider', 'base_url'), (
+        # A final dot names the same MiniMax host, as in the Agent's _hostname_of().
+        ('minimax', 'https://api.minimax.io./v1'),
+        ('custom', 'https://api.minimaxi.com./v1'),
+    ))
+    def test_minimax_host_with_a_final_dot_keeps_reasoning_split(self, captured_call_llm, provider, base_url):
+        request = _title_request(captured_call_llm, {
+            'provider': provider, 'model': 'MiniMax-M2', 'base_url': base_url,
+        })
+        body = request['extra_body'] or {}
+        assert body.get('reasoning_split') is True
+        assert body.get('reasoning') == REASONING_OFF
+
     @pytest.mark.parametrize(('provider', 'model', 'base_url'), (
         ('openai', 'gpt-5-mini', ''),
         ('custom', 'gpt-5-mini', 'https://api.openai.com/v1'),
@@ -234,6 +247,14 @@ class TestTitleWireKeepsReasoningControls:
     @pytest.mark.parametrize('provider', ('minimax', 'minimax-cn', 'minimax-china'))
     def test_minimax_providers_send_reasoning_split(self, agent_wire, provider):
         request = agent_wire.title(_explicit(provider, 'MiniMax-M2'))
+        assert (request.get('extra_body') or {}).get('reasoning_split') is True
+
+    @pytest.mark.parametrize(('provider', 'base_url'), (
+        ('minimax', 'https://api.minimax.io./v1'),
+        ('custom', 'https://api.minimaxi.com./v1'),
+    ))
+    def test_minimax_host_with_a_final_dot_sends_reasoning_split(self, agent_wire, provider, base_url):
+        request = agent_wire.title(_explicit(provider, 'MiniMax-M2', base_url))
         assert (request.get('extra_body') or {}).get('reasoning_split') is True
 
     @pytest.mark.parametrize(('provider', 'model', 'base_url'), (

@@ -6655,7 +6655,8 @@ def _is_minimax_route(provider: str = '', model: str = '', base_url: str = '') -
 
     raw_url = str(base_url or '').strip()
     try:
-        host = (urlsplit(raw_url).hostname or '').lower()
+        # Match the Agent's base_url_host_matches(): a final dot names the same host.
+        host = (urlsplit(raw_url).hostname or '').lower().rstrip('.')
     except ValueError:
         return False
     if (
@@ -6707,10 +6708,11 @@ def _route_rejects_reasoning_extra(provider: str = '', model: str = '', base_url
         return True
     # Hostname-based match (not substring) so a proxy URL that merely *contains*
     # one of these strings in a path segment isn't mis-classified.
+    # Match the Agent's base_url_host_matches(): a final dot names the same host.
     host = ''
     try:
         from urllib.parse import urlsplit
-        host = (urlsplit(str(base_url or '').strip()).hostname or '').lower()
+        host = (urlsplit(str(base_url or '').strip()).hostname or '').lower().rstrip('.')
     except Exception:
         host = ''
     if host == 'api.openai.com' or host.endswith('.openai.azure.com'):
