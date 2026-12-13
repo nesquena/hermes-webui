@@ -298,6 +298,30 @@ off by default. When it is on, the ID is the last line of the system text
 (`- Session ID: <id>`), so everything before it is still the same across
 chats.
 
+## Background process notifications
+
+When a background terminal process finishes, WebUI normally prompts the agent
+with the completion (starting a wakeup turn when the session is idle, or
+injecting the completion into the next turn). To opt a profile out of those
+agent wakeups, set `display.background_process_notifications` in that profile's
+`config.yaml`:
+
+```yaml
+display:
+  background_process_notifications: off
+```
+
+`off` (case-insensitive) and `false` disable wakeups; any other value, or
+omitting the key, keeps the default `on` behavior. The setting is resolved from
+the profile that owns the session, with `${VAR}` references expanded against
+that profile's own `.env`.
+
+With `off`, WebUI stops prompting the agent when a background process finishes
+and stops starting new prompted completion turns (including any previously
+deferred wakeups for that session). The process result, output, and completion
+card still appear in the UI, async `delegate_task` deliveries are unaffected,
+and `on`/default behavior is unchanged.
+
 ## Gateway-backed browser chat
 
 By default, browser chat runs through WebUI's in-process legacy runtime. Advanced
