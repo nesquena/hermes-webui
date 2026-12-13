@@ -10088,6 +10088,28 @@ function _mergeUsageForCtxIndicator(latest, fallback){
   return merged;
 }
 
+// Optional ambient context bar. The composer ring remains the accessible
+// owner of the numeric reading; this thin line mirrors its already-computed
+// percent and threshold state when the user opts in through settings.
+function _applyContextUsageBarVisibility(){
+  const bar=$('contextUsageBar');
+  if(bar) bar.hidden=!(window._showContextUsageBar&&window._contextUsageBarHasReading);
+}
+
+function _syncContextUsageBar(pct,visible){
+  const bar=$('contextUsageBar');
+  const fill=$('contextUsageBarFill');
+  if(!bar||!fill)return;
+  window._contextUsageBarHasReading=!!visible;
+  const show=!!window._showContextUsageBar&&window._contextUsageBarHasReading;
+  bar.hidden=!show;
+  if(!show)return;
+  const bounded=Math.max(0,Math.min(100,Number(pct)||0));
+  fill.style.width=bounded+'%';
+  bar.classList.toggle('ctx-mid',bounded>50&&bounded<=75);
+  bar.classList.toggle('ctx-high',bounded>75);
+}
+
 // Context usage indicator in composer footer
 function _syncCtxIndicator(usage){
   const wrap=$('ctxIndicatorWrap');
@@ -10097,6 +10119,7 @@ function _syncCtxIndicator(usage){
   if(ctxHidden){
     if(wrap) wrap.style.display='none';
     _syncMobileCtxDisplay({visible:false});
+    if(typeof _syncContextUsageBar==='function')_syncContextUsageBar(0,false);
     return;
   }
   // #1436: Use last_prompt_tokens only — NEVER fall back to cumulative
@@ -10120,6 +10143,7 @@ function _syncCtxIndicator(usage){
   if(!promptTok&&!totalTok&&!cost&&!cacheReadTok&&!cacheWriteTok){
     if(wrap) wrap.style.display='none';
     _syncMobileCtxDisplay({visible:false});
+    if(typeof _syncContextUsageBar==='function')_syncContextUsageBar(0,false);
     return;
   }
   if(wrap){
@@ -10148,6 +10172,7 @@ function _syncCtxIndicator(usage){
   const hasExplicitCtx=!!usage.context_length;
   el.classList.toggle('ctx-mid',pct>50&&pct<=75);
   el.classList.toggle('ctx-high',pct>75);
+  if(typeof _syncContextUsageBar==='function')_syncContextUsageBar(pct,hasPromptTok);
   // ── Compress affordance (#524) ──
   // Show a hint in the tooltip when context usage is high so users
   // discover /compress without having to know the slash command.
