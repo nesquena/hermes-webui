@@ -13,10 +13,11 @@ mirror's answer was never used), and for raw entries no Agent waits on it saves
 only within the scopes the entry offered (``allow_session``/``allow_permanent``/
 ``smart_denied``; missing flags keep the answer as given) and only in the
 session's own profile (tests/test_approval_profile_scoped_grants.py). A session
-answer goes through the Agent's ``_persist_choice`` when it takes plain keys. With
-an Agent bound, a WebUI-held "always" answer is granted for the session only (no
-permanent grant, no save); agent-less, it grants and saves only the keys just
-granted. Every allowlist save in the process is serialized.
+answer goes through the Agent's reconciling ``_persist_choice`` when it takes
+plain keys; a WebUI-held "always" persists only through that same supported
+path. Older tuple-shaped or non-reconciling Agents keep a session-only grant;
+agent-less mode grants and saves only the keys just granted. Every allowlist
+save in the process is serialized.
 
 The unit tests record WebUI's grant calls. The end-to-end tests drive the real
 Agent gate in a subprocess, answer through WebUI's respond route, and check
@@ -122,7 +123,7 @@ def test_scope_offered_by_entry(case, choice):
 
 
 def _expected_grants(sid, scope, key="recursive delete"):
-    """With an Agent bound, a WebUI-held "always" is granted for the session only."""
+    """Without a supported Agent persist path, "always" is session-only."""
     if scope == "session" or (scope == "always" and route_approvals.APPROVAL_BRIDGE["agent"]):
         return [("approve_session", (sid, key))]
     if scope == "always":
@@ -163,9 +164,9 @@ def _bound_profile(sid):
 
 
 @pytest.mark.parametrize("choice", ["session", "always"])
-def test_always_with_an_agent_bound_grants_the_session_only(grants, sid, monkeypatch, choice):
-    """No approve_permanent and no save: the answer is asked again in a later session.
-    Also covers an Agent without a keys-shaped ``_persist_choice`` (the fixture's None)."""
+def test_an_agent_without_a_save_path_grants_the_session_only(grants, sid, monkeypatch, choice):
+    """Without a reconciling keys-shaped ``_persist_choice`` (the fixture's None) WebUI
+    cannot drive the Agent's save, so the answer is session-only and asked again later."""
     monkeypatch.setitem(route_approvals.APPROVAL_BRIDGE, "agent", True)
     monkeypatch.setattr(routes, "_session_profile_grant_scope", _bound_profile)
     keys = ["first key", "tirith:some_rule", "second key"]
@@ -251,8 +252,8 @@ def test_profile_home_that_cannot_be_bound_grants_nothing(grants, sid, monkeypat
     ids=["mixed", "tirith_only"],
 )
 def test_always_keeps_content_scanner_keys_session_only(grants, sid, keys, saved):
-    """As in the Agent's own ``_persist_choice``, ``tirith:`` findings are never made permanent
-    (with an Agent bound, nothing is: the answer is granted for the session only)."""
+    """As in the Agent's own ``_persist_choice``, ``tirith:`` findings are never made permanent.
+    With an Agent bound, only a supported reconciling path may persist the ordinary key."""
     if route_approvals.APPROVAL_BRIDGE["agent"]:
         saved = None
     entry = {**_card(), "pattern_key": keys[0], "pattern_keys": keys, "approval_id": f"aid-{sid}"}
@@ -281,7 +282,18 @@ def test_agent_less_mode_still_saves_unscoped(grants, monkeypatch):
 
 
 @pytest.mark.parametrize("choice", ["session", "always"])
-def test_raw_answer_uses_a_keys_persist_choice_only_for_session(grants, sid, monkeypatch, choice):
+def test_a_raw_answer_uses_the_agents_keys_persist_choice_for_both_scopes(grants, sid, monkeypatch, choice):
+    """A WebUI-held answer goes through the Agent's own ``_persist_choice`` for both
+    scopes: "session" and "always" alike (#9128)."""
+    # This test needs a reconciling keys-shaped ``_persist_choice``, which only
+    # exists with an Agent bound: ``persist_grant_choice`` and ``APPROVAL_BRIDGE["agent"]``
+    # are derived from the same Agent module (api/route_approvals.py). State that
+    # scenario explicitly instead of following whichever Agent the environment
+    # happens to have, or CI (agent-less) asserts the agent-less branch against a
+    # persist path that this test just injected. Agent-less behaviour stays covered
+    # by test_always_agent_less_saves_the_keys_it_granted below.
+    monkeypatch.setitem(route_approvals.APPROVAL_BRIDGE, "agent", True)
+    monkeypatch.setattr(routes, "_session_profile_grant_scope", _bound_profile)
     persisted = []
     monkeypatch.setattr(routes, "persist_grant_choice", lambda *args: persisted.append(args))
     entry = {**_card(), "pattern_keys": ["first key", "second key"], "approval_id": f"aid-{sid}"}
@@ -290,12 +302,13 @@ def test_raw_answer_uses_a_keys_persist_choice_only_for_session(grants, sid, mon
 
     assert routes._resolve_approval_legacy(sid, entry["approval_id"], choice) is True
 
-    if choice == "session":
+    if route_approvals.APPROVAL_BRIDGE["agent"]:
+        # The Agent's own save path carries the answer, and WebUI adds no grant of its own.
+        assert persisted == [(sid, choice, ["first key", "second key"])]
+        assert grants == []
+    elif choice == "session":
         assert persisted == [(sid, "session", ["first key", "second key"])]
         assert grants == []  # not WebUI's own grant calls as well
-    elif route_approvals.APPROVAL_BRIDGE["agent"]:  # granted for the session only
-        assert persisted == []
-        assert grants == [("approve_session", (sid, "first key")), ("approve_session", (sid, "second key"))]
     else:  # agent-less: only the keys granted now, never a copy of the in-memory set
         assert persisted == []
         assert grants == [
@@ -315,6 +328,28 @@ def _keys_shape(session_key, choice, keys):
     raise AssertionError("never called")
 
 
+def _reconciling_save(patterns):
+    raise AssertionError("never called")
+
+
+def _sync_permanent_from_disk(approved, key):
+    raise AssertionError("never called")
+
+
+_MISSING_CAPABILITY = object()
+
+
+def _persist_module(*, persist=_MISSING_CAPABILITY, save=_MISSING_CAPABILITY,
+                    sync=_MISSING_CAPABILITY, baseline=_MISSING_CAPABILITY):
+    values = {
+        "_persist_choice": persist,
+        "save_permanent_allowlist": save,
+        "_sync_permanent_from_disk": sync,
+        "_permanent_baseline_by_home": baseline,
+    }
+    return SimpleNamespace(**{k: v for k, v in values.items() if v is not _MISSING_CAPABILITY})
+
+
 class _NoSignature:
     __signature__ = "not a signature"  # inspect.signature() raises TypeError
 
@@ -325,17 +360,34 @@ class _NoSignature:
 @pytest.mark.parametrize(
     "module, uses_it",
     [
-        (SimpleNamespace(_persist_choice=_keys_shape), True),
-        (SimpleNamespace(_persist_choice=_tuple_shape), False),
-        (SimpleNamespace(_persist_choice=lambda session_key, choice: None), False),
-        (SimpleNamespace(_persist_choice=_NoSignature()), False),
-        (SimpleNamespace(_persist_choice="not callable"), False),
-        (SimpleNamespace(), False),
+        (_persist_module(persist=_keys_shape, save=_reconciling_save,
+                         sync=_sync_permanent_from_disk, baseline={}), True),
+        (_persist_module(persist=_tuple_shape, save=_reconciling_save,
+                         sync=_sync_permanent_from_disk, baseline={}), False),
+        (_persist_module(persist=lambda session_key, choice: None, save=_reconciling_save,
+                         sync=_sync_permanent_from_disk, baseline={}), False),
+        (_persist_module(persist=_NoSignature(), save=_reconciling_save,
+                         sync=_sync_permanent_from_disk, baseline={}), False),
+        (_persist_module(persist="not callable", save=_reconciling_save,
+                         sync=_sync_permanent_from_disk, baseline={}), False),
+        (_persist_module(save=_reconciling_save, sync=_sync_permanent_from_disk, baseline={}), False),
+        (_persist_module(persist=_keys_shape, sync=_sync_permanent_from_disk, baseline={}), False),
+        (_persist_module(persist=_keys_shape, save=None, sync=_sync_permanent_from_disk, baseline={}), False),
+        (_persist_module(persist=_keys_shape, save=_reconciling_save, baseline={}), False),
+        (_persist_module(persist=_keys_shape, save=_reconciling_save, sync=None, baseline={}), False),
+        (_persist_module(persist=_keys_shape, save=_reconciling_save, sync=_sync_permanent_from_disk), False),
+        (_persist_module(persist=_keys_shape, save=_reconciling_save,
+                         sync=_sync_permanent_from_disk, baseline=None), False),
         (None, False),  # Agent-less
     ],
-    ids=["keys", "tuples", "two_params", "no_signature", "not_callable", "missing", "agentless"],
+    ids=[
+        "keys-reconciling", "tuples-reconciling", "two-params-reconciling",
+        "no-signature-reconciling", "not-callable-reconciling", "missing-persist",
+        "missing-save", "save-not-callable", "missing-sync", "sync-not-callable",
+        "missing-baseline", "baseline-not-dict", "agentless",
+    ],
 )
-def test_persist_choice_is_used_only_with_a_keys_parameter(module, uses_it):
+def test_persist_choice_requires_keys_shape_and_a_reconciling_save(module, uses_it):
     found = route_approvals._keys_persist_choice(module)
     assert found is (module._persist_choice if uses_it else None)
 
