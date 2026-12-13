@@ -8,6 +8,7 @@ at most twice per hour regardless of client count.
 Skips repos that are not git checkouts (e.g. Docker baked images where
 .git does not exist).
 """
+import contextlib
 import hashlib
 import json
 import logging
@@ -2670,15 +2671,17 @@ def _align_terminal_env_with_launcher_before_reexec() -> None:
     losing that key across the self-update.
 
     The launch env is a loan to the owner recorded at capture time
-    (_LAUNCH_TERMINAL_ENV_OWNER in api/streaming.py, pinned when this
-    process started). A process-wide switch re-pins the live owner and
-    persists through os.execv via HERMES_HOME, so a plain restore would let
-    the successor capture the launcher values as the NEW owner's policy.
-    When the live owner has moved off the recorded loan owner,
-    launcher-set keys are stripped too: the successor's snapshot stays
-    empty and the new owner's turns bind its own files. When the recorded
-    owner is unknown, the launcher set is kept (the plain-relaunch
-    approximation).
+    (_LAUNCH_TERMINAL_ENV_OWNER in api/streaming.py, pinned at capture).
+    A process-wide switch re-pins the live owner and writes the sticky
+    active_profile file that init_profile_state() reads when pinning the
+    successor's startup owner, so a plain restore would let the successor
+    capture the launcher values as the NEW owner's policy. When the live
+    owner has moved off the recorded loan owner, launcher-set keys are
+    stripped too: the successor's snapshot stays empty and the new
+    owner's turns bind its own files. When the recorded owner is
+    unknown, the launcher set is kept (the plain-relaunch approximation).
+    The decision reads the in-process owner pin; an out-of-band edit of
+    the sticky file is treated as a plain relaunch.
     """
     try:
         import api.profiles as _profiles
@@ -2707,16 +2710,20 @@ def _align_terminal_env_with_launcher_before_reexec() -> None:
         key: value for key, value in launch_env.items()
         if key.startswith("TERMINAL_")
     }
-    live_keys = {key for key in os.environ if key.startswith("TERMINAL_")}
-    dropped, restored = [], []
-    for key in live_keys | set(launcher_keys):
-        want = launcher_keys.get(key)
-        if want is None:
-            if os.environ.pop(key, None) is not None:
-                dropped.append(key)
-        elif os.environ.get(key) != want:
-            os.environ[key] = want
-            restored.append(key)
+    # Turn setup and the turn's finally take streaming's _ENV_LOCK for
+    # TERMINAL_* mirror writes; hold it here too so a still-running turn
+    # cannot re-mirror values between the snapshot and the execv.
+    with getattr(_streaming, "_ENV_LOCK", contextlib.nullcontext()):
+        live_keys = {key for key in os.environ if key.startswith("TERMINAL_")}
+        dropped, restored = [], []
+        for key in live_keys | set(launcher_keys):
+            want = launcher_keys.get(key)
+            if want is None:
+                if os.environ.pop(key, None) is not None:
+                    dropped.append(key)
+            elif os.environ.get(key) != want:
+                os.environ[key] = want
+                restored.append(key)
     if dropped or restored:
         logger.info(
             "restart: TERMINAL_* aligned with launcher env before re-exec "

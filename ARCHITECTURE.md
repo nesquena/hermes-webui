@@ -216,12 +216,11 @@ Per-turn terminal policy scope (agents that expose tools.terminal_scope):
     the successor process captures launcher-set values only as well; when
     the live owner has moved off the owner recorded at capture time, the
     launcher-set values are stripped too, so the loan is not transferred
-    to the new owner. On
-    agents without the scope
-    machinery the env mirror above remains the only mechanism (unchanged
-    fallback); on a profile whose
-    policy files cannot be read the agent's fail-closed refusal scope
-    applies (terminal tools refuse rather than run on ambient env).
+    to the new owner. On agents without the scope machinery the env
+    mirror above remains the only mechanism (unchanged fallback); on a
+    profile whose policy files cannot be read the agent's fail-closed
+    refusal scope applies (terminal tools refuse rather than run on
+    ambient env).
 
 WARNING: The env-mirror vars above are still process-global. Two concurrent
 chat requests still clobber each other's env mirror; with a scope-capable
