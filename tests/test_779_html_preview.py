@@ -103,34 +103,35 @@ def test_inline_html_response_sets_csp_sandbox():
     localStorage. The CSP sandbox directive (no allow-same-origin) downgrades
     the document to a unique opaque origin server-side.
     """
+    from api import routes as routes_mod
+
+    sandbox_policy = routes_mod.HTML_PREVIEW_CSP
+    assert sandbox_policy.startswith("sandbox "), "HTML preview CSP must be a sandbox policy"
+    assert "allow-same-origin" not in sandbox_policy, (
+        "CSP sandbox must NOT include allow-same-origin — that would defeat the isolation"
+    )
+    # PDF previews must NOT be sandboxed: CSP sandbox sets SandboxFlag::Plugins,
+    # and WebKit then refuses the PDF plugin inside the preview iframe (#9412).
+    assert "sandbox" not in routes_mod.PREVIEW_FRAME_CSP
+    # The sandbox policy must actually reach the response headers.
     content = _get_routes_content()
-    # Find the html_inline_ok block in _handle_file_raw
-    idx = content.find("html_inline_ok")
-    assert idx != -1, "html_inline_ok block not found"
-    block = content[idx:idx + 2500]
-    assert "Content-Security-Policy" in block, (
-        "_handle_file_raw must set Content-Security-Policy header on inline HTML responses"
+    assert "csp=HTML_PREVIEW_CSP" in content, (
+        "_serve_inline_html_preview must receive the sandbox policy"
     )
-    assert "sandbox" in block, (
-        "CSP must include the sandbox directive"
-    )
-    # Must NOT have allow-same-origin in the sandbox directive
-    csp_sections = [line for line in block.splitlines() if "sandbox" in line and "Policy" in line]
-    for line in csp_sections:
-        # The line setting the CSP header — make sure it doesn't grant same-origin
-        if "send_header" in line:
-            assert "allow-same-origin" not in line, (
-                "CSP sandbox must NOT include allow-same-origin — that would defeat the isolation"
-            )
 
 
 def test_file_raw_inline_responses_use_sandbox_csp():
-    """The explicit inline-open contract should sandbox non-download raw files."""
+    """The explicit inline-open contract should sandbox non-download raw files.
+
+    PDFs are the documented exception (#9412): they receive the framing-only
+    policy because WebKit refuses the PDF plugin in sandboxed documents.
+    """
     content = _get_routes_content()
     idx = content.find("def _handle_file_raw")
     assert idx != -1, "_handle_file_raw not found"
     block = content[idx:idx + 2200]
-    assert "sandbox_csp" in block
+    assert "_inline_preview_csp" in block, (
+        "_handle_file_raw must derive the CSP through _inline_preview_csp"
+    )
     assert "inline_preview" in block
-    assert "disposition == \"inline\"" in block
-    assert "csp=sandbox_csp" in block or "csp=csp" in block
+    assert 'mime == "application/pdf"' in content[content.find("def _inline_preview_csp") : content.find("def _handle_escape_file_raw")]
