@@ -78,6 +78,12 @@ const _activityNowSeconds=()=>1700000000;
 var _locale={_speech:'de-DE'};
 let _serverTz='+0530';
 FUNCTIONS
+const RealDate=Date;
+const pinnedNow=new Date(2026,2,15,12,0,0).getTime();
+Date=class extends RealDate{
+  constructor(...args){ super(...(args.length?args:[pinnedNow])); }
+  static now(){ return pinnedNow; }
+};
 let constructed=0, probes=0;
 const Native=Intl.DateTimeFormat;
 // Formatter builds (with options) and the argument-less default locale/zone
@@ -123,6 +129,12 @@ const _activityNowSeconds=()=>1700000000;
 var _locale={_speech:'not a valid tag!!'};
 let _serverTz='+0530';
 FUNCTIONS
+const RealDate=Date;
+const pinnedNow=new Date(2026,2,15,12,0,0).getTime();
+Date=class extends RealDate{
+  constructor(...args){ super(...(args.length?args:[pinnedNow])); }
+  static now(){ return pinnedNow; }
+};
 let constructed=0, probes=0;
 const Native=Intl.DateTimeFormat;
 Intl.DateTimeFormat=new Proxy(Native,{construct(target,args){if(args.length)constructed++;else probes++;return Reflect.construct(target,args);}});
