@@ -642,6 +642,17 @@ def _reopen_claimed_session(session_id, profile, owner):
             logger.debug("Failed to close state.db")
 
 
+def transfer_reopened_session(session_id, previous_agent, replacement):
+    """A retry inherits the original agent's open row without a second DB write."""
+    with _claim_lock(session_id):
+        claim = _REOPENED_CLAIMS.get(session_id)
+        if claim is None:
+            return
+        profile, owner = claim
+        if owner is not None and owner() is previous_agent:
+            _REOPENED_CLAIMS[session_id] = (profile, weakref.ref(replacement))
+
+
 def end_reopened_session(session_id: str, *, agent=None) -> bool:
     with _claim_lock(session_id):
         claim = _REOPENED_CLAIMS.get(session_id)

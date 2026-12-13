@@ -15157,6 +15157,7 @@ def _run_agent_streaming(
         with STREAMS_LOCK:
             cancelled = cancel_event.is_set() or stream_id not in STREAMS
             if not cancelled:
+                previous_agent = AGENT_INSTANCES.get(stream_id)
                 AGENT_INSTANCES[stream_id] = candidate
                 # Check and publication share one admission, not a check followed
                 # by an unlocked cache/lifecycle write that could undo Stop.
@@ -15173,6 +15174,11 @@ def _run_agent_streaming(
                     except Exception:
                         logger.debug("Lifecycle register_agent failed for session %s", session_id, exc_info=True)
         if not cancelled:
+            # Both retry paths publish here. Transfer only the previous
+            # worker's claim, outside STREAMS_LOCK and after successful admission.
+            if previous_agent is not None and previous_agent is not candidate:
+                from api.state_sync import transfer_reopened_session
+                transfer_reopened_session(session_id, previous_agent, candidate)
             return True
         # A cache hit is a borrowed reusable object, not this worker's private
         # candidate. Stop may already have let a successor reuse it. Rejected

@@ -12,6 +12,7 @@ import pytest
 
 from api import state_sync
 from tests._agent_state_store import open_agent_store
+from tests.test_steer_worker_boundaries import worker_scene as worker_scene
 
 STREAMING_SRC = (Path(__file__).resolve().parents[1] / "api" / "streaming.py").read_text(encoding="utf-8")
 
@@ -316,3 +317,35 @@ def test_registered_turn_blocks_eviction_before_reopen(fake_store, monkeypatch):
     monkeypatch.setitem(config.ACTIVE_RUNS, "next-turn", {"session_id": "sid"})
     assert not state_sync.end_reopened_session("sid", agent=old)
     assert rows["sid"]["ended_at"] is None
+
+
+@pytest.mark.parametrize("failure", ["exception", "returned"])
+def test_retry_transfers_the_claim_to_the_published_agent(worker_scene, fake_store, monkeypatch, failure):
+    from api import config, streaming
+
+    rows, calls, _ = fake_store
+    rows["original"] = _row("local")
+    scene = worker_scene
+    scene.session.raw_source = "local"
+    created = []
+    scene.on_init = lambda: created.append(scene.agent)
+
+    def run():
+        if len(created) == 1:
+            if failure == "exception":
+                raise RuntimeError("401 unauthorized")
+            scene.result = {"error": "401 unauthorized", "messages": []}
+        else:
+            scene.result = None
+
+    scene.on_run = run
+    monkeypatch.setattr(streaming, "_attempt_credential_self_heal", lambda *args, **kwargs: {
+        "provider": "openai", "api_key": "synthetic-self-heal-fixture",
+        "base_url": "http://127.0.0.1:1/v1",
+    })
+    scene.run()
+    assert len(created) == 2 and config.SESSION_AGENT_CACHE["original"][0] is created[1]
+    assert calls.count(("reopen", "original")) == 1
+    assert not state_sync.end_reopened_session("original", agent=created[0])
+    config._evict_session_agent("original")
+    assert rows["original"]["end_reason"] == "lru_evict"
