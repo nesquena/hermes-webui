@@ -7264,7 +7264,17 @@ def _generate_llm_session_title_via_aux(user_text: str, assistant_text: str, age
             try:
                 alias = resolve_model_alias_runtime(picked_provider, picked_model)
                 if alias:
-                    bundle = _resolve_model_alias_connection_bundle(alias, None, getattr(session, 'profile', None))
+                    alias_runtime = None
+                    if alias.get('base_url_explicit'):
+                        # A URL alias may use the host's saved key without
+                        # declaring one. Resolve it against that endpoint before
+                        # composing the same runtime bundle used by chat turns.
+                        alias_runtime = _resolve_model_alias_endpoint_runtime(
+                            alias, target_model=alias['model'],
+                        )
+                    bundle = _resolve_model_alias_connection_bundle(
+                        alias, alias_runtime, getattr(session, 'profile', None),
+                    )
                     runtime_model = alias['model']
                 else:
                     raise_for_unresolved_model_alias_route(picked_provider)
