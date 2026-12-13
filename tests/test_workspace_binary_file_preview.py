@@ -104,7 +104,14 @@ let _previewServerEditable=null, _previewSaveRoute='', _previewOfficeFormat='', 
 let _previewCurrentPath='', _previewOpenGen=0, _wsTreeGen=0, _previewRawContent='', _previewRawContentPath='';
 let downloaded=null, rendered=null;
 function _previewOpenOwned(){ return true; }
-function renderFileBreadcrumb(){}
+let breadcrumb='previous.docx';
+function renderFileBreadcrumb(p){breadcrumb=p;}
+_previewCurrentPath=breadcrumb;
+$('previewPathText').textContent=breadcrumb;
+_previewSaveRoute='/api/file/office-save';
+_previewServerEditable=false;
+_previewPreviewKind='office';
+_previewOfficeFormat='docx';
 function showPreview(mode){ rendered = mode; }
 function renderCodePreviewContent(p){ rendered = 'code:' + p; }
 function renderMarkdownPreviewContent(){ rendered = 'md'; }
@@ -116,14 +123,16 @@ async function api(){ return { path: 'x', binary: true, content: '', size: 12, l
 function downloadFile(p){ downloaded = p; }
 """
         + f"(async()=>{{ const ok = await openFile({json.dumps(path)}); "
-        + "console.log(JSON.stringify({ok, downloaded, rendered, _previewRawContentPath})); })();\n"
+        + """console.log(JSON.stringify({ok, downloaded, rendered, _previewRawContentPath,
+            breadcrumb, header: $('previewPathText').textContent, _previewCurrentPath,
+            _previewServerEditable, _previewSaveRoute, _previewPreviewKind, _previewOfficeFormat})); })();\n"""
     )
     result = subprocess.run([NODE, "-e", js], check=True, capture_output=True, text=True, timeout=30)
     return json.loads(result.stdout.strip().splitlines()[-1])
 
 
 @pytest.mark.skipif(NODE is None, reason="node not on PATH")
-@pytest.mark.parametrize("path", ["bin/tool", "module.wasm", "README.md"])
+@pytest.mark.parametrize("path", ["bin/tool", "module.wasm", "README.md", "data.csv", "note.txt"])
 def test_open_file_downloads_binary_payload_instead_of_previewing(path):
     state = _run_open_file(path)
 
@@ -131,3 +140,8 @@ def test_open_file_downloads_binary_payload_instead_of_previewing(path):
     assert state["downloaded"] == path
     assert state["rendered"] is None
     assert state["_previewRawContentPath"] == ""
+    assert state["breadcrumb"] == state["header"] == state["_previewCurrentPath"] == "previous.docx"
+    assert state["_previewServerEditable"] is False
+    assert state["_previewSaveRoute"] == "/api/file/office-save"
+    assert state["_previewPreviewKind"] == "office"
+    assert state["_previewOfficeFormat"] == "docx"

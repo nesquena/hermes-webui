@@ -1538,25 +1538,28 @@ async function openFile(path, opts={}){
     return false;   // nothing was previewed — the caller must not treat this as a reveal
   }
 
-  _previewServerEditable = null;
-  _previewSaveRoute = '/api/file/save';
-  _previewOfficeFormat = '';
-  _previewPreviewKind = '';
-
-  $('previewPathText').textContent=path;
-  $('previewArea').classList.add('visible');
-  $('fileTree').style.display='none';
-
-  _previewCurrentPath = path;
   // #6710: this open's ownership token (see _previewOpenOwned). Captured before
   // the first await of any branch so a slower completion can be recognised as
   // stale and rejected instead of committing over a newer preview.
   const _openGen = ++_previewOpenGen;
   const _openSid = S.session && S.session.session_id;
   const _openWsGen = _wsTreeGen;
-  renderFileBreadcrumb(path);
+  // Keep the displayed document and its edit/save target together until
+  // an owned read actually yields preview content. Downloads leave both alone.
+  const commitPreview = () => {
+    _previewServerEditable = null;
+    _previewSaveRoute = '/api/file/save';
+    _previewOfficeFormat = '';
+    _previewPreviewKind = '';
+    $('previewPathText').textContent=path;
+    $('previewArea').classList.add('visible');
+    $('fileTree').style.display='none';
+    _previewCurrentPath = path;
+    renderFileBreadcrumb(path);
+  };
   if(IMAGE_EXTS.has(ext)){
     // Image: load via raw endpoint, show as <img>
+    commitPreview();
     showPreview('image');
     const url=_workspaceRouteForPath(path, 'raw') + cacheBust;
     const img=$('previewImg');
@@ -1573,6 +1576,7 @@ async function openFile(path, opts={}){
     if(!_previewOpenOwned(_openGen,_openSid,_openWsGen)) return false;
   } else if(AUDIO_EXTS.has(ext)||VIDEO_EXTS.has(ext)){
     const mode=VIDEO_EXTS.has(ext)?'video':'audio';
+    commitPreview();
     showPreview(mode);
     const url=_workspaceRouteForPath(path, 'raw', {inline:true}) + cacheBust;
     const wrap=$('previewMediaWrap');
@@ -1591,6 +1595,7 @@ async function openFile(path, opts={}){
       if(mediaEl && !_previewOpenOwned(_openGen,_openSid,_openWsGen)) return false;
     }
   } else if(PDF_EXTS.has(ext)){
+    commitPreview();
     showPreview('pdf');
     const url=_workspaceRouteForPath(path, 'raw', {inline:true}) + cacheBust;
     const frame=$('previewPdfFrame');
@@ -1612,8 +1617,8 @@ async function openFile(path, opts={}){
     // Markdown: fetch text, render with renderMd, display as formatted HTML
     try{
       // #3378 review (Codex): only reuse cached raw content when it actually
-      // belongs to the requested path. `path===_previewCurrentPath` is tautological
-      // here (_previewCurrentPath was just assigned above), so guard on the
+      // belongs to the requested path. `path===_previewCurrentPath` after a failed
+      // switch would be unreliable, so guard on the
       // dedicated _previewRawContentPath instead — otherwise a force-render after a
       // file switch could re-render the previous file's cached content.
       const data=forceRichMarkdown&&path===_previewRawContentPath&&_previewRawContent
@@ -1627,6 +1632,7 @@ async function openFile(path, opts={}){
         downloadFile(path);
         return false;   // downloaded, nothing previewed
       }
+      commitPreview();
       _previewRawContent = data.content;
       _previewRawContentPath = path;
       if(!forceRichMarkdown && shouldRenderMarkdownPreviewAsPlainText(data.content)){
@@ -1637,7 +1643,10 @@ async function openFile(path, opts={}){
         return true;
       }
       renderMarkdownPreviewContent(data);
-    }catch(e){setStatus(t('file_open_failed')); return false;}
+    }catch(e){
+      if(_previewOpenOwned(_openGen,_openSid,_openWsGen)) setStatus(t('file_open_failed'));
+      return false;
+    }
   } else if(HTML_EXTS.has(ext)){
     // HTML: render in sandboxed iframe via raw endpoint.
     // SECURITY TRADEOFF: We use sandbox="allow-scripts" which lets inline JS run
@@ -1647,6 +1656,7 @@ async function openFile(path, opts={}){
     // still prevents the preview from navigating the parent, accessing cookies,
     // or reading other origin data. If a stricter mode is needed, remove
     // allow-scripts (or add sandbox="") to disable all JS execution.
+    commitPreview();
     showPreview('html');
     const url=_workspaceRouteForPath(path, 'raw', {inline:true}) + cacheBust;
     const iframe=$('previewHtmlIframe');
@@ -1669,9 +1679,11 @@ async function openFile(path, opts={}){
         downloadFile(path);
         return false;   // downloaded, nothing previewed
       }
+      commitPreview();
       if(renderCsvPreviewContent(path, data.content)) return true;
       renderCodePreviewContent(path, data.content);
     }catch(e){
+      if(!_previewOpenOwned(_openGen,_openSid,_openWsGen)) return false;
       downloadFile(path);
       return false;   // downloaded, nothing previewed
     }
@@ -1685,6 +1697,7 @@ async function openFile(path, opts={}){
         downloadFile(path);
         return false;   // downloaded, nothing previewed
       }
+      commitPreview();
       if(data.preview_kind==='office'){
         _previewRawContent = data.content || '';
         _previewRawContentPath = path;
@@ -1694,7 +1707,8 @@ async function openFile(path, opts={}){
         _previewSaveRoute = data.preview_kind==='office' ? '/api/file/office-save' : '/api/file/save';
       }
       renderCodePreviewContent(path, data.content);
-  }catch(e){
+    }catch(e){
+      if(!_previewOpenOwned(_openGen,_openSid,_openWsGen)) return false;
       const grant = _workspaceEscapeGrantForPath(path);
       if(grant && e && e.status===403){
         _clearWorkspaceEscapeGrant(grant.path);
