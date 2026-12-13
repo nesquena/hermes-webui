@@ -22,6 +22,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -617,6 +618,55 @@ def test_launcher_reading_matches_ctl_sh_decoding(tmp_path):
     assert profiles._launcher_dotenv_values(env_file) == expected
 
 
+# 5b ── WebUI's shell reading must match what `set -a; . file` exports for the line shapes it models ──
+# It is the Agent's pre-v0.23.6 tokenizer, frozen: one KEY=value per line, quotes, `export`, # comments. Multi-line
+# quotes, unquoted backslashes, several assignments on a line and expansions are not modelled (they read as base
+# read them on Agents up to v0.23.5).
+
+SHELL_CASES = [
+    'S1="plain"', 'S2="tab\\there"', 'S3="nl\\n"', 'S4="q\\"x"', 'S5="bs\\\\"', 'S6="other\\zesc"', 'S7="v" # c',
+    "S8='lit\\n'", "S9='s' # c", 'T1=unq # c', 'T2=unq#nocomment', 'export T4="exp"', 'export   T5=e2', 'T6=',
+    'T7=""', '  T8="lead"', 'U1="tab\\t"', 'U2="x\\\\n"', 'U3="nl\\n" # c', 'V3=x#y # z',
+    'V4="DUMMY_ROOT\\tKEY" # provider key', 'V5=abc~def', 'V6="~/x"', "V9='$HOME'", 'W1=val\t# tab comment',
+]
+
+
+def _bash_exports(tmp_path, env_file, names):
+    """What `set -a; . file` exports for the named keys; the child prints only those, never its whole env."""
+    cp = subprocess.run(["bash", "-c", 'set -a; . "$1" 2>/dev/null; set +a; exec "$2" -c "import json, os, sys; '
+                         'print(json.dumps({k: os.environ[k] for k in sys.argv[1:] if k in os.environ}))" "${@:3}"',
+                         "_", str(env_file), sys.executable, *names],
+                        env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path / "home")},
+                        capture_output=True, text=True, errors="surrogateescape", timeout=60)
+    assert cp.returncode == 0, cp.stderr
+    return json.loads(cp.stdout)
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
+def test_shell_reading_matches_set_a_sourcing(tmp_path):
+    env_file = tmp_path / "s.env"
+    env_file.write_text("\n".join(SHELL_CASES) + "\n", encoding="utf-8")
+    # Every case-shaped name the file mentions, so a key bash exports and the reading misses (or the reverse) fails.
+    expected = _bash_exports(tmp_path, env_file, sorted(set(re.findall(r"[STUVW][0-9]", "\n".join(SHELL_CASES)))))
+    assert set(expected) >= {"S2", "V4", "U1", "T4"}, "precondition: bash exported the cases"
+    assert profiles._shell_sourced_dotenv_values(env_file) == expected
+
+
+@pytest.mark.skipif(shutil.which("bash") is None or os.name == "nt", reason="needs bash and POSIX bytes")
+def test_shell_reading_survives_crlf_a_bom_and_non_utf8_bytes(tmp_path):
+    env_file = tmp_path / "b.env"
+    env_file.write_bytes(b'# caf\xe9 note\r\nB1="DUMMY_KEY\\tPROFILE_A" # provider key\r\nB2=a\xe9b\n')
+    reading = profiles._shell_sourced_dotenv_values(env_file)
+    exported = _bash_exports(tmp_path, env_file, ["B1", "B2"])
+    # A non-UTF-8 byte elsewhere in the file doesn't turn the reading off; CRLF matches once stripped, as
+    # every by-value check compares; an invalid byte decodes the way os.environ decodes the export.
+    assert reading["B1"] == "DUMMY_KEY\\tPROFILE_A" == exported["B1"].strip()
+    assert reading["B2"] == exported["B2"] == "a\udce9b"
+    bom = tmp_path / "bom.env"
+    bom.write_bytes(b'\xef\xbb\xbfK1="v\\tw"\n')
+    assert profiles._shell_sourced_dotenv_values(bom) == {"K1": "v\\tw"}
+
+
 # 6 ── the private Agent attribute the startup install replaces ──
 
 
@@ -680,13 +730,13 @@ def test_install_keeps_the_operator_env_when_the_root_env_file_cannot_be_read(mo
     assert any(".env" in record.getMessage() for record in caplog.records if record.levelno == logging.DEBUG)
 
 
-def _install_with_root_env(monkeypatch, tmp_path, root_env_text, *, launch_home):
+def _install_with_root_env(monkeypatch, tmp_path, root_env_text, *, launch_home, startup=None):
     """Startup install for a launcher that sourced the root ``.env`` (HERMES_HOME unset)."""
     from types import MappingProxyType
 
     import api.paths as paths
 
-    startup = {"OPENROUTER_API_KEY": "DUMMY_ROOT_KEY", "OPERATOR_ONLY_TOKEN": "DUMMY_OPERATOR_TOKEN"}
+    startup = startup or {"OPENROUTER_API_KEY": "DUMMY_ROOT_KEY", "OPERATOR_ONLY_TOKEN": "DUMMY_OPERATOR_TOKEN"}
     (tmp_path / ".env").write_text(root_env_text, encoding="utf-8")
     module = _fake_launch_policy(monkeypatch, _launch_env=lambda: {"LIVE": "live"})
     monkeypatch.setattr(paths, "STARTUP_ENV", MappingProxyType(startup))
@@ -713,6 +763,43 @@ def test_install_gives_a_named_launch_profile_the_current_root_env_values(monkey
 def test_install_leaves_the_root_env_to_a_root_launch_profiles_own_read(monkeypatch, tmp_path):
     module = _install_with_root_env(monkeypatch, tmp_path, "OPENROUTER_API_KEY=DUMMY_ROOT_KEY\n", launch_home=tmp_path)
     assert module._launch_env() == {"OPERATOR_ONLY_TOKEN": "DUMMY_OPERATOR_TOKEN"}
+
+
+# The Agent's .env reader decodes a double-quoted \t / \n since v0.23.6 (python-dotenv) and kept it literal before.
+# The launcher's export is recognised either way, and re-read the way the launcher read it.
+AGENT_READINGS = pytest.mark.parametrize("agent_reading", ["decoded", "literal"],
+                                         ids=["agent-v0.23.6", "agent-v0.23.5"])
+
+
+def _agent_reader_stand_in(monkeypatch, agent_reading):
+    def read(path):
+        values = profiles._shell_sourced_dotenv_values(path)  # literal escapes, comment dropped (<= v0.23.5)
+        if agent_reading == "decoded":  # python-dotenv (v0.23.6)
+            values = {k: v.replace("\\t", "\t").replace("\\n", "\n") for k, v in values.items()}
+        return values
+
+    monkeypatch.setattr(profiles, "_agent_env_file_reader", lambda: read)
+
+
+@AGENT_READINGS
+def test_install_leaves_out_a_shell_sourced_root_value_whichever_way_the_agent_reads_it(monkeypatch, tmp_path,
+                                                                                       agent_reading):
+    _agent_reader_stand_in(monkeypatch, agent_reading)
+    startup = {"OPENROUTER_API_KEY": "DUMMY_ROOT\\tKEY", "OPERATOR_ONLY_TOKEN": "DUMMY_OPERATOR_TOKEN"}
+    module = _install_with_root_env(monkeypatch, tmp_path, 'OPENROUTER_API_KEY="DUMMY_ROOT\\tKEY" # provider key\n',
+                                    launch_home=tmp_path, startup=startup)
+    assert module._launch_env() == {"OPERATOR_ONLY_TOKEN": "DUMMY_OPERATOR_TOKEN"}, \
+        "a value the shell sourced from the root .env is frozen as operator configuration"
+
+
+@AGENT_READINGS
+def test_install_rereads_a_trailing_escaped_newline_as_the_launcher_exported_it(monkeypatch, tmp_path, agent_reading):
+    _agent_reader_stand_in(monkeypatch, agent_reading)
+    module = _install_with_root_env(monkeypatch, tmp_path, 'OPENROUTER_API_KEY="DUMMY_ROOT_KEY\\n"\n',
+                                    launch_home=tmp_path / "profiles" / "alpha")
+    assert module._launch_env()["OPENROUTER_API_KEY"] == "DUMMY_ROOT_KEY", "ctl.sh exported it without the newline"
+    (tmp_path / ".env").write_text("ROOT_ADDED_KEY=DUMMY_ROOT_KEY\n", encoding="utf-8")
+    assert "OPENROUTER_API_KEY" not in module._launch_env(), "a key removed from the root .env stays in the launch env"
 
 
 @pytest.mark.parametrize("agent_reader", ["no_load_env_file", "no_secret_scope_module"])
