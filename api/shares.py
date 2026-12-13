@@ -1120,8 +1120,8 @@ class ShareLineageTooLong(ValueError):
     original and newest sections name different roots. New builds must refuse
     this incomplete ancestry. Revocation of an existing snapshot may still use
     the bounded prefix: ownership is checked against the snapshot, and the
-    prefix plus the recorded owner is enough to cancel the builds that could
-    republish that token.
+    prefix plus the snapshot's recorded source lineage reaches builds on both
+    newer and older sections.
     """
 
     def __init__(self, message: str, *, root: str, members):
@@ -1227,11 +1227,11 @@ def _revocation_lineage(session_id: str) -> tuple[str, frozenset[str]]:
     """Return the proven prefix used to cancel builds while revoking a link.
 
     A new snapshot needs complete ancestry, but an existing snapshot already
-    carries its own owner and token. Refusing to write its revoked marker just
-    because the chain grew would leave a public link live. The bounded prefix
-    still reaches every build whose recorded lineage contains the acting
-    section or the snapshot owner, which are the two sections that can hold the
-    link being revoked.
+    carries its own owner and source lineage. Refusing to write its revoked
+    marker just because the chain grew would leave a public link live. The
+    bounded prefix reaches builds on newer sections; the snapshot's stored
+    lineage (or the owner's bounded ancestry for a legacy snapshot) reaches
+    builds on older sections.
     """
     try:
         return _logical_conversation_lineage(session_id)
@@ -1474,6 +1474,34 @@ def _share_generation_of(payload) -> int:
     return parsed if parsed > 0 else 0
 
 
+def _snapshot_source_lineage(payload) -> frozenset[str]:
+    """The publisher's proven lineage stored on a snapshot, if present."""
+    if not isinstance(payload, dict):
+        return frozenset()
+    raw = payload.get("source_lineage")
+    if not isinstance(raw, (list, tuple)):
+        return frozenset()
+    return frozenset(
+        item.strip() for item in raw if isinstance(item, str) and item.strip()
+    )
+
+
+def _share_owner_hint(path: Path) -> str:
+    """Read the snapshot owner before taking the share lock.
+
+    Revocation may need the owner's ancestry to cancel builds on older
+    sections. That sidecar walk must stay outside ``_SHARE_LOCK``; the snapshot
+    is re-read under the lock before any tombstone is written.
+    """
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    return str(payload.get("source_session_id") or "").strip()
+
+
 def _normalized_share_generation(value) -> int:
     """``value`` as a non-negative generation, or 0 when it is not one."""
     if value is None:
@@ -1508,6 +1536,11 @@ def write_share_snapshot(
     publish is monotonic per conversation and an older, slower build cannot
     overwrite a newer published snapshot.
 
+    The stored payload also records the publisher's proven ``source_lineage``.
+    It is internal metadata, never part of :func:`_public_share_payload`, and
+    lets a later revoke cancel builds on older sections even after the active
+    tip's bounded ancestry walk can no longer reach them.
+
     The comparison also covers the case the route's fence cannot see: a build
     that reaches this writer without going through the route (or with a token
     the route resolved differently) still cannot replace a snapshot published
@@ -1518,6 +1551,11 @@ def write_share_snapshot(
     replacement link nor revive a revoked one.
     """
     share_generation = _normalized_share_generation(snapshot.get("share_generation"))
+    source_lineage = (
+        build.lineage
+        if build is not None
+        else logical_conversation_members(str(source_session_id or ""))
+    )
     with _SHARE_LOCK:
         # The final ticket check belongs to this locked step, not only to the
         # caller's pre-check (#9411). The route checks the ticket under a
@@ -1581,6 +1619,7 @@ def write_share_snapshot(
             "updated_at": now,
             "revoked_at": None,
             "share_generation": share_generation,
+            "source_lineage": sorted(source_lineage),
         }
         if isinstance(existing, dict):
             payload["created_at"] = existing.get("created_at") or now
@@ -1715,7 +1754,11 @@ def revoke_share_owned_by(token: str, session_id: str) -> bool:
         except Exception:
             logger.warning("Failed to revoke share snapshot %s", path, exc_info=True)
             return False
-        invalidate_share_builds(session_id, root=chain_root, lineage=chain_lineage)
+        cancel_lineage = set(chain_lineage)
+        cancel_lineage.update(_snapshot_source_lineage(payload))
+        invalidate_share_builds(
+            session_id, root=chain_root, lineage=cancel_lineage
+        )
     return True
 
 
@@ -1724,15 +1767,23 @@ def revoke_share(session) -> bool:
     if not token:
         return False
     session_id = str(getattr(session, "session_id", "") or "").strip()
+    try:
+        path = _share_path(token)
+    except ValueError:
+        return False
+    # Resolve both the acting section and the snapshot owner's ancestry before
+    # taking the share lock. The owner may be an older section whose parent has
+    # a tokenless build in flight; the acting tip's bounded prefix cannot reach
+    # that parent once enough continuations accumulate below the owner.
+    owner_hint = _share_owner_hint(path)
+    owner_lineage = frozenset()
+    if owner_hint and owner_hint != session_id:
+        _, owner_lineage = _revocation_lineage(owner_hint)
     # Use the same bounded-prefix fallback as the delete path. The snapshot's
     # owner check below remains the authority for a user-facing revoke, so a
     # copied token from another conversation is still refused.
     chain_root, chain_lineage = _revocation_lineage(session_id)
     with _SHARE_LOCK:
-        try:
-            path = _share_path(token)
-        except ValueError:
-            return False
         if path.exists():
             try:
                 payload = json.loads(path.read_text(encoding="utf-8"))
@@ -1743,6 +1794,8 @@ def revoke_share(session) -> bool:
             if _link_owned_by_other_conversation(payload, str(getattr(session, "session_id", "") or "")):
                 raise ShareLinkOwnedElsewhere(SHARE_OWNED_ELSEWHERE_MESSAGE)
             cancel_lineage = set(chain_lineage)
+            cancel_lineage.update(owner_lineage)
+            cancel_lineage.update(_snapshot_source_lineage(payload))
             owner = str(payload.get("source_session_id") or "").strip()
             if owner:
                 cancel_lineage.add(owner)

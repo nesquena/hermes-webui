@@ -387,7 +387,9 @@ def test_an_overlong_lineage_can_revoke_an_existing_share():
 
     status, payload = _post("/api/share/create", {"session_id": tip})
     assert status == 409, f"a new overlong build was allowed: {payload}"
-    assert shares.load_share(token) is not None
+    public_share = shares.load_share(token)
+    assert public_share is not None
+    assert "source_lineage" not in public_share
 
     status, payload = _post("/api/share/revoke", {"session_id": tip})
     assert status == 200, payload
@@ -436,6 +438,83 @@ def test_an_overlong_lineage_can_delete_a_continuation_without_revoking_its_ance
     snapshot = json.loads((shares.SHARES_DIR / f"{token}.json").read_text(encoding="utf-8"))
     assert snapshot.get("revoked_at") is None
     assert shares.load_share(token) is not None
+
+
+@pytest.mark.usefixtures("isolated_state")
+@pytest.mark.parametrize("legacy", [False, True], ids=["stored-lineage", "legacy-snapshot"])
+def test_an_overlong_revoke_cancels_a_tokenless_build_on_the_snapshot_owners_parent(monkeypatch, legacy):
+    """The owner's older parent must not publish after a descendant revoke."""
+    import api.models as models
+    import api.shares as shares
+
+    parent = _make_session(title="parent")
+    owner = _child_of(parent)
+    status, payload = _post("/api/share/create", {"session_id": owner})
+    assert status == 200, payload
+    token = payload["share"]["token"]
+    if legacy:
+        snapshot_path = shares.SHARES_DIR / f"{token}.json"
+        snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+        snapshot.pop("source_lineage", None)
+        shares._write_json_atomic(snapshot_path, snapshot)
+    tip = _overlong_chain(owner, share_token=token)
+    assert models.update_session_share_fields(parent, share_token=None, share_created_at=None)
+    models.SESSIONS.clear()
+
+    barrier = _SnapshotBarrier()
+    barrier.install(monkeypatch)
+    thread, box = _run_concurrently(_post, "/api/share/create", {"session_id": parent})
+    assert barrier.entered.wait(10), "the parent build never reached the snapshot step"
+    try:
+        status, payload = _post("/api/share/revoke", {"session_id": tip})
+        assert status == 200, payload
+    finally:
+        barrier.resume.set()
+        _wait_for(thread)
+
+    assert "error" not in box, box.get("error")
+    status, payload = box["result"]
+    assert status == 409, f"the owner's parent published after revoke: {payload}"
+    assert shares.load_share(token) is None
+    assert not [
+        path for path in shares.SHARES_DIR.glob("*.json")
+        if not json.loads(path.read_text(encoding="utf-8")).get("revoked_at")
+    ]
+
+
+@pytest.mark.usefixtures("isolated_state")
+def test_stored_source_lineage_cancels_a_build_beyond_the_owners_bounded_ancestry(monkeypatch):
+    """The publish-time lineage reaches ancestors the owner's bounded walk cannot."""
+    import api.models as models
+    import api.shares as shares
+
+    root = _make_session(title="root")
+    owner = _overlong_chain(root)
+    original_bound = shares._LOGICAL_CONVERSATION_MAX_MEMBERS
+    monkeypatch.setattr(shares, "_LOGICAL_CONVERSATION_MAX_MEMBERS", original_bound + 16)
+    status, payload = _post("/api/share/create", {"session_id": owner})
+    assert status == 200, payload
+    token = payload["share"]["token"]
+    monkeypatch.setattr(shares, "_LOGICAL_CONVERSATION_MAX_MEMBERS", original_bound)
+    tip = _overlong_chain(owner, share_token=token)
+    assert models.update_session_share_fields(root, share_token=None, share_created_at=None)
+    models.SESSIONS.clear()
+
+    barrier = _SnapshotBarrier()
+    barrier.install(monkeypatch)
+    thread, box = _run_concurrently(_post, "/api/share/create", {"session_id": root})
+    assert barrier.entered.wait(10), "the distant ancestor build never reached the snapshot step"
+    try:
+        status, payload = _post("/api/share/revoke", {"session_id": tip})
+        assert status == 200, payload
+    finally:
+        barrier.resume.set()
+        _wait_for(thread)
+
+    assert "error" not in box, box.get("error")
+    status, payload = box["result"]
+    assert status == 409, f"the distant ancestor published after revoke: {payload}"
+    assert shares.load_share(token) is None
 
 
 @pytest.mark.usefixtures("isolated_state")
