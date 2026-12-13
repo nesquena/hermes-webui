@@ -743,8 +743,8 @@ function _activeSlashCommandOffset(text){
   // whitespace.  Excludes ~/ path tokens and mid-word slashes (URLs,
   // provider/model IDs like openrouter/deepseek).
   if(!text||text.indexOf('\n')!==-1) return -1;
-  // Scan for / at a token-initial position
-  for(let i=0;i<text.length;i++){
+  // Scan backward for the most recent / at a token-initial position
+  for(let i=text.length-1;i>=0;i--){
     if(text[i]==='/'){
       // Start of line = token-initial
       if(i===0) return i;
