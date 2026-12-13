@@ -1117,9 +1117,17 @@ class ShareLineageTooLong(ValueError):
     """The compression chain is too long to prove one logical conversation.
 
     Root-only cancellation silently truncates at the walk bound, which lets the
-    original and newest sections name different roots. Refuse the operation
-    instead of publishing or revoking against incomplete ancestry.
+    original and newest sections name different roots. New builds must refuse
+    this incomplete ancestry. Revocation of an existing snapshot may still use
+    the bounded prefix: ownership is checked against the snapshot, and the
+    prefix plus the recorded owner is enough to cancel the builds that could
+    republish that token.
     """
+
+    def __init__(self, message: str, *, root: str, members):
+        super().__init__(message)
+        self.root = root
+        self.members = frozenset(members)
 
 
 SHARE_OWNED_ELSEWHERE_MESSAGE = "This share link belongs to another conversation, so nothing was changed."
@@ -1172,10 +1180,11 @@ class _ShareBuild:
 #: The bound on how far a lineage walk follows a compression chain.
 #:
 #: A chain is as long as its conversation, and every continuation adds one link.
-#: The cap keeps a pathological or corrupt session store from turning a revoke
-#: into an unbounded read. Past it the operation fails closed: silently
+#: The cap keeps a pathological or corrupt session store from turning a share
+#: request into an unbounded read. New builds fail closed past it: silently
 #: truncating makes different sections resolve to different roots and lets a
-#: build publish after a successful revoke (#9430 follow-up).
+#: build publish after a successful revoke (#9430 follow-up). Revocation keeps
+#: the bounded prefix so an existing link can still be taken down.
 _LOGICAL_CONVERSATION_MAX_MEMBERS = 64
 
 
@@ -1207,9 +1216,32 @@ def _logical_conversation_lineage(session_id: str) -> tuple[str, frozenset[str]]
         parent = str(_chain_parent(record) or "").strip()
         if parent and parent not in seen:
             raise ShareLineageTooLong(
-                "conversation lineage exceeds the safe limit; refusing to build or revoke a share"
+                "conversation lineage exceeds the safe limit; refusing to build a share",
+                root=current,
+                members=seen,
             )
     return current, frozenset(seen)
+
+
+def _revocation_lineage(session_id: str) -> tuple[str, frozenset[str]]:
+    """Return the proven prefix used to cancel builds while revoking a link.
+
+    A new snapshot needs complete ancestry, but an existing snapshot already
+    carries its own owner and token. Refusing to write its revoked marker just
+    because the chain grew would leave a public link live. The bounded prefix
+    still reaches every build whose recorded lineage contains the acting
+    section or the snapshot owner, which are the two sections that can hold the
+    link being revoked.
+    """
+    try:
+        return _logical_conversation_lineage(session_id)
+    except ShareLineageTooLong as exc:
+        logger.warning(
+            "Conversation lineage for %s exceeds the safe limit; "
+            "using bounded ancestry to revoke the existing share",
+            session_id,
+        )
+        return exc.root, exc.members
 
 
 def logical_conversation_root(session_id: str) -> str:
@@ -1645,15 +1677,12 @@ def revoke_share_owned_by(token: str, session_id: str) -> bool:
         path = _share_path(token)
     except ValueError:
         return True  # nothing can be stored under an invalid token
-    # Resolve the complete lineage BEFORE taking the share lock (#9430): the
-    # old empty-registry shortcut raced a build that registered afterwards, and
-    # root-only comparison lost the chain when an intermediate ancestor was
-    # deleted. The walk is bounded and fails closed on an overlong chain.
-    try:
-        chain_root, chain_lineage = _logical_conversation_lineage(session_id)
-    except ShareLineageTooLong:
-        logger.warning("Refusing to revoke share %s: conversation lineage is too long", token)
-        return False
+    # Resolve the complete lineage BEFORE taking the share lock (#9430). A new
+    # build needs complete ancestry, but revoking an existing snapshot must not
+    # leave the link public just because compression later grew the chain past
+    # the bound. The fallback keeps the proven prefix for build cancellation;
+    # the exact-owner check below remains the authority for this delete path.
+    chain_root, chain_lineage = _revocation_lineage(session_id)
     with _SHARE_LOCK:
         try:
             raw = path.read_text(encoding="utf-8")
@@ -1695,14 +1724,10 @@ def revoke_share(session) -> bool:
     if not token:
         return False
     session_id = str(getattr(session, "session_id", "") or "").strip()
-    # Resolve the same complete lineage as revoke_share_owned_by. The old
-    # empty-registry shortcut could miss a build registered during the revoke,
-    # and a single root diverged after an intermediate ancestor was deleted.
-    try:
-        chain_root, chain_lineage = _logical_conversation_lineage(session_id)
-    except ShareLineageTooLong:
-        logger.warning("Refusing to revoke share for %s: conversation lineage is too long", session_id)
-        return False
+    # Use the same bounded-prefix fallback as the delete path. The snapshot's
+    # owner check below remains the authority for a user-facing revoke, so a
+    # copied token from another conversation is still refused.
+    chain_root, chain_lineage = _revocation_lineage(session_id)
     with _SHARE_LOCK:
         try:
             path = _share_path(token)
@@ -1717,6 +1742,10 @@ def revoke_share(session) -> bool:
                 payload = {}
             if _link_owned_by_other_conversation(payload, str(getattr(session, "session_id", "") or "")):
                 raise ShareLinkOwnedElsewhere(SHARE_OWNED_ELSEWHERE_MESSAGE)
+            cancel_lineage = set(chain_lineage)
+            owner = str(payload.get("source_session_id") or "").strip()
+            if owner:
+                cancel_lineage.add(owner)
             payload["revoked_at"] = time.time()
             # #8797 follow-up: bump the snapshot's own generation under the
             # share lock, so an in-flight build that reserved an older value
@@ -1725,5 +1754,9 @@ def revoke_share(session) -> bool:
                 _share_generation_of(payload)
             )
             _write_json_atomic(path, payload)
-            invalidate_share_builds(session_id, root=chain_root, lineage=chain_lineage)
+            invalidate_share_builds(
+                session_id,
+                root=chain_root,
+                lineage=cancel_lineage,
+            )
     return True

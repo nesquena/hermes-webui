@@ -40,6 +40,7 @@ from tests.test_issue8797_share_lock_scope import (  # noqa: F401,F811
     _wait_for,
     isolated_state,
 )
+from tests.test_issue8837_share_outlives_delete import state as state  # noqa: F401
 
 #: The scan bound the previous implementation used. The regression writes more
 #: padding than this so the continuation sorts past where that scan stopped.
@@ -62,6 +63,23 @@ def _child_of(parent_sid, *, sid=None, share_token=None):
         record.share_token = share_token
     record.save(touch_updated_at=False)
     return sid
+
+
+def _overlong_chain(root_sid, *, share_token=None):
+    """Leave ``root_sid`` at the head of a chain past the ancestry safety bound."""
+    from api import models
+    import api.shares as shares
+
+    previous = root_sid
+    for _ in range(shares._LOGICAL_CONVERSATION_MAX_MEMBERS + 6):
+        child = _child_of(previous, share_token=share_token)
+        parent = models.Session.load(previous)
+        assert parent is not None
+        parent.pre_compression_snapshot = True
+        parent.pre_compression_continuation_session_id = child
+        parent.save(touch_updated_at=False)
+        previous = child
+    return previous
 
 
 def _pad_sessions(count, *, prefix="m"):
@@ -354,6 +372,130 @@ def test_an_overlong_lineage_refuses_to_build_instead_of_truncating():
     assert status == 409, f"an overlong lineage was silently truncated: {payload}"
     assert "lineage" in str(payload).lower()
     assert not list(shares.SHARES_DIR.glob("*.json")), "a refused build wrote a snapshot"
+
+
+@pytest.mark.usefixtures("isolated_state")
+def test_an_overlong_lineage_can_revoke_an_existing_share():
+    """The build bound must not keep an already-published link public."""
+    import api.shares as shares
+
+    root = _make_session(title="root")
+    status, payload = _post("/api/share/create", {"session_id": root})
+    assert status == 200, payload
+    token = payload["share"]["token"]
+    tip = _overlong_chain(root, share_token=token)
+
+    status, payload = _post("/api/share/create", {"session_id": tip})
+    assert status == 409, f"a new overlong build was allowed: {payload}"
+    assert shares.load_share(token) is not None
+
+    status, payload = _post("/api/share/revoke", {"session_id": tip})
+    assert status == 200, payload
+    assert shares.load_share(token) is None
+
+
+@pytest.mark.usefixtures("state")
+def test_an_overlong_lineage_can_delete_the_recorded_owner(monkeypatch):
+    """Deleting the exact snapshot owner must not depend on a complete ancestry."""
+    import api.models as models
+    import api.shares as shares
+
+    root = _make_session(title="root")
+    tip = _overlong_chain(root)
+    original_bound = shares._LOGICAL_CONVERSATION_MAX_MEMBERS
+    # Model a snapshot published before the fail-closed build bound existed.
+    monkeypatch.setattr(shares, "_LOGICAL_CONVERSATION_MAX_MEMBERS", original_bound + 16)
+    status, payload = _post("/api/share/create", {"session_id": tip})
+    assert status == 200, payload
+    token = payload["share"]["token"]
+    monkeypatch.setattr(shares, "_LOGICAL_CONVERSATION_MAX_MEMBERS", original_bound)
+
+    status, payload = _post("/api/session/delete", {"session_id": tip})
+    assert status == 200, payload
+    assert not (models.SESSION_DIR / f"{tip}.json").exists()
+    snapshot = json.loads((shares.SHARES_DIR / f"{token}.json").read_text(encoding="utf-8"))
+    assert snapshot.get("revoked_at")
+    assert shares.load_share(token) is None
+
+
+@pytest.mark.usefixtures("state")
+def test_an_overlong_lineage_can_delete_a_continuation_without_revoking_its_ancestors_link():
+    """A descendant delete is allowed, but the surviving owner's link stays live."""
+    import api.models as models
+    import api.shares as shares
+
+    root = _make_session(title="root")
+    status, payload = _post("/api/share/create", {"session_id": root})
+    assert status == 200, payload
+    token = payload["share"]["token"]
+    tip = _overlong_chain(root, share_token=token)
+
+    status, payload = _post("/api/session/delete", {"session_id": tip})
+    assert status == 200, payload
+    assert not (models.SESSION_DIR / f"{tip}.json").exists()
+    snapshot = json.loads((shares.SHARES_DIR / f"{token}.json").read_text(encoding="utf-8"))
+    assert snapshot.get("revoked_at") is None
+    assert shares.load_share(token) is not None
+
+
+@pytest.mark.usefixtures("isolated_state")
+def test_an_overlong_lineage_still_refuses_another_conversations_link():
+    """The revocation fallback must not turn a copied token into authority."""
+    import api.models as models
+    import api.shares as shares
+
+    owner = _make_session(title="owner")
+    status, payload = _post("/api/share/create", {"session_id": owner})
+    assert status == 200, payload
+    token = payload["share"]["token"]
+    snapshot_path = shares.SHARES_DIR / f"{token}.json"
+    before = snapshot_path.read_bytes()
+
+    other_root = _make_session(title="other root")
+    other_tip = _overlong_chain(other_root)
+    assert models.update_session_share_fields(
+        other_tip, share_token=token, share_created_at=1234.5
+    )
+
+    status, payload = _post("/api/share/revoke", {"session_id": other_tip})
+    assert status == 409, payload
+    assert snapshot_path.read_bytes() == before
+    assert shares.load_share(token) is not None
+
+
+@pytest.mark.usefixtures("isolated_state")
+def test_an_overlong_revoke_cancels_a_tokenless_build_on_the_snapshot_owner(monkeypatch):
+    """A revoked link stays dead when an old section was publishing without a token."""
+    import api.models as models
+    import api.shares as shares
+
+    root = _make_session(title="root")
+    status, payload = _post("/api/share/create", {"session_id": root})
+    assert status == 200, payload
+    token = payload["share"]["token"]
+    tip = _overlong_chain(root, share_token=token)
+    assert models.update_session_share_fields(root, share_token=None, share_created_at=None)
+    models.SESSIONS.clear()
+
+    barrier = _SnapshotBarrier()
+    barrier.install(monkeypatch)
+    thread, box = _run_concurrently(_post, "/api/share/create", {"session_id": root})
+    assert barrier.entered.wait(10), "the tokenless build never reached the snapshot step"
+    try:
+        status, payload = _post("/api/share/revoke", {"session_id": tip})
+        assert status == 200, payload
+    finally:
+        barrier.resume.set()
+        _wait_for(thread)
+
+    assert "error" not in box, box.get("error")
+    status, payload = box["result"]
+    assert status == 409, f"the tokenless build published after revoke: {payload}"
+    assert shares.load_share(token) is None
+    assert not [
+        path for path in shares.SHARES_DIR.glob("*.json")
+        if not json.loads(path.read_text(encoding="utf-8")).get("revoked_at")
+    ]
 
 
 @pytest.mark.usefixtures("isolated_state")
