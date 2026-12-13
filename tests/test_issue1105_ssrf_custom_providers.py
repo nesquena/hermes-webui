@@ -81,14 +81,17 @@ def test_custom_provider_hostname_added_to_trusted():
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", private_addr)
         ])
 
-        # Mock urllib to prevent actual HTTP call
+        # Mock the catalog transport seam to prevent actual HTTP call. Patching
+        # ``urllib.request.urlopen`` here would bypass the origin-bound opener
+        # that guards this probe, so the redirect policy would never execute.
         mock_urlopen = MagicMock()
-        mock_urlopen.read.return_value = b'{"data": [{"id": "test-model"}]}'
-        mock_urlopen.__enter__ = MagicMock(return_value=mock_urlopen)
-        mock_urlopen.__exit__ = MagicMock(return_value=False)
+        mock_urlopen.return_value.__enter__.return_value.read.return_value = (
+            b'{"data": [{"id": "test-model"}]}'
+        )
+        mock_urlopen.return_value.__exit__.return_value = False
 
         with patch("socket.getaddrinfo", mock_getaddrinfo), \
-             patch("urllib.request.urlopen", mock_urlopen):
+             patch.object(config, "_open_catalog_probe", mock_urlopen):
             # Should NOT raise ValueError (SSRF) because hostname is in trusted set
             result = config.get_available_models()
 

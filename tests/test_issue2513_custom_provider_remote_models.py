@@ -45,6 +45,7 @@ def test_custom_provider_model_field_does_not_block_remote_catalog(monkeypatch, 
         raise AssertionError(f"unexpected urlopen: {url}")
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(config, "_open_catalog_probe", fake_urlopen)
     # This file pins the custom-provider catalog contract, not the separate
     # async provider-catalog budget fallback. Force the synchronous rebuild
     # path so a slow/loaded CI shard cannot blow the global 4s budget and

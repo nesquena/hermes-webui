@@ -70,6 +70,7 @@ def test_empty_truncated_partial_uses_existing_fallback(
         return _FakeResponse({"data": [{"id": "healthy"}]})
 
     monkeypatch.setattr(urllib.request, "urlopen", probe)
+    monkeypatch.setattr(cfg, "_open_catalog_probe", probe)
     try:
         result = cfg.get_available_models()
         assert result["groups"], "all-truncated first pass must not empty the picker"
@@ -128,6 +129,7 @@ def test_noncustom_live_lookup_is_memoized_only_for_one_rebuild(
     # Use the real generic resolver as well as each special provider branch.
     monkeypatch.setattr(cfg, "_read_live_provider_model_ids", _REAL_READ_LIVE_IDS)
     monkeypatch.setattr(urllib.request, "urlopen", probe)
+    monkeypatch.setattr(cfg, "_open_catalog_probe", probe)
     for expected in (1, 2):
         cfg.get_available_models()
         for thread in threading.enumerate():
@@ -189,6 +191,7 @@ def test_revoked_truncated_worker_does_not_retry_after_abandon(
         return builder()
 
     monkeypatch.setattr(urllib.request, "urlopen", probe)
+    monkeypatch.setattr(cfg, "_open_catalog_probe", probe)
     monkeypatch.setattr(cfg, "_invoke_models_rebuild", build)
     try:
         cfg.get_available_models()

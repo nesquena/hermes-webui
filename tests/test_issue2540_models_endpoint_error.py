@@ -67,6 +67,7 @@ def test_named_custom_provider_models_endpoint_401_surfaces_error(monkeypatch, t
         )
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(config, "_open_catalog_probe", fake_urlopen)
 
     with _ConfigState():
         _configure_named_custom_provider(tmp_path, monkeypatch, model="broken/manual")
@@ -86,6 +87,7 @@ def test_named_custom_provider_models_endpoint_network_error_surfaces_empty_grou
         raise urllib.error.URLError("connection refused")
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(config, "_open_catalog_probe", fake_urlopen)
 
     with _ConfigState():
         _configure_named_custom_provider(tmp_path, monkeypatch)
@@ -109,6 +111,7 @@ def test_named_custom_provider_models_endpoint_5xx_preserves_status(monkeypatch,
         )
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(config, "_open_catalog_probe", fake_urlopen)
 
     with _ConfigState():
         _configure_named_custom_provider(tmp_path, monkeypatch, model="broken/manual")
@@ -134,6 +137,7 @@ def test_named_custom_provider_models_endpoint_network_error_uses_short_timeout(
         raise urllib.error.URLError("timed out")
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(config, "_open_catalog_probe", fake_urlopen)
 
     with _ConfigState():
         _configure_named_custom_provider(tmp_path, monkeypatch)

@@ -179,6 +179,7 @@ def test_real_slow_healthy_endpoint_is_listed_and_cached(
         monkeypatch.setattr(cfg, "time", clock)
         monkeypatch.setattr(cfg, "threading", events)
         monkeypatch.setattr(urllib.request, "urlopen", urlopen_with_latency)
+        monkeypatch.setattr(cfg, "_open_catalog_probe", urlopen_with_latency)
         catalogs = (cfg.get_available_models(), cfg.get_available_models())
         assert not events.stuck, events.stuck
         assert not events.expired, events.expired
@@ -226,6 +227,7 @@ def test_slice_timeout_is_not_cached_as_unreachable_and_gets_full_retry(
         return _FakeResponse({"data": [{"id": "healthy-model"}]})
 
     monkeypatch.setattr(urllib.request, "urlopen", probe)
+    monkeypatch.setattr(cfg, "_open_catalog_probe", probe)
     try:
         result = cfg.get_available_models()
         assert "unreachable" not in json.dumps(result)
@@ -266,6 +268,7 @@ def test_lmstudio_fallback_uses_scheduled_timeout(monkeypatch, isolate_models_ca
         return _FakeResponse({"data": [{"id": "lm-live"}]})
 
     monkeypatch.setattr(urllib.request, "urlopen", probe)
+    monkeypatch.setattr(cfg, "_open_catalog_probe", probe)
     result = cfg.get_available_models()
     assert "lm-live" in _models_by_provider(result)["lmstudio"]
     assert len(calls) == 1

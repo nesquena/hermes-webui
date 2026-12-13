@@ -13,6 +13,8 @@ def _mock_named_catalog(monkeypatch, model_ids):
     import socket
     import urllib.request
 
+    import api.config as config
+
     class Response:
         def __enter__(self):
             return self
@@ -31,6 +33,7 @@ def _mock_named_catalog(monkeypatch, model_ids):
         return Response()
 
     monkeypatch.setattr(urllib.request, "urlopen", probe)
+    monkeypatch.setattr(config, "_open_catalog_probe", probe)
     monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_k: [
         (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
     ])

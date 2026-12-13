@@ -1411,6 +1411,9 @@ def _isolate_models_cache(monkeypatch):
 
     monkeypatch.setattr(socket, 'getaddrinfo', offline_dns)
     monkeypatch.setattr(urllib.request, 'urlopen', offline_probe)
+    # Catalog probes go through the origin-bound seam (#9225); the guard above
+    # only covers direct urlopen callers.
+    monkeypatch.setattr(config, '_open_catalog_probe', offline_probe)
     monkeypatch.setattr(config, '_read_live_provider_model_ids', lambda pid: [])
     workers = []
     original_start = threading.Thread.start
@@ -1777,6 +1780,7 @@ def test_custom_endpoint_uses_model_config_api_key_for_model_discovery(monkeypat
         return _Resp()
 
     monkeypatch.setattr('urllib.request.urlopen', _fake_urlopen)
+    monkeypatch.setattr('api.config._open_catalog_probe', _fake_urlopen)
     monkeypatch.setattr('socket.getaddrinfo', lambda *a, **k: [])
     monkeypatch.delenv('OPENAI_API_KEY', raising=False)
     monkeypatch.delenv('HERMES_API_KEY', raising=False)
