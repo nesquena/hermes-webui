@@ -8,6 +8,7 @@ Covers:
   - minimax/MiniMax-M2.7 (slash format) is routed via openrouter when active provider differs
 """
 import os
+import runpy
 import pytest
 import api.config as config
 
@@ -117,6 +118,23 @@ def test_minimax_fallback_provider_label():
 
 
 # ── _PROVIDER_MODELS ──────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("region,key_name", [
+    ("minimax", "MINIMAX_API_KEY"),
+    ("minimax-cn", "MINIMAX_CN_API_KEY"),
+])
+def test_minimax_m4_is_available_in_regional_fallback(monkeypatch, tmp_path, region, key_name):
+    _force_env_fallback(monkeypatch)
+    # Seeding happens at import time. Load the standalone catalog while core is unavailable.
+    standalone = runpy.run_path(config.__file__)
+    monkeypatch.setattr(config, "_PROVIDER_MODELS", standalone["_PROVIDER_MODELS"])
+    monkeypatch.delenv("MINIMAX_API_KEY", raising=False)
+    monkeypatch.delenv("MINIMAX_CN_API_KEY", raising=False)
+    monkeypatch.setenv(key_name, "test-api-key")
+    result = _run_available_models_with_cfg(monkeypatch, tmp_path, {"model": {}})
+    group = next(group for group in result["groups"] if group["provider_id"] == region)
+    assert "MiniMax-M4" in {model["id"] for model in group["models"]}
+
 
 def test_minimax_provider_models_has_m3():
     """_PROVIDER_MODELS['minimax'] must include MiniMax-M3."""
