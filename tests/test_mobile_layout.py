@@ -358,9 +358,10 @@ def test_sidebar_collapse_available_from_641px():
     collapse mechanism (.sidebar-collapsed -> width:0) applies on foldable
     inner screens, not only at >=901px.
     """
-    assert "@media(min-width:641px)" in CSS, "Missing @media(min-width:641px) block"
-    # Find the 641px block that sets .sidebar{position:relative}
-    pattern = re.compile(r'@media\s*\(\s*min-width\s*:\s*641px\s*\)\s*\{')
+    desktop = "(min-width:641px) and (not ((max-height: 600px) and (pointer: coarse)))"
+    assert desktop in CSS, "Missing the desktop sidebar @media that matches _isDesktopWidth()"
+    # Find the desktop block that sets .sidebar{position:relative}
+    pattern = re.compile(re.escape("@media " + desktop) + r"\s*\{")
     found = False
     for match in pattern.finditer(CSS):
         open_brace = match.end() - 1
@@ -487,6 +488,7 @@ const _width = {width};
 globalThis.matchMedia = (q) => {{
   q = q.replace(/\\s+/g, '');
   if (q === '(min-width:641px)') return {{ matches: _width >= 641 }};
+  if (q === '(min-width:641px)and(not((max-height:600px)and(pointer:coarse)))') return {{ matches: _width >= 641 }};
   if (q === '(max-width:900px)') return {{ matches: _width <= 900 }};
   return {{ matches: false }};
 }};
@@ -581,6 +583,7 @@ let _width = {start_width};
 globalThis.matchMedia = (q) => {{
   q = q.replace(/\\s+/g, '');
   if (q === '(min-width:641px)') return {{ matches: _width >= 641 }};
+  if (q === '(min-width:641px)and(not((max-height:600px)and(pointer:coarse)))') return {{ matches: _width >= 641 }};
   if (q === '(max-width:900px)') return {{ matches: _width <= 900 }};
   return {{ matches: false }};
 }};
@@ -672,6 +675,7 @@ let _width = {width};
 globalThis.matchMedia = (q) => {{
   q = q.replace(/\\\\s+/g, '');
   if (q === '(min-width:641px)') return {{ matches: _width >= 641 }};
+  if (q === '(min-width:641px)and(not((max-height:600px)and(pointer:coarse)))') return {{ matches: _width >= 641 }};
   if (q === '(max-width:900px)') return {{ matches: _width <= 900 }};
   return {{ matches: false }};
 }};

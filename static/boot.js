@@ -212,7 +212,12 @@ function _isCompactWorkspaceViewport(){
 }
 
 function _isPhoneWidthViewport(){
-  return window.matchMedia('(max-width: 640px)').matches;
+  // hwc: phone-landscape — a short coarse screen uses the phone drawer
+  // even when it is wider than 640px. Same clause as the landscape @media.
+  try{
+    if(window.matchMedia('(max-width: 640px)').matches) return true;
+    return window.matchMedia('(max-height: 600px) and (pointer: coarse)').matches;
+  }catch(_){return false;}
 }
 
 function _isTouchKeyboardViewport(){
@@ -790,7 +795,12 @@ _installPwaSidebarSwipeGesture();
 const _SIDEBAR_COLLAPSED_KEY='hermes-webui-sidebar-collapsed';
 
 function _isDesktopWidth(){
-  try{return window.matchMedia('(min-width:641px)').matches;}catch(_){return true;}
+  // hwc: phone-landscape — short coarse screens stay on the phone sidebar.
+  // This query must match the @media around .layout.sidebar-collapsed,
+  // the rail, and the desktop sidebar position rule.
+  try{
+    return window.matchMedia('(min-width:641px) and (not ((max-height: 600px) and (pointer: coarse)))').matches;
+  }catch(_){return true;}
 }
 
 function _isSidebarCollapsed(){
