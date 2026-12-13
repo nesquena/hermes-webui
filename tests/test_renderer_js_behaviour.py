@@ -1212,3 +1212,42 @@ class TestRendererGateRegressions7618:
         out = _render(driver_path, "  | a | b |\n  |---|---|\n  | x<br>y | z |")
         assert "<table>" in out
         assert "x<br>y" in out
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Entity decoding runs exactly once — including through the blockquote
+# pre-pass, which re-enters renderMd() on content the outer call already
+# decoded.  Both cases below are wrong on the pre-fix branch.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+class TestEntityDecodeExactlyOnce:
+    """A doubly-encoded entity must stop at one level of decoding."""
+
+    def test_double_encoded_tag_inside_blockquote_stays_text(self, driver_path):
+        """`> &amp;lt;div&amp;gt;` must show the tag as text, not as a real div.
+
+        The outer call decodes `&amp;lt;` to `&lt;`; the recursive call for the
+        blockquote body used to decode it again into a live `<div>`, producing
+        `<blockquote><p><div>…</div></p></blockquote>` (invalid nesting).
+        """
+        out = _render(driver_path, "> &amp;lt;div&amp;gt;label&amp;lt;/div&amp;gt;")
+        assert "<div>" not in out, (
+            "A doubly-encoded tag inside a blockquote must not render as a real "
+            f"element — the blockquote body must not be decoded twice.  Got: {out!r}"
+        )
+        assert "&lt;div&gt;label&lt;/div&gt;" in out, (
+            f"The once-decoded tag should stay visible as text.  Got: {out!r}"
+        )
+
+    def test_double_encoded_quote_entity_decodes_once(self, driver_path):
+        """`&amp;quot;` must become `&quot;`, not `"`.
+
+        Chained replacements decode `&amp;` before `&quot;`, so the quote
+        entity the first replacement just produced gets decoded in the same
+        pass, changing the text a user copies.
+        """
+        out = _render(driver_path, "Copy this: &amp;quot;hello&amp;quot;")
+        assert "&quot;hello&quot;" in out, (
+            f"`&amp;quot;` must decode exactly once to `&quot;`.  Got: {out!r}"
+        )
