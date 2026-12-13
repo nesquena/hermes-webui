@@ -14,7 +14,10 @@ row. Rows are never deleted: they stay in the index, remain openable by session
 id, and stay matchable by /api/sessions/search, which shares all_sessions().
 """
 
+import json
 import os
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -254,3 +257,95 @@ def test_sidebar_builder_strips_the_exemption_flag_from_its_rows():
     out = routes._collapse_compression_lineage_rows(rows)
     assert all("_lineage_collapse_exempt" not in r for r in out)
     assert _ids(out) == ["snap", "tip"]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Through the real caller: a real state.db, the real all_sessions(), the real
+# payload builder.  The helper-level test above supplies
+# `_show_pre_compression_snapshot` on rows it built itself, which is the flag
+# the real caller never hands the collapse — so only this test can prove the
+# exemption reaches it.
+# ─────────────────────────────────────────────────────────────────────────────
+
+_PAYLOAD_PROBE = r'''
+import json, sqlite3, sys
+from pathlib import Path
+from api import models, routes
+
+home, workspace = Path(sys.argv[1]), sys.argv[2]
+SCHEMA = """CREATE TABLE sessions(id TEXT PRIMARY KEY, source TEXT, title TEXT, model TEXT, started_at REAL,
+  message_count INTEGER, parent_session_id TEXT, model_config TEXT, end_reason TEXT, ended_at REAL);
+CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp REAL);"""
+db = sqlite3.connect(home / "state.db")
+db.executescript(SCHEMA)
+db.commit()
+db.close()
+
+
+def msgs(n, ts):
+    return [{"role": "user" if i % 2 == 0 else "assistant", "content": "x", "timestamp": ts}
+            for i in range(n)]
+
+
+def add(sid, ts, n, **kw):
+    models.Session(sid, title=sid, workspace=workspace, profile="default",
+                   messages=msgs(n, ts), created_at=ts, updated_at=ts,
+                   session_source="webui", **kw).save(touch_updated_at=False)
+
+
+# One lineage: a fuller pre-compression snapshot the sidebar deliberately
+# re-exposes, plus two messageful continuations, which is the shape the
+# collapse would otherwise reduce.
+add("snap", 1000.0, 30, pre_compression_snapshot=True)
+add("mid", 1010.0, 5, parent_session_id="snap", end_reason="compression", ended_at=1015.0)
+add("tip", 1020.0, 3, parent_session_id="snap")
+
+payload = routes._session_list_payload_to_response(routes._build_session_list_cache_payload(
+    active_profile="default",
+    all_profiles=False,
+    show_cli_sessions=True,
+    show_previous_messaging_sessions=False,
+    show_cron_sessions=False,
+    show_claude_code_sessions=False,
+    sidebar_source="webui",
+))["sessions"]
+print(json.dumps(sorted(row["session_id"] for row in payload)))
+'''
+
+
+def test_reexposed_snapshot_survives_the_real_payload_builder(tmp_path):
+    """The exemption has to hold where the collapse is actually invoked.
+
+    Greptile's point on the first finding: the helper test hands the collapse a
+    flag the real caller never delivers.  This drives a real ``state.db``
+    through ``all_sessions()`` and ``_build_session_list_cache_payload()``, so
+    the row reaching the collapse is the one the server really sends.
+    """
+    import subprocess
+
+    home = tmp_path / "home"
+    state = tmp_path / "webui"
+    (state / "sessions").mkdir(parents=True)
+    home.mkdir()
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "HERMES_HOME": str(home),
+        "HERMES_BASE_HOME": str(home),
+        "HERMES_WEBUI_STATE_DIR": str(state),
+        "HERMES_WEBUI_ISOLATED_PROFILE": "0",
+        "HERMES_DISABLE_LAZY_INSTALLS": "1",
+        "HERMES_WEBUI_TEST_NETWORK_BLOCK": "1",
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c", _PAYLOAD_PROBE, str(home), str(tmp_path)],
+        cwd=Path(__file__).resolve().parent.parent,
+        env=env, capture_output=True, text=True, timeout=180,
+    )
+    assert proc.returncode == 0, proc.stderr[-4000:]
+    ids = json.loads(proc.stdout.strip().splitlines()[-1])
+
+    assert ids == ["mid", "snap", "tip"], (
+        "A deliberately re-exposed fuller snapshot must leave its whole lineage "
+        f"in the sidebar payload.  Got: {ids}"
+    )
