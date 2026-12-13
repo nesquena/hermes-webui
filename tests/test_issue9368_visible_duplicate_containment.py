@@ -572,19 +572,17 @@ def test_replay_proof_accepts_the_same_row_in_two_projections():
     )
 
 
-# ── reviewer P1 regressions: real worker + saved context_messages path ─────
+# ── reviewer P1 regressions: reconciliation + saved context_messages path ──
 
 
 def _persist_through_worker(sidecar, state, session_id, tmp_path, monkeypatch):
-    """Drive the real reconciliation worker and a real cold reload.
+    """Model the worker's reconciliation/history steps and a real cold reload.
 
-    The continuation worker builds its provider history as: reconcile state.db
-    against the model-facing context, turn that into the new turn's history,
-    then run the worker's own context deduplication.  ``context_messages`` is
-    saved from exactly that deduplicated history (api/streaming.py), so the
-    identity decision has to survive both steps.  Reloading the session proves
-    the newer row survives the persisted context, not merely an in-memory
-    helper result.
+    This lower-level helper does not call the worker itself; the actual-worker
+    boundary is covered at the end of this module.  It pins that the identity
+    decision survives the same projection and deduplication steps before the
+    sidecar save, so a cold reload reads the persisted result rather than an
+    in-memory helper value.
     """
     import api.models as models
     from api.streaming import (
@@ -1284,3 +1282,280 @@ def test_prefix_alignment_stops_at_a_durable_row_conflict():
     )
 
     assert run == 0
+
+
+# ── actual continuation worker: recorded Agent boundary + two cold reloads ──
+
+
+def _flatten_message_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(
+            "[screenshot]" if part.get("type") == "image_url" else str(part.get("text") or "")
+            for part in content
+            if isinstance(part, dict)
+        )
+    return str(content or "")
+
+
+def _actual_worker_harness(sidecar, state, session_id, tmp_path, monkeypatch):
+    """Install an isolated store and drive the real streaming worker twice.
+
+    Only the provider boundary is replaced: ``RecordingAgent.run_conversation``
+    records the exact ``conversation_history`` WebUI hands to the Agent and
+    appends the completed turn to the real temporary SQLite store, matching the
+    producer contract.  Reconciliation, history projection, deduplication,
+    settlement, sidecar save, and cold reload all run through production code.
+    """
+    import copy
+    import queue
+    from collections import OrderedDict
+
+    import api.config as config
+    import api.profiles as profiles
+    import api.routes as routes
+    import api.streaming as streaming
+    from tests.test_webui_state_db_reconciliation import (
+        _append_state_db_rows,
+        _make_state_db,
+    )
+
+    state_dir = tmp_path / "state"
+    session_dir = state_dir / "sessions"
+    session_dir.mkdir(parents=True, exist_ok=True)
+    db_path = state_dir / "state.db"
+    index_file = state_dir / "session_index.json"
+
+    monkeypatch.setattr(models, "SESSION_DIR", session_dir)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", index_file)
+    monkeypatch.setattr(models, "SESSIONS", OrderedDict(), raising=False)
+    monkeypatch.setattr(models, "_active_state_db_path", lambda: db_path, raising=False)
+    monkeypatch.setattr(routes, "_active_state_db_path", lambda: db_path, raising=False)
+    monkeypatch.setattr(config, "STATE_DIR", state_dir, raising=False)
+    monkeypatch.setattr(config, "SESSION_DIR", session_dir, raising=False)
+    monkeypatch.setattr(config, "SESSION_INDEX_FILE", index_file, raising=False)
+    monkeypatch.setattr(streaming, "SESSION_DIR", session_dir, raising=False)
+    monkeypatch.setattr(profiles, "get_active_hermes_home", lambda: tmp_path, raising=False)
+
+    for module in (config, streaming):
+        for name in (
+            "STREAMS",
+            "CANCEL_FLAGS",
+            "AGENT_INSTANCES",
+            "SESSION_AGENT_LOCKS",
+            "SESSION_AGENT_CACHE",
+            "STREAM_PARTIAL_TEXT",
+            "STREAM_REASONING_TEXT",
+            "STREAM_LIVE_TOOL_CALLS",
+        ):
+            registry = getattr(module, name, None)
+            if isinstance(registry, dict):
+                registry.clear()
+
+    session = models.Session(
+        session_id=session_id,
+        workspace=str(tmp_path),
+        messages=copy.deepcopy(sidecar),
+        context_messages=copy.deepcopy(sidecar),
+        model="test-model",
+        model_provider="test-provider",
+    )
+    session.save(touch_updated_at=False)
+    models.SESSIONS[session_id] = session
+    _make_state_db(db_path, session_id, state)
+
+    histories = []
+
+    class RecordingAgent:
+        def __init__(self, **_kwargs):
+            self.session_id = session_id
+            self.platform = "webui"
+            self.model = "test-model"
+            self.context_compressor = None
+            self.ephemeral_system_prompt = None
+            self.session_prompt_tokens = 0
+            self.session_completion_tokens = 0
+            self.session_estimated_cost_usd = None
+            self.session_cache_read_tokens = 0
+            self.session_cache_write_tokens = 0
+            self._last_error = None
+
+        def run_conversation(
+            self,
+            user_message,
+            conversation_history=None,
+            persist_user_message=None,
+            persist_user_timestamp=None,
+            **kwargs,
+        ):
+            turn = len(histories) + 1
+            history = copy.deepcopy(list(conversation_history or []))
+            histories.append(history)
+            stamp = float(persist_user_timestamp or (6000.0 + turn))
+            answer = f"actual continuation answer {turn}"
+            user_row = {
+                "role": "user",
+                "content": persist_user_message,
+                "timestamp": stamp,
+            }
+            assistant_row = {
+                "role": "assistant",
+                "content": answer,
+                "timestamp": stamp + 0.1,
+            }
+            _append_state_db_rows(db_path, session_id, [user_row, assistant_row])
+            return {
+                "completed": True,
+                "final_response": answer,
+                "messages": history + [user_row, assistant_row],
+                "current_turn_user_idx": len(history),
+            }
+
+        def interrupt(self, _message):
+            return None
+
+    monkeypatch.setattr(streaming, "_get_ai_agent", lambda: RecordingAgent)
+    # The recording Agent owns the SQLite append above; do not open a second
+    # Hermes SessionDB against the shared test home.
+    monkeypatch.setattr(streaming, "_build_session_db_for_stream", lambda _: None)
+    monkeypatch.setattr(
+        streaming, "resolve_model_provider", lambda *args, **kwargs: ("test-model", None, None)
+    )
+    monkeypatch.setattr(streaming, "get_config", lambda: {})
+    monkeypatch.setattr(config, "get_config", lambda: {})
+    monkeypatch.setattr(config, "_resolve_cli_toolsets", lambda *args, **kwargs: [])
+
+    def run_turn(message, started_at):
+        config.SESSION_AGENT_CACHE.clear()
+        models.SESSIONS.pop(session_id, None)
+        current = models.Session.load(session_id)
+        assert current is not None, "cold reload before continuation lost the session"
+        models.SESSIONS[session_id] = current
+        stream_id = f"{session_id}-actual-{len(histories)}"
+        routes._prepare_chat_start_session_for_stream(
+            current,
+            msg=message,
+            attachments=[],
+            workspace=str(tmp_path),
+            model="test-model",
+            model_provider=None,
+            stream_id=stream_id,
+            started_at=started_at,
+        )
+        config.STREAMS[stream_id] = queue.Queue()
+        before = len(histories)
+        try:
+            streaming._run_agent_streaming(
+                session_id,
+                message,
+                "test-model",
+                str(tmp_path),
+                stream_id,
+                [],
+            )
+        finally:
+            config.STREAMS.pop(stream_id, None)
+        assert len(histories) == before + 1, "actual worker did not reach the Agent boundary"
+        models.SESSIONS.pop(session_id, None)
+        reloaded = models.Session.load(session_id)
+        assert reloaded is not None, "cold reload after continuation lost the session"
+        return reloaded, histories[-1]
+
+    return run_turn, histories
+
+
+@pytest.mark.requires_agent_modules
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "same_second",
+        "screenshot_prose",
+        "ordinary_control",
+        "repeated_continue",
+        "image_with_notes",
+    ],
+)
+def test_actual_continuation_worker_preserves_identity_across_cold_reload(
+    tmp_path, monkeypatch, scenario
+):
+    """The real worker and recorded model-history boundary keep the right rows.
+
+    Each case runs two actual continuations.  After each one, both persisted
+    histories are cold-loaded and checked; the second recorded history must also
+    contain the first completed turn, proving the second continuation really
+    consumed the first one's saved state.
+    """
+    if scenario == "same_second":
+        sidecar = [_user("yes", 1000.1), _assistant("ok", 1000.5)]
+        state = [_user("yes, push the release", 1000.9)]
+        expected_text = "yes, push the release"
+        expected_count = 1
+    elif scenario == "screenshot_prose":
+        sidecar = [_user("yes", 1000.0), _assistant("ok", 1000.5)]
+        state = [_user("yes, document the literal [screenshot] token in the README", 5000.0)]
+        expected_text = "yes, document the literal [screenshot] token in the README"
+        expected_count = 1
+    elif scenario == "ordinary_control":
+        sidecar = [_user("yes", 1000.0), _assistant("ok", 1000.5)]
+        state = [_user("yes, push it to the release branch", 5000.0)]
+        expected_text = "yes, push it to the release branch"
+        expected_count = 1
+    elif scenario == "repeated_continue":
+        sidecar = [_user("continue", 1000.0), _assistant("working", 1000.5)]
+        state = [
+            _user("continue", 4000.0),
+            _assistant("working", 4000.5),
+            _user("continue", 5000.0),
+        ]
+        expected_text = "continue"
+        expected_count = 2
+    else:
+        rich = _native_user(
+            "Describe this image",
+            100.0,
+            notes=("Recall note: the sample is neutral.",),
+        )
+        sidecar = [rich]
+        state = [_user(_durable_projection(rich["content"]), 100.0)]
+        expected_text = "Describe this image"
+        expected_count = 1
+
+    run_turn, histories = _actual_worker_harness(
+        sidecar, state, f"i9368_actual_{scenario}", tmp_path, monkeypatch
+    )
+
+    first, first_history = run_turn("first actual continuation", 6000.0)
+    second, second_history = run_turn("second actual continuation", 7000.0)
+    assert len(histories) == 2
+
+    checkpoints = [
+        ("first recorded history", first_history),
+        ("first cold messages", first.messages),
+        ("first cold context_messages", first.context_messages),
+        ("second recorded history", second_history),
+        ("second cold messages", second.messages),
+        ("second cold context_messages", second.context_messages),
+    ]
+    for name, rows in checkpoints:
+        texts = [_flatten_message_text(row.get("content")) for row in rows or []]
+        assert sum(text.count(expected_text) for text in texts) == expected_count, (
+            name,
+            texts,
+        )
+        if scenario == "image_with_notes":
+            assert sum(
+                "Recall note: the sample is neutral." in text for text in texts
+            ) == 1, (name, texts)
+
+    second_texts = [_flatten_message_text(row.get("content")) for row in second_history]
+    assert sum("first actual continuation" in text for text in second_texts) == 1, (
+        second_texts
+    )
+    assert sum("actual continuation answer 1" in text for text in second_texts) == 1, (
+        second_texts
+    )
+    for rows in (second.messages, second.context_messages):
+        texts = [_flatten_message_text(row.get("content")) for row in rows or []]
+        assert sum("second actual continuation" in text for text in texts) == 1, texts
+        assert sum("actual continuation answer 2" in text for text in texts) == 1, texts
