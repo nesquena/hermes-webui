@@ -194,11 +194,19 @@ def test_a_lineage_without_compression_evidence_is_untouched():
 
 
 def test_two_profiles_sharing_a_lineage_root_keep_their_own_tips():
-    """One profile's tip must never be flagged in the other's place (#8791)."""
+    """One profile's tip must never be flagged in the other's place (#8791).
+
+    Both rows carry the SAME explicit lineage root, so they land in one group
+    unless profile is part of the grouping key. With separate roots this test
+    passed even with profile removed from the key, which is the regression it
+    claims to cover.
+    """
     rows = [
         _row("beta-tip", msgs=2, ts=50.0, profile="beta", segments=2),
         _row("alpha-tip", msgs=2, ts=20.0, profile="default", segments=2),
     ]
+    for row in rows:
+        row["_lineage_root_id"] = "shared-root"
     _collapse(rows)
     assert _ids(_visible(rows)) == ["alpha-tip", "beta-tip"]
 
@@ -212,3 +220,37 @@ def test_collapse_stays_inside_one_profile():
     ]
     _collapse(rows)
     assert _ids(_visible(rows)) == ["alpha-tip", "beta-tip"]
+
+
+def test_reexposed_snapshot_exemption_survives_the_internal_flag_strip():
+    """The exemption must still hold on the path the sidebar builder takes.
+
+    ``all_sessions()`` strips ``_show_pre_compression_snapshot`` before it
+    returns, and the sidebar builder collapses only afterwards. Reading the
+    stripped flag inside the collapse made this exemption unreachable, so a
+    deliberately re-exposed fuller snapshot was collapsed away anyway.
+    """
+    rows = [
+        _row("tip", parent="snap", msgs=10, ts=30.0),
+        _row("snap", msgs=99, ts=10.0, snapshot=True),
+        _row("mid", parent="snap", msgs=20, ts=20.0, end_reason="compression"),
+    ]
+    rows[1]["_show_pre_compression_snapshot"] = True
+    models._strip_sidebar_internal_flags(rows)
+    assert all("_show_pre_compression_snapshot" not in r for r in rows)
+    out = models._collapse_superseded_compression_segments_for_sidebar(rows)
+    assert not [r for r in out if r.get("_superseded_compression_segment")]
+
+
+def test_sidebar_builder_strips_the_exemption_flag_from_its_rows():
+    """The carried decision is internal and must not reach the response."""
+    from api import routes
+
+    rows = [
+        _row("tip", parent="snap", msgs=10, ts=30.0),
+        _row("snap", msgs=99, ts=10.0, snapshot=True),
+    ]
+    rows[1]["_lineage_collapse_exempt"] = True
+    out = routes._collapse_compression_lineage_rows(rows)
+    assert all("_lineage_collapse_exempt" not in r for r in out)
+    assert _ids(out) == ["snap", "tip"]

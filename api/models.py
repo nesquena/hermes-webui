@@ -8459,7 +8459,7 @@ def _collapse_superseded_compression_segments_for_sidebar(sessions: list[dict]) 
     for group in groups.values():
         if any(_has_live_sidebar_state(session) for session in group):
             continue
-        if any(session.get('_show_pre_compression_snapshot') for session in group):
+        if any(session.get('_lineage_collapse_exempt') for session in group):
             continue
         if not any(_has_compression_boundary(session) for session in group):
             continue
@@ -8485,8 +8485,18 @@ def _collapse_superseded_compression_segments_for_sidebar(sessions: list[dict]) 
 
 
 def _strip_sidebar_internal_flags(sessions: list[dict]) -> None:
+    """Remove internal flags, carrying the re-exposed-snapshot decision forward.
+
+    ``_prefer_fuller_snapshots_for_sidebar`` marks the snapshot it deliberately
+    re-exposed so the lineage is left alone, but the sidebar builder collapses
+    superseded compression segments only *after* ``all_sessions()`` returns.
+    Dropping the flag here made the collapse's exemption check unreachable, so
+    the decision is carried on a flag that survives to the collapse and is
+    stripped when the response rows are built.
+    """
     for session in sessions:
-        session.pop('_show_pre_compression_snapshot', None)
+        if session.pop('_show_pre_compression_snapshot', None):
+            session['_lineage_collapse_exempt'] = True
 
 
 def _looks_like_stale_zero_message_row(session: dict) -> bool:
