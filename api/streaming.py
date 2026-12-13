@@ -69,8 +69,6 @@ from api.config import (
     effective_session_reasoning_effort,
     _main_model_request_overrides,
     PROCESS_SESSION_INDEX, PROCESS_SESSION_INDEX_LOCK,
-    _PROVIDER_MODELS,
-    _PROVIDER_DISPLAY,
     _resolve_provider_alias,
 )
 from api.helpers import (
@@ -6679,33 +6677,34 @@ def _is_minimax_route(provider: str = '', model: str = '', base_url: str = '') -
         provider_name = str(_normalize_aux_provider(provider_name) or provider_name).lower()
     except Exception:
         provider_name = str(_resolve_provider_alias(provider_name) or provider_name).lower()
-    return provider_name in {'minimax', 'minimax-oauth', 'minimax-portal', 'minimax-global'}
+    # The Agent's MiniMax providers, China (``minimax-cn``) included; their
+    # aliases (``mini-max``, ``minimax-china``, ...) normalize to these IDs.
+    return provider_name in {
+        'minimax', 'minimax-cn', 'minimax-oauth', 'minimax-portal', 'minimax-global',
+    }
 
 
-_REASONING_EXTRA_COMPATIBLE_PROVIDER_IDS = frozenset({
-    'ai-gateway',
-    'vercel',
-    'vercel-ai-gateway',
-    'ai_gateway',
-    'aigateway',
-    'minimax-oauth',
-})
+def _route_rejects_reasoning_extra(provider: str = '', model: str = '', base_url: str = '') -> bool:
+    """Effective title routes that must not receive the reasoning-disable request.
 
+    Title generation asks for ``extra_body={"reasoning": {"enabled": False}}`` so
+    reasoning-capable models do not spend the title budget on hidden reasoning
+    (#2083). The installed Agent's provider profile turns that request into the
+    route's own wire control (top-level ``reasoning_effort`` on custom and local
+    endpoints, ``think`` on Ollama, ``thinking`` on Z.ai and Kimi, ...), so every
+    route keeps it, whatever spelling of its provider ID is configured, except:
 
-def _route_accepts_reasoning_extra(provider: str = '', model: str = '', base_url: str = '') -> bool:
-    """Whether an auxiliary title route can receive reasoning suppression.
-
-    Known built-in routes are resolved even when their URL is implicit, and keep
-    ``extra_body={"reasoning": {"enabled": False}}`` so title generation does
-    not spend its budget on hidden reasoning.  The known reject set (OpenAI,
-    Azure/Azure AI Foundry, and OpenRouter Anthropic) is excluded.  A route is
-    otherwise fail-safe: an unknown provider backed by a custom URL is omitted
-    until it has an explicit compatibility classification.
+    * OpenAI Chat Completions and Azure OpenAI / Azure AI Foundry, which reject
+      unknown top-level params with a 400 that would silently fall back to a
+      heuristic title (#4161);
+    * Anthropic models on OpenRouter, by URL or by the ``openrouter`` provider
+      with an implicit URL: their mandatory-reasoning families reject a disable;
+    * a route with no resolved model, which fails closed.
     """
     provider_lower = str(provider or '').strip().lower()
     model_lower = str(model or '').strip().lower()
     if not model_lower:
-        return False
+        return True
     # Hostname-based match (not substring) so a proxy URL that merely *contains*
     # one of these strings in a path segment isn't mis-classified.
     host = ''
@@ -6715,59 +6714,24 @@ def _route_accepts_reasoning_extra(provider: str = '', model: str = '', base_url
     except Exception:
         host = ''
     if host == 'api.openai.com' or host.endswith('.openai.azure.com'):
-        return False
+        return True
     # Azure AI Foundry chat-completions hosts (also reject the reasoning param).
     if host.endswith('.services.ai.azure.com') or host.endswith('.cognitiveservices.azure.com'):
-        return False
+        return True
     if provider_lower in ('openai', 'openai-api', 'openai-codex'):
-        return False
+        return True
     if (
         provider_lower in ('azure', 'azure-foundry', 'azure-ai-foundry', 'azure-ai')
         or provider_lower.startswith('azure/')
         or provider_lower.startswith('azure-')
     ):
-        return False
+        return True
     if (
         provider_lower == 'openrouter'
         or host == 'openrouter.ai'
         or host.endswith('.openrouter.ai')
     ) and model_lower.startswith('anthropic/'):
         # Anthropic on OpenRouter: mandatory-reasoning families reject a disable.
-        return False
-
-    try:
-        from agent.auxiliary_client import _normalize_aux_provider
-        provider_canonical = str(
-            _normalize_aux_provider(provider_lower) or ''
-        ).strip().lower()
-    except Exception:
-        provider_canonical = str(
-            _resolve_provider_alias(provider_lower) or ''
-        ).strip().lower()
-    if (
-        provider_lower in _REASONING_EXTRA_COMPATIBLE_PROVIDER_IDS
-        or provider_canonical in _REASONING_EXTRA_COMPATIBLE_PROVIDER_IDS
-    ):
-        return True
-
-    # Provider IDs from the built-in catalog resolve their endpoint in the
-    # client.  Do not mistake an implicit URL for an unresolved custom route.
-    builtin_providers = set(_PROVIDER_MODELS) | set(_PROVIDER_DISPLAY)
-    # Some catalog entries intentionally use their user-facing ID (notably
-    # ``x-ai`` and ``ollama``), while aliases such as ``google-gemini`` resolve
-    # to their canonical catalog ID.  Both names describe a known route.
-    if provider_lower in builtin_providers or provider_canonical in builtin_providers:
-        return True
-
-    # Provider can be omitted for an implicit MiniMax configuration. Its
-    # canonical China or global endpoint still makes this an effective, known
-    # route.
-    if (
-        host == 'api.minimaxi.com'
-        or host.endswith('.minimaxi.com')
-        or host == 'api.minimax.io'
-        or host.endswith('.minimax.io')
-    ):
         return True
     return False
 
@@ -7530,7 +7494,7 @@ def generate_title_raw_via_aux(
             'api_mode': api_mode or None,
         }
     reasoning_extra = {}
-    if _route_accepts_reasoning_extra(provider, model, base_url):
+    if not _route_rejects_reasoning_extra(provider, model, base_url):
         reasoning_extra["reasoning"] = {"enabled": False}
     # MiniMax needs this transport control independently of whether the generic
     # reasoning-disable payload is accepted. Keep the two capabilities separate.

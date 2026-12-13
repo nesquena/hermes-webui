@@ -1129,6 +1129,7 @@ class TestFastModelBackgroundTitleRouting(unittest.TestCase):
             'api.profiles.profile_env_for_background_worker', return_value=nullcontext(),
         ), patch(
             'api.streaming._generate_llm_session_title_for_agent',
+            return_value=(None, 'llm_error', ''),
         ) as agent_title, patch(
             'agent.auxiliary_client._main_route_target',
             return_value=('opencode-zen', 'fast-title-model', '', 'fast-key', ''),

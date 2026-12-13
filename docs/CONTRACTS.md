@@ -305,11 +305,17 @@ path described below is an exception.
   A fallback with no key of its own on the primary's origin borrows the
   primary's key by the Agent's same-origin rule, which for a title with a task
   key is that task key.
-- Reasoning suppression is injected only for a known compatible effective
-  route. Unknown/custom routes, rejected provider routes, and routes with no
-  resolved model omit it (fail closed). MiniMax `reasoning_split` remains a
-  separate transport control keyed to the effective MiniMax route, not to the
-  generic reasoning-suppression capability.
+- Reasoning suppression (`reasoning: {"enabled": false}`) is requested on
+  every effective route, custom and local endpoints and every spelling of a
+  provider ID included, as on `master`; the installed Agent turns it into the
+  route's own wire control (for example top-level `reasoning_effort: "none"`
+  on a custom endpoint, plus `think: false` on Ollama). It is omitted only on
+  routes known to reject it (OpenAI, Azure OpenAI and Azure AI Foundry, and
+  Anthropic models on OpenRouter, by URL or by the `openrouter` provider) and
+  on a route with no resolved model (fail closed). MiniMax `reasoning_split`
+  remains a separate transport control keyed to a verified MiniMax route (a
+  MiniMax host, or with no URL one of the Agent's MiniMax provider IDs, China
+  included), not to the generic reasoning-suppression capability.
 - The title JSON schema (`response_format`) is not route-gated: every
   auxiliary title request asks for it on the same request route, beside any
   reasoning controls, and is resent once without it only when the endpoint

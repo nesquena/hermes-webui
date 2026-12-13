@@ -23,7 +23,7 @@ except (ImportError, ValueError):
 
 from api.streaming import (
     _TITLE_RESPONSE_FORMAT,
-    _route_accepts_reasoning_extra,
+    _route_rejects_reasoning_extra,
     generate_title_raw_via_aux,
 )
 
@@ -102,21 +102,21 @@ def _scoped_auxiliary_client_module(monkeypatch):
 @pytest.mark.usefixtures("_scoped_auxiliary_client_module")
 class TestAuxReasoningExtraRouteContract:
     def test_known_reasoning_routes_keep_suppression(self):
-        assert _route_accepts_reasoning_extra(
+        assert _route_rejects_reasoning_extra(
             'openrouter', 'deepseek/deepseek-r1', 'https://openrouter.ai/api/v1'
-        ) is True
-        assert _route_accepts_reasoning_extra('lmstudio', 'qwen3-8b', 'http://localhost:1234/v1') is True
-        assert _route_accepts_reasoning_extra('', 'minimax-m2', 'https://api.minimaxi.com/v1') is True
-        assert _route_accepts_reasoning_extra('', 'MiniMax-M3', 'https://api.minimax.io/v1') is True
-        assert _route_accepts_reasoning_extra('', 'MiniMax-M3', 'https://edge.api.minimax.io/v1') is True
+        ) is False
+        assert _route_rejects_reasoning_extra('lmstudio', 'qwen3-8b', 'http://localhost:1234/v1') is False
+        assert _route_rejects_reasoning_extra('', 'minimax-m2', 'https://api.minimaxi.com/v1') is False
+        assert _route_rejects_reasoning_extra('', 'MiniMax-M3', 'https://api.minimax.io/v1') is False
+        assert _route_rejects_reasoning_extra('', 'MiniMax-M3', 'https://edge.api.minimax.io/v1') is False
 
     def test_builtin_routes_are_resolved_when_url_is_implicit(self):
-        assert _route_accepts_reasoning_extra('deepseek', 'deepseek-reasoner', '') is True
-        assert _route_accepts_reasoning_extra('anthropic', 'claude-sonnet-4-6', '') is True
-        assert _route_accepts_reasoning_extra('lmstudio', 'qwen3-8b', '') is True
-        assert _route_accepts_reasoning_extra('google-gemini', 'gemini-2.5-pro', '') is True
-        assert _route_accepts_reasoning_extra('x-ai', 'grok-4', '') is True
-        assert _route_accepts_reasoning_extra('ollama', 'qwen3', '') is True
+        assert _route_rejects_reasoning_extra('deepseek', 'deepseek-reasoner', '') is False
+        assert _route_rejects_reasoning_extra('anthropic', 'claude-sonnet-4-6', '') is False
+        assert _route_rejects_reasoning_extra('lmstudio', 'qwen3-8b', '') is False
+        assert _route_rejects_reasoning_extra('google-gemini', 'gemini-2.5-pro', '') is False
+        assert _route_rejects_reasoning_extra('x-ai', 'grok-4', '') is False
+        assert _route_rejects_reasoning_extra('ollama', 'qwen3', '') is False
 
     @pytest.mark.parametrize('provider', (
         'ai-gateway',
@@ -176,20 +176,27 @@ class TestAuxReasoningExtraRouteContract:
     def test_known_reject_routes_omit_suppression(
         self, provider, model, base_url
     ):
-        assert _route_accepts_reasoning_extra(provider, model, base_url) is False
+        assert _route_rejects_reasoning_extra(provider, model, base_url) is True
 
-    def test_unknown_custom_route_omits_suppression(self):
-        assert _route_accepts_reasoning_extra('custom:relay', 'reasoning-model', 'https://relay.example.test/v1') is False
+    def test_custom_and_unlisted_routes_keep_suppression(self):
+        # The Agent's provider profile owns the wire form of reasoning-off on
+        # these routes (top-level reasoning_effort on custom endpoints), as on
+        # master; WebUI's picker catalog does not decide it.
+        assert _route_rejects_reasoning_extra('custom:relay', 'reasoning-model', 'https://relay.example.test/v1') is False
+        assert _route_rejects_reasoning_extra('custom', 'qwen3-8b', 'http://localhost:1234/v1') is False
+        assert _route_rejects_reasoning_extra('', 'reasoning-model', '') is False
+        assert _route_rejects_reasoning_extra('xai', 'grok-4', '') is False
+        assert _route_rejects_reasoning_extra('fireworks', 'accounts/fireworks/models/qwen3', '') is False
 
     def test_hostname_matching_does_not_use_path_substrings(self):
-        assert _route_accepts_reasoning_extra(
+        assert _route_rejects_reasoning_extra(
             'deepseek', 'deepseek-r1', 'https://proxy.example.test/api.openai.com/v1'
-        ) is True
+        ) is False
 
     def test_missing_route_fields_are_not_treated_as_resolved(self):
-        assert _route_accepts_reasoning_extra('', '', '') is False
-        assert _route_accepts_reasoning_extra('custom:relay', '', 'https://relay.example.test/v1') is False
-        assert _route_accepts_reasoning_extra('', 'reasoning-model', '') is False
+        assert _route_rejects_reasoning_extra('', '', '') is True
+        assert _route_rejects_reasoning_extra('custom:relay', '', 'https://relay.example.test/v1') is True
+        assert _route_rejects_reasoning_extra('openrouter', '', '') is True
 
     def test_aux_route_matrix_uses_one_resolved_route_for_request_and_gate(self):
         cases = (
@@ -204,14 +211,14 @@ class TestAuxReasoningExtraRouteContract:
             ('auto', '', '', 'openai', 'gpt-5', '',
              ('openai', 'gpt-5', None), None),
             ('local', '', '', 'custom', 'title-model', 'https://relay.example/v1',
-             ('custom', 'title-model', 'https://relay.example/v1'), None),
+             ('custom', 'title-model', 'https://relay.example/v1'), {'reasoning': {'enabled': False}}),
             ('auto', '@openrouter:deepseek/deepseek-r1:free', '', 'openai', 'gpt-5', '',
              ('openrouter', 'deepseek/deepseek-r1:free', None), {'reasoning': {'enabled': False}}),
             ('auto', '@custom:relay:vendor/model:thinking', 'https://relay.example/v1', 'openai', 'gpt-5', '',
-             ('custom:relay', 'vendor/model:thinking', 'https://relay.example/v1'), None),
+             ('custom:relay', 'vendor/model:thinking', 'https://relay.example/v1'), {'reasoning': {'enabled': False}}),
             # A concrete provider keeps its route; the picker hint names only the model.
             ('custom:relay', '@openrouter:deepseek/deepseek-r1:free', 'https://relay.example/v1', 'openai', 'gpt-5', '',
-             ('custom:relay', 'deepseek/deepseek-r1:free', 'https://relay.example/v1'), None),
+             ('custom:relay', 'deepseek/deepseek-r1:free', 'https://relay.example/v1'), {'reasoning': {'enabled': False}}),
             ('auto', '', '', 'minimax', 'MiniMax-M2.5', 'https://api.minimaxi.com/v1',
              ('minimax', 'MiniMax-M2.5', 'https://api.minimaxi.com/v1'),
              {'reasoning': {'enabled': False}, 'reasoning_split': True}),
@@ -228,7 +235,7 @@ class TestAuxReasoningExtraRouteContract:
             # An explicit relay/model contract with a blank provider is
             # Agent-custom, not a request to borrow the differing main route.
             ('', 'gemma-4-31b-it', 'https://relay.example.test/v1', 'openai', 'gpt-main', 'https://api.openai.com/v1',
-             (None, 'gemma-4-31b-it', 'https://relay.example.test/v1'), None),
+             (None, 'gemma-4-31b-it', 'https://relay.example.test/v1'), {'reasoning': {'enabled': False}}),
         )
         for (
             provider, model, base_url, default_provider, default_model, default_url,
@@ -451,7 +458,9 @@ class TestAuxReasoningExtraRouteContract:
         }), patch('agent.auxiliary_client.call_llm', side_effect=call_llm, create=True):
             generate_title_raw_via_aux('question', 'answer')
 
-        assert captured[-1]['extra_body'] == _title_extra_body()
+        # Reasoning-off stays (the Agent's custom profile owns its wire form);
+        # only the MiniMax-specific reasoning_split is withheld.
+        assert captured[-1]['extra_body'] == _title_extra_body({'reasoning': {'enabled': False}})
 
     @staticmethod
     def _agent_auto_title_request(title_config, main_config):
@@ -577,9 +586,9 @@ class TestAuxReasoningExtraRouteContract:
             generate_title_raw_via_aux('question', 'answer')
 
         request = captured[-1]
-        assert seen['task'] == 'title_generation'
-        assert seen['runtime']['provider'] == 'opencode-zen'
-        assert seen['runtime']['model'] == 'deepseek-v4-flash-free'
+        assert seen.get('task') == 'title_generation'
+        assert seen.get('runtime', {}).get('provider') == 'opencode-zen'
+        assert seen.get('runtime', {}).get('model') == 'deepseek-v4-flash-free'
         assert (request['provider'], request['model'], request['base_url']) == (
             'auto', None, None,
         )
@@ -661,13 +670,12 @@ class TestAuxReasoningExtraRouteContract:
         }), patch('api.streaming._aux_title_main_model_config', return_value={
             'provider': 'custom', 'default': 'main-model',
             'base_url': 'https://candidate.example/v1',
-        }):
+        }, create=True):
             assert generate_title_raw_via_aux('question', 'answer') == ('Title', 'llm_aux')
 
         request = requests[-1]
-        assert (
-            request['provider'], request['model'], request['base_url'],
-            request['api_key'], request['api_mode'],
+        assert tuple(
+            request.get(key) for key in ('provider', 'model', 'base_url', 'api_key', 'api_mode')
         ) == (
             'custom', expected_model, 'https://candidate.example/v1',
             'candidate-key', 'anthropic_messages',
@@ -683,19 +691,26 @@ class TestAuxReasoningExtraRouteContract:
         self, monkeypatch, candidate_provider, candidate_url,
     ):
         """OpenRouter serves vendor/model IDs, so the candidate keeps the override."""
-        from api.streaming import _effective_aux_title_route
-
+        requests = []
         agent_aux = ModuleType('agent.auxiliary_client')
         agent_aux._main_route_target = lambda runtime, task: (
             candidate_provider, 'route-model', candidate_url, 'candidate-key', '',
         )
+        agent_aux.call_llm = lambda **kwargs: requests.append(kwargs) or {
+            'choices': [{'message': {'content': 'Title'}, 'finish_reason': 'stop'}],
+        }
         monkeypatch.setitem(sys.modules, 'agent.auxiliary_client', agent_aux)
-        with patch('api.streaming._aux_title_main_model_config', return_value={
+        with patch('api.streaming._get_aux_title_config', return_value={
+            'provider': 'auto', 'model': 'vendor/title-model', 'base_url': '',
+        }), patch('api.streaming._aux_title_main_model_config', return_value={
             'provider': candidate_provider, 'default': 'route-model', 'base_url': candidate_url,
-        }):
-            route = _effective_aux_title_route('auto', 'vendor/title-model', '')
+        }, create=True):
+            assert generate_title_raw_via_aux('question', 'answer') == ('Title', 'llm_aux')
 
-        assert route == (candidate_provider, 'vendor/title-model', candidate_url)
+        request = requests[-1]
+        assert (request['provider'], request['model'], request['base_url']) == (
+            candidate_provider, 'vendor/title-model', candidate_url or None,
+        )
 
     def test_blank_provider_minimax_global_endpoint_preserves_route_and_extras(self):
         """The canonical global MiniMax endpoint must not inherit the main route."""
@@ -761,7 +776,8 @@ class TestAuxReasoningExtraRouteContract:
         assert (request['provider'], request['model'], request['base_url']) == (
             None, 'gemma-4-31b-it', 'https://relay.example.test/v1',
         )
-        assert request['extra_body'] == _title_extra_body()
+        # Classified on the relay, not on a borrowed OpenAI main route.
+        assert request['extra_body'] == _title_extra_body({'reasoning': {'enabled': False}})
 
     def test_base_url_only_route_is_custom_not_the_anthropic_main_route(self):
         """A URL alone is an auxiliary custom-route contract."""
@@ -944,8 +960,8 @@ class TestResolvedAutoTitleTransportAndFallback:
             side_effect=lambda client, provider: provider,
             create=True,
         ), patch(
-            "api.streaming._route_accepts_reasoning_extra",
-            wraps=_route_accepts_reasoning_extra,
+            "api.streaming._route_rejects_reasoning_extra",
+            wraps=_route_rejects_reasoning_extra,
         ) as gate, patch("agent.auxiliary_client.call_llm", side_effect=call_llm, create=True):
             title, status = generate_title_raw_via_aux("question", "answer")
 
@@ -999,8 +1015,8 @@ class TestResolvedAutoTitleTransportAndFallback:
             side_effect=lambda client, provider: provider,
             create=True,
         ), patch(
-            "api.streaming._route_accepts_reasoning_extra",
-            wraps=_route_accepts_reasoning_extra,
+            "api.streaming._route_rejects_reasoning_extra",
+            wraps=_route_rejects_reasoning_extra,
         ) as gate, patch(
             "agent.auxiliary_client.call_llm", side_effect=call_llm, create=True,
         ):
@@ -1050,8 +1066,8 @@ class TestResolvedAutoTitleTransportAndFallback:
             side_effect=lambda client, provider: provider,
             create=True,
         ), patch(
-            "api.streaming._route_accepts_reasoning_extra",
-            wraps=_route_accepts_reasoning_extra,
+            "api.streaming._route_rejects_reasoning_extra",
+            wraps=_route_rejects_reasoning_extra,
         ) as gate, patch(
             "agent.auxiliary_client.call_llm", side_effect=call_llm, create=True,
         ):
@@ -1127,8 +1143,8 @@ class TestResolvedAutoTitleTransportAndFallback:
             side_effect=lambda client, provider: provider,
             create=True,
         ), patch(
-            "api.streaming._route_accepts_reasoning_extra",
-            wraps=_route_accepts_reasoning_extra,
+            "api.streaming._route_rejects_reasoning_extra",
+            wraps=_route_rejects_reasoning_extra,
         ) as gate, patch("agent.auxiliary_client.call_llm", side_effect=call_llm, create=True):
             title, status = generate_title_raw_via_aux("question", "answer")
 
@@ -1148,14 +1164,19 @@ class TestResolvedAutoTitleTransportAndFallback:
         self, title_model, expected_gate_model,
     ):
         """The request leaves the title model to the Agent; the gate sees what it sends."""
-        from api.streaming import _effective_aux_title_route
+        requests = []
+
+        def call_llm(**kwargs):
+            requests.append(kwargs)
+            return {"choices": [{"message": {"content": "Title"}, "finish_reason": "stop"}]}
 
         main_client = SimpleNamespace(api_key="main-key", base_url="https://main.example/v1")
-        credentials = {}
-        with patch("api.streaming._aux_title_main_model_config", return_value={
+        with patch("api.streaming._get_aux_title_config", return_value={
+            "provider": "auto", "model": title_model, "base_url": "",
+        }), patch("api.streaming._aux_title_main_model_config", return_value={
             "provider": "custom", "default": "main-model",
             "base_url": "https://main.example/v1",
-        }), patch(
+        }, create=True), patch(
             "agent.auxiliary_client._main_route_target",
             return_value=("custom", "main-model", "https://main.example/v1", "main-key", ""),
             create=True,
@@ -1167,14 +1188,18 @@ class TestResolvedAutoTitleTransportAndFallback:
             "agent.auxiliary_client._effective_provider_for_client",
             side_effect=lambda client, provider: provider,
             create=True,
-        ):
-            route = _effective_aux_title_route(
-                "auto", title_model, "", resolved_credentials=credentials,
-            )
+        ), patch(
+            "api.streaming._route_rejects_reasoning_extra",
+            wraps=_route_rejects_reasoning_extra,
+        ) as gate, patch("agent.auxiliary_client.call_llm", side_effect=call_llm, create=True):
+            assert generate_title_raw_via_aux("question", "answer") == ("Title", "llm_aux")
 
-        assert route == ("custom", expected_gate_model, "https://main.example/v1")
-        assert credentials["automatic_request"] is True
-        assert credentials["title_model_override"] == title_model
+        gate.assert_called_once_with("custom", expected_gate_model, "https://main.example/v1")
+        request = requests[-1]
+        assert (request["provider"], request["model"], request["base_url"]) == (
+            "auto", title_model, None,
+        )
+        assert request["main_runtime"]["provider"] == "custom"
 
     def test_named_profile_main_route_does_not_use_root_config(self):
         """Background title preflight and the Agent runtime share the named home."""
