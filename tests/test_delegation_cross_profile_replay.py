@@ -378,3 +378,20 @@ def test_launch_ledger_keeps_the_agents_recovery_and_48h_drop(world):
     assert rows["d-run"][0] == "unknown"
     assert rows["d-old"][1] == "dropped"
     assert "d-platform" in replayed and "d-old" not in replayed
+
+
+def test_past_age_cap_rows_are_dropped_in_a_non_launch_ledger(world):
+    named = world["homes"]["named"]
+    world["sessions"]["s-web"] = "named"
+    _row(named, "d-old", age_hours=49)
+    _row(named, "d-new")
+
+    replayed = [e["delegation_id"] for e in _sweep(named)]
+    rows = _rows(named)
+    # Past the replay cap the row can never be offered again; it must converge
+    # to dropped (like _replay_pending on the launch ledger), not stay pending
+    # forever and strand the origin session's handoff guard.
+    assert rows["d-old"] == ("completed", "dropped")
+    # The recent row is untouched by the age cleanup and is offered for delivery.
+    assert rows["d-new"] == ("completed", "pending")
+    assert replayed == ["d-new"]
