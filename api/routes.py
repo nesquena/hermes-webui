@@ -19039,12 +19039,15 @@ def handle_get(handler, parsed) -> bool:
         try:
             from api.session_ops import session_status
             try:
-                _clear_stale_stream_state(get_session(sid, metadata_only=True))
+                stored = get_session(sid, metadata_only=True)
+            except SessionFileNamesOtherSession:
+                raise
             except KeyError:
                 synth = _sidecarless_session_readonly(handler, sid)
                 if synth is None:
                     raise
                 return j(handler, session_status(sid, session=synth))
+            _clear_stale_stream_state(stored)
             return j(handler, session_status(sid))
         except KeyError:
             return bad(handler, "Session not found", 404)
@@ -21407,6 +21410,8 @@ def handle_post(handler, parsed) -> bool:
                 return bad(handler, "session_id is required", 400)
             try:
                 s = get_session(sid)
+            except SessionFileNamesOtherSession:
+                return bad(handler, "Session not found", 404)
             except KeyError:
                 s = _sidecarless_session_readonly(handler, sid)
                 if s is None:

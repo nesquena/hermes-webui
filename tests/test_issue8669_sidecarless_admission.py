@@ -116,6 +116,38 @@ def test_read_only_routes_keep_their_404s(env, monkeypatch, path, case):
         assert env["synth_calls"] == []
 
 
+@pytest.mark.parametrize("path", ["/api/session/status", "/api/session/draft"])
+def test_existing_mismatched_file_is_never_synthesized(env, monkeypatch, tmp_path, path):
+    from api import models
+
+    monkeypatch.setattr(models, "SESSION_DIR", tmp_path)
+    monkeypatch.setattr(models, "SESSIONS", models.SESSIONS.copy())
+    monkeypatch.setattr(routes, "get_session", models.get_session)
+    file = tmp_path / f"{SID}.json"
+    body = dict(META, title="Desktop", messages=[{"role": "user", "content": "hi"}])
+    file.write_text(json.dumps(body))
+    if path.endswith("draft"):
+        assert models.get_session(SID).session_id == SID
+    body["messages"].append({"role": "assistant", "content": "A longer conversation"})
+    replacement = json.dumps(dict(body, session_id="another_session"))
+    file.write_text(replacement)
+    _get(path, SID)
+    assert env["status"] == 404
+    assert env["synth_calls"] == []
+    assert file.read_text() == replacement
+
+
+def test_cleanup_keyerror_is_not_a_missing_sidecar(env, monkeypatch):
+    def fail_cleanup(session):
+        raise KeyError("cleanup")
+
+    monkeypatch.setattr(routes, "get_session", lambda *a, **kw: _session())
+    monkeypatch.setattr(routes, "_clear_stale_stream_state", fail_cleanup)
+    _get("/api/session/status", SID)
+    assert env["status"] == 404
+    assert env["synth_calls"] == []
+
+
 def test_status_with_a_sidecar_keeps_the_sidecar_path(env, monkeypatch):
     stored = _session()
     cleared = []
