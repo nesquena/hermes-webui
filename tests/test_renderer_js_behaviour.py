@@ -1241,13 +1241,20 @@ class TestEntityDecodeExactlyOnce:
         )
 
     def test_double_encoded_quote_entity_decodes_once(self, driver_path):
-        """`&amp;quot;` must become `&quot;`, not `"`.
+        """`&amp;quot;` and `&amp;#39;` must each decode exactly once.
 
-        Chained replacements decode `&amp;` before `&quot;`, so the quote
-        entity the first replacement just produced gets decoded in the same
-        pass, changing the text a user copies.
+        Chained replacements decode `&amp;` before `&quot;` and `&#39;`, so the
+        quote entities the first replacement just produced get decoded in the
+        same pass, changing the text a user copies.  Both quote forms are
+        pinned here because a single-pass replacement is the only thing that
+        fixes them together.
         """
         out = _render(driver_path, "Copy this: &amp;quot;hello&amp;quot;")
         assert "&quot;hello&quot;" in out, (
             f"`&amp;quot;` must decode exactly once to `&quot;`.  Got: {out!r}"
+        )
+
+        out = _render(driver_path, "Copy this: &amp;#39;hello&amp;#39;")
+        assert "&#39;hello&#39;" in out, (
+            f"`&amp;#39;` must decode exactly once to `&#39;`.  Got: {out!r}"
         )
