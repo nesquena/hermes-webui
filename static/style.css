@@ -2416,6 +2416,14 @@
   .workspace-toggle-btn:disabled{opacity:.38;cursor:not-allowed;}
   .chip.model{color:var(--accent-text);border-color:var(--accent-bg-strong);background:var(--accent-bg);}
   .messages-shell{flex:1;min-height:0;position:relative;display:flex;flex-direction:column;}
+    /* Opt-in ambient context meter (#4378): in-flow like the task strip, so it
+       stays pinned above the scrolling transcript without overlaying content. */
+    .context-usage-bar{flex:0 0 auto;width:100%;height:3px;background:var(--border2);overflow:hidden;}
+    .context-usage-bar[hidden]{display:none;}
+    .context-usage-bar-fill{display:block;height:100%;width:0%;background:var(--muted);transition:width .45s ease,background-color .25s ease;}
+    .context-usage-bar-fill.ctx-mid{background:var(--warning);}
+    .context-usage-bar-fill.ctx-high{background:var(--error);}
+    @media(prefers-reduced-motion:reduce){.context-usage-bar-fill{transition:none;}}
     /* Chat todos tray — an in-flow strip pinned at the top of .messages-shell.
        The tray participates in the shell's flex column, so a collapsed ~35px
        strip pushes the transcript down instead of floating over its first
