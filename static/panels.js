@@ -964,10 +964,22 @@ function _cronProfileOptions(selected){
   return opts.join('');
 }
 
-function _refreshCronProfileSelect(selected){
+function _refreshCronProfileSelect(selected, generation){
+  // A refresh scheduled by a form that has since been replaced must not rebuild
+  // the select owned by the current form (#9574).
+  if (generation !== undefined && generation !== _cronFormGeneration) return;
   const sel = $('cronFormProfile');
   if (!sel) return;
-  const keep = selected === undefined ? sel.value : selected;
+  let keep = selected === undefined ? sel.value : selected;
+  if (selected !== undefined && sel.value !== selected &&
+      sel.dataset && sel.dataset.cronProfileTouched === '1') {
+    // The user already picked a profile in this form; keep it while offered.
+    const current = _cronProfileName(sel.value);
+    const profiles = Array.isArray(_cronProfilesCache) ? _cronProfilesCache : [];
+    if (!current || profiles.some(p => _cronProfileName(p && p.name) === current)) {
+      keep = sel.value;
+    }
+  }
   sel.innerHTML = _cronProfileOptions(keep);
 }
 
@@ -1936,6 +1948,7 @@ let _cronSelectedSkills=[];
 let _cronIsDuplicate = false;
 let _cronSkillsCache=null;
 let _cronProfilesCache=null;
+let _cronFormGeneration=0;
 
 function openCronCreate(){
   if (typeof switchPanel === 'function' && _currentPanel !== 'tasks') switchPanel('tasks');
@@ -1948,7 +1961,8 @@ function openCronCreate(){
   _renderCronForm({ name:'', schedule:'0 9 * * *', prompt:'', deliver:'local', profile:'', toast_notifications:true, model:'', provider:'', isEdit:false });
   _cronSkillsCache = null;
   api('/api/skills').then(d=>{_cronSkillsCache=d.skills||[]; _bindCronSkillPicker();}).catch(()=>{});
-  loadCronProfiles().then(()=>_refreshCronProfileSelect('')).catch(()=>{});
+  const profileGeneration = _cronFormGeneration;
+  loadCronProfiles().then(()=>_refreshCronProfileSelect('', profileGeneration)).catch(()=>{});
   // Mobile: the cron form lives in the main view, which is covered by the
   // full-screen sidebar drawer. Close the drawer so the form is visible (mirror
   // openCronDetail's behaviour); no-op on desktop.
@@ -1981,7 +1995,8 @@ function openCronEdit(job){
   } else {
     _bindCronSkillPicker();
   }
-  loadCronProfiles().then(()=>_refreshCronProfileSelect(job.profile || '')).catch(()=>{});
+  const profileGeneration = _cronFormGeneration;
+  loadCronProfiles().then(()=>_refreshCronProfileSelect(job.profile || '', profileGeneration)).catch(()=>{});
 }
 
 function _renderCronForm({ name, schedule, prompt, deliver, profile, toast_notifications=true, badge_notifications=true, no_agent=false, script='', model='', provider='', isEdit }){
@@ -1989,6 +2004,9 @@ function _renderCronForm({ name, schedule, prompt, deliver, profile, toast_notif
   const body = $('taskDetailBody');
   const empty = $('taskDetailEmpty');
   if (!body || !title) return;
+  // Each render owns a new #cronFormProfile; bump the generation so profile
+  // refreshes scheduled by a previous form become no-ops (#9574).
+  _cronFormGeneration += 1;
   const isNoAgent = !!no_agent;
   const toastNotifications = toast_notifications !== false;
   const badgeNotifications = badge_notifications !== false;
@@ -2112,6 +2130,12 @@ function _renderCronForm({ name, schedule, prompt, deliver, profile, toast_notif
   _populateCronFormModelSelect(model, provider, isNoAgent);
   if (!isNoAgent) _renderCronSkillTags();
   _initCronSchedulePresetControls();
+  const profileSel = $('cronFormProfile');
+  if (profileSel) {
+    profileSel.addEventListener('change', () => {
+      profileSel.dataset.cronProfileTouched = '1';
+    });
+  }
   const focusEl = $('cronFormName');
   if (focusEl) focusEl.focus();
 }
