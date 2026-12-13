@@ -74,6 +74,10 @@ def test_does_not_full_scan_sessions_table(tmp_path, monkeypatch):
             self._real = real_connect(*args, **kw)
         def cursor(self):
             return _TrackingCursor(self._real.cursor())
+        def execute(self, *args, **kwargs):
+            return self._real.execute(*args, **kwargs)
+        def close(self):
+            self._real.close()
         def __enter__(self):
             return self
         def __exit__(self, *a):
@@ -99,6 +103,8 @@ def test_does_not_full_scan_sessions_table(tmp_path, monkeypatch):
     monkeypatch.setattr(sqlite3, "connect", _TrackingConn)
     agent_sessions.read_session_lineage_metadata(db, ["wanted_1", "wanted_2"])
 
+    # Do not let an early connection failure make the no-scan check vacuous.
+    assert any("from sessions" in q.lower() for q in queries), queries
     # No query may select from sessions without a WHERE clause
     bad = [q for q in queries
            if "from sessions" in q.lower()
@@ -242,6 +248,10 @@ def test_in_clause_chunked_for_large_session_set(tmp_path, monkeypatch):
             self._real = real_connect(*args, **kw)
         def cursor(self):
             return _TrackingCursor(self._real.cursor())
+        def execute(self, *args, **kwargs):
+            return self._real.execute(*args, **kwargs)
+        def close(self):
+            self._real.close()
         def __enter__(self): return self
         def __exit__(self, *a): return self._real.__exit__(*a)
         @property

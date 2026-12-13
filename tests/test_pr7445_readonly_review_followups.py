@@ -148,6 +148,42 @@ def test_indexed_projection_keeps_the_correlated_index_seek(tmp_path, monkeypatc
     assert any("idx_messages_session" in step for step in plan), plan
 
 
+@pytest.mark.parametrize("limit", [20, None])
+def test_drained_covering_index_is_chosen_for_actual_projection(tmp_path, monkeypatch, limit):
+    from scripts.ensure_state_db_read_indexes import ensure_read_indexes
+
+    db = tmp_path / "state.db"
+    _make_state_db(db, sessions=60, source="cli", with_index=False)
+    with closing(sqlite3.connect(str(db))) as conn:
+        conn.executescript(_AGENT_MARKER_SQL)
+
+    expected = agent_sessions.read_importable_agent_session_rows(db, limit=limit)
+    assert expected and expected[0]["id"] == "cli-resumed"
+    result = ensure_read_indexes(db, confirmed_drained=True)
+    assert result["idx_messages_session_ts_role"] == "created"
+
+    statements = _capture_listing_sql(monkeypatch)
+    actual = agent_sessions.read_importable_agent_session_rows(db, limit=limit)
+    fields = ("id", "actual_message_count", "actual_user_message_count", "last_activity")
+    assert [tuple(row[k] for k in fields) for row in actual] == [
+        tuple(row[k] for k in fields) for row in expected
+    ]
+    assert len(actual) == (20 if limit is not None else 61)
+    assert actual[0]["actual_message_count"] == 2
+    assert actual[0]["actual_user_message_count"] == 1
+    assert actual[0]["last_activity"] == 5000.0
+
+    # EXPLAIN the SQL emitted by the real listing, with its real parameters,
+    # not a synthetic SELECT forced onto an index with INDEXED BY.
+    assert not any("INDEXED BY" in sql.upper() for sql in statements)
+    plan = _candidate_query_plan(db, statements)
+    assert any(
+        step.startswith(("SEARCH m ", "SEARCH TABLE messages AS m "))
+        and "USING COVERING INDEX idx_messages_session_ts_role " in step
+        for step in plan
+    ), plan
+
+
 # --------------------------------------------------------------------------
 # 2. Read-only URI construction is platform-aware and strictly mode=ro.
 # --------------------------------------------------------------------------
@@ -286,11 +322,12 @@ def test_maintenance_skips_indexes_an_older_schema_cannot_hold(tmp_path, mainten
     assert result == {
         "idx_messages_session": "created",
         "idx_messages_session_role": "created",
+        "idx_messages_session_ts_role": "created",
         "idx_sessions_webui_fingerprint": "skipped",
     }
     with closing(sqlite3.connect(str(path))) as conn:
         names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
-    assert {"idx_messages_session", "idx_messages_session_role"} <= names
+    assert {"idx_messages_session", "idx_messages_session_role", "idx_messages_session_ts_role"} <= names
     assert "idx_sessions_webui_fingerprint" not in names
 
 
