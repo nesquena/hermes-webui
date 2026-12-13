@@ -90,8 +90,8 @@ def test_quota_chip_panels_round_trip():
 
 def test_quota_chip_localized_in_all_locales():
     js = I18N.read_text(encoding="utf-8")
-    assert js.count("settings_label_quota_chip:") == 15, "12 locales expected"
-    assert js.count("settings_desc_quota_chip:") == 15, "12 locales expected"
+    assert js.count("settings_label_quota_chip:") == 16, "16 locales expected"
+    assert js.count("settings_desc_quota_chip:") == 16, "16 locales expected"
 
 
 DE_WINDOW_DESC = (
@@ -112,8 +112,8 @@ def test_quota_chip_window_description_names_the_real_surfaces_and_the_fallback(
     )
     js = I18N.read_text(encoding="utf-8")
     entry = "settings_desc_quota_chip_window: '" + expected.replace("'", "\\'") + "',"
-    assert js.count("settings_desc_quota_chip_window:") == 15
-    # Every locale but German carries the English copy; German is translated (#8787).
+    assert js.count("settings_desc_quota_chip_window:") == 16
+    # Every locale but German and Arabic carries the English copy; both are translated.
     assert js.count(entry) == 14
     assert js.count(DE_WINDOW_DESC) == 1
     html = INDEX.read_text(encoding="utf-8")
@@ -125,9 +125,10 @@ def test_quota_chip_window_label_reads_quota_chip_shows():
     """#8548: the select's label says what it picks ("Quota chip shows"), not the
     ambiguous "Quota chip window". Copy only: the i18n key and select id stay."""
     js = I18N.read_text(encoding="utf-8")
-    assert js.count("settings_label_quota_chip_window:") == 15
-    # Every locale but German carries the English copy; German is translated (#8787).
+    assert js.count("settings_label_quota_chip_window:") == 16
+    # Every locale but German and Arabic carries the English copy; both are translated.
     assert js.count("settings_label_quota_chip_window: 'Quota chip shows',") == 14
+    assert js.count("settings_label_quota_chip_window: 'ما تعرضه شارة الحصة',") == 1
     assert js.count("settings_label_quota_chip_window: 'Angezeigtes Limit im Kontingent-Chip',") == 1
     assert "Quota chip window" not in js
     html = INDEX.read_text(encoding="utf-8")
