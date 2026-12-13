@@ -209,8 +209,15 @@ def test_static_sessions_js_switches_profile_before_opening_all_profiles_row():
     assert "await _openSidebarSession(childSession, {skipLineageResolve:true});" in src
 
 
-def test_static_all_profiles_toggle_is_persisted_and_not_reset_by_profile_switch():
-    """The all-profiles toggle is a shared navigation preference, not per-profile state."""
+def test_static_profile_filter_is_per_window_and_not_reset_by_profile_switch():
+    """The profile filter is per window: it lives in the URL (?sessions_profile=),
+    not in shared localStorage, and a profile switch does not reset it.
+
+    Contract change (per-window profile filter): the old shared
+    ``hermes-show-all-profiles`` key is read once as a migration for a window
+    whose URL does not choose, then removed; it is never written again and no
+    storage event syncs the filter across windows.
+    """
     from pathlib import Path
 
     repo_root = Path(__file__).parent.parent
@@ -218,14 +225,17 @@ def test_static_all_profiles_toggle_is_persisted_and_not_reset_by_profile_switch
     panels_src = (repo_root / 'static' / 'panels.js').read_text(encoding='utf-8')
 
     assert "const SHOW_ALL_PROFILES_STORAGE_KEY = 'hermes-show-all-profiles';" in sessions_src
-    assert "localStorage.setItem(SHOW_ALL_PROFILES_STORAGE_KEY" in sessions_src
+    assert "localStorage.setItem(SHOW_ALL_PROFILES_STORAGE_KEY" not in sessions_src
+    assert "localStorage.removeItem(SHOW_ALL_PROFILES_STORAGE_KEY);" in sessions_src
+    assert "_handleShowAllProfilesStorageEvent" not in sessions_src
+    assert "const SESSIONS_PROFILE_PARAM = 'sessions_profile';" in sessions_src
     assert "_restoreShowAllProfiles();" in sessions_src
-    assert "_setShowAllProfiles(true);renderSessionList({deferWhileInteracting:false});" in sessions_src
-    assert "_setShowAllProfiles(false);renderSessionList({deferWhileInteracting:false});" in sessions_src
+    assert "btn.onclick=()=>{_setSessionProfileFilter(value);renderSessionList({deferWhileInteracting:false});};" in sessions_src
 
     switch_start = panels_src.index("async function switchToProfile(name) {")
     switch_body = panels_src[switch_start:panels_src.index("function openProfileCreate", switch_start)]
     assert "_showAllProfiles = false" not in switch_body
+    assert "_sessionProfileFilter" not in switch_body
 
 
 # ── SHOULD-FIX #2: profile filter must run BEFORE messaging-source dedupe ──
