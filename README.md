@@ -237,6 +237,8 @@ If an AI assistant is helping with install, reinstall, bootstrap, provider setup
 - Model and reasoning-effort selections are restored per session; new-session defaults and legacy-session reasoning fallback use that session's profile configuration, including an authoritative `HERMES_CONFIG_PATH` for root; named profiles use their own `config.yaml` unless the override resolves inside that profile home
 - Browser tab title reflects the active session name
 - CLI session bridge -- CLI sessions from hermes-agent's SQLite store appear in the sidebar with a gold "cli" badge; click to import with full history and reply normally
+  - For a writable Desktop or CLI conversation, pinning, saving a draft, or uploading a file creates a WebUI session file (sidecar) on first use. Workspace uploads use the conversation’s recorded working directory when available.
+  - Checking session status or reading a draft works directly from the Agent’s SQLite store when the sidecar is missing. Both operations leave the session files untouched.
 - Token/cost display -- input tokens, output tokens, estimated cost shown per conversation (toggle in Settings or `/usage` command)
 
 ### Workspace file browser
