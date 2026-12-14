@@ -165,3 +165,59 @@ def test_installation_is_idempotent(monkeypatch, sandbox_roots):
         assert Path(environment_mod.get_sandbox_dir()) == turn
     finally:
         streaming._TURN_BACKEND_CONFIG.reset(token)
+
+
+# 4) ── a bound turn without TERMINAL_SANDBOX_DIR never reads the ambient root ──
+
+def _empty_binding(streaming):
+    return streaming._TURN_BACKEND_CONFIG.set(types.MappingProxyType({}))
+
+
+def test_bound_turn_with_default_root_ignores_another_turns_ambient_dir(
+    monkeypatch, sandbox_roots
+):
+    """Profile B (no ``TERMINAL_SANDBOX_DIR``) must resolve ``{HERMES_HOME}/sandboxes``.
+
+    ``sandbox_roots`` leaves the ambient ``TERMINAL_SANDBOX_DIR`` pointing at
+    another profile's root (what a concurrent turn writes into the process
+    environment).  A bound turn whose frozen config carries no
+    ``TERMINAL_SANDBOX_DIR`` expects the default root, so every consumer must
+    derive it from ``get_hermes_home()`` rather than consulting the environment.
+    """
+    ambient, _turn = sandbox_roots
+    streaming = _install(monkeypatch)
+    expected = Path(environment_mod.get_hermes_home()) / "sandboxes"
+    token = _empty_binding(streaming)
+    try:
+        assert Path(environment_mod.get_sandbox_dir()) == expected
+        assert Path(docker_mod.get_sandbox_dir()) == expected
+        assert Path(ownership_mod.get_sandbox_dir()) == expected
+        assert Path(docker_mod.get_sandbox_dir()) != ambient
+    finally:
+        streaming._TURN_BACKEND_CONFIG.reset(token)
+
+
+def test_uncreatable_sandbox_root_surfaces_instead_of_being_returned(
+    monkeypatch, sandbox_roots
+):
+    """mkdir parity with the installed accessor (review note).
+
+    The wrapper used to swallow the creation failure and hand back a path that
+    does not exist; the bound-turn root now behaves like the installed accessor
+    so a broken root reaches the caller.
+    """
+    ambient, _turn = sandbox_roots
+    streaming = _install(monkeypatch)
+    blocker = Path(tempfile.mkdtemp(prefix="sandbox-root-blocker-")) / "not-a-dir"
+    blocker.write_text("x", encoding="utf-8")
+    uncreatable = types.MappingProxyType(
+        {"TERMINAL_SANDBOX_DIR": str(blocker / "nested")}
+    )
+    token = streaming._TURN_BACKEND_CONFIG.set(uncreatable)
+    try:
+        with pytest.raises(OSError):
+            docker_mod.get_sandbox_dir()
+        with pytest.raises(OSError):
+            ownership_mod.get_sandbox_dir()
+    finally:
+        streaming._TURN_BACKEND_CONFIG.reset(token)

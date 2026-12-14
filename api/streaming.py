@@ -5759,13 +5759,21 @@ def _install_terminal_env_generation_guard() -> None:
                     turn_config = _TURN_BACKEND_CONFIG.get()
                     if turn_config is not None:
                         turn_dir = turn_config.get('TERMINAL_SANDBOX_DIR')
-                        if turn_dir:
-                            p = Path(turn_dir)
-                            try:
-                                p.mkdir(parents=True, exist_ok=True)
-                            except Exception:
-                                pass
-                            return p
+                        # A bound turn without its own root resolves the profile
+                        # default from the wrapped module's get_hermes_home
+                        # (context-local override first), never the
+                        # process-global os.environ another concurrent turn may
+                        # have rewritten during its own setup.
+                        p = (
+                            Path(turn_dir)
+                            if turn_dir
+                            else Path(env_base.get_hermes_home()) / 'sandboxes'
+                        )
+                        # mkdir parity with the installed accessor: an
+                        # uncreatable root surfaces to the caller instead of
+                        # being returned as a path that does not exist.
+                        p.mkdir(parents=True, exist_ok=True)
+                        return p
                     return original_get_sandbox_dir(*args, **kwargs)
 
                 _wrapped_get_sandbox_dir._is_webui_guard = True
