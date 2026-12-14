@@ -178,7 +178,7 @@ def test_create_checks_the_token_is_live_before_reusing_it(isolated_state, monke
 
     seen = {}
 
-    def _stub(snapshot, *, token="", source_session_id=""):
+    def _stub(snapshot, *, token="", source_session_id="", build=None):
         seen["token"] = token
         return {
             "share_token": token or "stub-minted",
