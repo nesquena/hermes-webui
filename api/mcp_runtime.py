@@ -21,6 +21,7 @@ from __future__ import annotations
 import importlib
 import inspect
 import logging
+import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -121,6 +122,12 @@ def accepts_keywords(fn: Callable, *names: str) -> bool:
 # module without it. The helpers keep reading the legacy names; on a store
 # agent they read the store's fields under those names.
 
+# Where ``discover_mcp_tools``, ``register_mcp_servers`` and ``get_mcp_status``
+# live once ``tools.mcp_tool`` no longer has them, tried in order: the discovery
+# alias, then ``tools.mcp.manager`` (Agent main, for when the alias goes). Every
+# lookup of these three uses this one tuple, so none is left behind.
+MCP_FUNCTION_HOMES = ("tools.mcp_tool_discovery", "tools.mcp.manager")
+
 _STORE_FIELDS = {
     "_servers": "servers",
     "_lock": "lock",
@@ -160,17 +167,32 @@ def mcp_ledger() -> Any:
     and ``_lock``, else a ``_StoreLedger`` over the agent's ``MCPRuntimeStore``.
     Raises ``ImportError`` when the agent has neither.
     """
+    core_error = None
     try:
         # Full-name import: works with a stubbed module and no ``tools`` package.
         core = importlib.import_module("tools.mcp_tool")
-    except Exception:
-        core = None
+    except Exception as exc:
+        core, core_error = None, exc
     if core is not None and hasattr(core, "_servers") and hasattr(core, "_lock"):
         return core
     try:
         store = importlib.import_module("tools.mcp.models").get_runtime_store()
     except Exception as exc:
-        raise ImportError("Hermes Agent MCP runtime ledger not found") from exc
+        # No store (a module-global Agent): a failed tools.mcp_tool import is the
+        # real reason. Either the store module is missing or it predates
+        # get_runtime_store (Agent main e4a266ea3753 through f9660bdf14bf). Any
+        # other store failure, including an AttributeError raised inside
+        # get_runtime_store(), is its own cause. (AttributeError.name/.obj: 3.10+.)
+        no_store = (
+            isinstance(exc, ModuleNotFoundError) and exc.name in ("tools", "tools.mcp", "tools.mcp.models")
+        ) or (
+            isinstance(exc, AttributeError)
+            and exc.name == "get_runtime_store"
+            and exc.obj is sys.modules.get("tools.mcp.models")
+        )
+        raise ImportError("Hermes Agent MCP runtime ledger not found") from (
+            core_error if core_error is not None and no_store else exc
+        )
     return _StoreLedger(store)
 
 
