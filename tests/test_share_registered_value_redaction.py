@@ -1486,3 +1486,51 @@ def test_a_long_message_holding_a_registered_value_builds_quickly(vault, redacti
     elapsed = time.perf_counter() - start
     assert published == _VAULT_MASK
     assert elapsed < 1.0, f"{elapsed:.2f}s"
+
+
+@pytest.fixture
+def plugin_patterns():
+    """The Agent's plugin redaction patterns, reset before and after."""
+    redact = pytest.importorskip("agent.redact", reason="hermes-agent not installed")
+    if not all(hasattr(redact, n) for n in ("register_redaction_patterns", "_reset_plugin_redaction_patterns")):
+        pytest.skip("installed agent.redact has no plugin redaction patterns")
+    redact._reset_plugin_redaction_patterns()
+    yield redact
+    redact._reset_plugin_redaction_patterns()
+
+
+_SCHEMA_ROWS = {
+    "role": [{"role": "user", "content": "Visible question"}, {"role": "assistant", "content": "Visible answer"}],
+    "type": [{"role": "user", "content": [{"type": "text", "text": "Visible question"}]},
+             {"role": "assistant", "content": "Visible answer"}],
+    "_source": [{"role": "user", "content": "Public question"},
+                {"role": "user", "content": "DUMMYPRIVATEHANDOFF98", "_source": "delegation_wakeup"}],
+}
+
+
+def _assert_schema_kept(schema, share):
+    published = json.dumps(share)
+    if schema == "_source":
+        assert _texts(share)[1:] == ["Public question"]
+        assert "DUMMYPRIVATEHANDOFF98" not in published
+    else:
+        assert [m["role"] for m in share["messages"]] == ["user", "assistant"]
+        assert "Visible question" in published and "Visible answer" in published
+
+
+@pytest.mark.parametrize("schema", ["role", "type", "_source"])
+def test_a_schema_field_masked_by_an_earlier_registration_keeps_the_transcript(vault, plugin_patterns, schema):
+    plugin_patterns.register_redaction_patterns([r"dummyplugin_[a-z0-9]{24}"], source="test")
+    word = {"role": "user", "type": "text", "_source": "wakeup"}[schema]
+    original = "delegation_wakeup" if schema == "_source" else word
+    vault.register_vault_redaction_value(word)
+    primed = helpers._redact_text(original, _enabled=True)
+    assert primed != original
+    vault.clear_vault_redaction_values()
+    _assert_schema_kept(schema, _snapshot("Synthetic", _SCHEMA_ROWS[schema]))
+
+
+@pytest.mark.parametrize("schema,pattern", [("role", r"user"), ("type", r"text"), ("_source", r"delegation_wakeup")])
+def test_a_schema_field_a_plugin_pattern_matches_keeps_the_transcript(plugin_patterns, schema, pattern):
+    plugin_patterns.register_redaction_patterns([pattern], source="test")
+    _assert_schema_kept(schema, _snapshot("Synthetic", _SCHEMA_ROWS[schema]))

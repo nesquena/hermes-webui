@@ -116,20 +116,19 @@ def _withheld_if_holding(text):
 
 
 def _with_source_schema(walked, source):
-    """``walked`` with each schema field that holds a registered value taken back from ``source``.
+    """``walked`` with the schema fields a share reads taken back from ``source``.
 
-    redact_session_data walks every message value, so a registered value such
-    as "user" can mask a role or a part type there. A share keeps only the
-    walked prose. A field that holds no value stays as the walk left it.
+    redact_session_data walks every message value, and when it sends a role or
+    a part type through the Agent redactor a registered value such as "user"
+    masks it. A share keeps only the walked prose.
     """
     if not isinstance(walked, dict) or not isinstance(source, dict):
         return walked
-    out = {**walked, **{k: source[k] for k in ("role", "_source") if _registry_marker(source.get(k))}}
+    out = {**walked, **{k: source[k] for k in ("role", "timestamp", "_source") if k in source}}
     parts, source_parts = walked.get("content"), source.get("content")
     if isinstance(parts, list) and isinstance(source_parts, list) and len(parts) == len(source_parts):
         out["content"] = [
-            {**p, "type": sp["type"]}
-            if isinstance(p, dict) and isinstance(sp, dict) and _registry_marker(sp.get("type")) else p
+            {**p, "type": sp["type"]} if isinstance(p, dict) and isinstance(sp, dict) and "type" in sp else p
             for p, sp in zip(parts, source_parts, strict=True)
         ]
     return out
