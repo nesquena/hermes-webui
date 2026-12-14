@@ -5157,7 +5157,10 @@ def _release_env_execution_lease(env) -> None:
                      exc_info=True)
 
 
-def _begin_turn_generation(profile_runtime_env: dict | None) -> None:
+def _begin_turn_generation(
+    profile_runtime_env: dict | None,
+    base_env: Mapping | None = None,
+) -> None:
     """Turn-setup entry: ONE generation-lock transaction, fail-closed.
 
     Under a single ``_backend_generation_lock`` hold the effective backend
@@ -5189,7 +5192,10 @@ def _begin_turn_generation(profile_runtime_env: dict | None) -> None:
     """
     try:
         with _backend_generation_lock:
-            turn_config = _normalize_backend_config(profile_runtime_env)
+            turn_config = _normalize_backend_config(
+                profile_runtime_env,
+                base_env=base_env,
+            )
             stale_generation = _publish_backend_identity(turn_config)
             generation = _current_backend_generation
             _TURN_BACKEND_GENERATION.set(generation)
@@ -5764,11 +5770,16 @@ def _install_terminal_env_generation_guard() -> None:
                         # (context-local override first), never the
                         # process-global os.environ another concurrent turn may
                         # have rewritten during its own setup.
-                        p = (
-                            Path(turn_dir)
-                            if turn_dir
-                            else Path(env_base.get_hermes_home()) / 'sandboxes'
-                        )
+                        if turn_dir:
+                            p = Path(turn_dir)
+                        else:
+                            _get_hermes_home = getattr(env_base, 'get_hermes_home', None)
+                            _hermes_home = (
+                                Path(_get_hermes_home())
+                                if callable(_get_hermes_home)
+                                else Path.home() / '.hermes'
+                            )
+                            p = _hermes_home / 'sandboxes'
                         # mkdir parity with the installed accessor: an
                         # uncreatable root surfaces to the caller instead of
                         # being returned as a path that does not exist.
@@ -16980,6 +16991,7 @@ def _run_agent_streaming(
                 snapshot_skill_home_modules,
                 get_hermes_home_for_profile,
                 get_profile_runtime_env,
+                operator_env,
                 _skill_modules_support_profile_home,
                 _SKILL_HOME_MODULE_PATCH_LOCK,
             )
@@ -16988,12 +17000,14 @@ def _run_agent_streaming(
             _streaming_cron_profile_home_token = _STREAMING_CRON_PROFILE_HOME.set(_profile_home)
             _profile_runtime_env = get_profile_runtime_env(_profile_home_path)
             _safe_profile_runtime_env = filter_runtime_env_for_gateway_parity(_profile_runtime_env)
+            _operator_base_env = operator_env()
         except ImportError:
             # #8517: never the shared HERMES_HOME env mirror (another profile's
             # worker may hold it); '' turns memory off for the turn.
             _profile_home = session_profile_home_or_empty(s)
             _profile_runtime_env = {}
             _safe_profile_runtime_env = {}
+            _operator_base_env = {}
             patch_skill_home_modules = None
             snapshot_skill_home_modules = None
             restore_skill_home_modules = None
@@ -17305,7 +17319,7 @@ def _run_agent_streaming(
             _begin_turn_generation({
                 **_safe_profile_runtime_env,
                 'TERMINAL_CWD': str(s.workspace),
-            })
+            }, base_env=_operator_base_env)
             _token_sent = False  # tracks whether any streamed tokens were sent
             _self_healed = False  # (#1401) prevents infinite self-heal retries
             # Bound before resolution so both self-heal paths can test it.
