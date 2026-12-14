@@ -37565,7 +37565,7 @@ def _session_compression_marker_key(session) -> str | None:
                 if ts_val is None:
                     ts_val = m.get("timestamp")
                 ts = "" if ts_val is None else str(ts_val)
-                return f"{role}:{ts}:{c_str}"
+                return hashlib.sha256(f"{role}:{ts}:{c_str}".encode("utf-8")).hexdigest()
     return None
 
 
@@ -38201,7 +38201,7 @@ def _handle_session_handoff(handler, body, *, diag=None):
         )
 
     return j(handler, {
-        "session": s.compact() | {"messages": s.messages},
+        "session": public_session_projection(s.compact() | {"messages": s.messages}),
         "handoff_source": sid,
         "handoff_compressed": True,
         "announcement": announcement,

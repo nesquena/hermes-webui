@@ -2083,7 +2083,7 @@ class Session:
         _h_comp = handoff_compressed if handoff_compressed is not None else kwargs.get('handoff_compressed')
         self.handoff_compressed = bool(_h_comp) if _h_comp is not None else None
         self.handoff_consumed_anchor = (
-            str(handoff_consumed_anchor).strip()
+            str(handoff_consumed_anchor).strip() or None
             if handoff_consumed_anchor is not None
             else (str(kwargs.get('handoff_consumed_anchor') or '').strip() or None)
         )
@@ -2997,7 +2997,6 @@ class Session:
                 'handoff_source_session_id': self.handoff_source_session_id,
                 'handoff_created_at': self.handoff_created_at,
                 'handoff_compressed': self.handoff_compressed,
-                **({'handoff_consumed_anchor': self.handoff_consumed_anchor} if self.handoff_consumed_anchor else {}),
             } if (self.handoff_source_session_id or self.handoff_compressed) else {}),
             # #6672: immutable workspace captured at session creation, exposed so
             # the UI can distinguish it from the live `workspace` field (which
