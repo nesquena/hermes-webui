@@ -1309,7 +1309,7 @@ def test_a_value_registered_for_the_owner_after_publishing_is_withheld_on_read(s
 
 
 def test_the_sessions_profile_owns_the_share_over_the_requests(state, vault, owner_vault):
-    """A session that records its profile is checked against that profile's registry, not the request's."""
+    """A session that records its profile is withheld for that profile's registry; the request's is masked as master masks it."""
     from api import shares
 
     owner_vault(_VAULT_VALUE)
@@ -1321,7 +1321,31 @@ def test_the_sessions_profile_owns_the_share_over_the_requests(state, vault, own
     with _request_profile("default"):
         snapshot = shares.build_share_snapshot(session)
     assert snapshot["owner_profile"] == _OWNER
-    assert [m["content"] for m in snapshot["messages"]] == [_VAULT_MASK, f"the request's {_OTHER_VALUE}"]
+    assert [m["content"] for m in snapshot["messages"]] == [_VAULT_MASK, f"the request's {_VAULT_MASK}"]
+
+
+def test_a_named_profiles_share_masks_the_server_profiles_values_as_master_does(state, owner_home, registry, redaction_setting):
+    """A value of the server's own profile is masked in place in a named profile's share, as on master, not published."""
+    register, mask = registry
+    register(_OTHER_VALUE)  # the process's (default) profile; the owner's registries stay empty
+    with _request_profile("default"):
+        share = _snapshot(f"Run {_OTHER_VALUE}", [
+            {"role": "user", "content": f"[alpha] value of default {_OTHER_VALUE} here"},
+            {"role": "assistant", "content": "done"},
+        ], profile=_OWNER)
+    assert share["owner_profile"] == _OWNER
+    assert _texts(share) == [f"Run {mask}", f"[alpha] value of default {mask} here", "done"]
+    assert _OTHER_VALUE not in json.dumps(share)
+
+
+def test_a_named_profiles_share_leaves_no_unmasked_server_value_in_the_redaction_cache(state, owner_home, vault):
+    """Building a named profile's share doesn't memoize the server profile's value text unmasked."""
+    vault.register_vault_redaction_value(_OTHER_VALUE)
+    text = f"private key note {_OTHER_VALUE} DUMMYcacheonly41"
+    assert helpers._might_contain_sensitive_text_uncached(text), "precondition: the text reaches the memoized redactor"
+    with _request_profile("default"):
+        _snapshot("Synthetic", [{"role": "user", "content": text}], profile=_OWNER)
+        assert _OTHER_VALUE not in helpers._redact_text(text, _enabled=True)
 
 
 # ── A profile home reached through a symlink ────────────────────────────────

@@ -155,9 +155,10 @@ def _share_rows(walked, originals) -> list:
 # The Agent keeps registered values per profile home and finds the home with
 # hermes_constants.get_hermes_home(): a context-local override, else the
 # process's HERMES_HOME, which names whichever profile WebUI last pointed it
-# at. A share is checked against its owner's registries: the build binds the
-# owner's home, and the snapshot records the owner so that an anonymous read
-# binds it again. The recorded owner is internal; the public view omits it.
+# at. A share is checked against its owner's registries: the build's checks
+# for a registered value bind the owner's home (its other passes don't), and
+# the snapshot records the owner so that an anonymous read binds it again.
+# The recorded owner is internal; the public view omits it.
 SHARE_OWNER_PROFILE_KEY = "owner_profile"
 SHARE_OWNER_UNRESOLVED_MESSAGE = "This conversation can't be shared because its profile could not be determined."
 
@@ -1268,13 +1269,16 @@ def build_share_snapshot(session) -> dict:
     records the owner under SHARE_OWNER_PROFILE_KEY for write_share_snapshot.
     """
     owner, home = _share_owner(session)
-    with _registries_of(home):
-        snapshot = _build_share_snapshot(session)
+    snapshot = _build_share_snapshot(session, owner_home=home)
     snapshot[SHARE_OWNER_PROFILE_KEY] = owner
     return snapshot
 
 
-def _build_share_snapshot(session) -> dict:
+def _build_share_snapshot(session, owner_home=None) -> dict:
+    # Only the checks for a registered value bind the owner's home
+    # (owner_home). Every other pass runs under the home it runs under on
+    # master, so a field holding no owner value is published as master
+    # publishes it, the server profile's values masked in place included.
     raw_dict = getattr(session, "__dict__", {}) or {}
     # redact_session_data respects the api_redact_enabled setting; keep it as a
     # first pass, but the per-message sanitizer below applies ALWAYS-ON credential
@@ -1315,7 +1319,9 @@ def _build_share_snapshot(session) -> dict:
         pass
     _allowed_roots_tuple: tuple[Path, ...] = tuple(_allowed_roots)
     safe_messages = []
-    for raw, withhold in _share_rows(safe_session.get("messages") or [], raw_dict.get("messages")):
+    with _registries_of(owner_home):
+        rows = _share_rows(safe_session.get("messages") or [], raw_dict.get("messages"))
+    for raw, withhold in rows:
         sanitized = _sanitize_message(
             raw, redact_paths=redact_paths, allowed_roots=_allowed_roots_tuple,
             trusted_roots=_trusted_roots,
@@ -1324,7 +1330,8 @@ def _build_share_snapshot(session) -> dict:
             # A text whose original held a registered value is published as the
             # marker alone. Any other text is checked once more as published:
             # the embed or a path marker can complete a value.
-            sanitized["content"] = withhold or _withheld_if_holding(sanitized["content"])
+            with _registries_of(owner_home):
+                sanitized["content"] = withhold or _withheld_if_holding(sanitized["content"])
             safe_messages.append(sanitized)
     if not safe_messages:
         raise ValueError("This conversation has no shareable messages yet.")
@@ -1338,7 +1345,8 @@ def _build_share_snapshot(session) -> dict:
     # Withheld when the original title, or the fallback, holds a registered value.
     original_title = raw_dict.get("title")
     original_title = original_title if isinstance(original_title, str) and original_title else "Untitled"
-    title = _registry_marker(original_title) or _withheld_if_holding(title)
+    with _registries_of(owner_home):
+        title = _registry_marker(original_title) or _withheld_if_holding(title)
     return {
         "title": title,
         "messages": safe_messages,
