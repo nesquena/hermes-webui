@@ -298,10 +298,12 @@ class TestContinuationIdNormalization:
 class TestWriterWiring:
     def test_streaming_registers_one_record(self):
         src = Path(__file__).parents[1].joinpath("api", "streaming.py").read_text(encoding="utf-8")
-        assert "register_pending_goal_continuation(session_id, continuation_prompt)" in src, (
+        assert "register_pending_goal_continuation_if_current(" in src, (
             "streaming.py must register the goal-continuation record through "
-            "api.goals.register_pending_goal_continuation"
+            "the clear-fenced api.goals mutator"
         )
+        assert "clear_generation=_stream_clear_generation" in src
+        assert "stream_was_current=_goal_stream_was_current" in src
         assert "PENDING_GOAL_CONTINUATION_PROMPTS[session_id]" not in src, (
             "streaming.py must not write the prompt map directly — the record "
             "is one object maintained by api.goals"
@@ -312,10 +314,12 @@ class TestWriterWiring:
 
     def test_gateway_registers_one_record(self):
         src = Path(__file__).parents[1].joinpath("api", "gateway_chat.py").read_text(encoding="utf-8")
-        assert "register_pending_goal_continuation(session_id, continuation_prompt)" in src, (
+        assert "register_pending_goal_continuation_if_current(" in src, (
             "gateway_chat.py must register the goal-continuation record through "
-            "api.goals.register_pending_goal_continuation"
+            "the clear-fenced api.goals mutator"
         )
+        assert "clear_generation=_goal_clear_generation" in src
+        assert "stream_was_current=_goal_stream_was_current" in src
         assert "PENDING_GOAL_CONTINUATION_PROMPTS[session_id]" not in src, (
             "gateway_chat.py must not write the prompt map directly — the record "
             "is one object maintained by api.goals"

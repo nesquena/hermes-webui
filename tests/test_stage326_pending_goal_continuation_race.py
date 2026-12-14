@@ -217,12 +217,12 @@ def test_goal_continue_set_marker_before_emitting_event():
     record to consume."""
     src = _read_streaming()
     m = re.search(
-        r"register_pending_goal_continuation\(session_id, continuation_prompt\)",
+        r"register_pending_goal_continuation_if_current\(",
         src,
     )
     assert m is not None, (
-        "streaming.py must register the continuation record via "
-        "register_pending_goal_continuation(session_id, continuation_prompt)"
+        "streaming.py must register the continuation record via the "
+        "clear-fenced register_pending_goal_continuation_if_current hook"
     )
     add_idx = m.start()
 
@@ -239,8 +239,8 @@ def test_goal_continue_set_marker_before_emitting_event():
     # The SSE event fires only when the registration succeeded.
     # #7855: registration returns the continuation ID (not a bool), so the
     # gate is now ``if not continuation_id``.
-    assert "if not register_pending_goal_continuation(" in src or (
-        "continuation_id = register_pending_goal_continuation(" in src
+    assert "if not register_pending_goal_continuation_if_current(" in src or (
+        "continuation_id = register_pending_goal_continuation_if_current(" in src
         and "if not continuation_id:" in src
     ), (
         "the goal_continue SSE event must be gated on the record "
