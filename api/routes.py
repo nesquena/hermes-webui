@@ -33226,7 +33226,9 @@ def _handle_chat_sync(handler, body):
             # profile-less sessions.
             # The expansion must run with this session's profile env bound:
             # the HTTP handler thread for POST /api/chat has no profile-
-            # scoped thread-local env, so an unbound _expand_env_vars() would
+            # scoped thread-local env of its own (the enclosing
+            # _session_profile_request_scope binds the same env; this inner
+            # binding nests inside it), so an unbound _expand_env_vars() would
             # resolve ${VAR} against the server process env (the process-
             # wide profile's .env). A different process value would apply the
             # wrong provider routing, while the streaming path (which binds
