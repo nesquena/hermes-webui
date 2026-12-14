@@ -33060,6 +33060,30 @@ def _current_cwd_sync_target(sid):
         return (cur.session_id, cur.workspace, getattr(cur, "profile", None))
 
 
+@contextlib.contextmanager
+def _session_profile_request_scope(session, purpose):
+    """Hold *session*'s profile on this request thread for provider resolution and the agent call, in the
+    streaming turn's order: the profile home (memory fails closed if it cannot be held), then (#9187) the
+    routed Agent secret scope for another profile than the process's own, then the profile env bound to
+    this thread with the process-env fallback blocked, so WebUI's own key reads (custom provider
+    ``key_env`` / ``${VAR}`` / ``CUSTOM_<SLUG>_API_KEY``) never fall through to the server's os.environ.
+    Thread/context-local only: nothing is mirrored into os.environ and no lock is taken. Yields
+    ``(profile_home, memory_fail_closed_reason)``; released in reverse on every exit."""
+    from api.profiles import profile_env_for_thread_readonly
+
+    profile_home = session_profile_home_or_empty(session)
+    with contextlib.ExitStack() as stack:
+        reason = stack.enter_context(profile_home_turn_scope(profile_home))
+        try:
+            from api.profiles import bind_routed_profile_secret_scope, reset_routed_profile_secret_scope
+        except ImportError:
+            pass
+        else:
+            stack.callback(reset_routed_profile_secret_scope, bind_routed_profile_secret_scope(profile_home))
+        stack.enter_context(profile_env_for_thread_readonly(session, purpose, logger_override=logger))
+        yield profile_home, reason
+
+
 def _handle_chat_sync(handler, body):
     """Fallback synchronous chat endpoint (POST /api/chat). Not used by frontend."""
     # Builds an in-process agent; a gateway-backed WebUI must not execute a
@@ -33120,29 +33144,14 @@ def _handle_chat_sync(handler, body):
         old_session_key = os.environ.get("HERMES_SESSION_KEY")
         os.environ["HERMES_EXEC_ASK"] = "1"
         os.environ["HERMES_SESSION_KEY"] = s.session_id
-    # #8517 all-r1 finding 4: the session's profile home is held from provider
-    # resolution through the end of run_conversation (closed in ``finally``).
+    # #8517 all-r1 finding 4: the session's profile (home, secret scope, thread env) is
+    # held from provider resolution through the end of run_conversation (closed in ``finally``).
     _sync_turn_scope = contextlib.ExitStack()
     try:
         AIAgent = require_ai_agent_class()
-        # In the streaming turn's order: the session's profile home first, so provider resolution
-        # (its .env, config.yaml and auth.json reads), construction, run_conversation and every
-        # memory hook run in it; if it cannot be held, the agent is built without memory. Then
-        # (#9187) a session of another profile than the process's own runs under that profile's
-        # routed Agent secret scope, so get_secret/get_env_value never fall through to the server's
-        # os.environ: a no-op for the process profile and for an Agent without secret scopes.
-        _sync_profile_home = session_profile_home_or_empty(s)
-        _sync_turn_scope_reason = _sync_turn_scope.enter_context(
-            profile_home_turn_scope(_sync_profile_home)
+        _sync_profile_home, _sync_turn_scope_reason = _sync_turn_scope.enter_context(
+            _session_profile_request_scope(s, "synchronous chat")
         )
-        try:
-            from api.profiles import bind_routed_profile_secret_scope, reset_routed_profile_secret_scope
-        except ImportError:
-            pass
-        else:
-            _sync_turn_scope.callback(
-                reset_routed_profile_secret_scope, bind_routed_profile_secret_scope(_sync_profile_home)
-            )
 
         with CHAT_LOCK:
             from api.config import resolve_model_provider
@@ -36510,6 +36519,7 @@ def _handle_session_compress(handler, body):
     if getattr(s, "active_stream_id", None):
         return bad(handler, "Session is still streaming; wait for the current turn to finish.", 409)
 
+    _profile_scope = contextlib.ExitStack()
     try:
         from api.streaming import _sanitize_messages_for_api
 
@@ -36595,6 +36605,8 @@ def _handle_session_compress(handler, body):
         from api.oauth import resolve_runtime_provider_with_anthropic_env_lock
         import hermes_cli.runtime_provider as _runtime_provider
         AIAgent = require_ai_agent_class()
+        # The session's profile for provider resolution and the compression call (closed below).
+        _profile_scope.enter_context(_session_profile_request_scope(s, "manual compression"))
 
         resolved_model, resolved_provider, resolved_base_url = _cfg.resolve_model_provider(
             _cfg.model_with_provider_context(s.model, getattr(s, "model_provider", None))
@@ -36675,6 +36687,7 @@ def _handle_session_compress(handler, body):
             new_tokens,
             focus_topic=focus_topic,
         )
+        _profile_scope.close()
 
         with _cfg._get_session_agent_lock(sid):
             # Re-read messages to detect concurrent edits during the LLM call.
@@ -36750,6 +36763,8 @@ def _handle_session_compress(handler, body):
     except Exception as e:
         logger.warning("Manual session compression failed: %s", e)
         return bad(handler, f"Compression failed: {_sanitize_error(e)}")
+    finally:
+        _profile_scope.close()
 
 
 def _handle_conversation_rounds(handler, body):
@@ -37290,6 +37305,7 @@ def _handle_handoff_summary(handler, body):
             "rounds": rounds,
             "fallback": True,
         })
+    _profile_scope = contextlib.ExitStack()
     try:
         ensure_agent_runtime_current()
         import api.config as _cfg
@@ -37302,6 +37318,7 @@ def _handle_handoff_summary(handler, body):
         resolved_provider = None
         resolved_base_url = None
         session_model_provider = None
+        s_obj = None
         try:
             from api.models import get_session
             s_obj = get_session(sid)
@@ -37319,6 +37336,8 @@ def _handle_handoff_summary(handler, body):
         except Exception:
             pass
 
+        # The session's profile for provider resolution and the summary call (closed below).
+        _profile_scope.enter_context(_session_profile_request_scope(s_obj, "handoff summary"))
         model_for_resolution = _cfg.model_with_provider_context(
             resolved_model, session_model_provider
         )
@@ -37432,6 +37451,7 @@ def _handle_handoff_summary(handler, body):
                 agent.release_clients()
             except Exception:
                 pass
+        _profile_scope.close()
         if not summary_text:
             summary_text = _fallback_handoff_summary(msgs)
             fallback = True
@@ -37488,6 +37508,8 @@ def _handle_handoff_summary(handler, body):
             "fallback": True,
             "warning": f"Summary generation used local fallback: {_sanitize_error(e)}",
         })
+    finally:
+        _profile_scope.close()
 
 
 _STALE_PROFILE_WRITE_TEXT = {

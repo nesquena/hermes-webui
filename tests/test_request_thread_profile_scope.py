@@ -1,0 +1,328 @@
+"""The request-thread profile scope of the synchronous agent endpoints (#9187).
+
+``POST /api/chat`` (``_handle_chat_sync``), ``POST /api/session/handoff-summary``
+(``_handle_handoff_summary``) and ``POST /api/session/compress`` (``_handle_session_compress``)
+resolve a provider and call an agent on the HTTP request thread. Each runs that span inside
+``_session_profile_request_scope``: the session's profile home, its routed Agent secret scope and its
+profile env bound to the thread with the process-env fallback blocked, as the streaming worker resolves
+and runs a turn. A named profile's custom-provider ``key_env`` and built-in provider keys then come
+from that profile, never from the server's ``os.environ`` (which holds the root ``.env``).
+
+These tests run the REAL ``resolve_model_provider`` and ``_resolve_agent_connection_bundle`` against
+real profile homes; only the Agent class (and, without an installed Agent, its runtime-provider module)
+is a stand-in.
+"""
+from __future__ import annotations
+
+import io
+import json
+import sys
+import types
+import uuid
+from pathlib import Path
+
+import pytest
+
+import api.config as config_mod
+import api.profiles as profiles
+from tests.test_named_turn_secret_scope import _AGENT, SENTINEL, needs_agent, tree  # noqa: F401
+
+if _AGENT:
+    from tests.test_named_turn_secret_scope import HC, SS
+
+CORP_CONFIG = """model:
+  default: corp-model
+  provider: custom:corp
+custom_providers:
+  - name: corp
+    base_url: http://127.0.0.1:9/v1
+    key_env: CORP_KEY
+    model: corp-model
+"""
+# CORP_KEY / OPENROUTER_API_KEY: root's are in its .env and (loaded at startup) os.environ; alpha has
+# its own OPENROUTER_API_KEY but no CORP_KEY; beta has both of its own.
+ENV_LINES = {
+    "default": {"CORP_KEY": "root-corp-v", "OPENROUTER_API_KEY": "root-or-v"},
+    "alpha": {"OPENROUTER_API_KEY": "alpha-or-v"},
+    "beta": {"CORP_KEY": "beta-corp-v", "OPENROUTER_API_KEY": "beta-or-v"},
+}
+HANDLERS = ("chat_sync", "compress", "handoff")
+MESSAGES = [{"role": "user", "content": "one"}, {"role": "assistant", "content": "two"},
+            {"role": "user", "content": "three"}, {"role": "assistant", "content": "four"}]
+
+
+class _Handler:
+    def __init__(self):
+        self.headers = {}
+        self.status = None
+        self.wfile = io.BytesIO()
+
+    def send_response(self, status):
+        self.status = status
+
+    def send_header(self, _name, _value):
+        return None
+
+    def end_headers(self):
+        return None
+
+    def payload(self):
+        raw = self.wfile.getvalue().decode("utf-8")
+        return json.loads(raw) if raw else None
+
+
+def _observe() -> dict:
+    """What the agent sees on this thread: WebUI's thread env and, with an Agent, its home and secrets."""
+    from api.config import _thread_ctx
+
+    env = getattr(_thread_ctx, "env", None) or {}
+    seen = {"thread_corp": env.get("CORP_KEY"), "block": bool(getattr(_thread_ctx, "block_process_env_fallback", False)),
+            "thread_home": env.get("HERMES_HOME")}
+    if _AGENT:
+        seen["home"] = Path(HC.get_hermes_home())
+        seen["secret"] = {n: SS.get_secret(n) for n in ("CORP_KEY", "OPENROUTER_API_KEY", "PROOF_ROOT_ONLY")}
+    return seen
+
+
+def _thread_state() -> dict:
+    from api.config import _thread_ctx
+
+    state = {"env": dict(getattr(_thread_ctx, "env", None) or {}),
+             "block": bool(getattr(_thread_ctx, "block_process_env_fallback", False))}
+    if _AGENT:
+        state["override"] = HC.get_hermes_home_override()
+        state["secret_scope"] = SS.current_secret_scope()
+    return state
+
+
+def _capture_agent_cls(record, *, fail):
+    """A stand-in AIAgent recording its constructor kwargs and what its agent call sees; *fail* raises there."""
+
+    def call(_self):
+        record["call"] = _observe()
+        if fail:
+            raise RuntimeError(SENTINEL)
+
+    class _Completions:
+        def create(self, **_kw):
+            call(None)
+            message = types.SimpleNamespace(content="- Finish the setup and reply to the open question.")
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(
+                message=message, finish_reason="stop", stop_reason=None)])
+
+    class CaptureAgent:
+        def __init__(self, **kwargs):
+            record["kwargs"] = kwargs
+            record["construct"] = _observe()
+            self.session_id = kwargs.get("session_id")
+            self.model = kwargs.get("model")
+            self.provider = kwargs.get("provider")
+            self.base_url = kwargs.get("base_url")
+            self._memory_manager = None
+            self.reasoning_config = None
+            self.context_compressor = types.SimpleNamespace(compress=self._compress)
+
+        def run_conversation(self, **kwargs):  # POST /api/chat
+            call(self)
+            history = list(kwargs.get("conversation_history") or [])
+            return {"messages": history + [{"role": "user", "content": kwargs["persist_user_message"]},
+                                           {"role": "assistant", "content": "ok"}],
+                    "final_response": "ok", "completed": True}
+
+        def _compress(self, messages, current_tokens=None, focus_topic=None):  # /api/session/compress
+            call(self)
+            return [messages[0], messages[-1]]
+
+        def _build_api_kwargs(self, api_messages):  # /api/session/handoff-summary
+            return {"model": self.model, "messages": api_messages}
+
+        def _ensure_primary_openai_client(self, reason=None):
+            return types.SimpleNamespace(chat=types.SimpleNamespace(completions=_Completions()))
+
+        def release_clients(self):
+            return None
+
+    return CaptureAgent
+
+
+@pytest.fixture
+def routes_env(monkeypatch, tree):  # noqa: F811
+    """Real profile homes with a ``custom:corp`` record (``key_env: CORP_KEY``) in every profile, the
+    session store, and the route seams that are not provider resolution."""
+    import api.models as models
+    import api.routes as routes
+    import api.state_sync as state_sync
+
+    for name, lines in ENV_LINES.items():
+        home = tree[name]
+        (home / "config.yaml").write_text(CORP_CONFIG, encoding="utf-8")
+        with (home / ".env").open("a", encoding="utf-8") as fh:
+            fh.write("".join(f"{k}={v}\n" for k, v in lines.items()))
+    for key, value in ENV_LINES["default"].items():
+        monkeypatch.setenv(key, value)  # the root .env as startup loads it into os.environ
+    monkeypatch.delenv("HERMES_CONFIG_PATH", raising=False)
+    monkeypatch.delenv("CUSTOM_CORP_API_KEY", raising=False)
+    homes = {"alpha": tree["alpha"], "beta": tree["beta"]}
+    monkeypatch.setattr(profiles, "_resolve_profile_home_for_name",
+                        lambda name: homes.get(name or "", tree["default"]))
+
+    state = tree["ws"].parent / "route-state"
+    (state / "sessions").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(models, "SESSION_DIR", state / "sessions")
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", state / "session_index.json")
+    monkeypatch.setattr(routes, "SESSION_INDEX_FILE", state / "session_index.json")
+    monkeypatch.setattr(routes, "refuse_on_gateway_backend", lambda *a, **k: False)
+    monkeypatch.setattr(routes, "run_admission_closed_response", lambda: None)
+    monkeypatch.setattr(routes, "_agent_runtime_barrier_response", lambda **kw: None)
+    monkeypatch.setattr(routes, "ensure_agent_runtime_current", lambda *a, **kw: None)
+    monkeypatch.setattr(routes, "_session_is_subagent_view_only", lambda sid: False)
+    monkeypatch.setattr(routes, "_read_profile_model_config", lambda *a: (None, None, {}))
+    monkeypatch.setattr(routes, "resolve_trusted_workspace", lambda *a, **kw: tree["ws"])
+    monkeypatch.setattr(routes, "load_settings", lambda: {})
+    monkeypatch.setattr(routes, "_resolve_cli_toolsets", lambda: [])
+    monkeypatch.setattr(state_sync, "sync_session_cwd_background", lambda *a: None)
+    persisted: list = []
+    monkeypatch.setattr(routes, "_persist_handoff_summary",
+                        lambda sid, summary, channel, rounds, fallback=False: persisted.append(fallback) or {})
+    monkeypatch.setattr(models, "count_conversation_rounds", lambda sid, since=None: models.CONVERSATION_ROUND_THRESHOLD)
+    monkeypatch.setattr(models, "get_cli_session_messages",
+                        lambda sid, **kw: [dict(m, timestamp=float(i + 1)) for i, m in enumerate(MESSAGES)])
+    try:
+        import hermes_cli.runtime_provider  # noqa: F401
+    except Exception:
+        # No Agent (CI): the handlers import its runtime-provider module; this one resolves nothing.
+        fake = types.ModuleType("hermes_cli.runtime_provider")
+        fake.resolve_runtime_provider = lambda requested=None, **kw: {}
+        pkg = types.ModuleType("hermes_cli")
+        pkg.__path__ = []
+        pkg.runtime_provider = fake
+        monkeypatch.setitem(sys.modules, "hermes_cli", pkg)
+        monkeypatch.setitem(sys.modules, "hermes_cli.runtime_provider", fake)
+
+    def drive(handler_name, *, profile, provider="custom:corp", model="corp-model", fail=False):
+        """Run *handler_name* for a fresh session of *profile*, with the request profile (the cookie) set to
+        it; returns ``(status, payload, record)``, ``record["kwargs"]`` only when an agent was built."""
+        session = models.Session(
+            session_id=f"rtps-{handler_name}-{profile or 'root'}-{uuid.uuid4().hex[:8]}", workspace=str(tree["ws"]),
+            messages=[dict(m) for m in MESSAGES] if handler_name == "compress" else [], context_messages=[],
+            model=model, model_provider=provider, profile=profile,
+        )
+        session.save(touch_updated_at=False)
+        monkeypatch.setattr(routes, "get_session", lambda sid, *a, **kw: session)
+        monkeypatch.setattr(models, "get_session", lambda sid, *a, **kw: session)
+        monkeypatch.setattr(routes, "_resolve_compatible_session_model_state", lambda *a, **kw: (model, provider))
+        record: dict = {}
+        drive.last_record = record  # still readable when the route raises
+        monkeypatch.setattr(routes, "require_ai_agent_class", lambda: _capture_agent_cls(record, fail=fail))
+        handler = _Handler()
+        body = {"session_id": session.session_id}
+        persisted.clear()
+        profiles.set_request_profile(profile or "default")
+        try:
+            if handler_name == "chat_sync":
+                routes._handle_chat_sync(handler, dict(body, message="hi"))
+            elif handler_name == "compress":
+                routes._handle_session_compress(handler, body)
+            else:
+                routes._handle_handoff_summary(handler, body)
+        finally:
+            profiles.clear_request_profile()
+        payload = handler.payload()
+        if handler_name == "handoff" and persisted:
+            record["fallback"] = persisted[-1]
+        return handler.status, payload, record
+
+    return drive
+
+
+def _assert_refused(handler_name, status, payload, record):
+    """Each handler's refusal of an unroutable custom route: no agent is built."""
+    assert "kwargs" not in record, f"{handler_name} built an agent with {record.get('kwargs', {}).get('api_key')!r}"
+    if handler_name == "chat_sync":
+        assert (status, payload["type"]) == (400, "custom_provider_unroutable"), payload
+    elif handler_name == "compress":
+        assert status == 400 and payload["error"].startswith("Compression failed:"), payload
+    else:  # the handoff summary degrades to its local fallback
+        assert status == 200 and payload["fallback"] is True and "warning" in payload, payload
+
+
+@pytest.mark.parametrize("handler_name", HANDLERS)
+def test_named_custom_key_env_only_root_holds_is_refused(routes_env, handler_name):
+    status, payload, record = routes_env(handler_name, profile="alpha")
+    _assert_refused(handler_name, status, payload, record)
+    assert _thread_state()["env"] == {} and not _thread_state()["block"]
+
+
+@pytest.mark.parametrize("handler_name", HANDLERS)
+def test_named_custom_key_env_uses_the_profiles_own_value(routes_env, handler_name):
+    status, payload, record = routes_env(handler_name, profile="beta")
+    assert status == 200, payload
+    assert record["kwargs"]["api_key"] == "beta-corp-v", "the agent got another profile's key"
+    assert record["kwargs"]["base_url"] == "http://127.0.0.1:9/v1"
+    assert record["call"]["thread_corp"] == "beta-corp-v" and record["call"]["block"]
+
+
+@needs_agent
+@pytest.mark.parametrize("handler_name", HANDLERS)
+def test_named_builtin_provider_key_and_agent_view_are_the_profiles(routes_env, tree, handler_name):  # noqa: F811
+    status, payload, record = routes_env(handler_name, profile="alpha", provider="openrouter",
+                                         model="openai/gpt-test")
+    assert status == 200, payload
+    assert record["kwargs"]["api_key"] == "alpha-or-v", "the agent got the root .env key"
+    for stage in ("construct", "call"):
+        seen = record[stage]
+        assert seen["home"] == tree["alpha"], (stage, seen)
+        assert seen["secret"] == {"CORP_KEY": None, "OPENROUTER_API_KEY": "alpha-or-v", "PROOF_ROOT_ONLY": None}, \
+            (stage, seen)
+
+
+@pytest.mark.parametrize("handler_name", HANDLERS)
+@pytest.mark.parametrize("profile", [None, "default"])
+def test_default_session_is_unchanged(routes_env, tree, handler_name, profile):  # noqa: F811
+    status, payload, record = routes_env(handler_name, profile=profile)
+    assert status == 200, payload
+    assert record["kwargs"]["api_key"] == "root-corp-v"
+    assert record["call"]["thread_corp"] is None and not record["call"]["block"], "a root session got a thread scope"
+    if _AGENT:
+        assert record["call"]["home"] == tree["default"]
+        assert record["call"]["secret"]["CORP_KEY"] == "root-corp-v"
+        assert record["call"]["secret"]["PROOF_ROOT_ONLY"] == "root-only-v"
+
+
+def _assert_named_exit(handler_name, exit_path, outcome, tree):  # noqa: F811
+    status, payload, record = outcome
+    if exit_path == "refusal":
+        _assert_refused(handler_name, status, payload, record)
+        return
+    assert record["call"]["thread_corp"] == "beta-corp-v" and record["call"]["block"], record["call"]
+    assert record["call"]["thread_home"] == str(tree["beta"])
+    if _AGENT:
+        assert record["call"]["home"] == tree["beta"] and record["call"]["secret"]["CORP_KEY"] == "beta-corp-v"
+    if exit_path == "raise" and handler_name == "compress":
+        assert status == 400 and SENTINEL in payload["error"], payload
+    elif exit_path == "raise" and handler_name == "handoff":
+        assert status == 200 and payload["fallback"] is True, payload
+
+
+@pytest.mark.parametrize("handler_name", HANDLERS)
+@pytest.mark.parametrize("exit_path", ["normal", "raise", "refusal"])
+def test_scope_is_released_on_every_exit_and_the_next_request_sees_nothing_bound(
+        routes_env, tree, handler_name, exit_path):  # noqa: F811
+    before = _thread_state()
+    profile = "alpha" if exit_path == "refusal" else "beta"
+    if exit_path == "raise" and handler_name == "chat_sync":
+        with pytest.raises(RuntimeError, match=SENTINEL):  # the synchronous chat route lets a raised turn propagate
+            routes_env(handler_name, profile=profile, fail=True)
+        _assert_named_exit(handler_name, exit_path, (None, None, routes_env.last_record), tree)
+    else:
+        outcome = routes_env(handler_name, profile=profile, fail=exit_path == "raise")
+        _assert_named_exit(handler_name, exit_path, outcome, tree)
+    assert _thread_state() == before, "the request left its profile scope bound on the thread"
+    # The next request on this thread, for a root session, starts from nothing bound.
+    status, payload, record = routes_env(handler_name, profile=None)
+    assert status == 200, payload
+    assert record["kwargs"]["api_key"] == "root-corp-v"
+    assert record["call"]["thread_corp"] is None and not record["call"]["block"]
+    if _AGENT:
+        assert record["call"]["home"] == tree["default"] and record["call"]["secret"]["CORP_KEY"] == "root-corp-v"
+    assert _thread_state() == before
