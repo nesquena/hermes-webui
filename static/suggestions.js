@@ -171,6 +171,19 @@
           }
         }catch(_){}
       }
+      // Dasselbe für die Anhänge: das abgehende Save des Loaders trägt die
+      // Dateien, die der Nutzer nach dem Parken in den Tray gelegt hat. Nur die
+      // Klick-Zeit-Dateien neu zu schreiben würde diese neueren Anhänge aus dem
+      // gespeicherten Entwurf entfernen (Greptile P1, discussion_r4908430491).
+      let _departedFiles=draftFiles;
+      if(!_paneCurrent){
+        try{
+          if(typeof _composerDraftLocalFiles==='function'){
+            const _savedFiles=_composerDraftLocalFiles(ownerSid);
+            if(Array.isArray(_savedFiles)) _departedFiles=_savedFiles.slice();
+          }
+        }catch(_){}
+      }
       if(_paneCurrent&&_untouched&&draft){
         msg.value=draft;
         if(typeof window.autoResize==='function'){
@@ -201,8 +214,19 @@
       // während des Sendens hinzugefügt hat (dieser Save bricht den neueren
       // Autosave ab). Nach einem Chatwechsel gehört der Tray dem anderen Chat,
       // dort also weiterhin nur die gemerkten Dateien des Entwurfs.
-      const _saveFiles=(_paneCurrent&&typeof S!=='undefined'&&S&&Array.isArray(S.pendingFiles))
-        ?S.pendingFiles.slice():draftFiles;
+      let _saveFiles=(_paneCurrent&&typeof S!=='undefined'&&S&&Array.isArray(S.pendingFiles))
+        ?S.pendingFiles.slice():_departedFiles;
+      if(!_paneCurrent&&parkedFiles){
+        // Der Klick hatte die geparkten Dateien aus dem Tray genommen; das
+        // abgehende Save des Loaders konnte sie deshalb nicht enthalten. Sie
+        // gehören weiterhin zum Entwurf und werden an die neueren Dateien
+        // angehängt, die inzwischen gespeichert wurden.
+        const _merged=Array.isArray(_saveFiles)?_saveFiles:[];
+        for(let i=0;i<parkedFiles.length;i++){
+          if(_merged.indexOf(parkedFiles[i])<0) _merged.push(parkedFiles[i]);
+        }
+        _saveFiles=_merged;
+      }
       const _persistDraft=!!(parkedFiles&&parkedFiles.length)||(!!_saveText&&(_untouched||!_sameChat));
       if(_persistDraft&&ownerSid&&typeof _saveComposerDraft==='function'){
         try{ _saveComposerDraft(ownerSid,_saveText,_saveFiles); }catch(_){}

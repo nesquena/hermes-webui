@@ -91,6 +91,17 @@ function _composerDraftLocalText(sid) {
   return intent && typeof intent.text === 'string' ? intent.text : null;
 }
 
+function _composerDraftLocalFiles(sid) {
+  // The newest attachment list this client persisted (or scheduled) for a
+  // session's draft. Same reasoning as _composerDraftLocalText(): a suggestion
+  // send settling after loadSession() started a switch needs the departing
+  // chat's CURRENT files, not the ones the click captured — attachments the
+  // user added while the send was pending are only in this newer state.
+  if (!sid) return null;
+  const intent = _composerDraftLocalFallbackBySid.get(sid);
+  return intent && Array.isArray(intent.files) ? intent.files : null;
+}
+
 function _forgetComposerDraftLocalFallback(sid) {
   _composerDraftLatestIntentSequenceBySid.set(sid, ++_composerDraftIntentSequence);
   _composerDraftLocalFallbackBySid.delete(sid);
