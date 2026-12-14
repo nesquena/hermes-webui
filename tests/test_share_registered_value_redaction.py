@@ -13,13 +13,15 @@ stored snapshot was served as written:
 * a pattern pass that ran first could rewrite part of a registered value, so
   the exact value no longer matched and its remainder was published.
 
-Shares now run the exact values first, on the prose a share publishes (title
-and message text, with a message's text parts joined as the share joins them),
-when a snapshot is built and when a stored one is served. A read scrubs the
-whole stored title and the whole text of each message, embedded images
-included: a registered value inside image data is masked there too, which
-only breaks that image. When no registered value occurs in a message, the
-build leaves its parts exactly as they are.
+Shares now mask the registered values after the credential passes a share
+already runs, never before them, so no pass loses the context it needs (a key
+label, a URL's user). A value the original title or message text holds must
+still be found afterwards, whole or masked by its registry's marker; where a
+pass changed part of it, the whole title or message text is withheld behind
+the marker (fail closed). A read masks the whole stored title and the whole
+text of each message, embedded images included: a registered value inside
+image data is masked there too, which only breaks that image. When no
+registered value occurs, a share publishes exactly what it did before.
 Roles, part types and other schema fields are never scrubbed, so a short
 registered value such as "user" or "text" cannot break a share. In prose such
 a value is masked like any other registered value, as the Agent does. In-app
@@ -309,8 +311,8 @@ def test_new_share_masks_values_registered_after_the_memo(vault, secret_sources,
     assert [m["role"] for m in snapshot["messages"]] == ["user", "assistant"]
 
 
-def test_new_share_scrubs_exact_values_before_patterns(vault, redaction_setting):
-    """A pattern that already masked part of a registered value must not hide the rest of it."""
+def test_a_value_a_memoized_pattern_pass_changed_in_part_withholds_the_text(vault, redaction_setting):
+    """A pattern that already masked part of a registered value leaves the rest unknown: the text is withheld."""
     outer = "DUMMYprefix ghp_" + "A" * 40 + " DUMMYsuffix"
     marked = "see https://example.invalid/ then " + outer
     messages = [{"role": "user", "content": marked}, {"role": "assistant", "content": "ok"}]
@@ -322,11 +324,10 @@ def test_new_share_scrubs_exact_values_before_patterns(vault, redaction_setting)
     assert _texts(_snapshot(marked, messages))[:2] == [partly, partly]
 
     vault.register_vault_redaction_value(outer)
-    expected = "see https://example.invalid/ then " + _VAULT_MASK
-    assert vault.redact_sensitive_text(marked, force=True) == expected, "the Agent's own order"
+    assert helpers._redact_fn_cached(marked) == partly, "precondition: the memo predates the registration"
 
     snapshot = _snapshot(marked, messages)
-    assert _texts(snapshot)[:2] == [expected, expected]
+    assert _texts(snapshot) == [_VAULT_MASK, _VAULT_MASK, "ok"]
     assert all("DUMMYprefix" not in t and "DUMMYsuffix" not in t for t in _texts(snapshot))
 
 
@@ -341,7 +342,8 @@ def test_new_share_masks_a_value_split_across_text_parts(vault):
 
 
 def test_new_share_masks_a_registered_value_split_across_text_parts(registry, redaction_setting):
-    """The text parts a share joins are scrubbed joined, before any pattern pass masks part of a value."""
+    """A value split across text parts is masked: whole on the joined text, or, where the walk's pattern
+    pass masked part of it in one part, by withholding the message."""
     register, mask = registry
     outer = "DUMMYprefix ghp_" + "A" * 40 + " DUMMYsuffix"
     register(outer)
@@ -941,11 +943,10 @@ def test_symlinked_profile_share_reads_the_registry_its_values_were_registered_u
             vault.clear_vault_redaction_values()
 
 
-# ── A message published from its original row keeps the walk's masking ──────
-# A message whose prose holds a registered value is published from its
-# original text parts: the walk's per-part results may be memoized from before
-# the registration. It still takes the walk's pass over each part, so a
-# credential at the start of a later part is masked as on master.
+# ── The registered values are masked after the walk's masking ───────────────
+# Every message is published from the walk, as without a registered value,
+# and the values are masked afterwards, so a credential at the start of a
+# later part is masked exactly as without the value.
 
 _B1_VALUE = "Vq7xDD7781Zx"
 _B1_ABSENT = "Wm3yEE8892Ay"
@@ -1092,23 +1093,25 @@ def test_a_credential_starting_a_later_part_stays_masked_beside_a_registered_val
 
 
 # ── Registered words that occur in the markers ──────────────────────────────
-# Each registry is masked in one left-to-right pass over the text between
-# markers, matching all of its values at once, longest first: replaced text is
-# never scanned again, so a marker is never rewritten for another value.
+# What the credential passes wrote is kept as it is: the Agent masks its values
+# one after another, so a later value that occurs in a marker nests it. Only
+# the text between markers is masked afterwards, each registry in one
+# left-to-right pass, longest first: replaced text is never scanned again, so
+# a marker is never rewritten for another value and reads change nothing.
 
 _B3_TEXT = "my secret is in the vault source, redacted"
 
 
-@pytest.mark.parametrize("vault_words, source_words, expected", [
-    (("secret", "vault"), (), "my {V} is in the {V} source, redacted"),
-    (("vault", "redacted"), (), "my secret is in the {V} source, {V}"),
-    (("secret", "source"), (), "my {V} is in the vault {V}, redacted"),
-    (("secret",), ("redacted",), "my {V} is in the vault source, {S}"),
-    (("vault",), ("redacted",), "my secret is in the {V} source, {S}"),
+@pytest.mark.parametrize("vault_words, source_words", [
+    (("secret", "vault"), ()),
+    (("vault", "redacted"), ()),
+    (("secret", "source"), ()),
+    (("secret",), ("redacted",)),
+    (("vault",), ("redacted",)),
 ], ids=["secret+vault", "vault+redacted", "secret+source", "vault-secret+source-redacted",
         "vault-vault+source-redacted"])
 def test_registered_words_inside_the_markers_are_masked_once(
-    vault, secret_sources, redaction_setting, vault_words, source_words, expected,
+    vault, secret_sources, redaction_setting, vault_words, source_words,
 ):
     from api import shares
 
@@ -1116,9 +1119,13 @@ def test_registered_words_inside_the_markers_are_masked_once(
         vault.register_vault_redaction_value(word)
     if source_words:
         secret_sources({f"DB_PASSWORD_{i}": word for i, word in enumerate(source_words)})
-    expected = expected.format(V=_VAULT_MASK, S=_SOURCE_MASK)
+    passes = helpers._redact_fn_uncached(_B3_TEXT)  # what the credential passes publish for it
+    expected = shares._scrub_registered_values(passes)
     snapshot = _snapshot(_B3_TEXT, [{"role": "user", "content": _B3_TEXT}])
     assert _texts(snapshot) == [expected, expected]
+    outside = shares._EXACT_VALUE_MARKER_RE.sub("", expected)
+    assert " is in the " in outside
+    assert not any(word in outside for word in vault_words + source_words), expected
     payload = snapshot
     for _ in range(3):  # a read, and a read fed back as the stored snapshot, change nothing
         payload = {**snapshot, **shares._public_share_payload(payload)}
@@ -1177,3 +1184,159 @@ def test_the_sessions_profile_owns_the_share_over_the_requests(state, vault, own
         snapshot = shares.build_share_snapshot(session)
     assert snapshot["owner_profile"] == _OWNER
     assert snapshot["messages"][0]["content"] == text.replace(_VAULT_VALUE, _VAULT_MASK)
+
+
+# ── Masked after the credential passes; a disturbed value withholds the text ─
+# The credential passes run first and unchanged, and the registered values are
+# masked in what they wrote. A value the original text holds that a pass
+# changed in part (a pattern masked a credential around or across it) can no
+# longer be found whole: its message, or the title, is withheld behind the
+# registry's marker (fail closed).
+
+_REG_VALUE = "DUMMYREGISTERED98"
+_REG_TAIL = "DUMMYTAILPRIVATE77"
+_INSTRUCTIONS = "Recover the backup by selecting Restore and confirming the saved archive."
+
+
+def _published_and_stored(token):
+    from api import shares
+
+    public = _public_read(token)["messages"][0]["content"]
+    stored = json.loads((shares.SHARES_DIR / f"{token}.json").read_text("utf-8"))["messages"][0]["content"]
+    return public, stored
+
+
+@pytest.mark.parametrize("shape", ["password", "bearer", "url", "url-username"])
+def test_a_credential_holding_a_registered_value_stays_masked(state, registry, redaction_setting, shape):
+    """A credential around a registered value, or a URL whose user is one: no part of it is published."""
+    register, _ = registry
+    register(_REG_VALUE)
+    credential = "DUMMYHEAD88" + _REG_VALUE + _REG_TAIL
+    text = {
+        "password": "password=" + credential,
+        "bearer": "Authorization: Bearer " + credential,
+        "url": "postgres://dummyuser:" + credential + "@example.invalid/db",
+        "url-username": "postgres://" + _REG_VALUE + ":" + _REG_TAIL + "@example.invalid/db",
+    }[shape]
+    _save_session("Synthetic", [{"role": "assistant", "content": text}])
+    public, stored = _published_and_stored(_publish())
+    assert public == stored
+    assert _REG_TAIL not in public, public
+    assert _REG_VALUE not in public and "DUMMYHEAD88" not in public, public
+
+
+def test_instructions_between_separate_credentials_survive(state, vault, monkeypatch):
+    """A value across parts beside two credentials: the prose between the credentials is published."""
+    import api.config as config
+
+    real = config.load_settings
+    monkeypatch.setattr(config, "load_settings", lambda *a, **k: {**real(*a, **k), "api_redact_enabled": True})
+    vault.register_vault_redaction_value(_REG_VALUE)
+    parts = ["password=hunter2hunter2\n" + _INSTRUCTIONS + "\npassword=othersecret123\nDUMMYREGIS", "TERED98"]
+    _save_session("Synthetic", [{"role": "assistant", "content": [{"type": "text", "text": p} for p in parts]}])
+    public, stored = _published_and_stored(_publish())
+    assert public == stored
+    assert _INSTRUCTIONS in public, public
+    assert all(s not in public for s in ("hunter2hunter2", "othersecret123", "DUMMYREGIS", "TERED98")), public
+
+
+def test_a_registered_url_user_masks_user_and_password_and_keeps_the_rest(state, registry, redaction_setting):
+    """postgres://VALUE:password@host: the URL pass sees the URL whole, then the user is masked."""
+    register, mask = registry
+    register(_REG_VALUE)
+    text = f"connect with postgres://{_REG_VALUE}:{_REG_TAIL}@example.invalid/db then migrate"
+    _save_session("Synthetic", [{"role": "assistant", "content": text}])
+    public, stored = _published_and_stored(_publish())
+    assert public == stored
+    assert _REG_VALUE not in public and _REG_TAIL not in public, public
+    if mask == _VAULT_MASK:
+        assert public.startswith(f"connect with postgres://{mask}:") and public.endswith("@example.invalid/db then migrate")
+    else:  # the URL pass takes the ":" inside this marker for the password's: the value can't be found, so withheld
+        assert public == mask
+
+
+@pytest.mark.parametrize("split", [False, True], ids=["one-part", "across-parts"])
+def test_prose_between_two_registered_values_survives(vault, secret_sources, redaction_setting, split):
+    first, second = "DUMMYFIRSTval1234", "DUMMYSECONDval5678"
+    vault.register_vault_redaction_value(first)
+    secret_sources({"DB_PASSWORD": second})
+    prose = f"{first}\n{_INSTRUCTIONS}\n{second}"
+    content = prose
+    if split:  # both values cross a part boundary
+        content = [{"type": "text", "text": t} for t in (prose[:9], prose[9:-5], prose[-5:])]
+    published = _texts(_snapshot("t", [{"role": "assistant", "content": content}]))[1]
+    assert published == f"{_VAULT_MASK}\n{_INSTRUCTIONS}\n{_SOURCE_MASK}"
+
+
+def test_a_value_a_credential_pass_changed_withholds_only_its_own_text(registry, redaction_setting):
+    """The pattern masks the credential the value sits in: that message and that title become the marker."""
+    register, mask = registry
+    register(_REG_VALUE)
+    credential = "Authorization: Bearer DUMMYHEAD88" + _REG_VALUE + _REG_TAIL
+    messages = [
+        {"role": "user", "content": "please run the job"},
+        {"role": "assistant", "content": f"the job sent {credential} and exited"},
+        {"role": "user", "content": f"thanks, {_REG_VALUE} works"},
+    ]
+    snapshot = _snapshot(f"Job {credential}", messages)
+    assert _texts(snapshot) == [mask, "please run the job", mask, f"thanks, {mask} works"]
+
+
+def _parity_contents():
+    image = {"type": "image_url", "image_url": {"url": "https://example.invalid/img.png"}}
+    strings = [
+        "plain prose", "  with spacing \n", "word", "first\nsecond", "password=hunter2hunter2",
+        "postgres://dummy:pw1234567@example.invalid/db", '<img src="data:image/png;base64,QQ==">',
+        f"quoted {_VAULT_MASK} and {_SOURCE_MASK}", *_B1_TOKENS.values(),
+    ]
+    for s in strings:
+        yield s
+        for cut in sorted({0, 1, len(s) // 2, len(s) - 1, len(s)}):
+            yield [{"type": "text", "text": s[:cut]}, image, {"type": "text", "text": s[cut:]}]
+
+
+def test_with_no_registered_value_in_the_text_the_share_is_unchanged(vault, secret_sources, redaction_setting,
+                                                                     monkeypatch):
+    """Parity: registered values absent from every row; titles and messages publish as without the registries."""
+    from api import shares
+
+    vault.register_vault_redaction_value("DUMMYABSENTFROMALLROWS")
+    secret_sources({"DB_PASSWORD": "DUMMYABSENTSOURCE99"})
+    cases = [(c, role) for c in _parity_contents() for role in ("user", "assistant")]
+
+    def build_all():
+        built = []
+        for content, role in cases:
+            _clear_memos()
+            title = content if isinstance(content, str) else "Synthetic"
+            built.append(_snapshot(title, [{"role": role, "content": content}]))
+        return built
+
+    with_registries = build_all()
+    monkeypatch.setattr(shares, "_EXACT_VALUE_SCRUBBERS", ())
+    assert len(cases) == 180
+    assert with_registries == build_all()
+
+
+def test_values_a_memoized_pass_left_whole_are_masked_longest_first(vault, redaction_setting):
+    text = "a DUMMYoverlapLONG b DUMMYover c"
+    messages = [{"role": "user", "content": text}]
+    assert _texts(_snapshot("t", messages))[1] == text  # memoized before the registration
+    for value in ("DUMMYover", "DUMMYoverlapLONG"):
+        vault.register_vault_redaction_value(value)
+    assert helpers._redact_fn_cached(text) == text, "precondition: the memo predates the registration"
+    assert _texts(_snapshot("t", messages))[1] == f"a {_VAULT_MASK} b {_VAULT_MASK} c"
+
+
+def test_a_value_left_across_a_marker_withholds_the_text(vault, redaction_setting):
+    """No registered value may remain in the published text, also one that only appears where a marker ends."""
+    from api import shares
+
+    vault.register_vault_redaction_value("DUMMYaaaa")
+    vault.register_vault_redaction_value("secret»xyz")  # the vault marker's end, then "xyz"
+    text = "see DUMMYaaaaxyz"
+    assert helpers._redact_fn_uncached(text) == f"see {_VAULT_MASK}xyz", "precondition: the passes write it"
+    snapshot = _snapshot("t", [{"role": "user", "content": text}, {"role": "assistant", "content": "ok"}])
+    assert _texts(snapshot) == ["t", _VAULT_MASK, "ok"]
+    stored = {"title": "t", "messages": [{"role": "user", "content": f"see {_VAULT_MASK}xyz"}]}
+    assert _texts(shares._public_share_payload(stored)) == ["t", _VAULT_MASK]
