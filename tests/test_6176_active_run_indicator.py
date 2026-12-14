@@ -5,7 +5,7 @@ Covers:
 - Theme token CSS styling without #2ecc71 and reduced-motion animation guards
 - Zero layout shift between idle and active dot
 - setBusy chokepoint drives _updateActiveRunDot with no sessionStorage persistence
-- _updateActiveRunDot reflects S.busy, INFLIGHT, and server session list streaming
+- _updateActiveRunDot reflects S.busy, open LIVE_STREAMS, _serverHasActiveRuns, and server session list streaming
 - Complete removal of sessionStorage active-run machinery
 - Direct S.busy writes repaint via _updateActiveRunDot
 - _purgeStaleInflightEntries and _applySessionListPayload repaint on update
@@ -98,7 +98,7 @@ class TestSetBusyChokepoint:
 
 
 class TestUpdateActiveRunDot:
-    """_updateActiveRunDot() projects server truth: viewed busy, INFLIGHT, or any session streaming."""
+    """_updateActiveRunDot() projects server truth: viewed busy, open LIVE_STREAMS, _serverHasActiveRuns, or any session streaming."""
 
     def test_update_active_run_dot_exists(self):
         assert 'function _updateActiveRunDot()' in SESSIONS_JS, \
@@ -107,18 +107,23 @@ class TestUpdateActiveRunDot:
     def test_checks_s_busy(self):
         assert 'S.busy' in SESSIONS_JS, "_updateActiveRunDot must check S.busy"
 
-    def test_checks_inflight_for_any_active_run(self):
-        # Must check INFLIGHT for any active run, not just S.busy
-        assert "typeof INFLIGHT !== 'undefined'" in SESSIONS_JS, \
-            "_updateActiveRunDot must guard INFLIGHT access"
-        assert "Object.keys(INFLIGHT).length > 0" in SESSIONS_JS, \
-            "_updateActiveRunDot must check INFLIGHT for background runs"
+    def test_checks_live_streams_and_not_raw_inflight(self):
+        # Must gate background streams on open LIVE_STREAMS (readyState === 1), not raw INFLIGHT
+        func_start = SESSIONS_JS.index('function _updateActiveRunDot()')
+        func_text = SESSIONS_JS[func_start:]
+        assert "typeof LIVE_STREAMS !== 'undefined'" in func_text, \
+            "_updateActiveRunDot must guard LIVE_STREAMS access"
+        assert "readyState === 1" in func_text, \
+            "_updateActiveRunDot must check readyState === 1 for open LIVE_STREAMS"
+        assert "_serverHasActiveRuns" in func_text, \
+            "_updateActiveRunDot must check _serverHasActiveRuns"
+        assert "Object.keys(INFLIGHT).length > 0" not in func_text, \
+            "_updateActiveRunDot must not read raw INFLIGHT keys"
 
     def test_checks_all_sessions_streaming(self):
         """Must project server truth from _allSessions and _isSessionEffectivelyStreaming."""
         func_start = SESSIONS_JS.index('function _updateActiveRunDot()')
-        func_end = SESSIONS_JS.index('}', func_start + 200)
-        func_text = SESSIONS_JS[func_start:func_end]
+        func_text = SESSIONS_JS[func_start:]
         assert '_allSessions' in func_text, "_updateActiveRunDot must check _allSessions"
         assert '_isSessionEffectivelyStreaming' in func_text, \
             "_updateActiveRunDot must evaluate _isSessionEffectivelyStreaming"

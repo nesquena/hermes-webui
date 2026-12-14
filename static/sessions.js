@@ -5742,6 +5742,7 @@ let _archivedCliCount = 0;        // archived non-WebUI sessions not fetched unt
 let _archivedRowsLoadedLimit = SESSION_ARCHIVED_PAGE_SIZE;
 let _serverWebuiSessionCount = null;  // explicit server count for WebUI sessions
 let _serverCliSessionCount = null;    // explicit server count for CLI sessions
+let _serverHasActiveRuns = null;      // profile-wide active-run truth across buckets
 let _sessionSourceFilter = 'webui';  // 'webui' keeps WebUI chats separate from read-only CLI sessions
 
 function _restoreShowAllProfiles(){
@@ -7791,6 +7792,9 @@ function _applySessionListPayload(sessData, projData, opts){
     : null;
   if (!Number.isFinite(_serverWebuiSessionCount)) _serverWebuiSessionCount = null;
   if (!Number.isFinite(_serverCliSessionCount)) _serverCliSessionCount = null;
+  _serverHasActiveRuns = Object.prototype.hasOwnProperty.call(sessData, 'has_active_runs')
+    ? !!sessData.has_active_runs
+    : null;
   // Capture server clock for clock-skew compensation (issue #1144).
   // server_time is epoch seconds from the server's time.time().
   // _serverTimeDelta = client - server, so (Date.now() - _serverTimeDelta)
@@ -8084,8 +8088,10 @@ async function _runRenderSessionListRefresh(opts, _gen){
     } else {
       _allSessions = [];
       _sidebarReferenceSessions = [];
+      _serverHasActiveRuns = null;
       _allSessionsScope = _curScope;
       _clearSessionSourceTabCounts();
+      try{_updateActiveRunDot();}catch(_){}
       if(opts&&opts.keepProjectPicker===true) _repaintSidebarKeepingProjectPicker();
       else _repaintSidebarForBackgroundChurn();
     }
@@ -14872,13 +14878,23 @@ document.addEventListener('keydown',(e)=>{
 function _updateActiveRunDot() {
     var dot = document.getElementById('activeRunDot');
     if (!dot) return;
+    var hasOpenLiveStream = typeof LIVE_STREAMS !== 'undefined' && !!LIVE_STREAMS && Object.keys(LIVE_STREAMS).some(function(sid) {
+        var live = LIVE_STREAMS[sid];
+        return Boolean(live && live.source && live.source.readyState === 1);
+    });
     var anyActive = !!(typeof S !== 'undefined' && S && S.busy) ||
-        (typeof INFLIGHT !== 'undefined' && INFLIGHT && Object.keys(INFLIGHT).length > 0) ||
+        hasOpenLiveStream ||
+        (typeof _serverHasActiveRuns === 'boolean' && _serverHasActiveRuns) ||
         (typeof _allSessions !== 'undefined' && Array.isArray(_allSessions) && typeof _isSessionEffectivelyStreaming === 'function' && _allSessions.some(_isSessionEffectivelyStreaming));
     if (anyActive) {
         dot.className = 'active-run-dot';
         dot.title = 'Agent is running';
+        if (typeof dot.setAttribute === 'function') dot.setAttribute('aria-label', 'Agent is running');
+        if (typeof dot.removeAttribute === 'function') dot.removeAttribute('aria-hidden');
     } else {
         dot.className = 'active-run-dot-hidden';
+        dot.title = '';
+        if (typeof dot.removeAttribute === 'function') dot.removeAttribute('aria-label');
+        if (typeof dot.setAttribute === 'function') dot.setAttribute('aria-hidden', 'true');
     }
 }
