@@ -871,3 +871,71 @@ def test_stored_snapshot_with_an_invalid_owner_is_not_served(state, owner):
     path.write_text(json.dumps(stored), encoding="utf-8")
     assert shares.load_share(token) is None
     assert _get_raw(f"/api/share/{token}")[0] == 404
+
+
+# ── A profile home reached through a symlink ────────────────────────────────
+# The Agent's vault registry is keyed by the exact home string it reads, not
+# its realpath. WebUI binds a profile's home only through its resolver, which
+# resolves a symlinked profiles/<name> (api/profiles.py
+# _resolve_named_profile_home): a turn's override and environment mirror
+# (api/streaming.py), a background worker (profile_env_for_background_worker),
+# and the process HERMES_HOME it writes at startup and on a process-wide switch
+# (init_profile_state and switch_profile, through _set_hermes_home). A share
+# binds the same resolver, so it reads the registry under the spelling its
+# values were registered with, also when the server was launched with
+# HERMES_HOME naming the symlink.
+
+
+@pytest.fixture
+def symlinked_profile():
+    """``(name, alias)``: the named profile ``dummyalias``, a symlink to ``profiles/dummystorage``."""
+    import shutil
+
+    from api import profiles
+
+    root = profiles._DEFAULT_HERMES_HOME / "profiles"
+    real, alias = root / "dummystorage", root / "dummyalias"
+    real.mkdir(parents=True, exist_ok=True)
+    (real / "config.yaml").touch()
+    if not alias.is_symlink():
+        try:
+            alias.symlink_to(real, target_is_directory=True)
+        except OSError:
+            shutil.rmtree(real, ignore_errors=True)
+            pytest.skip("symlinks are not available here")
+    try:
+        yield "dummyalias", alias
+    finally:
+        alias.unlink(missing_ok=True)
+        shutil.rmtree(real, ignore_errors=True)
+
+
+@pytest.mark.parametrize("launch", ["symlinked-process-home", "default-process-home"])
+def test_symlinked_profile_share_reads_the_registry_its_values_were_registered_under(
+    state, vault, symlinked_profile, monkeypatch, launch,
+):
+    from api import profiles, shares
+
+    name, alias = symlinked_profile
+    resolved = profiles.get_hermes_home_for_profile(name)
+    assert str(resolved) != str(alias), "precondition: the resolver spells the home differently"
+    try:
+        if launch == "symlinked-process-home":
+            # Launched with HERMES_HOME naming the symlink. Startup replaces it
+            # with the active profile's home as the resolver spells it.
+            monkeypatch.setenv("HERMES_HOME", str(alias))
+            with _request_profile(name):
+                monkeypatch.setenv("HERMES_HOME", str(profiles.get_active_hermes_home()))
+            vault.register_vault_redaction_value(_VAULT_VALUE)  # no override: the process's home
+        else:
+            with _as_home(resolved):  # a turn's override
+                vault.register_vault_redaction_value(_VAULT_VALUE)
+        _save_session(f"Run {_VAULT_VALUE}", [{"role": "user", "content": _OWNER_TEXT, "timestamp": 100}], profile=name)
+        with _request_profile(name):
+            token = _publish()
+        share = _public_read(token)  # anonymous: no request profile
+        assert _texts(share) == [f"Run {_VAULT_MASK}", _OWNER_TEXT.replace(_VAULT_VALUE, _VAULT_MASK)]
+        assert _VAULT_VALUE not in (shares.SHARES_DIR / f"{token}.json").read_text("utf-8")
+    finally:
+        with _as_home(resolved):
+            vault.clear_vault_redaction_values()
