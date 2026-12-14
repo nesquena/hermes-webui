@@ -2098,6 +2098,7 @@ window.renderTranscript=function(container, messages, opts){
   window._applyVoiceModePref = _applyVoiceModePref;
 
   function _voiceSummaryModeValue(){
+    if(window._voiceModeSummarySupported===false) return 'off';
     try{
       const value=localStorage.getItem('hermes-voice-mode-summary');
       return (value==='short'||value==='detailed')?value:'off';
@@ -2112,17 +2113,43 @@ window.renderTranscript=function(container, messages, opts){
 
   function _syncVoiceSummaryPicker(){
     if(!summaryPicker) return;
+    const supported=window._voiceModeSummarySupported!==false;
     const current=_voiceSummaryModeValue();
+    summaryPicker.setAttribute('aria-disabled',supported?'false':'true');
     summaryPicker.querySelectorAll('.voice-mode-picker-option').forEach(function(option){
-      const selected=option.dataset.value===current;
+      option.disabled=!supported;
+      const selected=supported&&option.dataset.value===current;
       option.classList.toggle('selected',selected);
       option.classList.remove('drag-over');
       option.setAttribute('aria-selected',selected?'true':'false');
     });
   }
 
-  function _applyVoiceSummaryMode(value){
+  async function _applyVoiceSummaryMode(value){
     if(value!=='off'&&value!=='short'&&value!=='detailed') return;
+    if(window._voiceModeSummarySupported===false){
+      if(typeof showToast==='function') showToast('Voice mode summaries are unavailable on gateway-backed sessions',3000);
+      _syncVoiceSummaryPicker();
+      return;
+    }
+    const previous=_voiceSummaryModeValue();
+    try{
+      if(typeof api==='function'){
+        const saved=await api('/api/settings',{method:'POST',body:JSON.stringify({voice_mode_summary:value})});
+        if(saved&&saved.error) throw new Error(saved.error);
+      }else if(typeof fetch==='function'){
+        const response=await fetch(new URL('api/settings',document.baseURI||location.href).href,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({voice_mode_summary:value})});
+        if(!response||response.ok===false) throw new Error('HTTP '+(response?response.status:''));
+      }else{
+        return;
+      }
+    }catch(_){
+      if(typeof showToast==='function') showToast((typeof t==='function'?t('settings_save_failed'):'Save failed: ')+_voiceSummaryModeLabel(value),2500);
+      const select=document.getElementById('settingsVoiceModeSummary');
+      if(select&&window._voiceModeSummarySupported!==false) select.value=previous;
+      _syncVoiceSummaryPicker();
+      return;
+    }
     try{ localStorage.setItem('hermes-voice-mode-summary',value); }catch(_){}
     const select=document.getElementById('settingsVoiceModeSummary');
     if(select) select.value=value;
@@ -2131,14 +2158,6 @@ window.renderTranscript=function(container, messages, opts){
     if(typeof showToast==='function') showToast(title+': '+_voiceSummaryModeLabel(value),1500);
     // Long-press Off is also the explicit exit gesture for voice mode.
     if(value==='off'&&_voiceModeActive) _deactivate();
-    try{
-      if(typeof api==='function'){
-        const request=api('/api/settings',{method:'POST',body:JSON.stringify({voice_mode_summary:value})});
-        if(request&&typeof request.catch==='function') request.catch(function(){});
-      }else if(typeof fetch==='function'){
-        fetch(new URL('api/settings',document.baseURI||location.href).href,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({voice_mode_summary:value})}).catch(function(){});
-      }
-    }catch(_){}
   }
 
   function _voicePickerOptionAt(x,y){
@@ -2154,7 +2173,7 @@ window.renderTranscript=function(container, messages, opts){
     });
   }
 
-  function _openVoicePicker(){
+  function _openVoicePicker(focusOption){
     if(!summaryPicker||_voicePickerOpen) return;
     _voicePickerOpen=true;
     _syncVoiceSummaryPicker();
@@ -2169,6 +2188,14 @@ window.renderTranscript=function(container, messages, opts){
     summaryPicker.style.top=top+'px';
     summaryPicker.style.visibility='';
     modeBtn.setAttribute('aria-expanded','true');
+    if(focusOption){
+      const selected=summaryPicker.querySelector('.voice-mode-picker-option:not([disabled]).selected')
+        ||summaryPicker.querySelector('.voice-mode-picker-option:not([disabled])');
+      if(selected){
+        _voicePickerHighlight(selected);
+        try{ selected.focus(); }catch(_){}
+      }
+    }
   }
 
   function _closeVoicePicker(){
@@ -2309,11 +2336,58 @@ window.renderTranscript=function(container, messages, opts){
     _voicePickerCancel();
   }
 
+  function _voicePickerKeydown(event){
+    if(!_voicePickerOpen) return;
+    const options=Array.from(summaryPicker.querySelectorAll('.voice-mode-picker-option:not([disabled])'));
+    if(!options.length) return;
+    const active=(document.activeElement&&document.activeElement.closest)
+      ?document.activeElement.closest('.voice-mode-picker-option')
+      :null;
+    let idx=options.indexOf(active);
+    if(event.key==='ArrowDown'||event.key==='ArrowUp'){
+      event.preventDefault();
+      if(idx<0) idx=options.findIndex(function(option){ return option.classList.contains('selected'); });
+      if(idx<0) idx=0;
+      const next=event.key==='ArrowDown'?(idx+1)%options.length:(idx-1+options.length)%options.length;
+      _voicePickerHighlight(options[next]);
+      try{ options[next].focus(); }catch(_){}
+      return;
+    }
+    if(event.key==='Home'||event.key==='End'){
+      event.preventDefault();
+      const next=event.key==='Home'?0:options.length-1;
+      _voicePickerHighlight(options[next]);
+      try{ options[next].focus(); }catch(_){}
+      return;
+    }
+    if(event.key==='Enter'||event.key===' '||event.key==='Spacebar'){
+      event.preventDefault();
+      const option=active||options.find(function(item){ return item.classList.contains('selected'); });
+      if(!option) return;
+      const value=option.dataset.value;
+      _closeVoicePicker();
+      if(value) _applyVoiceSummaryMode(value);
+      try{ modeBtn.focus(); }catch(_){}
+      return;
+    }
+    if(event.key==='Escape'||event.key==='Tab'){
+      if(event.key==='Escape') event.preventDefault();
+      _closeVoicePicker();
+      try{ modeBtn.focus(); }catch(_){}
+    }
+  }
+
   function _initVoiceSummaryPicker(){
     if(!summaryPicker) return;
     _syncVoiceSummaryPicker();
     modeBtn.addEventListener('pointerdown',_voicePickerDown);
     modeBtn.addEventListener('touchstart',_voicePickerTouchStart,{passive:false});
+    modeBtn.addEventListener('keydown',function(event){
+      if(event.key==='ArrowDown'||event.key==='ContextMenu'||(event.shiftKey&&event.key==='F10')){
+        event.preventDefault();
+        _openVoicePicker(true);
+      }
+    });
     window.addEventListener('pointermove',_voicePickerMove,{passive:false});
     window.addEventListener('pointerup',_voicePickerUp);
     window.addEventListener('pointercancel',_voicePickerCancel);
@@ -2324,8 +2398,16 @@ window.renderTranscript=function(container, messages, opts){
     document.addEventListener('contextmenu',function(event){
       if(_voicePickerOpen||_voicePickerPress) event.preventDefault();
     },true);
+    summaryPicker.addEventListener('keydown',_voicePickerKeydown);
     summaryPicker.addEventListener('click',function(event){
-      if(event.target.closest('.voice-mode-picker-option')) event.preventDefault();
+      const option=event.target.closest('.voice-mode-picker-option');
+      if(!option) return;
+      event.preventDefault();
+      if(_voicePickerSuppressClick||option.disabled) return;
+      const value=option.dataset.value;
+      _closeVoicePicker();
+      if(value) _applyVoiceSummaryMode(value);
+      try{ modeBtn.focus(); }catch(_){}
     });
     document.addEventListener('pointerdown',function(event){
       if(_voicePickerOpen&&event.target!==modeBtn&&!summaryPicker.contains(event.target)) _closeVoicePicker();
@@ -2334,6 +2416,7 @@ window.renderTranscript=function(container, messages, opts){
 
   let _voiceModeState='idle'; // idle | listening | thinking | speaking
   let _voiceTurnWatch=null;
+  let _voiceTurnBaseline=null;
   let _recognition=null;
   let _silenceTimer=null;
   // Capture the session id at thinking-time so the TTS callback won't read
@@ -2425,18 +2508,31 @@ window.renderTranscript=function(container, messages, opts){
     const clean=String(text||'').replace(/\s+/g,' ').trim();
     if(!clean) return [];
     const max=Math.max(80,maxLen||180);
-    const sentences=clean.match(/[^.!?]+[.!?]+(?:["')\]}]+)?|[^.!?]+$/g)||[clean];
+    const sentences=clean.match(/[^.!?。！？；]+[.!?。！？；]+(?:["')\]}…」』】）]+)?|[^.!?。！？；]+$/g)||[clean];
     const chunks=[];
+
+    function splitLong(sentence){
+      const words=sentence.split(/\s+/).filter(Boolean);
+      let line='';
+      const flushLine=function(){ if(line){ chunks.push(line); line=''; } };
+      for(const word of words){
+        if(word.length>max){
+          flushLine();
+          const chars=Array.from(word);
+          for(let i=0;i<chars.length;i+=max){
+            const part=chars.slice(i,i+max).join('');
+            if(part) chunks.push(part);
+          }
+          continue;
+        }
+        if(line&&(line.length+1+word.length)>max) flushLine();
+        line=line?line+' '+word:word;
+      }
+      flushLine();
+    }
+
     let current='';
     const flush=()=>{ if(current.trim()) chunks.push(current.trim()); current=''; };
-    const splitLong=(sentence)=>{
-      let line='';
-      for(const word of sentence.split(/\s+/)){
-        if(line&&(line.length+1+word.length)>max){ chunks.push(line); line=word; }
-        else line=line?line+' '+word:word;
-      }
-      if(line) chunks.push(line);
-    };
     for(const raw of sentences){
       const sentence=raw.trim();
       if(!sentence) continue;
@@ -2585,11 +2681,47 @@ window.renderTranscript=function(container, messages, opts){
     // Pin the active session id so the TTS callback won't speak a different
     // session's reply if the user navigates away mid-stream.
     _voiceModeThinkingSid=(typeof S!=='undefined'&&S.session)?S.session.session_id:null;
+    _voiceTurnBaseline=_voiceTurnBaselineIndex();
     try{ if(_recognition) _recognition.abort(); }catch(_){}
     _recognition=null;
     // send() is global from boot.js
     if(typeof send==='function') send();
     _voiceTurnWatchStart();
+  }
+
+  function _voiceAssistantRowIndex(row){
+    if(!row) return null;
+    let idx=(row.dataset&&(row.dataset.sessionMsgIdx||row.dataset.msgIdx))||null;
+    if((idx===''||idx==null)&&row.querySelector){
+      const seg=row.querySelector('.assistant-segment[data-session-msg-idx], .assistant-segment[data-msg-idx]');
+      if(seg&&seg.dataset) idx=seg.dataset.sessionMsgIdx||seg.dataset.msgIdx||null;
+    }
+    const n=Number(idx);
+    return Number.isFinite(n)?n:null;
+  }
+
+  function _voiceTurnBaselineIndex(){
+    const rows=document.querySelectorAll('.msg-row[data-role="assistant"], .assistant-segment[data-raw-text]');
+    let max=null;
+    rows.forEach(function(row){
+      if(row.closest&&row.closest('[data-live-assistant="1"]')) return;
+      const n=_voiceAssistantRowIndex(row);
+      if(n!==null) max=max===null?n:Math.max(max,n);
+    });
+    return max;
+  }
+
+  function _voiceLastAssistantRowForTurn(){
+    const rows=document.querySelectorAll('.msg-row[data-role="assistant"], .assistant-segment[data-raw-text]');
+    for(let i=rows.length-1;i>=0;i--){
+      const row=rows[i];
+      if(_voiceTurnBaseline!==null&&_voiceTurnBaseline!==undefined){
+        const n=_voiceAssistantRowIndex(row);
+        if(n!==null&&n<=_voiceTurnBaseline) continue;
+      }
+      return row;
+    }
+    return null;
   }
 
   function _voiceTurnWatchStop(){
@@ -2605,8 +2737,7 @@ window.renderTranscript=function(container, messages, opts){
       // 480 * 250ms = 120s. If the agent never settles, release the mic rather
       // than leaving voice mode permanently stuck in 'thinking'.
       if(ticks>480){ _voiceTurnWatchStop(); if(_voiceModeActive) _startListening(); return; }
-      const rows=document.querySelectorAll('.msg-row[data-role="assistant"], .assistant-segment[data-raw-text]');
-      const last=rows.length?rows[rows.length-1]:null;
+      const last=_voiceLastAssistantRowForTurn();
       if(!last) return;
       const speech=String(last.dataset.speechText||'').trim();
       const raw=String(last.dataset.rawText||'').trim();
@@ -2625,6 +2756,7 @@ window.renderTranscript=function(container, messages, opts){
   function _voiceModeNoteTurnStarted(sid){
     if(!_voiceModeActive) return;
     _voiceModeThinkingSid=sid||((typeof S!=='undefined'&&S.session)?S.session.session_id:null);
+    _voiceTurnBaseline=_voiceTurnBaselineIndex();
     _setState('thinking');
     _voiceTurnWatchStart();
   }
@@ -2647,10 +2779,10 @@ window.renderTranscript=function(container, messages, opts){
     _voiceModeThinkingSid=null;
     _setState('speaking');
 
-    // Find last assistant message
-    const rows=document.querySelectorAll('.msg-row[data-role="assistant"], .assistant-segment[data-raw-text]');
-    if(!rows.length){ _resumeOrIdle(); return; }
-    const last=rows[rows.length-1];
+    // Find the current turn's assistant message (not a previous row left in
+    // place by hide-all-activity or a rebuilt live shell).
+    const last=_voiceLastAssistantRowForTurn();
+    if(!last){ _resumeOrIdle(); return; }
     const speechText=String(last.dataset.speechText||'').trim();
     const rawText=speechText||last.dataset.rawText||'';
     if(!rawText.trim()){ _resumeOrIdle(); return; }
@@ -2970,7 +3102,7 @@ window.renderTranscript=function(container, messages, opts){
   const _origAutoRead=(typeof autoReadLastAssistant==='function')?autoReadLastAssistant:null;
   window.autoReadLastAssistant=function(){
     const rows=document.querySelectorAll('.msg-row[data-role="assistant"], .assistant-segment[data-raw-text]');
-    const last=rows.length?rows[rows.length-1]:null;
+    const last=_voiceModeActive?_voiceLastAssistantRowForTurn():(rows.length?rows[rows.length-1]:null);
     const speech=last?String(last.dataset.speechText||'').trim():'';
     const raw=last?String(last.dataset.rawText||'').trim():'';
     const marker=speech||raw;
@@ -3024,6 +3156,7 @@ window.renderTranscript=function(container, messages, opts){
   function _deactivate(){
     _voiceModeActive=false;
     _voiceTurnWatchStop();
+    _voiceTurnBaseline=null;
     try{ localStorage.removeItem('hermes-voice-mode-active'); }catch(_){}
     _voiceModeState='idle';
     _voiceModeThinkingSid=null;
@@ -3053,7 +3186,11 @@ window.renderTranscript=function(container, messages, opts){
     _voiceModeActive=true;
     modeBtn.classList.add('active');
     _setButtonTooltip(modeBtn, t('voice_mode_toggle_active'));
-    _setState('idle');
+    if(typeof S!=='undefined'&&S.busy){
+      _setState('thinking');
+      return;
+    }
+    _startListening();
   }
 
   modeBtn.onclick=()=>{
@@ -4389,6 +4526,14 @@ window._applyTitlebarProfileVisibility=_applyTitlebarProfileVisibility;
 
 function _mirrorSpeechSettingsFromServer(s){
   if(!s||typeof s!=='object') return;
+  const summarySupported = !(
+    s.voice_mode_summary_supported === false
+    || String(s.webui_chat_backend||'').toLowerCase()==='gateway'
+  );
+  window._voiceModeSummarySupported = summarySupported;
+  if(!summarySupported){
+    try{ localStorage.removeItem('hermes-voice-mode-summary'); }catch(_){ }
+  }
   const persistedSpeechKeys = new Set(
     Array.isArray(s.persisted_speech_keys) ? s.persisted_speech_keys : []
   );
@@ -4449,6 +4594,9 @@ function _mirrorSpeechSettingsFromServer(s){
       try{localStorage.setItem(storageKey,String(resolveScalar(settingKey,storageKey)));}catch(_){}
     }
   });
+  if(!summarySupported){
+    try{ localStorage.removeItem('hermes-voice-mode-summary'); }catch(_){ }
+  }
   if(hasServerValue('raw_audio_mode')){
     const rawAudioMode=resolveBool('raw_audio_mode','hermes-raw-audio-mode');
     if(typeof window._applyRawAudioModePreference==='function'){

@@ -1632,6 +1632,7 @@ function _chatStartRequestHeaders(key){
 function _voiceSummarySendRequested(){
   try{
     if(typeof window._voiceModeActive!=='function'||!window._voiceModeActive()) return null;
+    if(window._voiceModeSummarySupported===false) return null;
     const mode=localStorage.getItem('hermes-voice-mode-summary');
     return (mode==='short'||mode==='detailed')?mode:null;
   }catch(_){ return null; }

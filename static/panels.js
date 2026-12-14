@@ -10899,7 +10899,14 @@ async function loadSettingsPanel(){
     }
     const voiceSummarySel=$('settingsVoiceModeSummary');
     if(voiceSummarySel){
-      voiceSummarySel.value=_speechSetting('voice_mode_summary','hermes-voice-mode-summary','off');
+      const summaryBackendBlocked = String((settings && settings.webui_chat_backend) || '').toLowerCase() === 'gateway';
+      voiceSummarySel.disabled = summaryBackendBlocked;
+      voiceSummarySel.title = summaryBackendBlocked
+        ? 'Voice mode summaries are unavailable on gateway-backed sessions.'
+        : '';
+      voiceSummarySel.value = summaryBackendBlocked
+        ? 'off'
+        : _speechSetting('voice_mode_summary','hermes-voice-mode-summary','off');
       voiceSummarySel.onchange=function(){
         const mirrorOk=_writeSettingsStorageMirror('hermes-voice-mode-summary',this.value);
         _markSpeechPreferenceChanged('voice_mode_summary');

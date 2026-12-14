@@ -18922,6 +18922,19 @@ def handle_get(handler, parsed) -> bool:
     if parsed.path == "/api/settings":
         settings = load_settings()
         settings["persisted_speech_keys"] = persisted_speech_settings_keys()
+        # Expose the selected browser chat backend so the UI can disable
+        # features the Gateway transport does not implement instead of
+        # accepting a setting that would be silently ignored.
+        try:
+            from api.gateway_chat import webui_chat_backend_mode
+
+            settings["webui_chat_backend"] = webui_chat_backend_mode(get_config())
+            settings["voice_mode_summary_supported"] = (
+                settings["webui_chat_backend"] != "gateway"
+            )
+        except Exception:
+            settings["webui_chat_backend"] = "legacy"
+            settings["voice_mode_summary_supported"] = True
         # Never expose the stored password hash to clients
         settings.pop("password_hash", None)
         settings.setdefault("max_tokens", None)
@@ -32836,6 +32849,21 @@ def _handle_chat_start(handler, body, diag=None):
         moa_config = None
         config_snapshot = get_config_snapshot()
         gateway_chat_enabled = webui_gateway_chat_enabled(config_snapshot)
+        voice_summary = (
+            body.get("voice_summary")
+            if body.get("voice_summary") in ("short", "detailed")
+            else None
+        )
+        if voice_summary and gateway_chat_enabled:
+            return j(
+                handler,
+                {
+                    "error": "Voice mode summaries are unavailable on gateway-backed sessions",
+                    "code": "gateway_mode_unsupported",
+                    "feature": "voice_mode_summary",
+                },
+                status=409,
+            )
         if body.get("moa_config"):
             if gateway_chat_enabled:
                 return bad(handler, "MoA override is unavailable on gateway-backed sessions", 409)
@@ -32945,11 +32973,7 @@ def _handle_chat_start(handler, body, diag=None):
             "diag": diag,
             "gateway_chat_enabled": gateway_chat_enabled,
             "regeneration": regeneration,
-            "voice_summary": (
-                body.get("voice_summary")
-                if body.get("voice_summary") in ("short", "detailed")
-                else None
-            ),
+            "voice_summary": voice_summary,
             # #7855: the server-issued continuation ID travels with the browser's
             # queued continuation through inline edits and combines; admission
             # is by ID, never by text, so an edited/late/combined continuation

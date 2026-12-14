@@ -304,8 +304,8 @@ def test_send_arms_voice_turn_watch_and_assets_cache_bust():
 
     assert "_voiceModeNoteTurnStarted" in messages
     assert "_voiceSummaryModeForSend" in messages
-    assert "boot.js?v=__WEBUI_VERSION__&vc=11" in index
-    assert "messages.js?v=__WEBUI_VERSION__&vc=11" in index
+    assert "boot.js?v=__WEBUI_VERSION__&vc=12" in index
+    assert "messages.js?v=__WEBUI_VERSION__&vc=12" in index
 
 
 def test_fallback_voice_summary_when_model_omits_fence():
@@ -366,3 +366,58 @@ def test_voice_mode_picker_long_press_markup_and_gesture():
     assert "_voicePickerTouchEnd" in boot
     assert "if(event.cancelable) event.preventDefault();" in boot
     assert "voice-mode-picker-option" in css
+    assert "function _voicePickerKeydown(" in boot
+    assert "event.key==='ArrowDown'" in boot
+    assert "event.key==='Escape'" in boot
+    assert "summaryPicker.addEventListener('keydown',_voicePickerKeydown)" in boot
+
+
+def test_gateway_backend_clearly_disables_voice_summary():
+    root = Path(__file__).resolve().parent.parent
+    routes = (root / "api" / "routes.py").read_text(encoding="utf-8")
+    boot = (root / "static" / "boot.js").read_text(encoding="utf-8")
+    panels = (root / "static" / "panels.js").read_text(encoding="utf-8")
+    messages = (root / "static" / "messages.js").read_text(encoding="utf-8")
+
+    assert "voice_mode_summary_supported" in routes
+    assert 'settings["webui_chat_backend"] = webui_chat_backend_mode(get_config())' in routes
+    assert '"feature": "voice_mode_summary"' in routes
+    assert "gateway_mode_unsupported" in routes
+    assert "window._voiceModeSummarySupported" in boot
+    assert "webui_chat_backend" in panels
+    assert "window._voiceModeSummarySupported===false" in messages
+
+
+def test_voice_turn_baseline_avoids_previous_answer():
+    boot = (Path(__file__).resolve().parent.parent / "static" / "boot.js").read_text(encoding="utf-8")
+
+    assert "function _voiceTurnBaselineIndex(" in boot
+    assert "function _voiceLastAssistantRowForTurn(" in boot
+    assert "_voiceTurnBaseline=_voiceTurnBaselineIndex();" in boot
+    assert "const rows=document.querySelectorAll" not in boot.split("function _voiceTurnWatchStart(){", 1)[1].split("},250);", 1)[0]
+
+
+def test_browser_tts_chunker_caps_cjk_and_no_space_text():
+    import json
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not on PATH")
+    boot = (Path(__file__).resolve().parent.parent / "static" / "boot.js").read_text(encoding="utf-8")
+    fn = boot.split("  function _splitBrowserTtsText(text, maxLen){", 1)[1].split("\n  function _armBrowserTtsRecovery", 1)[0]
+    fn = "function _splitBrowserTtsText(text, maxLen){" + fn
+    samples = [
+        "这是一个没有空格的很长中文句子。" * 30,
+        "a" * 500,
+        "word " * 100,
+    ]
+    for sample in samples:
+        script = fn + "\nconsole.log(JSON.stringify(_splitBrowserTtsText(" + json.dumps(sample) + ",180)));"
+        proc = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=20)
+        assert proc.returncode == 0, proc.stderr
+        chunks = json.loads(proc.stdout)
+        assert chunks, sample[:20]
+        assert all(len(chunk) <= 180 for chunk in chunks), [len(c) for c in chunks]
+        assert "".join(chunks).replace(" ", "") == sample.replace(" ", "")
