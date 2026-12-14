@@ -177,33 +177,38 @@ def _between_markers(fn, text):
     return "".join(p if i % 2 or not p else fn(p) for i, p in enumerate(pieces))
 
 
-def _mask_registered_values(text, original=None):
+def _mask_registered_values(text, original=None, masked_first=None):
     """``text``, already through the credential passes, with the registered exact values masked.
 
     The credential passes run first, unchanged, and nothing they mask is
     undone; the values are masked afterwards, between the markers
-    (_scrub_registered_values). ``original`` is the text before those passes.
-    Each value it holds must still be found, whole or already masked by its
-    registry's marker, so the result holds at least as many of each marker
-    as masking ``original`` writes. Fewer means a pass changed part of a
-    value (a pattern masked a credential around or across it) and what is
-    left of it is unknown, so the whole text becomes the marker: fail closed.
-    So does a text in which a value still occurs outside the markers (one
-    that overlaps a marker).
+    (_scrub_registered_values). Where ``original``, the text before those
+    passes, holds a registered value, the order of the two maskings must not
+    matter: ``masked_first()`` runs the same passes, as master applies them,
+    on the original with its values masked first, so its result depends on
+    no piece of a value. Any other result (a pass changed part of a value, a
+    memo predates a registration, a marker stands where a pattern wrote a
+    value) withholds the whole text behind a marker: fail closed. So does a
+    text in which a value still occurs outside the markers; an Agent without
+    the value lists has its scrubber find one across a marker's edge.
     """
     if not _EXACT_VALUE_SCRUBBERS or not isinstance(text, str):
         return text
     masked = _scrub_registered_values(text)
-    if isinstance(original, str):
-        expected = _scrub_registered_values(original)
-        for marker in _EXACT_VALUE_MARKERS:
-            need = expected.count(marker)
-            if need > original.count(marker) and masked.count(marker) < need:
-                return marker
+    held = [s for s in _EXACT_VALUE_SCRUBBERS
+            if isinstance(original, str) and _between_markers(s, original) != original]
+    if held and masked_first is not None:
+        other = masked_first()
+        if masked != other and _collapse_nested_markers(masked) != _collapse_nested_markers(other):
+            return _marker_of(held[0])
     for scrub in _EXACT_VALUE_SCRUBBERS:
         read_values = getattr(scrub, "read_values", None)
-        if read_values is not None and _value_outside_markers(masked, read_values()):
-            return scrub.marker
+        if read_values is not None:
+            outside = _value_outside_markers(masked, read_values())
+        else:
+            outside = scrub(masked) != "".join(map(scrub, _EXACT_VALUE_MARKER_RE.split(masked)))
+        if outside:
+            return _marker_of(scrub)
     return masked
 
 
@@ -219,6 +224,52 @@ def _value_outside_markers(text: str, values) -> bool:
                 return True
             at = text.find(value, at + 1)
     return False
+
+
+def _collapse_nested_markers(text):
+    """``text`` with each marker another marker was written inside collapsed back to that marker.
+
+    The Agent masks its values one after another, so a value that occurs in
+    a marker ("secret") masks it again: «redacted-vault-«redacted-vault-secret»».
+    A span between guillemets collapses only when it reads as a marker with
+    markers in place of some of its text, so it holds no other text.
+    """
+    stack = [[]]
+    for piece in re.split("([«»])", text):
+        if piece == "«":
+            stack.append([piece])
+        elif piece == "»" and len(stack) > 1:
+            span = "".join(stack.pop()) + piece
+            pieces = _EXACT_VALUE_MARKER_RE.split(span)[::2]
+            nested = len(pieces) > 1 and pieces[0] and pieces[-1]
+            fits = (m for m in _EXACT_VALUE_MARKERS if nested and _fills(m, pieces))
+            stack[-1].append(next(fits, span))
+        else:
+            stack[-1].append(piece)
+    return "".join(piece for pieces in stack for piece in pieces)
+
+
+def _fills(marker, pieces):
+    """True when ``marker`` starts with the first of ``pieces``, ends with the last, and holds the rest in
+    order, with text between each two (where a marker was written)."""
+    if not marker.startswith(pieces[0]) or not marker.endswith(pieces[-1]):
+        return False
+    at = len(pieces[0])
+    for piece in pieces[1:-1]:
+        at = marker.find(piece, at + 1)
+        if at == -1:
+            return False
+        at += len(piece)
+    return at < len(marker) - len(pieces[-1])
+
+
+def _marker_of(scrub):
+    """The marker ``scrub`` writes; an older Agent's scrubber carries none, so its literal."""
+    if getattr(scrub, "marker", None):
+        return scrub.marker
+    if "secret_source" in getattr(scrub, "__name__", ""):
+        return "«redacted:secret-source»"
+    return "«redacted-vault-secret»"
 
 
 def _with_source_schema(walked, source):
@@ -1267,14 +1318,43 @@ def _read_share_media_windows(candidates, limit: int) -> bytes | None:
     return None
 
 
+def _message_masked_first(message):
+    """Master's passes over ``message``, the walk and then the joined pass, with its registered values masked first.
+
+    The walk sees each text part, so each is masked on its own. Where that
+    leaves a piece of a value that crosses parts, the joined text, masked
+    whole, is walked as one string instead.
+    """
+    whole = _scrub_registered_values(_share_message_prose(message))
+    content = message.get("content")
+    if isinstance(content, list):
+        content = [
+            {**p, "text": _scrub_registered_values(p["text"])}
+            if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str) else p
+            for p in content
+        ]
+        if _share_message_prose({"content": content}) != whole:
+            content = whole
+    elif isinstance(content, str):
+        content = whole
+    scrubbed = {**message, "content": content}
+    walked = _with_source_schema(redact_session_data({"messages": [scrubbed]})["messages"][0], scrubbed)
+    return _force_redact_credentials(_share_message_prose(walked).strip())
+
+
+def _title_masked_first(title):
+    """Master's passes over ``title``, the walk and then the always-on pass, with its registered values masked first."""
+    walked = redact_session_data({"title": _scrub_registered_values(title)}).get("title")
+    return _force_redact_credentials(walked if isinstance(walked, str) and walked else "Untitled")
+
+
 def _sanitize_message(
     message: dict, *, redact_paths=(), allowed_roots: tuple[Path, ...] = (), trusted_roots: tuple[Path, ...] = (),
-    original_prose: str | None = None,
+    original: dict | None = None,
 ) -> dict | None:
     """The published form of ``message``, or None when it publishes nothing.
 
-    ``original_prose``: the message's prose before any masking, for
-    _mask_registered_values.
+    ``original``: the message before any masking, for _mask_registered_values.
     """
     if not isinstance(message, dict):
         return None
@@ -1295,9 +1375,9 @@ def _sanitize_message(
     # (1) force credential redaction, (2) placeholder content-supplied inline
     # data: URIs, (3) embed allowed local media, (4) strip known local paths.
     text = _force_redact_credentials(text)
-    if original_prose is not None:
+    if original is not None:
         # Registered exact values after the credential passes, never before.
-        text = _mask_registered_values(text, original_prose)
+        text = _mask_registered_values(text, _share_message_prose(original), lambda: _message_masked_first(original))
     # The placeholder pass runs on exactly the text the embed receives, so no
     # content-supplied data: URI reaches the snapshot or can pose as embed
     # output, and the embed's own <img src="data:..."> is never rewritten.
@@ -1424,15 +1504,19 @@ def _build_share_snapshot(session) -> dict:
     for index, raw in enumerate(walked):
         sanitized = _sanitize_message(
             raw, redact_paths=redact_paths, allowed_roots=_allowed_roots_tuple, trusted_roots=_trusted_roots,
-            original_prose=None if originals is None else _share_message_prose(originals[index]),
+            original=None if originals is None else originals[index],
         )
         if sanitized:
             if isinstance(sanitized, dict) and isinstance(sanitized.get("content"), str):
                 # Media embedding and path redaction add text after the
                 # redaction pass, so a value can span the original text and
                 # that markup. Mask the assembled text too; existing markers
-                # are left as they are.
-                sanitized = {**sanitized, "content": _mask_registered_values(sanitized["content"])}
+                # are left as they are. Rows the walk can't pair with their
+                # originals can't have the order checked: withheld.
+                content = sanitized["content"]
+                if originals is None and _EXACT_VALUE_SCRUBBERS:
+                    content = _marker_of(_EXACT_VALUE_SCRUBBERS[0])
+                sanitized = {**sanitized, "content": _mask_registered_values(content)}
             safe_messages.append(sanitized)
     if not safe_messages:
         raise ValueError("This conversation has no shareable messages yet.")
@@ -1442,7 +1526,8 @@ def _build_share_snapshot(session) -> dict:
     _raw_title = _raw_title if isinstance(_raw_title, str) else "Untitled"
     original_title = source.get("title")
     original_title = original_title if isinstance(original_title, str) and original_title else "Untitled"
-    title = _mask_registered_values(_force_redact_credentials(_raw_title or "Untitled"), original_title)
+    title = _force_redact_credentials(_raw_title or "Untitled")
+    title = _mask_registered_values(title, original_title, lambda: _title_masked_first(original_title))
     title = _placeholder_inline_data_uris(title)
     title = _mask_registered_values(_redact_share_paths(title, redact_paths) or "Untitled")
     return {
