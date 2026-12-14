@@ -10,6 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE_JS = (ROOT / "static" / "workspace.js").read_text(encoding="utf-8")
 PANELS_JS = (ROOT / "static" / "panels.js").read_text(encoding="utf-8")
 SESSIONS_JS = (ROOT / "static" / "sessions.js").read_text(encoding="utf-8")
+UI_JS = (ROOT / "static" / "ui.js").read_text(encoding="utf-8")
+A11Y_JS = (ROOT / "static" / "a11y-helpers.js").read_text(encoding="utf-8")
 NODE = shutil.which("node")
 
 
@@ -756,3 +758,145 @@ def test_folder_listing_of_a_tree_no_longer_shown_is_never_cached(user_opened_do
         )
     else:
         assert payload["cache"] == {}
+
+
+@pytest.mark.skipif(NODE is None, reason="node is required")
+@pytest.mark.parametrize("newer_folder", ["fails", "succeeds"])
+def test_older_refresh_of_the_same_tree_keeps_the_keyboard_position(newer_folder):
+    """Keyboard focus is on `docs/child` when two refreshes of the same tree overlap.
+    The newer root listing lands first and draws the tree before `docs` is listed
+    again, so focus falls back to `z` and the refresh carries `docs/child` until its
+    folder listing is back. `fails`: that listing fails, and the older refresh's own
+    `docs` listing brings the children back: focus must return to `docs/child` then.
+    The older root listing (with `stale.txt`) is never drawn.
+
+    Real loadDir, renderFileTree (ui.js) and keyboard helpers (a11y-helpers.js) on a
+    minimal tree container; only the row builder is reduced to what they read."""
+    load_dir = _extract_async_function(WORKSPACE_JS, "loadDir")
+    expand_key = _extract_function(WORKSPACE_JS, "_wsExpandKey")
+    restore_expanded = _extract_function(WORKSPACE_JS, "_restoreExpandedDirs")
+    render_file_tree = _extract_function(UI_JS, "renderFileTree").replace(
+        "function renderFileTree(", "function _renderFileTreeReal(", 1
+    )
+    script = f"""
+const storage={{'hermes-webui-expanded:/ws':JSON.stringify(['docs'])}};
+const localStorage={{
+  getItem(key){{return Object.prototype.hasOwnProperty.call(storage,key)?storage[key]:null;}},
+  setItem(key,value){{storage[key]=String(value);}},
+}};
+const document={{activeElement:null,body:{{}}}};
+const box={{
+  rows:[],dataset:{{}},style:{{}},scrollTop:0,attrs:{{}},listeners:{{}},
+  querySelectorAll(){{return this.rows;}},
+  contains(row){{return this.rows.includes(row);}},
+  setAttribute(key,value){{this.attrs[key]=value;}},
+  removeAttribute(key){{delete this.attrs[key];}},
+  addEventListener(type,fn){{(this.listeners[type]||(this.listeners[type]=[])).push(fn);}},
+  set innerHTML(value){{if(this.rows.includes(document.activeElement))document.activeElement=document.body;this.rows=[];}},
+}};
+const ROOT_ROWS=[{{name:'docs',path:'docs',type:'dir'}},{{name:'z',path:'z',type:'file'}}];
+const STALE_ROOT_ROWS=[...ROOT_ROWS,{{name:'stale.txt',path:'stale.txt',type:'file'}}];
+const DOCS_ROWS=[{{name:'child',path:'docs/child',type:'file'}}];
+const S={{session:{{session_id:'sid-1',workspace:'/ws'}},currentDir:'.',entries:ROOT_ROWS,
+  _dirCache:{{docs:DOCS_ROWS}},_expandedDirs:new Set()}};
+let _wsTreeGen=0;
+let _wsTreeLoadSeq=0;
+let _wsTreeEntriesSeq=0;
+let _wsTreeEntriesScope=null;
+let _wsTreeCacheEpoch=0;
+const _wsTreeCacheListedAt=new Map();
+const roots=[];
+const folders=[];
+const renders=[];
+const warnings=[];
+console.warn=(...args)=>{{warnings.push(args.map(String).join(' '));}};
+{A11Y_JS}
+{expand_key}
+{restore_expanded}
+function $(id){{return id==='fileTree'?box:null;}}
+function t(key){{return key;}}
+function _syncWorkspaceBirthtimeSupportScope(){{}}
+function _noteWorkspaceBirthtimeSupport(){{}}
+function _workspaceEntriesForRender(entries){{return entries||[];}}
+function _renderTreeItems(container,entries,depth){{
+  for(const entry of entries){{
+    const row={{
+      dataset:{{}},attrs:{{}},
+      setAttribute(key,value){{this.attrs[key]=value;}},
+      getAttribute(key){{return Object.prototype.hasOwnProperty.call(this.attrs,key)?this.attrs[key]:null;}},
+      hasAttribute(key){{return Object.prototype.hasOwnProperty.call(this.attrs,key);}},
+      removeAttribute(key){{delete this.attrs[key];}},
+      contains(other){{return other===this;}},
+      scrollIntoView(){{}},
+      focus(){{document.activeElement=this;for(const fn of box.listeners.focusin||[])fn({{target:this}});}},
+    }};
+    const isDir=entry.type==='dir';
+    a11yTreeRow(row,{{path:entry.path,level:depth+1,expandable:isDir,expanded:isDir&&S._expandedDirs.has(entry.path)}});
+    container.rows.push(row);
+    if(isDir&&S._expandedDirs.has(entry.path))_renderTreeItems(container,S._dirCache[entry.path]||[],depth+1);
+  }}
+}}
+{render_file_tree}
+const focusPath=()=>(document.activeElement&&document.activeElement.dataset
+  &&document.activeElement.dataset.a11yTreePath)||null;
+function renderFileTree(opts){{
+  _renderFileTreeReal(opts);
+  renders.push({{rows:box.rows.map(r=>r.dataset.a11yTreePath),focus:focusPath()}});
+}}
+function _workspaceRouteForPath(path){{return '/api/list?path='+encodeURIComponent(path||'.');}}
+function _workspaceEscapeGrantForPath(){{return null;}}
+function api(url){{
+  const listed=decodeURIComponent(url.split('path=')[1]);
+  return new Promise((resolve,reject)=>{{(listed==='.'?roots:folders).push({{resolve,reject}});}});
+}}
+function renderBreadcrumb(){{}}
+function renderSessionArtifacts(){{}}
+function refreshOpenPreviewIfMutated(){{}}
+function _refreshGitBadge(){{}}
+const settle=()=>new Promise(resolve=>setImmediate(resolve));
+{load_dir}
+(async()=>{{
+  _restoreExpandedDirs();
+  renderFileTree({{scope:['sid-1',0,'/ws'].join('\\n')}});
+  box.rows.find(row=>row.dataset.a11yTreePath==='docs/child').focus();
+  const before=focusPath();
+  const loadA=loadDir('.',{{preservePreview:true}});  // older refresh
+  await settle();
+  const loadB=loadDir('.',{{preservePreview:true}});  // newer refresh
+  await settle();
+  roots[1].resolve({{entries:ROOT_ROWS}});            // newer root first: docs not listed yet
+  await settle();
+  const afterNewerRoot=focusPath();
+  roots[0].resolve({{entries:STALE_ROOT_ROWS}});      // older root: never drawn
+  await settle();
+  if({'true' if newer_folder == 'fails' else 'false'})folders[0].reject(new Error('listing failed'));
+  else folders[0].resolve({{entries:DOCS_ROWS}});
+  await loadB;
+  const afterNewerFolder=focusPath();
+  folders[1].resolve({{entries:DOCS_ROWS}});          // older refresh's docs listing
+  await loadA;
+  process.stdout.write(JSON.stringify({{
+    before,afterNewerRoot,afterNewerFolder,final:focusPath(),
+    finalRows:box.rows.map(r=>r.dataset.a11yTreePath),
+    tabStop:box._a11yTreeStop&&box._a11yTreeStop.dataset.a11yTreePath,
+    carry:box._a11yTreeCarry?box._a11yTreeCarry.refills.length:0,
+    entries:S.entries.map(e=>e.path),renders,warnings,
+  }}));
+}})().catch(err=>{{console.error(err);process.exit(1);}});
+"""
+    payload = _run_node(script)
+
+    assert payload["warnings"] == []
+    assert payload["before"] == "docs/child"
+    assert payload["afterNewerRoot"] == "z"
+    if newer_folder == "fails":
+        assert payload["afterNewerFolder"] == "z"
+    else:
+        assert payload["afterNewerFolder"] == "docs/child"
+    assert payload["finalRows"] == ["docs", "docs/child", "z"]
+    assert payload["final"] == "docs/child"
+    assert payload["tabStop"] == "docs/child"
+    assert payload["carry"] == 0
+    # The older root listing never reached the screen or S.entries.
+    assert payload["entries"] == ["docs", "z"]
+    assert all("stale.txt" not in render["rows"] for render in payload["renders"])

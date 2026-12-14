@@ -1139,6 +1139,10 @@ async function loadDir(path, opts={}){
       S.entries=data.entries||[];renderBreadcrumb();renderFileTree({partial:refill,scope:treeScope});
       // #2673 — refresh Artifacts tab when its source data (the file tree) updates.
       if(typeof renderSessionArtifacts==='function') renderSessionArtifacts();
+    }else if(refillsExpanded){
+      // Keep this same-tree refill in the focus carry without accepting its older rows.
+      refill={};
+      renderFileTree({partial:refill,scope:treeScope});
     }
     // Pre-fetch contents of restored expanded dirs so they render without a second click
     // (parallelized — avoids serial waterfall when multiple dirs are expanded)
