@@ -28,7 +28,6 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
-import httpx
 import pytest
 
 from api import routes
@@ -114,6 +113,7 @@ def _split_spelling(session_url, record_url, key="KB"):
 
 def _wire_authority(url):
     """The ``host:port`` httpx 0.28 puts on the wire for ``url``, or None when it refuses the URL."""
+    httpx = pytest.importorskip("httpx")
     try:
         parsed = httpx.Request("GET", url).url
     except (httpx.InvalidURL, httpx.UnsupportedProtocol, TypeError):
@@ -128,6 +128,7 @@ def _wire_authority(url):
 
 def _wire_host_header(url):
     """The Host header httpx 0.28 sends for ``url`` (the request authority a vhost routes on)."""
+    httpx = pytest.importorskip("httpx")
     try:
         return httpx.Request("GET", url).headers["host"]
     except (httpx.InvalidURL, httpx.UnsupportedProtocol, TypeError):
@@ -177,6 +178,7 @@ def _todays_origin(url):
     "https://2130706433/v1",
     DOTTED,
     "https://proxy.example.test../v1",
+    "https://bücher.test。./v1",
     USERINFO,
     USERINFO_SPOOF,
 ], ids=[
@@ -184,7 +186,7 @@ def _todays_origin(url):
     "idn", "punycode", "idn-dotted", "ideographic-full-stop", "sharp-s",
     "final-sigma", "ipv6-compressed", "ipv6-expanded", "ipv6-2001", "ipv6-2001-expanded",
     "ipv6-zone", "ipv6-zone-encoded", "ipv4-port", "ipv4-trailing-dot", "ipv4-integer",
-    "trailing-dot", "double-trailing-dot", "userinfo", "userinfo-spoof",
+    "trailing-dot", "double-trailing-dot", "invalid-idn-double-root", "userinfo", "userinfo-spoof",
 ])
 def test_the_origin_is_the_authority_the_client_puts_on_the_wire(url):
     """``_context_lookup_origin`` may not answer an origin the request never addresses.
@@ -193,13 +195,14 @@ def test_the_origin_is_the_authority_the_client_puts_on_the_wire(url):
     key ride a request to a different authority. Pinning equality makes the compare exactly as wide
     as httpx's own request, so a future canonicalisation cannot silently widen it again.
     """
-    assert routes._context_lookup_origin(url) == _wire_authority(url)
+    assert routes._context_lookup_origin(url) == (_wire_authority(url) or "")
 
 
 # ── The canonicalisation, at the origin itself ─────────────────────────────────
 
 
 def test_an_idn_spelling_and_its_punycode_are_one_origin():
+    pytest.importorskip("idna")
     assert routes._context_lookup_origin(IDN) == routes._context_lookup_origin(PUNYCODE) == "xn--bcher-kva.test:443"
 
 
@@ -209,8 +212,9 @@ def test_an_idn_spelling_and_its_punycode_are_one_wire_host():
 
 
 def test_an_idn_spelling_keeps_the_root_label_the_wire_keeps():
-    """``idna.encode`` drops a trailing dot; the client does not. Re-appending it keeps the compare
-    from folding ``b\u00fccher.test.`` onto the dotless host the request never addresses."""
+    """``idna.encode`` preserves the root label, so the compare keeps ``bücher.test.`` distinct from
+    the dotless host the request never addresses."""
+    pytest.importorskip("idna")
     assert routes._context_lookup_origin(IDN_DOTTED) == "xn--bcher-kva.test.:443"
     assert _wire_host_header(IDN_DOTTED) == "xn--bcher-kva.test."
     assert routes._context_lookup_origin(IDN_DOTTED) != routes._context_lookup_origin(IDN)
@@ -259,6 +263,7 @@ def test_userinfo_never_enters_the_host():
 
 @pytest.mark.parametrize("session_url, record_url", SPELLINGS)
 def test_one_host_spelled_two_ways_keeps_the_key_at_the_lookup(session_url, record_url):
+    pytest.importorskip("idna")
     got = _split_spelling(session_url, record_url)
     assert (got.base_url, got.api_key) == (session_url, "KB")
 
@@ -266,6 +271,7 @@ def test_one_host_spelled_two_ways_keeps_the_key_at_the_lookup(session_url, reco
 @pytest.mark.parametrize("session_url, record_url", SPELLINGS)
 def test_one_host_spelled_two_ways_keeps_the_key_at_the_session(session_url, record_url, monkeypatch):
     """GET /api/session takes the record's own pair; the canonical origin keeps them one host's."""
+    pytest.importorskip("idna")
     base_url, api_key = _session_state({"model": {"provider": "custom:my-proxy", "base_url": session_url},
                                         "providers": {"custom:my-proxy": {"base_url": record_url, "api_key": "KB"}}},
                                        monkeypatch)
@@ -284,6 +290,7 @@ def test_ordinary_pairings_keep_the_key_at_the_lookup(session_url, record_url):
 
 def test_a_fallback_pair_spelled_two_ways_keeps_the_key_at_the_lookup():
     """The Agent's own key after a fallback owns the URL it came with; the IDN pair is that URL."""
+    pytest.importorskip("idna")
     got = _lookup({"model": {"provider": "custom:my-proxy"}}, base_url=PUNYCODE,
                   fallback_api_key="K-FB", fallback_base_url=IDN)
     assert (got.base_url, got.api_key) == (PUNYCODE, "K-FB")
@@ -314,6 +321,7 @@ def test_the_built_in_idna_codec_folds_these_onto_their_pair(spelling, pair, fol
     """The control that keeps the no-key cases from passing vacuously: under the built-in IDNA 2003 codec
     each of these spellings folds onto its pair's host, so only the httpx-wire IDNA 2008 encode separates
     them — and a swap to the built-in codec (or a UTS46 fold of the fullwidth form) shows up as a kept key."""
+    pytest.importorskip("idna")
     host = urlsplit(spelling).hostname
     assert host.encode("idna").decode("ascii") == folded
     assert routes._context_lookup_origin(pair).rsplit(":", 1)[0] == folded
@@ -428,6 +436,7 @@ def test_the_real_client_tells_two_ipv6_spellings_apart_and_keeps_each_key_home(
     asks the expanded one. Before the fix the compare folded them, the lookup answered the record's key,
     and that key went out on the expanded request — to a virtual host that does not own it.
     """
+    httpx = pytest.importorskip("httpx")
     port = loopback6.server_address[1]
     owner = f"http://[::1]:{port}"
     other = f"http://[0:0:0:0:0:0:0:1]:{port}"
@@ -444,21 +453,39 @@ def test_the_real_client_tells_two_ipv6_spellings_apart_and_keeps_each_key_home(
     assert loopback6.seen[1]["authorization"] == "Bearer K-OWNER"
 
 
-def test_the_real_client_sends_the_owner_its_own_credential_for_the_idn_pair(loopback6):
-    """Same-owner control: the pair the wire does fold resolves to one authority and keeps its key."""
-    port = loopback6.server_address[1]
-    # Two spellings of the same loopback authority (an address literal, so the control needs no DNS).
-    url = f"http://[::1]:{port}"
-    got = _lookup({"model": {"provider": "custom:my-proxy", "base_url": url},
-                   "providers": {"custom:my-proxy": {"base_url": url, "api_key": "K-OWNER"}}})
-    assert got.api_key == "K-OWNER"
-    with httpx.Client(trust_env=False, timeout=5) as client:
-        _send(client, url, got.api_key)
-    assert loopback6.seen[0]["authorization"] == "Bearer K-OWNER"
+def test_the_real_client_sends_the_owner_its_own_credential_for_the_idn_pair():
+    """The IDN/punycode pair resolves to one wire authority and keeps its key in both directions."""
+    httpx = pytest.importorskip("httpx")
+    seen = []
+
+    def record(request):
+        seen.append({
+            "url": str(request.url),
+            "host": request.headers.get("host"),
+            "authorization": request.headers.get("authorization"),
+        })
+        return httpx.Response(200, text="ok")
+
+    # WebUI's contract ends at handing the owned pair to the metadata client.
+    # The Agent's current model_metadata_http.stream() hook still compares a
+    # raw-Unicode url_origin against httpx's punycode request URL and strips
+    # Authorization for the raw spelling; that separate Agent-side limitation
+    # is intentionally not asserted here.
+    with httpx.Client(transport=httpx.MockTransport(record), trust_env=False, timeout=5) as client:
+        for session_url, record_url in ((IDN, PUNYCODE), (PUNYCODE, IDN)):
+            got = _lookup({"model": {"provider": "custom:my-proxy", "base_url": session_url},
+                           "providers": {"custom:my-proxy": {"base_url": record_url, "api_key": "K-OWNER"}}})
+            assert got.api_key == "K-OWNER"
+            _send(client, got.base_url, got.api_key)
+
+    assert [item["url"] for item in seen] == [PUNYCODE, PUNYCODE]
+    assert [item["host"] for item in seen] == ["xn--bcher-kva.test", "xn--bcher-kva.test"]
+    assert [item["authorization"] for item in seen] == ["Bearer K-OWNER", "Bearer K-OWNER"]
 
 
 def test_the_real_client_sends_a_different_address_its_own_credential(loopback4):
     """Different-address control: another port is another authority, and it gets its own key."""
+    httpx = pytest.importorskip("httpx")
     port = loopback4.server_address[1]
     owner = f"http://127.0.0.1:{port}"
     other = f"http://127.0.0.1:{port + 1}"

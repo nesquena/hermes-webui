@@ -9398,21 +9398,15 @@ def _context_lookup_origin(url: object) -> str:
         # need not even resolve alike. Those stay distinct origins, so such a key is dropped (fail closed)
         # exactly as before #8922. ``idna`` is optional (WebUI does not depend on it): without it today's
         # compare stands and the IDN spelling drops its key. Never the built-in ``str.encode("idna")``: it
-        # is IDNA 2003 and folds sharp-s to ss and final-sigma to sigma, hosts the wire never sees.
+        # is IDNA 2003 and folds sharp-s to ss and final-sigma to sigma, hosts the wire never sees. If
+        # ``idna.encode`` refuses a name, fail closed just as httpx refuses the request.
         if not host.isascii():
             try:
                 import idna
-
-                # Keep the root label the wire keeps: ``idna.encode`` drops a trailing dot itself, which
-                # would fold ``bücher.test.`` onto the dotless host the client never asks for.
-                if host.endswith(".."):
-                    raise ValueError("multiple trailing dots")
-                body = host[:-1] if host.endswith(".") else host
-                if not body:
-                    raise ValueError("empty host")
-                host = idna.encode(body.lower()).decode("ascii") + ("." if host.endswith(".") else "")
-            except Exception:
+            except ImportError:
                 pass
+            else:
+                host = idna.encode(host.lower()).decode("ascii")
     except ValueError:
         return ""
     return f"{host}:{port}" if host else ""
