@@ -2135,7 +2135,7 @@ window.renderTranscript=function(container, messages, opts){
     const previous=_voiceSummaryModeValue();
     try{
       if(typeof api==='function'){
-        const saved=await api('/api/settings',{method:'POST',body:JSON.stringify({voice_mode_summary:value})});
+        const saved=await (api('/api/settings',{method:'POST',body:JSON.stringify({voice_mode_summary:value})}));
         if(saved&&saved.error) throw new Error(saved.error);
       }else if(typeof fetch==='function'){
         const response=await fetch(new URL('api/settings',document.baseURI||location.href).href,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({voice_mode_summary:value})});
@@ -2417,6 +2417,8 @@ window.renderTranscript=function(container, messages, opts){
   let _voiceModeState='idle'; // idle | listening | thinking | speaking
   let _voiceTurnWatch=null;
   let _voiceTurnBaseline=null;
+  let _voiceTurnBaselineSid=null;
+  let _voiceRestoreTimer=null;
   let _recognition=null;
   let _silenceTimer=null;
   // Capture the session id at thinking-time so the TTS callback won't read
@@ -2682,6 +2684,7 @@ window.renderTranscript=function(container, messages, opts){
     // session's reply if the user navigates away mid-stream.
     _voiceModeThinkingSid=(typeof S!=='undefined'&&S.session)?S.session.session_id:null;
     _voiceTurnBaseline=_voiceTurnBaselineIndex();
+    _voiceTurnBaselineSid=_voiceModeThinkingSid;
     try{ if(_recognition) _recognition.abort(); }catch(_){}
     _recognition=null;
     // send() is global from boot.js
@@ -2712,6 +2715,11 @@ window.renderTranscript=function(container, messages, opts){
   }
 
   function _voiceLastAssistantRowForTurn(){
+    const currentSid=(typeof S!=='undefined'&&S.session)?S.session.session_id:null;
+    if(_voiceTurnBaselineSid&&currentSid&&currentSid!==_voiceTurnBaselineSid){
+      _voiceTurnBaseline=null;
+      _voiceTurnBaselineSid=null;
+    }
     const rows=document.querySelectorAll('.msg-row[data-role="assistant"], .assistant-segment[data-raw-text]');
     for(let i=rows.length-1;i>=0;i--){
       const row=rows[i];
@@ -2757,6 +2765,7 @@ window.renderTranscript=function(container, messages, opts){
     if(!_voiceModeActive) return;
     _voiceModeThinkingSid=sid||((typeof S!=='undefined'&&S.session)?S.session.session_id:null);
     _voiceTurnBaseline=_voiceTurnBaselineIndex();
+    _voiceTurnBaselineSid=_voiceModeThinkingSid;
     _setState('thinking');
     _voiceTurnWatchStart();
   }
@@ -2781,7 +2790,10 @@ window.renderTranscript=function(container, messages, opts){
 
     // Find the current turn's assistant message (not a previous row left in
     // place by hide-all-activity or a rebuilt live shell).
-    const last=_voiceLastAssistantRowForTurn();
+    const rows=document.querySelectorAll('.msg-row[data-role="assistant"], .assistant-segment[data-raw-text]');
+    const last=(typeof _voiceLastAssistantRowForTurn==='function')
+      ?_voiceLastAssistantRowForTurn()
+      :(rows.length?rows[rows.length-1]:null);
     if(!last){ _resumeOrIdle(); return; }
     const speechText=String(last.dataset.speechText||'').trim();
     const rawText=speechText||last.dataset.rawText||'';
@@ -3102,7 +3114,9 @@ window.renderTranscript=function(container, messages, opts){
   const _origAutoRead=(typeof autoReadLastAssistant==='function')?autoReadLastAssistant:null;
   window.autoReadLastAssistant=function(){
     const rows=document.querySelectorAll('.msg-row[data-role="assistant"], .assistant-segment[data-raw-text]');
-    const last=_voiceModeActive?_voiceLastAssistantRowForTurn():(rows.length?rows[rows.length-1]:null);
+    const last=_voiceModeActive
+      ?((typeof _voiceLastAssistantRowForTurn==='function')?_voiceLastAssistantRowForTurn():(rows.length?rows[rows.length-1]:null))
+      :(rows.length?rows[rows.length-1]:null);
     const speech=last?String(last.dataset.speechText||'').trim():'';
     const raw=last?String(last.dataset.rawText||'').trim():'';
     const marker=speech||raw;
@@ -3157,6 +3171,8 @@ window.renderTranscript=function(container, messages, opts){
     _voiceModeActive=false;
     _voiceTurnWatchStop();
     _voiceTurnBaseline=null;
+    _voiceTurnBaselineSid=null;
+    if(_voiceRestoreTimer){ clearTimeout(_voiceRestoreTimer); _voiceRestoreTimer=null; }
     try{ localStorage.removeItem('hermes-voice-mode-active'); }catch(_){}
     _voiceModeState='idle';
     _voiceModeThinkingSid=null;
@@ -3186,11 +3202,29 @@ window.renderTranscript=function(container, messages, opts){
     _voiceModeActive=true;
     modeBtn.classList.add('active');
     _setButtonTooltip(modeBtn, t('voice_mode_toggle_active'));
-    if(typeof S!=='undefined'&&S.busy){
-      _setState('thinking');
-      return;
+    const startWhenReady=function(){
+      _voiceRestoreTimer=null;
+      if(!_voiceModeActive) return;
+      if(typeof S==='undefined'||!S._bootReady){
+        _voiceRestoreTimer=setTimeout(startWhenReady,250);
+        return;
+      }
+      // Boot marks itself ready just before a restored conversation's
+      // inflight check finishes. Wait one tick so a running conversation is
+      // detected and we do not open the mic into a fresh composer.
+      _voiceRestoreTimer=setTimeout(function(){
+        _voiceRestoreTimer=null;
+        if(!_voiceModeActive||_voiceModeState!=='idle') return;
+        if(typeof S!=='undefined'&&S.busy){ _setState('thinking'); return; }
+        _startListening();
+      },500);
+    };
+    if(typeof S!=='undefined'&&S._bootReady){
+      if(S.busy) _setState('thinking');
+      else startWhenReady();
+    }else{
+      startWhenReady();
     }
-    _startListening();
   }
 
   modeBtn.onclick=()=>{

@@ -9942,7 +9942,7 @@ function _speechPreferencesPayloadFromUi(){
   const voiceModeCb=$('settingsVoiceModeEnabled');
   if(voiceModeCb) _setOwnedSpeechPayload(payload,'voice_mode_button',voiceModeCb.checked);
   const voiceSummarySel=$('settingsVoiceModeSummary');
-  if(voiceSummarySel) _setOwnedSpeechPayload(payload,'voice_mode_summary',voiceSummarySel.value);
+  if(voiceSummarySel&&!voiceSummarySel.disabled) _setOwnedSpeechPayload(payload,'voice_mode_summary',voiceSummarySel.value);
   const rawAudioCb=$('settingsRawAudio');
   _setOwnedSpeechPayload(payload,'raw_audio_mode',rawAudioCb?rawAudioCb.checked:localStorage.getItem('hermes-raw-audio-mode')==='true');
   _setOwnedSpeechPayload(payload,'voice_continuous',localStorage.getItem('hermes-voice-continuous')==='true');

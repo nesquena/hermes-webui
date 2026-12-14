@@ -394,6 +394,10 @@ def test_voice_turn_baseline_avoids_previous_answer():
     assert "function _voiceTurnBaselineIndex(" in boot
     assert "function _voiceLastAssistantRowForTurn(" in boot
     assert "_voiceTurnBaseline=_voiceTurnBaselineIndex();" in boot
+    assert "_voiceTurnBaselineSid=null;" in boot
+    assert "currentSid!==_voiceTurnBaselineSid" in boot
+    assert "S._bootReady" in boot
+    assert "setTimeout(startWhenReady,250)" in boot
     assert "const rows=document.querySelectorAll" not in boot.split("function _voiceTurnWatchStart(){", 1)[1].split("},250);", 1)[0]
 
 
