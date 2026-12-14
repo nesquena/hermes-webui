@@ -28,6 +28,7 @@ API responses are unchanged by this.
 All values are synthetic.
 """
 import base64
+import contextlib
 import io
 import json
 import sys
@@ -133,6 +134,72 @@ def registry(request):
     return (lambda value: publish({"DB_PASSWORD": value})), _SOURCE_MASK
 
 
+_OWNER = "dummyshareowner"  # a named profile only these tests use
+
+
+@contextlib.contextmanager
+def _as_home(home):
+    """Run the block with the Agent's per-profile registries read for ``home``."""
+    constants = pytest.importorskip("hermes_constants", reason="hermes-agent not installed")
+    token = constants.set_hermes_home_override(str(home))
+    try:
+        yield
+    finally:
+        constants.reset_hermes_home_override(token)
+
+
+@pytest.fixture
+def owner_home():
+    """The home of the named profile ``_OWNER``; the process's home stays the default profile's."""
+    import shutil
+
+    from api import profiles
+
+    named = profiles._DEFAULT_HERMES_HOME / "profiles" / _OWNER
+    created = not named.exists()
+    named.mkdir(parents=True, exist_ok=True)
+    (named / "config.yaml").touch()
+    try:
+        home = profiles.get_hermes_home_for_profile(_OWNER)
+        assert str(home) != str(profiles.get_hermes_home_for_profile("default")), "precondition: two homes"
+        yield home
+    finally:
+        if created:
+            shutil.rmtree(named, ignore_errors=True)
+
+
+@pytest.fixture
+def owner_vault(vault, owner_home):
+    """``register(value)`` into ``_OWNER``'s vault registry, emptied before and after."""
+    with _as_home(owner_home):
+        vault.clear_vault_redaction_values()
+
+    def register(value):
+        with _as_home(owner_home):
+            vault.register_vault_redaction_value(value)
+
+    yield register
+    with _as_home(owner_home):
+        vault.clear_vault_redaction_values()
+
+
+@pytest.fixture(params=["vault", "secret-source"])
+def owner_registry(request, owner_home):
+    """``(register, mask)`` for one of ``_OWNER``'s registries; the process's registries stay empty."""
+    if request.param == "vault":
+        return request.getfixturevalue("owner_vault"), _VAULT_MASK
+    request.getfixturevalue("secret_sources")
+    sources = sys.modules["agent.redact_secret_sources"]
+    published = {}
+
+    def register(value):
+        published[f"DB_PASSWORD_{len(published)}"] = value
+        sources.publish_secret_source_values(owner_home, dict(published))
+
+    request.addfinalizer(lambda: sources.publish_secret_source_values(owner_home, {}))
+    return register, _SOURCE_MASK
+
+
 @pytest.fixture
 def state(tmp_path, monkeypatch):
     """Sessions and share snapshots inside tmp_path."""
@@ -150,10 +217,10 @@ def state(tmp_path, monkeypatch):
     yield tmp_path
 
 
-def _save_session(title, messages):
+def _save_session(title, messages, profile=None):
     from api import models
 
-    session = models.Session(session_id=SID, title=title)
+    session = models.Session(session_id=SID, title=title, profile=profile)
     session.messages = messages
     session.save(touch_updated_at=False)
     models.SESSIONS.clear()
@@ -174,6 +241,26 @@ def _get(path):
     handler = _FakeHandler()
     handle_get(handler, urllib.parse.urlparse(path))
     return handler.status, handler.json_body()
+
+
+def _get_raw(path):
+    from api.routes import handle_get
+
+    handler = _FakeHandler()
+    handle_get(handler, urllib.parse.urlparse(path))
+    return handler.status, bytes(handler.body).decode("utf-8")
+
+
+@contextlib.contextmanager
+def _request_profile(name):
+    """A request sent with ``name`` as its active profile (the hermes_profile cookie)."""
+    from api import profiles
+
+    profiles.set_request_profile(name)
+    try:
+        yield
+    finally:
+        profiles.clear_request_profile()
 
 
 def _publish():
@@ -623,3 +710,164 @@ def test_share_builds_and_reads_without_the_scrubbers(state, monkeypatch, redact
         {"role": "assistant", "content": helpers._redact_fn_uncached(marked), "timestamp": 101},
     ]
     assert "ghp_" + "A" * 40 not in json.dumps(share)
+
+
+# ── The owner's profile ─────────────────────────────────────────────────────
+# The Agent keeps registered values per profile home. A share is masked with
+# the registries of the profile that owns the conversation, at build and on
+# every anonymous read, whatever profile the process's HERMES_HOME names (here
+# the default profile's, as the test process sets it).
+
+_OWNER_TEXT = f"the field now holds {_VAULT_VALUE} ok"
+_OTHER_VALUE = "DUMMYOTHERprof5Rt8Wq"
+
+
+def test_named_owner_share_is_masked_with_the_owners_registry(state, owner_registry, redaction_setting):
+    """A named profile's value never reaches its share, built or read anonymously."""
+    from api import shares
+
+    register, mask = owner_registry
+    register(_VAULT_VALUE)
+    assert helpers._redact_fn_uncached(_OWNER_TEXT) == _OWNER_TEXT, "precondition: not in the process's registries"
+    _save_session(f"Run {_VAULT_VALUE}", [
+        {"role": "user", "content": _OWNER_TEXT, "timestamp": 100},
+        {"role": "assistant", "content": "done", "timestamp": 101},
+    ], profile=_OWNER)
+    with _request_profile(_OWNER):
+        token = _publish()
+    stored = (shares.SHARES_DIR / f"{token}.json").read_text("utf-8")
+    share = _public_read(token)  # anonymous: no request profile
+    assert _texts(share) == [f"Run {mask}", _OWNER_TEXT.replace(_VAULT_VALUE, mask), "done"]
+    assert shares.load_share(token) == share
+    assert _VAULT_VALUE not in stored
+    assert _VAULT_VALUE not in json.dumps(share, ensure_ascii=False)
+
+
+def test_named_owner_from_the_request_profile_is_masked_with_its_registry(state, owner_vault):
+    """A session that records no profile belongs to the request's profile; its read binds that owner again."""
+    from api import shares
+
+    owner_vault(_VAULT_VALUE)
+    session = types.SimpleNamespace(
+        session_id=SID, title="Work chat", messages=[{"role": "assistant", "content": _OWNER_TEXT}],
+    )
+    with _request_profile(_OWNER):
+        snapshot = shares.build_share_snapshot(session)
+    public = shares._public_share_payload(snapshot)  # an anonymous read: no request profile
+    masked = _OWNER_TEXT.replace(_VAULT_VALUE, _VAULT_MASK)
+    assert snapshot["messages"][0]["content"] == masked
+    assert public["messages"][0]["content"] == masked
+    assert snapshot.get("owner_profile") == _OWNER
+
+
+def test_default_owner_share_is_masked_with_the_default_registry(state, vault, owner_vault, redaction_setting):
+    """A default-profile share masks the default profile's values as before, and no other profile's."""
+    from api import shares
+
+    vault.register_vault_redaction_value(_VAULT_VALUE)
+    owner_vault(_OTHER_VALUE)
+    text = f"{_OWNER_TEXT} and {_OTHER_VALUE}"
+    _save_session("Default chat", [{"role": "user", "content": text, "timestamp": 100}])
+    token = _publish()
+    expected = text.replace(_VAULT_VALUE, _VAULT_MASK)
+    stored = json.loads((shares.SHARES_DIR / f"{token}.json").read_text("utf-8"))
+    assert stored["messages"][0]["content"] == expected
+    assert _public_read(token)["messages"][0]["content"] == expected
+
+
+def test_a_value_inside_the_marker_is_masked_once(state, vault, redaction_setting):
+    """With "secret" registered, the vault marker that holds it is never masked again, at build or on a read."""
+    from api import shares
+
+    vault.register_vault_redaction_value("secret")
+    _save_session("t", [{"role": "assistant", "content": "here is secret", "timestamp": 100}])
+    token = _publish()
+    expected = "here is " + _VAULT_MASK  # what master publishes: one marker
+    stored = json.loads((shares.SHARES_DIR / f"{token}.json").read_text("utf-8"))
+    assert stored["messages"][0]["content"] == expected
+    reads = [_public_read(token)["messages"][0]["content"] for _ in range(3)]
+    assert reads == [expected] * 3
+    # A read fed back as the stored snapshot changes nothing either.
+    payload = stored
+    for _ in range(3):
+        payload = {**stored, **shares._public_share_payload(payload)}
+        assert payload["messages"][0]["content"] == expected
+
+
+def test_the_owner_profile_is_never_published(state, owner_home):
+    """The snapshot records its owner for reads; the public JSON and the share page never carry it."""
+    from api import shares
+
+    _save_session("Owned chat", [{"role": "user", "content": "plain words", "timestamp": 100}], profile=_OWNER)
+    with _request_profile(_OWNER):
+        token = _publish()
+    stored = json.loads((shares.SHARES_DIR / f"{token}.json").read_text("utf-8"))
+    assert stored["owner_profile"] == _OWNER, "internal metadata a read needs"
+    status, body = _get_raw(f"/api/share/{token}")
+    assert status == 200
+    assert "owner_profile" not in body and _OWNER not in body
+    assert "owner_profile" not in shares.load_share(token)
+    status, page = _get_raw(f"/share/{token}")
+    assert status == 200
+    assert "owner_profile" not in page and _OWNER not in page
+
+
+@pytest.mark.parametrize("profile", ["../escape", "Not a profile", 7], ids=["traversal", "not-a-name", "not-a-string"])
+def test_unresolved_owner_refuses_to_build(state, profile):
+    from api import shares
+
+    session = types.SimpleNamespace(
+        session_id=SID, title="t", messages=[{"role": "user", "content": "plain words"}], profile=profile,
+    )
+    with pytest.raises(shares.ShareOwnerUnresolved) as excinfo:
+        shares.build_share_snapshot(session)
+    assert str(excinfo.value) == shares.SHARE_OWNER_UNRESOLVED_MESSAGE
+    assert isinstance(excinfo.value, ValueError), "the create route answers a ValueError with 400"
+
+
+def test_unresolved_owner_refuses_the_share_create_route(state, monkeypatch):
+    from api import profiles, shares
+
+    _save_session("t", [{"role": "user", "content": "plain words", "timestamp": 100}])
+    monkeypatch.setattr(profiles, "get_active_profile_name", lambda: "../escape")
+    status, reply = _post("/api/share/create", {"session_id": SID})
+    assert status == 400
+    assert shares.SHARE_OWNER_UNRESOLVED_MESSAGE in json.dumps(reply)
+    assert not shares.SHARES_DIR.exists() or not any(shares.SHARES_DIR.iterdir())
+
+
+def test_legacy_snapshot_without_an_owner_reads_with_the_process_registries(state, vault, owner_vault):
+    """Pinned: a snapshot from before owners were recorded keeps the process-home pass on reads.
+
+    It names no owner, so a value registered only for a named profile is not
+    masked on its read (it never was).
+    """
+    from api import shares
+
+    text = f"{_OWNER_TEXT} and {_OTHER_VALUE}"
+    _save_session("Legacy chat", [{"role": "user", "content": text, "timestamp": 100}])
+    token = _publish()
+    path = shares.SHARES_DIR / f"{token}.json"
+    legacy = json.loads(path.read_text("utf-8"))
+    legacy.pop("owner_profile", None)
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+
+    vault.register_vault_redaction_value(_VAULT_VALUE)
+    owner_vault(_OTHER_VALUE)
+    share = _public_read(token)
+    assert share["messages"][0]["content"] == f"{_OWNER_TEXT.replace(_VAULT_VALUE, _VAULT_MASK)} and {_OTHER_VALUE}"
+    assert shares.load_share(token) == share
+
+
+@pytest.mark.parametrize("owner", ["../escape", "", None, 7], ids=["traversal", "empty", "null", "not-a-string"])
+def test_stored_snapshot_with_an_invalid_owner_is_not_served(state, owner):
+    from api import shares
+
+    _save_session("t", [{"role": "user", "content": "plain words", "timestamp": 100}])
+    token = _publish()
+    path = shares.SHARES_DIR / f"{token}.json"
+    stored = json.loads(path.read_text("utf-8"))
+    stored["owner_profile"] = owner
+    path.write_text(json.dumps(stored), encoding="utf-8")
+    assert shares.load_share(token) is None
+    assert _get_raw(f"/api/share/{token}")[0] == 404
