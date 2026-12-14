@@ -1539,7 +1539,9 @@ def write_share_snapshot(
     The stored payload also records the publisher's proven ``source_lineage``.
     It is internal metadata, never part of :func:`_public_share_payload`, and
     lets a later revoke cancel builds on older sections even after the active
-    tip's bounded ancestry walk can no longer reach them.
+    tip's bounded ancestry walk can no longer reach them. Refreshing the same
+    live token unions the existing snapshot's lineage, so deleting an
+    intermediate section cannot shrink the cancellation reach.
 
     The comparison also covers the case the route's fence cannot see: a build
     that reaches this writer without going through the route (or with a token
@@ -1605,6 +1607,12 @@ def write_share_snapshot(
                     raise ShareSnapshotSuperseded(
                         "a newer share snapshot is already published for this conversation"
                     )
+        if isinstance(existing, dict):
+            # A refresh must not forget ancestry that was proven when the live
+            # snapshot was first published. An intermediate section may have
+            # been deleted since then, so the current walk can be shorter.
+            source_lineage = set(source_lineage)
+            source_lineage.update(_snapshot_source_lineage(existing))
         if path is None:
             token = secrets.token_urlsafe(18)
             path = _share_path(token)

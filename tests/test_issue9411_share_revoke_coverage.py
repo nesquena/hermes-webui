@@ -518,7 +518,50 @@ def test_stored_source_lineage_cancels_a_build_beyond_the_owners_bounded_ancestr
 
 
 @pytest.mark.usefixtures("isolated_state")
-def test_an_overlong_lineage_still_refuses_another_conversations_link():
+def test_refresh_preserves_source_lineage_after_an_intermediate_section_is_deleted(monkeypatch):
+    """Refreshing the same live token must not shrink proven ancestry."""
+    import api.models as models
+    import api.shares as shares
+
+    root = _make_session(title="root")
+    ancestor = _child_of(root)
+    owner = _child_of(ancestor)
+    status, payload = _post("/api/share/create", {"session_id": owner})
+    assert status == 200, payload
+    token = payload["share"]["token"]
+    snapshot_path = shares.SHARES_DIR / f"{token}.json"
+    snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    assert set(snapshot["source_lineage"]) == {root, ancestor, owner}
+
+    (models.SESSION_DIR / f"{ancestor}.json").unlink()
+    status, payload = _post("/api/share/create", {"session_id": owner})
+    assert status == 200, payload
+    assert payload["share"]["token"] == token
+
+    assert models.update_session_share_fields(root, share_token=None, share_created_at=None)
+    models.SESSIONS.clear()
+
+    barrier = _SnapshotBarrier()
+    barrier.install(monkeypatch)
+    thread, box = _run_concurrently(_post, "/api/share/create", {"session_id": root})
+    assert barrier.entered.wait(10), "the root build never reached the snapshot step"
+    try:
+        status, payload = _post("/api/share/revoke", {"session_id": owner})
+        assert status == 200, payload
+    finally:
+        barrier.resume.set()
+        _wait_for(thread)
+
+    assert "error" not in box, box.get("error")
+    status, payload = box["result"]
+    assert status == 409, f"the root build published after revoke: {payload}"
+    snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    assert set(snapshot["source_lineage"]) == {root, ancestor, owner}
+    assert shares.load_share(token) is None
+
+
+@pytest.mark.usefixtures("isolated_state")
+def test_an_overlong_lineage_still_refuses_another_conversations_link(monkeypatch):
     """The revocation fallback must not turn a copied token into authority."""
     import api.models as models
     import api.shares as shares
