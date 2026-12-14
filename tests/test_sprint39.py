@@ -143,7 +143,8 @@ class TestApplyOnboardingKeySync(unittest.TestCase):
              patch("api.onboarding._get_config_path", return_value=pathlib.Path("/tmp/fake.yaml")), \
              patch("api.onboarding._load_env_file", return_value={}), \
              patch("api.onboarding._provider_api_key_present", return_value=False), \
-             patch("api.onboarding._get_active_hermes_home", return_value=pathlib.Path("/tmp")):
+             patch("api.onboarding._get_active_hermes_home", return_value=pathlib.Path("/tmp")), \
+             patch("api.profiles._is_process_profile_home", return_value=True):  # the process profile's own save
 
             mod.apply_onboarding_setup({
                 "provider": "openai",

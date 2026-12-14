@@ -6598,15 +6598,36 @@ def _get_lmstudio_reasoning_probe_api_key() -> str | None:
             if config_key:
                 return config_key
 
-    env_key = str(os.getenv("LM_API_KEY") or "").strip()
+    env = _lmstudio_probe_env()
+    env_key = str(env.get("LM_API_KEY") or "").strip()
     if env_key:
         return env_key
 
-    legacy_env_key = str(os.getenv("LMSTUDIO_API_KEY") or "").strip()
+    legacy_env_key = str(env.get("LMSTUDIO_API_KEY") or "").strip()
     if legacy_env_key:
         return legacy_env_key
 
     return None
+
+
+def _lmstudio_probe_env():
+    """Where the LM Studio probe reads its env-var key aliases: the process env for the process profile, as
+    before. A save for another profile stays in its own ``.env`` (#9187), so that profile's aliases come from
+    the mapping its turns run under (its own scope over the launch layer, never the root ``.env``)."""
+    try:
+        from api.profiles import _is_process_profile_home, get_active_hermes_home, profile_secret_scope_mapping
+
+        home = get_active_hermes_home()
+        if _is_process_profile_home(home):
+            return os.environ
+    except Exception:
+        logger.debug("LM Studio probe: request profile unresolved; reading the process env", exc_info=True)
+        return os.environ
+    try:
+        return profile_secret_scope_mapping(home)
+    except Exception:
+        logger.debug("LM Studio probe: no secret scope for %s; sending no env key", home, exc_info=True)
+        return {}
 
 
 def _lmstudio_reasoning_probe_options_fallback(
