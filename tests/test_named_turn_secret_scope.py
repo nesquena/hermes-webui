@@ -17,6 +17,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import os
+import json
 import queue
 import sys
 import threading
@@ -793,3 +794,178 @@ def test_sync_chat_unroutable_custom_provider_400_leaves_no_bound_scope(tree, ch
         "provider resolution ran outside the routed scope"
     assert "construct" not in seen, "the agent was built after the route refused the provider"
     assert fake_scope.get() is None, "the early return left the routed scope bound"
+
+
+# ── (e) the synchronous turn holds the profile home from provider resolution on ───────────────────────
+
+BOTH_DOTENV = "PROOF_BOTH_DOTENV"  # in the root and alpha .env files only (never os.environ)
+
+
+def _write_home_markers(tree):
+    for name in ("default", "alpha"):
+        home = tree[name]
+        with (home / ".env").open("a", encoding="utf-8") as fh:
+            fh.write(f"{BOTH_DOTENV}={name}-both-v\n")
+        (home / "config.yaml").write_text(f"model:\n  default: {name}-model\n", encoding="utf-8")
+        (home / "auth.json").write_text(
+            json.dumps({"version": 1, "providers": {"proof-provider": {"marker": name}}}), encoding="utf-8")
+
+
+def _provider_resolution_reads() -> dict:
+    """What an Agent provider resolver reads: get_secret/get_env_value, the dotenv-preferring auth and
+    credential-pool readers, and the home's config.yaml and auth.json."""
+    from agent.credential_pool import get_env_prefer_dotenv
+    from hermes_cli import auth
+    from hermes_cli.config import get_config_path, get_env_value_prefer_dotenv, read_raw_config_readonly
+    return {
+        "probe": _probe(),
+        "auth_dotenv": {n: get_env_value_prefer_dotenv(n) for n in (BOTH_DOTENV, "PROOF_ROOT_ONLY", "ALPHA_OWN")},
+        "pool_dotenv": {n: get_env_prefer_dotenv(n) for n in (BOTH_DOTENV, "PROOF_ROOT_ONLY", "ALPHA_OWN")},
+        "home": Path(HC.get_hermes_home()),
+        "config": (get_config_path(), (read_raw_config_readonly().get("model") or {}).get("default")),
+        "auth": (auth._auth_file_path(), auth._load_auth_store().get("providers", {}).get("proof-provider")),
+    }
+
+
+@needs_agent
+def test_sync_chat_named_provider_resolution_reads_alpha_home_env_config_and_auth(tree, chat_sync):
+    _write_home_markers(tree)
+    reads: dict = {}
+    chat_sync.hooks["runtime"] = lambda: reads.__setitem__("runtime", _provider_resolution_reads())
+    chat_sync.hooks["bundle"] = lambda: reads.__setitem__("bundle", Path(HC.get_hermes_home()))
+    record: dict = {}
+    _sid, handler = chat_sync(profile="alpha", agent_cls=_make_sync_agent_cls(record, fail=False))
+    assert handler.status == 200
+    got, alpha = reads["runtime"], tree["alpha"]
+    _assert_named_alpha(got["probe"])
+    for reader in ("auth_dotenv", "pool_dotenv"):
+        assert got[reader][BOTH_DOTENV] == "alpha-both-v", (reader, got[reader])
+        assert got[reader]["ALPHA_OWN"] == "alpha-own-v", (reader, got[reader])
+        assert not got[reader]["PROOF_ROOT_ONLY"], (reader, "read the root .env", got[reader])
+    assert got["home"] == alpha and reads["bundle"] == alpha
+    assert got["config"] == (alpha / "config.yaml", "alpha-model")
+    assert got["auth"] == (alpha / "auth.json", {"marker": "alpha"})
+
+
+@needs_agent
+@pytest.mark.parametrize("profile", [None, "default"])
+def test_sync_chat_process_profile_provider_resolution_is_unchanged(tree, chat_sync, profile):
+    _write_home_markers(tree)
+    reads: dict = {}
+    chat_sync.hooks["runtime"] = lambda: reads.__setitem__("runtime", _provider_resolution_reads())
+    record: dict = {}
+    _sid, handler = chat_sync(profile=profile, agent_cls=_make_sync_agent_cls(record, fail=False))
+    assert handler.status == 200
+    got, root = reads["runtime"], tree["default"]
+    assert _secret(got["probe"], "PROOF_ROOT_ONLY") == "root-only-v"
+    assert _secret(got["probe"], "BETA_SAVED") == "beta-saved-v"  # os.environ semantics, as before
+    assert _secret(got["probe"], "ALPHA_OWN") is None
+    for reader in ("auth_dotenv", "pool_dotenv"):
+        assert got[reader][BOTH_DOTENV] == "default-both-v", (reader, got[reader])
+        assert got[reader]["PROOF_ROOT_ONLY"] == "root-only-v" and not got[reader]["ALPHA_OWN"], got[reader]
+    assert got["home"] == root
+    assert got["config"] == (root / "config.yaml", "default-model")
+    assert got["auth"] == (root / "auth.json", {"marker": "default"})
+
+
+@needs_agent
+@pytest.mark.parametrize("exit_path", ["returns", "raises", "unroutable_400"])
+def test_sync_chat_named_turn_releases_the_profile_home_on_every_exit(tree, chat_sync, exit_path):
+    before = (HC.get_hermes_home_override(), Path(HC.get_hermes_home()))
+    seen: dict = {}
+
+    def bundle():
+        seen["bundle"] = (Path(HC.get_hermes_home()), SS.current_secret_scope() is not None)
+        if exit_path == "unroutable_400":
+            raise config_mod.CustomProviderRouteError("no usable route", reason="test_unroutable", hint="fix it")
+
+    chat_sync.hooks["bundle"] = bundle
+    agent_cls = _make_sync_agent_cls({}, fail=exit_path == "raises")
+    if exit_path == "raises":
+        with pytest.raises(RuntimeError, match=SENTINEL):
+            chat_sync(profile="alpha", agent_cls=agent_cls)
+    else:
+        status = chat_sync(profile="alpha", agent_cls=agent_cls)[1].status
+        assert status == (400 if exit_path == "unroutable_400" else 200)
+    assert seen["bundle"] == (tree["alpha"], True), "provider setup ran outside alpha's home and scope"
+    assert (HC.get_hermes_home_override(), Path(HC.get_hermes_home())) == before, "the profile home was not released"
+    assert SS.current_secret_scope() is None
+
+
+def _route_resolves_runtime_provider() -> bool:
+    """Without an Agent the route has no hermes_cli.runtime_provider to call (it logs and goes on)."""
+    try:
+        import hermes_cli.runtime_provider  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+@pytest.fixture
+def scope_events(monkeypatch, fake_scope):
+    """Record, in order, the route's profile-home scope and routed secret-scope bind/reset (stand-ins)."""
+    import api.routes as routes
+
+    events: list = []
+    home_var = contextvars.ContextVar("ntss_fake_profile_home", default=None)
+
+    @contextlib.contextmanager
+    def fake_profile_home_turn_scope(profile_home):
+        events.append(("home", Path(profile_home)))
+        token = home_var.set(Path(profile_home))
+        try:
+            yield ""
+        finally:
+            home_var.reset(token)
+            events.append(("home-released",))
+
+    monkeypatch.setattr(routes, "profile_home_turn_scope", fake_profile_home_turn_scope)
+    mod = profiles._resolve_secret_scope_module()
+    set_scope, reset_scope = mod.set_secret_scope, mod.reset_secret_scope
+
+    def recording_set(secrets, *, profile_home=None):
+        events.append(("secret", Path(profile_home)))
+        return set_scope(secrets, profile_home=profile_home)
+
+    def recording_reset(token):
+        events.append(("secret-reset",))
+        return reset_scope(token)
+
+    monkeypatch.setattr(mod, "set_secret_scope", recording_set)
+    monkeypatch.setattr(mod, "reset_secret_scope", recording_reset)
+    return types.SimpleNamespace(events=events, home=home_var, secret=fake_scope)
+
+
+@pytest.mark.parametrize("exit_path", ["returns", "raises", "unroutable_400"])
+@pytest.mark.parametrize("profile", ["alpha", None])
+def test_sync_chat_holds_the_home_then_the_scope_from_provider_resolution_in_streaming_order(
+        tree, chat_sync, scope_events, profile, exit_path):
+    """Agent-independent: as in the streaming turn, the profile home is held first and the routed secret scope
+    (another profile only) bound next, both before runtime-provider resolution; both are released, in reverse,
+    on return, on a raised turn and on the unroutable-provider 400."""
+    ev = scope_events.events
+    chat_sync.hooks["runtime"] = lambda: ev.append(("runtime", scope_events.home.get(),
+                                                   scope_events.secret.get() is not None))
+
+    def bundle():
+        ev.append(("bundle", scope_events.home.get(), scope_events.secret.get() is not None))
+        if exit_path == "unroutable_400":
+            raise config_mod.CustomProviderRouteError("no usable route", reason="test_unroutable", hint="fix it")
+
+    chat_sync.hooks["bundle"] = bundle
+    seen: dict = {}
+    agent_cls = _scope_agent_cls(scope_events.secret, seen, fail=exit_path == "raises")
+    if exit_path == "raises":
+        with pytest.raises(RuntimeError, match=SENTINEL):
+            chat_sync(profile=profile, agent_cls=agent_cls)
+    else:
+        chat_sync(profile=profile, agent_cls=agent_cls)
+    home = tree[profile or "default"]
+    routed = profile is not None
+    runtime = [("runtime", home, routed)] if _route_resolves_runtime_provider() else []
+    expected = [("home", home)] + ([("secret", home)] if routed else []) + runtime + [("bundle", home, routed)]
+    if exit_path != "unroutable_400":
+        assert set(seen) == {"construct", "turn"}
+    expected += ([("secret-reset",)] if routed else []) + [("home-released",)]
+    assert ev == expected
+    assert scope_events.home.get() is None and scope_events.secret.get() is None

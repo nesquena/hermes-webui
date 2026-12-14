@@ -33120,17 +33120,21 @@ def _handle_chat_sync(handler, body):
         old_session_key = os.environ.get("HERMES_SESSION_KEY")
         os.environ["HERMES_EXEC_ASK"] = "1"
         os.environ["HERMES_SESSION_KEY"] = s.session_id
-    # #8517 all-r1 finding 4: the session's profile home is held from agent
-    # construction through the end of run_conversation (closed in ``finally``).
+    # #8517 all-r1 finding 4: the session's profile home is held from provider
+    # resolution through the end of run_conversation (closed in ``finally``).
     _sync_turn_scope = contextlib.ExitStack()
     try:
         AIAgent = require_ai_agent_class()
-        # #9187: as in the streaming turn, a session of another profile than the process's own runs
-        # under that profile's routed Agent secret scope from provider resolution through
-        # run_conversation (reset with the turn scope in ``finally``), so get_secret/get_env_value
-        # never fall through to the server's os.environ. A no-op for the process profile and for
-        # an Agent without secret scopes.
+        # In the streaming turn's order: the session's profile home first, so provider resolution
+        # (its .env, config.yaml and auth.json reads), construction, run_conversation and every
+        # memory hook run in it; if it cannot be held, the agent is built without memory. Then
+        # (#9187) a session of another profile than the process's own runs under that profile's
+        # routed Agent secret scope, so get_secret/get_env_value never fall through to the server's
+        # os.environ: a no-op for the process profile and for an Agent without secret scopes.
         _sync_profile_home = session_profile_home_or_empty(s)
+        _sync_turn_scope_reason = _sync_turn_scope.enter_context(
+            profile_home_turn_scope(_sync_profile_home)
+        )
         try:
             from api.profiles import bind_routed_profile_secret_scope, reset_routed_profile_secret_scope
         except ImportError:
@@ -33249,17 +33253,9 @@ def _handle_chat_sync(handler, body):
             # visible to the settle below.
             _sync_session_id = s.session_id
             # #8517: this agent uses memory, so it is built inside the session's own
-            # profile home (fails closed to no memory if that cannot be set). The
-            # agent is not cached, so the cacheable flag is unused.
-            # all-r1 finding 4: the home stays held for the whole synchronous turn,
-            # not just construction. The Agent's providers check the caller's home on
-            # every hook and the built-in MEMORY.md store resolves the home on every
-            # write, so a turn run after the scope is restored follows the shared env
-            # mirror (another profile after a UI switch). If the home cannot be held
-            # for the turn, the agent is built without memory.
-            _sync_turn_scope_reason = _sync_turn_scope.enter_context(
-                profile_home_turn_scope(_sync_profile_home)
-            )
+            # profile home, held for the whole turn above (fails closed to no memory
+            # if that cannot be set). The agent is not cached, so the cacheable flag
+            # is unused.
             agent, _ = construct_profile_scoped_agent(
                 AIAgent,
                 dict(
