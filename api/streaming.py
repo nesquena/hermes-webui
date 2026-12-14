@@ -108,6 +108,7 @@ from api.memory_profile_scope import (
 from api.models import (
     StateDBSessionMessagesSnapshot,
     _cancelled_journal_turn_owner,
+    _WEBUI_DISTINCT_OCCURRENCE_FIELD,
     _WEBUI_TRUSTED_AGENT_INPUT_FIELD,
     _is_empty_partial_activity_message,
     _message_exact_timestamp_details,
@@ -9717,6 +9718,16 @@ def _deduplicate_context_messages(messages, protected_rows=None):
         # repeat historical content verbatim; collapsing it would delete the
         # current turn (#7237 round-N residual 2, nesquena-hermes 2026-09-28).
         if _protected_replay_key(msg, protected_rows):
+            deduped.append(msg)
+            continue
+        # A row the reconciliation merge KEPT because no occurrence proof
+        # bound it to the saved history carries the merge's own
+        # distinct-occurrence stamp.  Its text may equal an older row's, but
+        # content identity is exactly what could not decide the pair — the
+        # merge already did, in favour of keeping it (#9368).  Collapsing it
+        # here would undo that decision one layer later, after the history was
+        # already saved and handed to the worker.
+        if isinstance(msg, dict) and msg.get(_WEBUI_DISTINCT_OCCURRENCE_FIELD):
             deduped.append(msg)
             continue
         # Context ownership is provider-facing: two rows with identical visible
