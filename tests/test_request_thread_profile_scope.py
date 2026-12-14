@@ -14,9 +14,12 @@ is a stand-in.
 """
 from __future__ import annotations
 
+import ast
 import io
 import json
+import os
 import sys
+import threading
 import types
 import uuid
 from pathlib import Path
@@ -369,3 +372,149 @@ def test_process_profile_session_uses_its_own_launch_env_custom_key(
         assert record["call"]["home"] == alpha_is_the_process_profile
         assert record["call"]["secret"]["CORP_KEY"] == LAUNCH_CORP
     assert _thread_state()["env"] == {} and not _thread_state()["block"]
+
+
+@pytest.mark.parametrize("handler_name", HANDLERS)
+def test_process_profile_keeps_its_own_dotenv_key_while_another_profiles_worker_mirrors_its_env(
+        routes_env, alpha_is_the_process_profile, tree, monkeypatch, handler_name):  # noqa: F811
+    for name, value in (("alpha", "alpha-own-corp-v"), ("beta", "beta-own-corp-v")):
+        with (tree[name] / ".env").open("a", encoding="utf-8") as fh:
+            fh.write(f"CORP_KEY={value}\n")
+    monkeypatch.setenv("CORP_KEY", "alpha-own-corp-v")  # startup loaded the process profile's own .env
+    entered, release = threading.Event(), threading.Event()
+    failures: list = []
+
+    def beta_worker():  # a background worker for beta mirrors beta's env into os.environ while it runs
+        try:
+            with profiles.profile_env_for_background_worker("beta", "concurrent worker", scope_skill_modules=False):
+                entered.set()
+                if not release.wait(15):
+                    raise AssertionError("release barrier timed out")
+        except BaseException as exc:  # noqa: BLE001 - reported on the test thread
+            failures.append(exc)
+            entered.set()
+
+    worker = threading.Thread(target=beta_worker, daemon=True)
+    worker.start()
+    try:
+        assert entered.wait(15) and not failures, failures
+        assert os.environ["CORP_KEY"] == "beta-own-corp-v", "the worker's mirror is not live"
+        status, payload, record = routes_env(handler_name, profile="alpha")
+    finally:
+        release.set()
+        worker.join(timeout=15)
+    assert not worker.is_alive() and not failures, failures
+    assert status == 200, payload
+    assert record["kwargs"]["api_key"] == "alpha-own-corp-v", "the process profile used the concurrent worker's key"
+    assert record["call"]["thread_corp"] == "alpha-own-corp-v" and not record["call"]["block"], record["call"]
+    assert os.environ["CORP_KEY"] == "alpha-own-corp-v"
+    assert _thread_state()["env"] == {} and not _thread_state()["block"]
+
+
+# ── profile_env_for_thread_readonly: the process-env fallback is opt-in, for the request scope only ────
+
+def _thread_ctx_state():
+    from api.config import _thread_ctx
+
+    return dict(getattr(_thread_ctx, "env", None) or {}), bool(getattr(_thread_ctx, "block_process_env_fallback", False))
+
+
+@pytest.fixture
+def prior_thread_env():
+    """An enclosing scope's thread env, so each test proves the exact restore."""
+    from api.config import _thread_ctx
+
+    saved = (getattr(_thread_ctx, "env", None), bool(getattr(_thread_ctx, "block_process_env_fallback", False)))
+    _thread_ctx.env, _thread_ctx.block_process_env_fallback = {"PRIOR": "prior-v"}, False
+    yield {"PRIOR": "prior-v"}
+    _thread_ctx.env, _thread_ctx.block_process_env_fallback = saved[0] or {}, saved[1]
+
+
+def _own_runtime_env(home):
+    return dict(profiles.filter_runtime_env_for_gateway_parity(profiles.get_profile_runtime_env(home)))
+
+
+def test_readonly_scope_without_the_new_keyword_is_unchanged_for_a_named_profile(routes_env, tree, prior_thread_env):  # noqa: F811
+    expected = dict(_own_runtime_env(tree["alpha"]), HERMES_HOME=str(tree["alpha"]))
+    with profiles.profile_env_for_thread_readonly("alpha", "default-off probe"):
+        env, block = _thread_ctx_state()
+        assert env == expected and block is True
+        assert env["ALPHA_OWN"] == "alpha-own-v" and "PROOF_ROOT_ONLY" not in env
+        assert config_mod._thread_local_env_value("PROOF_ROOT_ONLY") == "", "the process env was not blocked"
+    assert _thread_ctx_state() == (prior_thread_env, False)
+
+
+def test_readonly_scope_without_the_new_keyword_is_unchanged_for_root(routes_env, tree, prior_thread_env, monkeypatch):  # noqa: F811
+    launcher = {"PROOF_LAUNCH_ONLY": "launch-v", "PROOF_ROOT_ONLY": "stale-launch-v"}
+    monkeypatch.setattr(profiles, "_INITIAL_PROCESS_ENV", launcher)
+    with profiles.profile_env_for_thread_readonly("default", "default-off probe"):
+        assert _thread_ctx_state() == (prior_thread_env, False), "a root read without include_root bound something"
+    expected = dict(launcher)
+    expected.update(_own_runtime_env(tree["default"]))
+    expected["HERMES_HOME"] = str(tree["default"])
+    with profiles.profile_env_for_thread_readonly("default", "default-off probe", include_root=True):
+        env, block = _thread_ctx_state()
+        assert env == expected and block is True
+        assert env["PROOF_LAUNCH_ONLY"] == "launch-v" and env["PROOF_ROOT_ONLY"] == "root-only-v"
+    assert _thread_ctx_state() == (prior_thread_env, False)
+
+
+def test_readonly_scope_process_env_fallback_layers_only_the_profiles_own_values(
+        routes_env, tree, prior_thread_env, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(profiles, "_INITIAL_PROCESS_ENV", {"PROOF_LAUNCH_ONLY": "launch-v"})
+    with profiles.profile_env_for_thread_readonly("default", "fallback probe", include_root=True,
+                                                  allow_process_env_fallback=True):
+        env, block = _thread_ctx_state()
+        assert env == dict(_own_runtime_env(tree["default"]), HERMES_HOME=str(tree["default"])) and block is False
+        assert config_mod._thread_local_env_value("PROOF_LAUNCH_ONLY") == "launch-v"  # from os.environ
+    assert _thread_ctx_state() == (prior_thread_env, False)
+
+
+def _readonly_scope_calls():
+    """Every ``profile_env_for_thread_readonly(...)`` call under api/: (file, enclosing function, keywords)."""
+    calls = []
+    for path in sorted((Path(__file__).resolve().parent.parent / "api").rglob("*.py")):
+        stack: list = []
+
+        class Visitor(ast.NodeVisitor):
+            def visit_FunctionDef(self, node):
+                stack.append(node.name)
+                self.generic_visit(node)
+                stack.pop()
+
+            visit_AsyncFunctionDef = visit_FunctionDef
+
+            def visit_Call(self, node):
+                func = node.func
+                name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+                if name == "profile_env_for_thread_readonly":
+                    calls.append((path.name, stack[-1] if stack else "<module>", {k.arg for k in node.keywords}))
+                self.generic_visit(node)
+
+        Visitor().visit(ast.parse(path.read_text(encoding="utf-8")))
+    return calls
+
+
+def test_only_the_request_scope_opts_into_the_process_env_fallback():
+    calls = _readonly_scope_calls()
+    assert len(calls) >= 3, calls
+    opted_in = [c for c in calls if "allow_process_env_fallback" in c[2]]
+    assert [(f, fn) for f, fn, _ in opted_in] == [("routes.py", "_session_profile_request_scope")], calls
+
+
+def test_sync_routing_caller_still_blocks_inside_the_process_profiles_request_scope(
+        routes_env, alpha_is_the_process_profile, tree, monkeypatch):  # noqa: F811
+    import api.routes as routes
+
+    real, seen = routes._sync_routing_kwargs, {}
+
+    def recording(*args, **kwargs):
+        seen["routing"] = _thread_ctx_state()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(routes, "_sync_routing_kwargs", recording)
+    status, payload, record = routes_env("chat_sync", profile="alpha")
+    assert status == 200, payload
+    env, block = seen["routing"]
+    assert block is True and env["HERMES_HOME"] == str(tree["alpha"]), "the routing caller lost its blocked scope"
+    assert not record["call"]["block"], "the request scope did not restore its own state after the routing scope"

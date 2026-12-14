@@ -2209,6 +2209,7 @@ def profile_env_for_thread_readonly(
     logger_override: Optional[logging.Logger] = None,
     *,
     include_root: bool = False,
+    allow_process_env_fallback: bool = False,
 ):
     """Bind a session profile's env to the CURRENT THREAD only.
 
@@ -2273,12 +2274,14 @@ def profile_env_for_thread_readonly(
     previous_block = bool(getattr(_thread_ctx, "block_process_env_fallback", False))
     # Any name that resolves to the root home (the legacy "default" or a renamed root alias, #1612) layers
     # the root .env over the launcher snapshot, exactly like "default".
-    thread_env = dict(_INITIAL_PROCESS_ENV) if _is_root_profile(profile) else {}
+    # Verified process-profile reads keep their own values first, with the live
+    # launch/process env available only for names this profile does not define.
+    thread_env = dict(_INITIAL_PROCESS_ENV) if _is_root_profile(profile) and not allow_process_env_fallback else {}
     thread_env.update(safe_runtime_env)
     thread_env["HERMES_HOME"] = str(profile_home_path)
     try:
         _thread_ctx.env = thread_env
-        _thread_ctx.block_process_env_fallback = True
+        _thread_ctx.block_process_env_fallback = not allow_process_env_fallback
         yield
     finally:
         _thread_ctx.block_process_env_fallback = previous_block
