@@ -28,10 +28,10 @@ times the same bytes are read).
 Control groups pin the fallback behaviour that must survive the reuse:
 missing / corrupt / unreadable / oversized-prefix metadata.
 """
+import builtins
 import json
-import os
-import stat
 from collections import OrderedDict
+from pathlib import Path
 
 import pytest
 
@@ -43,6 +43,7 @@ def session_store(tmp_path, monkeypatch):
     sdir = tmp_path / "sessions"
     sdir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(M, "SESSION_DIR", sdir)
+    monkeypatch.setattr(M, "SESSION_INDEX_FILE", sdir / "_index.json")
     monkeypatch.setattr(M, "SESSIONS", OrderedDict())
     return sdir
 
@@ -186,31 +187,41 @@ def test_corrupt_metadata_falls_back_to_full_parse(session_store, monkeypatch):
     assert path.exists()
 
 
-def test_unreadable_metadata_falls_back_without_raising(session_store, monkeypatch):
-    """A sidecar that cannot be read must still not break the save.
+def test_unreadable_metadata_fails_closed_without_replacing_sidecar(session_store, monkeypatch):
+    """An existing sidecar that cannot be read must make save fail closed.
 
-    The pre-existing contract for an unreadable-but-existing sidecar is
-    fail-closed on the persisted-effort comparison (save raises) for the
-    REASONING consumer, and the save must not silently claim the file's
-    contents. Whichever of the two the code settles on, it must be the SAME
-    before and after the reuse -- so pin the observable behaviour.
+    PermissionError is injected at both the bounded-prefix and full-text read
+    seams. Unlike chmod(0o000), this is deterministic when tests run as root.
+    Writes still target temporary files, so a save that incorrectly continues
+    would replace the sidecar and fail the byte-for-byte check below.
     """
     sid = "sess-8796-unreadable"
     session = _make(session_store, sid, n=2)
     path = session_store / f"{sid}.json"
-    os.chmod(path, 0o000)
-    try:
-        try:
-            session.save()
-            outcome = "saved"
-        except OSError:
-            outcome = "raised"
-    finally:
-        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+    before = path.read_bytes()
+    real_open = builtins.open
+    real_read_text = Path.read_text
 
-    # The outcome must be stable: the reuse must not change which one it is.
-    # (macOS runs as a normal user; an unreadable file usually raises.)
-    assert outcome in {"saved", "raised"}
+    def deny_open(file, *args, **kwargs):
+        try:
+            is_target = Path(file) == path
+        except TypeError:
+            is_target = False
+        if is_target:
+            raise PermissionError(f"session sidecar is unreadable: {file}")
+        return real_open(file, *args, **kwargs)
+
+    def deny_read_text(self, *args, **kwargs):
+        if self == path:
+            raise PermissionError(f"session sidecar is unreadable: {self}")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", deny_open)
+    monkeypatch.setattr(Path, "read_text", deny_read_text)
+
+    with pytest.raises(PermissionError):
+        session.save()
+    assert path.read_bytes() == before
 
 
 def test_oversized_prefix_falls_back_to_full_parse(session_store, monkeypatch):
