@@ -535,7 +535,7 @@ class TestSourceShapes:
 
     def test_streaming_arms_via_locked_mutator(self):
         src = Path("api/streaming.py").read_text(encoding="utf-8")
-        m = re.search(r"register_pending_goal_continuation\(", src)
+        m = re.search(r"register_pending_goal_continuation(?:_if_current)?\(", src)
         if m is None:
             m = re.search(r"PENDING_GOAL_CONTINUATION\.add\(session_id\)", src)
             assert m is not None, (
@@ -553,7 +553,7 @@ class TestSourceShapes:
 
     def test_gateway_arms_via_locked_mutator(self):
         src = Path("api/gateway_chat.py").read_text(encoding="utf-8")
-        m = re.search(r"register_pending_goal_continuation\(", src)
+        m = re.search(r"register_pending_goal_continuation(?:_if_current)?\(", src)
         if m is None:
             m = re.search(r"PENDING_GOAL_CONTINUATION\.add\(session_id\)", src)
             assert m is not None, (

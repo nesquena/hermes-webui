@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -222,3 +223,204 @@ def test_clear_refuses_when_continuation_retirement_fails(
     assert raw.get("clear_generation") == before.get("clear_generation")
     assert raw.get("truncation_watermark") == before.get("truncation_watermark")
     assert sid in PENDING_GOAL_CONTINUATION_RECORDS
+
+
+def test_clear_fences_goal_worker_from_rearming_continuation(
+    monkeypatch, isolated_state
+):
+    """A worker already past its goal judge must not undo a successful clear."""
+    tmp_path, _session_dir, _store = isolated_state
+    import api.config as config
+    import api.gateway_chat as gateway_chat
+    import api.models as models
+    from api import goals
+    from api.config import PENDING_GOAL_CONTINUATION_RECORDS
+
+    sid = "sess-r27-clear-worker-rearm"
+    stream_id = "stream-r27-clear-worker-rearm"
+    messages = [
+        {"role": "user", "content": "start the goal", "timestamp": 1},
+        {"role": "assistant", "content": "working", "timestamp": 2},
+    ]
+    session = models.Session(
+        session_id=sid,
+        title="Goal session",
+        workspace=str(tmp_path),
+        model="test-model",
+        model_provider="test-provider",
+        messages=messages,
+        context_messages=messages,
+        active_stream_id=stream_id,
+        pending_user_message=PROMPT,
+        pending_started_at=3,
+    )
+    session.save()
+    assert goals.register_pending_goal_continuation(sid, PROMPT)
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def __iter__(self):
+            yield b'data: {"choices":[{"delta":{"content":"goal reply"}}]}\n\n'
+            yield b"data: [DONE]\n\n"
+
+    monkeypatch.setenv("HERMES_WEBUI_GATEWAY_BASE_URL", "http://gateway.local")
+    monkeypatch.setattr(
+        gateway_chat.urllib.request, "urlopen", lambda req, timeout=0: FakeResponse()
+    )
+    monkeypatch.setattr(goals, "has_active_goal", lambda *args, **kwargs: True)
+    goal_entered = threading.Event()
+    release_goal = threading.Event()
+
+    def blocked_goal_eval(*args, **kwargs):
+        goal_entered.set()
+        assert release_goal.wait(timeout=10)
+        return {
+            "should_continue": True,
+            "continuation_prompt": PROMPT,
+            "message": "Continuing goal",
+            "message_key": "goal_continuing",
+            "message_args": [],
+        }
+
+    monkeypatch.setattr(goals, "evaluate_goal_after_turn", blocked_goal_eval)
+    channel = config.create_stream_channel()
+    subscriber = channel.subscribe()
+    config.STREAMS[stream_id] = channel
+    worker = threading.Thread(
+        target=gateway_chat._run_gateway_chat_streaming,
+        args=(sid, PROMPT, "test-model", str(tmp_path), stream_id, []),
+        kwargs={"goal_related": True},
+        daemon=True,
+    )
+    worker.start()
+    try:
+        assert goal_entered.wait(timeout=10), "worker did not reach goal evaluation"
+        captured = _post_clear(monkeypatch, sid)
+        assert captured["status"] == 200, captured
+        assert captured["payload"].get("ok") is True, captured
+        assert sid not in PENDING_GOAL_CONTINUATION_RECORDS
+    finally:
+        release_goal.set()
+        worker.join(timeout=10)
+        config.STREAMS.pop(stream_id, None)
+
+    assert not worker.is_alive(), "goal worker did not finish after clear"
+    assert sid not in PENDING_GOAL_CONTINUATION_RECORDS, (
+        "the cleared goal worker re-armed a continuation after clear succeeded"
+    )
+    events = []
+    while not subscriber.empty():
+        events.append(subscriber.get_nowait())
+    assert not any(item[0] == "goal_continue" for item in events), (
+        "the cleared goal worker emitted a new continuation after clear succeeded"
+    )
+
+
+def test_clear_refuses_when_registry_is_unreadable_without_local_record(
+    monkeypatch, isolated_state
+):
+    """An unreadable authoritative registry is unknown state, not empty state."""
+    tmp_path, _session_dir, store = isolated_state
+    import api.models as models
+    from api import goals
+    from api.config import PENDING_GOAL_CONTINUATION_RECORDS
+
+    sid = "sess-r27-clear-unreadable-registry"
+    messages = [
+        {"role": "user", "content": "start the goal", "timestamp": 1},
+        {"role": "assistant", "content": "working", "timestamp": 2},
+    ]
+    models.Session(
+        session_id=sid,
+        title="Goal session",
+        workspace=str(tmp_path),
+        messages=messages,
+        context_messages=messages,
+    ).save()
+    assert goals.register_pending_goal_continuation(sid, PROMPT)
+    registry_path = store._PENDING_GOAL_FILE
+    durable_bytes = registry_path.read_bytes()
+    before = json.loads((models.SESSION_DIR / f"{sid}.json").read_text(encoding="utf-8"))
+
+    registry_path.write_text("{not-valid-json", encoding="utf-8")
+    _cold_reset(store)
+    assert sid not in PENDING_GOAL_CONTINUATION_RECORDS
+
+    captured = _post_clear(monkeypatch, sid)
+
+    assert captured["status"] == 500, captured
+    assert "durably clear" in captured["payload"].get("error", ""), captured
+    raw = json.loads((models.SESSION_DIR / f"{sid}.json").read_text(encoding="utf-8"))
+    assert raw["title"] == before["title"]
+    assert raw.get("clear_generation") == before.get("clear_generation")
+    assert raw.get("truncation_watermark") == before.get("truncation_watermark")
+    assert registry_path.read_text(encoding="utf-8") == "{not-valid-json"
+
+    registry_path.write_bytes(durable_bytes)
+    _cold_reset(store)
+    assert store.restore_goal_continuations() == 1, (
+        "the refused clear destroyed the durable continuation it could not read"
+    )
+    assert sid in PENDING_GOAL_CONTINUATION_RECORDS
+
+
+def test_failed_clear_keeps_live_continuation_intent_in_memory(
+    monkeypatch, isolated_state
+):
+    """A refused durable retirement must not drop the live in-memory intent."""
+    tmp_path, _session_dir, store = isolated_state
+    import api.models as models
+    from api import goals
+    from api.config import (
+        PENDING_GOAL_CONTINUATION,
+        PENDING_GOAL_CONTINUATION_RECORDS,
+    )
+
+    sid = "sess-r27-clear-write-failed"
+    messages = [
+        {"role": "user", "content": "start the goal", "timestamp": 1},
+        {"role": "assistant", "content": "working", "timestamp": 2},
+    ]
+    models.Session(
+        session_id=sid,
+        title="Goal session",
+        workspace=str(tmp_path),
+        messages=messages,
+        context_messages=messages,
+    ).save()
+    token = goals.register_pending_goal_continuation(sid, PROMPT)
+    assert token
+    record_before = dict(PENDING_GOAL_CONTINUATION_RECORDS[sid])
+    registry_before = store._PENDING_GOAL_FILE.read_bytes()
+    session_before = json.loads(
+        (models.SESSION_DIR / f"{sid}.json").read_text(encoding="utf-8")
+    )
+    tombstone_before = store._TOMBSTONES.get(sid)
+    retired_before = store._RETIRED_GENERATIONS.get(sid)
+    retired_log_before = list(store._RETIRED_LOG)
+
+    monkeypatch.setattr(store, "_write_registry_unlocked", lambda *a, **k: False)
+
+    captured = _post_clear(monkeypatch, sid)
+
+    assert captured["status"] == 500, captured
+    assert "durably clear" in captured["payload"].get("error", ""), captured
+    assert sid in PENDING_GOAL_CONTINUATION, (
+        "failed clear dropped the live continuation marker from memory"
+    )
+    assert PENDING_GOAL_CONTINUATION_RECORDS.get(sid) == record_before, (
+        "failed clear dropped or changed the live continuation record in memory"
+    )
+    assert store._TOMBSTONES.get(sid) == tombstone_before
+    assert store._RETIRED_GENERATIONS.get(sid) == retired_before
+    assert list(store._RETIRED_LOG) == retired_log_before
+    assert store._PENDING_GOAL_FILE.read_bytes() == registry_before
+    raw = json.loads((models.SESSION_DIR / f"{sid}.json").read_text(encoding="utf-8"))
+    assert raw["title"] == session_before["title"]
+    assert raw.get("clear_generation") == session_before.get("clear_generation")
+    assert raw.get("truncation_watermark") == session_before.get("truncation_watermark")

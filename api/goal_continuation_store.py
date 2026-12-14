@@ -2153,6 +2153,11 @@ def session_has_registry_state(session_id: str) -> bool:
             # Reload the durable state under the cross-process lock: the merge
             # is what makes a peer's record, handoff or tombstone visible here.
             _merge_disk_state_unlocked()
+            if _LAST_LOAD_ERROR:
+                # The durable state is unknown, not absent. Force the caller
+                # down the retirement path, which refuses honestly when its
+                # authoritative read cannot be completed.
+                return True
             if sid in PENDING_GOAL_CONTINUATION_RECORDS:
                 return True
             if any(k[0] == sid for k in _CONTINUATION_HANDOFF_TOKENS):
@@ -2245,10 +2250,12 @@ def retire_pending_goal_continuation(
     reason is appended to the bounded ``_RETIRED_LOG`` diagnostics.
 
     Returns True only when the snapshot was durably replaced. #7862 round 7:
-    a ``False`` return means the record is gone from memory but still claimable
-    on disk, so a caller must NOT report a durable retirement -- the clearing
-    operation has to surface the failure instead of claiming success.
+    a ``False`` return means the durable bytes still describe the pre-retirement
+    state, so the in-memory state is restored as well; a caller must NOT report
+    a durable retirement and the clearing operation has to surface the failure.
     """
+    global _GENERATION
+
     from api.config import PENDING_GOAL_CONTINUATION, PENDING_GOAL_CONTINUATION_RECORDS
 
     sid = str(session_id or "").strip()
@@ -2259,6 +2266,34 @@ def retire_pending_goal_continuation(
             # #7862 re-gate (2026-10-27, CORE finding 1): reload the durable
             # state under the cross-process lock before mutating.
             _merge_disk_state_unlocked()
+            if _LAST_LOAD_ERROR:
+                # Retirement cannot safely overwrite state it could not read.
+                # Leave both memory and the durable bytes untouched so the
+                # caller reports failure instead of claiming a clear.
+                logger.error(
+                    "Goal continuation registry: refusing to retire session %s "
+                    "because the durable state could not be read (%s)",
+                    sid,
+                    _LAST_LOAD_ERROR,
+                )
+                return False
+            generation_before = _GENERATION
+            marker_was_present = sid in PENDING_GOAL_CONTINUATION
+            record_before = PENDING_GOAL_CONTINUATION_RECORDS.get(sid, _MISSING)
+            receipts_before = {
+                key: value
+                for key, value in _ROLLBACK_RECEIPTS.items()
+                if key[0] == sid
+            }
+            handoffs_before = {
+                key: value
+                for key, value in _CONTINUATION_HANDOFF_TOKENS.items()
+                if key[0] == sid
+            }
+            adopted_before = sid in _ADOPTED_HANDOFF_SESSIONS
+            retired_was_present = sid in _RETIRED_GENERATIONS
+            retired_before = _RETIRED_GENERATIONS.get(sid, 0)
+            tombstones_before = dict(_TOMBSTONES)
             generation = _next_generation_unlocked()
             PENDING_GOAL_CONTINUATION.discard(sid)
             PENDING_GOAL_CONTINUATION_RECORDS.pop(sid, None)
@@ -2294,10 +2329,44 @@ def retire_pending_goal_continuation(
                 PENDING_GOAL_CONTINUATION_RECORDS,
                 context=f"retire sid={sid} reason={reason}",
             )
+            if not committed:
+                # The snapshot did not land. Restore every in-memory half of
+                # the retirement so a refused clear does not drop live intent
+                # while the old durable record remains claimable.
+                _GENERATION = generation_before
+                if marker_was_present:
+                    PENDING_GOAL_CONTINUATION.add(sid)
+                else:
+                    PENDING_GOAL_CONTINUATION.discard(sid)
+                if record_before is _MISSING:
+                    PENDING_GOAL_CONTINUATION_RECORDS.pop(sid, None)
+                else:
+                    PENDING_GOAL_CONTINUATION_RECORDS[sid] = record_before
+                for key in [
+                    key for key in _ROLLBACK_RECEIPTS if key[0] == sid
+                ]:
+                    _ROLLBACK_RECEIPTS.pop(key, None)
+                _ROLLBACK_RECEIPTS.update(receipts_before)
+                for key in [
+                    key for key in _CONTINUATION_HANDOFF_TOKENS if key[0] == sid
+                ]:
+                    _CONTINUATION_HANDOFF_TOKENS.pop(key, None)
+                _CONTINUATION_HANDOFF_TOKENS.update(handoffs_before)
+                if adopted_before:
+                    _ADOPTED_HANDOFF_SESSIONS.add(sid)
+                else:
+                    _ADOPTED_HANDOFF_SESSIONS.discard(sid)
+                if retired_was_present:
+                    _RETIRED_GENERATIONS[sid] = retired_before
+                else:
+                    _RETIRED_GENERATIONS.pop(sid, None)
+                _TOMBSTONES.clear()
+                _TOMBSTONES.update(tombstones_before)
+                return False
             _RETIRED_LOG.append(
                 {"session_id": sid, "reason": reason, "at": time.time()}
             )
-            return committed
+            return True
     except _RegistryLockUnavailable:
         # A lock we cannot take must not fall back to an unlocked write. The
         # retirement is REFUSED: the caller (session delete, /goal clear) must

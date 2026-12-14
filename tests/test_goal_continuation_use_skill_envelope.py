@@ -206,7 +206,12 @@ class TestWiringContracts:
         spelling of the mutator.
         """
         src = self._src("api/streaming.py")
-        if "register_pending_goal_continuation(session_id, continuation_prompt)" in src:
+        if "register_pending_goal_continuation_if_current(" in src:
+            assert (
+                "continuation_id = register_pending_goal_continuation_if_current("
+                in src
+            )
+        elif "register_pending_goal_continuation(session_id, continuation_prompt)" in src:
             mint_at = src.index(
                 "register_pending_goal_continuation(session_id, continuation_prompt)"
             )
@@ -225,7 +230,12 @@ class TestWiringContracts:
     def test_gateway_chat_mints_token_and_emits_it(self):
         """Same contract as the streaming test, on the detached gateway worker."""
         src = self._src("api/gateway_chat.py")
-        if "register_pending_goal_continuation(session_id, continuation_prompt)" in src:
+        if "register_pending_goal_continuation_if_current(" in src:
+            assert (
+                "continuation_id = register_pending_goal_continuation_if_current("
+                in src
+            )
+        elif "register_pending_goal_continuation(session_id, continuation_prompt)" in src:
             mint_at = src.index(
                 "register_pending_goal_continuation(session_id, continuation_prompt)"
             )

@@ -974,6 +974,52 @@ def register_pending_goal_continuation(session_id: str, continuation_prompt: str
     return str(continuation_id)
 
 
+def register_pending_goal_continuation_if_current(
+    session_id: str,
+    continuation_prompt: str,
+    *,
+    clear_generation: str | None,
+    stream_was_current: bool,
+) -> str | None:
+    """Register a worker's continuation only if its conversation was not cleared.
+
+    Goal evaluation runs after the worker has released its ordinary writeback
+    ownership. A concurrent clear can therefore retire the old intent and then
+    be undone by this late registration. The worker captures the conversation's
+    clear generation and stream ownership at admission; this check and the arm
+    share the session lock with clear, so either the worker lands first and
+    clear retires it, or clear lands first and this registration is refused.
+    """
+    sid = str(session_id or "").strip()
+    prompt = str(continuation_prompt or "").strip()
+    if not sid or not prompt or not stream_was_current:
+        return None
+    try:
+        from api.config import _get_session_agent_lock
+        from api.models import get_session
+
+        with _get_session_agent_lock(sid):
+            try:
+                current = get_session(sid)
+            except Exception:
+                logger.debug(
+                    "Could not resolve session %s for goal continuation registration",
+                    sid,
+                    exc_info=True,
+                )
+                return None
+            if current is None or getattr(current, "clear_generation", None) != clear_generation:
+                return None
+            return register_pending_goal_continuation(sid, prompt)
+    except Exception:
+        logger.debug(
+            "Goal continuation registration lost its session fence for %s",
+            sid,
+            exc_info=True,
+        )
+        return None
+
+
 def peek_pending_goal_continuation_id(session_id: str) -> str | None:
     """Return the pending continuation ID for *session_id* without consuming.
 

@@ -14862,6 +14862,7 @@ def _run_agent_streaming(
     _real_ctx_cache = [None]
     _live_usage_session_cache = [None]
     _stream_clear_generation = None
+    _goal_stream_was_current = False
 
     def _current_live_usage_session():
         return _live_usage_session_snapshot(
@@ -15437,10 +15438,27 @@ def _run_agent_streaming(
         provider_context = str(provider_context).strip().lower() if provider_context else None
         _turn_route_provider = provider_context
         _agent_lock = _get_session_agent_lock(session_id)
-        # #4251: the route layer already persisted this turn's model under the
-        # session lock before dispatch, so a mismatch here means a newer picker
-        # write won the race and must not be clobbered by the worker thread.
+        # Capture the conversation-clear fence at worker admission. Goal
+        # evaluation happens after normal writeback ownership is released, so a
+        # clear can land in between; the registration hook rechecks this
+        # generation under the same session lock before arming new intent.
         with _agent_lock:
+            try:
+                _goal_registration_session = get_session(session_id)
+            except Exception:
+                _goal_registration_session = None
+            _stream_clear_generation = getattr(
+                _goal_registration_session, "clear_generation", None
+            )
+            _goal_stream_was_current = bool(
+                _goal_registration_session is not None
+                and _stream_writeback_is_current(
+                    _goal_registration_session, stream_id
+                )
+            )
+            # #4251: the route layer already persisted this turn's model under the
+            # session lock before dispatch, so a mismatch here means a newer picker
+            # write won the race and must not be clobbered by the worker thread.
             _skill_provenance_generation = getattr(
                 s, "skill_provenance_generation", 0,
             )
@@ -18946,7 +18964,7 @@ def _run_agent_streaming(
                 from api.goals import (
                     evaluate_goal_after_turn,
                     has_active_goal,
-                    register_pending_goal_continuation,
+                    register_pending_goal_continuation_if_current,
                 )
 
                 if not goal_related or not has_active_goal(session_id, profile_home=_profile_home):
@@ -19004,7 +19022,12 @@ def _run_agent_streaming(
                         # the browser's continuation dispatch. Admission is by
                         # ID, so the browser may edit or combine the queued
                         # entry without losing the goal.
-                        continuation_id = register_pending_goal_continuation(session_id, continuation_prompt)
+                        continuation_id = register_pending_goal_continuation_if_current(
+                            session_id,
+                            continuation_prompt,
+                            clear_generation=_stream_clear_generation,
+                            stream_was_current=_goal_stream_was_current,
+                        )
                         if not continuation_id:
                             continuation_prompt = ''
                     if continuation_prompt:
