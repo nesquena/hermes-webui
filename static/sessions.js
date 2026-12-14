@@ -7766,6 +7766,7 @@ function _sessionListRenderSignature(){
       _activeSessionIdForSidebar(),
       search,
       _sessionSourceFilter,
+      !!(typeof window !== 'undefined' && window._showCliSessions),
       !!_sessionSelectMode,
       (window._sidebarDensity==='detailed'?'d':'c'),
       !!_showAllProfiles,
@@ -7841,7 +7842,8 @@ function _applySessionListPayload(sessData, projData, opts){
     _recordSessionProfileCount(_allSessionsScope.profile, _allSessions.length);
   }
   if (typeof window !== 'undefined' && window._showCliSessions
-      && _sessionSourceFilter === 'cli' && requestedSource === 'cli' && _serverCliSessionCount === 0) {
+      && _sessionSourceFilter === 'cli' && requestedSource === 'cli'
+      && _serverCliSessionCount === 0 && _archivedCliCount === 0) {
     _sessionSourceFilter = 'webui';
     try { localStorage.setItem('hermes-session-source-filter', 'webui'); } catch (_e) {}
     if(typeof renderSessionList==='function') void renderSessionList({deferWhileInteracting:false});
