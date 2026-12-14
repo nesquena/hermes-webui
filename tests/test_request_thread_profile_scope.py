@@ -448,6 +448,7 @@ def test_readonly_scope_without_the_new_keyword_is_unchanged_for_a_named_profile
         env, block = _thread_ctx_state()
         assert env == expected and block is True
         assert env["ALPHA_OWN"] == "alpha-own-v" and "PROOF_ROOT_ONLY" not in env
+        assert "PROOF_LAUNCH_ONLY" not in env, "the shared launch layer is opt-in"
         assert config_mod._thread_local_env_value("PROOF_ROOT_ONLY") == "", "the process env was not blocked"
     assert _thread_ctx_state() == (prior_thread_env, False)
 
@@ -503,10 +504,11 @@ def _readonly_scope_calls():
     return calls
 
 
-def test_only_the_request_scope_opts_into_the_process_env_fallback():
+@pytest.mark.parametrize("keyword", ["allow_process_env_fallback", "include_shared_launch_env"])
+def test_only_the_request_scope_opts_into_the_process_env_fallback(keyword):
     calls = _readonly_scope_calls()
     assert len(calls) >= 3, calls
-    opted_in = [c for c in calls if "allow_process_env_fallback" in c[2]]
+    opted_in = [c for c in calls if keyword in c[2]]
     assert [(f, fn) for f, fn, _ in opted_in] == [("routes.py", "_session_profile_request_scope")], calls
 
 
@@ -597,3 +599,71 @@ def test_readonly_scope_opt_in_keeps_an_enclosing_block_and_restores_it(
                                                       allow_process_env_fallback=True):
             raise RuntimeError("nested raise")
     assert _thread_ctx_state() == ({"OUTER": "outer-v"}, True)
+
+
+# ── A named profile's request scope keeps the shared start-up values beneath its own ───────────────────
+
+OPERATOR_CORP = "operator-export-v"
+
+
+def _launch_with(monkeypatch, tree, startup_extra, *, strip_corp_from=("default", "alpha", "beta")):  # noqa: F811
+    """Make *startup_extra* part of the start-up snapshot (and os.environ), with CORP_KEY removed from the
+    named .env files; the root .env as startup first read it is re-recorded from the files as they are now."""
+    for name in strip_corp_from:
+        env_file = tree[name] / ".env"
+        lines = env_file.read_text(encoding="utf-8").splitlines(keepends=True)
+        env_file.write_text("".join(ln for ln in lines if not ln.startswith("CORP_KEY=")), encoding="utf-8")
+    monkeypatch.setattr(paths, "STARTUP_ENV", types.MappingProxyType({**paths.STARTUP_ENV, **startup_extra}))
+    for key, value in startup_extra.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(profiles, "_ROOT_ENV_LAUNCH_READINGS", {}, raising=False)
+    assert not profiles._is_process_profile_home(tree["alpha"])
+
+
+@pytest.mark.parametrize("handler_name", HANDLERS)
+def test_named_profile_uses_an_operator_exported_custom_key_from_the_shared_launch_env(
+        routes_env, tree, monkeypatch, handler_name):  # noqa: F811
+    _launch_with(monkeypatch, tree, {"CORP_KEY": OPERATOR_CORP})
+    status, payload, record = routes_env(handler_name, profile="alpha")
+    assert status == 200, payload
+    assert record["kwargs"]["api_key"] == OPERATOR_CORP, "the named profile lost the shared operator export"
+    assert record["call"]["thread_corp"] == OPERATOR_CORP and record["call"]["block"], record["call"]
+    if handler_name == "handoff":
+        assert record.get("fallback") is False, payload
+
+
+@pytest.mark.parametrize("handler_name", HANDLERS)
+def test_named_profiles_own_value_wins_over_the_shared_launch_env(routes_env, tree, monkeypatch, handler_name):  # noqa: F811
+    _launch_with(monkeypatch, tree, {"CORP_KEY": OPERATOR_CORP}, strip_corp_from=("default",))
+    with (tree["alpha"] / ".env").open("a", encoding="utf-8") as fh:
+        fh.write("CORP_KEY=alpha-own-corp-v\n")
+    status, payload, record = routes_env(handler_name, profile="alpha")
+    assert status == 200, payload
+    assert record["kwargs"]["api_key"] == "alpha-own-corp-v"
+    assert record["call"]["thread_corp"] == "alpha-own-corp-v" and record["call"]["block"]
+
+
+@pytest.mark.parametrize("handler_name", HANDLERS)
+def test_a_root_env_value_the_launcher_sourced_is_not_inherited_by_a_named_profile(
+        routes_env, tree, monkeypatch, handler_name):  # noqa: F811
+    # The launcher sourced the root .env, so CORP_KEY=root-corp-v is in the start-up snapshot too.
+    _launch_with(monkeypatch, tree, {"CORP_KEY": "root-corp-v"}, strip_corp_from=())
+    assert "CORP_KEY" not in profiles._shared_launch_env_split()[0], "the root .env value counted as shared"
+    status, payload, record = routes_env(handler_name, profile="alpha")
+    _assert_refused(handler_name, status, payload, record)
+
+
+def test_readonly_scope_shared_launch_layer_is_the_filtered_split_beneath_the_profiles_own(
+        routes_env, tree, prior_thread_env):  # noqa: F811
+    shared = profiles._shared_launch_env_split()[0]
+    assert shared["PROOF_LAUNCH_ONLY"] == "launch-v"
+    assert "PROOF_ROOT_LAUNCHED" not in shared and "PROOF_ROOT_ONLY" not in shared, "root .env values counted as shared"
+    expected = dict(shared)
+    expected.update(_own_runtime_env(tree["alpha"]))
+    expected["HERMES_HOME"] = str(tree["alpha"])
+    with profiles.profile_env_for_thread_readonly("alpha", "shared probe", include_shared_launch_env=True):
+        env, block = _thread_ctx_state()
+        assert env == expected and block is True
+        assert env["PROOF_OVERRIDDEN"] == "alpha-over-v", "the profile's own value must win"
+        assert config_mod._thread_local_env_value("BETA_SAVED") == "", "the live process env was readable"
+    assert _thread_ctx_state() == (prior_thread_env, False)

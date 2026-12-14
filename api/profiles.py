@@ -2210,6 +2210,7 @@ def profile_env_for_thread_readonly(
     *,
     include_root: bool = False,
     allow_process_env_fallback: bool = False,
+    include_shared_launch_env: bool = False,
 ):
     """Bind a session profile's env to the CURRENT THREAD only.
 
@@ -2277,6 +2278,8 @@ def profile_env_for_thread_readonly(
     # Verified process-profile reads keep their own values first, with the live
     # launch/process env available only for names this profile does not define.
     thread_env = dict(_INITIAL_PROCESS_ENV) if _is_root_profile(profile) and not allow_process_env_fallback else {}
+    if include_shared_launch_env:
+        thread_env = {**_shared_launch_env_split()[0], **thread_env}
     thread_env.update(safe_runtime_env)
     thread_env["HERMES_HOME"] = str(profile_home_path)
     try:

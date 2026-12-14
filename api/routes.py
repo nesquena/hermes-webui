@@ -33083,6 +33083,7 @@ def _session_profile_request_scope(session, purpose):
         stack.enter_context(profile_env_for_thread_readonly(
             session, purpose, logger_override=logger,
             allow_process_env_fallback=_is_process_profile_home(profile_home),
+            include_shared_launch_env=not _is_process_profile_home(profile_home),
         ))
         yield profile_home, reason
 
