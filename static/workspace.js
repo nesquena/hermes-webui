@@ -1091,6 +1091,7 @@ async function loadDir(path, opts={}){
   const refreshExpanded=!!(opts&&opts.refreshExpanded);
   if(!S.session)return;
   const sessionId=S.session.session_id;
+  const requestedWorkspace=S.session.workspace||'';  // the binding this listing is asked for
   const loadSeq=++_wsTreeLoadSeq;  // ordered against concurrent loads (see _wsTreeLoadSeq)
   const treeGen=_wsTreeGen;  // #4671: capture the workspace-tree generation. A profile
                              // switch bumps it (bumpWorkspaceTreeGen), so a stale response
@@ -1113,7 +1114,13 @@ async function loadDir(path, opts={}){
       `/api/list?session_id=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(path||'.')}`
     );
     if(!S.session||S.session.session_id!==sessionId||treeGen!==_wsTreeGen)return;
-    if(data.workspace_recovered&&data.workspace){
+    // The conversation left the workspace this listing was asked for while it was in
+    // flight (Clear installed the recovered session, or another load's recovery reply
+    // landed first). Only a recovery reply moves the conversation; any other lists the
+    // workspace it left and is dropped, rows and folders alike.
+    const recovered=!!(data.workspace_recovered&&data.workspace);
+    if(!recovered&&(S.session.workspace||'')!==requestedWorkspace)return;
+    if(recovered){
       S.session.workspace=String(data.workspace);
       S._dirCache={};_wsTreeCacheListedAt.clear();
       _wsTreeCacheEpoch+=1;
@@ -1179,7 +1186,8 @@ async function loadDir(path, opts={}){
           }
         }
       }
-      if(expanded.size>0)renderFileTree({completesRefill:refill,scope:treeScope});
+      // A load whose tree another workspace's replaced meanwhile draws nothing more.
+      if(expanded.size>0&&treeScope===_wsTreeEntriesScope)renderFileTree({completesRefill:refill,scope:treeScope});
     }
     if(!preservePreview&&typeof clearPreview==='function'){
       const hiddenEdits=typeof _previewHasUnsavedEdits==='function'&&_previewHasUnsavedEdits();

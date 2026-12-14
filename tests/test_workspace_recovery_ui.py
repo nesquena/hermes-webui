@@ -671,6 +671,65 @@ def test_recovery_listing_after_clear_installed_the_recovered_session_draws_its_
 
 
 @pytest.mark.skipif(NODE is None, reason="node is required")
+@pytest.mark.parametrize("recovered_expanded", [[], ["src"]], ids=["nothing-expanded", "src-expanded"])
+@pytest.mark.parametrize("order", ["clear-before-newer", "recovery-before-newer"])
+def test_listing_requested_for_the_workspace_the_conversation_left_is_never_drawn(
+    order, recovered_expanded
+):
+    """B was requested while the conversation was still bound to /old-ws, and the
+    server answered it before the workspace was deleted. By the time B's /old-ws listing
+    lands, the conversation has moved to /recovered-ws: Clear Conversation installed the
+    recovered session, or the older load A's recovery reply already drew it. B's rows
+    must never be drawn or cached, and the recovered tree is what stays on screen."""
+    if order == "clear-before-newer":
+        steps = """
+  const loadA=loadDir('.');  // older: the server recovers the workspace answering it
+  await settle();
+  const loadB=loadDir('.');  // newer: answered before the deletion, lists /old-ws
+  await settle();
+  await clearConversation();
+  if(S.session.workspace!=='/recovered-ws')throw new Error('clear did not install the snapshot');
+  mark=renders.length;
+  roots[1]({entries:STALE_ROWS,workspace:'/old-ws'});
+  await loadB;
+  roots[0]({entries:RECOVERED_ROWS,workspace:'/recovered-ws',workspace_recovered:true});
+  await loadA;
+"""
+    else:
+        steps = """
+  const loadA=loadDir('.');
+  await settle();
+  const loadB=loadDir('.');
+  await settle();
+  mark=renders.length;
+  roots[0]({entries:RECOVERED_ROWS,workspace:'/recovered-ws',workspace_recovered:true});
+  await loadA;
+  roots[1]({entries:STALE_ROWS,workspace:'/old-ws'});
+  await loadB;
+"""
+    payload = _recovery_tree_renders(steps, recovered_expanded)
+
+    assert payload["warnings"] == []
+    children = {dir: [f"{dir}-child.txt"] for dir in recovered_expanded}
+    assert payload["renders"][-1] == {
+        "workspace": "/recovered-ws",
+        "scopeWorkspace": "/recovered-ws",
+        "partial": False,
+        "rows": _RECOVERED_ROWS,
+        "expanded": recovered_expanded,
+        "children": children,
+    }
+    assert payload["state"] == {
+        "workspace": "/recovered-ws",
+        "expanded": recovered_expanded,
+        "rows": _RECOVERED_ROWS,
+    }
+    assert all("stale.txt" not in render["rows"] for render in payload["after"])
+    assert all(render["scopeWorkspace"] == "/recovered-ws" for render in payload["after"])
+    assert payload["cache"] == children
+
+
+@pytest.mark.skipif(NODE is None, reason="node is required")
 @pytest.mark.parametrize("older_listing", ["succeeds", "absent"])
 def test_failed_folder_listing_is_never_cached(older_listing):
     """A refresh's `docs` request fails. An empty listing cached for it would carry the
@@ -750,6 +809,8 @@ def test_folder_listing_of_a_tree_no_longer_shown_is_never_cached(user_opened_do
     assert payload["warnings"] == []
     assert payload["state"]["workspace"] == "/recovered-ws"
     assert payload["renders"][-1]["rows"] == _RECOVERED_ROWS
+    # B's completing render does not run: its tree (/old-ws) is no longer on screen.
+    assert all(render["scopeWorkspace"] == "/recovered-ws" for render in payload["after"])
     if user_opened_docs:
         assert payload["cache"] == {"docs": ["recovered-docs.txt"]}
         assert all(
