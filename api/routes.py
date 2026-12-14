@@ -65,6 +65,10 @@ from api.compression_recovery import (
     compression_recovery_payload_for_session,
     is_generic_continuation_intent,
 )
+from api.chat_start_idempotency import (
+    record_admission as _record_chat_start_admission,
+    run_chat_start as _run_chat_start_idempotently,
+)
 from api.session_events import (
     add_session_list_changed_listener,
     publish_session_list_changed,
@@ -7907,7 +7911,7 @@ def apply_cors_preflight_headers(handler) -> None:
     handler.send_header("Access-Control-Allow-Origin", origin)
     handler.send_header("Vary", "Origin")
     handler.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-    handler.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+    handler.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, Idempotency-Key")
 
 
 def _csrf_exempt_path(path: str) -> bool:
@@ -21079,7 +21083,21 @@ def handle_post(handler, parsed) -> bool:
                 # the agent cache signature.
                 # #7776 Finding 2: capture the CLI source identity before the
                 # lock so the lock-held Session.load() cannot drop it on save.
-                _reasoning_cli_meta = _lookup_cli_session_metadata(session_id) or {}
+                #
+                # perf(#9290): skip the projection for a WebUI-native chat.
+                # `_session_requires_cli_metadata_lookup` covers the in-memory
+                # markers (is_cli_session, read_only, source_tag, ...). A legacy
+                # imported sidecar can lack every one of those markers, so also
+                # consult the state.db `sessions.source` column: a row whose
+                # source is "webui" is positively native and needs no CLI
+                # re-stamp; any other value (including "", missing row, or an
+                # unknown source) keeps the conservative lookup.
+                _reasoning_cli_meta = {}
+                if (
+                    _session_requires_cli_metadata_lookup(reasoning_session)
+                    or _state_db_session_source(session_id) != "webui"
+                ):
+                    _reasoning_cli_meta = _lookup_cli_session_metadata(session_id) or {}
                 with _get_session_agent_lock(session_id):
                     # #7881: the resolve and the effort write hold the
                     # persistence lock every Session.save() of this id takes.
@@ -22472,7 +22490,15 @@ def handle_post(handler, parsed) -> bool:
         return _handle_bg_task_complete_ack(handler, body)
 
     if parsed.path == "/api/chat/start":
-        return _handle_chat_start(handler, body, diag=diag)
+        # #7435: an Idempotency-Key retry replays the admitted turn instead of
+        # starting another one; without the header this is a plain call.
+        return _run_chat_start_idempotently(
+            handler,
+            body,
+            lambda: _handle_chat_start(handler, body, diag=diag),
+            profile=_get_active_profile_name,
+            diag=diag,
+        )
 
     if parsed.path == "/api/chat":
         return _handle_chat_sync(handler, body)
@@ -32943,6 +32969,7 @@ def _handle_chat_start(handler, body, diag=None):
             if restore_err is not None:
                 return bad(handler, f"failed to restore compression recovery: {_sanitize_error(restore_err)}", 500)
         diag.stage("response_write") if diag else None
+        _record_chat_start_admission(response, status)  # #7435: before a write that can fail
         return j(handler, response, status=status)
     finally:
         if diag:
