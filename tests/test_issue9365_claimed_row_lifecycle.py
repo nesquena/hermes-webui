@@ -1,6 +1,6 @@
 """#9365: a claimed Desktop/TUI/CLI state.db row reads as open while the WebUI continues it.
 
-The first real WebUI turn reopens an ended foreign row (as the Agent's TUI submit and CLI
+With Agent support, the first real WebUI turn reopens an ended foreign row (as the Agent's TUI submit and CLI
 resume paths do), and the WebUI's LRU agent eviction ends the rows it reopened again.
 WebUI-owned rows, compression seals and deliberate boundaries are never reopened.
 """
@@ -25,8 +25,10 @@ class _FakeDB:
         row = self.rows.get(session_id)
         return dict(row) if row else None
 
-    def reopen_session_if_unchanged(self, session_id, observed):
-        if self.rows.get(session_id) != observed:
+    def reopen_session_if_unchanged(self, session_id, observed, *, allowed_end_reasons, require_no_continuation):
+        if self.rows.get(session_id) != observed or observed["end_reason"] not in allowed_end_reasons:
+            return False
+        if require_no_continuation and any(row.get("parent_session_id") == session_id for row in self.rows.values()):
             return False
         self.calls.append(("reopen", session_id))
         self.rows[session_id].update(ended_at=None, end_reason=None)
@@ -135,7 +137,62 @@ def test_unconditional_only_store_never_reopens_or_claims(monkeypatch):
     assert not calls and not state_sync._REOPENED_CLAIMS
 
 
-def test_real_agent_store_reopens_then_ends_a_claimed_row(tmp_path, monkeypatch):
+@pytest.mark.parametrize("intervening", [None, "child", "compression", "session_reset", "tui_shutdown"])
+def test_agent_decides_continuation_and_generation_at_reopen(monkeypatch, intervening):
+    rows = {"parent": _row("local")}
+    calls = []
+    store = _FakeDB(rows, calls)
+    observed = dict(rows["parent"])
+
+    def reopen(sid, snapshot, **conditions):
+        calls.append((sid, snapshot, conditions))
+        if intervening == "child":
+            rows["child"] = dict(_row("local", None, None), parent_session_id=sid)
+        elif intervening:
+            rows[sid].update(ended_at=3.0, end_reason=intervening)
+        return store.reopen_session_if_unchanged(sid, snapshot, **conditions)
+
+    sessions = types.SimpleNamespace(
+        get=lambda sid: types.SimpleNamespace(as_session_row=lambda: dict(rows[sid])),
+        reopen_if_unchanged=reopen,
+    )
+    bridge = state_sync._StoreStateDB(types.SimpleNamespace(sessions=sessions, close=store.close))
+    monkeypatch.setattr(state_sync, "_get_state_db", lambda profile=None: bridge)
+    monkeypatch.setattr(state_sync, "_REOPENED_CLAIMS", {})
+    assert state_sync.reopen_claimed_session("parent") is (intervening is None)
+    assert calls[0] == ("parent", observed, {
+        "allowed_end_reasons": state_sync._REOPENABLE_END_REASONS,
+        "require_no_continuation": True,
+    })
+    assert ("parent" in state_sync._REOPENED_CLAIMS) is (intervening is None)
+    if intervening == "child":
+        assert rows["parent"] == observed
+    elif intervening:
+        assert rows["parent"] == _row("local", 3.0, intervening)
+
+
+def test_real_agent_continuation_prevents_reopening_parent(tmp_path, monkeypatch):
+    state = pytest.importorskip("hermes_state")
+    path = tmp_path / "state.db"
+    origin = state.SessionDB(path)
+    monkeypatch.setattr(state_sync, "_get_state_db", lambda profile=None: open_agent_store(path))
+    monkeypatch.setattr(state_sync, "_REOPENED_CLAIMS", {})
+    try:
+        origin.create_session("parent", source="local")
+        origin.end_session("parent", "tui_shutdown")
+        origin.create_session("child", source="local", parent_session_id="parent")
+        parent = origin.get_session("parent")
+        child = origin.get_session("child")
+        assert child["parent_session_id"] == "parent"
+        assert state_sync.reopen_claimed_session("parent") is False
+        assert origin.get_session("parent") == parent
+        assert origin.get_session("child") == child
+        assert not state_sync._REOPENED_CLAIMS
+    finally:
+        origin.close()
+
+
+def test_real_agent_store_requires_native_conditional_reopen(tmp_path, monkeypatch):
     state = pytest.importorskip("hermes_state")
     monkeypatch.syspath_prepend(str(Path(state.__file__).parent))
     seed = state.SessionDB(tmp_path / "state.db")
@@ -147,12 +204,25 @@ def test_real_agent_store_reopens_then_ends_a_claimed_row(tmp_path, monkeypatch)
         seed.end_session("native", "tui_shutdown")
     finally:
         seed.close()
-    open_agent_store(tmp_path / "state.db").close()
+    bridge = open_agent_store(tmp_path / "state.db")
+    supported = callable(getattr(bridge, "reopen_session_if_unchanged", None))
+    bridge.close()
     monkeypatch.setattr(state_sync, "_get_state_db", lambda profile=None: state_sync._open_state_db(tmp_path / "state.db"))
     monkeypatch.setattr(state_sync, "_REOPENED_CLAIMS", {})
 
-    assert state_sync.reopen_claimed_session("claimed") is True
     assert state_sync.reopen_claimed_session("native") is False
+    if not supported:
+        assert state_sync.reopen_claimed_session("claimed") is False
+        assert not state_sync._REOPENED_CLAIMS
+        db = open_agent_store(tmp_path / "state.db")
+        try:
+            row = db.get_session("claimed")
+            assert row["ended_at"] is not None and row["end_reason"] == "tui_shutdown"
+        finally:
+            db.close()
+        return
+
+    assert state_sync.reopen_claimed_session("claimed") is True
     db = state_sync._open_state_db(tmp_path / "state.db")
     try:
         assert db.get_session("claimed")["ended_at"] is None

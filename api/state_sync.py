@@ -106,66 +106,14 @@ class _StoreStateDB:
     def set_session_title(self, session_id, title):
         return self._handle.sessions.set_title(session_id, title)
 
-    def reopen_session_if_unchanged(self, session_id, observed):
-        """Run the Agent's reopen callback under its own BEGIN IMMEDIATE.
-
-        The public reopen verb has no conditional form for automatic ends.
-        Only the SQLite Agent with this writer contract can safely participate.
-        Never substitute an unconditional reopen on an unknown backend.
-        """
-        from persistence.sqlite.conversation._store.sessions import reopen_session
-        from persistence.sqlite.conversation.sessions import SQLiteSessionRepository
-
-        sessions = self._handle.sessions
-        if not isinstance(sessions, SQLiteSessionRepository):
-            return False
-        return _guarded_reopen(sessions._store.holder(), reopen_session, session_id, observed)
+    @property
+    def reopen_session_if_unchanged(self):
+        # Only the Agent can check continuation lineage in the same write as
+        # the observed end. Older stores expose only unconditional reopen.
+        return getattr(self._handle.sessions, "reopen_if_unchanged", None)
 
     def end_session(self, session_id, end_reason):
         return self._handle.sessions.end(session_id, end_reason)
-
-
-def _guarded_reopen(holder, reopen, session_id, observed):
-    """Wrap the Agent's reopen callback, including all its bookkeeping, in a conditional write."""
-    expected = tuple(observed.get(k) for k in ("source", "started_at", "ended_at", "end_reason"))
-
-    class ConditionalWriter:
-        reopened = False
-
-        def __getattr__(self, name):
-            # Legacy SessionDB invokes its queue and unarchive helpers on self.
-            return getattr(holder, name)
-
-        def _execute_write(self, apply_reopen):
-            def check_and_apply(conn):
-                current = conn.execute(
-                    "SELECT source, started_at, ended_at, end_reason FROM sessions WHERE id = ?",
-                    (session_id,),
-                ).fetchone()
-                if current is None or tuple(current) != expected:
-                    return False
-                apply_reopen(conn)
-                return True
-
-            self.reopened = holder._execute_write(check_and_apply)
-
-    # Only this call sees the adapter. Never patch a shared SQLite holder.
-    writer = ConditionalWriter()
-    reopen(writer, session_id)
-    return writer.reopened
-
-
-def _reopen_if_unchanged(db, session_id, row):
-    conditional = getattr(db, "reopen_session_if_unchanged", None)
-    if callable(conditional):
-        return conditional(session_id, row)
-    if not callable(getattr(db, "_execute_write", None)):
-        return False
-    from hermes_state import SessionDB
-
-    if not isinstance(db, SessionDB) or not callable(getattr(SessionDB, "reopen_session", None)):
-        return False
-    return _guarded_reopen(db, SessionDB.reopen_session, session_id, row)
 
 
 def _open_state_db(db_path: Path):
@@ -614,8 +562,8 @@ def _reopen_claimed_session(session_id, profile, owner):
     ``_REOPENABLE_END_REASONS`` is reopened; WebUI-owned rows, open rows and sealed or
     boundary ends are left untouched. Returns True when the row was reopened, and then
     remembers it so ``end_reopened_session`` can end it at the WebUI session boundary.
-    The conditional writer verifies the observed generation under the storage
-    write lock. An unavailable writer or a newer end leaves the row unclaimed.
+    The Agent must check the observed generation, end reason and absence of
+    a continuation child atomically. Skip this lifecycle on older Agents.
     """
     if not session_id:
         return False
@@ -628,7 +576,15 @@ def _reopen_claimed_session(session_id, profile, owner):
             return False
         if row.get("end_reason") not in _REOPENABLE_END_REASONS:
             return False
-        if _reopen_if_unchanged(db, session_id, row) is not True:
+        reopen = getattr(db, "reopen_session_if_unchanged", None)
+        if not callable(reopen):
+            return False
+        if reopen(
+            session_id,
+            row,
+            allowed_end_reasons=_REOPENABLE_END_REASONS,
+            require_no_continuation=True,
+        ) is not True:
             return False
         _REOPENED_CLAIMS[session_id] = (profile, owner)
         return True

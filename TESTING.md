@@ -28,8 +28,12 @@ interactive row from the response must not prune its retained index entry.
 
 Run `./scripts/test.sh -q tests/test_issue9365_claimed_row_lifecycle.py` with
 the Agent importable for the SQLite cases. On a disposable profile, resume a
-Desktop conversation that ended on shutdown. The first WebUI turn should
-clear the automatic end in that profile's database. A retry transfers the
+Desktop conversation that ended on shutdown. A continuation child must
+keep the parent ended and unclaimed. On Agents without an atomic conditional
+reopen operation, even a childless row must stay ended and unclaimed.
+
+With a capable Agent, the first WebUI turn should clear the automatic end
+of a childless row in that profile's database. A retry transfers the
 open row to the replacement agent. Evicting the current idle agent should
 record `lru_evict`. A delayed eviction of the previous agent must leave the
 new turn open. Compression and explicit reset boundaries must survive a
