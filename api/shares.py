@@ -39,6 +39,76 @@ from api.helpers import _redact_fn_cached as _force_redact_credentials
 logger = logging.getLogger(__name__)
 
 
+def _mask_in_one_pass(text: str, values, marker: str) -> str:
+    """``text`` with every occurrence of ``values`` replaced by ``marker`` in one left-to-right pass.
+
+    At each position the longest value wins, and replaced text is never
+    scanned again, so a value that occurs in ``marker`` cannot nest it. A
+    plain substring search: no pattern built from the values is compiled or
+    cached.
+    """
+    values = sorted({v for v in values if isinstance(v, str) and v}, key=len, reverse=True)
+    found = [text.find(v) for v in values]
+    out, pos = [], 0
+    while True:
+        best = -1
+        for i, at in enumerate(found):
+            if at != -1 and (best == -1 or at < found[best]):
+                best = i
+        if best == -1:
+            break
+        start = found[best]
+        out.append(text[pos:start])
+        out.append(marker)
+        pos = start + len(values[best])
+        for i, at in enumerate(found):
+            if at != -1 and at < pos:
+                found[i] = text.find(values[i], pos)
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _vault_value_reader(module):
+    values, scope, marker = (getattr(module, n, None) for n in ("vault_values", "vault_scope", "REDACTED_VAULT_VALUE"))
+    if callable(values) and callable(scope) and isinstance(marker, str) and marker:
+        return (lambda: values(scope())), marker
+    return None
+
+
+def _secret_source_value_reader(module):
+    values, marker = (getattr(module, n, None) for n in ("secret_source_values", "REDACTED_SECRET_SOURCE_VALUE"))
+    try:
+        from hermes_constants import hermes_home_key
+    except ImportError:
+        return None
+    if callable(values) and isinstance(marker, str) and marker:
+        return (lambda: values(hermes_home_key())), marker
+    return None
+
+
+def _one_pass_or(scrub, reader):
+    """A scrubber that masks the registry behind ``scrub`` in one pass, else ``scrub`` itself.
+
+    The Agent's scrubber replaces its values one after another, so a marker
+    written for one value is rewritten for another value that occurs in it.
+    The value list is read, for the profile bound at the time, from the module
+    that defines ``scrub``; a stand-in scrubber, or an Agent without the
+    list, keeps ``scrub`` as it is.
+    """
+    found = reader(sys.modules.get(getattr(scrub, "__module__", "") or ""))
+    if found is None:
+        return scrub
+    read_values, marker = found
+
+    def scrub_in_one_pass(text):
+        if not isinstance(text, str) or not text:
+            return text
+        values = read_values()
+        return _mask_in_one_pass(text, values, marker) if values else text
+
+    return scrub_in_one_pass
+
+
 def _bind_exact_value_scrubbers() -> tuple:
     """The Agent's exact-value scrubbers, in the order ``redact_sensitive_text`` runs them.
 
@@ -53,13 +123,13 @@ def _bind_exact_value_scrubbers() -> tuple:
     except ImportError:
         pass
     else:
-        scrubbers.append(redact_registered_vault_values)
+        scrubbers.append(_one_pass_or(redact_registered_vault_values, _vault_value_reader))
     try:
         from agent.redact_secret_sources import redact_secret_source_values
     except ImportError:
         pass
     else:
-        scrubbers.append(redact_secret_source_values)
+        scrubbers.append(_one_pass_or(redact_secret_source_values, _secret_source_value_reader))
     return tuple(scrubbers)
 
 
@@ -96,14 +166,53 @@ def _scrub_registered_values(text):
     twice gives the same text as scrubbing once.
     """
     for scrub in _EXACT_VALUE_SCRUBBERS:
-        pieces = _EXACT_VALUE_MARKER_RE.split(text)
-        text = "".join(p if i % 2 or not p else scrub(p) for i, p in enumerate(pieces))
+        text = _between_markers(scrub, text)
     return text
+
+
+def _between_markers(fn, text):
+    """``text`` with ``fn`` applied to each run of text between the exact-value markers."""
+    pieces = _EXACT_VALUE_MARKER_RE.split(text)
+    return "".join(p if i % 2 or not p else fn(p) for i, p in enumerate(pieces))
 
 
 def _has_registered_value(text) -> bool:
     """True when a registered exact value occurs in ``text`` outside the markers."""
     return bool(_EXACT_VALUE_SCRUBBERS) and isinstance(text, str) and _scrub_registered_values(text) != text
+
+
+def _fresh_share_text(parts: list, *, redact_parts: bool) -> str:
+    """The published text of prose that holds a registered exact value, from its original text parts.
+
+    It takes the passes any share text takes: the walk's pass over each text
+    part (``redact_parts``: ``api_redact_enabled`` is on), then the pass over
+    the joined text. The registered values are masked before each, on the
+    joined text first, so a value split across parts is found whole and no
+    memoized pattern result can predate its registration. Parts that a
+    registered value crosses are walked together. Every pass runs only
+    between markers, so no marker is masked again.
+    """
+    joined = "".join(parts)
+    masked = _scrub_registered_values(joined)
+    groups = [masked]
+    if redact_parts and len(parts) > 1:
+        cuts, end = [0], 0
+        for part in parts[:-1]:
+            end += len(part)
+            if _scrub_registered_values(joined[:end]) + _scrub_registered_values(joined[end:]) == masked:
+                cuts.append(end)
+        cuts.append(len(joined))
+        split = [_scrub_registered_values(joined[a:b]) for a, b in zip(cuts, cuts[1:]) if b > a]
+        if "".join(split) == masked:
+            groups = split
+    if redact_parts:
+        groups = [_between_markers(_redact_walked_text, g) for g in groups]
+    return _between_markers(_force_redact_credentials, _scrub_registered_values("".join(groups)))
+
+
+def _redact_walked_text(text):
+    """The walk's pass over one string (redact_session_data with ``api_redact_enabled`` on)."""
+    return _share_helpers._redact_text(text, _enabled=True)
 
 
 def _with_source_schema(walked, source):
@@ -259,8 +368,8 @@ def _write_json_atomic(path: Path, payload: dict) -> None:
         raise
 
 
-def _share_message_prose(message: dict) -> str:
-    """The text a share publishes for ``message``, before it is stripped."""
+def _share_message_parts(message: dict) -> list:
+    """The text parts a share publishes for ``message``; joined, they are its prose."""
     content = message.get("content") if isinstance(message, dict) else ""
     if isinstance(content, list):
         parts = []
@@ -276,12 +385,17 @@ def _share_message_prose(message: dict) -> str:
                 _t = item.get("text")
                 if isinstance(_t, str):
                     parts.append(_t)
-        return "".join(parts)
+        return parts
     if isinstance(content, str):
-        return content
+        return [content]
     # A dict/other structured content (e.g. a tool-result object) is NOT shareable
     # text — do NOT str() it (that would publish raw structured/tool payload).
-    return ""
+    return []
+
+
+def _share_message_prose(message: dict) -> str:
+    """The text a share publishes for ``message``, before it is stripped."""
+    return "".join(_share_message_parts(message))
 
 
 def _redact_share_paths(text: str, extra_paths) -> str:
@@ -1154,12 +1268,13 @@ def _read_share_media_windows(candidates, limit: int) -> bytes | None:
 
 def _sanitize_message(
     message: dict, *, redact_paths=(), allowed_roots: tuple[Path, ...] = (), trusted_roots: tuple[Path, ...] = (),
-    fresh: bool = False,
+    fresh: bool = False, redact_parts: bool = True,
 ) -> dict | None:
     """The published form of ``message``, or None when it publishes nothing.
 
     ``fresh``: ``message`` is the original row and its prose holds a
-    registered exact value; see the redaction step below.
+    registered exact value; see the redaction step below. ``redact_parts``:
+    the walk masks each text part (``api_redact_enabled`` is on).
     """
     if not isinstance(message, dict):
         return None
@@ -1181,11 +1296,9 @@ def _sanitize_message(
     # (1) force credential redaction, (2) placeholder content-supplied inline
     # data: URIs, (3) embed allowed local media, (4) strip known local paths.
     if fresh:
-        # One uncached pass of the redactor, which masks registered exact
-        # values before any pattern. A memoized result can predate a value's
-        # registration, and masking the value ahead of this pass left a marker
-        # for the redactor to mask again wherever the value occurs in it.
-        text = _share_helpers._redact_fn_uncached(prose).strip()
+        # The walk's passes and this one, from the original parts, with the
+        # registered values masked first (see _fresh_share_text).
+        text = _fresh_share_text(_share_message_parts(message), redact_parts=redact_parts).strip()
     else:
         text = _force_redact_credentials(text)
     # The placeholder pass runs on exactly the text the embed receives, so no
@@ -1271,6 +1384,10 @@ def _build_share_snapshot(session) -> dict:
     # + path redaction that does NOT depend on that setting (the public boundary
     # must hold even if the operator disabled api_redact_enabled).
     safe_session = redact_session_data(source)
+    # Whether that walk masked each text part; a message published from its
+    # original row takes the same passes (_fresh_share_text).
+    from api.config import load_settings
+    redact_parts = bool(load_settings().get("api_redact_enabled", True))
     # Concrete local paths to scrub from any message prose / title.
     redact_paths = []
     for key in ("workspace", "worktree_path", "worktree_repo_root"):
@@ -1313,14 +1430,14 @@ def _build_share_snapshot(session) -> dict:
     safe_messages = []
     for index, raw in enumerate(walked):
         # A message whose prose holds a registered exact value is published
-        # from the original row in one fresh redaction pass (see
-        # _sanitize_message): the walk's per-part results may be memoized from
-        # before the value was registered, with part of it masked by a pattern.
-        # Any other message is published from the walk, as before.
+        # from the original row (see _fresh_share_text): the walk's per-part
+        # results may be memoized from before the value was registered, with
+        # part of it masked by a pattern. Any other message is published from
+        # the walk, as before.
         fresh = originals is not None and _has_registered_value(_share_message_prose(originals[index]))
         sanitized = _sanitize_message(
             originals[index] if fresh else raw, redact_paths=redact_paths, allowed_roots=_allowed_roots_tuple,
-            trusted_roots=_trusted_roots, fresh=fresh,
+            trusted_roots=_trusted_roots, fresh=fresh, redact_parts=redact_parts,
         )
         if sanitized:
             if isinstance(sanitized, dict) and isinstance(sanitized.get("content"), str):
@@ -1335,8 +1452,8 @@ def _build_share_snapshot(session) -> dict:
     original_title = raw_dict.get("title")
     original_title = original_title if isinstance(original_title, str) and original_title else "Untitled"
     if _has_registered_value(original_title):
-        # As for a message: one fresh redaction pass of the original title.
-        title = _share_helpers._redact_fn_uncached(original_title)
+        # As for a message, from the original title.
+        title = _fresh_share_text([original_title], redact_parts=redact_parts)
     else:
         # Only accept a genuine string title — a dict-valued title (possible via
         # /api/session/import) must not be str()'d into the public snapshot.

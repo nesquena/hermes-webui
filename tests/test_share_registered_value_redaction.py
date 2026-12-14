@@ -939,3 +939,177 @@ def test_symlinked_profile_share_reads_the_registry_its_values_were_registered_u
     finally:
         with _as_home(resolved):
             vault.clear_vault_redaction_values()
+
+
+# ── A message published from its original row keeps the walk's masking ──────
+# A message whose prose holds a registered value is published from its
+# original text parts: the walk's per-part results may be memoized from before
+# the registration. It still takes the walk's pass over each part, so a
+# credential at the start of a later part is masked as on master.
+
+_B1_VALUE = "Vq7xDD7781Zx"
+_B1_ABSENT = "Wm3yEE8892Ay"
+_B1_TOKENS = {
+    "openai": "sk-ABCDEFGHIJKLMNOPQRST1234",
+    "password-assignment": "password=hunter2hunter2",
+    "token-assignment": "token=abcdEFGH1234ijklMNOP",
+    "telegram": "1234567890:AAH" + "x" * 32,
+    "github": "ghp_" + "B" * 36,
+    "aws": "AKIA" + "ABCDEFGHIJKLMNOP",
+    "bearer": "Authorization: Bearer " + "abcDEF123" * 3,
+}
+
+
+def _b1_layouts(word, token):
+    image = {"type": "image_url", "image_url": {"url": "https://example.invalid/a.png"}}
+    return {
+        "word-part-then-token-part": [{"type": "text", "text": f"see {word} here"}, {"type": "text", "text": token}],
+        "word-colon-then-token-part": [{"type": "text", "text": f"{word} value:"}, {"type": "text", "text": token}],
+        "text-image-text": [{"type": "text", "text": f"see {word} here"}, image, {"type": "text", "text": token}],
+        "token-part-then-word-part": [{"type": "text", "text": token}, {"type": "text", "text": f" and {word}"}],
+        "three-parts": [{"type": "text", "text": "a"}, {"type": "text", "text": word}, {"type": "text", "text": token}],
+        "one-string": f"see {word} here {token}",
+    }
+
+
+_B1_SECRETS = {  # what must not be published where the same message without the value masks it
+    "openai": _B1_TOKENS["openai"],
+    "password-assignment": "hunter2hunter2",
+    "token-assignment": "abcdEFGH1234ijklMNOP",
+    "telegram": "AAH" + "x" * 32,
+    "github": "B" * 36,
+    "aws": _B1_TOKENS["aws"],
+    "bearer": "abcDEF123" * 3,
+}
+
+
+def test_a_registered_value_never_unmasks_what_the_message_without_it_masks(vault, redaction_setting):
+    """Differential over token shapes, layouts, roles and the setting: a message holding a registered
+    value never publishes a secret that the same message with an unregistered word in its place masks
+    (the path of every message without a value, as on master). It can mask more: its marker is not a
+    word character, so a pattern can match after it where it could not after the word."""
+    vault.register_vault_redaction_value(_B1_VALUE)
+    unmasked, leaked = [], []
+    for token_name, token in _B1_TOKENS.items():
+        secret = _B1_SECRETS[token_name]
+        absent = _b1_layouts(_B1_ABSENT, token)
+        for layout, content in _b1_layouts(_B1_VALUE, token).items():
+            for role in ("user", "assistant"):
+                _clear_memos()
+                got = _texts(_snapshot("t", [{"role": role, "content": content}]))[1]
+                _clear_memos()
+                want = _texts(_snapshot("t", [{"role": role, "content": absent[layout]}]))[1]
+                want = want.replace(_B1_ABSENT, _VAULT_MASK)
+                case = (token_name, layout, role)
+                if secret in got and secret not in want:
+                    unmasked.append(case)
+                if _B1_VALUE in got:
+                    leaked.append(case)
+    assert unmasked == [] and leaked == []
+
+
+def test_a_credential_starting_a_later_part_stays_masked_beside_a_registered_value(vault, redaction_setting):
+    """The two reported shapes, with and without a registered value in the message."""
+    vault.register_vault_redaction_value(_B1_VALUE)
+    shapes = [
+        (lambda w: [{"type": "text", "text": f"see {w} here"}, {"type": "text", "text": _B1_TOKENS["openai"]}],
+         _B1_TOKENS["openai"]),
+        (lambda w: [{"type": "text", "text": f"{w} value:"}, {"type": "text", "text": "password=hunter2hunter2"}],
+         "hunter2hunter2"),
+    ]
+    for content, secret in shapes:
+        _clear_memos()
+        with_value = _texts(_snapshot("t", [{"role": "assistant", "content": content(_B1_VALUE)}]))[1]
+        _clear_memos()
+        without = _texts(_snapshot("t", [{"role": "assistant", "content": content(_B1_ABSENT)}]))[1]
+        assert with_value == without.replace(_B1_ABSENT, _VAULT_MASK)
+        if redaction_setting:
+            assert secret not in with_value
+
+
+# ── Registered words that occur in the markers ──────────────────────────────
+# Each registry is masked in one left-to-right pass over the text between
+# markers, matching all of its values at once, longest first: replaced text is
+# never scanned again, so a marker is never rewritten for another value.
+
+_B3_TEXT = "my secret is in the vault source, redacted"
+
+
+@pytest.mark.parametrize("vault_words, source_words, expected", [
+    (("secret", "vault"), (), "my {V} is in the {V} source, redacted"),
+    (("vault", "redacted"), (), "my secret is in the {V} source, {V}"),
+    (("secret", "source"), (), "my {V} is in the vault {V}, redacted"),
+    (("secret",), ("redacted",), "my {V} is in the vault source, {S}"),
+    (("vault",), ("redacted",), "my secret is in the {V} source, {S}"),
+], ids=["secret+vault", "vault+redacted", "secret+source", "vault-secret+source-redacted",
+        "vault-vault+source-redacted"])
+def test_registered_words_inside_the_markers_are_masked_once(
+    vault, secret_sources, redaction_setting, vault_words, source_words, expected,
+):
+    from api import shares
+
+    for word in vault_words:
+        vault.register_vault_redaction_value(word)
+    if source_words:
+        secret_sources({f"DB_PASSWORD_{i}": word for i, word in enumerate(source_words)})
+    expected = expected.format(V=_VAULT_MASK, S=_SOURCE_MASK)
+    snapshot = _snapshot(_B3_TEXT, [{"role": "user", "content": _B3_TEXT}])
+    assert _texts(snapshot) == [expected, expected]
+    payload = snapshot
+    for _ in range(3):  # a read, and a read fed back as the stored snapshot, change nothing
+        payload = {**snapshot, **shares._public_share_payload(payload)}
+        assert _texts(payload) == [expected, expected]
+
+
+@pytest.mark.parametrize("values, text, expected", [
+    (("DUMMYover", "DUMMYoverlapLONG"), "a DUMMYoverlapLONG b DUMMYover c", "a {V} b {V} c"),
+    (("D.*+?[x](y)|z^$\\",), "x D.*+?[x](y)|z^$\\ and Daaaa(y)z", "x {V} and Daaaa(y)z"),
+], ids=["overlapping-values", "regex-characters"])
+def test_one_pass_masks_the_longest_value_and_matches_literally(vault, values, text, expected):
+    from api import shares
+
+    for value in values:
+        vault.register_vault_redaction_value(value)
+    expected = expected.format(V=_VAULT_MASK)
+    snapshot = _snapshot("t", [{"role": "user", "content": text}])
+    assert _texts(snapshot)[1] == expected
+    assert _texts(shares._public_share_payload(snapshot))[1] == expected
+
+
+# ── The read binds the stored owner ─────────────────────────────────────────
+
+
+def test_a_value_registered_for_the_owner_after_publishing_is_masked_on_read(state, owner_vault, monkeypatch):
+    """Reads mask with the stored owner's registry, whatever home the process or the request names."""
+    from api import shares
+
+    _save_session("Owned chat", [{"role": "user", "content": _OWNER_TEXT, "timestamp": 100}], profile=_OWNER)
+    with _request_profile(_OWNER):
+        token = _publish()
+    assert _public_read(token)["messages"][0]["content"] == _OWNER_TEXT, "nothing registered yet"
+
+    owner_vault(_VAULT_VALUE)
+    masked = _OWNER_TEXT.replace(_VAULT_VALUE, _VAULT_MASK)
+    assert _public_read(token)["messages"][0]["content"] == masked
+    with _request_profile("default"):
+        assert shares.load_share(token)["messages"][0]["content"] == masked
+    other_home = state / "another-process-home"
+    other_home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(other_home))
+    assert shares.load_share(token)["messages"][0]["content"] == masked
+
+
+def test_the_sessions_profile_owns_the_share_over_the_requests(state, vault, owner_vault):
+    """A session that records its profile is masked with that profile's registry, not the request's."""
+    from api import shares
+
+    owner_vault(_VAULT_VALUE)
+    vault.register_vault_redaction_value(_OTHER_VALUE)  # the request's (default) profile
+    text = f"{_OWNER_TEXT} and {_OTHER_VALUE}"
+    session = types.SimpleNamespace(
+        session_id=SID, title="t", messages=[{"role": "user", "content": text}], profile=_OWNER,
+    )
+    with _request_profile("default"):
+        snapshot = shares.build_share_snapshot(session)
+    assert snapshot["owner_profile"] == _OWNER
+    assert snapshot["messages"][0]["content"] == text.replace(_VAULT_VALUE, _VAULT_MASK)
