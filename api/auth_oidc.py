@@ -30,6 +30,12 @@ _PENDING_TTL_SECONDS = 600
 _MAX_PENDING_FLOWS = 128
 _CLOCK_SKEW_SECONDS = 60
 _CACHE_TTL_SECONDS = 300
+_EXEMPT_ORIGIN_PRIVATE_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("fc00::/7"),
+)
 
 _pending_lock = threading.Lock()
 _pending_flows: dict[str, dict[str, Any]] = {}
@@ -503,6 +509,7 @@ def _verify_pinned_peer(conn: http.client.HTTPSConnection, expected_address: str
         ) from exc
     peer_raw = str(peer_info[0]) if peer_info else ""
     peer_ip = _parse_ip_address(peer_raw)
+    peer_ip = getattr(peer_ip, "ipv4_mapped", None) or peer_ip
     expected_ip = _parse_ip_address(expected_address)
     if peer_ip is None or expected_ip is None or peer_ip != expected_ip:
         raise OIDCAuthError(
@@ -524,7 +531,7 @@ def _pinned_request_json(
     approved_addresses = _validate_outbound_oidc_url(url)
     split = urllib.parse.urlsplit(url)
     host = str(split.hostname or "").strip()
-    port = split.port or 443
+    port = split.port if split.port is not None else 443
     path = split.path or "/"
     if split.query:
         path = f"{path}?{split.query}"
@@ -539,6 +546,8 @@ def _pinned_request_json(
         try:
             try:
                 conn.connect()
+            except ssl.SSLCertVerificationError as exc:
+                raise OIDCAuthError(reach_error_message, status_code=502) from exc
             except (OSError, ssl.SSLError) as exc:
                 last_connect_error = exc
                 continue
@@ -615,9 +624,11 @@ def _validate_outbound_oidc_url(url: str) -> list[str]:
     if not hostname:
         raise OIDCAuthError("OIDC endpoint URL was missing a hostname", status_code=502)
     try:
-        port = parsed.port or 443
+        port = parsed.port if parsed.port is not None else 443
     except ValueError as exc:
         raise OIDCAuthError("OIDC endpoint URL had an invalid port", status_code=502) from exc
+    if port <= 0:
+        raise OIDCAuthError("OIDC endpoint URL had an invalid port", status_code=502)
 
     exempt = _is_exempt_issuer_origin(parsed)
     literal_ip = _parse_ip_address(hostname)
@@ -717,12 +728,12 @@ def _is_exempt_issuer_origin(target: urllib.parse.ParseResult) -> bool:
         issuer_origin = (
             issuer.scheme.lower(),
             issuer.hostname.lower(),
-            issuer.port or 443,
+            issuer.port if issuer.port is not None else 443,
         )
         target_origin = (
             target.scheme.lower(),
             (target.hostname or "").lower(),
-            target.port or 443,
+            target.port if target.port is not None else 443,
         )
         return target_origin == issuer_origin
     except Exception:
@@ -747,8 +758,8 @@ def _is_disallowed_oidc_ip(address, *, allow_private: bool = False) -> bool:
         or candidate.is_reserved
     ):
         return True
-    if allow_private:
-        return not (candidate.is_global or candidate.is_private)
+    if allow_private and any(candidate in net for net in _EXEMPT_ORIGIN_PRIVATE_NETWORKS):
+        return False
     return candidate.is_private or not candidate.is_global
 
 

@@ -14,6 +14,7 @@ Seam contract used by these cases (production names are pinned by the mission):
 """
 
 import socket
+import ssl
 
 import pytest
 import urllib.request
@@ -296,3 +297,134 @@ def test_authenticated_connection_keeps_the_hostname_for_tls(monkeypatch, pinned
     conn = _FakeConnection.made[0]
     assert conn.host == "idp.internal"
     assert conn.address == "192.168.1.7"
+
+
+# --- 2026-12-14 re-gate: tightened private allowlist, TLS fail-closed, real connect()
+
+
+class _FakeRawSocket:
+    def __init__(self):
+        self.options = []
+        self.closed = False
+
+    def setsockopt(self, *_args):
+        self.options.append(_args)
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.mark.parametrize("address", ["2002:7f00:0001::1", "192.0.2.1", "100.64.0.1"])
+def test_exempt_origin_rejects_non_rfc1918_private_ranges(monkeypatch, pinned, address):
+    _exempt(monkeypatch)
+    _resolves(monkeypatch, address)
+    with pytest.raises(OIDCAuthError, match=MSG_CLASS):
+        auth_oidc._fetch_json(DISCOVERY)
+    assert _FakeConnection.made == []
+
+
+@pytest.mark.parametrize("address", ["10.0.0.1", "172.16.0.1", "192.168.1.7", "fd00::1"])
+def test_exempt_origin_admits_rfc1918_and_ula_addresses(monkeypatch, pinned, address):
+    _exempt(monkeypatch)
+    _resolves(monkeypatch, address)
+    payload = auth_oidc._fetch_json(DISCOVERY)
+    assert payload == {"ok": True}
+    assert _FakeConnection.made[0].address == address
+
+
+def test_tls_certificate_verification_failure_aborts_without_retrying(monkeypatch, pinned):
+    _exempt(monkeypatch)
+    _resolves(monkeypatch, "192.168.1.7", "192.168.1.8")
+
+    def factory(host, port, address, timeout=10.0):
+        conn = _FakeConnection(host, port, address, timeout)
+        if address == "192.168.1.7":
+            conn.connect_error = ssl.SSLCertVerificationError("certificate verify failed")
+        return conn
+
+    monkeypatch.setattr(auth_oidc, "_pinned_connection", factory, raising=False)
+    with pytest.raises(OIDCAuthError, match="Failed to reach OIDC endpoint"):
+        auth_oidc._fetch_json(DISCOVERY)
+    assert [c.address for c in _FakeConnection.made] == ["192.168.1.7"]
+
+
+def test_exempt_origin_rejects_explicit_zero_port(monkeypatch, pinned):
+    _exempt(monkeypatch, issuer="https://idp.internal")
+    _resolves(monkeypatch, "192.168.1.7")
+    with pytest.raises(OIDCAuthError, match="invalid port"):
+        auth_oidc._fetch_json("https://idp.internal:0/.well-known/openid-configuration")
+    with pytest.raises(OIDCAuthError, match="invalid port"):
+        auth_oidc._fetch_json("https://93.184.216.34:0/.well-known/openid-configuration")
+    assert _FakeConnection.made == []
+
+
+def test_pinned_connection_dials_approved_address_with_original_hostname(monkeypatch):
+    raw = _FakeRawSocket()
+    calls = []
+
+    def fake_create_connection(address, timeout=None, source_address=None):
+        calls.append((address, timeout, source_address))
+        return raw
+
+    class _RecordingContext:
+        def __init__(self):
+            self.wrap_calls = []
+
+        def wrap_socket(self, sock, server_hostname=None):
+            self.wrap_calls.append((sock, server_hostname))
+            return "wrapped-tls-socket"
+
+    context = _RecordingContext()
+    monkeypatch.setattr(auth_oidc.socket, "create_connection", fake_create_connection)
+    conn = auth_oidc._PinnedHTTPSConnection("idp.internal", 8443, "192.168.1.7", timeout=7.5)
+    monkeypatch.setattr(conn, "_context", context)
+
+    conn.connect()
+
+    assert calls == [(("192.168.1.7", 8443), 7.5, None)]
+    assert context.wrap_calls == [(raw, "idp.internal")]
+    assert conn.sock == "wrapped-tls-socket"
+
+
+def test_pinned_connection_closes_raw_socket_when_tls_handshake_raises(monkeypatch):
+    raw = _FakeRawSocket()
+
+    class _FailingContext:
+        def wrap_socket(self, sock, server_hostname=None):
+            raise ssl.SSLEOFError("handshake failed")
+
+    monkeypatch.setattr(auth_oidc.socket, "create_connection", lambda *_a, **_k: raw)
+    conn = auth_oidc._PinnedHTTPSConnection("idp.internal", 8443, "192.168.1.7")
+    monkeypatch.setattr(conn, "_context", _FailingContext())
+
+    with pytest.raises(ssl.SSLEOFError):
+        conn.connect()
+    assert raw.closed is True
+
+
+def test_verify_pinned_peer_normalizes_ipv4_mapped_address(monkeypatch, pinned):
+    _exempt(monkeypatch)
+    _resolves(monkeypatch, "192.168.1.7")
+
+    def factory(host, port, address, timeout=10.0):
+        conn = _FakeConnection(host, port, address, timeout)
+        conn.peer = f"::ffff:{address}"
+        return conn
+
+    monkeypatch.setattr(auth_oidc, "_pinned_connection", factory, raising=False)
+    payload = auth_oidc._fetch_json(DISCOVERY)
+    assert payload == {"ok": True}
+
+
+def test_verify_pinned_peer_rejects_ipv4_mapped_mismatch(monkeypatch, pinned):
+    _exempt(monkeypatch)
+    _resolves(monkeypatch, "192.168.1.7")
+
+    def factory(host, port, address, timeout=10.0):
+        conn = _FakeConnection(host, port, address, timeout)
+        conn.peer = "::ffff:10.9.9.9"
+        return conn
+
+    monkeypatch.setattr(auth_oidc, "_pinned_connection", factory, raising=False)
+    with pytest.raises(OIDCAuthError, match=MSG_PEER):
+        auth_oidc._fetch_json(DISCOVERY)
