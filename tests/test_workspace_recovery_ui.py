@@ -9,6 +9,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE_JS = (ROOT / "static" / "workspace.js").read_text(encoding="utf-8")
 PANELS_JS = (ROOT / "static" / "panels.js").read_text(encoding="utf-8")
+SESSIONS_JS = (ROOT / "static" / "sessions.js").read_text(encoding="utf-8")
 NODE = shutil.which("node")
 
 
@@ -68,6 +69,7 @@ const S={{session:{{session_id:'sid-1',workspace:'/deleted'}},_dirCache:{{old:tr
 let _wsTreeGen=0;
 let _wsTreeLoadSeq=0;
 let _wsTreeEntriesSeq=0;
+let _wsTreeEntriesScope=null;
 let _wsTreeCacheEpoch=0;
 const _wsTreeCacheListedAt=new Map();
 function bumpWorkspaceTreeGen(){{_wsTreeGen+=1;return _wsTreeGen;}}
@@ -120,6 +122,7 @@ const S={{
 let _wsTreeGen=0;
 let _wsTreeLoadSeq=0;
 let _wsTreeEntriesSeq=0;
+let _wsTreeEntriesScope=null;
 let _wsTreeCacheEpoch=0;
 const _wsTreeCacheListedAt=new Map();
 let listCalls=0;
@@ -192,6 +195,7 @@ const S={{session:{{session_id:'sid-1',workspace:'/ws'}},_dirCache:{{}},_expande
 let _wsTreeGen=0;
 let _wsTreeLoadSeq=0;
 let _wsTreeEntriesSeq=0;
+let _wsTreeEntriesScope=null;
 let _wsTreeCacheEpoch=0;
 const _wsTreeCacheListedAt=new Map();
 const calls={{root:0,docs:0}};
@@ -268,6 +272,7 @@ const S={{session:{{session_id:'sid-1',workspace:'/ws'}},_dirCache:{{}},_expande
 let _wsTreeGen=0;
 let _wsTreeLoadSeq=0;
 let _wsTreeEntriesSeq=0;
+let _wsTreeEntriesScope=null;
 let _wsTreeCacheEpoch=0;
 const _wsTreeCacheListedAt=new Map();
 const calls={{root:0,docs:0}};
@@ -327,6 +332,7 @@ const S={{session:{{session_id:'sid-1',workspace:'/ws'}},_dirCache:{{}},_expande
 let _wsTreeGen=0;
 let _wsTreeLoadSeq=0;
 let _wsTreeEntriesSeq=0;
+let _wsTreeEntriesScope=null;
 let _wsTreeCacheEpoch=0;
 const _wsTreeCacheListedAt=new Map();
 const calls={{root:0,docs:0}};
@@ -391,13 +397,18 @@ def _recovery_tree_renders(steps: str, recovered_expanded: list) -> dict:
 
     The conversation starts in /old-ws, where `docs` was left expanded; /recovered-ws
     has its own saved set (`recovered_expanded`). Each root listing waits until `steps`
-    answers it (`roots[i]`, in request order); folder listings answer at once.
-    renderFileTree records what each render draws: the workspace, the root rows, the
-    expanded folders and their children. `after` holds the renders from `mark` on.
+    answers it (`roots[i]`, in request order). Folder listings answer at once, or wait
+    in `folders` (`{dir,resolve,reject}`, in request order) once `steps` sets
+    `holdFolders`. The real clearConversation installs the server's session snapshot,
+    already bound to /recovered-ws. renderFileTree records what each render draws: the
+    workspace, the root rows, the expanded folders and their children. `after` holds
+    the renders from `mark` on; `cache` is the final folder cache.
     """
     load_dir = _extract_async_function(WORKSPACE_JS, "loadDir")
     expand_key = _extract_function(WORKSPACE_JS, "_wsExpandKey")
     restore_expanded = _extract_function(WORKSPACE_JS, "_restoreExpandedDirs")
+    clear_conversation = _extract_async_function(PANELS_JS, "clearConversation")
+    session_left_screen = _extract_function(SESSIONS_JS, "_sessionLeftScreen")
     script = f"""
 const storage={{
   'hermes-webui-expanded:/old-ws':JSON.stringify(['docs']),
@@ -411,24 +422,39 @@ const S={{session:{{session_id:'sid-1',workspace:'/old-ws'}},_dirCache:{{}},_exp
 let _wsTreeGen=0;
 let _wsTreeLoadSeq=0;
 let _wsTreeEntriesSeq=0;
+let _wsTreeEntriesScope=null;
 let _wsTreeCacheEpoch=0;
 const _wsTreeCacheListedAt=new Map();
 const NEW_ROWS=[{{name:'docs',is_dir:true}},{{name:'new.txt'}}];
 const STALE_ROWS=[{{name:'docs',is_dir:true}},{{name:'stale.txt'}}];
 const RECOVERED_ROWS=[{{name:'docs',is_dir:true}},{{name:'src',is_dir:true}},{{name:'recovered-only.txt'}}];
 const roots=[];
+const folders=[];
+let holdFolders=false;
 const renders=[];
 const warnings=[];
 console.warn=(...args)=>{{warnings.push(args.map(String).join(' '));}};
+let _loadingSessionId=null;
 {expand_key}
 {restore_expanded}
+{session_left_screen}
+{clear_conversation}
 function _workspaceRouteForPath(path){{return path&&path!=='.'?'/dir/'+path:'';}}
 function _workspaceEscapeGrantForPath(){{return null;}}
 async function api(url){{
-  if(url.startsWith('/dir/'))return {{entries:[{{name:url.slice(5)+'-child.txt'}}]}};
+  if(url.startsWith('/dir/')){{
+    const dir=url.slice(5);
+    if(holdFolders)return new Promise((resolve,reject)=>{{folders.push({{dir,resolve,reject}});}});
+    return {{entries:[{{name:dir+'-child.txt'}}]}};
+  }}
   if(url.startsWith('/api/list'))return new Promise(resolve=>{{roots.push(resolve);}});
+  if(url==='/api/session/clear')return {{session:{{session_id:'sid-1',workspace:'/recovered-ws',messages:[]}}}};
   throw new Error('unexpected api '+url);
 }}
+async function showConfirmDialog(){{return true;}}
+function syncTopbar(){{}}
+function renderMessages(){{}}
+function setStatus(message){{warnings.push('status: '+message);}}
 function renderBreadcrumb(){{}}
 function renderFileTree(opts){{
   const expanded=[...S._expandedDirs].sort();
@@ -460,6 +486,7 @@ const settle=()=>new Promise(resolve=>setImmediate(resolve));
   process.stdout.write(JSON.stringify({{
     state:{{workspace:S.session.workspace,expanded:[...S._expandedDirs].sort(),rows:S.entries.map(e=>e.name)}},
     renders,after:renders.slice(mark),warnings,
+    cache:Object.fromEntries(Object.entries(S._dirCache).map(([dir,rows])=>[dir,rows.map(e=>e.name)])),
   }}));
 }})().catch(err=>{{console.error(err);process.exit(1);}});
 """
@@ -596,3 +623,136 @@ def test_recovery_response_in_order_draws_the_recovered_tree_once():
             "children": {},
         }
     ]
+
+
+@pytest.mark.skipif(NODE is None, reason="node is required")
+@pytest.mark.parametrize("recovered_expanded", [[], ["src"]], ids=["nothing-expanded", "src-expanded"])
+def test_recovery_listing_after_clear_installed_the_recovered_session_draws_its_tree(
+    recovered_expanded,
+):
+    """Clear Conversation installs the server's session, already bound to the recovered
+    workspace, before the older load's recovery listing lands. The browser's workspace
+    then already names the destination, yet the tree on screen is still the newer
+    load's /old-ws listing: the recovery listing must replace it."""
+    steps = """
+  const loadA=loadDir('.');  // older: the server recovers the workspace answering it
+  await settle();
+  const loadB=loadDir('.');  // newer: drawn while the browser still holds /old-ws
+  await settle();
+  roots[1]({entries:NEW_ROWS});
+  await loadB;
+  await clearConversation();
+  if(S.session.workspace!=='/recovered-ws')throw new Error('clear did not install the snapshot');
+  mark=renders.length;
+  roots[0]({entries:RECOVERED_ROWS,workspace:'/recovered-ws',workspace_recovered:true});
+  await loadA;
+"""
+    payload = _recovery_tree_renders(steps, recovered_expanded)
+
+    assert payload["warnings"] == []
+    before = payload["renders"][len(payload["renders"]) - len(payload["after"]) - 1]
+    assert before["workspace"] == "/old-ws" and before["rows"] == ["docs", "new.txt"]
+    children = {dir: [f"{dir}-child.txt"] for dir in recovered_expanded}
+    assert payload["renders"][-1] == {
+        "workspace": "/recovered-ws",
+        "scopeWorkspace": "/recovered-ws",
+        "partial": False,
+        "rows": _RECOVERED_ROWS,
+        "expanded": recovered_expanded,
+        "children": children,
+    }
+    assert payload["state"] == {
+        "workspace": "/recovered-ws",
+        "expanded": recovered_expanded,
+        "rows": _RECOVERED_ROWS,
+    }
+
+
+@pytest.mark.skipif(NODE is None, reason="node is required")
+@pytest.mark.parametrize("older_listing", ["succeeds", "absent"])
+def test_failed_folder_listing_is_never_cached(older_listing):
+    """A refresh's `docs` request fails. An empty listing cached for it would carry the
+    refresh's newer cache epoch, beat the older load's real listing, and stay: a click
+    that collapses and reopens the folder reuses the cache instead of asking again.
+    `succeeds`: A asked for `docs` before the refresh and its answer lands after the
+    failure. `absent`: the failed request is the only one."""
+    if older_listing == "succeeds":
+        steps = """
+  holdFolders=true;
+  const loadA=loadDir('.');
+  await settle();
+  roots[0]({entries:NEW_ROWS});
+  await settle();                                   // A drew the tree and asks for docs
+  const loadB=loadDir('.',{refreshExpanded:true});  // a refresh clears the cache
+  await settle();
+  roots[1]({entries:NEW_ROWS});
+  await settle();                                   // B asks for docs too
+  folders[1].reject(new Error('listing failed'));
+  await loadB;
+  folders[0].resolve({entries:[{name:'docs-child.txt'}]});
+  await loadA;
+"""
+    else:
+        steps = """
+  holdFolders=true;
+  const loadA=loadDir('.');
+  await settle();
+  roots[0]({entries:NEW_ROWS});
+  await settle();
+  folders[0].reject(new Error('listing failed'));
+  await loadA;
+"""
+    payload = _recovery_tree_renders(steps, [])
+
+    assert payload["warnings"] == []
+    if older_listing == "succeeds":
+        assert payload["cache"] == {"docs": ["docs-child.txt"]}
+        assert payload["renders"][-1]["children"] == {"docs": ["docs-child.txt"]}
+    else:
+        # Nothing cached: the folder shows as empty, and opening it again asks again.
+        assert payload["cache"] == {}
+        assert payload["renders"][-1]["expanded"] == ["docs"]
+        assert payload["renders"][-1]["children"] == {}
+
+
+@pytest.mark.skipif(NODE is None, reason="node is required")
+@pytest.mark.parametrize("user_opened_docs", [False, True], ids=["unopened", "opened"])
+def test_folder_listing_of_a_tree_no_longer_shown_is_never_cached(user_opened_docs):
+    """B drew /old-ws and asked for `docs`; the older load A then reported the recovery
+    and drew /recovered-ws, where nothing is open. B's `docs` answer, requested for the
+    old tree, lands last. `unopened`: it must not be cached, or opening `docs` later
+    shows it (the folder click in ui.js only asks the server when nothing is cached).
+    `opened`: the user opened `docs` first (what that click does: list it, cache it,
+    render); B's answer must not replace it."""
+    steps = """
+  holdFolders=true;
+  const loadA=loadDir('.');
+  await settle();
+  const loadB=loadDir('.');
+  await settle();
+  roots[1]({entries:NEW_ROWS});
+  await settle();                                   // B drew /old-ws, asks for docs
+  roots[0]({entries:RECOVERED_ROWS,workspace:'/recovered-ws',workspace_recovered:true});
+  await loadA;                                      // A drew /recovered-ws
+  if(USER_OPENED_DOCS){
+    S._expandedDirs.add('docs');
+    S._dirCache.docs=[{name:'recovered-docs.txt'}];
+    renderFileTree();
+  }
+  mark=renders.length;
+  folders[0].resolve({entries:[{name:'old-docs.txt'}]});
+  await loadB;
+""".replace("USER_OPENED_DOCS", "true" if user_opened_docs else "false")
+    payload = _recovery_tree_renders(steps, [])
+
+    assert payload["warnings"] == []
+    assert payload["state"]["workspace"] == "/recovered-ws"
+    assert payload["renders"][-1]["rows"] == _RECOVERED_ROWS
+    if user_opened_docs:
+        assert payload["cache"] == {"docs": ["recovered-docs.txt"]}
+        assert all(
+            render["children"] == {"docs": ["recovered-docs.txt"]}
+            for render in payload["after"]
+        )
+    else:
+        assert payload["cache"] == {}

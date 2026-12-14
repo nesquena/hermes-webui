@@ -1029,15 +1029,17 @@ if(typeof window!=='undefined') window.bumpWorkspaceTreeGen = bumpWorkspaceTreeG
 // Two loadDir() calls can be in flight at once (a conversation's deferred refresh and
 // the refresh after a workspace write), and their /api/list responses can arrive in
 // either order. Each load is numbered when it starts. An older load never replaces a
-// listing a newer load has already shown of the same workspace: it skips its first
-// render. Without this, a response taken before a change and landing last repainted
-// the tree as it was.
+// listing a newer load has already shown of the same tree (conversation, generation
+// and workspace: treeScope in loadDir): it skips its first render. Without this, a
+// response taken before a change and landing last repainted the tree as it was. A
+// listing shown for another tree (the conversation's workspace changed) is replaced.
 // Each folder listing in the cache remembers the cache epoch its request was sent in.
-// Any load fills an empty slot (so an older load can still show the folder), but a
-// listing requested earlier never replaces one requested later, and a load fetches
-// again any expanded folder whose listing predates the latest clear.
+// Any load of the tree on screen fills an empty slot (so an older load can still show
+// the folder), but a listing requested earlier never replaces one requested later, and
+// a load fetches again any expanded folder whose listing predates the latest clear.
 let _wsTreeLoadSeq = 0;     // the number of the most recently started loadDir()
 let _wsTreeEntriesSeq = 0;  // the number of the load whose listing S.entries holds
+let _wsTreeEntriesScope = null;  // the tree that listing was drawn for (its treeScope)
 let _wsTreeCacheEpoch = 0;  // goes up each time S._dirCache is cleared
 const _wsTreeCacheListedAt = new Map();  // folder -> cache epoch its listing was requested in
 
@@ -1112,9 +1114,6 @@ async function loadDir(path, opts={}){
     );
     if(!S.session||S.session.session_id!==sessionId||treeGen!==_wsTreeGen)return;
     if(data.workspace_recovered&&data.workspace){
-      // The conversation moves to another workspace. A listing a newer load has shown
-      // belongs to the old one, so this load draws the recovered tree even if older.
-      if(S.session.workspace!==String(data.workspace)) _wsTreeEntriesSeq=0;
       S.session.workspace=String(data.workspace);
       S._dirCache={};_wsTreeCacheListedAt.clear();
       _wsTreeCacheEpoch+=1;
@@ -1130,9 +1129,11 @@ async function loadDir(path, opts={}){
     // position is only ever carried within one tree (a11y-helpers.js). Row
     // paths are workspace-relative, so the folder shown does not matter.
     const treeScope=[sessionId,treeGen,(S.session&&S.session.workspace)||''].join('\n');
-    // A load that started later has already shown its listing: this one is older and
-    // must not replace it (see _wsTreeLoadSeq). It still fills expanded folders below.
-    if(loadSeq>=_wsTreeEntriesSeq){
+    // A load that started later has already shown its listing of this tree: this one
+    // is older and must not replace it (see _wsTreeLoadSeq). It still fills expanded
+    // folders below. A listing drawn for another tree is always replaced.
+    if(treeScope!==_wsTreeEntriesScope||loadSeq>=_wsTreeEntriesSeq){
+      _wsTreeEntriesScope=treeScope;
       _wsTreeEntriesSeq=loadSeq;
       if(refillsExpanded) refill={};
       S.entries=data.entries||[];renderBreadcrumb();renderFileTree({partial:refill,scope:treeScope});
@@ -1152,14 +1153,20 @@ async function loadDir(path, opts={}){
         const results=await Promise.all(pending.map(dirPath=>
           api(_workspaceRouteForPath(dirPath, 'list'))
             .then(dc=>({dirPath,entries:dc.entries||[]}))
-            .catch(()=>({dirPath,entries:[]}))
+            // A failed request caches nothing: an empty listing would outrank a real
+            // one requested earlier, and reopening the folder would not ask again.
+            .catch(()=>({dirPath,failed:true}))
         ));
         if(!S.session||S.session.session_id!==sessionId||treeGen!==_wsTreeGen)return;
-        // Any load fills an empty slot. Otherwise the listing requested in the later
-        // cache epoch wins; within one epoch (or over a listing written elsewhere),
-        // only the load whose root listing is shown overwrites.
+        // Any load of the tree on screen fills an empty slot. Otherwise the listing
+        // requested in the later cache epoch wins; within one epoch (or over a listing
+        // written elsewhere), only the load whose root listing is shown overwrites. A
+        // load whose tree was replaced by another workspace's caches nothing: its
+        // folders were listed for the old tree.
+        const showsTree=treeScope===_wsTreeEntriesScope;
         const ownsListing=loadSeq>=_wsTreeEntriesSeq;
-        for(const {dirPath,entries} of results){
+        for(const {dirPath,entries,failed} of results){
+          if(failed||!showsTree) continue;
           const previous=_wsTreeCacheListedAt.get(dirPath);
           if(!S._dirCache[dirPath]||(previous===undefined?ownsListing
               :(listedAt>previous||(listedAt===previous&&ownsListing)))){
