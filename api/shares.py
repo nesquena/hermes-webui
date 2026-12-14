@@ -202,7 +202,7 @@ def _fresh_share_text(parts: list, *, redact_parts: bool) -> str:
             if _scrub_registered_values(joined[:end]) + _scrub_registered_values(joined[end:]) == masked:
                 cuts.append(end)
         cuts.append(len(joined))
-        split = [_scrub_registered_values(joined[a:b]) for a, b in zip(cuts, cuts[1:]) if b > a]
+        split = [_scrub_registered_values(joined[a:b]) for a, b in zip(cuts, cuts[1:], strict=False) if b > a]
         if "".join(split) == masked:
             groups = split
     if redact_parts:
