@@ -483,8 +483,9 @@ A client that loses the response to `POST /api/chat/start` cannot tell whether
 its turn was admitted, and a plain retry can start the same turn twice. Native,
 mobile and automation clients can make the retry safe by sending one
 `Idempotency-Key` header per logical Send and repeating it, unchanged, on every
-retry of that Send. The browser does this on both of its `chat/start` calls
-(a new message and a regeneration).
+retry of that Send. The JSON body field `idempotency_key` is also accepted; when
+both are present the body field wins. The browser sends the header on both of
+its `chat/start` calls (a new message and a regeneration).
 
 ```http
 POST /api/chat/start
@@ -496,35 +497,45 @@ Idempotency-Key: 5f0c2a8e-4b1d-4c3e-9a77-1d2e3f405162
 
 - **Key:** 1 to 200 printable ASCII characters, no spaces (a UUID is ideal).
   Generate a new key for every new Send. A present but malformed key is
-  refused with `400` and code `idempotency_key_invalid`. Without the header the
-  route behaves exactly as before.
+  refused with `400` and code `idempotency_key_invalid`. Without either key
+  transport the route behaves exactly as before.
 - **Scope:** the key is scoped to the active profile and the request's
-  `session_id`, and bound to a fingerprint of the whole JSON body. Retry with
-  the byte-identical body.
+  `session_id`, and bound to a lossless fingerprint of the whole JSON body.
+  Retry with the same logical body.
 - **Replay:** a retry whose earlier attempt admitted a turn gets the original
   JSON (`session_id`, `stream_id`, `turn_id`, …) and status back with
   `"replayed_from_idempotency_key": true`, and no second turn starts. That
-  includes the case where the first turn has already finished. Reattach with
-  `GET /api/chat/stream?stream_id=<id>` as usual.
+  includes the case where the first turn has already finished or WebUI has
+  restarted. Reattach with `GET /api/chat/stream?stream_id=<id>` as usual.
+- **Replay authorization:** a persisted acceptance is returned only after the
+  current session still exists and its durable ownership matches the active
+  profile. A key is not an authorization credential.
 - **Not admitted:** only an admitted turn is recorded. If the first attempt was
-  refused or failed (for example `409` for an active stream, or `503` while the
-  server drains), the retry runs as a fresh request and gets its own answer.
+  refused or failed before admission (for example `409` for an active stream),
+  the retry runs as a fresh request and gets its own answer.
 - **Same key, different body:** `409` with code `idempotency_conflict`. No turn
   starts.
 - **Unfingerprintable body:** a body nested so deeply that it can be parsed but
   not serialized again (at the edge of the parser's nesting limit, seen on
-  Python 3.11) runs as a plain request, as if it had no key.
+  Python 3.11) is refused with `400` and code
+  `idempotency_fingerprint_invalid`; no turn starts.
 - **Concurrent duplicate:** a retry that arrives while the first attempt is still
   being admitted waits up to 10 seconds and then replays its result. If the
   first attempt is still undecided after that, the retry gets `409` with code
   `idempotency_in_flight`, `retry_after_seconds: 1` and a `Retry-After: 1`
   header. Retry with the same key.
-- **Retention:** recorded admissions are kept in WebUI process memory for 15
-  minutes (at most 1024, least recently used evicted first). After that, or
-  after a WebUI restart, the key is forgotten and a retry with it runs as a new
-  request. Durable replay across restarts is a planned follow-up (#7782).
+- **Retention:** claims and completed acceptances are written to a durable WAL
+  under the WebUI state directory before acknowledgement, so replay survives a
+  WebUI restart. Records are retained for 24 hours by default. After expiry the
+  key is refused with `410 idempotency_key_expired` rather than silently starting
+  another turn; use a new key for a new Send.
+- **Crash window:** if a process dies after claiming but before the turn's
+  outcome is known, a retry receives `409 idempotency_outcome_unknown` without a
+  retry hint. Check the session before retrying or use a new key.
 
-The check runs before any session work and before a Gateway-backed turn is
-forwarded, so a duplicate never reaches the Gateway. The key is not forwarded to
-the Gateway; WebUI already sends its own per-stream `Idempotency-Key` on the
-Gateway's `/v1/runs` admission.
+The check runs before any state-mutating session work and before a Gateway-backed
+turn is forwarded, so a duplicate never reaches the Gateway. The key is not
+forwarded to the Gateway; WebUI already sends its own per-stream
+`Idempotency-Key` on the Gateway's `/v1/runs` admission. See
+[Idempotency keys for `POST /api/chat/start`](idempotency-keys.md) for the full
+storage, crash-recovery and error-code contract.
