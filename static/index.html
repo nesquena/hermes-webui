@@ -71,7 +71,7 @@
     };
   }
 })()</script>
-<link rel="stylesheet" href="static/style.css?v=__WEBUI_VERSION__">
+<link rel="stylesheet" href="static/style.css?v=__WEBUI_VERSION__&vc=12">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css" integrity="sha384-LJcOxlx9IMbNXDqJ2axpfEQKkAYbFjJfhXexLfiRJhjDU81mzgkiQq8rkV0j6dVh" crossorigin="anonymous">
   <!-- KaTeX math rendering CSS (loaded eagerly from vendored assets to prevent font CSP noise) -->
   <link rel="stylesheet" href="static/vendor/katex/0.16.22/katex.min.css">
@@ -661,7 +661,7 @@
                 <line x1="8" y1="23" x2="16" y2="23"/>
               </svg>
             </button>
-            <button class="icon-btn voice-mode-btn has-tooltip" id="btnVoiceMode" data-tooltip="Voice mode" data-i18n-title="voice_mode_toggle" style="display:none">
+            <button class="icon-btn voice-mode-btn has-tooltip" id="btnVoiceMode" data-tooltip="Voice mode" data-i18n-title="voice_mode_toggle" aria-haspopup="listbox" aria-controls="voiceModePicker" aria-expanded="false" style="display:none">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <!-- Lucide audio-lines: signals two-way voice conversation, matches ChatGPT/Gemini convention. -->
                 <path d="M2 10v4"/>
@@ -672,6 +672,12 @@
                 <path d="M22 10v4"/>
               </svg>
             </button>
+            <div class="voice-mode-picker" id="voiceModePicker" role="listbox" aria-label="Voice mode summary" data-i18n-aria-label="settings_label_voice_mode_summary" hidden>
+              <div class="voice-mode-picker-title" data-i18n="settings_label_voice_mode_summary">Voice mode summary</div>
+              <button type="button" class="voice-mode-picker-option" role="option" data-value="off" data-i18n="settings_voice_summary_off" aria-selected="false">Off</button>
+              <button type="button" class="voice-mode-picker-option" role="option" data-value="short" data-i18n="settings_voice_summary_short" aria-selected="false">Short</button>
+              <button type="button" class="voice-mode-picker-option" role="option" data-value="detailed" data-i18n="settings_voice_summary_detailed" aria-selected="false">Detailed</button>
+            </div>
             <div class="composer-divider" aria-hidden="true"></div>
             <button class="yolo-pill" id="yoloPill" type="button" onclick="disableYoloFromPill()" style="display:none" title="YOLO mode — click to disable" data-i18n-title="yolo_pill_title_active">
               <span class="yolo-pill-icon" aria-hidden="true">⚡</span>
@@ -1305,6 +1311,15 @@
               <div style="font-size:11px;color:var(--muted);margin-top:4px" data-i18n="settings_desc_voice_mode">Show the voice-mode button (audio waveform) next to the dictation mic. Lets you speak naturally — Hermes auto-sends after a pause and reads replies aloud. Requires a browser that supports both speech recognition and TTS.</div>
             </div>
             <div class="settings-field">
+              <label for="settingsVoiceModeSummary" data-i18n="settings_label_voice_mode_summary">Voice mode summary</label>
+              <select id="settingsVoiceModeSummary" style="width:100%;padding:8px;background:var(--code-bg);color:var(--text);border:1px solid var(--border2);border-radius:6px">
+                <option value="off" data-i18n="settings_voice_summary_off">Off</option>
+                <option value="short" data-i18n="settings_voice_summary_short">Short</option>
+                <option value="detailed" data-i18n="settings_voice_summary_detailed">Detailed</option>
+              </select>
+              <div style="font-size:11px;color:var(--muted);margin-top:4px" data-i18n="settings_desc_voice_mode_summary">In voice mode, end the reply with a spoken summary and show it below the full answer. Only the summary is read aloud; the chat keeps the full technical answer. Detailed allows a longer summary, still without code, tables, paths, or URLs.</div>
+            </div>
+            <div class="settings-field">
               <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
                 <input type="checkbox" id="settingsRawAudio" style="width:15px;height:15px;accent-color:var(--accent)">
                 <span data-i18n="settings_label_raw_audio">Send raw audio instead of transcribing</span>
@@ -1866,11 +1881,11 @@
 <script src="static/terminal.js?v=__WEBUI_VERSION__" defer></script>
 <script src="static/sessions.js?v=__WEBUI_VERSION__" defer></script>
 <script src="static/commands.js?v=__WEBUI_VERSION__" defer></script>
-<script src="static/messages.js?v=__WEBUI_VERSION__" defer></script>
+<script src="static/messages.js?v=__WEBUI_VERSION__&vc=12" defer></script>
 <script src="static/extension_settings.js?v=__WEBUI_VERSION__" defer></script>
 <script src="static/panels.js?v=__WEBUI_VERSION__" defer></script>
 <script src="static/onboarding.js?v=__WEBUI_VERSION__" defer></script>
-<script src="static/boot.js?v=__WEBUI_VERSION__" defer></script>
+<script src="static/boot.js?v=__WEBUI_VERSION__&vc=12" defer></script>
 <script src="static/outline.js?v=__WEBUI_VERSION__" defer></script>
 
 <!-- Kanban: create/rename board modal — used for both flows. -->

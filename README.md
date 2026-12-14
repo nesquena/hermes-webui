@@ -266,6 +266,8 @@ If an AI assistant is helping with install, reinstall, bootstrap, provider setup
 - Hidden when browser doesn't support Web Speech API (Chrome, Edge, Safari)
 - A saved fallback from browser speech recognition to server-side recording expires after 24 hours. Preferences stored by older versions get a 24-hour window on first use after upgrading. On reload after expiry, the mic returns to normal capture selection: server transcription takes priority when available; otherwise it uses browser speech recognition.
 
+- Voice mode summary (Settings -> Voice mode summary): Off / Short / Detailed, off by default. When voice mode is on and the setting is Short or Detailed, the reply ends with a spoken summary shown below the full answer; TTS reads only that summary. The technical answer remains complete and unchanged in the transcript.
+
 ### Profiles
 - Profile chip in the **composer footer** -- dropdown showing all profiles with gateway status and model info
 - The profile dropdown and Tasks follow the installed Agent's profile liveness rules. With marker-aware cores, a named home under `profiles/` needs an identity marker such as `config.yaml` and must not be tombstoned in `profiles/.deleted/<name>`. Older cores without marker support still recognize directory-only named homes and can read their saved jobs. Guarded reads do not create `cron/` directories in rejected homes. The default home and custom `HERMES_HOME` / `HERMES_BASE_HOME` roots remain readable. A directory named `profiles/default` is not listed as a second profile: `default` always means the base home.
