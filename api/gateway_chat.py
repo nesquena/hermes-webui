@@ -453,7 +453,7 @@ def gateway_session_chat_read_only_reason(session: dict, config_data=None) -> st
         configured,
         config_for_session,
         external_session,
-        state_db_session_origin,
+        state_db_session_origin_and_binding,
     )
     raw_source = str(session.get("raw_source") or session.get("source_tag") or "").strip().lower()
     if raw_source in {GATEWAY_OWNED_SOURCE, "api", "bot_room"}:
@@ -465,18 +465,20 @@ def gateway_session_chat_read_only_reason(session: dict, config_data=None) -> st
         return ""
     if configured(session, config_data):
         return ""
+    origin, native_bound = "", False
+    if is_fork or _webui_native_chat_source(raw_source, session):
+        origin, native_bound = state_db_session_origin_and_binding(session)
+    in_process_read_only = origin == IN_PROCESS_SOURCE and not native_bound
     if is_fork:
         # A fork keeps its parent's identity and stays writable here unless the
-        # owning row proves the in-process backend created it.
-        if state_db_session_origin(session) == IN_PROCESS_SOURCE:
-            return IN_PROCESS_GATEWAY_READ_ONLY_REASON
-        return ""
+        # owning row proves the in-process backend created it without an
+        # Agent-owned native binding.
+        return IN_PROCESS_GATEWAY_READ_ONLY_REASON if in_process_read_only else ""
     if _webui_native_chat_source(raw_source, session):
         # The sidecar cannot say which backend created this conversation; the
-        # owning state.db row can. Only a proven in-process origin is refused.
-        if state_db_session_origin(session) == IN_PROCESS_SOURCE:
-            return IN_PROCESS_GATEWAY_READ_ONLY_REASON
-        return ""
+        # owning state.db row can. Only a proven, unbound in-process origin is
+        # refused. A native binding remains the Agent's to validate and enforce.
+        return IN_PROCESS_GATEWAY_READ_ONLY_REASON if in_process_read_only else ""
     source = str(session.get("raw_source") or session.get("source_tag")
                  or session.get("session_source") or "").strip().lower()
     if not external_session(session):

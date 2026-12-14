@@ -43,31 +43,33 @@ def external_session(session):
 
 
 def state_db_session_origin(session) -> str:
-    """Return the owning profile's ``sessions.source`` for this session.
+    """Compatibility wrapper returning only the owning row's source label."""
+    return state_db_session_origin_and_binding(session)[0]
 
-    The WebUI sidecar records no source for its OWN conversations: a
-    conversation created by the in-process runtime has null ``raw_source`` /
-    ``source_tag`` / ``session_source``, exactly like one the Gateway created.
-    The authoritative origin is therefore the Agent's own ``state.db`` row --
-    the same fact the Gateway's admission checks (Agent
-    ``gateway/session_api.py`` refuses to continue a row whose source is not
-    ``api_server``).
 
-    Returns "" when the origin cannot be proven: a missing row (a brand-new
-    conversation has none until its first turn), an unreadable database, or an
-    unsafe session id. An unknown origin is NEVER reported as "in-process" --
-    guessing would mark a fresh Gateway conversation read-only.
+def state_db_session_origin_and_binding(session) -> tuple[str, bool]:
+    """Return the owning row's source and whether Agent native storage binds it.
+
+    ``source='webui'`` alone does not prove that Gateway continuation is
+    impossible: a native local binding is an existing Agent-owned identity and
+    the Agent remains responsible for validating its receipt and caller.  The
+    WebUI only avoids preempting that supported continuation.
+
+    Returns ``("", False)`` when the origin cannot be proven: a missing row (a
+    brand-new conversation has none until its first turn), an unreadable
+    database, or an unsafe session id.  An unknown origin is NEVER reported as
+    "in-process" -- guessing would mark a fresh Gateway conversation read-only.
     """
     sid = str(session.get("session_id") or "").strip()
     if not sid:
-        return ""
+        return "", False
     try:
         from api.models import is_safe_session_id
 
         if not is_safe_session_id(sid):
-            return ""
+            return "", False
     except Exception:
-        return ""
+        return "", False
     # A malformed sidecar can carry a non-string profile (an int, a list, a
     # dict). The profile resolver rejects those, and this read must never be
     # the reason a request 500s: an unresolvable owner means an UNKNOWN
@@ -76,15 +78,15 @@ def state_db_session_origin(session) -> str:
     if not isinstance(profile, str):
         profile = None
     try:
-        from api.agent_sessions import read_session_source
+        from api.agent_sessions import read_session_origin
         from api.profiles import get_hermes_home_for_profile
     except Exception:
-        return ""
+        return "", False
     try:
         db_path = Path(get_hermes_home_for_profile(profile)) / "state.db"
-        return read_session_source(db_path, sid)
+        return read_session_origin(db_path, sid)
     except Exception:
-        return ""
+        return "", False
 
 
 def display_history(snapshot):

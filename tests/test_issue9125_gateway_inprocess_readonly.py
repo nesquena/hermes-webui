@@ -98,6 +98,66 @@ def test_gateway_mode_keeps_gateway_created_conversation_writable(profile_home, 
     assert not result.get("chat_read_only_reason")
 
 
+def test_native_bound_webui_origin_remains_writable(tmp_path, monkeypatch):
+    """A real Agent native binding makes a webui-source row continuable.
+
+    The source label alone predates the binding and must not override the
+    Agent-owned identity. This control passes on frozen master, fails on the
+    original #9125 head, and passes once the eligibility repair is present.
+    """
+    from persistence.authority.bindings import NewSessionBinding
+    from persistence.core.identity import SessionId
+    from persistence_assembly import open_persistence, profile_scope
+
+    home = tmp_path / "native_home"
+    home.mkdir()
+    sid = "native-bound-webui"
+    route = f"agent:main:local:dm:{sid}"
+    created_at = "2026-12-14T00:00:00+00:00"
+    with open_persistence(profile_scope(home=home), eager=True) as store:
+        epoch = store.runtime.begin_epoch(instance_id="issue9125-native-binding")
+        binding = NewSessionBinding(
+            profile_id="default",
+            principal_id="uid:501",
+            request_id="req-issue9125-native-binding",
+            session_id=SessionId(sid),
+            route=route,
+            entry={
+                "session_key": route,
+                "session_id": sid,
+                "created_at": created_at,
+                "updated_at": created_at,
+                "origin": {
+                    "chat_id": sid,
+                    "chat_type": "dm",
+                    "user_id": "uid:501",
+                    "platform": "local",
+                },
+            },
+            policy={
+                "source": WEBUI_ORIGIN,
+                "model": "probe-model",
+                "cwd": str(home),
+                "request_json": "{}",
+            },
+            created_source=None,
+        )
+        stored = store.bindings.reserve(epoch=epoch, binding=binding, owner=None)
+        assert stored.binding.session_id == sid
+        assert store.sessions.get(sid).source == WEBUI_ORIGIN
+        assert store.bindings.binding_marks(sid).policy is True
+
+    monkeypatch.setattr(
+        "api.profiles.get_hermes_home_for_profile", lambda name=None: home,
+    )
+    monkeypatch.setattr("api.gateway_sessions.config_for_session", lambda session: {})
+    monkeypatch.setenv("HERMES_WEBUI_CHAT_BACKEND", "gateway")
+
+    result = _project(sid)
+
+    assert not result.get("chat_read_only_reason")
+
+
 def test_in_process_backend_keeps_in_process_conversation_writable(profile_home, monkeypatch):
     _set_origin(profile_home, "sid-inprocess", WEBUI_ORIGIN)
     monkeypatch.delenv("HERMES_WEBUI_CHAT_BACKEND", raising=False)
