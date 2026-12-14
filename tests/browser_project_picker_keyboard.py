@@ -2096,6 +2096,7 @@ ROW_IN_BOX_JS = """() => {
     text: row.textContent.trim(),
     inside: rect.top >= top - 0.5 && rect.bottom <= bottom + 0.5,
     scrolls: picker.scrollHeight > picker.clientHeight + 1,
+    belowFold: row.offsetTop + row.offsetHeight > picker.clientHeight,
   };
 }"""
 
@@ -2111,8 +2112,12 @@ def _check_long_list(page, seed):
         return [f"  [long list] {opened['problem']}"]
     if not opened["scrolls"]:
         failures.append("  [long list] the picker does not scroll inside itself")
-    if opened["text"] != LONG_PROJECTS[-1]:
-        failures.append(f"  [long list] focus opened on {opened['text']!r}, expected the current project")
+    if opened["text"] != LONG_PROJECTS_LAST:
+        failures.append(f"  [long list] focus opened on {opened['text']!r}, expected {LONG_PROJECTS_LAST!r}")
+    if not opened.get("belowFold"):
+        failures.append(
+            "  [long list] fixture must start the focused row below the picker's fold so inside proves opening-scroll reveal"
+        )
     if not opened["inside"]:
         failures.append(f"  [long list] on open the focused row {opened['text']!r} is outside the picker's box")
     for key, want in (("End", "+ New project"), ("Home", "No project"), ("ArrowUp", "+ New project")):
@@ -2807,7 +2812,7 @@ def main():
                 headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"]
             )
             ctx, page, errors = _new_page(
-                browser, wait_for_rows=False, viewport={"width": 1440, "height": 900}
+                browser, wait_for_rows=False, viewport={"width": 1440, "height": 900}, locale="en-US"
             )
             if page is None:
                 print(f"SETUP FAIL: {errors}", file=sys.stderr)
@@ -2973,25 +2978,27 @@ def main():
                 failures.extend(f"  [⋮ menu keys, short window] pageerror: {err}" for err in errors)
                 ctx.close()
 
-            ctx, page, errors = _new_page(browser, viewport={"width": 1440, "height": 420})
+            ctx, page, errors = _new_page(browser, viewport={"width": 1440, "height": 420}, locale="en-US")
             if page is None:
                 failures.append(f"  [long list] {errors}")
             else:
-                # The conversation goes into the last of them, so its current
+                # The conversation goes into the project presented last, so its current
                 # project starts below the picker's fold.
                 page.evaluate(
-                    """async ({names, sid}) => {
+                    """async ({names, targetName, sid}) => {
                       const post = (path, body) => fetch(path, {
                         method: 'POST', headers: {'Content-Type': 'application/json'},
                         body: JSON.stringify(body),
                       }).then(response => response.json());
-                      let last = null;
-                      for (const name of names)
-                        last = (await post('/api/projects/create', {name, color: '#f5c542'})).project.project_id;
-                      await post('/api/session/move', {session_id: sid, project_id: last});
+                      let targetId = null;
+                      for (const name of names) {
+                        const pid = (await post('/api/projects/create', {name, color: '#f5c542'})).project.project_id;
+                        if (name === targetName) targetId = pid;
+                      }
+                      await post('/api/session/move', {session_id: sid, project_id: targetId});
                       await renderSessionList();
                     }""",
-                    {"names": LONG_PROJECTS, "sid": seed["alpha"]},
+                    {"names": LONG_PROJECTS, "targetName": LONG_PROJECTS_LAST, "sid": seed["alpha"]},
                 )
                 found = _check_long_list(page, seed)
                 failures.extend(found)
