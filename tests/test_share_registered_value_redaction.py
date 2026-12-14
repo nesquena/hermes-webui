@@ -983,29 +983,93 @@ _B1_SECRETS = {  # what must not be published where the same message without the
 }
 
 
-def test_a_registered_value_never_unmasks_what_the_message_without_it_masks(vault, redaction_setting):
-    """Differential over token shapes, layouts, roles and the setting: a message holding a registered
-    value never publishes a secret that the same message with an unregistered word in its place masks
-    (the path of every message without a value, as on master). It can mask more: its marker is not a
-    word character, so a pattern can match after it where it could not after the word."""
-    vault.register_vault_redaction_value(_B1_VALUE)
-    unmasked, leaked = [], []
+# A value that overlaps a credential: (registered value, text parts, the credential's secret).
+_B1_OVERLAPS = {
+    "value-ends-in-a-key-across-parts": ("DUMMYXpassword=", ["DUMMYX", "password=hunter2hunter2"], "hunter2hunter2"),
+    "value-ends-in-sk-across-parts": ("DUMMYXsk-", ["DUMMYX", "sk-ABCDEFGHIJKLMNOPQRST1234"], "DEFGHIJKLMNOPQRST"),
+    "value-ends-in-a-key-in-one-part": ("DUMMYXpassword=", ["see DUMMYXpassword=hunter2hunter2"], "hunter2hunter2"),
+    "value-starts-inside-a-token": ("BBBBDUMMYZ", ["see ghp_" + "B" * 36, "DUMMYZ rest"], "B" * 36),
+    "value-holds-a-token-start": ("DUMMYW ghp_BBBB", ["see DUMMYW gh", "p_" + "B" * 36], "B" * 36),
+    "value-spans-three-parts": ("DUMMYQRS", ["see DUM", "MYQ", "RS and password=hunter2hunter2"], "hunter2hunter2"),
+    "value-spans-three-parts-into-a-key": ("DUMMYXpassword=", ["DUMMY", "Xpass", "word=hunter2hunter2"],
+                                           "hunter2hunter2"),
+}
+
+
+def _b1_cases():
+    """``(name, registered value, content, secret)`` over token shapes x layouts, and the overlap shapes."""
     for token_name, token in _B1_TOKENS.items():
-        secret = _B1_SECRETS[token_name]
-        absent = _b1_layouts(_B1_ABSENT, token)
         for layout, content in _b1_layouts(_B1_VALUE, token).items():
-            for role in ("user", "assistant"):
-                _clear_memos()
-                got = _texts(_snapshot("t", [{"role": role, "content": content}]))[1]
-                _clear_memos()
-                want = _texts(_snapshot("t", [{"role": role, "content": absent[layout]}]))[1]
-                want = want.replace(_B1_ABSENT, _VAULT_MASK)
-                case = (token_name, layout, role)
-                if secret in got and secret not in want:
-                    unmasked.append(case)
-                if _B1_VALUE in got:
-                    leaked.append(case)
-    assert unmasked == [] and leaked == []
+            yield f"{token_name}/{layout}", _B1_VALUE, content, _B1_SECRETS[token_name]
+    for name, (value, parts, secret) in _B1_OVERLAPS.items():
+        yield name, value, [{"type": "text", "text": part} for part in parts], secret
+
+
+def _master_text(content, redaction_on):
+    """What master publishes for ``content``: the walk's pass over each text part, then the joined pass."""
+    parts = [content] if isinstance(content, str) else [p["text"] for p in content if p.get("type") == "text"]
+    walked = [helpers._redact_text(part, _enabled=True) if redaction_on else part for part in parts]
+    return helpers._redact_fn_uncached("".join(walked).strip())
+
+
+def test_a_registered_value_never_unmasks_what_master_masks(vault, redaction_setting):
+    """Differential over token shapes, layouts, roles and the setting, plus values that overlap a
+    credential (ending in its key, starting inside it, holding its start, spanning three parts): the
+    share never publishes a secret master masks, the value whole, or a piece of the value."""
+    unmasked, leaked = [], []
+    for name, value, content, secret in _b1_cases():
+        vault.clear_vault_redaction_values()
+        vault.register_vault_redaction_value(value)
+        for role in ("user", "assistant"):
+            _clear_memos()
+            got = _texts(_snapshot("t", [{"role": role, "content": content}]))[1]
+            _clear_memos()
+            master = _master_text(content, redaction_setting)
+            if secret in got and secret not in master:
+                unmasked.append((name, role, got))
+            if any(piece in got for piece in (value, value[:6], value[-6:])):
+                leaked.append((name, role, got))
+    assert unmasked == [], "\n".join(map(ascii, unmasked))
+    assert leaked == [], "\n".join(map(ascii, leaked))
+
+
+@pytest.mark.parametrize("role", ["user", "assistant"])
+def test_a_value_crossing_parts_cannot_unmask_the_credential_whose_key_it_holds(state, registry, role, monkeypatch):
+    """The value crosses into the next part and holds the key its credential is recognised by."""
+    import api.config as config
+    from api import shares
+
+    real = config.load_settings
+    monkeypatch.setattr(config, "load_settings", lambda *a, **k: {**real(*a, **k), "api_redact_enabled": True})
+    register, mask = registry
+    register("DUMMYXpassword=")
+    _save_session("Synthetic", [{"role": role, "content": [
+        {"type": "text", "text": "DUMMYX"},
+        {"type": "text", "text": "password=hunter2hunter2"},
+    ]}])
+    token = _publish()
+    assert _public_read(token)["messages"][0]["content"] == mask + "***"
+    assert "hunter2" not in (shares.SHARES_DIR / f"{token}.json").read_text("utf-8")
+
+
+@pytest.mark.parametrize("crossing", [False, True], ids=["value-in-a-part", "value-across-parts"])
+def test_a_long_message_holding_a_registered_value_builds_quickly(vault, redaction_setting, crossing):
+    """2,000 parts, 1 MB: the cost grows with the text, not with parts times text."""
+    import time
+
+    vault.register_vault_redaction_value("DUMMYREGISTERED98")
+    parts = ["x" * 512 for _ in range(2000)]
+    if crossing:
+        parts[-2] += "DUMMYREGIS"
+        parts[-1] = "TERED98" + parts[-1]
+    else:
+        parts[-1] += "DUMMYREGISTERED98"
+    content = [{"type": "text", "text": part} for part in parts]
+    start = time.perf_counter()
+    published = _texts(_snapshot("t", [{"role": "assistant", "content": content}]))[1]
+    elapsed = time.perf_counter() - start
+    assert "DUMMYREGIS" not in published and "TERED98" not in published
+    assert elapsed < 1.0, f"{elapsed:.2f}s"
 
 
 def test_a_credential_starting_a_later_part_stays_masked_beside_a_registered_value(vault, redaction_setting):

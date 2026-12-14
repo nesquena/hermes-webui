@@ -9,6 +9,7 @@ links do not leak local workspace paths, profile details, or raw tool payloads.
 from __future__ import annotations
 
 import base64
+import bisect
 import contextlib
 import errno
 import html
@@ -39,31 +40,39 @@ from api.helpers import _redact_fn_cached as _force_redact_credentials
 logger = logging.getLogger(__name__)
 
 
-def _mask_in_one_pass(text: str, values, marker: str) -> str:
-    """``text`` with every occurrence of ``values`` replaced by ``marker`` in one left-to-right pass.
+def _one_pass_spans(text: str, values, start: int, end: int) -> list:
+    """The ``(start, end)`` spans of ``values`` in ``text[start:end]``, found in one left-to-right pass.
 
-    At each position the longest value wins, and replaced text is never
-    scanned again, so a value that occurs in ``marker`` cannot nest it. A
-    plain substring search: no pattern built from the values is compiled or
-    cached.
+    At each position the longest value wins, and a found span is never
+    scanned again. A plain substring search: no pattern built from the
+    values is compiled or cached.
     """
     values = sorted({v for v in values if isinstance(v, str) and v}, key=len, reverse=True)
-    found = [text.find(v) for v in values]
-    out, pos = [], 0
+    found = [text.find(v, start, end) for v in values]
+    spans, pos = [], start
     while True:
         best = -1
         for i, at in enumerate(found):
             if at != -1 and (best == -1 or at < found[best]):
                 best = i
         if best == -1:
-            break
-        start = found[best]
-        out.append(text[pos:start])
-        out.append(marker)
-        pos = start + len(values[best])
+            return spans
+        span_start = found[best]
+        pos = span_start + len(values[best])
+        spans.append((span_start, pos))
         for i, at in enumerate(found):
             if at != -1 and at < pos:
-                found[i] = text.find(values[i], pos)
+                found[i] = text.find(values[i], pos, end)
+
+
+def _mask_in_one_pass(text: str, values, marker: str) -> str:
+    """``text`` with every occurrence of ``values`` replaced by ``marker`` in one left-to-right pass,
+    so a value that occurs in ``marker`` cannot nest it."""
+    out, pos = [], 0
+    for span_start, span_end in _one_pass_spans(text, values, 0, len(text)):
+        out.append(text[pos:span_start])
+        out.append(marker)
+        pos = span_end
     out.append(text[pos:])
     return "".join(out)
 
@@ -106,6 +115,8 @@ def _one_pass_or(scrub, reader):
         values = read_values()
         return _mask_in_one_pass(text, values, marker) if values else text
 
+    scrub_in_one_pass.read_values = read_values
+    scrub_in_one_pass.marker = marker
     return scrub_in_one_pass
 
 
@@ -186,28 +197,129 @@ def _fresh_share_text(parts: list, *, redact_parts: bool) -> str:
 
     It takes the passes any share text takes: the walk's pass over each text
     part (``redact_parts``: ``api_redact_enabled`` is on), then the pass over
-    the joined text. The registered values are masked before each, on the
-    joined text first, so a value split across parts is found whole and no
-    memoized pattern result can predate its registration. Parts that a
-    registered value crosses are walked together. Every pass runs only
-    between markers, so no marker is masked again.
+    the joined text. The registered values are masked before each, so no
+    memoized pattern result can predate their registration. Every pass runs
+    only between markers, so no marker is masked again.
+
+    A value that crosses a part boundary is found on the joined text. Then
+    the walk's pass cannot run on the parts with the value masked (the value
+    may hold the key a credential in the next part is recognised by), nor
+    before it (a pattern could mask a piece of the value). Both are taken
+    from the original parts instead and combined (see _render_masked).
     """
     joined = "".join(parts)
-    masked = _scrub_registered_values(joined)
-    groups = [masked]
-    if redact_parts and len(parts) > 1:
-        cuts, end = [0], 0
-        for part in parts[:-1]:
-            end += len(part)
-            if _scrub_registered_values(joined[:end]) + _scrub_registered_values(joined[end:]) == masked:
-                cuts.append(end)
-        cuts.append(len(joined))
-        split = [_scrub_registered_values(joined[a:b]) for a, b in zip(cuts, cuts[1:], strict=False) if b > a]
-        if "".join(split) == masked:
-            groups = split
-    if redact_parts:
-        groups = [_between_markers(_redact_walked_text, g) for g in groups]
-    return _between_markers(_force_redact_credentials, _scrub_registered_values("".join(groups)))
+    spans = _registered_value_spans(joined)
+    if spans is not None and _crosses_a_part(spans, parts):
+        text = _render_masked(joined, spans, _walked_coverage(parts) if redact_parts else ())
+    elif redact_parts:
+        text = "".join(_between_markers(_redact_walked_text, _scrub_registered_values(p)) for p in parts)
+    else:
+        text = joined
+    return _between_markers(_force_redact_credentials, _scrub_registered_values(text))
+
+
+def _registered_value_spans(text: str) -> list | None:
+    """``[(start, end, marker)]``, in order, of what _scrub_registered_values masks in ``text``.
+
+    None when a registry has no value list (its scrubber is used as it is).
+    """
+    free, pos = [], 0
+    for match in _EXACT_VALUE_MARKER_RE.finditer(text):
+        if match.start() > pos:
+            free.append((pos, match.start()))
+        pos = match.end()
+    if pos < len(text):
+        free.append((pos, len(text)))
+    spans = []
+    for scrub in _EXACT_VALUE_SCRUBBERS:
+        read_values = getattr(scrub, "read_values", None)
+        if read_values is None:
+            return None
+        values = read_values()
+        if not values:
+            continue
+        rest = []
+        for seg_start, seg_end in free:
+            pos = seg_start
+            for span_start, span_end in _one_pass_spans(text, values, seg_start, seg_end):
+                spans.append((span_start, span_end, scrub.marker))
+                if span_start > pos:
+                    rest.append((pos, span_start))
+                pos = span_end
+            if pos < seg_end:
+                rest.append((pos, seg_end))
+        free = rest
+    return sorted(spans)
+
+
+def _crosses_a_part(spans: list, parts: list) -> bool:
+    """True when a span of the joined ``parts`` crosses the boundary between two parts."""
+    bounds, end = [], 0
+    for part in parts[:-1]:
+        end += len(part)
+        bounds.append(end)
+    return any(bisect.bisect_right(bounds, s) < bisect.bisect_left(bounds, e) for s, e, _ in spans)
+
+
+def _walked_coverage(parts: list) -> list:
+    """``(start, end)`` in the joined ``parts`` of what the walk's pass changes in each original part.
+
+    One range per changed part, from its first changed character to its
+    last: coarser than the masks themselves, never narrower.
+    """
+    covered, offset = [], 0
+    for part in parts:
+        walked = _between_markers(_redact_walked_text, part)
+        if walked != part:
+            head = _common_length(part, walked, len(part), len(walked), from_end=False)
+            room = min(len(part), len(walked)) - head
+            tail = _common_length(part, walked, room, room, from_end=True)
+            covered.append((offset + head, offset + len(part) - tail))
+        offset += len(part)
+    return covered
+
+
+def _common_length(a: str, b: str, max_a: int, max_b: int, *, from_end: bool) -> int:
+    """Length of the common prefix (or suffix) of ``a`` and ``b``, at most ``min(max_a, max_b)``."""
+    low, high = 0, min(max_a, max_b)
+    while low < high:
+        mid = (low + high + 1) // 2
+        same = a[len(a) - mid:] == b[len(b) - mid:] if from_end else a[:mid] == b[:mid]
+        low, high = (mid, high) if same else (low, mid - 1)
+    return low
+
+
+def _render_masked(text: str, spans: list, covered) -> str:
+    """``text`` with each registered-value span replaced by its marker and every other covered run by ``***``.
+
+    No covered character is published: a value is masked whole, and so is
+    whatever the walk's pass masked in the original parts, even where the
+    two meet or overlap.
+    """
+    cover = bytearray(len(text))
+    for cover_start, cover_end in covered:
+        cover[cover_start:cover_end] = b"\x01" * (cover_end - cover_start)
+
+    def plain(start, end):
+        out = []
+        while start < end:
+            run = cover.find(1, start, end)
+            if run == -1:
+                out.append(text[start:end])
+                break
+            out.append(text[start:run])
+            out.append("***")
+            start = cover.find(0, run, end)
+            start = end if start == -1 else start
+        return "".join(out)
+
+    out, pos = [], 0
+    for span_start, span_end, marker in spans:
+        out.append(plain(pos, span_start))
+        out.append(marker)
+        pos = span_end
+    out.append(plain(pos, len(text)))
+    return "".join(out)
 
 
 def _redact_walked_text(text):
