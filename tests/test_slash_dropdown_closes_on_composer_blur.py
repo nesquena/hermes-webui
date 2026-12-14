@@ -23,6 +23,8 @@ import tempfile
 import textwrap
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
 COMMANDS_JS = (ROOT / "static" / "commands.js").read_text(encoding="utf-8")
 BOOT_JS = (ROOT / "static" / "boot.js").read_text(encoding="utf-8")
@@ -51,7 +53,7 @@ def _run(script_body: str) -> dict:
             querySelectorAll() {{ return this.children; }},
             matches(sel) {{ return sel === ':hover' && this.hovered; }},
             addEventListener(type, fn) {{ (listeners[type] = listeners[type] || []).push(fn); }},
-            fire(type) {{ (listeners[type] || []).forEach((fn) => fn({{ type }})); }},
+            fire(type, event) {{ (listeners[type] || []).forEach(fn => fn(event || {{ type }})); }},
             focus() {{}}, setSelectionRange() {{}}, dispatchEvent() {{}}, scrollIntoView() {{}},
           }};
         }};
@@ -166,3 +168,52 @@ def test_press_on_the_list_itself_keeps_it_open():
         """
     )
     assert result["open"] is True, "pressing the list's scrollbar must not close the list"
+
+
+def test_blur_before_first_match_suppresses_late_metadata():
+    result = _run(f"""
+        await loadBundleCommands(true);
+        await loadAgentCommandMetadata(true);
+        __msg.value = '/help-d';
+        ensureSkillCommandsLoadedForAutocomplete();
+        const before = __dd.classList.contains('open');
+        __msg.fire('blur');
+        __release();
+        {_TICK}
+        return [before, __dd.classList.contains('open')];
+    """)
+    assert result == [False, False]
+
+
+@pytest.mark.parametrize("kind", ["path", "subarg"])
+@pytest.mark.parametrize("action", ["blur", "escape", "complete"])
+def test_late_lookup_respects_dismissal(kind, action):
+    path_branch = BOOT_JS.index("} else if(typeof getComposerPathAutocompleteMatches")
+    start = BOOT_JS.index("const cursor=$('msg').selectionStart;", path_branch)
+    keys = BOOT_JS.index("$('msg').addEventListener('keydown',e=>{")
+    key_handler = BOOT_JS[keys:BOOT_JS.index("\n});", keys) + 4]
+    path_lookup = BOOT_JS[start:BOOT_JS.index("\n  } else {", start)]
+    result = _run(f"""
+        let finish;
+        const lookup = () => new Promise(resolve => {{ finish = resolve; }});
+        if ('{kind}' === 'path') {{
+            const text = __msg.value = '~/docs';
+            __msg.selectionStart = text.length;
+            const getComposerPathAutocompleteMatches = lookup;
+            {path_lookup}
+        }} else {{
+            getSlashAutocompleteMatches = lookup;
+            showCmdDropdown([{{ name:'model', arg:'name' }}]);
+            __dd.children[0].onmousedown({{preventDefault() {{}}}});
+        }}
+        if ('{action}' === 'blur') __msg.fire('blur');
+        if ('{action}' === 'escape') {{
+            showCmdDropdown([{{name:'previous'}}]);
+            {key_handler}
+            __msg.fire('keydown', {{key:'Escape', preventDefault() {{}}, stopPropagation() {{}}}});
+        }}
+        finish([{{name:'match'}}]);
+        {_TICK}
+        return __dd.classList.contains('open');
+    """)
+    assert result is (action == "complete")
