@@ -9,7 +9,6 @@ links do not leak local workspace paths, profile details, or raw tool payloads.
 from __future__ import annotations
 
 import base64
-import bisect
 import contextlib
 import errno
 import html
@@ -39,262 +38,125 @@ from api.helpers import _redact_fn_cached as _force_redact_credentials
 logger = logging.getLogger(__name__)
 
 
-def _mask_in_one_pass(text: str, values, marker: str) -> str:
-    """``text`` with every occurrence of ``values`` replaced by ``marker``, in one left-to-right pass.
+def _registry(scrub, read_values, marker, default_marker: str) -> tuple:
+    """``(marker, holds)`` for one of the Agent's exact-value registries.
 
-    At each position the longest value wins, and replaced text is never
-    scanned again, so a value that occurs in ``marker`` cannot nest it. A
-    plain substring search: no pattern built from the values is compiled or
-    cached.
+    ``holds(text)`` is True when a value registered for the profile bound now
+    occurs in ``text``, matched as the Agent matches it: a plain substring, so
+    no pattern built from a value is compiled or cached. An Agent with the
+    scrubber but not the value list has the scrubber decide, called directly
+    (never through WebUI's redaction memo): it changes a text exactly when a
+    value occurs in it, and also on marker text that holds one (fail closed).
     """
-    values = sorted({v for v in values if isinstance(v, str) and v}, key=len, reverse=True)
-    found = [text.find(v) for v in values]
-    out, pos = [], 0
-    while True:
-        best = -1
-        for i, at in enumerate(found):
-            if at != -1 and (best == -1 or at < found[best]):
-                best = i
-        if best == -1:
-            out.append(text[pos:])
-            return "".join(out)
-        out.append(text[pos:found[best]])
-        out.append(marker)
-        pos = found[best] + len(values[best])
-        for i, at in enumerate(found):
-            if at != -1 and at < pos:
-                found[i] = text.find(values[i], pos)
+    marker = marker if isinstance(marker, str) and marker else default_marker
+    if read_values is None:
+        return marker, lambda text: scrub(text) != text
+    return marker, lambda text: any(isinstance(v, str) and v and v in text for v in read_values())
 
 
-def _vault_value_reader(module):
-    values, scope, marker = (getattr(module, n, None) for n in ("vault_values", "vault_scope", "REDACTED_VAULT_VALUE"))
-    if callable(values) and callable(scope) and isinstance(marker, str) and marker:
-        return (lambda: values(scope())), marker
-    return None
+def _vault_registry():
+    try:
+        from agent.redact import redact_registered_vault_values as scrub
+    except ImportError:
+        return None
+    module = sys.modules.get(getattr(scrub, "__module__", "") or "")
+    values, scope = getattr(module, "vault_values", None), getattr(module, "vault_scope", None)
+    read = (lambda: values(scope())) if callable(values) and callable(scope) else None
+    return _registry(scrub, read, getattr(module, "REDACTED_VAULT_VALUE", None), "«redacted-vault-secret»")
 
 
-def _secret_source_value_reader(module):
-    values, marker = (getattr(module, n, None) for n in ("secret_source_values", "REDACTED_SECRET_SOURCE_VALUE"))
+def _secret_source_registry():
+    try:
+        from agent.redact_secret_sources import redact_secret_source_values as scrub
+    except ImportError:
+        return None
+    module = sys.modules.get(getattr(scrub, "__module__", "") or "")
+    values = getattr(module, "secret_source_values", None)
     try:
         from hermes_constants import hermes_home_key
     except ImportError:
-        return None
-    if callable(values) and isinstance(marker, str) and marker:
-        return (lambda: values(hermes_home_key())), marker
+        values = None
+    read = (lambda: values(hermes_home_key())) if callable(values) else None
+    return _registry(scrub, read, getattr(module, "REDACTED_SECRET_SOURCE_VALUE", None), "«redacted:secret-source»")
+
+
+def _bind_registries() -> tuple:
+    """The Agent's exact-value registries, in the order ``redact_sensitive_text`` scrubs them.
+
+    They hold exact values the Agent registers at runtime, per profile home
+    (``browser_vault`` fills, values applied from external secret sources).
+    Such a value has no fixed shape, and it can be registered after a string
+    was memoized or a snapshot was written. The value list and the marker are
+    read from the module that defines the scrubber. An Agent without one of
+    the registries skips it.
+    """
+    return tuple(r for r in (_vault_registry(), _secret_source_registry()) if r is not None)
+
+
+_VALUE_REGISTRIES = _bind_registries()
+
+
+def _registry_marker(text):
+    """The marker of the first registry with a value in ``text``, or None."""
+    if isinstance(text, str) and text:
+        for marker, holds in _VALUE_REGISTRIES:
+            if holds(text):
+                return marker
     return None
 
 
-def _one_pass_or(scrub, reader):
-    """A scrubber that masks the registry behind ``scrub`` in one pass, else ``scrub`` itself.
+def _withheld_if_holding(text):
+    """``text``, or the marker that withholds all of it when a registered value occurs in it.
 
-    The Agent's scrubber replaces its values one after another, so a marker
-    written for one value is rewritten for another value that occurs in it.
-    The value list is read, for the profile bound at the time, from the module
-    that defines ``scrub``; a stand-in scrubber, or an Agent without the
-    list, keeps ``scrub`` as it is.
+    A text that is a marker alone was withheld already and stays as it is.
     """
-    found = reader(sys.modules.get(getattr(scrub, "__module__", "") or ""))
-    if found is None:
-        return scrub
-    read_values, marker = found
-
-    def scrub_in_one_pass(text):
-        if not isinstance(text, str) or not text:
-            return text
-        values = read_values()
-        return _mask_in_one_pass(text, values, marker) if values else text
-
-    scrub_in_one_pass.read_values = read_values
-    scrub_in_one_pass.marker = marker
-    return scrub_in_one_pass
-
-
-def _bind_exact_value_scrubbers() -> tuple:
-    """The Agent's exact-value scrubbers, in the order ``redact_sensitive_text`` runs them.
-
-    They mask exact values the Agent registers at runtime (``browser_vault``
-    fills, values applied from external secret sources). Such a value has no
-    fixed shape, and it can be registered after a string was memoized or a
-    snapshot was written. An Agent without one of them skips that step.
-    """
-    scrubbers = []
-    try:
-        from agent.redact import redact_registered_vault_values
-    except ImportError:
-        pass
-    else:
-        scrubbers.append(_one_pass_or(redact_registered_vault_values, _vault_value_reader))
-    try:
-        from agent.redact_secret_sources import redact_secret_source_values
-    except ImportError:
-        pass
-    else:
-        scrubbers.append(_one_pass_or(redact_secret_source_values, _secret_source_value_reader))
-    return tuple(scrubbers)
-
-
-_EXACT_VALUE_SCRUBBERS = _bind_exact_value_scrubbers()
-
-
-def _bind_exact_value_markers() -> tuple:
-    """The fixed markers the exact-value scrubbers write, longest first.
-
-    The literals are the installed Agent's markers when this was written; the
-    Agent's own constants are added in case a later Agent changes them.
-    """
-    markers = {"«redacted-vault-secret»", "«redacted:secret-source»"}
-    for module, name in (
-        ("agent.redact_vault_values", "REDACTED_VAULT_VALUE"),
-        ("agent.redact_secret_sources", "REDACTED_SECRET_SOURCE_VALUE"),
-    ):
-        value = getattr(sys.modules.get(module), name, None)
-        if isinstance(value, str) and value:
-            markers.add(value)
-    return tuple(sorted(markers, key=len, reverse=True))
-
-
-_EXACT_VALUE_MARKERS = _bind_exact_value_markers()
-_EXACT_VALUE_MARKER_RE = re.compile("(" + "|".join(re.escape(m) for m in _EXACT_VALUE_MARKERS) + ")")
-
-
-def _scrub_registered_values(text):
-    """``text`` with registered exact values masked, existing markers kept as they are.
-
-    A marker is fixed text, but a registered value can occur inside one
-    ("secret" in the vault marker). Masking it there again on every pass (the
-    assembled text at build, then every read) nested the markers and grew the
-    text each time. Only the text between markers is scrubbed, so scrubbing
-    twice gives the same text as scrubbing once.
-    """
-    for scrub in _EXACT_VALUE_SCRUBBERS:
-        text = _between_markers(scrub, text)
-    return text
-
-
-def _between_markers(fn, text):
-    """``text`` with ``fn`` applied to each run of text between the exact-value markers."""
-    pieces = _EXACT_VALUE_MARKER_RE.split(text)
-    return "".join(p if i % 2 or not p else fn(p) for i, p in enumerate(pieces))
-
-
-def _mask_registered_values(text, original=None, masked_first=None):
-    """``text``, already through the credential passes, with the registered exact values masked.
-
-    The credential passes run first, unchanged, and nothing they mask is
-    undone; the values are masked afterwards, between the markers
-    (_scrub_registered_values). Where ``original``, the text before those
-    passes, holds a registered value, the order of the two maskings must not
-    matter: ``masked_first()`` runs the same passes, as master applies them,
-    on the original with its values masked first, so its result depends on
-    no piece of a value. Any other result (a pass changed part of a value, a
-    memo predates a registration, a marker stands where a pattern wrote a
-    value) withholds the whole text behind a marker: fail closed. So does a
-    text in which a value still occurs outside the markers; an Agent without
-    the value lists has its scrubber find one across a marker's edge.
-    """
-    if not _EXACT_VALUE_SCRUBBERS or not isinstance(text, str):
+    if any(text == marker for marker, _ in _VALUE_REGISTRIES):
         return text
-    masked = _scrub_registered_values(text)
-    held = [s for s in _EXACT_VALUE_SCRUBBERS
-            if isinstance(original, str) and _between_markers(s, original) != original]
-    if held and masked_first is not None:
-        other = masked_first()
-        if masked != other and _collapse_nested_markers(masked) != _collapse_nested_markers(other):
-            return _marker_of(held[0])
-    for scrub in _EXACT_VALUE_SCRUBBERS:
-        read_values = getattr(scrub, "read_values", None)
-        if read_values is not None:
-            outside = _value_outside_markers(masked, read_values())
-        else:
-            outside = scrub(masked) != "".join(map(scrub, _EXACT_VALUE_MARKER_RE.split(masked)))
-        if outside:
-            return _marker_of(scrub)
-    return masked
-
-
-def _value_outside_markers(text: str, values) -> bool:
-    """True when one of ``values`` occurs in ``text`` other than inside a marker."""
-    spans = [match.span() for match in _EXACT_VALUE_MARKER_RE.finditer(text)]
-    starts = [start for start, _ in spans]
-    for value in values:
-        at = text.find(value) if isinstance(value, str) and value else -1
-        while at != -1:
-            i = bisect.bisect_right(starts, at) - 1
-            if i < 0 or at + len(value) > spans[i][1]:
-                return True
-            at = text.find(value, at + 1)
-    return False
-
-
-def _collapse_nested_markers(text):
-    """``text`` with each marker another marker was written inside collapsed back to that marker.
-
-    The Agent masks its values one after another, so a value that occurs in
-    a marker ("secret") masks it again: «redacted-vault-«redacted-vault-secret»».
-    A span between guillemets collapses only when it reads as a marker with
-    markers in place of some of its text, so it holds no other text.
-    """
-    stack = [[]]
-    for piece in re.split("([«»])", text):
-        if piece == "«":
-            stack.append([piece])
-        elif piece == "»" and len(stack) > 1:
-            span = "".join(stack.pop()) + piece
-            pieces = _EXACT_VALUE_MARKER_RE.split(span)[::2]
-            nested = len(pieces) > 1 and pieces[0] and pieces[-1]
-            fits = (m for m in _EXACT_VALUE_MARKERS if nested and _fills(m, pieces))
-            stack[-1].append(next(fits, span))
-        else:
-            stack[-1].append(piece)
-    return "".join(piece for pieces in stack for piece in pieces)
-
-
-def _fills(marker, pieces):
-    """True when ``marker`` starts with the first of ``pieces``, ends with the last, and holds the rest in
-    order, with text between each two (where a marker was written)."""
-    if not marker.startswith(pieces[0]) or not marker.endswith(pieces[-1]):
-        return False
-    at = len(pieces[0])
-    for piece in pieces[1:-1]:
-        at = marker.find(piece, at + 1)
-        if at == -1:
-            return False
-        at += len(piece)
-    return at < len(marker) - len(pieces[-1])
-
-
-def _marker_of(scrub):
-    """The marker ``scrub`` writes; an older Agent's scrubber carries none, so its literal."""
-    if getattr(scrub, "marker", None):
-        return scrub.marker
-    if "secret_source" in getattr(scrub, "__name__", ""):
-        return "«redacted:secret-source»"
-    return "«redacted-vault-secret»"
+    return _registry_marker(text) or text
 
 
 def _with_source_schema(walked, source):
-    """``walked`` with the schema fields a share reads taken back from ``source``.
+    """``walked`` with each schema field that holds a registered value taken back from ``source``.
 
-    redact_session_data walks every message value, and when it sends a role or
-    a part type through the Agent redactor a registered value such as "user"
-    masks it. A share keeps only the walked prose.
+    redact_session_data walks every message value, so a registered value such
+    as "user" can mask a role or a part type there. A share keeps only the
+    walked prose. A field that holds no value stays as the walk left it.
     """
     if not isinstance(walked, dict) or not isinstance(source, dict):
         return walked
-    out = {**walked, **{k: source[k] for k in ("role", "timestamp", "_source") if k in source}}
+    out = {**walked, **{k: source[k] for k in ("role", "_source") if _registry_marker(source.get(k))}}
     parts, source_parts = walked.get("content"), source.get("content")
     if isinstance(parts, list) and isinstance(source_parts, list) and len(parts) == len(source_parts):
         out["content"] = [
-            {**p, "type": sp["type"]} if isinstance(p, dict) and isinstance(sp, dict) and "type" in sp else p
+            {**p, "type": sp["type"]}
+            if isinstance(p, dict) and isinstance(sp, dict) and _registry_marker(sp.get("type")) else p
             for p, sp in zip(parts, source_parts, strict=True)
         ]
     return out
 
 
+def _share_rows(walked, originals) -> list:
+    """``(message, marker)`` for each message the walk returned; the marker withholds its text, or is None.
+
+    Whether a message holds a registered value is decided on its original
+    text, before any pass: its text parts joined as a share joins them, so a
+    value split across parts counts (each part is a substring of that text).
+    A walked row is paired with its original by position. When the rows can't
+    be paired and an original holds a value, every row is withheld.
+    """
+    walked = list(walked)
+    originals = list(originals) if isinstance(originals, (list, tuple)) else []
+    held = [_registry_marker(_share_message_text(m, strip=False)) for m in originals]
+    if len(held) == len(walked):
+        return [(_with_source_schema(w, s), h) for w, s, h in zip(walked, originals, held, strict=True)]
+    first = next((h for h in held if h), None)
+    return [(w, first) for w in walked]
+
+
 # The Agent keeps registered values per profile home and finds the home with
 # hermes_constants.get_hermes_home(): a context-local override, else the
 # process's HERMES_HOME, which names whichever profile WebUI last pointed it
-# at. A share is masked with its owner's registries: the build binds the
+# at. A share is checked against its owner's registries: the build binds the
 # owner's home, and the snapshot records the owner so that an anonymous read
 # binds it again. The recorded owner is internal; the public view omits it.
 SHARE_OWNER_PROFILE_KEY = "owner_profile"
@@ -333,7 +195,7 @@ def _share_owner(session) -> tuple[str, Path]:
 
 
 def _stored_owner_home(payload: dict) -> Path | None:
-    """The home whose registries mask a stored snapshot, or None to leave the process's own.
+    """The home whose registries a stored snapshot is checked against, or None to leave the process's own.
 
     A snapshot written before snapshots recorded an owner has no owner key
     and keeps the process's registries. A recorded owner that is not a
@@ -346,7 +208,7 @@ def _stored_owner_home(payload: dict) -> Path | None:
     owner = payload[SHARE_OWNER_PROFILE_KEY]
     if not (isinstance(owner, str) and profiles._PROFILE_ID_RE.fullmatch(owner)):
         raise ShareOwnerUnresolved(SHARE_OWNER_UNRESOLVED_MESSAGE)
-    if not _EXACT_VALUE_SCRUBBERS:
+    if not _VALUE_REGISTRIES:
         return None  # no registries to read
     try:
         return Path(profiles.get_hermes_home_for_profile(owner))
@@ -370,11 +232,11 @@ def _registries_of(home):
     """Run the block with the Agent's registries read for the profile home ``home``.
 
     The override is context-local and reset on exit, so no other request sees
-    it. ``home`` None, or no scrubbers, binds nothing. An Agent with the
-    scrubbers but without the override (none ships: the override predates the
+    it. ``home`` None, or no registries, binds nothing. An Agent with the
+    registries but without the override (none ships: the override predates the
     registries) keeps reading the process's home.
     """
-    api = _hermes_home_override_api() if home is not None and _EXACT_VALUE_SCRUBBERS else None
+    api = _hermes_home_override_api() if home is not None and _VALUE_REGISTRIES else None
     if api is None:
         yield
         return
@@ -425,8 +287,7 @@ def _write_json_atomic(path: Path, payload: dict) -> None:
         raise
 
 
-def _share_message_prose(message: dict) -> str:
-    """The text a share publishes for ``message``, before it is stripped."""
+def _share_message_text(message: dict, *, strip: bool = True) -> str:
     content = message.get("content") if isinstance(message, dict) else ""
     if isinstance(content, list):
         parts = []
@@ -442,9 +303,9 @@ def _share_message_prose(message: dict) -> str:
                 _t = item.get("text")
                 if isinstance(_t, str):
                     parts.append(_t)
-        return "".join(parts)
+        return "".join(parts).strip() if strip else "".join(parts)
     if isinstance(content, str):
-        return content
+        return content.strip() if strip else content
     # A dict/other structured content (e.g. a tool-result object) is NOT shareable
     # text — do NOT str() it (that would publish raw structured/tool payload).
     return ""
@@ -1318,44 +1179,9 @@ def _read_share_media_windows(candidates, limit: int) -> bytes | None:
     return None
 
 
-def _message_masked_first(message):
-    """Master's passes over ``message``, the walk and then the joined pass, with its registered values masked first.
-
-    The walk sees each text part, so each is masked on its own. Where that
-    leaves a piece of a value that crosses parts, the joined text, masked
-    whole, is walked as one string instead.
-    """
-    whole = _scrub_registered_values(_share_message_prose(message))
-    content = message.get("content")
-    if isinstance(content, list):
-        content = [
-            {**p, "text": _scrub_registered_values(p["text"])}
-            if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str) else p
-            for p in content
-        ]
-        if _share_message_prose({"content": content}) != whole:
-            content = whole
-    elif isinstance(content, str):
-        content = whole
-    scrubbed = {**message, "content": content}
-    walked = _with_source_schema(redact_session_data({"messages": [scrubbed]})["messages"][0], scrubbed)
-    return _force_redact_credentials(_share_message_prose(walked).strip())
-
-
-def _title_masked_first(title):
-    """Master's passes over ``title``, the walk and then the always-on pass, with its registered values masked first."""
-    walked = redact_session_data({"title": _scrub_registered_values(title)}).get("title")
-    return _force_redact_credentials(walked if isinstance(walked, str) and walked else "Untitled")
-
-
 def _sanitize_message(
-    message: dict, *, redact_paths=(), allowed_roots: tuple[Path, ...] = (), trusted_roots: tuple[Path, ...] = (),
-    original: dict | None = None,
+    message: dict, *, redact_paths=(), allowed_roots: tuple[Path, ...] = (), trusted_roots: tuple[Path, ...] = ()
 ) -> dict | None:
-    """The published form of ``message``, or None when it publishes nothing.
-
-    ``original``: the message before any masking, for _mask_registered_values.
-    """
     if not isinstance(message, dict):
         return None
     role = str(message.get("role") or "").strip().lower()
@@ -1368,16 +1194,13 @@ def _sanitize_message(
 
     if is_hidden_transcript_row(message):
         return None
-    text = _share_message_prose(message).strip()
+    text = _share_message_text(message)
     if not text:
         return None
     # ALWAYS-ON hardening for the public boundary, independent of any setting:
     # (1) force credential redaction, (2) placeholder content-supplied inline
     # data: URIs, (3) embed allowed local media, (4) strip known local paths.
     text = _force_redact_credentials(text)
-    if original is not None:
-        # Registered exact values after the credential passes, never before.
-        text = _mask_registered_values(text, _share_message_prose(original), lambda: _message_masked_first(original))
     # The placeholder pass runs on exactly the text the embed receives, so no
     # content-supplied data: URI reaches the snapshot or can pose as embed
     # output, and the embed's own <img src="data:..."> is never rewritten.
@@ -1400,7 +1223,7 @@ def _sanitize_message(
 
 
 def _public_share_payload(payload: dict) -> dict:
-    """The public view of a stored snapshot, masked with its owner's registries.
+    """The public view of a stored snapshot, checked against its owner's registries.
 
     Raises ShareOwnerUnresolved when the snapshot's recorded owner is not a
     profile name. The owner itself is never part of the view.
@@ -1414,16 +1237,18 @@ def _public_share_view(payload: dict) -> dict:
     if not isinstance(messages, list):
         messages = []
     # A snapshot is written once, so a value registered after it was published
-    # is masked when it is served: in the whole title and the whole text of
-    # each message, embedded images included.
+    # withholds, when the snapshot is served, the title or the whole text of a
+    # message it occurs in, embedded images included. A value registered later
+    # that a pattern had already shortened at build time no longer occurs, and
+    # can't be found.
     messages = [
-        {**m, "content": _mask_registered_values(m["content"])}
+        {**m, "content": _withheld_if_holding(m["content"])}
         if isinstance(m, dict) and isinstance(m.get("content"), str)
         else m
         for m in messages
     ]
     public = {
-        "title": _mask_registered_values(str(payload.get("title") or "Untitled")),
+        "title": _withheld_if_holding(str(payload.get("title") or "Untitled")),
         "messages": messages,
         "message_count": int(payload.get("message_count") or len(messages)),
     }
@@ -1437,7 +1262,7 @@ def _public_share_view(payload: dict) -> dict:
 
 
 def build_share_snapshot(session) -> dict:
-    """The public snapshot of ``session``, masked with its owner's registries.
+    """The public snapshot of ``session``, checked against its owner's registries.
 
     Raises ValueError when nothing is shareable, or ShareOwnerUnresolved (a
     ValueError) when the owning profile cannot be determined. The snapshot
@@ -1452,15 +1277,11 @@ def build_share_snapshot(session) -> dict:
 
 def _build_share_snapshot(session) -> dict:
     raw_dict = getattr(session, "__dict__", {}) or {}
-    # The walk and the original prose below read one copy of the rows.
-    source = dict(raw_dict)
-    if isinstance(source.get("messages"), list):
-        source["messages"] = list(source["messages"])
     # redact_session_data respects the api_redact_enabled setting; keep it as a
     # first pass, but the per-message sanitizer below applies ALWAYS-ON credential
     # + path redaction that does NOT depend on that setting (the public boundary
     # must hold even if the operator disabled api_redact_enabled).
-    safe_session = redact_session_data(source)
+    safe_session = redact_session_data(raw_dict)
     # Concrete local paths to scrub from any message prose / title.
     redact_paths = []
     for key in ("workspace", "worktree_path", "worktree_repo_root"):
@@ -1494,29 +1315,17 @@ def _build_share_snapshot(session) -> dict:
     except Exception:
         pass
     _allowed_roots_tuple: tuple[Path, ...] = tuple(_allowed_roots)
-    walked = safe_session.get("messages") or []
-    originals = source.get("messages")
-    if isinstance(originals, list) and len(originals) == len(walked):
-        walked = [_with_source_schema(w, s) for w, s in zip(walked, originals, strict=True)]
-    else:
-        originals = None
     safe_messages = []
-    for index, raw in enumerate(walked):
+    for raw, withhold in _share_rows(safe_session.get("messages") or [], raw_dict.get("messages")):
         sanitized = _sanitize_message(
-            raw, redact_paths=redact_paths, allowed_roots=_allowed_roots_tuple, trusted_roots=_trusted_roots,
-            original=None if originals is None else originals[index],
+            raw, redact_paths=redact_paths, allowed_roots=_allowed_roots_tuple,
+            trusted_roots=_trusted_roots,
         )
         if sanitized:
-            if isinstance(sanitized, dict) and isinstance(sanitized.get("content"), str):
-                # Media embedding and path redaction add text after the
-                # redaction pass, so a value can span the original text and
-                # that markup. Mask the assembled text too; existing markers
-                # are left as they are. Rows the walk can't pair with their
-                # originals can't have the order checked: withheld.
-                content = sanitized["content"]
-                if originals is None and _EXACT_VALUE_SCRUBBERS:
-                    content = _marker_of(_EXACT_VALUE_SCRUBBERS[0])
-                sanitized = {**sanitized, "content": _mask_registered_values(content)}
+            # A text whose original held a registered value is published as the
+            # marker alone. Any other text is checked once more as published:
+            # the embed or a path marker can complete a value.
+            sanitized["content"] = withhold or _withheld_if_holding(sanitized["content"])
             safe_messages.append(sanitized)
     if not safe_messages:
         raise ValueError("This conversation has no shareable messages yet.")
@@ -1524,12 +1333,13 @@ def _build_share_snapshot(session) -> dict:
     # /api/session/import) must not be str()'d into the public snapshot.
     _raw_title = safe_session.get("title")
     _raw_title = _raw_title if isinstance(_raw_title, str) else "Untitled"
-    original_title = source.get("title")
-    original_title = original_title if isinstance(original_title, str) and original_title else "Untitled"
     title = _force_redact_credentials(_raw_title or "Untitled")
-    title = _mask_registered_values(title, original_title, lambda: _title_masked_first(original_title))
     title = _placeholder_inline_data_uris(title)
-    title = _mask_registered_values(_redact_share_paths(title, redact_paths) or "Untitled")
+    title = _redact_share_paths(title, redact_paths) or "Untitled"
+    # Withheld when the original title, or the fallback, holds a registered value.
+    original_title = raw_dict.get("title")
+    original_title = original_title if isinstance(original_title, str) and original_title else "Untitled"
+    title = _registry_marker(original_title) or _withheld_if_holding(title)
     return {
         "title": title,
         "messages": safe_messages,
@@ -1636,7 +1446,7 @@ def write_share_snapshot(snapshot: dict, *, token: str = "", source_session_id: 
             "updated_at": now,
             "revoked_at": None,
         }
-        # Internal: whose registries mask the snapshot when it is read. Never
+        # Internal: whose registries a read checks the snapshot against. Never
         # part of the public view (_public_share_view picks its own fields).
         if SHARE_OWNER_PROFILE_KEY in snapshot:
             payload[SHARE_OWNER_PROFILE_KEY] = snapshot[SHARE_OWNER_PROFILE_KEY]
