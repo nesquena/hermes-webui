@@ -3628,6 +3628,15 @@ def _build_session_list_cache_payload(
         visible_scoped = [
             s for s in visible_scoped if _session_has_server_visible_messages(s)
         ]
+    has_active_runs = any(
+        isinstance(s, dict) and (
+            s.get("is_streaming")
+            or s.get("cron_running")
+            or s.get("pending_user_message")
+            or s.get("has_pending_user_message")
+        )
+        for s in (*visible_scoped, *archived_scoped)
+    )
     if exclude_hidden:
         archived_scoped = [s for s in archived_scoped if not s.get("default_hidden")]
         visible_scoped = [s for s in visible_scoped if not s.get("default_hidden")]
@@ -3761,6 +3770,7 @@ def _build_session_list_cache_payload(
         "archived_cli_count": archived_cli_count,
         "webui_session_count": webui_session_count,
         "cli_session_count": cli_session_count,
+        "has_active_runs": has_active_runs,
         "include_archived": include_archived,
         "archived_limit": archived_limit,
         "archived_offset": archived_offset,
@@ -3813,6 +3823,7 @@ def _session_list_payload_to_response(payload: dict) -> dict:
         "all_profiles": bool(payload.get("all_profiles", False)),
         "active_profile": payload.get("active_profile"),
         "other_profile_count": int(payload.get("other_profile_count", 0)),
+        "has_active_runs": bool(payload.get("has_active_runs", False)),
         "server_time": time.time(),
         "server_tz": time.strftime("%z"),
     }

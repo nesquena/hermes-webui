@@ -1642,7 +1642,7 @@ function _reconcileActiveSessionIdleStateFromList(serverRows) {
     return false;
   }
   let changed=false;
-  if (S.busy) { S.busy=false; changed=true; }
+  if (S.busy) { S.busy=false;if(typeof _updateActiveRunDot==='function') _updateActiveRunDot(); changed=true; }
   if (S.activeStreamId) { S.activeStreamId=null; changed=true; }
   if (INFLIGHT&&INFLIGHT[sid]) {
     delete INFLIGHT[sid];
@@ -1750,6 +1750,7 @@ function _purgeStaleInflightEntries() {
     }
     // Sessions that exist and are still streaming are preserved.
   }
+  try{_updateActiveRunDot();}catch(_){}
 }
 
 function _hasOwnedOpenLiveStream(sid) {
@@ -2601,7 +2602,7 @@ async function newSession(flash, options={}){
     }
     // Reset per-session visual state: a fresh chat is idle even if another
     // conversation is still streaming in the background.
-    S.busy=false;
+    S.busy=false;if(typeof _updateActiveRunDot==='function') _updateActiveRunDot();
     S.activeStreamId=null;
     updateSendBtn();
     setStatus('');
@@ -3257,7 +3258,7 @@ async function loadSession(sid){
   // precede the acknowledge repaint.)
   if(!activeStreamId){
     S.activeStreamId=null;
-    S.busy=false;
+    S.busy=false;if(typeof _updateActiveRunDot==='function') _updateActiveRunDot();
     if(INFLIGHT[sid]){
       delete INFLIGHT[sid];
       if(typeof clearInflightState==='function') clearInflightState(sid);
@@ -3377,7 +3378,7 @@ async function loadSession(sid){
     }
     // Refresh todos from cold-load or persisted INFLIGHT before painting.
     if(typeof _hydrateTodosFromSession==='function') _hydrateTodosFromSession(S.session);
-    S.busy=!!activeStreamId;  // #4354: Only assert busy if server confirms active stream.
+    S.busy=!!activeStreamId;if(typeof _updateActiveRunDot==='function') _updateActiveRunDot();  // #4354: Only assert busy if server confirms active stream.
     // appendLiveToolCard() is guarded by S.activeStreamId; restore it before
     // replaying persisted live tools so the compact Activity count survives
     // switching away from and back to an active chat (#1715).
@@ -3550,7 +3551,7 @@ async function loadSession(sid){
     activeStreamId = activeStreamId || ((S.activeStreamId && S.session && S.session.session_id===sid) ? S.activeStreamId : null);
 
     if(activeStreamId){
-      S.busy=true;
+      S.busy=true;if(typeof _updateActiveRunDot==='function') _updateActiveRunDot();
       S.activeStreamId=activeStreamId;
       // #7640: same reattach validation as the `reattach` branch above.
       if(INFLIGHT[sid]) _normalizeInflightReplayCursorForReattach(INFLIGHT[sid]);
@@ -3578,7 +3579,7 @@ async function loadSession(sid){
       if(typeof startClarifyPolling==='function') startClarifyPolling(sid);
       if(typeof _fetchYoloState==='function') _fetchYoloState(sid,{gen:_loadGeneration});
     }else{
-      S.busy=false;
+      S.busy=false;if(typeof _updateActiveRunDot==='function') _updateActiveRunDot();
       S.activeStreamId=null;
       updateSendBtn();
       setStatus('');
@@ -5741,6 +5742,7 @@ let _archivedCliCount = 0;        // archived non-WebUI sessions not fetched unt
 let _archivedRowsLoadedLimit = SESSION_ARCHIVED_PAGE_SIZE;
 let _serverWebuiSessionCount = null;  // explicit server count for WebUI sessions
 let _serverCliSessionCount = null;    // explicit server count for CLI sessions
+let _serverHasActiveRuns = null;      // profile-wide active-run truth across buckets
 let _sessionSourceFilter = 'webui';  // 'webui' keeps WebUI chats separate from read-only CLI sessions
 
 function _restoreShowAllProfiles(){
@@ -7790,6 +7792,9 @@ function _applySessionListPayload(sessData, projData, opts){
     : null;
   if (!Number.isFinite(_serverWebuiSessionCount)) _serverWebuiSessionCount = null;
   if (!Number.isFinite(_serverCliSessionCount)) _serverCliSessionCount = null;
+  _serverHasActiveRuns = Object.prototype.hasOwnProperty.call(sessData, 'has_active_runs')
+    ? !!sessData.has_active_runs
+    : null;
   // Capture server clock for clock-skew compensation (issue #1144).
   // server_time is epoch seconds from the server's time.time().
   // _serverTimeDelta = client - server, so (Date.now() - _serverTimeDelta)
@@ -7889,11 +7894,13 @@ function _applySessionListPayload(sessData, projData, opts){
     // Preserve the per-refresh INFLIGHT cleanup that renderSessionListFromCache
     // would otherwise perform, then skip only the DOM rebuild.
     if(typeof _purgeStaleInflightEntries==='function') _purgeStaleInflightEntries();
+    try{_updateActiveRunDot();}catch(_){}
     return;
   }
   if(_canRenderNow) _lastSessionListRenderSig = _renderSig;
   if(applyOpts.keepProjectPicker) _repaintSidebarKeepingProjectPicker();
   else _repaintSidebarForBackgroundChurn();
+  try{_updateActiveRunDot();}catch(_){}
 }
 
 function _mergeRenderSessionListOptions(prev, next){
@@ -8081,8 +8088,10 @@ async function _runRenderSessionListRefresh(opts, _gen){
     } else {
       _allSessions = [];
       _sidebarReferenceSessions = [];
+      _serverHasActiveRuns = null;
       _allSessionsScope = _curScope;
       _clearSessionSourceTabCounts();
+      try{_updateActiveRunDot();}catch(_){}
       if(opts&&opts.keepProjectPicker===true) _repaintSidebarKeepingProjectPicker();
       else _repaintSidebarForBackgroundChurn();
     }
@@ -14864,3 +14873,28 @@ document.addEventListener('keydown',(e)=>{
   e.preventDefault();
   navigateSession(e.key==='j'?1:-1);
 });
+
+/* Active-run indicator dot — projection of server truth (#6025, #6176) */
+function _updateActiveRunDot() {
+    var dot = document.getElementById('activeRunDot');
+    if (!dot) return;
+    var hasOpenLiveStream = typeof LIVE_STREAMS !== 'undefined' && !!LIVE_STREAMS && Object.keys(LIVE_STREAMS).some(function(sid) {
+        var live = LIVE_STREAMS[sid];
+        return Boolean(live && live.source && live.source.readyState === 1);
+    });
+    var anyActive = !!(typeof S !== 'undefined' && S && S.busy) ||
+        hasOpenLiveStream ||
+        (typeof _serverHasActiveRuns === 'boolean' && _serverHasActiveRuns) ||
+        (typeof _allSessions !== 'undefined' && Array.isArray(_allSessions) && typeof _isSessionEffectivelyStreaming === 'function' && _allSessions.some(_isSessionEffectivelyStreaming));
+    if (anyActive) {
+        dot.className = 'active-run-dot';
+        dot.title = 'Agent is running';
+        if (typeof dot.setAttribute === 'function') dot.setAttribute('aria-label', 'Agent is running');
+        if (typeof dot.removeAttribute === 'function') dot.removeAttribute('aria-hidden');
+    } else {
+        dot.className = 'active-run-dot-hidden';
+        dot.title = '';
+        if (typeof dot.removeAttribute === 'function') dot.removeAttribute('aria-label');
+        if (typeof dot.setAttribute === 'function') dot.setAttribute('aria-hidden', 'true');
+    }
+}
