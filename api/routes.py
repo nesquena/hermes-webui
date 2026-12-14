@@ -33125,6 +33125,20 @@ def _handle_chat_sync(handler, body):
     _sync_turn_scope = contextlib.ExitStack()
     try:
         AIAgent = require_ai_agent_class()
+        # #9187: as in the streaming turn, a session of another profile than the process's own runs
+        # under that profile's routed Agent secret scope from provider resolution through
+        # run_conversation (reset with the turn scope in ``finally``), so get_secret/get_env_value
+        # never fall through to the server's os.environ. A no-op for the process profile and for
+        # an Agent without secret scopes.
+        _sync_profile_home = session_profile_home_or_empty(s)
+        try:
+            from api.profiles import bind_routed_profile_secret_scope, reset_routed_profile_secret_scope
+        except ImportError:
+            pass
+        else:
+            _sync_turn_scope.callback(
+                reset_routed_profile_secret_scope, bind_routed_profile_secret_scope(_sync_profile_home)
+            )
 
         with CHAT_LOCK:
             from api.config import resolve_model_provider
@@ -33243,7 +33257,6 @@ def _handle_chat_sync(handler, body):
             # write, so a turn run after the scope is restored follows the shared env
             # mirror (another profile after a UI switch). If the home cannot be held
             # for the turn, the agent is built without memory.
-            _sync_profile_home = session_profile_home_or_empty(s)
             _sync_turn_scope_reason = _sync_turn_scope.enter_context(
                 profile_home_turn_scope(_sync_profile_home)
             )

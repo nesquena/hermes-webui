@@ -6,7 +6,8 @@ WebUI runs the Agent in-process with multiplexing off. With no secret scope boun
 Policy: named profiles inherit nothing from the root ``.env``. Shared values come from the launch env; a
 profile's own values come from its own ``.env``, and administrator-managed values win.
 
-These tests drive the real ``api.streaming._run_agent_streaming`` turn and the real
+These tests drive the real ``api.streaming._run_agent_streaming`` turn, the real synchronous
+``POST /api/chat`` handler (``api.routes._handle_chat_sync``) and the real
 ``profile_env_for_background_worker``. Only the Agent class is a stand-in: its constructor, its
 ``run_conversation`` and a tool thread that copies the context (as the Agent's tool executor does) read
 through the REAL Agent ``get_secret`` and ``get_env_value``. Synthetic values only; no network.
@@ -570,3 +571,225 @@ def test_a_plugin_refresh_during_agent_construction_keeps_a_named_turns_launch_l
     for stage in ("construct", "turn", "tool_thread"):
         _assert_refreshed_alpha(record[sid][stage], plugin.get("value"))
     assert SS.current_secret_scope() is None, "the turn left its secret scope bound"
+
+
+# ── (d) the synchronous POST /api/chat turn ────────────────────────────────────────────────────────────
+
+class _SyncHandler:
+    def __init__(self):
+        self.headers = {}
+        self.status = None
+        self.wfile = types.SimpleNamespace(write=lambda _body: None)
+
+    def send_response(self, status):
+        self.status = status
+
+    def send_header(self, _name, _value):
+        return None
+
+    def end_headers(self):
+        return None
+
+
+def _sync_reply(kwargs):
+    history = list(kwargs.get("conversation_history") or [])
+    return {"messages": history + [{"role": "user", "content": kwargs["persist_user_message"]},
+                                   {"role": "assistant", "content": "ok"}],
+            "final_response": "ok", "completed": True}
+
+
+def _make_sync_agent_cls(record, *, fail):
+    """``_make_agent_cls``'s probe agent; unless *fail*, its turn returns a reply instead of raising."""
+    base = _make_agent_cls(record)
+
+    class SyncProbeAgent(base):
+        def run_conversation(self, **kwargs):
+            try:
+                super().run_conversation(**kwargs)
+            except RuntimeError as exc:
+                if fail or str(exc) != SENTINEL:
+                    raise
+            return _sync_reply(kwargs)
+
+    return SyncProbeAgent
+
+
+@pytest.fixture
+def chat_sync(monkeypatch, tree):
+    """Drive ``_handle_chat_sync`` for a session in *profile*; ``hooks["runtime"]`` / ``hooks["bundle"]``
+    run where the route resolves the runtime provider and the connection bundle."""
+    import api.models as models
+    import api.oauth as oauth
+    import api.routes as routes
+    import api.state_sync as state_sync
+
+    state = tree["ws"].parent / "sync-state"
+    (state / "sessions").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(models, "SESSION_DIR", state / "sessions")
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", state / "session_index.json")
+    monkeypatch.setattr(routes, "SESSION_INDEX_FILE", state / "session_index.json")
+    monkeypatch.setattr(routes, "refuse_on_gateway_backend", lambda *a, **k: False)
+    monkeypatch.setattr(routes, "run_admission_closed_response", lambda: None)
+    monkeypatch.setattr(routes, "_agent_runtime_barrier_response", lambda **kw: None)
+    monkeypatch.setattr(routes, "_session_is_subagent_view_only", lambda sid: False)
+    monkeypatch.setattr(routes, "_read_profile_model_config", lambda *a: (None, None, {}))
+    monkeypatch.setattr(routes, "_resolve_compatible_session_model_state",
+                        lambda *a, **kw: ("test-model", "test-provider"))
+    monkeypatch.setattr(routes, "resolve_trusted_workspace", lambda *a, **kw: tree["ws"])
+    monkeypatch.setattr(routes, "get_config", lambda: {})
+    monkeypatch.setattr(routes, "load_settings", lambda: {})
+    monkeypatch.setattr(routes, "_resolve_cli_toolsets", lambda: [])
+    monkeypatch.setattr(routes, "_agent_bundle_kwargs", lambda *a: {})
+    monkeypatch.setattr(config_mod, "get_config", lambda: {})
+    monkeypatch.setattr(config_mod, "resolve_model_provider",
+                        lambda *a, **kw: ("test-model", "test-provider", None))
+    monkeypatch.setattr(state_sync, "sync_session_cwd_background", lambda *a: None)
+    hooks: dict = {}
+
+    def runtime(_resolver, **_kw):
+        if "runtime" in hooks:
+            hooks["runtime"]()
+        return {}
+
+    def bundle(*_a):
+        if "bundle" in hooks:
+            hooks["bundle"]()
+        return {"provider": "test-provider", "api_key": None, "base_url": None}
+
+    monkeypatch.setattr(oauth, "resolve_runtime_provider_with_anthropic_env_lock", runtime)
+    monkeypatch.setattr(routes, "_resolve_agent_connection_bundle", bundle)
+
+    def _run(*, profile, agent_cls):
+        session = models.Session(
+            session_id=f"ntss-sync-{profile or 'root'}-{uuid.uuid4().hex[:8]}", workspace=str(tree["ws"]),
+            messages=[], context_messages=[], model="test-model", model_provider="test-provider", profile=profile,
+        )
+        session.save(touch_updated_at=False)
+        monkeypatch.setattr(routes, "get_session", lambda _sid: session)
+        monkeypatch.setattr(routes, "require_ai_agent_class", lambda: agent_cls)
+        handler = _SyncHandler()
+        routes._handle_chat_sync(handler, {"session_id": session.session_id, "message": "hi"})
+        return session.session_id, handler
+
+    _run.hooks = hooks
+    return _run
+
+
+@pytest.fixture
+def fake_scope(monkeypatch):
+    """A stand-in Agent secret-scope module (a ContextVar) behind ``bind_routed_profile_secret_scope``."""
+    var = contextvars.ContextVar("ntss_fake_secret_scope", default=None)
+
+    def set_secret_scope(secrets, *, profile_home=None):
+        return var.set((dict(secrets), profile_home))
+
+    mod = types.SimpleNamespace(set_secret_scope=set_secret_scope, reset_secret_scope=lambda token: var.reset(token))
+    monkeypatch.setattr(profiles, "_resolve_secret_scope_module", lambda: mod)
+    monkeypatch.setattr(profiles, "_secret_scope_stamp_support", None)
+    return var
+
+
+def _scope_agent_cls(var, seen, *, fail):
+    class ScopeAgent:
+        def __init__(self, session_id=None, skip_memory=False, **kwargs):
+            self.session_id = session_id
+            self._memory_manager = None
+            seen["construct"] = var.get()
+
+        def run_conversation(self, **kwargs):
+            seen["turn"] = var.get()
+            if fail:
+                raise RuntimeError(SENTINEL)
+            return _sync_reply(kwargs)
+
+    return ScopeAgent
+
+
+@needs_agent
+def test_sync_chat_named_turn_reads_its_own_scope_from_provider_resolution_to_tool_threads(tree, chat_sync):
+    record: dict = {}
+    provider_reads: dict = {}
+    # resolve_runtime_provider reads credentials with get_secret_str; get_env_value's .env fallback follows
+    # the profile home the route holds from agent construction on (#8517), so it is checked from there.
+    chat_sync.hooks["runtime"] = lambda: provider_reads.update({n: SS.get_secret(n) for n in PROBE})
+    sid, handler = chat_sync(profile="alpha", agent_cls=_make_sync_agent_cls(record, fail=False))
+    assert handler.status == 200
+    assert provider_reads["PROOF_ROOT_ONLY"] is None, "provider resolution read the root .env"
+    assert provider_reads["BETA_SAVED"] is None and provider_reads["PROOF_ROOT_LAUNCHED"] is None
+    assert provider_reads["ALPHA_OWN"] == "alpha-own-v" and provider_reads["PROOF_OVERRIDDEN"] == "alpha-over-v"
+    assert provider_reads["PROOF_LAUNCH_ONLY"] == "launch-v"
+    assert {"construct", "turn", "tool_thread"} <= set(record[sid]), record.get(sid)
+    for stage in ("construct", "turn", "tool_thread"):
+        _assert_named_alpha(record[sid][stage])
+    assert SS.current_secret_scope() is None, "the sync turn left its secret scope bound"
+
+
+@needs_agent
+@pytest.mark.parametrize("profile", [None, "default"])
+def test_sync_chat_process_profile_turn_is_unchanged(tree, chat_sync, profile):
+    record: dict = {}
+    scopes: list = []
+    chat_sync.hooks["runtime"] = lambda: scopes.append(SS.current_secret_scope())
+    chat_sync.hooks["bundle"] = lambda: scopes.append(SS.current_secret_scope())
+    sid, handler = chat_sync(profile=profile, agent_cls=_make_sync_agent_cls(record, fail=False))
+    assert handler.status == 200
+    assert scopes == [None, None], "the process profile's sync turn bound a secret scope"
+    for stage in ("construct", "turn", "tool_thread"):
+        assert _secret(record[sid][stage], "PROOF_ROOT_ONLY") == "root-only-v", "the root turn lost its own .env"
+        assert _secret(record[sid][stage], "PROOF_LAUNCH_ONLY") == "launch-v"
+    assert SS.current_secret_scope() is None
+
+
+@needs_agent
+def test_sync_chat_named_turn_resets_its_scope_when_run_conversation_raises(tree, chat_sync):
+    record: dict = {}
+    with pytest.raises(RuntimeError, match=SENTINEL):
+        chat_sync(profile="alpha", agent_cls=_make_sync_agent_cls(record, fail=True))
+    (sid,) = record
+    for stage in ("construct", "turn", "tool_thread"):
+        _assert_named_alpha(record[sid][stage])
+    assert SS.current_secret_scope() is None, "a raised sync turn left its secret scope bound"
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["returns", "raises"])
+def test_sync_chat_binds_the_routed_scope_for_the_turn_and_resets_it(tree, chat_sync, fake_scope, fail):
+    """Agent-independent: the route binds alpha's routed scope across provider resolution, construction and
+    run_conversation, and resets it on return and on a raised turn."""
+    seen: dict = {}
+    chat_sync.hooks["bundle"] = lambda: seen.__setitem__("bundle", fake_scope.get())
+    agent_cls = _scope_agent_cls(fake_scope, seen, fail=fail)
+    if fail:
+        with pytest.raises(RuntimeError, match=SENTINEL):
+            chat_sync(profile="alpha", agent_cls=agent_cls)
+    else:
+        assert chat_sync(profile="alpha", agent_cls=agent_cls)[1].status == 200
+    for stage in ("bundle", "construct", "turn"):
+        assert seen.get(stage) is not None, f"no routed scope bound at {stage}"
+        mapping, home = seen[stage]
+        assert Path(home) == tree["alpha"], stage
+        assert mapping.get("ALPHA_OWN") == "alpha-own-v" and "PROOF_ROOT_ONLY" not in mapping, stage
+    assert fake_scope.get() is None, "the sync turn left its secret scope bound"
+
+
+@pytest.mark.parametrize("profile", [None, "default"])
+def test_sync_chat_binds_no_scope_for_the_process_profile(tree, chat_sync, fake_scope, profile):
+    seen: dict = {}
+    chat_sync.hooks["bundle"] = lambda: seen.__setitem__("bundle", fake_scope.get())
+    assert chat_sync(profile=profile, agent_cls=_scope_agent_cls(fake_scope, seen, fail=False))[1].status == 200
+    assert seen == {"bundle": None, "construct": None, "turn": None}
+
+
+def test_sync_chat_unroutable_custom_provider_400_leaves_no_bound_scope(tree, chat_sync, fake_scope):
+    seen: dict = {}
+
+    def refuse():
+        seen["bundle"] = fake_scope.get()
+        raise config_mod.CustomProviderRouteError("no usable route", reason="test_unroutable", hint="fix it")
+
+    chat_sync.hooks["bundle"] = refuse
+    _sid, handler = chat_sync(profile="alpha", agent_cls=_scope_agent_cls(fake_scope, seen, fail=False))
+    assert handler.status == 400
+    assert seen.get("bundle") is not None and Path(seen["bundle"][1]) == tree["alpha"], \
+        "provider resolution ran outside the routed scope"
+    assert "construct" not in seen, "the agent was built after the route refused the provider"
+    assert fake_scope.get() is None, "the early return left the routed scope bound"
