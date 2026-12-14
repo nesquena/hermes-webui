@@ -1178,6 +1178,57 @@ def _review_checks(page, check):
       document.getElementById('msg').value = '';
     }""")
 
+    # ── Check 30: a switch's parked save keeps attachments staged mid-send ──
+    # Greptile P1 (discussion_r4908430491): click a suggestion with a staged
+    # attachment, add ANOTHER file while send() is pending, then open another
+    # chat. The loader's departing save carries the newer file only (the click
+    # parked the first one), so the suggestion's late save must not overwrite
+    # that with the click-time list — it has to keep the newer file and put the
+    # parked one back next to it.
+    page.evaluate(INJECT_ROW_JS, ["row30", _json(["Weiter"]), True])
+    _wait(page, "() => { const r = document.querySelector('[data-test-row=\\\"row30\\\"]'); "
+                "return r && r.querySelectorAll('.inline-suggestion-btn').length === 1; }")
+    page.evaluate("""() => {
+      window._saveComposerDraft = window.__realSaveComposerDraft;
+      window.__draftPosts = [];
+      window._postComposerDraftPayload = function(sid, draft){
+        window.__draftPosts.push([sid, draft && draft.text,
+          (draft && (draft.files || []).map(f => f && f.name)) || []]);
+        return Promise.resolve();
+      };
+      S.session = { session_id: 'sid-P' };
+      _loadingSessionId = null;
+      document.getElementById('msg').value = 'alter Entwurf';
+      S.pendingFiles = [new File(['x'], 'entwurf-p.txt')];
+      renderTray();
+      window.send = function(){
+        return new Promise(function(resolve){ window.__resolve30 = resolve; });
+      };
+    }""")
+    page.evaluate(CLICK_BUTTON_JS, ["row30", 0])
+    _wait(page, "() => typeof window.__resolve30 === 'function'")
+    page.evaluate("""() => {
+      const newer = new File(['y'], 'neu-p.png');
+      S.pendingFiles = [newer];
+      _saveComposerDraftNow('sid-P', 'neuer Entwurf', [newer]);
+      _loadingSessionId = 'sid-Q';
+      window.__resolve30();
+    }""")
+    page.wait_for_timeout(700)
+    posts30 = page.evaluate("() => window.__draftPosts.slice()")
+    parked30 = [p for p in posts30 if p[0] == 'sid-P']
+    check(bool(parked30) and parked30[-1][1] == 'neuer Entwurf',
+          f"check30: the text typed mid-send survives the switch's parked save (got {posts30!r})")
+    check(bool(parked30) and sorted(parked30[-1][2]) == ['entwurf-p.txt', 'neu-p.png'],
+          f"check30: the attachment staged mid-send stays next to the parked one (got {posts30!r})")
+    page.evaluate("""() => {
+      _loadingSessionId = null;
+      S.session = { session_id: 'sid-A' };
+      S.pendingFiles = [];
+      renderTray();
+      document.getElementById('msg').value = '';
+    }""")
+
 
 def _narrow_checks(browser, base, check):
     """Narrow-viewport gate: AGENTS.md asks for desktop *and* narrow evidence and
