@@ -5969,6 +5969,8 @@ _EMAIL_ADDRESS_RE = re.compile(r'[\w.+-]+@[\w-]+(?:\.[\w-]+)+')
 # A bare host only counts as a link when its suffix is a real TLD, so dotted
 # product names (`Node.js`) and abbreviations (`e.g.`) stay prose. The suffix
 # list is matched case-sensitively and the leading label must start a word.
+# The TLD must end at a host boundary (neither another label character nor
+# `.label`), so `example.company` and `example.com.company` stay untouched.
 _HOST_SUFFIXES = (
     'com', 'org', 'net', 'edu', 'gov', 'io', 'dev', 'ai', 'co', 'me', 'app',
     'sh', 'gg', 'so', 'xyz', 'info', 'cn', 'kr', 'jp', 'ru', 'de', 'uk', 'fr',
@@ -5977,7 +5979,7 @@ _HOST_SUFFIXES = (
 _HOST_SUFFIX_RE = '|'.join(_HOST_SUFFIXES)
 _BARE_HOST_RE = re.compile(
     r'(?<![\w@.-])[A-Za-z0-9][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+)*\.'
-    r'(?:' + _HOST_SUFFIX_RE + r')(?:/[^\s<>"\'`]*)?'
+    r'(?:' + _HOST_SUFFIX_RE + r')(?![A-Za-z0-9-]|\.[A-Za-z0-9-])(?:/[^\s<>"\'`]*)?'
 )
 
 
@@ -7444,13 +7446,16 @@ _GENERIC_FALLBACK_TITLES = {'conversation topic'}
 
 # A fallback title that is only a scheme and host fragments is not a topic: it
 # is what a link-led opener turns into when nothing strips the URL (#9389).
-# `https`, `www`, `https www`, `https github` are all rejected here; a title
-# that merely *mentions* a tool ("Uber bloqueou minha conta") is not.
+# `https`, `www`, `https www`, `https github`, and `https example` (at most one
+# leftover fragment token after the scheme) are rejected here; two or more
+# following words are prose (e.g. `HTTP request debugging`,
+# `HTTPS certificate renewal`) and a title that merely *mentions* a tool
+# ("Uber bloqueou minha conta") is not.
 _URL_SHAPED_FALLBACK_RE = re.compile(
     r'^(?:'
     r'(?:https?://|www\.)\S*'          # a URL, or a `www.` host
     r'|[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:' + _HOST_SUFFIX_RE + r')(?:/\S*)?'  # a bare host
-    r'|(?:https?|www)(?:[\s.]+[a-z0-9-]+){0,2}'  # `https`, `https www`, `https github`
+    r'|(?:https?|www)(?:[\s.]+[a-z0-9-]+){0,1}'  # `https`, `www`, `https www`, `https github`
     r')$'
 )
 
