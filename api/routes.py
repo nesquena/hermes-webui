@@ -17535,11 +17535,81 @@ def _detect_server_mode() -> str:
     return "foreground"
 
 
+def _read_ctl_state_env(state_file: str) -> dict[str, str] | None:
+    """Parse KEY=VALUE lines from ctl's state env file, stripping quotes."""
+    if not os.path.isfile(state_file):
+        return None
+    try:
+        with open(state_file, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except (FileNotFoundError, OSError, UnicodeDecodeError):
+        return None
+    env: dict[str, str] = {}
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        if key:
+            env[key] = value
+    return env
+
+
+def _normalize_ctl_repo_root(raw_root: str) -> str | None:
+    """Normalize a REPO_ROOT path (converting MSYS /c/... paths on Windows)."""
+    root = raw_root.strip()
+    if not root:
+        return None
+    if os.name == "nt" and len(root) >= 2 and root[0] == "/" and root[1].isalpha() and (len(root) == 2 or root[2] == "/"):
+        root = f"{root[1].upper()}:{root[2:] or '/'}"
+    try:
+        return os.path.normcase(str(Path(root).resolve()))
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _is_ctl_owned(pid_file: str, state_file: str, mode: str) -> int | None:
+    """Return the owned PID when mode, PID file, and state REPO_ROOT all match."""
+    if mode != "foreground":
+        return None
+
+    pid_from_file: int | None = None
+    try:
+        with open(pid_file, encoding="utf-8") as f:
+            content = f.read().strip()
+            if content and content.isdigit():
+                pid_from_file = int(content)
+    except (FileNotFoundError, ValueError, OSError, UnicodeDecodeError):
+        return None
+
+    allowed_pids = {os.getpid()}
+    if os.name == "nt":
+        allowed_pids.add(os.getppid())
+    if pid_from_file is None or pid_from_file not in allowed_pids:
+        return None
+
+    state_env = _read_ctl_state_env(state_file)
+    if not state_env:
+        return None
+
+    norm_state_root = _normalize_ctl_repo_root(state_env.get("REPO_ROOT", ""))
+    norm_config_root = _normalize_ctl_repo_root(str(api_config.REPO_ROOT))
+    if not norm_state_root or not norm_config_root or norm_state_root != norm_config_root:
+        return None
+
+    return pid_from_file
+
+
 def _handle_server_restart(handler) -> bool:
     """Restart the WebUI server process via ctl.sh (POST /api/server/restart).
 
-    Validates ctl ownership via PID file, then delegates to ``./ctl.sh restart``.
-    Concurrent requests are serialized by a threading lock.
+    Validates ctl ownership via mode, PID file, and state file REPO_ROOT, then
+    delegates to ``./ctl.sh restart``. Concurrent requests are serialized by a
+    threading lock that remains held once the child is spawned.
     """
     hermes_home = os.environ.get(
         "HERMES_HOME",
@@ -17555,33 +17625,15 @@ def _handle_server_restart(handler) -> bool:
     )
 
     # ── Validate ctl ownership ────────────────────────────────────────────
-    pid_from_file = None
-    try:
-        with open(pid_file) as f:
-            content = f.read().strip()
-            if content and content.isdigit():
-                pid_from_file = int(content)
-    except (FileNotFoundError, ValueError, OSError):
-        pid_from_file = None
+    mode = _detect_server_mode()
+    pid_from_file = _is_ctl_owned(pid_file, state_file, mode)
 
-    state_file_exists = os.path.isfile(state_file)
-
-    ctl_owned = bool(pid_from_file and state_file_exists)
-    if ctl_owned and pid_from_file != os.getpid():
-        # The PID file holds a different PID; double-check it is still alive
-        # so a stale PID file from a past ctl.sh session is not trusted.
-        try:
-            os.kill(pid_from_file, 0)
-        except (OSError, PermissionError):
-            ctl_owned = False
-
-    if not ctl_owned:
-        mode = _detect_server_mode()
+    if pid_from_file is None:
         logger.info(
             "[server-restart] refused: ctl ownership check failed (mode=%s)",
             mode,
         )
-        return j(
+        j(
             handler,
             {
                 "ok": False,
@@ -17594,24 +17646,24 @@ def _handle_server_restart(handler) -> bool:
             },
             status=400,
         )
+        return True
 
     # ── Concurrent-request guard ──────────────────────────────────────────
     if not _SERVER_RESTART_LOCK.acquire(blocking=False):
         logger.info("[server-restart] busy: concurrent restart request rejected")
-        return j(
+        j(
             handler,
             {"ok": False, "error": "Restart already in progress. Please wait."},
             status=429,
         )
+        return True
 
     # ── Locate ctl.sh ─────────────────────────────────────────────────────
-    from api.config import REPO_ROOT
-
-    ctl_path = REPO_ROOT / "ctl.sh"
+    ctl_path = Path(api_config.REPO_ROOT) / "ctl.sh"
     if not ctl_path.is_file():
         _SERVER_RESTART_LOCK.release()
         logger.error("[server-restart] ctl.sh not found at %s", ctl_path)
-        return j(
+        j(
             handler,
             {
                 "ok": False,
@@ -17619,6 +17671,7 @@ def _handle_server_restart(handler) -> bool:
             },
             status=500,
         )
+        return True
 
     # ── Acknowledge, then restart asynchronously ──────────────────────────
     try:
@@ -17632,27 +17685,30 @@ def _handle_server_restart(handler) -> bool:
             "status": "restarting",
             "message": "Server restart initiated via ctl.sh",
             "pid": pid_from_file,
+            "server_started_at": SERVER_START_TIME,
         })
 
         def _do_restart() -> None:
             try:
-                import subprocess as _subprocess
-
-                _subprocess.Popen(
+                time.sleep(0.3)
+                subprocess.Popen(
                     [str(ctl_path), "restart"],
-                    cwd=str(REPO_ROOT),
-                    stdout=_subprocess.DEVNULL,
-                    stderr=_subprocess.DEVNULL,
+                    cwd=str(api_config.REPO_ROOT),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    close_fds=True,
                 )
             except Exception:
                 logger.exception("[server-restart] failed to spawn ctl.sh restart")
-            finally:
                 _SERVER_RESTART_LOCK.release()
 
         threading.Thread(target=_do_restart, daemon=True).start()
         return True
     except Exception:
-        _SERVER_RESTART_LOCK.release()
+        if _SERVER_RESTART_LOCK.locked():
+            _SERVER_RESTART_LOCK.release()
         raise
 
 

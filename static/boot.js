@@ -4839,7 +4839,7 @@ async function restartServer() {
       btnEl.disabled = true;
       statusEl.textContent = (typeof t === 'function' ? t('settings_restart_reconnecting') : 'Server restarting — reconnecting…');
       statusEl.style.color = 'var(--accent)';
-      _waitForServerRestart();
+      _waitForServerRestart(resp.server_started_at);
     } else {
       btnEl.disabled = false;
       statusEl.style.color = '#e74c3c';
@@ -4866,18 +4866,34 @@ async function restartServer() {
   }
 }
 
-function _waitForServerRestart() {
+function _waitForServerRestart(prevStartedAt) {
   var statusEl = document.getElementById('restartServerStatus');
   var btnEl = document.getElementById('btnRestartServer');
   var maxRetries = 60;  // ~60 seconds of polling
   var retryDelay = 1000;
   var attempt = 0;
+  var hasPrevStartedAt = typeof prevStartedAt === 'number' && Number.isFinite(prevStartedAt);
+  var sawDisconnect = false;
   function poll() {
     attempt++;
     fetch('/health', { method: 'GET', cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(data) {
-        if (data && (data.status === 'ok' || data.ok)) {
+        var isOk = Boolean(data && (data.status === 'ok' || data.ok));
+        if (!isOk) {
+          sawDisconnect = true;
+        }
+        var isNewServer = false;
+        if (isOk) {
+          if (hasPrevStartedAt) {
+            isNewServer = typeof data.server_started_at === 'number' &&
+              Number.isFinite(data.server_started_at) &&
+              data.server_started_at > prevStartedAt;
+          } else {
+            isNewServer = sawDisconnect;
+          }
+        }
+        if (isNewServer) {
           if (statusEl) {
             statusEl.textContent = (typeof t === 'function' ? t('settings_restart_reconnected') : 'Server restarted successfully.');
             statusEl.style.color = '#2ecc71';
@@ -4895,6 +4911,7 @@ function _waitForServerRestart() {
         }
       })
       .catch(function() {
+        sawDisconnect = true;
         if (attempt < maxRetries) {
           setTimeout(poll, retryDelay);
         } else {
