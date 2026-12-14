@@ -732,15 +732,18 @@ def clear_request_profile() -> None:
     _tls.profile = None
 
 
-def _resolve_profile_home_for_name(name: str) -> Path:
+def _resolve_profile_home_for_name(name: object) -> Path:
     """Resolve a logical profile name to its Hermes home path.
 
     Root/default aliases resolve to _DEFAULT_HERMES_HOME.  Valid named profiles
     resolve to _DEFAULT_HERMES_HOME/profiles/<name> even when the directory has
     not been created yet; the agent layer may create it on first use.  Invalid
     names fall back to the base home so traversal-shaped cookie values cannot
-    influence filesystem paths.
+    influence filesystem paths.  Non-string owners are treated as absent before
+    any root-name or isolated-profile comparison.
     """
+    if not isinstance(name, str):
+        name = None
     # In isolated mode, every logical profile lookup clamps to the configured
     # startup HERMES_HOME so callers cannot resolve a foreign profile path.
     if _is_isolated_profile_mode():
@@ -754,10 +757,7 @@ def _resolve_profile_home_for_name(name: str) -> Path:
         return isolated_home
     if not name or _is_root_profile(name):
         return _DEFAULT_HERMES_HOME
-    # A malformed owner (an int, a list, a dict) is not a profile name: the
-    # regex would raise TypeError on a non-string. Fall back to the base home
-    # exactly like a traversal-shaped name, so no caller can 500 on it.
-    if not isinstance(name, str) or not _PROFILE_ID_RE.fullmatch(name):
+    if not _PROFILE_ID_RE.fullmatch(name):
         return _DEFAULT_HERMES_HOME
     return _resolve_named_profile_home(name)
 

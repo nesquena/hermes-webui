@@ -245,6 +245,23 @@ def test_malformed_profile_never_raises(profile_home, monkeypatch, bad_profile):
     assert with_bad.get("chat_read_only_reason") == without.get("chat_read_only_reason")
 
 
+@pytest.mark.parametrize("isolated", [False, True], ids=["root", "isolated"])
+@pytest.mark.parametrize("bad_profile", [123, ["default"], {"name": "default"}, True])
+def test_malformed_profile_resolver_matches_absent(
+    tmp_path, monkeypatch, isolated, bad_profile,
+):
+    """The shared resolver itself must accept malformed owners, not just callers."""
+    from api import profiles
+
+    monkeypatch.setattr(profiles, "_is_isolated_profile_mode", lambda: isolated)
+    monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(profiles, "_isolated_profile_name", lambda: "pinned")
+
+    assert profiles._resolve_profile_home_for_name(bad_profile) == (
+        profiles._resolve_profile_home_for_name(None)
+    )
+
+
 # --------------------------------------------------------------------------
 # The write path refuses before the Agent's own 409.
 # --------------------------------------------------------------------------
