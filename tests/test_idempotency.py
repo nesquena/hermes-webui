@@ -795,6 +795,27 @@ def test_invalid_key_returns_400(idem_env):
     assert len(idem_env.recorder.calls) == before + 1
 
 
+def test_fingerprint_failure_fails_closed_without_admitting(idem_env, monkeypatch):
+    """A keyed request whose body cannot be fingerprinted must not fall through
+    to the unkeyed path and admit a turn that a retry can duplicate."""
+    from api import chat_start_idempotency as idem
+
+    def boom(_body):
+        raise RecursionError("simulated encoder recursion limit")
+
+    monkeypatch.setattr(idem, "request_fingerprint", boom)
+    body = {"session_id": "idem-session", "message": "hello"}
+    key = "fingerprint-fail-key"
+
+    status, payload = idem_env.run_handler(body, key_header=key)
+
+    assert status == 400, f"expected fail-closed 400, got {status}: {payload}"
+    assert payload.get("code") == "idempotency_fingerprint_invalid"
+    assert payload.get("idempotency_key") == key
+    assert len(idem_env.recorder.calls) == 0, "fingerprint failure admitted a turn"
+    assert idem_env.store.lookup_stored(idem_env.route_storage_key(key)) is None
+
+
 # ---------------------------------------------------------------------------
 # Findings from the #7435 review (idempotency fail-closed hardening)
 # ---------------------------------------------------------------------------

@@ -413,8 +413,14 @@ def run_chat_start(handler, body, start, *, profile=None, diag=None, authorize_r
         try:
             fingerprint = request_fingerprint(body)
         except (RecursionError, ValueError, TypeError):
-            # A body json.loads() accepted that json.dumps() cannot serialize.
-            return start()
+            # A keyed request must never fall through to the unkeyed path when
+            # its identity cannot be computed: a retry could admit the same
+            # turn twice. Refuse before claim/start so no worker is launched.
+            return j(handler, {
+                "error": "Unable to fingerprint the request body for idempotency; retry with a smaller body.",
+                "code": "idempotency_fingerprint_invalid",
+                "idempotency_key": key,
+            }, status=400)
         if diag:
             diag.stage("idempotency_claim")
         claim = store.claim((profile_name, sid, key), fingerprint, wait_seconds=IN_FLIGHT_WAIT_SECONDS)
