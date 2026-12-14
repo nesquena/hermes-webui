@@ -331,6 +331,31 @@ def test_agent_free_gate_never_loads_the_operators_agent(monkeypatch, tmp_path):
     assert _inside(probe["run_agent"], state), probe
 
 
+def test_agent_free_gate_never_imports_an_agent_on_pythonpath(monkeypatch, tmp_path):
+    """api.config appends the Agent dir to sys.path, after PYTHONPATH entries."""
+    loaded = tmp_path / "operator-agent-loaded"
+    operator_agent = tmp_path / "operator-agent"
+    operator_agent.mkdir()
+    (operator_agent / "run_agent.py").write_text(
+        f"from pathlib import Path\nPath({str(loaded)!r}).write_text('loaded')\n", encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTHONPATH", str(operator_agent))
+    state = tmp_path / "state"
+
+    env = browser_child_env(state)
+    proc = subprocess.run(
+        [sys.executable, "-c", _AGENT_PROBE],
+        cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=180,
+    )
+
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    lines = [line for line in proc.stdout.splitlines() if line.startswith("PROBE ")]
+    probe = json.loads(lines[-1][len("PROBE "):])
+    assert not loaded.exists(), "the child imported the Agent on the operator's PYTHONPATH"
+    assert _inside(probe["run_agent"], state), probe
+    assert browser_child_env(state, extra={"PYTHONPATH": str(state)})["PYTHONPATH"] == str(state)
+
+
 def test_helper_never_mutates_os_environ(monkeypatch, tmp_path):
     _operator_env(monkeypatch, tmp_path)
     before = dict(os.environ)

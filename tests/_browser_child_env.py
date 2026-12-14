@@ -20,7 +20,8 @@ Policy:
   ``SECRET``, ``PASSWORD`` or ``CREDENTIALS`` word (``OPENAI_API_KEY``,
   ``ANTHROPIC_TOKEN``, ``CLAUDE_CODE_OAUTH_TOKEN``, ``AWS_SECRET_ACCESS_KEY``,
   ...), plus a short, explicit list of other non-``HERMES_`` variables through
-  which the WebUI reads operator data or picks up credentials.
+  which the WebUI reads operator data, picks up credentials or imports the
+  operator's code (``PYTHONPATH``).
 * The state roots, and every location whose unset default would fall back to
   the real home directory, are pinned inside ``state_dir``. So is the home
   directory itself (``HOME`` / ``USERPROFILE``) unless the gate passes
@@ -69,7 +70,8 @@ __all__ = [
 INHERITED_HERMES_ALLOWLIST: frozenset[str] = frozenset()
 
 # Non-HERMES_ variables through which the WebUI reads operator data, reaches
-# operator services or picks up credentials. Removed, never inherited.
+# operator services, picks up credentials or imports operator code. Removed,
+# never inherited.
 # Variables matched by _CREDENTIAL_WORDS below are removed as well.
 DROPPED_NON_HERMES_VARS: frozenset[str] = frozenset({
     "API_SERVER_KEY",          # Gateway API credential
@@ -81,6 +83,10 @@ DROPPED_NON_HERMES_VARS: frozenset[str] = frozenset({
     "TERMINAL_CWD",            # operator working directory for terminals
     "GATEWAY_HEALTH_URL",      # operator Gateway endpoint
     "CODEX_HOME",              # re-pinned inside state_dir below
+    # api.config appends the Agent dir to sys.path, after PYTHONPATH entries,
+    # so an Agent checkout on the operator's PYTHONPATH would win over the stub.
+    # A gate that needs PYTHONPATH passes it through ``extra=``.
+    "PYTHONPATH",
     # Credential sources the Agent reads without a credential word in the name
     # (api/profiles.py _NON_REGISTRY_AGENT_CREDENTIAL_ENV_NAMES).
     "AZURE_CLIENT_ID",
