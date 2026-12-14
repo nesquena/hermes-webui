@@ -191,6 +191,7 @@ def test_submit_payload_behavioral_and_validation():
         "function closeKanbanTaskModal() {}\n"
         "let _kanbanTaskModalMode = 'create';\n"
         "let _kanbanTaskModalContext = null;\n"
+        "let _kanbanTaskView = null;\n"
         "let _kanbanCurrentBoard = null;\n"
         "let _kanbanTaskModalEditingId = null;\n"
         "let _kanbanTaskModalInitialDisplayedStatus = null;\n"

@@ -75,7 +75,10 @@ const _kanbanResetTaskModalFields = values => {
   element('kanbanTaskModalTitleInput').value = values.title || '';
   element('kanbanTaskModalStatus').value = values.status || '';
 };
-const loadKanban = async () => {};
+let holdReload = false, reloadPending = null;
+const loadKanban = async () => {
+  if (holdReload) await new Promise(resolve => {reloadPending = resolve;});
+};
 const setTimeout = () => 1;
 let hold = null, rejectWrite = false;
 const writes = {a: [], b: [], default: []};
@@ -255,3 +258,48 @@ def test_late_editor_save_cannot_close_replacement_editor(tmp_path):
     """,
     )
     assert result == {"id": "other", "title": "newer unsent edit", "hidden": False}
+
+
+@pytest.mark.parametrize("initial", ["detail", "empty"])
+@pytest.mark.parametrize(
+    "new_intent", ["select", "dismiss", "select-dismiss", "editor"]
+)
+def test_save_reload_cannot_replace_newer_intent(tmp_path, initial, new_intent):
+    result = run_case(
+        tmp_path,
+        """
+      if (INITIAL === 'detail') await loadKanbanTask('shared');
+      await openKanbanEdit('shared');
+      holdReload = true;
+      const saving = submitKanbanTaskModal();
+      while (!reloadPending) await Promise.resolve();
+      if (INTENT.startsWith('select')) await loadKanbanTask('other');
+      if (INTENT.includes('dismiss')) closeKanbanTaskDetail();
+      if (INTENT === 'editor') await openKanbanEdit('other');
+      const expectedId = _kanbanCurrentTaskId;
+      requests = [];
+      holdReload = false; reloadPending(); await saving;
+      return {id: _kanbanCurrentTaskId, expectedId,
+        reads: requests.filter(([path]) => path.includes('/tasks/')),
+        editing: _kanbanTaskModalEditingId, hidden: element('kanbanTaskModal').hidden};
+    """.replace("INITIAL", json.dumps(initial)).replace(
+            "INTENT", json.dumps(new_intent)
+        ),
+    )
+    assert result["id"] == result["expectedId"]
+    assert result["reads"] == []
+    if new_intent == "editor":
+        assert result["editing"] == "other"
+        assert result["hidden"] is False
+
+
+def test_save_without_new_intent_still_opens_saved_task(tmp_path):
+    result = run_case(
+        tmp_path,
+        """
+      await openKanbanEdit('shared');
+      await submitKanbanTaskModal();
+      return {id: _kanbanCurrentTaskId, hidden: element('kanbanTaskModal').hidden};
+    """,
+    )
+    assert result == {"id": "shared", "hidden": True}

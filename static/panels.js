@@ -3512,7 +3512,8 @@ async function unblockKanbanTask(taskId){
 }
 
 function closeKanbanTaskDetail(){
-  _kanbanTaskView = null;
+  // A dismissal has an identity too, even if no task was visible beforehand.
+  _kanbanTaskView = {taskId: null};
   _kanbanCurrentTaskId = null;
   const preview = $('kanbanTaskPreview');
   if (preview) {
@@ -4067,6 +4068,7 @@ function _kanbanOnWorkspaceKindChange(){
 
 async function submitKanbanTaskModal(){
   const context = _kanbanTaskModalContext;
+  const detailView = _kanbanTaskView;
   const ownerBoard = context ? context.board : (_kanbanCurrentBoard || 'default');
   const editingId = _kanbanTaskModalEditingId;
   const titleEl = document.getElementById('kanbanTaskModalTitleInput');
@@ -4184,7 +4186,8 @@ async function submitKanbanTaskModal(){
     if (_kanbanTaskModalContext !== context) return;
     closeKanbanTaskModal();
     await loadKanban(true);
-    if ((_kanbanCurrentBoard || 'default') !== ownerBoard) return;
+    if ((_kanbanCurrentBoard || 'default') !== ownerBoard || _kanbanTaskView !== detailView
+        || _kanbanTaskModalContext !== null) return;
     const savedId = saved && saved.task && saved.task.id;
     if (savedId) {
       await loadKanbanTask(savedId);

@@ -16,7 +16,8 @@ acting on an unrelated task with the same ID in another board.
 An already-open task editor keeps the board it opened from, even if the board
 behind the modal changes. Its save targets that original board, and a late save
 cannot close or clear a newer editor. Task operations explicitly pin the default
-board as well as named boards.
+board as well as named boards. A save's board refresh cannot replace a task
+selection or dismissal made while that save was pending.
 
 ## Columns
 
