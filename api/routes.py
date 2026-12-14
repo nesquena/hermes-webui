@@ -18305,6 +18305,18 @@ def _handle_session_get(handler, parsed) -> bool:
         # the wire shape stays byte-equivalent to the previous inline
         # synthesis (the frontend has been reading these exact keys).
         msgs = list(synth.messages or [])
+        _truncated_msgs, _messages_offset = [], 0
+        if load_messages:
+            _truncated_msgs, _messages_offset = _message_window_for_display(
+                msgs,
+                msg_limit=msg_limit,
+                msg_before=msg_before,
+                expand_renderable=expand_renderable,
+            )
+            if msg_limit is not None:
+                _truncated_msgs = _messages_for_limited_payload(_truncated_msgs)
+        else:
+            _truncated_msgs = list(msgs)
         sess = {
             "session_id": synth.session_id,
             "title": synth.title,
@@ -18344,13 +18356,18 @@ def _handle_session_get(handler, parsed) -> bool:
             # sessions and the user only discovers the block at
             # POST time with a confusing 403.
             "read_only": bool(getattr(synth, "read_only", False)),
-            "messages": msgs,
+            "messages": _truncated_msgs,
             "tool_calls": [],
         }
         for _key in ("parent_session_id", "relationship_type", "active"):
             if getattr(synth, _key, None) is not None:
                 sess[_key] = getattr(synth, _key)
         attach_todo_state(sess, msgs)
+        sess["_messages_truncated"] = bool(
+            load_messages and msg_limit is not None and _messages_offset > 0
+        )
+        sess["_messages_offset"] = _messages_offset
+        sess["_msg_limit_max"] = _MAX_MSG_LIMIT
         sess = _merge_cli_sidebar_metadata(sess, cli_meta)
         return j(handler, {"session": public_session_projection(sess)})
 
