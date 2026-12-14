@@ -1,4 +1,31 @@
 async function api(path,opts={}){
+  // #7435: opt-in for keyed POST /api/chat/start. A retry that reaches the server
+  // while the first attempt is still being admitted waits there, then gets
+  // 409 idempotency_in_flight. Failing the caller then would let it start the same
+  // request again under a new key, so ask again with the SAME opts (same key, same
+  // body) after Retry-After until the server replays the admitted result, runs the
+  // request after the first attempt released the key, or inFlightRetryMs runs out.
+  // Any other error, including 409 idempotency_conflict, is thrown at once.
+  if(opts&&Number(opts.inFlightRetryMs)>0){
+    const {inFlightRetryMs,...rest}=opts;
+    const deadline=Date.now()+Number(inFlightRetryMs);
+    for(;;){
+      // _deadlineAt: the inner call's own network-error retries obey the same
+      // deadline, so one bound governs every POST this loop sends.
+      try{ return await api(path,{...rest,_deadlineAt:deadline}); }
+      catch(e){
+        let body=null;
+        try{ body=(e&&e.status===409&&e.body)?JSON.parse(e.body):null; }catch(_){ body=null; }
+        if(!body||body.code!=='idempotency_in_flight'||Date.now()>=deadline) throw e;
+        const waitS=Math.min(5,Math.max(1,Number(body.retry_after_seconds)||1));
+        await new Promise(resolve=>setTimeout(resolve,waitS*1000));
+        // The wait itself can outlast the budget (e.g. a suspended tab delivers the
+        // timer late): never send another POST past the deadline; give up with the
+        // in-flight answer we already have.
+        if(Date.now()>=deadline) throw e;
+      }
+    }
+  }
   // Strip leading slash so URL resolves relative to location.href (supports subpath mounts)
   const rel = path.startsWith('/') ? path.slice(1) : path;
   const url=new URL(rel,document.baseURI||location.href);
@@ -9,10 +36,14 @@ async function api(path,opts={}){
   const retryTimeouts=opts.retryTimeouts===true;
   const retryStatuses=Array.isArray(opts.retryStatuses)?opts.retryStatuses.map(Number).filter(Number.isFinite):[];
   const retryDelayMs=Object.prototype.hasOwnProperty.call(opts,'retryDelayMs')?Math.max(0,Number(opts.retryDelayMs)||0):350;
+  const deadlineAt=(typeof opts._deadlineAt==='number'&&Number.isFinite(opts._deadlineAt))?opts._deadlineAt:null;
   // Retry up to 2 times on network errors (e.g. stale keep-alive after long idle).
   // Callers may opt into retrying timeouts / transient server statuses for idempotent GETs.
   let lastErr;
   for(let attempt=0;attempt<maxAttempts;attempt++){
+    // Set by the in-flight loop above: a retry whose delay ran past its deadline
+    // (e.g. a suspended tab firing the timer late) is not sent.
+    if(attempt>0&&deadlineAt!==null&&Date.now()>=deadlineAt) throw lastErr;
     let controller=null;
     let timeoutId=null;
     let didTimeout=false;
@@ -27,6 +58,7 @@ async function api(path,opts={}){
       delete fetchOpts.retryTimeouts;
       delete fetchOpts.retryStatuses;
       delete fetchOpts.retryDelayMs;
+      delete fetchOpts._deadlineAt;
       delete fetchOpts.statusOnly;
 
       const useTimeout=Number.isFinite(Number(timeoutMs))&&Number(timeoutMs)>0;
@@ -300,7 +332,10 @@ function _workspaceRouteForPathRel(path, kind, opts={}){
 }
 
 async function authorizeWorkspaceEscapeNavigation(item){
-  if(!S.session || !item || !item.path) return null;
+  // Bound to the conversation on screen when the link was clicked: a stale answer
+  // (another conversation opened, or a switch is pending) authorizes nothing.
+  const session = S.session;
+  if(!session || !item || !item.path) return null;
   const normalizedPath = _normalizeWorkspaceRelPath(item.path);
   const exactGrant = _workspaceEscapeExactGrant(normalizedPath);
   if(!exactGrant){
@@ -312,16 +347,19 @@ async function authorizeWorkspaceEscapeNavigation(item){
       hideCancel: true,
       focusCancel: false,
     });
-    if(!ok) return null;
+    if(!ok || _sessionLeftScreen(session)) return null;
   }
   try{
     const data = await api('/api/escape/authorize', {
       method: 'POST',
       body: JSON.stringify({
-        session_id: S.session.session_id,
+        session_id: session.session_id,
         path: normalizedPath,
       }),
     });
+    // Left while in flight: no grant for the pane now on screen, and the caller
+    // must not navigate its tree into this conversation's link.
+    if(_sessionLeftScreen(session)) return null;
     const grant = _storeWorkspaceEscapeGrant(data);
     if(!grant) throw new Error('Missing escape authorization token');
     showToast(t('external_link_read_only'), 2000);

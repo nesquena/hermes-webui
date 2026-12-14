@@ -223,13 +223,12 @@ def test_reasoning_probe_falls_back_without_hermes_cli(
         monkeypatch.delitem(sys.modules, name, raising=False)
 
     class _Blocker:
-        def find_module(self, name, path=None):
+        # find_spec, not find_module: Python 3.12+ ignores find_module, so the import
+        # went through and left a second copy of several hermes_cli modules behind.
+        def find_spec(self, name, path=None, target=None):
             if name == "hermes_cli" or name.startswith("hermes_cli."):
-                return self
+                raise ImportError(f"hermes_cli blocked for test: {name}")
             return None
-
-        def load_module(self, name):
-            raise ImportError(f"hermes_cli blocked for test: {name}")
 
     blocker = _Blocker()
     sys.meta_path.insert(0, blocker)
