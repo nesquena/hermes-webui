@@ -82,6 +82,12 @@ class TestActiveRunDotElement:
         assert '#activeRunDot.active-run-dot-hidden{display:none' not in css_no_spaces
         assert '#activeRunDot.active-run-dot-hidden{display:inline-block;width:8px;height:8px' in css_no_spaces
 
+    def test_css_idle_wrapper_collapses_for_narrow_titlebar(self):
+        """The reserved 12px wrapper must not steal the mobile source-badge floor
+        (test_issue8453 requires >=72px at 320px) while the dot is hidden."""
+        css_no_spaces = STYLE_CSS.replace(' ', '').replace('\n', '').replace('\t', '')
+        assert '.app-titlebar-active-run:has(#activeRunDot.active-run-dot-hidden){display:none}' in css_no_spaces
+
 
 class TestSetBusyChokepoint:
     """setBusy() is the chokepoint that drives _updateActiveRunDot() without sessionStorage."""
@@ -197,16 +203,37 @@ class TestDirectBusyWriteRepaintSites:
 
 
 class TestPerAssignmentSites:
-    """The per-assignment _updateActiveRunDot() calls in sessions.js remain as guardrails."""
+    """The per-assignment _updateActiveRunDot() calls in sessions.js remain as guardrails.
+
+    Each call is guarded with ``typeof``: harnesses in this repo extract single
+    functions (``loadSession``, ``newSession``, ``_reconcileActiveSessionIdleStateFromList``)
+    and run them without the module-level helper, so a bare call throws a
+    ReferenceError mid-body.
+    """
+
+    _GUARD = "if(typeof _updateActiveRunDot==='function') _updateActiveRunDot();"
 
     def test_reconcile_idle_calls_update_dot(self):
-        assert "S.busy=false;_updateActiveRunDot();" in SESSIONS_JS
+        assert "S.busy=false;" + self._GUARD in SESSIONS_JS
 
     def test_new_session_calls_update_dot(self):
-        assert "S.busy=false;_updateActiveRunDot();" in SESSIONS_JS
+        assert "S.busy=false;" + self._GUARD in SESSIONS_JS
 
     def test_loadsession_busy_path_calls_update(self):
-        assert "S.busy=true;_updateActiveRunDot();" in SESSIONS_JS
+        assert "S.busy=true;" + self._GUARD in SESSIONS_JS
 
     def test_loadsession_active_stream_path_calls_update(self):
-        assert "S.busy=!!activeStreamId;_updateActiveRunDot();" in SESSIONS_JS
+        assert "S.busy=!!activeStreamId;" + self._GUARD in SESSIONS_JS
+
+    def test_every_per_assignment_call_is_guarded(self):
+        definition = SESSIONS_JS.index("function _updateActiveRunDot()")
+        call_lines = [
+            line
+            for line in SESSIONS_JS[:definition].splitlines()
+            if "_updateActiveRunDot();" in line
+        ]
+        assert call_lines, "expected guarded _updateActiveRunDot() call sites in sessions.js"
+        for line in call_lines:
+            guarded = "typeof _updateActiveRunDot==='function'" in line
+            wrapped = "try{_updateActiveRunDot();}catch(_){}" in line
+            assert guarded or wrapped, f"unguarded _updateActiveRunDot() call: {line.strip()}"

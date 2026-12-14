@@ -1642,7 +1642,7 @@ function _reconcileActiveSessionIdleStateFromList(serverRows) {
     return false;
   }
   let changed=false;
-  if (S.busy) { S.busy=false;_updateActiveRunDot(); changed=true; }
+  if (S.busy) { S.busy=false;if(typeof _updateActiveRunDot==='function') _updateActiveRunDot(); changed=true; }
   if (S.activeStreamId) { S.activeStreamId=null; changed=true; }
   if (INFLIGHT&&INFLIGHT[sid]) {
     delete INFLIGHT[sid];
@@ -2602,7 +2602,7 @@ async function newSession(flash, options={}){
     }
     // Reset per-session visual state: a fresh chat is idle even if another
     // conversation is still streaming in the background.
-    S.busy=false;_updateActiveRunDot();
+    S.busy=false;if(typeof _updateActiveRunDot==='function') _updateActiveRunDot();
     S.activeStreamId=null;
     updateSendBtn();
     setStatus('');
@@ -3258,7 +3258,7 @@ async function loadSession(sid){
   // precede the acknowledge repaint.)
   if(!activeStreamId){
     S.activeStreamId=null;
-    S.busy=false;_updateActiveRunDot();
+    S.busy=false;if(typeof _updateActiveRunDot==='function') _updateActiveRunDot();
     if(INFLIGHT[sid]){
       delete INFLIGHT[sid];
       if(typeof clearInflightState==='function') clearInflightState(sid);
@@ -3378,7 +3378,7 @@ async function loadSession(sid){
     }
     // Refresh todos from cold-load or persisted INFLIGHT before painting.
     if(typeof _hydrateTodosFromSession==='function') _hydrateTodosFromSession(S.session);
-    S.busy=!!activeStreamId;_updateActiveRunDot();  // #4354: Only assert busy if server confirms active stream.
+    S.busy=!!activeStreamId;if(typeof _updateActiveRunDot==='function') _updateActiveRunDot();  // #4354: Only assert busy if server confirms active stream.
     // appendLiveToolCard() is guarded by S.activeStreamId; restore it before
     // replaying persisted live tools so the compact Activity count survives
     // switching away from and back to an active chat (#1715).
@@ -3551,7 +3551,7 @@ async function loadSession(sid){
     activeStreamId = activeStreamId || ((S.activeStreamId && S.session && S.session.session_id===sid) ? S.activeStreamId : null);
 
     if(activeStreamId){
-      S.busy=true;_updateActiveRunDot();
+      S.busy=true;if(typeof _updateActiveRunDot==='function') _updateActiveRunDot();
       S.activeStreamId=activeStreamId;
       // #7640: same reattach validation as the `reattach` branch above.
       if(INFLIGHT[sid]) _normalizeInflightReplayCursorForReattach(INFLIGHT[sid]);
@@ -3579,7 +3579,7 @@ async function loadSession(sid){
       if(typeof startClarifyPolling==='function') startClarifyPolling(sid);
       if(typeof _fetchYoloState==='function') _fetchYoloState(sid,{gen:_loadGeneration});
     }else{
-      S.busy=false;_updateActiveRunDot();
+      S.busy=false;if(typeof _updateActiveRunDot==='function') _updateActiveRunDot();
       S.activeStreamId=null;
       updateSendBtn();
       setStatus('');

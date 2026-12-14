@@ -698,3 +698,31 @@ console.log(JSON.stringify({
     assert out["cleared"] is True
     assert out["busy"] is False
     assert out["dotClass"] == "active-run-dot-hidden"
+
+
+def test_reconcile_idle_body_runs_without_update_dot_helper(tmp_path):
+    """Harnesses that extract one function (``loadSession``, ``newSession``,
+    ``_reconcileActiveSessionIdleStateFromList``) run it without the module-level
+    ``_updateActiveRunDot`` helper; the busy repaint must be a no-op, not a
+    ReferenceError that aborts the body mid-way."""
+    fn = _extract_function(
+        SESSIONS_JS.read_text(encoding="utf-8"),
+        "_reconcileActiveSessionIdleStateFromList",
+    )
+    script = f"""
+const S = {{ session: {{ session_id: 'ses-1', active_stream_id: 'turn-1' }}, busy: true, activeStreamId: 'turn-1' }};
+const INFLIGHT = {{ 'ses-1': {{ streamId: 'turn-1', messages: [] }} }};
+const LIVE_STREAMS = {{}};
+const _sessionStreamingById = new Map();
+function _sendInProgressFor() {{ return false; }}
+function _isServerIdleSessionRow() {{ return true; }}
+function _hasOwnedOpenLiveStream() {{ return false; }}
+function _forgetObservedStreamingSession() {{}}
+{fn}
+const changed = _reconcileActiveSessionIdleStateFromList([
+    {{ session_id: 'ses-1', is_streaming: false, active_stream_id: null }},
+]);
+console.log(JSON.stringify({{ changed: changed, busy: S.busy, retained: !!INFLIGHT['ses-1'] }}));
+"""
+    out = _run_node(tmp_path, script)
+    assert out == {"changed": True, "busy": False, "retained": False}
