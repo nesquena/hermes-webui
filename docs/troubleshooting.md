@@ -715,9 +715,9 @@ python3 -c "import agent.memory_manager as m; print('claim_instance:', callable(
 
 **Symptom.** A chat or a background job (for example title generation or compression) in a named profile reports a provider or tool as not configured, while the default profile works with the same key.
 
-**Why.** Named profiles no longer inherit keys from the default profile's `.env`. Each profile needs its own.
+**Why.** With a current Hermes Agent, named profiles no longer inherit keys from the default profile's `.env`. Each profile needs its own.
 
-**Diagnostic commands.** Replace `KEY_NAME` with the key the profile reports as missing, and `~/.hermes` with your Hermes home if it is elsewhere. Each command prints a count, never a value (a missing `.env` prints an error instead).
+**Diagnostic commands.** Replace `KEY_NAME` with the key the profile reports as missing, `<name>` with the profile's name, and `~/.hermes` with your Hermes home if it is elsewhere. Each command prints a count, never a value (a missing `.env` prints an error instead).
 
 ```bash
 grep -cE '^[[:space:]]*(export[[:space:]]+)?KEY_NAME[[:space:]]*=[[:space:]]*[^[:space:]#]' ~/.hermes/.env                  # set in the default profile's .env?

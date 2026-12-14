@@ -188,6 +188,61 @@ def test_a_process_profile_save_still_updates_the_process_env(tree, monkeypatch,
         assert key in profiles._loaded_profile_env_keys, "the process profile's reload no longer tracks its keys"
 
 
+# ── linking Claude Code credentials clears Anthropic keys in that profile only ──
+
+ROOT_ANTHROPIC = {"ANTHROPIC_API_KEY": "DUMMY_ROOT_ANTHROPIC_KEY", "ANTHROPIC_TOKEN": "DUMMY_ROOT_ANTHROPIC_TOKEN"}
+BETA_ANTHROPIC = {"ANTHROPIC_API_KEY": "DUMMY_BETA_ANTHROPIC_KEY", "ANTHROPIC_TOKEN": "DUMMY_BETA_ANTHROPIC_TOKEN"}
+
+
+def _with_anthropic_keys(monkeypatch, homes, write_fails):
+    """Root's Anthropic values in its .env and (loaded at startup) the process env; beta has its own."""
+    _write_env(homes["default"], {**ROOT_ENV, **ROOT_ANTHROPIC})
+    _write_env(homes["beta"], {**BETA_ENV, **BETA_ANTHROPIC})
+    for key, value in ROOT_ANTHROPIC.items():
+        monkeypatch.setenv(key, value)
+    if write_fails:  # the locked process-env clear must not depend on the .env write succeeding
+        def _fail(_env_path, _updates):
+            raise RuntimeError("env write failed")
+
+        monkeypatch.setattr(providers, "_write_env_file", _fail)
+
+
+def _anthropic_env() -> dict:
+    return {key: os.environ.get(key) for key in ROOT_ANTHROPIC}
+
+
+@pytest.mark.parametrize("write_fails", [False, True], ids=["env-written", "env-write-fails"])
+def test_linking_anthropic_for_a_named_profile_leaves_the_process_env_alone(tree, monkeypatch, write_fails):
+    import api.oauth as oauth
+
+    _with_anthropic_keys(monkeypatch, tree, write_fails)
+    root_env_before = (tree["default"] / ".env").read_bytes()
+    beta = _act_as(monkeypatch, tree, "beta")
+
+    oauth._link_anthropic_credentials(beta)
+
+    assert _anthropic_env() == ROOT_ANTHROPIC, "a named profile's link cleared the server's Anthropic env"
+    assert (tree["default"] / ".env").read_bytes() == root_env_before
+    assert not (tree["default"] / "auth.json").exists()
+    assert _read_env(beta) == (BETA_ENV if not write_fails else {**BETA_ENV, **BETA_ANTHROPIC})
+    marker = json.loads((beta / "auth.json").read_text(encoding="utf-8"))["credential_pool"]["anthropic"][0]
+    assert marker["source"] == "claude_code_linked"
+
+
+@pytest.mark.parametrize("write_fails", [False, True], ids=["env-written", "env-write-fails"])
+def test_linking_anthropic_for_the_process_profile_still_clears_the_process_env(tree, monkeypatch, write_fails):
+    import api.oauth as oauth
+
+    _with_anthropic_keys(monkeypatch, tree, write_fails)
+    root = _act_as(monkeypatch, tree, "default")
+
+    oauth._link_anthropic_credentials(root)
+
+    assert _anthropic_env() == {key: None for key in ROOT_ANTHROPIC}, "the process profile's link left stale values"
+    assert _read_env(root) == (ROOT_ENV if not write_fails else {**ROOT_ENV, **ROOT_ANTHROPIC})
+    assert _read_env(tree["beta"]) == {**BETA_ENV, **BETA_ANTHROPIC}
+
+
 # ── the root-launch exception (a sticky named process profile, launched from root) ─────────────
 
 

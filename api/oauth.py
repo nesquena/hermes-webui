@@ -341,7 +341,8 @@ def _clear_anthropic_env_values(hermes_home: Path) -> None:
 
     The .env write path already clears os.environ while holding the streaming
     env lock. Keep a locked process-env clear here too so import/write failures
-    cannot leave or partially clear stale Anthropic fallbacks.
+    cannot leave or partially clear stale Anthropic fallbacks. Only the process
+    profile's own home feeds that env; another profile's clear stays in its .env.
     """
     try:
         from api.providers import _write_env_file
@@ -352,7 +353,10 @@ def _clear_anthropic_env_values(hermes_home: Path) -> None:
         )
     except Exception as exc:
         logger.warning("Failed to clear Anthropic env values: %s", exc)
-    _clear_process_anthropic_env_values()
+    from api.profiles import _is_process_profile_home
+
+    if _is_process_profile_home(Path(hermes_home)):
+        _clear_process_anthropic_env_values()
 
 
 def _link_anthropic_credentials(hermes_home: Path) -> None:
