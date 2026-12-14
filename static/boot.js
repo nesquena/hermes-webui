@@ -3132,6 +3132,17 @@ $('msg').addEventListener('keydown',e=>{
     }
   }
 });
+// Focus leaving the composer closes its slash/path suggestions: only #msg drives
+// the list, so left open it floats over the page and a later Enter in the
+// composer picks a row the user walked away from. Picking a row keeps focus
+// (its mousedown is prevented); a press on the list itself (its scrollbar) or
+// switching windows keeps the list, as before.
+$('msg').addEventListener('blur',()=>{
+  const dd=$('cmdDropdown');
+  if(!dd||!dd.classList.contains('open')||!document.hasFocus()||dd.matches(':hover')) return;
+  hideCmdDropdown();
+  if(typeof markSlashDropdownDismissed==='function') markSlashDropdownDismissed();
+});
 // B14: Cmd/Ctrl+K creates a new chat from anywhere
 // True when Enter belongs to the focused element rather than to a page-level
 // shortcut: text entry, and anything a keyboard user activates with Enter

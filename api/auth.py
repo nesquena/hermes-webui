@@ -905,6 +905,77 @@ def _clear_auth_cookie_header() -> str:
     return cookie[name].OutputString()
 
 
+# Explicit Sign Out marker. POST /api/auth/logout sets it; while it is valid,
+# GET /login renders the form only, without reconciling a trusted proxy header
+# into a fresh session and without redirecting an authenticated client, so the
+# "login" page Sign Out lands on cannot undo the sign-out. The value is a
+# signed issue time so the server enforces the lifetime. A missing, forged or
+# stale value only means "no marker", so it can never grant access or pick a
+# redirect target.
+SIGNED_OUT_MARKER_TTL = 600
+_SIGNED_OUT_MARKER_RE = re.compile(r'([0-9]{1,12})\.([0-9a-f]{64})')
+
+
+def _signed_out_marker_name() -> str:
+    return f'{_resolve_cookie_name()}_signed_out'
+
+
+def _signed_out_marker_sig(issued: str) -> str:
+    return hmac.new(_signing_key(), f'signed-out:{issued}'.encode(), hashlib.sha256).hexdigest()
+
+
+def set_signed_out_marker(handler) -> None:
+    issued = str(int(time.time()))
+    cookie = http.cookies.SimpleCookie()
+    name = _signed_out_marker_name()
+    cookie[name] = f'{issued}.{_signed_out_marker_sig(issued)}'
+    cookie[name]['httponly'] = True
+    cookie[name]['samesite'] = 'Lax'
+    cookie[name]['path'] = '/'
+    cookie[name]['max-age'] = str(SIGNED_OUT_MARKER_TTL)
+    if _is_secure_context(handler):
+        cookie[name]['secure'] = True
+    handler.send_header('Set-Cookie', cookie[name].OutputString())
+
+
+def has_signed_out_marker(handler) -> bool:
+    match = _SIGNED_OUT_MARKER_RE.fullmatch(read_cookie(handler, _signed_out_marker_name()) or '')
+    if not match:
+        return False
+    issued, sig = match.groups()
+    if not hmac.compare_digest(sig, _signed_out_marker_sig(issued)):
+        return False
+    return 0 <= time.time() - int(issued) <= SIGNED_OUT_MARKER_TTL
+
+
+def _expired_signed_out_marker_header(handler) -> str:
+    cookie = http.cookies.SimpleCookie()
+    name = _signed_out_marker_name()
+    cookie[name] = ''
+    cookie[name]['httponly'] = True
+    cookie[name]['samesite'] = 'Lax'
+    cookie[name]['path'] = '/'
+    cookie[name]['max-age'] = '0'
+    if _is_secure_context(handler):
+        cookie[name]['secure'] = True
+    return cookie[name].OutputString()
+
+
+def existing_session_info(handler) -> dict | None:
+    """The request's own existing session, without reconciling anything.
+
+    Unlike ensure_trusted_auth_session(), this cannot mint, replace or
+    invalidate a session or queue a cookie. A trusted session counts only
+    while it still matches the identity the trusted proxy asserts for this
+    request, the same check ensure_trusted_auth_session() applies.
+    """
+    cookie_value = parse_cookie(handler)
+    info = get_session_info(cookie_value) if cookie_value else None
+    if info and info.get('auth_type') == 'trusted':
+        return info if _trusted_session_matches(info, _trusted_header_identity(handler)) else None
+    return info
+
+
 def _build_profile_cookie_header(name: str, session_cookie_value: str | None) -> str:
     from api.helpers import build_profile_cookie
 
@@ -962,6 +1033,24 @@ def get_trusted_auth_logout_url() -> str | None:
     return value or None
 
 
+def _trusted_header_identity(handler) -> tuple[str, str | None] | None:
+    """(username, bound profile) a trusted proxy asserts for this request, or None."""
+    if not is_trusted_auth_enabled():
+        return None
+    from api.routes import _raw_peer_is_trusted_proxy
+
+    if not _raw_peer_is_trusted_proxy(handler):
+        return None
+    username = _trusted_auth_username(handler)
+    if not username:
+        return None
+    return username, _trusted_auth_bound_profile(handler)
+
+
+def _trusted_session_matches(info: dict | None, identity: tuple[str, str | None] | None) -> bool:
+    return bool(info and identity and (info.get('username'), info.get('bound_profile')) == identity)
+
+
 def _remember_trusted_auth_session(handler, info: dict | None, cookie_value: str | None = None) -> dict | None:
     handler._trusted_auth_session_reconciled = info
     if info and info.get('auth_type') == 'trusted':
@@ -1008,26 +1097,14 @@ def ensure_trusted_auth_session(handler) -> dict | None:
     info = get_session_info(cookie_value) if cookie_value and verify_session(cookie_value) else None
     if info and info.get('auth_type') != 'trusted':
         return _remember_trusted_auth_session(handler, info)
-    if not is_trusted_auth_enabled():
+    identity = _trusted_header_identity(handler)
+    if identity is None:
         if info:
             invalidate_session(cookie_value)
             handler._trusted_auth_session_rejected = True
         return _remember_trusted_auth_session(handler, None)
-    from api.routes import _raw_peer_is_trusted_proxy
-
-    if not _raw_peer_is_trusted_proxy(handler):
-        if info:
-            invalidate_session(cookie_value)
-            handler._trusted_auth_session_rejected = True
-        return _remember_trusted_auth_session(handler, None)
-    username = _trusted_auth_username(handler)
-    if not username:
-        if info:
-            invalidate_session(cookie_value)
-            handler._trusted_auth_session_rejected = True
-        return _remember_trusted_auth_session(handler, None)
-    bound_profile = _trusted_auth_bound_profile(handler)
-    if info and info.get('username') == username and info.get('bound_profile') == bound_profile:
+    username, bound_profile = identity
+    if _trusted_session_matches(info, identity):
         _apply_trusted_session_profile(handler, bound_profile, cookie_value)
         return _remember_trusted_auth_session(handler, info, cookie_value)
     if info:
@@ -1409,6 +1486,9 @@ def _is_secure_context(handler=None) -> bool:
 def set_auth_cookie(handler, cookie_value) -> None:
     """Set the auth cookie on the response."""
     handler.send_header('Set-Cookie', _auth_cookie_header(cookie_value, handler))
+    # Signing in ends the "just signed out" window, so /login redirects again.
+    if read_cookie(handler, _signed_out_marker_name()) is not None:
+        handler.send_header('Set-Cookie', _expired_signed_out_marker_header(handler))
 
 
 def clear_auth_cookie(handler) -> None:
