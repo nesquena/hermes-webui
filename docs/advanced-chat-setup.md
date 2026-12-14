@@ -517,7 +517,8 @@ Idempotency-Key: 5f0c2a8e-4b1d-4c3e-9a77-1d2e3f405162
   starts.
 - **Unfingerprintable body:** a body nested so deeply that it can be parsed but
   not serialized again (at the edge of the parser's nesting limit, seen on
-  Python 3.11) runs as a plain request, as if it had no key.
+  Python 3.11) is refused with `400` and code
+  `idempotency_fingerprint_invalid`; no turn starts.
 - **Concurrent duplicate:** a retry that arrives while the first attempt is still
   being admitted waits up to 10 seconds and then replays its result. If the
   first attempt is still undecided after that, the retry gets `409` with code
