@@ -2281,7 +2281,7 @@ def profile_env_for_thread_readonly(
     thread_env["HERMES_HOME"] = str(profile_home_path)
     try:
         _thread_ctx.env = thread_env
-        _thread_ctx.block_process_env_fallback = not allow_process_env_fallback
+        _thread_ctx.block_process_env_fallback = previous_block or not allow_process_env_fallback
         yield
     finally:
         _thread_ctx.block_process_env_fallback = previous_block

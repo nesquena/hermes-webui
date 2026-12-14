@@ -208,7 +208,7 @@ def routes_env(monkeypatch, tree):  # noqa: F811
         it; returns ``(status, payload, record)``, ``record["kwargs"]`` only when an agent was built."""
         session = models.Session(
             session_id=f"rtps-{handler_name}-{profile or 'root'}-{uuid.uuid4().hex[:8]}", workspace=str(tree["ws"]),
-            messages=[dict(m) for m in MESSAGES] if handler_name == "compress" else [], context_messages=[],
+            messages=[dict(m) for m in MESSAGES] if handler_name.startswith("compress") else [], context_messages=[],
             model=model, model_provider=provider, profile=profile,
         )
         session.save(touch_updated_at=False)
@@ -221,6 +221,14 @@ def routes_env(monkeypatch, tree):  # noqa: F811
         handler = _Handler()
         body = {"session_id": session.session_id}
         persisted.clear()
+        if handler_name == "compress_job":  # /compress/start's job, on its own worker thread
+            jobs = {session.session_id: {"status": "running"}}
+            monkeypatch.setattr(routes, "_MANUAL_COMPRESSION_JOBS", jobs)
+            job_thread = threading.Thread(target=routes._run_manual_compression_job, args=(session.session_id, body))
+            job_thread.start()
+            job_thread.join(30)
+            assert not job_thread.is_alive(), "the compression job did not finish"
+            return jobs[session.session_id]["status"], jobs[session.session_id], record
         profiles.set_request_profile(profile or "default")
         try:
             if handler_name == "chat_sync":
@@ -518,3 +526,74 @@ def test_sync_routing_caller_still_blocks_inside_the_process_profiles_request_sc
     env, block = seen["routing"]
     assert block is True and env["HERMES_HOME"] == str(tree["alpha"]), "the routing caller lost its blocked scope"
     assert not record["call"]["block"], "the request scope did not restore its own state after the routing scope"
+
+
+# ── A nested request scope never lifts an enclosing fallback block ────────────────────────────────────
+
+def test_async_compression_job_keeps_the_process_profiles_own_fallback_key_while_another_worker_mirrors(
+        routes_env, alpha_is_the_process_profile, tree, monkeypatch):  # noqa: F811
+    """The real /compress/start job runs the handler inside alpha's background-worker scope (fallback blocked);
+    the handler's request scope must keep that block, so ``key_env: CORP_KEY`` (unset for alpha) falls to
+    alpha's own ``CUSTOM_CORP_API_KEY`` instead of the CORP_KEY a concurrent beta worker mirrored."""
+    import api.routes as routes
+
+    with (tree["alpha"] / ".env").open("a", encoding="utf-8") as fh:
+        fh.write("CUSTOM_CORP_API_KEY=alpha-fallback-v\n")
+    with (tree["beta"] / ".env").open("a", encoding="utf-8") as fh:
+        fh.write("CORP_KEY=beta-worker-v\n")
+    real_handler = routes._handle_session_compress
+    entered, release = threading.Event(), threading.Event()
+    failures: list = []
+    seen: dict = {}
+
+    def beta_worker():
+        try:
+            with profiles.profile_env_for_background_worker("beta", "concurrent worker", scope_skill_modules=False):
+                entered.set()
+                if not release.wait(15):
+                    raise AssertionError("release barrier timed out")
+        except BaseException as exc:  # noqa: BLE001 - reported on the test thread
+            failures.append(exc)
+            entered.set()
+
+    def handler_once_beta_mirrors(handler, body):  # called by the real job inside its own worker scope
+        seen["outer_block"] = _thread_ctx_state()[1]
+        worker = threading.Thread(target=beta_worker, daemon=True)
+        worker.start()
+        try:
+            if entered.wait(15) and not failures:
+                seen["mirrored"] = os.environ.get("CORP_KEY")
+            return real_handler(handler, body)
+        finally:
+            release.set()
+            worker.join(15)
+            seen["worker_done"] = not worker.is_alive()
+
+    monkeypatch.setattr(routes, "_handle_session_compress", handler_once_beta_mirrors)
+    status, job, record = routes_env("compress_job", profile="alpha")
+    assert not failures, failures
+    assert seen == {"outer_block": True, "mirrored": "beta-worker-v", "worker_done": True}, seen
+    assert status == "done", job
+    assert record["kwargs"]["api_key"] == "alpha-fallback-v", "the job used the concurrent worker's key"
+    assert record["call"]["block"] is True, "the request scope lifted the job's fallback block"
+
+
+@pytest.mark.parametrize("profile, include_root", [("alpha", False), ("default", True)])
+def test_readonly_scope_opt_in_keeps_an_enclosing_block_and_restores_it(
+        routes_env, tree, monkeypatch, profile, include_root):  # noqa: F811
+    from api.config import _thread_ctx
+
+    monkeypatch.setattr(_thread_ctx, "env", {"OUTER": "outer-v"}, raising=False)
+    monkeypatch.setattr(_thread_ctx, "block_process_env_fallback", True, raising=False)
+    with profiles.profile_env_for_thread_readonly(profile, "nested probe", include_root=include_root,
+                                                  allow_process_env_fallback=True):
+        env, block = _thread_ctx_state()
+        assert block is True, "a nested opt-in lifted the enclosing block"
+        assert env["HERMES_HOME"] == str(tree[profile])
+        assert config_mod._thread_local_env_value("PROOF_LAUNCH_ONLY") == "", "os.environ was readable"
+    assert _thread_ctx_state() == ({"OUTER": "outer-v"}, True)
+    with pytest.raises(RuntimeError, match="nested raise"):
+        with profiles.profile_env_for_thread_readonly(profile, "nested probe", include_root=include_root,
+                                                      allow_process_env_fallback=True):
+            raise RuntimeError("nested raise")
+    assert _thread_ctx_state() == ({"OUTER": "outer-v"}, True)
