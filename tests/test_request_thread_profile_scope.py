@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 
 import api.config as config_mod
+import api.paths as paths
 import api.profiles as profiles
 from tests.test_named_turn_secret_scope import _AGENT, SENTINEL, needs_agent, tree  # noqa: F401
 
@@ -326,3 +327,45 @@ def test_scope_is_released_on_every_exit_and_the_next_request_sees_nothing_bound
     if _AGENT:
         assert record["call"]["home"] == tree["default"] and record["call"]["secret"]["CORP_KEY"] == "root-corp-v"
     assert _thread_state() == before
+
+
+# ── A server launched on a named profile keeps that profile's own launch env readable ──────────────────
+
+LAUNCH_CORP = "launch-corp-v"
+
+
+@pytest.fixture
+def alpha_is_the_process_profile(monkeypatch, tree, routes_env):  # noqa: F811
+    """The server was launched on alpha (its home is the process home); CORP_KEY came only with the launch
+    env (os.environ), and no profile's .env holds it. Applied over ``routes_env``'s root-launched setup."""
+    alpha = tree["alpha"]
+    for name in ("default", "alpha", "beta"):
+        env_file = tree[name] / ".env"
+        lines = env_file.read_text(encoding="utf-8").splitlines(keepends=True)
+        env_file.write_text("".join(ln for ln in lines if not ln.startswith("CORP_KEY=")), encoding="utf-8")
+    monkeypatch.delenv("HERMES_WEBUI_ISOLATED_PROFILE", raising=False)
+    monkeypatch.setattr(profiles, "_active_profile", "alpha")
+    monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME", str(alpha))
+    monkeypatch.setattr(profiles, "_PROCESS_PROFILE_HOME", str(alpha))
+    monkeypatch.setattr(paths, "STARTUP_ENV", types.MappingProxyType({"CORP_KEY": LAUNCH_CORP, "HERMES_HOME": str(alpha)}))
+    monkeypatch.setenv("HERMES_HOME", str(alpha))
+    monkeypatch.setenv("CORP_KEY", LAUNCH_CORP)
+    if _AGENT:
+        monkeypatch.setattr(HC, "_PINNED_PROCESS_HERMES_HOME", str(alpha))
+    assert profiles._is_process_profile_home(alpha)
+    for name in ("default", "alpha", "beta"):
+        assert "CORP_KEY" not in profiles._read_profile_dotenv(tree[name]), name
+    return alpha
+
+
+@pytest.mark.parametrize("handler_name", HANDLERS)
+def test_process_profile_session_uses_its_own_launch_env_custom_key(
+        routes_env, alpha_is_the_process_profile, handler_name):
+    status, payload, record = routes_env(handler_name, profile="alpha")
+    assert status == 200, payload
+    assert record["kwargs"]["api_key"] == LAUNCH_CORP, "the process profile lost its own launch-env key"
+    assert record["call"]["thread_corp"] is None and not record["call"]["block"], record["call"]
+    if _AGENT:
+        assert record["call"]["home"] == alpha_is_the_process_profile
+        assert record["call"]["secret"]["CORP_KEY"] == LAUNCH_CORP
+    assert _thread_state()["env"] == {} and not _thread_state()["block"]

@@ -33069,7 +33069,7 @@ def _session_profile_request_scope(session, purpose):
     ``key_env`` / ``${VAR}`` / ``CUSTOM_<SLUG>_API_KEY``) never fall through to the server's os.environ.
     Thread/context-local only: nothing is mirrored into os.environ and no lock is taken. Yields
     ``(profile_home, memory_fail_closed_reason)``; released in reverse on every exit."""
-    from api.profiles import profile_env_for_thread_readonly
+    from api.profiles import _is_process_profile_home, profile_env_for_thread_readonly
 
     profile_home = session_profile_home_or_empty(session)
     with contextlib.ExitStack() as stack:
@@ -33080,7 +33080,8 @@ def _session_profile_request_scope(session, purpose):
             pass
         else:
             stack.callback(reset_routed_profile_secret_scope, bind_routed_profile_secret_scope(profile_home))
-        stack.enter_context(profile_env_for_thread_readonly(session, purpose, logger_override=logger))
+        if not _is_process_profile_home(profile_home):
+            stack.enter_context(profile_env_for_thread_readonly(session, purpose, logger_override=logger))
         yield profile_home, reason
 
 
