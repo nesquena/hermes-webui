@@ -398,6 +398,8 @@ def test_voice_turn_baseline_avoids_previous_answer():
     assert "currentSid!==_voiceTurnBaselineSid" in boot
     assert "S._bootReady" in boot
     assert "setTimeout(startWhenReady,250)" in boot
+    assert "_voiceRestorePending=true;" in boot
+    assert "_voiceModeState==='thinking'||_voiceModeState==='listening'||_voiceRestorePending" in boot
     assert "const rows=document.querySelectorAll" not in boot.split("function _voiceTurnWatchStart(){", 1)[1].split("},250);", 1)[0]
 
 

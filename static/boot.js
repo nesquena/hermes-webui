@@ -2419,6 +2419,7 @@ window.renderTranscript=function(container, messages, opts){
   let _voiceTurnBaseline=null;
   let _voiceTurnBaselineSid=null;
   let _voiceRestoreTimer=null;
+  let _voiceRestorePending=false;
   let _recognition=null;
   let _silenceTimer=null;
   // Capture the session id at thinking-time so the TTS callback won't read
@@ -2590,6 +2591,7 @@ window.renderTranscript=function(container, messages, opts){
 
   function _startListening(){
     if(!_voiceModeActive) return;
+    _voiceRestorePending=false;
     if(_micOriginNeedsSecureContext()){
       _deactivate();
       showToast(t('mic_insecure_origin'));
@@ -3129,7 +3131,7 @@ window.renderTranscript=function(container, messages, opts){
     if(_voiceModeActive&&last&&marker&&last.dataset.voiceTurnSpoken===marker) return;
     if(_voiceModeActive&&last&&marker&&(hasSpeech||busy===false)){
       last.dataset.voiceTurnSpoken=marker;
-      const rearm=(_voiceModeState==='thinking'||_voiceModeState==='listening');
+      const rearm=(_voiceModeState==='thinking'||_voiceModeState==='listening'||_voiceRestorePending);
       clearTimeout(_silenceTimer);
       if(typeof _recognition!=='undefined'&&_recognition){
         try{_recognition.abort();}catch(_){}
@@ -3172,6 +3174,7 @@ window.renderTranscript=function(container, messages, opts){
     _voiceTurnWatchStop();
     _voiceTurnBaseline=null;
     _voiceTurnBaselineSid=null;
+    _voiceRestorePending=false;
     if(_voiceRestoreTimer){ clearTimeout(_voiceRestoreTimer); _voiceRestoreTimer=null; }
     try{ localStorage.removeItem('hermes-voice-mode-active'); }catch(_){}
     _voiceModeState='idle';
@@ -3200,6 +3203,7 @@ window.renderTranscript=function(container, messages, opts){
     try{ saved=localStorage.getItem('hermes-voice-mode-active')==='true'; }catch(_){ return; }
     if(!saved) return;
     _voiceModeActive=true;
+    _voiceRestorePending=true;
     modeBtn.classList.add('active');
     _setButtonTooltip(modeBtn, t('voice_mode_toggle_active'));
     const startWhenReady=function(){
