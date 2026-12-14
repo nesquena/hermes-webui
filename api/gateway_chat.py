@@ -24,6 +24,7 @@ from api.config import (
     STREAM_LAST_EVENT_ID,
     STREAM_LIVE_TOOL_CALLS,
     STREAM_PARTIAL_TEXT,
+    STREAM_REASONING_CANCEL_TAIL,
     STREAM_REASONING_TEXT,
     _get_session_agent_lock,
     _parse_provider_qualified_model_id,
@@ -3301,6 +3302,7 @@ def _run_gateway_chat_streaming(
                 CANCEL_FLAGS[stream_id] = cancel_event
                 STREAM_PARTIAL_TEXT[stream_id] = ""
                 STREAM_REASONING_TEXT[stream_id] = ""
+                STREAM_REASONING_CANCEL_TAIL[stream_id] = ""
                 STREAM_LIVE_TOOL_CALLS[stream_id] = []
                 register_active_run(
                     stream_id,
@@ -3368,6 +3370,15 @@ def _run_gateway_chat_streaming(
     # tail window (a held token prefix must never splice onto a reasoning frame).
     _reasoning_redactor = StreamDeltaRedactor()
 
+    def feed_reasoning(delta):
+        """Redact one reasoning delta and refresh Stop's held-tail snapshot."""
+        safe = _reasoning_redactor.feed(delta)
+        # Live/replay consumers still see only ``safe``. Stop's authoritative
+        # snapshot additionally reads this redacted, non-destructive projection
+        # of text already received but not yet safe to publish as its own frame.
+        STREAM_REASONING_CANCEL_TAIL[stream_id] = _reasoning_redactor.snapshot_tail()
+        return safe
+
     def release_reasoning_tail():
         """Release the held reasoning tail as one reasoning frame.
 
@@ -3381,6 +3392,7 @@ def _run_gateway_chat_streaming(
         would re-open a tail window and hold the very text we just released.
         """
         held = _reasoning_redactor.flush()
+        STREAM_REASONING_CANCEL_TAIL[stream_id] = ""
         if held:
             put_gateway_event("reasoning", {"text": held})
         return bool(held)
@@ -3547,6 +3559,10 @@ def _run_gateway_chat_streaming(
                             and isinstance(data.get("text"), str)
                         ):
                             _safe_delta = _redactor.feed(data["text"])
+                            if event_name == "reasoning":
+                                STREAM_REASONING_CANCEL_TAIL[stream_id] = (
+                                    _reasoning_redactor.snapshot_tail()
+                                )
                             if not _safe_delta:
                                 return
                             data = {**data, "text": _safe_delta}
@@ -3765,7 +3781,7 @@ def _run_gateway_chat_streaming(
                                 # reasoning delta continues the same prose, so
                                 # consecutive reasoning frames must keep one
                                 # tail window or a split secret reassembles.
-                                _safe_reason = _reasoning_redactor.feed(
+                                _safe_reason = feed_reasoning(
                                     str(event_payload.get("text") or "")
                                 )
                                 if not _safe_reason:
@@ -3809,7 +3825,7 @@ def _run_gateway_chat_streaming(
                             # contract here as in the runs relay. The snapshot
                             # mirror happens inside put_gateway_event, so do
                             # NOT also append the delta here (that doubles it).
-                            _safe_reason = _reasoning_redactor.feed(reason_delta)
+                            _safe_reason = feed_reasoning(reason_delta)
                             if _safe_reason:
                                 put_gateway_event("reasoning", {"text": _safe_reason})
                         sse_event = "message"
@@ -3902,9 +3918,7 @@ def _run_gateway_chat_streaming(
             # session snapshot reads STREAM_REASONING_TEXT. This direct
             # chat-completions path has no reconnect, so a held marker opening
             # letter would otherwise never reach the saved turn.
-            _held_reason = _reasoning_redactor.flush()
-            if _held_reason:
-                put_gateway_event("reasoning", {"text": _held_reason})
+            release_reasoning_tail()
             saved_reasoning = STREAM_REASONING_TEXT.get(stream_id, "")
             if saved_reasoning:
                 assistant_msg["reasoning"] = saved_reasoning
@@ -4160,6 +4174,7 @@ def _run_gateway_chat_streaming(
             STREAM_GOAL_RELATED.pop(stream_id, None)
             STREAM_PARTIAL_TEXT.pop(stream_id, None)
             STREAM_REASONING_TEXT.pop(stream_id, None)
+            STREAM_REASONING_CANCEL_TAIL.pop(stream_id, None)
             STREAM_LIVE_TOOL_CALLS.pop(stream_id, None)
             STREAM_LAST_EVENT_ID.pop(stream_id, None)
             STREAMS.pop(stream_id, None)

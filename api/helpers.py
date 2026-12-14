@@ -1564,6 +1564,18 @@ class StreamDeltaRedactor:
             return tail
         return _redact_text(tail, _enabled=True)
 
+    def snapshot_tail(self) -> str:
+        """Return the redacted held tail without releasing it.
+
+        Cancellation snapshots need text the provider has already delivered even
+        while the live stream must keep holding it for cross-delta masking. This
+        projection is deliberately separate from ``flush()``: reading it must not
+        open the tail window or permit a late reasoning event after Stop.
+        """
+        if not self._enabled or not self._tail:
+            return self._tail
+        return _redact_text(self._tail, _enabled=True)
+
 
 def flush_stream_delta_tail(delta_redactor, put) -> bool:
     """Release the redactor's held tail as a token frame before a boundary.

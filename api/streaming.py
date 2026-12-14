@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 from api.config import (
     get_config,
     STREAMS, STREAMS_LOCK, CANCEL_FLAGS, AGENT_INSTANCES, STREAM_PARTIAL_TEXT,
-    STREAM_REASONING_TEXT, STREAM_LIVE_TOOL_CALLS,
+    STREAM_REASONING_TEXT, STREAM_REASONING_CANCEL_TAIL, STREAM_LIVE_TOOL_CALLS,
     STREAM_LAST_EVENT_ID,
     stream_owned_registries,
     release_stream_owned_registries,
@@ -20028,6 +20028,18 @@ def _cancel_stream_impl(
             _live_reasoning = getattr(_live_config, 'STREAM_REASONING_TEXT', STREAM_REASONING_TEXT)
             if _live_reasoning is not STREAM_REASONING_TEXT:
                 _snap_reasoning = _live_reasoning.get(stream_id, '')
+        # The Gateway redactor may already have received text that it correctly
+        # still holds back from live/replay publication. Stop's authoritative
+        # snapshot must include that redacted tail; reading only the emitted
+        # mirror here is what previously saved "Let me thin" after "Let me think".
+        _snap_reasoning_tail = STREAM_REASONING_CANCEL_TAIL.get(stream_id, '')
+        _live_reasoning_tail = getattr(
+            _live_config, 'STREAM_REASONING_CANCEL_TAIL', STREAM_REASONING_CANCEL_TAIL
+        )
+        if _live_reasoning_tail is not STREAM_REASONING_CANCEL_TAIL:
+            _snap_reasoning_tail = _live_reasoning_tail.get(stream_id, '')
+        if _snap_reasoning_tail:
+            _snap_reasoning += _snap_reasoning_tail
         _snap_tool_calls = list(STREAM_LIVE_TOOL_CALLS.get(stream_id, []) or [])
         if not _snap_tool_calls:
             _live_tools = getattr(_live_config, 'STREAM_LIVE_TOOL_CALLS', STREAM_LIVE_TOOL_CALLS)

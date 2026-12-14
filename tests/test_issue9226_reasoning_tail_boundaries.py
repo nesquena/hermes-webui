@@ -25,7 +25,7 @@ import uuid
 import pytest
 
 from api import config as config_mod
-from api import gateway_chat, gateway_sessions
+from api import gateway_chat, gateway_sessions, streaming
 from api.helpers import StreamDeltaRedactor
 
 
@@ -250,8 +250,12 @@ def outer_worker(monkeypatch):
 
     monkeypatch.setattr(models, "get_session", lambda sid, **kw: session)
     monkeypatch.setattr(gateway_chat, "get_session", lambda sid: session)
+    monkeypatch.setattr(streaming, "get_session", lambda sid, **kw: session)
     monkeypatch.setattr(
         gateway_chat, "_get_session_agent_lock", lambda sid: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        streaming, "_get_session_agent_lock", lambda sid: contextlib.nullcontext()
     )
     # The worker imports these from api.gateway_sessions at call time.
     monkeypatch.setattr(gateway_sessions, "config_for_session", lambda d: {})
@@ -282,7 +286,7 @@ def outer_worker(monkeypatch):
 
     monkeypatch.setattr(queue, "put_nowait", _capture)
 
-    def run(frames, *, fail, cancelled=False):
+    def run(frames, *, fail, cancelled=False, stop_after=None):
         def fake_run_session(s, sid, text, *, emit, cancel, record, saved=None):
             relay = gateway_sessions.SessionRelay(
                 s.session_id, sid, "/tmp/fake-home", {"session_id": s.session_id},
@@ -291,6 +295,8 @@ def outer_worker(monkeypatch):
             relay.receipt = {"admission_id": "adm-1"}
             for index, frame in enumerate(frames, start=1):
                 relay.event({**frame, "session_id": s.session_id, "seq": index})
+                if stop_after == index:
+                    assert streaming.cancel_stream(sid) is True
             if cancelled:
                 # A cancelled run resolves with no final text; the worker then
                 # settles through _settle_gateway_cancelled_turn.
@@ -311,6 +317,7 @@ def outer_worker(monkeypatch):
         config_mod.CANCEL_FLAGS.pop(stream_id, None)
         config_mod.STREAM_PARTIAL_TEXT.pop(stream_id, None)
         config_mod.STREAM_REASONING_TEXT.pop(stream_id, None)
+        getattr(config_mod, "STREAM_REASONING_CANCEL_TAIL", {}).pop(stream_id, None)
         config_mod.STREAM_LIVE_TOOL_CALLS.pop(stream_id, None)
 
 
@@ -473,6 +480,65 @@ def test_cancelled_turn_persists_the_complete_reasoning(outer_worker):
     assert _persisted_reasoning(session) == REASONING, (
         "a cancelled turn must persist the complete reasoning, got "
         f"{_persisted_reasoning(session)!r}"
+    )
+
+
+def test_real_stop_persists_the_complete_reasoning(outer_worker):
+    """Real Stop snapshots the held tail before the worker's later release."""
+    session, run, emitted = outer_worker
+    run(
+        [_frame("reasoning.delta", text=REASONING)],
+        fail=False,
+        cancelled=True,
+        stop_after=1,
+    )
+    assert _persisted_reasoning(session) == REASONING, (
+        "Stop must persist the complete already-received reasoning, got "
+        f"{_persisted_reasoning(session)!r}"
+    )
+    names = [name for name, _data in emitted]
+    cancel_index = names.index("cancel")
+    before_cancel = "".join(
+        data.get("text", "")
+        for name, data in emitted[:cancel_index]
+        if name == "reasoning" and isinstance(data, dict)
+    )
+    assert before_cancel == "Let me thin", (
+        "reading Stop's snapshot must not release the live tail early, got "
+        f"{before_cancel!r}"
+    )
+    assert "reasoning" not in names[cancel_index + 1 :], (
+        "Stop must keep the existing guard against late reasoning events, got "
+        f"{emitted!r}"
+    )
+
+
+def test_real_stop_keeps_a_split_key_masked(outer_worker):
+    """Stop's held-tail snapshot is redacted before it is persisted."""
+    session, run, emitted = outer_worker
+    run(
+        [
+            _frame("reasoning.delta", text=SPLIT_HEAD),
+            _frame("reasoning.delta", text=SPLIT_BODY),
+        ],
+        fail=False,
+        cancelled=True,
+        stop_after=2,
+    )
+    persisted = _persisted_reasoning(session)
+    assert SPLIT_BODY not in persisted, (
+        f"Stop's cancellation snapshot leaked the key body: {persisted!r}"
+    )
+    assert not (SPLIT_HEAD.split()[-1] in persisted and SPLIT_BODY in persisted), (
+        f"Stop's cancellation snapshot reassembled the split key: {persisted!r}"
+    )
+    live_reasoning = "".join(
+        data.get("text", "")
+        for name, data in emitted
+        if name == "reasoning" and isinstance(data, dict)
+    )
+    assert SPLIT_BODY not in live_reasoning, (
+        f"Stop must not permit a late reasoning frame carrying the body: {live_reasoning!r}"
     )
 
 
