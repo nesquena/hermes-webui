@@ -1116,10 +1116,13 @@ async function loadDir(path, opts={}){
     if(!S.session||S.session.session_id!==sessionId||treeGen!==_wsTreeGen)return;
     // The conversation left the workspace this listing was asked for while it was in
     // flight (Clear installed the recovered session, or another load's recovery reply
-    // landed first). Only a recovery reply moves the conversation; any other lists the
-    // workspace it left and is dropped, rows and folders alike.
+    // landed first). Only a recovery reply moves the conversation. Any other reply is
+    // kept when it names the workspace the conversation is in now (the server had
+    // already recovered it), and dropped otherwise, rows and folders alike: it lists
+    // the workspace the conversation left. Both moves take that name from the server.
     const recovered=!!(data.workspace_recovered&&data.workspace);
-    if(!recovered&&(S.session.workspace||'')!==requestedWorkspace)return;
+    if(!recovered&&(S.session.workspace||'')!==requestedWorkspace
+       &&String(data.workspace||'')!==String(S.session.workspace||''))return;
     if(recovered){
       S.session.workspace=String(data.workspace);
       S._dirCache={};_wsTreeCacheListedAt.clear();

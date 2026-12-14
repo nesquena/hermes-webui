@@ -730,6 +730,49 @@ def test_listing_requested_for_the_workspace_the_conversation_left_is_never_draw
 
 
 @pytest.mark.skipif(NODE is None, reason="node is required")
+@pytest.mark.parametrize("move", ["recovery-reply-first", "clear-first"])
+def test_reply_naming_the_workspace_the_conversation_moved_to_is_drawn(move):
+    """B is asked for while the browser still holds /old-ws, but the server has already
+    recovered the conversation to /recovered-ws, so B is a plain listing of
+    /recovered-ws. The browser then moves there too before B lands: A's recovery reply
+    lands first (B is newer, after a write), or Clear Conversation installs the
+    recovered session (the recovery reply never reached this page). B lists the
+    workspace the conversation is in now: it is drawn, never dropped."""
+    if move == "recovery-reply-first":
+        rows = ["latest-after-write.txt"]
+        steps = """
+  const loadA=loadDir('.');
+  await settle();
+  const loadB=loadDir('.');
+  await settle();
+  roots[0]({entries:RECOVERED_ROWS,workspace:'/recovered-ws',workspace_recovered:true});
+  await loadA;
+  mark=renders.length;
+  roots[1]({entries:[{name:'latest-after-write.txt'}],workspace:'/recovered-ws',workspace_recovered:false});
+  await loadB;
+"""
+    else:
+        rows = ["valid-current.txt"]
+        steps = """
+  const loadB=loadDir('.');
+  await settle();
+  await clearConversation();
+  if(S.session.workspace!=='/recovered-ws')throw new Error('clear did not install the snapshot');
+  roots[0]({entries:[{name:'valid-current.txt'}],workspace:'/recovered-ws',workspace_recovered:false});
+  await loadB;
+"""
+    payload = _recovery_tree_renders(steps, [])
+
+    assert payload["warnings"] == []
+    assert payload["state"]["workspace"] == "/recovered-ws"
+    assert payload["state"]["rows"] == rows
+    assert payload["after"], "B's listing was never drawn"
+    assert payload["renders"][-1]["rows"] == rows
+    assert payload["renders"][-1]["workspace"] == "/recovered-ws"
+    assert payload["renders"][-1]["scopeWorkspace"] == "/recovered-ws"
+
+
+@pytest.mark.skipif(NODE is None, reason="node is required")
 @pytest.mark.parametrize("older_listing", ["succeeds", "absent"])
 def test_failed_folder_listing_is_never_cached(older_listing):
     """A refresh's `docs` request fails. An empty listing cached for it would carry the
