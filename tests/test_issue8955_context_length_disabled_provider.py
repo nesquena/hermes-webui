@@ -44,6 +44,19 @@ def _lookup(providers: dict, provider: str):
     )
 
 
+def test_malformed_enabled_url_keeps_its_context_limit_without_reviving_disabled_url():
+    lookup = _lookup(
+        {
+            "OpenAI": {"enabled": False, "base_url": URL_DISABLED},
+            "openai": {"base_url": 123, "models": {MODEL: {"context_length": CTX_ENABLED}}},
+        },
+        "openai",
+    )
+
+    assert lookup.base_url == ""
+    assert lookup.config_context_length == CTX_ENABLED
+
+
 @pytest.mark.parametrize(
     "provider,disabled_key,enabled_key",
     [
