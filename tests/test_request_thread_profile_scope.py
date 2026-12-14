@@ -482,25 +482,29 @@ def test_readonly_scope_process_env_fallback_layers_only_the_profiles_own_values
 def _readonly_scope_calls():
     """Every ``profile_env_for_thread_readonly(...)`` call under api/: (file, enclosing function, keywords)."""
     calls = []
+
+    class Visitor(ast.NodeVisitor):
+        def __init__(self, filename):
+            self.filename = filename
+            self.stack: list = []
+
+        def visit_FunctionDef(self, node):
+            self.stack.append(node.name)
+            self.generic_visit(node)
+            self.stack.pop()
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_Call(self, node):
+            func = node.func
+            name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
+            if name == "profile_env_for_thread_readonly":
+                calls.append((self.filename, self.stack[-1] if self.stack else "<module>",
+                              {k.arg for k in node.keywords}))
+            self.generic_visit(node)
+
     for path in sorted((Path(__file__).resolve().parent.parent / "api").rglob("*.py")):
-        stack: list = []
-
-        class Visitor(ast.NodeVisitor):
-            def visit_FunctionDef(self, node):
-                stack.append(node.name)
-                self.generic_visit(node)
-                stack.pop()
-
-            visit_AsyncFunctionDef = visit_FunctionDef
-
-            def visit_Call(self, node):
-                func = node.func
-                name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", None)
-                if name == "profile_env_for_thread_readonly":
-                    calls.append((path.name, stack[-1] if stack else "<module>", {k.arg for k in node.keywords}))
-                self.generic_visit(node)
-
-        Visitor().visit(ast.parse(path.read_text(encoding="utf-8")))
+        Visitor(path.name).visit(ast.parse(path.read_text(encoding="utf-8")))
     return calls
 
 
