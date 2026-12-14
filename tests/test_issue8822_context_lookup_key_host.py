@@ -15,6 +15,7 @@ Most of these tests need no Agent. The ``requires_agent`` group probes the insta
 under a no-network request recorder.
 """
 import base64
+import importlib
 import json
 import pathlib
 import re
@@ -676,6 +677,19 @@ def _jwt(sub):
     return f"{b64({'alg': 'none'})}.{b64({'sub': sub})}.sig"
 
 
+def _lookup_library(name):
+    """Import an HTTP library the Agent's metadata lookup needs, or skip naming the actual import error.
+
+    Catches ImportError, not only ModuleNotFoundError: an installed library that fails to import one of its
+    own names (``cannot import name ...``) also leaves the lookup unusable, so it skips rather than erroring.
+    Any other exception at import time is a real breakage and still surfaces.
+    """
+    try:
+        return importlib.import_module(name)
+    except ImportError as exc:
+        pytest.skip(f"the installed Agent's metadata lookup needs {name} ({type(exc).__name__}: {exc})")
+
+
 @pytest.fixture
 def recorded_agent_requests(monkeypatch, tmp_path):
     """Record every request the Agent's metadata lookup makes; nothing leaves the process.
@@ -690,8 +704,8 @@ def recorded_agent_requests(monkeypatch, tmp_path):
     import urllib.request
 
     # An Agent directory can be present while its HTTP libraries aren't installed here; the lookup needs both.
-    httpx = pytest.importorskip("httpx", reason="the installed Agent's metadata lookup needs httpx")
-    requests = pytest.importorskip("requests", reason="the installed Agent's metadata lookup needs requests")
+    httpx = _lookup_library("httpx")
+    requests = _lookup_library("requests")
 
     agent_home = (tmp_path / "agent-home").resolve()
     agent_home.mkdir()
