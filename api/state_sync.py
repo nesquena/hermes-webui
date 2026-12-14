@@ -33,6 +33,7 @@ import ntpath
 import os
 import sys
 import threading
+import weakref
 from pathlib import Path
 from typing import Optional
 
@@ -104,6 +105,15 @@ class _StoreStateDB:
 
     def set_session_title(self, session_id, title):
         return self._handle.sessions.set_title(session_id, title)
+
+    @property
+    def reopen_session_if_unchanged(self):
+        # Only the Agent can check continuation lineage in the same write as
+        # the observed end. Older stores expose only unconditional reopen.
+        return getattr(self._handle.sessions, "reopen_if_unchanged", None)
+
+    def end_session(self, session_id, end_reason):
+        return self._handle.sessions.end(session_id, end_reason)
 
 
 def _open_state_db(db_path: Path):
@@ -504,6 +514,141 @@ def sync_session_title(session_id: str, title: str, profile: Optional[str] = Non
                 db.set_auto_title(session_id, alt, source=_auto_source)
     except Exception:
         _log_sync_failure("session title sync", session_id)
+    finally:
+        try:
+            db.close()
+        except Exception:
+            logger.debug("Failed to close state.db")
+
+
+# Ends a real WebUI turn clears on a claimed foreign row (#9365), as the Agent's own
+# TUI submit and CLI resume paths do: automatic cleanup stamps and the CLI's own
+# close. A compression seal, a deliberate boundary (reset, /new, switch) and a
+# repair/adoption end are never reopened here.
+_REOPENABLE_END_REASONS = frozenset({
+    "agent_close", "ws_orphan_reap", "superseded_by_resume", "startup_orphan_reap",
+    "tui_shutdown", "ws_disconnect", "idle_timeout", "lru_evict", "cli_close",
+})
+# The Agent's automatic eviction stamp: the next real turn on any surface reopens it.
+_WEBUI_EVICTION_END_REASON = "lru_evict"
+
+# A weak owner identifies the cached agent without keeping an evicted one alive.
+_REOPENED_CLAIMS: dict = {}
+_CLAIM_LOCKS = weakref.WeakValueDictionary()
+_CLAIM_LOCKS_GUARD = threading.Lock()
+
+
+def _claim_lock(session_id):
+    with _CLAIM_LOCKS_GUARD:
+        return _CLAIM_LOCKS.setdefault(session_id, threading.Lock())
+
+
+def reopen_claimed_session(session_id: str, profile: Optional[str] = None, *, agent=None) -> bool:
+    # Serialize admission with the final DB write of an eviction. If admission
+    # wins, transfer an existing open claim before any fallible DB operation.
+    profile = profile or "default"
+    owner = weakref.ref(agent) if agent is not None else None
+    with _claim_lock(session_id):
+        previous = _REOPENED_CLAIMS.get(session_id)
+        if previous and previous[0] == profile:
+            _REOPENED_CLAIMS[session_id] = (profile, owner)
+        return _reopen_claimed_session(session_id, profile, owner)
+
+
+def _reopen_claimed_session(session_id, profile, owner):
+    """Reopen an ended foreign (Desktop/TUI/CLI) state.db row before a WebUI turn writes to it.
+
+    Only an existing row whose ``source`` is not ``webui`` and whose end reason is in
+    ``_REOPENABLE_END_REASONS`` is reopened; WebUI-owned rows, open rows and sealed or
+    boundary ends are left untouched. Returns True when the row was reopened, and then
+    remembers it so ``end_reopened_session`` can end it at the WebUI session boundary.
+    The Agent must check the observed generation, end reason and absence of
+    a continuation child atomically. Skip this lifecycle on older Agents.
+    """
+    if not session_id:
+        return False
+    db = _get_state_db(profile=profile)
+    if not db:
+        return False
+    try:
+        row = db.get_session(session_id)
+        if not row or row.get("source") not in {"local", "tui", "cli", "desktop"} or row.get("ended_at") is None:
+            return False
+        if row.get("end_reason") not in _REOPENABLE_END_REASONS:
+            return False
+        reopen = getattr(db, "reopen_session_if_unchanged", None)
+        if not callable(reopen):
+            return False
+        if reopen(
+            session_id,
+            row,
+            allowed_end_reasons=_REOPENABLE_END_REASONS,
+            require_no_continuation=True,
+        ) is not True:
+            return False
+        _REOPENED_CLAIMS[session_id] = (profile, owner)
+        return True
+    except Exception:
+        _log_sync_failure("claimed session reopen", session_id)
+        return False
+    finally:
+        try:
+            db.close()
+        except Exception:
+            logger.debug("Failed to close state.db")
+
+
+def transfer_reopened_session(session_id, previous_agent, replacement):
+    """A retry inherits the original agent's open row without a second DB write."""
+    with _claim_lock(session_id):
+        claim = _REOPENED_CLAIMS.get(session_id)
+        if claim is None:
+            return
+        profile, owner = claim
+        if owner is not None and owner() is previous_agent:
+            _REOPENED_CLAIMS[session_id] = (profile, weakref.ref(replacement))
+
+
+def end_reopened_session(session_id: str, *, agent=None) -> bool:
+    with _claim_lock(session_id):
+        claim = _REOPENED_CLAIMS.get(session_id)
+        if claim is None:
+            return False
+        profile, owner = claim
+        if agent is not None and (owner is None or owner() is not agent):
+            return False
+        # A worker may have registered while memory cleanup was in progress.
+        # A later admission must pass the same claim lock before running.
+        from api.config import ACTIVE_RUNS, ACTIVE_RUNS_LOCK
+
+        with ACTIVE_RUNS_LOCK:
+            if any((run or {}).get("session_id") == session_id for run in ACTIVE_RUNS.values()):
+                return False
+        return _end_reopened_session(session_id, profile)
+
+
+def _end_reopened_session(session_id, profile):
+    """End a claimed row this process reopened, once WebUI releases its agent for it.
+
+    The claim is dropped only once its outcome is settled: the row was ended here,
+    is gone, or was already ended again by its origin client or the Agent (the
+    Agent's ``end_session`` only stamps a row whose ``ended_at`` is still NULL).
+    A state.db open/write failure keeps the claim so the next release retries.
+    Returns True when the row was ended.
+    """
+    db = _get_state_db(profile=profile)
+    if not db:
+        return False
+    try:
+        row = db.get_session(session_id)
+        ended = bool(row) and row.get("ended_at") is None
+        if ended:
+            db.end_session(session_id, _WEBUI_EVICTION_END_REASON)
+        _REOPENED_CLAIMS.pop(session_id, None)
+        return ended
+    except Exception:
+        _log_sync_failure("claimed session end", session_id)
+        return False
     finally:
         try:
             db.close()
