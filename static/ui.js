@@ -10784,14 +10784,24 @@ function _stripVisibleAssistantEchoFromThinking(thinkingText, ...visibleTexts){
   return clean;
 }
 
-function renderMd(raw){
+function renderMd(raw, opts){
+  const entitiesDecoded = !!(opts && opts.entitiesDecoded);
+
   // Raw NULs become U+FFFD (what a browser shows for a NUL in text) before any
   // stash token is generated, so input text can never spell a token.
   let s=(raw||'').replace(/\x00/g,'\uFFFD').replace(/\r\n/g,'\n').replace(/\r/g,'\n');
   // ── Entity decode: must run FIRST so &gt; lines become > for the blockquote
   // pre-pass below. LLMs sometimes emit HTML-entity-encoded output; without this
   // a blockquote sent as "&gt; text" would never be recognised as a blockquote.
-  s=s.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&').replace(/&quot;/g,'"').replace(/&#39;/g,"'");
+  // Runs exactly once per input: decoding the result again turns "&amp;lt;" into
+  // a literal "<" and lets escaped markup render as markup. The blockquote
+  // pre-pass re-enters renderMd() on content this call already decoded, so it
+  // passes {entitiesDecoded:true} to stop the second pass.
+  // One replacement pass, not five chained ones: replacing "&amp;" first would
+  // re-decode the "&quot;" / "&#39;" it just produced, so "&amp;quot;" would
+  // collapse all the way to '"' instead of stopping at "&quot;".
+  const decodeEntities=value=>value.replace(/&(lt|gt|amp|quot|#39);/g,entity=>({'&lt;':'<','&gt;':'>','&amp;':'&','&quot;':'"','&#39;':"'"}[entity]));
+  if(!entitiesDecoded) s=decodeEntities(s);
   // ── Blockquote pre-pass (must run BEFORE every other markdown pass) ────────
   // Group consecutive >-prefixed lines, strip the > prefix from each line,
   // recursively render the stripped content with the full pipeline, and
@@ -10818,7 +10828,7 @@ function renderMd(raw){
       // Recursive call: full pipeline on stripped content. Handles fenced
       // code, headings, hr, ordered/unordered lists, nested blockquotes
       // (>>) — anything that renderMd handles at the top level.
-      const rendered=renderMd(stripped);
+      const rendered=renderMd(stripped,{entitiesDecoded:true});
       _bq_stash.push('<blockquote>'+rendered+'</blockquote>');
       // Surround the token with blank lines so the paragraph splitter
       // isolates it as its own chunk (otherwise the token gets wrapped
@@ -10865,10 +10875,6 @@ function renderMd(raw){
     return '\x00D'+(media_stash.length-1)+'\x00'+parts[1];
   });
   // ── End MEDIA stash ─────────────────────────────────────────────────────────
-  // Pre-pass: decode HTML entities first so markdown processing works correctly.
-  // This prevents double-escaping when LLM outputs entities like &lt; &gt; &amp;
-  const decode=s=>s.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&').replace(/&quot;/g,'"').replace(/&#39;/g,"'");
-  s=decode(s);
   // Pre-pass: convert safe inline HTML tags the model may emit into their
   // markdown equivalents so the pipeline can render them correctly.
   // Only runs OUTSIDE fenced code blocks and backtick spans (stash + restore).
@@ -10924,7 +10930,7 @@ function renderMd(raw){
         // before this pass, so put their source text back here (the stash is
         // restored after this attribute is built) and drop any other stash token.
         const rawSrc=code.replace(/\n$/,'')
-          .replace(/\x00D(\d+)\x00/g,(_,i)=>decode('MEDIA:'+media_stash[+i]))
+          .replace(/\x00D(\d+)\x00/g,(_,i)=>decodeEntities('MEDIA:'+media_stash[+i]))
           .replace(/\x00[^\x00]*\x00/g,'').replace(/\x00/g,'');
         // Encode newlines as &#10; to prevent HTML attribute normalization
         // (browsers collapse \n to spaces inside attribute values).
