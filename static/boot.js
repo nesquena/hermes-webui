@@ -4363,19 +4363,25 @@ window._mirrorSpeechSettingsFromServer=_mirrorSpeechSettingsFromServer;
     _updateCheckInFlight=api('api/updates/check',{method:'POST',body:JSON.stringify({force:false}),timeoutMs:300000,timeoutToast:false}).then(d=>{
       if(_owner&&_owner.generation!==_checkGen) return;
       if(d&&d.disabled){
-        if(_bootSettings)_bootSettings.check_for_updates=false;
+        if(typeof _setUpdateCheckEnabled==='function'){
+          _setUpdateCheckEnabled(false);
+        }else if(_bootSettings){
+          _bootSettings.check_for_updates=false;
+        }
         return;
       }
-      // Re-check dismissed state after fetch — the user may have dismissed
-      // the banner while the request was in flight, preventing a race where
-      // _showUpdateBanner() re-displays a banner the user just closed.
-      if(sessionStorage.getItem('hermes-update-dismissed')) return;
+      // Re-check disabled and dismissed state after fetch — the user may have
+      // disabled checks or dismissed the banner while the request was in flight,
+      // preventing a race where _showUpdateBanner() renders a stale result.
+      if((_bootSettings&&_bootSettings.check_for_updates===false)||sessionStorage.getItem('hermes-update-dismissed')) return;
       if((d.webui&&d.webui.behind>0)||(d.agent&&d.agent.behind>0)) _showUpdateBanner(d,_recoveryGenAtCheck);
     }).catch(()=>{}).finally(()=>{_updateCheckInFlight=null;});
     return _updateCheckInFlight;
   };
   const _setUpdateCheckEnabled=window._setUpdateCheckEnabled=(enabled)=>{
     if(enabled===false){
+      const _owner=(typeof window!=='undefined')?(window._updateCheckOwner=window._updateCheckOwner||{generation:0,manualPending:0}):null;
+      if(_owner) _owner.generation=(_owner.generation||0)+1;
       if(_bootSettings) _bootSettings.check_for_updates=false;
       if(_updateCheckTimer){
         clearInterval(_updateCheckTimer);
@@ -4403,14 +4409,19 @@ window._mirrorSpeechSettingsFromServer=_mirrorSpeechSettingsFromServer;
   }else{
     _checkUpdates();
     // Arm the lifecycle triggers through the same interface the Settings save
-    // paths use, so enable/disable has one implementation. The guard keeps the
-    // trigger block runnable in harnesses that extract it alone (this file uses
-    // the same `typeof` pattern for its other boot-scope helpers).
-    if(typeof _setUpdateCheckEnabled==='function'){
-      _setUpdateCheckEnabled(true);
-    }else{
-      document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible') _checkUpdates();});
-      _updateCheckTimer=setInterval(_checkUpdates,1800000);
+    // paths use, so enable/disable has one implementation. Only arm when
+    // check_for_updates is not disabled so a saved false (or fallback) is not
+    // overwritten at boot; window._setUpdateCheckEnabled remains published
+    // above for an explicit enable from Settings. The guard keeps the trigger
+    // block runnable in harnesses that extract it alone (this file uses the
+    // same `typeof` pattern for its other boot-scope helpers).
+    if(!_bootSettings||_bootSettings.check_for_updates!==false){
+      if(typeof _setUpdateCheckEnabled==='function'){
+        _setUpdateCheckEnabled(true);
+      }else{
+        document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible') _checkUpdates();});
+        _updateCheckTimer=setInterval(_checkUpdates,1800000);
+      }
     }
   }
   const _bootActiveProfileUnauthRedirectBudget=(()=>{
