@@ -105,9 +105,22 @@ def test_native_bound_webui_origin_remains_writable(tmp_path, monkeypatch):
     Agent-owned identity. This control passes on frozen master, fails on the
     original #9125 head, and passes once the eligibility repair is present.
     """
-    from persistence.authority.bindings import NewSessionBinding
-    from persistence.core.identity import SessionId
-    from persistence_assembly import open_persistence, profile_scope
+    bindings = pytest.importorskip(
+        "persistence.authority.bindings",
+        reason="installed Agent has no native persistence binding layer",
+    )
+    identity = pytest.importorskip(
+        "persistence.core.identity",
+        reason="installed Agent has no native persistence identity layer",
+    )
+    assembly = pytest.importorskip(
+        "persistence_assembly",
+        reason="installed Agent has no native persistence assembly",
+    )
+    NewSessionBinding = bindings.NewSessionBinding
+    SessionId = identity.SessionId
+    open_persistence = assembly.open_persistence
+    profile_scope = assembly.profile_scope
 
     home = tmp_path / "native_home"
     home.mkdir()
