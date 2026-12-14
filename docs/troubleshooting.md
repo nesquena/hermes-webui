@@ -402,7 +402,7 @@ turn in the exhausted session instead of being blocked with recovery guidance.
 
 ## "Hermes Agent was updated while Hermes WebUI was running"
 
-**Symptom.** An action that uses the in-process Agent runtime stops with a message telling you to restart Hermes WebUI manually. This can happen after `hermes update`, a Git checkout/pull in the Agent source tree, or another tool updates Hermes Agent without restarting the already-running WebUI backend.
+**Symptom.** An action that uses the in-process Agent runtime stops with a message telling you to restart Hermes WebUI manually: `Hermes Agent was updated while Hermes WebUI was running (loaded <8-char short SHA>, on-disk <8-char short SHA>).`, or `(loaded <8-char short SHA>, on-disk revision unreadable)` when the on-disk revision read failed or returned no value. This can happen after `hermes update`, a Git checkout/pull in the Agent source tree, or another tool updates Hermes Agent without restarting the already-running WebUI backend.
 
 **Why.** WebUI imports `run_agent.AIAgent` into its long-lived Python process. Continuing after a known Agent Git revision changes could combine cached modules from the old revision with source read from the new revision. Local Agent-backed actions return a retryable `409 agent_runtime_stale` with `restart_scheduled: false` before accepting a new turn. Gateway- and runner-owned chat keep their existing runtime ownership. Non-Git Agent installs preserve their existing behavior because there is no revision identity to compare; losing a previously known revision remains fail-closed.
 
@@ -414,7 +414,7 @@ failed read still blocks a previously identified Git runtime; this does not
 bypass the revision guard or schedule an automatic restart. This is a per-check
 budget, not an end-to-end chat-request timeout; chat admission can check twice.
 
-**Diagnostic.** The stale-runtime response includes `agent_update_state`, also preserved in asynchronous compression error status:
+**Diagnostic.** The client-facing error message reports the two revisions already compared by the guard — `(loaded <8-char short SHA>, on-disk <8-char short SHA>)`, or `(loaded <8-char short SHA>, on-disk revision unreadable)` when the on-disk revision read failed or returned no value (`?` if the loaded revision is missing) — contains no commit author metadata or email address, and spawns no extra Git commands to format. The stale-runtime response also includes `agent_update_state`, preserved in asynchronous compression error status:
 
 | Value | Observation |
 | --- | --- |
