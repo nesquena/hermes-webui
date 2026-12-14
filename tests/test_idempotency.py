@@ -21,7 +21,7 @@ The contract being proved (eight acceptance criteria from #7435):
    (i.e. the active-stream 409 guard no longer protects it).
 4. Replay still works after a WebUI process restart (in-memory store
    discarded, reloaded from disk).
-5. Reusing a key with a DIFFERENT side-effect-relevant request
+5. Reusing a key with a DIFFERENT whole request body
    returns 409 and does not start a second turn.
 6. Existing clients that omit the key keep current behavior
    (no claim, no release, normal session-bound duplication paths).
@@ -176,12 +176,13 @@ def idem_env(tmp_path, monkeypatch):
         end to end)
       * ``routes`` — imported ``api.routes`` module (already mutated
         with monkeypatched dependencies)
-      * ``run_handler`` — convenience: builds a fake handler and calls
-        ``_handle_chat_start`` with the given body + key header
+      * ``run_handler`` — convenience: builds a fake handler and calls the
+        public ``run_chat_start`` wrapper around ``_handle_chat_start``
       * ``session`` — a stub session with a stable id
     """
+    from api import chat_start_idempotency as idem
     from api import routes
-    from api.idempotency import IdempotencyStore, set_idempotency_store
+    from api.idempotency import IdempotencyStore, build_storage_key, set_idempotency_store
 
     # Point the module's STATE_DIR at tmp_path so the real production
     # state is never touched (the IdempotencyStore also computes its
@@ -271,10 +272,9 @@ def idem_env(tmp_path, monkeypatch):
     ) -> tuple[int, dict]:
         # Two sentinels distinguish:
         #   * "no Idempotency-Key header at all" (the legacy path);
-        #   * "header present, value=<key_header>" (which may be
-        #     the empty string, whitespace, or a non-string — the
-        #     malformed path the #7435 review requires us to
-        #     reject explicitly).
+        #   * "header present, value=<key_header>" (empty / whitespace
+        #     strings are malformed; a non-string test-double header is
+        #     treated as absent, matching upstream #9658).
         if key_header is _SENTINEL_NO_HEADER:
             idem_headers = None
         else:
@@ -283,20 +283,28 @@ def idem_env(tmp_path, monkeypatch):
         if key_body is not _SENTINEL_NO_BODY and "idempotency_key" not in body:
             body = dict(body)
             body["idempotency_key"] = key_body
-        # Stub ``j`` so the route returns a dict we can introspect
-        # (the real ``j`` writes to wfile and returns None).
-        captured: dict = {}
-        def fake_j(_handler, payload, status=200, **_kw):
-            captured["status"] = status
-            captured["payload"] = payload
-            return None
-        monkeypatch.setattr(routes, "j", fake_j)
-        monkeypatch.setattr(routes, "bad", lambda _h, msg, status=400: fake_j(_h, {"error": msg}, status=status))
-        result = routes._handle_chat_start(handler, body)
-        if result is not None and not captured:
+        result = routes._run_chat_start_idempotently(
+            handler,
+            body,
+            lambda: routes._handle_chat_start(handler, body),
+            profile=routes._get_active_profile_name,
+            authorize_replay=lambda sid: routes._idempotent_replay_session_authorized(handler, sid),
+        )
+        if result is not None and not handler.wfile.getvalue():
             # Some legacy code path returned the dict directly.
             return (200, result if isinstance(result, dict) else {})
-        return (captured.get("status", 200), captured.get("payload", {}))
+        return _response(handler)
+
+    def route_internal_key(key, *, profile="default"):
+        return idem.PersistentChatStartIdempotencyStore._storage_key(
+            (profile, session.session_id, key)
+        )
+
+    def route_storage_key(key, *, profile="default"):
+        return build_storage_key(route_internal_key(key, profile=profile), profile=profile)
+
+    def route_fingerprint(body):
+        return idem.request_fingerprint(body)
 
     return SimpleNamespace(
         store=store,
@@ -305,7 +313,64 @@ def idem_env(tmp_path, monkeypatch):
         routes=routes,
         run_handler=run_handler,
         session=session,
+        route_internal_key=route_internal_key,
+        route_storage_key=route_storage_key,
+        route_fingerprint=route_fingerprint,
     )
+
+
+# ---------------------------------------------------------------------------
+# Persistent adapter contract
+# ---------------------------------------------------------------------------
+
+
+def test_persistent_adapter_scopes_the_same_key_by_session(tmp_path):
+    """#9658's (profile, session, key) scope survives the durable backend."""
+    from api.chat_start_idempotency import PersistentChatStartIdempotencyStore
+    from api.idempotency import IdempotencyStore
+
+    backend = IdempotencyStore(path=tmp_path / "idempotency" / "store.json")
+    store = PersistentChatStartIdempotencyStore(backend_factory=lambda: backend)
+    key = "pipe|key"
+
+    first = store.claim(("default", "session-a", key), "fp")
+    assert first.outcome == "owner"
+    store.complete(
+        first.token,
+        {"session_id": "session-a", "stream_id": "stream-a", "turn_id": "turn-a"},
+        200,
+    )
+    replay = store.claim(("default", "session-a", key), "fp")
+    assert replay.outcome == "replay"
+    assert replay.response is not None
+    assert replay.response["stream_id"] == "stream-a"
+
+    other_session = store.claim(("default", "session-b", key), "fp")
+    assert other_session.outcome == "owner"
+    store.release(other_session.token)
+    assert store.claim(("default", "session-b", key), "fp").outcome == "owner"
+
+
+def test_persistent_adapter_release_failure_keeps_the_guard(tmp_path, monkeypatch):
+    """A failed durable release must not escape after the route's answer."""
+    from api.chat_start_idempotency import PersistentChatStartIdempotencyStore
+    from api.idempotency import IdempotencyStore, IdempotencyStoreUnavailable
+
+    backend = IdempotencyStore(path=tmp_path / "idempotency" / "store.json")
+    store = PersistentChatStartIdempotencyStore(backend_factory=lambda: backend)
+    claim = store.claim(("default", "session-a", "release-fail"), "fp")
+    assert claim.outcome == "owner"
+
+    def boom(_ops):
+        raise IdempotencyStoreUnavailable("simulated disk full")
+
+    monkeypatch.setattr(backend, "_append_wal_locked", boom)
+    store.release(claim.token)  # must not raise
+    stored = backend.lookup(
+        store._storage_key(("default", "session-a", "release-fail")),
+        profile="default",
+    )
+    assert stored is not None and stored.status == "pending"
 
 
 # ---------------------------------------------------------------------------
@@ -350,33 +415,34 @@ def test_concurrent_duplicate_runs_exactly_one_turn(idem_env):
     threading.Thread(target=watch_calls, daemon=True).start()
     t1_started.wait(timeout=2.0)
 
-    # Second request while the first is still in flight. Because the
-    # first has not called complete() yet, the second should see
-    # idempotency_in_flight (409) — NOT a replay and NOT a fresh turn.
-    t2_status, t2_payload = idem_env.run_handler(body, key_header=key)
+    # Second request while the first is still in flight.  #9658's contract
+    # waits for the owner's admission and then replays it; it must not start a
+    # second turn or return a premature in-flight error.
+    import time as _time
 
-    # Now release the first request; it completes, returns 200 with
-    # the same identity a retry-after-completion would see.
+    t2 = threading.Thread(target=fire)
+    t2.start()
+    _time.sleep(0.1)
+    assert t2.is_alive(), "the duplicate must wait for the first admission"
+
+    # Now release the first request; it completes, returns 200 with the
+    # same identity a retry-after-completion will see.
     start_event.set()
     t1.join(timeout=5.0)
+    t2.join(timeout=5.0)
 
-    # Exactly ONE _start_run call — the second request did not admit
-    # a new turn.
+    # Exactly ONE _start_run call — the second request did not admit a
+    # new turn.
     assert len(idem_env.recorder.calls) == 1, (
         f"concurrent duplicate admitted more than one turn: "
         f"{len(idem_env.recorder.calls)} calls"
     )
-    first_call = idem_env.recorder.calls[0]
-
-    # The in-flight retry got a deterministic 409 with the in-flight
-    # code, so the caller knows to back off and retry.
-    assert t2_status == 409
-    assert t2_payload.get("code") == "idempotency_in_flight"
-    assert t2_payload.get("idempotency_key") == key
-
-    # The first call's identity is what a later retry would replay.
-    assert first_call["stream_id"] == "stream-1"
-    assert first_call["turn_id"] == "turn-1"
+    assert [status for status, _payload in results] == [200, 200]
+    assert {payload["stream_id"] for _status, payload in results} == {"stream-1"}
+    assert sum(
+        payload.get("replayed_from_idempotency_key") is True
+        for _status, payload in results
+    ) == 1
 
 
 def test_lost_response_replay_returns_original_identity(idem_env):
@@ -425,7 +491,7 @@ def test_replay_works_after_turn_completes(idem_env):
     # naive duplicate-detection scheme would now let the second
     # request start a new turn. Idempotency must still bind them.
     from api.idempotency import STATUS_COMPLETE
-    rec = idem_env.store.lookup(key)
+    rec = idem_env.store.lookup_stored(idem_env.route_storage_key(key))
     assert rec is not None and rec.status == STATUS_COMPLETE
 
     s2, p2 = idem_env.run_handler(body, key_header=key)
@@ -441,10 +507,9 @@ def test_replay_works_after_process_restart(idem_env):
     re-read of the durable file. The new in-memory state must already
     contain the completed record (loaded from disk), so a retry
     replays the same identity without starting a new turn."""
-    from api.idempotency import build_storage_key
     body = {"session_id": "idem-session", "message": "hello"}
     key = "post-restart-key"
-    stored_key = build_storage_key(key)
+    stored_key = idem_env.route_storage_key(key)
 
     s1, p1 = idem_env.run_handler(body, key_header=key)
     assert s1 == 200
@@ -472,7 +537,7 @@ def test_replay_works_after_process_restart(idem_env):
     idem_env.store.reload_from_disk()
 
     # The store should have the record back, with status=complete.
-    rec = idem_env.store.lookup(key)
+    rec = idem_env.store.lookup_stored(stored_key)
     assert rec is not None
     assert rec.key == stored_key
     assert rec.status == "complete"
@@ -571,17 +636,17 @@ def test_expired_key_fails_explicitly(idem_env):
     do NOT silently re-admit a turn with the same key, because that
     could double-bill a caller that just hadn't realized the prior
     claim had aged out."""
-    from api.idempotency import build_storage_key, compute_request_fingerprint
     body = {"session_id": "idem-session", "message": "hello"}
     key = "expiry-key"
-    stored_key = build_storage_key(key)
+    internal_key = idem_env.route_internal_key(key)
+    stored_key = idem_env.route_storage_key(key)
 
     # Seed a record that is already past TTL. The fingerprint must
     # match what the new request will compute, otherwise we'd hit
     # 409 conflict before the TTL check has a chance to fire.
-    fingerprint = compute_request_fingerprint(body)
-    idem_env.store.claim(key, fingerprint)
-    rec = idem_env.store.lookup(key)
+    fingerprint = idem_env.route_fingerprint(body)
+    idem_env.store.claim(internal_key, fingerprint, profile="default")
+    rec = idem_env.store.lookup_stored(stored_key)
     assert rec is not None
     rec.claimed_at = 0.0  # 1970-01-01 — well past any reasonable TTL
     idem_env.store._records.move_to_end(stored_key)
@@ -647,17 +712,17 @@ def test_invalid_key_returns_400(idem_env):
     with 400. They are caller errors, not duplicates; we don't want
     to silently bind them.
 
-    Per the #7435 review: a transport that explicitly supplied a
-    value (even empty / whitespace / non-string) is a malformed
-    key and is rejected with 400. True absence (no header, no body
-    field) keeps the legacy no-idempotency path.
+    Per the #7435 review: a transport that explicitly supplied a string
+    value (even empty / whitespace) is malformed and rejected with 400.
+    A non-string header test double is treated as absent, matching #9658;
+    a non-string body field is malformed and rejected. True absence (no
+    header, no body field) keeps the legacy no-idempotency path.
     """
     # 400-bound: non-empty, but malformed
     bad_keys = [
         "has space in it",        # ASCII space (0x20) is outside 0x21-0x7E
         "x" * 201,                # over the 200-char limit
         "tab\there",              # tab character
-        "pipe|key",               # documented: the namespace separator is not allowed
     ]
     for bad in bad_keys:
         before = len(idem_env.recorder.calls)
@@ -671,9 +736,9 @@ def test_invalid_key_returns_400(idem_env):
             f"invalid key {bad!r} admitted a turn"
         )
 
-    # Present-but-malformed: empty / whitespace-only / non-string.
-    # The contract is explicit: an explicit value is a malformed
-    # key, NOT "no key" (no key = true absence on BOTH transports).
+    # Present-but-malformed string header values: empty / whitespace-only.
+    # The contract is explicit: an explicit string value is malformed,
+    # not "no key" (no key = true absence on BOTH transports).
     # A stray ``Idempotency-Key:  `` header from a misconfigured
     # client must surface a 400, not silently fall through to the
     # legacy path that would admit a turn.
@@ -682,7 +747,7 @@ def test_invalid_key_returns_400(idem_env):
     # never produces ``None`` as a header value, and our test
     # handler uses ``None`` as the "no header at all" sentinel.
     # A non-string body field is tested separately below.
-    for malformed in ("", "    ", 12345, []):
+    for malformed in ("", "    "):
         before = len(idem_env.recorder.calls)
         s, p = idem_env.run_handler(
             {"session_id": "idem-session", "message": "hello"},
@@ -808,18 +873,14 @@ def test_persist_failure_during_complete_rolls_back_and_returns_503(
     idem_env, monkeypatch
 ):
     """Finding 1 (complete path): when the persist inside
-    ``complete()`` fails, the in-memory record is restored to its
-    prior (pending) state and the route returns 503. The
-    ``idem_completed`` flag MUST remain False so the finally
-    clause can release the claim and the next retry is a fresh
-    attempt, not a replay of an unpersisted completion.
+    ``complete()`` fails, the route returns 503 and must not release the
+    already-admitted turn's guard.  The adapter reconciles the proven
+    identity onto the pending claim when possible, so a retry replays the
+    same turn instead of admitting another one.
 
-    Note: a retry that arrives after a failed complete will see
-    no complete record, admit a new turn, and the caller has to
-    reconcile the duplicate. That is unavoidable — the agent
-    already ran — but the 503 surfaces the durability gap so the
-    caller can decide. The test only pins the
-    rollback-and-503 invariants.
+    When every write still fails, the pending guard is retained and the
+    retry is refused rather than duplicated.  Either way the 503 surfaces
+    the durability gap to the caller.
     """
     from api import idempotency as idem_mod
 
@@ -856,15 +917,15 @@ def test_persist_failure_during_complete_rolls_back_and_returns_503(
     assert p.get("idempotency_key") == key2
     # Critical: the recorder shows the agent was admitted (the
     # worker thread started — we can't unsay that) but the route
-    # told the caller 503 so the caller can reconcile. The
-    # in-memory record was rolled back to pending.
+    # told the caller 503 so the caller can reconcile. The pending
+    # guard is retained rather than released.
     assert len(idem_env.recorder.calls) == 2, (
         f"second turn should have started before persist failed: "
         f"{len(idem_env.recorder.calls)} calls"
     )
-    # Stored state: rolled back to pending (NOT complete), so a
-    # retry does not replay the broken completion.
-    rec = idem_env.store.lookup(key2)
+    # Stored state: the admitted identity is reconciled onto the pending
+    # claim, so a retry replays the same turn.
+    rec = idem_env.store.lookup_stored(idem_env.route_storage_key(key2))
     assert rec is not None, (
         "in-memory record was popped instead of rolled back to pending"
     )
@@ -989,8 +1050,6 @@ def test_two_profiles_same_raw_key_are_isolated(idem_env, monkeypatch):
     intentionally ignored — only the server's
     ``_get_active_profile_name`` matters.
     """
-    from api.idempotency import build_storage_key
-
     body_a = {"session_id": "idem-session", "message": "hello", "profile": "alpha"}
     body_b = {"session_id": "idem-session", "message": "hello", "profile": "beta"}
     raw_key = "shared-raw-key"
@@ -1007,7 +1066,7 @@ def test_two_profiles_same_raw_key_are_isolated(idem_env, monkeypatch):
     # Capture the alpha storage key BEFORE the profile switch —
     # ``lookup`` will use the current profile to namespace, which
     # is what we want to test against.
-    alpha_stored_key = build_storage_key(raw_key, profile="alpha")
+    alpha_stored_key = idem_env.route_storage_key(raw_key, profile="alpha")
     assert idem_env.store.lookup_stored(alpha_stored_key) is not None
     assert idem_env.store.lookup_stored(alpha_stored_key).key == alpha_stored_key
 
@@ -1023,7 +1082,7 @@ def test_two_profiles_same_raw_key_are_isolated(idem_env, monkeypatch):
         f"(expected a fresh turn under profile 'beta')"
     )
     # And the alpha record is untouched.
-    beta_stored_key = build_storage_key(raw_key, profile="beta")
+    beta_stored_key = idem_env.route_storage_key(raw_key, profile="beta")
     assert idem_env.store.lookup_stored(alpha_stored_key) is not None
     assert idem_env.store.lookup_stored(alpha_stored_key).key == alpha_stored_key
     assert idem_env.store.lookup_stored(beta_stored_key) is not None
@@ -1207,7 +1266,7 @@ def test_unreadable_store_file_fails_closed(idem_env):
 
     # The route path: the durable record still exists, so replay still
     # works — the store never claimed to be empty.
-    rec = idem_env.store.lookup(key)
+    rec = idem_env.store.lookup_stored(idem_env.route_storage_key(key))
     assert rec is not None and rec.status == "complete"
     s2, p2 = idem_env.run_handler(body, key_header=key)
     assert s2 == 200
@@ -1339,12 +1398,6 @@ def test_unresolvable_profile_scope_fails_closed(idem_env, monkeypatch):
 
     # Route-level: the unreachable namespace surfaces as 503, and no
     # turn is admitted under a guessed namespace.
-    monkeypatch.setattr(
-        idem_env.routes, "_idem_resolve_active_profile",
-        lambda: (_ for _ in ()).throw(
-            idem_mod.IdempotencyStoreUnavailable("unresolvable")
-        ),
-    )
     s, p = idem_env.run_handler(body, key_header=key)
     assert s == 503, f"expected 503 for unresolvable profile, got {s}: {p}"
     assert p.get("code") == "idempotency_store_unavailable"
@@ -1371,7 +1424,9 @@ def test_store_acquisition_failure_returns_503_with_zero_calls(idem_env, monkeyp
     # Store acquisition raises.
     def boom_acquire():
         raise RuntimeError("simulated: store registry unavailable")
-    monkeypatch.setattr(idem_env.routes, "get_idempotency_store", boom_acquire)
+    from api import idempotency as idem_mod
+
+    monkeypatch.setattr(idem_mod, "get_idempotency_store", boom_acquire)
     s, p = idem_env.run_handler(body, key_header=key)
     assert s == 503, f"expected 503 on store acquisition failure, got {s}: {p}"
     assert p.get("code") == "idempotency_store_unavailable"
@@ -1385,7 +1440,7 @@ def test_store_acquisition_failure_returns_503_with_zero_calls(idem_env, monkeyp
 
     # A None store (defensive) takes the same fail-closed path.
     monkeypatch.setattr(
-        idem_env.routes, "get_idempotency_store", lambda: None
+        idem_mod, "get_idempotency_store", lambda: None
     )
     key2 = "acquire-none-key"
     s2, p2 = idem_env.run_handler(body, key_header=key2)
@@ -1438,7 +1493,7 @@ def test_completion_write_failure_retains_and_replays_same_turn(idem_env, monkey
 
     # Post-handler: the guard is NOT released — a pending claim bound to the
     # admitted identity.
-    rec = idem_env.store.lookup(key)
+    rec = idem_env.store.lookup_stored(idem_env.route_storage_key(key))
     assert rec is not None, "pending claim was released after completion failure"
     assert rec.status == "pending", f"expected pending, got {rec.status!r}"
     assert rec.stream_id == "stream-1", (
@@ -1479,7 +1534,7 @@ def test_unexpected_complete_exception_returns_503_and_retains_claim(idem_env, m
 
     # The claim was NOT released (finally must have skipped the release
     # because the turn was admitted).
-    rec = idem_env.store.lookup(key)
+    rec = idem_env.store.lookup_stored(idem_env.route_storage_key(key))
     assert rec is not None, "complete() failure released the pending claim"
     assert rec.status == "pending", f"expected pending, got {rec.status!r}"
 
@@ -1497,8 +1552,6 @@ def test_profile_drift_within_request_stays_bound_to_original_namespace(idem_env
     We spy on each lifecycle step to record the ``profile`` it received and
     assert them all equal; we also assert the completed record lives under
     the entry-resolved namespace, not a later resolver call's value."""
-    from api import idempotency as idem_mod
-
     body = {"session_id": "idem-session", "message": "hello"}
     key = "profile-drift-key"
 
@@ -1544,14 +1597,14 @@ def test_profile_drift_within_request_stays_bound_to_original_namespace(idem_env
 
     ns = complete_profiles[0]
     stored = store.lookup_stored(
-        idem_mod.build_storage_key(key, profile=str(ns))
+        idem_env.route_storage_key(key, profile=str(ns))
     )
     assert stored is not None and stored.status == "complete", (
         f"record should be complete under entry namespace {ns!r}, got {stored!r}"
     )
     # And NOT filed under a later resolver value ("beta").
     assert store.lookup_stored(
-        idem_mod.build_storage_key(key, profile="beta")
+        idem_env.route_storage_key(key, profile="beta")
     ) is None
 
 
@@ -2053,7 +2106,9 @@ def test_recovered_pending_claim_is_outcome_unknown_across_restart(idem_env, mon
         monkeypatch.setattr("api.config.STATE_DIR", completed_dir, raising=False)
         set_idempotency_store(None)
         restarted_completed = get_idempotency_store()
-        rec_completed = restarted_completed.lookup(key)
+        rec_completed = restarted_completed.lookup_stored(
+            env.route_storage_key(key)
+        )
         assert rec_completed is not None and rec_completed.stream_id == true_stream
         calls_before = len(start_run_calls)
         s_c, p_c = env.run_handler(body, key_header=key)
@@ -3239,7 +3294,7 @@ def test_json_valid_torn_eof_is_dropped_before_the_next_append(idem_env):
         "an op without its trailing newline was never acknowledged — "
         "replaying it resurrects a phantom claim"
     )
-    rec = restarted.lookup(key_a)
+    rec = restarted.lookup_stored(env.route_storage_key(key_a))
     assert rec is not None
     assert rec.status == "complete"
     assert rec.stream_id == "stream-1"
@@ -3259,7 +3314,7 @@ def test_json_valid_torn_eof_is_dropped_before_the_next_append(idem_env):
     final = IdempotencyStore(path=env.store._path)
     set_idempotency_store(final)
     final._ensure_loaded()
-    b_rec = final.lookup("torn-eof-key-b")
+    b_rec = final.lookup_stored(env.route_storage_key("torn-eof-key-b"))
     assert b_rec is not None
     assert b_rec.stream_id == "stream-2"
     status, payload = env.run_handler(body, key_header=key_a)
@@ -3296,7 +3351,7 @@ def test_malformed_torn_eof_is_truncated_and_keeps_the_prefix(idem_env):
     set_idempotency_store(restarted)
     restarted._ensure_loaded()
     assert restarted.lookup("torn") is None
-    rec = restarted.lookup(key_a)
+    rec = restarted.lookup_stored(env.route_storage_key(key_a))
     assert rec is not None
     assert rec.status == "complete"
     assert rec.stream_id == "stream-1"
@@ -3310,7 +3365,7 @@ def test_malformed_torn_eof_is_truncated_and_keeps_the_prefix(idem_env):
     final = IdempotencyStore(path=env.store._path)
     set_idempotency_store(final)
     final._ensure_loaded()
-    b_rec = final.lookup("torn-malformed-key-b")
+    b_rec = final.lookup_stored(env.route_storage_key("torn-malformed-key-b"))
     assert b_rec is not None
     assert b_rec.stream_id == "stream-2"
     status, payload = env.run_handler(body, key_header=key_a)
@@ -3395,7 +3450,7 @@ def test_torn_tail_repair_failure_fails_closed_and_keeps_the_prefix(
     # rewrite (and truncate) the WAL.
     assert any(
         op.get("op") == "put"
-        and op.get("key") == f"default|{key}"
+        and op.get("key") == env.route_storage_key(key)
         and op.get("record", {}).get("stream_id") == "stream-1"
         for op in _readable_wal_ops(wal)
     ), "the acknowledged completion must survive a failed repair on disk"
@@ -3510,7 +3565,7 @@ def _run_torn_tail_recovery_scenario(
         "an op without its trailing newline was never acknowledged — "
         "replaying it resurrects a phantom claim"
     )
-    rec = restarted.lookup(key_a)
+    rec = restarted.lookup_stored(env.route_storage_key(key_a))
     assert rec is not None, "the acknowledged claim must survive recovery"
     assert rec.status == "complete"
     assert rec.stream_id == "stream-1"
@@ -3534,7 +3589,7 @@ def _run_torn_tail_recovery_scenario(
     reloaded = IdempotencyStore(path=env.store._path)
     set_idempotency_store(reloaded)
     reloaded._ensure_loaded()
-    rec = reloaded.lookup(key_a)
+    rec = reloaded.lookup_stored(env.route_storage_key(key_a))
     assert rec is not None and rec.status == "complete", (
         "the completion lost its terminator to the repair — the next cold "
         "load drops it as an uncommitted suffix"
@@ -3553,7 +3608,7 @@ def _run_torn_tail_recovery_scenario(
     final = IdempotencyStore(path=env.store._path)
     set_idempotency_store(final)
     final._ensure_loaded()
-    b_rec = final.lookup(key_b)
+    b_rec = final.lookup_stored(env.route_storage_key(key_b))
     assert b_rec is not None
     assert b_rec.stream_id == "stream-2"
     status, payload = env.run_handler(body, key_header=key_a)
@@ -3724,7 +3779,7 @@ def test_round13_preappend_boundary_fault_preserves_acknowledged_key(
     # Cold load: a fresh store over the same durable files.
     fresh = IdempotencyStore(path=idem_env.store.path)
     fresh._ensure_loaded()
-    recorded = fresh.lookup(key_k)
+    recorded = fresh.lookup_stored(idem_env.route_storage_key(key_k))
     assert recorded is not None
     assert recorded.status == "complete"
     assert (

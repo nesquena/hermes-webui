@@ -14,8 +14,9 @@ three reviewer contract classes:
    the request's profile. An idempotency key is not an authorization
    credential: an absent/unsafe session id, a deleted session, or unreadable
    ownership metadata must fail closed instead of replaying.
-3. **key validation** — the documented rule ("printable ASCII 0x21-0x7E, a
-   pipe is not allowed") and the implemented rule must agree.
+3. **key validation** — the documented rule (printable ASCII 0x21-0x7E)
+   and the implemented transport rule must agree; `|` remains valid as in
+   upstream #9658 because the adapter's session key is length-prefixed.
 
 Every test drives the production path (the real ``IdempotencyStore``
 mutation methods, or the real ``_handle_chat_start`` route through the
@@ -26,7 +27,6 @@ import time
 
 import pytest
 
-from api import idempotency as idem_mod
 from api.idempotency import (
     STATUS_COMPLETE,
     STATUS_PENDING,
@@ -231,10 +231,11 @@ def test_replay_refuses_an_acceptance_with_no_session_id(idem_env, monkeypatch):
     store = idem_env.store
     body = {"session_id": "idem-session", "message": "hello"}
     key = "replay-auth-empty-sid"
-    fingerprint = idem_mod.compute_request_fingerprint(body, profile="default")
-    store.claim(key, fingerprint, profile="default")
+    internal_key = idem_env.route_internal_key(key)
+    fingerprint = idem_env.route_fingerprint(body)
+    store.claim(internal_key, fingerprint, profile="default")
     store.complete(
-        key,
+        internal_key,
         profile="default",
         session_id="",
         stream_id="stream-empty",
@@ -254,20 +255,24 @@ def test_replay_refuses_an_acceptance_with_no_session_id(idem_env, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_pipe_is_rejected_as_documented(idem_env):
-    """The doc says "a pipe (|) is not allowed"; ``validate_key`` must
-    enforce it, not rely on a comment that says it does."""
-    for bad in ("pipe|key", "a|b|c", "|", "ends|"):
-        with pytest.raises(IdempotencyKeyMalformed):
-            validate_key(bad)
+def test_pipe_is_accepted_like_upstream_contract(idem_env):
+    """#9658 permits printable ASCII including ``|``.
+
+    The durable adapter length-prefixes the session id, so a pipe in the raw
+    key cannot alias either the profile separator or another session scope.
+    """
+    from api.chat_start_idempotency import validate_key as validate_transport_key
+
+    for key in ("pipe|key", "a|b|c", "|", "ends|"):
+        assert validate_transport_key(key) == key
 
     before = len(idem_env.recorder.calls)
     s, p = idem_env.run_handler(
         {"session_id": "idem-session", "message": "hello"},
         key_header="pipe|key",
     )
-    assert s == 400, f"a pipe key reached the store: {s} {p}"
-    assert len(idem_env.recorder.calls) == before, "a pipe key admitted a turn"
+    assert s == 200, f"a valid pipe key was refused: {s} {p}"
+    assert len(idem_env.recorder.calls) == before + 1
 
 
 def test_documented_key_boundaries_match_the_implementation():

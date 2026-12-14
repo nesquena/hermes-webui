@@ -358,23 +358,16 @@ def test_key_validation_is_the_one_the_route_uses():
 
 
 def test_documentation_text_and_implementation_agree():
-    """Parse the rules out of ``docs/idempotency-keys.md`` and check them
-    against the shipping ``validate_key``.
+    """Parse the transport rules out of ``docs/idempotency-keys.md``.
 
-    The other key tests assert the rules this file believes to be
-    documented. This one reads the DOCUMENT ITSELF, so a change to the
-    prose (a different length limit, a different printable range, the pipe
-    rule dropped) turns this test red instead of silently diverging from
-    the implementation.
-
-    The three values checked here are exactly the ones the certificate
-    called out as "documented and implemented key validation" disagreeing:
-    the length limit, the printable-ASCII range, and the pipe exclusion.
+    The document describes the caller-visible ``Idempotency-Key`` contract, so
+    the comparator is ``api.chat_start_idempotency.validate_key`` (the upstream
+    #9658 transport validator), not the durable store's internal-key validator.
     """
     import re
     from pathlib import Path
 
-    from api.idempotency import IdempotencyKeyMalformed, validate_key
+    from api.chat_start_idempotency import validate_key
 
     doc_path = Path(__file__).resolve().parent.parent / "docs" / "idempotency-keys.md"
     text = doc_path.read_text(encoding="utf-8")
@@ -385,7 +378,7 @@ def test_documentation_text_and_implementation_agree():
     documented_max = int(m.group(1))
 
     assert validate_key("k" * documented_max) == "k" * documented_max
-    with pytest.raises(IdempotencyKeyMalformed):
+    with pytest.raises(ValueError):
         validate_key("k" * (documented_max + 1))
 
     # --- printable ASCII range ---------------------------------------------
@@ -396,25 +389,22 @@ def test_documentation_text_and_implementation_agree():
 
     assert validate_key(chr(low)) == chr(low)
     assert validate_key(chr(high)) == chr(high)
-    with pytest.raises(IdempotencyKeyMalformed):
+    with pytest.raises(ValueError):
         validate_key(chr(low - 1))
-    with pytest.raises(IdempotencyKeyMalformed):
+    with pytest.raises(ValueError):
         validate_key(chr(high + 1))
 
     # --- the pipe rule ------------------------------------------------------
-    # The prose states the pipe is not allowed. If the sentence is ever
-    # removed the implementation must not silently keep enforcing it, and
-    # if the sentence stays the implementation must enforce it.
+    # #9658 allows every printable ASCII character.  The durable adapter
+    # length-prefixes the session id, so a pipe in the raw key is unambiguous.
     pipe_is_forbidden_in_prose = bool(
         re.search(r"pipe[^.\n]*not allowed", text, re.IGNORECASE)
     )
-    implementation_rejects_pipe = True
+    implementation_rejects_pipe = False
     try:
         validate_key("a|b")
-    except IdempotencyKeyMalformed:
-        pass
-    else:
-        implementation_rejects_pipe = False
+    except ValueError:
+        implementation_rejects_pipe = True
 
     assert pipe_is_forbidden_in_prose == implementation_rejects_pipe, (
         "the documentation and the implementation disagree about the pipe: "

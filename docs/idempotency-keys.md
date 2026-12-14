@@ -20,8 +20,7 @@ are present:
 
 Key rules:
 
-- printable ASCII (`0x21`–`0x7E`), trimmed, at most 200 characters —
-  a pipe (`|`) is not allowed;
+- printable ASCII (`0x21`–`0x7E`), trimmed, at most 200 characters;
 - a **present-but-invalid** key (empty, whitespace, too long, non-string,
   disallowed characters) is refused with `400`, never silently downgraded
   to the no-key path;
@@ -33,12 +32,10 @@ Key rules:
 
 ## Semantics
 
-A keyed request is bound to a **fingerprint** of the side-effect-relevant
-request fields (`session_id`, `message`, `attachments`, `workspace`,
-`model`, `model_provider`, `explicit_model_pick`, `regenerate`,
-`regeneration_revision`, `moa_config`, `keep_count`, `prompt`,
-`prompt_index`, and the server-resolved profile). Presentation-only fields
-such as `client_ts` are excluded.
+A keyed request is bound to a **lossless fingerprint of the whole JSON body**.
+Object-key order is normalized, but every value and code point is significant:
+two different bodies cannot share a key's replay. The active profile is also
+part of the store scope, so the same raw key in two profiles is independent.
 
 - **First request**: the key is claimed durably (a provisional turn
   identity is persisted with the claim), the turn is admitted, and on
@@ -90,14 +87,13 @@ Crash windows (the claims a restart can recover from disk alone):
 | Status | `code` | Meaning |
 |---|---|---|
 | `200` | — | Fresh admission, or replay (`replayed_from_idempotency_key: true` in the payload). |
-| `400` | — | A key was supplied but is malformed (empty / whitespace / too long / non-string / disallowed characters). |
+| `400` | `idempotency_key_invalid` | A key was supplied but is malformed (empty / whitespace / too long / non-string / disallowed characters). |
 | `409` | `idempotency_conflict` | Same key, different request — the key is already bound to another fingerprint. |
 | `409` | `idempotency_in_flight` | Same key, same request, still PENDING in this process — includes `retry_after_seconds: 1`. |
 | `409` | `idempotency_outcome_unknown` | Recovered pending claim with no recorded outcome (crash window). No retry hint — do **not** blind-retry; check the session or use a new key. |
 | `409` | `session_profile_mismatch` | The replayed session belongs to a different profile (same refusal the keyless path gives). |
 | `410` | `idempotency_key_expired` | The key's retention window elapsed (24h default); the turn may have run. |
 | `503` | `idempotency_store_unavailable` | The durable claim store could not be read or written. Three distinct cases: a failure writing the **initial claim** (nothing admitted yet) is rolled back — no turn starts and the key is *not* retained, so the same key may be retried as a fresh request; a failure recording an **already-admitted** turn keeps the guard — the turn IS running but its acceptance could not be made replayable, so retry with the same key (the retry replays the admitted turn or is refused, never duplicated); a store that simply **cannot be read** fails every keyed request closed, so no duplicate turn can be admitted. |
-| `503` | `idempotency_replay_unavailable` | The stored result is a stale failure; it was released so the same key can be retried as a fresh request. |
 | `404` | — | The replayed session cannot be found / its ownership metadata is unreadable (keyless parity). |
 
 Every error payload that concerns a key echoes it back as
