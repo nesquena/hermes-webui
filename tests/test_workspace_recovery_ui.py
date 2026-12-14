@@ -16,6 +16,17 @@ def _extract_async_function(source: str, name: str) -> str:
     marker = f"async function {name}("
     start = source.find(marker)
     assert start >= 0, f"{name} not found"
+    return _extract_function_at(source, start, name)
+
+
+def _extract_function(source: str, name: str) -> str:
+    """A plain (not async) top-level `function name(...) {...}`."""
+    start = source.find(f"\nfunction {name}(")
+    assert start >= 0, f"{name} not found"
+    return _extract_function_at(source, start + 1, name)
+
+
+def _extract_function_at(source: str, start: int, name: str) -> str:
     params_depth = 0
     body_start = -1
     for idx in range(start, len(source)):
@@ -373,3 +384,215 @@ const settle=()=>new Promise(resolve=>setImmediate(resolve));
     assert payload["workspace"] == "/fallback"
     assert payload["docs"] == [{"name": "recovered.txt"}]
     assert payload["calls"] == {"root": 2, "docs": 2}
+
+
+def _recovery_tree_renders(steps: str, recovered_expanded: list) -> dict:
+    """Drive the real loadDir with the real per-workspace expansion store.
+
+    The conversation starts in /old-ws, where `docs` was left expanded; /recovered-ws
+    has its own saved set (`recovered_expanded`). Each root listing waits until `steps`
+    answers it (`roots[i]`, in request order); folder listings answer at once.
+    renderFileTree records what each render draws: the workspace, the root rows, the
+    expanded folders and their children. `after` holds the renders from `mark` on.
+    """
+    load_dir = _extract_async_function(WORKSPACE_JS, "loadDir")
+    expand_key = _extract_function(WORKSPACE_JS, "_wsExpandKey")
+    restore_expanded = _extract_function(WORKSPACE_JS, "_restoreExpandedDirs")
+    script = f"""
+const storage={{
+  'hermes-webui-expanded:/old-ws':JSON.stringify(['docs']),
+  'hermes-webui-expanded:/recovered-ws':JSON.stringify({json.dumps(recovered_expanded)}),
+}};
+const localStorage={{
+  getItem(key){{return Object.prototype.hasOwnProperty.call(storage,key)?storage[key]:null;}},
+  setItem(key,value){{storage[key]=String(value);}},
+}};
+const S={{session:{{session_id:'sid-1',workspace:'/old-ws'}},_dirCache:{{}},_expandedDirs:new Set(),entries:[]}};
+let _wsTreeGen=0;
+let _wsTreeLoadSeq=0;
+let _wsTreeEntriesSeq=0;
+let _wsTreeCacheEpoch=0;
+const _wsTreeCacheListedAt=new Map();
+const NEW_ROWS=[{{name:'docs',is_dir:true}},{{name:'new.txt'}}];
+const STALE_ROWS=[{{name:'docs',is_dir:true}},{{name:'stale.txt'}}];
+const RECOVERED_ROWS=[{{name:'docs',is_dir:true}},{{name:'src',is_dir:true}},{{name:'recovered-only.txt'}}];
+const roots=[];
+const renders=[];
+const warnings=[];
+console.warn=(...args)=>{{warnings.push(args.map(String).join(' '));}};
+{expand_key}
+{restore_expanded}
+function _workspaceRouteForPath(path){{return path&&path!=='.'?'/dir/'+path:'';}}
+function _workspaceEscapeGrantForPath(){{return null;}}
+async function api(url){{
+  if(url.startsWith('/dir/'))return {{entries:[{{name:url.slice(5)+'-child.txt'}}]}};
+  if(url.startsWith('/api/list'))return new Promise(resolve=>{{roots.push(resolve);}});
+  throw new Error('unexpected api '+url);
+}}
+function renderBreadcrumb(){{}}
+function renderFileTree(opts){{
+  const expanded=[...S._expandedDirs].sort();
+  const children={{}};
+  for(const dir of expanded)if(S._dirCache[dir])children[dir]=S._dirCache[dir].map(e=>e.name);
+  renders.push({{
+    workspace:S.session.workspace,
+    scopeWorkspace:String((opts&&opts.scope)||'').split('\\n').pop(),
+    partial:!!(opts&&opts.partial),
+    rows:(S.entries||[]).map(e=>e.name),
+    expanded,
+    children,
+  }});
+}}
+function renderSessionArtifacts(){{}}
+function clearPreview(){{}}
+function refreshOpenPreviewIfMutated(){{}}
+function syncWorkspaceDisplays(){{}}
+function syncTerminalButton(){{}}
+function showToast(){{}}
+function t(key){{return key;}}
+function _refreshGitBadge(){{}}
+function $(){{return null;}}
+const settle=()=>new Promise(resolve=>setImmediate(resolve));
+{load_dir}
+(async()=>{{
+  let mark=0;
+{steps}
+  process.stdout.write(JSON.stringify({{
+    state:{{workspace:S.session.workspace,expanded:[...S._expandedDirs].sort(),rows:S.entries.map(e=>e.name)}},
+    renders,after:renders.slice(mark),warnings,
+  }}));
+}})().catch(err=>{{console.error(err);process.exit(1);}});
+"""
+    return _run_node(script)
+
+
+# The older load A reports the recovery after the newer load B has drawn /old-ws.
+_OLDER_RECOVERY_AFTER_NEWER_RENDER = """
+  const loadA=loadDir('.');  // older: its root listing will report the recovery
+  await settle();
+  const loadB=loadDir('.');  // newer: lists while the browser still holds /old-ws
+  await settle();
+  roots[1]({entries:NEW_ROWS});
+  await loadB;               // B drew /old-ws with docs expanded
+  mark=renders.length;
+  roots[0]({entries:RECOVERED_ROWS,workspace:'/recovered-ws',workspace_recovered:true});
+  await loadA;
+"""
+
+_RECOVERED_ROWS = ["docs", "src", "recovered-only.txt"]
+
+
+@pytest.mark.skipif(NODE is None, reason="node is required")
+def test_older_recovery_response_draws_the_recovered_tree_with_nothing_expanded():
+    """The newer load's listing belongs to the old workspace, so the older load that
+    moved the conversation must draw the recovered tree, even with nothing expanded."""
+    payload = _recovery_tree_renders(_OLDER_RECOVERY_AFTER_NEWER_RENDER, [])
+
+    assert payload["warnings"] == []
+    before = payload["renders"][len(payload["renders"]) - len(payload["after"]) - 1]
+    assert before["workspace"] == "/old-ws" and before["expanded"] == ["docs"]
+    # The tree is not left showing /old-ws with docs open.
+    assert payload["renders"][-1] == {
+        "workspace": "/recovered-ws",
+        "scopeWorkspace": "/recovered-ws",
+        "partial": False,
+        "rows": _RECOVERED_ROWS,
+        "expanded": [],
+        "children": {},
+    }
+    assert payload["after"], "the recovered workspace was never drawn"
+    assert payload["state"] == {
+        "workspace": "/recovered-ws",
+        "expanded": [],
+        "rows": _RECOVERED_ROWS,
+    }
+
+
+@pytest.mark.skipif(NODE is None, reason="node is required")
+def test_older_recovery_response_draws_the_recovered_tree_with_its_own_expanded_folders():
+    payload = _recovery_tree_renders(_OLDER_RECOVERY_AFTER_NEWER_RENDER, ["src"])
+
+    assert payload["warnings"] == []
+    assert payload["renders"][-1] == {
+        "workspace": "/recovered-ws",
+        "scopeWorkspace": "/recovered-ws",
+        "partial": False,
+        "rows": _RECOVERED_ROWS,
+        "expanded": ["src"],
+        "children": {"src": ["src-child.txt"]},
+    }
+    assert payload["after"], "the recovered workspace was never drawn"
+    assert payload["state"] == {
+        "workspace": "/recovered-ws",
+        "expanded": ["src"],
+        "rows": _RECOVERED_ROWS,
+    }
+
+
+@pytest.mark.skipif(NODE is None, reason="node is required")
+@pytest.mark.parametrize(
+    "newer,older,workspace",
+    [
+        ("{entries:NEW_ROWS}", "{entries:STALE_ROWS}", "/old-ws"),
+        # Both responses report the same recovery: the workspace does not change
+        # again when the older one lands, so it is an older listing of the same tree.
+        (
+            "{entries:RECOVERED_ROWS,workspace:'/recovered-ws',workspace_recovered:true}",
+            "{entries:STALE_ROWS,workspace:'/recovered-ws',workspace_recovered:true}",
+            "/recovered-ws",
+        ),
+    ],
+    ids=["same-workspace", "same-recovery"],
+)
+def test_older_listing_of_the_same_workspace_never_repaints_over_a_newer_one(
+    newer, older, workspace
+):
+    steps = f"""
+  const loadA=loadDir('.');
+  await settle();
+  const loadB=loadDir('.');
+  await settle();
+  roots[1]({newer});
+  await loadB;
+  mark=renders.length;
+  roots[0]({older});
+  await loadA;
+"""
+    payload = _recovery_tree_renders(steps, ["docs"])
+
+    assert payload["warnings"] == []
+    newer_rows = payload["renders"][len(payload["renders"]) - len(payload["after"]) - 1]["rows"]
+    assert "stale.txt" not in newer_rows
+    assert payload["state"]["workspace"] == workspace
+    assert payload["state"]["rows"] == newer_rows
+    assert all("stale.txt" not in render["rows"] for render in payload["renders"])
+    assert all(render["workspace"] == workspace for render in payload["after"])
+
+
+@pytest.mark.skipif(NODE is None, reason="node is required")
+def test_recovery_response_in_order_draws_the_recovered_tree_once():
+    steps = """
+  const loadA=loadDir('.');
+  await settle();
+  roots[0]({entries:NEW_ROWS});
+  await loadA;               // /old-ws drawn with docs expanded
+  mark=renders.length;
+  const loadB=loadDir('.');
+  await settle();
+  roots[1]({entries:RECOVERED_ROWS,workspace:'/recovered-ws',workspace_recovered:true});
+  await loadB;
+"""
+    payload = _recovery_tree_renders(steps, [])
+
+    assert payload["warnings"] == []
+    assert payload["renders"][-len(payload["after"]) - 1]["workspace"] == "/old-ws"
+    assert payload["after"] == [
+        {
+            "workspace": "/recovered-ws",
+            "scopeWorkspace": "/recovered-ws",
+            "partial": False,
+            "rows": _RECOVERED_ROWS,
+            "expanded": [],
+            "children": {},
+        }
+    ]

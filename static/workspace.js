@@ -1029,8 +1029,9 @@ if(typeof window!=='undefined') window.bumpWorkspaceTreeGen = bumpWorkspaceTreeG
 // Two loadDir() calls can be in flight at once (a conversation's deferred refresh and
 // the refresh after a workspace write), and their /api/list responses can arrive in
 // either order. Each load is numbered when it starts. An older load never replaces a
-// listing a newer load has already shown: it skips its first render. Without this, a
-// response taken before a change and landing last repainted the tree as it was.
+// listing a newer load has already shown of the same workspace: it skips its first
+// render. Without this, a response taken before a change and landing last repainted
+// the tree as it was.
 // Each folder listing in the cache remembers the cache epoch its request was sent in.
 // Any load fills an empty slot (so an older load can still show the folder), but a
 // listing requested earlier never replaces one requested later, and a load fetches
@@ -1111,6 +1112,9 @@ async function loadDir(path, opts={}){
     );
     if(!S.session||S.session.session_id!==sessionId||treeGen!==_wsTreeGen)return;
     if(data.workspace_recovered&&data.workspace){
+      // The conversation moves to another workspace. A listing a newer load has shown
+      // belongs to the old one, so this load draws the recovered tree even if older.
+      if(S.session.workspace!==String(data.workspace)) _wsTreeEntriesSeq=0;
       S.session.workspace=String(data.workspace);
       S._dirCache={};_wsTreeCacheListedAt.clear();
       _wsTreeCacheEpoch+=1;
