@@ -48,8 +48,10 @@ SEND_SRC = _cut(
 CURRENT_PANE_SRC = _cut("function _isSessionCurrentPane(sid) {", "\nfunction _isSessionActivelyViewed(")
 # The restored-draft helpers (goal continuation id).
 DRAFT_HELPERS_SRC = _cut("function _normalizeGoalContinuationId(", "\nfunction _bgTaskCompleteRingBufferAdd(")
+# Stop before the send-side helpers: SEND_SRC starts exactly there, and a
+# shared marker keeps the two slices disjoint when the file moves.
 RECOVER_AND_RESTORE_SRC = _cut(
-    "async function _recoverCompressedSend(", "\nfunction _setComposerAfterCliOnlyExplainer("
+    "async function _recoverCompressedSend(", "\nfunction _newSessionActionWasSuperseded("
 )
 DEFAULT_TITLE_SRC = _cut(
     "function _sessionTitleLooksDefaultOrProvisional(", "\nfunction _firstUserMessageTitleCandidate("
