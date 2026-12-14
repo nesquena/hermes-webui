@@ -195,6 +195,15 @@ def _voice_mode_block() -> str:
     return BOOT_JS[owner_start:owner_end] + "\n" + BOOT_JS[start:end]
 
 
+def _voice_send_block() -> str:
+    """The send function plus the adoption helper it resolves handles through."""
+    adopt_start = BOOT_JS.index("function _adoptedVoiceProducerHandle(")
+    adopt_end = BOOT_JS.index("\n\n  function _startListening(){", adopt_start)
+    start = BOOT_JS.index("function _voiceModeSend(")
+    end = BOOT_JS.index("\n\n  function _speakResponse", start)
+    return BOOT_JS[adopt_start:adopt_end] + "\n" + BOOT_JS[start:end]
+
+
 def _review_race_production_helpers() -> str:
     names_and_markers = (
         ("_appendComposerText", "\n\nfunction insertSavedPromptIntoComposer"),
@@ -3672,11 +3681,13 @@ def test_superseded_recorder_callbacks_drop_payload_before_buffer_mutation():
 
 def test_voice_mode_callback_uses_immutable_lifecycle_producer_token():
     start = BOOT_JS.index("function _startListening(){")
-    end = BOOT_JS.index("\n  function _voiceModeSend(){", start)
+    end = BOOT_JS.index("\n  function _voiceModeSend(", start)
     lifecycle = BOOT_JS[start:end]
 
     assert "const lifecycleProducerToken=" in lifecycle
-    assert "null,lifecycleProducerToken" in lifecycle
+    assert "let lifecycleAdoptedHandle=lifecycleProducerToken" in lifecycle
+    assert "current.adoptedFrom===lifecycleAdoptedHandle" in lifecycle
+    assert "null,lifecycleVoiceHandle()" in lifecycle
     assert "_recognition=new SpeechRecognition()" in lifecycle
     assert "const lifecycleRecognition=_recognition" in lifecycle
     assert lifecycle.count("_recognition!==lifecycleRecognition") >= 3
@@ -3687,8 +3698,10 @@ def test_voice_mode_lifecycle_b_text_survives_late_a_callback():
     if not node:
         pytest.skip("node is required for the browser behavior harness")
     start = BOOT_JS.index("function _startListening(){")
-    end = BOOT_JS.index("\n  function _voiceModeSend(){", start)
-    start_listening = BOOT_JS[start:end]
+    end = BOOT_JS.index("\n  function _voiceModeSend(", start)
+    adopt_start = BOOT_JS.index("function _adoptedVoiceProducerHandle(")
+    adopt_end = BOOT_JS.index("\n\n  function _startListening(){", adopt_start)
+    start_listening = BOOT_JS[adopt_start:adopt_end] + "\n" + BOOT_JS[start:end]
     script = textwrap.dedent(
         f"""
         class FakeSpeechRecognition {{ start(){{}} }}
@@ -4653,9 +4666,7 @@ def test_late_voice_mode_completion_retires_before_reading_destination_draft():
     node = shutil.which("node")
     if not node:
         pytest.skip("node is required for the browser behavior harness")
-    start = BOOT_JS.index("function _voiceModeSend(){")
-    end = BOOT_JS.index("\n\n  function _speakResponse", start)
-    voice_send = BOOT_JS[start:end]
+    voice_send = _voice_send_block()
     script = textwrap.dedent(
         f"""
         const ta={{value:'destination private draft'}};
@@ -4695,9 +4706,7 @@ def test_voice_mode_retires_pending_send_when_new_session_rejects():
     node = shutil.which("node")
     if not node:
         pytest.skip("node is required for the browser behavior harness")
-    start = BOOT_JS.index("function _voiceModeSend(){")
-    end = BOOT_JS.index("\n\n  function _speakResponse", start)
-    voice_send = BOOT_JS[start:end]
+    voice_send = _voice_send_block()
     script = textwrap.dedent(
         f"""
         const handle={{producerToken:'voice:source',generation:1,ownerRole:'destination'}};
@@ -5744,6 +5753,242 @@ def test_blank_page_voice_handle_is_adopted_by_the_first_transition():
     assert "_adoptBlankPageComposerProducers" in begin
     assert "window._adoptBlankPageComposerProducers=_adoptForBlankPageTransition;" in BOOT_JS
     voice_send = _function(BOOT_JS, "_voiceModeSend", "\n\n  function _speakResponse")
-    assert "_voiceComposerProducerToken||producerHandle" in voice_send, (
+    assert "_adoptedVoiceProducerHandle(capturedHandle)" in voice_send, (
         "a send that started before the adoption must resolve the adopted handle"
+    )
+    assert "adoptedFrom" in BOOT_JS
+
+
+def test_voice_send_retires_instead_of_sending_the_new_lifecycles_text():
+    """#6423 review 2026-12-14: a send that awaited `_newSessionInFlight` must
+    keep its own producer handle. Following whichever token is currently global
+    would let an older send pick up session B's text and send it."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is required for the browser behavior harness")
+    script = textwrap.dedent(
+        f"""
+        const assert = require('assert');
+        {_voice_send_block()}
+
+        const ta={{value:'A words'}};
+        const handleA={{producerToken:'voice:A',generation:null,ownerRole:'owner',ownerSid:'session-a'}};
+        const handleB={{producerToken:'voice:B',generation:null,ownerRole:'owner',ownerSid:'session-b'}};
+        let _voiceComposerProducerToken=handleA;
+        let _voiceModeActive=true;
+        let _voiceModeState='listening';
+        let _voiceModeThinkingSid=null;
+        let _recognition={{abort(){{}}}};
+        let resolveInflight;
+        var _newSessionInFlight=new Promise(resolve=>{{resolveInflight=resolve;}});
+        const S={{session:{{session_id:'session-a',profile:'default'}}}};
+        let visibleSid='session-a';
+        const sends=[];
+        let restarts=0;
+        function send(){{sends.push({{value:ta.value,sid:S.session.session_id}});}}
+        function _startListening(){{restarts++;_voiceModeState='listening';}}
+        function _setState(value){{_voiceModeState=value;}}
+        function _composerPendingText(){{return '';}}
+        function _newSessionResultWasSuperseded(){{return false;}}
+        function _composerSetText(){{}}
+        function _composerProducerOwnerState(handle){{
+          const sid=handle&&handle.ownerSid;
+          return {{sid,profile:'default',text:ta.value,visible:sid===visibleSid}};
+        }}
+
+        (async()=>{{
+          _voiceModeSend(handleA);
+          // A second listening lifecycle mints its own token and owns the
+          // composer before A's awaited create settles.
+          _voiceComposerProducerToken=handleB;
+          visibleSid='session-b';
+          S.session={{session_id:'session-b',profile:'default'}};
+          ta.value='B words';
+          resolveInflight({{status:'committed'}});
+          for(let i=0;i<8;i++)await Promise.resolve();
+          process.stdout.write(JSON.stringify({{sends,restarts,state:_voiceModeState}}));
+        }})().catch(error=>{{console.error(error);process.exit(1);}});
+        """
+    )
+    proc = _run_node_script(script, timeout=30)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    assert json.loads(proc.stdout) == {
+        "sends": [],
+        "restarts": 1,
+        "state": "listening",
+    }, "the stale send must retire instead of sending session B's text"
+
+
+def test_voice_mode_onresult_follows_only_its_own_adopted_handle():
+    """#6423 review 2026-12-14: a blank-page recognition is re-issued for the
+    first New Chat. Late `onresult` chunks must resolve that adopted handle, not
+    the pre-adoption token or a newer lifecycle's token."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is required for the browser behavior harness")
+    start = BOOT_JS.index("function _adoptedVoiceProducerHandle(")
+    end = BOOT_JS.index("\n  function _voiceModeSend(", BOOT_JS.index("function _startListening(){"))
+    listening = BOOT_JS[start:end]
+    adopt_start = BOOT_JS.index("function _adoptForBlankPageTransition(")
+    adopt_end = BOOT_JS.index("\n\n  modeBtn.onclick", adopt_start)
+    adopt = BOOT_JS[adopt_start:adopt_end]
+    script = textwrap.dedent(
+        f"""
+        const assert = require('assert');
+        class FakeSpeechRecognition {{ start(){{}} }}
+        const SpeechRecognition=FakeSpeechRecognition;
+        const localStorage={{getItem(){{return 'false';}}}};
+        const _locale={{_speech:'en-US'}};
+        const ta={{value:''}};
+        let _voiceModeActive=true;
+        let _voiceModeState='idle';
+        let _recognition=null;
+        let _voiceComposerProducerToken={{producerToken:'voice-mode',generation:null,ownerRole:'owner',ownerSid:null,ownerProfile:'default'}};
+        let _silenceTimer=null;
+        let sequence=0;
+        let transition=null;
+        const S={{session:null}};
+        const calls=[];
+        function _newComposerProducerHandle(prefix){{
+          sequence++;
+          return Object.freeze({{
+            producerToken:prefix+':'+sequence,
+            generation:transition?transition.generation:null,
+            ownerRole:transition?'destination':'owner',
+            ownerSid:transition?null:((S.session&&S.session.session_id)||null),
+            ownerProfile:'default',
+          }});
+        }}
+        function _micOriginNeedsSecureContext(){{return false;}}
+        function _clearBrowserTtsRecovery(){{}}
+        function _setState(state){{_voiceModeState=state;}}
+        function _deactivate(){{_voiceModeActive=false;}}
+        function _voiceSilenceMs(){{return 1800;}}
+        function _micToastKeyForRecognitionError(){{return null;}}
+        function showToast(){{}}
+        function t(value){{return value;}}
+        function clearTimeout(){{}}
+        function setTimeout(){{return 1;}}
+        function autoResize(){{}}
+        function _composerSetText(value,transitionValue,owner,handle){{
+          calls.push({{value,handle}});
+        }}
+        {listening}
+        {adopt}
+
+        _startListening();
+        const lifecycleA=_recognition;
+        lifecycleA.onstart();
+        transition={{generation:7}};
+        _adoptForBlankPageTransition();
+        const adopted=_voiceComposerProducerToken;
+
+        const result=text=>({{resultIndex:0,results:[Object.assign([{{transcript:text}}],{{isFinal:true}})]}});
+        lifecycleA.onresult(result('blank-page words'));
+
+        // Another lifecycle mints its own token before a late chunk from A.
+        _voiceComposerProducerToken={{producerToken:'voice:B',generation:null,ownerRole:'owner',ownerSid:'session-b',ownerProfile:'default'}};
+        lifecycleA.onstart();
+        lifecycleA.onresult(result('late-a words'));
+
+        process.stdout.write(JSON.stringify({{
+          adoptedGeneration:adopted.generation,
+          adoptedFromRecorded:adopted.adoptedFrom===calls[0].handle||adopted.adoptedFrom!=null,
+          values:calls.map(call=>call.value),
+          handledAdoption:calls.map(call=>call.handle&&call.handle.generation),
+          stillAdopted:adopted.producerToken,
+        }}));
+        """
+    )
+    proc = _run_node_script(script, timeout=30)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    result = json.loads(proc.stdout)
+    assert result["values"] == ["blank-page words", "late-a words"]
+    assert result["handledAdoption"] == [7, 7], (
+        f"late blank-page chunks must resolve the adopted destination handle: {result}"
+    )
+    assert result["adoptedFromRecorded"] is True
+    assert result["stillAdopted"] == "voice-mode:2"
+
+
+def test_profile_switch_flush_skips_read_only_composer_and_keeps_current_focus():
+    """#6423 review 2026-12-14: buffered drops must not be written into a
+    read-only or disabled composer, and the flush must not steal focus from an
+    element the user moved to during the switch."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is required for the browser behavior harness")
+    helpers = "\n".join([
+        _function(
+            PANELS_JS,
+            "_profileSwitchComposerHoldActive",
+            "\nfunction _bufferComposerInputForProfileSwitch",
+        ),
+        _function(
+            PANELS_JS,
+            "_bufferComposerInputForProfileSwitch",
+            "\nfunction _insertWorkspaceReferenceAtCaret",
+        ),
+        _function(
+            PANELS_JS,
+            "_insertWorkspaceReferenceAtCaret",
+            "\nfunction _flushComposerInputBufferForProfileSwitch",
+        ),
+        _function(
+            PANELS_JS,
+            "_flushComposerInputBufferForProfileSwitch",
+            "\n\n// ── Settings panel",
+        ),
+    ])
+    script = textwrap.dedent(
+        f"""
+        let _profileSwitchComposerInputBuffer=null;
+        let focusCalls=0;
+        const msg={{
+          value:'existing',selectionStart:8,selectionEnd:8,
+          _composerDisabledReasons:new Set(['profile-switch']),
+          readOnly:false,disabled:false,
+          focus(){{focusCalls++;}},
+        }};
+        function $(id){{return id==='msg'?msg:null;}}
+        const attached=[];
+        function addFiles(files){{attached.push(...files.map(file=>file.name));}}
+        function autoResize(){{}}
+        const document={{activeElement:{{id:'other-input'}},body:{{}}}};
+        {helpers}
+
+        _bufferComposerInputForProfileSwitch([{{name:'late.pdf'}}],'/ws/late.py');
+        msg._composerDisabledReasons.delete('profile-switch');
+        msg.readOnly=true;
+        const readOnlyFlush=_flushComposerInputBufferForProfileSwitch();
+        const afterReadOnly={{attached:[...attached],text:msg.value,focusCalls}};
+
+        msg.readOnly=false;
+        _bufferComposerInputForProfileSwitch([{{name:'next.pdf'}}],'/ws/next.py');
+        const focusHeldFlush=_flushComposerInputBufferForProfileSwitch();
+        process.stdout.write(JSON.stringify({{
+          readOnlyFlush,afterReadOnly,focusHeldFlush,
+          attached,text:msg.value,focusCalls,
+        }}));
+        """
+    )
+    proc = _run_node_script(script, timeout=30)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    result = json.loads(proc.stdout)
+    assert result["readOnlyFlush"] == 0
+    assert result["afterReadOnly"] == {
+        "attached": [], "text": "existing", "focusCalls": 0,
+    }, "buffered drops must not be written into a read-only composer"
+    assert result["focusHeldFlush"] == 2
+    assert result["attached"] == ["next.pdf"]
+    assert result["text"] == "existing @/ws/next.py "
+    assert result["focusCalls"] == 0, (
+        "the flush must not steal focus from another active element"
+    )
+
+    switch = _function(PANELS_JS, "switchToProfile", "\n\nfunction openProfileCreate")
+    flush = switch.index("_flushComposerInputBufferForProfileSwitch()")
+    update = switch.index("updateSendBtn()")
+    assert flush < update, (
+        "Send availability must be recomputed after the buffered reference lands"
     )

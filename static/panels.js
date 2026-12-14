@@ -8428,7 +8428,6 @@ async function switchToProfile(name) {
     }
     if(_switchGen===_profileSwitchGeneration){
       setProfileSwitchComposerPending(false);
-      if(typeof updateSendBtn==='function')updateSendBtn();
       // A drop/reference that arrived while the lock was held was buffered
       // instead of mutating the source tray the switch had already saved. Now
       // that the composer settled (fresh session, or the rolled-back source),
@@ -8436,6 +8435,10 @@ async function switchToProfile(name) {
       if(typeof _flushComposerInputBufferForProfileSwitch==='function'){
         _flushComposerInputBufferForProfileSwitch();
       }
+      // Recompute Send availability after the flush: a buffered workspace
+      // reference only mutates the textarea inside the flush, so updating the
+      // button before it left #btnSend disabled (review 2026-12-14).
+      if(typeof updateSendBtn==='function')updateSendBtn();
       // The composer lock was also pausing the queued-turn drain: a queued
       // prompt must not start while the source draft save or the profile POST
       // is pending. Now that the lock is released, resume for whatever session
@@ -8734,7 +8737,13 @@ function _insertWorkspaceReferenceAtCaret(wsPath){
 function _flushComposerInputBufferForProfileSwitch(){
   const buffer=_profileSwitchComposerInputBuffer;
   if(!buffer||_profileSwitchComposerHoldActive())return 0;
+  const msg=$('msg');
   _profileSwitchComposerInputBuffer=null;
+  // A switch that settled on a read-only (or otherwise disabled) composer
+  // cannot accept the buffered drops: writing them would attribute the input to
+  // a chat that cannot send it. Discard rather than leak it into a later owner
+  // (review 2026-12-14).
+  if(!msg||msg.disabled||msg.readOnly)return 0;
   const files=buffer.files||[];
   const paths=buffer.paths||[];
   if(files.length&&typeof addFiles==='function')addFiles(files);
@@ -8744,8 +8753,12 @@ function _flushComposerInputBufferForProfileSwitch(){
   }
   if(files.length||inserted){
     if(typeof autoResize==='function')autoResize();
-    const msg=$('msg');
-    if(msg&&typeof msg.focus==='function')msg.focus();
+    // Only take focus when nothing else claimed it during the switch; the
+    // surrounding finally block applies the same rule to the composer focus
+    // (review 2026-12-14).
+    const focusIsFree=typeof document==='undefined'||!document.activeElement
+      ||document.activeElement===document.body;
+    if(focusIsFree&&typeof msg.focus==='function')msg.focus();
   }
   return files.length+inserted;
 }

@@ -2388,6 +2388,17 @@ window.renderTranscript=function(container, messages, opts){
     bar.style.display=_voiceModeActive?(state==='idle'?'none':''):'none';
   }
 
+  // A handler keeps the producer handle it was minted with; only the blank-page
+  // handoff may replace it, and only with a handle that records what it
+  // replaced. Following the bare global would resolve an older lifecycle's send
+  // or recognition onto whichever composer a newer lifecycle owns
+  // (review 2026-12-14).
+  function _adoptedVoiceProducerHandle(baseHandle){
+    const current=_voiceComposerProducerToken;
+    return (current&&typeof current==='object'&&current.adoptedFrom===baseHandle)
+      ? current : baseHandle;
+  }
+
   function _startListening(){
     if(!_voiceModeActive) return;
     if(_micOriginNeedsSecureContext()){
@@ -2403,6 +2414,18 @@ window.renderTranscript=function(container, messages, opts){
         ? _newComposerProducerToken('voice-mode')
         : `voice-mode-${Date.now()}`);
     _voiceComposerProducerToken=lifecycleProducerToken;
+    let lifecycleAdoptedHandle=lifecycleProducerToken;
+    // Remember this lifecycle's own replacement. Checking only the current
+    // global would forget the adoption as soon as another lifecycle mints its
+    // token, and a late callback from this recogniser would write to the old
+    // blank-page owner (review 2026-12-14).
+    const lifecycleVoiceHandle=()=>{
+      const current=_voiceComposerProducerToken;
+      if(current&&typeof current==='object'&&current.adoptedFrom===lifecycleAdoptedHandle){
+        lifecycleAdoptedHandle=current;
+      }
+      return lifecycleAdoptedHandle;
+    };
 
     _recognition=new SpeechRecognition();
     const lifecycleRecognition=_recognition;
@@ -2426,7 +2449,7 @@ window.renderTranscript=function(container, messages, opts){
         else{ interim+=txt; }
       }
       if(typeof _composerSetText==='function')_composerSetText(
-        final||interim,final||interim,null,lifecycleProducerToken
+        final||interim,final||interim,null,lifecycleVoiceHandle()
       );
       else if(_recognition===lifecycleRecognition)ta.value=final||interim;
       autoResize();
@@ -2434,7 +2457,7 @@ window.renderTranscript=function(container, messages, opts){
       // Auto-send on silence after final result
       if(_finalText){
         _silenceTimer=setTimeout(()=>{
-          _voiceModeSend();
+          _voiceModeSend(lifecycleVoiceHandle());
         },_voiceSilenceMs());
       }
     };
@@ -2444,7 +2467,7 @@ window.renderTranscript=function(container, messages, opts){
       clearTimeout(_silenceTimer);
       // If we have text and haven't sent yet, send it
       if(_finalText&&_voiceModeActive&&_voiceModeState==='listening'){
-        _voiceModeSend();
+        _voiceModeSend(lifecycleVoiceHandle());
       } else if(_voiceModeActive&&_voiceModeState==='listening'){
         // No speech detected — restart listening
         setTimeout(()=>{ if(_voiceModeActive) _startListening(); },500);
@@ -2479,13 +2502,17 @@ window.renderTranscript=function(container, messages, opts){
     }
   }
 
-  function _voiceModeSend(){
+  function _voiceModeSend(producerHandleArg){
     if(!_voiceModeActive) return;
-    const producerHandle=_voiceComposerProducerToken;
+    const capturedHandle=producerHandleArg||_voiceComposerProducerToken;
     // Follow a handle that a blank-page transition re-issued after this send
-    // captured the original: the adopted handle is the one that can resolve the
-    // destination session (greptile P1, 2026-12-05).
-    const resolveOwner=()=>_composerProducerOwnerState(_voiceComposerProducerToken||producerHandle);
+    // captured the original: that adopted handle is the one that can resolve
+    // the destination session (greptile P1, 2026-12-05). Only an explicit
+    // adoption link counts; a fresh token minted for another listening
+    // lifecycle must not redirect this send (review 2026-12-14).
+    const resolveOwner=()=>_composerProducerOwnerState(
+      _adoptedVoiceProducerHandle(capturedHandle)
+    );
     const retireStaleSend=()=>{
       _voiceModeThinkingSid=null;
       try{if(_recognition)_recognition.abort();}catch(_){}
@@ -2493,9 +2520,10 @@ window.renderTranscript=function(container, messages, opts){
       _startListening();
     };
     const initialOwner=resolveOwner();
+    const initialHandle=_adoptedVoiceProducerHandle(capturedHandle);
     const pendingDestination=!!(
-      initialOwner&&!initialOwner.visible&&producerHandle
-      &&producerHandle.generation!=null&&producerHandle.ownerRole==='destination'
+      initialOwner&&!initialOwner.visible&&initialHandle
+      &&initialHandle.generation!=null&&initialHandle.ownerRole==='destination'
       &&typeof _newSessionInFlight!=='undefined'&&_newSessionInFlight
     );
     if(!initialOwner||(!initialOwner.visible&&!pendingDestination)){
@@ -2507,7 +2535,7 @@ window.renderTranscript=function(container, messages, opts){
       ? String(_composerPendingText()||'').trim() : '';
     if(!text&&!pendingText){
       if(typeof _composerSetText==='function')_composerSetText(
-        '','',null,_voiceComposerProducerToken
+        '','',null,initialHandle
       );
       else ta.value='';
       setTimeout(()=>{ if(_voiceModeActive) _startListening(); },300);
@@ -2972,7 +3000,14 @@ window.renderTranscript=function(container, messages, opts){
     const handle=_voiceComposerProducerToken;
     if(!handle||handle.generation!=null||handle.ownerSid!=null)return;
     if(typeof _newComposerProducerHandle!=='function')return;
-    _voiceComposerProducerToken=_newComposerProducerHandle('voice-mode');
+    const adopted=_newComposerProducerHandle('voice-mode');
+    // Record which handle this one replaces. Only the lifecycle that was
+    // actually adopted may follow it; without the link, a later token would be
+    // adopted by every older handler still running (review 2026-12-14).
+    _voiceComposerProducerToken=Object.freeze({
+      ...adopted,
+      adoptedFrom:handle,
+    });
   }
 
   modeBtn.onclick=()=>{
