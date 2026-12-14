@@ -39,6 +39,7 @@ from api.config import (
     unregister_stream_owner,
     update_active_run,
 )
+
 from api.helpers import _redact_text, redact_session_data
 from api.models import clear_process_wakeup_pause, get_session, merge_session_messages_append_only
 from api.run_journal import RunJournalWriter, bound_run_journal_snapshot_args
@@ -3285,7 +3286,10 @@ def _run_gateway_chat_streaming(
     terminal_error = ""
     usage = {"input_tokens": 0, "output_tokens": 0, "estimated_cost": 0}
     try:
-        s = get_session(session_id)
+        with _get_session_agent_lock(session_id):
+            s = get_session(session_id)
+            _goal_clear_generation = getattr(s, "clear_generation", None)
+            _goal_stream_was_current = _stream_writeback_is_current(s, stream_id)
         # Profile-bound like the endpoint below: the worker thread has no request profile TLS.
         from api.gateway_sessions import config_for_session
         cfg = config_for_session(vars(s))
@@ -3818,7 +3822,7 @@ def _run_gateway_chat_streaming(
             from api.goals import (
                 evaluate_goal_after_turn,
                 has_active_goal,
-                register_pending_goal_continuation,
+                register_pending_goal_continuation_if_current,
             )
             from api.profiles import get_hermes_home_for_profile
 
@@ -3858,7 +3862,12 @@ def _run_gateway_chat_streaming(
                         # record cannot disagree. The ID — not the prompt text —
                         # is what admits the turn later, so the browser can
                         # edit or combine the queued entry freely.
-                        continuation_id = register_pending_goal_continuation(session_id, continuation_prompt)
+                        continuation_id = register_pending_goal_continuation_if_current(
+                            session_id,
+                            continuation_prompt,
+                            clear_generation=_goal_clear_generation,
+                            stream_was_current=_goal_stream_was_current,
+                        )
                         if not continuation_id:
                             continuation_prompt = ""
                     if continuation_prompt:
