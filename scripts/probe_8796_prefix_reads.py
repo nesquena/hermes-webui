@@ -57,9 +57,10 @@ def measure(label, *, blob_bytes=0, n_saves=5):
     with tempfile.TemporaryDirectory() as d:
         sdir = pathlib.Path(d) / "sessions"
         sdir.mkdir(parents=True, exist_ok=True)
-        old_dir, old_sessions = M.SESSION_DIR, M.SESSIONS
+        old_dir, old_sessions, old_index = M.SESSION_DIR, M.SESSIONS, M.SESSION_INDEX_FILE
         M.SESSION_DIR = sdir
         M.SESSIONS = OrderedDict()
+        M.SESSION_INDEX_FILE = sdir / "_index.json"
         try:
             sid = f"sess-8796-{label}"
             s = M.Session(session_id=sid, title="T", workspace=d, model="glm", messages=_msgs(2))
@@ -95,7 +96,7 @@ def measure(label, *, blob_bytes=0, n_saves=5):
                 "all_save_ms": [round(t, 2) for t in timings],
             }
         finally:
-            M.SESSION_DIR, M.SESSIONS = old_dir, old_sessions
+            M.SESSION_DIR, M.SESSIONS, M.SESSION_INDEX_FILE = old_dir, old_sessions, old_index
 
 
 if __name__ == "__main__":
