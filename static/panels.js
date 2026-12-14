@@ -5494,6 +5494,7 @@ async function loadSkills() {
     const data = await api('/api/skills');
     _skillsData = data.skills || [];
     _skillsData.profile = data.profile;  // #9077: owner the writes echo back
+    if (data.skills_unavailable) { _skillsData = null; box.innerHTML = `<div style="padding:12px;color:var(--muted);font-size:12px">${esc(t('skills_unavailable'))}</div>`; return; }
     // Prune collapsed state to only keep categories present in fresh data,
     // avoiding stale keys when categories are renamed or removed server-side.
     const liveCats = new Set(_skillsData.map(s => s.category || '(general)'));
