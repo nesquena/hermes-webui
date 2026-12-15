@@ -73,6 +73,11 @@ import time
 import urllib.error
 import urllib.request
 
+if __package__:  # python -m tests.<gate> (package import); else run as a script from tests/
+    from ._browser_child_env import browser_child_env
+else:
+    from _browser_child_env import browser_child_env
+
 # Known-benign console noise unrelated to this feature (see tests/browser_smoke.py).
 BENIGN = [
     "favicon",
@@ -1379,14 +1384,13 @@ def _json(value):
 
 
 def _server_env(state_dir, port):
-    """Env for a throwaway server: isolated state, no credentials, no password."""
-    env = os.environ.copy()
-    for k in list(env):
-        if k.endswith("_API_KEY"):
-            env.pop(k, None)
-    env.update({
+    """Env for a throwaway server: isolated state, no credentials, no password.
+
+    Built through the shared helper so no inherited HERMES_* override or
+    provider key from the invoking shell reaches the child server.
+    """
+    return browser_child_env(state_dir, extra={
         "HOME": state_dir,
-        "HERMES_DISABLE_LAZY_INSTALLS": "1",
         "HERMES_WEBUI_PORT": str(port),
         "HERMES_WEBUI_HOST": "127.0.0.1",
         "HERMES_WEBUI_STATE_DIR": state_dir,
@@ -1394,14 +1398,11 @@ def _server_env(state_dir, port):
         "HERMES_BASE_HOME": state_dir,
         "HERMES_WEBUI_SKIP_ONBOARDING": "1",
         "HERMES_WEBUI_AGENT_DIR": os.path.join(state_dir, "no-agent"),
-        # A HERMES_WEBUI_PASSWORD leaked from the parent shell (e.g. the one
-        # protecting a real, already-running WebUI on another port) would
-        # otherwise gate this throwaway test server behind /login too and
-        # #msg would never attach. Explicitly blank it out (matches
-        # tests/conftest.py's subprocess server setup).
+        # A password protecting a real, already-running WebUI must not gate
+        # this throwaway test server behind /login too (the helper already
+        # drops inherited HERMES_* vars; blank it explicitly as well).
         "HERMES_WEBUI_PASSWORD": "",
     })
-    return env
 
 
 def main():
