@@ -17438,7 +17438,10 @@ def reconciled_state_db_messages_for_session(
             state_messages = state_result.messages
         else:
             state_messages = state_result
-    if not using_context_messages:
+    if not prefer_context and not using_context_messages:
+        # Display-only dedupe: prefer_context=True callers keep the raw
+        # sidecar rows (including the only rich image copy) for model
+        # replay, even when context_messages is empty and history falls back.
         local_messages = _collapse_token_owned_row_id_display_rows(local_messages)
     state_messages = _suppress_native_image_display_mirrors(
         session,

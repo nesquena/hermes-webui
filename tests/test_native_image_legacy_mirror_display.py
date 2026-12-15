@@ -9,6 +9,10 @@ still prove the pairing.
 """
 
 import copy
+import json
+from types import SimpleNamespace
+
+import pytest
 
 from api.models import reconciled_state_db_messages_for_session
 from api.streaming import _sanitize_messages_for_agent
@@ -22,11 +26,11 @@ from tests.test_native_image_turn_display_context import (
 TIMESTAMP = 950.0
 
 
-def _legacy_unpaired_image_turn():
+def _legacy_unpaired_image_turn(agent_row_id=41):
     """Settle a real image turn, then reproduce the persisted legacy shape."""
     session, identity, api_content = _settle_image_turn(
         timestamp=TIMESTAMP,
-        agent_row_id=41,
+        agent_row_id=agent_row_id,
         extra_text=(RECALL_NOTE, PLUGIN_NOTE),
     )
     token = identity["token"]
@@ -64,20 +68,20 @@ def _legacy_unpaired_image_turn():
         "role": "user",
         "content": mirror,
         "timestamp": TIMESTAMP,
-        "_state_db_row_id": 41,
+        "_state_db_row_id": agent_row_id,
     })
     session.messages.append({
         "role": "user",
         "content": copy.deepcopy(context_rich["content"]),
         "timestamp": TIMESTAMP,
-        "_row_id": 41,
+        "_row_id": agent_row_id,
     })
 
     state_row = {
         "role": "user",
         "content": mirror,
         "timestamp": TIMESTAMP,
-        "_state_db_row_id": 41,
+        "_state_db_row_id": agent_row_id,
     }
     return session, state_row, mirror, api_content
 
@@ -145,3 +149,99 @@ def test_unpaired_rich_row_pairs_state_mirror_for_suppression():
         [state_row],
     )
     assert suppressed == []
+
+
+def test_prefer_context_empty_context_keeps_rich_image_copy_in_replay():
+    """prefer_context=True must never apply the display-only collapse."""
+    session, state_row, mirror, api_content = _legacy_unpaired_image_turn()
+    session.context_messages = []
+    context = reconciled_state_db_messages_for_session(
+        session,
+        prefer_context=True,
+        state_messages=[state_row],
+    )
+    replay = _sanitize_messages_for_agent(context)
+    rich_rows = [
+        message for message in replay
+        if message.get("role") == "user"
+        and isinstance(message.get("content"), list)
+    ]
+    assert len(rich_rows) == 1
+    assert RECALL_NOTE in str(rich_rows[0]["content"])
+    assert any(
+        part.get("type") == "image_url"
+        for part in rich_rows[0]["content"]
+    )
+
+
+@pytest.mark.parametrize("msg_limit", [None, 5])
+def test_get_session_hides_unpaired_legacy_rows_in_full_and_limited_paths(
+    monkeypatch, tmp_path, msg_limit,
+):
+    import api.config
+    import api.models as models
+    import api.session_ops
+    from api import routes
+    from tests.test_native_image_turn_display_context import _write_state_db
+
+    session_id = f"native-image-legacy-route-{msg_limit}"
+    seed, state_row, mirror, _ = _legacy_unpaired_image_turn(agent_row_id=1)
+    db_path = tmp_path / "state.db"
+    _write_state_db(db_path, session_id, [(mirror, TIMESTAMP, None)])
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    monkeypatch.setattr(models, "SESSION_DIR", session_dir)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", session_dir / "_index.json")
+    monkeypatch.setattr(routes, "SESSION_DIR", session_dir)
+    monkeypatch.setattr(models, "_active_state_db_path", lambda: db_path)
+    session = models.Session(
+        session_id=session_id,
+        workspace="/fixture",
+        model="fixture-model",
+        context_length=128_000,
+        messages=seed.messages,
+        context_messages=seed.context_messages,
+        source_tag="webui",
+        session_source="webui",
+    )
+    session.save(skip_index=True)
+    with models.LOCK:
+        models.SESSIONS.pop(session_id, None)
+
+    monkeypatch.setattr(routes, "_session_visible_to_active_profile", lambda *_: True)
+    monkeypatch.setattr(routes, "_active_stream_ids", lambda: set())
+    monkeypatch.setattr(routes, "_lookup_cli_session_metadata", lambda *_: {})
+    monkeypatch.setattr(routes, "find_run_summary", lambda *_: None)
+    monkeypatch.setattr(api.config, "load_settings", lambda: {"api_redact_enabled": False})
+    monkeypatch.setattr(api.session_ops, "regeneration_state", lambda _session: ([], []))
+    monkeypatch.setattr(
+        api.session_ops,
+        "regeneration_authority",
+        lambda *_args, **_kwargs: None,
+    )
+    response = {}
+    monkeypatch.setattr(
+        routes,
+        "j",
+        lambda _handler, payload, status=200, **_kwargs: (
+            response.update(payload=payload, status=status) or payload
+        ),
+    )
+    query = f"session_id={session_id}&resolve_model=0"
+    if msg_limit is not None:
+        query += f"&msg_limit={msg_limit}"
+    routes._handle_session_get(None, SimpleNamespace(path="/api/session", query=query))
+
+    assert response["status"] == 200
+    public_messages = response["payload"]["session"]["messages"]
+    turn_rows = [
+        message for message in public_messages
+        if message.get("role") == "user"
+        and message.get("timestamp") == TIMESTAMP
+    ]
+    assert len(turn_rows) == 1
+    assert turn_rows[0]["content"] == "Describe this image"
+    dumped = json.dumps(public_messages)
+    assert RECALL_NOTE not in dumped
+    assert PLUGIN_NOTE not in dumped
+    assert mirror not in dumped
