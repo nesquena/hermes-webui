@@ -8359,6 +8359,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         // Restore paging from the bounded tail BEFORE attaching/persisting the
         // projected scene: _persistSettledAnchorScene reads _oldestIdx to
         // compute the absolute transcript index (#7628).
+        const _preSettleOldestIdx=(typeof _oldestIdx!=='undefined' && Number.isSafeInteger(_oldestIdx) && _oldestIdx>=0) ? _oldestIdx : 0;
         if(typeof _messagesTruncated!=='undefined') _messagesTruncated=!!session._messages_truncated;
         if(typeof _oldestIdx!=='undefined') _oldestIdx=session._messages_offset||0;
         if(typeof _adoptRegenerationRevision==='function')_adoptRegenerationRevision(session);
@@ -8388,11 +8389,17 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         const _durableVisibleCount=_currentVisibleEndsWithTerminalMarker
           ? _currentVisibleMessages.length-1
           : _currentVisibleMessages.length;
-        const _stagedSuffixStart=_durableVisibleCount-_stagedMessages.length;
+        const _settledOffset=(Number.isSafeInteger(session._messages_offset) && session._messages_offset>=0) ? session._messages_offset : 0;
+        const _unmarkedStart=_settledOffset-_preSettleOldestIdx;
+        const _unmarkedCoordinate=!_currentVisibleEndsWithTerminalMarker && allowUnmarkedShorterTerminalSnapshot;
+        const _stagedSuffixStart=_unmarkedCoordinate
+          ? _unmarkedStart
+          : (_durableVisibleCount-_stagedMessages.length);
         const _stagedMatchesCurrentSuffix=(
           _stagedMessages.length>0 &&
           _stagedSuffixStart>=0 &&
           _stagedMessages.length<_currentVisibleMessages.length &&
+          (!_unmarkedCoordinate || (_unmarkedStart>=0 && _unmarkedStart+_stagedMessages.length<_currentVisibleMessages.length)) &&
           (_currentVisibleEndsWithTerminalMarker||allowUnmarkedShorterTerminalSnapshot) &&
           _stagedMessages.every((message, idx)=>{
             const stagedKey=_messageAuthoritativeKey(message);

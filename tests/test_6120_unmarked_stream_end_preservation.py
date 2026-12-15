@@ -181,6 +181,8 @@ function buildRuntime() {
   globalThis._currentMessageRenderWindowSize = () => scenario.currentWindowSize || 12;
   globalThis._messageRenderWindowSize = 20;
   globalThis._streamFinalized = !!scenario.streamFinalized;
+  if (typeof scenario.oldestIdx === 'number') globalThis._oldestIdx = scenario.oldestIdx;
+  if (typeof scenario.messagesTruncated === 'boolean') globalThis._messagesTruncated = scenario.messagesTruncated;
   globalThis._persistTimer = null;
   // Stream-end recovery module state (mirrors the module-scope lets).
   globalThis._terminalStateReached = false;
@@ -837,3 +839,242 @@ def test_missing_generation_is_zero_on_both_sides(driver_path):
         ("assistant", "Answer two"),
     ]
     assert observed == expected, f"missing generations are 0/0 and must preserve: {observed}"
+
+# ── truncated (>msg_limit) bounded settle, review round 1 ────────────────────
+#
+# _restoreSettledSession always asks for msg_limit=30, so any long session
+# sets _messages_truncated / _messages_offset > 0. On those sessions the
+# unmarked path (_currentVisibleEndsWithTerminalMarker false + scoped
+# allowUnmarkedShorterTerminalSnapshot) used to align the staged snapshot at
+# the very end of the visible window (_durableVisibleCount = visible.length),
+# which can never keep the unpersisted trailing reply. The bounded snapshot
+# must be aligned by its authoritative coordinates instead:
+# _unmarkedStart = settled _messages_offset - pre-settle _oldestIdx.
+
+
+def _turn(n):
+    return [
+        {"role": "user", "content": f"prompt {n}", "_ts": f"u{n}"},
+        {"role": "assistant", "content": f"answer {n}", "_ts": f"a{n}"},
+    ]
+
+
+def _truncated_visible_messages():
+    rows = []
+    for n in (20, 21, 22):
+        rows.extend(_turn(n))
+    rows.append({"role": "user", "content": "prompt 23", "_ts": "u23"})
+    rows.append({"role": "assistant", "content": "unpersisted final reply", "_ts": "a23"})
+    # absolute window is 40..45 (6 rows); the settled snapshot covers 40..44
+    return rows
+
+
+def _truncated_settled_session(transcript_generation=None):
+    session = {
+        "session_id": "session-6120",
+        "active_stream_id": None,
+        "pending_user_message": None,
+        "_messages_truncated": True,
+        "_messages_offset": 40,
+        "messages": _truncated_visible_messages()[:-1],
+    }
+    if transcript_generation is not None:
+        session["transcript_generation"] = transcript_generation
+    return session
+
+
+def test_unmarked_direct_truncated_preserves_unpersisted_reply(driver_path):
+    """Bounded (truncated) settle on the direct stream_end path must keep the
+    unpersisted trailing assistant reply by aligning the snapshot at its
+    authoritative coordinate (settled offset - pre-settle oldest index)."""
+    outcome = _run_scenario(driver_path, {
+        "mode": "direct",
+        "oldestIdx": 40,
+        "messagesTruncated": True,
+        "state": {
+            "session": {"session_id": "session-6120", "message_count": 46},
+            "messages": _truncated_visible_messages(),
+            "activeStreamId": "stream-6120",
+        },
+        "apiPayload": {"session": _truncated_settled_session()},
+        "activeSid": "session-6120",
+        "streamId": "stream-6120",
+        "isActiveSession": True,
+        "isSessionCurrentPane": True,
+    })
+
+    assert outcome["status"] == "restored"
+    observed = [(item["role"], item["content"]) for item in outcome["messages"]]
+    expected = [
+        ("user", "prompt 20"),
+        ("assistant", "answer 20"),
+        ("user", "prompt 21"),
+        ("assistant", "answer 21"),
+        ("user", "prompt 22"),
+        ("assistant", "answer 22"),
+        ("user", "prompt 23"),
+        ("assistant", "unpersisted final reply"),
+    ]
+    assert observed == expected, (
+        f"bounded unmarked settle must preserve the trailing reply: {observed}"
+    )
+
+
+def test_unmarked_retry_truncated_preserves_unpersisted_reply(driver_path):
+    """Same bounded-settle case on the active->settled retry path."""
+    outcome = _run_scenario(driver_path, {
+        "mode": "retry",
+        "oldestIdx": 40,
+        "messagesTruncated": True,
+        "state": {
+            "session": {"session_id": "session-6120", "message_count": 46},
+            "messages": _truncated_visible_messages(),
+            "activeStreamId": "stream-6120",
+        },
+        "apiPayload": {
+            "session": {
+                "session_id": "session-6120",
+                "active_stream_id": "stream-6120",
+                "pending_user_message": None,
+                "messages": _truncated_visible_messages()[:2],
+            },
+        },
+        "apiPayloadSettled": {"session": _truncated_settled_session()},
+        "activeSid": "session-6120",
+        "streamId": "stream-6120",
+        "isActiveSession": True,
+        "isSessionCurrentPane": True,
+    })
+
+    assert outcome["recoveryFinished"] is True
+    assert outcome["status"] == "restored"
+    observed = [(item["role"], item["content"]) for item in outcome["messages"]]
+    expected = [
+        ("user", "prompt 20"),
+        ("assistant", "answer 20"),
+        ("user", "prompt 21"),
+        ("assistant", "answer 21"),
+        ("user", "prompt 22"),
+        ("assistant", "answer 22"),
+        ("user", "prompt 23"),
+        ("assistant", "unpersisted final reply"),
+    ]
+    assert observed == expected, (
+        f"bounded unmarked retry must preserve the trailing reply: {observed}"
+    )
+
+
+def test_unmarked_truncated_repeated_turns_do_not_duplicate_rows(driver_path):
+    """Bounded settle whose visible window ends in repeated identical turns and
+    has NO unpersisted reply must adopt the snapshot unchanged (no duplicated
+    rows)."""
+    repeated = []
+    for _ in range(3):
+        repeated.append({"role": "user", "content": "same prompt", "_ts": "u-same"})
+        repeated.append({"role": "assistant", "content": "same answer", "_ts": "a-same"})
+    outcome = _run_scenario(driver_path, {
+        "mode": "direct",
+        "oldestIdx": 40,
+        "messagesTruncated": True,
+        "state": {
+            "session": {"session_id": "session-6120", "message_count": 46},
+            "messages": list(repeated),
+            "activeStreamId": "stream-6120",
+        },
+        "apiPayload": {
+            "session": {
+                "session_id": "session-6120",
+                "active_stream_id": None,
+                "pending_user_message": None,
+                "_messages_truncated": True,
+                "_messages_offset": 40,
+                "messages": list(repeated),
+            },
+        },
+        "activeSid": "session-6120",
+        "streamId": "stream-6120",
+        "isActiveSession": True,
+        "isSessionCurrentPane": True,
+    })
+
+    assert outcome["status"] == "restored"
+    observed = [(item["role"], item["content"]) for item in outcome["messages"]]
+    assert len(observed) == 6, f"repeated turns must not duplicate rows: {observed}"
+    assert observed.count(("user", "same prompt")) == 3, observed
+    assert observed.count(("assistant", "same answer")) == 3, observed
+
+
+def test_unmarked_truncated_repeated_turns_keep_single_trailing_reply(driver_path):
+    """Repeated identical turns plus ONE unpersisted trailing reply: the
+    coordinate alignment keeps the reply exactly once and never duplicates the
+    already persisted repeated turns."""
+    repeated = []
+    for _ in range(3):
+        repeated.append({"role": "user", "content": "same prompt", "_ts": "u-same"})
+        repeated.append({"role": "assistant", "content": "same answer", "_ts": "a-same"})
+    visible = list(repeated) + [{"role": "assistant", "content": "unpersisted final reply", "_ts": "a-tail"}]
+    outcome = _run_scenario(driver_path, {
+        "mode": "direct",
+        "oldestIdx": 41,
+        "messagesTruncated": True,
+        "state": {
+            "session": {"session_id": "session-6120", "message_count": 47},
+            "messages": visible,
+            "activeStreamId": "stream-6120",
+        },
+        "apiPayload": {
+            "session": {
+                "session_id": "session-6120",
+                "active_stream_id": None,
+                "pending_user_message": None,
+                "_messages_truncated": True,
+                "_messages_offset": 41,
+                "messages": list(repeated),
+            },
+        },
+        "activeSid": "session-6120",
+        "streamId": "stream-6120",
+        "isActiveSession": True,
+        "isSessionCurrentPane": True,
+    })
+
+    assert outcome["status"] == "restored"
+    observed = [(item["role"], item["content"]) for item in outcome["messages"]]
+    assert observed == [("user", "same prompt"), ("assistant", "same answer")] * 3 + [
+        ("assistant", "unpersisted final reply")
+    ], f"trailing reply must be kept once, repeated turns not duplicated: {observed}"
+
+
+def test_unmarked_truncated_bumped_generation_adopts_snapshot(driver_path):
+    """Bumped transcript_generation on a bounded settle still adopts the server
+    snapshot: the stale visible trailing reply must disappear."""
+    outcome = _run_scenario(driver_path, {
+        "mode": "direct",
+        "oldestIdx": 40,
+        "messagesTruncated": True,
+        "state": {
+            "session": {"session_id": "session-6120", "message_count": 46, "transcript_generation": 5},
+            "messages": _truncated_visible_messages(),
+            "activeStreamId": "stream-6120",
+        },
+        "apiPayload": {"session": _truncated_settled_session(transcript_generation=7)},
+        "activeSid": "session-6120",
+        "streamId": "stream-6120",
+        "isActiveSession": True,
+        "isSessionCurrentPane": True,
+    })
+
+    assert outcome["status"] == "restored"
+    observed = [(item["role"], item["content"]) for item in outcome["messages"]]
+    expected = [
+        ("user", "prompt 20"),
+        ("assistant", "answer 20"),
+        ("user", "prompt 21"),
+        ("assistant", "answer 21"),
+        ("user", "prompt 22"),
+        ("assistant", "answer 22"),
+        ("user", "prompt 23"),
+    ]
+    assert observed == expected, (
+        f"a bumped transcript generation must adopt the server snapshot: {observed}"
+    )

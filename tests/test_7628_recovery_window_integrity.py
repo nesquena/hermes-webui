@@ -183,6 +183,8 @@ const _currentMessages = S.messages.slice();
 const _currentVisibleMessages = _filterRecoveryControlMessages(_currentMessages);
 const _stagedMessages = _carryForwardEphemeralTurnFields(_currentMessages, session.messages);
 const preserveVisibleOnShorterTerminalSnapshot = true;
+const allowUnmarkedShorterTerminalSnapshot = false;
+const _preSettleOldestIdx = _oldestIdx;
 // Generation identity is decided before the session swap; the splice block only
 // reads the resolved boolean. Equal by construction in this harness.
 const _generationMatches = true;
