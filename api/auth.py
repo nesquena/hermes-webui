@@ -962,15 +962,18 @@ def _expired_signed_out_marker_header(handler) -> str:
 
 
 def existing_session_info(handler) -> dict | None:
-    """The request's own non-trusted (password, passkey, OIDC) session.
+    """The request's own existing session, without reconciling anything.
 
-    Unlike ensure_trusted_auth_session(), this never reconciles a trusted proxy
-    header, so it cannot mint, replace or invalidate a session. A trusted
-    session is ignored because its validity depends on that header check.
+    Unlike ensure_trusted_auth_session(), this cannot mint, replace or
+    invalidate a session or queue a cookie. A trusted session counts only
+    while it still matches the identity the trusted proxy asserts for this
+    request, the same check ensure_trusted_auth_session() applies.
     """
     cookie_value = parse_cookie(handler)
     info = get_session_info(cookie_value) if cookie_value else None
-    return info if info and info.get('auth_type') != 'trusted' else None
+    if info and info.get('auth_type') == 'trusted':
+        return info if _trusted_session_matches(info, _trusted_header_identity(handler)) else None
+    return info
 
 
 def _build_profile_cookie_header(name: str, session_cookie_value: str | None) -> str:
@@ -1030,6 +1033,24 @@ def get_trusted_auth_logout_url() -> str | None:
     return value or None
 
 
+def _trusted_header_identity(handler) -> tuple[str, str | None] | None:
+    """(username, bound profile) a trusted proxy asserts for this request, or None."""
+    if not is_trusted_auth_enabled():
+        return None
+    from api.routes import _raw_peer_is_trusted_proxy
+
+    if not _raw_peer_is_trusted_proxy(handler):
+        return None
+    username = _trusted_auth_username(handler)
+    if not username:
+        return None
+    return username, _trusted_auth_bound_profile(handler)
+
+
+def _trusted_session_matches(info: dict | None, identity: tuple[str, str | None] | None) -> bool:
+    return bool(info and identity and (info.get('username'), info.get('bound_profile')) == identity)
+
+
 def _remember_trusted_auth_session(handler, info: dict | None, cookie_value: str | None = None) -> dict | None:
     handler._trusted_auth_session_reconciled = info
     if info and info.get('auth_type') == 'trusted':
@@ -1076,26 +1097,14 @@ def ensure_trusted_auth_session(handler) -> dict | None:
     info = get_session_info(cookie_value) if cookie_value and verify_session(cookie_value) else None
     if info and info.get('auth_type') != 'trusted':
         return _remember_trusted_auth_session(handler, info)
-    if not is_trusted_auth_enabled():
+    identity = _trusted_header_identity(handler)
+    if identity is None:
         if info:
             invalidate_session(cookie_value)
             handler._trusted_auth_session_rejected = True
         return _remember_trusted_auth_session(handler, None)
-    from api.routes import _raw_peer_is_trusted_proxy
-
-    if not _raw_peer_is_trusted_proxy(handler):
-        if info:
-            invalidate_session(cookie_value)
-            handler._trusted_auth_session_rejected = True
-        return _remember_trusted_auth_session(handler, None)
-    username = _trusted_auth_username(handler)
-    if not username:
-        if info:
-            invalidate_session(cookie_value)
-            handler._trusted_auth_session_rejected = True
-        return _remember_trusted_auth_session(handler, None)
-    bound_profile = _trusted_auth_bound_profile(handler)
-    if info and info.get('username') == username and info.get('bound_profile') == bound_profile:
+    username, bound_profile = identity
+    if _trusted_session_matches(info, identity):
         _apply_trusted_session_profile(handler, bound_profile, cookie_value)
         return _remember_trusted_auth_session(handler, info, cookie_value)
     if info:
