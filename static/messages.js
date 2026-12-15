@@ -1474,7 +1474,9 @@ function _preserveUncertainChatStartDraft(draftText, filesSnapshot, sid, clearPr
       &&(Number(_composerDraftRevision(sid))||0)>_baselineRevision;
     if(revisionAdvanced) return false;
     if(_baselineRevision===null&&_baselineIntentSequence!==null
-        &&typeof _composerDraftLatestIntentSequenceBySid!=='undefined'){
+        &&typeof _composerDraftLatestIntentSequenceBySid!=='undefined'
+        &&_composerDraftLatestIntentSequenceBySid
+        &&typeof _composerDraftLatestIntentSequenceBySid.get==='function'){
       const latest=Number(_composerDraftLatestIntentSequenceBySid.get(sid))||0;
       if(latest>_baselineIntentSequence) return false;
     }
@@ -2237,6 +2239,8 @@ async function send(){
     _composerDraftClearPromise=_clearComposerDraft(activeSid,_submittedDraftTextForClear,_submittedDraftFilesForClear);
     _recoveryDraftAuthority={
       intentSequence:(typeof _composerDraftLatestIntentSequenceBySid!=='undefined'
+        &&_composerDraftLatestIntentSequenceBySid
+        &&typeof _composerDraftLatestIntentSequenceBySid.get==='function'
         ?Number(_composerDraftLatestIntentSequenceBySid.get(activeSid))||0:null),
       revision:(typeof _composerDraftRevision==='function'?Number(_composerDraftRevision(activeSid))||0:null),
     };
