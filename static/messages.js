@@ -1452,6 +1452,86 @@ function _sendOwnerIsNewChat(title, hadMessages){
   return !hadMessages&&_sessionTitleLooksDefaultOrProvisional(title);
 }
 
+function _preserveUncertainChatStartDraft(draftText, filesSnapshot, sid, clearPromise, goalContinuationId, draftAuthority){
+  const restore=String(draftText||'');
+  const files=Array.isArray(filesSnapshot)?filesSnapshot.filter(Boolean):[];
+  if(!restore&&!files.length) return false;
+  const _restoreContId=(typeof _normalizeGoalContinuationId==='function')
+    ?_normalizeGoalContinuationId(goalContinuationId)
+    :String(goalContinuationId||'').trim();
+  const _baselineIntentSequence=draftAuthority&&Number.isFinite(Number(draftAuthority.intentSequence))
+    ?Number(draftAuthority.intentSequence):null;
+  const _baselineRevision=draftAuthority&&Number.isFinite(Number(draftAuthority.revision))
+    ?Number(draftAuthority.revision):null;
+  const _authorityUnchanged=()=>{
+    // The send-time clear is this recovery's baseline. A later non-empty
+    // intent — typed on screen or flushed while offscreen — is newer user
+    // intent and must not be overwritten, even when its text/files happen to
+    // match the uncertain submission but its continuation ownership does not.
+    // A later empty intent by itself is the same unchanged blank composer
+    // being flushed again, not evidence that the user deleted the recovery;
+    // typing anything first advances the monotonic payload revision even if
+    // the text is subsequently deleted.
+    const revisionAdvanced=_baselineRevision!==null&&typeof _composerDraftRevision==='function'
+      &&(Number(_composerDraftRevision(sid))||0)>_baselineRevision;
+    if(revisionAdvanced) return false;
+    if(_baselineIntentSequence!==null
+        &&typeof _composerDraftLatestIntentSequenceBySid!=='undefined'
+        &&_composerDraftLatestIntentSequenceBySid
+        &&typeof _composerDraftLatestIntentSequenceBySid.get==='function'){
+      const latest=Number(_composerDraftLatestIntentSequenceBySid.get(sid))||0;
+      if(latest>_baselineIntentSequence){
+        if(typeof _composerDraftLastPayloadBySid==='undefined'
+            ||!_composerDraftLastPayloadBySid
+            ||typeof _composerDraftLastPayloadBySid.get!=='function'
+            ||typeof _composerDraftPayloadSignature!=='function') return false;
+        const emptySignature=_composerDraftPayloadSignature('',[]);
+        const latestSignature=_composerDraftLastPayloadBySid.get(sid);
+        if(latestSignature!==emptySignature) return false;
+      }
+    }
+    return true;
+  };
+  const _clearRecoveryHold=()=>{
+    if(typeof _clearComposerDraftUnrestoredRecovery==='function') _clearComposerDraftUnrestoredRecovery(sid);
+  };
+  if(!_authorityUnchanged()) return false;
+  if(typeof _markComposerDraftUnrestoredRecovery==='function') _markComposerDraftUnrestoredRecovery(sid,restore,files);
+  const _persist=()=>{
+    if(!_authorityUnchanged()){
+      _clearRecoveryHold();
+      return;
+    }
+    // A newer visible composer belongs to the user's next intent. Do not
+    // overwrite it with the uncertain prior submission.
+    if((S.session&&S.session.session_id)===sid){
+      const inp=$('msg');
+      const liveText=inp?String(inp.value||''):'';
+      const liveFiles=Array.isArray(S.pendingFiles)?S.pendingFiles.filter(Boolean):[];
+      if(String(liveText||'').trim()||liveFiles.length){
+        _clearRecoveryHold();
+        return;
+      }
+    }
+    try{
+      const result=_restoreContId?_saveComposerDraftNow(sid,restore,files,_restoreContId):_saveComposerDraftNow(sid,restore,files);
+      if(result&&typeof result.catch==='function'){
+        return result.catch((error)=>_handleComposerDraftPostFailure(error,sid,restore,files));
+      }
+      return result;
+    }catch(error){
+      _handleComposerDraftPostFailure(error,sid,restore,files);
+    }
+  };
+  if(sid&&typeof _saveComposerDraftNow==='function'){
+    if(clearPromise&&typeof clearPromise.then==='function') clearPromise.then(_persist,_persist).catch(()=>{});
+    else _persist();
+    return true;
+  }
+  _clearRecoveryHold();
+  return false;
+}
+
 function _restoreComposerDraftAfterFailedSend(draftText, filesSnapshot, sid, clearPromise, goalContinuationId){
   const restore=String(draftText||'');
   const files=Array.isArray(filesSnapshot)?filesSnapshot.filter(Boolean):[];
@@ -2125,6 +2205,8 @@ async function send(){
   // user switches chats. Keep the issuing chat's transcript and payload
   // context so its turn neither lands in nor borrows from the chat on screen.
   const _ownerMessages=Array.isArray(S.messages)?S.messages:[];
+  const _ownerMessageCount=Number.isFinite(Number(S.session.message_count))?Number(S.session.message_count):null;
+  const _ownerActiveStreamId=(S.session&&S.session.active_stream_id)||S.activeStreamId||null;
   const _ownerModelState=_chatPayloadModelState();
   const _ownerWorkspace=S.session.workspace;
   const _ownerTitle=S.session.title;
@@ -2162,7 +2244,17 @@ async function send(){
   // window is not clobbered by a delayed text:'' post. Keep the promise so the
   // #5472 failed-send restore can chain its re-persist after this clear resolves.
   let _composerDraftClearPromise=null;
-  if (activeSid && typeof _clearComposerDraft === 'function') _composerDraftClearPromise=_clearComposerDraft(activeSid,_submittedDraftTextForClear,_submittedDraftFilesForClear);
+  let _recoveryDraftAuthority=null;
+  if (activeSid && typeof _clearComposerDraft === 'function') {
+    _composerDraftClearPromise=_clearComposerDraft(activeSid,_submittedDraftTextForClear,_submittedDraftFilesForClear);
+    _recoveryDraftAuthority={
+      intentSequence:(typeof _composerDraftLatestIntentSequenceBySid!=='undefined'
+        &&_composerDraftLatestIntentSequenceBySid
+        &&typeof _composerDraftLatestIntentSequenceBySid.get==='function'
+        ?Number(_composerDraftLatestIntentSequenceBySid.get(activeSid))||0:null),
+      revision:(typeof _composerDraftRevision==='function'?Number(_composerDraftRevision(activeSid))||0:null),
+    };
+  }
 
   setComposerStatus(_submittedFiles.length?'Uploading…':'');
   let uploaded=[];
@@ -2207,6 +2299,26 @@ async function send(){
   // upload window. _composerDraftClearPromise / _submittedDraftFilesForClear are
   // set there; nothing to re-declare here.
   const displayText=_slashDisplayTextOverride||text||(uploaded.length?`Uploaded: ${uploadedNames.join(', ')}`:'(file upload)');
+  // Acceptance evidence after an uncertain start failure must postdate this
+  // baseline; an older equal-text row is not proof that this Send was admitted.
+  const _ownerOnScreenBeforeStart=_isSessionCurrentPane(activeSid);
+  const _preSendMessages=_ownerOnScreenBeforeStart?(Array.isArray(S.messages)?S.messages:[]):_ownerMessages;
+  const _preSendMessageCount=_ownerOnScreenBeforeStart
+    ?(S.session&&Number.isFinite(Number(S.session.message_count))?Number(S.session.message_count):null)
+    :_ownerMessageCount;
+  const _preSendActiveStreamId=_ownerOnScreenBeforeStart
+    ?((S.session&&S.session.active_stream_id)||S.activeStreamId||null)
+    :_ownerActiveStreamId;
+  let _preSendLastUserKey='';
+  let _preSendLastUserIdentity='';
+  for(let i=_preSendMessages.length-1;i>=0;i--){
+    const row=_preSendMessages[i];
+    if(row&&row.role==='user'&&!row._pending){
+      _preSendLastUserIdentity=String(row.id||row.message_id||row.timestamp||row._ts||'');
+      _preSendLastUserKey=JSON.stringify([row.id||row.message_id||'',row.timestamp||row._ts||'',String(row.content||'')]);
+      break;
+    }
+  }
   const userMsg={role:'user',content:displayText,attachments:uploaded.length?uploadedNames:undefined,_ts:Date.now()/1000,_pending:true};
   // #7882 (greptile round-4 P2): visible-length of the transcript BEFORE the
   // optimistic push — the local tail the server could already know. Passed to
@@ -2215,11 +2327,11 @@ async function send(){
   // multiple passes, and correct when only a paginated tail is loaded). Same
   // hidden-row rule as the updater in sessions.js.
   let _localVisibleBeforePush=null;
+  let _optimisticMessageCountBump=0;
   let optimisticMessages;
   // #9237: only the issuing chat may show its optimistic turn. If the user
   // switched chats during the awaits above, the else branch below keeps the
   // turn in that chat's INFLIGHT state and leaves the pane alone.
-  const _ownerOnScreenBeforeStart=_isSessionCurrentPane(activeSid);
   if(_ownerOnScreenBeforeStart){
   _localVisibleBeforePush=(Array.isArray(S.messages)?S.messages:[]).filter(m=>m&&m.role&&m._source!=='delegation_wakeup').length;
   S.toolCalls=[];  // clear tool calls from previous turn
@@ -2291,6 +2403,10 @@ async function send(){
     S.activeStreamId=null;
     if(typeof ensureLiveWorklogShell==='function') ensureLiveWorklogShell();
   }
+  const _postOptimisticMessageCount=S.session&&Number.isFinite(Number(S.session.message_count))?Number(S.session.message_count):null;
+  if(_preSendMessageCount!==null&&_postOptimisticMessageCount!==null){
+    _optimisticMessageCountBump=Math.max(0,_postOptimisticMessageCount-_preSendMessageCount);
+  }
   }else{
     // Off screen: loadSession() shows this turn from INFLIGHT on return.
     optimisticMessages=[..._ownerMessages,userMsg];
@@ -2340,7 +2456,7 @@ async function send(){
     // pick. (#3739/#3737, Codex catch)
     if(_pendingPickMatch && typeof _clearPendingSessionModel==='function') _clearPendingSessionModel(activeSid);
     explicitPickForPostStart=_explicitPick;
-    const startData=await api('/api/chat/start',{method:'POST',body:JSON.stringify({
+    const startData=await api('/api/chat/start',{method:'POST',retries:0,body:JSON.stringify({
       session_id:activeSid,message:msgText,
       // S.session.model remains authoritative; the helper only resolves a
       // matching provider fallback for the same outgoing model.
@@ -2367,12 +2483,129 @@ async function send(){
     postStartData = startData;
   }catch(e){
     const errMsg=String((e&&e.message)||'');
+    const startResponseLost=e instanceof TypeError&&(e.status===undefined||e.status===null);
+    if(startResponseLost){
+      // A TypeError leaves admission uncertain; only a successful server read
+      // can settle it. Read by id without navigating away from the visible chat.
+      if(_isSessionCurrentPane(activeSid)) setComposerStatus('Checking whether your message went through…');
+      let recoverySession=null;
+      try{
+        // The GET helper's three bounded attempts are the reconciliation budget
+        // for this uncertain POST. Never replay the POST itself: if every read
+        // fails, settle locally with the submitted intent recoverable instead.
+        const recoveryData=await api(`/api/session?session_id=${encodeURIComponent(activeSid)}&messages=1&resolve_model=0&msg_limit=all`,{timeoutMs:120000,retries:2});
+        if(recoveryData&&recoveryData.session) recoverySession=recoveryData.session;
+      }catch(_){ }
+      if(!recoverySession){
+        delete INFLIGHT[activeSid];
+        if(typeof clearInflightState==='function') clearInflightState(activeSid);
+        if(typeof clearOptimisticSessionStreaming==='function') clearOptimisticSessionStreaming(activeSid);
+        const recoveryOwnerVisible=_isSessionCurrentPane(activeSid);
+        if(recoveryOwnerVisible){
+          // Do not use setBusy(false) here: its queue drain would launch work
+          // while this turn's admission is still unknown. Clearing the local
+          // busy bit makes a newly typed follow-up an ordinary Send instead of
+          // an undrainable Queue action.
+          S.busy=false;
+          if(typeof updateSendBtn==='function') updateSendBtn();
+          removeThinking();
+        }
+        _preserveUncertainChatStartDraft(_failedSendDraftText, _failedSendFilesSnapshot, activeSid, _composerDraftClearPromise, _goalContinuationId, _recoveryDraftAuthority);
+        const uncertainNotice='Could not confirm whether your message went through. Your message is saved as a draft; check the session before sending it again.';
+        if(recoveryOwnerVisible){
+          setComposerStatus(uncertainNotice);
+          if(typeof renderMessages==='function') renderMessages();
+        }else{
+          showToast(uncertainNotice,null,'error');
+        }
+        if(typeof renderSessionList==='function') void renderSessionList();
+        return;
+      }
+      const activeStream=(recoverySession&&recoverySession.active_stream_id)||null;
+      const sentText=String(msgText||'').split(/\s+/).join(' ').trim();
+      const recoveryMessages=recoverySession&&Array.isArray(recoverySession.messages)?recoverySession.messages:[];
+      let lastUser=null;
+      let lastUserIndex=-1;
+      for(let i=recoveryMessages.length-1;i>=0;i--){
+        const row=recoveryMessages[i];
+        if(row&&row.role==='user'&&!row._pending){lastUser=row;lastUserIndex=i;break;}
+      }
+      const lastUserText=lastUser?String(lastUser.content||'').split(/\s+/).join(' ').trim():'';
+      const reloadedMessageCount=recoverySession&&Number.isFinite(Number(recoverySession.message_count))?Number(recoverySession.message_count):null;
+      const pendingUserText=recoverySession?String(recoverySession.pending_user_message||'').split(/\s+/).join(' ').trim():'';
+      const freshActiveStream=!!activeStream&&activeStream!==_preSendActiveStreamId&&!!sentText&&pendingUserText===sentText;
+      const lastUserKey=lastUser?JSON.stringify([lastUser.id||lastUser.message_id||'',lastUser.timestamp||lastUser._ts||'',String(lastUser.content||'')]):'';
+      const lastUserIdentity=lastUser?String(lastUser.id||lastUser.message_id||lastUser.timestamp||lastUser._ts||''):'';
+      const freshRowIdentity=!!lastUserIdentity&&lastUserIdentity!==_preSendLastUserIdentity;
+      const countAdvanced=_preSendMessageCount!==null&&reloadedMessageCount!==null&&reloadedMessageCount>_preSendMessageCount;
+      const identityComparable=!!_preSendLastUserIdentity&&!!lastUserIdentity;
+      // A paginated pre-send tail can omit the previous user row entirely. In
+      // that case a wider recovery read revealing it is not fresh evidence.
+      // The row must also sit beyond the pre-send authoritative count: count
+      // growth from another turn's assistant/tool rows is not acceptance of
+      // this submission. Identity evidence remains useful when a locally
+      // loaded prior row makes it comparable (including same-second timestamp
+      // collisions), but never substitutes for the row's post-send position.
+      const freshRowPosition=_preSendMessageCount!==null&&lastUserIndex>=_preSendMessageCount;
+      const freshMatchingUser=freshRowPosition&&(countAdvanced||(identityComparable&&freshRowIdentity))
+        &&sentText&&lastUserText===sentText;
+      if(freshActiveStream||freshMatchingUser){
+        if(freshActiveStream){
+          // This is the same admission the missing start response would have
+          // returned, only discovered late. Bind the stream to the existing
+          // recovery entry before any loader await so a failed or abandoned
+          // reload cannot strand a live server turn without its stream id.
+          if(!INFLIGHT[activeSid]) INFLIGHT[activeSid]={messages:[],uploaded:uploadedNames,toolCalls:[]};
+          const recoveryInflight=INFLIGHT[activeSid];
+          recoveryInflight.streamId=activeStream;
+          recoveryInflight.reattach=true;
+          if(typeof saveInflightState==='function'){
+            const recoveryInflightState={streamId:activeStream,messages:recoveryInflight.messages||[],uploaded:uploadedNames,toolCalls:recoveryInflight.toolCalls||[]};
+            saveInflightState(activeSid,recoveryInflightState);
+          }
+        }else{
+          delete INFLIGHT[activeSid];
+          if(typeof clearInflightState==='function') clearInflightState(activeSid);
+          if(typeof clearOptimisticSessionStreaming==='function') clearOptimisticSessionStreaming(activeSid);
+        }
+        if(_isSessionCurrentPane(activeSid)){
+          if(!freshActiveStream){
+            // The authoritative recovery read found no active stream. Even if
+            // the transcript reload below cannot start, the finished turn must
+            // not leave this chat's composer permanently busy.
+            setBusy(false);
+          }
+          try{
+            await loadSession(activeSid,{force:true});
+          }catch(_){ }
+          if(!_isSessionCurrentPane(activeSid)) return;
+          const inp=$('msg');
+          if(inp&&(!inp.value||inp.value===_submittedDraftTextForClear)) inp.value='';
+          if(typeof _clearRestoredGoalContinuationDraft==='function') _clearRestoredGoalContinuationDraft();
+          setComposerStatus('');
+        }
+        return;
+      }
+    }
+    const _rollbackRejectedOptimisticMessageCount=()=>{
+      // A statusful rejection did not admit this Send. The optimistic sidebar
+      // count is not server authority, so remove exactly this Send's bump;
+      // otherwise a later accepted row at index 0 can look older than the
+      // failed optimistic row and be mistaken for prior history.
+      if(!e||e.status===undefined||e.status===null) return;
+      if(_preSendMessageCount===null||_optimisticMessageCountBump<=0) return;
+      if(!S.session||S.session.session_id!==activeSid) return;
+      const currentCount=Number(S.session.message_count);
+      if(!Number.isFinite(currentCount)) return;
+      S.session.message_count=Math.max(_preSendMessageCount,currentCount-_optimisticMessageCountBump);
+    };
     // #9237: the user switched chats while /api/chat/start was in flight. The
     // failure belongs to activeSid: settle its optimistic state by id and keep
     // the text as its draft, as master does (none for a deleted chat). Never clear, navigate or annotate the chat now
     // on screen. A chat that is still running takes master's queue-and-reload
     // branch below instead, on screen or not.
     if(!_isSessionCurrentPane(activeSid)&&!/session already has an active stream/i.test(errMsg)){
+      _rollbackRejectedOptimisticMessageCount();
       delete INFLIGHT[activeSid];
       if(typeof clearInflightState==='function') clearInflightState(activeSid);
       if(typeof clearOptimisticSessionStreaming==='function') clearOptimisticSessionStreaming(activeSid);
@@ -2403,6 +2636,7 @@ async function send(){
     // re-inject the dead id via _sessionIdFromLocation(), then reset to the
     // empty state instead of pushing a confusing error bubble into the chat.
     if(e&&e.status===404){
+      _rollbackRejectedOptimisticMessageCount();
       try{ localStorage.removeItem('hermes-webui-session'); }catch(_){ }
       try{
         if(typeof _appRootPath==='function') history.replaceState(null,'',_appRootPath());
@@ -2435,6 +2669,7 @@ async function send(){
     if(await _recoverCompressedSend(e,activeSid,_failedSendDraftText,_failedSendFilesSnapshot,_composerDraftClearPromise,_goalContinuationId)) return;
     const conflictActiveStream=/session already has an active stream/i.test(errMsg);
     if(conflictActiveStream){
+      _rollbackRejectedOptimisticMessageCount();
       delete INFLIGHT[activeSid];
       if(typeof clearInflightState==='function') clearInflightState(activeSid);
       stopApprovalPolling();
@@ -2460,6 +2695,7 @@ async function send(){
       }
     }
 
+    _rollbackRejectedOptimisticMessageCount();
     delete INFLIGHT[activeSid];
     stopApprovalPolling();
     stopClarifyPolling();

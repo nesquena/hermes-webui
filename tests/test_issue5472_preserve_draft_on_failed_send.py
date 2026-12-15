@@ -109,7 +109,6 @@ def test_send_still_clears_composer_on_the_happy_path():
     # returns, bundle-error paths). This assertion must actually guard the main
     # send path's clear.
     main_clear = (
-        "if (activeSid && typeof _clearComposerDraft === 'function') "
         "_composerDraftClearPromise=_clearComposerDraft(activeSid,_submittedDraftTextForClear,_submittedDraftFilesForClear);"
     )
     assert main_clear in MESSAGES_JS, "main send path must clear the persisted draft at send time"
