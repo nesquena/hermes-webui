@@ -63,6 +63,12 @@ function _bumpComposerDraftRevision(sid, text, files) {
   _composerDraftRevBySid.set(sid, _composerDraftRevision(sid) + 1);
 }
 const _composerDraftLocalFallbackBySid = new Map();
+// Newest draft this client saved (scheduled or acknowledged) per session.
+// Unlike the pending fallback this survives a successful acknowledgement:
+// _postComposerDraftPayload() drops the fallback on success, so a suggestion
+// send settling after the departing chat's immediate save has been acknowledged
+// would otherwise fall back to its click-time text/files.
+const _composerDraftLatestSavedBySid = new Map();
 const _composerDraftLatestIntentSequenceBySid = new Map();
 const _composerDraftPostPromisesBySid = new Map();
 let _composerDraftIntentSequence = 0;
@@ -87,7 +93,8 @@ function _composerDraftLocalText(sid) {
   // click time is stale by then, and its own field value already belongs to
   // the destination.
   if (!sid) return null;
-  const intent = _composerDraftLocalFallbackBySid.get(sid);
+  const intent = _composerDraftLocalFallbackBySid.get(sid)
+    || _composerDraftLatestSavedBySid.get(sid);
   return intent && typeof intent.text === 'string' ? intent.text : null;
 }
 
@@ -98,13 +105,15 @@ function _composerDraftLocalFiles(sid) {
   // chat's CURRENT files, not the ones the click captured — attachments the
   // user added while the send was pending are only in this newer state.
   if (!sid) return null;
-  const intent = _composerDraftLocalFallbackBySid.get(sid);
+  const intent = _composerDraftLocalFallbackBySid.get(sid)
+    || _composerDraftLatestSavedBySid.get(sid);
   return intent && Array.isArray(intent.files) ? intent.files : null;
 }
 
 function _forgetComposerDraftLocalFallback(sid) {
   _composerDraftLatestIntentSequenceBySid.set(sid, ++_composerDraftIntentSequence);
   _composerDraftLocalFallbackBySid.delete(sid);
+  _composerDraftLatestSavedBySid.delete(sid);
 }
 
 // Runs the pending debounced save now when it belongs to a DIFFERENT chat than
@@ -305,6 +314,10 @@ function _saveComposerDraft(sid, text, files) {
   const normalizedFiles = _composerDraftFilesForPersist(files);
   const normalizedDraft = { text: normalizedText, files: normalizedFiles };
   const intent = _setComposerDraftLocalIntent(sid, normalizedText, liveFiles);
+  // Remember this draft past the save's acknowledgement: the pending fallback
+  // is dropped on success, but a late suggestion settle in a departing chat
+  // still needs the newest saved text and files (not its click-time snapshot).
+  _composerDraftLatestSavedBySid.set(sid, intent);
   if (_composerDraftHasPayload(normalizedText, normalizedFiles)) {
     _clearComposerDraftRestoreSuppression(sid);
     _composerDraftKnownPayloadSessions.add(sid);
@@ -561,6 +574,10 @@ function _saveComposerDraftNow(sid, text, files, goalContinuationId) {
     return Promise.resolve();
   }
   const intent = _setComposerDraftLocalIntent(sid, normalizedText, liveFiles);
+  // Same reason as in _saveComposerDraft(): keep the newest saved draft
+  // readable after the immediate save is acknowledged and its pending entry
+  // has been removed.
+  _composerDraftLatestSavedBySid.set(sid, intent);
   return _postComposerDraftPayload(sid, normalizedDraft, intent, normalizedGoalContId);
 }
 
@@ -665,6 +682,10 @@ function _clearComposerDraft(sid, text, files) {
   // the field entirely would leave a stored continuation token behind after
   // the draft was submitted, and the next session to restore that draft would
   // inherit it.
+  // Sending consumes the draft: the newest saved draft for this session is
+  // gone, so a late suggestion restore must fall back to its click-time copy
+  // instead of resurrecting the just-sent draft.
+  _composerDraftLatestSavedBySid.delete(sid);
   const intent = _setComposerDraftLocalIntent(sid, '', []);
   return _postComposerDraftPayload(sid, { text: '', files: [] }, intent).catch(() => {
     if (_composerDraftLocalFallbackBySid.get(sid) === intent) {
