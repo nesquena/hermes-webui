@@ -499,9 +499,14 @@ _cfg_cache = {}
 _cfg_lock = threading.Lock()
 _cfg_mtime: float = 0.0  # last known mtime of config.yaml; 0 = never loaded
 _cfg_path: Path | None = None  # active config.yaml path for the disk-loaded cache
-_cfg_file_identity: tuple[Path, tuple[int, int] | None] | None = None
-_cfg_file_identity_path: Path | None = None
-_cfg_accepted_targets: set[Path] = set()
+# Immutable-tuple snapshot per cache load: (bound_path, (resolved_path, stat_key) | None, accepted_targets)
+# Replaced as a whole under _cfg_lock in _refresh_config_cache so a concurrent reader
+# adding an accepted alias to an older snapshot can never pollute a newer cache load.
+_cfg_identity_state: tuple[
+    Path | None,
+    tuple[Path, tuple[int, int] | None] | None,
+    set[Path],
+] = (None, None, set())
 _cfg_fingerprint: str | None = None  # serialized snapshot from the last disk load
 
 
@@ -632,28 +637,32 @@ def _matches_cached_config_file(config_path: Path | None) -> bool:
     profile/path switch). If ``_cfg_path`` was rebound or restored externally
     (e.g. by test fixtures), falls back to ``_same_config_file``.
     """
-    if _cfg_path is None or config_path is None:
+    cfg_path = _cfg_path
+    if cfg_path is None or config_path is None:
         return False
-    if _cfg_file_identity_path is _cfg_path:
+    bound_path, cached_identity, accepted_targets = _cfg_identity_state
+    if bound_path is cfg_path:
         current_identity = _config_file_identity(config_path)
         if current_identity is None:
             return False
-        if current_identity[0] in _cfg_accepted_targets:
+        if current_identity[0] in accepted_targets:
             return True
-        if _same_config_target(_cfg_file_identity, current_identity):
-            _cfg_accepted_targets.add(current_identity[0])
+        if _same_config_target(cached_identity, current_identity):
+            accepted_targets.add(current_identity[0])
             return True
         return False
-    return _same_config_file(_cfg_path, config_path)
+    return _same_config_file(cfg_path, config_path)
 
 
 def _cached_config_disk_stale(config_path: Path | None, current_mtime: float) -> bool:
     """Return True if the on-disk version of the same target changed since load."""
     if current_mtime != _cfg_mtime:
         return True
-    if _cfg_file_identity_path is _cfg_path and _cfg_file_identity is not None and config_path is not None:
+    cfg_path = _cfg_path
+    bound_path, cached_identity, _ = _cfg_identity_state
+    if bound_path is cfg_path and cached_identity is not None and config_path is not None:
         current_identity = _config_file_identity(config_path)
-        if current_identity is not None and _cfg_file_identity[1] != current_identity[1]:
+        if current_identity is not None and cached_identity[1] != current_identity[1]:
             return True
     return False
 
@@ -812,7 +821,7 @@ def _refresh_config_cache(config_path: Path | None = None) -> None:
     Callers must hold _cfg_lock when invoking this helper because it mutates
     shared state.
     """
-    global _cfg_mtime, _cfg_path, _cfg_file_identity, _cfg_file_identity_path, _cfg_fingerprint
+    global _cfg_mtime, _cfg_path, _cfg_identity_state, _cfg_fingerprint
     if config_path is None:
         config_path = _get_config_path()
     _cfg_cache.clear()
@@ -820,17 +829,19 @@ def _refresh_config_cache(config_path: Path | None = None) -> None:
     # config actually changed vs. first-ever load (mtime == 0.0) or switching
     # to a different config file.
     _old_cfg_mtime = _cfg_mtime
+    _old_bound_path, _old_state_identity, _ = _cfg_identity_state
     _old_cfg_identity = (
-        _cfg_file_identity
-        if _cfg_file_identity_path is _cfg_path
+        _old_state_identity
+        if _old_bound_path is _cfg_path
         else _config_file_identity(_cfg_path)
     )
+    _new_cfg_identity = _config_file_identity(config_path)
     _cfg_path = config_path
-    _cfg_file_identity = _config_file_identity(config_path)
-    _cfg_file_identity_path = config_path
-    _cfg_accepted_targets.clear()
-    if _cfg_file_identity is not None:
-        _cfg_accepted_targets.add(_cfg_file_identity[0])
+    _cfg_identity_state = (
+        config_path,
+        _new_cfg_identity,
+        {_new_cfg_identity[0]} if _new_cfg_identity is not None else set(),
+    )
     _cfg_mtime = 0.0
     try:
         if config_path.exists():
@@ -890,7 +901,7 @@ def _refresh_config_cache(config_path: Path | None = None) -> None:
     # on a path change (per-client profile switch leaves the old profile's
     # mtime) -- preserving the disk cache so the next restart
     # still hits the fast path without a cold run.
-    if _old_cfg_mtime != 0.0 and _same_config_target(_old_cfg_identity, _cfg_file_identity):
+    if _old_cfg_mtime != 0.0 and _same_config_target(_old_cfg_identity, _new_cfg_identity):
         _delete_models_cache_on_disk()
 
 
