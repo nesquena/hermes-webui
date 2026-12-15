@@ -31,10 +31,11 @@ try:
     # _ApprovalEntry moved out of tools.approval into tools.approval_gateway_wait
     # (#9008). Import it from the new home and fall back to the old one so the
     # module still imports against older agent checkouts.
-    try:
-        from tools.approval_gateway_wait import _ApprovalEntry
-    except ImportError:
-        from tools.approval import _ApprovalEntry
+    # Agent v0.23.6 moved it again, to approval.gateway_wait.
+    from api.agent_compat import agent_attr
+    _ApprovalEntry = agent_attr(
+        "tools.approval", "_ApprovalEntry", ("tools.approval_gateway_wait", "approval.gateway_wait")
+    )
     # has_pending and pop_pending were removed from tools.approval when the
     # agent renamed has_pending -> has_blocking_approval (gateway queue check)
     # and removed the polling-mode pop_pending. Routes now check _pending
