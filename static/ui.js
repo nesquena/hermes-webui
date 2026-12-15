@@ -11186,14 +11186,14 @@ function renderMd(raw){
     // backticks stays protected as a \x00C token and is never rendered as <img>.
     // Must run before _code_stash restore and before _link_stash so the image
     // is not consumed by the [label](url) link regex.
-    t=t.replace(/!\[([^\]]*)\]\(((?:https?:\/\/|file:\/\/|data:image\/)[^)\r\n]+?)(?:\s+("[^"\r\n]*"|'[^'\r\n]*'|\([^)\r\n]*\)))?\)/g,(_,alt,url,title)=>{const u=url.replace(/ /g,'%20');return ((typeof _mdImageHtml==='function')?_mdImageHtml(alt,u):`<img src="${u.replace(/"/g,'%22')}" alt="${esc(alt)}" class="msg-media-img" loading="lazy">`)+(title?' '+title:'');});
+    t=t.replace(/!\[([^\]]*)\]\(((?:https?:\/\/|file:\/\/|data:image\/)[^)\r\n]+?)(?:[ \t]+("(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\((?:\\.|[^)\\\r\n])*\)))?[ \t]*\)/g,(_,alt,url,title)=>{const u=url.replace(/ /g,'%20');return ((typeof _mdImageHtml==='function')?_mdImageHtml(alt,u):`<img src="${u.replace(/"/g,'%22')}" alt="${esc(alt)}" class="msg-media-img" loading="lazy">`)+(title?' '+title:'');});
     // Stash rendered <img> tags so autolink never matches URLs inside src=
     const _img_stash=[];
     t=t.replace(/(<img\b[^>]*>)/g,m=>{_img_stash.push(m);return `\x00G${_img_stash.length-1}\x00`;});
     t=t.replace(/\x00C(\d+)\x00/g,(_,i)=>_code_stash[+i]);
     // Stash [label](url) links before autolink so the URL in href= is not re-linked
     const _link_stash=[];
-    t=t.replace(/\[([^\]]+)\]\(((?:https?:\/\/|file:\/\/|workspace:\/\/|session:\/\/|mailto:|tel:|message:)[^)\r\n]+?)(?:\s+("[^"\r\n]*"|'[^'\r\n]*'|\([^)\r\n]*\)))?\)/g,(_,lb,u,title)=>{_link_stash.push(_markdownAnchor(lb,u.replace(/ /g,'%20'))+(title?' '+title:''));return `\x00L${_link_stash.length-1}\x00`;});
+    t=t.replace(/\[([^\]]+)\]\(((?:https?:\/\/|file:\/\/|workspace:\/\/|session:\/\/|mailto:|tel:|message:)[^)\r\n]+?)(?:[ \t]+("(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\((?:\\.|[^)\\\r\n])*\)))?[ \t]*\)/g,(_,lb,u,title)=>{_link_stash.push(_markdownAnchor(lb,u.replace(/ /g,'%20'))+(title?' '+title:''));return `\x00L${_link_stash.length-1}\x00`;});
     // Autolink only the text between tags, as the block pass below does: set
     // aside complete links, images and pre blocks and every other tag, then
     // turn a raw tag left without its closing ">" on its line into text by
@@ -11429,13 +11429,13 @@ function renderMd(raw){
   // #487: Outer image pass — handles ![alt](url) in plain paragraphs (outside tables/lists).
   // Runs AFTER the table pass (images in table cells are handled by inlineMd() above).
   // Runs BEFORE the outer [label](url) link pass so the image is not consumed as a plain link.
-  s=s.replace(/!\[([^\]]*)\]\(((?:https?:\/\/|file:\/\/|data:image\/)[^)\r\n]+?)(?:\s+("[^"\r\n]*"|'[^'\r\n]*'|\([^)\r\n]*\)))?\)/g,(_,alt,url,title)=>{const u=url.replace(/ /g,'%20');return ((typeof _mdImageHtml==='function')?_mdImageHtml(alt,u):`<img src="${u.replace(/"/g,'%22')}" alt="${esc(alt)}" class="msg-media-img" loading="lazy">`)+(title?' '+title:'');});
+  s=s.replace(/!\[([^\]]*)\]\(((?:https?:\/\/|file:\/\/|data:image\/)[^)\r\n]+?)(?:[ \t]+("(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\((?:\\.|[^)\\\r\n])*\)))?[ \t]*\)/g,(_,alt,url,title)=>{const u=url.replace(/ /g,'%20');return ((typeof _mdImageHtml==='function')?_mdImageHtml(alt,u):`<img src="${u.replace(/"/g,'%22')}" alt="${esc(alt)}" class="msg-media-img" loading="lazy">`)+(title?' '+title:'');});
   // Outer link pass for labeled links in plain paragraphs (outside table cells).
   // Runs AFTER the table pass so table cells are processed by inlineMd() only.
   // Stash existing <a> tags first to avoid re-linking already-linked URLs.
   const _a_stash=[];
   s=s.replace(/(<a\b[^>]*>[\s\S]*?<\/a>)/g,m=>{_a_stash.push(m);return `\x00A${_a_stash.length-1}\x00`;});
-  s=s.replace(/\[([^\]]+)\]\(((?:https?:\/\/|file:\/\/|workspace:\/\/|session:\/\/|mailto:|tel:|message:)[^)\r\n]+?)(?:\s+("[^"\r\n]*"|'[^'\r\n]*'|\([^)\r\n]*\)))?\)/g,(_,label,url,title)=>_markdownAnchor(label,url.replace(/ /g,'%20'))+(title?' '+title:''));
+  s=s.replace(/\[([^\]]+)\]\(((?:https?:\/\/|file:\/\/|workspace:\/\/|session:\/\/|mailto:|tel:|message:)[^)\r\n]+?)(?:[ \t]+("(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\((?:\\.|[^)\\\r\n])*\)))?[ \t]*\)/g,(_,label,url,title)=>_markdownAnchor(label,url.replace(/ /g,'%20'))+(title?' '+title:''));
   s=s.replace(/\x00A(\d+)\x00/g,(_,i)=>_a_stash[+i]);
   // Restore raw <pre> only after markdown rewrites so literal preformatted
   // content stays placeholder-protected, then let the sanitizer normalize tags.
