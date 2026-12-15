@@ -9539,6 +9539,17 @@ _SIDEBAR_RECONCILE_DEFERRED: "collections.OrderedDict[tuple[str, str], None]" = 
 _SIDEBAR_RECONCILE_DEFERRED_MAX = 4096
 _SIDEBAR_RECONCILE_DEFERRED_FALLBACK_SCOPE = "__default__"
 
+# #9497 r3: bounded, thread-safe registry of visible counts proved by a
+# completed reconciliation walk, keyed by (store_scope, sid) and bound to the
+# source revision they were proved for. When a later build spends its walk
+# budget before reaching the row, a matching proof prevents rolling the row
+# back to the sidecar's stale visible_message_count.
+_SIDEBAR_RECONCILE_PROVED_LOCK = threading.Lock()
+_SIDEBAR_RECONCILE_PROVED: "collections.OrderedDict[tuple[str, str], tuple[tuple[object, ...], int]]" = (
+    collections.OrderedDict()
+)
+_SIDEBAR_RECONCILE_PROVED_MAX = _SIDEBAR_RECONCILE_DEFERRED_MAX
+
 
 def _sidebar_reconcile_store_scope() -> str:
     """Return a stable store key for the active profile's state.db."""
@@ -9596,6 +9607,56 @@ def _record_deferred_sidebar_reconciles(
             _SIDEBAR_RECONCILE_DEFERRED.popitem(last=False)
 
 
+def _prune_proved_sidebar_reconciles(
+    present_sids: set[str],
+    store_scope: str,
+) -> None:
+    """Drop proved visible-count entries for *store_scope* absent from this build."""
+    with _SIDEBAR_RECONCILE_PROVED_LOCK:
+        if not _SIDEBAR_RECONCILE_PROVED:
+            return
+        to_delete = [
+            key
+            for key in _SIDEBAR_RECONCILE_PROVED
+            if key[0] == store_scope and key[1] not in present_sids
+        ]
+        for key in to_delete:
+            del _SIDEBAR_RECONCILE_PROVED[key]
+
+
+def _lookup_proved_sidebar_reconcile(
+    session_id: str,
+    store_scope: str,
+    revision: tuple[object, ...],
+) -> int | None:
+    """Return the proved visible total for (*store_scope*, *session_id*) if *revision* matches."""
+    key = (store_scope, session_id)
+    with _SIDEBAR_RECONCILE_PROVED_LOCK:
+        entry = _SIDEBAR_RECONCILE_PROVED.get(key)
+        if entry is None:
+            return None
+        proved_revision, proved_total = entry
+        if proved_revision != revision:
+            del _SIDEBAR_RECONCILE_PROVED[key]
+            return None
+        return proved_total
+
+
+def _record_proved_sidebar_reconcile(
+    session_id: str,
+    store_scope: str,
+    revision: tuple[object, ...],
+    visible_total: int,
+) -> None:
+    """Record a completed reconciliation visible total for (*store_scope*, *session_id*) and *revision*."""
+    key = (store_scope, session_id)
+    with _SIDEBAR_RECONCILE_PROVED_LOCK:
+        _SIDEBAR_RECONCILE_PROVED[key] = (revision, visible_total)
+        _SIDEBAR_RECONCILE_PROVED.move_to_end(key)
+        while len(_SIDEBAR_RECONCILE_PROVED) > _SIDEBAR_RECONCILE_PROVED_MAX:
+            _SIDEBAR_RECONCILE_PROVED.popitem(last=False)
+
+
 def _sidebar_reconcile_budget_seconds() -> float:
     try:
         value = float(
@@ -9633,6 +9694,7 @@ def _apply_sidebar_state_db_override_rows(
     reconcile_skipped = 0
     deferred_this_build: list[str] = []
     present_sids = {str(s.get('session_id')) for s in sessions if s.get('session_id')}
+    _prune_proved_sidebar_reconciles(present_sids, store_scope)
     claimed_deferred = _claim_deferred_sidebar_reconciles(present_sids, store_scope)
     if claimed_deferred:
         deferred_rank = {sid: idx for idx, sid in enumerate(claimed_deferred)}
@@ -9815,6 +9877,14 @@ def _apply_sidebar_state_db_override_rows(
                     # metadata prefix carries the truncation boundary (state.db
                     # is append-only and cannot refute it).
                     truncation_boundary = session.get('truncation_boundary') or 0
+                    reconcile_revision: tuple[object, ...] = (
+                        state_count,
+                        expected_state_count,
+                        state_last,
+                        truncation_boundary,
+                        pending_source,
+                        pending_hidden_materialized,
+                    )
                     # #7882 re-gate round-3 must-fix 2: derive the visible
                     # total from the reconciled, provenance-stamped rows for
                     # the owning profile instead of delta arithmetic. The
@@ -9844,9 +9914,25 @@ def _apply_sidebar_state_db_override_rows(
                     # read at all (``None``), never as a proven total.
                     if time.monotonic() >= reconcile_deadline:
                         # #9493 / #9497: the aggregate walk budget is spent.
-                        # Keep the existing visible_message_count (never credit
-                        # the raw state.db delta, which includes archived rows)
-                        # and retain the session for priority retry next build.
+                        # Re-apply a proved total for this store, session and
+                        # exact source revision when available; otherwise keep
+                        # the existing visible_message_count (never credit the
+                        # raw state.db delta, which includes archived rows) and
+                        # retain the session for priority retry next build.
+                        proved_total = (
+                            _lookup_proved_sidebar_reconcile(
+                                str(sid),
+                                store_scope,
+                                reconcile_revision,
+                            )
+                            if sid
+                            else None
+                        )
+                        if proved_total is not None:
+                            session['visible_message_count'] = min(
+                                state_count,
+                                max(current_visible, proved_total),
+                            )
                         if sid:
                             deferred_this_build.append(str(sid))
                         reconcile_skipped += 1
@@ -9890,6 +9976,13 @@ def _apply_sidebar_state_db_override_rows(
                                 # explicit control and its own test.
                                 visible_total = max(current_visible, visible_total - 1)
                             session['visible_message_count'] = visible_total
+                            if sid:
+                                _record_proved_sidebar_reconcile(
+                                    str(sid),
+                                    store_scope,
+                                    reconcile_revision,
+                                    visible_total,
+                                )
                         else:
                             # The outer guard already ensures state_count > current_count.
                             #
