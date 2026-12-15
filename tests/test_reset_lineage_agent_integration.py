@@ -43,8 +43,13 @@ home = Path(sys.argv[1])
 db = SessionDB(home / "state.db")
 
 def at(when, fn, *args, **kwargs):
-    with patch("hermes_state_sessions.time.time", return_value=when):
-        return fn(*args, **kwargs)
+    with patch("time.time", return_value=when):
+        result = fn(*args, **kwargs)
+    field = {"create_session": "started_at", "end_session": "ended_at"}.get(fn.__name__)
+    if field is not None:
+        stored = db.get_session(args[0])[field]
+        assert stored == when, f"{fn.__name__} ignored fixed clock: {field}={stored}, expected {when}"
+    return result
 
 def observe(parent, child):
     metadata = read_session_lineage_metadata(home / "state.db", [parent, child])
@@ -121,7 +126,7 @@ db.reopen_session(original.session_id)
 results["gateway_reset"] = {
     "before": before, "after": observe(original.session_id, successor.session_id),
 }
-store._db_for_key(original.session_key).close()
+store.close_all_db_handles()
 db.close()
 print(json.dumps(results))
 '''
