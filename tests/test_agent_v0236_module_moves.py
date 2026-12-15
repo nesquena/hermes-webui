@@ -92,10 +92,15 @@ def test_install_agent_module_aliases_is_a_no_op_on_agents_without_compat(monkey
 # ── /reload-mcp ──────────────────────────────────────────────────────────────
 
 
-def _mcp_agent_v0236(monkeypatch, *, shutdown):
+_SHUTDOWN_HOMES = ("tools.mcp_tool_lifecycle", "tools.mcp.lifecycle", "tools.mcp.runtime")
+
+
+def _mcp_agent_v0236(monkeypatch, *, shutdown_home):
     """``tools.mcp_tool`` is the compat alias of ``tools.mcp.client``, which does
     not define ``shutdown_mcp_servers``; ``tools.mcp_tool_lifecycle`` has no compat
-    name; ``shutdown`` (when given) lives in ``tools.mcp.lifecycle``."""
+    name; ``shutdown`` lives in ``shutdown_home`` (``tools.mcp.lifecycle`` on
+    v0.23.6, ``tools.mcp.runtime`` once the Agent deleted that module) and every
+    other home is absent; ``None`` means no home has it."""
     servers = {"old": object()}
     calls = []
 
@@ -109,19 +114,20 @@ def _mcp_agent_v0236(monkeypatch, *, shutdown):
         return ["t1", "t2", "t3"]
 
     _install(monkeypatch, "tools.mcp_tool", _servers=servers, _lock=threading.Lock())
-    _absent(monkeypatch, "tools.mcp_tool_lifecycle")
-    if shutdown:
-        _install(monkeypatch, "tools.mcp.lifecycle", shutdown_mcp_servers=shutdown_mcp_servers)
-    else:
-        _absent(monkeypatch, "tools.mcp.lifecycle")
+    for home in _SHUTDOWN_HOMES:
+        if home == shutdown_home:
+            _install(monkeypatch, home, shutdown_mcp_servers=shutdown_mcp_servers)
+        else:
+            _absent(monkeypatch, home)
     _install(monkeypatch, "tools.mcp_tool_discovery", discover_mcp_tools=discover_mcp_tools)
     return calls
 
 
-def test_reload_mcp_finds_shutdown_in_the_v0236_mcp_package(monkeypatch):
+@pytest.mark.parametrize("shutdown_home", ["tools.mcp.lifecycle", "tools.mcp.runtime"])
+def test_reload_mcp_finds_shutdown_in_the_v0236_mcp_package(monkeypatch, shutdown_home):
     import api.commands as commands
 
-    calls = _mcp_agent_v0236(monkeypatch, shutdown=True)
+    calls = _mcp_agent_v0236(monkeypatch, shutdown_home=shutdown_home)
     out = commands._run_reload_mcp_command()
     assert calls == ["shutdown", "discover"]
     assert "Reconnected: old" in out
@@ -131,7 +137,7 @@ def test_reload_mcp_finds_shutdown_in_the_v0236_mcp_package(monkeypatch):
 def test_reload_mcp_still_fails_closed_when_no_layout_has_shutdown(monkeypatch):
     import api.commands as commands
 
-    calls = _mcp_agent_v0236(monkeypatch, shutdown=False)
+    calls = _mcp_agent_v0236(monkeypatch, shutdown_home=None)
     with pytest.raises(RuntimeError, match="MCP runtime unavailable"):
         commands._run_reload_mcp_command()
     assert calls == []
