@@ -638,6 +638,10 @@ function _clearComposerDraft(sid, text, files) {
   // the field entirely would leave a stored continuation token behind after
   // the draft was submitted, and the next session to restore that draft would
   // inherit it.
+  // The local payload cursor must become empty even though the POST is async:
+  // retyping the same text after submission is a new draft intent, not the
+  // pre-clear payload continuing unchanged.
+  _noteComposerDraftPayload(sid, '', []);
   const intent = _setComposerDraftLocalIntent(sid, '', []);
   return _postComposerDraftPayload(sid, { text: '', files: [] }, intent).catch(() => {
     if (_composerDraftLocalFallbackBySid.get(sid) === intent) {

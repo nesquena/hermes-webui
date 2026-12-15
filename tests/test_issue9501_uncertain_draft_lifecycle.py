@@ -136,6 +136,8 @@ async function runLifecycle(mode) {
 
   S.session = {session_id:'A', message_count:0, profile:'default', composer_draft:null};
   S.pendingFiles = [originalFile];
+  $('msg').value = 'original submission';
+  _saveComposerDraft('A', 'original submission', [originalFile]);
   $('msg').value = '';
   const clearPromise = _clearComposerDraft('A', 'original submission', [originalFile]);
   const authority = {
@@ -148,10 +150,9 @@ async function runLifecycle(mode) {
     resolveDraftWrites();
     await clearPromise;
     S.pendingFiles = [];
-    const preserveResult = _preserveUncertainChatStartDraft(
+    _preserveUncertainChatStartDraft(
       'original submission', [originalFile], 'A', Promise.resolve(), 'goal-1', authority,
     );
-    globalThis._debugPreserve = {result:preserveResult, seq:Number(_composerDraftLatestIntentSequenceBySid.get('A'))||0, rev:Number(_composerDraftRevision('A'))||0, held:_hasComposerDraftUnrestoredRecovery('A')};
     await flushMicrotasks();
     resolveDraftWrites();
     await flushMicrotasks();
@@ -187,6 +188,25 @@ async function runLifecycle(mode) {
     await flushMicrotasks(20);
     resolveDraftWrites();
     await flushMicrotasks(20);
+  } else if (mode === 'same-text-newer-offscreen') {
+    resolveDraftWrites();
+    await clearPromise;
+    await flushMicrotasks(8);
+    $('msg').value = 'original submission';
+    S.pendingFiles = [originalFile];
+    _saveComposerDraft('A', 'original submission', [originalFile]);
+    loadPromise = loadSession('B');
+    await flushMicrotasks(4);
+    resolveDraftWrites();
+    await loadPromise;
+    resolveDraftWrites();
+    await flushMicrotasks(8);
+    _preserveUncertainChatStartDraft(
+      'original submission', [originalFile], 'A', clearPromise, 'goal-1', authority,
+    );
+    await flushMicrotasks(20);
+    resolveDraftWrites();
+    await flushMicrotasks(20);
   } else {
     resolveDraftWrites();
     await clearPromise;
@@ -215,7 +235,6 @@ async function runLifecycle(mode) {
     activeSid:S.session && S.session.session_id,
     serverDraftA:serverDrafts.A,
     recoveryHeld:_hasComposerDraftUnrestoredRecovery('A'),
-    debugPreserve:globalThis._debugPreserve || null,
     errors:toastCalls.slice(),
   };
 }
@@ -284,3 +303,15 @@ def test_late_uncertain_recovery_survives_unchanged_blank_offscreen_flush():
         "name": "notes.txt", "path": "/tmp/notes.txt"
     }
     assert result["recoveryHeld"] is True
+
+
+def test_late_uncertain_recovery_does_not_reclaim_same_text_continuation_ownership():
+    result = _run_lifecycle("same-text-newer-offscreen")
+
+    writes = [write for write in result["writes"] if write["session_id"] == "A"]
+    assert [(write["text"], write["goal_continuation_id"]) for write in writes] == [
+        ("", ""), ("original submission", "")
+    ]
+    assert result["serverDraftA"]["text"] == "original submission"
+    assert result["serverDraftA"]["goal_continuation_id"] == ""
+    assert result["recoveryHeld"] is False
