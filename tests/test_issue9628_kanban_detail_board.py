@@ -36,6 +36,10 @@ def run_case(tmp_path, body):
         "_kanbanSelectBoard",
         "_kanbanCaptureTaskAction",
         "_kanbanTaskActionCurrent",
+        "refreshKanbanEvents",
+        "_scheduleKanbanRefresh",
+        "_kanbanSelectedTaskIds",
+        "bulkUpdateKanban",
     ]
     functions = []
     for name in names:
@@ -52,15 +56,18 @@ let _kanbanBoardsList, _kanbanLatestEventId = 0, _kanbanBoardMenuOpen = false;
 let _kanbanTaskModalContext = null, _kanbanTaskModalMode = 'create';
 let _kanbanTaskModalEditingId = null, _kanbanTaskModalInitialDisplayedStatus = null;
 let _kanbanTaskModalFocusCleanup = null, _currentPanel = 'kanban';
+let _kanbanRefreshScheduled = false, _kanbanRefreshPendingTaskIds = new Set();
 let saved = 'a', serverCurrent = 'a', requests = [], pending = null;
 const elements = new Map(), toasts = [];
 function element(id) {
   if (!elements.has(id)) elements.set(id, {value: '', hidden: false, style: {}, dataset: {},
     textContent: '', disabled: false, focus(){}, select(){},
-    querySelectorAll(){return [];}, classList:{remove(){}}});
+    querySelectorAll(){return id === 'kanbanBoard' ? cards : [];}, classList:{remove(){}}});
   return elements.get(id);
 }
-const document = {getElementById: element, removeEventListener(){}, addEventListener(){}};
+const cards = [];
+const document = {getElementById: element, removeEventListener(){}, addEventListener(){},
+  querySelectorAll(){return cards.filter(card => card.selected);}};
 const $ = element;
 const t = key => key, showToast = (...args) => toasts.push(args);
 const _kanbanGetSavedBoard = () => saved, _kanbanSetSavedBoard = value => {saved = value;};
@@ -75,11 +82,13 @@ const _kanbanResetTaskModalFields = values => {
   element('kanbanTaskModalTitleInput').value = values.title || '';
   element('kanbanTaskModalStatus').value = values.status || '';
 };
-let holdReload = false, reloadPending = null;
+let holdReload = false, reloadPending = null, reloadAction = null;
 const loadKanban = async () => {
+  if (reloadAction) {const action = reloadAction; reloadAction = null; await action();}
   if (holdReload) await new Promise(resolve => {reloadPending = resolve;});
 };
-const setTimeout = () => 1;
+const timers = [];
+const setTimeout = callback => {timers.push(callback); return timers.length;};
 let hold = null, rejectWrite = false;
 const writes = {a: [], b: [], default: []};
 async function api(path, options = {}) {
@@ -93,6 +102,8 @@ async function api(path, options = {}) {
   }
   if (url.pathname === '/api/kanban/boards') return {
     boards: ['default','a','b'].map(slug => ({slug, name: slug})), current: serverCurrent};
+  if (url.pathname === '/api/kanban/events') return {
+    events: [{task_id: 'shared'}], latest_event_id: 2};
   if (url.pathname.endsWith('/switch')) {serverCurrent = url.pathname.split('/')[4]; return {};}
   const id = url.pathname.match(/\/tasks\/([^/]+)/)?.[1] || 'shared';
   return {task: {id, title: 'Task from ' + board, status: 'todo'}};
@@ -303,3 +314,80 @@ def test_save_without_new_intent_still_opens_saved_task(tmp_path):
     """,
     )
     assert result == {"id": "shared", "hidden": True}
+
+
+@pytest.mark.parametrize("initial", ["a", "default"])
+@pytest.mark.parametrize("channel", ["poll", "sse"])
+@pytest.mark.parametrize("change", ["refresh", "explicit"])
+def test_maintainer_live_refresh_cannot_reopen_old_board(
+    tmp_path, initial, channel, change
+):
+    result = run_case(
+        tmp_path,
+        """
+      _kanbanCurrentBoard = saved = serverCurrent = INITIAL;
+      await loadKanbanTask('shared');
+      _kanbanLatestEventId = 1;
+      requests = [];
+      reloadAction = async () => {
+        if (CHANGE === 'explicit') await switchKanbanBoard('b');
+        else await changeBoard('b');
+      };
+      if (CHANNEL === 'poll') await refreshKanbanEvents();
+      else {
+        _scheduleKanbanRefresh([{task_id: 'shared'}]);
+        await timers.pop()();
+      }
+      return {id: _kanbanCurrentTaskId,
+        taskReads: requests.filter(([path]) => path.includes('/tasks/'))};
+    """.replace("INITIAL", json.dumps(initial))
+        .replace("CHANNEL", json.dumps(channel))
+        .replace("CHANGE", json.dumps(change)),
+    )
+    assert result == {"id": None, "taskReads": []}
+
+
+@pytest.mark.parametrize("initial", ["a", "default"])
+@pytest.mark.parametrize("selected_card", [False, True])
+def test_maintainer_bulk_fallback_drops_old_board_selection(
+    tmp_path, initial, selected_card
+):
+    result = run_case(
+        tmp_path,
+        """
+      _kanbanCurrentBoard = saved = serverCurrent = INITIAL;
+      await loadKanbanTask('shared');
+      if (SELECTED) {
+        const card = {selected: true, dataset: {kanbanTaskId: 'shared'}};
+        card.classList = {remove(){card.selected = false;}};
+        cards.push(card);
+      }
+      await changeBoard('b');
+      element('kanbanBulkStatus').value = 'done';
+      await bulkUpdateKanban();
+      return {id: _kanbanCurrentTaskId, selected: _kanbanSelectedTaskIds(), writes};
+    """.replace("INITIAL", json.dumps(initial)).replace(
+            "SELECTED", json.dumps(selected_card)
+        ),
+    )
+    assert result == {
+        "id": None,
+        "selected": [],
+        "writes": {"a": [], "b": [], "default": []},
+    }
+
+
+@pytest.mark.parametrize("initial", ["a", "default"])
+def test_maintainer_bulk_fallback_still_updates_current_task(tmp_path, initial):
+    result = run_case(
+        tmp_path,
+        """
+      _kanbanCurrentBoard = saved = serverCurrent = INITIAL;
+      await loadKanbanTask('shared');
+      element('kanbanBulkStatus').value = 'done';
+      await bulkUpdateKanban();
+      return writes;
+    """.replace("INITIAL", json.dumps(initial)),
+    )
+    assert result[initial] == ["/api/kanban/tasks/bulk"]
+    assert result["b"] == []
