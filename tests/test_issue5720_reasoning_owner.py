@@ -28,6 +28,7 @@ def _run_reasoning_scene(
     switch_before_frame: bool = False,
     reasoning_boundary: str = "",
     lifecycle_case: str = "",
+    token_frames: bool = False,
 ) -> dict:
     assert NODE, "node is required for the #5720 browser-chain regression"
     env = os.environ.copy()
@@ -58,6 +59,8 @@ def _run_reasoning_scene(
         env["ISSUE5720_REASONING_BOUNDARY"] = reasoning_boundary
     if lifecycle_case:
         env["ISSUE5720_LIFECYCLE_CASE"] = lifecycle_case
+    if token_frames:
+        env["ISSUE5720_TOKEN_FRAMES"] = "1"
     result = subprocess.run(
         [NODE, "-e", _NODE_SCENE],
         cwd=ROOT,
@@ -83,6 +86,19 @@ def test_deepseek_reasoning_deltas_keep_one_live_row_owner():
     assert result["anchor_reasoning_events"] == 1
     assert result["anchor_reasoning_text"] == "Plan step"
     assert result["inflight_reasoning_text"] == "Plan step"
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.parametrize("activity_mode", ["transparent_stream", "compact_worklog"])
+def test_answer_frames_after_reasoning_repaint_anchor_scene_once(activity_mode):
+    result = _run_reasoning_scene(activity_mode=activity_mode, token_frames=True)
+    frames = result["token_frames"]
+
+    assert frames["scene_passes_per_token_frame"] == [1, 1, 1]
+    assert frames["reasoning_text"] == "Plan step"
+    if activity_mode == "transparent_stream":
+        assert frames["same_reasoning_node"] is True
+    assert "Answer grows here." in frames["prose_text"]
 
 
 @pytest.mark.skipif(NODE is None, reason="node not on PATH")
@@ -583,6 +599,12 @@ for(const name of [
   '_renderLiveAnchorActivitySceneForStream','appendThinking','updateThinking',
 ]) eval(extractFunc(uiSrc,name));
 
+let sceneRenderPasses=0;
+const realSceneRender=_renderLiveAnchorActivitySceneForStream;
+_renderLiveAnchorActivitySceneForStream=function(...args){
+  sceneRenderPasses+=1;
+  return realSceneRender(...args);
+};
 let transparentRenderPasses=0;
 const realTransparentRender=_renderLiveAnchorActivitySceneTransparent;
 _renderLiveAnchorActivitySceneTransparent=function(...args){
@@ -618,7 +640,12 @@ global.resetTurnWorkspaceMutations=()=>{};
 global._resetStreamScrollFollow=()=>{};
 global._suspendSessionStreamForLiveChat=()=>{};
 global.ensureLiveWorklogShell=()=>null;
-global._extractInlineThinkingFromContent=(content,reasoning)=>({content:String(content||''),displayText:String(content||''),reasoning:String(reasoning||'')});
+global._extractInlineThinkingFromContent=(content,reasoning)=>({
+  content:String(content||''),
+  displayText:String(content||''),
+  reasoning:String(reasoning||''),
+  ...(process.env.ISSUE5720_TOKEN_FRAMES==='1'?{thinkingText:String(reasoning||'').trim()}:{}),
+});
 
 class FakeEventSource {
   static instances=[];
@@ -839,6 +866,24 @@ const passAfterFirst=transparentRenderPasses;
 source.emit('reasoning',{text:'step'});
 const second=anchorReasoningRows()[0]||null;
 const secondText=reasoningText(second);
+let tokenFrames=null;
+if(process.env.ISSUE5720_TOKEN_FRAMES==='1'){
+  global.renderMd=text=>String(text);
+  const reasoningRow=anchorReasoningRows()[0]||null;
+  const passes=[];
+  for(const word of ['Answer ','grows ','here.']){
+    const before=sceneRenderPasses;
+    source.emit('token',{text:word});
+    passes.push(sceneRenderPasses-before);
+  }
+  const proseRows=turn.querySelectorAll('[data-anchor-scene-prose="1"]');
+  tokenFrames={
+    scene_passes_per_token_frame:passes,
+    reasoning_text:reasoningText(anchorReasoningRows()[0]||null),
+    same_reasoning_node:reasoningRow===(anchorReasoningRows()[0]||null),
+    prose_text:proseRows.length?String(proseRows[proseRows.length-1].textContent||'').trim():null,
+  };
+}
 const anchorRowsAfterRecovery=anchorReasoningRows();
 const fallbackRowsAfterRecovery=fallbackReasoningRows();
 const registry=window._liveAnchorRegistries&&window._liveAnchorRegistries.get('stream-1');
@@ -896,6 +941,7 @@ process.stdout.write(JSON.stringify({
     : null,
   inflight_reasoning_text:String(INFLIGHT['sid-1']&&INFLIGHT['sid-1'].lastReasoningText||''),
   multi_segment_exact_fallback:multiSegmentExactFallback,
+  token_frames:tokenFrames,
 }));
 }
 """
