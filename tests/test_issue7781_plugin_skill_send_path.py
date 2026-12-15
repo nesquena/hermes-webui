@@ -93,6 +93,10 @@ let steerFallback = null;
 // #7781 [CORE] knobs: park a fetch on a promise the test settles only AFTER
 // switching the viewed session — the cross-chat race the finding describes.
 const deferredFetch = { target: null, resolve: null, reject: null };
+// #7781 P1: park session creation itself, then let another chat's load win
+// before newSession() resolves. The created session id must not be read back
+// from the mutable global S.session after this await.
+const deferredNewSession = { active: false, sid: 'sess-new', resolve: null };
 
 const elementStub = () => ({
   value: '',
@@ -162,7 +166,14 @@ const ctx = {
   t: (k) => k,
   $: (id) => documentStub.getElementById(id),
   showToast(){},
-  newSession: async () => {},
+  newSession: async () => {
+    const session = { session_id: deferredNewSession.sid || 'sess-1' };
+    ctx.S.session = session;
+    if (deferredNewSession.active) {
+      return new Promise((resolve) => { deferredNewSession.resolve = () => resolve(session); });
+    }
+    return session;
+  },
   renderMessages(){},
   setBusy(){},
   setComposerStatus(){},
@@ -379,6 +390,9 @@ const ctx = {
   __failSkillsListing(v) { skillsListingShouldFail = !!v; },
   __setSteerFallback(v) { steerFallback = v || null; },
   __deferFetch(target) { deferredFetch.target = target; deferredFetch.resolve = null; deferredFetch.reject = null; },
+  __deferNewSession(sid) { deferredNewSession.active = true; deferredNewSession.sid = sid || 'sess-new'; deferredNewSession.resolve = null; },
+  __newSessionPending() { return !!deferredNewSession.resolve; },
+  __settleNewSession() { const resolve = deferredNewSession.resolve; deferredNewSession.active = false; deferredNewSession.resolve = null; if (resolve) resolve(); },
   __settleFetch(mode, message) {
     const settle = deferredFetch.resolve;
     const fail = deferredFetch.reject;
@@ -480,6 +494,74 @@ vm.runInContext(__MESSAGES_JS__, ctx);
           contentFetches: __apiCalls()
             .filter((c) => c && c.path.indexOf('/api/skills/content?name=') === 0)
             .map((c) => c.path),
+          draftSaves: __draftSaves().slice(),
+          switchLog: __switchLog().slice(),
+          thrown,
+        };
+      };
+      const runNewSession = async (composerText, skills, contentMap) => {
+        __setComposer(composerText);
+        __setSkills(skills);
+        __clearSkillContent();
+        for (const k in (contentMap || {})) __setSkillContent(k, contentMap[k]);
+        __resetApiCalls();
+        __failSkillsListing(false);
+        S.session = null;
+        S.messages = [];
+        INFLIGHT = {};
+        let thrown = null;
+        await send(composerText).catch((e) => { thrown = String((e && e.message) || e); });
+        const startCall = __apiCalls().find((c) => c && c.path === '/api/chat/start');
+        return {
+          startBody: startCall ? JSON.parse(startCall.opts.body) : null,
+          messages: S.messages,
+          composerAfter: __composer(),
+          contentFetches: __apiCalls()
+            .filter((c) => c && c.path.indexOf('/api/skills/content?name=') === 0)
+            .map((c) => c.path),
+          usageRefreshes: __apiCalls()
+            .filter((c) => c && c.path === '__skill_usage__')
+            .map((c) => c.sid),
+          thrown,
+        };
+      };
+      // #7781 P1: session creation itself is the deferred await. newSession()
+      // installs sess-new, then the user opens sess-B before its promise
+      // resolves. The plugin resolver must keep sess-new as the owner and stop
+      // when the visible session no longer matches, rather than adopting B.
+      const runDeferredNewSessionSwitch = async (composerText, skills, contentMap) => {
+        __resetDraftSaves();
+        __resetSwitchLog();
+        __setComposer(composerText);
+        __setSkills(skills);
+        __clearSkillContent();
+        for (const k in (contentMap || {})) __setSkillContent(k, contentMap[k]);
+        __resetApiCalls();
+        __failSkillsListing(false);
+        S.session = null;
+        S.messages = [];
+        INFLIGHT = {};
+        __deferNewSession('sess-new');
+        let thrown = null;
+        const sendPromise = send(composerText).catch((e) => { thrown = String((e && e.message) || e); });
+        for (let i = 0; i < 200; i++) {
+          if (__newSessionPending()) break;
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        __switchSession('sess-B', 'chat B draft');
+        __settleNewSession();
+        await sendPromise;
+        const startCall = __apiCalls().find((c) => c && c.path === '/api/chat/start');
+        return {
+          startBody: startCall ? JSON.parse(startCall.opts.body) : null,
+          messages: S.messages,
+          composerAfter: __composer(),
+          contentFetches: __apiCalls()
+            .filter((c) => c && c.path.indexOf('/api/skills/content?name=') === 0)
+            .map((c) => c.path),
+          usageRefreshes: __apiCalls()
+            .filter((c) => c && c.path === '__skill_usage__')
+            .map((c) => c.sid),
           draftSaves: __draftSaves().slice(),
           switchLog: __switchLog().slice(),
           thrown,
@@ -969,6 +1051,8 @@ vm.runInContext(__MESSAGES_JS__, ctx);
         };
       };
       const _switchDuringMetadata = await runDeferredSwitch('/reviewdemo:under_score do EXACT', [__UNDERSCORE_ROW__], { 'reviewdemo:under_score': 'UNDERSCORE SKILL BODY' }, { defer: 'commands', ownerSid: 'sess-A', switchToSid: 'sess-B', draft: 'chat B draft', mode: 'success' });
+      const _newSessionSwitch = await runDeferredNewSessionSwitch('/demo:skill do X', [__PLUGIN_ROW__], { 'demo:skill': 'DEMO SKILL BODY' });
+      const _newSessionPositive = await runNewSession('/demo:skill do X', [__PLUGIN_ROW__], { 'demo:skill': 'DEMO SKILL BODY' });
       const _positive = await run('/demo:skill do X', [__PLUGIN_ROW__], { 'demo:skill': 'DEMO SKILL BODY' });
       const _negative = await run('/demo:skill', [__DIRECTORY_ROW__], {});
       // PR #7781 re-gate finding 1 controls: canonical underscore spelling
@@ -1123,6 +1207,8 @@ vm.runInContext(__MESSAGES_JS__, ctx);
         stagedFiles: _stagedFiles,
         removedAttachment: _removedAttachment,
         switchDuringMetadata: _switchDuringMetadata,
+        newSessionSwitch: _newSessionSwitch,
+        newSessionPositive: _newSessionPositive,
         deadRunRecovery: _deadRun,
         deadRunRecoveryBusy: _deadRunBusy,
         deadRunBusyProducer: _deadRunBusyProducer,
@@ -1292,6 +1378,33 @@ def test_picker_entry_for_underscore_name_feeds_send_verbatim():
 # The fix reuses the #8718 _slashOwner snapshot: after every await, if the
 # viewed session is no longer the chat that issued the command, send()
 # stops without touching the composer or the transcript.
+
+
+def test_new_session_creation_without_switch_keeps_the_created_chat():
+    """Positive control: with no competing load, the plugin send must use the
+    session created for it and dispatch normally."""
+    result = _run_send_harness()["newSessionPositive"]
+    assert result["contentFetches"] == [
+        "/api/skills/content?name=demo%3Askill&session_id=sess-new"
+    ], result
+    assert result["usageRefreshes"] == ["sess-new"], result
+    assert result["startBody"] is not None, result
+    assert result["startBody"]["session_id"] == "sess-new", result
+    assert "DEMO SKILL BODY" in result["startBody"]["message"], result
+    assert result["thrown"] is None, result
+
+
+def test_new_session_creation_switch_does_not_adopt_the_other_chat():
+    """A plugin send with no active chat creates sess-new; if sess-B opens
+    before creation settles, the resolver must stop instead of recording or
+    dispatching the skill against B."""
+    result = _run_send_harness()["newSessionSwitch"]
+    assert result["contentFetches"] == [], result
+    assert result["usageRefreshes"] == [], result
+    assert result["startBody"] is None, result
+    assert result["messages"] == [], result
+    assert result["composerAfter"] == "chat B draft", result
+    assert result["thrown"] is None, result
 
 
 def test_deferred_content_session_switch_success_path_stops_send():

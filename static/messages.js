@@ -2374,9 +2374,18 @@ async function send(){
             // no id yet — create the session first, exactly as /use does.
             let _pluginSkillSessionId=_slashOwner.sid;
             if(!_pluginSkillSessionId){
-              if(!S.session){await newSession(false,{pickerClaimEpoch:_sendProjectPickerClaim});}
-              _slashOwner.sid=S.session&&S.session.session_id||null;
-              _pluginSkillSessionId=_slashOwner.sid;
+              const _createdSession=await newSession(false,{pickerClaimEpoch:_sendProjectPickerClaim});
+              const _createdSid=_createdSession&&_createdSession.session_id||null;
+              if(!_createdSid){hideCmdDropdown();return;}
+              // The created chat is this send's owner even when another
+              // loadSession() wins the pane while creation is in flight.
+              // Never re-read the mutable global after the await.
+              _slashOwner.sid=_createdSid;
+              _pluginSkillSessionId=_createdSid;
+              if((S.session&&S.session.session_id||null)!==_createdSid){
+                _restoreCommandToOwnerChat(_createdSid,text,/* ② */_slashOwner&&_slashOwner._files,/* ① */_slashOwner&&_slashOwner._draftSig);
+                hideCmdDropdown();return;
+              }
             }
             const _detail=await api('/api/skills/content?name='+encodeURIComponent(_match.name)
               +(_pluginSkillSessionId?`&session_id=${encodeURIComponent(_pluginSkillSessionId)}`:''));
