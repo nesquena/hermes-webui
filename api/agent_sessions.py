@@ -1227,15 +1227,21 @@ def read_importable_agent_session_rows(
                     )
                     # Upstream (preserve legacy Desktop histories): a Desktop
                     # session whose message roles are ALL NULL carries no
-                    # evidence about who spoke, so keep the positive-message
-                    # fallback for that session only; a known assistant/tool
-                    # only session (COUNT(m.role) > 0) still counts real user
-                    # turns and stays hidden without one.
+                    # evidence about who spoke. Keep it visible through the
+                    # explicit unknown marker, but never present its total
+                    # message count as user turns. A known assistant/tool-only
+                    # session (COUNT(m.role) > 0) still counts real user turns
+                    # and stays hidden without one.
+                    legacy_desktop_unknown = (
+                        "LOWER(COALESCE(s.source, '')) = 'desktop' "
+                        "AND COUNT(m.role) = 0"
+                    )
                     user_message_count_expr = (
-                        "CASE WHEN LOWER(COALESCE(s.source, '')) = 'desktop' "
-                        "AND COUNT(m.role) = 0 "
-                        f"THEN COUNT(m.{count_col}) "
+                        f"CASE WHEN {legacy_desktop_unknown} THEN NULL "
                         f"ELSE {role_user_count_expr} END"
+                    )
+                    user_message_count_unknown_expr = (
+                        f"CASE WHEN {legacy_desktop_unknown} THEN 1 ELSE 0 END"
                     )
                 else:
                     # No ``content`` column (minimal/legacy schema): every
