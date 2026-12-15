@@ -19,9 +19,16 @@ from tests import test_issue9237_forced_skill_retry as send_harness
 
 
 ROOT = Path(__file__).resolve().parents[1]
+SESSIONS_JS = (ROOT / "static" / "sessions.js").read_text(encoding="utf-8")
 NODE = shutil.which("node")
 
 pytestmark = pytest.mark.skipif(NODE is None, reason="node not available")
+
+
+def _upsert_active_session_src() -> str:
+    start = SESSIONS_JS.index("function upsertActiveSessionForLocalTurn(")
+    end = SESSIONS_JS.index("\nfunction _sessionRowsWithActiveEphemeralSession", start)
+    return SESSIONS_JS[start:end]
 
 
 def _workspace_api_src() -> str:
@@ -33,6 +40,10 @@ def _workspace_api_src() -> str:
 
 def _production_api_harness() -> str:
     harness = send_harness.HARNESS
+    harness = harness.replace(
+        "const INFLIGHT = {};",
+        "const INFLIGHT = {};\nconst _allSessions = [];",
+    )
     harness = harness.replace(
         "const document = {querySelector(){ return null; }};",
         "const document = {baseURI:'http://localhost/', querySelector(){ return null; }};",
@@ -96,6 +107,19 @@ async function fetch(url, opts){
   if(step.switchTo) openChat(step.switchTo);
   const body = JSON.parse(opts.body);
   fetchCalls.push({session_id: body.session_id, message: body.message});
+  if(step.start === 'reject500'){
+    const err = new Error('boom');
+    err.status = 500;
+    throw err;
+  }
+  if(step.start === 'lost-finished'){
+    admissions.push({session_id: body.session_id, message: body.message});
+    serverSession.messages.push({role: 'user', content: body.message, timestamp:100 + serverSession.messageCount});
+    serverSession.messageCount += 1;
+    serverSession.activeStreamId = null;
+    serverSession.pendingUserMessage = '';
+    throw new TypeError('network connection lost');
+  }
   if(fetchCalls.length === 1){
     if(!MODE.endsWith('missing')){
       admissions.push({session_id: body.session_id, message: body.message});
@@ -146,7 +170,8 @@ async function loadSession(sid, opts){
 }
 
 """ + _workspace_api_src()
-    return harness[:start] + production_transport + harness[end:]
+    harness = harness[:start] + production_transport + harness[end:]
+    return harness.replace("function upsertActiveSessionForLocalTurn(){}", _upsert_active_session_src())
 
 
 def _windowed_repeat_fixture(normalized=False):
@@ -332,6 +357,19 @@ def test_finished_acceptance_load_failure_settles_idle_without_duplicate_ready_d
     assert result["busy"] is False
     assert result["composer"] == ""
     assert not any(row.get("role") == "assistant" and "Error:" in row.get("content", "") for row in result["messages"])
+
+
+def test_rejected_send_optimistic_count_does_not_hide_retried_acceptance():
+    result = _run_browser_send(
+        "success",
+        {"type": "hello"}, {"send": True, "start": "reject500"},
+        {"send": True, "start": "lost-finished"},
+    )
+
+    assert [call["message"] for call in result["admissions"]] == ["hello"]
+    assert len(result["fetchCalls"]) == 2
+    assert result["composer"] == ""
+    assert [call["args"] for call in result["calls"] if call["name"] == "loadSession"] == [["A", True]]
 
 
 def test_reload_failure_keeps_uncertain_send_out_of_the_composer():
