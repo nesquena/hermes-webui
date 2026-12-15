@@ -36,7 +36,10 @@ chord stays newline input, and the composer's stateful IME flag blocks the
 shortcut during composition), and the liveness rules inside ONE assistant turn
 (checks 26-27: a multi-message turn only exposes the newest message's choices),
 and a suggestion's late draft save never overwriting the text the departing chat
-typed while its send was pending (check 29).
+typed while its send was pending (check 29), keeps the attachments staged
+mid-send next to the parked one (check 30), and still reads that newest draft
+after the departing save has been acknowledged and its pending fallback removed
+(check 31).
 
 A final phase repeats the important parts in a 390x844 touch context (labels
 wrap, nothing overflows, no clipped labels, the keyboard hint is hidden, and a
@@ -262,6 +265,7 @@ def _run_checks(page, failures):
     # Checks 10-18 stub _saveComposerDraft to record calls; check19 needs the real
     # debounced implementation, so keep a reference to it before any stubbing.
     page.evaluate("() => { window.__realSaveComposerDraft = window._saveComposerDraft; }")
+    page.evaluate("() => { window.__realPostComposerDraftPayload = window._postComposerDraftPayload; }")
 
     # ── Check 1: valid block -> no visible raw code, exactly N buttons, first primary ──
     labels_row1 = ["Ja, einrichten", "Erst nur Advisor"]
@@ -1222,6 +1226,79 @@ def _review_checks(page, check):
     check(bool(parked30) and sorted(parked30[-1][2]) == ['entwurf-p.txt', 'neu-p.png'],
           f"check30: the attachment staged mid-send stays next to the parked one (got {posts30!r})")
     page.evaluate("""() => {
+      _loadingSessionId = null;
+      S.session = { session_id: 'sid-A' };
+      S.pendingFiles = [];
+      renderTray();
+      document.getElementById('msg').value = '';
+    }""")
+
+    # ── Check 31: the departing save is read after its acknowledgement ──
+    # Review 6344488600: when leaving A, its immediate draft save can be
+    # acknowledged BEFORE the suggestion send settles. The success path deletes
+    # the pending fallback in _postComposerDraftPayload, so the late handler
+    # must still read the newest saved draft (text + newer attachment) instead
+    # of reverting to its click-time snapshot. Uses the REAL _saveComposerDraft,
+    # _saveComposerDraftNow and _postComposerDraftPayload, with the /api transport
+    # stubbed to acknowledge the POST immediately.
+    page.evaluate(INJECT_ROW_JS, ["row31", _json(["Weiter"]), True])
+    _wait(page, "() => { const r = document.querySelector('[data-test-row=\\\"row31\\\"]'); "
+                "return r && r.querySelectorAll('.inline-suggestion-btn').length === 1; }")
+    page.evaluate("""() => {
+      window._saveComposerDraft = window.__realSaveComposerDraft;
+      window._postComposerDraftPayload = window.__realPostComposerDraftPayload;
+      if (!window.__realApi) window.__realApi = window.api;
+      window.__draftPosts31 = [];
+      window.api = function(path, opts){
+        if (path === '/api/session/draft') {
+          const body = JSON.parse((opts && opts.body) || '{}');
+          window.__draftPosts31.push([body.session_id, body.text || '',
+            (body.files || []).map(f => f && f.name)]);
+          return Promise.resolve({ session_id: body.session_id });
+        }
+        return window.__realApi(path, opts);
+      };
+      S.session = { session_id: 'sid-R' };
+      _loadingSessionId = null;
+      document.getElementById('msg').value = 'alter Entwurf';
+      S.pendingFiles = [new File(['x'], 'entwurf-r.txt')];
+      renderTray();
+      window.send = function(){
+        return new Promise(function(resolve){ window.__resolve31 = resolve; });
+      };
+    }""")
+    page.evaluate(CLICK_BUTTON_JS, ["row31", 0])
+    _wait(page, "() => typeof window.__resolve31 === 'function'")
+    page.evaluate("""async () => {
+      const newer = new File(['y'], 'neu-r.png');
+      S.pendingFiles = [newer];
+      // A's immediate departing save is acknowledged while the suggestion send
+      // is still pending: its pending fallback entry is removed on success.
+      _saveComposerDraftNow('sid-R', 'neuer Entwurf', [newer]);
+      await new Promise(function(resolve){ setTimeout(resolve, 50); });
+      window.__ack31 = {
+        fallbackPending: _composerDraftLocalFallbackBySid.has('sid-R'),
+        localText: _composerDraftLocalText ? _composerDraftLocalText('sid-R') : null,
+        localFiles: _composerDraftLocalFiles
+          ? (_composerDraftLocalFiles('sid-R') || []).map(f => f && f.name) : null,
+      };
+      _loadingSessionId = 'sid-S';
+      window.__resolve31();
+    }""")
+    page.wait_for_timeout(700)
+    ack31 = page.evaluate("() => window.__ack31")
+    posts31 = page.evaluate("() => window.__draftPosts31.slice()")
+    parked31 = [p for p in posts31 if p[0] == 'sid-R']
+    check(ack31["fallbackPending"] is False,
+          f"check31: the acknowledged save really removed the pending fallback (got {ack31!r})")
+    check(ack31["localText"] == "neuer Entwurf" and ack31["localFiles"] == ["neu-r.png"],
+          f"check31: the acknowledged draft stays readable as the departing draft (got {ack31!r})")
+    check(bool(parked31) and parked31[-1][1] == "neuer Entwurf",
+          f"check31: the late save keeps the acknowledged newer text (got {posts31!r})")
+    check(bool(parked31) and sorted(parked31[-1][2]) == ["entwurf-r.txt", "neu-r.png"],
+          f"check31: the late save keeps the newer attachment next to the parked one (got {posts31!r})")
+    page.evaluate("""() => {
+      if (window.__realApi) window.api = window.__realApi;
       _loadingSessionId = null;
       S.session = { session_id: 'sid-A' };
       S.pendingFiles = [];

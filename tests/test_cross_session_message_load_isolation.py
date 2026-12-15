@@ -438,6 +438,7 @@ const _COMPOSER_DRAFT_RESTORE_SUPPRESS_MS = 30000;
 const _composerDraftKnownPayloadSessions = new Set();
 const _composerDraftRestoreSuppressedUntilBySid = new Map();
 const _composerDraftLocalFallbackBySid = new Map();
+const _composerDraftLatestSavedBySid = new Map();
 const _composerDraftLatestIntentSequenceBySid = new Map();
 const _composerDraftPostPromisesBySid = new Map();
 let _composerDraftIntentSequence = 0;
