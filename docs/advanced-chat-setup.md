@@ -532,7 +532,9 @@ composer empty, while a successful read without that evidence shows the send
 error and restores the draft. If the bounded state read also fails, the browser
 does not resend the uncertain POST. It clears the local busy state, preserves
 the submitted text, files, and continuation as the issuing session's draft, and
-warns the user to check the session before sending that text again.
+warns the user to check the session before sending that text again. Switching
+away with the still-empty composer does not erase that recovered draft, while
+newer draft edits remain newer intent and are not overwritten by late recovery.
 
 The check runs before any session work and before a Gateway-backed turn is
 forwarded, so a duplicate never reaches the Gateway. The key is not forwarded to
