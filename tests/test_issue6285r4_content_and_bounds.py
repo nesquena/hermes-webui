@@ -12,9 +12,10 @@ it was written.
    the shared placeholder and has to leave the label in front of it. Removing
    the destination itself is pinned by the earlier specs of this PR, so these
    assertions only require that the visible text is not lost.
-2. Processing cost. The consumer must stay near-linear for the two families the
-   gate reported: many ``MEDIA:`` tokens and many unterminated ``<pre>``
-   openers. Frozen master does no per-token work here, so the same budget
+2. Processing cost. The consumer must stay near-linear for the families the
+   gate reported: many ``MEDIA:`` tokens, many unterminated ``<pre>``
+   openers, and the unclosed ``\\[`` / ``\\(`` math siblings.
+   Frozen master does no per-token work here, so the same budget
    passes there; a super-linear sanitizer exceeds it.
 
 The cost cases compare two sizes. A linear pass multiplies the elapsed time by
@@ -132,6 +133,17 @@ def _media_family(n: int) -> str:
 def _unclosed_pre_family(n: int) -> str:
     return '<pre class="note">' * n
 
+def _unclosed_bracket_family(n: int) -> str:
+    return "\\[ " * n
+
+
+def _unclosed_paren_family(n: int) -> str:
+    return "\\( " * n
+
+
+def _closed_then_unclosed_bracket_family(n: int) -> str:
+    return "\\[ok\\] " + "\\[ " * n
+
 
 @pytest.mark.parametrize(
     "family, small_n, large_n, factor, budget",
@@ -140,8 +152,19 @@ def _unclosed_pre_family(n: int) -> str:
         (_media_family, 12000, 48000, 4.0, 8.0),
         # 1000 -> 4000 unclosed openers is also 4x the work.
         (_unclosed_pre_family, 1000, 4000, 4.0, 8.0),
+        # The unclosed math siblings reported in the r5 review: each opener
+        # used to rescan the tail, so 4x input cost ~20x time.
+        (_unclosed_bracket_family, 500, 2000, 4.0, 8.0),
+        (_unclosed_paren_family, 500, 2000, 4.0, 8.0),
+        (_closed_then_unclosed_bracket_family, 500, 2000, 4.0, 8.0),
     ],
-    ids=["media-tokens", "unclosed-pre-openers"],
+    ids=[
+        "media-tokens",
+        "unclosed-pre-openers",
+        "unclosed-bracket-openers",
+        "unclosed-paren-openers",
+        "closed-then-unclosed-bracket-openers",
+    ],
 )
 def test_reported_growth_families_stay_near_linear(family, small_n, large_n, factor, budget):
     small, large, ratio = _growth(family, small_n, large_n)

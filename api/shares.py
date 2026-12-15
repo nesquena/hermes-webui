@@ -448,13 +448,48 @@ def _strip_media_references(text: str) -> str:
             seg,
         )
 
-        # (4b) Stash multiline display math ($$...$$ and \[...\]) and inline math
+        # (4b) Stash display math ($$...$$ and \[...\]) and inline math (\(...\)
+        # and $...$) with forward-only opener->closer scans: an opener with no
+        # closer cannot be closed by any later opener, so the pass stops instead
+        # of rescanning the tail once per opener (same bound as _stash_pre_blocks).
         _math: list[str] = []
-        seg = re.sub(
-            r"(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\])",
-            lambda m, _acc=_math: _acc.append(m.group(0)) or f"\x00M{len(_acc) - 1}\x00",
-            seg,
-        )
+        _math_parts: list[str] = []
+        _pos = _emit = 0
+        _dollar_ok = _bracket_ok = True
+        while True:
+            if _dollar_ok:
+                _dollar = seg.find("$$", _pos)
+                _dollar_ok = _dollar != -1
+            else:
+                _dollar = -1
+            if _bracket_ok:
+                _bracket = seg.find("\\[", _pos)
+                _bracket_ok = _bracket != -1
+            else:
+                _bracket = -1
+            if _dollar == -1 and _bracket == -1:
+                break
+            if _dollar != -1 and (_bracket == -1 or _dollar < _bracket):
+                _close = seg.find("$$", _dollar + 3)
+                if _close == -1:
+                    _dollar_ok = False
+                    _pos = _dollar + 1
+                    continue
+                _start, _stop = _dollar, _close + 2
+            else:
+                _close = seg.find("\\]", _bracket + 3)
+                if _close == -1:
+                    _bracket_ok = False
+                    _pos = _bracket + 1
+                    continue
+                _start, _stop = _bracket, _close + 2
+            _math_parts.append(seg[_emit:_start])
+            _math.append(seg[_start:_stop])
+            _math_parts.append(f"\x00M{len(_math) - 1}\x00")
+            _emit = _pos = _stop
+        if _math_parts:
+            _math_parts.append(seg[_emit:])
+            seg = "".join(_math_parts)
 
         def _stash_dollar_math(m: re.Match, _acc=_math) -> str:
             if " | " in m.group(1):
@@ -467,11 +502,27 @@ def _strip_media_references(text: str) -> str:
             _stash_dollar_math,
             seg,
         )
-        seg = re.sub(
-            r"\\\((.+?)\\\)",
-            lambda m, _acc=_math: _acc.append(m.group(0)) or f"\x00M{len(_acc) - 1}\x00",
-            seg,
-        )
+
+        _inline_math_parts: list[str] = []
+        _pos = _emit = 0
+        while True:
+            _start = seg.find("\\(", _pos)
+            if _start == -1:
+                break
+            _close = seg.find("\\)", _start + 3)
+            if _close == -1:
+                break
+            if "\n" in seg[_start + 2 : _close]:
+                # `(.+?)` never crosses a line: skip every earlier-line opener.
+                _pos = seg.rfind("\n", _start + 2, _close) + 1
+                continue
+            _inline_math_parts.append(seg[_emit:_start])
+            _math.append(seg[_start : _close + 2])
+            _inline_math_parts.append(f"\x00M{len(_math) - 1}\x00")
+            _emit = _pos = _close + 2
+        if _inline_math_parts:
+            _inline_math_parts.append(seg[_emit:])
+            seg = "".join(_inline_math_parts)
 
         # (4c) Stash raw and entity-encoded <pre> blocks
         _raw_pre: list[str] = []
