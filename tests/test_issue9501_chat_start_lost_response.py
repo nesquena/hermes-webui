@@ -54,6 +54,7 @@ def _production_api_harness() -> str:
 let plan = [];
 const fetchCalls = [];
 const admissions = [];
+const sessionReads = [];
 const serverSession = {messages: [], activeStreamId: null, messageCount: 0, pendingUserMessage: ''};
 const MODE = __MODE__;
 const WINDOWED_FIXTURE = __WINDOWED_FIXTURE__;
@@ -86,7 +87,8 @@ function jsonResponse(status, payload){
 }
 async function fetch(url, opts){
   if(String(url).includes('/api/session?')){
-    if(MODE === 'reload-failure') throw new TypeError('network connection lost');
+    sessionReads.push({url:String(url)});
+    if(MODE.includes('reload-failure')) throw new TypeError('network connection lost');
     if(MODE.includes('windowed') && MODE.includes('concurrent-missing') && !serverSession.concurrentAdvanced){
       // A previously active turn can settle while this POST is in flight. Its
       // assistant row advances the authoritative count without admitting this Send.
@@ -121,7 +123,7 @@ async function fetch(url, opts){
     throw new TypeError('network connection lost');
   }
   if(fetchCalls.length === 1){
-    if(!MODE.endsWith('missing')){
+    if(!MODE.startsWith('missing')&&!MODE.endsWith('missing')){
       admissions.push({session_id: body.session_id, message: body.message});
       const deferredPending = MODE.includes('deferred');
       if(!deferredPending){
@@ -211,7 +213,7 @@ def _run_browser_send(mode, *steps):
     # Include the transport observations in the harness result.
     script = script.replace(
         "console.log(JSON.stringify({calls, starts, drafts: DRAFTS, composer: input.value, snaps: SNAPS,\n                              session: S.session && S.session.session_id}));",
-        "console.log(JSON.stringify({calls, starts, drafts: DRAFTS, composer: input.value, snaps: SNAPS,\n                              session: S.session && S.session.session_id, fetchCalls, admissions, messages: S.messages,\n                              inflight: Object.fromEntries(Object.entries(INFLIGHT).map(([sid,row])=>[sid,{streamId:row.streamId||null,reattach:!!row.reattach,messageCount:(row.messages||[]).length}])), busy: S.busy, activeStreamId: S.activeStreamId}));",
+        "console.log(JSON.stringify({calls, starts, drafts: DRAFTS, composer: input.value, snaps: SNAPS,\n                              session: S.session && S.session.session_id, fetchCalls, admissions, messages: S.messages,\n                              inflight: Object.fromEntries(Object.entries(INFLIGHT).map(([sid,row])=>[sid,{streamId:row.streamId||null,reattach:!!row.reattach,messageCount:(row.messages||[]).length}])), busy: S.busy, activeStreamId: S.activeStreamId, sessionReads, pendingFiles: S.pendingFiles}));",
     )
     proc = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, f"node harness failed:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}"
@@ -370,6 +372,44 @@ def test_rejected_send_optimistic_count_does_not_hide_retried_acceptance():
     assert len(result["fetchCalls"]) == 2
     assert result["composer"] == ""
     assert [call["args"] for call in result["calls"] if call["name"] == "loadSession"] == [["A", True]]
+
+
+def test_unadmitted_initial_status_read_failure_restores_recoverable_intent_and_usable_composer():
+    result = _run_browser_send(
+        "missing-reload-failure",
+        {"type": "hello"},
+        {"stage": [{"name": "notes.txt", "path": "/tmp/notes.txt"}]},
+        {"send": True, "cont": "goal-1", "keepRecoveryOpen": True},
+    )
+
+    assert result["admissions"] == []
+    assert len(result["fetchCalls"]) == 1, "recovery must not automatically resend the uncertain POST"
+    assert len(result["sessionReads"]) == 3, "the initial read plus two bounded reconciliation retries"
+    assert result["busy"] is False
+    assert result["activeStreamId"] is None
+    assert result["composer"] == ""
+    assert result["pendingFiles"] == []
+    assert result["drafts"]["A"]["text"] == "hello"
+    assert result["drafts"]["A"]["files"] == [{"name": "notes.txt", "path": "/tmp/notes.txt"}]
+    assert result["drafts"]["A"]["contId"] == "goal-1"
+    assert any(
+        call["name"] == "setComposerStatus" and "Could not confirm whether your message went through" in call["args"][0]
+        for call in result["calls"]
+    )
+
+
+def test_failed_status_read_followup_send_is_not_queued_or_automatically_replayed():
+    result = _run_browser_send(
+        "missing-reload-failure",
+        {"type": "hello"},
+        {"send": True, "keepRecoveryOpen": True},
+        {"type": "follow-up"},
+        {"send": True},
+    )
+
+    assert [call["message"] for call in result["fetchCalls"]] == ["hello", "follow-up"]
+    assert [call["message"] for call in result["admissions"]] == ["follow-up"]
+    assert _queue_texts(result) == []
 
 
 def test_reload_failure_keeps_uncertain_send_out_of_the_composer():
