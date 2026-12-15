@@ -209,7 +209,7 @@ _OIDC_GRANT_KEYS = (
 _INITIAL_OIDC_GRANT: dict[str, str] = {
     k: _INITIAL_PROCESS_ENV[k]
     for k in _OIDC_GRANT_KEYS
-    if k in _INITIAL_PROCESS_ENV
+    if isinstance(_INITIAL_PROCESS_ENV.get(k), str) and _INITIAL_PROCESS_ENV[k].strip()
 }
 _ISOLATED_SYMLINK_WARNING_EMITTED = False
 _ISOLATED_PROFILE_SHAPE_WITHOUT_OPT_IN_WARNING_EMITTED = False
@@ -2569,9 +2569,19 @@ def _reload_dotenv(home: Path):
 
 
 def _seed_operator_oidc_grant() -> None:
-    """Seed _INITIAL_OIDC_GRANT from the root home's .env for keys not already
-    present in the import-time process env snapshot (#6286 round 2).
+    """Refresh _INITIAL_OIDC_GRANT from operator_env() (after named launch-home
+    readings are recorded) and layer the root home's .env for keys still unset
+    or empty (#6286 round 2 & round 4).
     """
+    op_env = operator_env()
+    refreshed = {
+        k: op_env[k]
+        for k in _OIDC_GRANT_KEYS
+        if isinstance(op_env.get(k), str) and op_env[k].strip()
+    }
+    _INITIAL_OIDC_GRANT.clear()
+    _INITIAL_OIDC_GRANT.update(refreshed)
+
     root_env = Path(_DEFAULT_HERMES_HOME) / '.env'
     if not root_env.exists():
         return
@@ -2590,7 +2600,7 @@ def _seed_operator_oidc_grant() -> None:
         if not isinstance(values, dict):
             continue
         for key in _OIDC_GRANT_KEYS:
-            if key in _INITIAL_OIDC_GRANT:
+            if str(_INITIAL_OIDC_GRANT.get(key) or '').strip():
                 continue
             val = values.get(key)
             if isinstance(val, str) and val.strip():
@@ -2613,8 +2623,8 @@ def init_profile_state() -> None:
     _set_hermes_home(home)  # also pins the process-profile home (MCP routing anchor)
     install_cron_scheduler_profile_isolation()
     _reload_dotenv(home)
-    _seed_operator_oidc_grant()
     _named_launch_home_readings()  # the Agent's reading of the launch home's .env, recorded now (Agent on sys.path)
+    _seed_operator_oidc_grant()
     _install_operator_env_as_agent_launch_env()
 
 

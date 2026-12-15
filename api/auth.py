@@ -501,18 +501,45 @@ _OIDC_INTENT_ENV_KEYS = (
 )
 
 
+def _is_oidc_intent_value(key: str, value: object) -> bool:
+    """Return True if *value* for *key* indicates operator intent to configure OIDC."""
+    text = str(value or "").strip()
+    if not text:
+        return False
+    if key == "HERMES_WEBUI_OIDC_ALLOW_PRIVATE_ENDPOINTS":
+        return text.lower() in ("1", "true", "yes")
+    return True
+
+
 def _has_configured_oidc_intent() -> bool:
     """Return True if any OIDC setting is configured in operator grant, env, root .env, or config."""
     try:
         from api import profiles
 
-        if any(str(v or "").strip() for v in profiles._INITIAL_OIDC_GRANT.values()):
+        if any(_is_oidc_intent_value(k, v) for k, v in profiles._INITIAL_OIDC_GRANT.items()):
             return True
     except Exception:
         pass
 
-    if any(str(os.getenv(k) or "").strip() for k in _OIDC_INTENT_ENV_KEYS):
-        return True
+    try:
+        from api import paths as _paths, profiles
+
+        op_env = profiles.operator_env()
+        loaded_profile_keys = getattr(profiles, "_loaded_profile_env_keys", ())
+        for k in _OIDC_INTENT_ENV_KEYS:
+            if k in op_env:
+                val = op_env[k]
+            elif k in _paths.STARTUP_ENV or k in loaded_profile_keys:
+                # Dropped from operator_env() because a named launch home's .env
+                # supplied it, or loaded into os.environ from a profile .env.
+                continue
+            else:
+                val = os.getenv(k)
+            if _is_oidc_intent_value(k, val):
+                return True
+    except Exception:
+        if any(_is_oidc_intent_value(k, os.getenv(k)) for k in _OIDC_INTENT_ENV_KEYS):
+            return True
 
     try:
         from api import profiles
@@ -521,7 +548,7 @@ def _has_configured_oidc_intent() -> bool:
         if root_env.exists():
             dotenv_vals = profiles._agent_env_file_reader()(root_env)
             if isinstance(dotenv_vals, dict) and any(
-                str(dotenv_vals.get(k) or "").strip() for k in _OIDC_INTENT_ENV_KEYS
+                _is_oidc_intent_value(k, dotenv_vals.get(k)) for k in _OIDC_INTENT_ENV_KEYS
             ):
                 return True
     except Exception:

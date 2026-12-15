@@ -364,13 +364,10 @@ def _resolve_oidc_config(config_loader=None) -> dict[str, Any]:
     from api import profiles
 
     raw = {}
-    try:
-        cfg = (config_loader or get_config)()
-        value = cfg.get("webui_oidc") if isinstance(cfg, dict) else None
-        if isinstance(value, dict):
-            raw.update(value)
-    except Exception:
-        logger.debug("Failed to read webui_oidc config", exc_info=True)
+    cfg = (config_loader or get_config)()
+    value = cfg.get("webui_oidc") if isinstance(cfg, dict) else None
+    if isinstance(value, dict):
+        raw.update(value)
 
     def pick(name: str, env_name: str) -> Any:
         env_value = os.getenv(env_name)
