@@ -869,10 +869,18 @@ def save_intentional_shrink(session, snapshot: dict[str, Any]) -> None:
     generation = getattr(session, 'intentional_shrink_generation', None)
     try:
         session.save()
-    except BaseException:
-        with LOCK, _INTENTIONAL_SHRINK_LOCK:
-            restore_intentional_shrink_state(session, snapshot)
-        raise
+    except BaseException as exc:
+        if getattr(exc, '_session_sidecar_committed', False):
+            logger.warning(
+                "session %s: shrink committed to sidecar, but updating the "
+                "sidebar index projection failed; keeping committed state",
+                getattr(session, 'session_id', None),
+                exc_info=exc,
+            )
+        else:
+            with LOCK, _INTENTIONAL_SHRINK_LOCK:
+                restore_intentional_shrink_state(session, snapshot)
+            raise
     with _INTENTIONAL_SHRINK_LOCK:
         if getattr(session, 'intentional_shrink_generation', None) == generation:
             session._intentional_shrink_pending_count = None

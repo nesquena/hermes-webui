@@ -2575,7 +2575,15 @@ class Session:
                     persisted_index_session = copy.copy(self)
                     persisted_index_session.messages = guarded_messages
                     persisted_index_session._metadata_message_count = len(guarded_messages)
-                    _write_session_index(updates=[persisted_index_session])
+                    try:
+                        _write_session_index(updates=[persisted_index_session])
+                    except Exception as exc:
+                        # The sidecar replace above is the commit point: callers
+                        # such as save_intentional_shrink() must know the
+                        # session file already holds this save even though the
+                        # derived sidebar index write failed.
+                        exc._session_sidecar_committed = True
+                        raise
         except Exception:
             try:
                 tmp.unlink(missing_ok=True)
