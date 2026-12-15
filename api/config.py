@@ -13979,6 +13979,10 @@ CANCEL_FLAGS: dict = {}
 AGENT_INSTANCES: dict = {}  # stream_id -> AIAgent instance for interrupt propagation
 STREAM_PARTIAL_TEXT: dict = {}  # stream_id -> partial assistant text accumulated during streaming
 STREAM_REASONING_TEXT: dict = {}  # stream_id -> reasoning trace accumulated during streaming (#1361 §A)
+# Redacted reasoning tail already received but still held by the live redactor.
+# Cancellation snapshots append this to STREAM_REASONING_TEXT; live/replay readers
+# must not consume it because doing so would defeat cross-delta secret masking.
+STREAM_REASONING_CANCEL_TAIL: dict = {}
 STREAM_LIVE_TOOL_CALLS: dict = {}  # stream_id -> live tool calls accumulated during streaming (#1361 §B)
 STREAM_GOAL_RELATED: dict = {}  # stream_id -> bool: only evaluate goal for goal-related turns (#1932)
 STREAM_LAST_EVENT_ID: dict = {}  # stream_id -> latest journal event_id for `id:` field on live SSE frames (stage-364)
@@ -14026,6 +14030,7 @@ def stream_owned_registries() -> tuple:
         STREAM_GOAL_RELATED,
         STREAM_PARTIAL_TEXT,
         STREAM_REASONING_TEXT,
+        STREAM_REASONING_CANCEL_TAIL,
         STREAM_LIVE_TOOL_CALLS,
         STREAM_LAST_EVENT_ID,
     )

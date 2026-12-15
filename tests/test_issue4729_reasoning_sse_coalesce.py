@@ -89,10 +89,23 @@ def test_reasoning_buffer_flushed_at_every_boundary():
     assert "_flush_reasoning_buffer()" in on_token, (
         "on_token must flush the reasoning tail before visible output (the reasoning→answer transition)"
     )
-    # on_tool flushes before the tool event
-    on_tool = STREAMING[STREAMING.index("def on_tool(*cb_args"): STREAMING.index("def on_tool(*cb_args") + 600]
-    assert "_flush_reasoning_buffer()" in on_tool, (
+    # on_tool flushes before the tool event. Slice the WHOLE handler body up to
+    # the next sibling def: a fixed 600-character window turned this into a
+    # false red whenever an unrelated comment or guard was added above the
+    # flush (#8901's delta-tail release), even though the call still runs
+    # before the tool frame. Assert the real contract — the flush is inside
+    # on_tool and precedes the tool emit — instead of a byte offset.
+    on_tool_start = STREAMING.index("def on_tool(*cb_args")
+    on_tool_end = STREAMING.index("\n            def ", on_tool_start + 1)
+    on_tool = STREAMING[on_tool_start:on_tool_end]
+    flush_at = on_tool.find("_flush_reasoning_buffer()")
+    assert flush_at != -1, (
         "on_tool must flush the reasoning tail before the tool event (reasoning→tool transition)"
+    )
+    tool_emit_at = on_tool.find("put('tool', {")
+    assert tool_emit_at != -1, "on_tool must emit the tool frame"
+    assert flush_at < tool_emit_at, (
+        "on_tool must flush the reasoning tail BEFORE it emits the tool frame"
     )
     # terminal catch-all: flush right after the agent run returns, AND a guaranteed-exit
     # flush in the inner finally so exception / retry paths (which bypass the post-run
