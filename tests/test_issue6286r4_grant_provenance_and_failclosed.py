@@ -72,6 +72,23 @@ out = {"is_oidc_auth_enabled": auth.is_oidc_auth_enabled()}
 print("PROBE_JSON " + json.dumps(out))
 """
 
+_SHARED_CONFIG_FAIL_CHILD = r"""
+import json
+
+import api.auth as auth
+import api.auth_oidc as auth_oidc
+import api.config as config
+
+def _boom():
+    raise RuntimeError("config.yaml unreadable")
+
+auth_oidc.get_config = _boom
+auth.get_config = _boom
+config.get_config = _boom
+out = {"is_oidc_auth_enabled": auth.is_oidc_auth_enabled()}
+print("PROBE_JSON " + json.dumps(out))
+"""
+
 _BLOCKED_CRYPTO_CHILD = r"""
 import importlib.abc
 import json
@@ -192,6 +209,47 @@ def test_config_read_failure_without_any_oidc_configuration_stays_open(tmp_path)
     env = _env(base, base)
 
     result = _run(env, _CONFIG_FAIL_CHILD)
+
+    assert result["is_oidc_auth_enabled"] is False
+
+
+def test_shared_config_read_failure_with_webui_oidc_in_config_fails_closed(tmp_path):
+    base = tmp_path / "base"
+    _dotenv(base / ".env", [])
+    (base / "config.yaml").write_text(
+        "webui_oidc:\n"
+        f"  issuer: {OPERATOR_ISSUER}\n"
+        "  client_id: webui-client\n"
+        "  allow_claim: email\n"
+        "  allow_values:\n"
+        "    - ops@internal\n",
+        encoding="utf-8",
+    )
+    env = _env(base, base)
+
+    result = _run(env, _SHARED_CONFIG_FAIL_CHILD)
+
+    assert result["is_oidc_auth_enabled"] is True
+
+
+def test_shared_config_read_failure_with_unparseable_config_fails_closed(tmp_path):
+    base = tmp_path / "base"
+    _dotenv(base / ".env", [])
+    (base / "config.yaml").write_text("webui_oidc: [unterminated\n", encoding="utf-8")
+    env = _env(base, base)
+
+    result = _run(env, _SHARED_CONFIG_FAIL_CHILD)
+
+    assert result["is_oidc_auth_enabled"] is True
+
+
+def test_shared_config_read_failure_without_webui_oidc_stays_open(tmp_path):
+    base = tmp_path / "base"
+    _dotenv(base / ".env", [])
+    (base / "config.yaml").write_text("model: gpt-5\n", encoding="utf-8")
+    env = _env(base, base)
+
+    result = _run(env, _SHARED_CONFIG_FAIL_CHILD)
 
     assert result["is_oidc_auth_enabled"] is False
 

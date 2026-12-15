@@ -568,6 +568,32 @@ def _has_configured_oidc_intent() -> bool:
     return False
 
 
+def _config_file_could_enable_oidc() -> bool:
+    """True when the operator's config file cannot rule OIDC out: it cannot be
+    read or parsed, or it already configures ``webui_oidc`` (#6286 round 4)."""
+    try:
+        from api import config as _config
+
+        path = _config._get_config_path()
+        if not path.is_file():
+            return False
+        try:
+            from api import yaml_compat as _yaml
+
+            loaded = _yaml.safe_load(path.read_text(encoding="utf-8"))
+        except Exception:
+            return True
+        raw = loaded.get("webui_oidc") if isinstance(loaded, dict) else None
+        if isinstance(raw, dict):
+            return any(
+                (bool(v) if isinstance(v, (bool, list, tuple, set)) else bool(str(v or "").strip()))
+                for v in raw.values()
+            )
+        return False
+    except Exception:
+        return False
+
+
 def is_oidc_auth_enabled() -> bool:
     """True if native OIDC login is configured for WebUI sessions."""
     try:
@@ -576,7 +602,9 @@ def is_oidc_auth_enabled() -> bool:
         return is_oidc_enabled()
     except Exception as exc:
         logger.debug("Failed to inspect OIDC availability: %s", exc)
-        return _has_configured_oidc_intent()
+        if _has_configured_oidc_intent():
+            return True
+        return _config_file_could_enable_oidc()
 
 
 def _safe_subnet_of(net, other) -> bool:
