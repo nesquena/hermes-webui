@@ -52,7 +52,7 @@ if(WINDOWED_FIXTURE){
   S.session.message_count = serverSession.messageCount;
   S.messages = WINDOWED_FIXTURE.tail.map(row => ({...row}));
 }
-if(['repeat-missing','normalized-missing','repeat-success'].includes(MODE)){
+if(['repeat-missing','normalized-missing','repeat-success','repeat-timestamp-collision-finished','repeat-timestamp-collision-missing'].includes(MODE)){
   const priorText = MODE === 'normalized-missing' ? 'go on' : 'continue';
   serverSession.messages.push(
     {role:'user', content:priorText, timestamp:1},
@@ -76,6 +76,13 @@ function jsonResponse(status, payload){
 async function fetch(url, opts){
   if(String(url).includes('/api/session?')){
     if(MODE === 'reload-failure') throw new TypeError('network connection lost');
+    if(MODE.includes('windowed') && MODE.includes('concurrent-missing') && !serverSession.concurrentAdvanced){
+      // A previously active turn can settle while this POST is in flight. Its
+      // assistant row advances the authoritative count without admitting this Send.
+      serverSession.concurrentAdvanced = true;
+      serverSession.messages.push({role:'assistant', content:'background completion', timestamp:50});
+      serverSession.messageCount += 1;
+    }
     return jsonResponse(200, {session: {
       ...SESSIONS.A,
       active_stream_id: serverSession.activeStreamId,
@@ -94,7 +101,7 @@ async function fetch(url, opts){
       admissions.push({session_id: body.session_id, message: body.message});
       const deferredPending = MODE.includes('deferred');
       if(!deferredPending){
-        serverSession.messages.push({role: 'user', content: body.message, timestamp:100 + serverSession.messageCount});
+        serverSession.messages.push({role: 'user', content: body.message, timestamp:MODE.includes('timestamp-collision') ? 1 : (100 + serverSession.messageCount)});
         serverSession.messageCount += 1;
       }
       serverSession.activeStreamId = MODE.includes('active') ? 'stream-1' : null;
@@ -129,6 +136,7 @@ async function loadSession(sid, opts){
     input.value = 'hello';
     return;
   }
+  if(MODE.endsWith('load-failure')) return;
   openChat(sid);
   S.messages = serverSession.messages.map(row => ({...row}));
   S.session = {...SESSIONS[sid], active_stream_id: serverSession.activeStreamId, message_count: serverSession.messageCount};
@@ -178,7 +186,7 @@ def _run_browser_send(mode, *steps):
     # Include the transport observations in the harness result.
     script = script.replace(
         "console.log(JSON.stringify({calls, starts, drafts: DRAFTS, composer: input.value, snaps: SNAPS,\n                              session: S.session && S.session.session_id}));",
-        "console.log(JSON.stringify({calls, starts, drafts: DRAFTS, composer: input.value, snaps: SNAPS,\n                              session: S.session && S.session.session_id, fetchCalls, admissions, messages: S.messages}));",
+        "console.log(JSON.stringify({calls, starts, drafts: DRAFTS, composer: input.value, snaps: SNAPS,\n                              session: S.session && S.session.session_id, fetchCalls, admissions, messages: S.messages,\n                              inflight: Object.fromEntries(Object.entries(INFLIGHT).map(([sid,row])=>[sid,{streamId:row.streamId||null,reattach:!!row.reattach,messageCount:(row.messages||[]).length}])), busy: S.busy, activeStreamId: S.activeStreamId}));",
     )
     proc = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, f"node harness failed:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}"
@@ -271,6 +279,58 @@ def test_deferred_matching_pending_stream_accepts_without_committed_user_row():
     assert result["composer"] == ""
     assert [call["args"] for call in result["calls"] if call["name"] == "loadSession"] == [["A", True]]
     assert [call["args"] for call in result["calls"] if call["name"] == "attachLiveStream"] == [["A", "stream-1"]]
+    assert not any(row.get("role") == "assistant" and "Error:" in row.get("content", "") for row in result["messages"])
+
+
+def test_windowed_count_advance_without_new_user_row_is_not_current_submission_evidence():
+    result = _run_browser_send("windowed-repeat-concurrent-missing", {"type": "continue"}, {"send": True})
+
+    assert result["admissions"] == []
+    assert result["composer"] == "continue"
+    assert any(row.get("role") == "assistant" and "Error:" in row.get("content", "") for row in result["messages"])
+
+
+def test_windowed_normalized_count_advance_without_new_user_row_is_not_current_submission_evidence():
+    result = _run_browser_send("windowed-normalized-concurrent-missing", {"type": "go   on"}, {"send": True})
+
+    assert result["admissions"] == []
+    assert result["composer"] == "go   on"
+    assert any(row.get("role") == "assistant" and "Error:" in row.get("content", "") for row in result["messages"])
+
+
+def test_admitted_repeat_with_same_timestamp_identity_is_accepted_when_position_and_count_advance():
+    result = _run_browser_send("repeat-timestamp-collision-finished", {"type": "continue"}, {"send": True})
+
+    assert len(result["admissions"]) == 1
+    assert result["composer"] == ""
+    assert not any(row.get("role") == "assistant" and "Error:" in row.get("content", "") for row in result["messages"])
+
+
+def test_unadmitted_repeat_with_same_timestamp_identity_still_restores_draft():
+    result = _run_browser_send("repeat-timestamp-collision-missing", {"type": "continue"}, {"send": True})
+
+    assert result["admissions"] == []
+    assert result["composer"] == "continue"
+    assert any(row.get("role") == "assistant" and "Error:" in row.get("content", "") for row in result["messages"])
+
+
+def test_active_acceptance_load_failure_preserves_stream_recovery_binding():
+    result = _run_browser_send("active-load-failure", {"type": "hello"}, {"send": True, "keepRecoveryOpen": True})
+
+    assert len(result["admissions"]) == 1
+    assert result["inflight"].get("A", {}).get("streamId") == "stream-1"
+    assert result["inflight"]["A"]["reattach"] is True
+    assert result["composer"] == ""
+    assert not any(row.get("role") == "assistant" and "Error:" in row.get("content", "") for row in result["messages"])
+
+
+def test_finished_acceptance_load_failure_settles_idle_without_duplicate_ready_draft():
+    result = _run_browser_send("finished-load-failure", {"type": "hello"}, {"send": True, "keepRecoveryOpen": True})
+
+    assert len(result["admissions"]) == 1
+    assert "A" not in result["inflight"]
+    assert result["busy"] is False
+    assert result["composer"] == ""
     assert not any(row.get("role") == "assistant" and "Error:" in row.get("content", "") for row in result["messages"])
 
 

@@ -2403,9 +2403,10 @@ async function send(){
       const sentText=String(msgText||'').split(/\s+/).join(' ').trim();
       const recoveryMessages=recoverySession&&Array.isArray(recoverySession.messages)?recoverySession.messages:[];
       let lastUser=null;
+      let lastUserIndex=-1;
       for(let i=recoveryMessages.length-1;i>=0;i--){
         const row=recoveryMessages[i];
-        if(row&&row.role==='user'&&!row._pending){lastUser=row;break;}
+        if(row&&row.role==='user'&&!row._pending){lastUser=row;lastUserIndex=i;break;}
       }
       const lastUserText=lastUser?String(lastUser.content||'').split(/\s+/).join(' ').trim():'';
       const reloadedMessageCount=recoverySession&&Number.isFinite(Number(recoverySession.message_count))?Number(recoverySession.message_count):null;
@@ -2417,16 +2418,41 @@ async function send(){
       const countAdvanced=_preSendMessageCount!==null&&reloadedMessageCount!==null&&reloadedMessageCount>_preSendMessageCount;
       const identityComparable=!!_preSendLastUserIdentity&&!!lastUserIdentity;
       // A paginated pre-send tail can omit the previous user row entirely. In
-      // that case a wider recovery read revealing it is not fresh evidence;
-      // only the authoritative full-history count advancing past the pre-send
-      // count can attribute a committed row to this Send.
-      const freshMatchingUser=(identityComparable?freshRowIdentity:countAdvanced)
-        &&sentText&&lastUserText===sentText&&lastUserKey!==_preSendLastUserKey;
+      // that case a wider recovery read revealing it is not fresh evidence.
+      // The row must also sit beyond the pre-send authoritative count: count
+      // growth from another turn's assistant/tool rows is not acceptance of
+      // this submission. Identity evidence remains useful when a locally
+      // loaded prior row makes it comparable (including same-second timestamp
+      // collisions), but never substitutes for the row's post-send position.
+      const freshRowPosition=_preSendMessageCount!==null&&lastUserIndex>=_preSendMessageCount;
+      const freshMatchingUser=freshRowPosition&&(countAdvanced||(identityComparable&&freshRowIdentity))
+        &&sentText&&lastUserText===sentText;
       if(freshActiveStream||freshMatchingUser){
-        delete INFLIGHT[activeSid];
-        if(typeof clearInflightState==='function') clearInflightState(activeSid);
-        if(typeof clearOptimisticSessionStreaming==='function') clearOptimisticSessionStreaming(activeSid);
+        if(freshActiveStream){
+          // This is the same admission the missing start response would have
+          // returned, only discovered late. Bind the stream to the existing
+          // recovery entry before any loader await so a failed or abandoned
+          // reload cannot strand a live server turn without its stream id.
+          if(!INFLIGHT[activeSid]) INFLIGHT[activeSid]={messages:[],uploaded:uploadedNames,toolCalls:[]};
+          const recoveryInflight=INFLIGHT[activeSid];
+          recoveryInflight.streamId=activeStream;
+          recoveryInflight.reattach=true;
+          if(typeof saveInflightState==='function'){
+            const recoveryInflightState={streamId:activeStream,messages:recoveryInflight.messages||[],uploaded:uploadedNames,toolCalls:recoveryInflight.toolCalls||[]};
+            saveInflightState(activeSid,recoveryInflightState);
+          }
+        }else{
+          delete INFLIGHT[activeSid];
+          if(typeof clearInflightState==='function') clearInflightState(activeSid);
+          if(typeof clearOptimisticSessionStreaming==='function') clearOptimisticSessionStreaming(activeSid);
+        }
         if(_isSessionCurrentPane(activeSid)){
+          if(!freshActiveStream){
+            // The authoritative recovery read found no active stream. Even if
+            // the transcript reload below cannot start, the finished turn must
+            // not leave this chat's composer permanently busy.
+            setBusy(false);
+          }
           try{
             await loadSession(activeSid,{force:true});
           }catch(_){ }
