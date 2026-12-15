@@ -1465,20 +1465,30 @@ function _preserveUncertainChatStartDraft(draftText, filesSnapshot, sid, clearPr
     ?Number(draftAuthority.revision):null;
   const _authorityUnchanged=()=>{
     // The send-time clear is this recovery's baseline. A later non-empty
-    // revision — typed on screen or flushed while offscreen — is newer user
-    // intent and must not be overwritten. A later empty intent by itself is
-    // the same unchanged blank composer being flushed again, not evidence
-    // that the user deleted the recovery; typing anything first advances the
-    // monotonic payload revision even if the text is subsequently deleted.
+    // intent — typed on screen or flushed while offscreen — is newer user
+    // intent and must not be overwritten, even when its text/files happen to
+    // match the uncertain submission but its continuation ownership does not.
+    // A later empty intent by itself is the same unchanged blank composer
+    // being flushed again, not evidence that the user deleted the recovery;
+    // typing anything first advances the monotonic payload revision even if
+    // the text is subsequently deleted.
     const revisionAdvanced=_baselineRevision!==null&&typeof _composerDraftRevision==='function'
       &&(Number(_composerDraftRevision(sid))||0)>_baselineRevision;
     if(revisionAdvanced) return false;
-    if(_baselineRevision===null&&_baselineIntentSequence!==null
+    if(_baselineIntentSequence!==null
         &&typeof _composerDraftLatestIntentSequenceBySid!=='undefined'
         &&_composerDraftLatestIntentSequenceBySid
         &&typeof _composerDraftLatestIntentSequenceBySid.get==='function'){
       const latest=Number(_composerDraftLatestIntentSequenceBySid.get(sid))||0;
-      if(latest>_baselineIntentSequence) return false;
+      if(latest>_baselineIntentSequence){
+        if(typeof _composerDraftLastPayloadBySid==='undefined'
+            ||!_composerDraftLastPayloadBySid
+            ||typeof _composerDraftLastPayloadBySid.get!=='function'
+            ||typeof _composerDraftPayloadSignature!=='function') return false;
+        const emptySignature=_composerDraftPayloadSignature('',[]);
+        const latestSignature=_composerDraftLastPayloadBySid.get(sid);
+        if(latestSignature!==emptySignature) return false;
+      }
     }
     return true;
   };
