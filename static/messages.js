@@ -1452,21 +1452,54 @@ function _sendOwnerIsNewChat(title, hadMessages){
   return !hadMessages&&_sessionTitleLooksDefaultOrProvisional(title);
 }
 
-function _preserveUncertainChatStartDraft(draftText, filesSnapshot, sid, clearPromise, goalContinuationId){
+function _preserveUncertainChatStartDraft(draftText, filesSnapshot, sid, clearPromise, goalContinuationId, draftAuthority){
   const restore=String(draftText||'');
   const files=Array.isArray(filesSnapshot)?filesSnapshot.filter(Boolean):[];
   if(!restore&&!files.length) return false;
   const _restoreContId=(typeof _normalizeGoalContinuationId==='function')
     ?_normalizeGoalContinuationId(goalContinuationId)
     :String(goalContinuationId||'').trim();
+  const _baselineIntentSequence=draftAuthority&&Number.isFinite(Number(draftAuthority.intentSequence))
+    ?Number(draftAuthority.intentSequence):null;
+  const _baselineRevision=draftAuthority&&Number.isFinite(Number(draftAuthority.revision))
+    ?Number(draftAuthority.revision):null;
+  const _authorityUnchanged=()=>{
+    // The send-time clear is this recovery's baseline. A later non-empty
+    // revision — typed on screen or flushed while offscreen — is newer user
+    // intent and must not be overwritten. A later empty intent by itself is
+    // the same unchanged blank composer being flushed again, not evidence
+    // that the user deleted the recovery; typing anything first advances the
+    // monotonic payload revision even if the text is subsequently deleted.
+    const revisionAdvanced=_baselineRevision!==null&&typeof _composerDraftRevision==='function'
+      &&(Number(_composerDraftRevision(sid))||0)>_baselineRevision;
+    if(revisionAdvanced) return false;
+    if(_baselineRevision===null&&_baselineIntentSequence!==null
+        &&typeof _composerDraftLatestIntentSequenceBySid!=='undefined'){
+      const latest=Number(_composerDraftLatestIntentSequenceBySid.get(sid))||0;
+      if(latest>_baselineIntentSequence) return false;
+    }
+    return true;
+  };
+  const _clearRecoveryHold=()=>{
+    if(typeof _clearComposerDraftUnrestoredRecovery==='function') _clearComposerDraftUnrestoredRecovery(sid);
+  };
+  if(!_authorityUnchanged()) return false;
+  if(typeof _markComposerDraftUnrestoredRecovery==='function') _markComposerDraftUnrestoredRecovery(sid,restore,files);
   const _persist=()=>{
+    if(!_authorityUnchanged()){
+      _clearRecoveryHold();
+      return;
+    }
     // A newer visible composer belongs to the user's next intent. Do not
     // overwrite it with the uncertain prior submission.
     if((S.session&&S.session.session_id)===sid){
       const inp=$('msg');
       const liveText=inp?String(inp.value||''):'';
       const liveFiles=Array.isArray(S.pendingFiles)?S.pendingFiles.filter(Boolean):[];
-      if(String(liveText||'').trim()||liveFiles.length) return;
+      if(String(liveText||'').trim()||liveFiles.length){
+        _clearRecoveryHold();
+        return;
+      }
     }
     try{
       const result=_restoreContId?_saveComposerDraftNow(sid,restore,files,_restoreContId):_saveComposerDraftNow(sid,restore,files);
@@ -1483,6 +1516,7 @@ function _preserveUncertainChatStartDraft(draftText, filesSnapshot, sid, clearPr
     else _persist();
     return true;
   }
+  _clearRecoveryHold();
   return false;
 }
 
@@ -2198,7 +2232,15 @@ async function send(){
   // window is not clobbered by a delayed text:'' post. Keep the promise so the
   // #5472 failed-send restore can chain its re-persist after this clear resolves.
   let _composerDraftClearPromise=null;
-  if (activeSid && typeof _clearComposerDraft === 'function') _composerDraftClearPromise=_clearComposerDraft(activeSid,_submittedDraftTextForClear,_submittedDraftFilesForClear);
+  let _recoveryDraftAuthority=null;
+  if (activeSid && typeof _clearComposerDraft === 'function') {
+    _composerDraftClearPromise=_clearComposerDraft(activeSid,_submittedDraftTextForClear,_submittedDraftFilesForClear);
+    _recoveryDraftAuthority={
+      intentSequence:(typeof _composerDraftLatestIntentSequenceBySid!=='undefined'
+        ?Number(_composerDraftLatestIntentSequenceBySid.get(activeSid))||0:null),
+      revision:(typeof _composerDraftRevision==='function'?Number(_composerDraftRevision(activeSid))||0:null),
+    };
+  }
 
   setComposerStatus(_submittedFiles.length?'Uploading…':'');
   let uploaded=[];
@@ -2454,7 +2496,7 @@ async function send(){
           if(typeof updateSendBtn==='function') updateSendBtn();
           removeThinking();
         }
-        _preserveUncertainChatStartDraft(_failedSendDraftText, _failedSendFilesSnapshot, activeSid, _composerDraftClearPromise, _goalContinuationId);
+        _preserveUncertainChatStartDraft(_failedSendDraftText, _failedSendFilesSnapshot, activeSid, _composerDraftClearPromise, _goalContinuationId, _recoveryDraftAuthority);
         const uncertainNotice='Could not confirm whether your message went through. Your message is saved as a draft; check the session before sending it again.';
         if(recoveryOwnerVisible){
           setComposerStatus(uncertainNotice);
