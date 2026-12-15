@@ -501,6 +501,7 @@ _cfg_mtime: float = 0.0  # last known mtime of config.yaml; 0 = never loaded
 _cfg_path: Path | None = None  # active config.yaml path for the disk-loaded cache
 _cfg_file_identity: tuple[Path, tuple[int, int] | None] | None = None
 _cfg_file_identity_path: Path | None = None
+_cfg_accepted_targets: set[Path] = set()
 _cfg_fingerprint: str | None = None  # serialized snapshot from the last disk load
 
 
@@ -626,15 +627,23 @@ def _matches_cached_config_file(config_path: Path | None) -> bool:
 
     Compares against the canonical target/stat identity captured when
     ``_refresh_config_cache`` loaded ``_cfg_path`` (so retargeting a symlink
-    invalidates the cache, while atomic replacement of the same target does not
-    masquerade as a profile/path switch). If ``_cfg_path`` was rebound or
-    restored externally (e.g. by test fixtures), falls back to
-    ``_same_config_file``.
+    invalidates the cache, while atomic replacement of the same target — or of
+    a previously accepted hardlink alias — does not masquerade as a
+    profile/path switch). If ``_cfg_path`` was rebound or restored externally
+    (e.g. by test fixtures), falls back to ``_same_config_file``.
     """
     if _cfg_path is None or config_path is None:
         return False
     if _cfg_file_identity_path is _cfg_path:
-        return _same_config_target(_cfg_file_identity, _config_file_identity(config_path))
+        current_identity = _config_file_identity(config_path)
+        if current_identity is None:
+            return False
+        if current_identity[0] in _cfg_accepted_targets:
+            return True
+        if _same_config_target(_cfg_file_identity, current_identity):
+            _cfg_accepted_targets.add(current_identity[0])
+            return True
+        return False
     return _same_config_file(_cfg_path, config_path)
 
 
@@ -819,6 +828,9 @@ def _refresh_config_cache(config_path: Path | None = None) -> None:
     _cfg_path = config_path
     _cfg_file_identity = _config_file_identity(config_path)
     _cfg_file_identity_path = config_path
+    _cfg_accepted_targets.clear()
+    if _cfg_file_identity is not None:
+        _cfg_accepted_targets.add(_cfg_file_identity[0])
     _cfg_mtime = 0.0
     try:
         if config_path.exists():

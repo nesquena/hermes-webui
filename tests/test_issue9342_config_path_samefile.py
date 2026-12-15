@@ -296,3 +296,42 @@ def test_atomic_replacement_same_target_reloads_without_override(
 
     assert config.get_config().get("model", {}).get("default") == "disk-b"
     assert config.get_config_snapshot().get("model", {}).get("default") == "disk-b"
+
+
+def test_hardlink_alias_then_atomic_replacement_preserves_in_memory_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_a = tmp_path / "a.yaml"
+    cfg_b = tmp_path / "b.yaml"
+    cfg_a.write_text("model:\n  default: disk-a\n", encoding="utf-8")
+    initial_mtime = cfg_a.stat().st_mtime
+    os.link(cfg_a, cfg_b)
+
+    monkeypatch.setenv("HERMES_CONFIG_PATH", str(cfg_a))
+    config.reload_config()
+    assert config.get_config().get("model", {}).get("default") == "disk-a"
+
+    # Select hardlink alias B and read through it (no reload expected).
+    monkeypatch.setenv("HERMES_CONFIG_PATH", str(cfg_b))
+    with patch.object(config, "_refresh_config_cache", wraps=config._refresh_config_cache) as spy:
+        loaded = config.get_config()
+    assert spy.call_count == 0
+    assert loaded.get("model", {}).get("default") == "disk-a"
+
+    # Mutate in-memory override only after B is selected, then atomically replace B.
+    loaded["model"]["default"] = "runtime-override"
+    assert config._cfg_has_in_memory_overrides() is True
+
+    tmp_replacement = tmp_path / "b.yaml.tmp"
+    tmp_replacement.write_text("model:\n  default: disk-b-replacement\n", encoding="utf-8")
+    os.utime(tmp_replacement, (initial_mtime + 10, initial_mtime + 10))
+    os.replace(tmp_replacement, cfg_b)
+
+    assert config.get_config().get("model", {}).get("default") == "runtime-override"
+    assert config.get_config_snapshot().get("model", {}).get("default") == "runtime-override"
+
+    # Control: switching to a genuinely distinct file C still discards the override.
+    cfg_c = tmp_path / "c.yaml"
+    cfg_c.write_text("model:\n  default: disk-c\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_CONFIG_PATH", str(cfg_c))
+    assert config.get_config().get("model", {}).get("default") == "disk-c"
