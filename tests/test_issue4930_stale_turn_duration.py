@@ -13,8 +13,10 @@ no duration rather than a fabricated one.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -45,7 +47,13 @@ process.stdout.write(JSON.stringify({ duration: out === undefined ? null : out }
 
 def _run(payload: dict) -> dict:
     assert NODE is not None
-    p = REPO_ROOT / ".tmp_4930_driver.js"
+    # A unique file per call: a fixed name in the repo root collides when test
+    # workers or concurrent runs share a checkout (one run's cleanup deletes the
+    # other's driver, so node fails with MODULE_NOT_FOUND). `.cjs` keeps it
+    # CommonJS wherever the temp dir is.
+    fd, driver_name = tempfile.mkstemp(prefix="issue4930-driver-", suffix=".cjs")
+    os.close(fd)
+    p = Path(driver_name)
     p.write_text(_DRIVER, encoding="utf-8")
     try:
         result = subprocess.run(
