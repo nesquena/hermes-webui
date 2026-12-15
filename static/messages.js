@@ -1452,6 +1452,40 @@ function _sendOwnerIsNewChat(title, hadMessages){
   return !hadMessages&&_sessionTitleLooksDefaultOrProvisional(title);
 }
 
+function _preserveUncertainChatStartDraft(draftText, filesSnapshot, sid, clearPromise, goalContinuationId){
+  const restore=String(draftText||'');
+  const files=Array.isArray(filesSnapshot)?filesSnapshot.filter(Boolean):[];
+  if(!restore&&!files.length) return false;
+  const _restoreContId=(typeof _normalizeGoalContinuationId==='function')
+    ?_normalizeGoalContinuationId(goalContinuationId)
+    :String(goalContinuationId||'').trim();
+  const _persist=()=>{
+    // A newer visible composer belongs to the user's next intent. Do not
+    // overwrite it with the uncertain prior submission.
+    if((S.session&&S.session.session_id)===sid){
+      const inp=$('msg');
+      const liveText=inp?String(inp.value||''):'';
+      const liveFiles=Array.isArray(S.pendingFiles)?S.pendingFiles.filter(Boolean):[];
+      if(String(liveText||'').trim()||liveFiles.length) return;
+    }
+    try{
+      const result=_restoreContId?_saveComposerDraftNow(sid,restore,files,_restoreContId):_saveComposerDraftNow(sid,restore,files);
+      if(result&&typeof result.catch==='function'){
+        return result.catch((error)=>_handleComposerDraftPostFailure(error,sid,restore,files));
+      }
+      return result;
+    }catch(error){
+      _handleComposerDraftPostFailure(error,sid,restore,files);
+    }
+  };
+  if(sid&&typeof _saveComposerDraftNow==='function'){
+    if(clearPromise&&typeof clearPromise.then==='function') clearPromise.then(_persist,_persist).catch(()=>{});
+    else _persist();
+    return true;
+  }
+  return false;
+}
+
 function _restoreComposerDraftAfterFailedSend(draftText, filesSnapshot, sid, clearPromise, goalContinuationId){
   const restore=String(draftText||'');
   const files=Array.isArray(filesSnapshot)?filesSnapshot.filter(Boolean):[];
@@ -2400,10 +2434,37 @@ async function send(){
       if(_isSessionCurrentPane(activeSid)) setComposerStatus('Checking whether your message went through…');
       let recoverySession=null;
       try{
-        const recoveryData=await api(`/api/session?session_id=${encodeURIComponent(activeSid)}&messages=1&resolve_model=0&msg_limit=all`,{timeoutMs:120000});
+        // The GET helper's three bounded attempts are the reconciliation budget
+        // for this uncertain POST. Never replay the POST itself: if every read
+        // fails, settle locally with the submitted intent recoverable instead.
+        const recoveryData=await api(`/api/session?session_id=${encodeURIComponent(activeSid)}&messages=1&resolve_model=0&msg_limit=all`,{timeoutMs:120000,retries:2});
         if(recoveryData&&recoveryData.session) recoverySession=recoveryData.session;
       }catch(_){ }
-      if(!recoverySession) return;
+      if(!recoverySession){
+        delete INFLIGHT[activeSid];
+        if(typeof clearInflightState==='function') clearInflightState(activeSid);
+        if(typeof clearOptimisticSessionStreaming==='function') clearOptimisticSessionStreaming(activeSid);
+        const recoveryOwnerVisible=_isSessionCurrentPane(activeSid);
+        if(recoveryOwnerVisible){
+          // Do not use setBusy(false) here: its queue drain would launch work
+          // while this turn's admission is still unknown. Clearing the local
+          // busy bit makes a newly typed follow-up an ordinary Send instead of
+          // an undrainable Queue action.
+          S.busy=false;
+          if(typeof updateSendBtn==='function') updateSendBtn();
+          removeThinking();
+        }
+        _preserveUncertainChatStartDraft(_failedSendDraftText, _failedSendFilesSnapshot, activeSid, _composerDraftClearPromise, _goalContinuationId);
+        const uncertainNotice='Could not confirm whether your message went through. Your message is saved as a draft; check the session before sending it again.';
+        if(recoveryOwnerVisible){
+          setComposerStatus(uncertainNotice);
+          if(typeof renderMessages==='function') renderMessages();
+        }else{
+          showToast(uncertainNotice,null,'error');
+        }
+        if(typeof renderSessionList==='function') void renderSessionList();
+        return;
+      }
       const activeStream=(recoverySession&&recoverySession.active_stream_id)||null;
       const sentText=String(msgText||'').split(/\s+/).join(' ').trim();
       const recoveryMessages=recoverySession&&Array.isArray(recoverySession.messages)?recoverySession.messages:[];

@@ -529,10 +529,10 @@ generic network retry for `chat/start` (`retries: 0`). If that response is
 lost, the browser reads the session by id before settling the composer: fresh
 evidence of the Send attaches or reloads the accepted turn and keeps the
 composer empty, while a successful read without that evidence shows the send
-error and restores the draft. If the state read also fails, the visible chat
-stays at "Checking whether your message went through…" with the composer empty
-rather than offering a duplicate-ready draft; reload or reopen the session
-after connectivity returns before sending the same text again.
+error and restores the draft. If the bounded state read also fails, the browser
+does not resend the uncertain POST. It clears the local busy state, preserves
+the submitted text, files, and continuation as the issuing session's draft, and
+warns the user to check the session before sending that text again.
 
 The check runs before any session work and before a Gateway-backed turn is
 forwarded, so a duplicate never reaches the Gateway. The key is not forwarded to
