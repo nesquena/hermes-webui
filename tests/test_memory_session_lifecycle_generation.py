@@ -359,7 +359,11 @@ def test_clear_session_evicts_outside_session_lock():
     outside_section = route_block[lock_end:]
 
     assert "_evict_session_agent" not in locked_section
-    assert "s.save()" in locked_section
+    # #9029: the clear publishes through the shared shrink helper, which saves
+    # inside this same lock and rolls the truncation back when the write fails.
+    # The invariant is "the save lands inside the lock", not the literal call.
+    assert "save_intentional_shrink(s, shrink_snapshot)" in locked_section
+    assert "s.save()" not in locked_section
     assert "_evict_session_agent(sid)" in outside_section
     assert "provider" in outside_section and "I/O" in outside_section
 

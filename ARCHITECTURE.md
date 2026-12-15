@@ -279,6 +279,51 @@ usable timestamp and rows at or after the sidecar tail also append normally.
 The fallback therefore preserves an accepted state-only row when exact ordering
 is ambiguous, while safely placeable recovery rows remain chronological.
 
+#### In-flight intentional-shrink marker
+
+Intentional transcript shrinks (retry, undo, truncate, and clear) shorten
+`Session.messages` in memory before persisting the shorter sidecar. While that
+save is in flight, `_intentional_shrink_pending_count` acts as an in-memory-only
+marker (never persisted) recording the pre-shrink message count so cache
+freshness checks do not mistake the shorter cache for stale state and reload
+the longer sidecar from disk.
+
+`truncate_session_at_keep()` and `_replace_transcript_with_shrink()` stamp the
+marker under `LOCK` and `_INTENTIONAL_SHRINK_LOCK`, replacing `messages` and
+minting a new `intentional_shrink_generation` token in the same critical
+section while widening `_intentional_shrink_pending_count` to
+`max(pending, old_message_count)` so back-to-back unsaved shrinks preserve the
+widest baseline.
+
+The generation token scopes ownership of the marker to one shrink, preventing an
+older observer from clearing a newer shrink's marker. The marker is cleared
+under `_INTENTIONAL_SHRINK_LOCK` in three places:
+
+- `save_intentional_shrink()` after `session.save()` succeeds, keyed on the
+  generation it observed before saving;
+- `Session._save_locked()` after a successful write, keyed on the
+  `written_shrink_generation` and `captured_messages` identity it wrote;
+- `_cached_session_lags_disk()` via `_drop_pending_shrink_generation()` (which
+  re-checks both `intentional_shrink_generation` and message count under
+  `LOCK`) when disk reaches parity (`disk_count == cached_count`) or advances
+  past the recorded snapshot.
+
+If `session.save()` fails inside `save_intentional_shrink()`, the helper rolls
+the transcript back under `LOCK` and `_INTENTIONAL_SHRINK_LOCK` via
+`restore_intentional_shrink_state()` and clears `_intentional_shrink_pending_count`
+instead of leaving the marker alive. A regeneration start uses the same rule one
+level up: `apply_regeneration_plan()` truncates and stamps the marker, and a
+start that fails before acceptance restores the whole session snapshot, which
+brings back the pre-shrink marker state (normally "no marker") together with the
+transcript — so no marker outlives a shrink that never reached disk.
+
+On the read path, `_pending_intentional_shrink_snapshot()` captures both the
+marker state and `cached_count` in a single `LOCK` acquisition even when no
+marker is pending (`(None, None, cached_count)`), so `_cached_session_lags_disk()`
+never reads a second count that could race with an interleaved shrink. If a real
+writer moves the sidecar past the recorded snapshot (`disk_count > pending_shrink`),
+`_cached_session_lags_disk()` drops the marker and lets disk win.
+
 #### Imported `state.db` sidebar projection
 
 `api.models.get_cli_sessions()` projects conversations from the active Hermes
