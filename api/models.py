@@ -14331,6 +14331,94 @@ def _stamp_pending_source_for_display(session, state_messages):
     return state_messages
 
 
+def _token_owned_row_id_display_drop_indices(messages):
+    """Indices of same-row-id projections a display view drops.
+
+    A persisted native-image turn can leave the sidecar holding the clean
+    submitted checkpoint next to same-row-id state-mirror / rich projections
+    (#7754 follow-up). When exactly one user row of that durable row id
+    carries the WebUI submission token and string content, it owns the
+    bubble; the other same-row rows stay only in model context. A conflicting
+    provider payload (api_content) or a timestamp mismatch keeps every row.
+    """
+    messages = list(messages or [])
+    by_row_id = {}
+    for index, message in enumerate(messages):
+        if (
+            not isinstance(message, dict)
+            or str(message.get("role") or "").lower() != "user"
+        ):
+            continue
+        row_id, row_id_valid = _state_db_row_identity_details(message)
+        if row_id_valid and row_id is not None:
+            by_row_id.setdefault(row_id, []).append((index, message))
+    drop = set()
+    for rows in by_row_id.values():
+        if len(rows) < 2:
+            continue
+        owners = [
+            index for index, message in rows
+            if message.get("_active_turn_token")
+            and isinstance(message.get("content"), str)
+        ]
+        if len(owners) != 1:
+            continue
+        owner_index = owners[0]
+        owner_ts, owner_ts_valid = _message_exact_timestamp_details(
+            messages[owner_index]
+        )
+        if not owner_ts_valid or owner_ts is None:
+            continue
+        for index, message in rows:
+            if index == owner_index:
+                continue
+            if (
+                _message_exact_timestamp_details(message) != (owner_ts, True)
+                or _session_message_api_content_key(message) is not None
+            ):
+                break
+        else:
+            drop.update(index for index, _ in rows if index != owner_index)
+    return drop
+
+
+def _collapse_token_owned_row_id_display_rows(messages):
+    """Drop duplicate projections of one durable row from a display list."""
+    messages = list(messages or [])
+    drop = _token_owned_row_id_display_drop_indices(messages)
+    if not drop:
+        return messages
+    return [
+        message for index, message in enumerate(messages)
+        if index not in drop
+    ]
+
+
+def _display_keep_count_to_saved_keep_count(messages, keep):
+    """Translate a collapsed display cut into a saved-list slice index.
+
+    Display views hide same-row-id token-owned projections while
+    ``session.messages`` keeps them, but edit/truncate callers compute their
+    keep_count from the displayed rows. Slicing the raw list at the display
+    index would cut earlier by one row per hidden copy, deleting history that
+    was still visible. Map the cut onto the saved list instead.
+    """
+    messages = list(messages or [])
+    try:
+        keep = int(keep)
+    except (TypeError, ValueError):
+        return keep
+    if keep <= 0 or not messages:
+        return max(0, keep)
+    drop = _token_owned_row_id_display_drop_indices(messages)
+    if not drop:
+        return keep
+    kept_indices = [index for index in range(len(messages)) if index not in drop]
+    if keep >= len(kept_indices):
+        return len(messages)
+    return kept_indices[keep]
+
+
 def _suppress_native_image_display_mirrors(
     session,
     state_messages,
@@ -14362,7 +14450,9 @@ def _suppress_native_image_display_mirrors(
                 )
             ]
 
-    display_messages = getattr(session, "messages", None) or []
+    display_messages = _collapse_token_owned_row_id_display_rows(
+        getattr(session, "messages", None) or []
+    )
     context_messages = getattr(session, "context_messages", None) or []
     if not display_messages or not context_messages or not state_messages:
         return state_messages
@@ -14423,6 +14513,54 @@ def _suppress_native_image_display_mirrors(
             # ambiguous, so a matching scalar row is preserved unless its
             # durable row id proves it is the exact Agent projection.
             mirrors[key].append((context, display, display_link_valid))
+    # A persisted/reloaded sidecar may keep the per-turn token only on the
+    # clean submitted checkpoint, never on the rich context row (a legacy
+    # shape the token path above never sees). The durable row id plus the
+    # exact timestamp still pair that row with the unique token-owned display
+    # row — and the same submitted-text check must pass, so no other turn can
+    # borrow the pairing.
+    for context in context_messages:
+        if (
+            not isinstance(context, dict)
+            or str(context.get("role") or "").lower() != "user"
+            or context.get("_active_turn_token")
+        ):
+            continue
+        leading_text = _native_image_leading_text(context)
+        if leading_text is None:
+            continue
+        context_row_id, context_row_id_valid = _state_db_row_identity_details(context)
+        context_ts, context_ts_valid = _message_exact_timestamp_details(context)
+        if not (
+            context_row_id_valid
+            and context_row_id is not None
+            and context_ts_valid
+            and context_ts is not None
+        ):
+            continue
+        owners = [
+            display for display in display_messages
+            if isinstance(display, dict)
+            and str(display.get("role") or "").lower() == "user"
+            and display.get("_active_turn_token")
+            and isinstance(display.get("content"), str)
+            and _state_db_row_identity_details(display) == (context_row_id, True)
+            and _message_exact_timestamp_details(display) == (context_ts, True)
+        ]
+        if len(owners) != 1:
+            continue
+        display = owners[0]
+        if not _submitted_user_text_matches(
+            leading_text, display.get("content") or ""
+        ):
+            continue
+        key = _session_message_multimodal_mirror_key(
+            context,
+            require_image_parts=True,
+        )
+        if key is None or key in mirrors:
+            continue
+        mirrors[key].append((context, display, True))
     if not mirrors:
         return state_messages
 
@@ -17332,6 +17470,11 @@ def reconciled_state_db_messages_for_session(
             state_messages = state_result.messages
         else:
             state_messages = state_result
+    if not prefer_context and not using_context_messages:
+        # Display-only dedupe: prefer_context=True callers keep the raw
+        # sidecar rows (including the only rich image copy) for model
+        # replay, even when context_messages is empty and history falls back.
+        local_messages = _collapse_token_owned_row_id_display_rows(local_messages)
     state_messages = _suppress_native_image_display_mirrors(
         session,
         state_messages,

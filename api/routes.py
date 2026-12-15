@@ -13535,7 +13535,10 @@ def _webui_sidecar_lineage_messages_for_display(session, *, max_hops: int = 20, 
     invalidates naturally. Cache hits return shallow-copied rows so callers can
     attach display metadata without corrupting the cache.
     """
-    from api.models import _sidecar_stat_signature
+    from api.models import (
+        _collapse_token_owned_row_id_display_rows,
+        _sidecar_stat_signature,
+    )
 
     cache_allowed = not _display_merge_session_is_active(session)
     sid = str(getattr(session, "session_id", "") or "")
@@ -13610,6 +13613,9 @@ def _webui_sidecar_lineage_messages_for_display(session, *, max_hops: int = 20, 
             session_messages,
             getattr(parent, "messages", []) or [],
         ):
+            session_messages = _collapse_token_owned_row_id_display_rows(
+                session_messages
+            )
             if owner_positions is not None:
                 owner_positions.clear()
                 owner_positions.update(_display_exact_owner_positions(session, session_messages))
@@ -13623,6 +13629,9 @@ def _webui_sidecar_lineage_messages_for_display(session, *, max_hops: int = 20, 
         parent_signatures_complete = False
 
     if not segments:
+        session_messages = _collapse_token_owned_row_id_display_rows(
+            session_messages
+        )
         if owner_positions is not None:
             owner_positions.clear()
             owner_positions.update(_display_exact_owner_positions(session, session_messages))
@@ -13641,6 +13650,7 @@ def _webui_sidecar_lineage_messages_for_display(session, *, max_hops: int = 20, 
         getattr(session, "messages", []) or [],
         truncation_watermark=None,
     )
+    merged = _collapse_token_owned_row_id_display_rows(merged)
     projected_owners = _display_exact_owner_positions(session, merged)
     if owner_positions is not None:
         owner_positions.clear()
@@ -22213,9 +22223,16 @@ def handle_post(handler, parsed) -> bool:
                 s = None
             if s is None:
                 return bad(handler, "Session not found", 404)
+            from api.models import _display_keep_count_to_saved_keep_count
             from api.session_ops import truncate_session_at_keep
 
-            old_msg_count, old_ctx_count = truncate_session_at_keep(s, keep)
+            # Edit/truncate keep_count comes from the displayed transcript,
+            # which hides same-row-id token-owned projections the saved
+            # sidecar keeps; translate the cut back before slicing s.messages.
+            saved_keep = _display_keep_count_to_saved_keep_count(
+                getattr(s, "messages", None) or [], keep
+            )
+            old_msg_count, old_ctx_count = truncate_session_at_keep(s, saved_keep)
             s.save()
             _publish_saved_session(body["session_id"], s)
             logger.info(
