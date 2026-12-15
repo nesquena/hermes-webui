@@ -22223,9 +22223,16 @@ def handle_post(handler, parsed) -> bool:
                 s = None
             if s is None:
                 return bad(handler, "Session not found", 404)
+            from api.models import _display_keep_count_to_saved_keep_count
             from api.session_ops import truncate_session_at_keep
 
-            old_msg_count, old_ctx_count = truncate_session_at_keep(s, keep)
+            # Edit/truncate keep_count comes from the displayed transcript,
+            # which hides same-row-id token-owned projections the saved
+            # sidecar keeps; translate the cut back before slicing s.messages.
+            saved_keep = _display_keep_count_to_saved_keep_count(
+                getattr(s, "messages", None) or [], keep
+            )
+            old_msg_count, old_ctx_count = truncate_session_at_keep(s, saved_keep)
             s.save()
             _publish_saved_session(body["session_id"], s)
             logger.info(

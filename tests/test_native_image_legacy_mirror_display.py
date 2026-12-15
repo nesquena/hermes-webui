@@ -245,3 +245,90 @@ def test_get_session_hides_unpaired_legacy_rows_in_full_and_limited_paths(
     assert RECALL_NOTE not in dumped
     assert PLUGIN_NOTE not in dumped
     assert mirror not in dumped
+
+
+def test_edit_later_turn_after_collapsed_image_turn_keeps_history(monkeypatch, tmp_path):
+    """Editing a later turn uses the displayed cut, not the saved raw index."""
+    from io import BytesIO
+
+    import api.models as models
+    import api.routes as routes
+
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    monkeypatch.setattr(models, "SESSION_DIR", session_dir)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", session_dir / "_index.json")
+    monkeypatch.setattr(routes, "SESSION_DIR", session_dir)
+    models.SESSIONS.clear()
+
+    seed, state_row, mirror, _ = _legacy_unpaired_image_turn(agent_row_id=1)
+    seed.messages.append({
+        "role": "user", "content": "Later question", "timestamp": 1000.0,
+    })
+    seed.messages.append({
+        "role": "assistant", "content": "Later answer", "timestamp": 1001.0,
+    })
+    seed.messages.append({
+        "role": "user", "content": "Edit me", "timestamp": 1002.0,
+    })
+    session = models.Session(
+        session_id="native-image-edit-route",
+        workspace="/fixture",
+        model="fixture-model",
+        context_length=128_000,
+        messages=seed.messages,
+        context_messages=seed.context_messages,
+        source_tag="webui",
+        session_source="webui",
+    )
+    session.save(skip_index=True)
+
+    display = models._collapse_token_owned_row_id_display_rows(session.messages)
+    display_contents = [m.get("content") for m in display]
+    edit_index = next(
+        index for index, message in enumerate(display)
+        if message.get("role") == "user" and message.get("content") == "Edit me"
+    )
+    assert display_contents[:edit_index] == [
+        "Describe this image",
+        "A neutral sample image.",
+        "Later question",
+        "Later answer",
+    ]
+    assert len(display) < len(session.messages)
+
+    body = json.dumps({
+        "session_id": "native-image-edit-route",
+        "keep_count": edit_index,
+    }).encode()
+    monkeypatch.setattr(routes, "_check_csrf", lambda handler: True)
+    captured = {}
+    monkeypatch.setattr(
+        routes,
+        "j",
+        lambda handler, payload, status=200, **kwargs: (
+            captured.update(payload=payload, status=status) or payload
+        ),
+    )
+    handler = SimpleNamespace(
+        headers={"Content-Length": str(len(body))},
+        rfile=BytesIO(body),
+    )
+    routes.handle_post(handler, SimpleNamespace(path="/api/session/truncate"))
+
+    assert captured.get("status") == 200, captured
+    loaded = models.Session.load("native-image-edit-route")
+    assert loaded is not None
+    saved_contents = [m.get("content") for m in loaded.messages]
+    assert "Later question" in saved_contents
+    assert "Later answer" in saved_contents
+    assert "Edit me" not in saved_contents
+    assert [
+        m.get("content")
+        for m in models._collapse_token_owned_row_id_display_rows(loaded.messages)
+    ] == [
+        "Describe this image",
+        "A neutral sample image.",
+        "Later question",
+        "Later answer",
+    ]

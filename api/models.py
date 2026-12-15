@@ -14331,8 +14331,8 @@ def _stamp_pending_source_for_display(session, state_messages):
     return state_messages
 
 
-def _collapse_token_owned_row_id_display_rows(messages):
-    """Drop duplicate projections of one durable row from a display list.
+def _token_owned_row_id_display_drop_indices(messages):
+    """Indices of same-row-id projections a display view drops.
 
     A persisted native-image turn can leave the sidecar holding the clean
     submitted checkpoint next to same-row-id state-mirror / rich projections
@@ -14379,12 +14379,44 @@ def _collapse_token_owned_row_id_display_rows(messages):
                 break
         else:
             drop.update(index for index, _ in rows if index != owner_index)
+    return drop
+
+
+def _collapse_token_owned_row_id_display_rows(messages):
+    """Drop duplicate projections of one durable row from a display list."""
+    messages = list(messages or [])
+    drop = _token_owned_row_id_display_drop_indices(messages)
     if not drop:
         return messages
     return [
         message for index, message in enumerate(messages)
         if index not in drop
     ]
+
+
+def _display_keep_count_to_saved_keep_count(messages, keep):
+    """Translate a collapsed display cut into a saved-list slice index.
+
+    Display views hide same-row-id token-owned projections while
+    ``session.messages`` keeps them, but edit/truncate callers compute their
+    keep_count from the displayed rows. Slicing the raw list at the display
+    index would cut earlier by one row per hidden copy, deleting history that
+    was still visible. Map the cut onto the saved list instead.
+    """
+    messages = list(messages or [])
+    try:
+        keep = int(keep)
+    except (TypeError, ValueError):
+        return keep
+    if keep <= 0 or not messages:
+        return max(0, keep)
+    drop = _token_owned_row_id_display_drop_indices(messages)
+    if not drop:
+        return keep
+    kept_indices = [index for index in range(len(messages)) if index not in drop]
+    if keep >= len(kept_indices):
+        return len(messages)
+    return kept_indices[keep]
 
 
 def _suppress_native_image_display_mirrors(
