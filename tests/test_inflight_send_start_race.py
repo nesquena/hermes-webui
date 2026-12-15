@@ -53,7 +53,9 @@ def test_stale_inflight_purge_preserves_current_send_before_stream_id_exists():
     """Sidebar cleanup must not delete the active send before /api/chat/start responds."""
     body = _strip_js_comments(_function_body(SESSIONS_JS, "_purgeStaleInflightEntries"))
 
-    assert "_sendInProgress" in body and "_sendInProgressSid" in body, (
+    # #9498: the skip asks about THIS entry's chat, so a second chat's send
+    # cannot take the first chat's start-window protection away.
+    assert "_sendInProgressFor(sid)" in body, (
         "_purgeStaleInflightEntries() should skip the current send while start is in progress"
     )
     skip_idx = body.index("_sendInProgress")
@@ -74,7 +76,7 @@ def test_idle_reconcile_preserves_current_send_before_stream_id_exists():
     against comment-stripped source so a comment can't satisfy the check.
     """
     body = _strip_js_comments(_function_body(SESSIONS_JS, "_reconcileActiveSessionIdleStateFromList"))
-    assert "_sendInProgress" in body and "_sendInProgressSid" in body, (
+    assert "_sendInProgressFor(sid)" in body, (
         "_reconcileActiveSessionIdleStateFromList() must skip the active mid-send session"
     )
     guard_idx = body.index("_sendInProgress")

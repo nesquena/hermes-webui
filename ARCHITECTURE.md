@@ -861,6 +861,18 @@ Where the bindings take effect:
   own profile; the root/default project claims default-profile (and unprofiled
   legacy) rows. `_profiles_match` handles the renamed-root alias for the bind.
 
+### 4.13 External Skill Directories per Profile
+
+The Agent's `get_external_skills_dirs()` reads `skills.external_dirs` from the
+process profile's `config.yaml`. Skills API lookups are per request, so
+`_active_skill_search_dirs()` in `api/routes.py` calls
+`api.skill_runtime.profile_external_skill_dirs()` for the profile that owns the
+request's local skills dir instead. It reads the request profile's own config and resolves each entry as the
+Agent does: `$VAR`/`${VAR}` in one pass (an unknown variable stays literal), `~`,
+relative paths from the profile home, the local `skills/` dir and missing
+directories skipped. Variables come from `profile_env_binding()` (§8.1), with
+`HOME` set to the WebUI's shell home. The live process environment is never read.
+
 
 ---
 
@@ -1872,12 +1884,37 @@ Complete list of all HTTP endpoints as of Sprint 1 (v0.3).
                                   runtime_ledger_unavailable); files and rows are kept.
                                -> 500 {"ok": false, "error": "state_db_cleanup_failed"}
                                   when the state.db delete fails; files are kept.
+                               -> 500 {"ok": false, "error": "delete_tombstone_failed",
+                                  "action": "session_delete", "tombstone_persist_failed": true}
+                                  when the durable "this WebUI session was deleted" marker
+                                  cannot be written. Every other step of that delete has already
+                                  run at that point (sidecar, state.db rows, attachments,
+                                  journals), so the error does not mean the transcript was left
+                                  intact — it means the marker that keeps the id from coming
+                                  back as a recoverable foreign session is missing; retrying
+                                  the same delete records the marker and answers {"ok": true}.
     /api/chat/start            {"session_id", "message", "model"?, "workspace"?}
                                -> {"stream_id", "session_id"}. Starts agent daemon thread.
     /api/chat                  (fallback, sync) {"session_id", "message", "model"?, "workspace"?}
                                -> blocks until agent finishes. Returns full result.
-    /api/share/create          {"session_id"} -> creates or refreshes a public read-only snapshot link
-    /api/share/revoke          {"session_id"} -> revokes the current public snapshot link
+    /api/share/create          {"session_id"} -> creates or refreshes a public read-only snapshot link.
+                               A recorded token is reused only while its snapshot is live: a
+                               revoked token is never republished (the handler checks it, and
+                               the snapshot writer leaves a revoked file untouched and mints a
+                               new token), so an old URL stays dead for anyone who kept it.
+    /api/share/revoke          {"session_id"} -> revokes the current public snapshot link.
+                               The token is resolved from the durable session sidecar under a
+                               per-session *share* lock (create/revoke only — never the agent
+                               turn lock) and not from the LRU-cached session, whose share
+                               fields are not part of the cache freshness check. The session is
+                               re-read inside that lock, so a concurrent writer's save is not
+                               reverted. The call fails with an error if the snapshot still
+                               resolves afterwards, and a session with no share revokes
+                               idempotently with {"ok": true}.
+                               Both calls patch only the two share fields in the sidecar, and a
+                               whole-session save made from a copy loaded before that patch
+                               keeps the persisted share pair instead of writing back its own
+                               stale one.
     /api/approval/respond      {"session_id", "choice": once|session|always|deny}
                                -> {"ok": true, "choice": choice}
 
@@ -2177,9 +2214,10 @@ server.py line count progression: 1778 (S1) -> 1042 (S5) -> 903 (S6)
 
 #### New Endpoints
 
-    POST /api/crons/create   {prompt, schedule, name?, deliver?, skills?, model?}
+    POST /api/crons/create   {prompt, schedule, name?, deliver?, skills?, model?, enabled?}
                              -> {ok: true, job: {...}} or 400 on invalid schedule/missing fields.
-                             Uses cron.jobs.create_job() directly.
+                             Uses cron.jobs.create_job() directly. enabled: false (sent by
+                             Duplicate) stores the job paused; any other value creates it active.
     GET  /api/session/export ?session_id=X
                              -> full session JSON with Content-Disposition: attachment header.
                              Includes all messages, workspace, model, timestamps.
