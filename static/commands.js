@@ -1784,7 +1784,64 @@ async function cmdSteer(args){
     return;
   }
   if(!S.session){showToast(t('no_active_session'));return;}
-  await _trySteer(msg, /*explicitSteer=*/true);
+  // #7781 review 2026-12-04 (owner capture): snapshot the issuing chat, run
+  // and staged files BEFORE the resolver await below. _trySteer captures
+  // its own owner when it is CALLED, so a chat switch while the skill
+  // content is loading would make it adopt the other chat's session id
+  // and hand it this chat's skill body and files. The snapshot is what
+  // lets us detect that switch and stop instead.
+  const _steerOwner=_steerCaptureOwner();
+  // #7781 review 2026-11-30: an EXPLICIT /steer of a plugin-qualified command
+  // is a skill invocation too. Resolve it the same way the busy Send branch
+  // does, so the steered text carries the skill body and the dead-run
+  // recovery has a real payload to hand to the next turn.
+  let steerText=msg;
+  let resolvedPayload=false;
+  if(typeof _loadPluginSkillForCommand==='function'&&typeof _buildPluginSkillSteerPayload==='function'&&msg.startsWith('/')){
+    const _cmd=typeof parseCommand==='function'&&parseCommand(msg);
+    if(_cmd&&String(_cmd.name||'').indexOf(':')>=0){
+      let _resolved=null;
+      let _error=null;
+      try{
+        _resolved=await _loadPluginSkillForCommand(_cmd.name,_steerOwner.sid);
+      }catch(e){_error=e;}
+      // #7781 review 2026-12-04 (owner capture): the chat that issued this
+      // The chat may have been replaced while the content loaded. Its skill
+      // body and its staged files belong to THAT chat — delivering them under
+      // the chat now on screen would put one chat's content into another
+      // chat's run. Stop here, and hand the command back to the chat that
+      // issued it (its newer draft text and files are kept).
+      if(!_steerOwnerStillHolds(_steerOwner)){
+        _steerRestoreToOwner(_steerOwner,_steerRestoreText(msg,true));
+        return;
+      }
+      if(_error){
+        showToast(`Plugin skill error: ${_error&&_error.message||_error}`,3500);
+        // #7781 review 2026-12-04 (greptile P1): the busy send() path already
+        // cleared the composer, so a failed skill load would lose the command
+        // and its instructions. Hand it back to the chat that issued it —
+        // the owner-aware restore keeps any newer draft the user typed.
+        _steerRestoreToOwner(_steerOwner,_steerRestoreText(msg,true));
+        return;
+      }
+      if(_resolved){
+        steerText=_buildPluginSkillSteerPayload(_resolved,_cmd.args);
+        resolvedPayload=true;
+      }
+    }
+  }
+  // The chat may have been replaced between the resolver await and here.
+  // Check once more: _trySteer would otherwise capture the NEW chat.
+  if(!_steerOwnerStillHolds(_steerOwner)){
+    _steerRestoreToOwner(_steerOwner,_steerRestoreText(msg,true));
+    return;
+  }
+  // #7781 review 2026-12-04 (greptile P1): hand the captured owner to
+  // _trySteer. It would otherwise read the session/run/files that are current
+  // NOW — after the await those may be a different chat's, and files staged
+  // for the user's NEXT message would ride this steer (and be removed from
+  // the tray on acceptance).
+  await _trySteer(steerText, /*explicitSteer=*/true, {restoreText:msg, resolvedPayload:resolvedPayload, owner:_steerOwner});
 }
 
 function _steerFailureMessageKey(fallback) {
@@ -1814,7 +1871,14 @@ function _showSteerIndicator(text){
   if(typeof scrollToBottom==='function') scrollToBottom();
 }
 
-function _showSteerRecovery(msg, explicitSteer, fallback) {
+function _showSteerRecovery(msg, explicitSteer, fallback, restoreText, resolvedPayload) {
+  // `resolvedPayload` states that the steered text IS an assembled plugin
+  // skill payload. It may arrive as a boolean or as an options bag
+  // ({resolvedPayload:true}) so a caller can pass its own option set through
+  // without inventing another positional slot.
+  const carriesResolvedPayload=!!(resolvedPayload&&typeof resolvedPayload==='object'
+    ?resolvedPayload.resolvedPayload
+    :resolvedPayload);
   const inner = document.getElementById('msgInner');
   if (!inner) return;
   const old = inner.querySelector('.steer-recovery');
@@ -1831,16 +1895,45 @@ function _showSteerRecovery(msg, explicitSteer, fallback) {
   retryBtn.addEventListener('click', () => {
     el.remove();
     if(_steerFallbackIsDeadRun(fallback)&&typeof send==='function'){
-      if(explicitSteer){
+      // #7781 review 2026-11-23 [CORE]: a dead-run retry must start the next
+      // turn with the SAME skill body. `literalSlash` skips the plugin
+      // resolver, so restoring only the short command dropped the assembled
+      // payload and the new turn ran without its skill.
+      // #7781 review 2026-11-30: the payload gate used to be `explicitSteer`,
+      // which only the EXPLICIT /steer producer satisfied. The NORMAL producer
+      // — the busy Send branch — assembles the very same skill payload and
+      // steers it, so its dead-run retry dropped the body too. The producer
+      // now states plainly whether the steered text IS a resolved plugin
+      // skill payload (`resolvedPayload`), and that flag — not the steer
+      // flavour — decides whether the retry carries the payload.
+      //
+      // When the payload is carried, send() receives it WITHOUT literalSlash:
+      // it no longer parses as a plugin command, so send() passes it through
+      // untouched and the next turn starts with the skill body. A plain
+      // (unresolved) steer keeps literalSlash's verbatim behaviour.
+      // The payload goes into the composer first, because send() reads its
+      // text from there — carrying the payload without putting it there would
+      // re-send the short command and drop the body all over again.
+      const assembled=String(msg||'');
+      const visible=String(restoreText!=null?restoreText:msg||'');
+      const carriesPayload=carriesResolvedPayload&&!!assembled&&assembled!==visible;
+      const payload=carriesPayload?assembled:null;
+      // send() takes its text from the composer, so a carried payload has to
+      // BE the composer content — otherwise the retry would re-send the short
+      // command and drop the skill body again.
+      if(payload||explicitSteer){
         const inp=$('msg');
         if(inp){
-          inp.value=String(msg||'').trim();
+          // `msg` may be the assembled skill payload while `restoreText` is
+          // the short command the user typed. This applies to the normal busy
+          // Send producer as well as the explicit /steer one.
+          inp.value=(payload||visible).trim();
           if(typeof autoResize==='function')autoResize();
         }
       }
-      void send({literalSlash:true}).catch(console.error);
+      void send(payload?{}:{literalSlash:true}).catch(console.error);
     }else{
-      void _trySteer(msg, explicitSteer).catch(console.error);
+      void _trySteer(msg, explicitSteer, {restoreText:restoreText!=null?restoreText:undefined}).catch(console.error);
     }
   });
   el.appendChild(retryBtn);
@@ -1879,6 +1972,76 @@ function _steerUploadedAttachmentPaths(uploaded){
 
 function _steerOwnerIsCurrent(ownerSid){
   return !!(ownerSid&&typeof S!=='undefined'&&S.session&&S.session.session_id===ownerSid);
+}
+
+// #7781 review 2026-12-04 (owner capture): a steer whose payload is resolved
+// over the network must snapshot its owner BEFORE the first await. _trySteer
+// captures the session/run/files when it is called, so without a snapshot
+// taken by the caller the steer adopts whichever chat happens to be active
+// after the resolver answered — another chat's session id would then carry
+// this chat's skill body and staged files.
+function _steerOwnerDraftSignature(ownerSid){
+  try{
+    if(typeof _composerDraftLastPayloadBySid==='undefined'||!_composerDraftLastPayloadBySid
+      ||typeof _composerDraftLastPayloadBySid.get!=='function')return null;
+    const sig=_composerDraftLastPayloadBySid.get(ownerSid);
+    return (typeof sig==='string'&&sig)?sig:null;
+  }catch(_error){ return null; }
+}
+
+function _steerCaptureOwner(){
+  const sid=(typeof S!=='undefined'&&S.session&&S.session.session_id)||null;
+  return {
+    sid,
+    // The run this steer belongs to. Same expression _trySteer uses, so the
+    // comparison below is exact.
+    streamId:(typeof S!=='undefined'&&(S.activeStreamId||(S.session&&S.session.active_stream_id)))||null,
+    // The files staged at issue time: the ownership they belong to.
+    files:(typeof S!=='undefined'&&Array.isArray(S.pendingFiles))?[...S.pendingFiles]:[],
+    draftSignature:_steerOwnerDraftSignature(sid),
+  };
+}
+
+function _steerCurrentStreamId(){
+  return (typeof S!=='undefined'&&(S.activeStreamId||(S.session&&S.session.active_stream_id)))||null;
+}
+
+// True while the captured owner is still the chat on screen AND still owns
+// the captured run.
+//
+// A chat that switched away is a different owner: stop.
+// A run that was REPLACED (the captured turn ended and another one started)
+// is a different run: the skill body was resolved for the old turn, so it
+// must not ride the new one — stop.
+// A run that merely ENDED (no replacement) is the dead-run case _trySteer
+// already owns: it must still be allowed to try, so the approved recovery
+// strip appears.
+//
+// NOTE: the ORDINARY busy producer (messages.js) fences the SESSION only —
+// a replaced run in the same chat is not caught there. This producer fences
+// the run as well. The asymmetry is deliberate for this round: the
+// maintainer's finding is about the EXPLICIT producer's missing owner
+// capture, and asked to keep the ordinary producer's existing repairs.
+function _steerOwnerStillHolds(owner){
+  if(!owner||!owner.sid)return false;
+  if(!_steerOwnerIsCurrent(owner.sid))return false;
+  if(owner.streamId){
+    const current=_steerCurrentStreamId();
+    if(current&&current!==owner.streamId)return false;
+  }
+  return true;
+}
+
+// Hand the command back to the chat that issued it. messages.js's
+// _restoreCommandToOwnerChat keeps that chat's newer draft text and its
+// staged files, and never rewrites the chat now on screen.
+function _steerRestoreToOwner(owner, restoreText){
+  if(!owner||!owner.sid||!restoreText)return false;
+  if(typeof _restoreCommandToOwnerChat!=='function')return false;
+  try{
+    _restoreCommandToOwnerChat(owner.sid,restoreText,owner.files,owner.draftSignature);
+    return true;
+  }catch(_error){ return false; }
 }
 
 function _steerFallbackIsDeadRun(fallback){
@@ -2167,12 +2330,33 @@ async function _steerTextWithPendingFiles(msg, ownerSid, filesSnapshot){
   return base?`${base}\n\n${note}`:note;
 }
 
-async function _trySteer(msg, explicitSteer){
+async function _trySteer(msg, explicitSteer, opts){
   let result=null;
   const originalMsg=String(msg||'').trim();
-  const ownerSid=(typeof S!=='undefined'&&S.session&&S.session.session_id)||null;
-  const ownerStreamId=(typeof S!=='undefined'&&(S.activeStreamId||(S.session&&S.session.active_stream_id)))||null;
-  const pendingFilesSnapshot=typeof S!=='undefined'&&Array.isArray(S.pendingFiles)?[...S.pendingFiles]:[];
+  // #7781 review 2026-11-23: a plugin-qualified invocation steers the skill
+  // directive + body, but every draft/indicator/recovery surface must keep
+  // the SHORT command the user typed. Callers pass it as opts.restoreText;
+  // callers without opts keep the pre-existing behaviour unchanged.
+  const restoreMsg=String(opts&&opts.restoreText!=null?opts.restoreText:originalMsg).trim();
+  // #7781 review 2026-12-04: a caller that already resolved a payload over
+  // the network passes the owner it captured BEFORE that await (opts.owner).
+  // Without it this helper would read the session/run/files that are current
+  // NOW — which, after a chat switch, belong to a DIFFERENT chat. The
+  // snapshot is the caller's authority; callers without opts keep the
+  // pre-existing behaviour (read the live state).
+  const _owner=opts&&opts.owner?opts.owner:null;
+  const ownerSid=(_owner&&_owner.sid)
+    ?_owner.sid
+    :((typeof S!=='undefined'&&S.session&&S.session.session_id)||null);
+  const ownerStreamId=(_owner&&_owner.streamId!=null)
+    ?_owner.streamId
+    :((typeof S!=='undefined'&&(S.activeStreamId||(S.session&&S.session.active_stream_id)))||null);
+  // The files that belong to THIS steer. A caller that captured them earlier
+  // keeps its own list: files the user staged for their NEXT message while
+  // the skill loaded must not ride this steer (and must stay in the tray).
+  const pendingFilesSnapshot=(_owner&&Array.isArray(_owner.files))
+    ?[..._owner.files]
+    :(typeof S!=='undefined'&&Array.isArray(S.pendingFiles)?[...S.pendingFiles]:[]);
   const ownerProfile=typeof S!=='undefined'&&(S.activeProfile||'default');
   const ownerModelState=typeof _chatPayloadModelState==='function'
     ? _chatPayloadModelState()
@@ -2185,12 +2369,12 @@ async function _trySteer(msg, explicitSteer){
     if(_steerOwnerIsCurrent(ownerSid)){
       const inp=$('msg');
       if(inp){
-        inp.value=_steerRestoreText(originalMsg,explicitSteer);
+        inp.value=_steerRestoreText(restoreMsg,explicitSteer);
         if(typeof autoResize==='function')autoResize();
       }
       if(typeof renderTray==='function')renderTray();
     }else{
-      await _steerPersistDraftForOwner(ownerSid,originalMsg,explicitSteer,pendingFilesSnapshot);
+      await _steerPersistDraftForOwner(ownerSid,restoreMsg,explicitSteer,pendingFilesSnapshot);
     }
     _steerSetComposerStatusForOwner(ownerSid,'');
     showToast(`${t('upload_failed')}${e&&e.message?e.message:e}`,3500);
@@ -2200,12 +2384,12 @@ async function _trySteer(msg, explicitSteer){
     if(_steerOwnerIsCurrent(ownerSid)){
       const inp=$('msg');
       if(inp){
-        inp.value=_steerRestoreText(originalMsg,explicitSteer);
+        inp.value=_steerRestoreText(restoreMsg,explicitSteer);
         if(typeof autoResize==='function')autoResize();
       }
       if(typeof renderTray==='function')renderTray();
     }else{
-      await _steerPersistDraftForOwner(ownerSid,originalMsg,explicitSteer,pendingFilesSnapshot);
+      await _steerPersistDraftForOwner(ownerSid,restoreMsg,explicitSteer,pendingFilesSnapshot);
     }
     showToast(t('cmd_steer_no_msg'));
     return false;
@@ -2237,9 +2421,9 @@ async function _trySteer(msg, explicitSteer){
     if(_steerDraftRevision(ownerSid)===inflight.rev){
       // No draft saved since submit: clear like an accepted steer (also drops a
       // debounced prefix of the submitted text).
-      if(typeof _clearComposerDraft==='function') _clearComposerDraft(ownerSid,_steerRestoreText(originalMsg,explicitSteer),pendingFilesSnapshot);
+      if(typeof _clearComposerDraft==='function') _clearComposerDraft(ownerSid,_steerRestoreText(restoreMsg,explicitSteer),pendingFilesSnapshot);
     }else{
-      _steerRetireOwnedDraft(ownerSid,{text:_steerRestoreText(originalMsg,explicitSteer),files:pendingFilesSnapshot,rev:_steerDraftRevision(ownerSid)});
+      _steerRetireOwnedDraft(ownerSid,{text:_steerRestoreText(restoreMsg,explicitSteer),files:pendingFilesSnapshot,rev:_steerDraftRevision(ownerSid)});
     }
     return true;
   }
@@ -2255,7 +2439,7 @@ async function _trySteer(msg, explicitSteer){
       acc.push(steerText);
       _steerAcceptedBySid.set(ownerSid,acc);
     }
-    if(ownerSid&&typeof _clearComposerDraft==='function') _clearComposerDraft(ownerSid,_steerRestoreText(originalMsg,explicitSteer),pendingFilesSnapshot);
+    if(ownerSid&&typeof _clearComposerDraft==='function') _clearComposerDraft(ownerSid,_steerRestoreText(restoreMsg,explicitSteer),pendingFilesSnapshot);
     // Show a transient steer indicator in the chat (NOT in S.messages — it must
     // survive the done event's S.messages=d.session.messages replacement).
     // The indicator self-removes when the turn completes (done/cancel/error
@@ -2269,7 +2453,7 @@ async function _trySteer(msg, explicitSteer){
         const _remaining=S.pendingFiles.filter(f=>!_delivered.has(f));
         if(_remaining.length!==S.pendingFiles.length){S.pendingFiles=_remaining;if(typeof renderTray==='function')renderTray();}
       }
-      _showSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot));
+      _showSteerIndicator(_steerIndicatorText(restoreMsg,pendingFilesSnapshot));
     }
     showToast(t('cmd_steer_delivered'),2500);
     return true;
@@ -2277,14 +2461,16 @@ async function _trySteer(msg, explicitSteer){
   if(result&&result.fallback==='gateway_steer_queued'&&typeof queueSessionMessage==='function'){
     _steerUploadCache=null;
     queueSessionMessage(ownerSid,{
-      text:originalMsg,
+      // #7781: keep the SHORT command so the queue drain re-enters send()'s
+      // idle resolver and attaches the skill body losslessly.
+      text:restoreMsg,
       files:pendingFilesSnapshot,
       model:ownerModelState.model,
       model_provider:ownerModelState.model_provider,
       profile:ownerProfile,
     });
     if(typeof updateQueueBadge==='function')updateQueueBadge(ownerSid);
-    if(ownerSid&&typeof _clearComposerDraft==='function') _clearComposerDraft(ownerSid,_steerRestoreText(originalMsg,explicitSteer),pendingFilesSnapshot);
+    if(ownerSid&&typeof _clearComposerDraft==='function') _clearComposerDraft(ownerSid,_steerRestoreText(restoreMsg,explicitSteer),pendingFilesSnapshot);
     if(_steerOwnerIsCurrent(ownerSid)&&typeof S!=='undefined'&&Array.isArray(S.pendingFiles)&&S.pendingFiles.length&&pendingFilesSnapshot.length){
       const _queued=new Set(pendingFilesSnapshot);
       const _remaining=S.pendingFiles.filter(f=>!_queued.has(f));
@@ -2299,7 +2485,7 @@ async function _trySteer(msg, explicitSteer){
   const fallbackCode = result && result.fallback;
   const deadRunFallback = _steerFallbackIsDeadRun(fallbackCode);
   const applyCurrentFailure = !deadRunFallback||_steerOwnerStreamIsCurrent(ownerSid,ownerStreamId);
-  const restoreText=_steerRestoreText(originalMsg,explicitSteer);
+  const restoreText=_steerRestoreText(restoreMsg,explicitSteer);
   // A draft saved or typed during the request is newer than the steer: keep it.
   let restored=_steerDraftRevision(ownerSid)===inflight.rev;
   if(_steerOwnerIsCurrent(ownerSid)&&applyCurrentFailure){
@@ -2312,7 +2498,7 @@ async function _trySteer(msg, explicitSteer){
     }
     if(typeof renderTray==='function')renderTray();
   }else if(restored){
-    await _steerPersistDraftForOwner(ownerSid,originalMsg,explicitSteer,pendingFilesSnapshot);
+    await _steerPersistDraftForOwner(ownerSid,restoreMsg,explicitSteer,pendingFilesSnapshot);
   }
   if(uncertain){
     // rev identifies the restored draft itself; later saves are newer drafts.
@@ -2325,7 +2511,7 @@ async function _trySteer(msg, explicitSteer){
   }
   const clearedDeadRun=deadRunFallback&&_steerClearCurrentOwnerDeadRun(ownerSid,ownerStreamId);
   if(!deadRunFallback||applyCurrentFailure)showToast(t(_steerFailureMessageKey(fallbackCode)), 3500);
-  if(_steerOwnerIsCurrent(ownerSid)&&(!deadRunFallback||clearedDeadRun)) _showSteerRecovery(originalMsg, explicitSteer, fallbackCode);
+  if(_steerOwnerIsCurrent(ownerSid)&&(!deadRunFallback||clearedDeadRun)) _showSteerRecovery(originalMsg, explicitSteer, fallbackCode, restoreMsg, !!(opts&&opts.resolvedPayload));
   return false;
 }
 
@@ -2808,7 +2994,34 @@ function _buildSkillCommandEntry(skill){
   const slug=_skillCommandSlug(skillName);
   if(!slug)return null;
   if(_getReservedSlashCommandSlugs().has(slug)) return null;
-  return{name:slug,desc:String(skill&&skill.description||'').trim()||t('slash_skill_desc'),source:'skill',skillName};
+  // Registry-qualified names (``namespace:skill``) are the plugin manager's
+  // canonical identity: send() and cmdUse() match them verbatim against the
+  // /api/skills rows, so the picker must insert the qualified name EXACTLY
+  // as registered — but ONLY for plugin rows. A directory skill saved with a
+  // colon in its name (the save endpoint accepts ``local:under_score``) is
+  // not a qualified identity: the installed agent resolves the master slug
+  // spelling (``/localunder-score``), and the verbatim
+  // ``/local:under_score`` entry dispatched a literal no skill row resolves
+  // (PR #7781 re-gate, SILENT). Slug-normalization (``_``→``-``, ``:``
+  // stripping) therefore still applies to every non-plugin row, and the
+  // typed autocomplete matches either separator spelling via
+  // _slashCommandSlugVariants.
+  const entryName=skill&&skill.source==='plugin'?skillName:slug;
+  // Carry the plugin namespace through so the picker can render a
+  // ``Plugin: <namespace>`` hint and the dropdown labels plugin skills
+  // distinctly. The ``source`` field stays ``"skill"`` (the picker badge
+  // renders the same way for directory and plugin skills), while
+  // ``plugin`` is the namespace extracted from the qualified name (#7770).
+  // A colon-bearing DIRECTORY skill must not be tagged: it is not
+  // plugin-registered, and the ``Plugin:`` hint would misattribute it.
+  const entry={name:entryName,desc:String(skill&&skill.description||'').trim()||t('slash_skill_desc'),source:'skill',skillName};
+  if(skill&&skill.source==='plugin'&&skill.plugin){
+    entry.plugin=String(skill.plugin);
+  }else if(skill&&skill.source==='plugin'&&skillName.includes(':')){
+    const ns=skillName.split(':',1)[0];
+    if(ns) entry.plugin=ns;
+  }
+  return entry;
 }
 function _buildBundleCommandEntry(bundle){
   const slug=_skillCommandSlug(bundle&&bundle.name);
@@ -2965,12 +3178,20 @@ function showCmdDropdown(matches){
       : '';
     if(c.source==='skill') el.classList.add('cmd-item-skill');
     if(isPath) el.classList.add('cmd-item-path');
+    // Surface the plugin namespace inline so users see where the skill comes
+    // from without losing the row to a separate column. The qualified name
+    // (``superpowers:brainstorming``) is already the visible label, so the
+    // description only needs a ``Plugin: <ns>`` tag when the namespace is
+    // not obvious from the label itself (#7770).
+    const descText=c.source==='skill'&&c.plugin&&!String(c.name||'').startsWith(`${c.plugin}:`)
+      ? `${c.desc||''} · Plugin: ${esc(c.plugin)}`.trim()
+      : (c.desc||'');
     const nameHtml=isPath
       ? `<div class="cmd-item-name"><span class="cmd-item-path-value">${esc(c.value)}</span></div>`
       : isSubArg
       ? `<div class="cmd-item-name"><span class="cmd-item-parent">/${esc(c.parent)}</span> <span class="cmd-item-subarg">${esc(c.value)}</span></div>`
       : `<div class="cmd-item-name">/${esc(c.name)}${usage}${badge}</div>`;
-    const descHtml=`<div class="cmd-item-desc">${esc(c.desc)}</div>`;
+    const descHtml=`<div class="cmd-item-desc">${esc(descText)}</div>`;
     el.innerHTML=`${nameHtml}${descHtml}`;
     el.onmousedown=(e)=>{
       e.preventDefault();
