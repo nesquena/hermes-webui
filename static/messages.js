@@ -2237,6 +2237,7 @@ async function send(){
   // multiple passes, and correct when only a paginated tail is loaded). Same
   // hidden-row rule as the updater in sessions.js.
   let _localVisibleBeforePush=null;
+  let _optimisticMessageCountBump=0;
   let optimisticMessages;
   // #9237: only the issuing chat may show its optimistic turn. If the user
   // switched chats during the awaits above, the else branch below keeps the
@@ -2311,6 +2312,10 @@ async function send(){
     if(S.session&&!S.session.pending_started_at) S.session.pending_started_at=Date.now()/1000;
     S.activeStreamId=null;
     if(typeof ensureLiveWorklogShell==='function') ensureLiveWorklogShell();
+  }
+  const _postOptimisticMessageCount=S.session&&Number.isFinite(Number(S.session.message_count))?Number(S.session.message_count):null;
+  if(_preSendMessageCount!==null&&_postOptimisticMessageCount!==null){
+    _optimisticMessageCountBump=Math.max(0,_postOptimisticMessageCount-_preSendMessageCount);
   }
   }else{
     // Off screen: loadSession() shows this turn from INFLIGHT on return.
@@ -2465,12 +2470,25 @@ async function send(){
         return;
       }
     }
+    const _rollbackRejectedOptimisticMessageCount=()=>{
+      // A statusful rejection did not admit this Send. The optimistic sidebar
+      // count is not server authority, so remove exactly this Send's bump;
+      // otherwise a later accepted row at index 0 can look older than the
+      // failed optimistic row and be mistaken for prior history.
+      if(!e||e.status===undefined||e.status===null) return;
+      if(_preSendMessageCount===null||_optimisticMessageCountBump<=0) return;
+      if(!S.session||S.session.session_id!==activeSid) return;
+      const currentCount=Number(S.session.message_count);
+      if(!Number.isFinite(currentCount)) return;
+      S.session.message_count=Math.max(_preSendMessageCount,currentCount-_optimisticMessageCountBump);
+    };
     // #9237: the user switched chats while /api/chat/start was in flight. The
     // failure belongs to activeSid: settle its optimistic state by id and keep
     // the text as its draft, as master does (none for a deleted chat). Never clear, navigate or annotate the chat now
     // on screen. A chat that is still running takes master's queue-and-reload
     // branch below instead, on screen or not.
     if(!_isSessionCurrentPane(activeSid)&&!/session already has an active stream/i.test(errMsg)){
+      _rollbackRejectedOptimisticMessageCount();
       delete INFLIGHT[activeSid];
       if(typeof clearInflightState==='function') clearInflightState(activeSid);
       if(typeof clearOptimisticSessionStreaming==='function') clearOptimisticSessionStreaming(activeSid);
@@ -2501,6 +2519,7 @@ async function send(){
     // re-inject the dead id via _sessionIdFromLocation(), then reset to the
     // empty state instead of pushing a confusing error bubble into the chat.
     if(e&&e.status===404){
+      _rollbackRejectedOptimisticMessageCount();
       try{ localStorage.removeItem('hermes-webui-session'); }catch(_){ }
       try{
         if(typeof _appRootPath==='function') history.replaceState(null,'',_appRootPath());
@@ -2533,6 +2552,7 @@ async function send(){
     if(await _recoverCompressedSend(e,activeSid,_failedSendDraftText,_failedSendFilesSnapshot,_composerDraftClearPromise,_goalContinuationId)) return;
     const conflictActiveStream=/session already has an active stream/i.test(errMsg);
     if(conflictActiveStream){
+      _rollbackRejectedOptimisticMessageCount();
       delete INFLIGHT[activeSid];
       if(typeof clearInflightState==='function') clearInflightState(activeSid);
       stopApprovalPolling();
@@ -2558,6 +2578,7 @@ async function send(){
       }
     }
 
+    _rollbackRejectedOptimisticMessageCount();
     delete INFLIGHT[activeSid];
     stopApprovalPolling();
     stopClarifyPolling();
