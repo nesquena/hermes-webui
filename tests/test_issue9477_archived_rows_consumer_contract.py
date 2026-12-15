@@ -1,21 +1,15 @@
 """#9477 gate certificate: archived rows must keep the ``all_sessions`` contract.
 
-The #9474 split keeps archived ``_index.json`` rows out of the per-row sidecar
-refresh. That is only safe for rows whose index row already carries everything
-the later stages decide from:
+Master parity requires archived ``_index.json`` rows to keep the full
+``all_sessions()`` contract across backfill, sidecar refresh, and runtime
+overlays:
 
-* ``last_message_at`` present, otherwise the base backfill (``_load_session_for_listing``)
-  would have hydrated the row from its sidecar;
-* no runtime state, no lineage/snapshot shape, and metadata complete enough that
-  ``_row_may_need_sidecar_metadata_refresh`` answers False — i.e. rows the base
-  would have passed through the refresh unchanged.
-
-Rows that fail those conditions (legacy index rows with no counts, stale
-zero-message rows whose sidecar is newer, runtime rows) are exactly the ones the
-refresh exists for. Holding them aside silently drops them from
-``all_sessions()`` — and therefore from every consumer: ``/api/sessions``
-``archived_count``, ``/api/sessions/search`` and the session discoverability
-projection — or serves stale metadata.
+* legacy archived index rows missing ``last_message_at`` and counts are
+  backfilled from their sidecar via ``_load_session_for_listing``;
+* stale zero-message archived rows whose sidecar is newer are repaired by the
+  sidecar-metadata refresh;
+* complete, self-contained archived index rows are served from the index with
+  ``is_streaming`` stamped and without unnecessary sidecar reads.
 
 These tests drive the real store: real sidecar written by ``Session.save()``,
 real ``_index.json``, real ``all_sessions()``. No stubbed pipeline.
@@ -80,10 +74,9 @@ def _by_id(rows):
 def test_legacy_archived_row_without_counts_stays_listed(store):
     """A pre-#5854 archived index row has no title/counts; its sidecar does.
 
-    The base pipe backfills it (``last_message_at`` missing) and the row is
-    served. Holding it aside before the backfill leaves an Untitled/zero row
-    that the #1171 keep-filter then drops — the archived session disappears from
-    every ``all_sessions()`` consumer.
+    Master parity: ``all_sessions()`` backfills the row (``last_message_at``
+    missing) so it is served instead of being dropped as an Untitled/zero row
+    by the #1171 keep-filter.
     """
     _save(store, "live", "Live row")
     _save(store, "arch-legacy", "Archived legacy", archived=True)
@@ -100,9 +93,9 @@ def test_stale_zero_archived_row_is_still_repaired_from_its_sidecar(store):
     """A stale zero-count archived row keeps the sidecar's real count.
 
     ``_row_may_need_sidecar_metadata_refresh`` answers True here (zero count
-    with a positive user count and a newer sidecar), so the base overlay always
-    repaired it. Skipping the refresh for it serves ``message_count: 0`` and the
-    old ``last_message_at`` to the archived list and to search.
+    with a positive user count and a newer sidecar), so master parity repairs
+    it from its sidecar instead of serving ``message_count: 0`` and the old
+    ``last_message_at`` to the archived list and to search.
     """
     _save(store, "live", "Live row")
     _save(store, "arch-zero", "Archived zero", archived=True)
@@ -131,11 +124,11 @@ def test_stale_zero_archived_row_is_still_repaired_from_its_sidecar(store):
 
 
 def test_complete_archived_row_skips_its_sidecar_and_keeps_its_fields(store, monkeypatch):
-    """The #9474 win: a self-contained archived row is served from the index.
+    """Master parity: a self-contained archived row is served from the index.
 
     Control for the two cases above — this row must NOT pay a sidecar read, and
-    it must still come back with the same fields the base serves, including the
-    ``is_streaming`` flag ``all_sessions`` stamps on every index row.
+    it must still come back with its index fields and the ``is_streaming`` flag
+    ``all_sessions`` stamps on every index row.
     """
     _save(store, "live", "Live row")
     _save(store, "arch-complete", "Archived complete", archived=True)

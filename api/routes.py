@@ -3274,12 +3274,6 @@ def _build_session_list_cache_payload(
         kwargs = {"diag": diag, "include_lineage_metadata": False}
         if _callable_accepts_kwarg(all_sessions, "sidebar_metadata_only"):
             kwargs["sidebar_metadata_only"] = True
-        if _callable_accepts_kwarg(all_sessions, "include_archived"):
-            # #9474: let all_sessions keep archived rows out of the per-row
-            # sidecar refresh (and the persisted-id recovery probe). Archived
-            # rows are still returned so archived_count and the hidden-ancestor
-            # reference rows below are unchanged.
-            kwargs["include_archived"] = bool(include_archived)
         if _callable_accepts_kwarg(all_sessions, "include_lineage_metadata"):
             return all_sessions(**kwargs)
         # Focused tests and third-party callers sometimes monkeypatch

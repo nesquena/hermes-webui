@@ -1,13 +1,10 @@
-"""#9477 runtime finding: a held-aside archived ancestor must not hide a snapshot.
+"""#9477 runtime finding: an archived ancestor must not hide a snapshot.
 
-The #9474 split holds self-contained archived ``_index.json`` rows out of the
-per-row sidecar refresh. Such a row can still be the only visible member of a
-live row's lineage: ``_stale_snapshot_metadata_refresh_ids`` repairs a stale
-pre-compression snapshot only when its lineage group has a visible,
-non-snapshot row. With the archived parent held aside, the group has none, so a
-legacy zero-count snapshot row keeps ``message_count: 0`` and drops out of the
-sidebar and search, even though its sidecar still has the full history. Master
-keeps the archived parent in the refresh input and repairs the snapshot.
+Master parity keeps archived ``_index.json`` rows in the sidecar-metadata
+refresh input, so ``_stale_snapshot_metadata_refresh_ids`` sees the archived
+parent as the visible non-snapshot member of the lineage group and repairs a
+legacy zero-count pre-compression snapshot from its sidecar instead of letting
+it drop out of the sidebar and search.
 
 Real store, as in the sibling #9477 contract tests: sidecars written by
 ``Session.save()``, the snapshot marked by the real
@@ -113,11 +110,11 @@ def test_snapshot_with_archived_only_visible_ancestor_is_repaired(store, link):
 
 @pytest.mark.parametrize("link", ["parent", "root"])
 def test_resident_ancestor_wins_over_its_held_index_row(store, link):
-    """An in-memory row for a referenced ancestor is newer than its held index row.
+    """An in-memory row for a referenced ancestor wins over its archived index row.
 
-    The ancestor was unarchived and renamed in memory but not saved yet, so its
-    ``_index.json`` row is still archived and held aside. Rejoining it for the
-    lineage refresh must not replace the resident row.
+    Master parity: when the ancestor was unarchived and renamed in memory but
+    not saved yet, its ``_index.json`` row is still archived, and the
+    in-memory overlay must win over the index row during lineage refresh.
     """
     parent = _save(store, "archived-parent", 2, 1000, archived=True)
     fields = {"parent_session_id": parent.session_id} if link == "parent" else {}
@@ -141,7 +138,7 @@ def test_resident_ancestor_wins_over_its_held_index_row(store, link):
 
 
 def test_held_ancestor_is_not_reread_from_its_sidecar(store, monkeypatch):
-    """Rejoining the ancestor for lineage grouping must not undo the #9474 win."""
+    """Master parity: a self-contained archived ancestor does not trigger a sidecar read."""
     _stale_snapshot_store(store)
     read_ids: list[str] = []
     original = store.Session.load_metadata_only.__func__
