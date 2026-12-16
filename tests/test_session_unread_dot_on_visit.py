@@ -499,8 +499,9 @@ def test_visible_tab_message_load_still_syncs_viewed_count():
 def _count_units_script(*, listed: dict, detail: dict, viewed_before: dict, polled: dict | None = None) -> str:
     """Visit a session whose /api/sessions row and /api/session detail report
     message_count in different units, switch to another session, then run a
-    list poll (of the unchanged row unless ``polled`` is given). Reports the viewed record, whether the row reads as
-    unread, and whether the poll left a completion-unread marker."""
+    list poll (of the unchanged row unless ``polled`` is given). Reports the
+    viewed record, whether the row reads as unread, and whether the poll left a
+    completion-unread marker."""
     names = (
         "_getSessionViewedCounts",
         "_saveSessionViewedCounts",
@@ -661,3 +662,28 @@ def test_reply_after_the_visit_still_marks_the_session_unread():
     assert out["unreadAfterVisit"] is False
     assert out["marker"] is True
     assert out["unreadAfterPoll"] is True
+
+
+def test_visit_does_not_lower_the_acknowledged_count_to_a_stale_row():
+    """Control: a list row that lags behind the loaded transcript must not
+    lower the visit snapshot, or the next poll that catches up re-flags it."""
+    out = _run_node(_count_units_script(
+        listed=_row(1300, 1300),
+        detail=_detail(1317),
+        viewed_before={"message_count": 1290, "transcript_generation": 0},
+        polled=_row(1317, 1317),
+    ))
+    assert out["viewed"] == {"message_count": 1317, "transcript_generation": 0}
+    assert out["marker"] is False
+    assert out["unreadAfterPoll"] is False
+
+
+def test_visit_does_not_acknowledge_listed_count_without_a_timestamp():
+    """Control: without last_message_at the row cannot be shown to be no newer
+    than the transcript, so only the transcript count is acknowledged."""
+    out = _run_node(_count_units_script(
+        listed=_row(1600, 1320, last=0),
+        detail=_detail(1317),
+        viewed_before={"message_count": 1300, "transcript_generation": 0},
+    ))
+    assert out["viewed"] == {"message_count": 1317, "transcript_generation": 0}
