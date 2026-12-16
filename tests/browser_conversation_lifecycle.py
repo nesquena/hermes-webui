@@ -886,18 +886,14 @@ def main() -> int:
         '"""Empty agent stub for the Gateway-backed browser gate."""\n',
         encoding="utf-8",
     )
-    env = os.environ.copy()
-    for key in list(env):
-        if key.endswith("_API_KEY"):
-            env.pop(key, None)
-    for key in (
-        "API_SERVER_KEY",
-        "HERMES_WEBUI_PASSWORD",
-        "HERMES_WEBUI_EXTENSION_DIR",
-        "HERMES_WEBUI_EXTENSION_MANIFEST",
-    ):
-        env.pop(key, None)
-    env.update({
+    if __package__:  # python -m tests.<gate> (package import); else run as a script from tests/
+        from ._browser_child_env import browser_child_env
+    else:
+        from _browser_child_env import browser_child_env
+
+    # One isolated child env: no inherited HERMES_* override or provider key
+    # reaches the server, and every state path stays inside state_dir.
+    env = browser_child_env(state_dir, extra={
         "HERMES_WEBUI_HOST": "127.0.0.1",
         "HERMES_WEBUI_STATE_DIR": str(state_dir / "webui-state"),
         "HERMES_HOME": str(state_dir / "hermes-home"),
@@ -912,7 +908,6 @@ def main() -> int:
         "NO_PROXY": "127.0.0.1,localhost",
         "no_proxy": "127.0.0.1,localhost",
     })
-    env.pop("HERMES_TEST_TERMINAL_BARRIER_DIR", None)
     terminal_barrier_dir = None
     if TEST_BITE in _FRAME_PROOF_BITES and scenario == "normal":
         terminal_barrier_dir = state_dir / "terminal-barrier"
