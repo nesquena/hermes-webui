@@ -1563,6 +1563,24 @@ function _syncSessionListSnapshotOnVisit(sid, messageCount, lastMessageAt) {
 // by ad-hoc DOM surgery (Greptile concern (b) on #4946).
 function _acknowledgeSessionVisit(sid, messageCount = 0, lastMessageAt = 0, backgroundRepaint = false) {
   if (!sid) return;
+  // /api/sessions counts raw state.db rows (tool and hidden rows included),
+  // /api/session counts the display transcript, and the unread checks compare
+  // the visit with the list count. When the listed row is in the same
+  // transcript generation and has no activity newer than the transcript the
+  // user just saw, its count describes that same transcript, so acknowledge
+  // it too. Otherwise the row reads unread again after the visit (#9692).
+  const listed = (typeof _allSessions !== 'undefined' && Array.isArray(_allSessions))
+    ? _allSessions.find((s) => s && s.session_id === sid) : null;
+  const listedCount = Number(listed && listed.message_count);
+  const listedLast = Number(listed && listed.last_message_at) || 0;
+  if (
+    listed && Number.isFinite(listedCount) && listedCount > (Number(messageCount) || 0)
+    && listedLast > 0 && listedLast <= (Number(lastMessageAt) || 0)
+    && _sessionTranscriptGenerationForUnread(sid, listed.transcript_generation)
+      === _sessionTranscriptGenerationForUnread(sid)
+  ) {
+    messageCount = listedCount;
+  }
   _setSessionViewedCount(sid, messageCount);
   _syncSessionListSnapshotOnVisit(sid, messageCount, lastMessageAt);
   if(backgroundRepaint&&typeof _repaintSidebarForBackgroundChurn==='function'){
