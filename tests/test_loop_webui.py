@@ -22,11 +22,13 @@ def _loop(agent, loops, sid="s1", home=None):
 
 def _setup(tmp_path, monkeypatch, session, cmd="5m check", due=True, get_session=None, home=None, root=None):
     """Sandboxed loop store for one session; `cmd` starts its loop and `due` makes that loop due."""
+    import importlib
     from hermes_cli import goals, loops as agent
     from api import background_process, loops, models, profiles, routes, streaming
     from api.process_event_utils import build_active_turn_token
     started = []
-    monkeypatch.setattr(goals, "_DB_CACHE", {})
+    goals_impl = importlib.import_module(goals.GoalManager.__module__)
+    monkeypatch.setattr(goals_impl, "_DB_CACHE", {})
     monkeypatch.setattr(profiles, "get_hermes_home_for_profile", home or (lambda p: tmp_path / (p or "default")))
     monkeypatch.setattr(profiles, "_profiles_root", lambda: root or tmp_path / "none")
     monkeypatch.setattr(background_process, "_session_has_active_turn", lambda sid: False)
