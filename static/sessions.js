@@ -9386,15 +9386,6 @@ function _isChildSession(s){
   return !!(s&&s.parent_session_id&&s.relationship_type==='child_session');
 }
 
-function _isDelegatedSubagentSession(s){
-  if(!s) return false;
-  // A delegated subagent session is a child session whose source identifies it
-  // as a subagent (spawned by delegate_task), not a regular fork or lineage child.
-  if(!_isChildSession(s)) return false;
-  const source=String(s.raw_source||s.source_tag||s.session_source||s.source||'').toLowerCase();
-  return source==='subagent';
-}
-
 function _isResetSuccessor(s){
   return !!(s&&s.relationship_type==='reset_successor');
 }
@@ -9676,6 +9667,7 @@ function _sessionStateTooltip({isStreaming=false,hasUnread=false}={}){
 }
 
 function _attachChildSessionsToSidebarRows(collapsedRows, rawSessions, rawReferenceSessions, payloadRowsById){
+  const hideDelegatedSubagents=typeof window!=='undefined'&&window._showSubagentSessions===false;
   const referenceSessions=Array.isArray(rawReferenceSessions)?rawReferenceSessions:(rawSessions||[]);
   let searchActive=false;
   try{
@@ -9890,7 +9882,7 @@ function _attachChildSessionsToSidebarRows(collapsedRows, rawSessions, rawRefere
         childCopy._parent_segment_id=parentSegment.session_id;
         childCopy._parent_segment_title=_sessionDisplayTitle(parentSegment)||child.parent_title||'Untitled';
       }
-      if(childRenderable&&!isHiddenLineageReferenceChild){
+      if(childRenderable&&!isHiddenLineageReferenceChild&&!(hideDelegatedSubagents&&_isDelegatedSubagentRow(child))){
         if(!Array.isArray(parentRow._child_sessions)) parentRow._child_sessions=[];
         parentRow._child_sessions.push(childCopy);
         parentRow._child_session_count=parentRow._child_sessions.length;
@@ -9898,6 +9890,7 @@ function _attachChildSessionsToSidebarRows(collapsedRows, rawSessions, rawRefere
       bubbleSidebarState(parentRow, childCopy);
       visibleBySegmentSid.set(childCopy.session_id,{row: parentRow, seg: childCopy});
     } else if(childRenderable) {
+      if(hideDelegatedSubagents&&_isDelegatedSubagentRow(child)) continue;
       // #5305: a delegated subagent child whose WebUI parent is NOT a visible
       // row in this render (filtered out by the active project / profile / source
       // scope, or otherwise absent) must NOT be promoted to a contextless
@@ -10567,8 +10560,6 @@ function _partitionSidebarSessionRows(allMatched, activeSidForSidebar){
     const isCli=_sidebarDisplayBucketIsCli(s, rowsById, displayBucketMemo);
     if(isCli) cliSessionCount++;
     if(s.default_hidden&&!(_activeProject&&_activeProject!==NO_PROJECT_FILTER&&s.project_id===_activeProject)) continue;
-    // #6373: hide delegated subagent sessions when the user opts out
-    if(window._showSubagentSessions===false&&_isDelegatedSubagentSession(s)) continue;
     const profileFiltered=isCli ? cliProfileFiltered : webuiProfileFiltered;
     const referenceRaw=isCli ? cliReferenceRaw : webuiReferenceRaw;
     const sessionsRaw=isCli ? cliSessionsRaw : webuiSessionsRaw;
