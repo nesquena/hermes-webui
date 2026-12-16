@@ -139,17 +139,45 @@ class TestTheAutouseGuardIsWired:
         sys.modules[_PROBE] = _fake_module(_PROBE, package=True)
 
 
+def _credential_pool_auth_bindings(credential_pool) -> dict[str, object]:
+    """Every ``auth_mod`` the Agent's credential pool bound at import time.
+
+    Older Agents have one module, agent/credential_pool.py. Newer ones split it into a
+    package whose facade re-exports names but whose submodules (entries, pool, seeding)
+    each do ``import hermes_cli.auth as auth_mod`` themselves. Only submodules already
+    imported are read: importing one here could fail on an optional dependency, and a
+    binding made inside this helper would be the registered module by construction.
+    """
+    bindings = {}
+    if getattr(credential_pool, "auth_mod", None) is not None:
+        bindings[credential_pool.__name__] = credential_pool.auth_mod
+    if hasattr(credential_pool, "__path__"):
+        import pkgutil
+
+        for info in pkgutil.iter_modules(credential_pool.__path__):
+            name = f"{credential_pool.__name__}.{info.name}"
+            sub = sys.modules.get(name)
+            bound = getattr(sub, "auth_mod", None)
+            if bound is not None:
+                bindings[name] = bound
+    return bindings
+
+
 def test_the_agent_credential_pool_and_a_fresh_import_agree_after_the_restore():
     """The real mechanism: after the restore, a lazy import of hermes_cli.auth returns
-    the same object agent/credential_pool.py bound at import time."""
+    the same object the Agent's credential pool bound at import time, on both the
+    single-module and the package layout."""
     credential_pool = pytest.importorskip("agent.credential_pool")
-    auth_mod = getattr(credential_pool, "auth_mod", None)
-    if auth_mod is None:
+    bindings = _credential_pool_auth_bindings(credential_pool)
+    if not bindings:
         pytest.skip("this Agent's credential_pool does not bind hermes_cli.auth as auth_mod")
     # Not a skip: a split here is the state this test exists to catch.
-    assert sys.modules.get("hermes_cli.auth") is auth_mod, (
-        "hermes_cli.auth is already a second copy before this test; an earlier test split it"
-    )
+    for owner, bound in bindings.items():
+        assert sys.modules.get("hermes_cli.auth") is bound, (
+            f"{owner}.auth_mod is not the registered hermes_cli.auth before this test; "
+            "an earlier test split it"
+        )
+    auth_mod = next(iter(bindings.values()))
 
     snapshot = conftest._hermes_cli_submodules_snapshot()
     real = {name: mod for name, mod in sys.modules.items() if name.startswith("hermes_cli.")}
