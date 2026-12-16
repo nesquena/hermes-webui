@@ -769,8 +769,11 @@ class TestAuxiliaryModelsBackend:
         assert not config._aux_task_payload("compression", {"key_env": "OLD_KEY"})["uses_session_model"]
 
     @pytest.mark.skipif(NODE is None, reason="node not on PATH")
-    def test_unsupported_saved_session_mode_timeout_edit_saves_and_reloads(self, monkeypatch, tmp_path):
-        """A dormant session preference must not be reposted by an unsupported runtime's timeout edit."""
+    @pytest.mark.parametrize("edit_connection", [False, True], ids=["timeout-only", "connection-overrides"])
+    def test_unsupported_saved_session_mode_advanced_edits_save_and_reload(
+        self, monkeypatch, tmp_path, edit_connection,
+    ):
+        """An unsupported runtime accepts advanced edits with a dormant session preference."""
         import yaml
         from api import config, routes
 
@@ -810,6 +813,11 @@ const ids = [
   'auxAdvancedMaxConcurrency',
 ];
 for(const id of ids) makeElement(id, id === 'auxAdvancedTimeout' ? '181' : '');
+if(process.argv[2] === 'true'){
+  elements.auxAdvancedBaseUrl.value = 'https://advanced.example.invalid/v1';
+  elements.auxAdvancedExtraBody.value = '{"reasoning_effort":"low"}';
+  elements.auxAdvancedApiKey.value = 'test-key';
+}
 
 const AUX_SESSION_MODEL = '__session_model__';
 let _auxSupportsSessionModel = false;
@@ -851,7 +859,7 @@ $('auxAdvancedSave').onclick().then(() => {
 });
 """
         proc = subprocess.run(
-            [NODE, "-e", script, str(PANELS_JS_PATH)],
+            [NODE, "-e", script, str(PANELS_JS_PATH), json.dumps(edit_connection)],
             capture_output=True,
             text=True,
             timeout=30,
@@ -893,6 +901,12 @@ $('auxAdvancedSave').onclick().then(() => {
         assert reloaded["supports_session_model"] is False
         assert compression["uses_session_model"] is True
         assert compression["timeout"] == 181
+        if edit_connection:
+            assert compression["base_url"] == "https://advanced.example.invalid/v1"
+            assert compression["extra_body"] == {"reasoning_effort": "low"}
+            assert persisted["api_key"] == "test-key"
+            assert compression["api_key_set"] is True
+            assert "api_key" not in compression
 
     def test_each_auxiliary_task_can_switch_between_session_model_and_auto(self, monkeypatch, tmp_path):
         import yaml
@@ -907,9 +921,14 @@ $('auxAdvancedSave').onclick().then(() => {
             config.set_auxiliary_model(task, "auto", "", use_session_model=True)
             entry = yaml.safe_load(path.read_text(encoding="utf-8"))["auxiliary"][task]
             assert config._aux_task_payload(task, entry)["uses_session_model"]
-            config.set_auxiliary_model(task, "auto", "", {"timeout": 180})
+            config.set_auxiliary_model(task, "auto", "", {
+                "timeout": 180,
+                "base_url": "https://ignored.example.invalid/v1",
+                "extra_body": {"reasoning_effort": "low"},
+                "api_key": "test-key",
+            })
             entry = yaml.safe_load(path.read_text(encoding="utf-8"))["auxiliary"][task]
-            assert entry["use_session_model"] is True and entry["timeout"] == 180
+            assert entry == {"provider": "auto", "model": "", "timeout": 180, "use_session_model": True}
             config.set_auxiliary_model(task, "auto", "", use_session_model=False)
             entry = yaml.safe_load(path.read_text(encoding="utf-8"))["auxiliary"][task]
             assert entry == {"provider": "auto", "model": "", "timeout": 180}

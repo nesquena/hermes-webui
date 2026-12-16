@@ -8014,7 +8014,8 @@ def set_auxiliary_model(
     model = str(model or "").strip()
     if use_session_model and (task == "__reset__" or provider != "auto" or model):
         raise ValueError("Use session model cannot be combined with a fixed provider or model")
-    if use_session_model and not _supports_auxiliary_session_model():
+    supports_session_model = _supports_auxiliary_session_model()
+    if use_session_model and not supports_session_model:
         raise ValueError("The installed Hermes Agent does not support auxiliary session models")
     config_path = _get_config_path()
     with _cfg_lock:
@@ -8048,7 +8049,7 @@ def set_auxiliary_model(
             slot_cfg = aux_cfg.get(task, {})
             if not isinstance(slot_cfg, dict):
                 slot_cfg = {}
-            session_mode = use_session_model if use_session_model is not None else (
+            session_model_preference = use_session_model if use_session_model is not None else (
                 advanced is not None and provider == "auto" and not model
                 and slot_cfg.get("use_session_model") is True
             )
@@ -8127,14 +8128,14 @@ def set_auxiliary_model(
                         normalize=_normalize_base_url_for_compare,
                     )
             if advanced is not None:
-                if session_mode and isinstance(advanced, dict):
+                if supports_session_model and session_model_preference and isinstance(advanced, dict):
                     advanced = {key: advanced[key] for key in ("timeout", "download_timeout", "max_concurrency") if key in advanced}
                 try:
                     _apply_advanced_model_options(slot_cfg, advanced)
                 except ValueError as exc:
                     msg = str(exc).replace("advanced model options", "advanced auxiliary options")
                     raise ValueError(msg) from exc
-            if session_mode:
+            if session_model_preference:
                 slot_cfg["use_session_model"] = True
             else:
                 slot_cfg.pop("use_session_model", None)
