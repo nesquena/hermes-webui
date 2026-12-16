@@ -224,7 +224,7 @@ class TestInitialAuxTitleSucceeds(unittest.TestCase):
 
         self.assertEqual(s.title, 'Respect Workspace Order')
         self.assertTrue(s.llm_title_generated)
-        mock_aux_title.assert_called_once_with(user_text, assistant_text, conversation_id=s.session_id)
+        mock_aux_title.assert_called_once_with(user_text, assistant_text, agent=None, conversation_id=s.session_id, session=s)
         self.assertEqual(
             [data['title'] for event, data in events if event == 'title'],
             ['Respect Workspace Order'],

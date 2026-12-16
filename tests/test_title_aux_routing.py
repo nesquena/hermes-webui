@@ -1273,5 +1273,60 @@ class TestAuxTitleConversationContext(unittest.TestCase):
         self.assertEqual(mock_aux_title.call_args.kwargs.get('conversation_id'), 'entry-sync-sid')
 
 
+def test_session_model_title_uses_host_gated_runtime_for_url_alias():
+    """A URL alias without its own key needs its host-gated runtime bundle."""
+    from api import config, streaming
+
+    alias = {
+        'alias': 'title-router',
+        'model': 'anthropic/claude-haiku-title',
+        'provider': 'openrouter',
+        'base_url': 'https://openrouter.ai/api/v1',
+        'api_key': '',
+        'base_url_explicit': True,
+        'credential_explicit': False,
+    }
+    session = types.SimpleNamespace(
+        model=alias['model'],
+        model_provider='model-alias-test-route',
+        profile=None,
+    )
+    captured = {}
+
+    def fake_generate_title(_user_text, _assistant_text, **kwargs):
+        captured.update(kwargs)
+        return 'Alias-aware title', 'llm_aux'
+
+    def fake_apply_alias_endpoint(state, direct_alias):
+        captured['direct_alias'] = direct_alias
+        state.base_url = direct_alias.base_url
+        state.api_key = 'host-gated-test-key'
+
+    model_switch = types.ModuleType('hermes_cli.model_switch')
+    model_switch.DirectAlias = lambda **kwargs: types.SimpleNamespace(**kwargs)
+    model_switch._apply_direct_alias_endpoint = fake_apply_alias_endpoint
+    with patch.dict(sys.modules, {'hermes_cli.model_switch': model_switch}):
+        with patch(
+            'api.oauth.resolve_runtime_provider_with_anthropic_env_lock',
+            side_effect=lambda resolver, state, direct_alias: resolver(state, direct_alias),
+        ):
+            with patch.object(streaming, '_get_aux_title_config', return_value={'use_session_model': True}):
+                with patch.object(streaming, 'resolve_model_alias_runtime', return_value=alias):
+                    with patch.object(streaming, 'generate_title_raw_via_aux', side_effect=fake_generate_title):
+                        title, status, _raw = streaming._generate_llm_session_title_via_aux(
+                            'What changed in the release?',
+                            'The model alias now routes title generation.',
+                            session=session,
+                        )
+
+    assert captured['direct_alias'].base_url == alias['base_url']
+    assert captured['direct_alias'].model == alias['model']
+    assert title == 'Alias-aware title'
+    assert status == 'llm_aux'
+    assert captured['main_runtime']['base_url'] == alias['base_url']
+    assert captured['main_runtime']['api_key'] == 'host-gated-test-key'
+    assert captured['main_runtime']['api_key'] != config.KEYLESS_CUSTOM_API_KEY
+
+
 if __name__ == '__main__':
     unittest.main()

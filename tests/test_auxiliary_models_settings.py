@@ -441,13 +441,12 @@ console.log(JSON.stringify({
         assert result["empty"]["values"] == ["auto", "openai", "anthropic"]
 
     def test_apply_does_not_downgrade_untouched_aux_row(self):
-        """#7486: applying one row must not re-save another row's provider as 'auto'.
+        """#7486: applying one row must not rewrite another row's provider or dormant mode.
 
-        End-to-end over the Apply path: two task rows are built with the real
-        option builder, the user edits only the second row's model, and the
-        first row keeps a provider that is missing from the catalog. The first
-        row must not produce any POST at all — the destructive symptom was it
-        being re-saved with provider 'auto'.
+        End-to-end over the Apply path: the user edits one row while another
+        keeps a provider missing from the catalog and a third keeps a saved
+        session preference unsupported by this runtime. Neither untouched row
+        may produce a POST.
         """
         script = r"""
 const fs = require('fs');
@@ -532,20 +531,24 @@ const catalog = [{slug: 'openai', name: 'OpenAI'}];
 
 // Persisted config: 'simple' is configured with a provider that is no longer
 // present in /api/models; 'complex' uses a catalog provider.
-global._auxTasks = [{task: 'simple'}, {task: 'complex'}];
+global._auxTasks = [{task: 'simple'}, {task: 'complex'}, {task: 'legacy'}];
 global._auxOriginalConfig = {
   simple: {provider: 'custom-router', model: 'gpt-x'},
   complex: {provider: 'openai', model: 'gpt-5'},
+  legacy: {provider: 'auto', model: '', uses_session_model: true},
 };
 
 els['aux-prov-simple'] = makeSelect();
 els['aux-model-simple'] = setSelect(makeSelect(), ['gpt-x', '__custom__'], 'gpt-x');
 els['aux-prov-complex'] = makeSelect();
 els['aux-model-complex'] = setSelect(makeSelect(), ['gpt-5', 'gpt-5-mini', '__custom__'], 'gpt-5');
+els['aux-prov-legacy'] = makeSelect();
+els['aux-model-legacy'] = setSelect(makeSelect(), [''], '');
 
 // The settings panel rebuilds every row's selects on load
 _buildAuxProviderOptions(els['aux-prov-simple'], catalog, 'custom-router');
 _buildAuxProviderOptions(els['aux-prov-complex'], catalog, 'openai');
+_buildAuxProviderOptions(els['aux-prov-legacy'], catalog, 'auto');
 
 // The user edits only the 'complex' row, then clicks Apply
 els['aux-model-complex'].value = 'gpt-5-mini';
@@ -555,6 +558,8 @@ global.api = async (path, opts) => { posted.push(JSON.parse(opts.body)); return 
 
 // _applyAuxModels is async: extract() slices from the `function` keyword, so
 // re-add the modifier before evaluating the declaration.
+const AUX_SESSION_MODEL = '__session_model__';
+let _auxSupportsSessionModel = false;
 eval('async ' + extract('_applyAuxModels'));
 
 _applyAuxModels().then(() => {
@@ -580,6 +585,7 @@ _applyAuxModels().then(() => {
                 "task": "complex",
                 "provider": "openai",
                 "model": "gpt-5-mini",
+                "use_session_model": False,
             }
         ], f"only the edited row may be saved, got {result['posted']}"
         assert not any(p.get("provider") == "auto" for p in result["posted"]), (
@@ -723,6 +729,210 @@ class TestAuxiliaryModelsBackend:
 
     ROUTES_PY = (ROOT / "api" / "routes.py").read_text(encoding="utf-8")
     CONFIG_PY = (ROOT / "api" / "config.py").read_text(encoding="utf-8")
+
+    def test_compression_session_model_switch_preserves_advanced_settings(self, monkeypatch, tmp_path):
+        import yaml
+        from api import config, routes
+
+        path = tmp_path / "config.yaml"
+        vision = {"provider": "openai", "model": "vision-model"}
+        path.write_text(yaml.safe_dump({"auxiliary": {
+            "vision": vision,
+            "compression": {
+                "provider": "custom:old", "model": "old-model",
+                "base_url": "https://example.invalid/v1", "api_key": "${OLD_KEY}",
+                "api_mode": "anthropic", "key_env": "OLD_KEY",
+                "extra_body": {"thinking": {"type": "enabled"}}, "timeout": 180,
+            },
+        }}), encoding="utf-8")
+        monkeypatch.setattr(config, "_get_config_path", lambda: path)
+        monkeypatch.setattr(config, "reload_config", lambda: None)
+        monkeypatch.setattr(routes, "_csrf_exempt_path", lambda _path: True)
+        monkeypatch.setattr(config, "_supports_auxiliary_session_model", lambda: True)
+        monkeypatch.setattr(routes, "j", lambda _handler, payload, **_kwargs: payload)
+        monkeypatch.setattr(routes, "read_body", lambda _handler: {
+            "scope": "auxiliary", "task": "compression", "provider": "auto",
+            "model": "", "use_session_model": True,
+        })
+
+        response = routes.handle_post(object(), SimpleNamespace(path="/api/model/set", query=""))
+        assert response["ok"]
+        saved = yaml.safe_load(path.read_text(encoding="utf-8"))["auxiliary"]
+        assert saved["vision"] == vision
+        assert saved["compression"] == {
+            "provider": "auto", "model": "", "timeout": 180, "use_session_model": True,
+            "base_url": "https://example.invalid/v1", "api_key": "${OLD_KEY}",
+            "api_mode": "anthropic", "key_env": "OLD_KEY",
+            "extra_body": {"thinking": {"type": "enabled"}},
+        }
+        assert config._aux_task_payload("compression", saved["compression"])["uses_session_model"]
+        assert not config._aux_task_payload("compression", {"key_env": "OLD_KEY"})["uses_session_model"]
+
+    @pytest.mark.skipif(NODE is None, reason="node not on PATH")
+    @pytest.mark.parametrize("edit_connection", [False, True], ids=["timeout-only", "connection-overrides"])
+    def test_unsupported_saved_session_mode_advanced_edits_save_and_reload(
+        self, monkeypatch, tmp_path, edit_connection,
+    ):
+        """An unsupported runtime accepts advanced edits with a dormant session preference."""
+        import yaml
+        from api import config, routes
+
+        script = r"""
+const fs = require('fs');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+
+function extract(name){
+  const re = new RegExp('function\\s+' + name + '\\s*\\(');
+  const start = src.search(re);
+  if(start < 0) throw new Error(name + ' not found');
+  let i = src.indexOf('{', start);
+  let depth = 0;
+  while(i < src.length){
+    if(src[i] === '{') depth += 1;
+    else if(src[i] === '}') {
+      depth -= 1;
+      if(depth === 0) break;
+    }
+    i += 1;
+  }
+  if(depth !== 0) throw new Error(name + ' parse failed');
+  return src.slice(start, i + 1);
+}
+
+const elements = {};
+function makeElement(id, value=''){
+  const element = {id, value, checked:false, disabled:false, style:{}, dataset:{}, innerHTML:'', textContent:''};
+  elements[id] = element;
+  return element;
+}
+const overlay = makeElement('auxAdvancedOverlay');
+const ids = [
+  'auxAdvancedTitle', 'auxAdvancedSubtitle', 'auxAdvancedBody', 'auxAdvancedSave',
+  'auxAdvancedBaseUrl', 'auxAdvancedExtraBody', 'auxAdvancedApiKey',
+  'auxAdvancedApiKeyClear', 'auxAdvancedTimeout', 'auxAdvancedDownloadTimeout',
+  'auxAdvancedMaxConcurrency',
+];
+for(const id of ids) makeElement(id, id === 'auxAdvancedTimeout' ? '181' : '');
+if(process.argv[2] === 'true'){
+  elements.auxAdvancedBaseUrl.value = 'https://advanced.example.invalid/v1';
+  elements.auxAdvancedExtraBody.value = '{"reasoning_effort":"low"}';
+  elements.auxAdvancedApiKey.value = 'test-key';
+}
+
+const AUX_SESSION_MODEL = '__session_model__';
+let _auxSupportsSessionModel = false;
+global.$ = (id) => elements[id] || null;
+global.t = (key) => key;
+global.esc = (value) => String(value);
+global.showToast = () => {};
+global._loadAuxiliaryModels = () => {};
+global._auxTaskLabelFromMeta = (task, cfg) => ({task, label:cfg.label || task});
+global._ensureAuxAdvancedModal = () => overlay;
+global._auxAdvancedValue = (cfg, key) => cfg[key] == null ? '' : String(cfg[key]);
+global._auxAdvancedInputHtml = () => '<input>';
+global.setTimeout = () => 0;
+
+let posted = null;
+global.api = async (path, options) => {
+  if(path !== '/api/model/set') throw new Error('unexpected API call: ' + path);
+  posted = JSON.parse(options.body);
+  return {ok:true};
+};
+
+eval(extract('_openAuxAdvancedOptions'));
+
+const cfg = {
+  task:'compression', label:'Compression', provider:'auto', model:'',
+  uses_session_model:true, timeout:60, extra_body:{},
+};
+// A stale option can remain in the DOM while capability changes. It must not
+// make an unsupported session mode active or leak into the POST body.
+makeElement('aux-prov-compression', AUX_SESSION_MODEL);
+makeElement('aux-model-compression', '');
+_openAuxAdvancedOptions(cfg, cfg, false);
+
+$('auxAdvancedSave').onclick().then(() => {
+  console.log(JSON.stringify({posted}));
+}).catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
+"""
+        proc = subprocess.run(
+            [NODE, "-e", script, str(PANELS_JS_PATH), json.dumps(edit_connection)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"production settings JavaScript failed:\n{proc.stderr}"
+        posted = json.loads(proc.stdout.strip().splitlines()[-1])["posted"]
+        assert posted is not None
+        assert posted["scope"] == "auxiliary"
+        assert posted["task"] == "compression"
+        assert posted["provider"] == "auto"
+        assert posted["model"] == ""
+        assert posted["advanced"]["timeout"] == "181"
+        assert "use_session_model" not in posted
+
+        path = tmp_path / "config.yaml"
+        path.write_text(yaml.safe_dump({"auxiliary": {
+            "compression": {
+                "provider": "auto", "model": "", "use_session_model": True,
+                "timeout": 60,
+            },
+        }}), encoding="utf-8")
+        monkeypatch.setattr(config, "_get_config_path", lambda: path)
+        monkeypatch.setattr(config, "reload_config", lambda: None)
+        monkeypatch.setattr(config, "_supports_auxiliary_session_model", lambda: False)
+        monkeypatch.setattr(routes, "_csrf_exempt_path", lambda _path: True)
+        monkeypatch.setattr(routes, "j", lambda _handler, payload, **_kwargs: payload)
+        monkeypatch.setattr(routes, "read_body", lambda _handler: posted)
+
+        response = routes.handle_post(object(), SimpleNamespace(path="/api/model/set", query=""))
+        assert response["ok"] is True
+
+        persisted = yaml.safe_load(path.read_text(encoding="utf-8"))["auxiliary"]["compression"]
+        assert persisted["timeout"] == 181
+        assert persisted["use_session_model"] is True
+
+        monkeypatch.setattr(config, "cfg", {"auxiliary": {"compression": persisted}})
+        reloaded = config.get_auxiliary_models()
+        compression = next(task for task in reloaded["tasks"] if task["task"] == "compression")
+        assert reloaded["supports_session_model"] is False
+        assert compression["uses_session_model"] is True
+        assert compression["timeout"] == 181
+        if edit_connection:
+            assert compression["base_url"] == "https://advanced.example.invalid/v1"
+            assert compression["extra_body"] == {"reasoning_effort": "low"}
+            assert persisted["api_key"] == "test-key"
+            assert compression["api_key_set"] is True
+            assert "api_key" not in compression
+
+    def test_each_auxiliary_task_can_switch_between_session_model_and_auto(self, monkeypatch, tmp_path):
+        import yaml
+        from api import config
+
+        path = tmp_path / "config.yaml"
+        path.write_text("auxiliary: {}\n", encoding="utf-8")
+        monkeypatch.setattr(config, "_get_config_path", lambda: path)
+        monkeypatch.setattr(config, "reload_config", lambda: None)
+        monkeypatch.setattr(config, "_supports_auxiliary_session_model", lambda: True)
+        for task in config.AUX_TASK_SLOTS:
+            config.set_auxiliary_model(task, "auto", "", use_session_model=True)
+            entry = yaml.safe_load(path.read_text(encoding="utf-8"))["auxiliary"][task]
+            assert config._aux_task_payload(task, entry)["uses_session_model"]
+            config.set_auxiliary_model(task, "auto", "", {
+                "timeout": 180,
+                "base_url": "https://ignored.example.invalid/v1",
+                "extra_body": {"reasoning_effort": "low"},
+                "api_key": "test-key",
+            })
+            entry = yaml.safe_load(path.read_text(encoding="utf-8"))["auxiliary"][task]
+            assert entry == {"provider": "auto", "model": "", "timeout": 180, "use_session_model": True}
+            config.set_auxiliary_model(task, "auto", "", use_session_model=False)
+            entry = yaml.safe_load(path.read_text(encoding="utf-8"))["auxiliary"][task]
+            assert entry == {"provider": "auto", "model": "", "timeout": 180}
+            assert not config._aux_task_payload(task, entry)["uses_session_model"]
 
     def test_model_auxiliary_route_exists(self):
         """/api/model/auxiliary route must be registered in routes.py."""
