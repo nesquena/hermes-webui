@@ -62,7 +62,9 @@ _hermes_root_guard.real_roots()
 # ── Test server config ────────────────────────────────────────────────────
 # Port and state dir auto-derive from the repo path when no env var is set,
 # giving every worktree its own isolated port (20000-29999) and state directory.
-# Override with HERMES_WEBUI_TEST_PORT / HERMES_WEBUI_TEST_STATE_DIR to pin.
+# Override with HERMES_WEBUI_TEST_PORT / HERMES_WEBUI_TEST_STATE_DIR to pin;
+# when HERMES_WEBUI_TEST_PORT is pinned and state dir is derived, the state dir
+# appends -p<pid> so concurrent runs sharing a pinned port do not collide.
 
 def _auto_test_port(repo_root) -> int:
     """Pick a port for the session test server.
@@ -107,7 +109,8 @@ def _auto_state_dir_name(repo_root, port=None) -> str:
     from the same worktree — e.g. a developer's suite + a Codex/Opus gate's
     ./scripts/test.sh — get DISTINCT state dirs and never clobber each other's
     sessions/db or race on teardown rmtree. Falls back to repo-hash-only when no
-    port is supplied (legacy callers).
+    port is supplied (legacy callers). When the port is pinned, the derived state
+    dir name appends -p<pid> via per_process_dir_name to isolate concurrent runs.
     """
     import hashlib
     h = hashlib.md5(str(repo_root).encode()).hexdigest()[:8]
@@ -144,7 +147,9 @@ _TEST_STATE_ROOT = pathlib.Path(
 _TEST_STATE_DIR_RAW = os.getenv('HERMES_WEBUI_TEST_STATE_DIR') or ''
 TEST_STATE_DIR = pathlib.Path(
     _TEST_STATE_DIR_RAW if _TEST_STATE_DIR_RAW.strip()
-    else str(_TEST_STATE_ROOT / _auto_state_dir_name(REPO_ROOT, TEST_PORT))
+    else str(_TEST_STATE_ROOT / _hermes_root_guard.per_process_dir_name(
+        _auto_state_dir_name(REPO_ROOT, TEST_PORT), TEST_PORT_PINNED, os.getpid()
+    ))
 ).resolve()
 
 # Belt and braces for an explicit value: never let the session fixture (which
@@ -216,13 +221,26 @@ _PLAYWRIGHT_CACHES = (
     (pathlib.Path(os.environ.get('LOCALAPPDATA') or HOME / 'AppData' / 'Local') / 'ms-playwright',
      'AppData/Local/ms-playwright'),
 )
-_LINK_FAILED = _hermes_root_guard.link_real_dirs(SANDBOX_HOME, (
-    (HOME / '.hermes/hermes-agent', '.hermes/hermes-agent'), (HOME / 'hermes-agent', 'hermes-agent'),
-    (_LOCALAPPDATA / 'hermes/hermes-agent', 'AppData/Local/hermes/hermes-agent')) + _PLAYWRIGHT_CACHES)
+# api/startup.py's last discovery step also looks for the Agent at $XDG_DATA_HOME/hermes-agent (default
+# ~/.local/share). HOME moves into the sandbox, so mirror that checkout at its HOME-relative place too; an
+# XDG_DATA_HOME naming a directory outside HOME needs no link (the absolute variable still resolves it).
+_XDG_AGENT = pathlib.Path(
+    os.environ.get('XDG_DATA_HOME', '').strip() or HOME / '.local' / 'share').expanduser() / 'hermes-agent'
+_HOME_DIR_LINKS = [
+    (HOME / '.hermes/hermes-agent', '.hermes/hermes-agent'),
+    (HOME / 'hermes-agent', 'hermes-agent'),
+    (_LOCALAPPDATA / 'hermes/hermes-agent', 'AppData/Local/hermes/hermes-agent'),
+]
+if _XDG_AGENT.is_relative_to(HOME):
+    _HOME_DIR_LINKS.append((_XDG_AGENT, _XDG_AGENT.relative_to(HOME).as_posix()))
+_LINK_FAILED = _hermes_root_guard.link_real_dirs(SANDBOX_HOME, tuple(_HOME_DIR_LINKS) + _PLAYWRIGHT_CACHES)
 _PLAYWRIGHT_FALLBACK = (WINDOWS and 'AppData/Local/ms-playwright' in _LINK_FAILED
                         and _hermes_root_guard.playwright_uses_default_cache(os.environ))
 if _PLAYWRIGHT_FALLBACK:  # no symlink privilege: point Playwright at the original cache directly
     os.environ['PLAYWRIGHT_BROWSERS_PATH'] = str(_PLAYWRIGHT_CACHES[2][0])
+_agent_override = _hermes_root_guard.agent_dir_override(_LINK_FAILED, _HOME_DIR_LINKS, os.environ)
+if _agent_override is not None:
+    os.environ['HERMES_WEBUI_AGENT_DIR'] = str(_agent_override)
 for _path_var in ('HERMES_WEBUI_AGENT_DIR', 'HERMES_WEBUI_PYTHON'):  # '~' must keep meaning the real home
     if os.environ.get(_path_var, '').startswith('~'):
         os.environ[_path_var] = os.path.expanduser(os.environ[_path_var])
@@ -280,18 +298,30 @@ def _no_real_hermes_root_writes():
                     + "; ".join(_hermes_root_guard.VIOLATIONS[seen:]), pytrace=False)
 
 
+def _record_guard_failure(session, problems: list) -> None:
+    session.exitstatus = pytest.ExitCode.TESTS_FAILED
+    message = "REAL HERMES ROOT CHANGED DURING THIS TEST RUN:\n  " + "\n  ".join(problems)
+    reporter = session.config.pluginmanager.get_plugin('terminalreporter')
+    if reporter is not None:
+        from _pytest.reports import TestReport
+        report = TestReport(
+            nodeid='real-hermes-root-guard',
+            location=('', 0, 'real Hermes root guard'),
+            keywords={},
+            outcome='failed',
+            longrepr=message,
+            when='collect',
+        )
+        reporter.stats.setdefault('error', []).append(report)
+    else:
+        sys.stderr.write(message + "\n")
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_sessionfinish(session, exitstatus):
     problems = _hermes_root_guard.finish()
     if problems:
-        session.exitstatus = pytest.ExitCode.TESTS_FAILED
-        message = "REAL HERMES ROOT CHANGED DURING THIS TEST RUN:\n  " + "\n  ".join(problems)
-        reporter = session.config.pluginmanager.get_plugin('terminalreporter')
-        if reporter is not None:
-            reporter.write_sep('!', 'real Hermes root guard', red=True, bold=True)
-            reporter.write_line(message, red=True)
-        else:
-            sys.stderr.write(message + "\n")
+        _record_guard_failure(session, problems)
     if _SANDBOX_HOME_CREATED:
         shutil.rmtree(SANDBOX_HOME, ignore_errors=True)  # links are removed, never followed
 
@@ -591,20 +621,53 @@ if not SERVER_SCRIPT.exists():
         "Is conftest.py in the tests/ subdirectory of the repo?"
     )
 
-# ── Hermes agent discovery (mirrors api/config._discover_agent_dir) ───────
+# ── Hermes agent discovery (mirrors api/startup.py::_discover_agent_identity) ──
+def _looks_like_pip_style_agent_root(path):
+    """The pip-style marker set of api/startup.py::_looks_like_pip_style_agent_source_root."""
+    if not (path / 'cron' / 'jobs.py').exists():
+        return False
+    if (path / 'hermes').exists():
+        return True
+    hermes_cli = path / 'hermes_cli'
+    return (hermes_cli / '__init__.py').exists() or (hermes_cli / 'main.py').exists()
+
+
 def _discover_agent_dir() -> pathlib.Path:
+    """The Agent checkout this session runs against, as api/startup.py::_discover_agent_identity picks it.
+
+    THE SAME candidates, order and validity rule as production: HERMES_WEBUI_AGENT_DIR, the
+    authoritative list (HERMES_HOME, the repo sibling, the platform default home, ~/hermes-agent,
+    /usr/local/lib/hermes-agent), then the fallbacks (HOME/.hermes, $XDG_DATA_HOME/hermes-agent —
+    default ~/.local/share — and the system dirs). A candidate is valid with run_agent.py; when none
+    has it, the pip-style marker set still counts (as production's last pass). The sandbox mirrors
+    these real homes (see _HOME_DIR_LINKS), so this selection is the checkout the runtime discovers
+    inside the session; a candidate only production knows would drift the bootstrap from the runtime.
+    """
+    explicit = (os.getenv('HERMES_WEBUI_AGENT_DIR') or '').strip()
+    if explicit:
+        p = pathlib.Path(explicit).expanduser()
+        if (p / 'run_agent.py').exists() or _looks_like_pip_style_agent_root(p):
+            return p.resolve()
+    default_hermes_home = (_LOCALAPPDATA / 'hermes') if WINDOWS else (HOME / '.hermes')
+    xdg_data_home = (os.getenv('XDG_DATA_HOME') or '').strip()
     candidates = [
-        os.getenv('HERMES_WEBUI_AGENT_DIR', ''),
-        str(HERMES_HOME / 'hermes-agent'),
-        str(REPO_ROOT.parent / 'hermes-agent'),
-        str(HOME / '.hermes' / 'hermes-agent'),
-        str(HOME / 'hermes-agent'),
+        HERMES_HOME / 'hermes-agent',
+        REPO_ROOT.parent / 'hermes-agent',
+        REPO_ROOT.parent,
+        default_hermes_home / 'hermes-agent',
+        HOME / 'hermes-agent',
+        pathlib.Path('/usr/local/lib/hermes-agent'),
+        HOME / '.hermes' / 'hermes-agent',
+        (pathlib.Path(xdg_data_home).expanduser() if xdg_data_home else HOME / '.local' / 'share') / 'hermes-agent',
+        pathlib.Path('/opt/hermes-agent'),
+        pathlib.Path('/usr/local/hermes-agent'),
+        pathlib.Path('/usr/local/share/hermes-agent'),
     ]
-    for c in candidates:
-        if not c:
-            continue
-        p = pathlib.Path(c).expanduser()
-        if p.exists() and (p / 'run_agent.py').exists():
+    for p in candidates:
+        if (p / 'run_agent.py').exists():
+            return p.resolve()
+    for p in candidates:
+        if _looks_like_pip_style_agent_root(p):
             return p.resolve()
     return None
 
