@@ -6,9 +6,12 @@ Covers the three correctness defects raised in review:
 2. _CONFIG_DERIVATIONS_CACHE must store _prefill_context only, resolve
    _resolve_cli_toolsets(_cfg) per turn, track prefill file stat (or missing)
    in its fingerprint, and never cache prefill script runs.
-3. _SESSION_TOOLSETS_CACHE must treat a cached None override as a real hit,
-   validate hits against the session file stat signature, bound cache growth,
-   and be invalidated immediately by POST /api/session/toolsets.
+3. Session enabled_toolsets must come from the already-loaded Session object
+   (no per-session stat-keyed cache), be reflected immediately after
+   POST /api/session/toolsets, and avoid reloading metadata from disk on every
+   turn.
+4. The prefill derivation fingerprint must include the prefill context budget
+   override so changing it re-derives without touching any file.
 """
 
 from __future__ import annotations
@@ -31,18 +34,12 @@ def _isolate_issue6006_caches():
     with streaming._CONFIG_DERIVATIONS_CACHE_LOCK:
         cfg_snap = dict(streaming._CONFIG_DERIVATIONS_CACHE)
         streaming._CONFIG_DERIVATIONS_CACHE.clear()
-    with streaming._SESSION_TOOLSETS_CACHE_LOCK:
-        ts_snap = dict(streaming._SESSION_TOOLSETS_CACHE)
-        streaming._SESSION_TOOLSETS_CACHE.clear()
     try:
         yield
     finally:
         with streaming._CONFIG_DERIVATIONS_CACHE_LOCK:
             streaming._CONFIG_DERIVATIONS_CACHE.clear()
             streaming._CONFIG_DERIVATIONS_CACHE.update(cfg_snap)
-        with streaming._SESSION_TOOLSETS_CACHE_LOCK:
-            streaming._SESSION_TOOLSETS_CACHE.clear()
-            streaming._SESSION_TOOLSETS_CACHE.update(ts_snap)
 
 
 def _setup_streaming_env(monkeypatch, tmp_path, *, profile_homes=None):
@@ -97,6 +94,9 @@ def _setup_streaming_env(monkeypatch, tmp_path, *, profile_homes=None):
             }
 
     monkeypatch.setattr(streaming, "_get_ai_agent", lambda: FakeAgent)
+    # The fake Agent ignores session_db; without this the real worker opens hermes_state.SessionDB in the
+    # shared test state dir, and its unique title index breaks later fixtures (see #8277).
+    monkeypatch.setattr(streaming, "_build_session_db_for_stream", lambda _: None)
     monkeypatch.setattr(
         streaming,
         "resolve_model_provider",
@@ -121,6 +121,25 @@ def _run_turn(session_id: str, profile: str, workspace: Path, stream_id: str):
     )
     s.save(touch_updated_at=False)
     models.SESSIONS[session_id] = s
+    config.STREAMS[stream_id] = queue.Queue()
+    try:
+        streaming._run_agent_streaming(
+            session_id=session_id,
+            msg_text="hello",
+            model="test-model",
+            workspace=str(workspace),
+            stream_id=stream_id,
+            attachments=[],
+        )
+    finally:
+        config.STREAMS.pop(stream_id, None)
+
+
+def _drive_resident_turn(session_id: str, workspace: Path, stream_id: str):
+    """Drive one turn for an already-resident session without recreating it."""
+    import api.config as config
+    import api.streaming as streaming
+
     config.STREAMS[stream_id] = queue.Queue()
     try:
         streaming._run_agent_streaming(
@@ -229,6 +248,53 @@ def test_prefill_file_edit_is_reloaded_on_next_turn(monkeypatch, tmp_path):
     assert captured[1]["prefill_messages"] == [{"role": "assistant", "content": "prefill-v2-changed"}]
 
 
+def test_prefill_budget_env_change_invalidates_derivation_cache(monkeypatch, tmp_path):
+    """Changing the prefill budget override with unchanged files must re-derive the prefill."""
+    import api.config as config
+    import api.profiles as profiles
+    import api.streaming as streaming
+
+    home = tmp_path / "default"
+    home.mkdir()
+    cfg_file = home / "config.yaml"
+    prefill_file = home / "prefill.json"
+    body = "x" * 400
+    prefill_file.write_text(json.dumps([{"role": "assistant", "content": body}]), encoding="utf-8")
+    cfg_file.write_text(
+        f"model:\n  default: test-model\nprefill_messages_file: {prefill_file.as_posix()}\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.delenv("HERMES_CONFIG_PATH", raising=False)
+    monkeypatch.delenv("HERMES_PREFILL_MESSAGES_FILE", raising=False)
+    monkeypatch.delenv("HERMES_WEBUI_PREFILL_MESSAGES_SCRIPT", raising=False)
+    monkeypatch.setattr(profiles, "get_active_hermes_home", lambda: home)
+    monkeypatch.setattr(config, "_resolve_cli_toolsets", lambda *a, **k: [])
+    monkeypatch.setenv("HERMES_WEBUI_PREFILL_CONTEXT_MAX_CHARS", "2000")
+
+    _, captured = _setup_streaming_env(monkeypatch, tmp_path, profile_homes={"default": home})
+
+    prefill_loads = []
+    real_prefill_loads = streaming._load_webui_prefill_context
+
+    def counting_prefill_loads(cfg):
+        prefill_loads.append(1)
+        return real_prefill_loads(cfg)
+
+    monkeypatch.setattr(streaming, "_load_webui_prefill_context", counting_prefill_loads)
+
+    _run_turn("sess-bud-1", "default", tmp_path, "stream-bud-1")
+    assert captured[0]["prefill_messages"] == [{"role": "assistant", "content": body}]
+    assert len(prefill_loads) == 1
+
+    # Only the budget env changes; config.yaml and the prefill file stay untouched.
+    monkeypatch.setenv("HERMES_WEBUI_PREFILL_CONTEXT_MAX_CHARS", "50")
+
+    _run_turn("sess-bud-2", "default", tmp_path, "stream-bud-2")
+    assert len(prefill_loads) == 2, "budget override change must invalidate the derivation cache"
+    assert body not in json.dumps(captured[1]["prefill_messages"])
+
+
 def test_prefill_script_is_never_served_from_cache(monkeypatch, tmp_path):
     """When a prefill script is configured, _load_webui_prefill_context runs every turn."""
     import api.config as config
@@ -302,11 +368,11 @@ def test_cli_toolsets_resolved_per_turn_for_new_mcp_discoveries(monkeypatch, tmp
     assert captured[1]["enabled_toolsets"] == ["core", "mcp-github"]
 
 
-# ── Defect 3: _SESSION_TOOLSETS_CACHE hit on None, invalidation, and cap ────
+# ── Follow-up: per-session toolsets come from the loaded Session object ──────
 
 
-def test_session_toolsets_cache_hits_on_none_override(monkeypatch, tmp_path):
-    """A default session (enabled_toolsets=None) must be a cache hit on the second turn."""
+def test_session_toolsets_come_from_loaded_session_without_metadata_reads(monkeypatch, tmp_path):
+    """Two real turns with real saves must serve the resident override without disk metadata reads."""
     import api.config as config
     import api.models as models
     import api.profiles as profiles
@@ -318,8 +384,9 @@ def test_session_toolsets_cache_hits_on_none_override(monkeypatch, tmp_path):
     monkeypatch.delenv("HERMES_CONFIG_PATH", raising=False)
     monkeypatch.setattr(profiles, "get_active_hermes_home", lambda: home)
     monkeypatch.setattr(config, "_resolve_cli_toolsets", lambda *a, **k: ["core"])
+    monkeypatch.setattr(config, "SESSION_AGENT_CACHE", OrderedDict())
 
-    _setup_streaming_env(monkeypatch, tmp_path, profile_homes={"default": home})
+    _, captured = _setup_streaming_env(monkeypatch, tmp_path, profile_homes={"default": home})
 
     load_calls = []
     real_load_meta = models.Session.load_metadata_only
@@ -332,31 +399,74 @@ def test_session_toolsets_cache_hits_on_none_override(monkeypatch, tmp_path):
 
     monkeypatch.setattr(models.Session, "load_metadata_only", staticmethod(counting_load_meta))
 
-    # Persist the session file once so its on-disk stat signature stays
-    # identical across Turn 1 and Turn 2 (isolate the None-hit behavior).
     seed = models.Session(
-        session_id="sess-none-1",
+        session_id="sess-live-1",
         workspace=str(tmp_path),
         profile="default",
+        enabled_toolsets=["core"],
         pending_user_message="hello",
         pending_started_at=0.0,
     )
     seed.save(touch_updated_at=False)
-    monkeypatch.setattr(models.Session, "save", lambda self, *a, **k: None)
+    models.SESSIONS["sess-live-1"] = seed
 
-    _run_turn("sess-none-1", "default", tmp_path, "stream-none-1")
-    _run_turn("sess-none-1", "default", tmp_path, "stream-none-2")
+    # Real Session.save runs in both turns (it is NOT monkeypatched away): the
+    # override must still come from the loaded session, not a stat-keyed cache.
+    _drive_resident_turn("sess-live-1", tmp_path, "stream-live-1")
+    config.SESSION_AGENT_CACHE.clear()  # force a fresh agent so turn 2 is observed
+    _drive_resident_turn("sess-live-1", tmp_path, "stream-live-2")
 
-    assert load_calls == ["sess-none-1"], "Cached None override must prevent a second disk read"
+    assert captured[0]["enabled_toolsets"] == ["core"]
+    assert captured[1]["enabled_toolsets"] == ["core"]
+    assert load_calls == [], "streaming must not re-read session metadata from disk for a loaded session"
 
 
-def test_post_session_toolsets_invalidates_cache_for_immediate_next_turn(monkeypatch, tmp_path):
-    """POST /api/session/toolsets must invalidate _SESSION_TOOLSETS_CACHE immediately."""
+def test_in_memory_toolset_override_reflected_on_next_turn(monkeypatch, tmp_path):
+    """A resident session whose enabled_toolsets changed in memory must apply on the very next turn."""
+    import api.config as config
+    import api.models as models
+    import api.profiles as profiles
+
+    home = tmp_path / "default"
+    home.mkdir()
+    (home / "config.yaml").write_text("model:\n  default: test-model\n", encoding="utf-8")
+
+    monkeypatch.delenv("HERMES_CONFIG_PATH", raising=False)
+    monkeypatch.setattr(profiles, "get_active_hermes_home", lambda: home)
+    monkeypatch.setattr(config, "_resolve_cli_toolsets", lambda *a, **k: ["core"])
+    monkeypatch.setattr(config, "SESSION_AGENT_CACHE", OrderedDict())
+
+    _, captured = _setup_streaming_env(monkeypatch, tmp_path, profile_homes={"default": home})
+
+    seed = models.Session(
+        session_id="sess-mem-1",
+        workspace=str(tmp_path),
+        profile="default",
+        enabled_toolsets=["core"],
+        pending_user_message="hello",
+        pending_started_at=0.0,
+    )
+    seed.save(touch_updated_at=False)
+    models.SESSIONS["sess-mem-1"] = seed
+
+    _drive_resident_turn("sess-mem-1", tmp_path, "stream-mem-1")
+    assert captured[0]["enabled_toolsets"] == ["core"]
+
+    # Simulate an update to the resident object (as POST /api/session/toolsets
+    # does under the session lock) without waiting on TTL or a file signature.
+    seed.enabled_toolsets = ["terminal", "web"]
+    config.SESSION_AGENT_CACHE.clear()  # force a fresh agent so turn 2 is observed
+    _drive_resident_turn("sess-mem-1", tmp_path, "stream-mem-2")
+
+    assert captured[1]["enabled_toolsets"] == ["terminal", "web"]
+
+
+def test_post_session_toolsets_reflected_on_immediate_next_turn(monkeypatch, tmp_path):
+    """POST /api/session/toolsets must be visible on the very next turn."""
     import api.config as config
     import api.models as models
     import api.profiles as profiles
     import api.routes as routes
-    import api.streaming as streaming
 
     home = tmp_path / "default"
     home.mkdir()
@@ -369,9 +479,10 @@ def test_post_session_toolsets_invalidates_cache_for_immediate_next_turn(monkeyp
     session_dir, captured = _setup_streaming_env(monkeypatch, tmp_path, profile_homes={"default": home})
     monkeypatch.setattr(routes, "SESSION_DIR", session_dir, raising=False)
     monkeypatch.setattr(routes, "SESSION_INDEX_FILE", session_dir / "_index.json", raising=False)
+    # Keep the route module's SESSIONS pointing at the isolated store (in
+    # production both modules share the same dict).
+    monkeypatch.setattr(routes, "SESSIONS", models.SESSIONS, raising=False)
 
-    # Seed the session WITH an existing override so the turn caches a non-None
-    # list: that is the only state in which a stale hit can win over the disk.
     seed = models.Session(
         session_id="sess-ep-1",
         workspace=str(tmp_path),
@@ -383,24 +494,8 @@ def test_post_session_toolsets_invalidates_cache_for_immediate_next_turn(monkeyp
     seed.save(touch_updated_at=False)
     models.SESSIONS["sess-ep-1"] = seed
 
-    def _drive_turn(stream_id):
-        config.STREAMS[stream_id] = queue.Queue()
-        try:
-            streaming._run_agent_streaming(
-                session_id="sess-ep-1",
-                msg_text="hello",
-                model="test-model",
-                workspace=str(tmp_path),
-                stream_id=stream_id,
-                attachments=[],
-            )
-        finally:
-            config.STREAMS.pop(stream_id, None)
-
-    # Turn 1 populates _SESSION_TOOLSETS_CACHE with ["core"].
-    _drive_turn("stream-ep-1")
+    _drive_resident_turn("sess-ep-1", tmp_path, "stream-ep-1")
     assert captured[0]["enabled_toolsets"] == ["core"]
-    assert "sess-ep-1" in streaming._SESSION_TOOLSETS_CACHE
 
     # Call the real POST /api/session/toolsets handler.
     responses = []
@@ -417,38 +512,8 @@ def test_post_session_toolsets_invalidates_cache_for_immediate_next_turn(monkeyp
 
     routes.handle_post(_FakeHandler(), urllib.parse.urlparse("/api/session/toolsets"))
     assert responses == [(200, {"ok": True, "enabled_toolsets": ["terminal", "web"]})]
-    assert "sess-ep-1" not in streaming._SESSION_TOOLSETS_CACHE, (
-        "POST /api/session/toolsets must evict the cached override entry"
-    )
 
-    # The next turn must reflect the new override without waiting out the TTL.
-    _drive_turn("stream-ep-2")
+    # The next turn must reflect the new override immediately.
+    seed = models.SESSIONS["sess-ep-1"]
+    _drive_resident_turn("sess-ep-1", tmp_path, "stream-ep-2")
     assert captured[1]["enabled_toolsets"] == ["terminal", "web"]
-
-
-def test_session_toolsets_cache_is_bounded(monkeypatch, tmp_path):
-    """_SESSION_TOOLSETS_CACHE must evict oldest entries when exceeding its cap."""
-    import api.config as config
-    import api.profiles as profiles
-    import api.streaming as streaming
-
-    home = tmp_path / "default"
-    home.mkdir()
-    (home / "config.yaml").write_text("model:\n  default: test-model\n", encoding="utf-8")
-
-    monkeypatch.delenv("HERMES_CONFIG_PATH", raising=False)
-    monkeypatch.setattr(profiles, "get_active_hermes_home", lambda: home)
-    monkeypatch.setattr(config, "_resolve_cli_toolsets", lambda *a, **k: ["core"])
-    monkeypatch.setattr(streaming, "_SESSION_TOOLSETS_CACHE_MAX_ENTRIES", 3)
-
-    _setup_streaming_env(monkeypatch, tmp_path, profile_homes={"default": home})
-
-    for i in range(5):
-        _run_turn(f"sess-cap-{i}", "default", tmp_path, f"stream-cap-{i}")
-
-    assert len(streaming._SESSION_TOOLSETS_CACHE) == 3
-    assert list(streaming._SESSION_TOOLSETS_CACHE.keys()) == [
-        "sess-cap-2",
-        "sess-cap-3",
-        "sess-cap-4",
-    ]

@@ -551,36 +551,12 @@ _STREAMING_CRONJOB_TOOL_NAMES = ("cronjob_manage", "cronjob")
 # bypass the cache.
 _CONFIG_DERIVATIONS_CACHE: dict[str, dict] = {}
 _CONFIG_DERIVATIONS_CACHE_LOCK = threading.Lock()
-# Per-session enabled_toolsets cache (#6006): Session.load_metadata_only()
-# reads the session JSON file from disk every turn. Cache the result (including
-# None) per session_id with a short TTL, file-stat signature, and bounded size,
-# and invalidate on POST /api/session/toolsets.
-_SESSION_TOOLSETS_CACHE: dict[str, tuple[list[str] | None, tuple[int, int] | None, float]] = {}  # session_id -> (enabled_toolsets or None, file_sig, wall_clock_freshness)
-_SESSION_TOOLSETS_CACHE_LOCK = threading.Lock()
-_SESSION_TOOLSETS_CACHE_TTL = 5.0  # seconds; a session JSON change is reflected within 5s
-_SESSION_TOOLSETS_CACHE_MAX_ENTRIES = 1024
-_SESSION_TOOLSETS_CACHE_MISS = object()
 
 
 def clear_config_derivations_cache() -> None:
     """Clear cached profile derivations (used in tests and config reload)."""
     with _CONFIG_DERIVATIONS_CACHE_LOCK:
         _CONFIG_DERIVATIONS_CACHE.clear()
-
-
-def invalidate_session_toolsets_cache(session_id: str) -> None:
-    """Evict a session's cached enabled_toolsets entry."""
-    with _SESSION_TOOLSETS_CACHE_LOCK:
-        _SESSION_TOOLSETS_CACHE.pop(session_id, None)
-
-
-def _session_file_signature(session_path: Path) -> tuple[int, int] | None:
-    """Return (st_mtime_ns, st_size) for a session file, or None when missing."""
-    try:
-        st = session_path.stat()
-        return (st.st_mtime_ns, st.st_size)
-    except OSError:
-        return None
 
 
 def _stream_writeback_diag_threshold_seconds(environ=None):
@@ -16463,7 +16439,7 @@ def _run_agent_streaming(
                             _pf_sig = "file:missing"
                     else:
                         _pf_sig = "none"
-                    _prefill_fingerprint = f"{_cfg_fingerprint}|{_pf_sig}"
+                    _prefill_fingerprint = f"{_cfg_fingerprint}|{_pf_sig}|max:{_prefill_context_max_chars(_cfg)}"
 
             _cached_derivations = None
             if _prefill_fingerprint and _profile_home:
@@ -16510,50 +16486,14 @@ def _run_agent_streaming(
                 'prefill': _public_prefill_context_status(_prefill_context),
             })
 
-            # Per-session toolset override (#493): if the session has
-            # enabled_toolsets set, use that instead of the global config.
-            # #6006 TTFT: Session.load_metadata_only() reads the session JSON
-            # file from disk on every turn. Cache the result per session_id
-            # with a short TTL so the disk read only happens once per run.
-            _session_meta = None
+            # Per-session toolset override (#493): read from the already-loaded
+            # session object `s` (get_session at the top of the turn) instead of
+            # re-reading metadata from disk or caching it per session.
             try:
-                from api.models import Session, SESSION_DIR
-                _session_path = SESSION_DIR / f"{session_id}.json"
-                _session_sig = _session_file_signature(_session_path)
-                _cached_override = _SESSION_TOOLSETS_CACHE_MISS
-                with _SESSION_TOOLSETS_CACHE_LOCK:
-                    _cached_ts_data = _SESSION_TOOLSETS_CACHE.get(session_id)
-                    if (
-                        _cached_ts_data is not None
-                        and (time.time() - _cached_ts_data[2]) < _SESSION_TOOLSETS_CACHE_TTL
-                        and _cached_ts_data[1] == _session_sig
-                    ):
-                        _cached_override = _cached_ts_data[0]
-                if _cached_override is not _SESSION_TOOLSETS_CACHE_MISS:
-                    if _cached_override:
-                        _toolsets = list(_cached_override)
-                else:
-                    if _session_path.exists():
-                        _session_meta = Session.load_metadata_only(session_id)
-                        # load_metadata_only returns a Session INSTANCE, not a dict.
-                        # The previous .get('enabled_toolsets') raised AttributeError
-                        # which was swallowed by the bare except below — the entire
-                        # per-session toolset override silently no-op'd. Use
-                        # getattr() to read the attribute correctly.
-                        # (Opus pre-release advisor finding for v0.50.257.)
-                        _override = getattr(_session_meta, 'enabled_toolsets', None) if _session_meta else None
-                    else:
-                        _override = None
-                    if _override:
-                        _toolsets = list(_override)
-                    # Cache the result (None or the list) with file signature and
-                    # bounded eviction so TTL + stat guards the next read.
-                    with _SESSION_TOOLSETS_CACHE_LOCK:
-                        _SESSION_TOOLSETS_CACHE.pop(session_id, None)
-                        _SESSION_TOOLSETS_CACHE[session_id] = (_override, _session_sig, time.time())
-                        while len(_SESSION_TOOLSETS_CACHE) > _SESSION_TOOLSETS_CACHE_MAX_ENTRIES:
-                            _oldest_sid = next(iter(_SESSION_TOOLSETS_CACHE))
-                            _SESSION_TOOLSETS_CACHE.pop(_oldest_sid, None)
+                _session_meta = s
+                _toolsets_override = getattr(_session_meta, 'enabled_toolsets', None)
+                if _toolsets_override:
+                    _toolsets = list(_toolsets_override)
             except Exception as _ts_err:
                 print(f"[webui] WARNING: failed to read per-session toolsets for {session_id}: {_ts_err}", flush=True)
 
