@@ -139,24 +139,26 @@ class TestTheAutouseGuardIsWired:
         sys.modules[_PROBE] = _fake_module(_PROBE, package=True)
 
 
-def _credential_pool_auth_bindings(credential_pool) -> dict[str, types.ModuleType]:
+def _credential_pool_auth_bindings(credential_pool) -> dict[str, object]:
     """Every ``auth_mod`` the Agent's credential pool bound at import time.
 
     Older Agents have one module, agent/credential_pool.py. Newer ones split it into a
     package whose facade re-exports names but whose submodules (entries, pool, seeding)
-    each do ``import hermes_cli.auth as auth_mod`` themselves.
+    each do ``import hermes_cli.auth as auth_mod`` themselves. Only submodules already
+    imported are read: importing one here could fail on an optional dependency, and a
+    binding made inside this helper would be the registered module by construction.
     """
     bindings = {}
-    if isinstance(getattr(credential_pool, "auth_mod", None), types.ModuleType):
+    if getattr(credential_pool, "auth_mod", None) is not None:
         bindings[credential_pool.__name__] = credential_pool.auth_mod
     if hasattr(credential_pool, "__path__"):
         import pkgutil
 
         for info in pkgutil.iter_modules(credential_pool.__path__):
             name = f"{credential_pool.__name__}.{info.name}"
-            sub = sys.modules.get(name) or importlib.import_module(name)
+            sub = sys.modules.get(name)
             bound = getattr(sub, "auth_mod", None)
-            if isinstance(bound, types.ModuleType):
+            if bound is not None:
                 bindings[name] = bound
     return bindings
 
