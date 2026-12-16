@@ -16489,6 +16489,7 @@ def _run_agent_streaming(
             # Per-session toolset override (#493): read from the already-loaded
             # session object `s` (get_session at the top of the turn) instead of
             # re-reading metadata from disk or caching it per session.
+            _session_meta = None
             try:
                 _session_meta = s
                 _toolsets_override = getattr(_session_meta, 'enabled_toolsets', None)
