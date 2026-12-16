@@ -778,26 +778,126 @@ def _adopted_compaction_context_for_keep(context_messages, full_messages, keep):
     msgs = full_messages if isinstance(full_messages, list) else []
     keep = max(0, min(int(keep), len(msgs)))
     tail = ctx[last_adopted + 1:]
-    covered = len(msgs) - len(tail)
-    if covered >= 0 and keep > covered and (not tail or _same_turn_row(tail[0], msgs[covered])):
+    covered = _adopted_tail_display_start(tail, msgs)
+    if covered is not None and keep > covered:
         return ctx[:last_adopted + 1] + truncate_context_for_display_keep(
             tail, msgs[covered:], keep - covered,
         )
     return copy.deepcopy(msgs[:keep])
 
 
+def _row_identity(row):
+    """Return a row's explicit message id (hashable, non-bool), if present."""
+    if not isinstance(row, dict):
+        return None
+    for key in ('id', 'message_id'):
+        val = row.get(key)
+        if val is None or isinstance(val, bool):
+            continue
+        try:
+            hash(val)
+        except TypeError:
+            continue
+        if val == val:
+            return val
+    return None
+
+
+def _adopted_tail_display_start(tail, msgs):
+    """Find the first display index in ``msgs`` belonging to post-compaction ``tail``.
+
+    The post-compaction context tail and visible display tail can diverge in
+    length (for example, when two Gateway replies share identical text and the
+    display merge omits the repeated reply while ``context_messages`` keeps it,
+    or when a display-only notice is appended). Locate the boundary via shared
+    turn identities rather than subtracting row counts.
+    """
+    if not tail or not msgs:
+        return None
+
+    # 1. Explicit id match: stable message ids are unique within a session, so
+    # the earliest tail row whose id appears in display anchors the boundary
+    # without being fooled by an earlier pre-compaction turn with the same text.
+    display_idx_by_id = {}
+    for d_idx, d_row in enumerate(msgs):
+        d_id = _row_identity(d_row)
+        if d_id is not None:
+            display_idx_by_id[d_id] = d_idx
+    for t_idx, t_row in enumerate(tail):
+        t_id = _row_identity(t_row)
+        if t_id is not None and t_id in display_idx_by_id:
+            start = display_idx_by_id[t_id]
+            d_cursor = start - 1
+            t_cursor = t_idx - 1
+            while t_cursor >= 0 and d_cursor >= 0:
+                if _same_turn_row(tail[t_cursor], msgs[d_cursor]):
+                    start = d_cursor
+                    d_cursor -= 1
+                t_cursor -= 1
+            return start
+
+    # 2. Fallback when rows lack shared ids: score each display position matching
+    # tail[0] by how much of msgs[start:] aligns in order with tail (preferring
+    # more matched rows, fewer unmatched suffix display rows, and later starts
+    # so a repeated pre-compaction turn never captures a post-compaction tail).
+    tail_positions: dict[tuple[Any, str], list[int]] = {}
+    for t_idx, t_row in enumerate(tail):
+        if isinstance(t_row, dict):
+            key = (t_row.get('role'), _extract_text(t_row.get('content', '')))
+            tail_positions.setdefault(key, []).append(t_idx)
+
+    best_score = None
+    best_start = None
+    for start in range(len(msgs)):
+        if not _same_turn_row(tail[0], msgs[start]):
+            continue
+        matched = 1
+        t_pos = 1
+        for d_idx in range(start + 1, len(msgs)):
+            if t_pos >= len(tail):
+                break
+            d_row = msgs[d_idx]
+            if not isinstance(d_row, dict):
+                continue
+            positions = tail_positions.get(
+                (d_row.get('role'), _extract_text(d_row.get('content', '')))
+            )
+            if not positions:
+                continue
+            pos_idx = bisect_left(positions, t_pos)
+            while pos_idx < len(positions):
+                probe = positions[pos_idx]
+                if _same_turn_row(tail[probe], d_row):
+                    matched += 1
+                    t_pos = probe + 1
+                    break
+                pos_idx += 1
+        unmatched_suffix = (len(msgs) - start) - matched
+        score = (matched, -unmatched_suffix, start)
+        if best_score is None or score > best_score:
+            best_score = score
+            best_start = start
+    return best_start
+
+
 def _same_turn_row(context_row, display_row):
-    """True when a context row is the display row's own turn (id, else role + text)."""
+    """True when a context row is the display row's own turn (id, else role + text [+ ts])."""
     if not isinstance(context_row, dict) or not isinstance(display_row, dict):
         return False
-    context_id = context_row.get('id') or context_row.get('message_id')
-    display_id = display_row.get('id') or display_row.get('message_id')
+    context_id = _row_identity(context_row)
+    display_id = _row_identity(display_row)
     if context_id is not None and display_id is not None:
         return context_id == display_id
-    return (
-        context_row.get('role') == display_row.get('role')
-        and _extract_text(context_row.get('content', '')) == _extract_text(display_row.get('content', ''))
-    )
+    if (
+        context_row.get('role') != display_row.get('role')
+        or _extract_text(context_row.get('content', '')) != _extract_text(display_row.get('content', ''))
+    ):
+        return False
+    context_ts = context_row.get('timestamp')
+    display_ts = display_row.get('timestamp')
+    if context_ts is not None and display_ts is not None:
+        return context_ts == display_ts
+    return True
 
 
 def _context_before_display_index(context_messages, history, user_index):

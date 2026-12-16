@@ -485,6 +485,167 @@ def test_fork_after_adoption_carries_the_selected_display_prefix(keep):
     assert [(row["role"], row["content"]) for row in forked] == ORIGINAL_ROWS[:keep]
 
 
+def _adopted_session_with_repeated_reply(
+    sid, *, first_prompt="new question", second_prompt="follow up", old_context=None,
+):
+    """Compaction turn + follow-up whose identical reply the display merge omits."""
+    session = make_session(sid, OLD_CONTEXT if old_context is None else old_context)
+    started = _start_turn(session, f"{sid}-1", first_prompt)
+    _write_agent_rows(session.session_id, _compacted_rows(started, first_prompt, summary_at=started))
+    _run_turn(session.session_id, first_prompt, f"{sid}-1")
+    session = get_session(session.session_id)
+    _start_turn(session, f"{sid}-2", second_prompt)
+    _run_turn(session.session_id, second_prompt, f"{sid}-2")
+    saved = get_session(session.session_id)
+    # Precondition: display omits the repeated "turn answer", so visible tail (3) != context tail (4).
+    assert _texts(saved.messages)[4:] == [first_prompt, "turn answer", second_prompt]
+    assert _texts(saved.context_messages) == [
+        SUMMARY, "old answer two", first_prompt, "turn answer", second_prompt, "turn answer",
+    ]
+    return saved
+
+
+@pytest.mark.parametrize(
+    "keep,expected",
+    [
+        (0, [("user", "No earlier conversation turns.")]),
+        (2, ORIGINAL_ROWS[:2]),
+        (4, ORIGINAL_ROWS),
+        (5, [("user", SUMMARY), ("assistant", "old answer two"), ("user", "new question")]),
+        (
+            6,
+            [
+                ("user", SUMMARY), ("assistant", "old answer two"),
+                ("user", "new question"), ("assistant", "turn answer"),
+            ],
+        ),
+        (
+            7,
+            [
+                ("user", SUMMARY), ("assistant", "old answer two"),
+                ("user", "new question"), ("assistant", "turn answer"),
+                ("user", "follow up"), ("assistant", "turn answer"),
+            ],
+        ),
+    ],
+)
+def test_truncate_after_repeated_gateway_reply_keeps_compacted_context(keep, expected):
+    sid = _adopted_session_with_repeated_reply(f"dup-trunc-{keep}").session_id
+    status, payload = _post("/api/session/truncate", {"session_id": sid, "keep_count": keep})
+    assert status == 200 and payload["ok"] is True
+    assert _send_next(sid) == expected
+
+
+def test_fork_after_repeated_gateway_reply_keeps_compacted_context():
+    from api.session_ops import truncate_context_for_display_keep
+
+    saved = _adopted_session_with_repeated_reply("dup-fork")
+    forked_6 = truncate_context_for_display_keep(saved.context_messages, saved.messages, 6)
+    assert [(row["role"], row["content"]) for row in forked_6] == [
+        ("user", SUMMARY), ("assistant", "old answer two"),
+        ("user", "new question"), ("assistant", "turn answer"),
+    ]
+    forked_7 = truncate_context_for_display_keep(saved.context_messages, saved.messages, 7)
+    assert [(row["role"], row["content"]) for row in forked_7] == [
+        ("user", SUMMARY), ("assistant", "old answer two"),
+        ("user", "new question"), ("assistant", "turn answer"),
+        ("user", "follow up"), ("assistant", "turn answer"),
+    ]
+    forked_4 = truncate_context_for_display_keep(saved.context_messages, saved.messages, 4)
+    assert [(row["role"], row["content"]) for row in forked_4] == ORIGINAL_ROWS
+
+
+def test_undo_and_retry_after_repeated_gateway_reply_keep_compacted_context():
+    from api.session_ops import retry_last, undo_last
+
+    expected_post = [
+        ("user", SUMMARY), ("assistant", "old answer two"),
+        ("user", "new question"), ("assistant", "turn answer"),
+    ]
+    undo_sid = _adopted_session_with_repeated_reply("dup-undo").session_id
+    undo_last(undo_sid)
+    assert _send_next(undo_sid) == expected_post
+
+    retry_sid = _adopted_session_with_repeated_reply("dup-retry").session_id
+    retry_last(retry_sid)
+    assert _send_next(retry_sid, "follow up") == expected_post
+
+    # Retrying all the way back to the compacted turn itself still falls back to the display prefix.
+    retry_last(retry_sid)
+    retry_last(retry_sid)
+    assert _send_next(retry_sid, "new question") == ORIGINAL_ROWS
+
+
+def test_adopted_tail_boundary_ignores_earlier_same_text_turn_and_extra_display_rows():
+    from api.session_ops import truncate_context_for_display_keep
+
+    # 1. Pre-compaction, compacted, and follow-up turns all share the same prompt ("continue").
+    repeated_old = [{"role": "user", "content": "continue", "timestamp": 10.0}] + OLD_CONTEXT[1:]
+    saved = _adopted_session_with_repeated_reply(
+        "dup-same-prompt", first_prompt="continue", second_prompt="continue", old_context=repeated_old,
+    )
+    pre = truncate_context_for_display_keep(saved.context_messages, saved.messages, 4)
+    assert [(row["role"], row["content"]) for row in pre] == [
+        ("user", "continue"), ("assistant", "old answer one"),
+        ("user", "old question two"), ("assistant", "old answer two"),
+    ]
+    post_6 = truncate_context_for_display_keep(saved.context_messages, saved.messages, 6)
+    assert [(row["role"], row["content"]) for row in post_6] == [
+        ("user", SUMMARY), ("assistant", "old answer two"),
+        ("user", "continue"), ("assistant", "turn answer"),
+    ]
+    post_7 = truncate_context_for_display_keep(saved.context_messages, saved.messages, 7)
+    assert [(row["role"], row["content"]) for row in post_7] == [
+        ("user", SUMMARY), ("assistant", "old answer two"),
+        ("user", "continue"), ("assistant", "turn answer"),
+        ("user", "continue"), ("assistant", "turn answer"),
+    ]
+
+    # 2. Id-less synthetic rows with repeated prompt before compaction and omitted reply.
+    adopted_summary = {"role": "user", "content": SUMMARY, "_gateway_compaction_adopted": True}
+    idless_msgs = [
+        {"role": "user", "content": "continue"}, {"role": "assistant", "content": "old1"},
+        {"role": "user", "content": "q2"}, {"role": "assistant", "content": "old2"},
+        {"role": "user", "content": "continue"}, {"role": "assistant", "content": "ans"},
+        {"role": "user", "content": "follow up"},
+    ]
+    idless_ctx = [
+        adopted_summary,
+        {"role": "user", "content": "continue"}, {"role": "assistant", "content": "ans"},
+        {"role": "user", "content": "follow up"}, {"role": "assistant", "content": "ans"},
+    ]
+    assert _texts(truncate_context_for_display_keep(idless_ctx, idless_msgs, 4)) == [
+        "continue", "old1", "q2", "old2",
+    ]
+    assert _texts(truncate_context_for_display_keep(idless_ctx, idless_msgs, 5)) == [
+        SUMMARY, "continue",
+    ]
+    assert _texts(truncate_context_for_display_keep(idless_ctx, idless_msgs, 6)) == [
+        SUMMARY, "continue", "ans",
+    ]
+    assert _texts(truncate_context_for_display_keep(idless_ctx, idless_msgs, 7)) == [
+        SUMMARY, "continue", "ans", "follow up", "ans",
+    ]
+
+    # 3. Visible tail longer than context tail (e.g., an extra display-only notice).
+    extra_display_msgs = list(OLD_CONTEXT) + [
+        {"role": "user", "content": "new q", "id": 10},
+        {"role": "assistant", "content": "ans", "id": 11},
+        {"role": "assistant", "content": "display notice", "id": 12},
+    ]
+    shorter_ctx = [
+        adopted_summary,
+        {"role": "user", "content": "new q", "id": 10},
+        {"role": "assistant", "content": "ans", "id": 11},
+    ]
+    assert _texts(truncate_context_for_display_keep(shorter_ctx, extra_display_msgs, 4)) == [
+        "old question one", "old answer one", "old question two", "old answer two",
+    ]
+    assert _texts(truncate_context_for_display_keep(shorter_ctx, extra_display_msgs, 6)) == [
+        SUMMARY, "new q", "ans",
+    ]
+
+
 # Source-lead discriminators (gate 7022665452).
 def test_a_prompt_that_merely_looks_like_a_marker_is_not_a_compaction():
     marker_prompt = "[CONTEXT COMPACTION — REFERENCE ONLY] is this header text special?"
