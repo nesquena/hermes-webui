@@ -2214,9 +2214,10 @@ server.py line count progression: 1778 (S1) -> 1042 (S5) -> 903 (S6)
 
 #### New Endpoints
 
-    POST /api/crons/create   {prompt, schedule, name?, deliver?, skills?, model?}
+    POST /api/crons/create   {prompt, schedule, name?, deliver?, skills?, model?, enabled?}
                              -> {ok: true, job: {...}} or 400 on invalid schedule/missing fields.
-                             Uses cron.jobs.create_job() directly.
+                             Uses cron.jobs.create_job() directly. enabled: false (sent by
+                             Duplicate) stores the job paused; any other value creates it active.
     GET  /api/session/export ?session_id=X
                              -> full session JSON with Content-Disposition: attachment header.
                              Includes all messages, workspace, model, timestamps.

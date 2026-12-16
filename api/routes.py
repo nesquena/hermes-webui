@@ -65,6 +65,10 @@ from api.compression_recovery import (
     compression_recovery_payload_for_session,
     is_generic_continuation_intent,
 )
+from api.chat_start_idempotency import (
+    record_admission as _record_chat_start_admission,
+    run_chat_start as _run_chat_start_idempotently,
+)
 from api.session_events import (
     add_session_list_changed_listener,
     publish_session_list_changed,
@@ -4190,6 +4194,7 @@ from api.helpers import (
     read_body,
     MAX_BODY_BYTES,
     _security_headers,
+    flush_pending_auth_cookies,
     _sanitize_error,
     redact_session_data,
     public_session_projection,
@@ -7906,7 +7911,7 @@ def apply_cors_preflight_headers(handler) -> None:
     handler.send_header("Access-Control-Allow-Origin", origin)
     handler.send_header("Vary", "Origin")
     handler.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-    handler.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+    handler.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, Idempotency-Key")
 
 
 def _csrf_exempt_path(path: str) -> bool:
@@ -9873,6 +9878,10 @@ def _context_length_config_api_key_and_owner(
         keyed = _context_lookup_keyed_provider_record(providers_cfg, provider)
         if keyed:
             provider_key, provider_cfg, api_key = keyed
+            if _context_lookup_record_declares_endpoint(provider_cfg) and not _context_lookup_record_urls(provider_cfg):
+                # #8982: a record that declares an endpoint but no usable string URL owns no
+                # endpoint, so its key goes nowhere, whichever spelling reached this selection.
+                return "", frozenset()
             return api_key, _context_lookup_owned_origins(
                 *_context_lookup_record_urls(provider_cfg),
                 own_provider=_context_lookup_record_owner(provider_key, provider_cfg, provider),
@@ -9978,6 +9987,17 @@ def _context_lookup_agent_fallback(agent, resolved_api_key=None, resolved_base_u
     )
 
 
+def _context_lookup_config_base_url(value: object) -> str:
+    """A config-declared ``base_url``, or ``""`` when it is not a string (#8982).
+
+    ``base_url`` values come straight out of YAML, so ``base_url: 123`` is an
+    ``int``. Stringifying it turned a broken setting into the endpoint "123" and
+    handed it to ``get_model_context_length()``; a non-string declares no
+    endpoint at all. String values keep master's ``strip()`` exactly.
+    """
+    return value.strip() if isinstance(value, str) else ""
+
+
 def _context_length_lookup_inputs_for_model(
     model: str | None,
     provider: str | None = None,
@@ -10070,7 +10090,7 @@ def _context_length_lookup_inputs_for_model(
                 or not _model_cfg_provider
                 or _providers_match_for_context(_owner_provider, _session_provider)
             ):
-                effective_base_url = str(model_cfg.get("base_url") or "").strip()
+                effective_base_url = _context_lookup_config_base_url(model_cfg.get("base_url"))
 
     custom_providers = cfg.get("custom_providers") if isinstance(cfg, dict) else None
     if not isinstance(custom_providers, list):
@@ -10086,7 +10106,7 @@ def _context_length_lookup_inputs_for_model(
         ]
         if matching:
             if not effective_base_url:
-                effective_base_url = str(matching[0].get("base_url") or "").strip()
+                effective_base_url = _context_lookup_config_base_url(matching[0].get("base_url"))
             provider_context_length = _models_config_context_length(
                 matching[0].get("models"),
                 bare_model or model_for_lookup,
@@ -10129,7 +10149,7 @@ def _context_length_lookup_inputs_for_model(
                 continue
             entry_name = str(entry.get("name") or "").strip()
             entry_slug = _custom_provider_slug_for_context(entry_name)
-            entry_base = str(entry.get("base_url") or "").strip()
+            entry_base = _context_lookup_config_base_url(entry.get("base_url"))
             entry_base_norm = entry_base.rstrip("/")
             provider_matches = bool(
                 effective_provider
@@ -10150,7 +10170,10 @@ def _context_length_lookup_inputs_for_model(
                 effective_provider = entry_slug
             if not effective_base_url and entry_base:
                 effective_base_url = entry_base
-            if not effective_api_key and not caller_key_only:
+            if not effective_api_key and not caller_key_only and not (
+                # #8982: a row that declares an endpoint but no usable string URL owns none.
+                _context_lookup_record_declares_endpoint(entry) and not _context_lookup_record_urls(entry)
+            ):
                 effective_api_key = _custom_provider_api_key_for_context(entry, effective_provider or entry_slug)
                 effective_api_key_owned = _context_lookup_owned_origins(*_context_lookup_record_urls(entry))
             custom_context_length = _models_config_context_length(models_cfg, bare_model or model_for_lookup)
@@ -11339,7 +11362,10 @@ def _session_context_length_lookup_state(
         resolved_model, resolved_provider, resolved_base_url = resolve_model_provider(model_for_resolution)
         model_for_lookup = str(resolved_model or model_for_lookup).strip()
         provider_for_lookup = str(resolved_provider or provider_for_lookup or "").strip()
-        base_url_for_lookup = str(resolved_base_url or "").strip()
+        # Only a str is an endpoint here. A non-string base_url out of a YAML
+        # record (``base_url: 123``, #8982) is not a URL; stringifying it would
+        # put "123" in front of the lookup as if the user had configured it.
+        base_url_for_lookup = _context_lookup_config_base_url(resolved_base_url)
     except Exception:
         logger.debug("session context-length lookup state resolution failed", exc_info=True)
     if _session_context_lookup_uses_chat_route(provider_for_lookup):
@@ -11375,7 +11401,10 @@ def _session_context_length_lookup_state(
                 lookup_only=True,
             )
             raise_for_custom_provider_route(route)
-            route_url = str(route.get("base_url") or "").strip()
+            # Same type rule as above: the merge normally hands back a str or
+            # None, but this boundary is what actually feeds the lookup, so a
+            # non-string value never becomes a URL by way of str().
+            route_url = _context_lookup_config_base_url(route.get("base_url"))
             if route_url:
                 base_url_for_lookup = route_url
             # #8963: no switched-off verdict of the lookup's own here. The chat
@@ -18426,6 +18455,31 @@ def handle_get(handler, parsed) -> bool:
         )
 
     if parsed.path == "/login":
+        from api.auth import ensure_trusted_auth_session, has_signed_out_marker, is_auth_enabled
+
+        # Already signed in (session cookie or trusted proxy header): send the
+        # client to the app instead of a form it cannot use, e.g. an installed
+        # web app relaunched at its last URL, /login. `/login` is public, so
+        # check_auth() never reconciled the identity; do it here. Right after an
+        # explicit Sign Out, skip both the reconciliation and the redirect so a
+        # still-present proxy header cannot sign the user straight back in.
+        # The target is always `./`, the mount root from `<mount>/login`.
+        # `next` is deliberately not echoed: a server-generated `next` is
+        # prefix-stripped behind a subpath proxy, and only login.js knows the
+        # mount to remap it, so echoing it here could leave the mount.
+        if (
+            is_auth_enabled()
+            and not has_signed_out_marker(handler)
+            and ensure_trusted_auth_session(handler)
+        ):
+            handler.send_response(302)
+            handler.send_header("Location", "./")
+            handler.send_header("Cache-Control", "no-store")
+            handler.send_header("Content-Length", "0")
+            _security_headers(handler)
+            flush_pending_auth_cookies(handler)
+            handler.end_headers()
+            return True
         _settings = load_settings()
         _bn = _html.escape(_settings.get("bot_name") or "Hermes")
         # `settings.language` is None until the user explicitly picks a locale
@@ -18552,7 +18606,9 @@ def handle_get(handler, parsed) -> bool:
         from api.auth import (
             _passkey_feature_flag_enabled,
             ensure_trusted_auth_session,
+            existing_session_info,
             get_password_hash,
+            has_signed_out_marker,
             is_auth_enabled,
             is_oidc_auth_enabled,
             is_trusted_auth_enabled,
@@ -18564,7 +18620,14 @@ def handle_get(handler, parsed) -> bool:
         auth_enabled = is_auth_enabled()
         oidc_enabled = is_oidc_auth_enabled()
         if auth_enabled:
-            session_info = ensure_trusted_auth_session(handler)
+            # The login page Sign Out lands on fetches this route. While the
+            # signed-out marker is valid, report only an existing session and
+            # never mint one from a trusted proxy header, or the page itself
+            # would undo Sign Out.
+            if has_signed_out_marker(handler):
+                session_info = existing_session_info(handler)
+            else:
+                session_info = ensure_trusted_auth_session(handler)
             logged_in = bool(session_info)
         passkey_flag = _passkey_feature_flag_enabled()
         passkeys = registered_credentials() if passkey_flag else []
@@ -21051,7 +21114,21 @@ def handle_post(handler, parsed) -> bool:
                 # the agent cache signature.
                 # #7776 Finding 2: capture the CLI source identity before the
                 # lock so the lock-held Session.load() cannot drop it on save.
-                _reasoning_cli_meta = _lookup_cli_session_metadata(session_id) or {}
+                #
+                # perf(#9290): skip the projection for a WebUI-native chat.
+                # `_session_requires_cli_metadata_lookup` covers the in-memory
+                # markers (is_cli_session, read_only, source_tag, ...). A legacy
+                # imported sidecar can lack every one of those markers, so also
+                # consult the state.db `sessions.source` column: a row whose
+                # source is "webui" is positively native and needs no CLI
+                # re-stamp; any other value (including "", missing row, or an
+                # unknown source) keeps the conservative lookup.
+                _reasoning_cli_meta = {}
+                if (
+                    _session_requires_cli_metadata_lookup(reasoning_session)
+                    or _state_db_session_source(session_id) != "webui"
+                ):
+                    _reasoning_cli_meta = _lookup_cli_session_metadata(session_id) or {}
                 with _get_session_agent_lock(session_id):
                     # #7881: the resolve and the effort write hold the
                     # persistence lock every Session.save() of this id takes.
@@ -22444,7 +22521,15 @@ def handle_post(handler, parsed) -> bool:
         return _handle_bg_task_complete_ack(handler, body)
 
     if parsed.path == "/api/chat/start":
-        return _handle_chat_start(handler, body, diag=diag)
+        # #7435: an Idempotency-Key retry replays the admitted turn instead of
+        # starting another one; without the header this is a plain call.
+        return _run_chat_start_idempotently(
+            handler,
+            body,
+            lambda: _handle_chat_start(handler, body, diag=diag),
+            profile=_get_active_profile_name,
+            diag=diag,
+        )
 
     if parsed.path == "/api/chat":
         return _handle_chat_sync(handler, body)
@@ -24226,7 +24311,7 @@ def handle_post(handler, parsed) -> bool:
         return j(handler, {"credentials": registered_credentials()})
 
     if parsed.path == "/api/auth/logout":
-        from api.auth import clear_auth_cookie, ensure_trusted_auth_session, get_trusted_auth_logout_url, invalidate_session, parse_cookie
+        from api.auth import clear_auth_cookie, ensure_trusted_auth_session, get_trusted_auth_logout_url, invalidate_session, parse_cookie, set_signed_out_marker
         from api.helpers import clear_profile_cookie
 
         session_info = ensure_trusted_auth_session(handler)
@@ -24246,6 +24331,7 @@ def handle_post(handler, parsed) -> bool:
         _security_headers(handler)
         clear_auth_cookie(handler)
         clear_profile_cookie(handler)
+        set_signed_out_marker(handler)
         handler.end_headers()
         handler.wfile.write(body)
         return True
@@ -32914,6 +33000,7 @@ def _handle_chat_start(handler, body, diag=None):
             if restore_err is not None:
                 return bad(handler, f"failed to restore compression recovery: {_sanitize_error(restore_err)}", 500)
         diag.stage("response_write") if diag else None
+        _record_chat_start_admission(response, status)  # #7435: before a write that can fail
         return j(handler, response, status=status)
     finally:
         if diag:
@@ -33585,6 +33672,121 @@ def _selected_profile_snapshot_updates(
     return updates
 
 
+# #9601: the pause reason stored for a job created paused, on both create
+# paths. Cosmetic (the WebUI never reads it), so it is only passed to a
+# signature that names the parameter: a ``**kwargs`` wrapper may forward it to
+# a callee that rejects it (``create_job()`` refuses it without ``paused``).
+_CRON_CREATED_PAUSED_REASON = "Created paused from the WebUI"
+
+
+def _callable_names_kwarg(callable_obj, kwarg_name: str) -> bool:
+    """Like ``_callable_accepts_kwarg``, but ``**kwargs`` does not count."""
+    try:
+        return kwarg_name in inspect.signature(callable_obj).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _cron_create_paused_jobs_lock():
+    """The jobs lock for a Create that stores its job paused (#9601).
+
+    ``_cron_agent_jobs_lock()`` is a no-op on Agents without ``use_cron_store``
+    (v2026.7.7.2 and older). The env lock Create holds still keeps the WebUI's
+    own List/Run out, but not the gateway, whose due scan takes only the
+    Agent's ``_jobs_lock()``. Where that lock is re-entrant (v2026.6.19 to
+    v2026.7.7.2: RLock, thread-local depth and a ``.jobs.lock`` flock), hold it
+    across create and pause so the gateway never reads the active record the
+    fallback is about to pause. That is deadlock-free: the Agent calls made
+    under it re-enter it on this thread, and nothing that holds it waits for
+    the env lock, which Create always takes first.
+
+    Known limit: Agents without a re-entrant jobs lock get no outer hold, so
+    nothing keeps another process's due scan out: it can read the copy as
+    active for the few milliseconds between the create and the pause. Before
+    v2026.6.19 that lock is an in-process ``threading.Lock`` that create and
+    pause never take. On e5b4cf7bea28 it is a ``.jobs.lock`` flock over a plain
+    ``threading.Lock``; ``create_job()`` takes that lock itself, so holding it
+    here would deadlock, and the re-entrancy check skips it.
+    """
+    from api.profiles import _agent_jobs_lock_is_reentrant, _cron_store_scope_helpers
+
+    if _cron_store_scope_helpers() is None:
+        import cron.jobs as _cron_jobs
+
+        jobs_lock = getattr(_cron_jobs, "_jobs_lock", None)
+        if callable(jobs_lock) and _agent_jobs_lock_is_reentrant(_cron_jobs):
+            return jobs_lock()
+    return _cron_agent_jobs_lock()
+
+
+def _cron_pause_created_job(job: dict) -> dict:
+    """Pause a just-created job when ``create_job()`` could not (or did not).
+
+    Call it inside ``_cron_create_paused_jobs_lock()`` so lock-free List/Run
+    (#7295) and, on Agents whose jobs lock allows it, the gateway's due scan
+    never see the active record. ``pause_job()`` only takes the Agent jobs lock
+    through ``update_job()``, which re-enters it while we hold it (the same
+    call Create already makes for its post-create fields). Agents older than
+    ``pause_job()`` stored a pause as ``enabled: False`` alone, so write the
+    same fields through ``update_job()``. Fails closed (#9601): if the record
+    is still not paused, delete it and raise rather than leave an active copy.
+    If the delete fails too, log it and say the active copy exists.
+    """
+    import importlib
+
+    cron_jobs_mod = importlib.import_module("cron.jobs")
+    job_id = job["id"]
+    try:
+        pause_job = getattr(cron_jobs_mod, "pause_job", None)
+        if callable(pause_job):
+            if _callable_names_kwarg(pause_job, "reason"):
+                paused = pause_job(job_id, reason=_CRON_CREATED_PAUSED_REASON)
+            else:
+                paused = pause_job(job_id)
+        else:
+            from datetime import datetime
+
+            paused = cron_jobs_mod.update_job(job_id, {
+                "enabled": False,
+                "state": "paused",
+                "paused_at": datetime.now().astimezone().isoformat(),
+                "paused_reason": _CRON_CREATED_PAUSED_REASON,
+            })
+        if isinstance(paused, dict) and paused.get("enabled") is False:
+            return paused
+        raise RuntimeError("Could not create the job paused; it was not saved.")
+    except BaseException as exc:
+        removed = False
+        remove_job = getattr(cron_jobs_mod, "remove_job", None)
+        if callable(remove_job):
+            try:
+                removed = bool(remove_job(job_id))
+            except Exception:
+                logger.warning("Could not remove cron job %s after a failed pause", job_id, exc_info=True)
+        observed_absent = False
+        if not removed:
+            # Without a cross-process jobs lock another writer can drop the
+            # record first; remove_job() then has nothing to remove. A fresh
+            # absence is only a snapshot: a stale writer can restore the copy.
+            get_job = getattr(cron_jobs_mod, "get_job", None)
+            if callable(get_job):
+                try:
+                    observed_absent = get_job(job_id) is None
+                except Exception:
+                    observed_absent = False
+        if removed:
+            raise
+        if observed_absent:
+            logger.warning("cron job %s is absent after a failed pause/removal; concurrent writers may restore it", job_id)
+            if not isinstance(exc, Exception):
+                raise
+            raise RuntimeError("Could not create the job paused; refresh the task list and pause or delete the copy if it appears.") from exc
+        logger.error("cron job %s was created active and could not be paused or removed", job_id)
+        if not isinstance(exc, Exception):
+            raise
+        raise RuntimeError("The copy was created but could not be paused; pause or delete it.") from exc
+
+
 def _handle_cron_create(handler, body):
     try:
         require(body, "prompt", "schedule")
@@ -33593,6 +33795,17 @@ def _handle_cron_create(handler, body):
     try:
         from cron.jobs import create_job, update_job
 
+        # #9601: Duplicate sends ``enabled: false`` so the copy starts paused.
+        # Agents since 39ed610f8c2f write a paused job in the creating write;
+        # older ones get paused right after, inside the same jobs lock (see
+        # _cron_create_paused_jobs_lock for the oldest Agents). Only a JSON
+        # ``false`` pauses: null, 0, "" and "false" create an active job.
+        create_paused = body.get("enabled") is False
+        create_kwargs = {}
+        if create_paused and _callable_accepts_kwarg(create_job, "paused"):
+            create_kwargs["paused"] = True
+            if _callable_names_kwarg(create_job, "paused_reason"):
+                create_kwargs["paused_reason"] = _CRON_CREATED_PAUSED_REASON
         profile = _normalize_cron_profile_value(body.get("profile"))
         toast_notifications = body.get("toast_notifications") is not False
         badge_notifications = body.get("badge_notifications") is not False
@@ -33619,7 +33832,8 @@ def _handle_cron_create(handler, body):
         # List/Run never read the intermediate record (#7295). We are already
         # inside cron_profile_context(), so this never waits on the env lock
         # while holding the jobs lock.
-        with _cron_agent_jobs_lock():
+        jobs_lock = _cron_create_paused_jobs_lock if create_paused else _cron_agent_jobs_lock
+        with jobs_lock():
             job = create_job(
                 prompt=body["prompt"],
                 schedule=body["schedule"],
@@ -33628,7 +33842,10 @@ def _handle_cron_create(handler, body):
                 skills=body.get("skills") or [],
                 model=requested_model,
                 provider=requested_provider,
+                **create_kwargs,
             )
+            if create_paused and job.get("enabled") is not False:
+                job = _cron_pause_created_job(job)
             if post_create_updates:
                 job = update_job(job["id"], post_create_updates) or job
         return j(handler, {"ok": True, "job": _cron_job_for_api(job)})
@@ -38127,8 +38344,8 @@ def _mcp_runtime_status_by_name(servers=None, view=None) -> dict[str, dict]:
     """
     try:
         from api.agent_compat import agent_attr
-        from api.mcp_runtime import accepts_keywords, filter_runtime_status_to_view
-        get_mcp_status = agent_attr("tools.mcp_tool", "get_mcp_status", "tools.mcp_tool_discovery")
+        from api.mcp_runtime import MCP_FUNCTION_HOMES, accepts_keywords, filter_runtime_status_to_view
+        get_mcp_status = agent_attr("tools.mcp_tool", "get_mcp_status", MCP_FUNCTION_HOMES)
         if isinstance(servers, dict) and accepts_keywords(get_mcp_status, "configured"):
             # Invalid entries are summarized as invalid_config by WebUI; keep them
             # out of the agent call so one bad entry cannot blank every status.

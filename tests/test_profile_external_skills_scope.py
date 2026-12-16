@@ -32,6 +32,7 @@ def homes(tmp_path, monkeypatch):
     monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME", str(root))
     monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME_DOTENV", {})
     monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME_LAUNCHER_DOTENV", {})
+    monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME_SHELL_DOTENV", {})
     monkeypatch.setattr(profiles, "_NAMED_LAUNCH_HOME_AGENT_READINGS", {})
     monkeypatch.setenv("HERMES_HOME", str(root))
     return types.SimpleNamespace(root=root, work=work, shell_home=shell_home, tmp=tmp_path)

@@ -10,7 +10,8 @@ or ``hidden`` for presentation-suppressed notices) and deliberately starts no tu
 parent agent only sees the result when the user next types.
 
 This poller leases those rows with the Agent's reservation API
-(``SessionDB.reserve_caller_history_deliveries``), copies each result once into
+(``SessionDB.reserve_caller_history_deliveries``, or the storage interface's
+``handle.messages.reserve_caller_history_deliveries``), copies each result once into
 the session's model-facing ``context_messages`` (keyed by row id, tagged
 ``_source: process_wakeup`` so the transcript shows it as a wakeup notice, not a
 user turn), and starts a wakeup turn whose prompt is a FIXED nudge. The results
@@ -99,18 +100,86 @@ def _pending_session_ids(db_path: Path, since: float) -> list[str]:
     return [r[0] for r in rows]
 
 
+class _StoreLeaseDB:
+    """Caller-history delivery lease verbs over an ``open_persistence`` handle."""
+
+    def __init__(self, handle):
+        self._handle = handle
+
+    def reserve_caller_history_deliveries(self, session_id, owner, ttl_seconds, limit=None):
+        return self._handle.messages.reserve_caller_history_deliveries(
+            session_id, owner, ttl_seconds, limit=limit
+        )
+
+    def commit_caller_history_deliveries(self, reservation_token_or_ids, owner):
+        return self._handle.messages.commit_caller_history_deliveries(
+            reservation_token_or_ids, owner
+        )
+
+    def release_caller_history_deliveries(
+        self, session_id=None, row_ids=None, *, reservation_token=None, owner=None
+    ):
+        return self._handle.messages.release_caller_history_deliveries(
+            session_id, row_ids, reservation_token=reservation_token, owner=owner
+        )
+
+    def close(self) -> None:
+        self._handle.close()
+
+
 def _session_db_cls():
     from hermes_state import SessionDB
 
     return SessionDB
 
 
+def _has_lease_api(obj) -> bool:
+    return obj is not None and all(callable(getattr(obj, name, None)) for name in _LEASE_API)
+
+
+def _storage_lease_api_available() -> bool:
+    try:
+        from persistence.conversation.messages import MessageRepository
+        from persistence_assembly import open_persistence, profile_scope
+    except Exception:
+        return False
+    return callable(open_persistence) and callable(profile_scope) and _has_lease_api(MessageRepository)
+
+
+def _use_storage_interface(cls) -> bool:
+    """True when *cls* is absent or the deprecated ``hermes_state`` stand-in without the lease API."""
+    if _has_lease_api(cls):
+        return False
+    return cls is None or getattr(cls, "__module__", None) == "hermes_state"
+
+
 def _claim_api_available() -> bool:
     try:
         cls = _session_db_cls()
+    except ImportError:
+        cls = None
     except Exception:
         return False
-    return all(callable(getattr(cls, name, None)) for name in _LEASE_API)
+    if _has_lease_api(cls):
+        return True
+    return _use_storage_interface(cls) and _storage_lease_api_available()
+
+
+def _open_lease_db(db_path: Path):
+    """Open *db_path* through legacy ``SessionDB`` or the storage interface's ``open_persistence``."""
+    try:
+        cls = _session_db_cls()
+    except ImportError:
+        cls = None
+    if cls is not None and _has_lease_api(cls):
+        return cls(db_path)
+    if _use_storage_interface(cls) and _storage_lease_api_available():
+        from persistence_assembly import open_persistence, profile_scope
+
+        return _StoreLeaseDB(open_persistence(profile_scope(home=Path(db_path).parent), eager=True))
+    if cls is None:
+        raise ImportError("hermes_state.SessionDB is unavailable")
+    return cls(db_path)
 
 
 class OwnershipUnknown(Exception):
@@ -315,7 +384,7 @@ def settle_reservation(webui_sid: str, stream_id, accepted: bool) -> None:
             return
         # A lease already accepted (its commit failed earlier) is never released by a later teardown.
         accepted = accepted or bool(res.get("accepted"))
-        db = _session_db_cls()(Path(res["db"]))
+        db = _open_lease_db(Path(res["db"]))
         try:
             if accepted:
                 db.commit_caller_history_deliveries(res["token"], res["owner"])
@@ -379,7 +448,7 @@ def _claim_and_wake(db_path: Path, state_sid: str, webui_sid: str) -> int:
         return 0  # rows stay pending: the running turn's successor folds them, or a later poll
     if _retry_accepted_commit(webui_sid):
         return 0
-    db = _session_db_cls()(db_path)
+    db = _open_lease_db(db_path)
     try:
         cutoff = _cutoff(webui_sid)
         reserved = db.reserve_caller_history_deliveries(state_sid, RESERVATION_OWNER, RESERVATION_TTL_S)
