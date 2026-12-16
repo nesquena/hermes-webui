@@ -57,12 +57,15 @@ function extractFunction(source, name) {
 
 const _steerUncertainBySid = new Map();
 const _steerRetiringBySid = new Map();
-let _rev = args.rev;
+const _rev = args.rev;
+const _revBySid = args.revBySid || {};
 
 function _composerDraftPayloadSignature(text, files) {
   return JSON.stringify({ text: String(text || ''), files: (files || []).map(String) });
 }
-function _composerDraftRevision() { return _rev; }
+function _composerDraftRevision(sid) {
+  return sid in _revBySid ? _revBySid[sid] : _rev;
+}
 
 for (const name of [
   '_steerOwnedPayloadMatches',
@@ -99,13 +102,27 @@ _steerUncertainBySid.set('inflight', new Set([{ text: 'gone', files: [], settled
 out.clearedInflight = result('inflight', '', []);
 // Newer user text while a steer is in flight: save it normally.
 out.newerText = result('inflight', 'newer text', []);
+// Stale owned revision: the owned payload is durable, but the user has since
+// edited it (autosaved) and undone back to the same text, so the visible
+// composer is a newer draft. Skipping the departing save would leave the
+// intermediate text stored.
+_steerUncertainBySid.set('stale', new Set([
+  { text: 'hi', files: [], settled: true, owned: { text: 'hi', files: [], rev: 1, saved: true } },
+]));
+out.staleOwned = result('stale', 'hi', []);
 console.log(JSON.stringify(out));
 """
 
 
-def _ownership():
+def _ownership(rev=1, rev_by_sid=None):
     result = subprocess.run(
-        [NODE, "-e", _OWNERSHIP_DRIVER, str(COMMANDS_JS), json.dumps({"rev": 1})],
+        [
+            NODE,
+            "-e",
+            _OWNERSHIP_DRIVER,
+            str(COMMANDS_JS),
+            json.dumps({"rev": rev, "revBySid": rev_by_sid or {}}),
+        ],
         capture_output=True,
         text=True,
         timeout=30,
@@ -121,6 +138,23 @@ def _ownership():
 @pytest.mark.skipif(NODE is None, reason="node not on PATH")
 def test_saved_owned_payload_is_left_to_the_steer():
     assert _ownership()["savedOwned"] is True
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+def test_stale_owned_revision_is_not_skipped_by_new_chat():
+    """A newer revision must use the ordinary departing flush.
+
+    The owned revision has to still be current, not just match text and files:
+    after the restore the user can edit the draft, let that autosave land, then
+    undo back to the owned text and open New Chat before the undo autosave
+    fires. The stored draft is then the intermediate text, so skipping the
+    departing save would leave that intermediate text behind.
+    """
+    values = _ownership(rev=1, rev_by_sid={"stale": 3})
+    assert values["savedOwned"] is True, "a current durable owned payload is still skipped"
+    assert values["staleOwned"] is False, (
+        "an owned payload whose revision is no longer current must be saved normally"
+    )
 
 
 @pytest.mark.skipif(NODE is None, reason="node not on PATH")

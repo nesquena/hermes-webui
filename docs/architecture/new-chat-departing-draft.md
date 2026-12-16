@@ -46,8 +46,8 @@ draft revision that the retire path identifies its draft by.
 reports whether the departing save must be skipped. It skips only for:
 
 - the exact retiring payload (text **and** files, at the same revision), or
-- an owned payload recorded as durably saved (`owned.saved === true`) and still
-  matching the composer, or
+- an owned payload recorded as durably saved (`owned.saved === true`), still
+  matching the composer, and still at the revision it owns, or
 - an unsettled steer whose composer is still empty (the cleared snapshot).
 
 The durability requirement matters: the uncertain-steer restore path awaits
@@ -55,6 +55,13 @@ The durability requirement matters: the uncertain-steer restore path awaits
 definite success makes the payload durable: an owned payload whose POST was
 rejected, or whose helper produced no explicit success, is saved normally by New
 Chat instead of being skipped. Ownership alone is not proof of persistence.
+
+The currency requirement matters too: a durable owned payload is skipped only
+while `owned.rev` is still `_composerDraftRevision(sid)`. After the restore the
+user can edit the draft, let that autosave land, then undo back to the owned text
+and open New Chat before the undo autosave fires. The stored draft then holds the
+intermediate edit, and skipping the departing save would leave it there. A newer
+revision is user input and takes the ordinary departing flush.
 
 The restore path also stores the revision the persisted payload owns, and the
 helper captures that revision **before** its POST settles. A user edit made while

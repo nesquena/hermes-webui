@@ -2005,18 +2005,21 @@ function _steerDraftIsRetiring(sid, text, files){
 // a New Chat departing save must leave it alone: re-saving would bump the draft
 // revision (breaking the revision identity retire checks) or write the empty
 // post-submit composer snapshot over a newer saved draft. The steer response
-// path persists/retires the owned payload itself, and the restore path now
-// records whether that persist succeeded (`owned.saved`): only a definite
-// success makes the payload durable. An owned payload that never reached the
-// store (`saved` false or absent) is saved normally instead of being skipped. A
-// visible payload that is neither the restored owned draft nor the cleared
-// in-flight composer is newer user input and is saved normally.
+// path persists/retires the owned payload itself, and the restore path records
+// whether that persist succeeded (`owned.saved`): only a definite success makes
+// the payload durable. The owned revision must also still be current: after the
+// restore the user can edit the draft, let that autosave land, then undo back to
+// the owned text, and the stored draft is then the intermediate edit. A stale
+// revision is newer user input and takes the ordinary departing flush. The same
+// goes for an owned payload that never reached the store (`saved` false or
+// absent), and for a visible payload that is neither the restored owned draft
+// nor the cleared in-flight composer.
 function _steerOwnsDepartingDraft(sid, text, files){
   if(_steerDraftIsRetiring(sid,text,files))return true;
   const entries=_steerUncertainBySid.get(sid);
   if(!entries||!entries.size)return false;
   for(const entry of entries){
-    if(entry.owned&&entry.owned.saved===true&&_steerOwnedPayloadMatches(entry.owned,text,files))return true;
+    if(entry.owned&&entry.owned.saved===true&&entry.owned.rev===_steerDraftRevision(sid)&&_steerOwnedPayloadMatches(entry.owned,text,files))return true;
     if(!entry.settled&&!String(text||'').trim())return true;
   }
   return false;

@@ -14,6 +14,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SESSIONS_JS = ROOT / "static" / "sessions.js"
+COMMANDS_JS = ROOT / "static" / "commands.js"
 NODE = shutil.which("node")
 
 _DRIVER = r"""
@@ -189,13 +190,17 @@ def _slice(src, start, end):
     return src[src.index(start):src.index(end)]
 
 
-def _run_roundtrip(scenario):
+def _run_roundtrip(scenario, steer=False):
     """Compose the real draft helpers + newSession() against a fake HTTP layer.
 
     Unlike _run_case (which stubs _saveComposerDraftNow and stops at call
     order), this exercises the actual debounce/persistence schedule: type,
     New Chat before the debounce fires, type again in the new chat, then
     reload the departing draft.
+
+    With ``steer=True`` the real steer ownership helpers from ``commands.js``
+    are composed in as well, so the departing save runs through the actual
+    ``_steerOwnsDepartingDraft`` predicate rather than a stub.
     """
     ses = SESSIONS_JS.read_text(encoding="utf-8")
     parts = [
@@ -206,6 +211,31 @@ def _run_roundtrip(scenario):
         _slice(ses, "let _newSessionInFlight=null;", "const _emptyComposerModelOverrideHost"),
         _slice(ses, "function _setNewSessionPending(", "// #2971 (Greptile P1"),
     ]
+    steer_prelude = ""
+    if steer:
+        steer_prelude = r"""
+const fs=require('fs');
+const commandsSrc=fs.readFileSync(process.argv[2],'utf8');
+function cutFunction(src,start){
+  const paren=src.indexOf('(',start);let pdepth=0;let i=paren;
+  for(;i<src.length;i++){if(src[i]==='(')pdepth+=1;else if(src[i]===')'){pdepth-=1;if(pdepth===0){i+=1;break;}}}
+  const brace=src.indexOf('{',i);let depth=0;
+  for(;brace>=0&&i<src.length;i++){if(src[i]==='{')depth+=1;else if(src[i]==='}'){depth-=1;if(depth===0)return src.slice(start,i+1);}}
+  throw new Error('function body not closed');
+}
+function grab(src,name){
+  const at=src.indexOf('function '+name+'(');
+  if(at<0)throw new Error(name+' not found');
+  const asyncAt=src.lastIndexOf('async ',at);
+  const start=(asyncAt>=0&&src.slice(asyncAt,at).trim()==='async')?asyncAt:at;
+  return cutFunction(src,start);
+}
+const _steerUncertainBySid=new Map();
+const _steerRetiringBySid=new Map();
+function _steerOwnerIsCurrent(sid){return !!(S.session&&S.session.session_id===sid);}
+eval(['_steerRestoreText','_steerOwnedPayloadMatches','_steerDraftIsRetiring','_steerOwnsDepartingDraft','_steerDraftRevision'].map(n=>grab(commandsSrc,n)).join('\n'));
+eval(grab(commandsSrc,'_steerPersistDraftForOwner'));
+"""
     harness = r"""
 const assert=require('node:assert/strict');
 const store={localStorage:{}};
@@ -234,7 +264,7 @@ const updateQueueBadge=noop,clearLiveToolCards=noop,updateSendBtn=noop,setStatus
 const _profileMatchesActiveProfile=()=>true;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 """
-    src = "\n".join(parts) + harness + scenario
+    src = "\n".join(parts) + steer_prelude + harness + scenario
     # Run from a temp file rather than `node -e`: the composed source exceeds
     # Windows' command-line limit when passed as an argument.
     import tempfile
@@ -245,7 +275,10 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
         handle.write("(async()=>{\n" + src + "\n})().catch(e=>{console.error(e);process.exit(1)});\n")
         path = handle.name
     try:
-        subprocess.run([NODE, path], check=True, timeout=30,
+        args = [NODE, path]
+        if steer:
+            args.append(str(COMMANDS_JS))
+        subprocess.run(args, check=True, timeout=30,
                        capture_output=True, text=True)
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(
@@ -280,3 +313,45 @@ inp.value='';
 _restoreComposerDraft(drafts.A,'A');
 assert.equal(inp.value,'departing draft','reload restored the departing draft');
 """)
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+def test_new_session_does_not_skip_an_owned_draft_that_was_edited_since():
+    """A durable steer-owned payload still has to be current to be skipped.
+
+    Restore the owned text, edit it and let that autosave land, then undo back to
+    the owned text and click New Chat before the undo autosave fires. The store
+    holds the intermediate text and the visible composer is a newer revision, so
+    New Chat must flush it instead of treating the payload as its own.
+    """
+    _run_roundtrip(r"""
+S.session={session_id:'A',messages:[],composer_draft:{}};
+inp.value='hi';
+// The restore path writes the composer and notes the payload before persisting,
+// so re-saving that same text is not a newer draft.
+_noteComposerDraftPayload('A','hi',[]);
+const restored=await _steerPersistDraftForOwner('A','hi',false,[]);
+assert.equal(restored.saved,true,'the restored payload reached the draft store');
+assert.equal(_composerDraftRevision('A'),0,'restoring the owned text is not a newer draft');
+const owned={text:'hi',files:[],rev:restored.rev,saved:restored.saved};
+_steerUncertainBySid.set('A',new Set([{text:'hi',settled:true,owned}]));
+// Edit and let that autosave land: the store now holds the intermediate text.
+inp.value='hi!';
+_saveComposerDraft('A',inp.value,[]);
+await sleep(550);
+assert.equal(drafts.A.text,'hi!','the edit autosaved');
+assert.equal(_composerDraftRevision('A'),1,'the autosaved edit is a newer revision');
+// Undo back to the owned text. This autosave is still on the debounce when
+// New Chat runs.
+inp.value='hi';
+_saveComposerDraft('A',inp.value,[]);
+await newSession();
+assert.equal(S.session.session_id,'B1');
+// Typing in the new chat cancels the shared debounce, so only the departing
+// save can store the visible text.
+inp.value='b draft';
+_saveComposerDraft(S.session.session_id,inp.value,[]);
+await sleep(550);
+assert.equal(drafts.B1.text,'b draft');
+assert.equal(drafts.A.text,'hi','New Chat stored the visible final text, not the edit');
+""", steer=True)
