@@ -241,6 +241,27 @@ _DRIVER = textwrap.dedent(
         memory: {percent: 40, used_bytes: 536870912, total_bytes: 1073741824},
         disk: {percent: 40},
       });
+    } else if (scenario === 'recovery') {
+      // Reuse the same rows across a measured -> unavailable -> real-zero
+      // sequence so stale ARIA attributes cannot survive a state transition.
+      const transitions = [];
+      context.renderSystemHealth({
+        status: 'ok', available: true,
+        cpu: {percent: 12.5}, memory: {percent: 40}, disk: {percent: 40},
+      });
+      transitions.push({stage: 'measured', rows: snapshot(rows)});
+      context.renderSystemHealth({
+        status: 'partial', available: true,
+        cpu: null, memory: {percent: 40}, disk: {percent: 40},
+      });
+      transitions.push({stage: 'unavailable', rows: snapshot(rows)});
+      context.renderSystemHealth({
+        status: 'ok', available: true,
+        cpu: {percent: 0}, memory: {percent: 40}, disk: {percent: 40},
+      });
+      transitions.push({stage: 'zero', rows: snapshot(rows)});
+      console.log(JSON.stringify({scenario, transitions}));
+      process.exit(0);
     } else if (scenario === 'percent-fn') {
       // Direct unit check of the parsing helper.
       const results = {};
@@ -386,6 +407,37 @@ def test_system_health_real_zero_percent_still_reads_zero_percent():
     )
     assert "is-unavailable" not in cpu["classes"], "a real zero is not an unavailable metric"
     assert cpu["fillWidth"] == "0%"
+
+
+@requires_node
+def test_system_health_metric_recovers_through_unavailable_to_real_zero():
+    """The same DOM row must not retain stale state across recovery transitions."""
+    data = _run_driver("recovery")
+    measured, unavailable, zero = data["transitions"]
+
+    cpu = measured["rows"]["cpu"]
+    assert cpu["label"] == "12.5%"
+    assert cpu["title"] == "12.5%"
+    assert "is-unavailable" not in cpu["classes"]
+    assert cpu["fillWidth"] == "12.5%"
+    assert cpu["barAttrs"].get("aria-valuenow") == "12.5"
+    assert "aria-valuetext" not in cpu["barAttrs"]
+
+    cpu = unavailable["rows"]["cpu"]
+    assert cpu["label"] == "—"
+    assert cpu["title"] == "Not measured"
+    assert "is-unavailable" in cpu["classes"]
+    assert cpu["fillWidth"] in ("", "0%")
+    assert "aria-valuenow" not in cpu["barAttrs"]
+    assert cpu["barAttrs"].get("aria-valuetext") == "Unavailable"
+
+    cpu = zero["rows"]["cpu"]
+    assert cpu["label"] == "0%"
+    assert cpu["title"] == "0%"
+    assert "is-unavailable" not in cpu["classes"]
+    assert cpu["fillWidth"] == "0%"
+    assert cpu["barAttrs"].get("aria-valuenow") == "0"
+    assert "aria-valuetext" not in cpu["barAttrs"]
 
 
 @requires_node
