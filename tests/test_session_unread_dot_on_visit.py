@@ -533,6 +533,7 @@ const SESSION_COMPLETION_UNREAD_KEY = 'u';
 let _sessionViewedCounts = null;
 let _sessionCompletionUnread = null;
 const _sessionListSnapshotById = new Map();
+const _sessionVisitAckById = new Map();
 const _sessionStreamingById = new Map();
 const INFLIGHT = {{}};
 const listed = {json.dumps(listed)};
@@ -687,3 +688,47 @@ def test_visit_does_not_acknowledge_listed_count_without_a_timestamp():
         viewed_before={"message_count": 1300, "transcript_generation": 0},
     ))
     assert out["viewed"] == {"message_count": 1317, "transcript_generation": 0}
+
+
+@pytest.mark.parametrize("cached_raw", [1591, 1300])
+def test_visit_with_a_stale_cached_row_acknowledges_the_next_matching_poll(cached_raw):
+    """The cached /api/sessions row can lag behind the transcript the visit
+    loaded (a reply completed after the last poll). The visit can then only
+    acknowledge the older raw count, so the next poll that reports the same
+    activity in raw units must finish the acknowledgement instead of marking
+    the reply the user already saw as unread."""
+    out = _run_node(_count_units_script(
+        listed=_row(cached_raw, cached_raw - 275, last=100.0),
+        detail=_detail(1320, last=110.0),
+        viewed_before={"message_count": 1290, "transcript_generation": 0},
+        polled=_row(1603, 1320, last=110.0),
+    ))
+    assert out["marker"] is False, "a poll with no activity newer than the visit must not re-flag it"
+    assert out["unreadAfterPoll"] is False
+
+
+def test_visit_ack_does_not_hide_a_reply_newer_than_the_visit():
+    """Control: after a visit with a stale cached row, a poll whose activity is
+    newer than the loaded transcript is a reply the user has not seen."""
+    out = _run_node(_count_units_script(
+        listed=_row(1591, 1316, last=100.0),
+        detail=_detail(1320, last=110.0),
+        viewed_before={"message_count": 1290, "transcript_generation": 0},
+        polled=_row(1610, 1322, last=120.0),
+    ))
+    assert out["marker"] is True
+    assert out["unreadAfterPoll"] is True
+
+
+def test_visit_ack_does_not_carry_over_to_another_generation():
+    """Control: a poll from a newer transcript generation (a truncation after
+    the visit) is not covered by the visit's acknowledgement."""
+    out = _run_node(_count_units_script(
+        listed=_row(1591, 1316, last=100.0),
+        detail=_detail(1320, last=110.0),
+        viewed_before={"message_count": 1290, "transcript_generation": 0},
+        polled={**_row(1603, 1320, last=110.0), "transcript_generation": 1,
+                "transcript_generation_baseline": 0},
+    ))
+    assert out["marker"] is True
+    assert out["unreadAfterPoll"] is True
