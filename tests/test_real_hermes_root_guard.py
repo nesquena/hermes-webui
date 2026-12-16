@@ -419,6 +419,7 @@ def test_agent_dir_override_only_for_a_failed_native_root_link(tmp_path, failed,
     may only repair that by naming the real checkout, and only when the operator has not named one."""
     src = tmp_path / "hermes-agent"
     src.mkdir()
+    (src / "run_agent.py").write_text("", encoding="utf-8")
     pairs = ((tmp_path / ".hermes" / "hermes-agent", ".hermes/hermes-agent"), (src, _AGENT_LINK_REL))
     decide = getattr(guard, "agent_dir_override", None)
     assert callable(decide), "the guard must decide the failed-link fallback in one helper"
@@ -470,4 +471,58 @@ def test_the_guard_failure_reaches_pytests_summary_line(tmp_path):
     assert done.returncode == 1, (done.returncode, done.stdout[-3000:])
     assert any("REAL HERMES ROOT CHANGED" in line for line in lines), done.stdout[-3000:]
     assert "error" in lines[-1].lower(), f"pytest's last line must agree with the exit status, got {lines[-1]!r}"
+
+
+# The system-wide Agent roots of api/startup.py::_discover_agent_identity — hidden in the parity child so only the
+# synthetic tree of the diagnostic counts (a host install outside it is not part of the comparison).
+_SYSTEM_AGENT_ROOTS = ("/usr/local/lib/hermes-agent", "/opt/hermes-agent", "/usr/local/hermes-agent",
+                       "/usr/local/share/hermes-agent")
+
+
+def _agent_selection_child(tmp_path):
+    """In a fresh session whose real home holds only an $XDG_DATA_HOME/hermes-agent checkout, report the Agent
+    checkout the test bootstrap selects and the one api/startup.py discovery selects in that session's sandbox."""
+    real_home = tmp_path / "real-home"
+    checkout = real_home / ".local" / "share" / "hermes-agent"
+    checkout.mkdir(parents=True)
+    (checkout / "run_agent.py").write_text("", encoding="utf-8")
+    fake_repo = tmp_path / "repo"
+    fake_repo.mkdir()
+    program = (
+        "import json, os, pathlib\n"
+        "system = " + repr(_SYSTEM_AGENT_ROOTS) + "\n"
+        "_exists = pathlib.Path.exists\n"
+        "def _masked(self):\n"
+        "    return not os.path.realpath(str(self)).startswith(system) and _exists(self)\n"
+        "pathlib.Path.exists = _masked\n"
+        "import tests.conftest as c\n"
+        "real_home = pathlib.Path(os.environ['PARITY_REAL_HOME'])\n"
+        "c.HOME, c.HERMES_HOME = real_home, real_home / '.hermes'\n"
+        "c.REPO_ROOT = pathlib.Path(os.environ['PARITY_REPO'])\n"
+        "bootstrap = c._discover_agent_dir()\n"
+        "from api import startup\n"
+        "production = startup.discover_runtime_agent_identity(\n"
+        "    repo_root=pathlib.Path(os.environ['PARITY_REPO'])).agent_dir\n"
+        "print('PARITY ' + json.dumps({'bootstrap': str(bootstrap) if bootstrap else None,\n"
+        "    'production': str(production) if production else None}))\n"
+    )
+    env = _child_session_env(tmp_path, HOME=str(real_home), PARITY_REAL_HOME=str(real_home),
+                              PARITY_REPO=str(fake_repo))
+    env.pop("XDG_DATA_HOME", None)
+    done = subprocess.run([sys.executable, "-c", program], cwd=str(_REPO_ROOT), env=env,
+                          capture_output=True, text=True, timeout=600)
+    assert done.returncode == 0, done.stderr[-3000:]
+    line = next(l for l in done.stdout.splitlines() if l.startswith("PARITY "))
+    return json.loads(line[len("PARITY "):])
+
+
+def test_bootstrap_agent_discovery_keeps_the_production_selection_parity(tmp_path):
+    """#9186: the session bootstrap must select the Agent checkout the runtime's discovery
+    (api/startup.py::_discover_agent_identity) selects inside the same sandbox. Mirroring
+    $XDG_DATA_HOME/hermes-agent into the sandbox made production find an XDG-only checkout while the
+    bootstrap's own candidate list did not look there: same fixture, two different selections."""
+    seen = _agent_selection_child(tmp_path)
+    assert seen["bootstrap"] == seen["production"], (
+        "the bootstrap and the runtime disagree on the Agent checkout: "
+        f"bootstrap={seen['bootstrap']!r} production={seen['production']!r}")
 

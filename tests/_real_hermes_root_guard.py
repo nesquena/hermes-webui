@@ -290,8 +290,23 @@ def playwright_uses_default_cache(environ) -> bool:
 AGENT_LINK_REL = "AppData/Local/hermes/hermes-agent"
 
 
+def looks_like_agent_checkout(path) -> bool:
+    """The validity rule of api/startup.py::_looks_like_agent_source_root: run_agent.py, or the pip-style
+    marker set (cron/jobs.py with hermes/ or hermes_cli/). Anything else would not be selected by the runtime."""
+    root = pathlib.Path(path)
+    if (root / "run_agent.py").exists():
+        return True
+    if not (root / "cron" / "jobs.py").exists():
+        return False
+    if (root / "hermes").exists():
+        return True
+    return (root / "hermes_cli" / "__init__.py").exists() or (root / "hermes_cli" / "main.py").exists()
+
+
 def agent_dir_override(failed, pairs, environ) -> pathlib.Path | None:
-    """Fall back to the real Agent checkout when the Windows native root link failed."""
+    """Fall back to the real Agent checkout when the Windows native root link failed — only a checkout
+    production would accept (looks_like_agent_checkout), so the bootstrap cannot pick a path the runtime
+    then ignores."""
     if environ.get("HERMES_WEBUI_AGENT_DIR", "").strip():
         return None
     if AGENT_LINK_REL not in failed:
@@ -299,7 +314,7 @@ def agent_dir_override(failed, pairs, environ) -> pathlib.Path | None:
     for src, rel in pairs:
         if rel == AGENT_LINK_REL:
             p = pathlib.Path(src)
-            return p if p.is_dir() else None
+            return p if p.is_dir() and looks_like_agent_checkout(p) else None
     return None
 
 

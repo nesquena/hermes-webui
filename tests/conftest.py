@@ -621,20 +621,53 @@ if not SERVER_SCRIPT.exists():
         "Is conftest.py in the tests/ subdirectory of the repo?"
     )
 
-# ── Hermes agent discovery (mirrors api/config._discover_agent_dir) ───────
+# ── Hermes agent discovery (mirrors api/startup.py::_discover_agent_identity) ──
+def _looks_like_pip_style_agent_root(path):
+    """The pip-style marker set of api/startup.py::_looks_like_pip_style_agent_source_root."""
+    if not (path / 'cron' / 'jobs.py').exists():
+        return False
+    if (path / 'hermes').exists():
+        return True
+    hermes_cli = path / 'hermes_cli'
+    return (hermes_cli / '__init__.py').exists() or (hermes_cli / 'main.py').exists()
+
+
 def _discover_agent_dir() -> pathlib.Path:
+    """The Agent checkout this session runs against, as api/startup.py::_discover_agent_identity picks it.
+
+    THE SAME candidates, order and validity rule as production: HERMES_WEBUI_AGENT_DIR, the
+    authoritative list (HERMES_HOME, the repo sibling, the platform default home, ~/hermes-agent,
+    /usr/local/lib/hermes-agent), then the fallbacks (HOME/.hermes, $XDG_DATA_HOME/hermes-agent —
+    default ~/.local/share — and the system dirs). A candidate is valid with run_agent.py; when none
+    has it, the pip-style marker set still counts (as production's last pass). The sandbox mirrors
+    these real homes (see _HOME_DIR_LINKS), so this selection is the checkout the runtime discovers
+    inside the session; a candidate only production knows would drift the bootstrap from the runtime.
+    """
+    explicit = (os.getenv('HERMES_WEBUI_AGENT_DIR') or '').strip()
+    if explicit:
+        p = pathlib.Path(explicit).expanduser()
+        if (p / 'run_agent.py').exists() or _looks_like_pip_style_agent_root(p):
+            return p.resolve()
+    default_hermes_home = (_LOCALAPPDATA / 'hermes') if WINDOWS else (HOME / '.hermes')
+    xdg_data_home = (os.getenv('XDG_DATA_HOME') or '').strip()
     candidates = [
-        os.getenv('HERMES_WEBUI_AGENT_DIR', ''),
-        str(HERMES_HOME / 'hermes-agent'),
-        str(REPO_ROOT.parent / 'hermes-agent'),
-        str(HOME / '.hermes' / 'hermes-agent'),
-        str(HOME / 'hermes-agent'),
+        HERMES_HOME / 'hermes-agent',
+        REPO_ROOT.parent / 'hermes-agent',
+        REPO_ROOT.parent,
+        default_hermes_home / 'hermes-agent',
+        HOME / 'hermes-agent',
+        pathlib.Path('/usr/local/lib/hermes-agent'),
+        HOME / '.hermes' / 'hermes-agent',
+        (pathlib.Path(xdg_data_home).expanduser() if xdg_data_home else HOME / '.local' / 'share') / 'hermes-agent',
+        pathlib.Path('/opt/hermes-agent'),
+        pathlib.Path('/usr/local/hermes-agent'),
+        pathlib.Path('/usr/local/share/hermes-agent'),
     ]
-    for c in candidates:
-        if not c:
-            continue
-        p = pathlib.Path(c).expanduser()
-        if p.exists() and (p / 'run_agent.py').exists():
+    for p in candidates:
+        if (p / 'run_agent.py').exists():
+            return p.resolve()
+    for p in candidates:
+        if _looks_like_pip_style_agent_root(p):
             return p.resolve()
     return None
 
