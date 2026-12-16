@@ -2782,7 +2782,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     INFLIGHT[activeSid].lastRunJournalSeq=0;
     INFLIGHT[activeSid].lastRunJournalEventId='';
   }
-  // Only a value proven to be this stream's survives; ownerless counts as foreign.
+  // Only a value proven to belong to this stream survives; ownerless counts as foreign.
   if(INFLIGHT[activeSid].memoryRecall&&_priorInflightStreamId!==streamId) INFLIGHT[activeSid].memoryRecall='';
   INFLIGHT[activeSid].streamId=streamId;
   // A reattach resumes after the journal cursor, past the memory_recall event.
