@@ -82,6 +82,8 @@ def _pending_session(*, history=(), session_id=SID, parent=None):
     session.pending_started_at = STARTED
     session.pending_user_source = "webui"
     session.active_stream_id = STREAM
+    # The worker registers this before the Agent writes the turn's user row.
+    session._webui_pending_user_timestamp_identity = (STREAM, STARTED)
     session.save()
     models.SESSIONS[session_id] = session
     return session
@@ -355,17 +357,20 @@ def test_already_advanced_transcript_stamps_its_own_answer(isolated, monkeypatch
     assert [row["content"] for row in _recalled(_cold_load().messages)] == ["Settled answer"]
 
 
+def _serve_state_db(monkeypatch, rows):
+    monkeypatch.setattr(models, "get_state_db_session_summary", lambda *_a, **_k: {
+        "message_count": len(rows), "last_message_at": STARTED + 1,
+    })
+    monkeypatch.setattr(models, "get_state_db_session_messages", lambda *_a, **_k: [dict(row) for row in rows])
+
+
 def test_state_db_repair_stamps_the_current_answer_only(monkeypatch):
     session = _pending_session(history=_history())
     _journal(_recall_event())
-    state_rows = _history() + [
+    _serve_state_db(monkeypatch, _history() + [
         {"role": "user", "content": PROMPT, "timestamp": STARTED},
         {"role": "assistant", "content": "Answer from state.db", "timestamp": STARTED + 1},
-    ]
-    monkeypatch.setattr(models, "get_state_db_session_summary", lambda *_a, **_k: {
-        "message_count": len(state_rows), "last_message_at": STARTED + 1,
-    })
-    monkeypatch.setattr(models, "get_state_db_session_messages", lambda *_a, **_k: state_rows)
+    ])
 
     assert models._sync_sidecar_from_state_db_if_newer(session) is True
     saved = _cold_load()
@@ -397,16 +402,96 @@ def test_repair_never_borrows_another_owner_recall(isolated, owner):
     assert not _recalled(_cold_load().messages)
 
 
-def test_completed_repair_never_stamps_an_older_turn_with_the_same_prompt(isolated):
-    session = _pending_session(history=[
-        # Same prompt, same second: only the token tells the turns apart.
-        {"role": "user", "content": PROMPT, "timestamp": STARTED, "_active_turn_token": "older-stream:1"},
-        {"role": "assistant", "content": "Older answer", "timestamp": 2},
-    ])
-    _journal(_recall_event(), ("done", {"status": "completed"}))
+def _same_prompt_turn(answer, **user):
+    # Same prompt and same second as the pending turn, but not the same turn.
+    return [
+        {"role": "user", "content": PROMPT, "timestamp": STARTED + 0.4, **user},
+        {"role": "assistant", "content": answer, "timestamp": STARTED + 0.5},
+    ]
+
+
+@pytest.mark.parametrize("token", [{}, {"_active_turn_token": "older-stream:1"}], ids=["no-token", "older-token"])
+@pytest.mark.parametrize("source", ["completed-journal", "core", "state-db"])
+def test_repair_never_stamps_an_older_turn_with_the_same_prompt(isolated, monkeypatch, source, token):
+    older = _same_prompt_turn("Older answer", **token)
+    core = isolated / "core.json"
+    if source == "completed-journal":
+        session = _pending_session(history=older)
+        _journal(_recall_event(), ("done", {"status": "completed"}))
+    else:
+        session = _pending_session(history=older if source == "state-db" else ())
+        _journal(_recall_event())
+    if source == "core":
+        core.write_text(json.dumps({"messages": older}), encoding="utf-8")
+    if source == "state-db":
+        _serve_state_db(monkeypatch, older + [
+            {"role": "assistant", "content": "Older follow-up", "timestamp": STARTED + 0.6},
+        ])
+        assert models._sync_sidecar_from_state_db_if_newer(session) is True
+    else:
+        assert models._apply_core_sync_or_error_marker(session, core, STREAM) is True
+
+    saved = _cold_load()
+    assert saved.pending_user_message is None
+    assert "Older answer" in [row["content"] for row in saved.messages]
+    assert not _recalled(saved.messages)
+
+
+@pytest.mark.parametrize("source,token", [
+    ("completed-journal", {}), ("core", {"_active_turn_token": "older-stream:1"}),
+], ids=["sidecar-row", "another-turn-token"])
+def test_the_exact_timestamp_alone_proves_only_a_tokenless_agent_row(isolated, source, token):
+    older = _same_prompt_turn("Older answer", timestamp=STARTED, **token)
+    session = _pending_session(history=older if source == "completed-journal" else ())
+    _journal(_recall_event(), *([("done", {"status": "completed"})] if source == "completed-journal" else []))
+    core = isolated / "core.json"
+    if source == "core":
+        core.write_text(json.dumps({"messages": older}), encoding="utf-8")
+
+    assert models._apply_core_sync_or_error_marker(session, core, STREAM) is True
+    assert not _recalled(_cold_load().messages)
+
+
+@pytest.mark.parametrize("token", [{}, {"_active_turn_token": "older-stream:1"}], ids=["no-token", "older-token"])
+def test_completed_repair_stamps_its_own_output_after_the_same_prompt(isolated, token):
+    session = _pending_session(history=_same_prompt_turn("Older answer", **token))
+    _journal(_recall_event(), ("token", {"text": "New answer"}), ("done", {"status": "completed"}))
 
     assert models._apply_core_sync_or_error_marker(session, isolated / "absent.json", STREAM) is True
-    assert not _recalled(_cold_load().messages)
+    assert [row["content"] for row in _recalled(_cold_load().messages)] == ["New answer"]
+
+
+def test_core_repair_stamps_an_answer_the_journal_also_holds(isolated):
+    # The journal repeats the core answer, so repair adds a user row after it and no marker.
+    session = _pending_session()
+    _journal(_recall_event(), ("token", {"text": "Answer from core"}))
+    core = isolated / "core.json"
+    core.write_text(json.dumps({"messages": _history() + [
+        {"role": "user", "content": PROMPT, "timestamp": STARTED},
+        {"role": "assistant", "content": "Answer from core", "timestamp": STARTED + 1},
+    ]}), encoding="utf-8")
+
+    assert models._apply_core_sync_or_error_marker(session, core, STREAM) is True
+    assert [row["content"] for row in _recalled(_cold_load().messages)] == ["Answer from core"]
+
+
+@pytest.mark.parametrize("extra", [
+    {"role": "assistant", "content": "[CONTEXT COMPACTION] Earlier turns were summarized."},
+    {"role": "user", "content": "[CONTEXT COMPACTION] Earlier turns were summarized."},
+    {"role": "assistant", "content": "Other output", "_recovered_stream_id": "another-stream"},
+], ids=["assistant-card", "user-card", "another-run"])
+def test_repair_stamps_the_answer_and_not_the_row_after_it(isolated, monkeypatch, extra):
+    session = _pending_session(history=_history() + [
+        {"role": "user", "content": PROMPT, "timestamp": STARTED,
+         "_active_turn_token": build_active_turn_token(STREAM, STARTED)},
+        {"role": "assistant", "content": "Settled answer", "timestamp": STARTED + 1},
+        {**extra, "timestamp": STARTED + 2},
+    ])
+    _journal(_recall_event())
+    monkeypatch.setattr(models, "_turn_journal_records_completion", lambda *_a: True)
+
+    assert models._apply_core_sync_or_error_marker(session, isolated / "absent.json", STREAM) is True
+    assert [row["content"] for row in _recalled(_cold_load().messages)] == ["Settled answer"]
 
 
 def test_context_seed_drops_the_display_only_recall():

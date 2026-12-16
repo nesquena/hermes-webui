@@ -4137,12 +4137,45 @@ def _stamp_marker_memory_recall(session, stream_id, marker: dict, *owner_session
     return marker
 
 
-def _stamp_pending_turn_memory_recall(session, stream_id: str | None) -> None:
+def _user_row_is_proven_pending_turn(message, session, pending_token, agent_rows) -> bool:
+    """Return True only for the pending turn's own user row.
+
+    The same prompt sent twice can share its text and its second, so neither is
+    proof. Sidecar rows carry the turn token. Rows the Agent wrote (state.db, core
+    transcript) carry none: for those, only the exact timestamp the worker
+    registered for this stream counts.
+    """
+    if pending_token and _transcript_user_row_is_pending_turn(message, session, pending_token):
+        return True
+    if not agent_rows:
+        return False
+    identity = _validated_webui_pending_user_timestamp_identity(
+        session, getattr(session, '_webui_pending_user_timestamp_identity', None),
+    )
+    return (
+        identity is not None
+        and not message.get('_active_turn_token')
+        and _message_exact_timestamp(message) == identity[1]
+        and _message_matches_pending_checkpoint(
+            message,
+            session.pending_user_message,
+            session.pending_started_at,
+            session.pending_user_source,
+            session.pending_attachments,
+        )
+    )
+
+
+def _stamp_pending_turn_memory_recall(
+    session, stream_id: str | None, *, agent_rows: bool = False,
+) -> None:
     """Keep a run's recall on its answer when repair adds no marker.
 
-    Call before the pending fields are cleared: they identify the turn, and a turn
-    that cannot be identified is left alone. The row is copied because recovery
-    can share it with ``context_messages``.
+    The answer is the output recovered from this run's own journal, or the last
+    assistant row of the turn whose user row is proven to be the pending one. With
+    neither proof no row is stamped. ``agent_rows`` says the transcript was just
+    imported from the Agent. Call before the pending fields are cleared.
+    The row is copied because recovery can share it with ``context_messages``.
     """
     recall = _session_run_memory_recall(session, stream_id)
     if not recall:
@@ -4152,26 +4185,24 @@ def _stamp_pending_turn_memory_recall(session, stream_id: str | None) -> None:
     answer = None
     for idx in range(len(messages) - 1, -1, -1):
         row = messages[idx]
-        if not isinstance(row, dict):
+        # A compaction card is neither an answer nor a turn boundary.
+        if not isinstance(row, dict) or is_context_compression_marker(row):
             continue
-        if row.get('role') == 'assistant' and answer is None:
-            answer = idx
-        elif row.get('role') == 'user':
-            # state.db and core transcript rows carry no token, only the checkpoint.
-            if _transcript_user_row_is_pending_turn(row, session, token) or (
-                not row.get('_active_turn_token')
-                and _message_matches_pending_checkpoint(
-                    row,
-                    session.pending_user_message,
-                    session.pending_started_at,
-                    session.pending_user_source,
-                    session.pending_attachments,
-                )
-            ):
-                if answer is not None and not messages[answer].get('_memoryRecall'):
-                    messages[answer] = {**messages[answer], '_memoryRecall': recall}
-                return
+        if row.get('role') == 'user':
+            if answer is not None and _user_row_is_proven_pending_turn(row, session, token, agent_rows):
+                break
             answer = None
+        elif row.get('role') == 'assistant':
+            row_stream = row.get('_recovered_stream_id')
+            if row_stream and str(row_stream) == str(stream_id):
+                answer = idx
+                break
+            if answer is None and not row_stream:
+                answer = idx
+    else:
+        return
+    if not messages[answer].get('_memoryRecall'):
+        messages[answer] = {**messages[answer], '_memoryRecall': recall}
 
 
 def _recover_journaled_output_and_terminal_error(
@@ -5668,7 +5699,7 @@ def _apply_core_sync_or_error_marker(
             _pending_started_at = session.pending_started_at
             if not recovered_output or terminal_error_recovered:
                 # No marker below: the turn's answer carries the recall.
-                _stamp_pending_turn_memory_recall(session, _stream_id)
+                _stamp_pending_turn_memory_recall(session, _stream_id, agent_rows=True)
             session.active_stream_id = None
             session.pending_user_message = None
             session.pending_attachments = []
@@ -6164,7 +6195,7 @@ def _sync_sidecar_from_state_db_if_newer(session) -> bool:
         # writer's newer record.
         locked.messages = merged_messages
         locked.context_messages = merged_context
-        _stamp_pending_turn_memory_recall(locked, locked_stream_id)
+        _stamp_pending_turn_memory_recall(locked, locked_stream_id, agent_rows=True)
         locked.active_stream_id = None
         locked.pending_user_message = None
         locked.pending_attachments = []
