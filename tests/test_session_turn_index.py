@@ -116,11 +116,60 @@ def test_preview_normalizes_and_truncates_ordinary_text():
     assert len(preview) <= 80
 
 
+def _turn_messages(turn_count):
+    messages = []
+    for i in range(turn_count):
+        messages.append({"role": "user", "content": f"turn {i} ordinary text"})
+        messages.append({"role": "assistant", "content": "reply"})
+    return messages
+
+
+@pytest.mark.parametrize("redact_enabled", [True, False], ids=["redact-on", "redact-off"])
+def test_index_reads_redaction_setting_once_per_response(monkeypatch, redact_enabled):
+    reads = []
+
+    def counting_load_settings():
+        reads.append(1)
+        return {"api_redact_enabled": redact_enabled}
+
+    monkeypatch.setattr("api.config.load_settings", counting_load_settings)
+
+    routes._session_turn_index(_turn_messages(4))
+    small = len(reads)
+    reads.clear()
+    routes._session_turn_index(_turn_messages(24))
+    large = len(reads)
+
+    # The index resolves the redaction flag once for the whole response; the
+    # per-turn snapshot regression read settings twice per user turn (#9048
+    # gate review: 8 reads for 4 turns, 48 for 24).
+    assert small == large == 1
+
+
+def test_index_setting_snapshot_honours_each_response_and_keeps_previews(monkeypatch):
+    settings = {"api_redact_enabled": True}
+    monkeypatch.setattr("api.config.load_settings", lambda: dict(settings))
+    secret = "sk-" + "a" * 40
+    messages = _turn_messages(4)
+    messages[0] = {"role": "user", "content": f"token {secret} visible tail"}
+
+    redacted = routes._session_turn_index(messages)["turns"][0]["preview"]
+    assert secret not in redacted
+
+    # The snapshot is per response, not a process-wide constant: flipping the
+    # setting changes the next response's previews immediately.
+    settings["api_redact_enabled"] = False
+    plain = routes._session_turn_index(messages)["turns"][0]["preview"]
+    assert secret in plain
+    assert len(plain) <= 80
+
+
 def test_preview_redactor_sees_raw_then_normalized_text_everywhere(monkeypatch):
     monkeypatch.setattr("api.config.load_settings", lambda: {"api_redact_enabled": True})
     calls = []
 
-    def record_redaction(text):
+    def record_redaction(text, *, _enabled=None):
+        assert _enabled is True
         calls.append(text)
         return text
 

@@ -17460,6 +17460,13 @@ def _render_index_shell_base() -> str:
 
 def _session_turn_index(messages):
     """Build a lightweight turn index over the authoritative merged message list."""
+    # Snapshot the redaction setting once per response: _redact_text() reloads
+    # settings.json on every call when it has to resolve the flag itself, and a
+    # large session would otherwise add two file reads per user turn (#9048
+    # gate review: 8 reads for 4 turns, 48 for 24). Same one-read-per-response
+    # pattern as redact_session_data().
+    from api.config import load_settings
+    _redact_enabled = bool(load_settings().get("api_redact_enabled", True))
     starts = [
         idx for idx, message in enumerate(messages)
         if isinstance(message, dict)
@@ -17485,7 +17492,10 @@ def _session_turn_index(messages):
         # newlines are intact (#9048 gate review): redact the raw text first,
         # normalize whitespace, then redact again so split
         # Authorization:<ws>Bearer headers are still recognized.
-        preview = _redact_text(re.sub(r"\s+", " ", _redact_text(text)).strip())[:80]
+        preview = _redact_text(
+            re.sub(r"\s+", " ", _redact_text(text, _enabled=_redact_enabled)).strip(),
+            _enabled=_redact_enabled,
+        )[:80]
         timestamp = message.get("timestamp")
         try:
             timestamp = float(timestamp) if timestamp is not None else None

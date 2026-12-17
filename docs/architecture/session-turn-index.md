@@ -69,6 +69,12 @@ redaction, normalization, and truncation order is fixed:
 Redaction runs before truncation so a cut in the middle of a credential can
 never leak a usable fragment in the preview.
 
+`api_redact_enabled` is read once per response, before any turn is built, and
+the resolved value is threaded into both `_redact_text` calls. `_redact_text`
+otherwise reloads the settings file on every call, which would add two reads
+per user turn on a large session; the ordinary `GET /api/session` path keeps
+the same one-read-per-response shape through `redact_session_data()`.
+
 ## Foreign sessions and profile gates
 
 When the session id has no WebUI sidecar (`KeyError`), the route delegates to
