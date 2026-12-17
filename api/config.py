@@ -1551,22 +1551,43 @@ def _fold_provider_spelling(value: object) -> str:
     return re.sub(r"[\s_-]+", "-", str(value or "").strip().lower())
 
 
+# Every field a provider entry may store its address under. Mirrors the Agent's
+# ENDPOINT_ADDRESS_FIELDS in hermes_cli/config_providers.py (its _normalize_custom_provider_entry
+# maps ``baseUrl`` to ``base_url``, for ``providers:`` and legacy ``custom_providers`` entries alike).
+_PROVIDER_ENDPOINT_FIELDS = ("base_url", "url", "api", "baseUrl")
+
+
 def _provider_entry_has_endpoint(record: object) -> bool:
-    """True when a ``providers:`` entry names an endpoint (``base_url``, ``url`` or ``api``)."""
+    """True when a provider entry names an endpoint in any :data:`_PROVIDER_ENDPOINT_FIELDS` field."""
     return isinstance(record, dict) and any(
-        str(record.get(field) or "").strip() for field in ("base_url", "url", "api")
+        str(record.get(field) or "").strip() for field in _PROVIDER_ENDPOINT_FIELDS
     )
 
 
-def _label_names_configured_custom_entry(key: str, config_objs) -> bool:
+def _custom_entry_identity(value: object) -> str:
+    """A configured entry's key or name as a label is compared with it: lowercased, one leading
+    ``custom:`` removed, then folded (:func:`_fold_provider_spelling`). Mirrors the Agent's
+    custom_provider_aliases in hermes_cli/providers.py, which accepts the part after a leading
+    ``custom:`` as a name of the entry."""
+    raw = str(value or "").strip().lower()
+    if raw.startswith("custom:"):
+        raw = raw[len("custom:"):]
+    return _fold_provider_spelling(raw)
+
+
+def _label_names_configured_custom_entry(key: str, config_objs, builtin_id: str | None = None) -> bool:
     """True when a configured entry is named like the label, so the user may mean that entry:
 
     * a ``custom_providers`` name, or a custom (non-built-in) ``providers:`` key or name, under
       the Agent's alias rules (:func:`_custom_provider_alias_set`) or the label comparison key;
-    * any ``providers:`` entry with an endpoint, built-in-keyed or not, whose key or name equals
-      the label once spaces, underscores and dashes are folded (:func:`_fold_provider_spelling`).
-      The Agent sends ``"lm studio"`` to a ``providers.lm-studio`` endpoint, not to the built-in.
-      A built-in's settings block without an endpoint does not count.
+    * an entry with an endpoint whose identity (:func:`_custom_entry_identity` of a ``providers:``
+      key or name, or of a ``custom_providers`` name) equals the folded label: any ``providers:``
+      entry, built-in-keyed or not, and any ``custom_providers`` entry except one whose identity is
+      *builtin_id* itself.
+      The Agent sends ``"lm studio"`` to such an entry (``providers.lm-studio``, a legacy
+      ``lm-studio``), but never to a legacy entry named like the built-in id: that name is the
+      built-in's (``_shadowed_by_builtin`` in the Agent's hermes_cli/runtime_provider_custom.py).
+      A built-in settings block without an endpoint does not count.
 
     The value is then kept even where the Agent would not route it to that entry.
     """
@@ -1577,15 +1598,21 @@ def _label_names_configured_custom_entry(key: str, config_objs) -> bool:
         records = []
         legacy = config_obj.get("custom_providers")
         if isinstance(legacy, list):
-            records.extend(
-                (entry.get("name"), None) for entry in legacy if isinstance(entry, dict)
-            )
+            for entry in legacy:
+                if not isinstance(entry, dict):
+                    continue
+                # Only the name: the Agent's legacy list view (get_compatible_custom_providers in
+                # hermes_cli/config_providers.py) drops a legacy entry's own provider_key.
+                identity = _custom_entry_identity(entry.get("name"))
+                if _provider_entry_has_endpoint(entry) and identity == folded and identity != builtin_id:
+                    return True
+                records.append((entry.get("name"), None))
         native = config_obj.get("providers")
         if isinstance(native, dict):
             for native_key, record in native.items():
                 name = record.get("name") if isinstance(record, dict) else None
                 if _provider_entry_has_endpoint(record) and folded in {
-                    _fold_provider_spelling(native_key), _fold_provider_spelling(name),
+                    _custom_entry_identity(native_key), _custom_entry_identity(name),
                 }:
                     return True
                 if _is_native_custom_provider_key(native_key):
@@ -1628,7 +1655,10 @@ def _overlay_sets_provider_elsewhere(overlay: dict) -> bool:
     :func:`_configured_model_provider` does not read, so the configured provider can't be told
     for certain: a root-level ``provider`` key, a ``model`` that is present but not a mapping, or
     a mapping under ``model.default`` (or its ``model``/``name`` aliases). The Agent lifts a
-    provider out of each of these when it normalises the overlay."""
+    provider out of each of these when it normalises the overlay: apply_managed_overlay in
+    hermes_cli/managed_scope.py runs _normalize_root_model_keys (hermes_cli/config_model_section.py)
+    on it, which moves a root ``provider`` under ``model`` and lifts a nested ``provider`` out of
+    a mapping under ``default``, ``model`` or ``name``."""
     if "provider" in overlay:
         return True
     if "model" not in overlay:
@@ -1688,7 +1718,7 @@ def _builtin_provider_id_for_display_label(value: object, config_obj: dict | Non
         return None
     if _configured_model_provider(owner_config, overlay) != matches[0]:
         return None
-    if _label_names_configured_custom_entry(key, (active_config, owner_config, overlay)):
+    if _label_names_configured_custom_entry(key, (active_config, owner_config, overlay), matches[0]):
         return None
     return matches[0]
 

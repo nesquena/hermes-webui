@@ -11,9 +11,11 @@ the session model resolution boundary (``_resolve_compatible_session_model_state
 and only on a positive rule: the id must be the session's OWNING profile's own
 configured provider (``model.provider``; the Agent's managed config overlay wins
 when it sets one), and no entry in the active config, the owning profile's config or
-the managed overlay may be named like the label (including any ``providers:`` entry
-with an endpoint whose key or name matches once spaces, underscores and dashes are
-folded). Everything else keeps the stored value, as on master: a label for any other
+the managed overlay may be named like the label (including any ``providers:`` or legacy
+``custom_providers`` entry with an endpoint whose key or name matches once a leading
+``custom:`` is dropped and spaces, underscores and dashes are folded; a legacy entry
+named like the built-in id itself does not count). Everything else keeps the stored
+value, as on master: a label for any other
 provider, an unset or ``auto`` provider, an alias spelling, an unreadable config or
 managed overlay, a managed overlay that sets the provider in a shape not read here,
 no importable Agent reader, and any model that is not a bare id.
@@ -682,9 +684,10 @@ _LMSTUDIO_CONFIGURED = {"model": {"provider": "lmstudio", "default": "m"}}
         {"lm__studio": {"base_url": _URL}},
         {"proxy": {"name": "LM_Studio", "base_url": _URL}},
         {"proxy": {"name": "lm - studio", "url": _URL}},
+        {"Custom:LM_Studio": {"api": _URL}},
     ],
     ids=["lm-studio-base_url", "lm_studio-url", "LM-Studio-api", "double-underscore", "name-underscored",
-         "name-spaced-dash"],
+         "name-spaced-dash", "custom-prefix-underscored"],
 )
 @pytest.mark.parametrize("label", ["lm studio", "LM Studio", "  lm   studio "])
 def test_a_providers_entry_with_an_endpoint_named_like_the_label_keeps_it(monkeypatch, providers, label):
@@ -754,6 +757,85 @@ def test_session_update_route_keeps_a_label_the_owners_endpoint_entry_matches(pl
         monkeypatch, stored_provider="custom:hog_local", body={"model": "m", "model_provider": "LM Studio"},
     )
     assert session.model_provider == "lm studio"
+
+
+# ── the same rule over 'custom:' names, camelCase endpoints and legacy entries ──────────────
+# With the configured provider being the label's own built-in, the current Agent routes the stored
+# label to each of these user entries (each checked in an isolated home), so the label is kept.
+# A legacy entry named like the built-in id is the exception: that name is the built-in's, the
+# Agent never routes the label there, so the label still maps.
+
+_NVIDIA_CONFIGURED = {"model": {"provider": "nvidia", "default": "m"}}
+_RESIDUAL_SHAPES = [
+    (_LMSTUDIO_CONFIGURED, {"providers": {"lm-studio": {"baseUrl": _URL}}}, "LM Studio"),
+    (_LMSTUDIO_CONFIGURED, {"providers": {"custom:lm-studio": {"base_url": _URL}}}, "LM Studio"),
+    (_LMSTUDIO_CONFIGURED, {"providers": {"proxy": {"name": "custom:lm-studio", "base_url": _URL}}}, "LM Studio"),
+    (_LMSTUDIO_CONFIGURED, {"custom_providers": [{"name": "lm-studio", "base_url": _URL}]}, "LM Studio"),
+    (_LMSTUDIO_CONFIGURED, {"custom_providers": [{"name": "lm-studio", "baseUrl": _URL}]}, "LM Studio"),
+    (_LMSTUDIO_CONFIGURED, {"custom_providers": [{"name": "custom:lm-studio", "base_url": _URL}]}, "LM Studio"),
+    (_NVIDIA_CONFIGURED, {"custom_providers": [{"name": "nvidia-nim", "base_url": _URL}]}, "NVIDIA NIM"),
+    (_LMSTUDIO_CONFIGURED, {"custom_providers": [{"name": "Custom:LM-Studio", "url": _URL}]}, "LM Studio"),
+]
+_RESIDUAL_IDS = ["providers-baseUrl", "providers-key-custom-prefix", "providers-name-custom-prefix",
+                 "legacy-lm-studio-base_url", "legacy-lm-studio-baseUrl", "legacy-name-custom-prefix",
+                 "legacy-nvidia-nim", "legacy-name-custom-prefix-mixed-case"]
+
+
+@pytest.mark.parametrize("configured, entries, label", _RESIDUAL_SHAPES, ids=_RESIDUAL_IDS)
+def test_a_custom_or_legacy_entry_the_agent_routes_the_label_to_keeps_it(monkeypatch, configured, entries, label):
+    assert _resolved_provider(monkeypatch, {**configured, **entries}, label) == label.lower()
+
+
+@pytest.mark.parametrize("source", ["active", "owner", "managed"])
+def test_the_legacy_endpoint_rule_reads_every_config(monkeypatch, managed, source):
+    entry = {"custom_providers": [{"name": "custom:lm-studio", "baseUrl": _URL}]}
+    active, owner = dict(_LMSTUDIO_CONFIGURED), dict(_LMSTUDIO_CONFIGURED)
+    if source == "active":
+        active.update(entry)
+    elif source == "owner":
+        owner.update(entry)
+    else:
+        managed.overlay = entry
+    monkeypatch.setattr(config, "cfg", active)
+    assert config._builtin_provider_id_for_display_label("lm studio", owner) is None
+    managed.overlay = {}
+    monkeypatch.setattr(config, "cfg", dict(_LMSTUDIO_CONFIGURED))
+    assert config._builtin_provider_id_for_display_label("lm studio", dict(_LMSTUDIO_CONFIGURED)) == "lmstudio"
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        {"custom_providers": [{"name": "lm-studio", "model": "m"}]},
+        {"custom_providers": [{"name": "lm-studio", "base_url": "  ", "baseUrl": ""}]},
+        {"custom_providers": [{"name": "lmstudio", "base_url": _URL}]},
+        {"providers": {"custom:lmstudio": {"base_url": _URL}}},
+        {"custom_providers": [{"name": "Lab", "provider_key": "lm-studio", "url": _URL}]},
+    ],
+    ids=["legacy-no-endpoint", "legacy-blank-endpoints", "legacy-unfolded-id-name", "providers-custom-id-key",
+         "legacy-provider_key-only"],
+)
+def test_an_entry_without_an_endpoint_or_another_identity_still_maps(monkeypatch, entries):
+    """No endpoint, or an identity that is not the label's: the Agent rejects "lm studio" as an
+    unknown provider, so it maps. A legacy entry's own ``provider_key`` is not an identity: the
+    Agent's legacy list view drops it."""
+    assert _resolved_provider(monkeypatch, {**_LMSTUDIO_CONFIGURED, **entries}, "LM Studio") == "lmstudio"
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"name": "openai-codex", "base_url": _URL},
+        {"name": "openai_codex", "baseUrl": _URL},
+        {"name": "custom:openai-codex", "url": _URL},
+        {"name": "Lab", "provider_key": "openai-codex", "api": _URL},
+    ],
+    ids=["legacy-id-name", "legacy-id-underscored", "legacy-id-custom-prefix", "legacy-id-provider_key"],
+)
+def test_a_legacy_entry_named_like_the_builtin_id_still_maps(monkeypatch, entry):
+    """The Agent never routes "openai codex" to a legacy entry named like the openai-codex id."""
+    active = {**_NO_CUSTOM_CONFIG, "custom_providers": [entry]}
+    assert _resolved_provider(monkeypatch, active, "OpenAI Codex") == "openai-codex"
 
 
 # ── the Agent's managed config overlay ──────────────────────────────────────────
