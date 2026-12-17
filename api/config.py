@@ -35,9 +35,10 @@ from urllib.parse import parse_qs, urlparse
 import api.paths as _paths
 from api import startup as _startup
 from api.plugin_providers import (
+    bound_plugin_profiles as _bound_plugin_profiles,
     effective_provider_display_name as _effective_provider_display_name,
     is_plugin_model_provider as _is_plugin_model_provider,
-    plugin_model_provider_profiles as _plugin_model_provider_profiles,
+    plugin_auth_type as _plugin_auth_type,
 )
 
 HOME = _paths.HOME
@@ -8732,6 +8733,68 @@ def _minimal_static_models_catalog() -> dict:
         })
 
 
+def _static_plugin_oauth_login(pid: str, profile) -> bool:
+    """Use the Agent's OAuth expiry rule without load_pool's seeding and writes."""
+    from types import SimpleNamespace
+    from hermes_cli.auth_plugin_providers import _pool_entry_expired
+
+    can_refresh = callable(getattr(profile, "refresh_credential", None))
+    for row in _pool_entry_payloads(pid):
+        token = row.get("access_token") or row.get("agent_key")
+        if row.get("last_status") == "dead" or not isinstance(token, str) or not token.strip():
+            continue
+        expiry = SimpleNamespace(expires_at_ms=row.get("expires_at_ms"), expires_at=row.get("expires_at"))
+        try:
+            if not _pool_entry_expired(expiry):
+                return True
+        except (TypeError, ValueError, OverflowError):
+            continue
+        # Match the Providers panel's needs_refresh state without invoking the hook.
+        refresh = row.get("refresh_token")
+        if can_refresh and isinstance(refresh, str) and refresh.strip():
+            return True
+    return False
+
+
+def _static_plugin_process_available(profile) -> bool:
+    """Check the requested profile's command, never launch it or read a worker's override."""
+    import shutil
+    from api.profiles import _is_root_profile_home, get_active_hermes_home, operator_env
+
+    operator = operator_env()
+    defaults = operator if _is_root_profile_home(get_active_hermes_home()) else {}
+
+    def value(name):
+        return _thread_local_env_value(name, defaults.get(name, "")).strip()
+
+    endpoint = value(getattr(profile, "base_url_env_var", "")) or getattr(profile, "base_url", "")
+    if endpoint.startswith("acp+tcp://"):
+        return True
+    names = getattr(profile, "process_command_env_vars", ()) or ()
+    override = next((cmd for name in names if (cmd := value(name))), "")
+    # A stale override falls back to the declared default, as in Agent's
+    # external_process_command_and_path. Never expand vars via os.environ.
+    path = value("PATH") or operator.get("PATH", os.defpath)
+    for command in (override, getattr(profile, "process_command", "")):
+        if not command or "$" in command or (os.name == "nt" and "%" in command):
+            continue
+        if command.startswith("~/"):
+            command = str(HOME / command[2:])
+        if shutil.which(command, path=path + os.pathsep + str(HOME / ".local/bin")):
+            return True
+        if command in ("claude", "claude-code"):
+            # The Agent also searches install prefixes on a service's minimal PATH.
+            try:
+                from agent.anthropic_adapter import _CLAUDE_CODE_PREFIXES
+            except ImportError:
+                continue
+            for prefix in _CLAUDE_CODE_PREFIXES:
+                directory = HOME / prefix[2:] if prefix.startswith("~/") else prefix
+                if shutil.which(command, path=str(directory)):
+                    return True
+    return False
+
+
 def _static_models_catalog_without_live_probes() -> dict:
     """Return a network-free /api/models catalog from local config/auth only."""
     try:
@@ -8776,6 +8839,7 @@ def _static_models_catalog_without_live_probes() -> dict:
             logger.debug("Failed to load auth store for static models catalog", exc_info=True)
 
         detected_providers: set[str] = set()
+        pooled_providers: set[str] = set()
         configured_model_ids: dict[str, list[str]] = {}
         named_custom_groups: dict[str, dict[str, object]] = {}
         custom_group_models: list[dict] = []
@@ -8810,7 +8874,7 @@ def _static_models_catalog_without_live_probes() -> dict:
                         )
                         for _entry in _entries
                     ):
-                        detected_providers.add(_resolve_provider_alias(str(_pid)))
+                        pooled_providers.add(_resolve_provider_alias(str(_pid)))
         except Exception:
             logger.debug("Failed to inspect auth-store credential pool", exc_info=True)
 
@@ -8847,22 +8911,44 @@ def _static_models_catalog_without_live_probes() -> dict:
             if canonical and _provider_has_key(canonical):
                 detected_providers.add(canonical)
 
-        # Plugin-only providers (e.g. 9router) are not in the static
-        # _PROVIDER_MODELS / _PROVIDER_DISPLAY tables and are detected above
-        # only when the user puts them in `providers.<slug>`.  Plugins ship
-        # with their own env-var wiring, so an installed-and-keyed plugin
-        # provider should also enter the static catalog even without a
-        # `providers:` block — otherwise the picker silently drops the
-        # group when the live-rebuild cache is cold.
-        try:
-            for _plugin_pid in list(_plugin_model_provider_profiles().keys()):
-                if not _plugin_pid or not _provider_has_key(_plugin_pid):
-                    continue
-                _canonical = _canonicalise_provider_id(_plugin_pid) or _plugin_pid
-                if _canonical:
-                    detected_providers.add(_canonical)
-        except Exception:
-            logger.debug("Plugin provider detection failed in static catalog", exc_info=True)
+        # A pool row alone does not prove a plugin is signed in. Gate only
+        # automatic discovery; never remove explicit config or fallback picks.
+        from api.profiles import profile_env_for_active_request_readonly
+
+        keyed_plugins = []
+        with profile_env_for_active_request_readonly(include_root=True) as bound:
+            plugins = _bound_plugin_profiles()
+            for pid, profile in plugins.items():
+                try:
+                    listed = getattr(profile, "listed", None)
+                    if listed is not None and listed() is not True:
+                        pooled_providers.discard(_resolve_provider_alias(pid))
+                        continue
+                    kind = _plugin_auth_type(pid, profile)
+                    if kind not in ("external_process", "oauth_device_code", "oauth_external"):
+                        keyed_plugins.append(pid)
+                        continue
+                    pooled_providers.discard(_resolve_provider_alias(pid))
+                    if not bound:
+                        continue
+                    if kind == "external_process":
+                        available = _static_plugin_process_available(profile)
+                    else:
+                        available = _static_plugin_oauth_login(pid, profile)
+                    if available:
+                        detected_providers.add(pid)
+                except Exception:
+                    pooled_providers.discard(_resolve_provider_alias(pid))
+                    logger.debug("Static plugin discovery failed for %s", pid)
+        # Preserve the caller's existing key lookup scope (including root
+        # launcher keys) instead of replacing it with a nested .env binding.
+        for pid in keyed_plugins:
+            try:
+                if _provider_has_key(pid):
+                    detected_providers.add(pid)
+            except Exception:
+                logger.debug("Static key lookup failed for %s", pid)
+        detected_providers.update(pooled_providers)
 
         fallback_cfg = cfg.get("fallback_providers", []) if isinstance(cfg, dict) else []
         if isinstance(fallback_cfg, list):
@@ -8959,7 +9045,10 @@ def _static_models_catalog_without_live_probes() -> dict:
                     )
                 continue
 
-            provider_name = _PROVIDER_DISPLAY.get(pid, pid.replace("-", " ").title())
+            plugin = plugins.get(pid)
+            provider_name = getattr(plugin, "display_name", None) or _PROVIDER_DISPLAY.get(
+                pid, pid.replace("-", " ").title()
+            )
             raw_key = canonical_to_raw_provider_key.get(pid, pid)
             provider_cfg = _get_provider_cfg(raw_key)
             raw_models = []
@@ -8979,13 +9068,9 @@ def _static_models_catalog_without_live_probes() -> dict:
             # curated, network-free subset on the cold path. The live
             # rebuild (_build_available_models_uncached) does a full
             # /v1/models fetch and supersedes this view on the next call.
-            if not raw_models and _is_plugin_model_provider(pid):
-                _plugin_profile = _plugin_model_provider_profiles().get(
-                    (pid or "").strip().lower()
-                )
-                if _plugin_profile is not None:
-                    _fallback = getattr(_plugin_profile, "fallback_models", ()) or ()
-                    raw_models = [{"id": str(mid), "label": str(mid)} for mid in _fallback]
+            if not raw_models and plugin is not None:
+                _fallback = getattr(plugin, "fallback_models", ()) or ()
+                raw_models = [{"id": str(mid), "label": str(mid)} for mid in _fallback]
             for model_id in configured_model_ids.get(pid, []):
                 if model_id and not any(m.get("id") == model_id for m in raw_models):
                     raw_models.append(
@@ -8996,7 +9081,7 @@ def _static_models_catalog_without_live_probes() -> dict:
             # Without this, the earlier plugin-fallback pass only seeds
             # `raw_models` when `fallback_models` is non-empty; the cold-cache
             # picker still silently drops a keyed plugin with no models yet.
-            if raw_models or _is_plugin_model_provider(pid):
+            if raw_models or plugin is not None:
                 groups.append(
                     {
                         "provider": provider_name,
@@ -9039,7 +9124,7 @@ def _static_models_catalog_without_live_probes() -> dict:
             # hasn't completed). Otherwise they silently drop from the
             # picker and look "not installed" — the same 9router-empty-group
             # regression this branch was added to fix.
-            or _is_plugin_model_provider(str(group.get("provider_id") or ""))
+            or group.get("provider_id") in plugins
         ]
 
         providers_with_keys: set[str] = set()

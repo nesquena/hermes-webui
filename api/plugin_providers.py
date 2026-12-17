@@ -61,6 +61,12 @@ def _load_profiles_by_name() -> dict[str, Any]:
     return result
 
 
+def bound_plugin_profiles() -> dict[str, Any]:
+    """Plugin-only profiles for the bound home, not another request's cached registry."""
+    static = _webui_static_provider_ids()
+    return {pid: profile for pid, profile in _load_profiles_by_name().items() if pid not in static}
+
+
 def plugin_model_provider_profiles() -> dict[str, Any]:
     """Return registered model-provider profiles keyed by canonical slug."""
     global _PROFILES_BY_NAME
@@ -137,6 +143,18 @@ def _effective_registry_auth_type(provider_id: str) -> str | None:
     return str(getattr(row, "auth_type", "") or "").strip().lower()
 
 
+def plugin_auth_type(pid: str, profile=None) -> str:
+    """Prefer the effective registry row over the plugin's declared type."""
+    auth_type = _effective_registry_auth_type(pid)
+    if auth_type is not None:
+        return auth_type
+    if profile is None:
+        profile = plugin_model_provider_profiles().get(pid)
+    return str(
+        getattr(profile, "registry_auth_type", None) or getattr(profile, "auth_type", "") or ""
+    ).strip().lower()
+
+
 def plugin_model_provider_is_oauth(provider_id: str) -> bool:
     """True when the Agent would build this plugin provider's status as OAuth.
 
@@ -154,15 +172,7 @@ def plugin_model_provider_is_oauth(provider_id: str) -> bool:
     ``logged_in`` instead (#9105).
     """
     pid = (provider_id or "").strip().lower()
-    auth_type = _effective_registry_auth_type(pid)
-    if auth_type is None:
-        profile = plugin_model_provider_profiles().get(pid)
-        if profile is None:
-            return False
-        auth_type = str(
-            getattr(profile, "registry_auth_type", None) or getattr(profile, "auth_type", "") or ""
-        ).strip().lower()
-    return auth_type in _OAUTH_PLUGIN_AUTH_TYPES
+    return plugin_auth_type(pid) in _OAUTH_PLUGIN_AUTH_TYPES
 
 
 def effective_provider_env_var(provider_id: str, static_map: dict[str, str]) -> str | None:
