@@ -17569,11 +17569,18 @@ def _icon_gradient_end(tint: str) -> str:
 
 
 def _app_manifest(manifest_path: Path) -> bytes:
+    raw = manifest_path.read_bytes()
+    manifest = json.loads(raw.decode("utf-8"))
     tint_hex = _normalize_icon_tint(load_settings().get("icon_tint")).lstrip("#")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    changed = False
     for icon in manifest.get("icons", []):
         if isinstance(icon, dict) and icon.get("type") == "image/svg+xml":
-            icon["src"] = f"static/favicon.svg?tint={tint_hex}"
+            src = f"static/favicon.svg?tint={tint_hex}"
+            if icon.get("src") != src:
+                icon["src"] = src
+                changed = True
+    if not changed:
+        return raw
     return json.dumps(manifest, indent=2).encode("utf-8")
 
 

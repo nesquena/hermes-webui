@@ -282,6 +282,22 @@ def test_manifest_tints_only_the_scalable_svg_and_keeps_png_shortcuts(monkeypatc
     }
 
 
+def test_manifest_without_svg_icons_is_served_byte_identical(tmp_path, monkeypatch):
+    from api import routes
+
+    static_root = tmp_path / "static"
+    static_root.mkdir()
+    payload = json.dumps({"name": "temp", "display": "standalone"}).encode("utf-8")
+    (static_root / "manifest.json").write_bytes(payload)
+    monkeypatch.setattr(routes.api_config, "get_static_root", lambda: static_root)
+    monkeypatch.setattr(routes, "load_settings", lambda: {"icon_tint": "#E5484D"})
+
+    handler = _get("/manifest.json")
+
+    assert handler.status == 200
+    assert bytes(handler.body) == payload
+
+
 def test_tinted_icon_routes_remain_public_when_auth_is_enabled(monkeypatch):
     from api.auth import _invalidate_password_hash_cache, check_auth
 
