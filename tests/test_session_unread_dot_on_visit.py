@@ -32,6 +32,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 SESSIONS_JS = (ROOT / "static" / "sessions.js").read_text(encoding="utf-8")
 
@@ -490,3 +492,243 @@ def test_visible_tab_message_load_still_syncs_viewed_count():
         "an actively-viewed session must still sync its viewed count to the "
         "loaded message count"
     )
+
+
+# ── Functional: list and detail counts in different units (#9692) ───────────
+
+def _count_units_script(*, listed: dict, detail: dict, viewed_before: dict, polled: dict | None = None) -> str:
+    """Visit a session whose /api/sessions row and /api/session detail report
+    message_count in different units, switch to another session, then run a
+    list poll (of the unchanged row unless ``polled`` is given). Reports the
+    viewed record, whether the row reads as unread, and whether the poll left a
+    completion-unread marker."""
+    names = (
+        "_getSessionViewedCounts",
+        "_saveSessionViewedCounts",
+        "_getSessionCompletionUnread",
+        "_saveSessionCompletionUnread",
+        "_clearSessionCompletionUnread",
+        "_markSessionCompletionUnread",
+        "_hasSessionCompletionUnread",
+        "_setSessionViewedCount",
+        "_hasUnreadForSession",
+        "_isSessionLocallyStreaming",
+        "_isSessionEffectivelyStreaming",
+        "_syncSessionListSnapshotOnVisit",
+        "_acknowledgeSessionVisit",
+        "_markPollingCompletionUnreadTransitions",
+    )
+    functions = "\n".join(_extract(name) for name in names)
+    return f"""
+const _store = {{}};
+const localStorage = {{
+  getItem: (k) => (k in _store ? _store[k] : null),
+  setItem: (k, v) => {{ _store[k] = String(v); }},
+  removeItem: (k) => {{ delete _store[k]; }},
+  key: (i) => Object.keys(_store)[i] ?? null,
+  get length() {{ return Object.keys(_store).length; }},
+}};
+const SESSION_VIEWED_COUNTS_KEY = 'v';
+const SESSION_COMPLETION_UNREAD_KEY = 'u';
+let _sessionViewedCounts = null;
+let _sessionCompletionUnread = null;
+const _sessionListSnapshotById = new Map();
+const _sessionVisitAckById = new Map();
+const _sessionStreamingById = new Map();
+const INFLIGHT = {{}};
+const listed = {json.dumps(listed)};
+const polled = {json.dumps(polled or listed)};
+let _allSessions = [listed];
+let S = {{ session: {json.dumps(detail)}, busy: false }};
+function renderSessionListFromCache() {{}}
+function _forgetObservedStreamingSession() {{}}
+function _rememberObservedStreamingSession() {{}}
+function _getSessionObservedStreaming() {{ return {{}}; }}
+function _rememberSessionListSource() {{}}
+function _hasPendingUserMessageSignal(s) {{ return !!(s && (s.pending_user_message || s.has_pending_user_message)); }}
+const document = {{ visibilityState: 'visible', hasFocus: () => true }};
+let _loadingSessionId = null;
+const _allSessionsScope = null;
+const _sessionListSourceById = new Map();
+function _isSessionActivelyViewedForList(sid) {{
+  return !!(S.session && S.session.session_id === sid);
+}}
+{functions}
+{unread_store_helpers.BLOCK}
+// An earlier visit left an older watermark; the last list poll saw the row.
+_getSessionViewedCounts()[listed.session_id] = {json.dumps(viewed_before)};
+_sessionListSnapshotById.set(listed.session_id, {{
+  message_count: listed.message_count,
+  last_message_at: listed.last_message_at,
+}});
+// Open the session: loadSession acknowledges with the detail payload's values.
+_acknowledgeSessionVisit(
+  S.session.session_id,
+  Number(S.session.message_count || 0),
+  Number(S.session.last_message_at || S.session.updated_at || 0)
+);
+const viewed = _sessionViewedCountRecord(_getSessionViewedCounts()[listed.session_id]);
+// Switch away, then the next /api/sessions poll returns the row.
+S = {{ session: {{ session_id: 'other', message_count: 1 }}, busy: false }};
+const unreadAfterVisit = _hasUnreadForSession(listed);
+_markPollingCompletionUnreadTransitions([polled]);
+const marker = _hasSessionCompletionUnread(polled.session_id);
+const unreadAfterPoll = _hasUnreadForSession(polled);
+console.log(JSON.stringify({{viewed, unreadAfterVisit, marker, unreadAfterPoll}}));
+"""
+
+
+def _row(raw: int, visible: int, *, last: float = 100.0, generation: int = 0) -> dict:
+    return {
+        "session_id": "long",
+        "is_streaming": False,
+        "active_stream_id": None,
+        "message_count": raw,
+        "visible_message_count": visible,
+        "last_message_at": last,
+        "updated_at": last,
+        "transcript_generation": generation,
+    }
+
+
+def _detail(count: int, *, last: float = 100.0, generation: int = 0) -> dict:
+    return {
+        "session_id": "long",
+        "message_count": count,
+        "last_message_at": last,
+        "updated_at": last,
+        "transcript_generation": generation,
+    }
+
+
+@pytest.mark.parametrize(
+    "raw,visible,detail_count",
+    [
+        (1591, 1316, 1317),  # the issue's long tool-heavy session A
+        (3500, 2235, 2234),  # session B
+        (2497, 985, 985),  # after compaction
+    ],
+)
+def test_visit_acknowledges_listed_count_of_unchanged_session(raw, visible, detail_count):
+    """#9692: /api/sessions reports the raw state.db count (tool and hidden rows
+    included) while /api/session reports the display count. A visit that records
+    only the detail count leaves the row unread once the user switches away, and
+    the next unchanged poll re-adds a completion marker."""
+    out = _run_node(_count_units_script(
+        listed=_row(raw, visible),
+        detail=_detail(detail_count),
+        viewed_before={"message_count": detail_count - 10, "transcript_generation": 0},
+    ))
+    assert out["viewed"] == {"message_count": raw, "transcript_generation": 0}
+    assert out["unreadAfterVisit"] is False
+    assert out["marker"] is False, "an unchanged poll after the visit must not re-flag the session"
+    assert out["unreadAfterPoll"] is False
+
+
+def test_visit_does_not_acknowledge_listed_activity_newer_than_the_transcript():
+    """Control: a row whose activity is newer than the transcript the user saw
+    describes a reply that was never displayed, so it stays unread."""
+    out = _run_node(_count_units_script(
+        listed=_row(1600, 1320, last=105.0),
+        detail=_detail(1317, last=100.0),
+        viewed_before={"message_count": 1300, "transcript_generation": 0},
+    ))
+    assert out["viewed"] == {"message_count": 1317, "transcript_generation": 0}
+    assert out["unreadAfterVisit"] is True
+    assert out["marker"] is True
+
+
+def test_visit_does_not_acknowledge_listed_count_from_another_generation():
+    """Control: a row from an older transcript generation (before a truncation)
+    must not raise the new generation's watermark, or messages below the old
+    raw count would read as already seen."""
+    out = _run_node(_count_units_script(
+        listed=_row(1591, 1316, generation=1),
+        detail=_detail(40, generation=2),
+        viewed_before={"message_count": 30, "transcript_generation": 2},
+    ))
+    assert out["viewed"] == {"message_count": 40, "transcript_generation": 2}
+
+
+def test_reply_after_the_visit_still_marks_the_session_unread():
+    """Control: once the visit acknowledged the listed count, a later reply
+    that grows the row while the user is elsewhere is still new activity."""
+    out = _run_node(_count_units_script(
+        listed=_row(1591, 1316),
+        detail=_detail(1317),
+        viewed_before={"message_count": 1300, "transcript_generation": 0},
+        polled=_row(1603, 1320, last=110.0),
+    ))
+    assert out["viewed"] == {"message_count": 1591, "transcript_generation": 0}
+    assert out["unreadAfterVisit"] is False
+    assert out["marker"] is True
+    assert out["unreadAfterPoll"] is True
+
+
+def test_visit_does_not_lower_the_acknowledged_count_to_a_stale_row():
+    """Control: a list row that lags behind the loaded transcript must not
+    lower the visit snapshot, or the next poll that catches up re-flags it."""
+    out = _run_node(_count_units_script(
+        listed=_row(1300, 1300),
+        detail=_detail(1317),
+        viewed_before={"message_count": 1290, "transcript_generation": 0},
+        polled=_row(1317, 1317),
+    ))
+    assert out["viewed"] == {"message_count": 1317, "transcript_generation": 0}
+    assert out["marker"] is False
+    assert out["unreadAfterPoll"] is False
+
+
+def test_visit_does_not_acknowledge_listed_count_without_a_timestamp():
+    """Control: without last_message_at the row cannot be shown to be no newer
+    than the transcript, so only the transcript count is acknowledged."""
+    out = _run_node(_count_units_script(
+        listed=_row(1600, 1320, last=0),
+        detail=_detail(1317),
+        viewed_before={"message_count": 1300, "transcript_generation": 0},
+    ))
+    assert out["viewed"] == {"message_count": 1317, "transcript_generation": 0}
+
+
+@pytest.mark.parametrize("cached_raw", [1591, 1300])
+def test_visit_with_a_stale_cached_row_acknowledges_the_next_matching_poll(cached_raw):
+    """The cached /api/sessions row can lag behind the transcript the visit
+    loaded (a reply completed after the last poll). The visit can then only
+    acknowledge the older raw count, so the next poll that reports the same
+    activity in raw units must finish the acknowledgement instead of marking
+    the reply the user already saw as unread."""
+    out = _run_node(_count_units_script(
+        listed=_row(cached_raw, cached_raw - 275, last=100.0),
+        detail=_detail(1320, last=110.0),
+        viewed_before={"message_count": 1290, "transcript_generation": 0},
+        polled=_row(1603, 1320, last=110.0),
+    ))
+    assert out["marker"] is False, "a poll with no activity newer than the visit must not re-flag it"
+    assert out["unreadAfterPoll"] is False
+
+
+def test_visit_ack_does_not_hide_a_reply_newer_than_the_visit():
+    """Control: after a visit with a stale cached row, a poll whose activity is
+    newer than the loaded transcript is a reply the user has not seen."""
+    out = _run_node(_count_units_script(
+        listed=_row(1591, 1316, last=100.0),
+        detail=_detail(1320, last=110.0),
+        viewed_before={"message_count": 1290, "transcript_generation": 0},
+        polled=_row(1610, 1322, last=120.0),
+    ))
+    assert out["marker"] is True
+    assert out["unreadAfterPoll"] is True
+
+
+def test_visit_ack_does_not_carry_over_to_another_generation():
+    """Control: a poll from a newer transcript generation (a truncation after
+    the visit) is not covered by the visit's acknowledgement."""
+    out = _run_node(_count_units_script(
+        listed=_row(1591, 1316, last=100.0),
+        detail=_detail(1320, last=110.0),
+        viewed_before={"message_count": 1290, "transcript_generation": 0},
+        polled={**_row(1603, 1320, last=110.0), "transcript_generation": 1,
+                "transcript_generation_baseline": 0},
+    ))
+    assert out["marker"] is True
+    assert out["unreadAfterPoll"] is True
