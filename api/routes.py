@@ -22114,12 +22114,17 @@ def _media_allowed_roots() -> list[Path]:
             root = root.strip()
             if not root:
                 continue
+            # One bad entry must not break every media request: a symlink
+            # loop makes resolve() raise RuntimeError, and an entry under a
+            # folder the server cannot search makes is_dir() raise
+            # PermissionError. Skip that entry like master did.
             try:
                 rp = Path(root).resolve()
-            except OSError:
+                if not rp.is_dir():
+                    continue
+            except (OSError, RuntimeError, ValueError):
                 continue
-            if rp.is_dir():
-                allowed.append(rp)
+            allowed.append(rp)
     return allowed
 
 
@@ -22133,7 +22138,7 @@ def _media_open_anchor(target: Path) -> Path | None:
     """
     try:
         roots = _media_allowed_roots()
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return None
     best: Path | None = None
     for root in roots:

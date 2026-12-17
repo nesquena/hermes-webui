@@ -86,6 +86,20 @@ def _outside_allowed_roots_dir():
     )
 
 
+def _skip_without_posix_modes(testcase, what="POSIX file modes"):
+    """Skip where file modes cannot deny access: Windows, or running as root."""
+    if os.name == "nt":
+        testcase.skipTest(f"{what} required")
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        testcase.skipTest(f"{what} do not restrict root")
+
+
+def _skip_without_symlink_swaps(testcase):
+    """Skip where the no-follow open cannot be exercised (Windows, no symlinks)."""
+    if os.name == "nt" or os.open not in os.supports_dir_fd:
+        testcase.skipTest("POSIX symlinks with dir_fd required")
+
+
 class _CapturingHandler:
     """Minimal handler that records the status and body of one media response."""
 
@@ -692,6 +706,71 @@ class TestMediaEndpointUnit(unittest.TestCase):
                 "MEDIA_ALLOWED_ROOTS media outside Hermes roots must still serve",
             )
 
+    def test_bad_media_allowed_roots_entry_does_not_break_workspace_media(self):
+        """A broken MEDIA_ALLOWED_ROOTS entry is skipped, not fatal.
+
+        A symlink loop makes ``resolve()`` raise, and an entry under a folder
+        the server cannot search makes ``is_dir()`` raise ``PermissionError``.
+        Either one used to fail every ``/api/media`` request. An ordinary
+        workspace png must still serve 200, and a good entry next to the bad
+        one must still be honoured.
+        """
+        from api import routes
+
+        png_bytes = b"\x89PNG\r\n\x1a\nWORKSPACE-PNG"
+        real_resolve = pathlib.Path.resolve
+        real_is_dir = pathlib.Path.is_dir
+
+        with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as extra:
+            hermes_home = pathlib.Path(home) / ".hermes"
+            hermes_home.mkdir(parents=True)
+            ws = hermes_home / "workspace"
+            ws.mkdir()
+            shot = ws / "shot.png"
+            shot.write_bytes(png_bytes)
+            good_root = pathlib.Path(extra).resolve() / "good"
+            good_root.mkdir()
+            extra_png = good_root / "extra.png"
+            extra_png.write_bytes(png_bytes)
+            loop_entry = pathlib.Path(extra) / "loop-raises"
+            perm_entry = pathlib.Path(extra) / "perm-raises"
+
+            def _resolve(self, *a, **k):
+                if self == loop_entry:
+                    raise RuntimeError(f"Symlink loop from {self!r}")
+                return real_resolve(self, *a, **k)
+
+            def _is_dir(self, *a, **k):
+                if self.name == perm_entry.name:
+                    raise PermissionError(13, "Permission denied", str(self))
+                return real_is_dir(self, *a, **k)
+
+            for label, entry in (("resolve raises", loop_entry), ("is_dir raises", perm_entry)):
+                roots = os.pathsep.join([str(entry), str(good_root)])
+                for path in (shot, extra_png):
+                    with self.subTest(entry=label, path=path.name):
+                        with _patched_media(routes, hermes_home, ws), \
+                                mock.patch.dict(os.environ, {"MEDIA_ALLOWED_ROOTS": roots}), \
+                                mock.patch.object(pathlib.Path, "resolve", _resolve), \
+                                mock.patch.object(pathlib.Path, "is_dir", _is_dir):
+                            handler = _dispatch_media(
+                                "path=" + urllib.parse.quote(str(path)) + "&inline=1")
+                        self.assertEqual(handler.status, 200, handler.body)
+                        self.assertIn(png_bytes, handler.body)
+
+            if os.name != "nt":
+                # The same with a real symlink loop, no patching.
+                a = pathlib.Path(extra) / "loop-a"
+                b = pathlib.Path(extra) / "loop-b"
+                a.symlink_to(b)
+                b.symlink_to(a)
+                roots = os.pathsep.join([str(a), str(good_root)])
+                with self.subTest(entry="real symlink loop"):
+                    with _patched_media(routes, hermes_home, ws), \
+                            mock.patch.dict(os.environ, {"MEDIA_ALLOWED_ROOTS": roots}):
+                        handler = _dispatch_media("path=" + urllib.parse.quote(str(shot)))
+                    self.assertEqual(handler.status, 200, handler.body)
+
     def test_media_endpoints_advertise_byte_range_support(self):
         routes_src = (REPO_ROOT / "api" / "routes.py").read_text(encoding="utf-8")
         self.assertIn("Accept-Ranges", routes_src)
@@ -976,6 +1055,7 @@ class TestMediaEndpointUnit(unittest.TestCase):
     def test_handle_media_does_not_follow_symlink_swapped_after_check(self):
         """A symlink planted between the allow check and the open must not
         serve a forbidden session transcript (404, never the transcript bytes)."""
+        _skip_without_symlink_swaps(self)
         from api import routes
 
         class _Handler:
@@ -1050,8 +1130,7 @@ class TestMediaEndpointUnit(unittest.TestCase):
         The anchored walk used to open every ancestor ``O_RDONLY`` and answered
         404. A plain open only needs search permission, which is what master did.
         """
-        if os.name == "nt":
-            self.skipTest("POSIX directory modes required")
+        _skip_without_posix_modes(self, "POSIX directory modes")
         from api import routes
 
         payload = b"PNG-UNDER-0311"
@@ -1140,6 +1219,7 @@ class TestMediaEndpointUnit(unittest.TestCase):
         allowed media root. Neither response may contain the other file's bytes.
         A search-only parent must not disable the leaf check.
         """
+        _skip_without_symlink_swaps(self)
         from api import routes
 
         def _assert_swap(leaf, secret_path, legit, secret, kind, *, session, hermes_home, ws):
@@ -1253,8 +1333,7 @@ class TestMediaEndpointUnit(unittest.TestCase):
 
     def test_handle_media_unreadable_leaf_returns_403(self):
         """A file the server cannot read is 403, not 404 and not 500."""
-        if os.name == "nt":
-            self.skipTest("POSIX file modes required")
+        _skip_without_posix_modes(self)
         from api import routes
 
         def _deny(path, *, session, hermes_home, ws, query_path):
@@ -1318,8 +1397,7 @@ class TestMediaEndpointUnit(unittest.TestCase):
         The walk stays in place for symlink swaps: those are not permission
         errors, so the plain-open fallback must not follow them.
         """
-        if os.name == "nt":
-            self.skipTest("POSIX directory modes required")
+        _skip_without_posix_modes(self, "POSIX directory modes")
         from api import routes
 
         payload = b"PNG-FALLBACK-BYTES"
