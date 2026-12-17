@@ -10780,6 +10780,8 @@ def _resolve_compatible_session_model_state(
     explicit_model_pick: bool = False,
     prefer_cached_catalog: bool = False,
     profile: str | None = None,
+    label_profile_config: dict | None = None,
+    label_profile: str | None = None,
 ) -> tuple[str, str | None, bool]:
     """Return (effective_model, effective_provider, model_was_normalized).
 
@@ -10818,10 +10820,22 @@ def _resolve_compatible_session_model_state(
     # is mapped back to its id, guarded by the session's OWNING profile config.
     # _clean_session_model_provider stays a pure normalizer, so later re-cleans
     # (_repair_foreign_session_model_provider, persistence) cannot remap a
-    # custom identity this check preserved.
+    # custom identity this check preserved. Session writes pass the owner's config
+    # and name as ``label_profile_config``/``label_profile`` only, so they reach
+    # this guard and not the model repairs below, which keep their pre-#9687
+    # behaviour on writes. Only a bare model id is considered. With an empty
+    # model the configured default is resolved, with an unqualified slash id
+    # ("acme/model") model_with_provider_context drops an unknown provider and
+    # the configured endpoint serves the chat, and an "@provider:" qualifier
+    # names its own provider: in all three the stored label is not what routes
+    # the chat on master, so mapping it would force a different route.
     label_provider_id = (
-        api_config._builtin_provider_id_for_display_label(requested_provider, profile_config)
-        if requested_provider
+        api_config._builtin_provider_id_for_display_label(
+            requested_provider,
+            label_profile_config if label_profile_config is not None else profile_config,
+            label_profile if label_profile is not None else profile,
+        )
+        if requested_provider and model and not model.startswith("@") and "/" not in model
         else None
     )
     if label_provider_id:
@@ -11551,14 +11565,15 @@ def _session_model_state_from_request(
     requested_provider: str | None,
     current_provider: str | None = None,
     *,
-    profile_config: dict | None = None,
-    profile: str | None = None,
+    label_profile_config: dict | None = None,
+    label_profile: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Resolve a requested model/provider pair for a session write.
 
-    ``profile``/``profile_config`` name the session's OWNING profile (as read by
-    ``_read_profile_model_config``), so the resolver checks that profile's
-    custom providers rather than the request's ambient config (#9687).
+    ``label_profile`` names the session's OWNING profile and ``label_profile_config`` is its
+    config (as read by ``_read_profile_model_config``). Only the display-label guard uses
+    them, so a label is checked against that profile's custom providers and the Agent's answer
+    under that profile's home (#9687); the model repairs run as they always have on writes.
     """
     model_value = str(model).strip() if model is not None else None
     provider = (
@@ -11575,8 +11590,8 @@ def _session_model_state_from_request(
         model_value, provider, _changed = _resolve_compatible_session_model_state(
             model_value,
             provider,
-            profile_config=profile_config,
-            profile=profile,
+            label_profile_config=label_profile_config,
+            label_profile=label_profile,
         )
     return model_value, provider
 
@@ -11603,14 +11618,14 @@ def _invalidate_session_route_state_if_changed(
         norm_model = model
         norm_provider = provider
     else:
-        # #9687: resolve against the session's owning profile config (the same
-        # read chat/start does), not the profile the request happens to run under.
+        # #9687: check a display label against the session's owning profile config
+        # (the same read chat/start does), not the profile the request runs under.
         norm_model, norm_provider = _session_model_state_from_request(
             model,
             provider if provider_specified else None,
             current_provider=old_provider,
-            profile_config=_read_profile_model_config(session, None)[2],
-            profile=getattr(session, "profile", None),
+            label_profile_config=_read_profile_model_config(session, None)[2],
+            label_profile=getattr(session, "profile", None),
         )
     if norm_model is not None:
         session.model = norm_model
@@ -20770,18 +20785,18 @@ def handle_post(handler, parsed) -> bool:
                 logger.exception("failed to create worktree-backed session")
                 return bad(handler, f"Failed to create worktree: {e}", status=500)
         _sn_t3 = time.monotonic()
-        # #9687: a body ``profile`` names the new session's owner, so resolve
-        # against that profile's config the way chat/start does; without one the
-        # active profile owns the session and the ambient config is the right one.
+        # #9687: a body ``profile`` names the new session's owner, so a display
+        # label is checked against that profile's config the way chat/start does;
+        # without one the active profile owns the session and the ambient config is right.
         from types import SimpleNamespace as _NewSessionOwner
 
         model, model_provider = _session_model_state_from_request(
             body.get("model"),
             body.get("model_provider"),
-            profile_config=_read_profile_model_config(
+            label_profile_config=_read_profile_model_config(
                 _NewSessionOwner(profile=requested_profile or None), None
             )[2],
-            profile=requested_profile or None,
+            label_profile=requested_profile or None,
         )
         try:
             enabled_toolsets = _validate_session_toolsets_shape(body.get("enabled_toolsets"))

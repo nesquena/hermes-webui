@@ -1546,12 +1546,97 @@ def _provider_display_label_key(value: object) -> str:
     return " ".join(str(value or "").split()).lower()
 
 
-def _names_configured_custom_provider(key: str, config_objs) -> bool:
-    """True when *key* names a configured custom provider in any of *config_objs*.
+def _agent_provider_route_api():
+    """The installed Agent's own provider-routing lookups, or ``None`` when any piece is missing
+    (no importable Agent, or an Agent older than the named-custom-provider selector):
+    ``(is_known_provider, named_custom_provider_config_path, set_home, reset_home)``.
 
-    Covers ``custom_providers`` entries and the custom (non-built-in) keys of the
-    ``providers:`` mapping, by name or key, using the Agent's own alias rules
-    (:func:`_custom_provider_alias_set`) plus the label comparison key.
+    ``is_known_provider`` makes the two lookups ``hermes_cli.auth.resolve_provider`` makes before it
+    accepts or rejects a named provider: the plugin alias table, then the provider registry (plus
+    the two names it accepts outright). It answers with a boolean, so no error class or message is
+    matched; a test pins it to ``resolve_provider``'s own answers."""
+    try:
+        from hermes_cli.auth import _plugin_aliases, is_known_auth_provider
+        from hermes_cli.runtime_provider_custom import named_custom_provider_config_path
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    except Exception:
+        return None
+
+    def is_known_provider(requested: str) -> bool:
+        normalized = _plugin_aliases().get(requested, requested)
+        return normalized in ("openrouter", "custom") or bool(is_known_auth_provider(normalized))
+
+    return (is_known_provider, named_custom_provider_config_path,
+            set_hermes_home_override, reset_hermes_home_override)
+
+
+def _config_routes_any_provider_to_model_base_url(config_objs) -> bool:
+    """True when any of *config_objs* has ``model.provider`` unset or ``auto`` and a
+    ``model.base_url``. The Agent's local-endpoint rung (``_local_endpoint_bypass``, ahead of
+    ``resolve_provider``) then sends whatever provider the session names to that endpoint, so a
+    stored label already has a working route and is kept. The Agent skips that rung for a few
+    cloud hosts; keeping the value there too is the master-equivalent side."""
+    for config_obj in config_objs:
+        model_cfg = config_obj.get("model") if isinstance(config_obj, dict) else None
+        if not isinstance(model_cfg, dict):
+            continue
+        provider = str(model_cfg.get("provider") or "").strip().lower()
+        if provider in {"", "auto"} and str(model_cfg.get("base_url") or "").strip():
+            return True
+    return False
+
+
+def _agent_cannot_route_provider(requested: str, config_objs, profile: str | None) -> bool:
+    """True only when the Agent, under the session's owning profile home, positively says it
+    can't route *requested*: it is not a provider the Agent knows (no built-in, alias, plugin
+    name or plugin alias in that home answers to it) AND the named-custom-provider selector
+    finds no entry in any of *config_objs*. Every other outcome is False, so the caller keeps
+    the stored value as master does: a route, a ``model`` section that sends every provider to
+    its own ``base_url`` (:func:`_config_routes_any_provider_to_model_base_url`), a missing
+    function (older Agents), any error, an
+    owner home that doesn't exist or that the Agent hasn't initialised yet, or a home that can't
+    be bound. The binding is context-local and undone on every path.
+
+    The Agent's selector consults ``resolve_provider``, whose unknown-provider hint loads the
+    bound home's config and so initialises the home (directory skeleton, ``SOUL.md``). That is a
+    no-op on a home the Agent already initialised, so only such a home (one with ``SOUL.md``,
+    which initialisation writes) is bound: a deleted or never-used profile is never created."""
+    api = _agent_provider_route_api()
+    if api is None or not requested or requested == "auto":
+        return False
+    if _config_routes_any_provider_to_model_base_url(config_objs):
+        return False          # the Agent's local-endpoint rung routes any name; no home bound
+    is_known, select, set_home, reset_home = api
+    bound, token = False, None
+    try:
+        from api.profiles import get_active_hermes_home, get_hermes_home_for_profile
+
+        home = Path(get_hermes_home_for_profile(profile) if profile else get_active_hermes_home())
+        if not (home.is_dir() and (home / "SOUL.md").is_file()):
+            return False
+        token = set_home(str(home))
+        bound = True
+        if is_known(requested):
+            return False          # a built-in, alias or plugin provider the Agent routes
+        for config_obj in config_objs:
+            if isinstance(config_obj, dict) and select(requested, copy.deepcopy(config_obj)) is not None:
+                return False      # one of the user's custom entries
+        return True
+    except Exception:
+        return False
+    finally:
+        if bound:
+            try:
+                reset_home(token)
+            except Exception:
+                pass
+
+
+def _label_names_configured_custom_entry(key: str, config_objs) -> bool:
+    """True when a configured custom entry is itself named like the label: ``custom_providers``
+    names and the custom (non-built-in) keys of ``providers:``, by name or key, under the Agent's
+    alias rules (:func:`_custom_provider_alias_set`) or the label comparison key. The user may
+    mean that entry, so the value is kept even where the Agent would not route it there.
     """
     for config_obj in config_objs:
         if not isinstance(config_obj, dict):
@@ -1577,19 +1662,21 @@ def _names_configured_custom_provider(key: str, config_objs) -> bool:
     return False
 
 
-def _builtin_provider_id_for_display_label(value: object, config_obj: dict | None = None) -> str | None:
+def _builtin_provider_id_for_display_label(
+    value: object, config_obj: dict | None = None, profile: str | None = None,
+) -> str | None:
     """Map a built-in provider's DISPLAY LABEL back to its provider id (#9687).
 
-    The model picker shows ``_PROVIDER_DISPLAY`` labels (``"OpenAI Codex"``);
-    when such a label (or its lowercased ``"openai codex"`` form) arrives where
-    a provider id belongs, the Agent treats it as an unknown provider. Only an
-    exact full-label match (case-insensitive, whitespace collapsed) of exactly
-    one built-in provider is mapped. Returns ``None`` — leave the value alone —
-    for ``custom:``/``@`` values, values that already are a known provider id
-    or alias, unknown labels, and labels that name a configured custom
-    provider in the active config or *config_obj* (the session's owning profile
-    config), so legitimate custom identities are preserved. Called once, at the
-    session model resolution boundary
+    The model picker shows ``_PROVIDER_DISPLAY`` labels (``"OpenAI Codex"``); when such a label
+    (or its lowercased ``"openai codex"`` form) is stored where a provider id belongs, the Agent
+    rejects it as an unknown provider and the chat fails. Only an exact full-label match
+    (case-insensitive, whitespace collapsed) of exactly one built-in provider is a candidate. It
+    is mapped only when no configured custom entry is named like it and the Agent itself, under
+    the session's owning profile home (*profile*; the active profile when None), says it can't
+    route the stored value (:func:`_agent_cannot_route_provider`). *config_obj* is the owning
+    profile's config; the active config is checked too. Anything that leaves doubt (no
+    importable Agent, an older Agent, an unreadable config, any error) returns ``None``: the
+    value is kept, as on master. Called once, at the session model resolution boundary
     (``routes._resolve_compatible_session_model_state``).
     """
     key = _provider_display_label_key(value)
@@ -1604,20 +1691,16 @@ def _builtin_provider_id_for_display_label(value: object, config_obj: dict | Non
     if key in _PROVIDER_MODELS or key in _PROVIDER_ALIASES or key in _PROVIDER_ALIASES.values():
         return None
     try:
-        from hermes_cli.models import _PROVIDER_ALIASES as _agent_aliases
-
-        if key in _agent_aliases or key in _agent_aliases.values():
-            return None
-    except Exception:
-        pass
-    try:
         if _is_plugin_model_provider(key):
             return None
         active_config = get_config()
     except Exception:
         # Without the config we cannot rule out a custom identity: preserve.
         return None
-    if _names_configured_custom_provider(key, (active_config, config_obj)):
+    configs = (active_config, config_obj)
+    if _label_names_configured_custom_entry(key, configs):
+        return None
+    if not _agent_cannot_route_provider(str(value or "").strip().lower(), configs, profile):
         return None
     return matches[0]
 
