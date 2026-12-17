@@ -10814,6 +10814,18 @@ def _resolve_compatible_session_model_state(
     """
     model = str(model_id or "").strip()
     requested_provider = _clean_session_model_provider(model_provider)
+    # #9687: the ONE place a built-in provider's display label ("OpenAI Codex")
+    # is mapped back to its id, guarded by the session's OWNING profile config.
+    # _clean_session_model_provider stays a pure normalizer, so later re-cleans
+    # (_repair_foreign_session_model_provider, persistence) cannot remap a
+    # custom identity this check preserved.
+    label_provider_id = (
+        api_config._builtin_provider_id_for_display_label(requested_provider, profile_config)
+        if requested_provider
+        else None
+    )
+    if label_provider_id:
+        requested_provider = label_provider_id
     if model and requested_provider == "moa":
         return _moa_fast_path_model_state(model)
     if model and requested_provider and model.startswith(f"@{requested_provider}:"):
@@ -11538,7 +11550,16 @@ def _session_model_state_from_request(
     model: str | None,
     requested_provider: str | None,
     current_provider: str | None = None,
+    *,
+    profile_config: dict | None = None,
+    profile: str | None = None,
 ) -> tuple[str | None, str | None]:
+    """Resolve a requested model/provider pair for a session write.
+
+    ``profile``/``profile_config`` name the session's OWNING profile (as read by
+    ``_read_profile_model_config``), so the resolver checks that profile's
+    custom providers rather than the request's ambient config (#9687).
+    """
     model_value = str(model).strip() if model is not None else None
     provider = (
         _clean_session_model_provider(requested_provider)
@@ -11554,6 +11575,8 @@ def _session_model_state_from_request(
         model_value, provider, _changed = _resolve_compatible_session_model_state(
             model_value,
             provider,
+            profile_config=profile_config,
+            profile=profile,
         )
     return model_value, provider
 
@@ -11580,10 +11603,14 @@ def _invalidate_session_route_state_if_changed(
         norm_model = model
         norm_provider = provider
     else:
+        # #9687: resolve against the session's owning profile config (the same
+        # read chat/start does), not the profile the request happens to run under.
         norm_model, norm_provider = _session_model_state_from_request(
             model,
             provider if provider_specified else None,
             current_provider=old_provider,
+            profile_config=_read_profile_model_config(session, None)[2],
+            profile=getattr(session, "profile", None),
         )
     if norm_model is not None:
         session.model = norm_model
@@ -20743,9 +20770,18 @@ def handle_post(handler, parsed) -> bool:
                 logger.exception("failed to create worktree-backed session")
                 return bad(handler, f"Failed to create worktree: {e}", status=500)
         _sn_t3 = time.monotonic()
+        # #9687: a body ``profile`` names the new session's owner, so resolve
+        # against that profile's config the way chat/start does; without one the
+        # active profile owns the session and the ambient config is the right one.
+        from types import SimpleNamespace as _NewSessionOwner
+
         model, model_provider = _session_model_state_from_request(
             body.get("model"),
             body.get("model_provider"),
+            profile_config=_read_profile_model_config(
+                _NewSessionOwner(profile=requested_profile or None), None
+            )[2],
+            profile=requested_profile or None,
         )
         try:
             enabled_toolsets = _validate_session_toolsets_shape(body.get("enabled_toolsets"))

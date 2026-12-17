@@ -1540,6 +1540,88 @@ _PROVIDER_DISPLAY = {
     "bedrock": "AWS Bedrock",
 }
 
+
+def _provider_display_label_key(value: object) -> str:
+    """Case- and whitespace-insensitive comparison key for a provider label."""
+    return " ".join(str(value or "").split()).lower()
+
+
+def _names_configured_custom_provider(key: str, config_objs) -> bool:
+    """True when *key* names a configured custom provider in any of *config_objs*.
+
+    Covers ``custom_providers`` entries and the custom (non-built-in) keys of the
+    ``providers:`` mapping, by name or key, using the Agent's own alias rules
+    (:func:`_custom_provider_alias_set`) plus the label comparison key.
+    """
+    for config_obj in config_objs:
+        if not isinstance(config_obj, dict):
+            continue
+        records = []
+        legacy = config_obj.get("custom_providers")
+        if isinstance(legacy, list):
+            records.extend(
+                (entry.get("name"), None) for entry in legacy if isinstance(entry, dict)
+            )
+        native = config_obj.get("providers")
+        if isinstance(native, dict):
+            for native_key, record in native.items():
+                if not _is_native_custom_provider_key(native_key):
+                    continue
+                name = record.get("name") if isinstance(record, dict) else None
+                records.append((name or native_key, native_key))
+        for name, native_key in records:
+            if key in _custom_provider_alias_set(name, native_key):
+                return True
+            if key in {_provider_display_label_key(name), _provider_display_label_key(native_key)}:
+                return True
+    return False
+
+
+def _builtin_provider_id_for_display_label(value: object, config_obj: dict | None = None) -> str | None:
+    """Map a built-in provider's DISPLAY LABEL back to its provider id (#9687).
+
+    The model picker shows ``_PROVIDER_DISPLAY`` labels (``"OpenAI Codex"``);
+    when such a label (or its lowercased ``"openai codex"`` form) arrives where
+    a provider id belongs, the Agent treats it as an unknown provider. Only an
+    exact full-label match (case-insensitive, whitespace collapsed) of exactly
+    one built-in provider is mapped. Returns ``None`` — leave the value alone —
+    for ``custom:``/``@`` values, values that already are a known provider id
+    or alias, unknown labels, and labels that name a configured custom
+    provider in the active config or *config_obj* (the session's owning profile
+    config), so legitimate custom identities are preserved. Called once, at the
+    session model resolution boundary
+    (``routes._resolve_compatible_session_model_state``).
+    """
+    key = _provider_display_label_key(value)
+    if not key or key.startswith(("custom:", "@")) or key in _PROVIDER_DISPLAY:
+        return None
+    matches = [
+        pid for pid, label in _PROVIDER_DISPLAY.items()
+        if _provider_display_label_key(label) == key
+    ]
+    if len(matches) != 1 or matches[0] == key:
+        return None
+    if key in _PROVIDER_MODELS or key in _PROVIDER_ALIASES or key in _PROVIDER_ALIASES.values():
+        return None
+    try:
+        from hermes_cli.models import _PROVIDER_ALIASES as _agent_aliases
+
+        if key in _agent_aliases or key in _agent_aliases.values():
+            return None
+    except Exception:
+        pass
+    try:
+        if _is_plugin_model_provider(key):
+            return None
+        active_config = get_config()
+    except Exception:
+        # Without the config we cannot rule out a custom identity: preserve.
+        return None
+    if _names_configured_custom_provider(key, (active_config, config_obj)):
+        return None
+    return matches[0]
+
+
 # Provider alias → canonical slug.  Users configure providers using the
 # dotted/hyphenated form they see on the provider website (``z.ai``,
 # ``x.ai``, ``google``) but the internal catalog (``_PROVIDER_MODELS``)
