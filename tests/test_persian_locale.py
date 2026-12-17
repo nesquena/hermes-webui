@@ -494,6 +494,8 @@ def test_composed_hydration_language_payload_coherence():
         esc: (s) => s,
         showToast: () => {},
         checkWebUIVersionSkew: () => {},
+        _normalizeQuotaChipWindow: (v) => v || 'auto',
+        setScreenReaderMode: () => {},
         api: async (url, fetchOpts) => {
           if (url === '/api/settings') {
             if (fetchOpts && fetchOpts.method === 'POST') {
@@ -791,3 +793,16 @@ def test_composed_hydration_language_payload_coherence():
                 assert v is True, f"Handoff assertion failed for {k}"
         finally:
             cfg.SETTINGS_FILE = orig
+
+
+def test_persian_tool_detail_lead_labels():
+    """Verify Shell/Target/Input tool detail lead labels are localized in Persian (#7699)."""
+    ui_js = (ROOT / "static" / "ui.js").read_text(encoding="utf-8")
+    assert "t('tool_detail_shell')" in ui_js
+    assert "t('tool_detail_target')" in ui_js
+    assert "t('tool_detail_input')" in ui_js
+
+    i18n_js = I18N.read_text(encoding="utf-8")
+    assert "tool_detail_shell: 'شل'," in i18n_js
+    assert "tool_detail_target: 'هدف'," in i18n_js
+    assert "tool_detail_input: 'ورودی'," in i18n_js
