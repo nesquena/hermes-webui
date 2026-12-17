@@ -17546,6 +17546,44 @@ def _handle_health_restart(handler) -> bool:
     )
 
 
+_ICON_HEX_RE = re.compile(r"^#?([0-9A-Fa-f]{6})$")
+_ICON_STOP_RE = re.compile(r"#(?:08EBF1|3889FD)", re.IGNORECASE)
+
+
+def _normalize_icon_tint(value) -> str:
+    if isinstance(value, str):
+        match = _ICON_HEX_RE.fullmatch(value.strip())
+        if match:
+            return f"#{match.group(1).upper()}"
+    return api_config.DEFAULT_ICON_TINT
+
+
+def _icon_gradient_end(tint: str) -> str:
+    tint = _normalize_icon_tint(tint)
+    if tint == api_config.DEFAULT_ICON_TINT:
+        return "#3889FD"
+    r = round(int(tint[1:3], 16) * 0.70)
+    g = round(int(tint[3:5], 16) * 0.70)
+    b = round(int(tint[5:7], 16) * 0.70)
+    return f"#{r:02X}{g:02X}{b:02X}"
+
+
+def _app_manifest(manifest_path: Path) -> bytes:
+    raw = manifest_path.read_bytes()
+    manifest = json.loads(raw.decode("utf-8"))
+    tint_hex = _normalize_icon_tint(load_settings().get("icon_tint")).lstrip("#")
+    changed = False
+    for icon in manifest.get("icons", []):
+        if isinstance(icon, dict) and icon.get("type") == "image/svg+xml":
+            src = f"static/favicon.svg?tint={tint_hex}"
+            if icon.get("src") != src:
+                icon["src"] = src
+                changed = True
+    if not changed:
+        return raw
+    return json.dumps(manifest, indent=2).encode("utf-8")
+
+
 def _serve_manifest(handler) -> bool:
     """Serve static/manifest.json with the correct PWA Content-Type.
 
@@ -17556,8 +17594,8 @@ def _serve_manifest(handler) -> bool:
     """
     static_root = api_config.get_static_root()
     manifest_path = (static_root / "manifest.json").resolve()
-    if manifest_path.exists():
-        data = manifest_path.read_bytes()
+    if manifest_path.exists() and manifest_path.is_file():
+        data = _app_manifest(manifest_path)
         handler.send_response(200)
         handler.send_header("Content-Type", "application/manifest+json; charset=utf-8")
         handler.send_header("Cache-Control", "no-store")
@@ -24490,6 +24528,39 @@ _STATIC_CACHE: dict = {}
 _STATIC_CACHE_LOCK = threading.Lock()
 
 
+def _serve_app_icon(handler, parsed):
+    static_root = api_config.get_static_root().resolve()
+    icon_path = (static_root / "favicon.svg").resolve()
+    try:
+        icon_path.relative_to(static_root)
+    except ValueError:
+        return j(handler, {"error": "not found"}, status=404)
+    if not icon_path.exists() or not icon_path.is_file():
+        return j(handler, {"error": "not found"}, status=404)
+    qs = parse_qs(parsed.query, keep_blank_values=True)
+    raw_tint = qs.get("tint", [None])[0]
+    if raw_tint is not None and raw_tint != "":
+        tint = _normalize_icon_tint(raw_tint)
+    else:
+        tint = _normalize_icon_tint(load_settings().get("icon_tint"))
+    stop_colors = {
+        "#08EBF1": tint,
+        "#3889FD": _icon_gradient_end(tint),
+    }
+    svg_text = _ICON_STOP_RE.sub(
+        lambda match: stop_colors[match.group(0).upper()],
+        icon_path.read_text(encoding="utf-8"),
+    )
+    data = svg_text.encode("utf-8")
+    handler.send_response(200)
+    handler.send_header("Content-Type", "image/svg+xml; charset=utf-8")
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Content-Length", str(len(data)))
+    handler.end_headers()
+    handler.wfile.write(data)
+    return True
+
+
 def _serve_static(handler, parsed):
     static_root = api_config.get_static_root().resolve()
     # Strip the leading '/static/' prefix, then resolve and sandbox. The
@@ -24499,6 +24570,8 @@ def _serve_static(handler, parsed):
     # path — never an API-only retained path left behind by an earlier
     # keep-alive request (#6589 re-gate).
     rel = parsed.path[len("/static/"):]
+    if rel == "favicon.svg":
+        return _serve_app_icon(handler, parsed)
     static_file = (static_root / rel).resolve()
     try:
         static_file.relative_to(static_root)
