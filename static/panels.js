@@ -7316,6 +7316,7 @@ async function _profileSwitchPanelLoad(){
   if (_currentPanel === 'kanban') await loadKanban();
   if (_currentPanel === 'profiles') await loadProfilesPanel();
   if (_currentPanel === 'workspaces') await loadWorkspacesPanel();
+  if (_currentPanel === 'insights') await loadInsights();
 }
 
 // Synchronous half of the profile-switch panel reset: drops the previous
