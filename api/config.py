@@ -1546,12 +1546,31 @@ def _provider_display_label_key(value: object) -> str:
     return " ".join(str(value or "").split()).lower()
 
 
+def _fold_provider_spelling(value: object) -> str:
+    """Lowercase, with each run of spaces, underscores and dashes folded to one ``-``."""
+    return re.sub(r"[\s_-]+", "-", str(value or "").strip().lower())
+
+
+def _provider_entry_has_endpoint(record: object) -> bool:
+    """True when a ``providers:`` entry names an endpoint (``base_url``, ``url`` or ``api``)."""
+    return isinstance(record, dict) and any(
+        str(record.get(field) or "").strip() for field in ("base_url", "url", "api")
+    )
+
+
 def _label_names_configured_custom_entry(key: str, config_objs) -> bool:
-    """True when a configured custom entry is itself named like the label: ``custom_providers``
-    names and the custom (non-built-in) keys of ``providers:``, by name or key, under the Agent's
-    alias rules (:func:`_custom_provider_alias_set`) or the label comparison key. The user may
-    mean that entry, so the value is kept even where the Agent would not route it there.
+    """True when a configured entry is named like the label, so the user may mean that entry:
+
+    * a ``custom_providers`` name, or a custom (non-built-in) ``providers:`` key or name, under
+      the Agent's alias rules (:func:`_custom_provider_alias_set`) or the label comparison key;
+    * any ``providers:`` entry with an endpoint, built-in-keyed or not, whose key or name equals
+      the label once spaces, underscores and dashes are folded (:func:`_fold_provider_spelling`).
+      The Agent sends ``"lm studio"`` to a ``providers.lm-studio`` endpoint, not to the built-in.
+      A built-in's settings block without an endpoint does not count.
+
+    The value is then kept even where the Agent would not route it to that entry.
     """
+    folded = _fold_provider_spelling(key)
     for config_obj in config_objs:
         if not isinstance(config_obj, dict):
             continue
@@ -1564,10 +1583,13 @@ def _label_names_configured_custom_entry(key: str, config_objs) -> bool:
         native = config_obj.get("providers")
         if isinstance(native, dict):
             for native_key, record in native.items():
-                if not _is_native_custom_provider_key(native_key):
-                    continue
                 name = record.get("name") if isinstance(record, dict) else None
-                records.append((name or native_key, native_key))
+                if _provider_entry_has_endpoint(record) and folded in {
+                    _fold_provider_spelling(native_key), _fold_provider_spelling(name),
+                }:
+                    return True
+                if _is_native_custom_provider_key(native_key):
+                    records.append((name or native_key, native_key))
         for name, native_key in records:
             if key in _custom_provider_alias_set(name, native_key):
                 return True
@@ -1601,6 +1623,22 @@ def _configured_model_provider(config_obj, overlay) -> str:
     return ""
 
 
+def _overlay_sets_provider_elsewhere(overlay: dict) -> bool:
+    """True when the managed *overlay* may set the provider in a shape that
+    :func:`_configured_model_provider` does not read, so the configured provider can't be told
+    for certain: a root-level ``provider`` key, a ``model`` that is present but not a mapping, or
+    a mapping under ``model.default`` (or its ``model``/``name`` aliases). The Agent lifts a
+    provider out of each of these when it normalises the overlay."""
+    if "provider" in overlay:
+        return True
+    if "model" not in overlay:
+        return False
+    model_cfg = overlay["model"]
+    if not isinstance(model_cfg, dict):
+        return True
+    return any(isinstance(model_cfg.get(field), dict) for field in ("default", "model", "name"))
+
+
 def _builtin_provider_id_for_display_label(value: object, config_obj: dict | None = None) -> str | None:
     """Map a built-in provider's DISPLAY LABEL back to its provider id (#9687).
 
@@ -1617,13 +1655,14 @@ def _builtin_provider_id_for_display_label(value: object, config_obj: dict | Non
       *config_obj* (the owning profile's config; the active config when None), or of the Agent's
       managed config overlay when that sets it, compared exactly after lowercasing and stripping
       (an alias spelling does not count);
-    * no custom entry in the active config, the owning profile's config or the managed overlay
-      is named like the label.
+    * no entry in the active config, the owning profile's config or the managed overlay is named
+      like the label (:func:`_label_names_configured_custom_entry`).
 
     Anything else returns ``None`` and the stored value is kept, as on master: a label for any
-    other provider, an unset or ``auto`` provider, an unreadable config or managed overlay, or no
-    importable Agent reader. Called once, at the session model resolution boundary
-    (``routes._resolve_compatible_session_model_state``).
+    other provider, an unset or ``auto`` provider, an unreadable config or managed overlay, a
+    managed overlay that sets the provider in a shape not read here
+    (:func:`_overlay_sets_provider_elsewhere`), or no importable Agent reader. Called once, at
+    the session model resolution boundary (``routes._resolve_compatible_session_model_state``).
     """
     key = _provider_display_label_key(value)
     if not key or key.startswith(("custom:", "@")) or key in _PROVIDER_DISPLAY:
@@ -1645,7 +1684,7 @@ def _builtin_provider_id_for_display_label(value: object, config_obj: dict | Non
         return None
     owner_config = config_obj if config_obj is not None else active_config
     overlay = _managed_config_overlay()
-    if overlay is None:
+    if overlay is None or _overlay_sets_provider_elsewhere(overlay):
         return None
     if _configured_model_provider(owner_config, overlay) != matches[0]:
         return None

@@ -10,11 +10,13 @@ The fix maps an EXACT built-in display label back to its provider id ONCE, at
 the session model resolution boundary (``_resolve_compatible_session_model_state``),
 and only on a positive rule: the id must be the session's OWNING profile's own
 configured provider (``model.provider``; the Agent's managed config overlay wins
-when it sets one), and no custom entry in the active config, the owning profile's
-config or the managed overlay may be named like the label. Everything else keeps
-the stored value, as on master: a label for any other provider, an unset or
-``auto`` provider, an alias spelling, an unreadable config or managed overlay, no
-importable Agent reader, and any model that is not a bare id.
+when it sets one), and no entry in the active config, the owning profile's config or
+the managed overlay may be named like the label (including any ``providers:`` entry
+with an endpoint whose key or name matches once spaces, underscores and dashes are
+folded). Everything else keeps the stored value, as on master: a label for any other
+provider, an unset or ``auto`` provider, an alias spelling, an unreadable config or
+managed overlay, a managed overlay that sets the provider in a shape not read here,
+no importable Agent reader, and any model that is not a bare id.
 ``_clean_session_model_provider`` stays a pure normalizer, so the re-cleans
 downstream of resolution (``_repair_foreign_session_model_provider``, persistence)
 can never remap a value the boundary kept. Session writes pass the owner's config
@@ -663,6 +665,97 @@ def test_entry_the_agent_does_not_route_to_still_maps(monkeypatch, custom_cfg):
     assert _resolved_provider(monkeypatch, {**_NO_CUSTOM_CONFIG, **custom_cfg}, "OpenAI Codex") == "openai-codex"
 
 
+# ── a providers: entry with an endpoint, named like the label once spellings are folded ──
+# On the current Agent, with model.provider lmstudio and providers.lm-studio carrying a base_url,
+# a stored "lm studio" reaches that endpoint while "lmstudio" reaches the built-in's default one,
+# so the label is kept. Without an endpoint "lm studio" is an unknown provider and still maps.
+
+_LMSTUDIO_CONFIGURED = {"model": {"provider": "lmstudio", "default": "m"}}
+
+
+@pytest.mark.parametrize(
+    "providers",
+    [
+        {"lm-studio": {"base_url": _URL, "model": "m"}},
+        {"lm_studio": {"url": _URL}},
+        {"LM-Studio": {"api": _URL}},
+        {"lm__studio": {"base_url": _URL}},
+        {"proxy": {"name": "LM_Studio", "base_url": _URL}},
+        {"proxy": {"name": "lm - studio", "url": _URL}},
+    ],
+    ids=["lm-studio-base_url", "lm_studio-url", "LM-Studio-api", "double-underscore", "name-underscored",
+         "name-spaced-dash"],
+)
+@pytest.mark.parametrize("label", ["lm studio", "LM Studio", "  lm   studio "])
+def test_a_providers_entry_with_an_endpoint_named_like_the_label_keeps_it(monkeypatch, providers, label):
+    active = {**_LMSTUDIO_CONFIGURED, "providers": providers}
+    assert _resolved_provider(monkeypatch, active, label) == label.strip().lower()
+
+
+@pytest.mark.parametrize(
+    "providers",
+    [
+        {"lm-studio": {"model": "m"}},
+        {"lm-studio": {"base_url": "", "url": "  ", "api": None}},
+        {"lm-studio": {"name": "lm-studio", "default_model": "m"}},
+        {"lmstudio": {"base_url": _URL}},
+        {"lm-studio": _URL},
+    ],
+    ids=["no-endpoint", "blank-endpoints", "named-settings-block", "unfolded-id-key", "not-a-mapping"],
+)
+def test_a_providers_entry_without_an_endpoint_still_maps(monkeypatch, providers):
+    """No endpoint (or a key that is not the label's spelling): "lm studio" is an unknown
+    provider to the Agent, so it maps to the configured lmstudio."""
+    active = {**_LMSTUDIO_CONFIGURED, "providers": providers}
+    assert _resolved_provider(monkeypatch, active, "lm studio") == "lmstudio"
+
+
+@pytest.mark.parametrize("source", ["active", "owner", "managed"])
+def test_the_folded_endpoint_rule_reads_every_config(monkeypatch, managed, source):
+    entry = {"providers": {"lm-studio": {"base_url": _URL}}}
+    active, owner = dict(_LMSTUDIO_CONFIGURED), dict(_LMSTUDIO_CONFIGURED)
+    if source == "active":
+        active.update(entry)
+    elif source == "owner":
+        owner.update(entry)
+    else:
+        managed.overlay = entry
+    monkeypatch.setattr(config, "cfg", active)
+    assert config._builtin_provider_id_for_display_label("lm studio", owner) is None
+    managed.overlay = {}
+    monkeypatch.setattr(config, "cfg", dict(_LMSTUDIO_CONFIGURED))
+    assert config._builtin_provider_id_for_display_label("lm studio", dict(_LMSTUDIO_CONFIGURED)) == "lmstudio"
+
+
+@pytest.mark.parametrize(
+    "block, expected",
+    [
+        ({"base_url": _URL}, "openai codex"),
+        ({"url": _URL}, "openai codex"),
+        ({"api": _URL}, "openai codex"),
+        ({"name": "OpenAI Codex", "base_url": "  "}, "openai-codex"),
+    ],
+    ids=["base_url", "url", "api", "blank-base_url"],
+)
+def test_a_builtin_keyed_entry_counts_only_with_an_endpoint(monkeypatch, block, expected):
+    """providers.openai-codex with its own endpoint: the Agent sends "openai codex" there, so it
+    is kept; the same block without an endpoint is the built-in's settings and still maps."""
+    active = {**_NO_CUSTOM_CONFIG, "providers": {"openai-codex": block}}
+    assert _resolved_provider(monkeypatch, active, "OpenAI Codex") == expected
+
+
+def test_session_update_route_keeps_a_label_the_owners_endpoint_entry_matches(plain_config, profile_home,
+                                                                               monkeypatch):
+    profile_home(
+        "model:\n  provider: lmstudio\n  default: m\nproviders:\n  lm-studio:\n"
+        "    base_url: http://127.0.0.1:9/v1\n"
+    )
+    session = _drive_session_update(
+        monkeypatch, stored_provider="custom:hog_local", body={"model": "m", "model_provider": "LM Studio"},
+    )
+    assert session.model_provider == "lm studio"
+
+
 # ── the Agent's managed config overlay ──────────────────────────────────────────
 
 
@@ -693,12 +786,41 @@ def test_a_managed_model_provider_wins_over_the_profiles(plain_config, managed, 
 
 @pytest.mark.parametrize(
     "overlay",
-    [{"model": {"default": "gpt-5.5"}}, {"model": "gpt-5.5"}, {"terminal": {"backend": "local"}}],
-    ids=["model-without-provider", "bare-model", "other-keys"],
+    [{"model": {"default": "gpt-5.5"}}, {"model": {}}, {"terminal": {"backend": "local"}}],
+    ids=["model-without-provider", "empty-model", "other-keys"],
 )
 def test_a_managed_overlay_that_does_not_set_the_provider_leaves_the_profiles(plain_config, managed, overlay):
     managed.overlay = overlay
     assert config._builtin_provider_id_for_display_label("OpenAI Codex") == "openai-codex"
+
+
+@pytest.mark.parametrize(
+    "overlay",
+    [
+        {"provider": "openai-codex"},
+        {"provider": "moa"},
+        {"provider": ""},
+        {"provider": None, "model": {"provider": "openai-codex"}},
+        {"model": "gpt-5.5"},
+        {"model": None},
+        {"model": ["gpt-5.5"]},
+        {"model": {"default": {"model": "gpt-5.5", "provider": "openai-codex"}}},
+        {"model": {"default": {"model": "gpt-5.5"}}},
+        {"model": {"provider": "openai-codex", "default": {"model": "gpt-5.5"}}},
+        {"model": {"model": {"provider": "moa"}}},
+        {"model": {"name": {"provider": "moa"}}},
+    ],
+    ids=["root-codex", "root-moa", "root-empty", "root-null-with-model-provider", "model-str", "model-null",
+         "model-list", "default-dict-codex", "default-dict-no-provider", "default-dict-with-provider",
+         "model-model-dict", "model-name-dict"],
+)
+def test_a_managed_provider_shape_not_read_here_keeps_the_value(plain_config, managed, monkeypatch, overlay):
+    """A root-level ``provider``, a ``model`` that is not a mapping, or a mapping under
+    ``model.default`` (or its ``model``/``name`` aliases): the Agent can lift a provider out of
+    each, so the configured provider can't be told for certain and the value is kept."""
+    managed.overlay = overlay
+    assert config._builtin_provider_id_for_display_label("OpenAI Codex") is None
+    assert _resolved_provider(monkeypatch, dict(_NO_CUSTOM_CONFIG), "OpenAI Codex") == "openai codex"
 
 
 @pytest.mark.parametrize(
