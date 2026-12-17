@@ -11,6 +11,8 @@ import sys
 import types
 from types import SimpleNamespace
 
+import pytest
+
 import api.config as config
 import api.profiles as profiles
 from api.plugin_providers import invalidate_plugin_model_provider_cache
@@ -376,6 +378,159 @@ class TestPluginFallbackModelsInStaticCatalog:
             config.cfg.update(old_cfg)
             config._cfg_mtime = old_mtime
             config.invalidate_models_cache()
+
+
+@pytest.fixture
+def cold_plugin(monkeypatch, tmp_path):
+    """A plugin with no API key, provider config or live model cache."""
+    plugin = SimpleNamespace(
+        name="keyless-plugin", display_name="Keyless Plugin", auth_type="external_process",
+        process_command="", process_command_env_vars=("PLUGIN_CLI",), fallback_models=("sample",),
+    )
+    monkeypatch.setitem(sys.modules, "providers", SimpleNamespace(list_providers=lambda: [plugin]))
+    _install_fake_hermes_cli(monkeypatch, authenticated=False)
+    auth = sys.modules["hermes_cli.auth"]
+    auth.get_auth_status = lambda pid: pytest.fail("static discovery must not load or seed a pool")
+    auth.read_credential_pool = lambda pid: []
+    monkeypatch.setitem(sys.modules, "hermes_constants", SimpleNamespace(
+        set_hermes_home_override=lambda home: home, reset_hermes_home_override=lambda token: None,
+    ))
+    monkeypatch.setattr(profiles, "get_hermes_home_for_profile", lambda name: tmp_path / name)
+    monkeypatch.setattr(profiles, "get_active_hermes_home", lambda: tmp_path / profiles.get_active_profile_name())
+    monkeypatch.setattr(config, "cfg", {"model": {"provider": "gemini", "default": "gemini-2.5-flash"}})
+    invalidate_plugin_model_provider_cache()
+    yield plugin
+    invalidate_plugin_model_provider_cache()
+
+
+def _cold_models(profile="default"):
+    profiles.set_request_profile(profile)
+    try:
+        catalog = config._static_models_catalog_without_live_probes()
+        return {g["provider_id"]: [m["id"] for m in g["models"]] for g in catalog["groups"]}
+    finally:
+        profiles.clear_request_profile()
+
+
+@pytest.mark.parametrize("ambient", [sys.executable, "/missing/agent"])
+def test_cold_cli_uses_request_not_process(monkeypatch, tmp_path, cold_plugin, ambient):
+    monkeypatch.setenv("PLUGIN_CLI", ambient)
+    for name, command in (("default", sys.executable), ("beta", "/missing/agent")):
+        home = tmp_path / name
+        home.mkdir()
+        (home / ".env").write_text(f"PLUGIN_CLI={command}\n", encoding="utf-8")
+    assert _cold_models()[cold_plugin.name] == ["@keyless-plugin:sample"]
+    assert cold_plugin.name not in _cold_models("beta")
+    assert cold_plugin.name not in _cold_models("unset")
+    assert config._thread_local_env_value("PLUGIN_CLI") == ambient
+
+
+def test_cold_cli_install_prefixes_and_relative_paths(monkeypatch, tmp_path, cold_plugin):
+    # Check executable files outside PATH without launching either one.
+    import os
+
+    suffix = ".exe" if os.name == "nt" else ""
+    for name in ("claude", "other-cli"):
+        executable = tmp_path / (name + suffix)
+        executable.touch()
+        executable.chmod(0o755)
+    monkeypatch.setattr(profiles, "operator_env", lambda: {"PATH": str(tmp_path / "empty")})
+    monkeypatch.setattr(config, "HOME", tmp_path)
+    monkeypatch.setitem(sys.modules, "agent.anthropic_adapter", SimpleNamespace(
+        _CLAUDE_CODE_PREFIXES=(str(tmp_path),),
+    ))
+    cold_plugin.process_command = "claude"
+    assert cold_plugin.name in _cold_models()
+    cold_plugin.process_command = "other-cli"
+    assert cold_plugin.name not in _cold_models()
+    monkeypatch.chdir(tmp_path)
+    cold_plugin.process_command = "./other-cli" + suffix
+    assert cold_plugin.name in _cold_models()
+
+
+def test_cold_cli_default_endpoint_and_visibility(cold_plugin):
+    cold_plugin.process_command = sys.executable
+    assert cold_plugin.name in _cold_models()
+    cold_plugin.process_command = ""
+    cold_plugin.base_url = "acp+tcp://localhost:1234"
+    assert cold_plugin.name in _cold_models()
+    cold_plugin.listed = lambda: False
+    assert cold_plugin.name not in _cold_models()
+    cold_plugin.listed = lambda: True
+    cold_plugin.fallback_models = ()
+    assert _cold_models()[cold_plugin.name] == []
+
+
+@pytest.mark.parametrize("kind", ["oauth_device_code", "oauth_external"])
+def test_cold_oauth_needs_a_live_login(monkeypatch, tmp_path, cold_plugin, kind):
+    # The effective registry type wins over the profile. Registration, a
+    # nonempty auth.json pool and a resolvable command are not login evidence.
+    cold_plugin.process_command = sys.executable
+    auth = sys.modules["hermes_cli.auth"]
+    auth.PROVIDER_REGISTRY = {cold_plugin.name: SimpleNamespace(auth_type=kind)}
+    home = tmp_path / "default"
+    home.mkdir()
+    (home / "auth.json").write_text('{"credential_pool":{"keyless-plugin":[{}]}}', encoding="utf-8")
+    monkeypatch.setitem(sys.modules, "hermes_cli.auth_plugin_providers", SimpleNamespace(
+        _pool_entry_expired=lambda row: row.expires_at_ms == 1,
+    ))
+    entries: list[dict] = []
+    auth.read_credential_pool = lambda pid: entries if pid == cold_plugin.name else []
+    assert cold_plugin.name not in _cold_models()
+    entries.extend([{"access_token": "fixture", "last_status": "dead"},
+                    {"access_token": "fixture", "expires_at_ms": 1}, {"configured": True}])
+    assert cold_plugin.name not in _cold_models()
+    entries[1]["refresh_token"] = "fixture"
+    assert cold_plugin.name not in _cold_models()
+    cold_plugin.refresh_credential = lambda row: pytest.fail("discovery must not refresh credentials")
+    assert cold_plugin.name in _cold_models()
+    entries[1]["last_status"] = "dead"
+    assert cold_plugin.name not in _cold_models()
+    entries.append({"access_token": "fixture"})
+    assert _cold_models()[cold_plugin.name] == ["@keyless-plugin:sample"]
+    cold_plugin.listed = lambda: False
+    assert cold_plugin.name not in _cold_models()
+    config.cfg["providers"] = {cold_plugin.name: {"models": ["explicit"]}}
+    assert cold_plugin.name in _cold_models()
+
+
+def test_cold_plugin_keeps_key_lookup_scope(monkeypatch, cold_plugin):
+    cold_plugin.auth_type = "api_key"
+    cold_plugin.env_vars = ("PLUGIN_API_KEY",)
+    monkeypatch.setenv("PLUGIN_API_KEY", "fixture")
+    assert cold_plugin.name in _cold_models()
+    cold_plugin.listed = lambda: False
+    assert cold_plugin.name not in _cold_models()
+
+
+def test_cold_plugin_definition_follows_the_request(monkeypatch, cold_plugin):
+    cold_plugin.process_command = sys.executable
+    other = SimpleNamespace(**vars(cold_plugin))
+    other.fallback_models = ("other",)
+    monkeypatch.setattr(sys.modules["providers"], "list_providers", lambda: [
+        other if profiles.get_active_profile_name() == "beta" else cold_plugin
+    ])
+    assert _cold_models()[cold_plugin.name] == ["@keyless-plugin:sample"]
+    assert _cold_models("beta")[cold_plugin.name] == ["@keyless-plugin:other"]
+
+
+def test_cold_cli_fails_closed_without_home_binding(monkeypatch, cold_plugin):
+    cold_plugin.process_command = sys.executable
+    monkeypatch.setitem(sys.modules, "hermes_constants", None)
+    assert cold_plugin.name not in _cold_models()
+
+
+def test_cold_discovery_failure_does_not_hide_next_plugin(monkeypatch, cold_plugin):
+    def broken():
+        raise RuntimeError("status unavailable")
+
+    cold_plugin.listed = broken
+    healthy = SimpleNamespace(name="healthy", auth_type="external_process", process_command=sys.executable,
+                              fallback_models=("model",))
+    monkeypatch.setattr(sys.modules["providers"], "list_providers", lambda: [cold_plugin, healthy])
+    models = _cold_models()
+    assert cold_plugin.name not in models
+    assert models[healthy.name] == ["@healthy:model"]
 
 
 class TestPluginModelProviderRouting:

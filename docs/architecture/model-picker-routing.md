@@ -26,6 +26,19 @@ The picker may synthesize a provider-qualified option only when the exact OpenRo
 
 The fallback remains routable. It does not add or replace a catalog option with a different route.
 
+## Automatic plugin discovery on a cold cache
+
+When the picker needs a static catalog, WebUI uses the selected profile's
+plugin definitions and fallback models. An external-process plugin needs a
+resolvable command or an `acp+tcp://` endpoint. This check doesn't start the
+CLI or verify the CLI's own login. OAuth plugins need a live credential or
+an expired one with both a refresh token and a plugin refresh hook. Revoked
+credentials and registration alone don't count. The static check reads the
+pool without refreshing tokens or starting a live model lookup.
+
+These rules apply to automatic discovery. Explicit model, provider and
+fallback configuration can still show a provider that needs sign-in.
+
 ## Selection and live-catalog updates
 
 Option deduplication, live-catalog merging, and selected-row rendering use the same provider-aware route identity. A later catalog update must not collapse or select a punctuation-distinct OpenRouter sibling.
