@@ -8,20 +8,23 @@ failed with a fake ``OPENAI CODEX_API_KEY`` error.
 
 The fix maps an EXACT built-in display label back to its provider id ONCE, at
 the session model resolution boundary (``_resolve_compatible_session_model_state``),
-and only when the installed Agent itself, under the session's OWNING profile home,
-says it can't route the stored value: ``resolve_provider`` rejects it as an unknown
-provider and the named-custom-provider selector finds no entry in the owning (or
-active) config. Any doubt keeps the value, as on master: no importable Agent, an
-Agent older than the selector, a route, any other error. Known provider ids and
-aliases, unknown labels and any configured custom entry named like the label are
-kept too (maintainer constraint: no blanket display-name normalization).
+and only on a positive rule: the id must be the session's OWNING profile's own
+configured provider (``model.provider``; the Agent's managed config overlay wins
+when it sets one), and no custom entry in the active config, the owning profile's
+config or the managed overlay may be named like the label. Everything else keeps
+the stored value, as on master: a label for any other provider, an unset or
+``auto`` provider, an alias spelling, an unreadable config or managed overlay, no
+importable Agent reader, and any model that is not a bare id.
 ``_clean_session_model_provider`` stays a pure normalizer, so the re-cleans
 downstream of resolution (``_repair_foreign_session_model_provider``, persistence)
-can never remap a custom identity the boundary preserved. Session writes pass the
-owner's config and name to the label check only, so the model repairs keep their
-pre-#9687 behaviour on writes.
+can never remap a value the boundary kept. Session writes pass the owner's config
+to the label check only, so the model repairs keep their pre-#9687 behaviour on
+writes.
 """
 
+import inspect
+import sys
+import types
 import uuid
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -37,7 +40,10 @@ from api.models import Session, model_explicit_pick_signature
 
 _NO_CUSTOM_CONFIG = {"model": {"provider": "openai-codex", "default": "gpt-5.5"}}
 _PROFILE = "named9687"
+_URL = "http://127.0.0.1:9/v1"
 _PLAIN_YAML = "model:\n  provider: openai-codex\n  default: gpt-5.5\n"
+_OPENROUTER_YAML = "model:\n  provider: openrouter\n  default: gpt-5.5\n"
+# A custom provider named like the label, under a custom default provider.
 _CUSTOM_LABEL_YAML = (
     "model:\n"
     "  provider: custom:openai-codex\n"
@@ -47,22 +53,60 @@ _CUSTOM_LABEL_YAML = (
     "    base_url: http://127.0.0.1:9/v1\n"
     "    model: m\n"
 )
+# The same custom provider while the profile's configured provider IS openai-codex:
+# only the custom-entry check keeps the label.
+_CODEX_WITH_CUSTOM_LABEL_YAML = (
+    "model:\n"
+    "  provider: openai-codex\n"
+    "  default: m\n"
+    "custom_providers:\n"
+    "  - name: OpenAI Codex\n"
+    "    base_url: http://127.0.0.1:9/v1\n"
+    "    model: m\n"
+)
+
+
+class _ManagedReader:
+    """Stand-in for ``hermes_cli.managed_scope.load_managed_config``: returns ``overlay`` (or
+    raises ``error``) and records each call's keyword arguments."""
+
+    def __init__(self, module, original):
+        self.module, self.original = module, original
+        self.overlay, self.error, self.calls = {}, None, []
+
+    def __call__(self, **kwargs):
+        self.calls.append(kwargs)
+        if self.error is not None:
+            raise self.error
+        return self.overlay
+
+
+@pytest.fixture(autouse=True)
+def managed(monkeypatch):
+    """Every test reads the managed overlay through this stand-in (an empty overlay unless the
+    test sets one), so the rule is exercised the same way with any Agent and with none. The
+    real reader stays reachable as ``managed.original``."""
+    try:
+        import hermes_cli.managed_scope as module
+    except Exception:
+        module = types.ModuleType("hermes_cli.managed_scope")
+        monkeypatch.setitem(sys.modules, "hermes_cli.managed_scope", module)
+    reader = _ManagedReader(module, getattr(module, "load_managed_config", None))
+    monkeypatch.setattr(module, "load_managed_config", reader, raising=False)
+    return reader
 
 
 @pytest.fixture
 def plain_config(monkeypatch):
-    """Active (ambient) config with no custom providers at all."""
+    """Active (ambient) config: configured provider openai-codex, no custom providers."""
     monkeypatch.setattr(config, "cfg", dict(_NO_CUSTOM_CONFIG))
 
 
 @pytest.fixture
 def profile_home(tmp_path, monkeypatch):
-    """Point every profile name at a temp home; call it with the config text (or None). The home
-    carries SOUL.md, the marker of a home the Agent has initialised (the only kind the label
-    check binds)."""
+    """Point every profile name at a temp home; call it with the config text (or None)."""
     home = tmp_path / "profile-home"
     home.mkdir()
-    (home / "SOUL.md").write_text("probe\n", encoding="utf-8")
     monkeypatch.setattr(profiles, "get_hermes_home_for_profile", lambda _name: home)
 
     def _write(config_text):
@@ -85,6 +129,12 @@ def _catalog_stub(**_kwargs):
             }
         ],
     }
+
+
+def _resolved_provider(monkeypatch, active_cfg, label, model="m", **kwargs):
+    monkeypatch.setattr(config, "cfg", active_cfg)
+    with patch("api.routes.get_available_models", _catalog_stub):
+        return routes._resolve_compatible_session_model_state(model, label, **kwargs)[1]
 
 
 # ── route drivers ───────────────────────────────────────────────────────────────
@@ -208,14 +258,26 @@ def test_repair_foreign_session_model_provider_keeps_a_preserved_custom_label(pl
     assert provider == "openai codex"
 
 
-# ── the resolution boundary maps built-in labels ────────────────────────────────
+# ── the reporter's case: the label of the profile's own provider maps ──────────
 
 
 @pytest.mark.parametrize("label", ["OpenAI Codex", "openai codex", "  OPENAI   codex "])
 def test_resolution_boundary_maps_builtin_display_label(plain_config, label):
     with patch("api.routes.get_available_models", _catalog_stub):
-        _model, provider, _changed = routes._resolve_compatible_session_model_state("gpt-5.5", label)
-    assert provider == "openai-codex"
+        model, provider, _changed = routes._resolve_compatible_session_model_state("gpt-5.5", label)
+    assert (model, provider) == ("gpt-5.5", "openai-codex")
+
+
+@pytest.mark.parametrize("label", ["openai codex", "OpenAI Codex"])
+def test_reporter_case_maps_through_the_owning_profile_config(monkeypatch, label):
+    """Profile model.provider openai-codex, stored label, bare model gpt-5.5."""
+    owner = {"model": {"provider": "openai-codex", "default": "gpt-5.5"}}
+    with patch("api.routes.get_available_models", _catalog_stub):
+        monkeypatch.setattr(config, "cfg", {"model": {"provider": "openrouter", "default": "x"}})
+        resolved = routes._resolve_compatible_session_model_state(
+            "gpt-5.5", label, profile_provider=None, profile_default_model="gpt-5.5", profile_config=owner,
+        )
+    assert resolved[:2] == ("gpt-5.5", "openai-codex")
 
 
 @pytest.mark.parametrize("label", ["OpenAI Codex", "openai codex"])
@@ -287,31 +349,83 @@ def test_chat_start_heals_a_previously_poisoned_session_provider(plain_config):
     assert (model, provider) == ("gpt-5.5", "openai-codex")
 
 
-# ── route level: the session's OWNING profile config decides ───────────────────
+# ── the positive rule: only the profile's OWN configured provider ──────────────
 
 
-@pytest.mark.parametrize("explicit", [True, False], ids=["explicit-pick", "follow-up"])
+@pytest.mark.parametrize("configured", ["openrouter", "anthropic", "custom:openai-codex", "moa"])
+def test_a_label_for_another_provider_than_the_configured_one_is_kept(monkeypatch, configured):
+    active = {"model": {"provider": configured, "default": "gpt-5.5"}}
+    for label in ("openai codex", "OpenAI Codex"):
+        assert _resolved_provider(monkeypatch, active, label, model="gpt-5.5") == "openai codex"
+        assert config._builtin_provider_id_for_display_label(label) is None
+
+
+_UNSET_SECTIONS = [
+    {"provider": "auto", "base_url": _URL},
+    {"provider": "", "base_url": _URL},
+    {"provider": "  AUTO ", "base_url": _URL},
+    {"base_url": _URL},
+    {"provider": None, "base_url": _URL},
+    {"provider": "auto"},
+    {"provider": "auto", "base_url": "  "},
+    {"provider": ""},
+    {},
+]
+_UNSET_IDS = ["auto-url", "empty-url", "auto-spaced-url", "unset-url", "null-url",
+              "auto", "auto-blank-url", "empty", "unset"]
+
+
+@pytest.mark.parametrize("model_section", _UNSET_SECTIONS, ids=_UNSET_IDS)
+@pytest.mark.parametrize("label", ["OpenAI Codex", "LM Studio", "Mixture of Agents"])
+def test_an_unset_or_auto_configured_provider_keeps_the_value(monkeypatch, model_section, label):
+    """With or without ``model.base_url``: no configured provider equals a built-in id."""
+    active = {"model": {"default": "m", **model_section}}
+    assert _resolved_provider(monkeypatch, active, label) == label.lower()
+
+
+@pytest.mark.parametrize("active", [{}, {"model": "gpt-5.5"}, {"model": None}], ids=["no-model", "bare-model", "null"])
+def test_a_config_without_a_model_section_keeps_the_value(monkeypatch, active):
+    assert _resolved_provider(monkeypatch, active, "OpenAI Codex") == "openai codex"
+
+
+@pytest.mark.parametrize("configured", ["chatgpt", "chatgpt-codex", "openai_codex", "openai codex", "codex"])
+def test_an_alias_spelling_of_the_configured_provider_keeps_the_value(monkeypatch, configured):
+    """Exact id equality only: an alias spelling keeps master behaviour."""
+    active = {"model": {"provider": configured, "default": "gpt-5.5"}}
+    assert _resolved_provider(monkeypatch, active, "OpenAI Codex", model="gpt-5.5") == "openai codex"
+
+
+@pytest.mark.parametrize("configured", ["openai-codex", "OpenAI-Codex", "  openai-codex  "])
+def test_the_configured_provider_is_compared_lowercased_and_stripped(monkeypatch, configured):
+    active = {"model": {"provider": configured, "default": "gpt-5.5"}}
+    assert _resolved_provider(monkeypatch, active, "OpenAI Codex", model="gpt-5.5") == "openai-codex"
+
+
 @pytest.mark.parametrize(
-    "body",
-    [{}, {"model": "m", "model_provider": "OpenAI Codex"}],
-    ids=["stored-provider", "client-label"],
+    "model_section",
+    [{"provider": "openai-codex", "base_url": _URL}, {"provider": "openai-codex"}],
+    ids=["with-base-url", "without-base-url"],
 )
-def test_chat_start_keeps_profile_custom_identity_through_repair(
-    plain_config, profile_home, monkeypatch, tmp_path, explicit, body
-):
-    """Ambient config has no custom provider; the session's profile has one named 'OpenAI Codex'.
+def test_the_configured_provider_maps_with_or_without_its_own_base_url(monkeypatch, model_section):
+    active = {"model": {"default": "m", **model_section}}
+    assert _resolved_provider(monkeypatch, active, "OpenAI Codex") == "openai-codex"
 
-    Regression case: resolution preserved it, then
-    ``_repair_foreign_session_model_provider`` re-cleaned it WITHOUT the profile
-    config and ``_start_run`` received ``openai-codex``.
-    """
-    profile_home(_CUSTOM_LABEL_YAML)
-    captured = _drive_chat_start(
-        monkeypatch, tmp_path,
-        stored_provider="openai codex",
-        body={**body, "explicit_model_pick": explicit},
-    )
-    assert captured["model_provider"] == "openai codex"
+
+# ── the OWNING profile's config decides, not the active one ────────────────────
+
+
+def test_the_owner_config_decides_over_the_active_config(monkeypatch):
+    monkeypatch.setattr(config, "cfg", {"model": {"provider": "openrouter"}})
+    assert config._builtin_provider_id_for_display_label("OpenAI Codex", {"model": {"provider": "openai-codex"}}) \
+        == "openai-codex"
+    monkeypatch.setattr(config, "cfg", dict(_NO_CUSTOM_CONFIG))
+    assert config._builtin_provider_id_for_display_label("OpenAI Codex", {"model": {"provider": "openrouter"}}) is None
+
+
+def test_an_empty_owner_config_is_not_replaced_by_the_active_one(plain_config):
+    """Only a missing owner config (None) falls back to the active config."""
+    assert config._builtin_provider_id_for_display_label("OpenAI Codex", {}) is None
+    assert config._builtin_provider_id_for_display_label("OpenAI Codex", None) == "openai-codex"
 
 
 def test_chat_start_heals_a_stored_poisoned_provider_end_to_end(
@@ -324,14 +438,14 @@ def test_chat_start_heals_a_stored_poisoned_provider_end_to_end(
     assert captured["model_provider"] == "openai-codex"
 
 
-def test_session_update_route_keeps_profile_custom_identity(plain_config, profile_home, monkeypatch):
-    profile_home(_CUSTOM_LABEL_YAML)
-    session = _drive_session_update(
-        monkeypatch,
-        stored_provider="custom:hog_local",
-        body={"model": "m", "model_provider": "OpenAI Codex"},
+def test_chat_start_keeps_the_label_when_the_owner_configures_another_provider(
+    plain_config, profile_home, monkeypatch, tmp_path
+):
+    profile_home(_OPENROUTER_YAML)
+    captured = _drive_chat_start(
+        monkeypatch, tmp_path, stored_provider="openai codex", body={},
     )
-    assert session.model_provider == "openai codex"
+    assert captured["model_provider"] == "openai codex"
 
 
 def test_session_update_route_maps_label_when_profile_has_no_such_custom(
@@ -355,12 +469,38 @@ def test_session_update_route_heals_a_stored_poisoned_provider(plain_config, pro
     assert session.model_provider == "openai-codex"
 
 
-def test_session_new_route_resolves_against_the_requested_profile(plain_config, profile_home, monkeypatch):
-    profile_home(_CUSTOM_LABEL_YAML)
+@pytest.mark.parametrize(
+    "active_provider, owner_yaml, expected",
+    [("openrouter", _PLAIN_YAML, "openai-codex"), ("openai-codex", _OPENROUTER_YAML, "openai codex")],
+    ids=["owner-configures-codex", "only-active-configures-codex"],
+)
+def test_session_update_route_uses_the_owning_profile_config(
+    profile_home, monkeypatch, active_provider, owner_yaml, expected
+):
+    monkeypatch.setattr(config, "cfg", {"model": {"provider": active_provider, "default": "gpt-5.5"}})
+    profile_home(owner_yaml)
+    session = _drive_session_update(
+        monkeypatch,
+        stored_provider="custom:hog_local",
+        body={"model": "m", "model_provider": "OpenAI Codex"},
+    )
+    assert session.model_provider == expected
+
+
+@pytest.mark.parametrize(
+    "active_provider, owner_yaml, expected",
+    [("openrouter", _PLAIN_YAML, "openai-codex"), ("openai-codex", _OPENROUTER_YAML, "openai codex")],
+    ids=["owner-configures-codex", "only-active-configures-codex"],
+)
+def test_session_new_route_uses_the_requested_profile_config(
+    profile_home, monkeypatch, active_provider, owner_yaml, expected
+):
+    monkeypatch.setattr(config, "cfg", {"model": {"provider": active_provider, "default": "gpt-5.5"}})
+    profile_home(owner_yaml)
     created = _drive_session_new(
         monkeypatch, {"profile": _PROFILE, "model": "m", "model_provider": "OpenAI Codex"},
     )
-    assert created["model_provider"] == "openai codex"
+    assert created["model_provider"] == expected
 
 
 def test_session_new_route_maps_label_for_a_profile_without_such_custom(
@@ -373,8 +513,8 @@ def test_session_new_route_maps_label_for_a_profile_without_such_custom(
     assert created["model_provider"] == "openai-codex"
 
 
-def test_profile_without_config_file_still_maps_label(plain_config, profile_home, monkeypatch):
-    """No config.yaml at all means nothing is configured there to protect."""
+def test_profile_without_config_file_falls_back_to_the_active_config(plain_config, profile_home, monkeypatch):
+    """No config.yaml for the owner: the active config (openai-codex here) is the one checked."""
     profile_home(None)
     session = _drive_session_update(
         monkeypatch,
@@ -384,19 +524,69 @@ def test_profile_without_config_file_still_maps_label(plain_config, profile_home
     assert session.model_provider == "openai-codex"
 
 
-# ── guard rails: legitimate identities are preserved ───────────────────────────
+# ── a custom entry named like the label keeps the value ────────────────────────
+
+
+@pytest.mark.parametrize("owner_yaml", [_CUSTOM_LABEL_YAML, _CODEX_WITH_CUSTOM_LABEL_YAML],
+                         ids=["custom-default", "codex-default"])
+@pytest.mark.parametrize("explicit", [True, False], ids=["explicit-pick", "follow-up"])
+@pytest.mark.parametrize(
+    "body",
+    [{}, {"model": "m", "model_provider": "OpenAI Codex"}],
+    ids=["stored-provider", "client-label"],
+)
+def test_chat_start_keeps_profile_custom_identity_through_repair(
+    plain_config, profile_home, monkeypatch, tmp_path, explicit, body, owner_yaml
+):
+    """Ambient config has no custom provider; the session's profile has one named 'OpenAI Codex'.
+
+    Regression case: resolution preserved it, then
+    ``_repair_foreign_session_model_provider`` re-cleaned it WITHOUT the profile
+    config and ``_start_run`` received ``openai-codex``.
+    """
+    profile_home(owner_yaml)
+    captured = _drive_chat_start(
+        monkeypatch, tmp_path,
+        stored_provider="openai codex",
+        body={**body, "explicit_model_pick": explicit},
+    )
+    assert captured["model_provider"] == "openai codex"
+
+
+@pytest.mark.parametrize("owner_yaml", [_CUSTOM_LABEL_YAML, _CODEX_WITH_CUSTOM_LABEL_YAML],
+                         ids=["custom-default", "codex-default"])
+def test_session_update_route_keeps_profile_custom_identity(plain_config, profile_home, monkeypatch, owner_yaml):
+    profile_home(owner_yaml)
+    session = _drive_session_update(
+        monkeypatch,
+        stored_provider="custom:hog_local",
+        body={"model": "m", "model_provider": "OpenAI Codex"},
+    )
+    assert session.model_provider == "openai codex"
+
+
+@pytest.mark.parametrize("owner_yaml", [_CUSTOM_LABEL_YAML, _CODEX_WITH_CUSTOM_LABEL_YAML],
+                         ids=["custom-default", "codex-default"])
+def test_session_new_route_resolves_against_the_requested_profile(plain_config, profile_home, monkeypatch,
+                                                                    owner_yaml):
+    profile_home(owner_yaml)
+    created = _drive_session_new(
+        monkeypatch, {"profile": _PROFILE, "model": "m", "model_provider": "OpenAI Codex"},
+    )
+    assert created["model_provider"] == "openai codex"
 
 
 @pytest.mark.parametrize(
     "custom_cfg",
     [
-        {"custom_providers": [{"name": "OpenAI Codex", "base_url": "http://127.0.0.1:9/v1", "model": "m"}]},
-        {"providers": {"openai codex": {"base_url": "http://127.0.0.1:9/v1", "model": "m"}}},
-        {"providers": {"my-proxy": {"name": "OpenAI Codex", "base_url": "http://127.0.0.1:9/v1"}}},
+        {"custom_providers": [{"name": "OpenAI Codex", "base_url": _URL, "model": "m"}]},
+        {"providers": {"openai codex": {"base_url": _URL, "model": "m"}}},
+        {"providers": {"my-proxy": {"name": "OpenAI Codex", "base_url": _URL}}},
     ],
     ids=["custom_providers-name", "providers-key", "providers-name"],
 )
 def test_configured_custom_provider_named_like_label_is_preserved(monkeypatch, custom_cfg):
+    """The active config configures openai-codex AND a custom entry named like its label."""
     monkeypatch.setattr(config, "cfg", {**_NO_CUSTOM_CONFIG, **custom_cfg})
     with patch("api.routes.get_available_models", _catalog_stub):
         for label in ("OpenAI Codex", "openai codex"):
@@ -407,13 +597,23 @@ def test_custom_provider_in_session_profile_config_is_preserved(plain_config):
     """The guard also honours the session's profile config, not only the active one."""
     profile_cfg = {
         **_NO_CUSTOM_CONFIG,
-        "custom_providers": [{"name": "OpenAI Codex", "base_url": "http://127.0.0.1:9/v1", "model": "m"}],
+        "custom_providers": [{"name": "OpenAI Codex", "base_url": _URL, "model": "m"}],
     }
     with patch("api.routes.get_available_models", _catalog_stub):
         _model, provider, _normalized = routes._resolve_compatible_session_model_state(
             "m", "OpenAI Codex", profile_config=profile_cfg,
         )
     assert provider == "openai codex"
+
+
+def test_a_custom_entry_in_the_active_config_keeps_the_owners_label(monkeypatch):
+    """The owner configures openai-codex; a custom entry named like the label in the ACTIVE config
+    still keeps the value."""
+    monkeypatch.setattr(config, "cfg", {
+        "model": {"provider": "openrouter"},
+        "custom_providers": [{"name": "OpenAI Codex", "base_url": _URL}],
+    })
+    assert config._builtin_provider_id_for_display_label("OpenAI Codex", dict(_NO_CUSTOM_CONFIG)) is None
 
 
 def test_builtin_settings_block_with_display_name_does_not_block_mapping(monkeypatch):
@@ -423,6 +623,226 @@ def test_builtin_settings_block_with_display_name_does_not_block_mapping(monkeyp
     )
     with patch("api.routes.get_available_models", _catalog_stub):
         assert routes._resolve_compatible_session_model_state("m", "OpenAI Codex")[1] == "openai-codex"
+
+
+# ── independent review 6392945181: entries the Agent reaches from the spaced spelling ────────
+# The profile configures openai-codex, so a label of any other built-in is kept by the
+# positive rule; the two entries the Agent never routes the label to still let it map.
+
+_AGENT_ROUTES = [
+    ({"providers": {"lm-studio": {"base_url": _URL, "model": "m"}}}, "LM Studio", "lm studio"),
+    ({"providers": {"nous-portal": {"base_url": _URL, "model": "m"}}}, "Nous Portal", "nous portal"),
+    ({"providers": {"aws-bedrock": {"base_url": _URL, "model": "m"}}}, "AWS Bedrock", "aws bedrock"),
+    ({"custom_providers": [{"name": "nvidia-nim", "base_url": _URL, "model": "m"}]}, "NVIDIA NIM", "nvidia nim"),
+    ({"providers": {"lm-studio": {"baseUrl": _URL}}}, "LM Studio", "lm studio"),
+    ({"providers": {"custom:lm-studio": {"base_url": _URL}}}, "LM Studio", "lm studio"),
+    ({"providers": {"proxy": {"name": "custom:lm-studio", "base_url": _URL}}}, "LM Studio", "lm studio"),
+    ({"custom_providers": [{"name": "custom:lm-studio", "base_url": _URL}]}, "LM Studio", "lm studio"),
+    ({"custom_providers": [{"name": "lm-studio", "baseUrl": _URL}]}, "LM Studio", "lm studio"),
+]
+_AGENT_ROUTE_IDS = [
+    "providers-lm-studio", "providers-nous-portal", "providers-aws-bedrock", "legacy-nvidia-nim",
+    "providers-baseUrl", "providers-custom-key", "providers-custom-name", "legacy-custom-name", "legacy-baseUrl",
+]
+
+
+@pytest.mark.parametrize("custom_cfg, label, kept", _AGENT_ROUTES, ids=_AGENT_ROUTE_IDS)
+def test_custom_entry_the_agent_routes_to_is_preserved(monkeypatch, custom_cfg, label, kept):
+    assert _resolved_provider(monkeypatch, {**_NO_CUSTOM_CONFIG, **custom_cfg}, label) == kept
+
+
+@pytest.mark.parametrize(
+    "custom_cfg",
+    [
+        {"custom_providers": [{"name": "openai-codex", "base_url": _URL, "model": "m"}]},
+        {"providers": {"openai-codex": {"name": "OpenAI Codex"}}},
+    ],
+    ids=["legacy-entry-named-like-the-id", "builtin-settings-block-without-endpoint"],
+)
+def test_entry_the_agent_does_not_route_to_still_maps(monkeypatch, custom_cfg):
+    assert _resolved_provider(monkeypatch, {**_NO_CUSTOM_CONFIG, **custom_cfg}, "OpenAI Codex") == "openai-codex"
+
+
+# ── the Agent's managed config overlay ──────────────────────────────────────────
+
+
+def test_the_managed_overlay_is_read_in_strict_mode(plain_config, managed):
+    assert config._builtin_provider_id_for_display_label("OpenAI Codex") == "openai-codex"
+    assert managed.calls == [{"strict": True}]
+
+
+@pytest.mark.parametrize(
+    "profile_provider, overlay_provider, expected",
+    [
+        ("openrouter", "openai-codex", "openai-codex"),
+        ("openai-codex", "openrouter", None),
+        (None, "openai-codex", "openai-codex"),
+        ("openai-codex", "auto", None),
+        ("openai-codex", "", None),
+        ("openai-codex", None, None),
+    ],
+    ids=["overlay-sets-codex", "overlay-sets-other", "profile-unset", "overlay-auto", "overlay-empty",
+         "overlay-null"],
+)
+def test_a_managed_model_provider_wins_over_the_profiles(plain_config, managed, profile_provider,
+                                                          overlay_provider, expected):
+    managed.overlay = {"model": {"provider": overlay_provider}}
+    owner = {"model": {"provider": profile_provider, "default": "gpt-5.5"}}
+    assert config._builtin_provider_id_for_display_label("OpenAI Codex", owner) == expected
+
+
+@pytest.mark.parametrize(
+    "overlay",
+    [{"model": {"default": "gpt-5.5"}}, {"model": "gpt-5.5"}, {"terminal": {"backend": "local"}}],
+    ids=["model-without-provider", "bare-model", "other-keys"],
+)
+def test_a_managed_overlay_that_does_not_set_the_provider_leaves_the_profiles(plain_config, managed, overlay):
+    managed.overlay = overlay
+    assert config._builtin_provider_id_for_display_label("OpenAI Codex") == "openai-codex"
+
+
+@pytest.mark.parametrize(
+    "overlay",
+    [
+        {"providers": {"moa-proxy": {"name": "Mixture of Agents", "base_url": _URL, "default_model": "m"}}},
+        {"custom_providers": [{"name": "Mixture of Agents", "base_url": _URL}]},
+        {"model": {"provider": "moa"}, "custom_providers": [{"name": "Mixture of Agents", "base_url": _URL}]},
+    ],
+    ids=["providers-name", "custom_providers-name", "with-managed-moa-provider"],
+)
+def test_a_managed_custom_provider_named_like_the_label_keeps_the_value(plain_config, managed, overlay):
+    """Review round 11: a managed-only custom provider named 'Mixture of Agents' must not become
+    ``moa``, even where the profile's configured provider is moa."""
+    owner = {"model": {"provider": "moa", "default": "m"}}
+    managed.overlay = overlay
+    assert config._builtin_provider_id_for_display_label("mixture of agents", owner) is None
+    managed.overlay = {}
+    assert config._builtin_provider_id_for_display_label("mixture of agents", owner) == "moa"   # control
+
+
+def test_a_missing_managed_reader_module_keeps_the_value(plain_config, monkeypatch):
+    monkeypatch.setitem(sys.modules, "hermes_cli.managed_scope", None)
+    assert config._builtin_provider_id_for_display_label("OpenAI Codex") is None
+    assert _resolved_provider(monkeypatch, dict(_NO_CUSTOM_CONFIG), "OpenAI Codex") == "openai codex"
+
+
+def test_a_managed_module_without_the_reader_keeps_the_value(plain_config, managed, monkeypatch):
+    monkeypatch.delattr(managed.module, "load_managed_config")
+    assert config._builtin_provider_id_for_display_label("OpenAI Codex") is None
+
+
+def test_a_reader_without_strict_mode_keeps_the_value(plain_config, managed, monkeypatch):
+    """Older Agents' reader takes no ``strict`` argument; their default mode can fail open."""
+    monkeypatch.setattr(managed.module, "load_managed_config", lambda: {})
+    assert config._builtin_provider_id_for_display_label("OpenAI Codex") is None
+
+
+@pytest.mark.parametrize("error", [OSError("unreadable"), ValueError("not a mapping"), RuntimeError("boom")],
+                         ids=["os-error", "value-error", "runtime-error"])
+def test_a_managed_reader_that_raises_keeps_the_value(plain_config, managed, error):
+    managed.error = error
+    assert config._builtin_provider_id_for_display_label("OpenAI Codex") is None
+
+
+@pytest.mark.parametrize("result", [None, [], ["model"], "model: x", 0], ids=["none", "empty-list", "list", "str", "zero"])
+def test_a_managed_reader_result_that_is_not_a_mapping_keeps_the_value(plain_config, managed, result):
+    managed.overlay = result
+    assert config._builtin_provider_id_for_display_label("OpenAI Codex") is None
+
+
+@pytest.fixture
+def real_managed_reader(managed, monkeypatch, tmp_path):
+    """The installed Agent's own reader, pointed at a temp managed dir; skips where the Agent
+    has no reader with a strict mode (older Agents, the Agent-free CI shape)."""
+    original = managed.original
+    if original is None or "strict" not in inspect.signature(original).parameters:
+        pytest.skip("the installed Agent has no load_managed_config(strict=...)")
+    monkeypatch.setattr(managed.module, "load_managed_config", original)
+    managed_dir = tmp_path / "managed"
+    managed_dir.mkdir()
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed_dir))
+
+    def _write(text):
+        (managed_dir / "config.yaml").write_text(text, encoding="utf-8")
+
+    return _write
+
+
+def test_the_real_reader_with_no_overlay_lets_the_label_map(plain_config, real_managed_reader):
+    assert config._builtin_provider_id_for_display_label("OpenAI Codex") == "openai-codex"
+
+
+def test_the_real_reader_keeps_a_managed_custom_provider_named_like_the_label(plain_config, real_managed_reader):
+    real_managed_reader(
+        "providers:\n  moa-proxy:\n    name: Mixture of Agents\n    base_url: http://127.0.0.1:9/v1\n"
+        "    default_model: m\n"
+    )
+    owner = {"model": {"provider": "moa", "default": "m"}}
+    assert config._builtin_provider_id_for_display_label("mixture of agents", owner) is None
+
+
+def test_the_real_reader_managed_provider_wins(plain_config, real_managed_reader):
+    real_managed_reader("model:\n  provider: openrouter\n")
+    assert config._builtin_provider_id_for_display_label("OpenAI Codex") is None
+
+
+@pytest.mark.parametrize("text", ["model: [unclosed\n", "- a list\n"], ids=["yaml-error", "not-a-mapping"])
+def test_the_real_reader_keeps_the_value_for_a_malformed_overlay(plain_config, managed, real_managed_reader, text):
+    """The default (non-strict) mode reads a malformed managed file as no overlay at all; strict
+    mode raises, so the value is kept."""
+    real_managed_reader(text)
+    assert managed.original() == {}             # the default mode fails open
+    assert config._builtin_provider_id_for_display_label("OpenAI Codex") is None
+
+
+def test_gateway_chat_start_keeps_a_managed_custom_moa_label(monkeypatch, tmp_path, profile_home, managed):
+    """Review round 11 shape: gateway-backed profile whose configured provider is moa, with a
+    managed-only custom provider named 'Mixture of Agents'. The stored label is kept (as on
+    master) instead of becoming a 409 MoA override."""
+    data = {"model": {"provider": "moa", "default": "m"}, "webui_chat_backend": "gateway"}
+    profile_home("model:\n  provider: moa\n  default: m\nwebui_chat_backend: gateway\n")
+    managed.overlay = {"providers": {"moa-proxy": {"name": "Mixture of Agents", "base_url": _URL}}}
+    monkeypatch.setattr(config, "cfg", dict(data))
+    monkeypatch.setattr(config, "get_config", lambda: data, raising=False)
+    monkeypatch.setattr(routes, "get_config", lambda: data, raising=False)
+    monkeypatch.setattr(routes, "bad", lambda _h, msg, status=400: {"error": msg, "status": status})
+    captured = _drive_chat_start(monkeypatch, tmp_path, stored_provider="mixture of agents", body={})
+    assert captured["model_provider"] == "mixture of agents"
+
+
+def test_gateway_chat_start_keeps_a_label_on_a_catch_all_endpoint(monkeypatch, tmp_path, profile_home):
+    """A gateway-backed session on an auto + local base_url profile with a stored MoA label keeps
+    the label instead of becoming a 409 MoA override."""
+    data = {"model": {"provider": "auto", "default": "m", "base_url": _URL}, "webui_chat_backend": "gateway"}
+    profile_home("model:\n  provider: auto\n  default: m\n  base_url: " + _URL + "\nwebui_chat_backend: gateway\n")
+    monkeypatch.setattr(config, "cfg", dict(data))
+    monkeypatch.setattr(config, "get_config", lambda: data, raising=False)
+    monkeypatch.setattr(routes, "get_config", lambda: data, raising=False)
+    monkeypatch.setattr(routes, "bad", lambda _h, msg, status=400: {"error": msg, "status": status})
+    captured = _drive_chat_start(monkeypatch, tmp_path, stored_provider="mixture of agents", body={})
+    assert captured["model_provider"] == "mixture of agents"
+
+
+# ── other doubt keeps the stored value ──────────────────────────────────────────
+
+
+def test_an_unreadable_active_config_preserves_the_value(plain_config, monkeypatch):
+    def broken():
+        raise OSError("config unreadable")
+
+    monkeypatch.setattr(config, "get_config", broken)
+    assert config._builtin_provider_id_for_display_label("OpenAI Codex") is None
+    assert config._builtin_provider_id_for_display_label("OpenAI Codex", dict(_NO_CUSTOM_CONFIG)) is None
+
+
+def test_a_label_two_built_ins_share_is_not_mapped(plain_config, monkeypatch):
+    monkeypatch.setattr(config, "_PROVIDER_DISPLAY", {**config._PROVIDER_DISPLAY, "codex-twin": "OpenAI Codex"})
+    assert config._builtin_provider_id_for_display_label("OpenAI Codex") is None
+
+
+def test_a_plugin_provider_named_like_the_label_is_not_mapped(plain_config, monkeypatch):
+    monkeypatch.setattr(config, "_is_plugin_model_provider", lambda key: key == "openai codex")
+    assert config._builtin_provider_id_for_display_label("OpenAI Codex") is None
 
 
 @pytest.mark.parametrize(
@@ -452,7 +872,7 @@ def test_qualified_custom_model_hint_keeps_custom_provider(plain_config):
     assert routes._clean_session_model_provider("@custom:hog_local:qwen3") == "custom:hog_local"
 
 
-# ── every built-in display label round-trips ───────────────────────────────────
+# ── every built-in display label round-trips when it is the configured provider ─
 
 
 def _known_provider_tokens() -> set:
@@ -472,7 +892,7 @@ def _label_key(value) -> str:
 
 
 @pytest.mark.parametrize("provider_id", sorted(config._PROVIDER_DISPLAY))
-def test_every_builtin_display_label_round_trips_to_its_id(plain_config, provider_id):
+def test_every_builtin_display_label_round_trips_to_its_id(monkeypatch, provider_id):
     label = config._PROVIDER_DISPLAY[provider_id]
     key = _label_key(label)
     if key == provider_id:
@@ -482,381 +902,11 @@ def test_every_builtin_display_label_round_trips_to_its_id(plain_config, provide
     same_label = [pid for pid, lbl in config._PROVIDER_DISPLAY.items() if _label_key(lbl) == key]
     if len(same_label) != 1:
         pytest.skip(f"label {label!r} is ambiguous across {same_label}")
-    with patch("api.routes.get_available_models", _catalog_stub):
-        for value in (label, key):
-            assert routes._resolve_compatible_session_model_state("m", value)[1] == provider_id
-
-
-# ---------------------------------------------------------------------------
-# The Agent decides. A label is mapped only when the installed Agent, under the session's
-# owning profile home, rejects the stored value as an unknown provider AND its
-# named-custom-provider selector finds no entry. Anything else keeps the value, as on master:
-# no importable Agent, an Agent older than the selector, a route, any other error.
-# ---------------------------------------------------------------------------
-
-_URL = "http://127.0.0.1:9/v1"
-
-
-class _FakeAgent:
-    """A stand-in for the Agent's routing lookups, with the same contract: ``known`` is True for
-    a value in *routes* (or in *home_routes* only while that home is bound); ``select`` routes
-    values in *selected*. Every call records the bound home."""
-
-    def __init__(self, routes=(), *, home_routes=None, selected=(), known_error=None,
-                 select_error=None, bind_error=None):
-        self.routes, self.home_routes, self.selected = set(routes), home_routes or {}, set(selected)
-        self.known_error, self.select_error, self.bind_error = known_error, select_error, bind_error
-        self.home, self.calls, self.configs = None, [], []
-
-    def api(self):
-        return self.known, self.select, self.set_home, self.reset_home
-
-    def known(self, requested):
-        self.calls.append(("known", requested, self.home))
-        if self.known_error is not None:
-            raise self.known_error
-        return requested in self.routes or requested in self.home_routes.get(self.home, ())
-
-    def select(self, requested, cfg):
-        self.calls.append(("select", requested, self.home))
-        self.configs.append(cfg)
-        if self.select_error is not None:
-            raise self.select_error
-        return ("providers", requested) if requested in self.selected else None
-
-    def set_home(self, home):
-        if self.bind_error is not None:
-            raise self.bind_error
-        token, self.home = self.home, home
-        return token
-
-    def reset_home(self, token):
-        self.home = token
-
-
-def _builtin_tokens() -> set:
-    return set(config._PROVIDER_DISPLAY) | set(config._PROVIDER_ALIASES) | set(config._PROVIDER_ALIASES.values())
-
-
-@pytest.fixture(autouse=True)
-def agent_routing(monkeypatch, tmp_path):
-    """The real Agent's routing lookups when the installed Agent has them; otherwise the stand-in,
-    which routes the built-in ids and aliases only, so the mapping tests also run in the
-    Agent-free CI shape and on Agents older than the selector. The active home is a temp dir
-    that exists (the check never binds a home that doesn't)."""
-    active = tmp_path / "active-home"
-    active.mkdir()
-    (active / "SOUL.md").write_text("probe\n", encoding="utf-8")
-    monkeypatch.setattr(profiles, "get_active_hermes_home", lambda: active)
-    route_api = getattr(config, "_agent_provider_route_api", lambda: None)
-    if route_api() is None:
-        monkeypatch.setattr(config, "_agent_provider_route_api", _FakeAgent(_builtin_tokens()).api, raising=False)
-
-
-@pytest.fixture
-def fake_agent(monkeypatch):
-    """Install a stand-in built by the test: ``fake_agent(**kwargs)``."""
-    def _install(**kwargs):
-        kwargs.setdefault("routes", _builtin_tokens())
-        agent = _FakeAgent(**kwargs)
-        monkeypatch.setattr(config, "_agent_provider_route_api", agent.api, raising=False)
-        return agent
-
-    return _install
-
-
-@pytest.fixture
-def real_agent():
-    """The installed Agent's routing lookups; skips where the Agent (or its selector) is absent."""
-    api = getattr(config, "_agent_provider_route_api", lambda: None)()
-    if api is None or getattr(api[0], "__self__", None).__class__ is _FakeAgent:
-        pytest.skip("the installed Agent has no named_custom_provider_config_path")
-    return api
-
-
-def _resolved_provider(monkeypatch, custom_cfg, label, **kwargs):
-    monkeypatch.setattr(config, "cfg", {**_NO_CUSTOM_CONFIG, **custom_cfg})
-    with patch("api.routes.get_available_models", _catalog_stub):
-        return routes._resolve_compatible_session_model_state("m", label, **kwargs)[1]
-
-
-# ── with the real Agent: what it routes is kept, what it can't route is mapped ───────────────
-
-_AGENT_ROUTES = [
-    ({"providers": {"lm-studio": {"base_url": _URL, "model": "m"}}}, "LM Studio", "lm studio"),
-    ({"providers": {"nous-portal": {"base_url": _URL, "model": "m"}}}, "Nous Portal", "nous portal"),
-    ({"providers": {"aws-bedrock": {"base_url": _URL, "model": "m"}}}, "AWS Bedrock", "aws bedrock"),
-    ({"custom_providers": [{"name": "nvidia-nim", "base_url": _URL, "model": "m"}]}, "NVIDIA NIM", "nvidia nim"),
-    ({"providers": {"lm-studio": {"baseUrl": _URL}}}, "LM Studio", "lm studio"),
-    ({"providers": {"custom:lm-studio": {"base_url": _URL}}}, "LM Studio", "lm studio"),
-    ({"providers": {"proxy": {"name": "custom:lm-studio", "base_url": _URL}}}, "LM Studio", "lm studio"),
-    ({"custom_providers": [{"name": "custom:lm-studio", "base_url": _URL}]}, "LM Studio", "lm studio"),
-    ({"custom_providers": [{"name": "lm-studio", "baseUrl": _URL}]}, "LM Studio", "lm studio"),
-]
-_AGENT_ROUTE_IDS = [
-    "providers-lm-studio", "providers-nous-portal", "providers-aws-bedrock", "legacy-nvidia-nim",
-    "providers-baseUrl", "providers-custom-key", "providers-custom-name", "legacy-custom-name", "legacy-baseUrl",
-]
-
-
-@pytest.mark.parametrize("custom_cfg, label, kept", _AGENT_ROUTES, ids=_AGENT_ROUTE_IDS)
-def test_a_custom_entry_the_agent_routes_to_is_kept(real_agent, monkeypatch, custom_cfg, label, kept):
-    select = real_agent[1]
-    if select(kept, custom_cfg) is None:
-        pytest.skip("this Agent does not route that spelling")   # then the master value would fail too
-    assert _resolved_provider(monkeypatch, custom_cfg, label) == kept
-
-
-@pytest.mark.parametrize(
-    "custom_cfg",
-    [
-        {"custom_providers": [{"name": "openai-codex", "base_url": _URL, "model": "m"}]},
-        {"providers": {"openai-codex": {"name": "OpenAI Codex"}}},
-    ],
-    ids=["legacy-entry-named-like-the-id", "builtin-settings-block-without-endpoint"],
-)
-def test_an_entry_the_agent_does_not_route_to_still_maps(real_agent, monkeypatch, custom_cfg):
-    assert real_agent[1]("openai codex", custom_cfg) is None
-    assert _resolved_provider(monkeypatch, custom_cfg, "OpenAI Codex") == "openai-codex"
-
-
-def test_the_real_lookup_matches_resolve_provider(real_agent, tmp_path):
-    """The check makes resolve_provider's own two lookups (alias table, registry) without calling
-    it, so pin that it agrees with resolve_provider: known exactly where resolve_provider returns,
-    unknown exactly where it raises its invalid_provider error. Run in a bound temp home, because
-    resolve_provider's error hint loads (and initialises) the bound home's config."""
-    from hermes_cli.auth import AuthError, resolve_provider
-    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-
-    is_known = real_agent[0]
-    values = ["openai codex", "openai-codex", "lm studio", "lmstudio", "nous portal", "openrouter", "custom",
-              "codex", "nvidia nim", "xai grok oauth", "z.ai / glm", "definitely-not-a-provider"]
-    token = set_hermes_home_override(str(tmp_path / "equivalence-home"))
-    try:
-        for value in values:
-            try:
-                resolve_provider(value)
-                resolves = True
-            except AuthError as exc:
-                assert getattr(exc, "code", None) == "invalid_provider", (value, exc)
-                resolves = False
-            assert is_known(value) is resolves, value
-    finally:
-        reset_hermes_home_override(token)
-
-
-def _home_snapshot(home):
-    return {str(p.relative_to(home)): (p.is_dir(), p.stat().st_mtime_ns) for p in home.rglob("*")}
-
-
-def test_the_real_lookups_write_nothing_into_an_initialised_home(real_agent, monkeypatch, tmp_path):
-    """On a home the Agent has initialised, the check changes nothing."""
-    from hermes_cli.config import ensure_hermes_home
-    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-
-    owner = tmp_path / "owner-home"
-    owner.mkdir()
-    (owner / "config.yaml").write_text(_PLAIN_YAML, encoding="utf-8")
-    token = set_hermes_home_override(str(owner))
-    try:
-        ensure_hermes_home()
-    finally:
-        reset_hermes_home_override(token)
-    assert (owner / "SOUL.md").is_file()
-    monkeypatch.setattr(config, "cfg", dict(_NO_CUSTOM_CONFIG))
-    monkeypatch.setattr(profiles, "get_hermes_home_for_profile", lambda _name: owner)
-    config._agent_cannot_route_provider("openai codex", ({}, {}), "ownerlab")   # settle any first-load files
-    before = _home_snapshot(owner)
-    assert config._agent_cannot_route_provider("openai codex", ({}, {}), "ownerlab") is True
-    assert _home_snapshot(owner) == before
-
-
-def test_a_home_the_agent_never_initialised_is_not_bound_or_written(monkeypatch, fake_agent, tmp_path):
-    fresh = tmp_path / "fresh-home"
-    fresh.mkdir()
-    (fresh / "config.yaml").write_text(_PLAIN_YAML, encoding="utf-8")
-    monkeypatch.setattr(profiles, "get_hermes_home_for_profile", lambda _name: fresh)
-    agent = fake_agent()
-    assert config._agent_cannot_route_provider("openai codex", ({}, {}), "fresh") is False
-    assert agent.calls == [] and sorted(p.name for p in fresh.iterdir()) == ["config.yaml"]
-
-
-# ── doubt keeps the stored value ─────────────────────────────────────────────────────────────
-
-
-@pytest.mark.parametrize("label", ["OpenAI Codex", "LM Studio", "Nous Portal"])
-def test_without_the_agent_routing_functions_nothing_is_mapped(plain_config, monkeypatch, label):
-    monkeypatch.setattr(config, "_agent_provider_route_api", lambda: None)
-    assert config._builtin_provider_id_for_display_label(label) is None
-    assert _resolved_provider(monkeypatch, {}, label) == label.lower()
-
-
-def test_a_value_the_agent_resolves_is_kept(plain_config, fake_agent):
-    """A plugin name or alias (including one kept out of the catalog) resolves in the Agent."""
-    fake_agent(routes=_builtin_tokens() | {"openai codex"})
-    assert config._builtin_provider_id_for_display_label("OpenAI Codex") is None
-
-
-@pytest.mark.parametrize(
-    "error", [RuntimeError("boom"), KeyError("registry"), OSError("plugin dir")],
-    ids=["runtime-error", "key-error", "os-error"],
-)
-def test_a_lookup_that_raises_keeps_the_value(plain_config, fake_agent, error):
-    fake_agent(known_error=error)
-    assert config._builtin_provider_id_for_display_label("OpenAI Codex") is None
-
-
-def test_a_selector_route_keeps_the_value(plain_config, fake_agent):
-    fake_agent(selected={"openai codex"})
-    assert config._builtin_provider_id_for_display_label("OpenAI Codex") is None
-
-
-def test_a_failing_selector_keeps_the_value(plain_config, fake_agent):
-    fake_agent(select_error=RuntimeError("selector unavailable"))
-    assert config._builtin_provider_id_for_display_label("OpenAI Codex") is None
-
-
-# ── a model section with its own catch-all endpoint: the Agent routes any name there ──────────
-
-_CATCH_ALL_SECTIONS = [
-    {"provider": "auto", "base_url": _URL},
-    {"provider": "", "base_url": _URL},
-    {"provider": "  AUTO ", "base_url": _URL},
-    {"base_url": _URL},
-]
-_CATCH_ALL_IDS = ["auto", "empty", "auto-spaced", "unset"]
-
-
-@pytest.mark.parametrize("model_section", _CATCH_ALL_SECTIONS, ids=_CATCH_ALL_IDS)
-@pytest.mark.parametrize("label", ["OpenAI Codex", "LM Studio", "Mixture of Agents"])
-def test_a_catch_all_model_endpoint_keeps_the_value(monkeypatch, model_section, label):
-    """``model.provider`` auto/unset plus a ``model.base_url``: the Agent's local-endpoint rung
-    sends any provider name to that endpoint, so the stored label already works and is kept."""
-    section = {"default": "m", **model_section}
-    assert _resolved_provider(monkeypatch, {"model": section}, label) == label.lower()
-
-
-@pytest.mark.parametrize("label", ["OpenAI Codex", "Mixture of Agents"])
-def test_the_owning_profiles_catch_all_endpoint_keeps_the_value(plain_config, label):
-    owner = {"model": {"provider": "auto", "default": "m", "base_url": _URL}}
-    assert config._builtin_provider_id_for_display_label(label, owner) is None
-    assert config._builtin_provider_id_for_display_label(label) is not None   # control: maps
-
-
-@pytest.mark.parametrize(
-    "model_section",
-    [{"provider": "openai-codex", "base_url": _URL}, {"provider": "auto"}, {"provider": "auto", "base_url": "  "}],
-    ids=["named-provider-with-base-url", "auto-without-base-url", "auto-blank-base-url"],
-)
-def test_a_model_section_without_a_catch_all_endpoint_still_maps(monkeypatch, model_section):
-    """The reporter's shape (a named provider) and an auto section with no endpoint of its own."""
-    section = {"default": "m", **model_section}
-    assert _resolved_provider(monkeypatch, {"model": section}, "OpenAI Codex") == "openai-codex"
-
-
-def test_gateway_chat_start_keeps_a_label_the_catch_all_endpoint_routes(monkeypatch, tmp_path, profile_home):
-    """A gateway-backed session on an auto + local base_url profile with a stored MoA label keeps
-    the label (the Agent routes it to the endpoint) instead of becoming a 409 MoA override."""
-    data = {"model": {"provider": "auto", "default": "m", "base_url": _URL}, "webui_chat_backend": "gateway"}
-    profile_home("model:\n  provider: auto\n  default: m\n  base_url: " + _URL + "\nwebui_chat_backend: gateway\n")
-    monkeypatch.setattr(config, "cfg", dict(data))
-    monkeypatch.setattr(config, "get_config", lambda: data, raising=False)
-    monkeypatch.setattr(routes, "get_config", lambda: data, raising=False)
-    monkeypatch.setattr(routes, "bad", lambda _h, msg, status=400: {"error": msg, "status": status})
-    captured = _drive_chat_start(monkeypatch, tmp_path, stored_provider="mixture of agents", body={})
-    assert captured["model_provider"] == "mixture of agents"
-
-
-def test_a_home_that_cannot_be_bound_keeps_the_value(plain_config, fake_agent):
-    fake_agent(bind_error=RuntimeError("scope mismatch"))
-    assert config._builtin_provider_id_for_display_label("OpenAI Codex") is None
-
-
-def test_an_unknown_label_with_no_route_maps(plain_config, fake_agent):
-    agent = fake_agent()
-    assert config._builtin_provider_id_for_display_label("OpenAI Codex", {}) == "openai-codex"
-    assert [c[0] for c in agent.calls] == ["known", "select", "select"]   # active + owner configs
-
-
-def test_a_deleted_owner_profile_keeps_the_value_and_is_not_recreated(plain_config, monkeypatch, fake_agent,
-                                                                      tmp_path):
-    gone = tmp_path / "profiles" / "deleted"
-    monkeypatch.setattr(profiles, "get_hermes_home_for_profile", lambda _name: gone)
-    agent = fake_agent()
-    assert config._builtin_provider_id_for_display_label("OpenAI Codex", {}, "deleted") is None
-    assert agent.calls == [] and not gone.exists()
-
-
-def test_an_unreadable_active_config_preserves_the_value(plain_config, monkeypatch):
-    def broken():
-        raise OSError("config unreadable")
-
-    monkeypatch.setattr(config, "get_config", broken)
-    assert config._builtin_provider_id_for_display_label("OpenAI Codex") is None
-
-
-def test_a_label_two_built_ins_share_is_not_mapped(plain_config, monkeypatch):
-    monkeypatch.setattr(config, "_PROVIDER_DISPLAY", {**config._PROVIDER_DISPLAY, "codex-twin": "OpenAI Codex"})
-    assert config._builtin_provider_id_for_display_label("OpenAI Codex") is None
-
-
-def test_a_plugin_provider_named_like_the_label_is_not_mapped(plain_config, monkeypatch):
-    monkeypatch.setattr(config, "_is_plugin_model_provider", lambda key: key == "openai codex")
-    assert config._builtin_provider_id_for_display_label("OpenAI Codex") is None
-
-
-# ── the Agent answers under the session's OWNING profile home ───────────────────────────────
-
-
-def test_the_agent_is_asked_under_the_owning_profile_home(plain_config, profile_home, fake_agent):
-    home = profile_home(_PLAIN_YAML)
-    agent = fake_agent()
-    assert config._builtin_provider_id_for_display_label("  OpenAI   Codex ", {}, _PROFILE) == "openai-codex"
-    assert {c[2] for c in agent.calls} == {str(home)}            # resolve and select ran in that home
-    assert agent.calls[0][1] == "openai   codex"                  # the stored value, not the label key
-    assert agent.home is None                                     # the binding is undone
-
-
-def test_without_an_owner_the_active_profile_home_is_bound(plain_config, monkeypatch, fake_agent, tmp_path):
-    monkeypatch.setattr(profiles, "get_active_hermes_home", lambda: tmp_path / "active-home")
-    agent = fake_agent()
-    config._builtin_provider_id_for_display_label("OpenAI Codex")
-    assert {c[2] for c in agent.calls} == {str(tmp_path / "active-home")}
-
-
-def test_a_plugin_alias_installed_in_the_owning_profile_only_is_kept(plain_config, profile_home, fake_agent):
-    home = profile_home(_PLAIN_YAML)
-    fake_agent(home_routes={str(home): {"openai codex"}})
-    assert config._builtin_provider_id_for_display_label("OpenAI Codex", {}, _PROFILE) is None
-    assert config._builtin_provider_id_for_display_label("OpenAI Codex", {}, None) == "openai-codex"
-
-
-def test_the_selector_gets_copies_of_both_configs(plain_config, fake_agent):
-    owner = {"custom_providers": [{"name": "lab", "base_url": _URL}]}
-    agent = fake_agent()
-    config._builtin_provider_id_for_display_label("OpenAI Codex", owner)
-    assert agent.configs[1] == owner and agent.configs[1] is not owner
-    assert agent.configs[0] == config.cfg and agent.configs[0] is not config.cfg
-
-
-def test_the_session_update_route_asks_under_the_sessions_owner_home(plain_config, profile_home, fake_agent,
-                                                                     monkeypatch):
-    home = profile_home(_PLAIN_YAML)
-    fake_agent(home_routes={str(home): {"openai codex"}})
-    session = _drive_session_update(
-        monkeypatch, stored_provider="custom:hog_local", body={"model": "m", "model_provider": "OpenAI Codex"},
-    )
-    assert session.model_provider == "openai codex"
-
-
-def test_the_session_new_route_asks_under_the_requested_profile_home(plain_config, profile_home, fake_agent,
-                                                                     monkeypatch):
-    home = profile_home(_PLAIN_YAML)
-    fake_agent(home_routes={str(home): {"openai codex"}})
-    created = _drive_session_new(
-        monkeypatch, {"model": "m", "model_provider": "OpenAI Codex", "profile": _PROFILE},
-    )
-    assert created.get("model_provider") == "openai codex"
+    own = {"model": {"provider": provider_id, "default": "m"}}
+    other = {"model": {"provider": "openrouter" if provider_id != "openrouter" else "anthropic", "default": "m"}}
+    for value in (label, key):
+        assert _resolved_provider(monkeypatch, own, value) == provider_id
+        assert _resolved_provider(monkeypatch, other, value) == key
 
 
 # ---------------------------------------------------------------------------
@@ -911,20 +961,22 @@ def test_session_new_route_keeps_a_pick_outside_the_pinned_models(profile_home, 
 
 
 # ---------------------------------------------------------------------------
-# An unqualified slash model ("acme/model") never sends an unknown provider to the Agent:
-# model_with_provider_context drops it and the configured endpoint serves the chat, so the
-# stored label is kept as on master.
+# Only a bare model id is considered. An unqualified slash model ("acme/model") never sends
+# an unknown provider to the Agent: model_with_provider_context drops it and the configured
+# endpoint serves the chat. An empty model resolves the configured default; an "@provider:"
+# qualifier names its own provider. The stored label is kept as on master in all of them.
 # ---------------------------------------------------------------------------
 
 _SLASH_MODEL = "acme/working-model"
 
 
 def _mapped_labels():
-    """(label, id) for every built-in display label the guard would map (label key != id)."""
+    """(label, id) for every built-in display label the guard could map (label key != id)."""
+    builtin = set(config._PROVIDER_DISPLAY) | set(config._PROVIDER_ALIASES) | set(config._PROVIDER_ALIASES.values())
     out = []
     for provider_id, label in config._PROVIDER_DISPLAY.items():
         key = config._provider_display_label_key(label)
-        if key != provider_id and key not in _builtin_tokens():
+        if key != provider_id and key not in builtin:
             out.append((label, provider_id))
     return out
 
@@ -954,11 +1006,6 @@ def test_a_bare_model_still_maps(plain_config):
     with patch("api.routes.get_available_models", _catalog_stub):
         assert routes._resolve_compatible_session_model_state("gpt-5.5", "OpenAI Codex")[1] == "openai-codex"
 
-
-# Codex r9: any model that isn't a bare id keeps master's routing. An empty model resolves the
-# configured default; an "@provider:" qualifier names its own provider (with "Mixture of Agents"
-# mapped to moa, an "@openrouter:" pick would enter the MoA path instead). The label check is not
-# consulted, so the resolved pair is exactly what it is with no label mapping at all.
 
 _NOT_BARE_MODELS = ["", "   ", _SLASH_MODEL, "@openrouter:acme/working-model", "@openai-codex:gpt-5.5",
                     "@custom:lab:m"]
