@@ -1590,13 +1590,14 @@ function _sessionVisitHasUnreadState(sid) {
 }
 
 // The opened parent's profile. Every caller acknowledges the open session, so
-// S.session names it; the active profile stands in for a session without one.
+// S.session names it; the active profile, then 'default', stands in for a
+// session without one (as elsewhere: S.session.profile||S.activeProfile||'default').
 function _openedParentProfile(sid) {
   const open = (typeof S !== 'undefined' && S && S.session && S.session.session_id === sid) ? S.session : null;
-  const raw = open && (open.profile || open.profile_name);
-  if (typeof raw === 'string' && raw.trim()) return raw.trim();
-  const active = typeof S !== 'undefined' && S && S.activeProfile;
-  return typeof active === 'string' ? active.trim() : '';
+  for (const raw of [open && (open.profile || open.profile_name), typeof S !== 'undefined' && S && S.activeProfile]) {
+    if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  }
+  return 'default';
 }
 
 // Delegated subagent rows under the opened parent `sid`, nested ones included,
@@ -1609,9 +1610,14 @@ function _delegatedSubagentChildren(sid) {
   if (!sid || typeof _allSessions === 'undefined' || !Array.isArray(_allSessions)) return [];
   if (typeof _isDelegatedSubagentRow !== 'function') return [];
   const profile = _openedParentProfile(sid);
+  // A row without profile info carries no cross-profile risk (single-profile
+  // lists omit it). A tagged row must match the parent's profile, with the
+  // same 'default' alias rule as _profileMatchesActiveProfile.
   const sameProfile = (row) => {
     const own = String((row && (row.profile || row.profile_name)) || '').trim();
-    return !own || !profile || own === profile;
+    if (!own) return true;
+    if (typeof _profileMatchesActiveProfile === 'function') return _profileMatchesActiveProfile(own, profile);
+    return own === profile;
   };
   const rows = _allSessions.filter(row => row && row.session_id && sameProfile(row));
   const parentRow = rows.find(row => row.session_id === sid) || null;

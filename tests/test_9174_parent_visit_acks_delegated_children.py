@@ -101,7 +101,9 @@ function _forgetObservedStreamingSession() {}
 def _client_factory() -> str:
     fns = "\n".join(_extract(name) for name in _CLIENT_FNS)
     optional = "\n".join(_extract_optional(name) for name in _OPTIONAL_FNS)
-    lineage = "\n".join(_extract(name) for name in ("_isChildSession", "_isDelegatedSubagentRow"))
+    lineage = "\n".join(
+        _extract(name) for name in ("_isChildSession", "_isDelegatedSubagentRow", "_profileMatchesActiveProfile")
+    )
     return f"""
 {lineage}
 function makeClient() {{
@@ -131,6 +133,7 @@ function makeClient() {{
       return false;
     }},
     unread: (sid, profile) => _hasUnreadForSession(rowFor(sid, profile)),
+    ack: (sid, count, last) => _acknowledgeSessionVisit(sid, count, last),
   }};
 }}
 """
@@ -295,3 +298,30 @@ console.log(JSON.stringify({
 }));
 """)
     assert out == {"sub": False, "subsub": False, "branch": True, "underFork": True}
+
+
+def test_a_parent_without_a_profile_uses_the_active_profile():
+    out = _run(_ROWS + """
+// The open session carries no profile: the active profile decides, so B's
+// child is not acknowledged.
+_allSessions = [
+  Object.assign({}, parent, {profile: 'A'}),
+  Object.assign({}, parent, {profile: 'B'}),
+  child('sub-a', {profile: 'A'}),
+  child('sub-b', {profile: 'B'}),
+];
+const tab = makeClient();
+tab.render();
+grow('sub-a');
+grow('sub-b');
+S.activeProfile = 'A';
+S.session = {session_id: 'p', message_count: 4};
+tab.ack('p', 4, 10);
+const named = {a: tab.unread('sub-a', 'A'), b: tab.unread('sub-b', 'B')};
+// Neither the session nor the client names a profile: 'default', not every profile.
+grow('sub-a');
+S.activeProfile = '';
+tab.ack('p', 4, 10);
+console.log(JSON.stringify({named, unnamed: {a: tab.unread('sub-a', 'A'), b: tab.unread('sub-b', 'B')}}));
+""")
+    assert out == {"named": {"a": False, "b": True}, "unnamed": {"a": True, "b": True}}
