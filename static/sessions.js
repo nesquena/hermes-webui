@@ -1565,6 +1565,12 @@ function _acknowledgeSessionVisit(sid, messageCount = 0, lastMessageAt = 0, back
   if (!sid) return;
   _setSessionViewedCount(sid, messageCount);
   _syncSessionListSnapshotOnVisit(sid, messageCount, lastMessageAt);
+  // Delegated subagents are not a second conversation: their result returns as
+  // a hidden wakeup. Visiting the parent clears those children. Fork children
+  // stay on their own unread state (#4946).
+  if (typeof _acknowledgeDelegatedSubagentChildren === 'function') {
+    _acknowledgeDelegatedSubagentChildren(sid);
+  }
   if(backgroundRepaint&&typeof _repaintSidebarForBackgroundChurn==='function'){
     _repaintSidebarForBackgroundChurn();
   }else if(typeof renderSessionListFromCache==='function'){
@@ -1578,8 +1584,77 @@ function _acknowledgeSessionVisit(sid, messageCount = 0, lastMessageAt = 0, back
 function _sessionVisitHasUnreadState(sid) {
   if (!sid) return false;
   if (_hasSessionCompletionUnread(sid)) return true;
+  if (typeof _delegatedSubagentChildrenUnread === 'function' && _delegatedSubagentChildrenUnread(sid)) return true;
   if (!S.session || S.session.session_id !== sid) return false;
   return _hasUnreadForSession(S.session);
+}
+
+// The opened parent's profile. Every caller acknowledges the open session, so
+// S.session names it; the active profile, then 'default', stands in for a
+// session without one (as elsewhere: S.session.profile||S.activeProfile||'default').
+function _openedParentProfile(sid) {
+  const open = (typeof S !== 'undefined' && S && S.session && S.session.session_id === sid) ? S.session : null;
+  for (const raw of [open && (open.profile || open.profile_name), typeof S !== 'undefined' && S && S.activeProfile]) {
+    if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  }
+  return 'default';
+}
+
+// Delegated subagent rows under the opened parent `sid`, nested ones included,
+// in the parent's profile only. With All profiles on, `_allSessions` can hold
+// another profile's same-id parent (#8245); its children are not this visit's.
+// A child may name the parent's pre-compression segment: the sidebar attaches it
+// through `_parent_lineage_tip_id` / the lineage root, so the same links count
+// here. Forks are never followed: they keep their own unread state (#4946).
+function _delegatedSubagentChildren(sid) {
+  if (!sid || typeof _allSessions === 'undefined' || !Array.isArray(_allSessions)) return [];
+  if (typeof _isDelegatedSubagentRow !== 'function') return [];
+  const profile = _openedParentProfile(sid);
+  // A row without profile info carries no cross-profile risk (single-profile
+  // lists omit it). A tagged row must match the parent's profile, with the
+  // same 'default' alias rule as _profileMatchesActiveProfile.
+  const sameProfile = (row) => {
+    const own = String((row && (row.profile || row.profile_name)) || '').trim();
+    if (!own) return true;
+    if (typeof _profileMatchesActiveProfile === 'function') return _profileMatchesActiveProfile(own, profile);
+    return own === profile;
+  };
+  const rows = _allSessions.filter(row => row && row.session_id && sameProfile(row));
+  const parentRow = rows.find(row => row.session_id === sid) || null;
+  const found = [];
+  const seen = new Set([sid]);
+  const queue = [{id: sid, root: parentRow && parentRow._lineage_root_id}];
+  while (queue.length) {
+    const parent = queue.shift();
+    for (const child of rows) {
+      if (seen.has(child.session_id) || !_isDelegatedSubagentRow(child)) continue;
+      const pid = child.parent_session_id;
+      const linked = pid === parent.id
+        || child._parent_lineage_tip_id === parent.id
+        || (parent.root && (pid === parent.root || child._parent_lineage_root_id === parent.root));
+      if (!linked) continue;
+      seen.add(child.session_id);
+      found.push(child);
+      queue.push({id: child.session_id, root: child._lineage_root_id});
+    }
+  }
+  return found;
+}
+
+function _acknowledgeDelegatedSubagentChildren(sid) {
+  for (const child of _delegatedSubagentChildren(sid)) {
+    const count = Number(child.message_count) || 0;
+    const last = Number(child.last_message_at || child.updated_at || 0);
+    // The child's own transcript generation: without it a child whose generation
+    // is above 0 would stay unread after the visit.
+    _setSessionViewedCount(child.session_id, count, child.transcript_generation);
+    _syncSessionListSnapshotOnVisit(child.session_id, count, last);
+  }
+}
+
+function _delegatedSubagentChildrenUnread(sid) {
+  if (typeof _hasUnreadForSession !== 'function') return false;
+  return _delegatedSubagentChildren(sid).some(child => _hasUnreadForSession(child));
 }
 
 function _isSessionActivelyViewedForList(sid) {
