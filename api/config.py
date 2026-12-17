@@ -14849,6 +14849,7 @@ _SETTINGS_DEFAULTS = {
     ),  # display name for the assistant
     "sound_enabled": False,  # play notification sound when assistant finishes
     "rtl": False,  # right-to-left chat layout (chat messages + composer only)
+    "rtl_mode": "auto",  # right-to-left chat layout mode: auto | on | off
     "notifications_enabled": False,  # browser notification when tab is in background
     "show_thinking": True,  # show/hide thinking/reasoning blocks in chat view
     "simplified_tool_calling": True,  # legacy compatibility; Worklog renderer remains enabled
@@ -14883,6 +14884,7 @@ _SETTINGS_LEGACY_DROP_KEYS = {
     "default_model",
     "activity_feed_expanded_default",
     "simplified_tool_calling",
+    "_rtl_mode_synthesized",
 }
 _COMPOSER_CONTROL_ORDER_KEYS = {
     key for key in _SETTINGS_DEFAULTS if key.startswith("hide_composer_")
@@ -14987,8 +14989,10 @@ def _settings_payload_for_write(settings: dict, persisted_speech_keys: set[str])
     persisted = {
         k: v
         for k, v in settings.items()
-        if k not in {"default_model", _SETTINGS_PERSISTED_SPEECH_KEYS_FIELD}
+        if k not in {"default_model", _SETTINGS_PERSISTED_SPEECH_KEYS_FIELD, "_rtl_mode_synthesized"}
     }
+    if settings.get("_rtl_mode_synthesized"):
+        persisted.pop("rtl_mode", None)
     for speech_key in _SETTINGS_SPEECH_KEYS:
         if speech_key not in persisted_speech_keys:
             persisted.pop(speech_key, None)
@@ -14999,6 +15003,8 @@ def load_settings() -> dict:
     """Load settings from disk, merging with defaults for any missing keys."""
     settings = dict(_SETTINGS_DEFAULTS)
     stored = _read_raw_settings_file()
+    if not (isinstance(stored, dict) and "rtl_mode" in stored):
+        settings["_rtl_mode_synthesized"] = True
     if isinstance(stored, dict):
         if (
             "worklog_details_expanded_default" not in stored
@@ -15052,6 +15058,16 @@ def load_settings() -> dict:
         # Honor a stored True only when that marker is present.
         if not bool(stored.get("virtualize_transcript_optin")):
             settings["virtualize_transcript"] = False
+        # Legacy RTL preference migration (#7699).
+        # When rtl_mode is absent, a raw server rtl=True indicates explicit intent
+        # to enable RTL. Migrate it to "on". An ambiguous legacy server False
+        # remains eligible for default "auto".
+        if "rtl_mode" not in stored:
+            if stored.get("rtl") is True:
+                settings["rtl_mode"] = "on"
+                settings.pop("_rtl_mode_synthesized", None)
+            else:
+                settings["_rtl_mode_synthesized"] = True
     # Fall back to the DEFAULTS, not to None, when nothing is stored.
     #
     # `_read_raw_settings_file()` returns {} for a MISSING settings.json, and {}
@@ -15121,6 +15137,7 @@ _SETTINGS_ENUM_VALUES = {
     "default_message_mode": {"queue", "interrupt", "steer"},
     "chat_activity_display_mode": {"compact_worklog", "transparent_stream", "hide_all_activity"},
     "structured_code_default_view": {"auto", "on", "off"},
+    "rtl_mode": {"auto", "on", "off"},
 }
 _SETTINGS_INT_RANGES = {
     "pinned_sessions_limit": (1, 99),
@@ -15300,6 +15317,10 @@ def save_settings(settings: dict) -> dict:
         settings["default_message_mode"] = settings.get("busy_input_mode")
     settings.pop("busy_input_mode", None)
     settings.pop("simplified_tool_calling", None)
+    raw_rtl_mode = settings.get("rtl_mode")
+    if "rtl" in settings and (not isinstance(raw_rtl_mode, str) or raw_rtl_mode not in _SETTINGS_ENUM_VALUES["rtl_mode"]):
+        settings["rtl_mode"] = "on" if bool(settings["rtl"]) else "off"
+        current.pop("_rtl_mode_synthesized", None)
     pending_theme = current.get("theme")
     pending_skin = current.get("skin")
     theme_was_explicit = False
@@ -15343,8 +15364,9 @@ def save_settings(settings: dict) -> dict:
                     skin_was_explicit = True
                 continue
             # Validate enum-constrained keys
-            if k in _SETTINGS_ENUM_VALUES and v not in _SETTINGS_ENUM_VALUES[k]:
-                continue
+            if k in _SETTINGS_ENUM_VALUES:
+                if not isinstance(v, str) or v not in _SETTINGS_ENUM_VALUES[k]:
+                    continue
             # Validate bounded integer settings.
             if k in _SETTINGS_INT_RANGES:
                 try:
@@ -15409,6 +15431,8 @@ def save_settings(settings: dict) -> dict:
             # Coerce bool keys
             if k in _SETTINGS_BOOL_KEYS:
                 v = bool(v)
+            if k == "rtl_mode":
+                current.pop("_rtl_mode_synthesized", None)
             current[k] = v
             if key_is_speech:
                 applied_speech_keys.add(k)

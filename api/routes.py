@@ -15256,6 +15256,16 @@ _LOGIN_LOCALE = {
         "invalid_pw": "Neplatn\u00e9 heslo",
         "conn_failed": "P\u0159ipojen\u00ed selhalo",
     },
+    "fa": {
+        "lang": "fa-IR",
+        "dir": "rtl",
+        "title": "ورود",
+        "subtitle": "برای ادامه رمز عبور خود را وارد کنید",
+        "placeholder": "رمز عبور",
+        "btn": "ورود",
+        "invalid_pw": "رمز عبور نامعتبر است",
+        "conn_failed": "اتصال برقرار نشد",
+    },
 }
 
 
@@ -15331,7 +15341,7 @@ def _login_locale_from_accept_language(header: str | None) -> str | None:
 
 # ── Login page (self-contained, no external deps) ────────────────────────────
 _LOGIN_PAGE_HTML = """<!doctype html>
-<html lang="{{LANG}}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="{{LANG}}"{{DIR_ATTR}}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{{BOT_NAME}} — {{LOGIN_TITLE}}</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
@@ -18416,6 +18426,10 @@ def handle_get(handler, parsed) -> bool:
 
             extra_img_src = _csp_extra_img_src()
             handler._csp_extra_img_src_preset = extra_img_src
+            _boot_cfg = load_settings()
+            _raw_rtl = _boot_cfg.get("rtl_mode")
+            _boot_rtl = _raw_rtl if (not _boot_cfg.get("_rtl_mode_synthesized") and _raw_rtl in ("on", "off", "auto")) else None
+            _boot_rtl_json = json.dumps(_boot_rtl).replace("<", "\\u003c")
             html = (
                 _render_index_shell_base()
                 .replace("__CSRF_TOKEN_JSON__", json.dumps(csrf_token))
@@ -18423,6 +18437,7 @@ def handle_get(handler, parsed) -> bool:
                     "__CSP_IMG_EXTRA_JSON__",
                     json.dumps(csp_img_extra_sources(extra_img_src)).replace("<", "\\u003c"),
                 )
+                .replace("__BOOT_RTL_MODE_VALUE__", _boot_rtl_json)
             )
             return t(
                 handler,
@@ -18530,11 +18545,14 @@ def handle_get(handler, parsed) -> bool:
         else:
             _password_form_html = ""
         version_token = quote(WEBUI_VERSION, safe="")
+        _login_dir = _login_strings.get("dir")
+        _dir_attr = f' dir="{_html.escape(_login_dir)}"' if _login_dir else ""
         _page = (
             _LOGIN_PAGE_HTML.replace("{{BOT_NAME}}", _bn)
             .replace("{{BOT_NAME_INITIAL}}", _bn[0].upper())
             .replace("{{WEBUI_VERSION}}", version_token)
             .replace("{{LANG}}", _html.escape(_login_strings["lang"]))
+            .replace("{{DIR_ATTR}}", _dir_attr)
             .replace("{{LOGIN_TITLE}}", _html.escape(_login_strings["title"]))
             .replace("{{LOGIN_SUBTITLE}}", _html.escape(_login_strings["subtitle"]))
             .replace("{{PASSWORD_FORM_HTML}}", _password_form_html)

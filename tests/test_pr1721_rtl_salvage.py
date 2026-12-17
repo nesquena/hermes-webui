@@ -16,7 +16,7 @@ CONFIG = REPO_ROOT / "api" / "config.py"
 
 def test_rtl_settings_field_present_in_settings_panel():
     html = INDEX.read_text(encoding="utf-8")
-    assert 'id="settingsRtl"' in html, "Settings checkbox for RTL not found"
+    assert 'id="settingsRtl"' in html, "Settings control for RTL not found"
     assert 'data-i18n="settings_label_rtl"' in html
     assert 'data-i18n="settings_desc_rtl"' in html
 
@@ -111,6 +111,6 @@ def test_rtl_in_config_defaults_and_writable_keys():
 
 def test_rtl_localized_in_all_locales():
     js = I18N.read_text(encoding="utf-8")
-    # Count occurrences — should match the 11 locale blocks
-    assert js.count("settings_label_rtl:") == 15
-    assert js.count("settings_desc_rtl:") == 15
+    # Count occurrences — should match the 16 locale blocks
+    assert js.count("settings_label_rtl:") == 16
+    assert js.count("settings_desc_rtl:") == 16

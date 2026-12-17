@@ -11855,7 +11855,9 @@ function _applyBusyComposerPlaceholder(){
   if(_compressionPlaceholderSaved!==null) return;
   if(input.disabled) return;
   if(_composerHasContent()) return;
-  const idlePlaceholder='Message '+assistantDisplayName()+'\u2026';
+  const idlePlaceholder = (typeof t === 'function' && t('composer_placeholder'))
+    ? (typeof t('composer_placeholder') === 'function' ? t('composer_placeholder')(assistantDisplayName()) : t('composer_placeholder').replace('{0}', assistantDisplayName()))
+    : ('Message ' + assistantDisplayName() + '\u2026');
   if(!window._showBusyPlaceholderHint||!S.busy){
     input.placeholder=idlePlaceholder;
     return;
@@ -23148,7 +23150,7 @@ function renderMessages(options){
     const _fmtSv=(typeof _formatInServerTz==='function')?_formatInServerTz:null;
     const tsTitle=tsVal?(_fmtSv?_fmtSv(new Date(tsVal*1000),{}):new Date(tsVal*1000).toLocaleString()):'';
     const tsTime=_formatMessageFooterTimestamp(tsVal);
-    const timeHtml = tsTime ? `<span class="msg-time" title="${esc(tsTitle)}">${tsTime}</span>` : '';
+    const timeHtml = tsTime ? `<span class="msg-time" title="${esc(tsTitle)}"><bdi dir="ltr">${tsTime}</bdi></span>` : '';
     // #3114: show jump-to-question on every assistant message that has a
     // resolvable question target, not just the turn-final one. Multi-step
     // turns (tool_call -> assistant -> tool_call -> assistant) otherwise
@@ -24944,9 +24946,9 @@ function _toolCardAllowsDetail(kind, tc){
   return true;
 }
 function _toolDetailLeadLabel(kind){
-  if(kind==='shell') return 'Shell';
-  if(kind==='write') return 'Target';
-  return 'Input';
+  if(kind==='shell') return typeof t==='function'?t('tool_detail_shell'):'Shell';
+  if(kind==='write') return typeof t==='function'?t('tool_detail_target'):'Target';
+  return typeof t==='function'?t('tool_detail_input'):'Input';
 }
 function _toolDetailLeadText(kind, tc){
   const target=_toolTargetLabel(tc);
