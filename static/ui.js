@@ -23370,10 +23370,7 @@ function renderMessages(options){
       if(row&&(!row.classList.contains('msg-row')||row.classList.contains('assistant-turn'))) row=null;
       if(row) row.style.display=''; // reset any display:none from steer-merge hiding
       // Steer combining: if this is a steer and the previous rendered message was also
-      // a steer, check if they're about the same topic. Same topic → combine into one row.
-      // Different topic → keep separate (both render as their own rows).
-      // Topic extraction: pull the key subject from the steer text (topic X, focus on X,
-      // add X, pivot to X). Two steers with the same extracted topic combine.
+      // a steer, combine them into one row. All adjacent steers combine — no topic analysis.
       let steerCombineText=String(displayContent).trim();
       const _isSteerRow=(m)=>m&&m.role==='user'&&(m.display_kind==='steer'||String(m.content||'').includes('[OUT-OF-BAND USER MESSAGE')||String(m.content||'').includes('{STEER_MARKER'));
       if(_isSteerRow(m)&&vi>0){
@@ -23388,42 +23385,10 @@ function renderMessages(options){
           };
           const prevText=_stripOob(prevEntry.m.display_content||prevEntry.m.content||'');
           const curText=_stripOob(displayContent);
-          // Extract topic from steer text: look for "topic X", "focus on X", "add X", "pivot to X"
-          const _extractTopic=(txt)=>{
-            const t=txt.toLowerCase();
-            // Pattern: "topic X" or "topics X"
-            let m=t.match(/topics?\s+([a-z0-9]+)/);
-            if(m) return m[1];
-            // Pattern: "focus on X" or "focus specifically on X"
-            m=t.match(/focus(?:\s+specifically)?\s+on\s+(?:the\s+)?([a-z0-9\s]+?)(?:\s+and|\s+era|\s+breakthrough|\s+revolution|\.|$)/);
-            if(m) return m[1].trim();
-            // Pattern: "add X" or "also add X"
-            m=t.match(/add\s+(?:the\s+)?([a-z0-9\s]+?)(?:\s+era|\s+breakthrough|\s+revolution|\s+and|\.|$)/);
-            if(m) return m[1].trim();
-            // Pattern: "pivot to X"
-            m=t.match(/pivot\s+to\s+(?:focus\s+on\s+)?(?:the\s+)?([a-z0-9\s]+?)(?:\s+and|\s+era|\s+breakthrough|\s+revolution|\.|$)/);
-            if(m) return m[1].trim();
-            // Fallback: first meaningful word after "steer"
-            m=t.match(/steer\s+([a-z0-9]+)/);
-            if(m) return m[1];
-            // Last resort: first word
-            return t.split(/\s+/)[0]||'';
-          };
-          const prevTopic=_extractTopic(prevText);
-          const curTopic=_extractTopic(curText);
-          // Same topic → combine. Different topic → separate.
-          // Also check word overlap: if topics share a meaningful word, they're related.
-          const _stopWords=new Set(['the','a','an','and','or','of','to','in','on','at','for','with','by','from','as','is','was','are','were','be','been','have','has','had','do','does','did','will','would','can','could','should','may','might','must','shall','not','no','yes','it','its','this','that','these','those','also','specifically','focus','pivot','add','steer','topic','era','breakthrough','revolution']);
-          const _words=(s)=>s.split(/\s+/).filter(w=>w.length>2&&!_stopWords.has(w));
-          const prevWords=_words(prevTopic);
-          const curWords=_words(curTopic);
-          const sharesWord=prevWords.some(w=>curWords.includes(w));
-          if((prevTopic&&curTopic&&prevTopic===curTopic)||sharesWord){
-            steerCombineText=prevText+'\n'+curText;
-            const prevRow=userRows.get(prevEntry.rawIdx);
-            if(prevRow) prevRow.style.display='none';
-          }
-          // If different topic, both render as separate rows (no combining, no hiding)
+          // Combine all adjacent steers into one row
+          steerCombineText=prevText+'\n'+curText;
+          const prevRow=userRows.get(prevEntry.rawIdx);
+          if(prevRow) prevRow.style.display='none';
         }
       }
       const newRawText=steerCombineText;
