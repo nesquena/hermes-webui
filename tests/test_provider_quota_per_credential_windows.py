@@ -652,3 +652,45 @@ def test_pool_summary_stays_historical_without_probes(monkeypatch, tmp_path):
     assert pool["best_remaining_by_window"] == []
     assert pool["next_reset_at"] is None
     assert pool["failed_credentials"] == 0
+
+
+def test_a_credential_pool_change_invalidates_cached_windows(monkeypatch, tmp_path):
+    """The credential-pool invalidators must drop the per-credential probe cache.
+
+    The cached rows are derived from the pool that a configuration change just
+    replaced; serving the previous pool's windows for the rest of the TTL is a
+    stale projection of the added per-credential feature.
+    """
+    import api.providers as providers
+
+    monkeypatch.setattr(profiles, "get_active_hermes_home", lambda: tmp_path)
+    responses = {
+        "Bearer " + _CRED_A: _CRED_A_RESPONSE,
+        "Bearer " + _CRED_B: _CRED_B_RESPONSE,
+        "Bearer " + "private-credential-c": {"usage": {"weekly": {"percent": 5}}, "plan": "Team"},
+    }
+    calls = []
+    monkeypatch.setattr(
+        providers, "_BEARER_QUOTA_OPENER",
+        SimpleNamespace(open=_opener(responses, calls)),
+    )
+    pool = [_entry("primary", _CRED_A), _entry("backup", _CRED_B)]
+    monkeypatch.setattr(providers, "_pool_entry_payloads", lambda _provider: list(pool))
+
+    first = providers._local_pool_snapshot("opencode-go")
+    assert len(calls) == 2, "both credentials probed once"
+    assert [w["remaining_percent"] for w in first.pool["credentials"][1]["windows"]] == [90.0]
+
+    # The pool changes under the same entry id (a replaced credential) and the
+    # production invalidators run, as set_provider_key / the credential
+    # self-heal path does through the credential-pool invalidation.
+    pool[:] = [_entry("primary", _CRED_A), _entry("backup", "private-credential-c")]
+    config.invalidate_credential_pool_cache("opencode-go")
+    providers.invalidate_account_usage_status_cache("opencode-go")
+
+    second = providers._local_pool_snapshot("opencode-go")
+    assert any(c["authorization"] == "Bearer private-credential-c" for c in calls), (
+        "the invalidated credential must be re-probed instead of served from the "
+        "previous pool's cached windows"
+    )
+    assert [w["remaining_percent"] for w in second.pool["credentials"][1]["windows"]] == [95.0]

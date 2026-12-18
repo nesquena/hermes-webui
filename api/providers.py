@@ -1065,6 +1065,32 @@ def _publish_pool_usage_probe(key, generation: int, result) -> bool:
         return True
 
 
+def invalidate_pool_usage_cache(provider_id: str | None = None) -> None:
+    """Drop cached per-credential usage probes for *provider_id* (all when None).
+
+    The probe rows are derived from the credential pool and the provider
+    configuration, so every invalidator that drops the pool or account-usage
+    cache must drop this one too: otherwise a changed/removed credential keeps
+    serving the rows probed for the previous pool for the whole TTL. The
+    generation bump revokes in-flight probes as well, so a probe claimed
+    against the old pool cannot publish a pre-change result after it.
+    """
+    global _POOL_USAGE_CACHE_GENERATION
+    normalized = str(provider_id or "").strip().lower()
+    with _POOL_USAGE_CACHE_LOCK:
+        _POOL_USAGE_CACHE_GENERATION += 1
+        if not normalized:
+            _POOL_USAGE_CACHE.clear()
+            _POOL_USAGE_CACHE_CLAIMS.clear()
+            return
+        for key in list(_POOL_USAGE_CACHE):
+            if key[1] == normalized:
+                _POOL_USAGE_CACHE.pop(key, None)
+        for key in list(_POOL_USAGE_CACHE_CLAIMS):
+            if key[1] == normalized:
+                _POOL_USAGE_CACHE_CLAIMS.pop(key, None)
+
+
 def _pool_usage_cache_scope() -> str:
     """Active profile home for the usage cache.
 
@@ -1572,6 +1598,7 @@ def invalidate_providers_cache() -> None:
     """Clear cached ``GET /api/providers`` responses."""
     with _providers_cache_lock:
         _providers_cache.clear()
+    invalidate_pool_usage_cache()
 
 
 def _load_env_file(env_path: Path) -> dict[str, str]:
@@ -2761,6 +2788,10 @@ def invalidate_account_usage_status_cache(provider_id: str | None = None) -> Non
                 if key[0] == normalized:
                     _account_usage_status_cache.pop(key, None)
     _close_account_usage_probe_workers_async(provider_id=normalized or None)
+    try:
+        invalidate_pool_usage_cache(provider_id or None)
+    except Exception:  # noqa: BLE001 - invalidation must never fail the caller
+        logger.debug("Failed to invalidate pool usage cache", exc_info=True)
 
 
 def _set_cached_account_usage(
