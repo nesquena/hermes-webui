@@ -23383,11 +23383,13 @@ function renderMessages(options){
       let row=_msgNodeRecycleEnabled?_recycleStash.get(rawIdx):null;
       if(row&&(!row.classList.contains('msg-row')||row.classList.contains('assistant-turn'))) row=null;
       if(row) row.style.display=''; // reset any display:none from steer-merge hiding
+      const _isSteerRow=(m)=>m&&m.role==='user'&&(m.display_kind==='steer'||String(m.content||'').includes('[OUT-OF-BAND USER MESSAGE')||String(m.content||'').includes('{STEER_MARKER'));
       // Hide steer rows in the stream while the steer is still pending in the composer.
       // The steer is only visible in the composer until the done event promotes it.
       // Once promoted (removed from _steerPending), the stream row becomes visible.
-      const _isSteerRow=(m)=>m&&m.role==='user'&&(m.display_kind==='steer'||String(m.content||'').includes('[OUT-OF-BAND USER MESSAGE')||String(m.content||'').includes('{STEER_MARKER'));
-      if(_isSteerRow(m)&&typeof window._steerPendingList==='function'){
+      // Check ALL user rows against the pending list — not just rows with display_kind='steer'.
+      // This catches OOB-delivered steers that are persisted as plain user rows.
+      if(typeof window._steerPendingList==='function'){
         const pending=window._steerPendingList();
         const contentText=String(m.display_content||m.content||'').trim();
         const contentHead=contentText.slice(0,60).toLowerCase();
