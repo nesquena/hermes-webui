@@ -7458,16 +7458,21 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           // so the scroll position is relative to the post-collapse DOM. This
           // eliminates the 575px upward jump when the worklog collapses on done.
           if(typeof _armKeepSettledWorklogOpen==='function') _armKeepSettledWorklogOpen(_settledStreamId);
+          // P1 fix: Capture the live snapshot BEFORE the first settled render,
+          // not after the collapse. On desktop, native scroll anchoring is disabled,
+          // collapsing a tall worklog above an unpinned reader moves their answer
+          // before the snapshot is taken. Capturing before the first render retains
+          // the position the reader was viewing.
+          const _doneLiveScrollSnapshot=typeof _captureMessageScrollSnapshot==='function'
+            ? _captureMessageScrollSnapshot()
+            : null;
           syncTopbar();renderMessages({preserveScroll:true});
           if(typeof _disarmKeepSettledWorklogOpen==='function') _disarmKeepSettledWorklogOpen();
           const _collapsedInPlace=typeof _collapseJustSettledWorklogInPlace==='function'
             && _collapseJustSettledWorklogInPlace(_settledStreamId);
           // #7676: in-place finalize; rebuild is fallback.
           const _settledInPlace=_collapsedInPlace||(typeof _finalizeJustSettledTransparentScene==='function'&&_finalizeJustSettledTransparentScene(_settledStreamId));
-          // Capture snapshot AFTER collapse so position is post-collapse-relative.
-          const _doneLiveScrollSnapshot=typeof _captureMessageScrollSnapshot==='function'
-            ? _captureMessageScrollSnapshot()
-            : null;
+          // Use the snapshot captured BEFORE the first settled render (retained through collapse).
           if(!_settledInPlace&&typeof _renderMessagesWithScrollSnapshot==='function'){
             _renderMessagesWithScrollSnapshot({_prescrollSnapshot:_doneLiveScrollSnapshot});
           }else if(!_settledInPlace){

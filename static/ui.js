@@ -9452,7 +9452,16 @@ if(typeof window!=='undefined'){
       _lastMessageKeyScrollIntentMs=now;
       const bottomDistance=el.scrollHeight-el.scrollTop-el.clientHeight;
       if(bottomDistance>120) _lastMessageScrollIntentMs=now;
-    }
+      // P1 fix: Keyboard scroll-up must cancel the chase and unpin the reader.
+      // Without this, the chase keeps pulling toward the bottom while the reader
+      // is trying to scroll up with the keyboard.
+      if(keyDir===-1 && bottomDistance>1){
+        _cancelBottomSettle();
+        _nearBottomCount=0;
+        _scrollPinned=false;
+        _messageUserUnpinned=true;
+      }
+      }
   },{capture:true,passive:true});
   let _scrollRaf=0;
   el.addEventListener('scroll',()=>{
@@ -10251,18 +10260,30 @@ function _smoothFollowBottom(el){
   let _last=0;
   const step=(ts)=>{
     if(_messageUserUnpinned||!_scrollPinned){ _smoothFollowRAF=0; return; }
+    // P1 fix: Check _autoScrollFollow — if disabled, stop the chase.
+    if(typeof window!=='undefined' && window._autoScrollFollow===false){ _smoothFollowRAF=0; return; }
     if(!_last)_last=ts;
     let dt=(ts-_last)/1000;
     // First frame has dt=0, and a harness can call step() with no timestamp
     // (ts undefined -> NaN). Fall back to one 60Hz frame so the velocity math
     // stays finite and the chase always advances.
     if(!Number.isFinite(dt)||dt<=0) dt=1/60;
+    // P1 fix: Cap elapsed step to prevent negative velocity after a pause.
+    // If the tab pauses animation frames, the next dt includes the whole pause.
+    // Negative accel can make _smoothFollowVel negative, pulling the reader far above.
+    // Cap dt to 100ms (6 frames at 60Hz) so a pause doesn't reverse the scroll.
+    if(dt>0.1) dt=0.1;
     _last=ts;
     const target=el.scrollHeight-el.clientHeight;
     const cur=el.scrollTop;
     const diff=target-cur;
     if(diff<=1 && Math.abs(_smoothFollowVel)<1){
-      el.scrollTop=target; _smoothFollowVel=0; _lastScrollTop=el.scrollTop; _smoothFollowRAF=0; return;
+      el.scrollTop=target;
+      // P1 fix: Don't reset velocity to 0 when the chase finishes. Keep the
+      // velocity so the next chase (when scrollIfPinned is called again) starts
+      // from a non-zero velocity instead of from 0. This prevents the viewport
+      // from barely moving while new text grows below it.
+      _lastScrollTop=el.scrollTop; _smoothFollowRAF=0; return;
     }
     // Ease the velocity toward the speed needed to close the gap. The cap is
     // inertia: it limits how fast the velocity can change per second, so a big
@@ -10273,7 +10294,10 @@ function _smoothFollowBottom(el){
     const maxAccel=200;                        // px/s^2 — inertia on the accel ramp
     let accel=(targetVel-_smoothFollowVel)*omega;
     if(accel>maxAccel) accel=maxAccel;
+    // P1 fix: Prevent negative velocity. If accel would make velocity negative,
+    // clamp it to 0 so the reader never gets pulled backward.
     _smoothFollowVel += accel*dt;
+    if(_smoothFollowVel<0) _smoothFollowVel=0;
     // Clamp so the position never overshoots the tail; this is also the smooth
     // deceleration as the gap closes.
     _smoothFollowVel = Math.min(_smoothFollowVel, Math.max(0,diff)/dt);
@@ -10290,7 +10314,13 @@ function _setMessageScrollToBottom(instant){
   // instant = a deliberate jump-to-bottom (End button, a flyout re-snap): write the
   // tail in the same frame so the viewport lands on it immediately. The default
   // (streaming follow) uses the rAF-eased chase for a smooth continuous settle.
-  if(instant){ el.scrollTop=el.scrollHeight; } else { _smoothFollowBottom(el); }
+  if(instant){
+    // P1 fix: Cancel the active chase before an instant bottom write. Otherwise,
+    // the old chase still uses its earlier _smoothFollowStart and writes a lower
+    // position on a later frame, undoing the user's jump.
+    if(_smoothFollowRAF){ cancelAnimationFrame(_smoothFollowRAF); _smoothFollowRAF=0; _smoothFollowVel=0; }
+    el.scrollTop=el.scrollHeight;
+  } else { _smoothFollowBottom(el); }
   _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
   _nearBottomCount=2;
   _scrollPinned=true;
@@ -18702,7 +18732,46 @@ function _prepareLiveAnchorScrollRebuildGuard(scrollSnapshot){
   // raw scrollTop>0 here would mis-classify a pinned reader as unpinned and kill
   // auto-follow. Require an explicit unpin/non-pinned signal instead.
   const readerAwayFromBottom=beforeBottomDistance>250&&(_messageUserUnpinned||_scrollPinned===false);
-  if(!readerAwayFromBottom) return {readerAwayFromBottom:false,release:null};
+  if(!readerAwayFromBottom){
+    // Pinned tail-follower mid-stream: the live-turn rebuild can transiently
+    // SHRINK the content above the viewport (a worklog row settling
+    // tall-spinner -> compact, tool-card row swaps). #msgInner collapses toward
+    // the shrunk content height, #messages scrollHeight drops below
+    // scrollTop+clientHeight, and the browser CLAMPS scrollTop down (no JS write
+    // involved) — a visible scroll-up jump equal to the settled rows' height on
+    // EVERY tool iteration. The chase then glides back from the clamped position
+    // (the "jump back"), repeating per tool call. Arm the same #msgInner
+    // minHeight guard the away-reader path uses so the transient collapse cannot
+    // clamp: scrollHeight stays >= the pre-rebuild height through the sync
+    // stack, scrollTop is never displaced, and the rAF release lands before
+    // paint so the held height is never seen. The chase continues from the
+    // preserved position and closes the net growth smoothly. Liveness matches
+    // the restore path: a live assistant turn on screen counts as streaming
+    // even when S.busy/activeStreamId flicker false between chunks.
+    const streamingActive=(typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy))||!!document.getElementById('liveAssistantTurn');
+    const msgInner=$('msgInner');
+    if(streamingActive&&msgInner&&msgInner.style){
+      const guardPreviousKey='liveAnchorScrollGuardPreviousMinHeight';
+      let previousMinHeight=msgInner.style.minHeight||'';
+      if(msgInner.dataset&&Object.prototype.hasOwnProperty.call(msgInner.dataset,guardPreviousKey)){
+        previousMinHeight=msgInner.dataset[guardPreviousKey]||'';
+      }else if(msgInner.dataset){
+        msgInner.dataset[guardPreviousKey]=previousMinHeight;
+      }
+      const guardHeight=Math.max(messagesEl.scrollHeight,Number(scrollSnapshot.scrollHeight)||0);
+      if(guardHeight>0) msgInner.style.minHeight=`${guardHeight}px`;
+      return {
+        readerAwayFromBottom:false,
+        release:()=>{
+          msgInner.style.minHeight=previousMinHeight;
+          if(msgInner.dataset&&msgInner.dataset[guardPreviousKey]===previousMinHeight){
+            delete msgInner.dataset[guardPreviousKey];
+          }
+        },
+      };
+    }
+    return {readerAwayFromBottom:false,release:null};
+  }
   scrollSnapshot.pinned=false;
   scrollSnapshot.userUnpinned=true;
   scrollSnapshot.bottom=beforeBottomDistance;
@@ -21786,9 +21855,24 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
   // streaming case and the done-event expand. When the chase is idle, start it so
   // the reader glides to the new tail; when running, it picks up the new tail.
   const preBottom=Number(snapshot.bottom)||0;
+  // P1 fix: When the chase is actively gliding, do NOT snap scrollTop to the
+  // restored position. The rebuild grew scrollHeight, so the viewport is now
+  // `diff` px behind the tail — exactly the gap the chase is designed to close
+  // gradually. Snapping to maxTop-preBottom defeats the glide: the chase sees
+  // diff=0, converges immediately with vel=0, and the next chunk repeats the
+  // snap. Leave scrollTop where it is; the chase will ease it toward the new tail.
+  if(chaseActive){
+    // Don't snap — let the chase pick up the new tail on its next frame.
+    // Just sync the tracking vars so sticky-unpin doesn't false-trigger.
+    _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
+    _messageUserUnpinned=false;
+    _scrollPinned=true;
+    _nearBottomCount=2;
+    return true;
+  }
   const restoredTop=Math.max(0,Math.min(maxTop-preBottom,maxTop));
   el.scrollTop=restoredTop;
-  if(!chaseActive && typeof _smoothFollowBottom==='function') _smoothFollowBottom(el);
+  if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(el);
   // Sync the tracking vars so sticky-unpin doesn't false-trigger, and keep the pin state.
   _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
   _messageUserUnpinned=false;
@@ -23407,21 +23491,56 @@ function renderMessages(options){
       if(_isSteerRow(m)&&vi>0){
         const prevEntry=renderVisWithIdx[vi-1];
         if(prevEntry&&_isSteerRow(prevEntry.m)){
-          const _stripOob=(txt)=>{
-            let t=String(txt||'');
-            t=t.replace(/^\[OUT-OF-BAND USER MESSAGE[^\]]*\]\s*/,'');
-            t=t.replace(/^\{STEER_MARKER[_A-Z]*\}\s*/,'');
-            t=t.replace(/\s*\{STEER_MARKER[_A-Z]*\}$/,'');
-            return t.trim();
-          };
-          const prevText=_stripOob(prevEntry.m.display_content||prevEntry.m.content||'');
-          const curText=_stripOob(displayContent);
-          // Combine all adjacent steers into one row
-          steerCombineText=prevText+'\n'+curText;
-          const prevRow=userRows.get(prevEntry.rawIdx);
-          if(prevRow) prevRow.style.display='none';
+          // P1 fix (#4982374696): Check if prevEntry and current entry are actually
+          // adjacent in the full message list. renderVisWithIdx joins the visible
+          // history window to the retained tail across an omitted middle. If both
+          // sides of that gap are Steers, they should NOT be combined even if they
+          // are adjacent in renderVisWithIdx.
+          const prevRawIdx=prevEntry.rawIdx;
+          const curRawIdx=rawIdx;
+          const areActuallyAdjacent=(curRawIdx===prevRawIdx+1);
+          
+          if(areActuallyAdjacent){
+            const _stripOob=(txt)=>{
+              let t=String(txt||'');
+              t=t.replace(/^\[OUT-OF-BAND USER MESSAGE[^\]]*\]\s*/,'');
+              t=t.replace(/^\{STEER_MARKER[_A-Z]*\}\s*/,'');
+              t=t.replace(/\s*\{STEER_MARKER[_A-Z]*\}$/,'');
+              return t.trim();
+            };
+            // P1 fix (#4982374710): Extract text from text parts before combining.
+            // prevEntry.m.content can be a list of text parts, so String() becomes
+            // "[object Object]". Extract text from parts just as the normal render path does.
+            const _extractText=(content)=>{
+              if(Array.isArray(content)){
+                return content.map(p=>typeof p==='string'?p:(p&&p.text)||'').join('').trim();
+              }
+              return String(content||'').trim();
+            };
+            // P1 fix (#4982374696): Accumulate the whole consecutive group.
+            // Check if the previous row was already a combined group (e.g. A+B).
+            // If so, append C to the combined text instead of reading B's stored message.
+            const prevRow=userRows.get(prevRawIdx);
+            let prevText='';
+            if(prevRow&&prevRow._steerCombinedText){
+              // Previous row was a combined group — use its accumulated text
+              prevText=prevRow._steerCombinedText;
+            }else{
+              // Previous row is a single steer — extract its text
+              prevText=_stripOob(_extractText(prevEntry.m.display_content||prevEntry.m.content||''));
+            }
+            const curText=_stripOob(_extractText(displayContent));
+            // Combine all adjacent steers into one row
+            steerCombineText=prevText+'\n'+curText;
+            // Mark this row as a combined group so the next steer can append to it
+            // instead of reading the stored message.
+            if(prevRow) prevRow.style.display='none';
+          }
         }
       }
+      // Store the combined text on the row so the next steer can append to it
+      // instead of reading the stored message. This accumulates the whole
+      // consecutive group (A+B, then A+B+C, etc.).
       const newRawText=steerCombineText;
       const nextRowHtml=`${filesHtml}<div class="msg-body">${_getCachedRender(steerCombineText,isUser)}</div>${footHtml}`;
       const userSessionMsgIdx=_messageSessionIndexForRawIdx(rawIdx);

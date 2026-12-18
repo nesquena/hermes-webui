@@ -1817,10 +1817,26 @@ function _steerSegCount(){
   const blocks=lt?lt.querySelector('.assistant-turn-blocks'):null;
   return blocks?blocks.querySelectorAll(':scope > .assistant-segment').length:0;
 }
+// P1 fix (#4980771701): Store the owning session and stream with each steer entry.
+// This prevents steers from chat A appearing in chat B's composer after switching.
+function _currentSessionId(){ return (typeof S!=='undefined'&&S&&S.session)?S.session.session_id:null; }
+function _currentStreamId(){ return (typeof S!=='undefined'&&S&&S.activeStreamId)?S.activeStreamId:null; }
 // Pending steer area: one row per steer (each typed separately gets its own icon),
 // single-line truncated with an ellipsis. Persists until the AI responds to it.
 function _renderPendingSteerArea(){
-  const pending=_steerPendingList().filter(s=>!s.permanent);
+  const curSession=_currentSessionId();
+  const curStream=_currentStreamId();
+  // Filter: only render steers owned by the current session/stream.
+  const pending=_steerPendingList().filter(s=>{
+    if(s.permanent) return false;
+    // If the steer has no owner (legacy entries), render it (backward compat).
+    if(!s.sessionId) return true;
+    // Render only if it matches the current session.
+    if(s.sessionId!==curSession) return false;
+    // If the steer has a stream owner, it must match the current stream (or both null).
+    if(s.streamId && curStream && s.streamId!==curStream) return false;
+    return true;
+  });
   let area=document.getElementById('steerPendingArea');
   if(!pending.length){ if(area) area.remove(); return; }
   // Pending steers live in the COMPOSER (bottom prompt box), not the scrolling
@@ -1867,9 +1883,31 @@ function _showSteerIndicator(text){
   // optimistically (immediate) and again by _trySteer's success path.
   const existing=_steerPendingList().find(s=>!s.permanent&&String(s.text||'').trim().toLowerCase()===key);
   if(existing) return;
-  _steerPendingList().push({id:'steer-'+Date.now()+'-'+Math.random().toString(36).slice(2,7), text:cleaned, segsAtDelivery:_steerSegCount(), permanent:false});
+  // P1 fix (#4980771701): Store the owning session and stream with each entry.
+  const entry={
+    id:'steer-'+Date.now()+'-'+Math.random().toString(36).slice(2,7),
+    text:cleaned,
+    segsAtDelivery:_steerSegCount(),
+    permanent:false,
+    sessionId:_currentSessionId(),
+    streamId:_currentStreamId(),
+  };
+  _steerPendingList().push(entry);
   if(typeof _setupSteerResponseWatch==='function') _setupSteerResponseWatch();
   _renderPendingSteerArea();
+}
+// P1 fix (#4982749957, #4982753159): Remove the optimistic steer entry when
+// _trySteer fails. Without this, a rejected steer stays marked as pending
+// even though the instruction was not delivered.
+function _removeSteerIndicator(text){
+  const cleaned=_stripSteerOobWrapper(text);
+  const key=String(cleaned||'').trim().toLowerCase();
+  const list=_steerPendingList();
+  const idx=list.findIndex(s=>!s.permanent&&String(s.text||'').trim().toLowerCase()===key);
+  if(idx>=0){
+    list.splice(idx,1);
+    _renderPendingSteerArea();
+  }
 }
 // A steer is "rendered" once it exists as a user row in the live message list.
 // The backend persists every steer (role=user, display_kind=steer), but the
@@ -1883,7 +1921,16 @@ function _steerIsRendered(s){
   const head=target.slice(0,60);
   return S.messages.some(m=>{
     if(m.role!=='user') return false;
-    const c=String(m.content||'').trim();
+    // P1 fix (#4982258329): Read text parts as well as string content.
+    // Persisted Steers can contain a list of text parts, so String(m.content)
+    // becomes "[object Object]". Extract text from parts before matching.
+    let c='';
+    if(Array.isArray(m.content)){
+      // Content is a list of text parts — extract and join
+      c=m.content.map(p=>typeof p==='string'?p:(p&&p.text)||'').join('').trim();
+    }else{
+      c=String(m.content||'').trim();
+    }
     if(!c) return false;
     return c.includes(head)||head.includes(c.slice(0,60));
   });
@@ -2291,6 +2338,9 @@ async function _trySteer(msg, explicitSteer){
         if(typeof autoResize==='function')autoResize();
       }
       if(typeof renderTray==='function')renderTray();
+      // P1 fix (#4982749957, #4982753159): Remove the optimistic steer entry
+      // when upload fails. Without this, a rejected steer stays marked as pending.
+      if(typeof _removeSteerIndicator==='function') _removeSteerIndicator(originalMsg);
     }else{
       await _steerPersistDraftForOwner(ownerSid,originalMsg,explicitSteer,pendingFilesSnapshot);
     }
@@ -2306,6 +2356,9 @@ async function _trySteer(msg, explicitSteer){
         if(typeof autoResize==='function')autoResize();
       }
       if(typeof renderTray==='function')renderTray();
+      // P1 fix (#4982749957, #4982753159): Remove the optimistic steer entry
+      // when steer text is empty.
+      if(typeof _removeSteerIndicator==='function') _removeSteerIndicator(originalMsg);
     }else{
       await _steerPersistDraftForOwner(ownerSid,originalMsg,explicitSteer,pendingFilesSnapshot);
     }
