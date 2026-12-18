@@ -1864,18 +1864,39 @@ function _showSteerIndicator(text){
   if(typeof _setupSteerResponseWatch==='function') _setupSteerResponseWatch();
   _renderPendingSteerArea();
 }
-// Runs on every renderMessages rebuild. A steer is "responded to" once a new
-// assistant segment appears after it was delivered; those steers leave the pending
-// area and combine into the permanent stream box. Steers delivered after the
-// response started stay pending until the next response segment appears.
+// A steer is "rendered" once it exists as a user row in the live message list.
+// The backend persists every steer (role=user, display_kind=steer), but the
+// frontend only renders a truncated window of the session (last ~48 of N), so a
+// steer delivered earlier can be persisted yet absent from S.messages. Matching
+// on the stripped text head lets us confirm the steer actually reached the view.
+function _steerIsRendered(s){
+  if(typeof S==='undefined'||!Array.isArray(S.messages)) return false;
+  const target=String(s.text||'').trim();
+  if(!target) return false;
+  const head=target.slice(0,60);
+  return S.messages.some(m=>{
+    if(m.role!=='user') return false;
+    const c=String(m.content||'').trim();
+    if(!c) return false;
+    return c.includes(head)||head.includes(c.slice(0,60));
+  });
+}
+// Runs on every renderMessages rebuild. A steer leaves the pending composer area
+// only once it is confirmed present in the rendered message list. Promoting a
+// steer that hasn't reached S.messages (e.g. it falls outside the truncated render
+// window) yanks it out of the composer with no stream row to land in, so it just
+// vanishes. Keeping it in the prompt box until it is rendered guarantees a steer
+// either stays in the prompt box or appears in the stream permanently — it never
+// disappears.
 function _reappendSteerIndicator(){
   const pending=_steerPendingList();
   const segs=_steerSegCount();
-  // A steer is responded to once a response segment appears after its delivery.
-  // It leaves the pending composer area; the stream renders it as a normal user
-  // row (role='user', display_kind='steer') when the turn settles — same as a
-  // regular prompt. Consecutive steers answered together show as one prompt.
-  pending.forEach(s=>{ if(!s.permanent && segs>s.segsAtDelivery){ s.permanent=true; s.permSegs=segs; } });
+  const settled=(typeof S!=='undefined' && !S.busy);
+  if(settled){
+    pending.forEach(s=>{
+      if(!s.permanent && _steerIsRendered(s)){ s.permanent=true; s.permSegs=segs; }
+    });
+  }
   _renderPendingSteerArea();
 }
 

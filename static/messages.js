@@ -7451,9 +7451,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           // keep-open, so the collapse render below anchors to the content the
           // reader was actually viewing — not to a stale intermediate state where
           // the worklog was temporarily expanded.
-          const _doneLiveScrollSnapshot=typeof _captureMessageScrollSnapshot==='function'
-            ? _captureMessageScrollSnapshot()
-            : null;
+          //
+          // #done-jump: we now capture the snapshot AFTER the in-place collapse
+          // so the scroll position is relative to the post-collapse DOM. This
+          // eliminates the 575px upward jump when the worklog collapses on done.
           if(typeof _armKeepSettledWorklogOpen==='function') _armKeepSettledWorklogOpen(_settledStreamId);
           syncTopbar();renderMessages({preserveScroll:true});
           if(typeof _disarmKeepSettledWorklogOpen==='function') _disarmKeepSettledWorklogOpen();
@@ -7461,6 +7462,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             && _collapseJustSettledWorklogInPlace(_settledStreamId);
           // #7676: in-place finalize; rebuild is fallback.
           const _settledInPlace=_collapsedInPlace||(typeof _finalizeJustSettledTransparentScene==='function'&&_finalizeJustSettledTransparentScene(_settledStreamId));
+          // Capture snapshot AFTER collapse so position is post-collapse-relative.
+          const _doneLiveScrollSnapshot=typeof _captureMessageScrollSnapshot==='function'
+            ? _captureMessageScrollSnapshot()
+            : null;
           if(!_settledInPlace&&typeof _renderMessagesWithScrollSnapshot==='function'){
             _renderMessagesWithScrollSnapshot({_prescrollSnapshot:_doneLiveScrollSnapshot});
           }else if(!_settledInPlace){
@@ -7478,11 +7483,36 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             // the reader was ~115px above the tail; keep them ~115px above the new tail
             // and glide to it. _doneLiveScrollSnapshot was captured from the live DOM
             // BEFORE the expand, so its bottom gap is the reader's true pre-expand gap.
+            //
+            // After the window restore, the DOM may have collapsed (worklog finalize)
+            // shrinking scrollHeight dramatically (e.g. 1923 -> 976). The reader's
+            // absolute position (1789) now exceeds the new maxTop (842), so clamping
+            // to maxTop puts them at the bottom of the collapsed view — a 947px upward
+            // jump. Instead, preserve the reader's position RELATIVE to the content:
+            // if they were at gap=0 (bottom) of the pre-collapse DOM, keep them at the
+            // bottom of the post-collapse DOM. If they were reading mid-content, keep
+            // them at the same fraction of the content height.
             const _doneEl=document.getElementById('messages');
             if(_doneEl){
+              const _preSh=_doneLiveScrollSnapshot?(Number(_doneLiveScrollSnapshot.scrollHeight)||0):0;
+              const _preTop=_doneLiveScrollSnapshot?(Number(_doneLiveScrollSnapshot.top)||0):0;
               const _preBottom=_doneLiveScrollSnapshot?(Number(_doneLiveScrollSnapshot.bottom)||0):0;
-              const _maxTop=Math.max(0,_doneEl.scrollHeight-_doneEl.clientHeight);
-              _doneEl.scrollTop=Math.max(0,Math.min(_maxTop-_preBottom,_maxTop));
+              const _preCh=_preSh-_preTop-_preBottom; // derive clientHeight from snapshot
+              const _newSh=_doneEl.scrollHeight;
+              const _newCh=_doneEl.clientHeight;
+              const _newMaxTop=Math.max(0,_newSh-_newCh);
+              // If the DOM collapsed (shrink), preserve the reader's fraction of content.
+              // If it expanded (render window grow), preserve bottom-relative gap.
+              let _newTop;
+              if(_preSh>0 && _newSh<_preSh){
+                // DOM shrank — preserve fraction of content height
+                const _frac=_preSh>0?(_preTop+_preCh)/_preSh:1;
+                _newTop=Math.max(0,Math.min(_newMaxTop,Math.round(_frac*_newSh-_newCh)));
+              }else{
+                // DOM grew or same — preserve bottom-relative gap
+                _newTop=Math.max(0,Math.min(_newMaxTop-_preBottom,_newMaxTop));
+              }
+              _doneEl.scrollTop=_newTop;
               _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
               _lastScrollTop=_doneEl.scrollTop;_lastMessageClientHeight=_doneEl.clientHeight;
               if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(_doneEl);
