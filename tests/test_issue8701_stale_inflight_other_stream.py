@@ -309,9 +309,16 @@ def test_windowed_stale_inflight_from_another_stream_shows_the_prompt_once():
     first = _load_passes(
         saved, [_u(PROMPT, 98, _pending=True), _LIVE], "stream-0", passes=1, offset=31, message_count=35
     )
+    # #8895: the loaded rows hold no row that IS the running prompt (its prompt
+    # is only the pending message; the last persisted user row is the previous
+    # turn's "previous question"), so nothing is proven stale and the whole
+    # saved transcript stays: the previous answer AND the running turn's own
+    # saved "current activity" (the live tail re-projects it).
     assert [(r["role"], r["content"], r["displayOnly"]) for r in first["rows"]] == [
         ("user", "previous question", False),
+        ("assistant", "previous answer", False),
         ("user", PROMPT, True),
+        ("assistant", "current activity", False),
         ("tool", "tool output", False),
         ("assistant", "partial", False),
     ], first
