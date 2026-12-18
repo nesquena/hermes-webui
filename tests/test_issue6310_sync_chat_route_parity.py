@@ -2565,6 +2565,11 @@ _P3_IDLESS_TOKEN_THEN_OWNER_HISTORY = [
     {"role": "assistant", "content": "guess 75", "timestamp": 103.0, "id": 4},
 ]
 
+_P3_THREE_OCCURRENCE_HISTORY = _P3_IDLESS_TOKEN_THEN_OWNER_HISTORY + [
+    {"role": "user", "content": "higher", "timestamp": 104.0, "id": 5},
+    {"role": "assistant", "content": "guess 95", "timestamp": 105.0, "id": 6},
+]
+
 
 def test_reconcile_and_dedup_keep_a_later_owner_behind_an_idless_token_owner():
     """The later valid owner must survive behind an id-less token owner."""
@@ -2639,6 +2644,109 @@ def test_sync_chat_keeps_a_later_owner_behind_an_idless_token_owner(
     assert _contents(follow_up.context_messages) == expected + ["done", "finished"], (
         "the cold follow-up context must be the retained history in order "
         f"followed by the new exchange; got {_contents(follow_up.context_messages)}"
+    )
+
+
+def test_reconcile_and_dedup_keep_three_occurrences_behind_an_idless_token_owner():
+    """Every distinct durable id survives beside the retained id-less owner."""
+    from api.streaming import _deduplicate_context_messages
+    from api.streaming import _reconcile_prefix_occurrence_ownership
+
+    reconciled = _reconcile_prefix_occurrence_ownership(
+        copy.deepcopy(_P3_THREE_OCCURRENCE_HISTORY),
+        [],
+        {"token": "current:200", "text": "lower"},
+    )
+    assert _user_owner_pairs(reconciled) == [
+        (None, "historical:100"),
+        (3, None),
+        (5, None),
+    ], (
+        "all three historical owners must survive reconciliation; got "
+        f"owners={_user_owner_pairs(reconciled)}"
+    )
+    deduped = _deduplicate_context_messages(copy.deepcopy(reconciled))
+    assert _user_owner_pairs(deduped) == [
+        (None, "historical:100"),
+        (3, None),
+        (5, None),
+    ], (
+        "id 5 must not be rejected because the kept-id registry also contains "
+        f"None; got owners={_user_owner_pairs(deduped)}"
+    )
+    assert _contents(deduped) == [
+        "higher",
+        "guess 50",
+        "higher",
+        "guess 75",
+        "higher",
+        "guess 95",
+    ], f"the complete ordered context must survive; got {_contents(deduped)}"
+
+
+def test_sync_chat_keeps_three_occurrences_on_cold_follow_up(tmp_path, monkeypatch):
+    """The third prompt survives the real route and its cold follow-up."""
+    sid = "i8574-p3-three-occurrences"
+    expected = [
+        "higher",
+        "guess 50",
+        "higher",
+        "guess 75",
+        "higher",
+        "guess 95",
+        "lower",
+        "guess 90",
+    ]
+    reloaded = _sync_http_send(
+        tmp_path,
+        monkeypatch,
+        sid,
+        copy.deepcopy(_P3_THREE_OCCURRENCE_HISTORY),
+        "lower",
+        "guess 90",
+    )
+    assert reloaded is not None
+    assert _contents(reloaded.context_messages) == expected, (
+        "the persisted model context must keep all three historical inputs; "
+        f"got {_contents(reloaded.context_messages)}"
+    )
+    assert _user_owner_pairs(reloaded.context_messages)[:3] == [
+        (None, "historical:100"),
+        (3, None),
+        (5, None),
+    ], (
+        "the three historical owners must keep their ordered identities; got "
+        f"owners={_user_owner_pairs(reloaded.context_messages)}"
+    )
+    assert _contents(reloaded.messages) == expected, (
+        f"the display transcript must agree; got {_contents(reloaded.messages)}"
+    )
+
+    follow_up = _sync_http_send(
+        tmp_path,
+        monkeypatch,
+        sid,
+        copy.deepcopy(reloaded.context_messages),
+        "done",
+        "finished",
+        reseed=False,
+    )
+    assert follow_up is not None
+    assert _user_owner_pairs(follow_up.context_messages)[:3] == [
+        (None, "historical:100"),
+        (3, None),
+        (5, None),
+    ], (
+        "a cold follow-up must keep all three ordered owners; got "
+        f"owners={_user_owner_pairs(follow_up.context_messages)}"
+    )
+    assert _contents(follow_up.context_messages) == expected + ["done", "finished"], (
+        "the cold follow-up context must retain every occurrence in order; got "
+        f"{_contents(follow_up.context_messages)}"
+    )
+    assert _contents(follow_up.messages) == expected + ["done", "finished"], (
+        "the cold follow-up display must retain every occurrence in order; got "
+        f"{_contents(follow_up.messages)}"
     )
 
 
