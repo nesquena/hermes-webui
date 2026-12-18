@@ -1062,9 +1062,13 @@ def test_established_seal_survives_transient_resolver_failure(_stub_routes, monk
     from api import compression_continuation as cc
 
     routes_mod, started = _stub_routes
-    monkeypatch.setattr(
-        cc, "compression_seal_state", lambda _s: (True, "child0000001", "open")
-    )
+
+    def _seal_state(_s):
+        if getattr(_s, "session_id", None) == "parent000001":
+            return True, "child0000001", "open"
+        return False, None, "unsealed"
+
+    monkeypatch.setattr(cc, "compression_seal_state", _seal_state)
 
     def _boom(*_args, **_kwargs):
         raise RuntimeError("database is locked")
@@ -1108,12 +1112,20 @@ def test_busy_requeue_follows_admission_target_after_late_rotation(
     routes_mod.get_session = lambda sid: sessions[sid]
 
     reads = []
+    rotated = {"done": False}
 
     def _rotating_seal_state(_s):
         reads.append(1)
-        if len(reads) == 1:
+        sid = getattr(_s, "session_id", None)
+        if sid == "parent000001":
             return True, "child0000001", "open"  # caller's early resolution
-        return True, "child0000002", "open"  # admission sees the newer tip
+        if sid == "child0000001":
+            if not rotated["done"]:
+                # The caller's walk sees child-one as the live endpoint.
+                rotated["done"] = True
+                return False, None, "unsealed"
+            return True, "child0000002", "open"  # admission sees the newer tip
+        return False, None, "unsealed"
 
     monkeypatch.setattr(cc, "compression_seal_state", _rotating_seal_state)
 
@@ -1161,4 +1173,134 @@ def test_busy_requeue_follows_admission_target_after_late_rotation(
         assert not config_mod.DEFERRED_PROCESS_WAKEUPS.get("parent000001")
         config_mod.DEFERRED_PROCESS_WAKEUPS.clear()
     assert scheduled == [], "a busy 409 must not arm the unconfirmed retry timer"
+
+
+def test_target_sealed_again_before_locked_reload_refuses_retryably(
+    _stub_routes, monkeypatch
+):
+    """Greptile P1 on #9380: recheck the seal under the target's own lock.
+
+    The archived parent retargets to child-one at the unlocked resolution;
+    child-one is then compressed again (its own turn finished) before the
+    locked reload. The locked ``get_session(session_id)`` returns the
+    now-archived child-one — without a recheck,
+    ``_prepare_chat_start_session_for_stream`` would write pending turn state
+    onto the snapshot instead of the live conversation (child-two), violating
+    "Never reopen a sealed parent". Admission must refuse retryably so the
+    wakeup caller re-defers and re-resolves the lineage on its retry pass.
+    """
+    from api import compression_continuation as cc
+    import api.background_process as bp_mod
+
+    routes_mod, started = _stub_routes
+
+    child2 = _FakeSession("child0000002", parent="child0000001", updated=250.0)
+    sessions = dict(routes_mod.SESSIONS)
+    sessions["child0000002"] = child2
+    routes_mod.get_session = lambda sid: sessions[sid]
+
+    def _seal_state(_s):
+        sid = getattr(_s, "session_id", None)
+        if sid == "parent000001":
+            return True, "child0000001", "open"
+        if sid == "child0000001":
+            # Rotated again between resolution and the locked reload.
+            return True, "child0000002", "open"
+        return False, None, "unsealed"
+
+    monkeypatch.setattr(cc, "compression_seal_state", _seal_state)
+
+    resp = routes_mod.start_session_turn(
+        "parent000001", "background process finished", source="process_wakeup"
+    )
+
+    assert resp == {
+        "error": "compression_continuation_rotated",
+        "_status": 409,
+        "retryable": True,
+        "session_id": "child0000001",
+    }
+    assert started == [], "a target sealed before the locked reload must not run"
+    assert bp_mod._wakeup_refusal_is_transient(resp, 409) is True, (
+        "the rotated refusal must classify transient so the delegation "
+        "delivery attempt is refunded, not consumed"
+    )
+
+
+def test_rotated_refusal_requeues_prompt_and_schedules_bounded_retry(
+    _stub_routes, monkeypatch
+):
+    """The wakeup caller must re-defer AND arm one bounded retry drain.
+
+    The rotated target is durably sealed and never gets another turn
+    teardown, so a plain re-defer would park the prompt on a key nothing
+    drains again. The 409 branch schedules the #7680 one-shot retry timer —
+    but only for the first attempt: the retry drain runs with retry_attempt=1
+    and must not reschedule.
+    """
+    import time
+
+    routes_mod, started = _stub_routes
+    import api.background_process as bp_mod
+    from api import config as config_mod
+
+    def _rotated_start(sid, *args, **kwargs):
+        started.append((sid, kwargs.get("source")))
+        return {
+            "_status": 409,
+            "error": "compression_continuation_rotated",
+            "retryable": True,
+            "session_id": "child0000001",
+        }
+
+    scheduled = []
+    monkeypatch.setattr(routes_mod, "start_session_turn", _rotated_start)
+    monkeypatch.setattr(
+        routes_mod,
+        "_schedule_deferred_wakeup_retry",
+        lambda sid, **kwargs: scheduled.append(sid),
+    )
+
+    with config_mod.DEFERRED_PROCESS_WAKEUPS_LOCK:
+        config_mod.DEFERRED_PROCESS_WAKEUPS.clear()
+
+    bp_mod._start_server_side_wakeup_turn(
+        "child0000001",
+        "[IMPORTANT: Background process proc-r completed (exit_code=0).]",
+        process_id="proc-r",
+    )
+
+    def _wait_for(predicate):
+        deadline = time.time() + 5
+        while time.time() < deadline and not predicate():
+            time.sleep(0.05)
+
+    def _child_entries():
+        with config_mod.DEFERRED_PROCESS_WAKEUPS_LOCK:
+            return list(config_mod.DEFERRED_PROCESS_WAKEUPS.get("child0000001") or [])
+
+    _wait_for(lambda: scheduled or _child_entries())
+    assert scheduled == ["child0000001"], (
+        "the retry timer must be armed once, keyed to the rotated target"
+    )
+    entries = _child_entries()
+    assert entries and entries[0]["wakeup_prompt"].startswith("[IMPORTANT:"), (
+        "the prompt must be re-deferred under the rotated target's key, not dropped"
+    )
+
+    # Bounded: the retry drain's own delivery (retry_attempt=1) must NOT
+    # schedule another timer.
+    scheduled.clear()
+    with config_mod.DEFERRED_PROCESS_WAKEUPS_LOCK:
+        config_mod.DEFERRED_PROCESS_WAKEUPS.clear()
+    bp_mod._start_server_side_wakeup_turn(
+        "child0000001",
+        "[IMPORTANT: Background process proc-r2 completed (exit_code=0).]",
+        process_id="proc-r2",
+        retry_attempt=1,
+    )
+    _wait_for(_child_entries)
+    assert scheduled == [], "the retry drain must not reschedule itself"
+    with config_mod.DEFERRED_PROCESS_WAKEUPS_LOCK:
+        config_mod.DEFERRED_PROCESS_WAKEUPS.clear()
 

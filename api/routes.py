@@ -32208,6 +32208,34 @@ def start_session_turn(
                     "reason": "session_owner_unknown"}
         except KeyError:
             return {"error": "Session not found", "_status": 404}
+        # Recheck the seal under the lock: the target selected above may have
+        # compressed again between the unlocked resolution and this locked
+        # reload (the continuation's own turn finished and rotated it into a
+        # new snapshot). Writing pending turn state onto a sealed row is the
+        # archived-history resurrection this admission exists to prevent
+        # ("Never reopen a sealed parent"): refuse retryably so the wakeup
+        # caller re-defers and re-resolves the lineage on its next pass
+        # (#9380 review, greptile P1 — wakeups reach archived history).
+        try:
+            from api.compression_continuation import compression_seal_state
+
+            _target_sealed, _target_tip, _target_seal_state = compression_seal_state(s)
+        except Exception:
+            _target_sealed, _target_tip, _target_seal_state = False, None, "unsealed"
+        if _target_sealed:
+            logger.warning(
+                "start_session_turn: target %s rotated after resolution "
+                "(now sealed, tip=%s); refusing retryably instead of writing "
+                "pending state onto an archived snapshot",
+                session_id,
+                _target_tip,
+            )
+            return {
+                "error": "compression_continuation_rotated",
+                "_status": 409,
+                "retryable": True,
+                "session_id": session_id,
+            }
         if clear_process_wakeup_pause_if_model_changed(
             s,
             model=model,
