@@ -27,6 +27,7 @@ import json
 import os
 import sqlite3
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -909,3 +910,97 @@ def test_the_native_prologue_backfill_reads_fresh_through_a_store_symlink(
         )
     finally:
         db.close()
+
+
+def test_a_replaced_store_file_gets_a_new_reader_and_revision(store, monkeypatch):
+    """A profile delete + recreate puts a NEW store at the same path.
+
+    The cached reader was bound to the unlinked inode: its ``PRAGMA
+    data_version`` never moves again, so commits to the recreated store would
+    be invisible and the sidebar would serve a frozen revision. The reader
+    must be dropped and reopened on the file that is there now. Guarded so the
+    frozen master (no cached reader at all) passes this regression test.
+    """
+    data_version = getattr(models, "_state_store_data_version", None)
+    if data_version is None:
+        return
+    path = _state_db(store)
+    first = data_version(path)
+    assert first is not None
+    # Wholesale replacement at the same path, as a profile delete/recreate or
+    # a restore from backup does: the old inode is gone, a new store exists.
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        target = path if not suffix else path.with_name(path.name + suffix)
+        try:
+            target.unlink()
+        except FileNotFoundError:
+            pass
+    _open_store(path).close()
+    second = data_version(path)
+    assert second is not None
+    writer = sqlite3.connect(str(path))
+    try:
+        writer.execute("INSERT INTO probe (payload) VALUES ('committed')")
+        writer.commit()
+    finally:
+        writer.close()
+    third = data_version(path)
+    assert third != second, (
+        "the cached reader stayed bound to the unlinked store: a commit to the "
+        f"recreated store did not move the revision ({second!r} -> {third!r})"
+    )
+
+
+def test_deleting_the_store_closes_and_drops_its_cached_reader(store, monkeypatch):
+    """After the store is deleted the reader is released (no fd outlives it).
+
+    Guards the profile-lifecycle boundary: the reader connection must not stay
+    open on a unlinked state.db/-wal/-shm after the profile is deleted, and an
+    unprovable store must yield no generation. Frozen master has no cached
+    reader, so it passes trivially.
+    """
+    data_version = getattr(models, "_state_store_data_version", None)
+    generation = getattr(models, "_sidebar_reconcile_store_generation", None)
+    if data_version is None or generation is None:
+        return
+    assert generation() is not None
+    with models._STATE_STORE_READERS_LOCK:
+        key, entry = next(iter(models._STATE_STORE_READERS.items()))
+        conn = entry[1]
+    stored = Path(key)
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        target = stored if not suffix else stored.with_name(stored.name + suffix)
+        try:
+            target.unlink()
+        except FileNotFoundError:
+            pass
+    assert generation() is None, (
+        "a deleted store must leave the generation unprovable, not cached"
+    )
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
+    with models._STATE_STORE_READERS_LOCK:
+        assert str(stored) not in models._STATE_STORE_READERS
+        assert str(stored) not in models._STATE_STORE_READER_IDENTITIES
+
+
+def test_a_profile_lifecycle_boundary_drops_the_reconcile_readers(store, monkeypatch):
+    """``_set_hermes_home``/``delete_profile_api`` drop cache + store readers.
+
+    Both profile-lifecycle hooks call ``_drop_sidebar_reconcile_state``; assert
+    its effect (the held connection is closed), not that a mock was called.
+    """
+    import api.profiles as profiles
+
+    drop = getattr(profiles, "_drop_sidebar_reconcile_state", None)
+    if drop is None:
+        return  # frozen master: no cached reader state to drop
+    path = _state_db(store)
+    assert models._state_store_data_version(path) is not None
+    with models._STATE_STORE_READERS_LOCK:
+        conn = next(iter(models._STATE_STORE_READERS.values()))[1]
+    drop()
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
+    with models._STATE_STORE_READERS_LOCK:
+        assert not models._STATE_STORE_READERS

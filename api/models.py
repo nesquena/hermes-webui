@@ -48,6 +48,7 @@ from api.agent_sessions import (
     read_assigned_project_row_counts,
     read_importable_agent_session_rows,
     read_session_lineage_metadata,
+    state_db_readonly_uri,
 )
 from api.process_event_utils import (
     stamp_message_source,
@@ -13864,7 +13865,25 @@ _STATE_STORE_READERS_MAX = 8
 _STATE_STORE_READERS: 'collections.OrderedDict[str, tuple[int, sqlite3.Connection]]' = (
     collections.OrderedDict()
 )
+# File identity ``(st_dev, st_ino)`` of the store each cached reader actually
+# opened, kept beside the connection (the value layout stays ``(seq, conn)``).
+# A path is only a name: after a profile is deleted and recreated (or a store
+# restored) the same path names a NEW file, while the cached connection still
+# talks to the unlinked inode -- its ``data_version`` is frozen and the new
+# store's commits are invisible. A lookup therefore reuses a reader only while
+# the path still resolves to the file the reader opened; otherwise the stale
+# connection is closed and dropped before a fresh one is opened.
+_STATE_STORE_READER_IDENTITIES: 'dict[str, tuple[int, int]]' = {}
 _STATE_STORE_READER_SEQ = 0
+
+
+def _state_store_file_identity(path):
+    """``(st_dev, st_ino)`` of the file at *path*, or None when it is gone."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (int(getattr(st, 'st_dev', 0)), int(getattr(st, 'st_ino', 0)))
 
 
 def _close_state_store_readers() -> None:
@@ -13876,15 +13895,31 @@ def _close_state_store_readers() -> None:
             except Exception:
                 pass
         _STATE_STORE_READERS.clear()
+        _STATE_STORE_READER_IDENTITIES.clear()
+
+
+def _drop_state_store_reader_path(path) -> None:
+    """Close and forget any reader cached for *path* (store gone/replaced)."""
+    key = str(path)
+    with _STATE_STORE_READERS_LOCK:
+        entry = _STATE_STORE_READERS.pop(key, None)
+        _STATE_STORE_READER_IDENTITIES.pop(key, None)
+        if entry is not None:
+            try:
+                entry[1].close()
+            except Exception:
+                pass
 
 
 def _drop_state_store_reader(path, seq) -> None:
     """Forget one reader so the next attempt opens a fresh connection."""
+    key = str(path)
     with _STATE_STORE_READERS_LOCK:
-        entry = _STATE_STORE_READERS.get(str(path))
+        entry = _STATE_STORE_READERS.get(key)
         if entry is None or entry[0] != seq:
             return
-        _STATE_STORE_READERS.pop(str(path), None)
+        _STATE_STORE_READERS.pop(key, None)
+        _STATE_STORE_READER_IDENTITIES.pop(key, None)
         try:
             entry[1].close()
         except Exception:
@@ -13899,15 +13934,28 @@ def _state_store_reader(path):
     tolerating it.
     """
     key = str(path)
+    identity = _state_store_file_identity(key)
     with _STATE_STORE_READERS_LOCK:
         entry = _STATE_STORE_READERS.get(key)
         if entry is not None:
-            _STATE_STORE_READERS.move_to_end(key)
-            return entry
+            if identity is not None and _STATE_STORE_READER_IDENTITIES.get(key) == identity:
+                _STATE_STORE_READERS.move_to_end(key)
+                return entry
+            # The path names another file now (a profile deleted and recreated,
+            # a restored backup) or nothing at all: the cached connection talks
+            # to an unlinked inode, so close it and start over.
+            _STATE_STORE_READERS.pop(key, None)
+            _STATE_STORE_READER_IDENTITIES.pop(key, None)
+            try:
+                entry[1].close()
+            except Exception:
+                pass
+    if identity is None:
+        raise FileNotFoundError(f"agent state.db not found: {key}")
     # Opened outside the lock: ``connect`` may block on an FS the writer is
     # using, and it must not stall every other thread's lookup.
     conn = sqlite3.connect(
-        f"{Path(path).as_uri()}?mode=ro", uri=True, timeout=1.0,
+        state_db_readonly_uri(Path(path).resolve()), uri=True, timeout=1.0,
         check_same_thread=False,
     )
     seq = 0
@@ -13925,6 +13973,11 @@ def _state_store_reader(path):
                 pass
             return existing
         _STATE_STORE_READERS[key] = (seq, conn)
+        # Re-stat after the connect so the recorded identity is the file this
+        # connection actually opened, not one that was swapped in between.
+        opened_identity = _state_store_file_identity(key)
+        if opened_identity is not None:
+            _STATE_STORE_READER_IDENTITIES[key] = opened_identity
         while len(_STATE_STORE_READERS) > _STATE_STORE_READERS_MAX:
             # ``popitem()`` returns ``(key, value)`` and the value is the stored
             # ``(seq, connection)`` pair — so the connection is the SECOND element
@@ -13934,6 +13987,7 @@ def _state_store_reader(path):
             # (still answering queries) until the garbage collector reached it, a
             # slow file-descriptor leak on a store with many profiles.
             _evicted_key, (_evicted_seq, evicted) = _STATE_STORE_READERS.popitem(last=False)
+            _STATE_STORE_READER_IDENTITIES.pop(_evicted_key, None)
             try:
                 evicted.close()
             except Exception:
@@ -13998,6 +14052,10 @@ def _sidebar_reconcile_store_generation(*, profile=None):
         return None
     main = _state_file_signature(db_path)
     if main is None or main == _UNREADABLE_STATE_FILE:
+        # The store this reader was opened on is gone (a deleted profile, a
+        # moved state dir) or cannot be proved: release the cached connection
+        # instead of keeping an fd on an unlinked inode.
+        _drop_state_store_reader_path(db_path)
         return None
     companions = (
         _state_file_signature(db_path.with_name(db_path.name + '-wal')),
