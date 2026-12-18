@@ -23383,10 +23383,25 @@ function renderMessages(options){
       let row=_msgNodeRecycleEnabled?_recycleStash.get(rawIdx):null;
       if(row&&(!row.classList.contains('msg-row')||row.classList.contains('assistant-turn'))) row=null;
       if(row) row.style.display=''; // reset any display:none from steer-merge hiding
+      // Hide steer rows in the stream while the steer is still pending in the composer.
+      // The steer is only visible in the composer until the done event promotes it.
+      // Once promoted (removed from _steerPending), the stream row becomes visible.
+      const _isSteerRow=(m)=>m&&m.role==='user'&&(m.display_kind==='steer'||String(m.content||'').includes('[OUT-OF-BAND USER MESSAGE')||String(m.content||'').includes('{STEER_MARKER'));
+      if(_isSteerRow(m)&&typeof window._steerPendingList==='function'){
+        const pending=window._steerPendingList();
+        const contentText=String(m.display_content||m.content||'').trim();
+        const contentHead=contentText.slice(0,60).toLowerCase();
+        const isPending=pending.some(s=>!s.permanent&&String(s.text||'').trim().toLowerCase().slice(0,60)===contentHead);
+        if(isPending){
+          row.style.display='none';
+          inner.appendChild(row);
+          userRows.set(rawIdx, row);
+          continue;
+        }
+      }
       // Steer combining: if this is a steer and the previous rendered message was also
       // a steer, combine them into one row. All adjacent steers combine — no topic analysis.
       let steerCombineText=String(displayContent).trim();
-      const _isSteerRow=(m)=>m&&m.role==='user'&&(m.display_kind==='steer'||String(m.content||'').includes('[OUT-OF-BAND USER MESSAGE')||String(m.content||'').includes('{STEER_MARKER'));
       if(_isSteerRow(m)&&vi>0){
         const prevEntry=renderVisWithIdx[vi-1];
         if(prevEntry&&_isSteerRow(prevEntry.m)){
