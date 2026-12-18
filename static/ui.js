@@ -23212,7 +23212,21 @@ function renderMessages(options){
     if(!isUser&&_isMarkerOnlyAssistantCompressionMessage(m)){
       content='**Error:** No response received after context compression. Please retry.';
     }
-    const displayContent=isUser?_stripAttachedFilesMarkerForDisplay(_stripWorkspaceDisplayPrefix(content)):content;
+    // Strip OOB steer marker from user rows: the raw [OUT-OF-BAND USER MESSAGE ...] wrapper
+    // should not leak into the display. Extract the user's actual text.
+    const _stripOobMarker=(txt)=>{
+      if(!isUser) return txt;
+      let t=String(txt||'');
+      // Strip [OUT-OF-BAND USER MESSAGE ...] header
+      t=t.replace(/^\[OUT-OF-BAND USER MESSAGE[^\]]*\]\s*/,'');
+      // Strip [/OUT-OF-BAND USER MESSAGE] footer
+      t=t.replace(/\s*\[\/OUT-OF-BAND USER MESSAGE\]\s*$/,'');
+      // Strip {STEER_MARKER...} wrappers
+      t=t.replace(/^\{STEER_MARKER[_A-Z]*\}\s*/,'');
+      t=t.replace(/\s*\{STEER_MARKER[_A-Z]*\}$/,'');
+      return t;
+    };
+    const displayContent=isUser?_stripAttachedFilesMarkerForDisplay(_stripWorkspaceDisplayPrefix(_stripOobMarker(content))):content;
     const rowDisplayContent=displayContent;
     if(!isUser&&_isAssistantEmptyPlaceholderContent(m, displayContent)){
       content='';
