@@ -1684,7 +1684,7 @@ def _builtin_provider_id_for_display_label(value: object, config_obj: dict | Non
 
     * it is an exact full-label match (case-insensitive, whitespace collapsed) of exactly one
       built-in provider, and is not itself a provider id, alias, catalog key, ``custom:``/``@``
-      value or plugin model provider;
+      value, plugin model provider or alias a plugin model provider declares;
     * that provider id is the owning profile's own configured provider: ``model.provider`` of
       *config_obj* (the owning profile's config; the active config when None), or of the Agent's
       managed config overlay when that sets it, compared exactly after lowercasing and stripping
@@ -1710,7 +1710,15 @@ def _builtin_provider_id_for_display_label(value: object, config_obj: dict | Non
     if key in _PROVIDER_MODELS or key in _PROVIDER_ALIASES or key in _PROVIDER_ALIASES.values():
         return None
     try:
-        if _is_plugin_model_provider(key):
+        from providers import list_providers
+
+        # A plugin model provider may declare the label as one of its aliases: the Agent then
+        # routes the label to that plugin, so it is not the built-in's display label here.
+        if _is_plugin_model_provider(key) or any(
+            key == _provider_display_label_key(alias)
+            for profile in list_providers()
+            for alias in (getattr(profile, "aliases", ()) or ())
+        ):
             return None
         active_config = get_config()
     except Exception:

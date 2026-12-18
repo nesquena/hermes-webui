@@ -101,6 +101,19 @@ def managed(monkeypatch):
     return reader
 
 
+@pytest.fixture(autouse=True)
+def plugin_providers_without_agent(monkeypatch):
+    """Without an Agent the ``providers`` package is absent, and the mapper then keeps every value
+    (it can't rule out a plugin alias). Give such runs an empty plugin list so the rule is exercised
+    the same way with any Agent and with none; a real Agent's own list is left untouched."""
+    try:
+        import providers  # noqa: F401
+    except Exception:
+        module = types.ModuleType("providers")
+        module.list_providers = lambda: []
+        monkeypatch.setitem(sys.modules, "providers", module)
+
+
 @pytest.fixture
 def plain_config(monkeypatch):
     """Active (ambient) config: configured provider openai-codex, no custom providers."""
@@ -1345,3 +1358,55 @@ def test_a_model_that_is_not_a_bare_id_keeps_masters_routing(plain_config, monke
         without_mapping = routes._resolve_compatible_session_model_state(model, label)
     assert calls == []
     assert resolved == without_mapping
+
+
+# ── R13 (A2): a label a plugin model provider declares as an alias is the plugin's ───────
+
+
+def _install_plugin_providers(monkeypatch, profiles_or_error):
+    """Stand-in ``providers`` package: ``list_providers()`` returns the given profiles (or
+    raises the given error). Plugin-ID discovery is isolated so its cache is never filled."""
+    module = types.ModuleType("providers")
+
+    def list_providers():
+        if isinstance(profiles_or_error, Exception):
+            raise profiles_or_error
+        return list(profiles_or_error)
+
+    module.list_providers = list_providers
+    monkeypatch.setitem(sys.modules, "providers", module)
+    monkeypatch.setattr(config, "_is_plugin_model_provider", lambda _key: False)
+
+
+_RELAY = SimpleNamespace(name="review-codex-relay", aliases=("openai codex",))
+
+
+@pytest.mark.parametrize("label", ["openai codex", "OpenAI Codex", "  OPENAI   codex "])
+def test_a_label_a_plugin_declares_as_an_alias_is_kept(plain_config, monkeypatch, label):
+    """Codex r13: with model.provider openai-codex and a plugin aliasing "openai codex", the Agent
+    routes that label to the plugin, so the label must not be rewritten to openai-codex."""
+    _install_plugin_providers(monkeypatch, [_RELAY])
+    assert config._builtin_provider_id_for_display_label(label) is None
+    assert _resolved_provider(monkeypatch, dict(_NO_CUSTOM_CONFIG), label, model="relay-model") != "openai-codex"
+
+
+@pytest.mark.parametrize("label", ["openai codex", "OpenAI Codex"])
+def test_a_plugin_aliased_label_keeps_masters_stored_value(plain_config, monkeypatch, label):
+    _install_plugin_providers(monkeypatch, [_RELAY])
+    assert _resolved_provider(monkeypatch, dict(_NO_CUSTOM_CONFIG), label, model="relay-model") == "openai codex"
+
+
+def test_a_plugin_alias_for_another_label_does_not_block_mapping(plain_config, monkeypatch):
+    """The reporter's heal still works when plugins declare unrelated aliases (or none)."""
+    _install_plugin_providers(monkeypatch, [
+        SimpleNamespace(name="other-relay", aliases=("lm studio",)),
+        SimpleNamespace(name="no-aliases", aliases=None),
+        SimpleNamespace(name="no-attr"),
+    ])
+    assert config._builtin_provider_id_for_display_label("OpenAI Codex") == "openai-codex"
+
+
+def test_unreadable_plugin_providers_keep_the_value(plain_config, monkeypatch):
+    """If the plugin list can't be read, a plugin alias can't be ruled out: preserve (fail closed)."""
+    _install_plugin_providers(monkeypatch, RuntimeError("plugin discovery failed"))
+    assert config._builtin_provider_id_for_display_label("OpenAI Codex") is None
