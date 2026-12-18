@@ -1836,46 +1836,7 @@ function _renderPendingSteerArea(){
     row.appendChild(icon); row.appendChild(body); area.appendChild(row);
   });
 }
-// Permanent steer box: ALL steers the AI has responded to combine into ONE box in
-// the stream (keyed so it is sticky across renderMessages rebuilds), placed right
-// before the response segment(s) that answer them. Consecutive steers answered
-// together show together in this single box; steers not yet answered stay pending.
-function _renderPermanentSteerBox(){
-  const permanent=_steerPendingList().filter(s=>s.permanent);
-  const inner=document.getElementById('msgInner'); if(!inner) return;
-  // Group permanent steers by the response (permSegs) that answered them.
-  const groups={};
-  permanent.forEach(s=>{ const g=String(s.permSegs); (groups[g]=groups[g]||[]).push(s); });
-  // Remove boxes whose group no longer has permanent steers.
-  inner.querySelectorAll('.steer-permanent-box').forEach(b=>{ if(!groups[b.dataset.group]) b.remove(); });
-  const lt=document.getElementById('liveAssistantTurn');
-  const blocks=lt?lt.querySelector('.assistant-turn-blocks'):null;
-  const segs=blocks?blocks.querySelectorAll(':scope > .assistant-segment'):[];
-  Object.keys(groups).forEach(g=>{
-    const gsteers=groups[g];
-    let box=inner.querySelector(`.steer-permanent-box[data-group="${g}"]`);
-    if(!box){
-      box=document.createElement('div'); box.className='steer-permanent-box'; box.dataset.group=g;
-      const icon=document.createElement('span'); icon.className='steer-badge';
-      const body=document.createElement('span'); body.className='steer-body';
-      box.appendChild(icon); box.appendChild(body);
-      if(blocks){ if(segs.length>=2) blocks.insertBefore(box,segs[segs.length-1]); else blocks.appendChild(box); }
-      else inner.appendChild(box);
-      // Inserting the box must NOT snap the scroll back up to it. Keep the
-      // bottom-follow chase active so the view stays on the newest content.
-      const el2=document.getElementById('messages');
-      if(el2&&typeof _smoothFollowBottom==='function'){ _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2; _smoothFollowBottom(el2); }
-    }
-    box.querySelector('.steer-badge').textContent=gsteers.length>1?(gsteers.length+' Steers'):'Steer';
-    const body=box.querySelector('.steer-body');
-    body.innerHTML='';
-    gsteers.forEach((s,i)=>{
-      const line=document.createElement('span'); line.className='steer-line'; line.textContent=s.text;
-      body.appendChild(line);
-      if(i<gsteers.length-1) body.appendChild(document.createElement('br'));
-    });
-  });
-}
+
 // Watch for new assistant response segments appearing in the live turn. When the
 // AI starts producing a segment after a steer was delivered, that steer is being
 // responded to — promote it (individually) from the pending area to its permanent
@@ -1899,14 +1860,9 @@ function _setupSteerResponseWatch(){
   mo.observe(document.body,{childList:true,subtree:true});
 }
 function _showSteerIndicator(text){
-  const inner=document.getElementById('msgInner'); if(!inner) return;
   _steerPendingList().push({id:'steer-'+Date.now()+'-'+Math.random().toString(36).slice(2,7), text:_stripSteerOobWrapper(text), segsAtDelivery:_steerSegCount(), permanent:false});
   if(typeof _setupSteerResponseWatch==='function') _setupSteerResponseWatch();
-  const el2=document.getElementById('messages');
-  if(el2&&typeof _smoothFollowBottom==='function'){ _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2; _smoothFollowBottom(el2); }
   _renderPendingSteerArea();
-  _renderPermanentSteerBox();
-  if(!el2&&typeof scrollToBottom==='function') scrollToBottom();
 }
 // Runs on every renderMessages rebuild. A steer is "responded to" once a new
 // assistant segment appears after it was delivered; those steers leave the pending
@@ -1915,13 +1871,12 @@ function _showSteerIndicator(text){
 function _reappendSteerIndicator(){
   const pending=_steerPendingList();
   const segs=_steerSegCount();
-  // A steer becomes permanent once a response segment appears after its delivery.
-  // Record the segment count at that moment (permSegs): steers promoted in the
-  // SAME response (same permSegs) are answered together and share one box;
-  // steers promoted in different responses get separate boxes.
+  // A steer is responded to once a response segment appears after its delivery.
+  // It leaves the pending composer area; the stream renders it as a normal user
+  // row (role='user', display_kind='steer') when the turn settles — same as a
+  // regular prompt. Consecutive steers answered together show as one prompt.
   pending.forEach(s=>{ if(!s.permanent && segs>s.segsAtDelivery){ s.permanent=true; s.permSegs=segs; } });
   _renderPendingSteerArea();
-  _renderPermanentSteerBox();
 }
 
 function _showSteerRecovery(msg, explicitSteer, fallback) {

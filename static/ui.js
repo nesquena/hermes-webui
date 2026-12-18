@@ -21772,9 +21772,17 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
   // the smooth chase instead of snapping up to the steer box.
   const streamingActive=(typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy))||!!document.getElementById('liveAssistantTurn');
   if(chaseActive||streamingActive){
-    // Don't write scrollTop — let the chase glide. When the chase is idle but a stream
-    // is active (it converged between chunks), START the chase so the reader glides to
-    // the new tail instead of snapping. When already running, it picks up the new tail.
+    // The innerHTML wipe in renderMessages collapses #msgInner to zero height,
+    // clamping scrollTop down (the -217px jump). Restore the PRE-wipe position
+    // from the snapshot so the viewport stays put across the rebuild. This runs
+    // synchronously after the rebuild in the same frame, so the reader never
+    // sees the clamped state — they only see the restored position, and the
+    // chase glides from there to the new tail.
+    const preWipeTop=Number(snapshot.top)||0;
+    el.scrollTop=Math.max(0,Math.min(preWipeTop,maxTop));
+    // When the chase is idle but a stream is active (it converged between chunks),
+    // START the chase so the reader glides to the new tail instead of snapping.
+    // When already running, it picks up the new tail from the restored position.
     if(!chaseActive) _smoothFollowBottom(el);
     // Sync the tracking vars so sticky-unpin doesn't false-trigger, and keep the pin state.
     _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
