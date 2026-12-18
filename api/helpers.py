@@ -1000,6 +1000,32 @@ _VAULT_FINGERPRINT_SALT = os.urandom(32)
 _VAULT_REGISTRY_ABSENT = "<no-vault-redaction-registry>"
 
 
+def _vault_registry_owner(agent_redact):
+    """``(module, registry)`` owning the profile-scoped vault value registry.
+
+    The installed Agent keeps ``_VAULT_REDACTION_VALUES`` in a sibling module
+    (``agent.redact_vault_values``) and ``agent.redact`` only re-exports the
+    register/clear functions, so the registry is resolved through the module
+    that *defines* ``register_vault_redaction_value()`` first and falls back to
+    ``agent.redact`` for an Agent that keeps both in one module. ``(None, None)``
+    means no registry was found on either candidate.
+    """
+    candidates = []
+    register = getattr(agent_redact, "register_vault_redaction_value", None)
+    module_name = getattr(register, "__module__", None)
+    if isinstance(module_name, str) and module_name:
+        owner = sys.modules.get(module_name)
+        if owner is not None:
+            candidates.append(owner)
+    if agent_redact not in candidates:
+        candidates.append(agent_redact)
+    for module in candidates:
+        registry = getattr(module, "_VAULT_REDACTION_VALUES", _REDACTION_POLICY_MISSING)
+        if registry is not _REDACTION_POLICY_MISSING:
+            return module, registry
+    return None, None
+
+
 def _vault_registry_state():
     """``(fingerprint, present)`` for the profile-scoped vault value registry.
 
@@ -1037,12 +1063,24 @@ def _vault_registry_state():
         from agent import redact as agent_redact
     except Exception:
         return (_VAULT_REGISTRY_ABSENT, False)
-    registry = getattr(agent_redact, "_VAULT_REDACTION_VALUES", _REDACTION_POLICY_MISSING)
-    if registry is _REDACTION_POLICY_MISSING:
+    owner, registry = _vault_registry_owner(agent_redact)
+    if owner is None:
+        # The function can register a value but its registry is not locatable:
+        # serving a cached mask from before an unseen registration would keep
+        # the value in clear, so this is unknown, never absent.
+        if getattr(agent_redact, "register_vault_redaction_value", None) is not None:
+            return (None, True)
         return (_VAULT_REGISTRY_ABSENT, False)
     try:
-        scope = agent_redact._vault_scope()
-        lock = agent_redact._VAULT_REDACTION_LOCK
+        scope_fn = getattr(owner, "_vault_scope", None) or getattr(
+            agent_redact, "_vault_scope", None
+        )
+        lock = getattr(owner, "_VAULT_REDACTION_LOCK", _REDACTION_POLICY_MISSING)
+        if lock is _REDACTION_POLICY_MISSING:
+            lock = getattr(agent_redact, "_VAULT_REDACTION_LOCK", _REDACTION_POLICY_MISSING)
+        if scope_fn is None or lock is _REDACTION_POLICY_MISSING:
+            raise LookupError("vault registry scope or lock is not exposed")
+        scope = scope_fn()
     except Exception:
         return (None, True)
     try:

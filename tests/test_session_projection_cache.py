@@ -966,3 +966,121 @@ def test_unreadable_vault_registry_names_fail_closed(env):
         assert env.projection_calls == 2, (
             "an unknown policy identity must disable reuse rather than risk a stale mask"
         )
+
+
+def _stub_current_agent_redact():
+    """Agent stub laid out like the current installed Agent.
+
+    The registry lives in ``agent.redact_vault_values``; ``agent.redact`` only
+    re-exports the register/clear functions, so ``_VAULT_REDACTION_VALUES`` is
+    absent from the module the pre-fix lookup inspected.
+    """
+    import threading
+    import types
+
+    vault = types.ModuleType("agent.redact_vault_values")
+    vault._VAULT_REDACTION_VALUES = {}
+    vault._VAULT_REDACTION_LOCK = threading.Lock()
+    vault._vault_scope = lambda: None
+
+    def register_vault_redaction_value(value):
+        with vault._VAULT_REDACTION_LOCK:
+            vault._VAULT_REDACTION_VALUES.setdefault(vault._vault_scope(), {})[value] = True
+
+    def clear_vault_redaction_values():
+        with vault._VAULT_REDACTION_LOCK:
+            vault._VAULT_REDACTION_VALUES.clear()
+
+    vault.register_vault_redaction_value = register_vault_redaction_value
+    vault.clear_vault_redaction_values = clear_vault_redaction_values
+    register_vault_redaction_value.__module__ = "agent.redact_vault_values"
+    clear_vault_redaction_values.__module__ = "agent.redact_vault_values"
+
+    redact = types.ModuleType("agent.redact")
+    redact.register_vault_redaction_value = register_vault_redaction_value
+    redact.clear_vault_redaction_values = clear_vault_redaction_values
+    package = types.ModuleType("agent")
+    package.redact = redact
+    package.redact_vault_values = vault
+    return {"agent": package, "agent.redact": redact, "agent.redact_vault_values": vault}
+
+
+def test_vault_registry_located_through_defining_module(env):
+    """The registry is found through the module defining the register function.
+
+    The current Agent re-exports only the functions from ``agent.redact``; the
+    registry itself lives in the sibling ``agent.redact_vault_values``. A
+    registration there must move the policy identity so a primed payload is
+    not served a stale mask (and clearing must move it again).
+    """
+    import sys
+    from unittest import mock
+
+    import api.helpers as helpers
+
+    modules = _stub_current_agent_redact()
+    redact = modules["agent.redact"]
+    with mock.patch.dict(sys.modules, modules):
+        before_fp, before_present = helpers._vault_registry_state()
+        assert before_fp not in (None, helpers._VAULT_REGISTRY_ABSENT), (
+            "a readable registry must not read as absent or unknown"
+        )
+        assert before_present is False, "an empty registry must not claim values"
+        before_policy = helpers.redaction_policy_fingerprint()
+        assert before_policy is not None and before_policy[1] == before_fp
+
+        env.save("proj_sibling", ["hello", "again"])
+        first = env.get("proj_sibling")
+        assert env.projection_calls == 1
+        assert _Env.contents(first) == ["hello", "again"]
+        env.get("proj_sibling")
+        assert env.projection_calls == 1, "the unchanged payload must stay a cache hit"
+
+        redact.register_vault_redaction_value("vault-synthetic-sibling-4d9a")
+        after_fp, after_present = helpers._vault_registry_state()
+        assert after_present is True
+        assert after_fp != before_fp, (
+            "registering through the re-exported function must move the "
+            "vault fingerprint the payload key carries"
+        )
+        after_policy = helpers.redaction_policy_fingerprint()
+        assert after_policy is not None and after_policy[1] == after_fp
+        assert after_policy != before_policy
+
+        env.get("proj_sibling")
+        assert env.projection_calls == 2, (
+            "a vault registration must not be served the pre-registration projection"
+        )
+
+        redact.clear_vault_redaction_values()
+        cleared_fp, cleared_present = helpers._vault_registry_state()
+        assert cleared_fp == before_fp, "unregistering must move the identity back"
+        assert cleared_present is False
+        env.get("proj_sibling")
+        assert env.projection_calls == 3, (
+            "an unregistration must not be served the payload primed with the value"
+        )
+
+
+def test_vault_registry_function_without_registry_fails_closed(env):
+    """A register function whose registry cannot be found is unknown, not absent.
+
+    The function proves registration is possible, so an unlocatable registry
+    must disable caching (``(None, True)``) instead of reporting absence and
+    keeping a possibly stale mask.
+    """
+    import sys
+    from unittest import mock
+
+    import api.helpers as helpers
+
+    def register_vault_redaction_value(value):
+        raise AssertionError("the state probe must not call the register function")
+
+    register_vault_redaction_value.__module__ = "agent.redact_vault_values_absent"
+    package, module = _stub_agent_redact(
+        register_vault_redaction_value=register_vault_redaction_value
+    )
+    with mock.patch.dict(sys.modules, {"agent": package, "agent.redact": module}):
+        assert helpers._vault_registry_state() == (None, True)
+        assert helpers.redaction_policy_fingerprint() is None
