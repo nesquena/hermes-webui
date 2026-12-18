@@ -23368,8 +23368,33 @@ function renderMessages(options){
       currentAssistantTurn=null;
       let row=_msgNodeRecycleEnabled?_recycleStash.get(rawIdx):null;
       if(row&&(!row.classList.contains('msg-row')||row.classList.contains('assistant-turn'))) row=null;
-      const newRawText=String(displayContent).trim();
-      const nextRowHtml=`${filesHtml}<div class="msg-body">${bodyHtml}</div>${footHtml}`;
+      if(row) row.style.display=''; // reset any display:none from steer-merge hiding
+      // Steer combining: if this is a steer and the previous rendered message was also
+      // a steer (no assistant response between them), combine both into a single visual
+      // row. Two steers delivered together and responded to together read as one prompt.
+      let steerCombineText=String(displayContent).trim();
+      const _isSteerRow=(m)=>m&&m.role==='user'&&(m.display_kind==='steer'||String(m.content||'').includes('[OUT-OF-BAND USER MESSAGE')||String(m.content||'').includes('{STEER_MARKER'));
+      if(_isSteerRow(m)&&vi>0){
+        const prevEntry=renderVisWithIdx[vi-1];
+        if(prevEntry&&_isSteerRow(prevEntry.m)){
+          // Extract clean text from both steers (strip OOB wrapper / markers)
+          const _stripOob=(txt)=>{
+            let t=String(txt||'');
+            t=t.replace(/^\[OUT-OF-BAND USER MESSAGE[^\]]*\]\s*/,'');
+            t=t.replace(/^\{STEER_MARKER[_A-Z]*\}\s*/,'');
+            t=t.replace(/\s*\{STEER_MARKER[_A-Z]*\}$/,'');
+            return t.trim();
+          };
+          const prevText=_stripOob(prevEntry.m.display_content||prevEntry.m.content||'');
+          const curText=_stripOob(displayContent);
+          steerCombineText=prevText+'\n'+curText;
+          // Hide the previous row — it's now merged into this one
+          const prevRow=userRows.get(prevEntry.rawIdx);
+          if(prevRow) prevRow.style.display='none';
+        }
+      }
+      const newRawText=steerCombineText;
+      const nextRowHtml=`${filesHtml}<div class="msg-body">${_getCachedRender(steerCombineText,isUser)}</div>${footHtml}`;
       const userSessionMsgIdx=_messageSessionIndexForRawIdx(rawIdx);
       if(row){
         row.className='msg-row';
