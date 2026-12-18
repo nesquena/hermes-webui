@@ -1860,7 +1860,14 @@ function _setupSteerResponseWatch(){
   mo.observe(document.body,{childList:true,subtree:true});
 }
 function _showSteerIndicator(text){
-  _steerPendingList().push({id:'steer-'+Date.now()+'-'+Math.random().toString(36).slice(2,7), text:_stripSteerOobWrapper(text), segsAtDelivery:_steerSegCount(), permanent:false});
+  const cleaned=_stripSteerOobWrapper(text);
+  const key=String(cleaned||'').trim().toLowerCase();
+  // Dedupe: if a steer with the same text is already pending, don't push again.
+  // This prevents the double-display when _showSteerIndicator is called both
+  // optimistically (immediate) and again by _trySteer's success path.
+  const existing=_steerPendingList().find(s=>!s.permanent&&String(s.text||'').trim().toLowerCase()===key);
+  if(existing) return;
+  _steerPendingList().push({id:'steer-'+Date.now()+'-'+Math.random().toString(36).slice(2,7), text:cleaned, segsAtDelivery:_steerSegCount(), permanent:false});
   if(typeof _setupSteerResponseWatch==='function') _setupSteerResponseWatch();
   _renderPendingSteerArea();
 }
