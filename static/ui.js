@@ -9070,7 +9070,7 @@ let _lastMessageRenderAt=-Infinity;
 function _recentMessageRenderArtifactWindow(ms){
   return performance.now()-_lastMessageRenderAt<(ms||1400);
 }
-function _cancelBottomSettle(){ _cancelMessageJumpScroll(); _bottomSettleToken++; if(_settleRO){ _settleRO.disconnect(); _settleRO=null; } clearTimeout(_settleTimer); clearTimeout(_settleFinalTimer); cancelAnimationFrame(_settleRAF); }
+function _cancelBottomSettle(){ _cancelMessageJumpScroll(); _bottomSettleToken++; if(_settleRO){ _settleRO.disconnect(); _settleRO=null; } clearTimeout(_settleTimer); clearTimeout(_settleFinalTimer); cancelAnimationFrame(_settleRAF); if(typeof _smoothFollowRAF!=='undefined' && _smoothFollowRAF){ cancelAnimationFrame(_smoothFollowRAF); _smoothFollowRAF=0; } }
 function _markMessageTouchScrollIntent(active=true){
   _messageTouchScrollActive=!!active;
   _lastMessageTouchScrollIntentMs=performance.now();
@@ -10229,26 +10229,81 @@ document.addEventListener('DOMContentLoaded',function(){
   tooltip.addEventListener('click',function(e){e.stopPropagation();});
 });
 
-function _setMessageScrollToBottom(){
+let _smoothFollowRAF=0;
+let _smoothFollowVel=0;      // scroll velocity, PERSISTS across frames
+// Velocity-based chase toward the bottom. One continuous rAF loop glides the
+// reader toward the tail: the velocity eases toward the speed needed to close the
+// gap (a gradual acceleration), is clamped so the position never overshoots the
+// tail, and PERSISTS across frames — so as new lines land mid-glide the reader
+// keeps moving smoothly instead of sticking at zero velocity or stuttering on
+// each token. An inertia cap (maxAccel) limits how fast the velocity can ramp,
+// so a big dump accelerates gradually instead of lurching. The deceleration is
+// the same ease running down as the gap closes: gradual speed-up, gradual
+// slow-down, symmetric. omega and maxAccel set the settle time; lower values
+// mean more inertia (smoother acceleration, slower catch-up). omega=2 /
+// maxAccel=200 settles a 400px gap in ~1.7s with ~3px/s acceleration jerk.
+function _smoothFollowBottom(el){
+  // A chase is already gliding toward the tail. Let it continue and pick up the
+  // new tail on its next frame instead of cancel-and-restart — restarting resets
+  // the frame timer and stutters the glide on every token. The velocity persists
+  // across frames, so the reader keeps moving smoothly as text streams in.
+  if(_smoothFollowRAF) return;
+  let _last=0;
+  const step=(ts)=>{
+    if(_messageUserUnpinned||!_scrollPinned){ _smoothFollowRAF=0; return; }
+    if(!_last)_last=ts;
+    let dt=(ts-_last)/1000;
+    // First frame has dt=0, and a harness can call step() with no timestamp
+    // (ts undefined -> NaN). Fall back to one 60Hz frame so the velocity math
+    // stays finite and the chase always advances.
+    if(!Number.isFinite(dt)||dt<=0) dt=1/60;
+    _last=ts;
+    const target=el.scrollHeight-el.clientHeight;
+    const cur=el.scrollTop;
+    const diff=target-cur;
+    if(diff<=1 && Math.abs(_smoothFollowVel)<1){
+      el.scrollTop=target; _smoothFollowVel=0; _lastScrollTop=el.scrollTop; _smoothFollowRAF=0; return;
+    }
+    // Ease the velocity toward the speed needed to close the gap. The cap is
+    // inertia: it limits how fast the velocity can change per second, so a big
+    // dump (a paragraph landing at once) accelerates gradually instead of
+    // lurching. Normal streaming stays under the cap and is unaffected.
+    const omega=2;
+    const targetVel=diff*omega;
+    const maxAccel=200;                        // px/s^2 — inertia on the accel ramp
+    let accel=(targetVel-_smoothFollowVel)*omega;
+    if(accel>maxAccel) accel=maxAccel;
+    _smoothFollowVel += accel*dt;
+    // Clamp so the position never overshoots the tail; this is also the smooth
+    // deceleration as the gap closes.
+    _smoothFollowVel = Math.min(_smoothFollowVel, Math.max(0,diff)/dt);
+    el.scrollTop = cur + _smoothFollowVel*dt;
+    _lastScrollTop=el.scrollTop;
+    _smoothFollowRAF=requestAnimationFrame(step);
+  };
+  _smoothFollowRAF=requestAnimationFrame(step);
+}
+function _setMessageScrollToBottom(instant){
   const el=$('messages');
   if(!el) return;
   _programmaticScroll=true;_programmaticScrollSetAt=performance.now();
-  el.scrollTop=el.scrollHeight;
+  // instant = a deliberate jump-to-bottom (End button, a flyout re-snap): write the
+  // tail in the same frame so the viewport lands on it immediately. The default
+  // (streaming follow) uses the rAF-eased chase for a smooth continuous settle.
+  if(instant){ el.scrollTop=el.scrollHeight; } else { _smoothFollowBottom(el); }
   _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
   _nearBottomCount=2;
   _scrollPinned=true;
   requestAnimationFrame(()=>{
-    // Retry the bottom write on the next layout frame so a DOM rebuild that
-    // grows the transcript after the first write doesn't strand a pinned
-    // conversation mid-scroll (#3319). But by this frame the user may have
-    // scrolled up — under the sticky-unpin model (#3343) _messageUserUnpinned
-    // is the authoritative "user scrolled away" signal, so DON'T snap them back
-    // or re-pin if so; only release the programmatic-scroll latch.
+    // Retry on the next layout frame so a DOM rebuild that grows the transcript
+    // after the first write doesn't strand a pinned conversation mid-scroll (#3319).
+    // If the user scrolled up this frame, don't snap them back or re-pin (#3343
+    // sticky-unpin); only release the latch.
     if(_messageUserUnpinned || !_scrollPinned || _recentNonMessageScrollIntent()){
       _deferClearProgrammaticScroll();
       return;
     }
-    el.scrollTop=el.scrollHeight;
+    if(instant){ el.scrollTop=el.scrollHeight; } else { _smoothFollowBottom(el); }
     _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
     _nearBottomCount=2;
     _scrollPinned=true;
@@ -10294,7 +10349,17 @@ function _shouldFollowMessagesOnDomReplace(){
 }
 function _followMessagesAfterDomReplace(){
   if(_shouldFollowMessagesOnDomReplace()){
-    scrollToBottom();
+    // During an active stream, DOM replaces (activity scenes, live token append)
+    // happen continuously. An instant scrollToBottom() snap on each one is a visible
+    // jump mid-stream. Glide with the chase instead; only the FINAL settlement (no
+    // active stream) keeps the instant snap-to-tail.
+    const streamingActive=(typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy));
+    if(streamingActive){
+      _scrollPinned=true;_messageUserUnpinned=false;
+      _smoothFollowBottom(document.getElementById('messages'));
+    }else{
+      scrollToBottom();
+    }
     return true;
   }
   return false;
@@ -10323,7 +10388,7 @@ function _settleMessageScrollToBottom(force, explicit){
   clearTimeout(_settleFinalTimer);
 
   // Sync write anchors the viewport immediately.
-  _setMessageScrollToBottom();
+  _setMessageScrollToBottom(explicit);
 
   if(force) return;
 
@@ -10350,14 +10415,14 @@ function _settleMessageScrollToBottom(force, explicit){
     cancelAnimationFrame(_settleRAF);
     _settleRAF=requestAnimationFrame(()=>{
       if(token!==_bottomSettleToken) return;
-      _setMessageScrollToBottom();
+      _setMessageScrollToBottom(explicit);
     });
     // After 300ms of quiet, disconnect — layout is stable.
     clearTimeout(_settleTimer);
     _settleTimer=setTimeout(()=>{
       if(token!==_bottomSettleToken) return;
       ro.disconnect(); if(_settleRO===ro) _settleRO=null;
-      _setMessageScrollToBottom();
+      _setMessageScrollToBottom(explicit);
     },300);
   });
   _settleRO=ro;
@@ -10426,6 +10491,18 @@ function scrollIfPinned(){
   }
   if(!_scrollPinned) return;
   if(_recentNonMessageScrollIntent()) return;
+  // When the chase is actively gliding, let it continue — it picks up the new
+  // tail on its next frame (scrollHeight grew, diff increased, velocity eases
+  // toward the new target). Arming a fresh settle cycle here cancels the running
+  // chase's frame timer, disconnects its ResizeObserver, and restarts from
+  // vel=0, causing the up-down wobble when a card/flyout appears mid-stream.
+  // Only arm the settle when no chase is running (cold DOM replace, first token).
+  const chaseActive=(typeof _smoothFollowRAF!=='undefined')&&_smoothFollowRAF;
+  if(chaseActive){
+    // Nudge the chase to pick up the new tail without resetting it.
+    _smoothFollowBottom(document.getElementById('messages'));
+    return;
+  }
   _settleMessageScrollToBottom(false);
 }
 function scrollToBottom(){
@@ -10444,7 +10521,7 @@ function scrollToBottom(){
   // Mermaid, images).  Using force=false so the observer runs — force=true
   // was skipping the observer and causing Firefox paint jumps when
   // renderMessages({preserveScroll:true}) + scrollToBottom() fired back-to-back.
-  _setMessageScrollToBottom();
+  _setMessageScrollToBottom(true);
   _settleMessageScrollToBottom(false, true);
   _syncScrollToBottomCue(false,{newMessage:false});
   if(typeof _updateSessionStartJumpButton==='function') _updateSessionStartJumpButton();
@@ -21678,6 +21755,31 @@ function _abandonMessageScrollSnapshot(){
 function _restorePinnedMessageScrollSnapshot(snapshot){
   const el=$('messages');
   if(!el||!snapshot||snapshot.pinned!==true||snapshot.userUnpinned===true) return false;
+  const maxTop=Math.max(0,el.scrollHeight-el.clientHeight);
+  // Streaming glide fix: when the chase is actively gliding toward the tail, do
+  // NOT snap scrollTop to maxTop here. The rebuild grew scrollHeight, so the
+  // viewport is now `diff` px behind the tail — exactly the gap the chase is
+  // designed to close gradually. Snapping to maxTop defeats the glide: the
+  // chase sees diff=0, converges immediately with vel=0, and the next chunk
+  // repeats the snap. Result: staccato 24px jumps per chunk instead of a smooth
+  // continuous glide. Leave scrollTop where it is; the chase (started by
+  // scrollIfPinned() immediately after this) will ease it toward the new tail.
+  // Only snap when the chase is NOT running (e.g. a cold DOM replace with no
+  // active stream), so the viewport doesn't get stranded above the tail.
+  const chaseActive=(typeof _smoothFollowRAF!=='undefined')&&_smoothFollowRAF;
+  const streamingActive=(typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy));
+  if(chaseActive||streamingActive){
+    // Don't write scrollTop — let the chase glide. When the chase is idle but a stream
+    // is active (it converged between chunks), START the chase so the reader glides to
+    // the new tail instead of snapping. When already running, it picks up the new tail.
+    if(!chaseActive) _smoothFollowBottom(el);
+    // Sync the tracking vars so sticky-unpin doesn't false-trigger, and keep the pin state.
+    _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
+    _messageUserUnpinned=false;
+    _scrollPinned=true;
+    _nearBottomCount=2;
+    return true;
+  }
   // Bounce fix (Sep 6 2026): activity-scene rebuilds capture `snapshot.bottom`
   // (the tail gap) BEFORE the rebuild, then restore the pinned reader AFTER
   // content has GROWN below. Restoring to maxTop-bottom used the stale
@@ -21689,7 +21791,6 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
   // _setMessageScrollToBottom(), which runs immediately after. Also removes a
   // latent pathology: a pathological shrink (stale bottom > new maxTop) used
   // to clamp the target to scrollTop 0 — a jump to the TOP.
-  const maxTop=Math.max(0,el.scrollHeight-el.clientHeight);
   const target=maxTop;
   _programmaticScroll=true;_programmaticScrollSetAt=performance.now();
   el.scrollTop=Math.max(0,Math.min(target,maxTop));

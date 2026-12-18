@@ -41,10 +41,59 @@ def _extract_fn(src: str, name: str) -> str:
 
 def test_scroll_to_bottom_retries_after_next_layout_frame():
     fn = _extract_fn(UI_JS, "_setMessageScrollToBottom")
-    assert "el.scrollTop=el.scrollHeight;" in fn
+    # Bottom-follow uses a continuous rAF-eased chase (_smoothFollowBottom) instead
+    # of two direct el.scrollTop=el.scrollHeight writes. It runs once on the hot path
+    # and is retried on the next layout frame so a DOM rebuild that grows the
+    # transcript after the first write doesn't strand a pinned reader (#3319).
+    assert "_smoothFollowBottom(el)" in fn
+    assert fn.count("_smoothFollowBottom(el)") >= 2
     assert "requestAnimationFrame(()=>{" in fn
-    assert fn.count("el.scrollTop=el.scrollHeight;") >= 2
     assert fn.count("_lastScrollTop=el.scrollTop;") >= 2
+
+
+@_node_tests
+def test_smooth_follow_bottom_chases_to_tail_and_stops_on_unpin():
+    """_smoothFollowBottom eases toward the bottom each frame and stops when the
+    reader scrolls away (sticky-unpin), so streaming follow never fights the reader
+    and never strands a pinned conversation mid-transcript."""
+    fn_src = _extract_fn(UI_JS, "_smoothFollowBottom")
+    # 1) the chase converges to the tail (reaches the latest message)
+    script_a = f"""
+let pending=[]; let raf=0;
+global.requestAnimationFrame=(cb)=>{{ pending.push(cb); return ++raf; }};
+global.cancelAnimationFrame=()=>{{}};
+let _messageUserUnpinned=false; let _scrollPinned=true;
+let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0;
+const el={{ scrollHeight:1000, clientHeight:300, scrollTop:0 }};
+{fn_src}
+_smoothFollowBottom(el);
+let steps=0;
+while(pending.length && steps<500){{ const cb=pending.shift(); cb(); steps++; }}
+const target=el.scrollHeight-el.clientHeight;
+console.log(JSON.stringify({{reached: el.scrollTop>=target-1, scrollTop:el.scrollTop, target, steps}}));
+"""
+    ra = subprocess.run([NODE, "-e", script_a], capture_output=True, text=True, timeout=30)
+    assert ra.returncode == 0, ra.stderr
+    a = json.loads(ra.stdout.strip().splitlines()[-1])
+    assert a["reached"], f"chase must reach the tail: {a}"
+    # 2) stops immediately when the reader scrolls away (sticky-unpin)
+    script_b = f"""
+let pending=[]; let raf=0;
+global.requestAnimationFrame=(cb)=>{{ pending.push(cb); return ++raf; }};
+global.cancelAnimationFrame=()=>{{}};
+let _messageUserUnpinned=true; let _scrollPinned=true;
+let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0;
+const el={{ scrollHeight:1000, clientHeight:300, scrollTop:0 }};
+{fn_src}
+_smoothFollowBottom(el);
+let steps=0;
+while(pending.length && steps<500){{ const cb=pending.shift(); cb(); steps++; }}
+console.log(JSON.stringify({{stoppedAtTop: el.scrollTop===0, steps}}));
+"""
+    rb = subprocess.run([NODE, "-e", script_b], capture_output=True, text=True, timeout=30)
+    assert rb.returncode == 0, rb.stderr
+    b = json.loads(rb.stdout.strip().splitlines()[-1])
+    assert b["stoppedAtTop"], f"chase must stop when reader unpins: {b}"
 
 
 def _run_scroll_if_pinned(*, bottom_distance: int) -> dict:
