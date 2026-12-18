@@ -40,6 +40,17 @@ def test_real_page_pin_refresh_search_unpin_and_provider_selection(mobile):
         assert 'model-b' in freq.inner_text()
         assert dd.locator('.model-group:not(.model-custom-sep)').first.text_content()=='Frequently used'
         assert dd.evaluate('el=>el.scrollTop')==0
+        # Scrolling must never paint the frequent heading over the scope note.
+        # Force a short viewport so the real sticky/flow layout is exercised.
+        dd.evaluate("el=>{el.style.maxHeight='180px';el.scrollTop=el.scrollHeight;}")
+        page.wait_for_timeout(50)
+        assert page.evaluate("""() => {
+          const dd=document.getElementById('composerModelDropdown');
+          const note=dd.querySelector('.model-scope-note');
+          const r=note.getBoundingClientRect();
+          const hit=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
+          return !!hit && note.contains(hit);
+        }"""), 'the scope note must remain the topmost painted sticky row'
         star=freq.locator('.model-pin-star')
         star.wait_for(state='visible',timeout=3000)
         rect=star.bounding_box()

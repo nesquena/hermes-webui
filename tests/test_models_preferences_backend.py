@@ -378,6 +378,24 @@ def test_corrupt_pins_refuses_overwrite():
     assert PINS_FILE.read_text(encoding="utf-8") == "{{{ not json"
 
 
+def test_post_pin_succeeds_when_usage_index_is_damaged():
+    _wipe_state()
+    SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    _index_file().write_text("{broken", encoding="utf-8")
+    expected = [{"model": "saved-despite-usage", "provider": "p"}]
+
+    resp, status = _post("/api/models/preferences",
+                         {"model": "saved-despite-usage", "provider": "p", "pinned": True})
+    assert status == 200, resp
+    assert resp["pins"] == expected
+    assert resp["usage"] == []
+
+    _write_index([])
+    data, status = _get("/api/models/preferences")
+    assert status == 200
+    assert data["pins"] == expected
+
+
 def test_repeated_pin_post_is_idempotent_for_namespace_model():
     """Maintainer reproduction (2026-11-17 #1): pinning ``@openrouter:openrouter/auto``
     stores ``openrouter/auto`` but a re-read normalised it again to ``auto``, so

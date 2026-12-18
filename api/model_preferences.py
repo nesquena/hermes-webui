@@ -23,6 +23,10 @@ MAX_PROVIDER_LEN = 100
 MAX_MODEL_LEN = 300
 _scan_cache = {}
 _scan_lock = threading.RLock()
+# Journal I/O is incremental, so unrelated profiles should not wait behind a
+# full scan. Fixed stripes avoid an unbounded lock registry while keeping the
+# common one-profile-per-request path independent.
+_scan_key_locks = tuple(threading.RLock() for _ in range(32))
 _pin_lock = threading.RLock()
 logger = logging.getLogger(__name__)
 _SAFE_ID = re.compile(r'^[A-Za-z0-9_.-]+$')
@@ -338,62 +342,117 @@ def _automation_turn(event):
     return text.replace('\ufe0f', '').startswith(_NOTIFIER_HEADERS)
 
 
-def _scan_usage(state_dir, profile, now):
+def _empty_journal_state():
+    return {'signature': None, 'offset': 0, 'submitted': {}, 'compensated': set()}
+
+
+def _journal_signature(st):
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _scan_usage(state_dir, profile, now, journal_cache):
     from api.profiles import _profiles_match
     sessions = Path(state_dir) / 'sessions'
     native = _native_writable_sessions(sessions, profile)
     submitted, compensated = {}, set()
     cutoff = now - PERIOD_DAYS * 86400
+    seen = set()
     # One directory traversal, not one glob scan per session (quadratic).
     for shard in (sessions / '_turn_journal').glob('*.jsonl'):
+        path_key = str(shard)
+        seen.add(path_key)
         sid = shard.stem.split('~', 1)[0]
         if sid not in native:
             continue
         try:
-            with shard.open(encoding='utf-8', errors='replace') as f:
-                for line in f:
-                    try:
-                        e = json.loads(line)
-                    except (ValueError, TypeError):
-                        continue
-                    if not isinstance(e, dict) or e.get('session_id', sid) != sid:
-                        continue
-                    key = _dedupe_key(sid, e)
-                    if key is None:
-                        continue
-                    if e.get('event') == 'interrupted' and e.get('reason') == 'start_compensated':
-                        compensated.add(key)
-                        continue
-                    if e.get('event') != 'submitted':
-                        continue
-                    if e.get('source') not in (None, '', 'webui', 'fork'):
-                        continue
-                    # Same alias contract as the index filter above.  An event
-                    # with no profile stamp inherits its session's owner, which
-                    # the index filter already resolved: legacy journals predate
-                    # the profile field, and re-tagging history is not this
-                    # module's job.  A tagged row must alias-match the active
-                    # profile, so a renamed root still owns its 'default' rows.
-                    row_profile = e.get('profile')
-                    if row_profile and not _profiles_match(row_profile, profile):
-                        continue
-                    if _automation_turn(e):
-                        continue
-                    ts = e.get('created_at')
-                    if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
-                        continue
-                    if not cutoff <= ts <= now:
-                        continue
-                    try:
-                        model, provider = _identity(e.get('model'), e.get('model_provider') or e.get('provider'))
-                    except PreferencesError:
-                        continue
-                    # Store metadata only, not journal message bodies.
-                    candidate = (ts, model, provider)
-                    if key not in submitted or candidate < submitted[key]:
-                        submitted[key] = candidate
+            st = shard.stat()
         except FileNotFoundError:
             continue
+        signature = _journal_signature(st)
+        state = journal_cache.get(path_key)
+        if state is None:
+            state = _empty_journal_state()
+            journal_cache[path_key] = state
+        previous = state['signature']
+        if previous != signature:
+            # Journals are append-only. Reuse the parsed prefix only when the
+            # same file grew; replacement, truncation or in-place rewrite is
+            # rescanned so stale offsets cannot survive a rotated journal.
+            can_append = (previous is not None and previous[:2] == signature[:2]
+                          and signature[2] > previous[2])
+            if not can_append:
+                state = _empty_journal_state()
+                journal_cache[path_key] = state
+            try:
+                with shard.open(encoding='utf-8', errors='replace') as f:
+                    f.seek(state['offset'])
+                    while True:
+                        line_start = f.tell()
+                        line = f.readline()
+                        if not line:
+                            break
+                        terminated = line.endswith('\n')
+                        state['offset'] = f.tell()
+                        try:
+                            e = json.loads(line)
+                        except (ValueError, TypeError):
+                            if not terminated:
+                                # A writer may be mid-append. Re-read this
+                                # partial row when the file grows.
+                                state['offset'] = line_start
+                            continue
+                        if not isinstance(e, dict) or e.get('session_id', sid) != sid:
+                            continue
+                        key = _dedupe_key(sid, e)
+                        if key is None:
+                            continue
+                        if e.get('event') == 'interrupted' and e.get('reason') == 'start_compensated':
+                            state['compensated'].add(key)
+                            continue
+                        if e.get('event') != 'submitted':
+                            continue
+                        if e.get('source') not in (None, '', 'webui', 'fork'):
+                            continue
+                        # Same alias contract as the index filter above.  An event
+                        # with no profile stamp inherits its session's owner, which
+                        # the index filter already resolved: legacy journals predate
+                        # the profile field, and re-tagging history is not this
+                        # module's job.  A tagged row must alias-match the active
+                        # profile, so a renamed root still owns its 'default' rows.
+                        row_profile = e.get('profile')
+                        if row_profile and not _profiles_match(row_profile, profile):
+                            continue
+                        if _automation_turn(e):
+                            continue
+                        ts = e.get('created_at')
+                        if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
+                            continue
+                        if not cutoff <= ts <= now:
+                            continue
+                        try:
+                            model, provider = _identity(e.get('model'), e.get('model_provider') or e.get('provider'))
+                        except PreferencesError:
+                            continue
+                        # Store metadata only, not journal message bodies.
+                        candidate = (ts, model, provider)
+                        if key not in state['submitted'] or candidate < state['submitted'][key]:
+                            state['submitted'][key] = candidate
+            except FileNotFoundError:
+                journal_cache.pop(path_key, None)
+                continue
+            state['signature'] = signature
+        # The window only moves forward in normal operation. Dropping expired
+        # metadata bounds the incremental summary; a clock rollback clears the
+        # cache in _compute_usage and forces a fresh scan.
+        state['submitted'] = {key: candidate for key, candidate in state['submitted'].items()
+                              if candidate[0] >= cutoff}
+        for key, candidate in state['submitted'].items():
+            if key not in submitted or candidate < submitted[key]:
+                submitted[key] = candidate
+        compensated.update(state['compensated'])
+    for path_key in list(journal_cache):
+        if path_key not in seen:
+            del journal_cache[path_key]
     agg = {}
     for key, (ts, model, provider) in submitted.items():
         if key in compensated:
@@ -408,22 +467,29 @@ def _scan_usage(state_dir, profile, now):
 def _compute_usage(state_dir):
     profile = _request_profile()
     root = Path(state_dir).resolve()
-    now = time.time()
-    index = root / 'sessions' / '_index.json'
-    try:
-        st = index.stat()
-        stamp = (st.st_mtime_ns, st.st_size)
-    except FileNotFoundError:
-        stamp = None
     key = (str(root), profile)
-    with _scan_lock:
-        hit = _scan_cache.get(key)
-        if hit and hit[1] == stamp and 0 <= now - hit[0] < 15:
-            return hit[2]
-        rows = _scan_usage(root, profile, now)
-        if len(_scan_cache) > 64:
-            _scan_cache.clear()
-        _scan_cache[key] = (now, stamp, rows)
+    key_lock = _scan_key_locks[hash(key) % len(_scan_key_locks)]
+    with key_lock:
+        now = time.time()
+        index = root / 'sessions' / '_index.json'
+        try:
+            st = index.stat()
+            stamp = (st.st_mtime_ns, st.st_size)
+        except FileNotFoundError:
+            stamp = None
+        with _scan_lock:
+            hit = _scan_cache.get(key)
+        if hit and hit['stamp'] == stamp and 0 <= now - hit['now'] < 15:
+            return hit['rows']
+        # Index saves change ``stamp`` constantly but do not change journal
+        # contents. Keep the per-file summaries across those misses; only a
+        # clock rollback needs a clean slate.
+        journal_cache = hit.get('journals') if hit and now >= hit['now'] else {}
+        rows = _scan_usage(root, profile, now, journal_cache)
+        with _scan_lock:
+            if len(_scan_cache) > 64:
+                _scan_cache.clear()
+            _scan_cache[key] = {'now': now, 'stamp': stamp, 'rows': rows, 'journals': journal_cache}
         return rows
 
 
@@ -435,5 +501,14 @@ def get_preferences():
 
 def apply_preferences(model, provider, pinned):
     state = _state_dir()
-    set_pin(state, model, provider, pinned)
-    return get_preferences()
+    profile = _request_profile()
+    pins = set_pin(state, model, provider, pinned)
+    try:
+        usage = _compute_usage(state)
+    except Exception:
+        # The pin write has already committed. A usage-refresh failure must not
+        # turn that successful mutation into a 400/503 for the browser.
+        logger.exception("model usage refresh failed after saving pins")
+        usage = []
+    return dict(profile=profile, pins=pins, usage=usage,
+                period_days=PERIOD_DAYS, limit=LIMIT)
