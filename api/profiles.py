@@ -2471,6 +2471,26 @@ def profile_scope_for_detached_worker(
             set_request_profile(previous_profile)
 
 
+def _drop_sidebar_reconcile_state() -> None:
+    """Drop the sidebar reconcile cache and its long-lived state.db readers.
+
+    A profile-lifecycle boundary (a process-wide home switch, a profile delete)
+    moves or removes the store those readers were opened on. A reader kept
+    across that boundary points at an unlinked inode whose ``PRAGMA
+    data_version`` never moves again, so the recreated store's commits would be
+    invisible. Only clears an already-imported ``api.models`` (never triggers
+    its import during startup), and is guarded so a lifecycle op cannot fail
+    on it.
+    """
+    try:
+        models_module = sys.modules.get('api.models')
+        clear = getattr(models_module, '_clear_sidebar_reconcile_cache', None)
+        if clear is not None:
+            clear()
+    except Exception:
+        logger.debug("Failed to drop sidebar reconcile state", exc_info=True)
+
+
 def _set_hermes_home(home: Path):
     """Set HERMES_HOME env var and monkey-patch cached module-level paths.
 
@@ -2480,6 +2500,9 @@ def _set_hermes_home(home: Path):
     """
     os.environ['HERMES_HOME'] = str(home)
     _pin_process_profile_home(home)
+    # The cached sidebar reconciliation and its store readers belong to the
+    # previous home's state.db; drop them with the home.
+    _drop_sidebar_reconcile_state()
 
     patch_skill_home_modules(home)
 
@@ -3956,6 +3979,9 @@ def delete_profile_api(name: str) -> dict:
             raise ValueError(f"Profile '{name}' does not exist.")
 
     _drop_profile_models_cache(name)
+    # The deleted profile's state.db readers were keyed to a store that no
+    # longer exists; release them so no connection outlives the profile.
+    _drop_sidebar_reconcile_state()
     # Drop cached root-profile-name lookup — list_profiles_api() shape changed.
     invalidate_profile_skills_stats()
     _invalidate_list_profiles_cache()
