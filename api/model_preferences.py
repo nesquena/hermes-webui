@@ -343,11 +343,64 @@ def _automation_turn(event):
 
 
 def _empty_journal_state():
-    return {'signature': None, 'offset': 0, 'submitted': {}, 'compensated': set()}
+    return {
+        'signature': None,
+        'offset': 0,
+        'head': b'',
+        'tail': b'',
+        'submitted': {},
+        'future': {},
+        'compensated': set(),
+    }
+
+
+_SAMPLE_BYTES = 64
 
 
 def _journal_signature(st):
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _prefix_samples_match(f, state):
+    """Verify the cached prefix bytes are still intact before resuming at offset.
+
+    On filesystems that recycle inodes across unlink+create (such as ext4) or
+    when a file is rewritten in place with a larger size, ``(dev, ino)`` stays
+    identical and ``size > previous_size`` is true even though the prefix
+    changed completely. Sampling both the start and the bytes immediately before
+    the saved offset catches replacement/in-place rewrite in O(1) without
+    re-reading the whole file.
+    """
+    offset = state['offset']
+    if offset == 0:
+        return True
+    head = state['head']
+    tail = state['tail']
+    if not head:
+        return False
+    f.seek(0)
+    if f.read(len(head)) != head:
+        return False
+    if tail:
+        tail_start = max(0, offset - len(tail))
+        f.seek(tail_start)
+        if f.read(len(tail)) != tail:
+            return False
+    return True
+
+
+def _record_prefix_samples(f, state):
+    offset = state['offset']
+    if offset <= 0:
+        state['head'] = b''
+        state['tail'] = b''
+        return
+    head_len = min(offset, _SAMPLE_BYTES)
+    f.seek(0)
+    state['head'] = f.read(head_len)
+    tail_len = min(offset, _SAMPLE_BYTES)
+    f.seek(offset - tail_len)
+    state['tail'] = f.read(tail_len)
 
 
 def _scan_usage(state_dir, profile, now, journal_cache):
@@ -376,23 +429,28 @@ def _scan_usage(state_dir, profile, now, journal_cache):
         previous = state['signature']
         if previous != signature:
             # Journals are append-only. Reuse the parsed prefix only when the
-            # same file grew; replacement, truncation or in-place rewrite is
-            # rescanned so stale offsets cannot survive a rotated journal.
+            # same file grew AND the sampled prefix bytes still match; inode
+            # reuse, replacement, truncation or in-place rewrite is rescanned
+            # so stale offsets cannot survive a rewritten journal.
             can_append = (previous is not None and previous[:2] == signature[:2]
                           and signature[2] > previous[2])
             if not can_append:
                 state = _empty_journal_state()
                 journal_cache[path_key] = state
             try:
-                with shard.open(encoding='utf-8', errors='replace') as f:
+                with shard.open('rb') as f:
+                    if can_append and not _prefix_samples_match(f, state):
+                        state = _empty_journal_state()
+                        journal_cache[path_key] = state
                     f.seek(state['offset'])
                     while True:
                         line_start = f.tell()
-                        line = f.readline()
-                        if not line:
+                        raw_line = f.readline()
+                        if not raw_line:
                             break
-                        terminated = line.endswith('\n')
+                        terminated = raw_line.endswith(b'\n')
                         state['offset'] = f.tell()
+                        line = raw_line.decode('utf-8', errors='replace')
                         try:
                             e = json.loads(line)
                         except (ValueError, TypeError):
@@ -427,7 +485,7 @@ def _scan_usage(state_dir, profile, now, journal_cache):
                         ts = e.get('created_at')
                         if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
                             continue
-                        if not cutoff <= ts <= now:
+                        if ts < cutoff:
                             continue
                         try:
                             model, provider = _identity(e.get('model'), e.get('model_provider') or e.get('provider'))
@@ -435,12 +493,30 @@ def _scan_usage(state_dir, profile, now, journal_cache):
                             continue
                         # Store metadata only, not journal message bodies.
                         candidate = (ts, model, provider)
-                        if key not in state['submitted'] or candidate < state['submitted'][key]:
-                            state['submitted'][key] = candidate
+                        # A concurrent send appended after ``now`` was captured
+                        # has ``ts > now``. Keep it in ``future`` instead of
+                        # dropping it after advancing ``offset``, so later scans
+                        # promote it once ``now >= ts`` without re-reading.
+                        target = state['future'] if ts > now else state['submitted']
+                        if key not in target or candidate < target[key]:
+                            target[key] = candidate
+                    _record_prefix_samples(f, state)
             except FileNotFoundError:
                 journal_cache.pop(path_key, None)
                 continue
             state['signature'] = signature
+        # Promote previously future-dated candidates that are now within
+        # ``[cutoff, now]`` (e.g. a send written concurrently with an earlier
+        # scan whose ``now`` was captured slightly earlier).
+        if state['future']:
+            still_future = {}
+            for key, candidate in state['future'].items():
+                if candidate[0] > now:
+                    still_future[key] = candidate
+                elif candidate[0] >= cutoff:
+                    if key not in state['submitted'] or candidate < state['submitted'][key]:
+                        state['submitted'][key] = candidate
+            state['future'] = still_future
         # The window only moves forward in normal operation. Dropping expired
         # metadata bounds the incremental summary; a clock rollback clears the
         # cache in _compute_usage and forces a fresh scan.
@@ -464,6 +540,41 @@ def _scan_usage(state_dir, profile, now, journal_cache):
     return sorted(agg.values(), key=lambda r: (-r['count'], -r['last_used'], r['provider'], r['model']))
 
 
+def _usage_stamp(root):
+    sessions = root / 'sessions'
+    index = sessions / '_index.json'
+    try:
+        st = index.stat()
+        index_stamp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    except FileNotFoundError:
+        index_stamp = None
+    jdir = sessions / '_turn_journal'
+    try:
+        jst = jdir.stat()
+        jdir_stamp = (jst.st_dev, jst.st_ino, jst.st_mtime_ns)
+    except FileNotFoundError:
+        jdir_stamp = None
+    return (index_stamp, jdir_stamp)
+
+
+def _journals_changed(journal_cache):
+    """Cheap stat-only check for whether any cached journal file was replaced or grew.
+
+    Appending to an existing journal updates the file's size/mtime without
+    modifying ``_index.json`` or ``_turn_journal``'s directory mtime, and a
+    reset/rewrite inside one coarse FS tick can preserve ``_index.json``'s
+    stamp while changing a journal file's signature.
+    """
+    for path_key, state in journal_cache.items():
+        try:
+            st = os.stat(path_key)
+        except FileNotFoundError:
+            return True
+        if state['signature'] != _journal_signature(st):
+            return True
+    return False
+
+
 def _compute_usage(state_dir):
     profile = _request_profile()
     root = Path(state_dir).resolve()
@@ -471,15 +582,18 @@ def _compute_usage(state_dir):
     key_lock = _scan_key_locks[hash(key) % len(_scan_key_locks)]
     with key_lock:
         now = time.time()
-        index = root / 'sessions' / '_index.json'
-        try:
-            st = index.stat()
-            stamp = (st.st_mtime_ns, st.st_size)
-        except FileNotFoundError:
-            stamp = None
+        stamp = _usage_stamp(root)
         with _scan_lock:
             hit = _scan_cache.get(key)
-        if hit and hit['stamp'] == stamp and 0 <= now - hit['now'] < 15:
+        has_due_future = bool(
+            hit and any(
+                candidate[0] <= now
+                for state in hit.get('journals', {}).values()
+                for candidate in state.get('future', {}).values()
+            )
+        )
+        if (hit and hit['stamp'] == stamp and 0 <= now - hit['now'] < 15
+                and not has_due_future and not _journals_changed(hit.get('journals', {}))):
             return hit['rows']
         # Index saves change ``stamp`` constantly but do not change journal
         # contents. Keep the per-file summaries across those misses; only a

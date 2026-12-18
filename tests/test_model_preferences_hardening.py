@@ -1,4 +1,5 @@
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -98,7 +99,7 @@ def test_dedup_window_compensation_and_exact_identity(store, monkeypatch):
 
 
 class _JournalReadProbe:
-    """Count UTF-8 bytes read from journal files without replacing their I/O."""
+    """Count raw/UTF-8 bytes read from journal files without replacing their I/O."""
 
     def __init__(self, fh, reads):
         self._fh = fh
@@ -123,7 +124,7 @@ class _JournalReadProbe:
     def readline(self):
         line = self._fh.readline()
         if line:
-            self._reads.append(len(line.encode('utf-8')))
+            self._reads.append(len(line) if isinstance(line, (bytes, bytearray)) else len(line.encode('utf-8')))
         return line
 
     def __getattr__(self, name):
@@ -137,7 +138,7 @@ def _probe_journal_reads(monkeypatch):
     def probing_open(path, *args, **kwargs):
         fh = original_open(path, *args, **kwargs)
         mode = args[0] if args else kwargs.get('mode', 'r')
-        if '_turn_journal' in path.parts and 'r' in mode and 'b' not in mode:
+        if '_turn_journal' in path.parts and 'r' in mode:
             return _JournalReadProbe(fh, reads)
         return fh
 
@@ -277,3 +278,137 @@ def test_completed_pin_write_survives_journal_read_failure(store, monkeypatch):
     assert result['pins'] == [{'model': 'saved-despite-journal', 'provider': 'p'}]
     assert result['usage'] == []
     assert mp.read_pins(store) == result['pins']
+
+
+def test_rewritten_larger_journal_with_same_inode_is_rescanned(store, monkeypatch):
+    """Same (dev, ino) with a larger size must rescan when prefix bytes changed.
+
+    Filesystems that recycle inodes across unlink+create (e.g. ext4) or in-place
+    rewrites can produce a brand-new journal at the same path and inode that is
+    slightly larger than the cached size; trusting ``(dev, ino)`` + ``size > prev``
+    alone would skip to the stale offset and lose the new rows.
+    """
+    monkeypatch.setattr(mp.time, 'time', lambda: 10000)
+    sessions = store / 'sessions'
+    journals = sessions / '_turn_journal'
+    journals.mkdir(parents=True)
+    (sessions / '_index.json').write_text(json.dumps([{'session_id': 'excl1'}]), encoding='utf-8')
+    (sessions / 'excl1.json').write_text('{}', encoding='utf-8')
+    path = journals / 'excl1~111.jsonl'
+
+    base_row = dict(
+        event='submitted', session_id='excl1', stream_id='excl1-real',
+        model='freq-real-model', model_provider='openai', created_at=9880,
+        content='hello world',
+    )
+    first_second_row = dict(
+        event='submitted', session_id='excl1', stream_id='n7',
+        model='freq-noise-model', model_provider='openai', created_at=9940,
+        content='Cronjob Response: watchdog alert',
+    )
+    replacement_second_row = dict(
+        event='submitted', session_id='excl1', stream_id='n5',
+        model='freq-real-model', model_provider='openai', created_at=9940,
+        source='webui', content='ordinary prose mentioning [Background process 42 completed] here',
+    )
+    first_payload = '\n'.join(map(json.dumps, [base_row, first_second_row])) + '\n'
+    second_payload = '\n'.join(map(json.dumps, [base_row, replacement_second_row])) + '\n'
+    assert len(second_payload.encode('utf-8')) > len(first_payload.encode('utf-8'))
+
+    # Write in place so (st_dev, st_ino) stays identical while size grows.
+    path.write_text(first_payload, encoding='utf-8')
+    first_ino = path.stat().st_ino
+    first_rows = mp.get_preferences()['usage']
+    assert {(r['model'], r['count']) for r in first_rows} == {('freq-real-model', 1)}
+
+    path.write_text(second_payload, encoding='utf-8')
+    assert path.stat().st_ino == first_ino
+    index = sessions / '_index.json'
+    index.write_text(index.read_text(encoding='utf-8') + ' ', encoding='utf-8')
+
+    second_rows = mp.get_preferences()['usage']
+    assert {(r['model'], r['count']) for r in second_rows} == {('freq-real-model', 2)}
+
+
+def test_concurrent_send_created_after_scan_start_is_counted_on_later_scan(store, monkeypatch):
+    """A send with created_at > scan-start ``now`` must not be lost after offset advances."""
+    clock = [10000.0]
+    monkeypatch.setattr(mp.time, 'time', lambda: clock[0])
+    journals = seed(store)
+    path = journals / 'legacy~1.jsonl'
+
+    # First scan warms the incremental cache at t=10000.
+    assert len(mp.get_preferences()['usage']) == 8
+
+    # Append a send stamped slightly ahead of the scan's captured ``now``
+    # (simulating a concurrent chat request writing after _compute_usage read time.time()).
+    concurrent_event = dict(
+        event='submitted', session_id='legacy', stream_id='concurrent-1',
+        model='concurrent-model', model_provider='p', created_at=10000.5,
+    )
+    with path.open('a', encoding='utf-8') as fh:
+        fh.write(json.dumps(concurrent_event) + '\n')
+    index = store / 'sessions' / '_index.json'
+    index.write_text(index.read_text(encoding='utf-8') + ' ', encoding='utf-8')
+
+    # At t=10000.0 the future-dated send is not yet counted, even though the file offset advanced.
+    rows_at_t0 = mp.get_preferences()['usage']
+    assert all(r['model'] != 'concurrent-model' for r in rows_at_t0)
+
+    # Once time advances past 10000.5 — even INSIDE the 15s TTL window and
+    # without any new index write — the retained future candidate must be
+    # promoted without re-reading the journal.
+    reads = _probe_journal_reads(monkeypatch)
+    clock[0] = 10001.0
+    rows_at_t1 = mp.get_preferences()['usage']
+    assert reads == []
+    assert any(r['model'] == 'concurrent-model' and r['count'] == 1 for r in rows_at_t1)
+
+    # A far-future event still stays excluded until the clock reaches it.
+    far_future = dict(
+        event='submitted', session_id='legacy', stream_id='far-future',
+        model='far-future-model', model_provider='p', created_at=20000.0,
+    )
+    with path.open('a', encoding='utf-8') as fh:
+        fh.write(json.dumps(far_future) + '\n')
+    index.write_text(index.read_text(encoding='utf-8') + '  ', encoding='utf-8')
+    rows_at_t2 = mp.get_preferences()['usage']
+    assert all(r['model'] != 'far-future-model' for r in rows_at_t2)
+
+
+def test_rewritten_larger_journal_with_same_inode_and_same_index_stamp_is_rescanned(store, monkeypatch):
+    """Unlink+create inside one coarse FS tick (identical _index.json stamp & inode) must not serve stale rows."""
+    monkeypatch.setattr(mp.time, 'time', lambda: 10000.0)
+    sessions = store / 'sessions'
+    journals = sessions / '_turn_journal'
+    journals.mkdir(parents=True)
+    index = sessions / '_index.json'
+    index_bytes = json.dumps([{'session_id': 'excl1'}])
+    index.write_text(index_bytes, encoding='utf-8')
+    (sessions / 'excl1.json').write_text('{}', encoding='utf-8')
+    path = journals / 'excl1~111.jsonl'
+
+    row1 = dict(event='submitted', session_id='excl1', stream_id='s1',
+                model='freq-real-model', model_provider='openai', created_at=9900)
+    row_noise = dict(event='submitted', session_id='excl1', stream_id='n7',
+                     model='freq-noise-model', model_provider='openai', created_at=9950,
+                     content='Cronjob Response: alert')
+    row_real2 = dict(event='submitted', session_id='excl1', stream_id='n5',
+                     model='freq-real-model', model_provider='openai', created_at=9950,
+                     source='webui', content='ordinary prose mentioning [Background process 42 completed] here')
+    payload1 = '\n'.join(map(json.dumps, [row1, row_noise])) + '\n'
+    payload2 = '\n'.join(map(json.dumps, [row1, row_real2])) + '\n'
+    assert len(payload2.encode('utf-8')) > len(payload1.encode('utf-8'))
+
+    path.write_text(payload1, encoding='utf-8')
+    assert {(r['model'], r['count']) for r in mp.get_preferences()['usage']} == {('freq-real-model', 1)}
+
+    # Simulate _wipe_state() + rewrite completing within the same coarse filesystem
+    # timestamp tick AND recycling both inodes: _index.json keeps the exact same
+    # (dev, ino, mtime_ns, size), while the journal directory/file has new bytes.
+    orig_index_st = index.stat()
+    path.write_text(payload2, encoding='utf-8')
+    index.write_text(index_bytes, encoding='utf-8')
+    os.utime(index, ns=(orig_index_st.st_atime_ns, orig_index_st.st_mtime_ns))
+
+    assert {(r['model'], r['count']) for r in mp.get_preferences()['usage']} == {('freq-real-model', 2)}
