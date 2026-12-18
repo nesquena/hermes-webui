@@ -26,6 +26,7 @@ to the label check only, so the model repairs keep their pre-#9687 behaviour on
 writes.
 """
 
+import copy
 import inspect
 import sys
 import types
@@ -922,6 +923,121 @@ def test_a_managed_custom_provider_named_like_the_label_keeps_the_value(plain_co
     assert config._builtin_provider_id_for_display_label("mixture of agents", owner) is None
     managed.overlay = {}
     assert config._builtin_provider_id_for_display_label("mixture of agents", owner) == "moa"   # control
+
+
+@pytest.mark.parametrize(
+    "profile_entry, overlay",
+    [
+        ({"moa": {"name": "Mixture of Agents"}}, {"providers": {"moa": {"base_url": _URL}}}),
+        ({"moa": {"base_url": _URL}}, {"providers": {"moa": {"name": "Mixture of Agents"}}}),
+    ],
+    ids=["name-in-profile-endpoint-managed", "endpoint-in-profile-name-managed"],
+)
+@pytest.mark.parametrize("layer", ["owner", "active"])
+def test_a_custom_entry_split_across_profile_and_managed_layers_keeps_the_value(
+    monkeypatch, managed, profile_entry, overlay, layer
+):
+    """Review round 12 (1): the Agent deep-merges the managed overlay into the profile config, so
+    a providers.moa entry whose name and endpoint sit in different layers is one custom endpoint
+    named like the label. Neither layer alone has both; the merged copy does, so it is kept."""
+    plain = {"model": {"provider": "moa", "default": "m"}}
+    split = {**plain, "providers": profile_entry}
+    owner, active = (split, dict(plain)) if layer == "owner" else (dict(plain), split)
+    monkeypatch.setattr(config, "cfg", active)
+    managed.overlay = overlay
+    assert config._builtin_provider_id_for_display_label("mixture of agents", owner) is None
+    # Controls: either half alone is not a custom endpoint named like the label, so it maps.
+    managed.overlay = {}
+    assert config._builtin_provider_id_for_display_label("mixture of agents", owner) == "moa"
+    monkeypatch.setattr(config, "cfg", dict(plain))
+    managed.overlay = overlay
+    if "name" in overlay["providers"]["moa"]:
+        assert config._builtin_provider_id_for_display_label("mixture of agents", dict(plain)) == "moa"
+
+
+def test_an_unmergeable_overlay_keeps_the_value(plain_config, managed, monkeypatch):
+    """If the overlay can't be merged the way the Agent merges it, nothing is mapped (fail closed)."""
+    owner = {"model": {"provider": "moa", "default": "m"}}
+    managed.overlay = {"providers": {"other": {"base_url": _URL}}}
+    assert config._builtin_provider_id_for_display_label("mixture of agents", owner) == "moa"   # control
+
+    def _boom(*_a, **_k):
+        raise RuntimeError("merge failed")
+
+    monkeypatch.setattr(config, "_agent_config_deep_merge", _boom)
+    assert config._builtin_provider_id_for_display_label("mixture of agents", owner) is None
+
+
+_MERGE_CASES = [
+    ({"a": {"x": 1, "y": 2}}, {"a": {"y": 3}}),
+    ({"a": {"x": 1}}, {"a": None}),
+    ({"a": 1}, {"a": {"x": 2}}),
+    ({"providers": {"moa": {"name": "N"}}}, {"providers": {"moa": {"base_url": _URL}}}),
+    ({"custom_providers": [{"name": "A"}]}, {"custom_providers": [{"name": "B"}]}),
+    ({}, {"model": {"provider": "moa"}}),
+]
+
+
+@pytest.mark.parametrize("base, override", _MERGE_CASES)
+def test_the_merge_mirror_matches_the_agents_semantics(monkeypatch, base, override):
+    """The no-Agent mirror merges exactly like hermes_cli.config._deep_merge (and like the
+    installed Agent's own copy when one is importable)."""
+    expected = {
+        str(_MERGE_CASES[0][0]): {"a": {"x": 1, "y": 3}},
+        str(_MERGE_CASES[1][0]): {"a": {"x": 1}},
+        str(_MERGE_CASES[2][0]): {"a": {"x": 2}},
+        str(_MERGE_CASES[3][0]): {"providers": {"moa": {"name": "N", "base_url": _URL}}},
+        str(_MERGE_CASES[4][0]): {"custom_providers": [{"name": "B"}]},
+        str(_MERGE_CASES[5][0]): {"model": {"provider": "moa"}},
+    }[str(base)]
+    try:
+        from hermes_cli.config import _deep_merge as agent_merge
+    except ImportError:
+        agent_merge = None
+    if agent_merge is not None:
+        assert agent_merge(copy.deepcopy(base), copy.deepcopy(override)) == expected
+    monkeypatch.setitem(sys.modules, "hermes_cli.config", None)   # force the mirror
+    assert config._agent_config_deep_merge(copy.deepcopy(base), copy.deepcopy(override)) == expected
+    with pytest.raises(TypeError):
+        config._agent_config_deep_merge(None, override)
+
+
+@pytest.mark.parametrize(
+    "where",
+    ["profile-providers-name", "profile-legacy-name", "managed-providers-name", "managed-legacy-name"],
+)
+@pytest.mark.parametrize("template", ["${env:MOA_LABEL}", "${MOA_LABEL}"])
+def test_a_templated_custom_provider_name_keeps_the_value(plain_config, managed, monkeypatch, where, template):
+    """Review round 12 (2): the Agent expands ${VAR} / ${env:VAR} in a provider name, so a templated
+    name may resolve to 'Mixture of Agents'. The literal comparison can't see that, so any
+    Agent-expandable name keeps the stored label (master's behaviour) instead of mapping it."""
+    monkeypatch.setenv("MOA_LABEL", "Mixture of Agents")
+    owner = {"model": {"provider": "moa", "default": "m"}}
+    native = {"providers": {"moa-proxy": {"name": template, "base_url": _URL}}}
+    legacy = {"custom_providers": [{"name": template, "base_url": _URL}]}
+    entry = native if where.endswith("providers-name") else legacy
+    if where.startswith("profile"):
+        owner = {**owner, **entry}
+    else:
+        managed.overlay = entry
+    assert config._builtin_provider_id_for_display_label("mixture of agents", owner) is None
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"providers": {"moa-proxy": {"name": "Something Else", "base_url": _URL}}},
+        {"custom_providers": [{"name": "Something Else", "base_url": _URL}]},
+        {"providers": {"moa-proxy": {"name": "${file:/x}", "base_url": _URL}}},
+        {"providers": {"moa-proxy": {"name": "$MOA_LABEL", "base_url": _URL}}},
+    ],
+    ids=["native-literal", "legacy-literal", "file-source-not-expanded", "bare-dollar-not-expanded"],
+)
+def test_a_literal_or_unexpanded_other_name_still_maps(plain_config, entry):
+    """Controls for round 12 (2): a literal name for another provider, or a reference the Agent
+    leaves verbatim, is not the label, so the configured moa still maps."""
+    owner = {"model": {"provider": "moa", "default": "m"}, **entry}
+    assert config._builtin_provider_id_for_display_label("mixture of agents", owner) == "moa"
 
 
 def test_a_missing_managed_reader_module_keeps_the_value(plain_config, monkeypatch):

@@ -1603,6 +1603,8 @@ def _label_names_configured_custom_entry(key: str, config_objs, builtin_id: str 
                     continue
                 # Only the name: the Agent's legacy list view (get_compatible_custom_providers in
                 # hermes_cli/config_providers.py) drops a legacy entry's own provider_key.
+                if _agent_expands_env_ref(entry.get("name")):
+                    return True
                 identity = _custom_entry_identity(entry.get("name"))
                 if _provider_entry_has_endpoint(entry) and identity == folded and identity != builtin_id:
                     return True
@@ -1611,6 +1613,8 @@ def _label_names_configured_custom_entry(key: str, config_objs, builtin_id: str 
         if isinstance(native, dict):
             for native_key, record in native.items():
                 name = record.get("name") if isinstance(record, dict) else None
+                if _agent_expands_env_ref(name):
+                    return True
                 if _provider_entry_has_endpoint(record) and folded in {
                     _custom_entry_identity(native_key), _custom_entry_identity(name),
                 }:
@@ -1718,9 +1722,47 @@ def _builtin_provider_id_for_display_label(value: object, config_obj: dict | Non
         return None
     if _configured_model_provider(owner_config, overlay) != matches[0]:
         return None
-    if _label_names_configured_custom_entry(key, (active_config, owner_config, overlay), matches[0]):
+    configs_to_check = (active_config, owner_config, overlay)
+    if overlay:
+        # The Agent deep-merges the managed overlay into the profile config, so an entry can be
+        # split across the layers (a name in one, its endpoint in the other). Check the merged
+        # copies too; if the merge can't be done the Agent's way, map nothing.
+        try:
+            configs_to_check += (
+                _agent_config_deep_merge(copy.deepcopy(active_config), overlay),
+                _agent_config_deep_merge(copy.deepcopy(owner_config), overlay),
+            )
+        except Exception:
+            return None
+    if _label_names_configured_custom_entry(key, configs_to_check, matches[0]):
         return None
     return matches[0]
+
+
+def _agent_config_deep_merge(base: dict, override: dict) -> dict:
+    """The Agent's managed-overlay merge (``hermes_cli.config._deep_merge``), or a copy of it.
+
+    The installed Agent's own function is used when importable, so the check merges exactly as
+    the Agent does. Without an Agent, the mirror below has the same semantics (identical in the
+    0.21.5 and 1.0.x Agents): dict over dict recurses, ``None`` over a dict is ignored, anything
+    else replaces. A non-mapping argument raises, and the caller then maps nothing.
+    """
+    if not isinstance(base, dict) or not isinstance(override, dict):
+        raise TypeError("config layers must be mappings")
+    try:
+        from hermes_cli.config import _deep_merge
+    except ImportError:
+        _deep_merge = None
+    if _deep_merge is not None:
+        return _deep_merge(base, override)
+    result = base.copy()
+    for key, value in override.items():
+        over_dict = isinstance(result.get(key), dict)
+        if over_dict and isinstance(value, dict):
+            result[key] = _agent_config_deep_merge(result[key], value)
+        elif not (over_dict and value is None):
+            result[key] = value
+    return result
 
 
 # Provider alias → canonical slug.  Users configure providers using the
