@@ -1540,6 +1540,239 @@ _PROVIDER_DISPLAY = {
     "bedrock": "AWS Bedrock",
 }
 
+
+def _provider_display_label_key(value: object) -> str:
+    """Case- and whitespace-insensitive comparison key for a provider label."""
+    return " ".join(str(value or "").split()).lower()
+
+
+def _fold_provider_spelling(value: object) -> str:
+    """Lowercase, with each run of spaces, underscores and dashes folded to one ``-``."""
+    return re.sub(r"[\s_-]+", "-", str(value or "").strip().lower())
+
+
+# Every field a provider entry may store its address under. Mirrors the Agent's
+# ENDPOINT_ADDRESS_FIELDS in hermes_cli/config_providers.py (its _normalize_custom_provider_entry
+# maps ``baseUrl`` to ``base_url``, for ``providers:`` and legacy ``custom_providers`` entries alike).
+_PROVIDER_ENDPOINT_FIELDS = ("base_url", "url", "api", "baseUrl")
+
+
+def _provider_entry_has_endpoint(record: object) -> bool:
+    """True when a provider entry names an endpoint in any :data:`_PROVIDER_ENDPOINT_FIELDS` field."""
+    return isinstance(record, dict) and any(
+        str(record.get(field) or "").strip() for field in _PROVIDER_ENDPOINT_FIELDS
+    )
+
+
+def _custom_entry_identity(value: object) -> str:
+    """A configured entry's key or name as a label is compared with it: lowercased, one leading
+    ``custom:`` removed, then folded (:func:`_fold_provider_spelling`). Mirrors the Agent's
+    custom_provider_aliases in hermes_cli/providers.py, which accepts the part after a leading
+    ``custom:`` as a name of the entry."""
+    raw = str(value or "").strip().lower()
+    if raw.startswith("custom:"):
+        raw = raw[len("custom:"):]
+    return _fold_provider_spelling(raw)
+
+
+def _label_names_configured_custom_entry(key: str, config_objs, builtin_id: str | None = None) -> bool:
+    """True when a configured entry is named like the label, so the user may mean that entry:
+
+    * a ``custom_providers`` name, or a custom (non-built-in) ``providers:`` key or name, under
+      the Agent's alias rules (:func:`_custom_provider_alias_set`) or the label comparison key;
+    * an entry with an endpoint whose identity (:func:`_custom_entry_identity` of a ``providers:``
+      key or name, or of a ``custom_providers`` name) equals the folded label: any ``providers:``
+      entry, built-in-keyed or not, and any ``custom_providers`` entry except one whose identity is
+      *builtin_id* itself.
+      The Agent sends ``"lm studio"`` to such an entry (``providers.lm-studio``, a legacy
+      ``lm-studio``), but never to a legacy entry named like the built-in id: that name is the
+      built-in's (``_shadowed_by_builtin`` in the Agent's hermes_cli/runtime_provider_custom.py).
+      A built-in settings block without an endpoint does not count.
+
+    The value is then kept even where the Agent would not route it to that entry.
+    """
+    folded = _fold_provider_spelling(key)
+    for config_obj in config_objs:
+        if not isinstance(config_obj, dict):
+            continue
+        records = []
+        legacy = config_obj.get("custom_providers")
+        if isinstance(legacy, list):
+            for entry in legacy:
+                if not isinstance(entry, dict):
+                    continue
+                # Only the name: the Agent's legacy list view (get_compatible_custom_providers in
+                # hermes_cli/config_providers.py) drops a legacy entry's own provider_key.
+                if _agent_expands_env_ref(entry.get("name")):
+                    return True
+                identity = _custom_entry_identity(entry.get("name"))
+                if _provider_entry_has_endpoint(entry) and identity == folded and identity != builtin_id:
+                    return True
+                records.append((entry.get("name"), None))
+        native = config_obj.get("providers")
+        if isinstance(native, dict):
+            for native_key, record in native.items():
+                name = record.get("name") if isinstance(record, dict) else None
+                if _agent_expands_env_ref(name):
+                    return True
+                if _provider_entry_has_endpoint(record) and folded in {
+                    _custom_entry_identity(native_key), _custom_entry_identity(name),
+                }:
+                    return True
+                if _is_native_custom_provider_key(native_key):
+                    records.append((name or native_key, native_key))
+        for name, native_key in records:
+            if key in _custom_provider_alias_set(name, native_key):
+                return True
+            if key in {_provider_display_label_key(name), _provider_display_label_key(native_key)}:
+                return True
+    return False
+
+
+def _managed_config_overlay() -> dict | None:
+    """The Agent's managed (administrator-pinned) config overlay, read with the Agent's own
+    reader in strict mode: ``{}`` when there is no overlay, ``None`` when it can't be read for
+    certain (no importable reader, a reader without strict mode, a read or parse error, or a
+    result that is not a mapping). Strict mode matters: the default mode returns ``{}`` for an
+    unreadable or malformed file, which would look like no overlay at all."""
+    try:
+        from hermes_cli.managed_scope import load_managed_config
+
+        overlay = load_managed_config(strict=True)
+    except Exception:
+        return None
+    return overlay if isinstance(overlay, dict) else None
+
+
+def _configured_model_provider(config_obj, overlay) -> str:
+    """``model.provider`` from *config_obj*, lowercased and stripped, or the managed *overlay*'s
+    value when the overlay sets ``model.provider`` (the overlay wins). ``""`` when unset."""
+    for source in (overlay, config_obj):
+        model_cfg = source.get("model") if isinstance(source, dict) else None
+        if isinstance(model_cfg, dict) and "provider" in model_cfg:
+            return str(model_cfg.get("provider") or "").strip().lower()
+    return ""
+
+
+def _overlay_sets_provider_elsewhere(overlay: dict) -> bool:
+    """True when the managed *overlay* may set the provider in a shape that
+    :func:`_configured_model_provider` does not read, so the configured provider can't be told
+    for certain: a root-level ``provider`` key, a ``model`` that is present but not a mapping, or
+    a mapping under ``model.default`` (or its ``model``/``name`` aliases). The Agent lifts a
+    provider out of each of these when it normalises the overlay: apply_managed_overlay in
+    hermes_cli/managed_scope.py runs _normalize_root_model_keys (hermes_cli/config_model_section.py)
+    on it, which moves a root ``provider`` under ``model`` and lifts a nested ``provider`` out of
+    a mapping under ``default``, ``model`` or ``name``."""
+    if "provider" in overlay:
+        return True
+    if "model" not in overlay:
+        return False
+    model_cfg = overlay["model"]
+    if not isinstance(model_cfg, dict):
+        return True
+    return any(isinstance(model_cfg.get(field), dict) for field in ("default", "model", "name"))
+
+
+def _builtin_provider_id_for_display_label(value: object, config_obj: dict | None = None) -> str | None:
+    """Map a built-in provider's DISPLAY LABEL back to its provider id (#9687).
+
+    The model picker shows ``_PROVIDER_DISPLAY`` labels (``"OpenAI Codex"``). When such a label,
+    or its lowercased ``"openai codex"`` form, is stored where a provider id belongs, the Agent
+    rejects it as an unknown provider and the chat fails.
+
+    The label is mapped only when all of these hold:
+
+    * it is an exact full-label match (case-insensitive, whitespace collapsed) of exactly one
+      built-in provider, and is not itself a provider id, alias, catalog key, ``custom:``/``@``
+      value, plugin model provider or alias a plugin model provider declares;
+    * that provider id is the owning profile's own configured provider: ``model.provider`` of
+      *config_obj* (the owning profile's config; the active config when None), or of the Agent's
+      managed config overlay when that sets it, compared exactly after lowercasing and stripping
+      (an alias spelling does not count);
+    * no entry in the active config, the owning profile's config or the managed overlay is named
+      like the label (:func:`_label_names_configured_custom_entry`).
+
+    Anything else returns ``None`` and the stored value is kept, as on master: a label for any
+    other provider, an unset or ``auto`` provider, an unreadable config or managed overlay, a
+    managed overlay that sets the provider in a shape not read here
+    (:func:`_overlay_sets_provider_elsewhere`), or no importable Agent reader. Called once, at
+    the session model resolution boundary (``routes._resolve_compatible_session_model_state``).
+    """
+    key = _provider_display_label_key(value)
+    if not key or key.startswith(("custom:", "@")) or key in _PROVIDER_DISPLAY:
+        return None
+    matches = [
+        pid for pid, label in _PROVIDER_DISPLAY.items()
+        if _provider_display_label_key(label) == key
+    ]
+    if len(matches) != 1 or matches[0] == key:
+        return None
+    if key in _PROVIDER_MODELS or key in _PROVIDER_ALIASES or key in _PROVIDER_ALIASES.values():
+        return None
+    try:
+        from providers import list_providers
+
+        # A plugin model provider may declare the label as one of its aliases: the Agent then
+        # routes the label to that plugin, so it is not the built-in's display label here.
+        if _is_plugin_model_provider(key) or any(
+            key == _provider_display_label_key(alias)
+            for profile in list_providers()
+            for alias in (getattr(profile, "aliases", ()) or ())
+        ):
+            return None
+        active_config = get_config()
+    except Exception:
+        # Without the config we cannot rule out a custom identity: preserve.
+        return None
+    owner_config = config_obj if config_obj is not None else active_config
+    overlay = _managed_config_overlay()
+    if overlay is None or _overlay_sets_provider_elsewhere(overlay):
+        return None
+    if _configured_model_provider(owner_config, overlay) != matches[0]:
+        return None
+    configs_to_check = (active_config, owner_config, overlay)
+    if overlay:
+        # The Agent deep-merges the managed overlay into the profile config, so an entry can be
+        # split across the layers (a name in one, its endpoint in the other). Check the merged
+        # copies too; if the merge can't be done the Agent's way, map nothing.
+        try:
+            configs_to_check += (
+                _agent_config_deep_merge(copy.deepcopy(active_config), overlay),
+                _agent_config_deep_merge(copy.deepcopy(owner_config), overlay),
+            )
+        except Exception:
+            return None
+    if _label_names_configured_custom_entry(key, configs_to_check, matches[0]):
+        return None
+    return matches[0]
+
+
+def _agent_config_deep_merge(base: dict, override: dict) -> dict:
+    """The Agent's managed-overlay merge (``hermes_cli.config._deep_merge``), or a copy of it.
+
+    The installed Agent's own function is used when importable, so the check merges exactly as
+    the Agent does. Without an Agent, the mirror below has the same semantics (identical in the
+    0.21.5 and 1.0.x Agents): dict over dict recurses, ``None`` over a dict is ignored, anything
+    else replaces. A non-mapping argument raises, and the caller then maps nothing.
+    """
+    if not isinstance(base, dict) or not isinstance(override, dict):
+        raise TypeError("config layers must be mappings")
+    try:
+        from hermes_cli.config import _deep_merge
+    except ImportError:
+        _deep_merge = None
+    if _deep_merge is not None:
+        return _deep_merge(base, override)
+    result = base.copy()
+    for key, value in override.items():
+        over_dict = isinstance(result.get(key), dict)
+        if over_dict and isinstance(value, dict):
+            result[key] = _agent_config_deep_merge(result[key], value)
+        elif not (over_dict and value is None):
+            result[key] = value
+    return result
+
+
 # Provider alias → canonical slug.  Users configure providers using the
 # dotted/hyphenated form they see on the provider website (``z.ai``,
 # ``x.ai``, ``google``) but the internal catalog (``_PROVIDER_MODELS``)
