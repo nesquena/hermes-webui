@@ -1777,7 +1777,9 @@ async function send(){
         $('msg').value='';autoResize();
         // Do NOT clear pendingFiles yet — _trySteer uploads with clearPending=false,
         // and a failed steer must keep staged files available for the user's next explicit action.
-        await _trySteer(text, /*explicitSteer=*/false);
+        // Show the steer in the composer immediately (optimistic), then deliver in background.
+        if(typeof _showSteerIndicator==='function') _showSteerIndicator(text);
+        _trySteer(text, /*explicitSteer=*/false);
         // _trySteer clears staged files only after /api/chat/steer accepts, and
         // only when the visible session still matches the captured owner sid.
       } else if(defaultMessageMode==='interrupt'){
