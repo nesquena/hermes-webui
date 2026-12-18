@@ -21771,47 +21771,29 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
   // flicker false between chunks — treat it as streaming so the rebuild defers to
   // the smooth chase instead of snapping up to the steer box.
   const streamingActive=(typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy))||!!document.getElementById('liveAssistantTurn');
-  if(chaseActive||streamingActive){
-    // The innerHTML wipe in renderMessages collapses #msgInner to zero height,
-    // clamping scrollTop down (the -217px jump). Restore the PRE-wipe position
-    // from the snapshot so the viewport stays put across the rebuild. This runs
-    // synchronously after the rebuild in the same frame, so the reader never
-    // sees the clamped state — they only see the restored position, and the
-    // chase glides from there to the new tail.
-    const preWipeTop=Number(snapshot.top)||0;
-    el.scrollTop=Math.max(0,Math.min(preWipeTop,maxTop));
-    // When the chase is idle but a stream is active (it converged between chunks),
-    // START the chase so the reader glides to the new tail instead of snapping.
-    // When already running, it picks up the new tail from the restored position.
-    if(!chaseActive) _smoothFollowBottom(el);
-    // Sync the tracking vars so sticky-unpin doesn't false-trigger, and keep the pin state.
-    _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
-    _messageUserUnpinned=false;
-    _scrollPinned=true;
-    _nearBottomCount=2;
-    return true;
-  }
-  // Bounce fix (Sep 6 2026): activity-scene rebuilds capture `snapshot.bottom`
-  // (the tail gap) BEFORE the rebuild, then restore the pinned reader AFTER
-  // content has GROWN below. Restoring to maxTop-bottom used the stale
-  // pre-rebuild gap and landed the viewport up to the full growth-delta short
-  // of the tail; the follow writer's snap-to-bottom then landed in a different
-  // paint frame — the reader saw up-then-snap text bounce on every streamed
-  // scene update. A pinned reader follows the live tail by definition, so the
-  // restore target is the POST-rebuild tail (maxTop): idempotent with
-  // _setMessageScrollToBottom(), which runs immediately after. Also removes a
-  // latent pathology: a pathological shrink (stale bottom > new maxTop) used
-  // to clamp the target to scrollTop 0 — a jump to the TOP.
-  const target=maxTop;
-  _programmaticScroll=true;_programmaticScrollSetAt=performance.now();
-  el.scrollTop=Math.max(0,Math.min(target,maxTop));
-  // Sync _lastScrollTop after programmatic restore so sticky-unpin does not false-trigger (#1731).
+  // Pinned reader (we early-returned above if !pinned): preserve the reader's
+  // position RELATIVE TO THE BOTTOM (maxTop - snapshot.bottom) and let the chase
+  // glide to the new tail. The renderMessages innerHTML wipe collapses #msgInner
+  // to zero height and clamps scrollTop down (the jump-back-to-old-lines);
+  // restoring in the same frame means the reader never sees the clamped state.
+  //
+  // Why bottom-relative, not absolute preWipeTop: on 'done' the render window
+  // expands to ALL messages (scrollHeight can jump e.g. 1041 -> 85333). The old
+  // absolute preWipeTop (e.g. 61) then lands near the TOP of the huge transcript,
+  // so the reader jumps back to old lines and the chase re-scrolls ~85000px down —
+  // the sea-sick bounce on completion. Preserving the bottom-relative gap keeps the
+  // reader where they were relative to the tail (a short glide), across BOTH the
+  // streaming case and the done-event expand. When the chase is idle, start it so
+  // the reader glides to the new tail; when running, it picks up the new tail.
+  const preBottom=Number(snapshot.bottom)||0;
+  const restoredTop=Math.max(0,Math.min(maxTop-preBottom,maxTop));
+  el.scrollTop=restoredTop;
+  if(!chaseActive && typeof _smoothFollowBottom==='function') _smoothFollowBottom(el);
+  // Sync the tracking vars so sticky-unpin doesn't false-trigger, and keep the pin state.
   _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
   _messageUserUnpinned=false;
   _scrollPinned=true;
   _nearBottomCount=2;
-  if(typeof _deferClearProgrammaticScroll==='function') _deferClearProgrammaticScroll();
-  else requestAnimationFrame(()=>{ setTimeout(()=>{ _programmaticScroll=false; },0); });
   return true;
 }
 function _restoreMessageScrollSnapshot(snapshot){
@@ -22388,6 +22370,24 @@ function _scrollAfterMessageRender(preserveScroll, scrollSnapshot){
     // write unless distance>500 and let the DOM-rebuild scroll event cancel the
     // delayed settles — Codex CORE catch on #3631.)
     if(!readerAwayFromBottom && !_messageUserUnpinned && _followMessagesAfterDomReplace()) return;
+    // Pinned tail-follower on a preserveScroll re-render (e.g. 'done' expanding the
+    // render window to ALL messages, scrollHeight jumping e.g. 6071 -> 88308): preserve
+    // the BOTTOM-relative gap instead of the absolute pre-wipe scrollTop. The absolute
+    // value lands near the TOP of the expanded transcript (jump-back to old lines), then
+    // the chase re-scrolls ~82000px down — the sea-sick bounce on completion. Bottom-
+    // relative keeps the reader where they were relative to the tail and glides to the
+    // new tail instead.
+    if(_scrollPinned&&!_messageUserUnpinned&&scrollSnapshot){
+      const _el=document.getElementById('messages');
+      if(_el){
+        const _preBottom=Number(scrollSnapshot.bottom)||0;
+        const _maxTop=Math.max(0,_el.scrollHeight-_el.clientHeight);
+        _el.scrollTop=Math.max(0,Math.min(_maxTop-_preBottom,_maxTop));
+        _lastScrollTop=_el.scrollTop;_lastMessageClientHeight=_el.clientHeight;
+        if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(_el);
+        return;
+      }
+    }
     _restoreMessageScrollSnapshot(scrollSnapshot);
     _maybeShowNewMessageScrollCue(scrollSnapshot);
     return;
@@ -22424,16 +22424,23 @@ function _scrollAfterMessageRender(preserveScroll, scrollSnapshot){
     return;
   }
   // Pinned reader, no active stream (prompt start before the stream begins, or a
-  // settled re-render): the inner.innerHTML='' wipe collapses scrollHeight and the
-  // browser clamps scrollTop toward the top — a visible scroll-UP — then the rebuild
-  // snaps back down. Restore the pre-wipe viewport (no collapse) and GLIDE to the
-  // new tail instead of an instant scrollToBottom() snap.
+  // settled re-render / 'done'). The inner.innerHTML='' wipe collapses scrollHeight
+  // and the browser clamps scrollTop toward the top. On 'done' the render window can
+  // also EXPAND (all messages load, scrollHeight can jump e.g. 6881 -> 87427), so
+  // restoring the ABSOLUTE pre-wipe scrollTop lands the reader near the TOP of the
+  // expanded transcript (jump-back to old lines), then the chase re-scrolls ~80000px
+  // down — the sea-sick bounce on completion. Preserve the BOTTOM-relative gap
+  // instead: the reader stays where they were relative to the tail, and glides to the
+  // new tail. This covers both the ordinary settled re-render and the done-expand.
   if(_scrollPinned&&scrollSnapshot){
-    _restoreMessageScrollSnapshot(scrollSnapshot);
     const el=document.getElementById('messages');
-    if(el&&typeof _smoothFollowBottom==='function'){
+    if(el){
+      const preBottom=Number(scrollSnapshot.bottom)||0;
+      const maxTop=Math.max(0,el.scrollHeight-el.clientHeight);
+      el.scrollTop=Math.max(0,Math.min(maxTop-preBottom,maxTop));
       _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
-      _smoothFollowBottom(el);
+      _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
+      if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(el);
     }
     return;
   }

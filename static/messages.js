@@ -7410,6 +7410,13 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           // transcript frame on large sessions.
           clearLiveToolCards({preserveDom:true});
           S.busy=false;
+          // The done handler clears S.busy/activeStreamId directly, bypassing
+          // setBusy(false). Without updateSendBtn() the composer button stays
+          // stuck on the Stop/busy icon after the turn completes. Revert it to
+          // the idle Send action (and the idle placeholder) here — pure UI, no
+          // scroll writes, so it does not reintroduce the done jump-back.
+          if(typeof updateSendBtn==='function') updateSendBtn();
+          if(typeof setComposerStatus==='function') setComposerStatus('');
           // No-reply guard (#373): if agent returned nothing, show inline error
           if(!S.messages.some(m=>m.role==='assistant'&&String(m.content||'').trim())&&!assistantText){removeThinking();S.messages.push({role:'assistant',content:'**No response received.** Check your API key and model selection.'});}
           if(_markerOnlyAssistantError&&typeof showToast==='function') showToast('No response received after context compression. Please retry.',5000,'error');
@@ -7462,7 +7469,25 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             _restoreMessageScrollSnapshotSameFrame(_doneLiveScrollSnapshot);
           }
           if(typeof _restoreMessageRenderWindowAfterSettledRender==='function') _restoreMessageRenderWindowAfterSettledRender();
-          if(shouldFollowOnDone&&typeof scrollToBottom==='function') scrollToBottom();
+          if(shouldFollowOnDone){
+            // Pinned tail-follower on 'done'. The render window just expanded to ALL
+            // messages (scrollHeight can jump e.g. 5276 -> 89795), so the ABSOLUTE
+            // pre-wipe scrollTop now sits near the TOP of the expanded transcript —
+            // the reader jumps back to old lines, then re-scrolls ~84000px down (the
+            // sea-sick bounce on completion). Preserve the BOTTOM-relative gap instead:
+            // the reader was ~115px above the tail; keep them ~115px above the new tail
+            // and glide to it. _doneLiveScrollSnapshot was captured from the live DOM
+            // BEFORE the expand, so its bottom gap is the reader's true pre-expand gap.
+            const _doneEl=document.getElementById('messages');
+            if(_doneEl){
+              const _preBottom=_doneLiveScrollSnapshot?(Number(_doneLiveScrollSnapshot.bottom)||0):0;
+              const _maxTop=Math.max(0,_doneEl.scrollHeight-_doneEl.clientHeight);
+              _doneEl.scrollTop=Math.max(0,Math.min(_maxTop-_preBottom,_maxTop));
+              _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
+              _lastScrollTop=_doneEl.scrollTop;_lastMessageClientHeight=_doneEl.clientHeight;
+              if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(_doneEl);
+            } else if(typeof scrollToBottom==='function') scrollToBottom();
+          }
           if(typeof noteWorkspaceMutationsFromToolCalls==='function') noteWorkspaceMutationsFromToolCalls(S.toolCalls);
           loadDir('.', { preservePreview: true });
           // TTS auto-read: speak the last assistant response if enabled (#499)
