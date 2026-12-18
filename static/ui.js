@@ -21767,7 +21767,10 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
   // Only snap when the chase is NOT running (e.g. a cold DOM replace with no
   // active stream), so the viewport doesn't get stranded above the tail.
   const chaseActive=(typeof _smoothFollowRAF!=='undefined')&&_smoothFollowRAF;
-  const streamingActive=(typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy));
+  // A live turn on screen means we're mid-stream even if S.busy/activeStreamId
+  // flicker false between chunks — treat it as streaming so the rebuild defers to
+  // the smooth chase instead of snapping up to the steer box.
+  const streamingActive=(typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy))||!!document.getElementById('liveAssistantTurn');
   if(chaseActive||streamingActive){
     // Don't write scrollTop — let the chase glide. When the chase is idle but a stream
     // is active (it converged between chunks), START the chase so the reader glides to
