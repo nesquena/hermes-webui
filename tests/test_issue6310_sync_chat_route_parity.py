@@ -2959,3 +2959,118 @@ def test_stale_user_repair_keeps_current_row_identity_across_settlement(
                 f"the repaired current turn must appear exactly once on the "
                 f"{surface}; got {contents}"
             )
+
+
+# ── PR #8658 Greptile P1 regressions ───────────────────────────────────
+
+
+def _same_text_image_history(first_image, second_image):
+    """Legacy image turns with no saved id or clock and identical text."""
+    return [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "compare these images"},
+                {"type": "image_url", "image_url": {"url": first_image}},
+            ],
+        },
+        {"role": "assistant", "content": "first image answer"},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "compare these images"},
+                {"type": "image_url", "image_url": {"url": second_image}},
+            ],
+        },
+        {"role": "assistant", "content": "second image answer"},
+    ]
+
+
+def test_dedup_keeps_same_text_legacy_turns_with_different_images():
+    """The model-facing key must include structured image content."""
+    from api.streaming import _deduplicate_context_messages
+
+    history = _same_text_image_history(
+        "data:image/png;base64,AAAA", "data:image/png;base64,BBBB"
+    )
+    out = _deduplicate_context_messages(copy.deepcopy(history))
+    assert _contents(out) == _contents(history), (
+        "same-text legacy user turns carrying different images are distinct "
+        f"model inputs; got {_contents(out)}"
+    )
+
+
+def test_sync_chat_persists_same_text_legacy_turns_with_different_images(
+    tmp_path, monkeypatch
+):
+    """The real sync route must persist both image-bearing historical turns."""
+    history = _same_text_image_history(
+        "data:image/png;base64,AAAA", "data:image/png;base64,BBBB"
+    )
+    reloaded = _sync_http_send(
+        tmp_path,
+        monkeypatch,
+        "i8658-distinct-legacy-images",
+        copy.deepcopy(history),
+        "what changed?",
+        "the second image changed",
+    )
+    assert reloaded is not None
+    historical = _contents(reloaded.context_messages)[:4]
+    assert historical == _contents(history), (
+        "the persisted model context must keep both legacy image turns in "
+        f"order; got {historical}"
+    )
+
+
+def _idless_token_owner_replay_history():
+    """A, B, replay A, replay B with same text and same exact clock."""
+    first = _p2_user_row("repeat this prompt", 100.0, "turn-a", 1)
+    second = _p2_user_row("repeat this prompt", 100.0, "turn-b")
+    return [
+        first,
+        {"role": "assistant", "content": "answer a", "id": 2},
+        second,
+        {"role": "assistant", "content": "answer b", "id": 3},
+        copy.deepcopy(first),
+        {"role": "assistant", "content": "answer a", "id": 2},
+        copy.deepcopy(second),
+        {"role": "assistant", "content": "answer b", "id": 3},
+    ]
+
+
+def test_dedup_finds_retained_idless_owner_by_turn_token_after_replay():
+    """Replaying A must not hide B's retained id-less row from replay B."""
+    from api.streaming import _deduplicate_context_messages
+
+    out = _deduplicate_context_messages(_idless_token_owner_replay_history())
+    assert _contents(out) == [
+        "repeat this prompt",
+        "answer a",
+        "repeat this prompt",
+        "answer b",
+    ], f"the retained B owner must be found instead of appended; got {_contents(out)}"
+    assert _user_owner_pairs(out) == [(1, "turn-a"), (None, "turn-b")], (
+        f"one retained row per original turn must survive; got {_user_owner_pairs(out)}"
+    )
+
+
+def test_sync_chat_does_not_persist_replayed_prompt_twice(tmp_path, monkeypatch):
+    """The real sync route must save A, B rather than A, B, B."""
+    reloaded = _sync_http_send(
+        tmp_path,
+        monkeypatch,
+        "i8658-idless-token-owner-replay",
+        _idless_token_owner_replay_history(),
+        "next prompt",
+        "next answer",
+    )
+    assert reloaded is not None
+    assert _contents(reloaded.context_messages) == [
+        "repeat this prompt",
+        "answer a",
+        "repeat this prompt",
+        "answer b",
+        "next prompt",
+        "next answer",
+    ], f"the persisted context duplicated the replayed prompt; got {_contents(reloaded.context_messages)}"

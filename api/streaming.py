@@ -9756,7 +9756,7 @@ def _idless_turn_owner_grants_independence(
 
 
 def _register_retained_owner_slot(key, msg, slot, retained_owner_slots) -> None:
-    """Record the ``deduped`` slot a retained durable owner occupies for ``key``.
+    """Record the ``deduped`` slot a retained owner occupies for ``key``.
 
     #8574 gate certification RED finding 2 (nesquena-hermes 2026-10-31):
     ``seen_stable_by_key`` is deliberately append-only — a superseded id must
@@ -9766,9 +9766,11 @@ def _register_retained_owner_slot(key, msg, slot, retained_owner_slots) -> None:
     row ``user_exact_index`` happens to name (which may belong to a DIFFERENT
     owner) or append another copy, and the same durable owner then reached the
     persisted model context twice. This registry is the slot-side counterpart:
-    one ``(stable_id, slot)`` pair per retained owner, refreshed in place so a
-    replacement republishes the slot the row actually occupies. Nothing is ever
-    removed from ``deduped``, so a published slot stays addressable.
+    one ``(owner, slot)`` pair per retained owner identity, refreshed in place
+    so a replacement republishes the slot the row actually occupies. Durable
+    ids and active-turn tokens are both recorded when present; legacy rows
+    with neither remain unaddressable. Nothing is ever removed from
+    ``deduped``, so a published slot stays addressable.
     """
     if key is None or not isinstance(slot, int) or isinstance(slot, bool):
         return
@@ -9793,35 +9795,47 @@ def _register_retained_owner_slot(key, msg, slot, retained_owner_slots) -> None:
     # exists.
     entries[:] = [entry for entry in entries if entry[1] != slot]
     stable_id, stable_valid = _stable_message_ownership_id(msg)
-    if not (stable_valid and stable_id is not None):
-        return
-    entries.append((stable_id, slot))
+    if stable_valid and stable_id is not None:
+        entries.append((stable_id, slot))
+    token = msg.get("_active_turn_token") if isinstance(msg, dict) else None
+    if token:
+        entries.append((str(token), slot))
 
 
 def _retained_owner_slot_for(key, msg, retained_owner_slots):
-    """Return the slot of the retained same-key owner sharing ``msg``'s id.
+    """Return the slot of the retained same-key owner sharing id or token.
 
     #8574 gate certification RED finding 2: a token-bearing collision must be
     resolved against EVERY retained same-key durable owner, not just the single
     row ``user_exact_index`` names (that index tracks the most recent owner, so
     with history ``(id=1) ... (id=3)`` a replay of id 1 is compared against
     id 3, judged independently owned, and appended as a second copy of owner
-    1). Returns ``None`` when the row carries no valid ownership id, or when
-    every retained owner for ``key`` carries a different id — the caller then
-    keeps its existing behaviour (replace the indexed row, or append a
-    genuinely new owner).
+    1). PR #8658 review: an id-less retained row is equally addressable by its
+    turn token; otherwise replaying an earlier owner republishes the exact-key
+    index and a later replay of the id-less owner is appended a second time.
+    Returns ``None`` when neither identity matches a retained owner — the
+    caller then keeps its existing behaviour (replace the indexed row, or
+    append a genuinely new owner).
     """
-    stable_id, stable_valid = _stable_message_ownership_id(msg)
-    if key is None or not (stable_valid and stable_id is not None):
+    if key is None:
         return None
     entries = retained_owner_slots.get(key)
     if not isinstance(entries, list):
         return None
-    for entry_id, entry_slot in entries:
-        if entry_id == stable_id and isinstance(entry_slot, int) and not isinstance(
-            entry_slot, bool
-        ):
-            return entry_slot
+    stable_id, stable_valid = _stable_message_ownership_id(msg)
+    if stable_valid and stable_id is not None:
+        for entry_id, entry_slot in entries:
+            if entry_id == stable_id and isinstance(entry_slot, int) and not isinstance(
+                entry_slot, bool
+            ):
+                return entry_slot
+    token = msg.get("_active_turn_token") if isinstance(msg, dict) else None
+    if token:
+        for entry_token, entry_slot in entries:
+            if entry_token == str(token) and isinstance(entry_slot, int) and not isinstance(
+                entry_slot, bool
+            ):
+                return entry_slot
     return None
 
 
@@ -9910,12 +9924,14 @@ def _deduplicate_context_messages(messages, protected_rows=None):
     # copies of one row (the cancel/state-db projection shape) collapse.
     idless_turn_owners_by_key = {}
     # Slot-side counterpart of ``seen_stable_by_key`` (#8574 gate certification
-    # RED finding 2): ``key -> [(stable_id, slot), ...]`` naming the slot each
-    # RETAINED durable owner for that key occupies. The id registry above is
-    # append-only by design and cannot answer "where is this owner now", so a
-    # token-bearing collision could previously only replace the single row
-    # ``user_exact_index`` names (possibly a different owner) or append another
-    # copy of itself.
+    # RED finding 2): ``key -> [(owner, slot), ...]`` naming the slot each
+    # RETAINED owner identity for that key occupies. Owners are addressable by
+    # durable id and active-turn token, so an id-less historical row remains
+    # findable after another owner republishes the exact-key index. The id
+    # registry above is append-only by design and cannot answer "where is this
+    # owner now", so a token-bearing collision could previously only replace
+    # the single row ``user_exact_index`` names (possibly a different owner)
+    # or append another copy of itself.
     retained_owner_slots = {}
     # #8574 review P2 (nesquena-hermes 2026-11-06): the durable owners that
     # hold each EXACT key, ``exact_key -> {stable_id, ...}``. One exact key
@@ -11097,6 +11113,9 @@ def _model_context_replay_key(msg):
     tool-call id, tool calls and the provider-facing ``api_content`` sidecar —
     and only replaces the truncated text with the complete model-visible text,
     so a genuine replay still collapses while two distinct turns never do.
+    Structured content is also serialized in full: ``_message_text`` omits
+    image and other non-text parts, which otherwise makes different image
+    turns carrying the same caption indistinguishable to the prefix repair.
     """
     if not isinstance(msg, dict):
         return None
@@ -11117,6 +11136,12 @@ def _model_context_replay_key(msg):
                 '__partial__' + reasoning_key,
             )
         return None
+    content = msg.get('content')
+    structured_content = (
+        json.dumps(content, sort_keys=True, ensure_ascii=False)
+        if isinstance(content, (list, dict))
+        else None
+    )
     key = (
         str(msg.get('role') or ''),
         # No ``split()`` normalization and no 500-character truncation: the
@@ -11125,6 +11150,8 @@ def _model_context_replay_key(msg):
         str(msg.get('tool_call_id') or ''),
         json.dumps(msg.get('tool_calls') or [], sort_keys=True, ensure_ascii=False),
     )
+    if structured_content is not None:
+        key += (structured_content,)
     return (*key, sidecar) if sidecar is not None else key
 
 
