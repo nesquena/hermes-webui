@@ -22412,6 +22412,20 @@ function _scrollAfterMessageRender(preserveScroll, scrollSnapshot){
     _maybeShowNewMessageScrollCue(scrollSnapshot);
     return;
   }
+  // Pinned reader, no active stream (prompt start before the stream begins, or a
+  // settled re-render): the inner.innerHTML='' wipe collapses scrollHeight and the
+  // browser clamps scrollTop toward the top — a visible scroll-UP — then the rebuild
+  // snaps back down. Restore the pre-wipe viewport (no collapse) and GLIDE to the
+  // new tail instead of an instant scrollToBottom() snap.
+  if(_scrollPinned&&scrollSnapshot){
+    _restoreMessageScrollSnapshot(scrollSnapshot);
+    const el=document.getElementById('messages');
+    if(el&&typeof _smoothFollowBottom==='function'){
+      _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
+      _smoothFollowBottom(el);
+    }
+    return;
+  }
   scrollToBottom();
 }
 
@@ -22629,7 +22643,7 @@ function renderMessages(options){
   // Capture the pre-wipe scroll position when preserving OR when the reader has
   // manually unpinned; both need to restore the reader's position after the DOM
   // rebuild rather than snap to the bottom. (Codex #4006 r3 follow-up.)
-  const scrollSnapshot=(preserveScroll||_messageUserUnpinned)?_captureMessageScrollSnapshot():null;
+  const scrollSnapshot=(preserveScroll||_messageUserUnpinned||_scrollPinned)?_captureMessageScrollSnapshot():null;
   const inner=$('msgInner');
   const sid=S.session?S.session.session_id:null;
   if(!S.busy&&Array.isArray(S.messages)&&typeof _hydrateIdLinkedHistoricalToolScenes==='function'){
@@ -22698,6 +22712,7 @@ function renderMessages(options){
       // #7591: capture ownership before the restore re-arms the latch.
       const recoveryOwnership=_captureMessageRecoveryOwnership();
       _scrollAfterMessageRender(preserveScroll, scrollSnapshot);
+      if(typeof _reappendSteerIndicator==='function') _reappendSteerIndicator();
       if(_maybeRecoverVirtualizedBlankViewport(options, preserveScroll, virtualWindow, recoveryOwnership)) return;
       _updateMessageVirtualMeasurements(renderVisWithIdx, renderVisibleIdxs, virtualWindow);
       requestAnimationFrame(()=>_postProcessWithAnchorSuppression(inner));
@@ -24471,6 +24486,7 @@ function renderMessages(options){
   // programmatic write from this render's own.
   const recoveryOwnership=_captureMessageRecoveryOwnership();
   _scrollAfterMessageRender(preserveScroll, scrollSnapshot);
+  if(typeof _reappendSteerIndicator==='function') _reappendSteerIndicator();
   if(_maybeRecoverVirtualizedBlankViewport(options, preserveScroll, virtualWindow, recoveryOwnership)) return;
   // Apply syntax highlighting after DOM is built
   requestAnimationFrame(()=>_postProcessWithAnchorSuppression(inner));

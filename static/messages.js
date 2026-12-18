@@ -1816,6 +1816,11 @@ async function send(){
     }
     return;
   }
+  // A NEW user turn (session not busy) clears any stale pending steers from a
+  // previous turn. Steer/queue/interrupt sends above return before this point, so
+  // consecutive steers are NOT wiped by each other's send() — they accumulate in
+  // the pending area until the AI reads and responds to them.
+  if(typeof window!=='undefined') window._steerPending=[];
   if(S.session&&(S.session.read_only||S.session.is_read_only)&&!S.session.chat_via_gateway_session){
     if(typeof showToast==='function') showToast('Read-only imported sessions cannot be modified.',3000);
     return;
@@ -9267,8 +9272,16 @@ function _syncApprovalTranscriptSpace(card, opts) {
     messages.classList.remove("approval-collapsed");
     messages.style.removeProperty("--approval-card-height");
     messages.style.removeProperty("--approval-dock-height");
-    if (wasNearBottom && typeof scrollToBottom === "function" && typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(scrollToBottom);
+    if (wasNearBottom) {
+      // Glide to the new tail instead of an instant snap (same as the steer
+      // indicator): the card closing changes the viewport height, and an instant
+      // scrollToBottom() is a disorienting jump.
+      if (typeof _smoothFollowBottom === "function") {
+        _messageUserUnpinned = false; _scrollPinned = true; _nearBottomCount = 2;
+        _smoothFollowBottom(messages);
+      } else if (typeof scrollToBottom === "function" && typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(scrollToBottom);
+      }
     }
     return;
   }
@@ -9282,7 +9295,12 @@ function _syncApprovalTranscriptSpace(card, opts) {
     if (h > 0) {
       messages.style.setProperty(collapsed ? "--approval-dock-height" : "--approval-card-height", Math.ceil(h + 24) + "px");
     }
-    if (wasNearBottom && typeof scrollToBottom === "function") scrollToBottom();
+    if (wasNearBottom) {
+      if (typeof _smoothFollowBottom === "function") {
+        _messageUserUnpinned = false; _scrollPinned = true; _nearBottomCount = 2;
+        _smoothFollowBottom(messages);
+      } else if (typeof scrollToBottom === "function") scrollToBottom();
+    }
   };
   if (opts.immediate) measure();
   if (typeof requestAnimationFrame === "function") requestAnimationFrame(measure);
@@ -10395,8 +10413,16 @@ function _syncClarifyTranscriptSpace(card, opts) {
     messages.classList.remove("clarify-collapsed");
     messages.style.removeProperty("--clarify-card-height");
     messages.style.removeProperty("--clarify-dock-height");
-    if (wasNearBottom && typeof scrollToBottom === "function" && typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(scrollToBottom);
+    if (wasNearBottom) {
+      // Glide to the new tail instead of an instant snap (same as the steer
+      // indicator): the card closing changes the viewport height, and an instant
+      // scrollToBottom() is a disorienting jump.
+      if (typeof _smoothFollowBottom === "function") {
+        _messageUserUnpinned = false; _scrollPinned = true; _nearBottomCount = 2;
+        _smoothFollowBottom(messages);
+      } else if (typeof scrollToBottom === "function" && typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(scrollToBottom);
+      }
     }
     return;
   }
@@ -10410,7 +10436,12 @@ function _syncClarifyTranscriptSpace(card, opts) {
     if (h > 0) {
       messages.style.setProperty(collapsed ? "--clarify-dock-height" : "--clarify-card-height", Math.ceil(h + 24) + "px");
     }
-    if (wasNearBottom && typeof scrollToBottom === "function") scrollToBottom();
+    if (wasNearBottom) {
+      if (typeof _smoothFollowBottom === "function") {
+        _messageUserUnpinned = false; _scrollPinned = true; _nearBottomCount = 2;
+        _smoothFollowBottom(messages);
+      } else if (typeof scrollToBottom === "function") scrollToBottom();
+    }
   };
   if (opts.immediate) measure();
   if (typeof requestAnimationFrame === "function") requestAnimationFrame(measure);

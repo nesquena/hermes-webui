@@ -1794,24 +1794,115 @@ function _steerFailureMessageKey(fallback) {
     ? key : 'steer_fail_unknown';
 }
 
+// Strip the [OUT-OF-BAND USER MESSAGE ...] [/OUT-OF-BAND USER MESSAGE] control
+// frame so the steer row shows the user-authored instruction, not the wrapper.
+function _stripSteerOobWrapper(text){
+  const s=String(text||'');
+  const openTag='[OUT-OF-BAND USER MESSAGE';
+  const closeTag='[/OUT-OF-BAND USER MESSAGE]';
+  const open=s.indexOf(openTag);
+  const close=s.lastIndexOf(closeTag);
+  if(open>=0&&close>open){
+    const bracketEnd=s.indexOf(']',open);
+    if(bracketEnd>=0&&bracketEnd<close){
+      const inner=s.slice(bracketEnd+1,close).replace(/^\s*\n/,'').replace(/\s*\n$/,'').trim();
+      if(inner)return inner;
+    }
+  }
+  return s.trim();
+}
+function _steerPendingList(){ if(!Array.isArray(window._steerPending)) window._steerPending=[]; return window._steerPending; }
+function _steerSegCount(){
+  const lt=document.getElementById('liveAssistantTurn');
+  const blocks=lt?lt.querySelector('.assistant-turn-blocks'):null;
+  return blocks?blocks.querySelectorAll(':scope > .assistant-segment').length:0;
+}
+// Pending steer area: one row per steer (each typed separately gets its own icon),
+// single-line truncated with an ellipsis. Persists until the AI responds to it.
+function _renderPendingSteerArea(){
+  const pending=_steerPendingList();
+  let area=document.getElementById('steerPendingArea');
+  if(!pending.length){ if(area) area.remove(); return; }
+  // Pending steers live in the COMPOSER (bottom prompt box), not the scrolling
+  // transcript — they read as a pending prompt attached to the input. They only
+  // move into the stream (permanent box) once the AI responds to them.
+  const box=document.getElementById('composerBox'); if(!box) return;
+  if(!area){ area=document.createElement('div'); area.id='steerPendingArea'; area.className='steer-pending-area'; box.insertBefore(area, box.firstChild); }
+  area.innerHTML='';
+  pending.forEach(s=>{
+    const row=document.createElement('div'); row.className='steer-pending-row'; row.dataset.steerId=s.id;
+    const icon=document.createElement('span'); icon.className='steer-badge'; icon.textContent='Steer';
+    const body=document.createElement('span'); body.className='steer-body'; body.textContent=s.text;
+    row.appendChild(icon); row.appendChild(body); area.appendChild(row);
+  });
+}
+// Permanent steer box: each steer the AI has started responding to becomes its
+// own box (keyed by steer id so it is inserted exactly once and stays sticky
+// across renderMessages rebuilds), placed right before the response segment that
+// answers it. Consecutive steers answered together each get a box in order.
+function _moveSteersToPermanent(steers){
+  const inner=document.getElementById('msgInner'); if(!inner||!steers.length) return;
+  const lt=document.getElementById('liveAssistantTurn');
+  const blocks=lt?lt.querySelector('.assistant-turn-blocks'):null;
+  const segs=blocks?blocks.querySelectorAll(':scope > .assistant-segment'):[];
+  steers.forEach(s=>{
+    const existing=inner.querySelector(`.steer-permanent-box[data-steer-id="${s.id}"]`);
+    if(existing) return; // already permanent — sticky
+    const el=document.createElement('div'); el.className='steer-permanent-box'; el.dataset.steerId=s.id;
+    const icon=document.createElement('span'); icon.className='steer-badge'; icon.textContent='Steer';
+    const body=document.createElement('span'); body.className='steer-body'; body.textContent=s.text;
+    el.appendChild(icon); el.appendChild(body);
+    if(blocks){ if(segs.length>=2) blocks.insertBefore(el,segs[segs.length-1]); else blocks.appendChild(el); }
+    else inner.appendChild(el);
+  });
+}
+// Watch for new assistant response segments appearing in the live turn. When the
+// AI starts producing a segment after a steer was delivered, that steer is being
+// responded to — promote it (individually) from the pending area to its permanent
+// box. renderMessages isn't called when streaming segments appear, so observe the
+// DOM directly. Guarded on .assistant-segment additions so steer-box re-renders
+// don't retrigger it in a loop.
+function _setupSteerResponseWatch(){
+  if(typeof window==='undefined'||window._steerWatchSetup) return;
+  window._steerWatchSetup=true;
+  const mo=new MutationObserver(muts=>{
+    if(!(window._steerPending||[]).length) return;
+    let segAdded=false;
+    for(const m of muts){
+      for(const n of m.addedNodes){
+        if(n.nodeType===1&&(n.classList.contains('assistant-segment')||n.querySelector('.assistant-segment'))){segAdded=true;break;}
+      }
+      if(segAdded) break;
+    }
+    if(segAdded&&typeof _reappendSteerIndicator==='function') _reappendSteerIndicator();
+  });
+  mo.observe(document.body,{childList:true,subtree:true});
+}
 function _showSteerIndicator(text){
-  const inner=document.getElementById('msgInner');
-  if(!inner) return;
-  // Remove any existing steer indicator
-  const old=inner.querySelector('.steer-indicator');
-  if(old) old.remove();
-  const el=document.createElement('div');
-  el.className='steer-indicator';
-  const badge=document.createElement('span');
-  badge.className='steer-badge';
-  badge.textContent='Steer';
-  const body=document.createElement('span');
-  body.className='steer-body';
-  body.textContent=text.length>120?text.slice(0,117)+'…':text;
-  el.appendChild(badge);
-  el.appendChild(body);
-  inner.appendChild(el);
-  if(typeof scrollToBottom==='function') scrollToBottom();
+  const inner=document.getElementById('msgInner'); if(!inner) return;
+  _steerPendingList().push({id:'steer-'+Date.now()+'-'+Math.random().toString(36).slice(2,7), text:_stripSteerOobWrapper(text), segsAtDelivery:_steerSegCount()});
+  if(typeof _setupSteerResponseWatch==='function') _setupSteerResponseWatch();
+  const el2=document.getElementById('messages');
+  if(el2&&typeof _smoothFollowBottom==='function'){ _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2; _smoothFollowBottom(el2); }
+  _renderPendingSteerArea();
+  if(!el2&&typeof scrollToBottom==='function') scrollToBottom();
+}
+// Runs on every renderMessages rebuild. A steer is "responded to" once a new
+// assistant segment appears after it was delivered; those steers leave the pending
+// area and combine into the permanent stream box. Steers delivered after the
+// response started stay pending until the next response segment appears.
+function _reappendSteerIndicator(){
+  const pending=_steerPendingList();
+  _renderPendingSteerArea();
+  if(!pending.length) return;
+  const segs=_steerSegCount();
+  const responded=pending.filter(s=>segs>s.segsAtDelivery);
+  if(responded.length){
+    const rest=pending.filter(s=>!responded.includes(s));
+    window._steerPending=rest;
+    _moveSteersToPermanent(responded);
+    _renderPendingSteerArea();
+  }
 }
 
 function _showSteerRecovery(msg, explicitSteer, fallback) {
@@ -1850,7 +1941,16 @@ function _showSteerRecovery(msg, explicitSteer, fallback) {
   dismissBtn.addEventListener('click', () => el.remove());
   el.appendChild(dismissBtn);
   inner.appendChild(el);
-  if (typeof scrollToBottom === 'function') scrollToBottom();
+  // Glide to reveal the recovery bar instead of an instant snap (same as the
+  // steer indicator): it lands at the bottom of the transcript, off-screen when
+  // pinned mid-stream.
+  const el2=document.getElementById('messages');
+  if(el2&&typeof _smoothFollowBottom==='function'){
+    _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
+    _smoothFollowBottom(el2);
+  } else if(typeof scrollToBottom==='function'){
+    scrollToBottom();
+  }
 }
 
 /**
