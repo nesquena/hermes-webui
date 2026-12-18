@@ -7687,6 +7687,7 @@ def configured_reasoning_effort_for_model(
             if isinstance(_key, str) and _key.strip().lower() in _orig_at_forms:
                 _exact_at_key = _key
                 break
+        _exact_at_parsed = None
         if _exact_at_key is not None:
             # The caller's own @provider:model spelling names the exact routing
             # lane, so its value is authoritative over BOTH the core result
@@ -7698,7 +7699,7 @@ def configured_reasoning_effort_for_model(
             )
             if _exact_at_parsed is not None:
                 per_model = _exact_at_parsed
-        else:
+        if _exact_at_parsed is None:
             _scoped_keys = _scoped_reasoning_override_keys_for_model(
                 model,
                 overrides,

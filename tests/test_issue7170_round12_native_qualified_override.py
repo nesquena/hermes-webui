@@ -104,6 +104,45 @@ def test_native_streaming_honors_qualified_override_key():
     )
 
 
+def test_invalid_exact_override_falls_back_to_scoped_override_for_status():
+    """An invalid exact @ value must not hide a valid provider-scoped value."""
+    data = {
+        "agent": {
+            "reasoning_effort": "high",
+            "reasoning_overrides": {
+                "@openrouter:gpt-5.4-mini": "ultra",
+                "openrouter:gpt-5.4-mini": "low",
+            },
+        }
+    }
+
+    assert cfg.configured_reasoning_effort_for_model(
+        data,
+        model_id="@openrouter:gpt-5.4-mini",
+        provider_id="openrouter",
+    ) == "low"
+
+
+def test_invalid_exact_override_falls_back_to_scoped_override_for_native_streaming():
+    """Native streaming shares the same invalid-exact fallback as status."""
+    data = {
+        "agent": {
+            "reasoning_effort": "high",
+            "reasoning_overrides": {
+                "@openrouter:gpt-5.4-mini": "ultra",
+                "openrouter:gpt-5.4-mini": "low",
+            },
+        }
+    }
+
+    assert _effort_for_requested(
+        data,
+        requested_model="@openrouter:gpt-5.4-mini",
+        resolved_model="gpt-5.4-mini",
+        provider_id="openrouter",
+    ) == "low"
+
+
 def test_status_path_and_native_path_agree():
     """Status and native streaming must not disagree about the same model.
 
