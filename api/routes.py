@@ -38065,11 +38065,17 @@ def _handle_session_import(handler, body):
             reasoning_effort = api_config.normalize_reasoning_effort(reasoning_effort)
         except ValueError:
             reasoning_effort = None
+    # Round-trip the provenance flag: an export of a session whose effort was
+    # only the inherited profile default (reasoning_effort_inherited=True) must
+    # not come back as an explicit pick that survives a model switch. Absent
+    # (old exports) keeps the historical explicit-pick reading.
+    reasoning_effort_inherited = bool(body.get("reasoning_effort_inherited")) if reasoning_effort is not None else False
     s = Session(
         title=title,
         workspace=workspace,
         model=model,
         reasoning_effort=reasoning_effort,
+        reasoning_effort_inherited=reasoning_effort_inherited,
         messages=messages,
         tool_calls=strip_public_internal_fields(raw_tool_calls),
         profile=get_active_profile_name(),
