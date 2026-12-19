@@ -1946,12 +1946,26 @@ function _reappendSteerIndicator(){
   const pending=_steerPendingList();
   const segs=_steerSegCount();
   const settled=(typeof S!=='undefined' && !S.busy);
+  let promoted=false;
   if(settled){
     pending.forEach(s=>{
-      if(!s.permanent && _steerIsRendered(s)){ s.permanent=true; s.permSegs=segs; }
+      if(!s.permanent && _steerIsRendered(s)){ s.permanent=true; s.permSegs=segs; promoted=true; }
     });
   }
   _renderPendingSteerArea();
+  // Fix: a promoted steer must appear in the stream. The done-event render can
+  // build its rows before the steer is promoted here (or before the steer lands
+  // in S.messages), so the stream row is left hidden/absent while the composer
+  // row is removed — the steer vanishes from view. Schedule ONE guarded re-render
+  // so the promoted steer's stream row is rebuilt visible. The guard prevents a
+  // re-entrancy loop (renderMessages calls this function at its tail).
+  if(promoted && !window._steerPromoRerenderPending){
+    window._steerPromoRerenderPending=true;
+    requestAnimationFrame(()=>{
+      window._steerPromoRerenderPending=false;
+      if(typeof renderMessages==='function'){ try{ renderMessages(); }catch(_e){} }
+    });
+  }
 }
 
 function _showSteerRecovery(msg, explicitSteer, fallback) {
