@@ -12514,6 +12514,68 @@ def _tool_result_matches_call_ids(message, call_ids) -> bool:
     return bool(tid) and str(tid) in call_ids
 
 
+def _row_is_steer(message) -> bool:
+    """True when a transcript row is a user steer.
+
+    Mirrors the display predicate in ``_unwrap_steer_row_oob_marker``: a typed
+    ``display_kind == 'steer'`` user row, or an untyped/empty user row whose
+    single text part still carries the ``[OUT-OF-BAND USER MESSAGE`` marker
+    (gateway-persisted steers can arrive before normalization). Keeping the two
+    in lockstep means the display window can't silently drop a steer the model
+    will later see as one.
+    """
+    if not isinstance(message, dict):
+        return False
+    if message.get("role") != "user":
+        return False
+    dk = message.get("display_kind")
+    if dk == "steer":
+        return True
+    if dk not in (None, ""):
+        return False
+    content = message.get("content")
+    text = content if isinstance(content, str) else (
+        content[0].get("text", "") if isinstance(content, list) and len(content) == 1
+        and isinstance(content[0], dict) and content[0].get("type") == "text" else ""
+    )
+    return isinstance(text, str) and "[OUT-OF-BAND USER MESSAGE" in text
+
+
+def _window_start_including_recent_steer(source, start_idx):
+    """Lower a bounded display window's start so the newest steer survives.
+
+    ``source`` is the anchored slice the window was built from — the whole
+    list at the stream tail, or ``messages[:msg_before]`` once the reader has
+    paged backwards — so this backward walk inherits that anchor and behaves
+    the same whether the reader sits at the end or has scrolled into history.
+    It never reaches past ``source`` into rows the reader did not ask for.
+
+    Returns ``start_idx`` unchanged unless a steer sits before the window
+    start within the current turn. The walk stops at the start of the current
+    turn (the last non-steer user row): a steer newer than that prompt is
+    pulled in; an older steer belongs to an earlier turn and is left for
+    normal pagination.
+    """
+    if start_idx <= 0:
+        return start_idx
+    steer_idx = None
+    for idx in range(len(source) - 1, -1, -1):
+        if _row_is_steer(source[idx]):
+            steer_idx = idx
+            break
+    if steer_idx is None or steer_idx >= start_idx:
+        return start_idx
+    turn_start_idx = None
+    for idx in range(len(source) - 1, -1, -1):
+        msg = source[idx]
+        if isinstance(msg, dict) and msg.get("role") == "user" and not _row_is_steer(msg):
+            turn_start_idx = idx
+            break
+    if turn_start_idx is None or steer_idx < turn_start_idx:
+        return start_idx
+    return steer_idx
+
+
 def _message_window_for_display(messages, msg_limit=None, msg_before=None, expand_renderable=False) -> tuple[list, int]:
     """Return a paginated message window plus its offset in ``messages``.
 
@@ -12573,6 +12635,10 @@ def _message_window_for_display(messages, msg_limit=None, msg_before=None, expan
         if renderable_count >= limit:
             start_idx = idx
             break
+    # Keep the newest steer inside the window: the backward walk is anchored
+    # to ``source`` (the reader's cursor via msg_before, or the tail when no
+    # cursor is given), so it works while the reader scrolls backwards too.
+    start_idx = _window_start_including_recent_steer(source, start_idx)
     window = source[start_idx:end_idx]
     return window, start_idx
 

@@ -184,3 +184,117 @@ def test_initial_msg_limit_skips_orphan_trailing_tool_rows_without_match():
 
     assert [m["role"] for m in window] == ["user", "assistant"]
     assert offset == 0
+
+
+# --- steer preservation: the bounded window must never silently drop a steer ---
+
+def test_tail_window_extends_back_to_include_recent_steer():
+    """A steer delivered before the fixed-count tail is pulled back in.
+
+    The steer sits at index 1 of a 42-row current turn; a 30-row tail would
+    start at index 12 and drop it. The steer-aware walk lowers the start so the
+    steer survives. This is the bug where a long run ate the user's steer.
+    """
+    messages = [
+        {"role": "user", "content": "turn prompt"},
+        {"role": "user", "content": "mid-turn steer", "display_kind": "steer"},
+    ] + [
+        {"role": "assistant", "content": f"work {i}"} for i in range(40)
+    ]
+
+    window, offset = _message_window_for_display(messages, msg_limit=30)
+
+    assert offset == 1
+    assert any(m.get("display_kind") == "steer" for m in window)
+
+
+def test_steer_already_inside_window_leaves_start_unchanged():
+    """When the newest steer is already within the tail window, nothing moves."""
+    messages = [
+        {"role": "user", "content": "old prompt"},
+    ] + [
+        {"role": "assistant", "content": f"old work {i}"} for i in range(40)
+    ] + [
+        {"role": "user", "content": "new prompt"},
+        {"role": "user", "content": "recent steer", "display_kind": "steer"},
+        {"role": "assistant", "content": "recent work"},
+    ]
+
+    window, offset = _message_window_for_display(messages, msg_limit=5)
+
+    assert offset == 39
+    assert any(m.get("display_kind") == "steer" for m in window)
+
+
+def test_backward_paged_window_does_not_reach_past_the_cursor():
+    """Scrolled-back reader: the walk is anchored to ``msg_before`` and never
+    pulls a steer that sits beyond the cursor into an older page."""
+    messages = [
+        {"role": "user", "content": "prompt A"},
+        {"role": "assistant", "content": "answer A"},
+        {"role": "user", "content": "prompt B"},
+        {"role": "user", "content": "tail steer", "display_kind": "steer"},
+    ]
+
+    window, offset = _message_window_for_display(messages, msg_limit=2, msg_before=3)
+
+    assert not any(m.get("display_kind") == "steer" for m in window)
+    assert offset == 1
+
+
+def test_backward_paged_window_includes_steer_within_its_slice():
+    """Scrolled-back reader whose page contains a steer before the window start
+    still gets it pulled in, bounded by the turn start."""
+    messages = [
+        {"role": "user", "content": "prompt"},
+        {"role": "user", "content": "steer", "display_kind": "steer"},
+        {"role": "assistant", "content": "w0"},
+        {"role": "assistant", "content": "w1"},
+        {"role": "assistant", "content": "w2"},
+        {"role": "assistant", "content": "w3"},
+    ]
+
+    window, offset = _message_window_for_display(messages, msg_limit=2, msg_before=4)
+
+    assert offset == 1
+    assert any(m.get("display_kind") == "steer" for m in window)
+    assert len(window) == 3
+
+
+def test_steer_from_earlier_turn_is_not_pulled_in():
+    """An old steer belonging to a previous turn is left for normal pagination;
+    the walk stops at the start of the current turn."""
+    messages = [
+        {"role": "user", "content": "turn 1 prompt"},
+        {"role": "user", "content": "turn 1 steer", "display_kind": "steer"},
+        {"role": "assistant", "content": "turn 1 answer"},
+        {"role": "user", "content": "turn 2 prompt"},
+        {"role": "assistant", "content": "turn 2 work"},
+    ]
+
+    window, offset = _message_window_for_display(messages, msg_limit=2)
+
+    assert offset == 3
+    assert not any(m.get("display_kind") == "steer" for m in window)
+
+
+def test_untyped_oob_marker_steer_also_preserved():
+    """A gateway-persisted steer can arrive untyped (display_kind empty) but with
+    the OOB marker intact; the walk must treat it as a steer too."""
+    messages = [
+        {"role": "user", "content": "turn prompt"},
+        {
+            "role": "user",
+            "content": "[OUT-OF-BAND USER MESSAGE] mid-turn steer [/OUT-OF-BAND USER MESSAGE]",
+        },
+    ] + [
+        {"role": "assistant", "content": f"work {i}"} for i in range(40)
+    ]
+
+    window, offset = _message_window_for_display(messages, msg_limit=30)
+
+    assert offset == 1
+    assert any(
+        m.get("role") == "user" and "[OUT-OF-BAND USER MESSAGE" in str(m.get("content", ""))
+        for m in window
+    )
