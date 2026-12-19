@@ -21892,8 +21892,18 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
   // diff=0, converges immediately with vel=0, and the next chunk repeats the
   // snap. Leave scrollTop where it is; the chase will ease it toward the new tail.
   if(chaseActive){
-    // Don't snap — let the chase pick up the new tail on its next frame.
-    // Just sync the tracking vars so sticky-unpin doesn't false-trigger.
+    // Don't snap on a GROW (the rebuild added content; the chase glides to the
+    // new tail). But on a SHRINK (content above the viewport settles, e.g. a tall
+    // tool row compacting) scrollHeight drops and the browser clamps scrollTop
+    // down, stranding the pinned reader below the new tail. Preserve the reader's
+    // bottom-relative gap against the NEW maxTop so they stay correctly placed;
+    // the chase picks up the new tail from there.
+    const prevHeight=Number(snapshot.scrollHeight)||0;
+    if(el.scrollHeight < prevHeight){
+      const shrunkenTop=Math.max(0,Math.min(maxTop-preBottom,maxTop));
+      el.scrollTop=shrunkenTop;
+    }
+    // Sync the tracking vars so sticky-unpin doesn't false-trigger.
     _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
     _messageUserUnpinned=false;
     _scrollPinned=true;
