@@ -1942,16 +1942,20 @@ function _steerIsRendered(s){
 // vanishes. Keeping it in the prompt box until it is rendered guarantees a steer
 // either stays in the prompt box or appears in the stream permanently — it never
 // disappears.
+//
+// Steers are delivered to guide the CURRENT in-flight turn, so promotion must NOT
+// wait for the turn to go idle. Gating on !S.busy (added in c7304b997) left every
+// steer sent mid-reply stuck in the composer for the whole turn — defeating the
+// entire point of a steer. _steerIsRendered() is the real safety guard: it only
+// promotes once the steer's row is actually in S.messages, so a steer can never be
+// yanked out of the composer without a stream row to land in.
 function _reappendSteerIndicator(){
   const pending=_steerPendingList();
   const segs=_steerSegCount();
-  const settled=(typeof S!=='undefined' && !S.busy);
   let promoted=false;
-  if(settled){
-    pending.forEach(s=>{
-      if(!s.permanent && _steerIsRendered(s)){ s.permanent=true; s.permSegs=segs; promoted=true; }
-    });
-  }
+  pending.forEach(s=>{
+    if(!s.permanent && _steerIsRendered(s)){ s.permanent=true; s.permSegs=segs; promoted=true; }
+  });
   _renderPendingSteerArea();
   // Fix: a promoted steer must appear in the stream. The done-event render can
   // build its rows before the steer is promoted here (or before the steer lands
