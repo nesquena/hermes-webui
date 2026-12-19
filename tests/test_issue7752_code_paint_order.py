@@ -274,6 +274,8 @@ def _snapshot_via_node() -> dict:
     # #7778: grammar-state signature helper, needed by the cache writer
     # and reader (entries are {html, sig}).
     grammar_sig_fn = extract("function _prismGrammarSignature(")
+    language_fn = extract("function _codeHighlightLanguage(")
+    utf8_bytes_fn = extract("function _codeHighlightCacheUtf8Bytes(")
 
     # Extract the cache constant + map declarations. They sit on two lines
     # ABOVE `_codeHighlightCacheKey` in the source; capture both lines by
@@ -282,6 +284,8 @@ def _snapshot_via_node() -> dict:
     for marker in (
         "_CODE_HIGHLIGHT_CACHE_MAX = ",
         "const _codeHighlightCache = new Map();",
+        "_CODE_HIGHLIGHT_CACHE_MAX_BYTES = ",
+        "let _codeHighlightCacheBytes = 0;",
         # #7778: extra state for the tokenized-form gate and the hook
         # registration idempotency flag.
         "let _prismCompleteHookRegistered = false;",
@@ -496,6 +500,8 @@ def _snapshot_via_node() -> dict:
 {dom_stub}
 {prism_stub}
 {cache_setup}
+{language_fn}
+{utf8_bytes_fn}
 {cache_key_fn}
 {write_fn}
 {register_hook_fn}
@@ -880,6 +886,8 @@ def _autoloader_snapshot_via_node() -> dict:
     # #7778: grammar-state signature helper, needed by the cache writer
     # and reader (entries are {html, sig}).
     grammar_sig_fn = extract("function _prismGrammarSignature(")
+    language_fn = extract("function _codeHighlightLanguage(")
+    utf8_bytes_fn = extract("function _codeHighlightCacheUtf8Bytes(")
     apply_fn = extract("function _applyCachedCodeHighlights(")
     highlight_fn = extract("function highlightCode(")
 
@@ -887,6 +895,8 @@ def _autoloader_snapshot_via_node() -> dict:
     for marker in (
         "_CODE_HIGHLIGHT_CACHE_MAX = ",
         "const _codeHighlightCache = new Map();",
+        "_CODE_HIGHLIGHT_CACHE_MAX_BYTES = ",
+        "let _codeHighlightCacheBytes = 0;",
         "let _prismCompleteHookRegistered = false;",
         "const _CODE_HIGHLIGHT_TOKEN_RE = ",
     ):
@@ -950,6 +960,8 @@ def _autoloader_snapshot_via_node() -> dict:
 {_AUTOLOADER_DOM_STUB}
 {prism_stub}
 {cache_setup}
+{language_fn}
+{utf8_bytes_fn}
 {cache_key_fn}
 {write_fn}
 {register_hook_fn}
@@ -1172,12 +1184,14 @@ def _cache_key_isolation_snapshot() -> dict:
         raise AssertionError(f"unbalanced braces in {signature!r}")
 
     cache_key_fn = extract("function _codeHighlightCacheKey(")
+    language_fn = extract("function _codeHighlightLanguage(")
 
     # Pure-function probe — no DOM, no Prism, no cache state.
     # We fabricate block-like objects and call the key function
     # directly, asserting the resulting keys match (or differ) as
     # expected.
     script = f"""
+{language_fn}
 {cache_key_fn}
 
 // Two blocks with the SAME code but different surrounding decorations.

@@ -155,7 +155,9 @@ function makeContainer(block) {
 // ── Module state the production helpers read ───────────────────────────────
 const _CODE_HIGHLIGHT_TOKEN_RE = /<span\b[^>]*\bclass="[^"]*\btoken\b/i;
 const _CODE_HIGHLIGHT_CACHE_MAX = 512;
+const _CODE_HIGHLIGHT_CACHE_MAX_BYTES = 1048576;
 const _codeHighlightCache = new Map();
+let _codeHighlightCacheBytes = 0;
 
 function _maybeRegisterPrismCompleteHook(){}
 function addCopyButtons(){}
@@ -168,6 +170,10 @@ eval(extractFunc('_codeHighlightCacheKey'));
 eval(extractFunc('_writeCodeHighlightCache'));
 eval(extractFunc('_applyCachedCodeHighlights'));
 eval(extractFunc('_prismGrammarSignature'));
+for(const name of ['_codeHighlightLanguage','_codeHighlightCacheUtf8Bytes']){
+  const marker='function '+name+'(';
+  if(uiSrc.indexOf(marker)>=0) eval(extractFunc(name));
+}
 eval(extractFunc('highlightCode'));
 
 // ── The production rebuild-tail region, sliced VERBATIM ────────────────────

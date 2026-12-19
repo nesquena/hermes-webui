@@ -115,12 +115,16 @@ eval(extract('_prismGrammarSignature'));
 // has a real cache Map to write into and read from.
 const _CODE_HIGHLIGHT_TOKEN_RE = /<span\b[^>]*\bclass="[^"]*\btoken\b/i;
 const _CODE_HIGHLIGHT_CACHE_MAX = 512;
+const _CODE_HIGHLIGHT_CACHE_MAX_BYTES = 1048576;
 const _codeHighlightCache = new Map();
+let _codeHighlightCacheBytes = 0;
 // Re-evaluate with the state in scope (the extracted functions reference the
 // module-level names above).
 for (const name of ['_codeHighlightCacheKey', '_writeCodeHighlightCache',
-                    '_applyCachedCodeHighlights', '_prismGrammarSignature']) {
-  eval(extract(name));
+                    '_applyCachedCodeHighlights', '_prismGrammarSignature',
+                    '_codeHighlightLanguage', '_codeHighlightCacheUtf8Bytes']) {
+  const fn = uiSrc.indexOf('function ' + name + '(') >= 0 ? extract(name) : '';
+  if (fn) eval(fn);
 }
 
 // ── Minimal block/element stand-ins ────────────────────────────────────────

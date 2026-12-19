@@ -384,7 +384,9 @@ const S = {
 };
 const _sessionHtmlCache = new Map();
 const _codeHighlightCache = new Map();
+let _codeHighlightCacheBytes = 0;
 let _settleKeepOpenCacheStash = null;
+let _keepSettledWorklogOpenForStreamId = null;
 const _recycleStash = new Map();
 let _msgNodeRecycleEnabled = false;
 let _prismCompleteHookRegistered = false;
@@ -396,6 +398,7 @@ let _programmaticScrollSetAt = 0;
 // so the slice is re-declared as `var` — same value, same source.)
 eval('var ' + sliceDecl('const _CODE_HIGHLIGHT_TOKEN_RE').replace(/^const\s+/, ''));
 eval('var ' + sliceDecl('const _CODE_HIGHLIGHT_CACHE_MAX').replace(/^const\s+/, ''));
+eval('var ' + (sliceDecl('const _CODE_HIGHLIGHT_CACHE_MAX_BYTES')||'const _CODE_HIGHLIGHT_CACHE_MAX_BYTES = 1048576;').replace(/^const\s+/, ''));
 eval('var ' + sliceDecl('const _ERR_MSG_RE').replace(/^const\s+/, ''));
 
 const inner = makeEl('DIV');
@@ -468,12 +471,16 @@ function _messageSessionIndexForRawIdx() { return 0; }
 function _formatMessageFooterTimestamp() { return ''; }
 function _messageVirtualSpacer() { return makeEl('DIV'); }
 function _assistantRoleHtml() { return ''; }
+let includeStashMarker = false;
+let markdownRenderCount = 0;
 // The markdown-renderer seam: what the smd renderer emits for one html fence
 // (escaped source inside <pre><code>). Everything AFTER this seam - the
 // rebuild tail, the cache, highlightCode, the producer - is production code.
 function _getCachedRender(text, isUser) {
+  markdownRenderCount++;
   if (isUser) return '<p>' + escHtml(text) + '</p>';
-  return '<pre class="language-html"><code class="language-html">' + escHtml(RAW_FENCE) + '</code></pre>';
+  return '<pre class="language-html"><code class="language-html">' + escHtml(RAW_FENCE) + '</code></pre>'
+    + (includeStashMarker ? '<div id="7778-stash-snapshot-marker"></div>' : '');
 }
 
 // ── The REAL production helpers and the REAL renderer ──────────────────────
@@ -481,6 +488,14 @@ eval(extractFunc('_codeHighlightCacheKey'));
 eval(extractFunc('_writeCodeHighlightCache'));
 eval(extractFunc('_applyCachedCodeHighlights'));
 eval(extractFunc('_prismGrammarSignature'));
+for(const name of ['_codeHighlightLanguage','_codeHighlightCacheUtf8Bytes']){
+  const marker='function '+name+'(';
+  if(uiSrc.indexOf(marker)>=0) eval(extractFunc(name));
+}
+eval(extractFunc('_cacheSettledTranscriptHtml'));
+eval(extractFunc('_armKeepSettledWorklogOpen'));
+eval(extractFunc('_disarmKeepSettledWorklogOpen'));
+eval(extractFunc('_isKeepSettledWorklogOpenArmed'));
 eval(extractFunc('_maybeRegisterPrismCompleteHook'));
 eval(extractFunc('highlightCode'));
 eval(extractFunc('_createAssistantTurn'));
@@ -613,10 +628,18 @@ out.control1 = {
 
 // ── Control 2: a warm block is restored from cache BEFORE the sync highlight ─
 const warmBlock = codeBlock();
-_codeHighlightCache.set(_codeHighlightCacheKey(warmBlock), {
-  html: (warmBlock ? warmBlock.innerHTML : '') + '<span class="token cache-marker-7778"></span>',
+const warmHtml = (warmBlock ? warmBlock.innerHTML : '') + '<span class="token cache-marker-7778"></span>';
+const warmKey = _codeHighlightCacheKey(warmBlock);
+const warmPrevious = _codeHighlightCache.get(warmKey);
+if(warmPrevious !== undefined){
+  const previousHtml=(warmPrevious&&typeof warmPrevious==='object'&&'html' in warmPrevious)?warmPrevious.html:warmPrevious;
+  _codeHighlightCacheBytes=Math.max(0,_codeHighlightCacheBytes-_codeHighlightCacheUtf8Bytes(warmKey)-_codeHighlightCacheUtf8Bytes(previousHtml));
+}
+_codeHighlightCache.set(warmKey, {
+  html: warmHtml,
   sig: sigLarge,
 });
+_codeHighlightCacheBytes+=_codeHighlightCacheUtf8Bytes(warmKey)+_codeHighlightCacheUtf8Bytes(warmHtml);
 _sessionHtmlCache.delete('sid-A');
 _sessionHtmlCacheSid = 'sid-B';
 prismCalls.length = 0;
@@ -628,6 +651,61 @@ out.control2 = {
   prismCallsOnBlock: prismCalls.filter(c => c === finalBlock).length,
   block: blockReport(finalBlock),
 };
+
+// ── Control 3: real armed render -> real stash publisher -> real fast path ──
+// This is the missing end-to-end #7677/#7778 seam: the armed renderMessages()
+// must capture the pre-init snapshot, _cacheSettledTranscriptHtml() must publish
+// it, and a same-input renderMessages() must restore that exact entry without
+// rewriting it. The marker makes the restored bytes attributable to the stash.
+_sessionHtmlCache.clear();
+_codeHighlightCache.clear();
+_codeHighlightCacheBytes=0;
+_settleKeepOpenCacheStash=null;
+S.session.session_id='sid-STASH';
+_sessionHtmlCacheSid='sid-Z';
+includeStashMarker=true;
+markdownRenderCount=0;
+_armKeepSettledWorklogOpen('stream-stash');
+renderMessages({});
+const stashCaptured=_settleKeepOpenCacheStash;
+out.stashFastPath={
+  capture:{
+    armed:_isKeepSettledWorklogOpenArmed(),
+    stashPresent:!!stashCaptured,
+    markerInStash:!!(stashCaptured&&stashCaptured.html.indexOf('7778-stash-snapshot-marker')>=0),
+    sessionEntryPresent:_sessionHtmlCache.has('sid-STASH'),
+    prismSig:stashCaptured?stashCaptured.prismSig:null,
+    markdownRenders:markdownRenderCount,
+  },
+};
+_disarmKeepSettledWorklogOpen();
+const stashPublished=_cacheSettledTranscriptHtml();
+const stashEntry=_sessionHtmlCache.get('sid-STASH');
+out.stashFastPath.publish={
+  returned:stashPublished,
+  stashCleared:_settleKeepOpenCacheStash===null,
+  entryPresent:!!stashEntry,
+  markerInEntry:!!(stashEntry&&stashEntry.html.indexOf('7778-stash-snapshot-marker')>=0),
+  prismSig:stashEntry?stashEntry.prismSig:null,
+};
+_sessionHtmlCacheSid='sid-OTHER';
+const stashEntryBeforeRestore=stashEntry;
+const markdownRendersBeforeRestore=markdownRenderCount;
+renderMessages({});
+const stashRestoredBlock=codeBlock();
+const stashRestoredStats=stashRestoredBlock?tokenStats(stashRestoredBlock.innerHTML):{keyword:0,selector:0};
+out.stashFastPath.restore={
+  markerPresent:inner.innerHTML.indexOf('7778-stash-snapshot-marker')>=0,
+  entryUnchanged:_sessionHtmlCache.get('sid-STASH')===stashEntryBeforeRestore,
+  markdownRendersUnchanged:markdownRenderCount===markdownRendersBeforeRestore,
+  markdownRendersBefore:markdownRendersBeforeRestore,
+  markdownRendersAfter:markdownRenderCount,
+  blockFound:!!stashRestoredBlock,
+  marked:!!(stashRestoredBlock&&stashRestoredBlock.dataset.highlighted==='1'),
+  keywordTokens:stashRestoredStats.keyword,
+  selectorTokens:stashRestoredStats.selector,
+};
+includeStashMarker=false;
 
 console.log(JSON.stringify(out));
 """
@@ -797,4 +875,47 @@ def test_a_warm_block_is_restored_from_cache_before_the_sync_highlight(driver_pa
     )
     assert c2["block"] and c2["block"]["marked"] is True, (
         "the cache-restored block is not stamped data-highlighted='1'"
+    )
+
+
+def test_armed_render_stash_publishes_and_same_input_render_hits_fast_path(driver_path):
+    """Real renderMessages capture -> real publisher -> real fast-path restore."""
+    out = _run(driver_path)["stashFastPath"]
+    capture = out["capture"]
+    assert capture["armed"] is True, "the keep-open token was not armed for the real render"
+    assert capture["stashPresent"] is True, "renderMessages did not capture the settle stash"
+    assert capture["markerInStash"] is True, "the pre-init stash did not carry the marker"
+    assert capture["sessionEntryPresent"] is False, (
+        "the armed render wrote the forced-open DOM into the session cache"
+    )
+    assert capture["markdownRenders"] == 1, "the armed render did not run the markdown seam once"
+
+    publish = out["publish"]
+    assert publish["returned"] is True, "_cacheSettledTranscriptHtml did not publish the stash"
+    assert publish["stashCleared"] is True, "the publisher did not consume the stash"
+    assert publish["entryPresent"] is True, "the stash-published session entry is absent"
+    assert publish["markerInEntry"] is True, "the published entry lost the stash marker"
+    assert publish["prismSig"] == capture["prismSig"], (
+        "the publisher did not preserve the captured Prism grammar signature"
+    )
+
+    restore = out["restore"]
+    assert restore["markerPresent"] is True, (
+        "the same-input render did not restore the stash-published marker"
+    )
+    assert restore["entryUnchanged"] is True, (
+        "the same-input render rewrote the entry instead of taking the fast path"
+    )
+    assert restore["markdownRendersUnchanged"] is True, (
+        "the same-input render rebuilt the transcript instead of taking the fast path"
+    )
+    assert restore["blockFound"] is True, "the fast-path restore lost the code block"
+    assert restore["marked"] is True, (
+        "the fast-path restore did not synchronously highlight and stamp the code block"
+    )
+    assert restore["keywordTokens"] > 0, (
+        "the restored block has no keyword tokens under the advanced grammar"
+    )
+    assert restore["selectorTokens"] > 0, (
+        "the restored block has no selector tokens under the advanced grammar"
     )

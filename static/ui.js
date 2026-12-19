@@ -24890,8 +24890,8 @@ function postProcessRenderedMessages(container) {
 // runs. For blocks whose source was already highlighted in a prior render,
 // the cached innerHTML is applied synchronously, eliminating the one-frame
 // flash without regressing the deferred-frame design for genuinely new
-// blocks. Capped at `_CODE_HIGHLIGHT_CACHE_MAX` entries (FIFO eviction) to
-// bound memory.
+// blocks. Capped at `_CODE_HIGHLIGHT_CACHE_MAX` entries (FIFO eviction) and
+// `_CODE_HIGHLIGHT_CACHE_MAX_BYTES` UTF-8 bytes to bound memory.
 //
 // #7778 invariant: the cache MUST only ever hold HTML that actually contains
 // tokenized spans, AND the entry must record the grammar state it was
@@ -24930,7 +24930,9 @@ function postProcessRenderedMessages(container) {
 //      next-frame pass re-highlights the block, and the writer may then
 //      overwrite the entry with the fully-tokenized form.
 const _CODE_HIGHLIGHT_CACHE_MAX = 512;
+const _CODE_HIGHLIGHT_CACHE_MAX_BYTES = 1048576;
 const _codeHighlightCache = new Map();
+let _codeHighlightCacheBytes = 0;
 let _prismCompleteHookRegistered = false;
 // Matches `<span ... class="...token...">...</span>` — Prism's canonical
 // tokenized-form marker. Used as the "actually tokenized" gate for cache
@@ -24952,6 +24954,19 @@ function _prismGrammarSignature(){
     return Object.keys(Prism.languages).length;
   }catch(_e){ return 0; }
 }
+function _codeHighlightLanguage(block){
+  const m=String(block&&block.className||'').match(/(?:^|\s)lang(?:uage)?-([^\s]+)(?=\s|$)/i);
+  if(!m) return '';
+  const lang=m[1].toLowerCase();
+  return lang==='c++'?'cpp':lang;
+}
+function _codeHighlightCacheUtf8Bytes(value){
+  const text=String(value);
+  try{
+    if(typeof TextEncoder!=='undefined') return new TextEncoder().encode(text).length;
+  }catch(_e){ /* fall through to the dependency-free approximation */ }
+  return text.length;
+}
 function _codeHighlightCacheKey(block){
   if(!block) return '';
   // Read only the language-xxx class (set by the markdown renderer) and the
@@ -24960,8 +24975,7 @@ function _codeHighlightCacheKey(block){
   // before <pre>), not inside <code>, so textContent is not polluted by it.
   // There is no line-number injection in this codebase — verified by grep
   // for `line-numbers` / `lineNumbers` / `pre-line-numbers` in static/.
-  const m=(block.className||'').match(/language-([\w-]+)/);
-  return (m?m[1]:'') + '\0' + (block.textContent||'');
+  return _codeHighlightLanguage(block) + '\0' + (block.textContent||'');
 }
 function _writeCodeHighlightCache(block){
   if(!block) return;
@@ -24981,15 +24995,32 @@ function _writeCodeHighlightCache(block){
   // stays out of the rebuild path in the meantime because
   // _applyCachedCodeHighlights() skips signature mismatches.
   const entry={ html: inner, sig: _prismGrammarSignature() };
+  const entryBytes=_codeHighlightCacheUtf8Bytes(cacheKey)+_codeHighlightCacheUtf8Bytes(inner);
+  // Reject before deleting or evicting anything: one oversized value must
+  // never evict an existing admissible entry.
+  if(entryBytes>_CODE_HIGHLIGHT_CACHE_MAX_BYTES) return;
+  const evictOldest=()=>{
+    const oldestKey=_codeHighlightCache.keys().next().value;
+    const oldest=_codeHighlightCache.get(oldestKey);
+    const oldestHtml=(oldest&&typeof oldest==='object'&&'html' in oldest)?oldest.html:oldest;
+    _codeHighlightCacheBytes=Math.max(0,_codeHighlightCacheBytes-_codeHighlightCacheUtf8Bytes(oldestKey)-_codeHighlightCacheUtf8Bytes(oldestHtml));
+    _codeHighlightCache.delete(oldestKey);
+  };
   if(_codeHighlightCache.has(cacheKey)){
+    const previous=_codeHighlightCache.get(cacheKey);
+    const previousHtml=(previous&&typeof previous==='object'&&'html' in previous)?previous.html:previous;
     // Refresh insertion order so an actively-rebuilt block is not evicted
-    // ahead of untouched ones.
+    // ahead of untouched ones, and replace (not add to) its byte charge.
+    _codeHighlightCacheBytes=Math.max(0,_codeHighlightCacheBytes-_codeHighlightCacheUtf8Bytes(cacheKey)-_codeHighlightCacheUtf8Bytes(previousHtml));
     _codeHighlightCache.delete(cacheKey);
-  } else if(_codeHighlightCache.size >= _CODE_HIGHLIGHT_CACHE_MAX){
-    // FIFO eviction — drop the oldest entry.
-    _codeHighlightCache.delete(_codeHighlightCache.keys().next().value);
+  }else if(_codeHighlightCache.size>=_CODE_HIGHLIGHT_CACHE_MAX){
+    evictOldest();
   }
-  _codeHighlightCache.set(cacheKey, entry);
+  while(_codeHighlightCacheBytes+entryBytes>_CODE_HIGHLIGHT_CACHE_MAX_BYTES&&_codeHighlightCache.size>0){
+    evictOldest();
+  }
+  _codeHighlightCache.set(cacheKey,entry);
+  _codeHighlightCacheBytes+=entryBytes;
 }
 function _maybeRegisterPrismCompleteHook(){
   // Register the 'complete' hook lazily, once per page. Prism fires this
@@ -25021,7 +25052,7 @@ function _maybeRegisterPrismCompleteHook(){
   }
 }
 function _applyCachedCodeHighlights(container){
-  if(!container) return 0;
+  if(!container||_codeHighlightCache.size===0) return 0;
   const blocks = container.querySelectorAll('pre code:not([data-highlighted])');
   if(blocks.length === 0) return 0;
   const sigNow = _prismGrammarSignature();
@@ -25058,10 +25089,9 @@ function _applyCachedCodeHighlights(container){
     // sets tabindex="0"; the renderer never does). Plain className string ops
     // so this also runs under minimal DOM shims (no classList).
     {
-      const langMatch = String(block.className || '').match(/(?:^|\s)lang(?:uage)?-([\w-]+)(?=\s|$)/i);
-      const lang = (langMatch ? langMatch[1] : 'none').toLowerCase();
+      const lang = _codeHighlightLanguage(block)||'none';
       const normalise = (el) => {
-        const rest = String(el.className || '').replace(/(?:^|\s)lang(?:uage)?-([\w-]+)(?=\s|$)/gi, ' ').trim();
+        const rest = String(el.className || '').replace(/(?:^|\s)lang(?:uage)?-[^\s]+(?=\s|$)/gi, ' ').trim();
         el.className = (rest ? rest + ' ' : '') + 'language-' + lang;
       };
       normalise(block);

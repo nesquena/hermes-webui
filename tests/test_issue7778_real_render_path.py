@@ -169,6 +169,8 @@ const INFLIGHT = {};
 const S = { session: { session_id: 'sid-A' }, messages: [{ role: 'user' }], busy: true };
 const _sessionHtmlCache = new Map();
 const _codeHighlightCache = new Map();
+let _codeHighlightCacheBytes = 0;
+const _CODE_HIGHLIGHT_CACHE_MAX_BYTES = 1048576;
 let _CODE_HIGHLIGHT_TOKEN_RE = /<span\b[^>]*\bclass="[^"]*\btoken\b/i;
 
 const inner = makeEl('DIV');
@@ -217,6 +219,10 @@ eval(extractFunc('_codeHighlightCacheKey'));
 eval(extractFunc('_writeCodeHighlightCache'));
 eval(extractFunc('_applyCachedCodeHighlights'));
 eval(extractFunc('_prismGrammarSignature'));
+for(const name of ['_codeHighlightLanguage','_codeHighlightCacheUtf8Bytes']){
+  const marker='function '+name+'(';
+  if(uiSrc.indexOf(marker)>=0) eval(extractFunc(name));
+}
 eval(extractFunc('highlightCode'));
 eval(extractFunc('renderMessages'));
 

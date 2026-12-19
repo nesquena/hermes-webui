@@ -126,7 +126,9 @@ global.Prism = global.Prism || window.Prism;
 // ── The REAL production helpers ─────────────────────────────────────────────
 const _CODE_HIGHLIGHT_TOKEN_RE = /<span\b[^>]*\bclass="[^"]*\btoken\b/i;
 const _CODE_HIGHLIGHT_CACHE_MAX = 512;
+const _CODE_HIGHLIGHT_CACHE_MAX_BYTES = 1048576;
 const _codeHighlightCache = new Map();
+let _codeHighlightCacheBytes = 0;
 const _sessionHtmlCache = new Map();
 let _sessionHtmlCacheSid = null;
 let _settleKeepOpenCacheStash = null;
@@ -137,6 +139,10 @@ eval(extract('_codeHighlightCacheKey'));
 eval(extract('_writeCodeHighlightCache'));
 eval(extract('_applyCachedCodeHighlights'));
 eval(extract('_prismGrammarSignature'));
+for(const name of ['_codeHighlightLanguage','_codeHighlightCacheUtf8Bytes']){
+  const marker='function '+name+'(';
+  if(uiSrc.indexOf(marker)>=0) eval(extract(name));
+}
 // The REAL settle publisher (#7677), extracted verbatim. It publishes the stash
 // captured by the armed keep-open render into _sessionHtmlCache. Driving this
 // real function is what makes a removed `prismSig` copy fail on observed state.
