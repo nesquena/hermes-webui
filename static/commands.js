@@ -1816,20 +1816,13 @@ function _stripSteerOobWrapper(text){
 // the "steer won't delete" re-add race when its POST is still in flight.
 const _steerDeletedTombstones=new Map();
 const _STEER_TOMBSTONE_TTL_MS=30000;
-// Persist deleted-steer keys across reloads so a delete survives a page refresh.
-function _saveSteerDeleteTombstones(){
-  try{ localStorage.setItem('hermes-webui-deleted-steers', JSON.stringify(Array.from(_steerDeletedTombstones.keys()))); }catch(_e){}
-}
-(function _loadSteerDeleteTombstones(){
-  try{
-    const raw=localStorage.getItem('hermes-webui-deleted-steers');
-    if(raw){ const arr=JSON.parse(raw); if(Array.isArray(arr)) for(const k of arr) _steerDeletedTombstones.set(k,Date.now()); }
-  }catch(_e){}
-})();
+// The database (session.deleted_steers) is the single source of truth for
+// deletions: it syncs across machines and survives reloads. The in-memory Map
+// only covers the in-flight race (a late acceptance must not resurrect a steer
+// the user just deleted) and instant filtering before the next session load.
 // Seed the tombstone set from the database record (session.deleted_steers).
 // Called whenever a session is loaded or switched to, so deletes persist across
-// machines and survive reloads. The localStorage copy is an instant local cache;
-// the database is the source of truth.
+// machines and survive reloads. The database is the source of truth.
 function _seedSteerTombstonesFromSession(){
   try{
     const sess=(typeof S!=='undefined'&&S&&S.session)?S.session:null;
@@ -1837,7 +1830,6 @@ function _seedSteerTombstonesFromSession(){
     const ds=sess.deleted_steers;
     if(Array.isArray(ds)){
       for(const k of ds){ if(k&&!_steerDeletedTombstones.has(k)) _steerDeletedTombstones.set(k,Date.now()); }
-      _saveSteerDeleteTombstones();
     }
   }catch(_e){}
 }
@@ -1922,7 +1914,6 @@ function _showSteerIndicator(text,opts){
     if(_steerDeletedTombstones.has(key)) return;
   }else{
     _steerDeletedTombstones.delete(key);
-    _saveSteerDeleteTombstones();
   }
   // Dedupe: if a steer with the same text is already pending, don't push again.
   // This prevents the double-display when _showSteerIndicator is called both
@@ -2021,8 +2012,8 @@ function _removeSteerIndicator(text){
 // Delete button on a pending steer row: remove it from the single pending list
 // by its stable id, then re-render. The deletion is persisted in the database
 // (session sidecar) via /api/session/delete-steer so it syncs across machines
-// and the settlement merge does not re-append the steer. The localStorage
-// tombstone is an instant local hide; the database record is the source of truth.
+// and the settlement merge does not re-append the steer. The in-memory tombstone
+// is an instant local hide; the database record is the source of truth.
 function _removePendingSteerById(id){
   const list=_steerPendingList();
   const idx=list.findIndex(s=>s.id===id);
@@ -2032,7 +2023,6 @@ function _removePendingSteerById(id){
     const key=String(s.text||'').trim().toLowerCase();
     if(key){
       _steerDeletedTombstones.set(key,Date.now());
-      _saveSteerDeleteTombstones();
       _removeSteerFromStreamMessages(key);
       // Persist the deletion in the database. Fire-and-forget: the local hide
       // is immediate; the server record ensures the merge won't re-append it
@@ -2055,7 +2045,6 @@ function _removePendingSteerById(id){
             data.deleted_steers.forEach(k=>{
               if(k&&!_steerDeletedTombstones.has(k)) _steerDeletedTombstones.set(k,Date.now());
             });
-            _saveSteerDeleteTombstones();
             // Re-apply the filter in case the server removed rows the local
             // window still shows (e.g. duplicates the merge hadn't collapsed yet).
             if(window._applySteerDeleteFilter) window._applySteerDeleteFilter();

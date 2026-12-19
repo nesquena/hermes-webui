@@ -2963,6 +2963,11 @@ class Session:
             'gateway_routing_history': self.gateway_routing_history,
             'last_used_model': self.last_used_model,
             'manual_title': self.manual_title,
+            # Steer deletions recorded via /api/session/delete-steer. The UI seeds
+            # its tombstone set from this on session load, so a deleted steer stays
+            # deleted across reloads and across every machine that opens the session
+            # (the database is the source of truth, not browser localStorage).
+            'deleted_steers': list(getattr(self, 'deleted_steers', None) or []),
             # Only emit 'parent_session_id' when set (the /branch fork link, #1342).
             # Sessions without a fork must not leak None — see test_session_lineage_metadata_api.
             **({'parent_session_id': self.parent_session_id} if self.parent_session_id else {}),
