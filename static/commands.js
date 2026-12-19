@@ -1825,16 +1825,18 @@ function _currentStreamId(){ return (typeof S!=='undefined'&&S&&S.activeStreamId
 // single-line truncated with an ellipsis. Persists until the AI responds to it.
 function _renderPendingSteerArea(){
   const curSession=_currentSessionId();
-  const curStream=_currentStreamId();
-  // Filter: only render steers owned by the current session/stream.
+  // Filter: only render steers owned by the current session.
   const pending=_steerPendingList().filter(s=>{
     if(s.permanent) return false;
     // If the steer has no owner (legacy entries), render it (backward compat).
     if(!s.sessionId) return true;
     // Render only if it matches the current session.
     if(s.sessionId!==curSession) return false;
-    // If the steer has a stream owner, it must match the current stream (or both null).
-    if(s.streamId && curStream && s.streamId!==curStream) return false;
+    // Stream ownership no longer hides a steer. A Stop (or any stream churn)
+    // changes S.activeStreamId, and a steer owned by the now-dead stream used to
+    // be filtered out of the composer — losing it. The session check above is the
+    // real cross-chat guard; an undelivered steer must persist until it is handled
+    // (promoted to a stream row) or the user deletes it.
     return true;
   });
   let area=document.getElementById('steerPendingArea');

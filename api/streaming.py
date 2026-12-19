@@ -12506,6 +12506,21 @@ def _merge_display_messages_after_agent_result(
             continue
         if _is_context_compression_marker(msg) and key is not None and key in seen:
             continue
+        if (
+            isinstance(msg, dict)
+            and msg.get('role') == 'user'
+            and key is not None
+            and key in seen
+            and (
+                msg.get('display_kind') == 'steer'
+                or '[OUT-OF-BAND USER MESSAGE' in _message_text(msg.get('content'))
+            )
+        ):
+            # A steer already persisted in the display must not be re-appended
+            # by the settlement merge. The merge races the Stop/cancel path,
+            # which also writes steers; without this gate the same steer lands
+            # twice (observed as idx963 + idx968 in session 9661b053f890).
+            continue
         display_msg = msg
         if (
             ((key is not None and key == current_user_key) or is_current_user_turn or is_active_image_row)
@@ -20399,12 +20414,29 @@ def _cancel_stream_impl(
                     if _pending_user and _msgs_for_recovery is not None:
                         _last_user = None
                         _last_user_idx = None
-                        for _idx in range(len(_msgs_for_recovery) - 1, -1, -1):
-                            _m = _msgs_for_recovery[_idx]
-                            if isinstance(_m, dict) and _m.get('role') == 'user':
-                                _last_user = _m
-                                _last_user_idx = _idx
-                                break
+                        # Prefer the current turn's OWN user row (matched by turn
+                        # token) over merely the latest user row. A mid-turn steer is
+                        # also a role==user row; when it is the latest one it shadows
+                        # the turn's real prompt, so Stop fails to see the prompt as
+                        # already-persisted and re-appends it (double-persist).
+                        if _cancel_turn_token:
+                            for _idx in range(len(_msgs_for_recovery) - 1, -1, -1):
+                                _m = _msgs_for_recovery[_idx]
+                                if (
+                                    isinstance(_m, dict)
+                                    and _m.get('role') == 'user'
+                                    and _m.get('_active_turn_token') == _cancel_turn_token
+                                ):
+                                    _last_user = _m
+                                    _last_user_idx = _idx
+                                    break
+                        if _last_user is None:
+                            for _idx in range(len(_msgs_for_recovery) - 1, -1, -1):
+                                _m = _msgs_for_recovery[_idx]
+                                if isinstance(_m, dict) and _m.get('role') == 'user':
+                                    _last_user = _m
+                                    _last_user_idx = _idx
+                                    break
                         _already_persisted = False
                         if _last_user is not None:
                             _last_content = _last_user.get('content')

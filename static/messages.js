@@ -1818,11 +1818,15 @@ async function send(){
     }
     return;
   }
-  // A NEW user turn (session not busy) clears any stale pending steers from a
-  // previous turn. Steer/queue/interrupt sends above return before this point, so
-  // consecutive steers are NOT wiped by each other's send() — they accumulate in
-  // the pending area until the AI reads and responds to them.
-  if(typeof window!=='undefined') window._steerPending=[];
+  // A NEW user turn (session not busy) preserves ALL pending steers regardless
+  // of session. A steer stays pending until the AI reads and responds to it
+  // (promotion) or the user deletes it. Steers owned by other sessions are kept
+  // and re-render when the user switches back to that session — never discarded.
+  // Steer/queue/interrupt sends above return before this point, so consecutive
+  // steers are NOT wiped by each other's send().
+  if(typeof window!=='undefined'){
+    window._steerPending=window._steerPending||[];
+  }
   if(S.session&&(S.session.read_only||S.session.is_read_only)&&!S.session.chat_via_gateway_session){
     if(typeof showToast==='function') showToast('Read-only imported sessions cannot be modified.',3000);
     return;

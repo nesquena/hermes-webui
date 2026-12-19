@@ -12075,6 +12075,11 @@ async function handleComposerPrimaryAction(){
   if(action==='disabled') return;
   if(action==='stop'){
     if(typeof cancelStream==='function' && !await cancelStream('composer-stop')) showToast(t('cancel_failed'),null,'error');
+    // Rebuild the pending-steer area after Stop: the stream that owned these
+    // steers is gone and the composer may have been re-rendered by the terminal
+    // event. Undelivered steers must survive Stop and stay visible until handled
+    // or deleted.
+    if(typeof _renderPendingSteerArea==='function') _renderPendingSteerArea();
     return;
   }
   await send();
