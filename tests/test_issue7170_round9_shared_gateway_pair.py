@@ -144,9 +144,18 @@ def test_key_only_profile_uses_shared_url(tmp_path, monkeypatch, setting, expect
     assert gateway_chat._gateway_session_api_key(session) == expected
 
 
-def test_profile_with_own_url_keeps_launcher_key(tmp_path, monkeypatch):
-    """No regression of the round-2 BRICK fix: a profile that overrides the URL
-    but has no key of its own keeps the launcher/deployment key (F1 contract)."""
+def test_profile_with_own_url_gets_no_launcher_key(tmp_path, monkeypatch):
+    """A profile that overrides the URL and has no key of its own sends NO key.
+
+    Contract update (round-13 greptile 2026-12-19 P1, "Launcher key crosses
+    endpoints"): the shared/launcher key is only ever sent to the shared
+    Gateway URL (docs/advanced-chat-setup.md: "On a URL that is not the shared
+    one, a profile sends its own key or none, never the launcher's"). The
+    earlier reading of the round-2 F1 contract kept the launcher key on a
+    profile-selected URL; that paired a launcher credential with an endpoint
+    it does not belong to. The round-2 F1 case — the launcher key for a
+    profile that resolves to the SHARED URL — is unchanged and covered by
+    test_key_only_profile_uses_shared_url / the round-2 launcher tests."""
     profile_b_home = _profile_home(
         tmp_path, "b", env_lines=['HERMES_WEBUI_GATEWAY_BASE_URL="http://profile-b.invalid:8642"']
     )
@@ -157,5 +166,5 @@ def test_profile_with_own_url_keeps_launcher_key(tmp_path, monkeypatch):
     monkeypatch.setattr(models, "_get_profile_home", lambda profile: profile_b_home)
 
     s = _session_for_profile("b")
-    assert gateway_chat._gateway_session_api_key(s) == "launcher-key"
+    assert gateway_chat._gateway_session_api_key(s) == ""
     assert gateway_chat._gateway_session_base_url(s) == "http://profile-b.invalid:8642"

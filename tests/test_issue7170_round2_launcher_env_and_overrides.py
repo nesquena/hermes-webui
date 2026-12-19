@@ -85,10 +85,13 @@ def test_gateway_session_api_key_reads_launcher_process_env_key(tmp_path, monkey
     ``HERMES_WEBUI_GATEWAY_API_KEY=${API_SERVER_KEY:-}``) is not claimed by any
     profile ``.env``, so ``_loaded_profile_env_keys`` does not contain it and
     the session-profile capture must return it — NOT the anonymous ``""`` that
-    currently 401s the Gateway."""
-    profile_b_home = _profile_home(
-        tmp_path, "b", env_lines=['HERMES_WEBUI_GATEWAY_BASE_URL="http://profile-b.invalid:8642"']
-    )
+    currently 401s the Gateway.
+
+    The profile has no Gateway settings of its own, so it resolves to the
+    SHARED (launcher) URL; only that shared URL may carry the launcher key
+    (docs/advanced-chat-setup.md; round-13 greptile P1 "Launcher key crosses
+    endpoints" forbids pairing it with a profile-selected URL)."""
+    profile_b_home = _profile_home(tmp_path, "b")
     import api.profiles as profiles_mod
 
     # Production marking: only profile-.env-loaded keys are listed. The
@@ -108,10 +111,11 @@ def test_gateway_session_api_key_reads_launcher_process_env_key(tmp_path, monkey
 
 def test_gateway_session_api_key_reads_launcher_api_server_key_alias(tmp_path, monkeypatch):
     """F1: the ``API_SERVER_KEY`` alias (the docker-compose source var) must
-    also be picked up from the process env when the canonical name is unset."""
-    profile_b_home = _profile_home(
-        tmp_path, "b", env_lines=['HERMES_WEBUI_GATEWAY_BASE_URL="http://profile-b.invalid:8642"']
-    )
+    also be picked up from the process env when the canonical name is unset.
+
+    Profile has no Gateway settings of its own → shared launcher URL → the
+    launcher key applies (a profile-selected URL would get no key, round-13)."""
+    profile_b_home = _profile_home(tmp_path, "b")
     import api.profiles as profiles_mod
 
     monkeypatch.setattr(profiles_mod, "_loaded_profile_env_keys", set())

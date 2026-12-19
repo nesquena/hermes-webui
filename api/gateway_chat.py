@@ -2467,18 +2467,11 @@ def _gateway_endpoint_for_profile(profile_name, *, dispatch_home: Path | None = 
                 f"({url}); set it in that profile's .env"
             )
     if url != shared_url:
-        # Dispatch has a key-only launcher compatibility rule: when the
-        # launcher did not configure an address, its key can authenticate
-        # the profile-selected URL. A profile-sourced key never qualifies.
-        if dispatch_home is not None and not own_key and not (
-            process_env.get(_WEBUI_GATEWAY_BASE_URL_ENV) or ambient_cfg.get("webui_gateway_base_url")
-        ):
-            launcher = {
-                key: process_env[key]
-                for key in (_WEBUI_GATEWAY_API_KEY_ENV, "API_SERVER_KEY")
-                if process_env.get(key) and not _env_value_is_profile_sourced(_profiles, key, process_env[key])
-            }
-            own_key = _gateway_api_key(launcher)
+        # The shared key is only ever sent to the shared Gateway (docs/advanced-chat-setup.md):
+        # on a URL that is not the shared one a profile sends its own key or none, never the
+        # launcher's / shared key. Pairing an ambient launcher credential with the profile-selected
+        # endpoint would disclose it across authority boundaries (greptile 2026-12-19 P1,
+        # "Launcher key crosses endpoints").
         return url, own_key
     if not own_url_env and not own_url_cfg and own_key and _shared_url_may_belong_to_process_profile(home):
         # #8432: this profile set a key but no URL, and the "shared" URL may be the NAMED process profile's own
@@ -2540,7 +2533,11 @@ def _resume_gateway_run_for_session(session) -> bool:
     if not stream_id or not (run.get("run_id") or run.get("request")) or session.active_stream_id != stream_id:
         return False
     sid = session.session_id
-    endpoint = _gateway_endpoint_for_profile(session.profile)
+    # Session-scoped capture (dispatch_home): reattachment resolves the endpoint
+    # exactly like fresh/regenerated dispatch, never from the process-active
+    # profile's ambient pair (greptile 2026-12-19 P1, "Reattach bypasses profile
+    # scope").
+    endpoint = _gateway_session_endpoint(session)
     # Review #7302 (nesquena, 01-Oct-2026) finding 2 -- "CORE": publish the
     # reattached run's ownership (ACTIVE_RUNS row + retained cancel signal) on the
     # SAME STREAMS_LOCK -> ACTIVE_RUNS_LOCK edge that creates the STREAMS entry,
