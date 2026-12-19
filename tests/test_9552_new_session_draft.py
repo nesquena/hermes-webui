@@ -15,6 +15,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SESSIONS_JS = ROOT / "static" / "sessions.js"
 COMMANDS_JS = ROOT / "static" / "commands.js"
+BOOT_JS = ROOT / "static" / "boot.js"
 NODE = shutil.which("node")
 
 _DRIVER = r"""
@@ -198,9 +199,11 @@ def _run_roundtrip(scenario, steer=False):
     New Chat before the debounce fires, type again in the new chat, then
     reload the departing draft.
 
-    With ``steer=True`` the real steer ownership helpers from ``commands.js``
-    are composed in as well, so the departing save runs through the actual
-    ``_steerOwnsDepartingDraft`` predicate rather than a stub.
+    With ``steer=True`` the real steer ownership helpers, ``_trySteer()``
+    and the real composer input listener from ``boot.js`` are composed in as
+    well, so the departing save runs through the actual
+    ``_steerOwnsDepartingDraft`` predicate and edits go through the real
+    autosave listener rather than a stubbed call.
     """
     ses = SESSIONS_JS.read_text(encoding="utf-8")
     parts = [
@@ -212,36 +215,44 @@ def _run_roundtrip(scenario, steer=False):
         _slice(ses, "function _setNewSessionPending(", "// #2971 (Greptile P1"),
     ]
     steer_prelude = ""
+    listener_setup = ""
     if steer:
-        steer_prelude = r"""
-const fs=require('fs');
-const commandsSrc=fs.readFileSync(process.argv[2],'utf8');
-function cutFunction(src,start){
-  const paren=src.indexOf('(',start);let pdepth=0;let i=paren;
-  for(;i<src.length;i++){if(src[i]==='(')pdepth+=1;else if(src[i]===')'){pdepth-=1;if(pdepth===0){i+=1;break;}}}
-  const brace=src.indexOf('{',i);let depth=0;
-  for(;brace>=0&&i<src.length;i++){if(src[i]==='{')depth+=1;else if(src[i]==='}'){depth-=1;if(depth===0)return src.slice(start,i+1);}}
-  throw new Error('function body not closed');
-}
-function grab(src,name){
-  const at=src.indexOf('function '+name+'(');
-  if(at<0)throw new Error(name+' not found');
-  const asyncAt=src.lastIndexOf('async ',at);
-  const start=(asyncAt>=0&&src.slice(asyncAt,at).trim()==='async')?asyncAt:at;
-  return cutFunction(src,start);
-}
-const _steerUncertainBySid=new Map();
-const _steerRetiringBySid=new Map();
-function _steerOwnerIsCurrent(sid){return !!(S.session&&S.session.session_id===sid);}
-eval(['_steerRestoreText','_steerOwnedPayloadMatches','_steerDraftIsRetiring','_steerOwnsDepartingDraft','_steerDraftRevision'].map(n=>grab(commandsSrc,n)).join('\n'));
-eval(grab(commandsSrc,'_steerPersistDraftForOwner'));
-"""
+        cmd = COMMANDS_JS.read_text(encoding="utf-8")
+        boot = BOOT_JS.read_text(encoding="utf-8")
+        marker = "$('msg').addEventListener('input',"
+        at = boot.index(marker)
+        cb_start = boot.index("(", at + len(marker))
+        brace = boot.index("{", cb_start)
+        depth = 0
+        for i in range(brace, len(boot)):
+            if boot[i] == "{":
+                depth += 1
+            elif boot[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    cb_src = boot[cb_start : i + 1]
+                    break
+        else:
+            raise RuntimeError("composer input listener body not closed")
+        steer_prelude = "\n".join(
+            [
+                _slice(cmd, "function _steerOwnerIsCurrent(", "function _steerIndicatorText("),
+                _slice(cmd, "async function _steerPersistDraftForOwner(", "// #5459 gate"),
+                _slice(cmd, "let _steerUploadCache = null;", "function _steerFilesSignature("),
+                _slice(cmd, "async function _trySteer(", "async function cmdTitle("),
+                "const _steerTextWithPendingFiles=async(x)=>x;",
+                "const _showSteerRecovery=()=>{};",
+                "const _showSteerIndicator=()=>{};",
+                "const _steerFailureMessageKey=x=>x;",
+            ]
+        )
+        listener_setup = f"$('msg').addEventListener('input',{cb_src});\n"
     harness = r"""
 const assert=require('node:assert/strict');
 const store={localStorage:{}};
 const localStorage={getItem:k=>store.localStorage[k]??null,setItem:(k,v)=>{store.localStorage[k]=String(v)},removeItem:k=>{delete store.localStorage[k]}};
 const window={};const NO_PROJECT_FILTER='__none__';let _activeProject=null,_sessionSourceFilter='all',_messagesTruncated=false,_oldestIdx=0;
-const inp={value:''},el={disabled:false,setAttribute(){},focus(){}};
+const inp={value:'',addEventListener(type,fn){if(type==='input')__inputListener=fn;}},el={disabled:false,setAttribute(){},focus(){}};
 const document={getElementById:()=>null};
 const $=id=>id==='msg'?inp:el,t=x=>x,showToast=()=>{};
 const S={session:null,activeStreamId:null,pendingFiles:[],messages:[],activeProfile:'default'};
@@ -254,17 +265,19 @@ async function api(path,opts){
     const next={...cur};if(body.text!==undefined)next.text=body.text;if(body.files!==undefined)next.files=body.files;
     drafts[body.session_id]=next;return {ok:true,draft:next};
   }
+  if(path==='/api/chat/steer')return {accepted:false,fallback:'gateway_steer_uncertain',stream_id:'runA'};
   throw new Error('unexpected '+path);
 }
+let __inputListener=null;
 let _loadingSessionId=null;let _loadSessionGeneration=0;
 const noop=()=>{};
 const updateQueueBadge=noop,clearLiveToolCards=noop,updateSendBtn=noop,setStatus=noop,setComposerStatus=noop,syncTopbar=noop,renderMessages=noop,
-  _setActiveSessionUrl=noop,_setSessionViewedCount=noop,
+  _setActiveSessionUrl=noop,_setSessionViewedCount=noop,scheduleComposerAutoResize=noop,hideCmdDropdown=noop,
   loadDir=async()=>{},startSessionStream=noop,_applyToAnchor=noop,_chatPayloadModelState=()=>({model:'m',model_provider:'p'});
 const _profileMatchesActiveProfile=()=>true;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 """
-    src = "\n".join(parts) + steer_prelude + harness + scenario
+    src = "\n".join(parts) + steer_prelude + harness + listener_setup + scenario
     # Run from a temp file rather than `node -e`: the composed source exceeds
     # Windows' command-line limit when passed as an argument.
     import tempfile
@@ -276,8 +289,6 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
         path = handle.name
     try:
         args = [NODE, path]
-        if steer:
-            args.append(str(COMMANDS_JS))
         subprocess.run(args, check=True, timeout=30,
                        capture_output=True, text=True)
     except subprocess.CalledProcessError as exc:
@@ -319,39 +330,47 @@ assert.equal(inp.value,'departing draft','reload restored the departing draft');
 def test_new_session_does_not_skip_an_owned_draft_that_was_edited_since():
     """A durable steer-owned payload still has to be current to be skipped.
 
-    Restore the owned text, edit it and let that autosave land, then undo back to
-    the owned text and click New Chat before the undo autosave fires. The store
-    holds the intermediate text and the visible composer is a newer revision, so
-    New Chat must flush it instead of treating the payload as its own.
+    The uncertain entry comes from a real ``_trySteer()`` submission, and every
+    composer edit goes through the real input listener from boot.js and the
+    shared debounce. After the restore, edit the text and let that autosave
+    land, then undo back to the owned text and click New Chat before the undo
+    autosave fires. Typing in the new chat cancels the pending timer, so New
+    Chat must flush the visible final text instead of treating the older owned
+    payload as its own.
     """
     _run_roundtrip(r"""
-S.session={session_id:'A',messages:[],composer_draft:{}};
-inp.value='hi';
-// The restore path writes the composer and notes the payload before persisting,
-// so re-saving that same text is not a newer draft.
-_noteComposerDraftPayload('A','hi',[]);
-const restored=await _steerPersistDraftForOwner('A','hi',false,[]);
-assert.equal(restored.saved,true,'the restored payload reached the draft store');
-assert.equal(_composerDraftRevision('A'),0,'restoring the owned text is not a newer draft');
-const owned={text:'hi',files:[],rev:restored.rev,saved:restored.saved};
-_steerUncertainBySid.set('A',new Set([{text:'hi',settled:true,owned}]));
-// Edit and let that autosave land: the store now holds the intermediate text.
-inp.value='hi!';
-_saveComposerDraft('A',inp.value,[]);
+const dispatchInput=(v)=>{inp.value=v;__inputListener();};
+S.session={session_id:'A',active_stream_id:'runA',messages:[],composer_draft:{}};
+S.activeStreamId='runA';S.busy=true;
+// Type the text, then submit it as a Steer: submission clears the composer
+// and the Gateway reports the outcome as uncertain.
+dispatchInput('hi');
+const beforeSteerRev=_composerDraftRevision('A');
+inp.value='';
+assert.equal(await _trySteer('hi',false),false,'uncertain steer returns false');
+assert.equal(inp.value,'hi','uncertain steer restored the composer');
+const entries=[...(_steerUncertainBySid.get('A')||[])];
+assert.equal(entries.length,1,'real _trySteer recorded one uncertain entry');
+const owned=entries[0].owned;
+assert.ok(owned&&owned.saved===true,'restored payload was durably persisted');
+assert.equal(owned.text,'hi');
+assert.equal(owned.rev,beforeSteerRev,'restoring the same text did not bump the revision');
+assert.equal(drafts.A.text,'hi');
+// Edit through the input listener and let the debounce autosave land.
+dispatchInput('hi!');
 await sleep(550);
-assert.equal(drafts.A.text,'hi!','the edit autosaved');
-assert.equal(_composerDraftRevision('A'),1,'the autosaved edit is a newer revision');
-// Undo back to the owned text. This autosave is still on the debounce when
-// New Chat runs.
-inp.value='hi';
-_saveComposerDraft('A',inp.value,[]);
+assert.equal(drafts.A.text,'hi!','the intermediate edit autosaved');
+assert.ok(_composerDraftRevision('A')>owned.rev,'the edit is a newer revision');
+// Undo back to the owned text through the input listener. This autosave is
+// still on the shared debounce when New Chat runs.
+dispatchInput('hi');
+assert.ok(_composerDraftRevision('A')>owned.rev,'the undo is a newer revision');
 await newSession();
 assert.equal(S.session.session_id,'B1');
-// Typing in the new chat cancels the shared debounce, so only the departing
-// save can store the visible text.
-inp.value='b draft';
-_saveComposerDraft(S.session.session_id,inp.value,[]);
+// Typing in the new chat through the same listener cancels the pending undo
+// autosave; only New Chat's departing flush can store the visible final text.
+dispatchInput('b draft');
 await sleep(550);
-assert.equal(drafts.B1.text,'b draft');
-assert.equal(drafts.A.text,'hi','New Chat stored the visible final text, not the edit');
+assert.equal(drafts.B1&&drafts.B1.text,'b draft');
+assert.equal(drafts.A.text,'hi','New Chat stored the visible undone text, not the edit');
 """, steer=True)
