@@ -198,7 +198,7 @@ def test_both_accessible_name_keys_exist_in_every_locale():
     every locale block (a missing key falls back to the raw id)."""
     i18n = (REPO_ROOT / "static" / "i18n.js").read_text(encoding="utf-8")
     for key in ("pb_add_workspace_title", "pb_field_model"):
-        assert len(re.findall(rf"^\s*{key}:", i18n, flags=re.M)) == 15, key
+        assert len(re.findall(rf"^\s*{key}:", i18n, flags=re.M)) == 16, key
 
 
 # --- finding 3 (Greptile P2 2026-10-10T06:00:25Z): auto_assign must be a real

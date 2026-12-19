@@ -287,7 +287,7 @@ def test_every_locale_has_the_gateway_only_dialog_keys():
     )
     assert proc.returncode == 0, proc.stderr
     data = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert len(data["codes"]) == 15
+    assert len(data["codes"]) == 16
     failures = []
     for code, keys in data["locales"].items():
         missing = [key for key in ("title", "confirm", "message_1", "message_2") if not keys[key]]

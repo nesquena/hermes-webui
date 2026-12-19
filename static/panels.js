@@ -10246,12 +10246,15 @@ function bindSettingsRtlPreference(settings, rtlCb){
   cb.checked = saved;
   try{ localStorage.setItem('hermes-rtl', saved ? 'true' : 'false'); }catch(_){}
   document.documentElement.classList.toggle('chat-content-rtl', saved);
-  cb.addEventListener('change', () => {
-    const on = cb.checked;
-    try{ localStorage.setItem('hermes-rtl', on ? 'true' : 'false'); }catch(_){}
-    document.documentElement.classList.toggle('chat-content-rtl', on);
-    if(typeof _schedulePreferencesAutosave === 'function') _schedulePreferencesAutosave();
-  }, {once: false});
+  if(!cb._rtlBound){
+    cb._rtlBound = true;
+    cb.addEventListener('change', () => {
+      const on = cb.checked;
+      try{ localStorage.setItem('hermes-rtl', on ? 'true' : 'false'); }catch(_){}
+      document.documentElement.classList.toggle('chat-content-rtl', on);
+      if(typeof _schedulePreferencesAutosave === 'function') _schedulePreferencesAutosave();
+    });
+  }
 }
 
 async function loadSettingsPanel(){
