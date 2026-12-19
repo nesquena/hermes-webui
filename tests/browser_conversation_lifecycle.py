@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -577,19 +578,40 @@ def _activity_snapshot(page) -> dict:
               expanded: (group.querySelector('.tool-worklog-summary,.tool-call-group-summary') || {})
                 .getAttribute?.('aria-expanded') || '',
             })),
-            rows: rows.map(row => ({
-              role: row.getAttribute('data-anchor-row-role'),
-              rowId: row.getAttribute('data-anchor-row-id') || '',
-              toolCallId: (sceneRows.find(sceneRow =>
-                String(sceneRow && (sceneRow.row_id || sceneRow.local_id) || '') ===
-                String(row.getAttribute('data-anchor-row-id') || '')
-              ) || {}).tool_call_id || '',
-              source: row.getAttribute('data-anchor-source-event-type'),
-              status: row.getAttribute('data-anchor-row-status'),
-              tool: row.getAttribute('data-tool-name'),
-              text: row.innerText.trim(),
-              classes: row.className,
-            })),
+            rows: rows.map(row => {
+              // The renderer puts the locale clock in its own
+              // .agent-activity-status-time element, a SIBLING of
+              // .agent-activity-status-copy. Capture the clock and the label
+              // text separately so a reload that drops the clock is still
+              // caught: stripping the last line of `text` compared
+              // "…error.\\n9:14 PM" with "…error." as equal. textContent keeps
+              // this layout-independent, and reading the copy block directly
+              // excludes the clock element instead of guessing where it landed.
+              const clockEl = row.querySelector('.agent-activity-status-time');
+              const clock = (clockEl && clockEl.textContent || '').trim();
+              const copyEl = row.querySelector('.agent-activity-status-copy');
+              let label = ((copyEl && copyEl.textContent) || row.textContent || '').trim();
+              if (!copyEl && clock && label.endsWith(clock)) {
+                // Rows without a copy block have no clock of their own, so never
+                // let a clock bleed back into the label comparison.
+                label = label.slice(0, -clock.length).trim();
+              }
+              return {
+                role: row.getAttribute('data-anchor-row-role'),
+                rowId: row.getAttribute('data-anchor-row-id') || '',
+                toolCallId: (sceneRows.find(sceneRow =>
+                  String(sceneRow && (sceneRow.row_id || sceneRow.local_id) || '') ===
+                  String(row.getAttribute('data-anchor-row-id') || '')
+                ) || {}).tool_call_id || '',
+                source: row.getAttribute('data-anchor-source-event-type'),
+                status: row.getAttribute('data-anchor-row-status'),
+                tool: row.getAttribute('data-tool-name'),
+                text: row.innerText.trim(),
+                label,
+                clock,
+                classes: row.className,
+              };
+            }),
             visibleFinal,
             assistantMessage: lastAssistant ? {
               turnDuration: lastAssistant._turnDuration,
@@ -629,8 +651,61 @@ def _expand_settled_worklog(page) -> None:
     )
 
 
+_RENDERED_TIMESTAMP_RE = re.compile(
+    r"(?:\r?\n)[ \t]*\d{1,2}:\d{2}(?::\d{2})?[ \t]*(?:AM|PM)?[ \t]*$",
+    re.IGNORECASE,
+)
+
+
+def _strip_rendered_timestamp(text: str) -> str:
+    """Strip trailing rendered clock timestamp from a row's innerText, preserving all internal whitespace."""
+    return _RENDERED_TIMESTAMP_RE.sub("", text or "")
+
+
 def _terminal_rows(snapshot: dict) -> list[dict]:
     return [row for row in snapshot["rows"] if row["role"] == "terminal"]
+
+
+def _assert_terminal_parity(settled_terminal: list[dict], reloaded_terminal: list[dict]) -> None:
+    """Assert the terminal row survives a hard reload unchanged.
+
+    The renderer puts the clock in its own ``.agent-activity-status-time``
+    element, so the snapshot exposes ``label`` (row text minus the clock) and
+    ``clock`` separately.  Comparing stripped last lines instead would let a
+    reload that dropped the clock entirely pass as identical, which is a real
+    user-visible regression.  The clock VALUES are allowed to differ (the
+    wall clock can cross a minute boundary between the two snapshots).
+    """
+    assert len(settled_terminal) == len(reloaded_terminal) == 1, {
+        "settled_terminal": settled_terminal,
+        "reloaded_terminal": reloaded_terminal,
+    }
+    settled = settled_terminal[0]
+    reloaded = reloaded_terminal[0]
+    assert settled.get("rowId"), {
+        "settled_terminal": settled,
+        "hint": "terminal row is missing data-anchor-row-id; rowId parity is vacuous",
+    }
+    assert reloaded.get("rowId"), {
+        "reloaded_terminal": reloaded,
+        "hint": "terminal row is missing data-anchor-row-id; rowId parity is vacuous",
+    }
+    assert settled["rowId"] == reloaded["rowId"], {
+        "settled_rowId": settled.get("rowId"),
+        "reloaded_rowId": reloaded.get("rowId"),
+    }
+    assert settled.get("label") == reloaded.get("label"), {
+        "settled_label": settled.get("label"),
+        "reloaded_label": reloaded.get("label"),
+    }
+    assert settled.get("clock"), {
+        "settled_terminal": settled,
+        "hint": "settled terminal row lost its rendered clock",
+    }
+    assert reloaded.get("clock"), {
+        "reloaded_terminal": reloaded,
+        "hint": "reloaded terminal row lost its rendered clock",
+    }
 
 
 def _process_rows(snapshot: dict) -> list[dict]:
@@ -811,18 +886,14 @@ def main() -> int:
         '"""Empty agent stub for the Gateway-backed browser gate."""\n',
         encoding="utf-8",
     )
-    env = os.environ.copy()
-    for key in list(env):
-        if key.endswith("_API_KEY"):
-            env.pop(key, None)
-    for key in (
-        "API_SERVER_KEY",
-        "HERMES_WEBUI_PASSWORD",
-        "HERMES_WEBUI_EXTENSION_DIR",
-        "HERMES_WEBUI_EXTENSION_MANIFEST",
-    ):
-        env.pop(key, None)
-    env.update({
+    if __package__:  # python -m tests.<gate> (package import); else run as a script from tests/
+        from ._browser_child_env import browser_child_env
+    else:
+        from _browser_child_env import browser_child_env
+
+    # One isolated child env: no inherited HERMES_* override or provider key
+    # reaches the server, and every state path stays inside state_dir.
+    env = browser_child_env(state_dir, extra={
         "HERMES_WEBUI_HOST": "127.0.0.1",
         "HERMES_WEBUI_STATE_DIR": str(state_dir / "webui-state"),
         "HERMES_HOME": str(state_dir / "hermes-home"),
@@ -837,7 +908,6 @@ def main() -> int:
         "NO_PROXY": "127.0.0.1,localhost",
         "no_proxy": "127.0.0.1,localhost",
     })
-    env.pop("HERMES_TEST_TERMINAL_BARRIER_DIR", None)
     terminal_barrier_dir = None
     if TEST_BITE in _FRAME_PROOF_BITES and scenario == "normal":
         terminal_barrier_dir = state_dir / "terminal-barrier"
@@ -1196,18 +1266,11 @@ def main() -> int:
                 "settled_process": settled_process,
                 "reloaded_process": reloaded_process,
             }
-            assert settled_process[0]["text"] == reloaded_process[0]["text"], {
+            assert _strip_rendered_timestamp(settled_process[0]["text"]) == _strip_rendered_timestamp(reloaded_process[0]["text"]), {
                 "settled_process": settled_process,
                 "reloaded_process": reloaded_process,
             }
-            assert len(settled_terminal) == len(reloaded_terminal) == 1, {
-                "settled_terminal": settled_terminal,
-                "reloaded_terminal": reloaded_terminal,
-            }
-            assert settled_terminal[0]["text"] == reloaded_terminal[0]["text"], {
-                "settled_terminal": settled_terminal[0],
-                "reloaded_terminal": reloaded_terminal[0],
-            }
+            _assert_terminal_parity(settled_terminal, reloaded_terminal)
         print("OK  hard reload: transcript-backed Anchor scene preserves settled parity")
 
         assert gateway.request_body and gateway.request_body.get("input") == PROMPT, gateway.request_body
