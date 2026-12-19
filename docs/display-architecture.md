@@ -1,0 +1,249 @@
+# WebUI Display Architecture
+
+## Overview
+
+The WebUI display code is a three-layer system: backend (Python), frontend state (JS), and render engine (JS). The steer lifecycle and scroll system are the most complex parts, with several invariants that must be maintained.
+
+## Layers
+
+### Backend (Python)
+
+- `api/routes.py` — HTTP endpoints: `/api/session` (message list), `/api/sessions` (list), `/api/chat` (send), `/api/chat/steer` (mid-turn steer injection)
+- `api/streaming.py` — SSE streaming, steer delivery to the agent, OOB marker unwrapping
+- SQLite session store — messages persisted with `role`, `content`, `display_kind`, `display_content`
+
+### Frontend State (JS)
+
+- `static/sessions.js` — loads a session, populates `S.messages` from `/api/session`
+- `static/messages.js` — `send()`, done handler, steer lifecycle orchestration
+- `static/commands.js` — steer engine: pending list, pending-area rendering, promotion, dedupe
+- `static/ui.js` — render engine: builds DOM from `S.messages`, scroll management
+
+### Global State
+
+```javascript
+S = {
+  session: { session_id, title },
+  messages: [...],        // message objects from the backend
+  busy: false,            // true during streaming
+  activeStreamId: null,
+}
+window._steerPending = []  // steers waiting in the composer
+```
+
+`S.messages` is the single source of truth for what's displayed. The render function reads it and builds DOM rows.
+
+## The Render Pipeline
+
+```
+renderMessages()  (ui.js)
+  ↓
+Build renderVisWithIdx = window of S.messages (last ~50, truncated by backend)
+  ↓
+For each message {m, rawIdx}:
+  ├─ USER ROW (ui.js:23383+)
+  │   1. Steer hiding: if steer matches a non-permanent entry in _steerPending
+  │      → hide stream row (display:none)
+  │      (steer only visible in composer until promoted)
+  │   2. OOB marker stripping: [OUT-OF-BAND USER MESSAGE...] header/footer,
+  │      {STEER_MARKER...} wrappers → clean text
+  │   3. Strip attached-files marker, workspace prefix
+  │   4. Steer combining: if previous row was also a steer →
+  │      merge texts (prevText + '\n' + curText), hide previous row
+  │   5. Build msg-user-{rawIdx} div with body + footer
+  │
+  └─ ASSISTANT TURN (ui.js:23412+)
+      1. Create/reuse .assistant-turn container
+      2. Build segments (text, tool cards, thinking)
+      3. Append to container
+  ↓
+Scroll management (pinned/follow/chase)
+```
+
+## The Steer Lifecycle
+
+### State Machine
+
+```
+                    ┌──────────┐
+         send steer │          │
+         ──────────►│ PENDING  │◄── dedupe (same text)
+                    │(composer)│
+                    └────┬─────┘
+                         │ backend persists
+                         │ stream row created but HIDDEN
+                         ▼
+                    ┌──────────┐
+         done event │          │
+         ──────────►│PROMOTED  │
+                    │(stream)  │
+                    └──────────┘
+                         │
+                    adjacent steers combine
+                    into one visual row
+```
+
+### Flow
+
+1. **SEND (while busy)**
+   - `messages.js:1780`: `_showSteerIndicator(text)` [IMMEDIATE] + `_trySteer(text)` [BACKGROUND]
+   - Dedupe: if same text already pending, second call is no-op
+   - Steer appears in composer's pending area (`#steerPendingArea`) immediately
+
+2. **PENDING (in composer)**
+   - `commands.js`: `_steerPendingList()` holds `{id, text, segsAtDelivery, permanent}`
+   - `_renderPendingSteerArea()` draws rows in `#steerPendingArea` (first child of `#composerBox`, above textarea)
+
+3. **DELIVERY (backend)**
+   - `/api/chat/steer` → `agent.steer(text)` → `_pending_steer` buffer
+   - At next tool-result boundary → `steer_user_row(text)` appended to conversation with `display_kind='steer'` → persisted to session store
+
+4. **STREAM ROW (hidden while pending)**
+   - Next `/api/session` load includes the steer as a user row
+   - `ui.js` render: if steer matches a non-permanent entry in `_steerPending` → hide stream row (`display:none`)
+   - Steer is ONLY visible in the composer
+
+5. **PROMOTION (done event)**
+   - `_reappendSteerIndicator()` runs on every `renderMessages` rebuild
+   - If `_steerIsRendered(s)` → `s.permanent = true`
+   - Steer removed from composer pending area
+   - Stream row becomes visible (no longer hidden)
+
+6. **STREAM DISPLAY**
+   - User row renders with clean text (OOB markers stripped)
+   - Adjacent steers combine into one visual row
+
+## The Scroll System
+
+### DOM Structure
+
+```
+#messages              ← scroll container (overflow: hidden auto)
+  #msgInner            ← content wrapper (overflow: visible)
+    .msg-row           ← user message row
+    .assistant-turn    ← assistant turn container
+      .assistant-segment
+      .tool-card
+      .thinking-card
+      .worklog
+
+#composerWrap
+  #composerBox
+    #steerPendingArea  ← pending steers (first child, above textarea)
+    #cmdDropdown
+    #attachTray
+    #msg               ← composer textarea
+  #btnSend
+```
+
+### Scroll States
+
+- `_scrollPinned` — reader at/near bottom, following stream
+- `_messageUserUnpinned` — reader scrolled up, follow suspended
+- `_nearBottomCount` — consecutive frames near bottom (re-pin trigger)
+
+### Smooth Chase (rAF loop)
+
+```
+omega = 2              — velocity constant
+maxAccel = 200         — inertia cap (prevents instant snap on big dumps)
+Each frame:
+  vel += (target - current) * omega
+  vel = clamp(vel, -maxAccel, maxAccel)
+  scrollTop += vel
+Converges when |diff| <= 1 and |vel| < 1
+```
+
+### Done-Event Scroll (the fix from c7304b997)
+
+1. Expand render window to all messages
+2. Capture `_doneLiveScrollSnapshot` from live DOM
+3. Render with worklog kept open
+4. Collapse worklog in-place (DOM shrinks, e.g. 4592→4017px)
+5. Capture snapshot AFTER collapse
+6. Restore scroll:
+   - DOM shrank → preserve fraction: `(top+ch)/preSh * newSh - newCh`
+   - DOM grew → preserve bottom gap: `maxTop - preBottom`
+7. Restore render window to default (~50)
+
+**Result:** No 575px jump-back to previous user prompt.
+
+## Key Invariants
+
+1. **Steer in ONE place** — composer while pending, stream after promotion. Never both.
+2. **Steers show immediately** — optimistic render on enter, delivery in background.
+3. **No duplicates** — dedupe by text (case-insensitive, trimmed) in pending list.
+4. **Clean display** — OOB markers (header + footer + steer markers) stripped at render time.
+5. **Adjacent steers combine** — `prevText + '\n' + curText` into one row, previous hidden.
+6. **No done-jump** — snapshot captured after collapse, fraction-preserving restore.
+7. **Steers never vanish** — `_steerIsRendered` confirms presence in `S.messages` before promoting.
+8. **Render window** — backend caps message list (~50). Steers outside the window stay in composer until confirmed rendered.
+
+## Common Mistakes to Avoid
+
+### 1. Steer in Two Places
+
+**Mistake:** Rendering the steer both in the composer (pending area) and in the stream (user row) simultaneously.
+
+**Fix:** Hide stream rows while the steer is pending. Check ALL user rows against `_steerPending`, not just rows with `display_kind='steer'`.
+
+### 2. Steer Doubling
+
+**Mistake:** Calling `_showSteerIndicator` twice for the same steer (once optimistically, once by `_trySteer`'s success path).
+
+**Fix:** Dedupe in `_showSteerIndicator` — if a non-permanent steer with the same text is already pending, return without pushing.
+
+### 3. OOB Marker Leaking
+
+**Mistake:** The raw `[OUT-OF-BAND USER MESSAGE ...]` wrapper showing in the stream instead of the clean steer text.
+
+**Fix:** Strip OOB markers at render time (header, footer, steer markers) in the user row rendering path.
+
+### 4. Done-Event Jump-Back
+
+**Mistake:** Capturing the scroll snapshot BEFORE the worklog collapses, then restoring it after the DOM shrinks. Result: 575px jump-back to the previous user prompt.
+
+**Fix:** Capture snapshot AFTER the worklog collapse. When DOM shrinks, preserve the fraction of content height. When DOM grows, preserve the bottom-relative gap.
+
+### 5. Steer Disappearing
+
+**Mistake:** Promoting a steer from the composer to the stream without confirming it's actually rendered in `S.messages`.
+
+**Fix:** `_steerIsRendered(s)` checks if the steer text matches a user row in `S.messages` (by 60-char head match). Only promote if rendered. Otherwise, steer stays in the composer.
+
+### 6. Adjacent Steers Not Combining
+
+**Mistake:** Rendering adjacent steers as separate rows instead of combining them into one visual row.
+
+**Fix:** In the user row rendering path, if the previous rendered row was also a steer, merge texts (`prevText + '\n' + curText`) and hide the previous row.
+
+## Testing
+
+Tests live in:
+- `tests/test_real_steer.py` — steer delivery, persistence, display_kind
+- `tests/test_steer_active_run_identity.py` — steer delivery to the active run
+- `tests/test_steer_cancel_ordering.py` — steer cancellation ordering
+- `tests/test_steer_terminal_settlement.py` — steer terminal settlement
+- `tests/test_steer_worker_boundaries.py` — steer worker boundaries
+- `tests/test_issue3319_pinned_scroll_jump.py` — pinned scroll jump
+- `tests/test_jump_to_answer_scroll_settle.py` — jump-to-answer scroll settle
+
+Run tests:
+```bash
+HERMES_WEBUI_TEST_STATE_DIR=/tmp/hwui-test-state /tmp/hwui-venv/bin/python -m pytest tests/test_real_steer.py tests/test_steer_active_run_identity.py tests/test_steer_cancel_ordering.py tests/test_steer_terminal_settlement.py tests/test_steer_worker_boundaries.py tests/test_issue3319_pinned_scroll_jump.py tests/test_jump_to_answer_scroll_settle.py -q
+```
+
+143 tests should pass.
+
+## Commit History
+
+Recent commits (steer/scroll work):
+- `dc5e249c4` — hide ALL user rows matching pending steers, not just display_kind='steer'
+- `6c68b53ce` — hide stream rows while steer is pending in composer
+- `6134b24bd` — dedupe pending steers — prevent double-display
+- `fde9f400b` — strip OOB marker header AND footer from user row display
+- `d156344c3` — show steer in composer immediately on enter, not after network round-trip
+- `92ec67e52` — simplify: combine all adjacent steers into one row — no topic analysis
+- `c7304b997` — eliminate done-event jump-back, airtight steer lifecycle, marker-aware display_kind
+- `9f7404b9b` — eliminate done-event jump-back and stuck busy composer button
+- `b7a5cb7c7` — eliminate jump-back-to-old-lines on steer processing

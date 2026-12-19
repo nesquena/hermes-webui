@@ -8176,9 +8176,23 @@ def _unwrap_steer_row_oob_marker(message: dict) -> None:
     """
     if not isinstance(message, dict):
         return
-    if message.get('role') != 'user' or message.get('display_kind') != 'steer':
+    if message.get('role') != 'user':
+        return
+    # Typed steer row, OR an untyped user row whose content carries the OOB steer marker
+    # (gateway-persisted steers sometimes arrive with display_kind=None but the marker is intact).
+    dk = message.get('display_kind')
+    if dk not in ('steer', None, ''):
         return
     content = message.get('content')
+    # For untyped rows, only proceed if the content actually has the steer marker.
+    if not dk:
+        text = content if isinstance(content, str) else (
+            content[0].get('text', '') if isinstance(content, list) and len(content) == 1
+            and isinstance(content[0], dict) and content[0].get('type') == 'text' else '')
+        if not isinstance(text, str) or '[OUT-OF-BAND USER MESSAGE' not in text:
+            return
+        # Tag it so downstream consumers see it as a steer.
+        message['display_kind'] = 'steer'
     if isinstance(content, str):
         unwrapped = _unwrap_single_oob_frame(content)
         if unwrapped is not None:

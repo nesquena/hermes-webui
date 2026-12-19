@@ -9070,7 +9070,7 @@ let _lastMessageRenderAt=-Infinity;
 function _recentMessageRenderArtifactWindow(ms){
   return performance.now()-_lastMessageRenderAt<(ms||1400);
 }
-function _cancelBottomSettle(){ _cancelMessageJumpScroll(); _bottomSettleToken++; if(_settleRO){ _settleRO.disconnect(); _settleRO=null; } clearTimeout(_settleTimer); clearTimeout(_settleFinalTimer); cancelAnimationFrame(_settleRAF); }
+function _cancelBottomSettle(){ _cancelMessageJumpScroll(); _bottomSettleToken++; if(_settleRO){ _settleRO.disconnect(); _settleRO=null; } clearTimeout(_settleTimer); clearTimeout(_settleFinalTimer); cancelAnimationFrame(_settleRAF); if(typeof _smoothFollowRAF!=='undefined' && _smoothFollowRAF){ cancelAnimationFrame(_smoothFollowRAF); _smoothFollowRAF=0; } }
 function _markMessageTouchScrollIntent(active=true){
   _messageTouchScrollActive=!!active;
   _lastMessageTouchScrollIntentMs=performance.now();
@@ -9452,7 +9452,16 @@ if(typeof window!=='undefined'){
       _lastMessageKeyScrollIntentMs=now;
       const bottomDistance=el.scrollHeight-el.scrollTop-el.clientHeight;
       if(bottomDistance>120) _lastMessageScrollIntentMs=now;
-    }
+      // P1 fix: Keyboard scroll-up must cancel the chase and unpin the reader.
+      // Without this, the chase keeps pulling toward the bottom while the reader
+      // is trying to scroll up with the keyboard.
+      if(keyDir===-1 && bottomDistance>1){
+        _cancelBottomSettle();
+        _nearBottomCount=0;
+        _scrollPinned=false;
+        _messageUserUnpinned=true;
+      }
+      }
   },{capture:true,passive:true});
   let _scrollRaf=0;
   el.addEventListener('scroll',()=>{
@@ -10229,26 +10238,106 @@ document.addEventListener('DOMContentLoaded',function(){
   tooltip.addEventListener('click',function(e){e.stopPropagation();});
 });
 
-function _setMessageScrollToBottom(){
+let _smoothFollowRAF=0;
+let _smoothFollowVel=0;      // scroll velocity, PERSISTS across frames
+// Velocity-based chase toward the bottom. One continuous rAF loop glides the
+// reader toward the tail: the velocity eases toward the speed needed to close the
+// gap (a gradual acceleration), is clamped so the position never overshoots the
+// tail, and PERSISTS across frames — so as new lines land mid-glide the reader
+// keeps moving smoothly instead of sticking at zero velocity or stuttering on
+// each token. An inertia cap (maxAccel) limits how fast the velocity can ramp,
+// so a big dump accelerates gradually instead of lurching. The deceleration is
+// the same ease running down as the gap closes: gradual speed-up, gradual
+// slow-down, symmetric. omega and maxAccel set the settle time; lower values
+// mean more inertia (smoother acceleration, slower catch-up). omega=2 /
+// maxAccel=200 settles a 400px gap in ~1.7s with ~3px/s acceleration jerk.
+function _smoothFollowBottom(el){
+  // A chase is already gliding toward the tail. Let it continue and pick up the
+  // new tail on its next frame instead of cancel-and-restart — restarting resets
+  // the frame timer and stutters the glide on every token. The velocity persists
+  // across frames, so the reader keeps moving smoothly as text streams in.
+  if(_smoothFollowRAF) return;
+  let _last=0;
+  const step=(ts)=>{
+    if(_messageUserUnpinned||!_scrollPinned){ _smoothFollowRAF=0; return; }
+    // P1 fix: Check _autoScrollFollow — if disabled, stop the chase.
+    if(typeof window!=='undefined' && window._autoScrollFollow===false){ _smoothFollowRAF=0; return; }
+    if(!_last)_last=ts;
+    let dt=(ts-_last)/1000;
+    // First frame has dt=0, and a harness can call step() with no timestamp
+    // (ts undefined -> NaN). Fall back to one 60Hz frame so the velocity math
+    // stays finite and the chase always advances.
+    if(!Number.isFinite(dt)||dt<=0) dt=1/60;
+    // P1 fix: Cap elapsed step to prevent negative velocity after a pause.
+    // If the tab pauses animation frames, the next dt includes the whole pause.
+    // Negative accel can make _smoothFollowVel negative, pulling the reader far above.
+    // Cap dt to 100ms (6 frames at 60Hz) so a pause doesn't reverse the scroll.
+    if(dt>0.1) dt=0.1;
+    _last=ts;
+    const target=el.scrollHeight-el.clientHeight;
+    const cur=el.scrollTop;
+    const diff=target-cur;
+    if(diff<=1 && Math.abs(_smoothFollowVel)<1){
+      el.scrollTop=target;
+      // P1 fix: Don't reset velocity to 0 when the chase finishes. Keep the
+      // velocity so the next chase (when scrollIfPinned is called again) starts
+      // from a non-zero velocity instead of from 0. This prevents the viewport
+      // from barely moving while new text grows below it.
+      _lastScrollTop=el.scrollTop; _smoothFollowRAF=0; return;
+    }
+    // Ease the velocity toward the speed needed to close the gap. The cap is
+    // inertia: it limits how fast the velocity can change per second, so a big
+    // dump (a paragraph landing at once) accelerates gradually instead of
+    // lurching. Normal streaming stays under the cap and is unaffected.
+    // omega=4/maxAccel=400 settles a 400px gap in ~0.85s (was omega=2/200 at
+    // ~1.7s). Faster catch-up cuts the lag during tool-call bursts — the reader
+    // stops falling behind the tail between iterations — while the eased ramp
+    // and maxAccel cap keep the glide smooth (no lurch on a single big dump).
+    const omega=4;
+    const targetVel=diff*omega;
+    const maxAccel=400;                        // px/s^2 — inertia on the accel ramp
+    let accel=(targetVel-_smoothFollowVel)*omega;
+    if(accel>maxAccel) accel=maxAccel;
+    // P1 fix: Prevent negative velocity. If accel would make velocity negative,
+    // clamp it to 0 so the reader never gets pulled backward.
+    _smoothFollowVel += accel*dt;
+    if(_smoothFollowVel<0) _smoothFollowVel=0;
+    // Clamp so the position never overshoots the tail; this is also the smooth
+    // deceleration as the gap closes.
+    _smoothFollowVel = Math.min(_smoothFollowVel, Math.max(0,diff)/dt);
+    el.scrollTop = cur + _smoothFollowVel*dt;
+    _lastScrollTop=el.scrollTop;
+    _smoothFollowRAF=requestAnimationFrame(step);
+  };
+  _smoothFollowRAF=requestAnimationFrame(step);
+}
+function _setMessageScrollToBottom(instant){
   const el=$('messages');
   if(!el) return;
   _programmaticScroll=true;_programmaticScrollSetAt=performance.now();
-  el.scrollTop=el.scrollHeight;
+  // instant = a deliberate jump-to-bottom (End button, a flyout re-snap): write the
+  // tail in the same frame so the viewport lands on it immediately. The default
+  // (streaming follow) uses the rAF-eased chase for a smooth continuous settle.
+  if(instant){
+    // P1 fix: Cancel the active chase before an instant bottom write. Otherwise,
+    // the old chase still uses its earlier _smoothFollowStart and writes a lower
+    // position on a later frame, undoing the user's jump.
+    if(_smoothFollowRAF){ cancelAnimationFrame(_smoothFollowRAF); _smoothFollowRAF=0; _smoothFollowVel=0; }
+    el.scrollTop=el.scrollHeight;
+  } else { _smoothFollowBottom(el); }
   _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
   _nearBottomCount=2;
   _scrollPinned=true;
   requestAnimationFrame(()=>{
-    // Retry the bottom write on the next layout frame so a DOM rebuild that
-    // grows the transcript after the first write doesn't strand a pinned
-    // conversation mid-scroll (#3319). But by this frame the user may have
-    // scrolled up — under the sticky-unpin model (#3343) _messageUserUnpinned
-    // is the authoritative "user scrolled away" signal, so DON'T snap them back
-    // or re-pin if so; only release the programmatic-scroll latch.
+    // Retry on the next layout frame so a DOM rebuild that grows the transcript
+    // after the first write doesn't strand a pinned conversation mid-scroll (#3319).
+    // If the user scrolled up this frame, don't snap them back or re-pin (#3343
+    // sticky-unpin); only release the latch.
     if(_messageUserUnpinned || !_scrollPinned || _recentNonMessageScrollIntent()){
       _deferClearProgrammaticScroll();
       return;
     }
-    el.scrollTop=el.scrollHeight;
+    if(instant){ el.scrollTop=el.scrollHeight; } else { _smoothFollowBottom(el); }
     _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
     _nearBottomCount=2;
     _scrollPinned=true;
@@ -10294,7 +10383,17 @@ function _shouldFollowMessagesOnDomReplace(){
 }
 function _followMessagesAfterDomReplace(){
   if(_shouldFollowMessagesOnDomReplace()){
-    scrollToBottom();
+    // During an active stream, DOM replaces (activity scenes, live token append)
+    // happen continuously. An instant scrollToBottom() snap on each one is a visible
+    // jump mid-stream. Glide with the chase instead; only the FINAL settlement (no
+    // active stream) keeps the instant snap-to-tail.
+    const streamingActive=(typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy));
+    if(streamingActive){
+      _scrollPinned=true;_messageUserUnpinned=false;
+      _smoothFollowBottom(document.getElementById('messages'));
+    }else{
+      scrollToBottom();
+    }
     return true;
   }
   return false;
@@ -10323,7 +10422,7 @@ function _settleMessageScrollToBottom(force, explicit){
   clearTimeout(_settleFinalTimer);
 
   // Sync write anchors the viewport immediately.
-  _setMessageScrollToBottom();
+  _setMessageScrollToBottom(explicit);
 
   if(force) return;
 
@@ -10350,14 +10449,14 @@ function _settleMessageScrollToBottom(force, explicit){
     cancelAnimationFrame(_settleRAF);
     _settleRAF=requestAnimationFrame(()=>{
       if(token!==_bottomSettleToken) return;
-      _setMessageScrollToBottom();
+      _setMessageScrollToBottom(explicit);
     });
     // After 300ms of quiet, disconnect — layout is stable.
     clearTimeout(_settleTimer);
     _settleTimer=setTimeout(()=>{
       if(token!==_bottomSettleToken) return;
       ro.disconnect(); if(_settleRO===ro) _settleRO=null;
-      _setMessageScrollToBottom();
+      _setMessageScrollToBottom(explicit);
     },300);
   });
   _settleRO=ro;
@@ -10426,6 +10525,18 @@ function scrollIfPinned(){
   }
   if(!_scrollPinned) return;
   if(_recentNonMessageScrollIntent()) return;
+  // When the chase is actively gliding, let it continue — it picks up the new
+  // tail on its next frame (scrollHeight grew, diff increased, velocity eases
+  // toward the new target). Arming a fresh settle cycle here cancels the running
+  // chase's frame timer, disconnects its ResizeObserver, and restarts from
+  // vel=0, causing the up-down wobble when a card/flyout appears mid-stream.
+  // Only arm the settle when no chase is running (cold DOM replace, first token).
+  const chaseActive=(typeof _smoothFollowRAF!=='undefined')&&_smoothFollowRAF;
+  if(chaseActive){
+    // Nudge the chase to pick up the new tail without resetting it.
+    _smoothFollowBottom(document.getElementById('messages'));
+    return;
+  }
   _settleMessageScrollToBottom(false);
 }
 function scrollToBottom(){
@@ -10444,7 +10555,7 @@ function scrollToBottom(){
   // Mermaid, images).  Using force=false so the observer runs — force=true
   // was skipping the observer and causing Firefox paint jumps when
   // renderMessages({preserveScroll:true}) + scrollToBottom() fired back-to-back.
-  _setMessageScrollToBottom();
+  _setMessageScrollToBottom(true);
   _settleMessageScrollToBottom(false, true);
   _syncScrollToBottomCue(false,{newMessage:false});
   if(typeof _updateSessionStartJumpButton==='function') _updateSessionStartJumpButton();
@@ -18625,7 +18736,60 @@ function _prepareLiveAnchorScrollRebuildGuard(scrollSnapshot){
   // raw scrollTop>0 here would mis-classify a pinned reader as unpinned and kill
   // auto-follow. Require an explicit unpin/non-pinned signal instead.
   const readerAwayFromBottom=beforeBottomDistance>250&&(_messageUserUnpinned||_scrollPinned===false);
-  if(!readerAwayFromBottom) return {readerAwayFromBottom:false,release:null};
+  if(!readerAwayFromBottom){
+    // Pinned tail-follower mid-stream: the live-turn rebuild can transiently
+    // SHRINK the content above the viewport (a worklog row settling
+    // tall-spinner -> compact, tool-card row swaps). #msgInner collapses toward
+    // the shrunk content height, #messages scrollHeight drops below
+    // scrollTop+clientHeight, and the browser CLAMPS scrollTop down (no JS write
+    // involved) — a visible scroll-up jump equal to the settled rows' height on
+    // EVERY tool iteration. The chase then glides back from the clamped position
+    // (the "jump back"), repeating per tool call. Arm the same #msgInner
+    // minHeight guard the away-reader path uses so the transient collapse cannot
+    // clamp: scrollHeight stays >= the pre-rebuild height through the sync
+    // stack, scrollTop is never displaced, and the rAF release lands before
+    // paint so the held height is never seen. The chase continues from the
+    // preserved position and closes the net growth smoothly. Liveness matches
+    // the restore path: a live assistant turn on screen counts as streaming
+    // even when S.busy/activeStreamId flicker false between chunks.
+    const streamingActive=(typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy))||!!document.getElementById('liveAssistantTurn');
+    const msgInner=$('msgInner');
+    if(streamingActive&&msgInner&&msgInner.style){
+      const guardPreviousKey='liveAnchorScrollGuardPreviousMinHeight';
+      let previousMinHeight=msgInner.style.minHeight||'';
+      if(msgInner.dataset&&Object.prototype.hasOwnProperty.call(msgInner.dataset,guardPreviousKey)){
+        previousMinHeight=msgInner.dataset[guardPreviousKey]||'';
+      }else if(msgInner.dataset){
+        msgInner.dataset[guardPreviousKey]=previousMinHeight;
+      }
+      const guardHeight=Math.max(messagesEl.scrollHeight,Number(scrollSnapshot.scrollHeight)||0);
+      if(guardHeight>0){
+        // Pin ONLY the content wrapper #msgInner — NOT the scroller #messages.
+        // #messages is a fixed-height flex child (height computed via flex:1 1 0%,
+        // ~664px in a 900px viewport). Setting min-height ON the scroller grows
+        // its BOX to the full content height: clientHeight jumps from 664 to the
+        // content height, maxTop = scrollHeight - clientHeight collapses to 0, and
+        // the browser clamps scrollTop to 0 — the jump to the very TOP of the
+        // session on every streaming chunk (the "big up/down flash" + "jump to the
+        // start"). Pinning #msgInner instead floors the scroll CONTENT height so
+        // #messages.scrollHeight stays >= the pre-wipe height while #messages keeps
+        // its fixed box (clientHeight and maxTop unchanged, scrollTop never clamped).
+        // This also covers the content-visibility:auto collapse case: min-height
+        // floors #msgInner's box regardless of its intrinsic reserve.
+        msgInner.style.minHeight=`${guardHeight}px`;
+      }
+      return {
+        readerAwayFromBottom:false,
+        release:()=>{
+          msgInner.style.minHeight=previousMinHeight;
+          if(msgInner.dataset&&msgInner.dataset[guardPreviousKey]===previousMinHeight){
+            delete msgInner.dataset[guardPreviousKey];
+          }
+        },
+      };
+    }
+    return {readerAwayFromBottom:false,release:null};
+  }
   scrollSnapshot.pinned=false;
   scrollSnapshot.userUnpinned=true;
   scrollSnapshot.bottom=beforeBottomDistance;
@@ -18660,14 +18824,21 @@ function _restoreLiveAnchorScrollSnapshotAfterRebuild(scrollSnapshot, scrollRebu
   // queued ownership check: a reader can provide real input before the frame
   // settles, and that input must win over the captured tail position.
   if(!hasHeightGuard&&scrollSnapshot.pinned!==true) return;
+  // First rAF: let the browser lay out the replacement content after the scene
+  // rebuild. Releasing the minHeight pin in this frame would drop it before the
+  // browser has measured the new rows, letting #msgInner collapse and clamping
+  // scrollTop at the reading->thinking flip (the vibration).
   requestAnimationFrame(()=>{
-    if(hasHeightGuard) scrollRebuildGuard.release();
-    // Only re-restore the unpinned snapshot if the reader is STILL unpinned at
-    // rAF time. If they re-pinned between guard-engage and this frame, the
-    // stale re-restore would yank them back off the bottom (Opus gate finding).
-    if(scrollSnapshot.pinned===true||_messageUserUnpinned){
-      _restoreMessageScrollSnapshotSameFrame(scrollSnapshot);
-    }
+    // Second rAF: layout is now complete. Release the pin and restore scroll.
+    requestAnimationFrame(()=>{
+      if(hasHeightGuard) scrollRebuildGuard.release();
+      // Only re-restore the unpinned snapshot if the reader is STILL unpinned at
+      // rAF time. If they re-pinned between guard-engage and this frame, the
+      // stale re-restore would yank them back off the bottom (Opus gate finding).
+      if(scrollSnapshot.pinned===true||_messageUserUnpinned){
+        _restoreMessageScrollSnapshotSameFrame(scrollSnapshot);
+      }
+    });
   });
 }
 function _resetMismatchedLiveAssistantTurnForSession(turn, sessionId){
@@ -21678,28 +21849,60 @@ function _abandonMessageScrollSnapshot(){
 function _restorePinnedMessageScrollSnapshot(snapshot){
   const el=$('messages');
   if(!el||!snapshot||snapshot.pinned!==true||snapshot.userUnpinned===true) return false;
-  // Bounce fix (Sep 6 2026): activity-scene rebuilds capture `snapshot.bottom`
-  // (the tail gap) BEFORE the rebuild, then restore the pinned reader AFTER
-  // content has GROWN below. Restoring to maxTop-bottom used the stale
-  // pre-rebuild gap and landed the viewport up to the full growth-delta short
-  // of the tail; the follow writer's snap-to-bottom then landed in a different
-  // paint frame — the reader saw up-then-snap text bounce on every streamed
-  // scene update. A pinned reader follows the live tail by definition, so the
-  // restore target is the POST-rebuild tail (maxTop): idempotent with
-  // _setMessageScrollToBottom(), which runs immediately after. Also removes a
-  // latent pathology: a pathological shrink (stale bottom > new maxTop) used
-  // to clamp the target to scrollTop 0 — a jump to the TOP.
   const maxTop=Math.max(0,el.scrollHeight-el.clientHeight);
-  const target=maxTop;
-  _programmaticScroll=true;_programmaticScrollSetAt=performance.now();
-  el.scrollTop=Math.max(0,Math.min(target,maxTop));
-  // Sync _lastScrollTop after programmatic restore so sticky-unpin does not false-trigger (#1731).
+  // Streaming glide fix: when the chase is actively gliding toward the tail, do
+  // NOT snap scrollTop to maxTop here. The rebuild grew scrollHeight, so the
+  // viewport is now `diff` px behind the tail — exactly the gap the chase is
+  // designed to close gradually. Snapping to maxTop defeats the glide: the
+  // chase sees diff=0, converges immediately with vel=0, and the next chunk
+  // repeats the snap. Result: staccato 24px jumps per chunk instead of a smooth
+  // continuous glide. Leave scrollTop where it is; the chase (started by
+  // scrollIfPinned() immediately after this) will ease it toward the new tail.
+  // Only snap when the chase is NOT running (e.g. a cold DOM replace with no
+  // active stream), so the viewport doesn't get stranded above the tail.
+  const chaseActive=(typeof _smoothFollowRAF!=='undefined')&&_smoothFollowRAF;
+  // A live turn on screen means we're mid-stream even if S.busy/activeStreamId
+  // flicker false between chunks — treat it as streaming so the rebuild defers to
+  // the smooth chase instead of snapping up to the steer box.
+  const streamingActive=(typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy))||!!document.getElementById('liveAssistantTurn');
+  // Pinned reader (we early-returned above if !pinned): preserve the reader's
+  // position RELATIVE TO THE BOTTOM (maxTop - snapshot.bottom) and let the chase
+  // glide to the new tail. The renderMessages innerHTML wipe collapses #msgInner
+  // to zero height and clamps scrollTop down (the jump-back-to-old-lines);
+  // restoring in the same frame means the reader never sees the clamped state.
+  //
+  // Why bottom-relative, not absolute preWipeTop: on 'done' the render window
+  // expands to ALL messages (scrollHeight can jump e.g. 1041 -> 85333). The old
+  // absolute preWipeTop (e.g. 61) then lands near the TOP of the huge transcript,
+  // so the reader jumps back to old lines and the chase re-scrolls ~85000px down —
+  // the sea-sick bounce on completion. Preserving the bottom-relative gap keeps the
+  // reader where they were relative to the tail (a short glide), across BOTH the
+  // streaming case and the done-event expand. When the chase is idle, start it so
+  // the reader glides to the new tail; when running, it picks up the new tail.
+  const preBottom=Number(snapshot.bottom)||0;
+  // P1 fix: When the chase is actively gliding, do NOT snap scrollTop to the
+  // restored position. The rebuild grew scrollHeight, so the viewport is now
+  // `diff` px behind the tail — exactly the gap the chase is designed to close
+  // gradually. Snapping to maxTop-preBottom defeats the glide: the chase sees
+  // diff=0, converges immediately with vel=0, and the next chunk repeats the
+  // snap. Leave scrollTop where it is; the chase will ease it toward the new tail.
+  if(chaseActive){
+    // Don't snap — let the chase pick up the new tail on its next frame.
+    // Just sync the tracking vars so sticky-unpin doesn't false-trigger.
+    _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
+    _messageUserUnpinned=false;
+    _scrollPinned=true;
+    _nearBottomCount=2;
+    return true;
+  }
+  const restoredTop=Math.max(0,Math.min(maxTop-preBottom,maxTop));
+  el.scrollTop=restoredTop;
+  if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(el);
+  // Sync the tracking vars so sticky-unpin doesn't false-trigger, and keep the pin state.
   _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
   _messageUserUnpinned=false;
   _scrollPinned=true;
   _nearBottomCount=2;
-  if(typeof _deferClearProgrammaticScroll==='function') _deferClearProgrammaticScroll();
-  else requestAnimationFrame(()=>{ setTimeout(()=>{ _programmaticScroll=false; },0); });
   return true;
 }
 function _restoreMessageScrollSnapshot(snapshot){
@@ -22276,6 +22479,24 @@ function _scrollAfterMessageRender(preserveScroll, scrollSnapshot){
     // write unless distance>500 and let the DOM-rebuild scroll event cancel the
     // delayed settles — Codex CORE catch on #3631.)
     if(!readerAwayFromBottom && !_messageUserUnpinned && _followMessagesAfterDomReplace()) return;
+    // Pinned tail-follower on a preserveScroll re-render (e.g. 'done' expanding the
+    // render window to ALL messages, scrollHeight jumping e.g. 6071 -> 88308): preserve
+    // the BOTTOM-relative gap instead of the absolute pre-wipe scrollTop. The absolute
+    // value lands near the TOP of the expanded transcript (jump-back to old lines), then
+    // the chase re-scrolls ~82000px down — the sea-sick bounce on completion. Bottom-
+    // relative keeps the reader where they were relative to the tail and glides to the
+    // new tail instead.
+    if(_scrollPinned&&!_messageUserUnpinned&&scrollSnapshot){
+      const _el=document.getElementById('messages');
+      if(_el){
+        const _preBottom=Number(scrollSnapshot.bottom)||0;
+        const _maxTop=Math.max(0,_el.scrollHeight-_el.clientHeight);
+        _el.scrollTop=Math.max(0,Math.min(_maxTop-_preBottom,_maxTop));
+        _lastScrollTop=_el.scrollTop;_lastMessageClientHeight=_el.clientHeight;
+        if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(_el);
+        return;
+      }
+    }
     _restoreMessageScrollSnapshot(scrollSnapshot);
     _maybeShowNewMessageScrollCue(scrollSnapshot);
     return;
@@ -22309,6 +22530,27 @@ function _scrollAfterMessageRender(preserveScroll, scrollSnapshot){
   if(_messageUserUnpinned){
     _restoreMessageScrollSnapshot(scrollSnapshot);
     _maybeShowNewMessageScrollCue(scrollSnapshot);
+    return;
+  }
+  // Pinned reader, no active stream (prompt start before the stream begins, or a
+  // settled re-render / 'done'). The inner.innerHTML='' wipe collapses scrollHeight
+  // and the browser clamps scrollTop toward the top. On 'done' the render window can
+  // also EXPAND (all messages load, scrollHeight can jump e.g. 6881 -> 87427), so
+  // restoring the ABSOLUTE pre-wipe scrollTop lands the reader near the TOP of the
+  // expanded transcript (jump-back to old lines), then the chase re-scrolls ~80000px
+  // down — the sea-sick bounce on completion. Preserve the BOTTOM-relative gap
+  // instead: the reader stays where they were relative to the tail, and glides to the
+  // new tail. This covers both the ordinary settled re-render and the done-expand.
+  if(_scrollPinned&&scrollSnapshot){
+    const el=document.getElementById('messages');
+    if(el){
+      const preBottom=Number(scrollSnapshot.bottom)||0;
+      const maxTop=Math.max(0,el.scrollHeight-el.clientHeight);
+      el.scrollTop=Math.max(0,Math.min(maxTop-preBottom,maxTop));
+      _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
+      _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
+      if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(el);
+    }
     return;
   }
   scrollToBottom();
@@ -22528,7 +22770,7 @@ function renderMessages(options){
   // Capture the pre-wipe scroll position when preserving OR when the reader has
   // manually unpinned; both need to restore the reader's position after the DOM
   // rebuild rather than snap to the bottom. (Codex #4006 r3 follow-up.)
-  const scrollSnapshot=(preserveScroll||_messageUserUnpinned)?_captureMessageScrollSnapshot():null;
+  const scrollSnapshot=(preserveScroll||_messageUserUnpinned||_scrollPinned)?_captureMessageScrollSnapshot():null;
   const inner=$('msgInner');
   const sid=S.session?S.session.session_id:null;
   if(!S.busy&&Array.isArray(S.messages)&&typeof _hydrateIdLinkedHistoricalToolScenes==='function'){
@@ -22597,6 +22839,7 @@ function renderMessages(options){
       // #7591: capture ownership before the restore re-arms the latch.
       const recoveryOwnership=_captureMessageRecoveryOwnership();
       _scrollAfterMessageRender(preserveScroll, scrollSnapshot);
+      if(typeof _reappendSteerIndicator==='function') _reappendSteerIndicator();
       if(_maybeRecoverVirtualizedBlankViewport(options, preserveScroll, virtualWindow, recoveryOwnership)) return;
       _updateMessageVirtualMeasurements(renderVisWithIdx, renderVisibleIdxs, virtualWindow);
       requestAnimationFrame(()=>_postProcessWithAnchorSuppression(inner));
@@ -23078,7 +23321,21 @@ function renderMessages(options){
     if(!isUser&&_isMarkerOnlyAssistantCompressionMessage(m)){
       content='**Error:** No response received after context compression. Please retry.';
     }
-    const displayContent=isUser?_stripAttachedFilesMarkerForDisplay(_stripWorkspaceDisplayPrefix(content)):content;
+    // Strip OOB steer marker from user rows: the raw [OUT-OF-BAND USER MESSAGE ...] wrapper
+    // should not leak into the display. Extract the user's actual text.
+    const _stripOobMarker=(txt)=>{
+      if(!isUser) return txt;
+      let t=String(txt||'');
+      // Strip [OUT-OF-BAND USER MESSAGE ...] header
+      t=t.replace(/^\[OUT-OF-BAND USER MESSAGE[^\]]*\]\s*/,'');
+      // Strip [/OUT-OF-BAND USER MESSAGE] footer
+      t=t.replace(/\s*\[\/OUT-OF-BAND USER MESSAGE\]\s*$/,'');
+      // Strip {STEER_MARKER...} wrappers
+      t=t.replace(/^\{STEER_MARKER[_A-Z]*\}\s*/,'');
+      t=t.replace(/\s*\{STEER_MARKER[_A-Z]*\}$/,'');
+      return t;
+    };
+    const displayContent=isUser?_stripAttachedFilesMarkerForDisplay(_stripWorkspaceDisplayPrefix(_stripOobMarker(content))):content;
     const rowDisplayContent=displayContent;
     if(!isUser&&_isAssistantEmptyPlaceholderContent(m, displayContent)){
       content='';
@@ -23234,8 +23491,83 @@ function renderMessages(options){
       currentAssistantTurn=null;
       let row=_msgNodeRecycleEnabled?_recycleStash.get(rawIdx):null;
       if(row&&(!row.classList.contains('msg-row')||row.classList.contains('assistant-turn'))) row=null;
-      const newRawText=String(displayContent).trim();
-      const nextRowHtml=`${filesHtml}<div class="msg-body">${bodyHtml}</div>${footHtml}`;
+      if(row) row.style.display=''; // reset any display:none from steer-merge hiding
+      const _isSteerRow=(m)=>m&&m.role==='user'&&(m.display_kind==='steer'||String(m.content||'').includes('[OUT-OF-BAND USER MESSAGE')||String(m.content||'').includes('{STEER_MARKER'));
+      // Hide steer rows in the stream while the steer is still pending in the composer.
+      // The steer is only visible in the composer until the done event promotes it.
+      // Once promoted (removed from _steerPending), the stream row becomes visible.
+      // Check ALL user rows against the pending list — not just rows with display_kind='steer'.
+      // This catches OOB-delivered steers that are persisted as plain user rows.
+      if(typeof window._steerPendingList==='function'){
+        const pending=window._steerPendingList();
+        const contentText=String(m.display_content||m.content||'').trim();
+        const contentHead=contentText.slice(0,60).toLowerCase();
+        const isPending=pending.some(s=>!s.permanent&&String(s.text||'').trim().toLowerCase().slice(0,60)===contentHead);
+        if(isPending){
+          row.style.display='none';
+          inner.appendChild(row);
+          userRows.set(rawIdx, row);
+          continue;
+        }
+      }
+      // Steer combining: if this is a steer and the previous rendered message was also
+      // a steer, combine them into one row. All adjacent steers combine — no topic analysis.
+      let steerCombineText=String(displayContent).trim();
+      if(_isSteerRow(m)&&vi>0){
+        const prevEntry=renderVisWithIdx[vi-1];
+        if(prevEntry&&_isSteerRow(prevEntry.m)){
+          // P1 fix (#4982374696): Check if prevEntry and current entry are actually
+          // adjacent in the full message list. renderVisWithIdx joins the visible
+          // history window to the retained tail across an omitted middle. If both
+          // sides of that gap are Steers, they should NOT be combined even if they
+          // are adjacent in renderVisWithIdx.
+          const prevRawIdx=prevEntry.rawIdx;
+          const curRawIdx=rawIdx;
+          const areActuallyAdjacent=(curRawIdx===prevRawIdx+1);
+          
+          if(areActuallyAdjacent){
+            const _stripOob=(txt)=>{
+              let t=String(txt||'');
+              t=t.replace(/^\[OUT-OF-BAND USER MESSAGE[^\]]*\]\s*/,'');
+              t=t.replace(/^\{STEER_MARKER[_A-Z]*\}\s*/,'');
+              t=t.replace(/\s*\{STEER_MARKER[_A-Z]*\}$/,'');
+              return t.trim();
+            };
+            // P1 fix (#4982374710): Extract text from text parts before combining.
+            // prevEntry.m.content can be a list of text parts, so String() becomes
+            // "[object Object]". Extract text from parts just as the normal render path does.
+            const _extractText=(content)=>{
+              if(Array.isArray(content)){
+                return content.map(p=>typeof p==='string'?p:(p&&p.text)||'').join('').trim();
+              }
+              return String(content||'').trim();
+            };
+            // P1 fix (#4982374696): Accumulate the whole consecutive group.
+            // Check if the previous row was already a combined group (e.g. A+B).
+            // If so, append C to the combined text instead of reading B's stored message.
+            const prevRow=userRows.get(prevRawIdx);
+            let prevText='';
+            if(prevRow&&prevRow._steerCombinedText){
+              // Previous row was a combined group — use its accumulated text
+              prevText=prevRow._steerCombinedText;
+            }else{
+              // Previous row is a single steer — extract its text
+              prevText=_stripOob(_extractText(prevEntry.m.display_content||prevEntry.m.content||''));
+            }
+            const curText=_stripOob(_extractText(displayContent));
+            // Combine all adjacent steers into one row
+            steerCombineText=prevText+'\n'+curText;
+            // Mark this row as a combined group so the next steer can append to it
+            // instead of reading the stored message.
+            if(prevRow) prevRow.style.display='none';
+          }
+        }
+      }
+      // Store the combined text on the row so the next steer can append to it
+      // instead of reading the stored message. This accumulates the whole
+      // consecutive group (A+B, then A+B+C, etc.).
+      const newRawText=steerCombineText;
+      const nextRowHtml=`${filesHtml}<div class="msg-body">${_getCachedRender(steerCombineText,isUser)}</div>${footHtml}`;
       const userSessionMsgIdx=_messageSessionIndexForRawIdx(rawIdx);
       if(row){
         row.className='msg-row';
@@ -24370,6 +24702,7 @@ function renderMessages(options){
   // programmatic write from this render's own.
   const recoveryOwnership=_captureMessageRecoveryOwnership();
   _scrollAfterMessageRender(preserveScroll, scrollSnapshot);
+  if(typeof _reappendSteerIndicator==='function') _reappendSteerIndicator();
   if(_maybeRecoverVirtualizedBlankViewport(options, preserveScroll, virtualWindow, recoveryOwnership)) return;
   // Apply syntax highlighting after DOM is built
   requestAnimationFrame(()=>_postProcessWithAnchorSuppression(inner));

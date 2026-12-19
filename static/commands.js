@@ -1794,24 +1794,182 @@ function _steerFailureMessageKey(fallback) {
     ? key : 'steer_fail_unknown';
 }
 
+// Strip the [OUT-OF-BAND USER MESSAGE ...] [/OUT-OF-BAND USER MESSAGE] control
+// frame so the steer row shows the user-authored instruction, not the wrapper.
+function _stripSteerOobWrapper(text){
+  const s=String(text||'');
+  const openTag='[OUT-OF-BAND USER MESSAGE';
+  const closeTag='[/OUT-OF-BAND USER MESSAGE]';
+  const open=s.indexOf(openTag);
+  const close=s.lastIndexOf(closeTag);
+  if(open>=0&&close>open){
+    const bracketEnd=s.indexOf(']',open);
+    if(bracketEnd>=0&&bracketEnd<close){
+      const inner=s.slice(bracketEnd+1,close).replace(/^\s*\n/,'').replace(/\s*\n$/,'').trim();
+      if(inner)return inner;
+    }
+  }
+  return s.trim();
+}
+function _steerPendingList(){ if(!Array.isArray(window._steerPending)) window._steerPending=[]; return window._steerPending; }
+function _steerSegCount(){
+  const lt=document.getElementById('liveAssistantTurn');
+  const blocks=lt?lt.querySelector('.assistant-turn-blocks'):null;
+  return blocks?blocks.querySelectorAll(':scope > .assistant-segment').length:0;
+}
+// P1 fix (#4980771701): Store the owning session and stream with each steer entry.
+// This prevents steers from chat A appearing in chat B's composer after switching.
+function _currentSessionId(){ return (typeof S!=='undefined'&&S&&S.session)?S.session.session_id:null; }
+function _currentStreamId(){ return (typeof S!=='undefined'&&S&&S.activeStreamId)?S.activeStreamId:null; }
+// Pending steer area: one row per steer (each typed separately gets its own icon),
+// single-line truncated with an ellipsis. Persists until the AI responds to it.
+function _renderPendingSteerArea(){
+  const curSession=_currentSessionId();
+  const curStream=_currentStreamId();
+  // Filter: only render steers owned by the current session/stream.
+  const pending=_steerPendingList().filter(s=>{
+    if(s.permanent) return false;
+    // If the steer has no owner (legacy entries), render it (backward compat).
+    if(!s.sessionId) return true;
+    // Render only if it matches the current session.
+    if(s.sessionId!==curSession) return false;
+    // If the steer has a stream owner, it must match the current stream (or both null).
+    if(s.streamId && curStream && s.streamId!==curStream) return false;
+    return true;
+  });
+  let area=document.getElementById('steerPendingArea');
+  if(!pending.length){ if(area) area.remove(); return; }
+  // Pending steers live in the COMPOSER (bottom prompt box), not the scrolling
+  // transcript — they read as a pending prompt attached to the input. They only
+  // move into the stream (permanent box) once the AI responds to them.
+  const box=document.getElementById('composerBox'); if(!box) return;
+  if(!area){ area=document.createElement('div'); area.id='steerPendingArea'; area.className='steer-pending-area'; box.insertBefore(area, box.firstChild); }
+  area.innerHTML='';
+  pending.forEach(s=>{
+    const row=document.createElement('div'); row.className='steer-pending-row'; row.dataset.steerId=s.id;
+    const icon=document.createElement('span'); icon.className='steer-badge'; icon.textContent='Steer';
+    const body=document.createElement('span'); body.className='steer-body'; body.textContent=s.text;
+    row.appendChild(icon); row.appendChild(body); area.appendChild(row);
+  });
+}
+
+// Watch for new assistant response segments appearing in the live turn. When the
+// AI starts producing a segment after a steer was delivered, that steer is being
+// responded to — promote it (individually) from the pending area to its permanent
+// box. renderMessages isn't called when streaming segments appear, so observe the
+// DOM directly. Guarded on .assistant-segment additions so steer-box re-renders
+// don't retrigger it in a loop.
+function _setupSteerResponseWatch(){
+  if(typeof window==='undefined'||window._steerWatchSetup) return;
+  window._steerWatchSetup=true;
+  const mo=new MutationObserver(muts=>{
+    if(!(window._steerPending||[]).length) return;
+    let segAdded=false;
+    for(const m of muts){
+      for(const n of m.addedNodes){
+        if(n.nodeType===1&&(n.classList.contains('assistant-segment')||n.querySelector('.assistant-segment'))){segAdded=true;break;}
+      }
+      if(segAdded) break;
+    }
+    if(segAdded&&typeof _reappendSteerIndicator==='function') _reappendSteerIndicator();
+  });
+  mo.observe(document.body,{childList:true,subtree:true});
+}
 function _showSteerIndicator(text){
-  const inner=document.getElementById('msgInner');
-  if(!inner) return;
-  // Remove any existing steer indicator
-  const old=inner.querySelector('.steer-indicator');
-  if(old) old.remove();
-  const el=document.createElement('div');
-  el.className='steer-indicator';
-  const badge=document.createElement('span');
-  badge.className='steer-badge';
-  badge.textContent='Steer';
-  const body=document.createElement('span');
-  body.className='steer-body';
-  body.textContent=text.length>120?text.slice(0,117)+'…':text;
-  el.appendChild(badge);
-  el.appendChild(body);
-  inner.appendChild(el);
-  if(typeof scrollToBottom==='function') scrollToBottom();
+  const cleaned=_stripSteerOobWrapper(text);
+  const key=String(cleaned||'').trim().toLowerCase();
+  // Dedupe: if a steer with the same text is already pending, don't push again.
+  // This prevents the double-display when _showSteerIndicator is called both
+  // optimistically (immediate) and again by _trySteer's success path.
+  const existing=_steerPendingList().find(s=>!s.permanent&&String(s.text||'').trim().toLowerCase()===key);
+  if(existing) return;
+  // P1 fix (#4980771701): Store the owning session and stream with each entry.
+  const entry={
+    id:'steer-'+Date.now()+'-'+Math.random().toString(36).slice(2,7),
+    text:cleaned,
+    segsAtDelivery:_steerSegCount(),
+    permanent:false,
+    sessionId:_currentSessionId(),
+    streamId:_currentStreamId(),
+  };
+  _steerPendingList().push(entry);
+  if(typeof _setupSteerResponseWatch==='function') _setupSteerResponseWatch();
+  _renderPendingSteerArea();
+}
+// P1 fix (#4982749957, #4982753159): Remove the optimistic steer entry when
+// _trySteer fails. Without this, a rejected steer stays marked as pending
+// even though the instruction was not delivered.
+function _removeSteerIndicator(text){
+  const cleaned=_stripSteerOobWrapper(text);
+  const key=String(cleaned||'').trim().toLowerCase();
+  const list=_steerPendingList();
+  const idx=list.findIndex(s=>!s.permanent&&String(s.text||'').trim().toLowerCase()===key);
+  if(idx>=0){
+    list.splice(idx,1);
+    _renderPendingSteerArea();
+  }
+}
+// A steer is "rendered" once it exists as a user row in the live message list.
+// The backend persists every steer (role=user, display_kind=steer), but the
+// frontend only renders a truncated window of the session (last ~48 of N), so a
+// steer delivered earlier can be persisted yet absent from S.messages. Matching
+// on the stripped text head lets us confirm the steer actually reached the view.
+function _steerIsRendered(s){
+  if(typeof S==='undefined'||!Array.isArray(S.messages)) return false;
+  const target=String(s.text||'').trim();
+  if(!target) return false;
+  const head=target.slice(0,60);
+  return S.messages.some(m=>{
+    if(m.role!=='user') return false;
+    // P1 fix (#4982258329): Read text parts as well as string content.
+    // Persisted Steers can contain a list of text parts, so String(m.content)
+    // becomes "[object Object]". Extract text from parts before matching.
+    let c='';
+    if(Array.isArray(m.content)){
+      // Content is a list of text parts — extract and join
+      c=m.content.map(p=>typeof p==='string'?p:(p&&p.text)||'').join('').trim();
+    }else{
+      c=String(m.content||'').trim();
+    }
+    if(!c) return false;
+    return c.includes(head)||head.includes(c.slice(0,60));
+  });
+}
+// Runs on every renderMessages rebuild. A steer leaves the pending composer area
+// only once it is confirmed present in the rendered message list. Promoting a
+// steer that hasn't reached S.messages (e.g. it falls outside the truncated render
+// window) yanks it out of the composer with no stream row to land in, so it just
+// vanishes. Keeping it in the prompt box until it is rendered guarantees a steer
+// either stays in the prompt box or appears in the stream permanently — it never
+// disappears.
+//
+// Steers are delivered to guide the CURRENT in-flight turn, so promotion must NOT
+// wait for the turn to go idle. Gating on !S.busy (added in c7304b997) left every
+// steer sent mid-reply stuck in the composer for the whole turn — defeating the
+// entire point of a steer. _steerIsRendered() is the real safety guard: it only
+// promotes once the steer's row is actually in S.messages, so a steer can never be
+// yanked out of the composer without a stream row to land in.
+function _reappendSteerIndicator(){
+  const pending=_steerPendingList();
+  const segs=_steerSegCount();
+  let promoted=false;
+  pending.forEach(s=>{
+    if(!s.permanent && _steerIsRendered(s)){ s.permanent=true; s.permSegs=segs; promoted=true; }
+  });
+  _renderPendingSteerArea();
+  // Fix: a promoted steer must appear in the stream. The done-event render can
+  // build its rows before the steer is promoted here (or before the steer lands
+  // in S.messages), so the stream row is left hidden/absent while the composer
+  // row is removed — the steer vanishes from view. Schedule ONE guarded re-render
+  // so the promoted steer's stream row is rebuilt visible. The guard prevents a
+  // re-entrancy loop (renderMessages calls this function at its tail).
+  if(promoted && !window._steerPromoRerenderPending){
+    window._steerPromoRerenderPending=true;
+    requestAnimationFrame(()=>{
+      window._steerPromoRerenderPending=false;
+      if(typeof renderMessages==='function'){ try{ renderMessages(); }catch(_e){} }
+    });
+  }
 }
 
 function _showSteerRecovery(msg, explicitSteer, fallback) {
@@ -1850,7 +2008,16 @@ function _showSteerRecovery(msg, explicitSteer, fallback) {
   dismissBtn.addEventListener('click', () => el.remove());
   el.appendChild(dismissBtn);
   inner.appendChild(el);
-  if (typeof scrollToBottom === 'function') scrollToBottom();
+  // Glide to reveal the recovery bar instead of an instant snap (same as the
+  // steer indicator): it lands at the bottom of the transcript, off-screen when
+  // pinned mid-stream.
+  const el2=document.getElementById('messages');
+  if(el2&&typeof _smoothFollowBottom==='function'){
+    _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
+    _smoothFollowBottom(el2);
+  } else if(typeof scrollToBottom==='function'){
+    scrollToBottom();
+  }
 }
 
 /**
@@ -2189,6 +2356,9 @@ async function _trySteer(msg, explicitSteer){
         if(typeof autoResize==='function')autoResize();
       }
       if(typeof renderTray==='function')renderTray();
+      // P1 fix (#4982749957, #4982753159): Remove the optimistic steer entry
+      // when upload fails. Without this, a rejected steer stays marked as pending.
+      if(typeof _removeSteerIndicator==='function') _removeSteerIndicator(originalMsg);
     }else{
       await _steerPersistDraftForOwner(ownerSid,originalMsg,explicitSteer,pendingFilesSnapshot);
     }
@@ -2204,6 +2374,9 @@ async function _trySteer(msg, explicitSteer){
         if(typeof autoResize==='function')autoResize();
       }
       if(typeof renderTray==='function')renderTray();
+      // P1 fix (#4982749957, #4982753159): Remove the optimistic steer entry
+      // when steer text is empty.
+      if(typeof _removeSteerIndicator==='function') _removeSteerIndicator(originalMsg);
     }else{
       await _steerPersistDraftForOwner(ownerSid,originalMsg,explicitSteer,pendingFilesSnapshot);
     }

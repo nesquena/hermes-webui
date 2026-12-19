@@ -12514,6 +12514,67 @@ def _tool_result_matches_call_ids(message, call_ids) -> bool:
     return bool(tid) and str(tid) in call_ids
 
 
+def _row_is_steer(message) -> bool:
+    """True when a transcript row is a user steer.
+
+    Mirrors the display predicate in ``_unwrap_steer_row_oob_marker``: a typed
+    ``display_kind == 'steer'`` user row, or an untyped/empty user row whose
+    single text part still carries the ``[OUT-OF-BAND USER MESSAGE`` marker
+    (gateway-persisted steers can arrive before normalization). Keeping the two
+    in lockstep means the display window can't silently drop a steer the model
+    will later see as one.
+    """
+    if not isinstance(message, dict):
+        return False
+    if message.get("role") != "user":
+        return False
+    dk = message.get("display_kind")
+    if dk == "steer":
+        return True
+    if dk not in (None, ""):
+        return False
+    content = message.get("content")
+    text = content if isinstance(content, str) else (
+        content[0].get("text", "") if isinstance(content, list) and len(content) == 1
+        and isinstance(content[0], dict) and content[0].get("type") == "text" else ""
+    )
+    return isinstance(text, str) and "[OUT-OF-BAND USER MESSAGE" in text
+
+
+def _window_start_including_recent_steer(source, start_idx):
+    """Lower a bounded display window's start so stranded steers survive.
+
+    ``source`` is the anchored slice the window was built from — the whole
+    list at the stream tail, or ``messages[:msg_before]`` once the reader has
+    paged backwards — so this backward walk inherits that anchor and behaves
+    the same whether the reader sits at the end or has scrolled into history.
+    It never reaches past ``source`` into rows the reader did not ask for.
+
+    A steer Joe fires while the assistant is mid-turn is persisted *before*
+    the next real user prompt, so any turn-boundary test would classify every
+    one of them as "an earlier turn" and never widen for them — which is
+    exactly how they got stranded outside the window. Instead we walk backward
+    from the window start over a bounded reach and drop the start to the
+    oldest steer found there, so a whole cluster of stranded steers is pulled
+    in at once. The reach is capped so the walk never re-pulls the whole
+    transcript: start at the end, work backwards only as far as needed to
+    catch the recent steers.
+    """
+    if start_idx <= 0:
+        return start_idx
+    # Bounded backward reach: never re-pull more than this many rows past the
+    # window start, so a long history is still paginated normally.
+    _STEER_WALK_BACK_CAP = 200
+    floor_idx = max(0, start_idx - _STEER_WALK_BACK_CAP)
+    oldest_steer_idx = None
+    for idx in range(start_idx - 1, floor_idx - 1, -1):
+        if _row_is_steer(source[idx]):
+            oldest_steer_idx = idx
+    if oldest_steer_idx is None:
+        return start_idx
+    return oldest_steer_idx
+
+
 def _message_window_for_display(messages, msg_limit=None, msg_before=None, expand_renderable=False) -> tuple[list, int]:
     """Return a paginated message window plus its offset in ``messages``.
 
@@ -12573,6 +12634,10 @@ def _message_window_for_display(messages, msg_limit=None, msg_before=None, expan
         if renderable_count >= limit:
             start_idx = idx
             break
+    # Keep the newest steer inside the window: the backward walk is anchored
+    # to ``source`` (the reader's cursor via msg_before, or the tail when no
+    # cursor is given), so it works while the reader scrolls backwards too.
+    start_idx = _window_start_including_recent_steer(source, start_idx)
     window = source[start_idx:end_idx]
     return window, start_idx
 

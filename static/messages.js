@@ -1777,7 +1777,9 @@ async function send(){
         $('msg').value='';autoResize();
         // Do NOT clear pendingFiles yet — _trySteer uploads with clearPending=false,
         // and a failed steer must keep staged files available for the user's next explicit action.
-        await _trySteer(text, /*explicitSteer=*/false);
+        // Show the steer in the composer immediately (optimistic), then deliver in background.
+        if(typeof _showSteerIndicator==='function') _showSteerIndicator(text);
+        _trySteer(text, /*explicitSteer=*/false);
         // _trySteer clears staged files only after /api/chat/steer accepts, and
         // only when the visible session still matches the captured owner sid.
       } else if(defaultMessageMode==='interrupt'){
@@ -1816,6 +1818,11 @@ async function send(){
     }
     return;
   }
+  // A NEW user turn (session not busy) clears any stale pending steers from a
+  // previous turn. Steer/queue/interrupt sends above return before this point, so
+  // consecutive steers are NOT wiped by each other's send() — they accumulate in
+  // the pending area until the AI reads and responds to them.
+  if(typeof window!=='undefined') window._steerPending=[];
   if(S.session&&(S.session.read_only||S.session.is_read_only)&&!S.session.chat_via_gateway_session){
     if(typeof showToast==='function') showToast('Read-only imported sessions cannot be modified.',3000);
     return;
@@ -7405,6 +7412,13 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           // transcript frame on large sessions.
           clearLiveToolCards({preserveDom:true});
           S.busy=false;
+          // The done handler clears S.busy/activeStreamId directly, bypassing
+          // setBusy(false). Without updateSendBtn() the composer button stays
+          // stuck on the Stop/busy icon after the turn completes. Revert it to
+          // the idle Send action (and the idle placeholder) here — pure UI, no
+          // scroll writes, so it does not reintroduce the done jump-back.
+          if(typeof updateSendBtn==='function') updateSendBtn();
+          if(typeof setComposerStatus==='function') setComposerStatus('');
           // No-reply guard (#373): if agent returned nothing, show inline error
           if(!S.messages.some(m=>m.role==='assistant'&&String(m.content||'').trim())&&!assistantText){removeThinking();S.messages.push({role:'assistant',content:'**No response received.** Check your API key and model selection.'});}
           if(_markerOnlyAssistantError&&typeof showToast==='function') showToast('No response received after context compression. Please retry.',5000,'error');
@@ -7439,16 +7453,26 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           // keep-open, so the collapse render below anchors to the content the
           // reader was actually viewing — not to a stale intermediate state where
           // the worklog was temporarily expanded.
+          //
+          // #done-jump: we now capture the snapshot AFTER the in-place collapse
+          // so the scroll position is relative to the post-collapse DOM. This
+          // eliminates the 575px upward jump when the worklog collapses on done.
+          if(typeof _armKeepSettledWorklogOpen==='function') _armKeepSettledWorklogOpen(_settledStreamId);
+          // P1 fix: Capture the live snapshot BEFORE the first settled render,
+          // not after the collapse. On desktop, native scroll anchoring is disabled,
+          // collapsing a tall worklog above an unpinned reader moves their answer
+          // before the snapshot is taken. Capturing before the first render retains
+          // the position the reader was viewing.
           const _doneLiveScrollSnapshot=typeof _captureMessageScrollSnapshot==='function'
             ? _captureMessageScrollSnapshot()
             : null;
-          if(typeof _armKeepSettledWorklogOpen==='function') _armKeepSettledWorklogOpen(_settledStreamId);
           syncTopbar();renderMessages({preserveScroll:true});
           if(typeof _disarmKeepSettledWorklogOpen==='function') _disarmKeepSettledWorklogOpen();
           const _collapsedInPlace=typeof _collapseJustSettledWorklogInPlace==='function'
             && _collapseJustSettledWorklogInPlace(_settledStreamId);
           // #7676: in-place finalize; rebuild is fallback.
           const _settledInPlace=_collapsedInPlace||(typeof _finalizeJustSettledTransparentScene==='function'&&_finalizeJustSettledTransparentScene(_settledStreamId));
+          // Use the snapshot captured BEFORE the first settled render (retained through collapse).
           if(!_settledInPlace&&typeof _renderMessagesWithScrollSnapshot==='function'){
             _renderMessagesWithScrollSnapshot({_prescrollSnapshot:_doneLiveScrollSnapshot});
           }else if(!_settledInPlace){
@@ -7457,7 +7481,50 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             _restoreMessageScrollSnapshotSameFrame(_doneLiveScrollSnapshot);
           }
           if(typeof _restoreMessageRenderWindowAfterSettledRender==='function') _restoreMessageRenderWindowAfterSettledRender();
-          if(shouldFollowOnDone&&typeof scrollToBottom==='function') scrollToBottom();
+          if(shouldFollowOnDone){
+            // Pinned tail-follower on 'done'. The render window just expanded to ALL
+            // messages (scrollHeight can jump e.g. 5276 -> 89795), so the ABSOLUTE
+            // pre-wipe scrollTop now sits near the TOP of the expanded transcript —
+            // the reader jumps back to old lines, then re-scrolls ~84000px down (the
+            // sea-sick bounce on completion). Preserve the BOTTOM-relative gap instead:
+            // the reader was ~115px above the tail; keep them ~115px above the new tail
+            // and glide to it. _doneLiveScrollSnapshot was captured from the live DOM
+            // BEFORE the expand, so its bottom gap is the reader's true pre-expand gap.
+            //
+            // After the window restore, the DOM may have collapsed (worklog finalize)
+            // shrinking scrollHeight dramatically (e.g. 1923 -> 976). The reader's
+            // absolute position (1789) now exceeds the new maxTop (842), so clamping
+            // to maxTop puts them at the bottom of the collapsed view — a 947px upward
+            // jump. Instead, preserve the reader's position RELATIVE to the content:
+            // if they were at gap=0 (bottom) of the pre-collapse DOM, keep them at the
+            // bottom of the post-collapse DOM. If they were reading mid-content, keep
+            // them at the same fraction of the content height.
+            const _doneEl=document.getElementById('messages');
+            if(_doneEl){
+              const _preSh=_doneLiveScrollSnapshot?(Number(_doneLiveScrollSnapshot.scrollHeight)||0):0;
+              const _preTop=_doneLiveScrollSnapshot?(Number(_doneLiveScrollSnapshot.top)||0):0;
+              const _preBottom=_doneLiveScrollSnapshot?(Number(_doneLiveScrollSnapshot.bottom)||0):0;
+              const _preCh=_preSh-_preTop-_preBottom; // derive clientHeight from snapshot
+              const _newSh=_doneEl.scrollHeight;
+              const _newCh=_doneEl.clientHeight;
+              const _newMaxTop=Math.max(0,_newSh-_newCh);
+              // If the DOM collapsed (shrink), preserve the reader's fraction of content.
+              // If it expanded (render window grow), preserve bottom-relative gap.
+              let _newTop;
+              if(_preSh>0 && _newSh<_preSh){
+                // DOM shrank — preserve fraction of content height
+                const _frac=_preSh>0?(_preTop+_preCh)/_preSh:1;
+                _newTop=Math.max(0,Math.min(_newMaxTop,Math.round(_frac*_newSh-_newCh)));
+              }else{
+                // DOM grew or same — preserve bottom-relative gap
+                _newTop=Math.max(0,Math.min(_newMaxTop-_preBottom,_newMaxTop));
+              }
+              _doneEl.scrollTop=_newTop;
+              _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
+              _lastScrollTop=_doneEl.scrollTop;_lastMessageClientHeight=_doneEl.clientHeight;
+              if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(_doneEl);
+            } else if(typeof scrollToBottom==='function') scrollToBottom();
+          }
           if(typeof noteWorkspaceMutationsFromToolCalls==='function') noteWorkspaceMutationsFromToolCalls(S.toolCalls);
           loadDir('.', { preservePreview: true });
           // TTS auto-read: speak the last assistant response if enabled (#499)
@@ -9267,8 +9334,16 @@ function _syncApprovalTranscriptSpace(card, opts) {
     messages.classList.remove("approval-collapsed");
     messages.style.removeProperty("--approval-card-height");
     messages.style.removeProperty("--approval-dock-height");
-    if (wasNearBottom && typeof scrollToBottom === "function" && typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(scrollToBottom);
+    if (wasNearBottom) {
+      // Glide to the new tail instead of an instant snap (same as the steer
+      // indicator): the card closing changes the viewport height, and an instant
+      // scrollToBottom() is a disorienting jump.
+      if (typeof _smoothFollowBottom === "function") {
+        _messageUserUnpinned = false; _scrollPinned = true; _nearBottomCount = 2;
+        _smoothFollowBottom(messages);
+      } else if (typeof scrollToBottom === "function" && typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(scrollToBottom);
+      }
     }
     return;
   }
@@ -9282,7 +9357,12 @@ function _syncApprovalTranscriptSpace(card, opts) {
     if (h > 0) {
       messages.style.setProperty(collapsed ? "--approval-dock-height" : "--approval-card-height", Math.ceil(h + 24) + "px");
     }
-    if (wasNearBottom && typeof scrollToBottom === "function") scrollToBottom();
+    if (wasNearBottom) {
+      if (typeof _smoothFollowBottom === "function") {
+        _messageUserUnpinned = false; _scrollPinned = true; _nearBottomCount = 2;
+        _smoothFollowBottom(messages);
+      } else if (typeof scrollToBottom === "function") scrollToBottom();
+    }
   };
   if (opts.immediate) measure();
   if (typeof requestAnimationFrame === "function") requestAnimationFrame(measure);
@@ -10395,8 +10475,16 @@ function _syncClarifyTranscriptSpace(card, opts) {
     messages.classList.remove("clarify-collapsed");
     messages.style.removeProperty("--clarify-card-height");
     messages.style.removeProperty("--clarify-dock-height");
-    if (wasNearBottom && typeof scrollToBottom === "function" && typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(scrollToBottom);
+    if (wasNearBottom) {
+      // Glide to the new tail instead of an instant snap (same as the steer
+      // indicator): the card closing changes the viewport height, and an instant
+      // scrollToBottom() is a disorienting jump.
+      if (typeof _smoothFollowBottom === "function") {
+        _messageUserUnpinned = false; _scrollPinned = true; _nearBottomCount = 2;
+        _smoothFollowBottom(messages);
+      } else if (typeof scrollToBottom === "function" && typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(scrollToBottom);
+      }
     }
     return;
   }
@@ -10410,7 +10498,12 @@ function _syncClarifyTranscriptSpace(card, opts) {
     if (h > 0) {
       messages.style.setProperty(collapsed ? "--clarify-dock-height" : "--clarify-card-height", Math.ceil(h + 24) + "px");
     }
-    if (wasNearBottom && typeof scrollToBottom === "function") scrollToBottom();
+    if (wasNearBottom) {
+      if (typeof _smoothFollowBottom === "function") {
+        _messageUserUnpinned = false; _scrollPinned = true; _nearBottomCount = 2;
+        _smoothFollowBottom(messages);
+      } else if (typeof scrollToBottom === "function") scrollToBottom();
+    }
   };
   if (opts.immediate) measure();
   if (typeof requestAnimationFrame === "function") requestAnimationFrame(measure);
