@@ -46,9 +46,9 @@ def _init_shared_store(checkpoint_root, workspace, files):
             ["git", "--git-dir", str(store), "hash-object", "-w", "--stdin"],
             input=content, capture_output=True, check=True,
         ).stdout.strip()
-        entries.append(b"100644 blob " + blob + b"\t" + raw_path + b"\n")
+        entries.append(b"100644 blob " + blob + b"\t" + raw_path + b"\0")
     tree_sha = subprocess.run(
-        ["git", "--git-dir", str(store), "mktree"],
+        ["git", "--git-dir", str(store), "mktree", "-z"],
         input=b"".join(entries), capture_output=True, check=True,
     ).stdout.strip()
     commit = subprocess.run(
@@ -136,7 +136,7 @@ def test_non_utf8_filename_appears_in_diff(monkeypatch, tmp_path):
 # the repair; CR and 0xFF are the shapes that lost their name. All four go
 # through `ls-tree -z`, so all four must round-trip.
 PATHNAME_CASES = [
-    ("lf", b"plain-name.txt"),
+    ("lf", b"with\nnewline.txt"),
     ("tab", b"with\ttab.txt"),
     ("cr", b"with\rcarriage.txt"),
     ("byte-ff", b"with-\xff-byte.txt"),
