@@ -12542,7 +12542,7 @@ def _row_is_steer(message) -> bool:
 
 
 def _window_start_including_recent_steer(source, start_idx):
-    """Lower a bounded display window's start so the newest steer survives.
+    """Lower a bounded display window's start so stranded steers survive.
 
     ``source`` is the anchored slice the window was built from — the whole
     list at the stream tail, or ``messages[:msg_before]`` once the reader has
@@ -12550,30 +12550,29 @@ def _window_start_including_recent_steer(source, start_idx):
     the same whether the reader sits at the end or has scrolled into history.
     It never reaches past ``source`` into rows the reader did not ask for.
 
-    Returns ``start_idx`` unchanged unless a steer sits before the window
-    start within the current turn. The walk stops at the start of the current
-    turn (the last non-steer user row): a steer newer than that prompt is
-    pulled in; an older steer belongs to an earlier turn and is left for
-    normal pagination.
+    A steer Joe fires while the assistant is mid-turn is persisted *before*
+    the next real user prompt, so any turn-boundary test would classify every
+    one of them as "an earlier turn" and never widen for them — which is
+    exactly how they got stranded outside the window. Instead we walk backward
+    from the window start over a bounded reach and drop the start to the
+    oldest steer found there, so a whole cluster of stranded steers is pulled
+    in at once. The reach is capped so the walk never re-pulls the whole
+    transcript: start at the end, work backwards only as far as needed to
+    catch the recent steers.
     """
     if start_idx <= 0:
         return start_idx
-    steer_idx = None
-    for idx in range(len(source) - 1, -1, -1):
+    # Bounded backward reach: never re-pull more than this many rows past the
+    # window start, so a long history is still paginated normally.
+    _STEER_WALK_BACK_CAP = 200
+    floor_idx = max(0, start_idx - _STEER_WALK_BACK_CAP)
+    oldest_steer_idx = None
+    for idx in range(start_idx - 1, floor_idx - 1, -1):
         if _row_is_steer(source[idx]):
-            steer_idx = idx
-            break
-    if steer_idx is None or steer_idx >= start_idx:
+            oldest_steer_idx = idx
+    if oldest_steer_idx is None:
         return start_idx
-    turn_start_idx = None
-    for idx in range(len(source) - 1, -1, -1):
-        msg = source[idx]
-        if isinstance(msg, dict) and msg.get("role") == "user" and not _row_is_steer(msg):
-            turn_start_idx = idx
-            break
-    if turn_start_idx is None or steer_idx < turn_start_idx:
-        return start_idx
-    return steer_idx
+    return oldest_steer_idx
 
 
 def _message_window_for_display(messages, msg_limit=None, msg_before=None, expand_renderable=False) -> tuple[list, int]:
