@@ -19,6 +19,22 @@ def _function_body(src: str, signature: str) -> str:
     raise AssertionError(f"function body not found: {signature}")
 
 
+def _function_body_top_level(src: str, signature: str) -> str:
+    """Extract a top-level function's body by cutting at the next top-level
+    ``function`` declaration.
+
+    The brace-walk ``_function_body`` miscounts braces inside string/template
+    literals (e.g. renderMessages, whose body drifted past depth 0), so large
+    functions need the column-0 boundary instead. Top-level functions in the
+    static JS files all start at column 0, so ``\\nfunction `` is a safe cut.
+    """
+    start = src.index(signature)
+    nxt = src.find("\nfunction ", start + len(signature))
+    if nxt < 0:
+        raise AssertionError(f"no top-level boundary after: {signature}")
+    return src[start:nxt]
+
+
 def _scroll_listener_block() -> str:
     start = UI_JS.index("el.addEventListener('scroll'")
     return UI_JS[start : UI_JS.index("})();", start)]
@@ -68,7 +84,9 @@ def test_scroll_to_bottom_settles_across_late_markdown_layout_growth():
 def test_scroll_to_bottom_writes_scroll_position_immediately_before_delayed_settle():
     scroll = _function_body(UI_JS, "function scrollToBottom")
 
-    immediate_idx = scroll.index("_setMessageScrollToBottom();")
+    # The synchronous anchor write now passes instant=true (the settle below
+    # still runs with force=false so the ResizeObserver handles late growth).
+    immediate_idx = scroll.index("_setMessageScrollToBottom(true);")
     settle_idx = scroll.index("_settleMessageScrollToBottom(false, true)")
 
     assert immediate_idx < settle_idx, (
@@ -148,13 +166,15 @@ def test_scroll_to_bottom_flushes_deferred_active_refresh_after_explicit_repin()
 
 
 def test_preserve_scroll_restores_unpinned_viewport_after_dom_rebuild():
-    render = _function_body(UI_JS, "function renderMessages")
+    # renderMessages is huge and its body contains braces inside string/template
+    # literals, so the brace-walk extractor drifts; use the top-level boundary.
+    render = _function_body_top_level(UI_JS, "function renderMessages")
     after_render = _function_body(UI_JS, "function _scrollAfterMessageRender")
     follow = _function_body(UI_JS, "function _followMessagesAfterDomReplace")
     capture = _function_body(UI_JS, "function _captureMessageScrollSnapshot")
     restore = _function_body(UI_JS, "function _restoreMessageScrollSnapshot")
 
-    snapshot_idx = render.index("const scrollSnapshot=(preserveScroll||_messageUserUnpinned)?_captureMessageScrollSnapshot():null")
+    snapshot_idx = render.index("const scrollSnapshot=(preserveScroll||_messageUserUnpinned||_scrollPinned)?_captureMessageScrollSnapshot():null")
     inner_idx = render.index("const inner=$('msgInner')")
     final_scroll_idx = render.rindex("_scrollAfterMessageRender(preserveScroll, scrollSnapshot)")
 
@@ -200,11 +220,18 @@ def test_pinned_preserve_scroll_uses_bottom_distance_before_viewport_anchor():
     same_frame = _function_body(UI_JS, "function _restoreMessageScrollSnapshotSameFrame")
 
     assert "snapshot.pinned!==true||snapshot.userUnpinned===true" in helper
-    # Bounce fix (Sep 6 2026): pinned restore targets the POST-rebuild tail
-    # (maxTop) exactly — the pre-rebuild `bottom` gap is stale after the
-    # rebuild grew content, and restoring to maxTop-bottom raced the follow
-    # writer's bottom snap across paint frames (visible bounce mid-stream).
-    assert "const target=maxTop;" in helper
+    # Shrink/grow re-anchor (ca86e19b5): on a GROW the rebuild added content and
+    # the smooth chase glides to the new tail (no snap). On a SHRINK — content
+    # above the viewport settling, e.g. a tall tool row compacting — scrollHeight
+    # drops and the browser clamps scrollTop down, stranding the pinned reader
+    # below the new tail; re-anchor the reader's bottom-relative gap against the
+    # NEW maxTop in the same frame.
+    assert "const prevHeight=Number(snapshot.scrollHeight)||0;" in helper
+    assert "if(el.scrollHeight < prevHeight){" in helper
+    assert "const shrunkenTop=Math.max(0,Math.min(maxTop-preBottom,maxTop));" in helper
+    assert "el.scrollTop=shrunkenTop;" in helper
+    # Idle-chase path restores the bottom-relative gap and keeps the pin state.
+    assert "const restoredTop=Math.max(0,Math.min(maxTop-preBottom,maxTop));" in helper
     assert "_messageUserUnpinned=false;" in helper
     assert "_scrollPinned=true;" in helper
     assert "_nearBottomCount=2;" in helper
