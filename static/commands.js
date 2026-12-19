@@ -1849,7 +1849,12 @@ function _renderPendingSteerArea(){
     const row=document.createElement('div'); row.className='steer-pending-row'; row.dataset.steerId=s.id;
     const icon=document.createElement('span'); icon.className='steer-badge'; icon.textContent='Steer';
     const body=document.createElement('span'); body.className='steer-body'; body.textContent=s.text;
-    row.appendChild(icon); row.appendChild(body); area.appendChild(row);
+    const del=document.createElement('button');
+    del.type='button'; del.className='steer-delete-btn';
+    del.title='Remove this steer'; del.setAttribute('aria-label','Remove this steer');
+    del.textContent='\u00d7';
+    del.addEventListener('click',()=>{ _removePendingSteerById(s.id); });
+    row.appendChild(del); row.appendChild(icon); row.appendChild(body); area.appendChild(row);
   });
 }
 
@@ -1904,6 +1909,17 @@ function _removeSteerIndicator(text){
   const key=String(cleaned||'').trim().toLowerCase();
   const list=_steerPendingList();
   const idx=list.findIndex(s=>!s.permanent&&String(s.text||'').trim().toLowerCase()===key);
+  if(idx>=0){
+    list.splice(idx,1);
+    _renderPendingSteerArea();
+  }
+}
+// Delete button on a pending steer row: remove it from the single pending list
+// by its stable id, then re-render. This is the same source of truth the
+// promote/fail paths mutate, so a deleted steer can never reappear.
+function _removePendingSteerById(id){
+  const list=_steerPendingList();
+  const idx=list.findIndex(s=>s.id===id);
   if(idx>=0){
     list.splice(idx,1);
     _renderPendingSteerArea();
