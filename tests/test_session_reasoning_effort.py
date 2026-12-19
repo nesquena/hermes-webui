@@ -950,8 +950,115 @@ def test_new_session_snapshots_inherited_model_override(
     )
     try:
         assert session.reasoning_effort == "low"
+        assert session.reasoning_effort_inherited is True
     finally:
         models.SESSIONS.pop(session.session_id, None)
+
+
+def test_model_switch_uses_new_model_override_over_inherited_snapshot(
+    isolated_reasoning_profiles, tmp_path
+):
+    """greptile P1 (2026-12-18): the effort inherited for model A must not
+    survive a switch to model B as if it were a saved user pick."""
+    _root, work = isolated_reasoning_profiles
+    config_path = work / "config.yaml"
+    config_data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    config_data["agent"]["reasoning_overrides"] = {"gpt-5": "low", "gpt-5-mini": "high"}
+    config_path.write_text(yaml.safe_dump(config_data, sort_keys=False), encoding="utf-8")
+
+    session = models.new_session(
+        workspace=str(tmp_path), model="gpt-5", model_provider="openai", profile="work",
+    )
+    try:
+        assert session.reasoning_effort == "low"
+        # The model switch changes the route only; no effort pick was made.
+        session.model = "gpt-5-mini"
+        handler = _DummyHandler()
+        with (
+            patch("api.routes._session_id_visible_to_request_profile", return_value=True),
+            patch("api.routes.get_session", return_value=session),
+        ):
+            handle_get(
+                handler,
+                urlparse(
+                    f"/api/reasoning?session_id={session.session_id}"
+                    "&model=gpt-5-mini&provider=openai"
+                ),
+            )
+        assert handler.status == 200
+        assert handler.payload()["reasoning_effort"] == "high"
+        assert session.reasoning_effort_inherited is True
+    finally:
+        models.SESSIONS.pop(session.session_id, None)
+
+
+def test_model_switch_keeps_explicit_effort_pick(isolated_reasoning_profiles, tmp_path):
+    """The inverse: an explicit /api/reasoning pick stays authoritative after
+    the model changes (it is not an inherited default)."""
+    _root, work = isolated_reasoning_profiles
+    config_path = work / "config.yaml"
+    config_data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    config_data["agent"]["reasoning_overrides"] = {"gpt-5": "low", "gpt-5-mini": "high"}
+    config_path.write_text(yaml.safe_dump(config_data, sort_keys=False), encoding="utf-8")
+
+    session = models.new_session(
+        workspace=str(tmp_path), model="gpt-5", model_provider="openai", profile="work",
+    )
+    try:
+        models.SESSIONS[session.session_id] = session
+        models.set_session_reasoning_effort(session, "medium")
+        assert session.reasoning_effort == "medium"
+        assert session.reasoning_effort_inherited is False
+        session.model = "gpt-5-mini"
+        handler = _DummyHandler()
+        with (
+            patch("api.routes._session_id_visible_to_request_profile", return_value=True),
+            patch("api.routes.get_session", return_value=session),
+        ):
+            handle_get(
+                handler,
+                urlparse(
+                    f"/api/reasoning?session_id={session.session_id}"
+                    "&model=gpt-5-mini&provider=openai"
+                ),
+            )
+        assert handler.status == 200
+        assert handler.payload()["reasoning_effort"] == "medium"
+        # Reload from the sidecar keeps the explicit provenance.
+        reloaded = Session.load(session.session_id)
+        assert reloaded.reasoning_effort == "medium"
+        assert reloaded.reasoning_effort_inherited is False
+    finally:
+        models.SESSIONS.pop(session.session_id, None)
+
+
+@pytest.mark.parametrize("runs_api", [False, True], ids=["legacy-api", "runs-api"])
+def test_gateway_worker_uses_new_model_override_after_inherited_model_switch(
+    isolated_reasoning_profiles, tmp_path, monkeypatch, runs_api
+):
+    """Both workers resolve an inherited snapshot for the turn's model; this
+    pins the Gateway worker path end-to-end."""
+    _root, work = isolated_reasoning_profiles
+    config_path = work / "config.yaml"
+    config_data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    config_data["agent"]["reasoning_overrides"] = {"gpt-5": "low", "gpt-5-mini": "high"}
+    config_path.write_text(yaml.safe_dump(config_data, sort_keys=False), encoding="utf-8")
+
+    session = models.new_session(
+        workspace=str(tmp_path), model="gpt-5", model_provider="openai", profile="work",
+    )
+    assert session.reasoning_effort == "low"
+    session.model = "gpt-5-mini"
+
+    captured, _ = _run_gateway_turn(
+        session, f"gateway-inherited-switch-{runs_api}", tmp_path, monkeypatch,
+        runs_api=runs_api,
+    )
+    payload = captured[0][3]
+    assert payload["reasoning_effort"] == "high"
+    assert payload["model_options"] == {"reasoning": {"enabled": True, "effort": "high"}}
+    assert session.reasoning_effort_inherited is True
+    models.SESSIONS.pop(session.session_id, None)
 
 
 @pytest.mark.parametrize("parent_effort", ["high", "none", "", None])

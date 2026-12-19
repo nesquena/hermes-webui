@@ -16445,6 +16445,12 @@ def _run_agent_streaming(
             # the Gateway worker reads.
             try:
                 _session_effort = getattr(s, 'reasoning_effort', None)
+                if getattr(s, 'reasoning_effort_inherited', False):
+                    # Inherited profile default, not a saved pick: resolve it
+                    # for the model this turn actually runs (greptile P1,
+                    # 2026-12-18) so switching models picks up the new model's
+                    # override/default instead of retaining the old model's.
+                    _session_effort = None
                 try:
                     _session_effort = effective_session_reasoning_effort(
                         _session_effort,

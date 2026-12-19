@@ -3487,6 +3487,11 @@ def _run_gateway_chat_streaming(
             # from its own profile's isolated config — the same file the
             # composer chip reads — so both backends agree.
             session_effort = getattr(s, "reasoning_effort", None)
+            if getattr(s, "reasoning_effort_inherited", False):
+                # Inherited profile default, not a saved pick: resolve for the
+                # model this turn runs after a model switch (greptile P1,
+                # 2026-12-18).
+                session_effort = None
             try:
                 from api.config import effective_session_reasoning_effort
                 from api.profiles import get_hermes_home_for_profile
