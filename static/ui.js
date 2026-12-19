@@ -18824,14 +18824,21 @@ function _restoreLiveAnchorScrollSnapshotAfterRebuild(scrollSnapshot, scrollRebu
   // queued ownership check: a reader can provide real input before the frame
   // settles, and that input must win over the captured tail position.
   if(!hasHeightGuard&&scrollSnapshot.pinned!==true) return;
+  // First rAF: let the browser lay out the replacement content after the scene
+  // rebuild. Releasing the minHeight pin in this frame would drop it before the
+  // browser has measured the new rows, letting #msgInner collapse and clamping
+  // scrollTop at the reading->thinking flip (the vibration).
   requestAnimationFrame(()=>{
-    if(hasHeightGuard) scrollRebuildGuard.release();
-    // Only re-restore the unpinned snapshot if the reader is STILL unpinned at
-    // rAF time. If they re-pinned between guard-engage and this frame, the
-    // stale re-restore would yank them back off the bottom (Opus gate finding).
-    if(scrollSnapshot.pinned===true||_messageUserUnpinned){
-      _restoreMessageScrollSnapshotSameFrame(scrollSnapshot);
-    }
+    // Second rAF: layout is now complete. Release the pin and restore scroll.
+    requestAnimationFrame(()=>{
+      if(hasHeightGuard) scrollRebuildGuard.release();
+      // Only re-restore the unpinned snapshot if the reader is STILL unpinned at
+      // rAF time. If they re-pinned between guard-engage and this frame, the
+      // stale re-restore would yank them back off the bottom (Opus gate finding).
+      if(scrollSnapshot.pinned===true||_messageUserUnpinned){
+        _restoreMessageScrollSnapshotSameFrame(scrollSnapshot);
+      }
+    });
   });
 }
 function _resetMismatchedLiveAssistantTurnForSession(turn, sessionId){
