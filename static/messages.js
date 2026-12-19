@@ -7255,6 +7255,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           const _preSettleMessagesTruncated=(typeof _messagesTruncated!=='undefined')&&!!_messagesTruncated;
           const _preSettle=Array.isArray(S.messages)?S.messages:[];
           S.session=d.session;S.messages=_carryForwardEphemeralTurnFields(S.messages||[], d.session.messages||[]);if(typeof _adoptRegenerationRevision==='function')_adoptRegenerationRevision(d.session);if(typeof _messagesTruncated!=='undefined')_messagesTruncated=!!d.session._messages_truncated;
+          if(window._seedSteerTombstonesFromSession) window._seedSteerTombstonesFromSession();
           if(_pendingTitleUpdates.has(completedSid)){
             applySessionTitleUpdate(completedSid, _pendingTitleUpdates.get(completedSid), {expectedCurrent:_pendingTitleExpectedCurrent.get(completedSid)});
             _pendingTitleUpdates.delete(completedSid);
@@ -7287,6 +7288,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             if(!_doneAdoption.snapshotAdopted&&typeof _messagesTruncated!=='undefined') _messagesTruncated=_preSettleMessagesTruncated;
           }
           S.messages=_filterRecoveryControlMessages(S.messages || []);
+          if(window._applySteerDeleteFilter) window._applySteerDeleteFilter();
           if(typeof _hydrateTodosFromSession==='function') _hydrateTodosFromSession(S.session);
           if(typeof clearVisibleMessageRowCache==='function') clearVisibleMessageRowCache();
           if(S.session&&S.session.session_id){

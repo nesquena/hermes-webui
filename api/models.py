@@ -1965,6 +1965,12 @@ class Session:
         # instead of silently normalizing a dict/string to an empty transcript.
         self.messages = messages if messages is not None else []
         self.tool_calls = tool_calls or []
+        # #steer-delete: normalized-text identities of steers the user deleted.
+        # Stored in the session sidecar (the database) so the settlement merge
+        # does not re-append a deleted steer and the delete syncs across every
+        # machine that loads this session. Replaces the frontend-only
+        # localStorage tombstone (per-browser, never synced).
+        self.deleted_steers = kwargs.get('deleted_steers') or []
         self.created_at = created_at or time.time()
         self.updated_at = updated_at or time.time()
         self.pinned = bool(pinned)

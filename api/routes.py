@@ -22301,6 +22301,79 @@ def handle_post(handler, parsed) -> bool:
             },
         )
 
+    if parsed.path == "/api/session/delete-steer":
+        # Remove a delivered steer from the transcript (the database) and record
+        # its identity so the settlement merge does not re-append it. Replaces the
+        # frontend-only localStorage tombstone: the deletion is persisted in the
+        # session sidecar and syncs across every machine that loads this session.
+        # Body: {session_id, text}
+        try:
+            require(body, "session_id")
+            require(body, "text")
+        except ValueError as e:
+            return bad(handler, str(e))
+        if _session_is_subagent_view_only(body["session_id"]):
+            return bad(handler, "Subagent sessions are view-only", 400)
+        try:
+            s = get_session(body["session_id"])
+        except KeyError:
+            return bad(handler, "Session not found", 404)
+        raw = str(body.get("text") or "")
+        # Normalize the same way the frontend does: strip the OOB marker and the
+        # workspace prefix, collapse whitespace, lowercase. This is the identity
+        # key stored in session.deleted_steers and matched by the merge.
+        from api.streaming import _steer_deleted_identity
+        # Single source of truth: the same normalization the settlement merge uses
+        # to drop deleted steers (api/streaming.py _steer_deleted_identity).
+        _norm_steer = _steer_deleted_identity
+        normalized = _norm_steer(raw)
+        if not normalized:
+            return bad(handler, "Empty steer text", 400)
+        with _get_session_agent_lock(body["session_id"]):
+            try:
+                s = _resolve_session_under_lock(body["session_id"], s)
+            except KeyError:
+                s = None
+            if s is None:
+                return bad(handler, "Session not found", 404)
+            # Remove every matching steer row from the transcript.
+            before = len(s.messages or [])
+            s.messages = [
+                m for m in (s.messages or [])
+                if not (
+                    isinstance(m, dict)
+                    and m.get("role") == "user"
+                    and (
+                        m.get("display_kind") == "steer"
+                        or "[OUT-OF-BAND USER MESSAGE" in str(m.get("content") or "")
+                    )
+                    and _norm_steer(str(m.get("content") or "")) == normalized
+                )
+            ]
+            removed = before - len(s.messages)
+            # Record the deletion so the merge skips it on the next settle.
+            ds = list(getattr(s, "deleted_steers", None) or [])
+            if normalized not in ds:
+                ds.append(normalized)
+            s.deleted_steers = ds
+            s.save()
+            _publish_saved_session(body["session_id"], s)
+            logger.info(
+                "delete-steer %s: removed %d row(s), identity=%r, deleted_steers=%d",
+                body["session_id"], removed, normalized[:60], len(ds),
+            )
+        return j(
+            handler,
+            {
+                "ok": True,
+                "removed": removed,
+                "deleted_steers": list(getattr(s, "deleted_steers", None) or []),
+                "session": public_session_projection(
+                    s.compact() | {"messages": s.messages}
+                ),
+            },
+        )
+
     if parsed.path == "/api/session/branch":
         # Fork a conversation from any message point (#465).
         # Accepts: {session_id, keep_count?, title?}

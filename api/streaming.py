@@ -3215,6 +3215,7 @@ def _settle_result_messages(
         msg_text,
         source=source,
         verification_nudge_provenance=verification_nudge_provenance,
+        deleted_steers=getattr(session, 'deleted_steers', None),
     )
     trusted_agent_input = (
         active_turn_identity.get('trusted_agent_input_text')
@@ -5504,6 +5505,36 @@ def _message_text(value) -> str:
                 parts.append(_message_content_part_text(p))
         return _strip_thinking_markup('\n'.join(parts).strip())
     return _strip_thinking_markup(str(value or '').strip())
+
+
+def _steer_deleted_identity(text) -> str:
+    """Normalize a steer's text to the identity key stored in session.deleted_steers.
+
+    Must match the /api/session/delete-steer endpoint's normalization exactly:
+    strip the [OUT-OF-BAND USER MESSAGE ...] frame, strip the workspace prefix,
+    collapse whitespace, lowercase, cap at 500 chars.
+    """
+    import re as _re
+    t = _message_text(text)
+    t = _re.sub(r'\[OUT-OF-BAND\s+USER\s+MESSAGE(?:\s*(?:—|-)\s*.*?)?\]\s*?(.*?)\s*\[/OUT-OF-BAND\s+USER\s+MESSAGE\]', r'\1', t, flags=_re.S)
+    t = _re.sub(r'^\[Workspace::v1:[^\]]+\]\s*', '', t)
+    return ' '.join(t.split()).lower()[:500]
+
+
+def _is_deleted_steer_row(m, deleted_set) -> bool:
+    """True if m is a steer row whose identity is in deleted_set (session.deleted_steers)."""
+    if not deleted_set:
+        return False
+    if not (
+        isinstance(m, dict)
+        and m.get('role') == 'user'
+        and (
+            m.get('display_kind') == 'steer'
+            or '[OUT-OF-BAND USER MESSAGE' in _message_text(m.get('content'))
+        )
+    ):
+        return False
+    return _steer_deleted_identity(m.get('content')) in deleted_set
 
 
 def _assistant_content_part_is_tool_use(part) -> bool:
@@ -12043,6 +12074,7 @@ def _merge_display_messages_after_agent_result(
     msg_text,
     source: str = "webui",
     verification_nudge_provenance=None,
+    deleted_steers=None,
 ):
     """Keep UI transcript durable while allowing model context to compact.
 
@@ -12117,6 +12149,11 @@ def _merge_display_messages_after_agent_result(
     previous_context = _drop_synthetic_control_messages(previous_context)
     result_messages = _drop_synthetic_control_messages(result_messages)
     if not result_messages:
+        # Even with no agent delta, honor user deletions: a steer recorded in
+        # session.deleted_steers must not survive in the transcript.
+        _del_set = set(deleted_steers or [])
+        if _del_set:
+            return [m for m in previous_display if not _is_deleted_steer_row(m, _del_set)]
         return previous_display
     active_turn_row_index = _find_active_turn_checkpoint_index(
         result_messages, previous_context, _active_turn_identity, msg_text,
@@ -12535,7 +12572,37 @@ def _merge_display_messages_after_agent_result(
         merged.append(copy.deepcopy(display_msg))
         if key is not None:
             seen.add(key)
-    return merged
+    # Dedup steer rows across the whole merged transcript. The seen-set above is
+    # built from previous_display, which can be a windowed subset that does not
+    # carry an earlier steer; each settle then re-appends the same steer (observed
+    # as 'steer test' landing 8x in session 9661b053f890, idx1073 original + seven
+    # id=None copies). Keep the first occurrence of each distinct steer.
+    # Also drop steers the user deleted (recorded in session.deleted_steers) so
+    # the merge does not re-append them from the AI's context.
+    _deleted_set = set(deleted_steers or [])
+    _seen_steers = set()
+    _deduped = []
+    for m in merged:
+        if (
+            isinstance(m, dict)
+            and m.get('role') == 'user'
+            and (
+                m.get('display_kind') == 'steer'
+                or '[OUT-OF-BAND USER MESSAGE' in _message_text(m.get('content'))
+            )
+        ):
+            _skey = _message_identity(m)
+            # Drop if the user deleted this steer. The identity normalization is
+            # shared with the /api/session/delete-steer endpoint (_steer_deleted_identity)
+            # so a display_kind=None steer carrying the OOB marker matches too.
+            if _is_deleted_steer_row(m, _deleted_set):
+                continue
+            if _skey is not None:
+                if _skey in _seen_steers:
+                    continue
+                _seen_steers.add(_skey)
+        _deduped.append(m)
+    return _deduped
 
 
 def _stamp_missing_message_timestamps(messages, *, now: float | None = None) -> int:

@@ -1811,6 +1811,37 @@ function _stripSteerOobWrapper(text){
   }
   return s.trim();
 }
+// Tombstones for user-deleted steers (normalized text -> delete time). A late
+// _trySteer acceptance must not resurrect a steer the user just deleted — that is
+// the "steer won't delete" re-add race when its POST is still in flight.
+const _steerDeletedTombstones=new Map();
+const _STEER_TOMBSTONE_TTL_MS=30000;
+// Persist deleted-steer keys across reloads so a delete survives a page refresh.
+function _saveSteerDeleteTombstones(){
+  try{ localStorage.setItem('hermes-webui-deleted-steers', JSON.stringify(Array.from(_steerDeletedTombstones.keys()))); }catch(_e){}
+}
+(function _loadSteerDeleteTombstones(){
+  try{
+    const raw=localStorage.getItem('hermes-webui-deleted-steers');
+    if(raw){ const arr=JSON.parse(raw); if(Array.isArray(arr)) for(const k of arr) _steerDeletedTombstones.set(k,Date.now()); }
+  }catch(_e){}
+})();
+// Seed the tombstone set from the database record (session.deleted_steers).
+// Called whenever a session is loaded or switched to, so deletes persist across
+// machines and survive reloads. The localStorage copy is an instant local cache;
+// the database is the source of truth.
+function _seedSteerTombstonesFromSession(){
+  try{
+    const sess=(typeof S!=='undefined'&&S&&S.session)?S.session:null;
+    if(!sess) return;
+    const ds=sess.deleted_steers;
+    if(Array.isArray(ds)){
+      for(const k of ds){ if(k&&!_steerDeletedTombstones.has(k)) _steerDeletedTombstones.set(k,Date.now()); }
+      _saveSteerDeleteTombstones();
+    }
+  }catch(_e){}
+}
+window._seedSteerTombstonesFromSession=_seedSteerTombstonesFromSession;
 function _steerPendingList(){ if(!Array.isArray(window._steerPending)) window._steerPending=[]; return window._steerPending; }
 function _steerSegCount(){
   const lt=document.getElementById('liveAssistantTurn');
@@ -1882,9 +1913,17 @@ function _setupSteerResponseWatch(){
   });
   mo.observe(document.body,{childList:true,subtree:true});
 }
-function _showSteerIndicator(text){
+function _showSteerIndicator(text,opts){
   const cleaned=_stripSteerOobWrapper(text);
   const key=String(cleaned||'').trim().toLowerCase();
+  // Deterministic delete. An acceptance must never resurrect a deleted steer;
+  // a fresh send of the same text clears the tombstone so re-send still works.
+  if(opts&&opts.fromAcceptance){
+    if(_steerDeletedTombstones.has(key)) return;
+  }else{
+    _steerDeletedTombstones.delete(key);
+    _saveSteerDeleteTombstones();
+  }
   // Dedupe: if a steer with the same text is already pending, don't push again.
   // This prevents the double-display when _showSteerIndicator is called both
   // optimistically (immediate) and again by _trySteer's success path.
@@ -1903,6 +1942,69 @@ function _showSteerIndicator(text){
   if(typeof _setupSteerResponseWatch==='function') _setupSteerResponseWatch();
   _renderPendingSteerArea();
 }
+// Deterministic acceptance: mark the pending steer delivered WITHOUT re-adding it.
+// The steer was added optimistically on send; acceptance only records delivery.
+// If the user deleted it while the POST was in flight, there is nothing to mark
+// and nothing is re-added — it stays gone. This is what makes delete deterministic.
+function _markSteerDelivered(text){
+  const cleaned=_stripSteerOobWrapper(text);
+  const key=String(cleaned||'').trim().toLowerCase();
+  const entry=_steerPendingList().find(s=>!s.permanent&&String(s.text||'').trim().toLowerCase()===key);
+  if(entry){entry.delivered=true;}
+}
+// Pull a delivered steer's row out of the rendered stream (S.messages) so deleting
+// it removes it from the transcript too, not just the composer. Steer rows are
+// persisted as role=user with display_kind='steer' (or the OOB marker intact).
+function _removeSteerFromStreamMessages(key){
+  if(typeof S==='undefined'||!Array.isArray(S.messages)) return;
+  const rawText=(m)=>Array.isArray(m.content)?m.content.map(p=>typeof p==='string'?p:(p&&p.text)||'').join(''):String(m.content||'');
+  const normText=(m)=>_stripSteerOobWrapper(String(rawText(m)).replace(/^\[Workspace::v1:[^\]]*\]\s*/,'')).trim().toLowerCase();
+  const before=S.messages.length;
+  S.messages=S.messages.filter(m=>{
+    if(!m||m.role!=='user') return true;
+    const isSteer=m.display_kind==='steer'||rawText(m).includes('[OUT-OF-BAND USER MESSAGE');
+    if(!isSteer) return true;
+    return normText(m)!==key;
+  });
+  if(S.messages.length!==before&&typeof renderMessages==='function'){ try{ renderMessages(); }catch(_e){} }
+}
+// Deterministic delete filter: drop any steer row the user deleted, so a steer
+// deleted mid-turn never reappears when the done event or a session reload
+// repopulates S.messages from the backend. Keyed by normalized steer text.
+window._applySteerDeleteFilter=function(){
+  if(typeof S==='undefined'||!Array.isArray(S.messages)) return false;
+  if(!_steerDeletedTombstones||!_steerDeletedTombstones.size) return false;
+  const rawText=(m)=>Array.isArray(m.content)?m.content.map(p=>typeof p==='string'?p:(p&&p.text)||'').join(''):String(m.content||'');
+  const normText=(m)=>_stripSteerOobWrapper(String(rawText(m)).replace(/^\[Workspace::v1:[^\]]*\]\s*/,'')).trim().toLowerCase();
+  const before=S.messages.length;
+  S.messages=S.messages.filter(m=>{
+    if(!m||m.role!=='user') return true;
+    const isSteer=m.display_kind==='steer'||rawText(m).includes('[OUT-OF-BAND USER MESSAGE');
+    if(!isSteer) return true;
+    return !_steerDeletedTombstones.has(normText(m));
+  });
+  return S.messages.length!==before;
+};
+// Catch-all: filter deleted steers out of S.messages before EVERY render, so a
+// steer deleted mid-turn stays gone no matter which path repopulated the
+// transcript (done event, loadSession, SSE catch-up). Filters in place; a no-op
+// when nothing has been deleted.
+(function _wrapRenderMessagesSteerDeleteFilter(){
+  if(typeof window==='undefined') return;
+  const _hook=function(){
+    const _base=window.renderMessages;
+    if(typeof _base!=='function'||_base._steerDeleteFiltered) return;
+    window.renderMessages=function(...args){
+      if(window._applySteerDeleteFilter) window._applySteerDeleteFilter();
+      return _base.apply(this,args);
+    };
+    window.renderMessages._steerDeleteFiltered=true;
+  };
+  _hook();
+  if(typeof window.renderMessages!=='function'){
+    document.addEventListener('DOMContentLoaded',_hook,{once:true});
+  }
+})();
 // P1 fix (#4982749957, #4982753159): Remove the optimistic steer entry when
 // _trySteer fails. Without this, a rejected steer stays marked as pending
 // even though the instruction was not delivered.
@@ -1917,14 +2019,54 @@ function _removeSteerIndicator(text){
   }
 }
 // Delete button on a pending steer row: remove it from the single pending list
-// by its stable id, then re-render. This is the same source of truth the
-// promote/fail paths mutate, so a deleted steer can never reappear.
+// by its stable id, then re-render. The deletion is persisted in the database
+// (session sidecar) via /api/session/delete-steer so it syncs across machines
+// and the settlement merge does not re-append the steer. The localStorage
+// tombstone is an instant local hide; the database record is the source of truth.
 function _removePendingSteerById(id){
   const list=_steerPendingList();
   const idx=list.findIndex(s=>s.id===id);
   if(idx>=0){
+    const s=list[idx];
     list.splice(idx,1);
+    const key=String(s.text||'').trim().toLowerCase();
+    if(key){
+      _steerDeletedTombstones.set(key,Date.now());
+      _saveSteerDeleteTombstones();
+      _removeSteerFromStreamMessages(key);
+      // Persist the deletion in the database. Fire-and-forget: the local hide
+      // is immediate; the server record ensures the merge won't re-append it
+      // and that the delete survives a reload on any machine.
+      const sid=(typeof S!=='undefined'&&S.session)?S.session.session_id:null;
+      if(sid&&window.fetch){
+        fetch('/api/session/delete-steer',{
+          method:'POST',
+          headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({session_id:sid,text:s.text})
+        }).then(r=>{
+          if(r.ok){
+            // Merge the server's deleted_steers into the local tombstone set so
+            // the filter stays in sync even if the server added other entries.
+            return r.json();
+          }
+          return null;
+        }).then(data=>{
+          if(data&&Array.isArray(data.deleted_steers)){
+            data.deleted_steers.forEach(k=>{
+              if(k&&!_steerDeletedTombstones.has(k)) _steerDeletedTombstones.set(k,Date.now());
+            });
+            _saveSteerDeleteTombstones();
+            // Re-apply the filter in case the server removed rows the local
+            // window still shows (e.g. duplicates the merge hadn't collapsed yet).
+            if(window._applySteerDeleteFilter) window._applySteerDeleteFilter();
+          }
+        }).catch(()=>{});
+      }
+    }
     _renderPendingSteerArea();
+    // The x button was just removed from the DOM, so focus is lost and the
+    // composer's :focus-within outline disappears. Refocus the input to keep it.
+    const inp=document.getElementById('msg'); if(inp) inp.focus();
   }
 }
 // A steer is "rendered" once it exists as a user row in the live message list.
@@ -2460,7 +2602,9 @@ async function _trySteer(msg, explicitSteer){
         const _remaining=S.pendingFiles.filter(f=>!_delivered.has(f));
         if(_remaining.length!==S.pendingFiles.length){S.pendingFiles=_remaining;if(typeof renderTray==='function')renderTray();}
       }
-      _showSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot));
+      // Deterministic: acceptance only marks the already-pending steer delivered;
+      // it never re-adds, so a steer deleted while the POST was in flight stays gone.
+      _markSteerDelivered(_steerIndicatorText(originalMsg,pendingFilesSnapshot));
     }
     showToast(t('cmd_steer_delivered'),2500);
     return true;
