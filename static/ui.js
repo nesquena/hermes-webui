@@ -18763,7 +18763,21 @@ function _prepareLiveAnchorScrollRebuildGuard(scrollSnapshot){
         msgInner.dataset[guardPreviousKey]=previousMinHeight;
       }
       const guardHeight=Math.max(messagesEl.scrollHeight,Number(scrollSnapshot.scrollHeight)||0);
-      if(guardHeight>0) msgInner.style.minHeight=`${guardHeight}px`;
+      if(guardHeight>0){
+        // Pin ONLY the content wrapper #msgInner — NOT the scroller #messages.
+        // #messages is a fixed-height flex child (height computed via flex:1 1 0%,
+        // ~664px in a 900px viewport). Setting min-height ON the scroller grows
+        // its BOX to the full content height: clientHeight jumps from 664 to the
+        // content height, maxTop = scrollHeight - clientHeight collapses to 0, and
+        // the browser clamps scrollTop to 0 — the jump to the very TOP of the
+        // session on every streaming chunk (the "big up/down flash" + "jump to the
+        // start"). Pinning #msgInner instead floors the scroll CONTENT height so
+        // #messages.scrollHeight stays >= the pre-wipe height while #messages keeps
+        // its fixed box (clientHeight and maxTop unchanged, scrollTop never clamped).
+        // This also covers the content-visibility:auto collapse case: min-height
+        // floors #msgInner's box regardless of its intrinsic reserve.
+        msgInner.style.minHeight=`${guardHeight}px`;
+      }
       return {
         readerAwayFromBottom:false,
         release:()=>{
