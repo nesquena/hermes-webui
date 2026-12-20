@@ -10730,8 +10730,13 @@ function _moveMessages(target, opts){
     if(typeof _messageTouchScrollActive!=='undefined') _messageTouchScrollActive=false;
     if(typeof _scrollbarDragActive!=='undefined') _scrollbarDragActive=false;
   }
-  if(_smoothFollowRAF){ cancelAnimationFrame(_smoothFollowRAF); _smoothFollowRAF=0; }
-  _smoothFollowVel=0;
+  // #11: a streaming-follow move (opts.chase, non-instant) must not kill an
+  // in-flight smooth glide. If a chase is already running, let it continue — it
+  // re-reads scrollHeight each frame and picks up the new tail. Cancel and
+  // restart only for deliberate jumps / fixed-target glides.
+  const keepChase=_smoothFollowRAF&&opts.chase&&!instant;
+  if(_smoothFollowRAF&&!keepChase){ cancelAnimationFrame(_smoothFollowRAF); _smoothFollowRAF=0; }
+  if(!keepChase) _smoothFollowVel=0;
   const doMove=()=>{
     if(instant || window._autoScrollFollow===false){
       // Hard snap: a deliberate jump, or Auto-follow OFF (the chase is suppressed).
@@ -10739,8 +10744,10 @@ function _moveMessages(target, opts){
       _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
       if(pin) _nearBottomCount=2;
     } else {
-      el.__smoothChaseStart=performance.now();
-      el.__smoothStableTarget=null; el.__smoothStableFrames=0;
+      if(!keepChase){
+        el.__smoothChaseStart=performance.now();
+        el.__smoothStableTarget=null; el.__smoothStableFrames=0;
+      }
       if(opts.chase){
         // Streaming follow: chase the GROWING tail (the chase re-reads scrollHeight
         // each frame) with the bottom-oriented stop.
@@ -10767,7 +10774,7 @@ function glideToTop(){ _moveMessages(0, {}); }
 function glideToRelative(d){ const el=document.getElementById('messages'); if(!el) return; _moveMessages(el.scrollTop + d, {}); }
 function followTail(){ const el=document.getElementById('messages'); if(!el) return; _moveMessages(el.scrollHeight-el.clientHeight, {chase:true, asBottom:true}); }
 function jumpTo(y){ _moveMessages(y, {instant:true}); }
-function jumpToAbsolute(y){ _moveMessages(y, {instant:true}); }
+function jumpToAbsolute(y, opts){ _moveMessages(y, Object.assign({instant:true}, opts||{})); }
 function jumpToBottom(){ const el=document.getElementById('messages'); if(!el) return; _moveMessages(el.scrollHeight-el.clientHeight, {instant:true, asBottom:true}); }
 function jumpToTop(){ _moveMessages(0, {instant:true}); }
 function jumpToRelative(d){ const el=document.getElementById('messages'); if(!el) return; _moveMessages(el.scrollTop + d, {instant:true}); }
@@ -19246,6 +19253,10 @@ function renderLiveAnchorActivityScene(streamId, scene, opts){
   if(S.session) turn.dataset.sessionId=S.session.session_id;
   const blocks=_assistantTurnBlocks(turn);
   if(!blocks) return false;
+  // #14: capture the turn's current height BEFORE any content removal below, so an
+  // empty-scene rebuild holds the real footprint instead of measuring an
+  // already-shortened turn after the worklog rows have been wiped.
+  const heldHeight=turn.offsetHeight||0;
   const liveDisclosureState=typeof _captureWorklogDetailDisclosureState==='function'
     ? _captureWorklogDetailDisclosureState(blocks)
     : null;
@@ -19286,11 +19297,18 @@ function renderLiveAnchorActivityScene(streamId, scene, opts){
     streamId:streamId||S.activeStreamId||'',
     turnStartedAt:S.session&&S.session.pending_started_at,
   });
-  const ok=_renderAnchorSceneRowsIntoWorklog(group,rows,{live:true,settled:false});
-  if(!ok){
-    const list=_toolWorklogListEl(group);
-    if(list) list.innerHTML='';
-    _syncToolCallGroupSummary(group);
+  // #14: an incoming scene with no rows yet (paragraph->tool / Thinking-line gap)
+  // must not wipe the retained worklog rows. _renderAnchorSceneRowsIntoWorklog(group,[])
+  // removes every child of the retained list and the !ok fallback clears it again,
+  // erasing the previous scene's prose/reasoning rows. Skip the rebuild and keep the
+  // retained rows on screen when there are no incoming rows.
+  if(rows.length){
+    const ok=_renderAnchorSceneRowsIntoWorklog(group,rows,{live:true,settled:false});
+    if(!ok){
+      const list=_toolWorklogListEl(group);
+      if(list) list.innerHTML='';
+      _syncToolCallGroupSummary(group);
+    }
   }
   if(typeof _restoreWorklogDetailDisclosureState==='function') _restoreWorklogDetailDisclosureState(blocks, liveDisclosureState);
   if(typeof _startActivityElapsedTimer==='function') _startActivityElapsedTimer(group);
@@ -19301,7 +19319,6 @@ function renderLiveAnchorActivityScene(streamId, scene, opts){
   // viewport — the prose bubble is about to fold into the worklog and the incoming
   // rows can still report collapsed intrinsic height — so the turn's current height
   // is held as a min-height floor until the rAF below confirms real rows painted.
-  const heldHeight=turn.offsetHeight||0;
   if(heldHeight>40){
     turn.dataset.anchorBlankPlaceholder='1';
     turn.style.minHeight=`${heldHeight}px`;
@@ -22179,6 +22196,16 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
   const el=$('messages');
   if(!el||!snapshot||snapshot.pinned!==true||snapshot.userUnpinned===true) return false;
   const maxTop=Math.max(0,el.scrollHeight-el.clientHeight);
+  // #12: a manual unpin that landed after this snapshot was captured must not be
+  // overwritten. A stale pre-captured snapshot (pinned at capture time) would
+  // otherwise yank the reader back to the tail and force auto-follow, silently
+  // discarding their unpin intent. Preserve their current position and state.
+  if(_messageUserUnpinned){
+    _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
+    _scrollPinned=false;
+    _nearBottomCount=0;
+    return true;
+  }
   // Hybrid restore contract (option C — Sep 6 2026 bounce fix + smooth streaming):
   //   * MID-STREAM (chase gliding OR a live turn on screen): do NOT snap scrollTop
   //     to maxTop. The rebuild grew scrollHeight, so the viewport is now `diff` px
