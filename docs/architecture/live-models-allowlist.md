@@ -227,6 +227,21 @@ probe is unavailable; with no allowlist, the configured ids (singular +
 plural) are served. A discovered catalog therefore still serves its saved
 models on a transient probe failure instead of emptying the picker.
 
+## Loopback Host overrides
+
+For a named custom provider reached through a tunnel, the upstream server may
+expect a loopback HTTP authority, even though clients connect to a DNS name.
+Set `extra_headers: {Host: "localhost:11434"}` on that provider. Both the cold
+catalog and the live picker send the explicit Host on the initial request to
+the configured URL. The URL still determines the network destination and TLS
+identity. The live picker can make this request without a dummy API key.
+
+Discovery accepts one case-insensitive Host entry with a value of `localhost`,
+`127.0.0.1`, or `[::1]`, optionally followed by a port. It omits the override
+on redirects and ignores other extra headers. Providers sharing a URL and
+credential but using different Host values get separate discovery probes.
+The model filtering and fallback rules above still apply.
+
 ## Tests
 
 - `tests/test_issue3718_live_models_custom_probe.py` — real-handler

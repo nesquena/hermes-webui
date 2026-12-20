@@ -28593,6 +28593,10 @@ def _handle_live_models(handler, parsed):
             _set_cached_live_models(cache_key, payload)
             return j(handler, payload)
 
+        # A CLI fallback catalog can mask a failed headerless probe. For
+        # explicit loopback hosts, use the WebUI's custom probe directly.
+        from api.config import _custom_probe_host
+        probe_host = _custom_probe_host(cfg, provider)
         # Delegate to the agent's live-fetch + fallback resolver.
         # provider_model_ids() tries live endpoints first and falls back to
         # the static _PROVIDER_MODELS list — it never raises.
@@ -28605,7 +28609,7 @@ def _handle_live_models(handler, parsed):
             if _agent_dir not in _sys.path:
                 _sys.path.insert(0, _agent_dir)
             from hermes_cli.models import provider_model_ids as _pmi
-            ids = _pmi(provider)
+            ids = [] if probe_host else _pmi(provider)
         except Exception as _import_err:
             logger.debug("provider_model_ids import failed for %s: %s", provider, _import_err)
             ids = []
@@ -28715,7 +28719,7 @@ def _handle_live_models(handler, parsed):
                                         _base_url = str(getattr(_lm_entry, "base_url", "") or "").strip()
                     except ImportError:
                         pass
-                if _base_url and _api_key:
+                if _base_url and (_api_key or probe_host):
                     try:
                         import urllib.request
                         import json
@@ -28731,8 +28735,10 @@ def _handle_live_models(handler, parsed):
                         
                         _req = urllib.request.Request(
                             _models_url,
-                            headers={"Authorization": f"Bearer {_api_key}"},
+                            headers={"Authorization": f"Bearer {_api_key}"} if _api_key else {},
                         )
+                        if probe_host:
+                            _req.add_unredirected_header("Host", probe_host)
                         
                         with urllib.request.urlopen(_req, timeout=CUSTOM_MODELS_ENDPOINT_TIMEOUT_SECONDS) as _resp:
                             _body = json.loads(_resp.read())

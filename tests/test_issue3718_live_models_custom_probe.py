@@ -396,3 +396,54 @@ def test_discovered_catalog_probe_failure_falls_back_to_saved_models(monkeypatch
     )
 
     assert _ids(payload) == ["saved-a", "saved-b"]
+
+
+def test_keyless_native_host_override_uses_live_catalog(monkeypatch):
+    import urllib.request
+    from api import config, routes
+
+    base = "https://gateway.example/v1"
+    entry = {"base_url": base, "extra_headers": {"host": "localhost:11434", "X-Other": "private"}}
+    monkeypatch.setattr(config, "get_config", lambda: {"providers": {"local-proxy": entry}})
+    monkeypatch.setattr(routes, "j", lambda handler, payload: payload)
+    monkeypatch.setattr(routes, "_get_cached_live_models", lambda key: None)
+    monkeypatch.setattr(routes, "_set_cached_live_models", lambda *args: None)
+    _install_provider_model_ids(monkeypatch, lambda provider: ["stale-fallback"])
+    requests = []
+
+    def probe(req, timeout):
+        requests.append(req)
+        return _FakeResponse(b'{"data":[{"id":"chat-a"}]}')
+
+    monkeypatch.setattr(urllib.request, "urlopen", probe)
+    parsed = urlparse("/api/models/live?provider=custom:local-proxy")
+    assert _ids(routes._handle_live_models(object(), parsed)) == ["chat-a"]
+    req, = requests
+    assert req.full_url == base + "/models"
+    assert req.unredirected_hdrs["Host"] == "localhost:11434"
+    assert not req.has_header("Authorization")
+    assert not req.has_header("X-other")
+
+
+@pytest.mark.parametrize("headers", [
+    {"Host": "localhost:11434\r\nX-Other: value"},
+    {"Host": "localhost:99999"},
+    {"Host": "localhost", "host": "localhost:11434"},
+    {"Host": "elsewhere.example"},
+    {"X-Other": "localhost"},
+    None,
+])
+def test_probe_ignores_unrelated_or_invalid_headers(headers):
+    from api.config import _custom_probe_host
+
+    cfg = {"custom_providers": [{**_BASE_PROVIDER, "extra_headers": headers}]}
+    assert not _custom_probe_host(cfg, "custom:test-gateway")
+
+
+def test_probe_requires_matching_provider_and_endpoint():
+    from api.config import _custom_probe_host
+
+    cfg = {"custom_providers": [{**_BASE_PROVIDER, "extra_headers": {"Host": "localhost"}}]}
+    assert _custom_probe_host(cfg, "custom:test-gateway", _BASE_PROVIDER["base_url"]) == "localhost"
+    assert not _custom_probe_host(cfg, "custom:sibling", _BASE_PROVIDER["base_url"])
+    assert not _custom_probe_host(cfg, "custom:test-gateway", "https://other.example/v1")
