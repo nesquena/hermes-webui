@@ -8980,6 +8980,11 @@ let _lastMessageScrollHeight=null;
 // window after load as suppressed.
 let _lastNonMessageScrollIntentMs=-Infinity;
 let _messageUserUnpinned=false;
+// #shake: the reader deliberately scrolled up (wheel/touch/key). When set, the
+// re-pin in scrollIfPinned demands the true bottom (<=20px) instead of the 80px
+// band, so a reader who detached is not yanked back by the chase while sitting
+// a little above the tail. Cleared when the re-pin fires (reader returned).
+let _messageExplicitDetach=false;
 // A monotonic ownership token lets delayed restores distinguish reader input
 // that happened after a snapshot from input that merely happened recently.
 let _messageScrollInputGeneration=0;
@@ -9159,6 +9164,7 @@ function _recordNonMessageScrollIntent(e){
   // who wants the bottom re-pins by reaching it (<=80px) or pressing End.
   if(jumpScrollOwned&&(wheelUp||e.type==='touchmove'||(typeof e.deltaY==='number'&&e.deltaY!==0))){
     _messageUserUnpinned=true;
+    _messageExplicitDetach=true;
     _scrollPinned=false;
     _nearBottomCount=0;
   }
@@ -9168,6 +9174,7 @@ function _recordNonMessageScrollIntent(e){
     if(e.type==='touchmove') _markMessageTouchScrollIntent(true);
     if((typeof e.deltaY==='number'&&e.deltaY< -30)||guardedWheelUp){
       _messageUserUnpinned=true;
+      _messageExplicitDetach=true;
       _nearBottomCount=0;
       _scrollPinned=false;
     } else if(e.type==='touchmove'&&_touchStartY!==null&&e.touches&&e.touches[0]){
@@ -9179,6 +9186,7 @@ function _recordNonMessageScrollIntent(e){
       const dy=e.touches[0].clientY-_touchStartY;
       if(dy>8){
         _messageUserUnpinned=true;
+        _messageExplicitDetach=true;
         _nearBottomCount=0;
         _scrollPinned=false;
       }
@@ -9460,6 +9468,7 @@ if(typeof window!=='undefined'){
         _nearBottomCount=0;
         _scrollPinned=false;
         _messageUserUnpinned=true;
+        _messageExplicitDetach=true;
       }
       }
   },{capture:true,passive:true});
@@ -10644,12 +10653,16 @@ function scrollIfPinned(){
     // is never overridden. Uses the same _nearBottomCount debounce as the
     // scroll listener (~4859-4866).
     if(_recentNonMessageScrollIntent()||_recentMessageScrollIntent()||_recentMessageTouchScrollIntent()||_recentMessageWheelIntent()||_recentMessageKeyScrollIntent()){ _nearBottomCount=0; return; }
-    if(_messageBottomDistance()>80){ _nearBottomCount=0; return; }
+    // #shake: an explicitly-detached reader must return to the true bottom
+    // (<=20px) to re-pin; a reader who merely lost the pin re-pins at <=80px.
+    var rePinThreshold=_messageExplicitDetach?20:80;
+    if(_messageBottomDistance()>rePinThreshold){ _nearBottomCount=0; return; }
     _nearBottomCount=_nearBottomCount+1;
     if(_nearBottomCount<2) return;
     _nearBottomCount=0;
     _messageUserUnpinned=false;
     _scrollPinned=true;
+    _messageExplicitDetach=false;
   }
   if(!_scrollPinned) return;
   if(_recentNonMessageScrollIntent()) return;
@@ -19255,11 +19268,10 @@ function renderLiveAnchorActivityScene(streamId, scene, opts){
     if(el!==retainedGroup&&!(retainedGroup&&retainedGroup.contains(el))) el.remove();
   });
   blocks.querySelectorAll('[data-live-assistant="1"]').forEach(el=>{
-    el.classList.add('assistant-segment-worklog-source');
-    el.setAttribute('aria-hidden','true');
-    // Incremental fold: defer the hide until after the compact worklog row is
-    // painted. Hiding the prose bubble synchronously before the row paints is
-    // what blanks the screen at the paragraph -> tool boundary.
+    // Incremental fold: defer BOTH the worklog-source class (display:none!important,
+    // style.css) and the hide until after the compact worklog row is painted. Adding
+    // the class synchronously hides the prose bubble immediately, which is what blanks
+    // the screen at the paragraph -> tool boundary.
     el.dataset.anchorProseHidePending='1';
   });
   const group=_anchorSceneWorklogGroup(blocks,{
@@ -19287,6 +19299,8 @@ function renderLiveAnchorActivityScene(streamId, scene, opts){
   // rebuild instead of blanking between the bubble hide and the row paint.
   if(typeof requestAnimationFrame==='function') requestAnimationFrame(()=>{
     blocks.querySelectorAll('[data-live-assistant="1"][data-anchor-prose-hide-pending="1"]').forEach(el=>{
+      el.classList.add('assistant-segment-worklog-source');
+      el.setAttribute('aria-hidden','true');
       el.hidden=true; delete el.dataset.anchorProseHidePending;
     });
   });
