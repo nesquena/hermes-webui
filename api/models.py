@@ -9525,6 +9525,27 @@ def _apply_sidebar_state_db_override_metadata(
         _SIDEBAR_RECONCILE_MEMO.reset(memo_token)
 
 
+def _apply_sidebar_state_db_override_metadata_partial(
+    sessions: list[dict],
+    metadata: dict[str, dict],
+) -> None:
+    """Apply a partial-row-set overlay that is not a store census (#9497 r4).
+
+    The lineage and old-fork passes supply source/title/lineage metadata for a
+    capped or per-owner subset of the store. They carry no message counts, so
+    they cannot perform a deferred transcript reconciliation, and they are not
+    a complete store census, so they must never prune proved totals or drop
+    deferred entries for sessions outside their view.
+    """
+    memo_token = _SIDEBAR_RECONCILE_MEMO.set({})
+    try:
+        _apply_sidebar_state_db_override_rows(
+            sessions, metadata, store_census=False
+        )
+    finally:
+        _SIDEBAR_RECONCILE_MEMO.reset(memo_token)
+
+
 # #9493: aggregate wall-clock budget for the sidebar transcript reconciliation
 # walk. Env-overridable so an operator can trade freshness for latency on a huge
 # store without a code change; read at call time.
@@ -9566,12 +9587,15 @@ def _sidebar_reconcile_store_scope() -> str:
 def _claim_deferred_sidebar_reconciles(
     present_sids: set[str],
     store_scope: str,
+    *,
+    prune_absent: bool = True,
 ) -> list[str]:
     """Return and clear retained deferred session IDs for *store_scope* present in this build.
 
-    Stale entries for *store_scope* whose session ID is absent from
-    ``present_sids`` are dropped so deleted or out-of-scope sessions do not
-    accumulate. Entries belonging to other stores are left untouched.
+    When *prune_absent* is true (a complete store census), stale entries for
+    *store_scope* whose session ID is absent from ``present_sids`` are dropped
+    so deleted or out-of-scope sessions do not accumulate. Entries belonging
+    to other stores are always left untouched.
     """
     with _SIDEBAR_RECONCILE_DEFERRED_LOCK:
         if not _SIDEBAR_RECONCILE_DEFERRED:
@@ -9583,7 +9607,9 @@ def _claim_deferred_sidebar_reconciles(
             if scope == store_scope:
                 if sid in present_sids:
                     claimed.append(sid)
-                to_delete.append(key)
+                    to_delete.append(key)
+                elif prune_absent:
+                    to_delete.append(key)
         for key in to_delete:
             del _SIDEBAR_RECONCILE_DEFERRED[key]
         return claimed
@@ -9673,6 +9699,8 @@ def _sidebar_reconcile_budget_seconds() -> float:
 def _apply_sidebar_state_db_override_rows(
     sessions: list[dict],
     metadata: dict[str, dict],
+    *,
+    store_census: bool = True,
 ) -> None:
     # #9493: the transcript reconciliation below is the only UNBOUNDED part of
     # a sidebar build: one full sidecar+state.db merge per grown row, measured
@@ -9689,13 +9717,43 @@ def _apply_sidebar_state_db_override_rows(
     # rows -- is never credited as visible growth) and are retained for priority
     # retry on the next build. The overlay's other tiers stay unbudgeted: they
     # are cheap sessions-table reads and they decide row visibility.
-    store_scope = _sidebar_reconcile_store_scope()
-    reconcile_deadline = time.monotonic() + _sidebar_reconcile_budget_seconds()
+    #
+    # #9497 r4: capability + census gates. Source/title/lineage-only overlays
+    # (no message-count keys in metadata) cannot reconcile transcripts and must
+    # never consume deferred retries or prune proved totals. Partial-row-set
+    # overlays (``store_census=False``, used by the lineage and old-fork passes
+    # through ``_apply_sidebar_state_db_override_metadata_partial``) must never
+    # delete proved totals or deferred entries for sessions outside their view.
+    # The default stays census because the full store overlay is the
+    # pre-existing behaviour.
+    has_count_metadata = any(
+        isinstance(entry, dict)
+        and (
+            entry.get('_state_db_message_count') is not None
+            or entry.get('_state_db_active_message_count') is not None
+            or entry.get('_state_db_last_message_at') is not None
+        )
+        for entry in metadata.values()
+    )
+    store_scope = _sidebar_reconcile_store_scope() if has_count_metadata else ""
+    reconcile_deadline = (
+        time.monotonic() + _sidebar_reconcile_budget_seconds()
+        if has_count_metadata
+        else 0.0
+    )
     reconcile_skipped = 0
     deferred_this_build: list[str] = []
-    present_sids = {str(s.get('session_id')) for s in sessions if s.get('session_id')}
-    _prune_proved_sidebar_reconciles(present_sids, store_scope)
-    claimed_deferred = _claim_deferred_sidebar_reconciles(present_sids, store_scope)
+    if has_count_metadata:
+        present_sids = {str(s.get('session_id')) for s in sessions if s.get('session_id')}
+        if store_census:
+            _prune_proved_sidebar_reconciles(present_sids, store_scope)
+        claimed_deferred = _claim_deferred_sidebar_reconciles(
+            present_sids,
+            store_scope,
+            prune_absent=store_census,
+        )
+    else:
+        claimed_deferred = []
     if claimed_deferred:
         deferred_rank = {sid: idx for idx, sid in enumerate(claimed_deferred)}
         deferred_sessions: list[dict] = []
@@ -10034,7 +10092,8 @@ def _apply_sidebar_state_db_override_rows(
             and ' '.join(str(title or '').split()) == 'Subagent Session'
         ):
             session['display_title'] = state_db_display_title
-    _record_deferred_sidebar_reconciles(deferred_this_build, store_scope)
+    if has_count_metadata:
+        _record_deferred_sidebar_reconciles(deferred_this_build, store_scope)
     if reconcile_skipped:
         logger.debug(
             "sidebar reconcile walk budget spent; %d grown row(s) deferred to a later build",
@@ -10081,7 +10140,7 @@ def _overlay_old_fork_sources_by_owner(fork_rows: list[dict]) -> None:
         # Keep this fallback source/title-only, including for stale rows.
         for entry in source_metadata.values():
             entry.pop('_state_db_message_count', None)
-        _apply_sidebar_state_db_override_metadata(rows, source_metadata)
+        _apply_sidebar_state_db_override_metadata_partial(rows, source_metadata)
 
 
 def _enrich_sidebar_lineage_metadata(sessions: list[dict]) -> None:
@@ -10132,7 +10191,7 @@ def _enrich_sidebar_lineage_metadata(sessions: list[dict]) -> None:
         )
     except Exception:
         return
-    _apply_sidebar_state_db_override_metadata(owned, metadata)
+    _apply_sidebar_state_db_override_metadata_partial(owned, metadata)
     for session in owned:
         sid = session.get('session_id')
         if sid in metadata:
