@@ -25021,7 +25021,15 @@ function buildToolCard(tc){
   const detailLeadLabel=typeof _toolDetailLeadLabel==='function'?_toolDetailLeadLabel(toolKind):(toolKind==='shell'?'Shell':'Input');
   const detailLead=detailLeadText?`<div class="tool-card-detail-lead"><div class="tool-card-detail-lead-label">${esc(detailLeadLabel)}</div><pre>${esc(detailLeadText)}</pre></div>`:'';
   const argsEntries=tc.args&&Object.keys(tc.args).length?Object.entries(tc.args):[];
-  const visibleArgs=(detailLeadText&&toolKind==='shell')?[]:argsEntries;
+  const invocationPreview=String((tc&&tc.preview)||'').trim();
+  const hasPreviewInArgs=!!invocationPreview&&argsEntries.some(([,v])=>{
+    const sv=(typeof v==='string'?v:(v===undefined||v===null?'':JSON.stringify(v))).trim();
+    return sv===invocationPreview;
+  });
+  const baseVisibleArgs=(detailLeadText&&toolKind==='shell')?[]:argsEntries;
+  const visibleArgs=(invocationPreview&&!hasPreviewInArgs&&!detailLeadText)
+    ? [['preview', invocationPreview], ...baseVisibleArgs]
+    : baseVisibleArgs;
   row.innerHTML=`
     <div class="${cardClass}">
       <div class="tool-card-header"${headerClick}>

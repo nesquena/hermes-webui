@@ -317,3 +317,9 @@ process.stdout.write(JSON.stringify(out));
     out = json.loads(res.stdout)
     assert out["tool"]["snippet"] == "hi\n"
     assert out["payload"]["snippet"] == "hi\n"
+
+
+def test_build_tool_card_preserves_preview_under_full_args_when_args_empty():
+    ui_src = UI_JS.read_text(encoding="utf-8")
+    assert "const baseVisibleArgs=(detailLeadText&&toolKind==='shell')?[]:argsEntries;" in ui_src
+    assert "[['preview', invocationPreview], ...baseVisibleArgs]" in ui_src
