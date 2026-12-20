@@ -18993,7 +18993,10 @@ function renderLiveAnchorActivityScene(streamId, scene, opts){
   blocks.querySelectorAll('[data-live-assistant="1"]').forEach(el=>{
     el.classList.add('assistant-segment-worklog-source');
     el.setAttribute('aria-hidden','true');
-    el.hidden=true;
+    // Incremental fold: defer the hide until after the compact worklog row is
+    // painted. Hiding the prose bubble synchronously before the row paints is
+    // what blanks the screen at the paragraph -> tool boundary.
+    el.dataset.anchorProseHidePending='1';
   });
   const group=_anchorSceneWorklogGroup(blocks,{
     live:true,
@@ -19015,6 +19018,14 @@ function renderLiveAnchorActivityScene(streamId, scene, opts){
   _restoreMessageScrollSnapshotSameFrame(scrollSnapshot);
   _restoreLiveAnchorScrollSnapshotAfterRebuild(scrollSnapshot,scrollRebuildGuard);
   if(!scrollRebuildGuard.readerAwayFromBottom&&typeof scrollIfPinned==='function') scrollIfPinned();
+  // Incremental fold: hide the legacy prose bubbles only after the compact
+  // worklog row has been painted, so the answer stays on screen through the
+  // rebuild instead of blanking between the bubble hide and the row paint.
+  if(typeof requestAnimationFrame==='function') requestAnimationFrame(()=>{
+    blocks.querySelectorAll('[data-live-assistant="1"][data-anchor-prose-hide-pending="1"]').forEach(el=>{
+      el.hidden=true; delete el.dataset.anchorProseHidePending;
+    });
+  });
   return true;
 }
 function _renderLiveAnchorActivitySceneTransparent(streamId, scene, opts){
