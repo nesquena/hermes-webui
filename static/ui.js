@@ -10330,10 +10330,11 @@ function _smoothFollowBottom(el, fixedTarget){
       const stableFrames=(el.__smoothStableTarget===target)?(el.__smoothStableFrames||0)+1:0;
       el.__smoothStableTarget=target;
       el.__smoothStableFrames=stableFrames;
-      // Stop immediately on convergence. No stability window — the chase converges,
-      // snaps to the target, and stops. The _scheduleBottomRecheck (150ms) is the
-      // safety net for genuine stops (unpin/re-pin). No idle, no freeze.
-      if(stableFrames>=1){
+      // Keep the rAF loop running for ~4 frames (~67ms at 60Hz) of a still bottom.
+      // That's enough to ride out the brief gaps between streamed lines without the
+      // visible freeze. The _scheduleBottomRecheck (150ms) is the safety net for
+      // genuine stops (unpin/re-pin).
+      if(stableFrames>=4){
         _smoothFollowRAF=0;
         el.__smoothStableFrames=0;
         el.__smoothStableTarget=null;
