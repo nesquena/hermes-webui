@@ -10263,19 +10263,14 @@ function _scheduleBottomRecheck(el){
     const actualBottom=el.scrollHeight-el.clientHeight;
     const gap=actualBottom-el.scrollTop;
     if(gap>1 && !_smoothFollowRAF){
-      if(gap>100){
-        // Gap >100px: the reader is stranded above the real tail (a big dump
-        // landed while the chase was converged). Snap to the bottom instantly —
-        // a 100px+ gap is not a "fine scroll", it's a stranded reader that needs
-        // an immediate jump. Gliding a 100px+ gap reads as a teleport anyway
-        // because the chase converges at the collapsed scrollHeight and stops short.
-        el.scrollTop=actualBottom;
-        _lastScrollTop=el.scrollTop;
-      } else {
-        // Small gap (<=100px): glide with the velocity chase for a smooth fine scroll.
-        _smoothFollowVel=0;
-        _smoothFollowBottom(el);
-      }
+      // Glide to the REAL bottom (fixedTarget) with the velocity chase instead
+      // of snapping. The snap read as "nothing happened, then jumped to the end":
+      // the chase converged at a collapsed scrollHeight, stopped, and the recheck
+      // wrote the tail instantly. A fixedTarget glide eases smoothly to the real
+      // bottom — omega=4/maxAccel=1200/maxVel=2000 gives a continuous motion for
+      // any gap size (a 1800px gap glides in ~1s, a 4800px gap in ~2.5s).
+      _smoothFollowVel=0;
+      _smoothFollowBottom(el, actualBottom);
     }
     // If still not at the bottom and we haven't hit the retry cap, re-check.
     if(actualBottom-el.scrollTop>1 && retries<10){
