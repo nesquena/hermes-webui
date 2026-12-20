@@ -18,32 +18,7 @@ I18N_JS = (ROOT / "static" / "i18n.js").read_text(encoding="utf-8")
 NODE = shutil.which("node")
 
 
-def _function_body(src, name):
-    start = src.find(f"function {name}")
-    assert start != -1, f"{name} not found"
-    params = src.find("(", start)
-    assert params != -1, f"{name} params not found"
-    depth = 0
-    close = -1
-    for idx in range(params, len(src)):
-        if src[idx] == "(":
-            depth += 1
-        elif src[idx] == ")":
-            depth -= 1
-            if depth == 0:
-                close = idx
-                break
-    assert close != -1, f"{name} params did not close"
-    brace = src.find("{", close)
-    depth = 0
-    for idx in range(brace, len(src)):
-        if src[idx] == "{":
-            depth += 1
-        elif src[idx] == "}":
-            depth -= 1
-            if depth == 0:
-                return src[brace + 1:idx]
-    raise AssertionError(f"{name} body did not close")
+from tests._jsfn import function_body as _function_body
 
 
 def _event_listener_body(src, event_name):
@@ -1770,7 +1745,7 @@ def test_done_follow_scroll_uses_pre_settle_follow_state():
 
     capture_idx = done.index("const shouldFollowOnDone=")
     render_idx = done.index("syncTopbar();renderMessages({preserveScroll:true});")
-    follow_idx = done.index("if(shouldFollowOnDone&&typeof scrollToBottom==='function') scrollToBottom();")
+    follow_idx = done.index("if(shouldFollowOnDone){")
     assert capture_idx < render_idx < follow_idx
     after_render = done[render_idx:follow_idx]
     assert "_isMessagePaneNearBottom(250)" not in after_render
