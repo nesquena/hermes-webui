@@ -10248,15 +10248,41 @@ let _bottomRecheckTimer=0;
 // the chase to it so the fine scroll never stops short of the bottom.
 function _scheduleBottomRecheck(el){
   if(_bottomRecheckTimer) clearTimeout(_bottomRecheckTimer);
-  _bottomRecheckTimer=setTimeout(()=>{
+  // Re-check every 400ms until the reader is genuinely at the bottom, up to
+  // ~10 retries (4s). A single recheck at 400ms isn't enough: the virtualized
+  // rows may not have laid out yet, so the recheck reads a collapsed scrollHeight,
+  // resumes the chase, the chase converges at the collapsed height, stops short,
+  // and the cycle repeats. Re-checking repeatedly until the reader is at the
+  // real tail guarantees the catch-up completes.
+  let retries=0;
+  const tick=()=>{
     _bottomRecheckTimer=0;
     if(_messageUserUnpinned||!_scrollPinned) return;
     if(typeof window!=='undefined' && window._autoScrollFollow===false) return;
+    retries++;
     const actualBottom=el.scrollHeight-el.clientHeight;
-    if(actualBottom>el.scrollTop+1 && !_smoothFollowRAF){
-      _smoothFollowBottom(el);
+    const gap=actualBottom-el.scrollTop;
+    if(gap>1 && !_smoothFollowRAF){
+      if(gap>100){
+        // Gap >100px: the reader is stranded above the real tail (a big dump
+        // landed while the chase was converged). Snap to the bottom instantly —
+        // a 100px+ gap is not a "fine scroll", it's a stranded reader that needs
+        // an immediate jump. Gliding a 100px+ gap reads as a teleport anyway
+        // because the chase converges at the collapsed scrollHeight and stops short.
+        el.scrollTop=actualBottom;
+        _lastScrollTop=el.scrollTop;
+      } else {
+        // Small gap (<=100px): glide with the velocity chase for a smooth fine scroll.
+        _smoothFollowVel=0;
+        _smoothFollowBottom(el);
+      }
     }
-  },150);
+    // If still not at the bottom and we haven't hit the retry cap, re-check.
+    if(actualBottom-el.scrollTop>1 && retries<10){
+      _bottomRecheckTimer=setTimeout(tick,400);
+    }
+  };
+  _bottomRecheckTimer=setTimeout(tick,400);
 }
 // Velocity-based chase toward the bottom. One continuous rAF loop glides the
 // reader toward the tail: the velocity eases toward the speed needed to close the
@@ -10279,6 +10305,9 @@ function _smoothFollowBottom(el, fixedTarget){
   // glide from creeping at ~0 after a small-gap settle, so the catch-up reads as
   // one continuous motion instead of scroll -> pause -> scroll.
   const MIN_FOLLOW_VELOCITY=40;
+  // Track chase start so the minimum-duration guard knows how long the chase
+  // has been running. Set once per chase; the convergence check uses it.
+  if(!el.__smoothChaseStart) el.__smoothChaseStart=performance.now();
   let _last=0;
   const step=(ts)=>{
     if(_messageUserUnpinned||!_scrollPinned){ _smoothFollowRAF=0; return; }
@@ -10299,6 +10328,10 @@ function _smoothFollowBottom(el, fixedTarget){
     // fixedTarget: glide to a specific position (the bottom-relative restore)
     // instead of the live tail, so a pinned reader eases to where they should be
     // instead of snapping. Omit it (streaming follow) to chase the growing tail.
+    // Force a layout read so scrollHeight reflects the laid-out content, not the
+    // collapsed virtualized rows. Without this, the chase converges at a collapsed
+    // scrollHeight, stops, and the reader is stranded above the real tail.
+    void el.offsetHeight;
     const target=(typeof fixedTarget==='number'&&isFinite(fixedTarget)&&fixedTarget>=0)
       ?fixedTarget:(el.scrollHeight-el.clientHeight);
     const cur=el.scrollTop;
@@ -10316,25 +10349,24 @@ function _smoothFollowBottom(el, fixedTarget){
       // the re-arm glides from speed, reading as one continuous motion.
       if(Math.abs(_smoothFollowVel)<MIN_FOLLOW_VELOCITY) _smoothFollowVel=MIN_FOLLOW_VELOCITY;
       _lastScrollTop=el.scrollTop;
-      // Keep the velocity alive across convergence instead of letting it idle at
-      // ~0. On a small gap the chase converges fast; if velocity decays to zero
-      // the next re-arm (when a line lands) creeps from 0 -> a visible pause in
-      // the middle of the scroll. Preserving speed lets the re-arm glide from
-      // momentum, so the catch-up reads as one continuous motion.
-      // The landed target may have been read from a collapsed scrollHeight and
-      // sit above the real tail. Instead of stopping and letting the bottom
-      // recheck resume it 150ms later (a stop -> wait -> go stutter), keep the
-      // rAF loop running so the catch-up to the true bottom is continuous: as
-      // the virtualized rows lay out and the tail drops, the chase glides down
-      // to it. Stop only once the bottom has held still for a few frames.
       const stableFrames=(el.__smoothStableTarget===target)?(el.__smoothStableFrames||0)+1:0;
       el.__smoothStableTarget=target;
       el.__smoothStableFrames=stableFrames;
-      // Keep the rAF loop running for ~4 frames (~67ms at 60Hz) of a still bottom.
-      // That's enough to ride out the brief gaps between streamed lines without the
-      // visible freeze. The _scheduleBottomRecheck (150ms) is the safety net for
-      // genuine stops (unpin/re-pin).
-      if(stableFrames>=4){
+      // Force a layout read so scrollHeight reflects the laid-out content, not
+      // the collapsed virtualized rows. Without this, the chase converges at a
+      // collapsed scrollHeight, stops, and the reader is stranded tens of
+      // thousands of px above the real tail.
+      void el.offsetHeight;
+      const actualBottom=el.scrollHeight-el.clientHeight;
+      const readerAtBottom=(actualBottom-el.scrollTop)<=100;
+      // Minimum chase duration: keep the rAF loop running for at least ~500ms
+      // after convergence so the chase glides to the REAL tail as the virtualized
+      // rows lay out. The collapsed scrollHeight at convergence time can leave the
+      // reader stranded; the recheck (400ms) snaps it, but a glide is smoother.
+      // Only stop after the minimum duration AND the reader is within 100px of
+      // the real tail.
+      const chaseAge=performance.now()-(el.__smoothChaseStart||performance.now());
+      if(stableFrames>=4 && readerAtBottom && chaseAge>=500){
         _smoothFollowRAF=0;
         el.__smoothStableFrames=0;
         el.__smoothStableTarget=null;
@@ -10359,12 +10391,18 @@ function _smoothFollowBottom(el, fixedTarget){
     // crawls. 1200 px/s^2 lets the glide absorb the block faster; normal small
     // streaming stays well under the cap and is unaffected.
     const maxAccel=1200;                        // px/s^2 — inertia on the accel ramp
+    // Velocity ceiling: on a huge gap (160 lines, ~3200px), diff/dt can be
+    // 192000 px/s, and the overshoot clamp lets a single frame consume the whole
+    // gap — a teleport, not a glide. Cap the chase velocity so even a huge gap
+    // closes at a bounded, visible speed (~2000 px/s ≈ 33px/frame at 60Hz).
+    const maxVel=2000;
     let accel=(targetVel-_smoothFollowVel)*omega;
     if(accel>maxAccel) accel=maxAccel;
     // P1 fix: Prevent negative velocity. If accel would make velocity negative,
     // clamp it to 0 so the reader never gets pulled backward.
     _smoothFollowVel += accel*dt;
     if(_smoothFollowVel<0) _smoothFollowVel=0;
+    if(_smoothFollowVel>maxVel) _smoothFollowVel=maxVel;
     // Clamp so the position never overshoots the tail; this is also the smooth
     // deceleration as the gap closes.
     _smoothFollowVel = Math.min(_smoothFollowVel, Math.max(0,diff)/dt);
