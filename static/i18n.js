@@ -10608,7 +10608,7 @@ const LOCALES = {
     settings_restart_initiating: 'Server wird neu gestartet…',
     settings_restart_reconnecting: 'Server startet neu — Verbindung wird wiederhergestellt…',
     settings_restart_reconnected: 'Server erfolgreich neu gestartet.',
-    settings_restart_timeout: 'Server antwortet nicht mehr. Überprüfen Sie das Terminal auf Fehler.',
+    settings_restart_timeout: 'Server antwortet nicht mehr. Prüfe das Terminal auf Fehler.',
     // Providers panel (English fallback — native translations welcome in follow-up PRs)
     providers_tab_title: 'Anbieter',
     providers_section_title: 'Anbieter',

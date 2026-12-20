@@ -4839,10 +4839,10 @@ async function restartServer() {
       btnEl.disabled = true;
       statusEl.textContent = (typeof t === 'function' ? t('settings_restart_reconnecting') : 'Server restarting — reconnecting…');
       statusEl.style.color = 'var(--accent)';
-      _waitForServerRestart(resp.server_started_at);
+      _waitForServerRestart(resp.server_started_at, resp.shutdown_drain_seconds);
     } else {
       btnEl.disabled = false;
-      statusEl.style.color = '#e74c3c';
+      statusEl.style.color = 'var(--error)';
       statusEl.textContent = resp && resp.error ? resp.error : 'Restart failed';
     }
   } catch (err) {
@@ -4860,16 +4860,17 @@ async function restartServer() {
       _waitForServerRestart();
     } else {
       btnEl.disabled = false;
-      statusEl.style.color = '#e74c3c';
+      statusEl.style.color = 'var(--error)';
       statusEl.textContent = 'Request failed: ' + (err.message || err);
     }
   }
 }
 
-function _waitForServerRestart(prevStartedAt) {
+function _waitForServerRestart(prevStartedAt, shutdownDrainSeconds) {
   var statusEl = document.getElementById('restartServerStatus');
   var btnEl = document.getElementById('btnRestartServer');
-  var maxRetries = 60;  // ~60 seconds of polling
+  var drainSeconds = (typeof shutdownDrainSeconds === 'number' && Number.isFinite(shutdownDrainSeconds) && shutdownDrainSeconds >= 0) ? Math.ceil(shutdownDrainSeconds) : 90;
+  var maxRetries = drainSeconds + 30;  // drain budget + 30s reconnect margin
   var retryDelay = 1000;
   var attempt = 0;
   var hasPrevStartedAt = typeof prevStartedAt === 'number' && Number.isFinite(prevStartedAt);
@@ -4896,7 +4897,7 @@ function _waitForServerRestart(prevStartedAt) {
         if (isNewServer) {
           if (statusEl) {
             statusEl.textContent = (typeof t === 'function' ? t('settings_restart_reconnected') : 'Server restarted successfully.');
-            statusEl.style.color = '#2ecc71';
+            statusEl.style.color = 'var(--success)';
           }
           if (btnEl) btnEl.disabled = false;
           location.reload();
@@ -4905,7 +4906,7 @@ function _waitForServerRestart(prevStartedAt) {
         } else {
           if (statusEl) {
             statusEl.textContent = (typeof t === 'function' ? t('settings_restart_timeout') : 'Server did not come back. Check the terminal for errors.');
-            statusEl.style.color = '#e74c3c';
+            statusEl.style.color = 'var(--error)';
           }
           if (btnEl) btnEl.disabled = false;
         }
@@ -4917,7 +4918,7 @@ function _waitForServerRestart(prevStartedAt) {
         } else {
           if (statusEl) {
             statusEl.textContent = (typeof t === 'function' ? t('settings_restart_timeout') : 'Server did not come back. Check the terminal for errors.');
-            statusEl.style.color = '#e74c3c';
+            statusEl.style.color = 'var(--error)';
           }
           if (btnEl) btnEl.disabled = false;
         }

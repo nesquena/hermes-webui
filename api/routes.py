@@ -17508,8 +17508,8 @@ def _detect_server_mode() -> str:
     # Docker: marker file or .dockerenv
     if os.path.isfile("/.within_container") or os.path.isfile("/.dockerenv"):
         return "Docker"
-    # systemd: presence of INVOCATION_ID or JOURNAL_STREAM (set by systemd for services)
-    if os.environ.get("INVOCATION_ID") or os.environ.get("JOURNAL_STREAM"):
+    # systemd: presence of INVOCATION_ID (set by systemd for services; JOURNAL_STREAM alone can be inherited by interactive sessions)
+    if os.environ.get("INVOCATION_ID"):
         return "systemd"
     # launchd: LAUNCHD_JOB_KEY env var set by launchctl
     if os.environ.get("LAUNCHD_JOB_KEY") or os.environ.get("launchd_uid"):
@@ -17535,8 +17535,30 @@ def _detect_server_mode() -> str:
     return "foreground"
 
 
+def _decode_ctl_state_value(value: str) -> str:
+    """Decode a bash printf '%q' or quoted value from ctl's state env file."""
+    if os.name == "nt" and not (
+        len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'")
+    ):
+        # Raw Windows paths (e.g. C:\repo) have single backslashes that POSIX shlex
+        # would strip as escapes; printf '%q' doubles backslashes (C:\\repo).
+        if (
+            len(value) >= 3
+            and value[0].isalpha()
+            and value[1:3] == ":\\"
+            and "\\\\" not in value
+            and "\\ " not in value
+        ):
+            return value
+    try:
+        tokens = shlex.split(value, posix=True)
+        return " ".join(tokens) if tokens else ""
+    except ValueError:
+        return value
+
+
 def _read_ctl_state_env(state_file: str) -> dict[str, str] | None:
-    """Parse KEY=VALUE lines from ctl's state env file, stripping quotes."""
+    """Parse KEY=VALUE lines from ctl's state env file, decoding bash %q values."""
     if not os.path.isfile(state_file):
         return None
     try:
@@ -17552,10 +17574,8 @@ def _read_ctl_state_env(state_file: str) -> dict[str, str] | None:
         key, value = line.split("=", 1)
         key = key.strip()
         value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
-            value = value[1:-1]
         if key:
-            env[key] = value
+            env[key] = _decode_ctl_state_value(value)
     return env
 
 
@@ -17611,6 +17631,7 @@ def _handle_server_restart(handler) -> bool:
     delegates to ``./ctl.sh restart``. Concurrent requests are serialized by a
     threading lock that remains held once the child is spawned.
     """
+    arm_connection_close_if_body_pending(handler)
     hermes_home = os.environ.get(
         "HERMES_HOME",
         os.path.join(os.path.expanduser("~"), ".hermes"),
@@ -17680,13 +17701,26 @@ def _handle_server_restart(handler) -> bool:
             pid_from_file,
             ctl_path,
         )
-        j(handler, {
+        state_env = _read_ctl_state_env(state_file) or {}
+        shutdown_drain_seconds: int | None = None
+        raw_drain = state_env.get("SHUTDOWN_DRAIN_SECONDS", "").strip()
+        if raw_drain:
+            try:
+                parsed_drain = int(raw_drain)
+                if parsed_drain >= 0:
+                    shutdown_drain_seconds = min(parsed_drain, 3600)
+            except ValueError:
+                pass
+        ack_payload: dict[str, object] = {
             "ok": True,
             "status": "restarting",
             "message": "Server restart initiated via ctl.sh",
             "pid": pid_from_file,
             "server_started_at": SERVER_START_TIME,
-        })
+        }
+        if shutdown_drain_seconds is not None:
+            ack_payload["shutdown_drain_seconds"] = shutdown_drain_seconds
+        j(handler, ack_payload)
 
         def _do_restart() -> None:
             try:
