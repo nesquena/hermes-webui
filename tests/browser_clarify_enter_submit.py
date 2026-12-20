@@ -46,6 +46,11 @@ import time
 import urllib.error
 import urllib.request
 
+if __package__:  # python -m tests.<gate> (package import); else run as a script from tests/
+    from ._browser_child_env import browser_child_env
+else:
+    from _browser_child_env import browser_child_env
+
 SID = "clarify-enter-test"
 SEND_KEYS = ("enter", "shift+enter", "ctrl+enter")
 # (label, key chord) — every chord must submit the answer exactly once.
@@ -195,11 +200,9 @@ def main():
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     server_py = os.path.join(repo_root, "server.py")
     state_dir = tempfile.mkdtemp(prefix="hermes-clarify-enter-")
-    env = os.environ.copy()
-    for k in list(env):
-        if k.endswith("_API_KEY"):
-            env.pop(k, None)
-    env.update({
+    # One isolated child env: no inherited HERMES_* override or provider key
+    # reaches the server, and every state path stays inside state_dir.
+    env = browser_child_env(state_dir, extra={
         # Isolate the server from this machine's own Hermes install: a temporary HOME, and no lazy dependency
         # installs, so it can't discover an installed Agent and stall while preparing its dependencies.
         "HOME": state_dir,
