@@ -119,13 +119,19 @@ def test_user_scroll_cancels_delayed_bottom_settling():
     assert "_lastNonMessageScrollIntentMs=performance.now();" in record
     assert "_scrollPinned=false" in record
     # scrollIfPinned() may now re-pin auto-follow (#5544), but ONLY when the
-    # reader has genuinely returned to the true bottom tail (<=80px) AND no
-    # recent scroll intent is active — it must never fight a manual scroll-up.
-    # Assert those guards are present instead of the old "bail unconditionally
-    # when unpinned" lock.
+    # reader has genuinely returned to the true bottom tail AND no recent
+    # scroll intent is active — it must never fight a manual scroll-up. Since
+    # the manual-scroll detach-shake fix (c8459dab9) the threshold is dynamic:
+    # an explicitly-detached reader (wheel/touch/keyboard-up or jump takeover)
+    # must return to <=20px to re-pin; a reader who merely lost the pin
+    # re-pins at <=80px. Assert both halves of that contract.
     _pinned_compact = pinned.replace(" ", "")
-    assert "_messageBottomDistance()>80" in _pinned_compact, (
-        "scrollIfPinned() re-pin must require the true bottom tail (<=80px), not mere proximity"
+    assert "rePinThreshold=_messageExplicitDetach?20:80" in _pinned_compact, (
+        "scrollIfPinned() re-pin threshold must be dynamic: <=20px for an "
+        "explicitly-detached reader, <=80px for a reader who merely lost the pin"
+    )
+    assert "_messageBottomDistance()>rePinThreshold" in _pinned_compact, (
+        "scrollIfPinned() re-pin must bail beyond the dynamic threshold, not mere proximity"
     )
     assert "_recentMessageWheelIntent()" in _pinned_compact and "_recentMessageKeyScrollIntent()" in _pinned_compact, (
         "scrollIfPinned() re-pin must bail on recent wheel/key scroll intent so it can't fight a reader"
