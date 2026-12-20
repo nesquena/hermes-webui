@@ -141,15 +141,43 @@ def test_plain_enter_triggers_send_with_prevent_default():
 def test_prompt_is_displayed_optimistically_before_chat_start():
     """Enter must show the typed prompt WITHOUT waiting for /api/chat/start.
 
-    send() pushes the user message and calls renderMessages() in the optimistic
+    send() pushes the user message, flips the send button red, paints a
+    provisional (yellow) user row, and calls renderMessages() in the optimistic
     pass, then awaits the POST. If the optimistic render were moved after the
     await (or dropped), the user would stare at an empty composer for the whole
     server round-trip — the 'long delay before it acts' symptom.
+
+    The red-button flip must come BEFORE renderMessages(): renderMessages()
+    reconciles every message in the session (measured 763ms cold at ~1000
+    messages) even though only ~6 rows are in the DOM, so rendering first froze
+    the screen 1.2-1.7s after Return.
     """
-    optimistic = "S.messages.push(userMsg);renderMessages();setBusy(true);"
+    optimistic = "S.messages.push(userMsg);"
     opt_idx = MESSAGES_JS.find(optimistic)
     assert opt_idx >= 0, (
         "the optimistic pass must push the user message and render it immediately"
+    )
+    window = MESSAGES_JS[opt_idx:opt_idx + 1200]
+    assert "setBusy(true)" in window, (
+        "the send button must be flipped red in the optimistic pass"
+    )
+    assert "_appendProvisionalUserRow(userMsg)" in window, (
+        "a provisional user row must be painted immediately for instant feedback"
+    )
+    assert "renderMessages();" in window, (
+        "the optimistic pass must still render the transcript"
+    )
+    # Feedback ordering: red button and provisional row BEFORE the expensive
+    # whole-session reconciliation.
+    assert window.find("setBusy(true)") < window.find("renderMessages();"), (
+        "setBusy(true) must run before renderMessages() so the button turns "
+        "red instantly instead of waiting on the full-session reconcile"
+    )
+    assert window.find("_appendProvisionalUserRow(userMsg)") < window.find("renderMessages();"), (
+        "the provisional yellow row must be painted before renderMessages()"
+    )
+    assert "_stripProvisionalUserRows()" in window, (
+        "leftover provisional rows must be stripped so the prompt is not shown twice"
     )
     start_idx = MESSAGES_JS.find("api('/api/chat/start'", opt_idx)
     assert start_idx >= 0, "/api/chat/start must be called after the optimistic pass"
