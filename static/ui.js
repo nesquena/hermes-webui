@@ -10275,6 +10275,10 @@ function _smoothFollowBottom(el, fixedTarget){
   // the frame timer and stutters the glide on every token. The velocity persists
   // across frames, so the reader keeps moving smoothly as text streams in.
   if(_smoothFollowRAF) return;
+  // Floor of momentum carried across chase convergence (px/s). Keeps the re-arm
+  // glide from creeping at ~0 after a small-gap settle, so the catch-up reads as
+  // one continuous motion instead of scroll -> pause -> scroll.
+  const MIN_FOLLOW_VELOCITY=40;
   let _last=0;
   const step=(ts)=>{
     if(_messageUserUnpinned||!_scrollPinned){ _smoothFollowRAF=0; return; }
@@ -10305,7 +10309,18 @@ function _smoothFollowBottom(el, fixedTarget){
       // velocity so the next chase (when scrollIfPinned is called again) starts
       // from a non-zero velocity instead of from 0. This prevents the viewport
       // from barely moving while new text grows below it.
+      // Minimum velocity floor: convergence happens at |vel|<1, so the preserved
+      // velocity is effectively dead. On a small gap the chase converges fast,
+      // idles here, then the next line lands and the re-arm creeps from ~0 -> a
+      // visible pause in the middle of the scroll. Carry a floor of momentum so
+      // the re-arm glides from speed, reading as one continuous motion.
+      if(Math.abs(_smoothFollowVel)<MIN_FOLLOW_VELOCITY) _smoothFollowVel=MIN_FOLLOW_VELOCITY;
       _lastScrollTop=el.scrollTop;
+      // Keep the velocity alive across convergence instead of letting it idle at
+      // ~0. On a small gap the chase converges fast; if velocity decays to zero
+      // the next re-arm (when a line lands) creeps from 0 -> a visible pause in
+      // the middle of the scroll. Preserving speed lets the re-arm glide from
+      // momentum, so the catch-up reads as one continuous motion.
       // The landed target may have been read from a collapsed scrollHeight and
       // sit above the real tail. Instead of stopping and letting the bottom
       // recheck resume it 150ms later (a stop -> wait -> go stutter), keep the
@@ -10341,7 +10356,12 @@ function _smoothFollowBottom(el, fixedTarget){
     // and maxAccel cap keep the glide smooth (no lurch on a single big dump).
     const omega=4;
     const targetVel=diff*omega;
-    const maxAccel=400;                        // px/s^2 — inertia on the accel ramp
+    // Bigger accel cap: a 40-line dump lands as one ~800px block. At 400 px/s^2
+    // the chase can't ramp fast enough to cover it smoothly, so it lurches most
+    // of the gap then eases the tail. 900 px/s^2 lets the glide absorb a big dump
+    // continuously; normal small streaming stays well under the cap and is
+    // unaffected (the inertia ramp still smooths single-token steps).
+    const maxAccel=900;                        // px/s^2 — inertia on the accel ramp
     let accel=(targetVel-_smoothFollowVel)*omega;
     if(accel>maxAccel) accel=maxAccel;
     // P1 fix: Prevent negative velocity. If accel would make velocity negative,
