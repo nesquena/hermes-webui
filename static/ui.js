@@ -10352,11 +10352,9 @@ function _smoothFollowBottom(el, fixedTarget){
     // inertia: it limits how fast the velocity can change per second, so a big
     // dump (a paragraph landing at once) accelerates gradually instead of
     // lurching. Normal streaming stays under the cap and is unaffected.
-    // omega=4/maxAccel=400 settles a 400px gap in ~0.85s (was omega=2/200 at
-    // ~1.7s). Faster catch-up cuts the lag during tool-call bursts — the reader
-    // stops falling behind the tail between iterations — while the eased ramp
-    // and maxAccel cap keep the glide smooth (no lurch on a single big dump).
-    const omega=4;
+    // omega=4/maxAccel=900 settles a 400px gap in ~0.85s. Slightly slower decel
+    // at the end (omega=3.5) makes the ease-out less abrupt on the last screen.
+    const omega=3.5;
     const targetVel=diff*omega;
     // Bigger accel cap: a 40-line dump lands as one ~800px block. At 400 px/s^2
     // the chase can't ramp fast enough to cover it smoothly, so it lurches most
