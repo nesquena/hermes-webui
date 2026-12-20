@@ -62,7 +62,7 @@ def test_derived_result_snippet_falls_back_to_persisted():
 def test_partial_tool_calls_path_also_falls_back():
     """The _partial_tool_calls derived path must also use the persisted fallback."""
     region = _slice_derived_rebuild()
-    assert "resultsByTid[tid]||tc.snippet||tc.preview||persistedSnippetByTid[tid]" in region, (
+    assert "resultsByTid[tid]||tc.snippet||tc.result||tc.output||persistedSnippetByTid[tid]" in region, (
         "the partial-tool-calls derived path must also fall back to the "
         "persisted snippet (#4927)"
     )

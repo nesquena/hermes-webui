@@ -107,7 +107,7 @@ process.stdin.on('end',()=>{
       });
       if(row.role!=='tool') return;
       var tc=_anchorSceneToolCallFromRow(row,{settled:true});
-      var outputTab=String((tc.snippet||tc.preview||tc.result||tc.output)||'').trim();
+      var outputTab=String((tc.snippet||tc.result||tc.output)||'').trim();
       cards.push({
         idx:idx, name:tc.name, tid:tc.tid,
         snippet:tc.snippet||'', snippetLen:(tc.snippet||'').length,
