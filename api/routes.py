@@ -18926,6 +18926,10 @@ def handle_get(handler, parsed) -> bool:
             if reasoning_session is not None:
                 from api.profiles import get_hermes_home_for_profile
 
+                profile_home = get_hermes_home_for_profile(
+                    getattr(reasoning_session, "profile", None) or "default"
+                )
+                effort_kwargs["profile_home"] = profile_home
                 session_effort = getattr(reasoning_session, "reasoning_effort", None)
                 if getattr(reasoning_session, "reasoning_effort_inherited", False):
                     # Inherited profile default, not a saved pick: resolve it
@@ -18933,7 +18937,7 @@ def handle_get(handler, parsed) -> bool:
                     session_effort = None
                 effort_kwargs["effort_override"] = effective_session_reasoning_effort(
                     session_effort,
-                    get_hermes_home_for_profile(getattr(reasoning_session, "profile", None)),
+                    profile_home,
                     model_id=model_id,
                     provider_id=provider_id,
                     base_url=base_url,
@@ -21147,6 +21151,7 @@ def handle_post(handler, parsed) -> bool:
                         provider_id=provider_id,
                         base_url=base_url,
                         effort_override=normalized_effort,
+                        profile_home=get_hermes_home_for_profile(reasoning_profile or "default"),
                     ),
                 )
             return bad(handler, "reasoning: must supply 'display' or 'effort'")

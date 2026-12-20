@@ -7815,18 +7815,26 @@ def get_reasoning_status(
     provider_id: str | None = None,
     base_url: str | None = None,
     effort_override=_REASONING_EFFORT_UNSET,
+    profile_home: Path | str | None = None,
 ) -> dict:
     """Return current reasoning configuration for a model.
 
-    The active profile's config.yaml is the default (and remains the CLI source
-    of truth). ``effort_override`` lets a WebUI session supply its durable
-    per-session selection without changing capability resolution.
-
-    Keys:
-      - show_reasoning: bool — from ``display.show_reasoning`` (default True)
-      - reasoning_effort: str — from ``agent.reasoning_effort`` ('' = default)
+    ``profile_home`` selects the session-owning profile for display settings,
+    capability discovery and effort coercion. Without it the active profile
+    remains the CLI-compatible default. ``effort_override`` supplies a durable
+    per-session selection without changing that profile scope.
     """
-    config_data = _load_yaml_config_file(_get_config_path())
+    if profile_home is None:
+        config_data = _load_yaml_config_file(_get_config_path())
+        default_path = _active_isolated_config_path()
+        profile_default_cfg = (
+            _load_yaml_config_file(default_path) if default_path is not None else {}
+        )
+    else:
+        config_data = get_config_for_profile_home(
+            profile_home, isolate_config_override=True
+        )
+        profile_default_cfg = config_data
     display_cfg = config_data.get("display") or {}
     show_raw = display_cfg.get("show_reasoning") if isinstance(display_cfg, dict) else None
     # The effort this status reports for the model. A WebUI session's durable
@@ -7838,13 +7846,10 @@ def get_reasoning_status(
     # ``agent.reasoning_effort`` (#7170) before the capability clamp.
     if effort_override is not _REASONING_EFFORT_UNSET:
         session_effort = effort_override
-        profile_default_cfg = None
+        effort_cfg = config_data
     else:
         session_effort = None
-        default_path = _active_isolated_config_path()
-        profile_default_cfg = (
-            _load_yaml_config_file(default_path) if default_path is not None else {}
-        )
+        effort_cfg = profile_default_cfg
 
     resolve_model = model_id
     resolve_provider = provider_id
@@ -7862,6 +7867,7 @@ def get_reasoning_status(
         resolve_model,
         provider_id=resolve_provider,
         base_url=resolve_base_url,
+        config_data=config_data,
     )
     # supports_thinking_toggle: can the user turn thinking on/off at all? An
     # effort-capable model obviously can. The ZAI gate separately exposes the
@@ -7880,7 +7886,7 @@ def get_reasoning_status(
         # Report the COERCED effort so boot/status/chip read paths agree with
         # what streaming actually sends. (Codex review of the drop-max alignment.)
         "reasoning_effort": resolve_session_reasoning_effort(
-            profile_default_cfg if profile_default_cfg is not None else config_data,
+            effort_cfg,
             session_effort=session_effort,
             model_id=resolve_model,
             provider_id=resolve_provider,

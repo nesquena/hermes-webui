@@ -731,6 +731,58 @@ def test_reasoning_get_root_legacy_session_honors_external_config_while_named_ac
     assert handler.payload()["reasoning_effort"] == "xhigh"
 
 
+@pytest.mark.parametrize(
+    "session_effort", [None, "max"], ids=["legacy-profile-default", "saved-session-override"]
+)
+def test_reasoning_get_uses_session_profile_capabilities(
+    isolated_reasoning_profiles, tmp_path, monkeypatch, session_effort
+):
+    """The chip's capability ladder, display flag and final coercion all belong
+    to the session profile, not the process-active profile."""
+    root, work = isolated_reasoning_profiles
+    for home, label, show_reasoning, effort in (
+        (root, "root", False, "low"),
+        (work, "work", True, "high"),
+    ):
+        payload = {
+            "model": {"provider": "lmstudio", "base_url": f"http://{label}:1234/v1"},
+            "providers": {"lmstudio": {"base_url": f"http://{label}:1234/v1"}},
+            "display": {"show_reasoning": show_reasoning},
+            "agent": {"reasoning_effort": effort},
+        }
+        (home / "config.yaml").write_text(yaml.safe_dump(payload, sort_keys=False))
+    config.reload_config()
+
+    seen = []
+
+    def probe(model, base_url, *, api_key=None, timeout=5.0):
+        seen.append(base_url)
+        return ["low", "high"] if "work" in base_url else ["low"]
+
+    monkeypatch.setattr(config, "_lmstudio_model_reasoning_options", probe)
+    session = Session(
+        session_id="profile-capability-chip", profile="work", model="local-thinker",
+        model_provider="lmstudio", workspace=str(tmp_path), reasoning_effort=session_effort,
+    )
+    models.SESSIONS[session.session_id] = session
+    handler = _DummyHandler()
+    with patch("api.routes._session_id_visible_to_request_profile", return_value=True):
+        handle_get(
+            handler,
+            urlparse(
+                "/api/reasoning?model=local-thinker&provider=lmstudio"
+                "&session_id=profile-capability-chip"
+            ),
+        )
+
+    assert handler.status == 200
+    payload = handler.payload()
+    assert payload["supported_efforts"] == ["low", "high"], payload
+    assert payload["reasoning_effort"] == "high", payload
+    assert payload["show_reasoning"] is True, payload
+    assert seen and all("work" in url for url in seen), seen
+
+
 def _yaml_effort(path):
     return config._config_reasoning_effort(config._load_yaml_config_file(path))
 
