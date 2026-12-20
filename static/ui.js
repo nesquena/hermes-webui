@@ -10307,8 +10307,19 @@ function _scheduleBottomRecheck(el){
 // of teleporting. GLIDE_MIN_FOLLOW_VELOCITY: momentum floor (px/s) carried across
 // chase convergence so the re-arm glide doesn't creep from ~0.
 const GLIDE_OMEGA=4;
-const GLIDE_MAX_ACCEL=1200;
-const GLIDE_MAX_VEL=2000;
+// maxAccel=4000 px/s^2 and maxVel=5000 px/s are tuned for a REAL 40-line dump.
+// Measured at 60Hz on a live session: 40 long prose lines grow scrollHeight by
+// ~8061px, not the ~800px these constants were originally tuned against — a 10x
+// error. With maxAccel=1200/maxVel=2000 the ramp reaches 2000px/s in 1.67s
+// covering only 1666px, then the remaining 6395px crawl at 2000px/s for 3.2s,
+// so a 40-line dump takes ~4.9s to close and reads as a slow crawl, not butter.
+// With 4000/5000: ramp reaches 5000px/s in 1.25s covering 3125px, then the
+// remaining 4936px close in ~1.0s — ~2.2s total, peaking at 83px/frame (60Hz),
+// which is fast but still a continuous, decelerating glide with no lurch.
+// Small streaming gaps (a token landing, diff of a few px) stay far under both
+// caps, so normal streaming is unaffected.
+const GLIDE_MAX_ACCEL=4000;
+const GLIDE_MAX_VEL=5000;
 const GLIDE_MIN_FOLLOW_VELOCITY=40;
 function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
   // A chase is already gliding toward the tail. Let it continue and pick up the
