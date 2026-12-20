@@ -10330,12 +10330,10 @@ function _smoothFollowBottom(el, fixedTarget){
       const stableFrames=(el.__smoothStableTarget===target)?(el.__smoothStableFrames||0)+1:0;
       el.__smoothStableTarget=target;
       el.__smoothStableFrames=stableFrames;
-      // Hold the chase past a single settle. On a medium dump (40 lines, ~800px)
-      // the chase converges fast, and stopping here makes it freeze then lunge
-      // when the next line lands. Keeping it alive for ~67ms of a still bottom
-      // rides out the brief gaps between streamed lines without the visible freeze.
-      // The _scheduleBottomRecheck (150ms) is the safety net for genuine stops.
-      if(stableFrames>=4){
+      // Stop immediately on convergence. No stability window — the chase converges,
+      // snaps to the target, and stops. The _scheduleBottomRecheck (150ms) is the
+      // safety net for genuine stops (unpin/re-pin). No idle, no freeze.
+      if(stableFrames>=1){
         _smoothFollowRAF=0;
         el.__smoothStableFrames=0;
         el.__smoothStableTarget=null;
