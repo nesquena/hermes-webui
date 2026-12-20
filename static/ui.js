@@ -18732,22 +18732,16 @@ function _anchorSceneWorklogGroup(blocks, opts){
 // Include only the fields that matter for the rebuild decision: role, row_id,
 // content length, tool name, and a content hash for prose rows.
 function _anchorSceneToolRenderSignature(row, opts){
-  if(!row) return null;
-  const role=String(row.role||'').trim();
-  const rowId=String(row.row_id||row.local_id||'').trim();
-  const contentLen=String(row.content||'').length;
-  const toolName=String(row.tool_name||row.tool||'').trim();
-  // For prose rows, include a cheap content hash (first 200 chars + length) so
-  // the signature changes when the content actually changes. For tool rows,
-  // the full content is needed because results can be corrected in place.
-  let contentSig='';
-  if(role==='assistant'||role==='activity'||role==='reasoning'){
-    const c=String(row.content||'');
-    contentSig=c.length>200?c.slice(0,200)+'|'+c.length:c;
-  } else {
-    contentSig=String(row.content||'');
-  }
-  return JSON.stringify([role,rowId,contentLen,toolName,contentSig,opts||{},document.documentElement.lang,
+  if(!row||row.role!=='tool') return null;
+  // Tool rows only: a full-row signature so a changed tool row (corrected result,
+  // different args/toolName) is never mistaken for an unchanged one and reused
+  // stale. Non-tool rows (assistant/activity/reasoning) return null and are
+  // rebuilt each render — the shape-signature variant here was an attempt to cut
+  // the per-token worklog rebuild, but it stranded reasoning/prose rows on stale
+  // content and did not measurably reduce the heavy-session typing stall, so it
+  // is reverted to the baseline contract.
+  const lang=(typeof document!=='undefined'&&document.documentElement)?String(document.documentElement.lang||''):'';
+  return JSON.stringify([row,opts||{},lang,
     typeof isSimplifiedToolCalling==='function'&&isSimplifiedToolCalling()]);
 }
 function _anchorSceneDataRowKey(row, streamId){
@@ -19242,7 +19236,7 @@ function _renderLiveAnchorActivitySceneTransparent(streamId, scene, opts){
     if(signature&&cached&&cached._anchorToolRenderSignature===signature){
       // Timestamp visibility is presentation state, independent of tool content.
       // Reconcile it in place so toggles preserve disclosure and text selection.
-      _syncTransparentEventTimestampVisibility(cached);
+      if(typeof _syncTransparentEventTimestampVisibility==='function') _syncTransparentEventTimestampVisibility(cached);
       preserveByKey.delete(dataKey);
       renderedRows.push(cached);
       continue;
@@ -22061,7 +22055,7 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
     _messageUserUnpinned=false;
     _scrollPinned=true;
     _nearBottomCount=2;
-    _reapplyBottomRelativeScrollAfterLayout(el, preBottom);
+    if(typeof _reapplyBottomRelativeScrollAfterLayout==='function') _reapplyBottomRelativeScrollAfterLayout(el, preBottom);
     return true;
   }
   const restoredTop=Math.max(0,Math.min(maxTop-preBottom,maxTop));
@@ -22070,7 +22064,7 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
   // velocity ramp) instead of jumping a full line height in one frame.
   if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(el, restoredTop);
   else el.scrollTop=restoredTop;
-  _reapplyBottomRelativeScrollAfterLayout(el, preBottom);
+  if(typeof _reapplyBottomRelativeScrollAfterLayout==='function') _reapplyBottomRelativeScrollAfterLayout(el, preBottom);
   // Sync the tracking vars so sticky-unpin doesn't false-trigger, and keep the pin state.
   _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
   _messageUserUnpinned=false;
@@ -22693,7 +22687,7 @@ function _scrollAfterMessageRender(preserveScroll, scrollSnapshot){
         _el.scrollTop=Math.max(0,Math.min(_maxTop-_preBottom,_maxTop));
         _lastScrollTop=_el.scrollTop;_lastMessageClientHeight=_el.clientHeight;
         if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(_el);
-        _reapplyBottomRelativeScrollAfterLayout(_el, _preBottom);
+        if(typeof _reapplyBottomRelativeScrollAfterLayout==='function') _reapplyBottomRelativeScrollAfterLayout(_el, _preBottom);
         return;
       }
     }
@@ -22750,7 +22744,7 @@ function _scrollAfterMessageRender(preserveScroll, scrollSnapshot){
       _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
       _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
       if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(el);
-      _reapplyBottomRelativeScrollAfterLayout(el, preBottom);
+      if(typeof _reapplyBottomRelativeScrollAfterLayout==='function') _reapplyBottomRelativeScrollAfterLayout(el, preBottom);
     }
     return;
   }
