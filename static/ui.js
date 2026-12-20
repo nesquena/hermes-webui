@@ -10240,6 +10240,24 @@ document.addEventListener('DOMContentLoaded',function(){
 
 let _smoothFollowRAF=0;
 let _smoothFollowVel=0;      // scroll velocity, PERSISTS across frames
+let _bottomRecheckTimer=0;
+// After the chase converges, the position it landed on may have been computed
+// from a COLLAPSED scrollHeight (virtualized content-visibility rows report zero
+// intrinsic-size reserves), leaving the reader ABOVE the real tail. Re-check the
+// actual bottom once layout settles; if the real tail is still below us, resume
+// the chase to it so the fine scroll never stops short of the bottom.
+function _scheduleBottomRecheck(el){
+  if(_bottomRecheckTimer) clearTimeout(_bottomRecheckTimer);
+  _bottomRecheckTimer=setTimeout(()=>{
+    _bottomRecheckTimer=0;
+    if(_messageUserUnpinned||!_scrollPinned) return;
+    if(typeof window!=='undefined' && window._autoScrollFollow===false) return;
+    const actualBottom=el.scrollHeight-el.clientHeight;
+    if(actualBottom>el.scrollTop+1 && !_smoothFollowRAF){
+      _smoothFollowBottom(el);
+    }
+  },150);
+}
 // Velocity-based chase toward the bottom. One continuous rAF loop glides the
 // reader toward the tail: the velocity eases toward the speed needed to close the
 // gap (a gradual acceleration), is clamped so the position never overshoots the
@@ -10287,7 +10305,12 @@ function _smoothFollowBottom(el, fixedTarget){
       // velocity so the next chase (when scrollIfPinned is called again) starts
       // from a non-zero velocity instead of from 0. This prevents the viewport
       // from barely moving while new text grows below it.
-      _lastScrollTop=el.scrollTop; _smoothFollowRAF=0; return;
+      _lastScrollTop=el.scrollTop; _smoothFollowRAF=0;
+      // The landed target may have been read from a collapsed scrollHeight and
+      // sit above the real tail. Re-check the actual bottom after layout
+      // settles; resume the chase if the real tail is still below us.
+      if(typeof _scheduleBottomRecheck==='function') _scheduleBottomRecheck(el);
+      return;
     }
     // Ease the velocity toward the speed needed to close the gap. The cap is
     // inertia: it limits how fast the velocity can change per second, so a big
