@@ -19296,15 +19296,15 @@ function renderLiveAnchorActivityScene(streamId, scene, opts){
   if(typeof _startActivityElapsedTimer==='function') _startActivityElapsedTimer(group);
   _dedupeLiveProcessedWorklogAnchors(turn);
   if(typeof _moveLiveRunStatusToTurnEnd==='function') _moveLiveRunStatusToTurnEnd();
-  // Paragraph->tool / Thinking-line gap: hold the live turn's footprint while the
-  // incoming scene has no rows yet, so the bottom-pinned viewport never lands on
-  // a collapsed blank shell. Released in the rAF below once real rows paint.
-  if(!rows.length){
-    const heldHeight=turn.offsetHeight||0;
-    if(heldHeight>40){
-      turn.dataset.anchorBlankPlaceholder='1';
-      turn.style.minHeight=`${heldHeight}px`;
-    }
+  // Paragraph->tool / Thinking-line gap AND the prose-fold: hold the live turn's
+  // footprint on EVERY rebuild. The worklog-row rebuild is what blanks the bottom
+  // viewport — the prose bubble is about to fold into the worklog and the incoming
+  // rows can still report collapsed intrinsic height — so the turn's current height
+  // is held as a min-height floor until the rAF below confirms real rows painted.
+  const heldHeight=turn.offsetHeight||0;
+  if(heldHeight>40){
+    turn.dataset.anchorBlankPlaceholder='1';
+    turn.style.minHeight=`${heldHeight}px`;
   }
   _restoreMessageScrollSnapshotSameFrame(scrollSnapshot);
   _restoreLiveAnchorScrollSnapshotAfterRebuild(scrollSnapshot,scrollRebuildGuard);

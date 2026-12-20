@@ -196,11 +196,28 @@ console.log(JSON.stringify({r1,r2,ph1,mh1,oldRemovedAfterGap,
   oldRemoved:oldRowA.removed||oldRowB.removed,proseHidden:!!proseBubble.hidden}));
 """
 
+_THINKING_BODY = """
+rowsValue=[{role:'thinking',text:'reasoning about the problem',local_id:'t1'}];
+const rendered=renderLiveAnchorActivityScene('stream-1',{activity_rows:[{role:'thinking',text:'reasoning about the problem'}]},{sessionId:'sid-1'});
+// Measure the footprint hold DURING the rebuild, before the rAF drain: this is the
+// exact moment the bottom-pinned viewport would land on a collapsed shell when the
+// Thinking line folds the prose into the worklog.
+const phDuringRebuild=turn.dataset.anchorBlankPlaceholder||'';
+const mhDuringRebuild=turn.style.minHeight||'';
+while(callbacks.length) callbacks.shift()();
+console.log(JSON.stringify({
+  rendered,
+  phDuringRebuild,
+  mhDuringRebuild,
+  proseHidden:!!proseBubble.hidden,
+}));
+"""
+
 
 def _blank_shell_harness(*, mode: str) -> str:
     js = UI_JS_PATH.read_text(encoding="utf-8")
     fn = _extract_js_function(js, "renderLiveAnchorActivityScene")
-    body = {"gap": _GAP_BODY, "fill": _FILL_BODY, "twophase": _TWOPHASE_BODY}[mode]
+    body = {"gap": _GAP_BODY, "fill": _FILL_BODY, "twophase": _TWOPHASE_BODY, "thinking": _THINKING_BODY}[mode]
     return fn + _STUBS + body
 
 
@@ -240,5 +257,19 @@ def test_gap_then_fill_holds_then_releases():
         "oldRemovedAfterGap": False,
         "ph2": "", "mh2": "",
         "oldRemoved": True,
+        "proseHidden": True,
+    }
+
+
+def test_thinking_row_fold_holds_footprint_during_rebuild():
+    """The Thinking-line display folds the prose bubble into the worklog on a NON-empty
+    scene (rows=[thinking]). The footprint must be held DURING the rebuild — the moment
+    the bottom-pinned viewport would otherwise land on a collapsed blank shell. Neutering
+    the always-hold placeholder makes phDuringRebuild empty and the test fails."""
+    result = json.loads(_run_node(_blank_shell_harness(mode="thinking")))
+    assert result == {
+        "rendered": True,
+        "phDuringRebuild": "1",
+        "mhDuringRebuild": "500px",
         "proseHidden": True,
     }
