@@ -10315,7 +10315,11 @@ function _smoothFollowBottom(el, fixedTarget){
       const stableFrames=(el.__smoothStableTarget===target)?(el.__smoothStableFrames||0)+1:0;
       el.__smoothStableTarget=target;
       el.__smoothStableFrames=stableFrames;
-      if(stableFrames>=4){
+      // Hold the chase well past a single settle. On a small gap (a couple lines)
+      // the chase converges fast, and stopping here makes it freeze then lunge
+      // when the next line lands. Keeping it alive for ~1s of a still bottom lets
+      // the catch-up run continuously across the gaps between streamed lines.
+      if(stableFrames>=60){
         _smoothFollowRAF=0;
         el.__smoothStableFrames=0;
         el.__smoothStableTarget=null;
