@@ -10381,6 +10381,16 @@ function _smoothFollowBottom(el, fixedTarget){
         _smoothFollowRAF=0;
         el.__smoothStableFrames=0;
         el.__smoothStableTarget=null;
+        // Reset the chase-start timestamp when the chase stops. On the NEXT
+        // restart (new content lands -> scrollIfPinned -> _settleMessageScrollToBottom
+        // -> _smoothFollowBottom), a stale __smoothChaseStart from the previous chase
+        // makes chaseAge already >=500, so the convergence stop fires immediately at
+        // the COLLAPSED scrollHeight (the new rows have not laid out yet) and the
+        // reader is stranded above the new tail — "caught up to the end, then new
+        // content does not follow, must scroll manually." A fresh start gives the
+        // restart the full 500ms minimum so the virtualized rows lay out and the
+        // chase glides to the REAL tail before it is allowed to stop.
+        el.__smoothChaseStart=0;
         // Safety net: if the bottom still moved after we stopped, the recheck
         // resumes the chase to the actual bottom.
         if(typeof _scheduleBottomRecheck==='function') _scheduleBottomRecheck(el);

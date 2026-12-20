@@ -205,3 +205,75 @@ def test_scroll_if_pinned_delegates_near_bottom_recovery_to_settle():
     settle path is the only writer, so recovery never duplicates writes."""
     observed = _run_scroll_if_pinned(bottom_distance=4)
     assert observed == {"directWrites": 0, "settleCalls": 1}
+
+
+@_node_tests
+def test_converged_reader_follows_new_content_after_restart():
+    """After the chase converges and stops, new content must still be followed.
+
+    Joe's report: "when you catch up to end and new content is printed to the
+    stream, it will not stay with the new content and I will have to manually
+    scroll." Root cause: the convergence stop did not reset el.__smoothChaseStart,
+    so on the NEXT restart (new content lands) chaseAge was already >=500 from the
+    previous chase. The chase converged on the COLLAPSED scrollHeight (the new rows
+    had not laid out yet), readerAtBottom was true at the collapsed bottom, and it
+    stopped immediately -- stranding the reader above the new tail. The fix resets
+    __smoothChaseStart on stop so each restart gets a fresh 500ms minimum, letting
+    the virtualized rows lay out and the chase glide to the REAL tail.
+
+    Simulated with a fake clock so the 500ms minimum is real: phase 1 converges at
+    the collapsed tail and stops; phase 2 restarts while the rows are still
+    collapsed, the rows lay out mid-chase, and the reader must reach the real tail.
+    """
+    fn_src = _extract_fn(UI_JS, "_smoothFollowBottom")
+    recheck_src = _extract_fn(UI_JS, "_scheduleBottomRecheck")
+    script = f"""
+let now=1000;
+global.performance={{ now:()=>now }};
+let pending=[]; let raf=0;
+global.requestAnimationFrame=(cb)=>{{ pending.push(cb); return ++raf; }};
+global.cancelAnimationFrame=()=>{{}};
+let timers=[];
+global.setTimeout=(cb,ms)=>{{ timers.push(cb); return timers.length; }};
+global.clearTimeout=()=>{{}};
+let _messageUserUnpinned=false; let _scrollPinned=true;
+let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0; let _bottomRecheckTimer=0;
+// Collapsed transcript: only a 20px scrollable tail.
+const el={{ scrollHeight:320, clientHeight:300, scrollTop:0 }};
+{fn_src}
+{recheck_src}
+// Phase 1: chase converges at the collapsed tail (20px) and stops.
+_smoothFollowBottom(el);
+let steps=0;
+while(pending.length && steps<2000){{ const cb=pending.shift(); now+=16; cb(now); steps++; }}
+const convergedAt=el.scrollTop;
+const stoppedAfterFirstChase=(_smoothFollowRAF===0);
+// Phase 2: new content lands but the virtualized rows are still collapsed; the
+// chase restarts (scrollIfPinned -> settle -> _setMessageScrollToBottom -> chase).
+// The MIN_FOLLOW_VELOCITY floor keeps |vel|>=1 for a few frames, so the no-fix
+// chase reaches the convergence stop ~7 frames in and stops at the collapsed
+// height. The rows lay out at step 10 — AFTER that stop — so without the fix the
+// reader is stranded at 20px while the real tail is 700px below.
+_smoothFollowBottom(el);
+let steps2=0;
+while(pending.length && steps2<2000){{
+  const cb=pending.shift(); now+=16; cb(now); steps2++;
+  if(steps2===10){{ el.scrollHeight=1000; }} // virtualized rows lay out mid-chase
+}}
+// The rows have laid out by now even if the chase stopped early.
+el.scrollHeight=1000;
+const actualBottom=el.scrollHeight-el.clientHeight; // 700
+console.log(JSON.stringify({{
+  convergedAt, stoppedAfterFirstChase,
+  finalScrollTop: el.scrollTop, actualBottom,
+  landedOnRealTail: el.scrollTop>=actualBottom-1
+}}));
+"""
+    result = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    out = json.loads(result.stdout.strip().splitlines()[-1])
+    assert out["stoppedAfterFirstChase"], f"the first chase must converge and stop: {out}"
+    assert out["landedOnRealTail"], (
+        f"after a restart, a pinned reader must follow new content to the REAL tail, "
+        f"not be stranded at the collapsed height: {out}"
+    )
