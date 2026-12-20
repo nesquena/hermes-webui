@@ -10375,6 +10375,14 @@ function _smoothFollowBottom(el, fixedTarget){
         if(typeof _scheduleBottomRecheck==='function') _scheduleBottomRecheck(el);
         return;
       }
+      // If the reader is stranded far above the real tail (collapsed scrollHeight
+      // at convergence time), keep the rAF loop running and re-read the scrollHeight
+      // every frame. The virtualized rows will lay out and the tail will drop; the
+      // chase glides down to it continuously.
+      if(!readerAtBottom){
+        _smoothFollowRAF=requestAnimationFrame(step);
+        return;
+      }
       _smoothFollowRAF=requestAnimationFrame(step);
       return;
     }
