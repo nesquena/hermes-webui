@@ -19,6 +19,7 @@ import json
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlparse
 
 import api.profiles as profiles
@@ -63,8 +64,16 @@ def _handle_sessions(url):
 @pytest.fixture(autouse=True)
 def _clear_cache():
     routes._session_list_cache_clear()
+    before_sessions = dict(routes.SESSIONS)
+    with routes._RUNNING_CRON_LOCK:
+        before_crons = dict(routes._RUNNING_CRON_JOBS)
     yield
     routes._session_list_cache_clear()
+    routes.SESSIONS.clear()
+    routes.SESSIONS.update(before_sessions)
+    with routes._RUNNING_CRON_LOCK:
+        routes._RUNNING_CRON_JOBS.clear()
+        routes._RUNNING_CRON_JOBS.update(before_crons)
 
 
 def _row(
@@ -116,9 +125,22 @@ def _install_rows(monkeypatch, rows):
     monkeypatch.setattr(profiles, "get_active_profile_name", lambda: "default")
 
 
+def _live_session(*, profile="default", pending=None, stream_id=None):
+    return SimpleNamespace(
+        profile=profile,
+        pending_user_message=pending,
+        active_stream_id=stream_id,
+        pending_started_at=None,
+        updated_at=None,
+        last_message_at=None,
+    )
+
+
 def test_has_active_runs_true_for_webui_view_with_streaming_cli_row(monkeypatch):
-    rows = [_row("webui-1"), _row("cli-1", cli=True, streaming=True)]
+    rows = [_row("webui-1"), _row("cli-1", cli=True)]
     _install_rows(monkeypatch, rows)
+    routes.SESSIONS["cli-1"] = _live_session(stream_id="st-cli-1")
+    monkeypatch.setattr(routes, "_active_stream_ids", lambda: {"st-cli-1"})
 
     body = _handle_sessions(
         "http://example.com/api/sessions?sidebar_source=webui"
@@ -129,8 +151,10 @@ def test_has_active_runs_true_for_webui_view_with_streaming_cli_row(monkeypatch)
 
 
 def test_has_active_runs_true_for_cli_view_with_streaming_webui_row(monkeypatch):
-    rows = [_row("webui-1", streaming=True), _row("cli-1", cli=True)]
+    rows = [_row("webui-1"), _row("cli-1", cli=True)]
     _install_rows(monkeypatch, rows)
+    routes.SESSIONS["webui-1"] = _live_session(stream_id="st-webui-1")
+    monkeypatch.setattr(routes, "_active_stream_ids", lambda: {"st-webui-1"})
 
     body = _handle_sessions(
         "http://example.com/api/sessions?sidebar_source=cli"
@@ -153,9 +177,13 @@ def test_has_active_runs_false_when_profile_has_no_active_run(monkeypatch):
 
 @pytest.mark.parametrize("signal", ["cron_running", "has_pending_user_message"])
 def test_has_active_runs_covers_non_streaming_run_signals(monkeypatch, signal):
-    kwargs = {"cron": True} if signal == "cron_running" else {"pending": True}
-    rows = [_row("webui-1"), _row("cli-1", cli=True, **kwargs)]
+    rows = [_row("webui-1"), _row("cli-1", cli=True)]
     _install_rows(monkeypatch, rows)
+    if signal == "cron_running":
+        with routes._RUNNING_CRON_LOCK:
+            routes._RUNNING_CRON_JOBS["job-1"] = 1000.0
+    else:
+        routes.SESSIONS["cli-1"] = _live_session(pending="queued")
 
     body = _handle_sessions(
         "http://example.com/api/sessions?sidebar_source=webui"
@@ -165,8 +193,10 @@ def test_has_active_runs_covers_non_streaming_run_signals(monkeypatch, signal):
 
 
 def test_has_active_runs_survives_cache_projection(monkeypatch):
-    rows = [_row("webui-1"), _row("cli-1", cli=True, streaming=True)]
+    rows = [_row("webui-1"), _row("cli-1", cli=True)]
     _install_rows(monkeypatch, rows)
+    routes.SESSIONS["cli-1"] = _live_session(stream_id="st-cli-1")
+    monkeypatch.setattr(routes, "_active_stream_ids", lambda: {"st-cli-1"})
     url = "http://example.com/api/sessions?sidebar_source=webui"
 
     first = _handle_sessions(url).json_body()

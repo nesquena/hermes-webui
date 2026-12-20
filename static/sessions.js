@@ -3818,6 +3818,8 @@ function _sessionSourceLabel(filter, count) {
 function _clearSessionSourceTabCounts() {
   _serverWebuiSessionCount = null;
   _serverCliSessionCount = null;
+  _serverHasActiveRuns = null;
+  _serverHasOtherActiveRuns = null;
 }
 
 function _requestedSessionSidebarSource() {
@@ -5743,6 +5745,7 @@ let _archivedRowsLoadedLimit = SESSION_ARCHIVED_PAGE_SIZE;
 let _serverWebuiSessionCount = null;  // explicit server count for WebUI sessions
 let _serverCliSessionCount = null;    // explicit server count for CLI sessions
 let _serverHasActiveRuns = null;      // profile-wide active-run truth across buckets
+let _serverHasOtherActiveRuns = null; // active runs outside the returned sessions list
 let _sessionSourceFilter = 'webui';  // 'webui' keeps WebUI chats separate from read-only CLI sessions
 
 function _restoreShowAllProfiles(){
@@ -7795,6 +7798,9 @@ function _applySessionListPayload(sessData, projData, opts){
   _serverHasActiveRuns = Object.prototype.hasOwnProperty.call(sessData, 'has_active_runs')
     ? !!sessData.has_active_runs
     : null;
+  _serverHasOtherActiveRuns = Object.prototype.hasOwnProperty.call(sessData, 'has_other_active_runs')
+    ? !!sessData.has_other_active_runs
+    : null;
   // Capture server clock for clock-skew compensation (issue #1144).
   // server_time is epoch seconds from the server's time.time().
   // _serverTimeDelta = client - server, so (Date.now() - _serverTimeDelta)
@@ -8089,6 +8095,7 @@ async function _runRenderSessionListRefresh(opts, _gen){
       _allSessions = [];
       _sidebarReferenceSessions = [];
       _serverHasActiveRuns = null;
+      _serverHasOtherActiveRuns = null;
       _allSessionsScope = _curScope;
       _clearSessionSourceTabCounts();
       try{_updateActiveRunDot();}catch(_){}
@@ -14882,10 +14889,47 @@ function _updateActiveRunDot() {
         var live = LIVE_STREAMS[sid];
         return Boolean(live && live.source && live.source.readyState === 1);
     });
+    var viewedSid = (typeof S !== 'undefined' && S && S.session && S.session.session_id)
+        ? String(S.session.session_id)
+        : '';
+    var viewedOpenStream = Boolean(
+        viewedSid &&
+        typeof LIVE_STREAMS !== 'undefined' &&
+        LIVE_STREAMS &&
+        LIVE_STREAMS[viewedSid] &&
+        LIVE_STREAMS[viewedSid].source &&
+        LIVE_STREAMS[viewedSid].source.readyState === 1
+    );
+    var viewedSettledLocally = Boolean(
+        viewedSid &&
+        !(typeof S !== 'undefined' && S && S.busy) &&
+        !viewedOpenStream
+    );
+    var rows = (typeof _allSessions !== 'undefined' && Array.isArray(_allSessions)) ? _allSessions : [];
+    var hasStreamingFn = typeof _isSessionEffectivelyStreaming === 'function';
+    var viewedRowActiveInPayload = Boolean(
+        viewedSettledLocally &&
+        hasStreamingFn &&
+        rows.some(function(s) {
+            return s && String(s.session_id || '') === viewedSid && _isSessionEffectivelyStreaming(s);
+        })
+    );
+    var hasOtherRowStreaming = Boolean(
+        hasStreamingFn &&
+        rows.some(function(s) {
+            if (!s) return false;
+            if (viewedSettledLocally && String(s.session_id || '') === viewedSid) return false;
+            return _isSessionEffectivelyStreaming(s);
+        })
+    );
+    var hasOtherServerActive = typeof _serverHasOtherActiveRuns === 'boolean' && _serverHasOtherActiveRuns;
+    var serverTruthActive = (typeof _serverHasActiveRuns === 'boolean' && _serverHasActiveRuns) &&
+        !(viewedRowActiveInPayload && typeof _serverHasOtherActiveRuns === 'boolean' && !_serverHasOtherActiveRuns);
     var anyActive = !!(typeof S !== 'undefined' && S && S.busy) ||
         hasOpenLiveStream ||
-        (typeof _serverHasActiveRuns === 'boolean' && _serverHasActiveRuns) ||
-        (typeof _allSessions !== 'undefined' && Array.isArray(_allSessions) && typeof _isSessionEffectivelyStreaming === 'function' && _allSessions.some(_isSessionEffectivelyStreaming));
+        hasOtherServerActive ||
+        serverTruthActive ||
+        hasOtherRowStreaming;
     if (anyActive) {
         dot.className = 'active-run-dot';
         dot.title = 'Agent is running';

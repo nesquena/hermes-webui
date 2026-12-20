@@ -83,10 +83,12 @@ class TestActiveRunDotElement:
         assert '#activeRunDot.active-run-dot-hidden{display:inline-block;width:8px;height:8px' in css_no_spaces
 
     def test_css_idle_wrapper_collapses_for_narrow_titlebar(self):
-        """The reserved 12px wrapper must not steal the mobile source-badge floor
-        (test_issue8453 requires >=72px at 320px) while the dot is hidden."""
+        """The reserved 12px wrapper stays in-flow on desktop and moves out of
+        flex flow at @media (max-width: 640px) instead of collapsing globally."""
         css_no_spaces = STYLE_CSS.replace(' ', '').replace('\n', '').replace('\t', '')
-        assert '.app-titlebar-active-run:has(#activeRunDot.active-run-dot-hidden){display:none}' in css_no_spaces
+        assert '.app-titlebar-active-run:has(#activeRunDot.active-run-dot-hidden){display:none}' not in css_no_spaces
+        assert '.app-titlebar-left{position:relative;}' in css_no_spaces
+        assert '.app-titlebar-active-run{position:absolute;' in css_no_spaces
 
 
 class TestSetBusyChokepoint:

@@ -121,17 +121,29 @@ def _install_rows(monkeypatch, rows, builds):
     monkeypatch.setattr(profiles, "get_active_profile_name", lambda: "default")
 
 
+@pytest.fixture(autouse=True)
+def _clean_cron_jobs():
+    before = dict(routes._RUNNING_CRON_JOBS)
+    yield
+    with routes._RUNNING_CRON_LOCK:
+        routes._RUNNING_CRON_JOBS.clear()
+        routes._RUNNING_CRON_JOBS.update(before)
+
+
 def test_cached_response_clears_has_active_runs_when_the_run_stops(monkeypatch):
     builds = []
-    rows = [_row("webui-1"), _row("cli-1", cli=True, streaming=True)]
+    rows = [_row("webui-1"), _row("cron_job1_20261220_120000")]
     _install_rows(monkeypatch, rows, builds)
     url = "http://example.com/api/sessions?sidebar_source=webui"
 
+    with routes._RUNNING_CRON_LOCK:
+        routes._RUNNING_CRON_JOBS["job1"] = 0.0
     first = _handle_sessions(url).json_body()
     assert first["has_active_runs"] is True
     assert len(builds) == 1
 
-    rows[1]["is_streaming"] = False
+    with routes._RUNNING_CRON_LOCK:
+        routes._RUNNING_CRON_JOBS.pop("job1", None)
     second = _handle_sessions(url).json_body()
 
     assert len(builds) == 1, "the second call must be served from the cached payload"

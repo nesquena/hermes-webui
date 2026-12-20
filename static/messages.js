@@ -2690,6 +2690,7 @@ function closeLiveStream(sessionId, streamId, source, reconnecting=false){
   if(typeof hideLiveRunStatus==='function') hideLiveRunStatus(sessionId);
   try{if(live.source&&live.source.readyState!==2)live.source.close();}catch(_){ }
   delete LIVE_STREAMS[sessionId];
+  try{if(typeof _updateActiveRunDot==='function') _updateActiveRunDot();}catch(_){}
   _resumeSessionStreamAfterLiveChat(sessionId);
   // closeLiveStream() is called during session-switch teardown for any session
   // the user is no longer viewing. The stream is still active on the server,
