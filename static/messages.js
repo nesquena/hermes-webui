@@ -1277,6 +1277,10 @@ if(typeof document!=='undefined'){
 // setBusy(true) is only called after the first await inside send().
 let _sendInProgress = false;
 let _sendInProgressSid = null;  // session_id of the in-flight send
+// Draft text owned by the send currently in flight. The composer keeps this text
+// visible (yellow) until it is drawn in the stream, so a re-entrant Enter during
+// the pre-POST awaits would otherwise read the SAME text and queue it twice.
+let _inflightSubmittedText = null;
 // #9498: admission is per chat. The pair above is the lock of the chat sending
 // now. A send from another chat moves a lock already bound to chat A (A's
 // /api/chat/start still pending) into this set and takes the pair itself, so
@@ -1703,6 +1707,15 @@ async function send(){
   let _sendLockSid=null;  // the chat this invocation's lock is bound to, once known
   if (_sendInProgress) {
     const _text=_composerTextWithPendingSelections().trim();
+    // The composer deliberately keeps the in-flight send's text visible (yellow)
+    // until it is drawn in the stream, so a second Enter during the pre-POST
+    // awaits would read the SAME text and queue the same message twice. Swallow
+    // it instead.
+    if(_text && _inflightSubmittedText!==null && _text===String(_inflightSubmittedText).trim()){
+      const _el=$('msg');
+      if(_el){ _el.value=''; _el.style.background=''; _el.style.color=''; if(typeof autoResize==='function')autoResize(); }
+      return;
+    }
     // Use the in-flight session's sid, not the currently viewed session,
     // so the queued message goes to the chat that owns the active stream.
     const _targetSid=_sendInProgressSid||(S.session&&S.session.session_id);
@@ -2206,7 +2219,13 @@ async function send(){
   // signature from here down; no code path below re-reads $('msg').value on the
   // happy path.
   const _submittedDraftTextForClear=$('msg').value||'';
-  $('msg').value='';autoResize();
+  _inflightSubmittedText=_submittedDraftTextForClear;
+  // Keep the prompt VISIBLE (yellow) instead of clearing it here. Clearing
+  // immediately made the user's text vanish for the seconds the turn took to be
+  // drawn in the stream, which reads as "my prompt was lost". It is cleared in
+  // the optimistic pass below, once the provisional row is actually drawn.
+  const _composerEl=$('msg');
+  if(_composerEl){ _composerEl.style.background='#8a7500'; _composerEl.style.color='#fffce8'; }
 
   // #5912 gate CORE fix: snapshot the pending files that belong to THIS send
   // BEFORE the await, and upload exactly that snapshot. Otherwise a re-entrant /
@@ -2299,6 +2318,10 @@ async function send(){
     _appendProvisionalUserRow(userMsg);
     renderMessages();
     _stripProvisionalUserRows();
+    // The prompt is now drawn in the stream — only now is it safe to clear the
+    // composer. Clearing earlier made the text vanish for seconds.
+    if(_composerEl){ _composerEl.style.background=''; _composerEl.style.color=''; _composerEl.value=''; if(typeof autoResize==='function')autoResize(); }
+    _inflightSubmittedText=null;
     if(S.session&&!S.session.pending_started_at) S.session.pending_started_at=Date.now()/1000;
     if(typeof ensureLiveWorklogShell==='function') ensureLiveWorklogShell();
     else appendThinking('',{pending:true});
