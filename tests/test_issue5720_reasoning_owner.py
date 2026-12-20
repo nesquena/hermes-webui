@@ -275,8 +275,13 @@ def test_transport_recovery_paints_pending_token_before_retry(activity_mode):
     )
     assert "LAST WORDS BEFORE DROP" not in result["before_error"]
     assert "LAST WORDS BEFORE DROP" in result["during_reconnect"]
-    assert result["pending_frames"] == 0
     assert result["old_source_closed"] is True
+    # transparent_stream paints the live scene synchronously, so no frame is left
+    # dangling. compact_worklog defers the legacy prose-bubble hide into one rAF
+    # (incremental fold, 4b3959b4e) so the answer never blanks at the paragraph
+    # -> tool boundary; that single pending frame is the deferred hide.
+    expected_pending_frames = 0 if activity_mode == "transparent_stream" else 1
+    assert result["pending_frames"] == expected_pending_frames
     assert result["inflight_text"] == "LAST WORDS BEFORE DROP NEW connection"
     assert "LAST WORDS BEFORE DROP NEW connection" in result["after_reconnect"]
 
