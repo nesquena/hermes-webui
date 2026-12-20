@@ -21908,17 +21908,41 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
     _messageUserUnpinned=false;
     _scrollPinned=true;
     _nearBottomCount=2;
+    _reapplyBottomRelativeScrollAfterLayout(el, preBottom);
     return true;
   }
   const restoredTop=Math.max(0,Math.min(maxTop-preBottom,maxTop));
   el.scrollTop=restoredTop;
   if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(el);
+  _reapplyBottomRelativeScrollAfterLayout(el, preBottom);
   // Sync the tracking vars so sticky-unpin doesn't false-trigger, and keep the pin state.
   _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
   _messageUserUnpinned=false;
   _scrollPinned=true;
   _nearBottomCount=2;
   return true;
+}
+// #blank-jump-to-start: the synchronous scrollHeight read right after a virtualized
+// rebuild (renderMessages innerHTML wipe, the done-event render-window expand, the
+// live-scene fold) can be COLLAPSED — off-screen content-visibility:auto rows report
+// zero intrinsic-size reserves — so maxTop<=0 and the bottom-relative restore
+// Math.max(0,Math.min(maxTop-preBottom,maxTop)) clamps scrollTop to 0. The reader
+// lands at the very start of the transcript and the smooth chase then climbs back
+// through the entire session. Re-apply the bottom-relative gap one frame later, once
+// the rebuilt rows have been measured and scrollHeight is truthful, so a pinned reader
+// stays near the tail instead of being stranded at the top.
+function _reapplyBottomRelativeScrollAfterLayout(el, preBottom){
+  if(!el) return;
+  requestAnimationFrame(()=>{
+    if(!el.isConnected) return;
+    if(_messageUserUnpinned) return;
+    const maxTop=Math.max(0,el.scrollHeight-el.clientHeight);
+    const target=Math.max(0,Math.min(maxTop-(Number(preBottom)||0),maxTop));
+    if(el.scrollTop < target-40){
+      el.scrollTop=target;
+      _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
+    }
+  });
 }
 function _restoreMessageScrollSnapshot(snapshot){
   const el=$('messages');
@@ -22509,6 +22533,7 @@ function _scrollAfterMessageRender(preserveScroll, scrollSnapshot){
         _el.scrollTop=Math.max(0,Math.min(_maxTop-_preBottom,_maxTop));
         _lastScrollTop=_el.scrollTop;_lastMessageClientHeight=_el.clientHeight;
         if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(_el);
+        _reapplyBottomRelativeScrollAfterLayout(_el, _preBottom);
         return;
       }
     }
@@ -22565,6 +22590,7 @@ function _scrollAfterMessageRender(preserveScroll, scrollSnapshot){
       _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
       _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
       if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(el);
+      _reapplyBottomRelativeScrollAfterLayout(el, preBottom);
     }
     return;
   }
