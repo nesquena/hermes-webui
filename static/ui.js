@@ -23928,6 +23928,11 @@ function renderMessages(options){
         row.dataset.rawText=newRawText;
         row.innerHTML=nextRowHtml;
       }
+      // Store the combined text on this row so the NEXT adjacent steer can append
+      // to it instead of reading this row's stored message (which would lose the
+      // earlier steers in an A+B+C merge). Without this, three consecutive steers
+      // render as A(hidden), A+B(hidden), B+C(visible) — A disappears.
+      row._steerCombinedText=steerCombineText;
       // Reserve this user row's real off-screen height up front so a wipe-and-rebuild
       // does not collapse scrollHeight to the flat 96px estimate (the collapse that
       // clamps/re-anchors the viewport on mobile — #5637/#5638, both jump classes). Uses
