@@ -1,18 +1,16 @@
-"""Real-JS regression tests for the steer add/delete lifecycle (Joe, 2026-12-20).
+"""Real-JS regression tests for the steer add/delete lifecycle + status badge (Joe, 2026-12-20).
 
-Joe's directive: "Need tests for adding add deleting steers." The existing
-test_steer_display.py mirrors the JS logic in Python — it never runs the code the
-app actually executes (the greptile "Tests skip the app" review on PR #9701). These
+Joe's directives:
+- "Need tests for adding add deleting steers."
+- "immediately display a badge right above the steers saying 'Steer processing'"
+- "What ever number got handled should be removed from the 'Pending Steer' list."
+- The top-right processed badge "should be moved down right on top of 'pending
+  steer area' and it should replace the 'Steer Processing' badge we displayed."
+
+The existing test_steer_display.py mirrors the JS logic in Python and never runs
+the code the app executes (greptile "Tests skip the app" review on PR #9701). These
 tests extract the REAL functions from static/commands.js and run them through node,
 so they fail on the pre-fix tree and pass only on the fixed tree.
-
-Covers:
-- add a steer (_showSteerIndicator) and dedupe by text
-- delete a steer by id (_removePendingSteerById) + tombstone
-- remove on delivery failure (_removeSteerIndicator)
-- mark delivered (_markSteerDelivered)
-- rendered-match (_steerIsRendered) incl. text-parts content (the
-  "[object Object]" bug where String(content) on a parts array never matches)
 """
 
 import json
@@ -39,6 +37,8 @@ _FUNCS = [
     "_removeSteerIndicator",
     "_markSteerDelivered",
     "_steerIsRendered",
+    "_renderPendingSteerArea",
+    "_reappendSteerIndicator",
 ]
 
 
@@ -48,18 +48,35 @@ def _steer_harness(ops_js: str) -> str:
     const window = {{ _steerPending: [] }};
     const S = {{ session: {{ session_id: 'sess-1' }}, messages: [], activeStreamId: null, pendingFiles: [] }};
     const _steerDeletedTombstones = new Map();
+    const _els = {{}};
+    function _mkEl(tag){{
+      const el = {{
+        tag, id:'', className:'', textContent:'', dataset:{{}}, style:{{}},
+        firstChild:null, children:[], _html:'',
+        appendChild(c){{ this.children.push(c); if(!this.firstChild) this.firstChild=c; return c; }},
+        insertBefore(c,ref){{ this.children.unshift(c); this.firstChild=c; return c; }},
+        remove(){{ this._removed=true; }},
+        addEventListener(){{}}, setAttribute(){{}}, focus(){{}},
+        querySelector(){{return null;}}, querySelectorAll(){{return [];}}
+      }};
+      Object.defineProperty(el, 'innerHTML', {{
+        get(){{ return this._html; }},
+        set(v){{ this._html=v; if(v==='') this.children.length=0; }}
+      }});
+      return el;
+    }}
     const document = {{
-      getElementById: (id) => null,
-      createElement: (t) => ({{ className:'', textContent:'', dataset:{{}}, style:{{}},
-        appendChild(){{}}, addEventListener(){{}}, setAttribute(){{}}, focus(){{}} }})
+      getElementById(id){{ if(!_els[id]){{ _els[id]=_mkEl('div'); _els[id].id=id; }} return _els[id]; }},
+      createElement(tag){{ return _mkEl(tag); }},
+      addEventListener(){{}}
     }};
     function fetch(){{ return Promise.resolve({{ ok:true, json:()=>Promise.resolve({{deleted_steers:[]}}) }}); }}
+    function requestAnimationFrame(fn){{ fn(); }}
     function _stripSteerOobWrapper(t){{ return t; }}
     function _currentSessionId(){{ return 'sess-1'; }}
     function _currentStreamId(){{ return null; }}
     function _steerSegCount(){{ return 0; }}
     function _setupSteerResponseWatch(){{}}
-    function _renderPendingSteerArea(){{}}
     function _removeSteerFromStreamMessages(k){{}}
     function _applySteerDeleteFilter(){{ return false; }}
     function renderMessages(){{}}
@@ -76,6 +93,8 @@ def _steer_harness(ops_js: str) -> str:
     }}));
     """
 
+
+# --- add / delete lifecycle -------------------------------------------------
 
 def test_steer_add_dedupes_same_text():
     """Adding the same steer text twice must yield ONE pending entry (the
@@ -162,4 +181,65 @@ def test_steer_is_rendered_reads_text_parts():
     m = _run_node(_steer_harness(ops))
     assert m["result"] is True, (
         "text-parts content must be extracted; String(content) gives '[object Object]'"
+    )
+
+
+# --- status badge lifecycle (Joe's relocation directive) --------------------
+
+def test_steer_processing_badge_renders_above_rows():
+    """When the AI is working the steers, a 'Steer processing' badge renders
+    above the pending rows in the pending-steer area (moved down from the
+    top-right toast)."""
+    ops = """
+    _showSteerIndicator('Steer 1');
+    window._steerBadgeState='processing';
+    _renderPendingSteerArea();
+    const area = document.getElementById('steerPendingArea');
+    _result = area.children.map(c => ({cls: c.className, text: c.textContent}));
+    """
+    m = _run_node(_steer_harness(ops))
+    assert len(m["result"]) >= 1, "the pending area rendered something"
+    assert m["result"][0]["cls"].startswith("steer-status-badge"), (
+        "the status badge must render above the pending rows"
+    )
+    assert m["result"][0]["text"] == "Steer processing"
+
+
+def test_steer_promotion_sets_delivered_badge():
+    """Once a steer is promoted into the stream, the badge state becomes
+    'delivered' and the relocated badge replaces 'Steer processing'."""
+    ops = """
+    _showSteerIndicator('Steer 1');
+    window._steerBadgeState='processing';
+    S.messages = [{ role: 'user', content: 'Steer 1 delivered' }];
+    _reappendSteerIndicator();
+    const area = document.getElementById('steerPendingArea');
+    _result = {
+      badgeState: window._steerBadgeState,
+      children: area ? area.children.map(c => ({cls: c.className, text: c.textContent})) : null
+    };
+    """
+    m = _run_node(_steer_harness(ops))
+    assert m["result"]["badgeState"] == "delivered", (
+        "promotion must flip the badge state to 'delivered'"
+    )
+    assert any(c["text"] == "Steer delivered" for c in m["result"]["children"]), (
+        "the relocated 'Steer delivered' badge must render in the pending area"
+    )
+
+
+def test_handled_steers_removed_from_pending_list():
+    """Joe: 'What ever number got handled should be removed from the Pending
+    Steer list.' Only the steers that reached the stream (promoted) leave the
+    pending list; unhandled ones stay."""
+    ops = """
+    _showSteerIndicator('Steer 1');
+    _showSteerIndicator('Steer 2');
+    S.messages = [{ role: 'user', content: 'Steer 1 delivered' }];
+    _reappendSteerIndicator();
+    _result = window._steerPending.filter(s => !s.permanent).map(s => s.text);
+    """
+    m = _run_node(_steer_harness(ops))
+    assert m["result"] == ["Steer 2"], (
+        "only the handled (promoted) steer leaves the pending list"
     )

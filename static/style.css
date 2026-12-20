@@ -2518,6 +2518,9 @@
   .steer-pending-row{opacity:.72;color:var(--text);}
   .steer-permanent-box{background:var(--accent-bg);border:1px solid var(--accent-bg-strong);border-left:3px solid var(--accent-text);border-radius:6px;margin:6px 0;color:var(--text);}
   .steer-badge{display:inline-block;font-size:10px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--accent-text);background:var(--accent-bg);border:1px solid var(--accent-bg-strong);border-radius:4px;padding:1px 6px;vertical-align:middle;line-height:1.6;font-style:normal;flex-shrink:0;}
+  .steer-status-badge{align-self:flex-start;font-size:10px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;border-radius:4px;padding:2px 8px;line-height:1.6;margin-bottom:2px;}
+  .steer-status-processing{color:var(--accent-text);background:var(--accent-bg);border:1px solid var(--accent-bg-strong);}
+  .steer-status-delivered{color:var(--muted);background:var(--hover-bg);border:1px solid var(--border);}
   .steer-delete-btn{flex-shrink:0;align-self:center;border:none;background:transparent;color:var(--muted);cursor:pointer;font-size:0.9rem;line-height:1;padding:2px 4px;border-radius:4px;}
   .steer-delete-btn:hover{color:var(--text);background:var(--hover-bg);}
   /* Steer recovery bar: dismissible after failure, same lifecycle as steer-indicator */

@@ -396,10 +396,10 @@ class TestFrontendWiring:
         assert "_steerSetComposerStatusForOwner(ownerSid,t('uploading')||'Uploading…')" in steer_helpers
         assert "_steerSetComposerStatusForOwner(ownerSid,'')" in steer_helpers
         assert "function _steerIndicatorText" in steer_helpers
-        assert "_showSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot))" in try_body, (
+        assert "_markSteerDelivered(_steerIndicatorText(originalMsg,pendingFilesSnapshot))" in try_body, (
             "visible steer indicator must use original text or a file-only display label, not attachment tool instructions"
         )
-        assert "_showSteerIndicator(steerText)" not in try_body
+        assert "_markSteerDelivered(steerText)" not in try_body
 
     def test_file_steer_indicator_omits_attachment_tool_note(self):
         import json
@@ -429,6 +429,7 @@ class TestFrontendWiring:
             function showToast(){{}}
             function renderTray(){{}}
             function _showSteerIndicator(text){{indicatorText = text;}}
+            function _markSteerDelivered(text){{indicatorText = text;}}
             function _showSteerRecovery(){{}}
             function _clearComposerDraft(){{}}
             async function uploadPendingFiles(){{return [{{path:'/tmp/a.pdf'}}];}}
@@ -478,6 +479,7 @@ class TestFrontendWiring:
             function showToast(){{}}
             function renderTray(){{}}
             function _showSteerIndicator(text){{indicatorText = text;}}
+            function _markSteerDelivered(text){{indicatorText = text;}}
             function _showSteerRecovery(){{}}
             function _clearComposerDraft(){{}}
             async function uploadPendingFiles(){{return [{{path:'/tmp/a.pdf'}}];}}
@@ -529,6 +531,7 @@ class TestFrontendWiring:
             function showToast(){{}}
             function renderTray(){{trayRenders += 1;}}
             function _showSteerIndicator(){{indicatorCalls += 1;}}
+            function _markSteerDelivered(){{}}
             function _showSteerRecovery(){{}}
             function _clearComposerDraft(sid,text,files){{draftClears.push({{sid,text,files}});}}
             async function uploadPendingFiles(options){{

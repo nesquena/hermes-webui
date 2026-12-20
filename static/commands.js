@@ -1862,14 +1862,24 @@ function _renderPendingSteerArea(){
     // (promoted to a stream row) or the user deletes it.
     return true;
   });
+  // Relocated steer status badge (Joe): "Steer processing" while the AI is working
+  // the steers, "Steer delivered" once they are handled — moved down from the
+  // top-right toast onto the pending-steer area.
+  const badgeState=window._steerBadgeState||null;
   let area=document.getElementById('steerPendingArea');
-  if(!pending.length){ if(area) area.remove(); return; }
+  if(!pending.length&&!badgeState){ if(area) area.remove(); return; }
   // Pending steers live in the COMPOSER (bottom prompt box), not the scrolling
   // transcript — they read as a pending prompt attached to the input. They only
   // move into the stream (permanent box) once the AI responds to them.
   const box=document.getElementById('composerBox'); if(!box) return;
   if(!area){ area=document.createElement('div'); area.id='steerPendingArea'; area.className='steer-pending-area'; box.insertBefore(area, box.firstChild); }
   area.innerHTML='';
+  if(badgeState){
+    const badge=document.createElement('div');
+    badge.className='steer-status-badge steer-status-'+badgeState;
+    badge.textContent=badgeState==='processing'?'Steer processing':'Steer delivered';
+    area.appendChild(badge);
+  }
   pending.forEach(s=>{
     const row=document.createElement('div'); row.className='steer-pending-row'; row.dataset.steerId=s.id;
     const icon=document.createElement('span'); icon.className='steer-badge'; icon.textContent='Steer';
@@ -2105,6 +2115,17 @@ function _reappendSteerIndicator(){
   pending.forEach(s=>{
     if(!s.permanent && _steerIsRendered(s)){ s.permanent=true; s.permSegs=segs; promoted=true; }
   });
+  if(promoted){
+    // The relocated badge replaces "Steer processing" with "Steer delivered" once
+    // the steer is promoted into the stream. Transient (like the old toast): clear
+    // it after a short beat so it doesn't linger over the composer.
+    window._steerBadgeState='delivered';
+    if(window._steerBadgeClearTimer) clearTimeout(window._steerBadgeClearTimer);
+    window._steerBadgeClearTimer=setTimeout(()=>{
+      window._steerBadgeState=null;
+      if(typeof _renderPendingSteerArea==='function') _renderPendingSteerArea();
+    },2500);
+  }
   _renderPendingSteerArea();
   // Fix: a promoted steer must appear in the stream. The done-event render can
   // build its rows before the steer is promoted here (or before the steer lands
@@ -2595,7 +2616,12 @@ async function _trySteer(msg, explicitSteer){
       // it never re-adds, so a steer deleted while the POST was in flight stays gone.
       _markSteerDelivered(_steerIndicatorText(originalMsg,pendingFilesSnapshot));
     }
-    showToast(t('cmd_steer_delivered'),2500);
+    // Relocated steer status badge (Joe): the top-right "delivered" toast moves
+    // down onto the pending-steer area as "Steer processing" while the AI works
+    // the steer, then "Steer delivered" once it is promoted into the stream.
+    // typeof-guarded: the node test harnesses eval _trySteer without a window global.
+    if(typeof window!=='undefined')window._steerBadgeState='processing';
+    if(typeof _renderPendingSteerArea==='function') _renderPendingSteerArea();
     return true;
   }
   if(result&&result.fallback==='gateway_steer_queued'&&typeof queueSessionMessage==='function'){
