@@ -10305,11 +10305,26 @@ function _smoothFollowBottom(el, fixedTarget){
       // velocity so the next chase (when scrollIfPinned is called again) starts
       // from a non-zero velocity instead of from 0. This prevents the viewport
       // from barely moving while new text grows below it.
-      _lastScrollTop=el.scrollTop; _smoothFollowRAF=0;
+      _lastScrollTop=el.scrollTop;
       // The landed target may have been read from a collapsed scrollHeight and
-      // sit above the real tail. Re-check the actual bottom after layout
-      // settles; resume the chase if the real tail is still below us.
-      if(typeof _scheduleBottomRecheck==='function') _scheduleBottomRecheck(el);
+      // sit above the real tail. Instead of stopping and letting the bottom
+      // recheck resume it 150ms later (a stop -> wait -> go stutter), keep the
+      // rAF loop running so the catch-up to the true bottom is continuous: as
+      // the virtualized rows lay out and the tail drops, the chase glides down
+      // to it. Stop only once the bottom has held still for a few frames.
+      const stableFrames=(el.__smoothStableTarget===target)?(el.__smoothStableFrames||0)+1:0;
+      el.__smoothStableTarget=target;
+      el.__smoothStableFrames=stableFrames;
+      if(stableFrames>=4){
+        _smoothFollowRAF=0;
+        el.__smoothStableFrames=0;
+        el.__smoothStableTarget=null;
+        // Safety net: if the bottom still moved after we stopped, the recheck
+        // resumes the chase to the actual bottom.
+        if(typeof _scheduleBottomRecheck==='function') _scheduleBottomRecheck(el);
+        return;
+      }
+      _smoothFollowRAF=requestAnimationFrame(step);
       return;
     }
     // Ease the velocity toward the speed needed to close the gap. The cap is
