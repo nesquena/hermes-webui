@@ -18071,26 +18071,55 @@ function _anchorSceneMergeToolRows(prev, row){
   if(!Object.keys(nextArgs).length&&Object.keys(prevArgs).length) mergedTool.args=prevArgs;
   const prevPreview=String(prevTool.preview||prevPayload.preview||'').trim();
   const nextText=String(row&&row.text||'').trim();
-  const nextSnippet=String(nextTool.snippet||nextPayload.snippet||nextPayload.result||nextPayload.output||'').trim();
   const nextStatus=String(row&&row.status||'').toLowerCase();
-  const nextLooksLikeResult=!!nextSnippet||(
+  const prevFailed=!!(
+    prevTool.is_error||prevPayload.is_error||prev.is_error
+    ||['error','failed'].includes(String(prev.status||'').toLowerCase())
+  );
+  const nextFailed=!!(
+    nextTool.is_error||nextPayload.is_error||row.is_error
+    ||['error','failed'].includes(nextStatus)
+  );
+  const prevSnippet=String(prevTool.snippet||prevPayload.snippet||prev.snippet||'').trim();
+  const nextSnippet=String(nextTool.snippet||nextPayload.snippet||nextPayload.result||nextPayload.output||row.snippet||'').trim();
+  const nextLooksLikeResult=!!nextSnippet||nextFailed||(
     !!nextText&&nextStatus&&nextStatus!=='running'&&nextStatus!=='pending'
   );
   if(prevPreview&&nextLooksLikeResult){
     mergedTool.preview=prevTool.preview||prevPayload.preview||prevPreview;
     if(!mergedPayload.preview) mergedPayload.preview=prevPayload.preview||prevPreview;
   }
-  if(nextSnippet) mergedTool.snippet=nextTool.snippet||nextPayload.snippet||nextPayload.result||nextPayload.output||nextSnippet;
-  else{
+  const mergedSnippet=nextSnippet?String(nextTool.snippet||nextPayload.snippet||nextPayload.result||nextPayload.output||row.snippet||nextSnippet):(prevTool.snippet||prevPayload.snippet||prev.snippet||'');
+  if(nextSnippet){
+    mergedTool.snippet=mergedSnippet;
+    if(!mergedPayload.snippet) mergedPayload.snippet=mergedSnippet;
+  }else{
     if(prevTool.snippet) mergedTool.snippet=prevTool.snippet;
     if(prevPayload.snippet) mergedPayload.snippet=prevPayload.snippet;
   }
-  return Object.assign({},prev,row,{
+  const preserveFailure=prevFailed&&!nextFailed&&!nextSnippet;
+  if(preserveFailure){
+    mergedTool.is_error=true;
+    mergedPayload.is_error=true;
+  }
+  const resolvedStartedAt=row.started_at??prev.started_at;
+  const resolvedToolStartedAt=nextTool.started_at??prevTool.started_at??resolvedStartedAt;
+  if(resolvedToolStartedAt!==undefined&&resolvedToolStartedAt!==null) mergedTool.started_at=resolvedToolStartedAt;
+  const out=Object.assign({},prev,row,{
     row_id:prev.row_id||row.row_id,
     order_index:prev.order_index??row.order_index,
     payload:mergedPayload,
     tool:mergedTool,
   });
+  if(mergedSnippet||prev.snippet!==undefined||row.snippet!==undefined) out.snippet=mergedSnippet;
+  if(preserveFailure){
+    out.is_error=true;
+    out.status=prev.status||'error';
+    if(mergedPayload&&typeof mergedPayload==='object') mergedPayload.status=prev.status||'error';
+  }
+  if(prev.kind==='tool_completed'&&!nextSnippet&&!nextFailed) out.kind=prev.kind;
+  if(resolvedStartedAt!==undefined) out.started_at=resolvedStartedAt;
+  return out;
 }
 function _appendWorklogStep(group, anchor, cards, thinkingText, opts){
   const list=_toolWorklogListEl(group);
@@ -23669,8 +23698,10 @@ function renderMessages(options){
         const patchSnippet=_cliPatchSnippetFromArgs(name,args);
         const resultSnippet=resultsByTid[tid]||tc.snippet||tc.result||tc.output||persistedSnippetByTid[tid]||'';
         const argsSnap=_toolArgsSnapshot(args);
+        const partialPreview=typeof tc.preview==='string'?tc.preview:'';
         derived.push(copyLiveToolMetadata({
           name,
+          ...(partialPreview?{preview:partialPreview}:{}),
           snippet:_cliToolCardSnippet(resultSnippet,patchSnippet),
           is_diff:_cliToolCardHasDiffSnippet(resultSnippet,patchSnippet),
           tid,
@@ -23711,8 +23742,10 @@ function renderMessages(options){
           const patchSnippet=_cliPatchSnippetFromArgs(name,args);
           const resultSnippet=_cliToolResultSnippet(tc.snippet||tc.result||tc.output||'');
           const argsSnap=_toolArgsSnapshot(args,4);
+          const partialPreview=typeof tc.preview==='string'?tc.preview:'';
           derived.push(copyLiveToolMetadata({
             name,
+            ...(partialPreview?{preview:partialPreview}:{}),
             snippet:_cliToolCardSnippet(resultSnippet,patchSnippet),
             is_diff:_cliToolCardHasDiffSnippet(resultSnippet,patchSnippet),
             tid,
@@ -25021,15 +25054,15 @@ function buildToolCard(tc){
   const detailLeadLabel=typeof _toolDetailLeadLabel==='function'?_toolDetailLeadLabel(toolKind):(toolKind==='shell'?'Shell':'Input');
   const detailLead=detailLeadText?`<div class="tool-card-detail-lead"><div class="tool-card-detail-lead-label">${esc(detailLeadLabel)}</div><pre>${esc(detailLeadText)}</pre></div>`:'';
   const argsEntries=tc.args&&Object.keys(tc.args).length?Object.entries(tc.args):[];
+  const visibleArgs=(detailLeadText&&toolKind==='shell')?[]:argsEntries;
   const invocationPreview=String((tc&&tc.preview)||'').trim();
   const hasPreviewInArgs=!!invocationPreview&&argsEntries.some(([,v])=>{
     const sv=(typeof v==='string'?v:(v===undefined||v===null?'':JSON.stringify(v))).trim();
     return sv===invocationPreview;
   });
-  const baseVisibleArgs=(detailLeadText&&toolKind==='shell')?[]:argsEntries;
-  const visibleArgs=(invocationPreview&&!hasPreviewInArgs&&!detailLeadText)
-    ? [['preview', invocationPreview], ...baseVisibleArgs]
-    : baseVisibleArgs;
+  const detailArgs=(invocationPreview&&!hasPreviewInArgs&&!detailLeadText)
+    ? [['preview', invocationPreview], ...visibleArgs]
+    : visibleArgs;
   row.innerHTML=`
     <div class="${cardClass}">
       <div class="tool-card-header"${headerClick}>
@@ -25041,8 +25074,8 @@ function buildToolCard(tc){
       </div>
       ${hasDetail?`<div class="tool-card-detail">
         ${detailLead}
-        ${visibleArgs.length?`<div class="tool-card-args">${
-          visibleArgs.map(([k,v])=>{
+        ${detailArgs.length?`<div class="tool-card-args">${
+          detailArgs.map(([k,v])=>{
             let sv=String(v);
             if(typeof _redactToolTargetLabel==='function'){ try{ sv=_redactToolTargetLabel(sv); }catch(e){} }
             return `<div class="tool-arg-pair"><span class="tool-arg-key">${esc(k)}</span><span class="tool-arg-val">${esc(sv)}</span></div>`;
