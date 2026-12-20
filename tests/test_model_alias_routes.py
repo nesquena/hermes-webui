@@ -1782,7 +1782,11 @@ def test_goal_kickoff_routes_resolved_alias_to_gateway(monkeypatch):
     assert started[0]["model"] == "shared-model"
     assert started[0]["model_provider"] == "openai-codex"
     assert started[0]["external_runtime_owned"] is True
-    assert "east-secret" not in json.dumps(started)
+    # on_admitted is a runtime callback, not routing data. Check every routed
+    # field for credential leakage without trying to JSON-encode the callback.
+    routed_payload = {k: v for k, v in started[0].items() if k != "on_admitted"}
+    assert "east-secret" not in json.dumps(routed_payload)
+    assert callable(started[0].get("on_admitted"))
     assert restored == []
 
 

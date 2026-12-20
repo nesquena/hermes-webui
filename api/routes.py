@@ -32302,6 +32302,36 @@ def _handle_goal_command(handler, body):
     )
     workspace = model = model_provider = normalized_model = None
     explicit_model_pick = bool(body.get("explicit_model_pick"))
+    # #9404: the session resolved above is OUTSIDE the admission lock. LRU
+    # eviction (or a concurrent writer) can replace it before the canonical
+    # object is resolved, so an explicit pick is intent until on_admitted
+    # applies it to that canonical object. Copying this stale object would
+    # discard metadata saved in the gap.
+    _admitted_intents = []
+
+    def _record_explicit_pick_intent() -> None:
+        if not explicit_model_pick:
+            return
+        try:
+            from api.models import model_explicit_pick_signature as _mk_sig
+
+            _pick_signature = _mk_sig(model, model_provider)
+            s.model_explicit_pick_signature = _pick_signature
+            _admitted_intents.append(
+                lambda admitted, _sig=_pick_signature: setattr(
+                    admitted, "model_explicit_pick_signature", _sig
+                )
+            )
+        except Exception:
+            pass
+
+    def _apply_admitted_intents(admitted, _stream_id=None):
+        # Runs under the session lock on the canonical object, before pending
+        # state is saved. Launch-failure cleanup restores the pre-launch
+        # snapshot on that same canonical object if the worker cannot start.
+        for _intent in _admitted_intents:
+            _intent(admitted)
+
     previous_goal_state = None
     if will_kickoff:
         try:
@@ -32342,12 +32372,7 @@ def _handle_goal_command(handler, body):
         # /goal launch after a deliberate custom-provider pick must survive a
         # cold streaming catalog exactly like /api/chat/start does; otherwise the
         # provider reverts to the profile default mid-session.
-        try:
-            if explicit_model_pick:
-                from api.models import model_explicit_pick_signature as _mk_sig
-                s.model_explicit_pick_signature = _mk_sig(model, model_provider)
-        except Exception:
-            pass
+        _record_explicit_pick_intent()
         previous_goal_state = goal_state_snapshot(s.session_id, profile_home=profile_home)
 
     def _legacy_goal_update(session_id: str, _action: str, text: str) -> dict:
@@ -32475,14 +32500,7 @@ def _handle_goal_command(handler, body):
                 profile=getattr(s, "profile", None),
                 explicit_model_pick=explicit_model_pick,
             )
-            # #6703 parity: same explicit-pick signature stamping on the
-            # kickoff-prompt fallback resolution path as /api/chat/start.
-            try:
-                if explicit_model_pick:
-                    from api.models import model_explicit_pick_signature as _mk_sig
-                    s.model_explicit_pick_signature = _mk_sig(model, model_provider)
-            except Exception:
-                pass
+            _record_explicit_pick_intent()
         gateway_owned = webui_gateway_chat_enabled(get_config())
         try:
             stream_response = _start_run(
@@ -32497,6 +32515,7 @@ def _handle_goal_command(handler, body):
                 route="/api/goal",
                 gateway_chat_enabled=gateway_owned,
                 goal_related=True,
+                on_admitted=_apply_admitted_intents,
             )
         except Exception:
             _rollback_goal_after_failed_kickoff()
