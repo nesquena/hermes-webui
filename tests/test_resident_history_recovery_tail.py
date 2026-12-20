@@ -204,6 +204,7 @@ def _listener(
         let _oldestIdx={pre_oldest_idx};
         let _messagesTruncated={json.dumps(pre_messages_truncated)};
         const _streamDisplay=()=>({json.dumps(streamed_answer)});
+        const window={{}};
         {statements}
         const _loadAllApiCalls=[];
         let _loadingOlder=false;
@@ -211,7 +212,6 @@ def _listener(
         const _bumpMessagesGeneration=()=>{{}};
         const _syncToolCallsForLoadedMessages=()=>{{}};
         const _advanceVisibleBaselineForServerKnownRows=()=>{{}};
-        const window={{}};
         async function api(path){{_loadAllApiCalls.push(path);return null;}}
         const _result=()=>({{
           sessionId:S.session&&S.session.session_id,
