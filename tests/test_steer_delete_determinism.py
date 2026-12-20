@@ -41,6 +41,16 @@ global.fetch = (url, opts) => {
 };
 // _removePendingSteerById guards on window.fetch but calls the bare fetch().
 global.window.fetch = global.fetch;
+// P1 fix (#9): the delete POST now goes through the global api() helper rather
+// than the bare fetch(), so it resolves against document.baseURI and reaches the
+// handler under a subpath mount. api() resolves to the PARSED body (not a
+// Response with .json()), so the stub returns the JSON object directly.
+global.apiCalls = [];
+global.api = (url, opts) => {
+  global.apiCalls.push({ url, method: opts && opts.method, body: opts && opts.body });
+  return Promise.resolve({ ok: true, removed: 1, deleted_steers: ['steer 1'] });
+};
+global.window.api = global.api;
 let renderCount = 0;
 global.renderMessages = () => { renderCount++; };
 global._stripSteerOobWrapper = (t) => String(t || '').replace(/^\[OUT-OF-BAND USER MESSAGE[^\]]*\]\s*/i, '').trim();
@@ -99,8 +109,8 @@ out.userRowsAfterRepopulate = S.messages.filter(m => m.role === 'user').length;
 window._applySteerDeleteFilter();
 out.userRowsAfterFilter = S.messages.filter(m => m.role === 'user').length;
 // 6. the delete was persisted to the database via /api/session/delete-steer
-await new Promise(r => setTimeout(r, 10)); // let the fetch .then chain settle
-out.deleteSteerApiCalls = fetchCalls.map(c => ({ url: c.url, body: JSON.parse(c.body) }));
+await new Promise(r => setTimeout(r, 10)); // let the api() .then chain settle
+out.deleteSteerApiCalls = apiCalls.map(c => ({ url: c.url, method: c.method, body: JSON.parse(c.body) }));
 // 7. page reload: tombstone map cleared, re-seeded from the DB record
 _steerDeletedTombstones.clear();
 S.session = { session_id: 'sess1', deleted_steers: ['steer 1'] };
@@ -144,7 +154,9 @@ class TestSteerDeleteDeterminism:
 
     def test_delete_tombstones_the_key(self, driver_path):
         out = _run(driver_path)
-        assert out["tombstonesAfterDelete"] == ["steer 1"], out
+        # P1 fix (#5): the tombstone key is scoped by the owning session so a
+        # delete in one chat cannot suppress the same text in another chat.
+        assert out["tombstonesAfterDelete"] == ["sess1|steer 1"], out
 
     def test_delete_removes_from_transcript(self, driver_path):
         out = _run(driver_path)
@@ -168,6 +180,8 @@ class TestSteerDeleteDeterminism:
 
     def test_tombstone_survives_reload(self, driver_path):
         # After a reload the tombstone map is re-seeded from the database record
-        # (session.deleted_steers), not from browser storage.
+        # (session.deleted_steers), not from browser storage. The re-seed scopes
+        # each bare-text record with the owning session id (P1 fix #5), matching
+        # the key shape _removePendingSteerById wrote.
         out = _run(driver_path)
-        assert out["tombstonesAfterReload"] == ["steer 1"], out
+        assert out["tombstonesAfterReload"] == ["sess1|steer 1"], out

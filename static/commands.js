@@ -1827,9 +1827,12 @@ function _seedSteerTombstonesFromSession(){
   try{
     const sess=(typeof S!=='undefined'&&S&&S.session)?S.session:null;
     if(!sess) return;
+    const sid=sess.session_id||'';
     const ds=sess.deleted_steers;
     if(Array.isArray(ds)){
-      for(const k of ds){ if(k&&!_steerDeletedTombstones.has(k)) _steerDeletedTombstones.set(k,Date.now()); }
+      // P1 fix (#5): scope the tombstone key by session. A delete in chat A must
+      // not hide a steer with the same text in chat B.
+      for(const k of ds){ const tk=sid+'|'+k; if(k&&!_steerDeletedTombstones.has(tk)) _steerDeletedTombstones.set(tk,Date.now()); }
     }
   }catch(_e){}
 }
@@ -1918,12 +1921,16 @@ function _setupSteerResponseWatch(){
 function _showSteerIndicator(text,opts){
   const cleaned=_stripSteerOobWrapper(text);
   const key=String(cleaned||'').trim().toLowerCase();
+  // P1 fix (#5): scope the tombstone key by session so a delete in one chat does
+  // not suppress re-send of the same text in another chat.
+  const sid=(opts&&opts.sessionId)||((typeof S!=='undefined'&&S&&S.session&&S.session.session_id)||'');
+  const tombKey=sid+'|'+key;
   // Deterministic delete. An acceptance must never resurrect a deleted steer;
   // a fresh send of the same text clears the tombstone so re-send still works.
   if(opts&&opts.fromAcceptance){
-    if(_steerDeletedTombstones.has(key)) return;
+    if(_steerDeletedTombstones.has(tombKey)) return;
   }else{
-    _steerDeletedTombstones.delete(key);
+    _steerDeletedTombstones.delete(tombKey);
   }
   // Dedupe: if a steer with the same text is already pending, don't push again.
   // This prevents the double-display when _showSteerIndicator is called both
@@ -1975,6 +1982,8 @@ function _removeSteerFromStreamMessages(key){
 window._applySteerDeleteFilter=function(){
   if(typeof S==='undefined'||!Array.isArray(S.messages)) return false;
   if(!_steerDeletedTombstones||!_steerDeletedTombstones.size) return false;
+  // P1 fix (#5): only this session's tombstones apply to the current transcript.
+  const curSid=(S.session&&S.session.session_id)||'';
   const rawText=(m)=>Array.isArray(m.content)?m.content.map(p=>typeof p==='string'?p:(p&&p.text)||'').join(''):String(m.content||'');
   const normText=(m)=>_stripSteerOobWrapper(String(rawText(m)).replace(/^\[Workspace::v1:[^\]]*\]\s*/,'')).trim().toLowerCase();
   const before=S.messages.length;
@@ -1982,7 +1991,7 @@ window._applySteerDeleteFilter=function(){
     if(!m||m.role!=='user') return true;
     const isSteer=m.display_kind==='steer'||rawText(m).includes('[OUT-OF-BAND USER MESSAGE');
     if(!isSteer) return true;
-    return !_steerDeletedTombstones.has(normText(m));
+    return !_steerDeletedTombstones.has(curSid+'|'+normText(m));
   });
   return S.messages.length!==before;
 };
@@ -2031,29 +2040,30 @@ function _removePendingSteerById(id){
     const s=list[idx];
     list.splice(idx,1);
     const key=String(s.text||'').trim().toLowerCase();
+    // P1 fix (#5): scope the tombstone by the steer's owning session.
+    const sid=s.sessionId||((typeof S!=='undefined'&&S.session)?S.session.session_id:null);
+    const tombKey=(sid||'')+'|'+key;
     if(key){
-      _steerDeletedTombstones.set(key,Date.now());
+      _steerDeletedTombstones.set(tombKey,Date.now());
       _removeSteerFromStreamMessages(key);
       // Persist the deletion in the database. Fire-and-forget: the local hide
       // is immediate; the server record ensures the merge won't re-append it
       // and that the delete survives a reload on any machine.
-      const sid=(typeof S!=='undefined'&&S.session)?S.session.session_id:null;
-      if(sid&&window.fetch){
-        fetch('/api/session/delete-steer',{
+      // P1 fix (#9): use the global api() helper, which resolves the path against
+      // document.baseURI, so the POST reaches the handler under a subpath mount
+      // (the raw root-absolute fetch('/api/...') missed it there).
+      if(sid&&typeof api==='function'){
+        api('/api/session/delete-steer',{
           method:'POST',
-          headers:{'Content-Type':'application/json'},
+          retries:0,
           body:JSON.stringify({session_id:sid,text:s.text})
-        }).then(r=>{
-          if(r.ok){
-            // Merge the server's deleted_steers into the local tombstone set so
-            // the filter stays in sync even if the server added other entries.
-            return r.json();
-          }
-          return null;
         }).then(data=>{
           if(data&&Array.isArray(data.deleted_steers)){
+            // Merge the server's deleted_steers into the local tombstone set so
+            // the filter stays in sync even if the server added other entries.
             data.deleted_steers.forEach(k=>{
-              if(k&&!_steerDeletedTombstones.has(k)) _steerDeletedTombstones.set(k,Date.now());
+              const tk=(sid||'')+'|'+k;
+              if(k&&!_steerDeletedTombstones.has(tk)) _steerDeletedTombstones.set(tk,Date.now());
             });
             // Re-apply the filter in case the server removed rows the local
             // window still shows (e.g. duplicates the merge hadn't collapsed yet).
@@ -2515,6 +2525,14 @@ async function _trySteer(msg, explicitSteer){
     ? _chatPayloadModelState()
     : {model:(typeof S!=='undefined'&&S.session&&S.session.model)||'',model_provider:(typeof S!=='undefined'&&S.session&&S.session.model_provider)||''};
   if(!ownerSid){showToast(t('no_active_session'));return false;}
+  // P1 fix (#2): claim this request's staged files NOW, before the slow upload,
+  // so a second send during the upload cannot reuse them. The first request keeps
+  // them out of S.pendingFiles until it accepts; they are restored on failure below.
+  if(_steerOwnerIsCurrent(ownerSid)&&typeof S!=='undefined'&&Array.isArray(S.pendingFiles)&&pendingFilesSnapshot.length){
+    const _claimed=new Set(pendingFilesSnapshot);
+    const _remaining=S.pendingFiles.filter(f=>!_claimed.has(f));
+    if(_remaining.length!==S.pendingFiles.length){S.pendingFiles=_remaining;if(typeof renderTray==='function')renderTray();}
+  }
   let steerText=originalMsg;
   try{
     steerText=await _steerTextWithPendingFiles(originalMsg,ownerSid,pendingFilesSnapshot);
@@ -2524,6 +2542,13 @@ async function _trySteer(msg, explicitSteer){
       if(inp){
         inp.value=_steerRestoreText(originalMsg,explicitSteer);
         if(typeof autoResize==='function')autoResize();
+      }
+      // P1 fix (#2): restore the claimed files — the upload failed, nothing was
+      // delivered, so the user can retry with them still attached.
+      if(typeof S!=='undefined'&&Array.isArray(S.pendingFiles)&&pendingFilesSnapshot.length){
+        const _have=new Set(S.pendingFiles);
+        const _back=pendingFilesSnapshot.filter(f=>!_have.has(f));
+        if(_back.length){S.pendingFiles=[..._back,...S.pendingFiles];}
       }
       if(typeof renderTray==='function')renderTray();
       // P1 fix (#4982749957, #4982753159): Remove the optimistic steer entry
@@ -2542,6 +2567,13 @@ async function _trySteer(msg, explicitSteer){
       if(inp){
         inp.value=_steerRestoreText(originalMsg,explicitSteer);
         if(typeof autoResize==='function')autoResize();
+      }
+      // P1 fix (#2): restore the claimed files — no steer text was produced, so
+      // nothing was delivered; the user can retry with them still attached.
+      if(typeof S!=='undefined'&&Array.isArray(S.pendingFiles)&&pendingFilesSnapshot.length){
+        const _have=new Set(S.pendingFiles);
+        const _back=pendingFilesSnapshot.filter(f=>!_have.has(f));
+        if(_back.length){S.pendingFiles=[..._back,...S.pendingFiles];}
       }
       if(typeof renderTray==='function')renderTray();
       // P1 fix (#4982749957, #4982753159): Remove the optimistic steer entry
@@ -2659,6 +2691,13 @@ async function _trySteer(msg, explicitSteer){
       inp.value=restoreText;
       if(typeof _noteComposerDraftPayload==='function')_noteComposerDraftPayload(ownerSid,restoreText,pendingFilesSnapshot);
       if(typeof autoResize==='function')autoResize();
+    }
+    // P1 fix (#2): the files were claimed at submit; on failure restore them so
+    // the user can Queue or Interrupt with them still attached.
+    if(typeof S!=='undefined'&&Array.isArray(S.pendingFiles)&&pendingFilesSnapshot.length){
+      const _have=new Set(S.pendingFiles);
+      const _back=pendingFilesSnapshot.filter(f=>!_have.has(f));
+      if(_back.length){S.pendingFiles=[..._back,...S.pendingFiles];}
     }
     if(typeof renderTray==='function')renderTray();
   }else if(restored){

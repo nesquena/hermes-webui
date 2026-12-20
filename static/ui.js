@@ -23886,8 +23886,29 @@ function renderMessages(options){
         const pending=window._steerPendingList();
         const contentText=String(m.display_content||m.content||'').trim();
         const contentHead=contentText.slice(0,60).toLowerCase();
-        const isPending=pending.some(s=>!s.permanent&&String(s.text||'').trim().toLowerCase().slice(0,60)===contentHead);
+        // P1 fix (#4): match the specific delivered steer row, not every user
+        // message sharing the first 60 characters. An earlier ordinary prompt
+        // ("continue") must stay visible while a steer with the same text is
+        // pending. Composer steers persist as display_kind='steer' (or carry the
+        // OOB/marker frame in content); ordinary prompts carry neither.
+        const isPending=_isSteerRow(m)&&pending.some(s=>!s.permanent&&String(s.text||'').trim().toLowerCase().slice(0,60)===contentHead);
         if(isPending){
+          // P1 fix (#3): row is null when node recycling is off (the normal render
+          // path), so create it before touching style. Without this the pending
+          // steer throws a TypeError and renderMessages stops rebuilding.
+          if(!row){
+            row=document.createElement('div');
+            row.className='msg-row';
+            row.id=_userMessageDomId(rawIdx);
+            row.dataset.msgIdx=rawIdx;
+            const _smi=_messageSessionIndexForRawIdx(rawIdx);
+            row.dataset.sessionMsgIdx=_smi===null?'':_smi;
+            row.dataset.messageAnchorKey=_messageViewportAnchorKeyForMessage(m);
+            row.dataset.role='user';
+            if(isDisplayOnlyRow) row.dataset.displayOnly='1'; else delete row.dataset.displayOnly;
+            row.dataset.rawText=contentText;
+            row.innerHTML=`<div class="msg-body">${_getCachedRender(contentText,isUser)}</div>`;
+          }
           row.style.display='none';
           inner.appendChild(row);
           userRows.set(rawIdx, row);
@@ -23897,6 +23918,9 @@ function renderMessages(options){
       // Steer combining: if this is a steer and the previous rendered message was also
       // a steer, combine them into one row. All adjacent steers combine — no topic analysis.
       let steerCombineText=String(displayContent).trim();
+      // P1 fix (#1): track the group's first message index so an edit can replace the
+      // whole displayed group instead of truncating at this row's own index.
+      let steerGroupFirstRawIdx=rawIdx;
       if(_isSteerRow(m)&&vi>0){
         const prevEntry=renderVisWithIdx[vi-1];
         if(prevEntry&&_isSteerRow(prevEntry.m)){
@@ -23944,6 +23968,14 @@ function renderMessages(options){
             // Mark this row as a combined group so the next steer can append to it
             // instead of reading the stored message.
             if(prevRow) prevRow.style.display='none';
+            // P1 fix (#1): record the group's first message. If the previous row was
+            // itself a combined group, inherit its first index; otherwise the group
+            // starts at the previous steer.
+            if(prevRow&&typeof prevRow._steerGroupFirstRawIdx==='number'){
+              steerGroupFirstRawIdx=prevRow._steerGroupFirstRawIdx;
+            }else{
+              steerGroupFirstRawIdx=prevRawIdx;
+            }
           }
         }
       }
@@ -23983,6 +24015,11 @@ function renderMessages(options){
       // earlier steers in an A+B+C merge). Without this, three consecutive steers
       // render as A(hidden), A+B(hidden), B+C(visible) — A disappears.
       row._steerCombinedText=steerCombineText;
+      // P1 fix (#1): record the group span so editMessage replaces the whole displayed
+      // group. The offset is relative to this row's own index, so it survives the
+      // data-msg-idx re-basing #2184 does at edit time.
+      row._steerGroupFirstRawIdx=steerGroupFirstRawIdx;
+      row.dataset.steerGroupOffset=String(Math.max(0,rawIdx-steerGroupFirstRawIdx));
       // Reserve this user row's real off-screen height up front so a wipe-and-rebuild
       // does not collapse scrollHeight to the flat 96px estimate (the collapse that
       // clamps/re-anchors the viewport on mobile — #5637/#5638, both jump classes). Uses
@@ -26243,7 +26280,14 @@ function editMessage(btn) {
     // Re-read the row's index at send time: history can load (e.g. the outline
     // opening) after the edit opened, which re-bases data-msg-idx (#2184).
     if(typeof _rowCurrentRawIdx==='function') msgIdx = _rowCurrentRawIdx(row, msgIdx);
-    await submitEdit(msgIdx, newText);
+    // P1 fix (#1): a combined steer row (A+B+C) displays several messages but
+    // carries the last one's index. Truncating at the row's own index keeps the
+    // earlier steers in history and resends the combined text, repeating the
+    // earlier instructions. Replace the whole displayed group: truncate at the
+    // group's first message. The offset is relative to the row's own index, so it
+    // survives the re-basing above.
+    const groupOffset = parseInt(row.dataset.steerGroupOffset||'0', 10) || 0;
+    await submitEdit(Math.max(0, msgIdx - groupOffset), newText);
   };
   bar.querySelector('.msg-edit-cancel').onclick = () => cancelEdit(row, originalText, body);
 

@@ -135,7 +135,10 @@ def test_steer_delete_removes_by_id_and_tombstones():
     m = _run_node(_steer_harness(ops))
     assert len(m["pending"]) == 1, f"delete should leave 1 steer, got {len(m['pending'])}"
     assert m["pending"][0]["text"] == "Steer 2"
-    assert "steer 1" in m["tombstoned"], "deleted steer text must be tombstoned"
+    assert "sess-1|steer 1" in m["tombstoned"], (
+        "deleted steer text must be tombstoned under its OWNING SESSION key "
+        "(P1 fix #5: a delete in chat A must not suppress the same text in chat B)"
+    )
 
 
 def test_steer_remove_on_failure_drops_pending():
