@@ -418,3 +418,95 @@ process.stdout.write(JSON.stringify(settled.activity_rows[0]));
     assert row["snippet"] == "Traceback: exit code 1"
     assert row["tool"]["snippet"] == "Traceback: exit code 1"
     assert row["started_at"] == 1700000000
+
+
+def test_settlement_preserves_failed_tool_when_backfill_has_snippet_and_default_success():
+    """`_anchorSceneToolRowFromCall` defaults missing `is_error` to false and
+    `status` to 'completed' even when `snippet` is populated. Merging that row
+    into a recorded failure must keep `status` and `is_error` failed."""
+    messages_js = REPO_ROOT / "static" / "messages.js"
+    script = r"""
+'use strict';
+const fs = require('fs');
+const uiSrc = fs.readFileSync(process.argv[1], 'utf8');
+const msgSrc = fs.readFileSync(process.argv[2], 'utf8');
+function extractFunc(src, name) {
+  const start = src.indexOf('function ' + name + '(');
+  if (start < 0) throw new Error(name + ' not found');
+  let i = src.indexOf('{', start) + 1;
+  let depth = 1;
+  while (depth && i < src.length) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}') depth--;
+    i++;
+  }
+  return src.slice(start, i);
+}
+const _anchorSceneCleanText = value => String(value || '').replace(/\s+/g, ' ').trim();
+const _anchorSceneTextKey = value => _anchorSceneCleanText(value).toLowerCase();
+const _anchorSceneActiveMode = () => 'transparent_stream';
+const _anchorSceneFinalAnswerText = msg => String((msg && msg.content) || '');
+const _anchorSceneRowsByMessageIndex = () => new Map([[1, [{
+  role: 'tool',
+  kind: 'tool_completed',
+  text: 'run command',
+  tool_call_id: 'tc-fail-2',
+  row_id: 'r-fail-2',
+  local_id: 'tc-fail-2',
+  status: 'completed',
+  snippet: 'Permission denied',
+  is_error: false,
+  started_at: null,
+  tool: { id: 'tc-fail-2', name: 'terminal', args: {}, preview: 'cat /root/secret', snippet: 'Permission denied', is_error: false, done: true },
+  payload: { tid: 'tc-fail-2', name: 'terminal', args: {}, preview: 'cat /root/secret', snippet: 'Permission denied', is_error: false, status: 'completed', done: true },
+}]]]);
+const _anchorSceneMessageRef = msg => JSON.stringify(msg);
+const _anchorSceneRowDisplayHintForMode = () => 'chronological_activity';
+const _anchorSceneRowLooksLikeFinalAnswer = () => false;
+const _anchorSceneRowTextOverlapsExisting = () => false;
+const _anchorSceneMessageRowsHaveThinking = () => false;
+const _anchorSceneTurnDurationForSettlement = () => undefined;
+const _anchorSceneExistingRowKey = eval('(' + extractFunc(msgSrc, '_anchorSceneExistingRowKey') + ')');
+const _anchorSceneRowHasLiveIdentity = eval('(' + extractFunc(msgSrc, '_anchorSceneRowHasLiveIdentity') + ')');
+const _anchorSceneSettleLiveRunningRow = eval('(' + extractFunc(msgSrc, '_anchorSceneSettleLiveRunningRow') + ')');
+const _anchorSceneMergeToolRows = eval('(' + extractFunc(uiSrc, '_anchorSceneMergeToolRows') + ')');
+const _completeSettledAnchorSceneForTurn = eval('(' + extractFunc(msgSrc, '_completeSettledAnchorSceneForTurn') + ')');
+
+const messages = [
+  { role: 'user', content: 'run' },
+  { role: 'assistant', content: 'failed' },
+];
+const projected = {
+  version: 'activity_scene_v1',
+  mode: 'transparent_stream',
+  identity: { session_id: 's1', stream_id: 'st1' },
+  lifecycle: { status: 'completed', terminal_state: 'completed' },
+  final_answer: 'failed',
+  activity_rows: [{
+    role: 'tool',
+    kind: 'tool_completed',
+    text: 'run command',
+    tool_call_id: 'tc-fail-2',
+    row_id: 'r-fail-2',
+    local_id: 'tc-fail-2',
+    status: 'error',
+    snippet: '',
+    is_error: true,
+    started_at: 1700000001,
+    tool: { id: 'tc-fail-2', name: 'terminal', args: {}, preview: 'cat /root/secret', snippet: '', is_error: true, done: true },
+    payload: { tid: 'tc-fail-2', name: 'terminal', args: {}, preview: 'cat /root/secret', snippet: '', is_error: true, status: 'error', done: true },
+  }],
+};
+const settled = _completeSettledAnchorSceneForTurn(messages, 1, projected);
+process.stdout.write(JSON.stringify(settled.activity_rows[0]));
+"""
+    res = subprocess.run([NODE, "-e", script, str(UI_JS), str(messages_js)], capture_output=True, text=True, timeout=15)
+    assert res.returncode == 0, res.stderr
+    row = json.loads(res.stdout)
+    assert row["status"] == "error"
+    assert row["is_error"] is True
+    assert row["tool"]["is_error"] is True
+    assert row["payload"]["is_error"] is True
+    assert row["snippet"] == "Permission denied"
+    assert row["tool"]["snippet"] == "Permission denied"
+    assert row["started_at"] == 1700000001

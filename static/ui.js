@@ -18097,7 +18097,7 @@ function _anchorSceneMergeToolRows(prev, row){
     if(prevTool.snippet) mergedTool.snippet=prevTool.snippet;
     if(prevPayload.snippet) mergedPayload.snippet=prevPayload.snippet;
   }
-  const preserveFailure=prevFailed&&!nextFailed&&!nextSnippet;
+  const preserveFailure=prevFailed&&!nextFailed;
   if(preserveFailure){
     mergedTool.is_error=true;
     mergedPayload.is_error=true;

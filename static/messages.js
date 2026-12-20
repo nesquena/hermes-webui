@@ -4523,7 +4523,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
               if(pt.snippet) mergedTool.snippet=pt.snippet;
               if(pp.snippet) mergedPayload.snippet=pp.snippet;
             }
-            const preserveFailure=prevFailed&&!nextFailed&&!nextSnippet;
+            const preserveFailure=prevFailed&&!nextFailed;
             if(preserveFailure){
               mergedTool.is_error=true;
               mergedPayload.is_error=true;
