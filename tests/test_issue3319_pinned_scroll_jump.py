@@ -96,6 +96,62 @@ console.log(JSON.stringify({{stoppedAtTop: el.scrollTop===0, steps}}));
     assert b["stoppedAtTop"], f"chase must stop when reader unpins: {b}"
 
 
+@_node_tests
+def test_smooth_follow_bottom_lands_on_actual_bottom_not_stale():
+    """The fine-scroll chase must finish on the ACTUAL bottom, not a stale one.
+
+    When the chase converges against a collapsed scrollHeight (virtualized
+    content-visibility rows still reporting zero intrinsic-size reserves), it
+    lands above the real tail and stops. The bottom recheck must then resume the
+    chase once layout settles and carry it to the true bottom -- the "fine scroll
+    loses the bottom" bug (reader stranded short, forced to scroll manually)."""
+    fn_src = _extract_fn(UI_JS, "_smoothFollowBottom")
+    recheck_src = _extract_fn(UI_JS, "_scheduleBottomRecheck")
+    script = f"""
+let pending=[]; let raf=0;
+global.requestAnimationFrame=(cb)=>{{ pending.push(cb); return ++raf; }};
+global.cancelAnimationFrame=()=>{{}};
+let timers=[];
+global.setTimeout=(cb,ms)=>{{ timers.push(cb); return timers.length; }};
+global.clearTimeout=()=>{{}};
+let _messageUserUnpinned=false; let _scrollPinned=true;
+let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0; let _bottomRecheckTimer=0;
+// The element starts with a COLLAPSED scrollHeight: only a 20px scrollable tail.
+const el={{ scrollHeight:320, clientHeight:300, scrollTop:0 }};
+{fn_src}
+{recheck_src}
+_smoothFollowBottom(el);
+let steps=0;
+while(pending.length && steps<500){{ const cb=pending.shift(); cb(); steps++; }}
+const staleBottom=el.scrollHeight-el.clientHeight;
+const convergedAt=el.scrollTop;
+// The virtualized rows lay out: the real tail is far below where we stopped.
+el.scrollHeight=1000;
+// Fire the pending bottom-recheck timer (the 150ms settle).
+const fired=timers.splice(0);
+fired.forEach(cb=>cb());
+// Run the resumed chase to convergence against the real bottom.
+steps=0;
+while(pending.length && steps<500){{ const cb=pending.shift(); cb(); steps++; }}
+const actualBottom=el.scrollHeight-el.clientHeight;
+console.log(JSON.stringify({{
+  staleBottom, convergedAt, actualBottom,
+  landedOnActual: el.scrollTop>=actualBottom-1,
+  stoppedShortBeforeRecheck: convergedAt<actualBottom-1
+}}));
+"""
+    result = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    out = json.loads(result.stdout.strip().splitlines()[-1])
+    assert out["stoppedShortBeforeRecheck"], (
+        f"the collapsed-scrollHeight chase must stop short of the real tail first: {out}"
+    )
+    assert out["landedOnActual"], (
+        f"the bottom recheck must carry the chase to the ACTUAL bottom, not the "
+        f"stale one: {out}"
+    )
+
+
 def _run_scroll_if_pinned(*, bottom_distance: int) -> dict:
     """Run the real scrollIfPinned body against mocked collaborators.
 
