@@ -556,7 +556,9 @@ class TestFrontendWiring:
               assert.strictEqual(S.session.session_id, 'B');
               assert.strictEqual(S.pendingFiles.length, 1);
               assert.strictEqual(S.pendingFiles[0].name, 'b.pdf');
-              assert.strictEqual(trayRenders, 0);
+              // P1 fix (#2): the staged file is claimed out of S.pendingFiles at
+              // submit (before the slow upload), which re-renders the tray once.
+              assert.strictEqual(trayRenders, 1);
               assert.strictEqual(indicatorCalls, 0);
               assert.strictEqual(draftClears.length, 1);
               assert.strictEqual(draftClears[0].sid, 'A');
@@ -777,10 +779,15 @@ class TestFrontendWiring:
               if(switchDuringAwait){{
                 assert.strictEqual(S.session.session_id, 'B');
                 assert.deepStrictEqual(S.pendingFiles, [replacementFile]);
-                assert.strictEqual(globalThis.__trayRenders.count, 0);
+                // P1 fix (#2): the submit-time claim re-renders the tray once;
+                // the queued branch skips its own render because the user is no
+                // longer looking at the owning session.
+                assert.strictEqual(globalThis.__trayRenders.count, 1);
               }}else{{
                 assert.deepStrictEqual(S.pendingFiles, [replacementFile]);
-                assert.strictEqual(globalThis.__trayRenders.count, 1);
+                // Two renders: the submit-time claim (#2), then the queued
+                // branch dropping the delivered file from the tray.
+                assert.strictEqual(globalThis.__trayRenders.count, 2);
               }}
               delete globalThis.__draftClears;
               delete globalThis.__trayRenders;
