@@ -234,11 +234,12 @@ const doc = {
   fonts: { ready: Promise.resolve() },
 };
 
-const store = {};
+const store = %(pre_store)s;
 const LS = {
   getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
   setItem: (k, v) => { store[k] = String(v); },
   removeItem: (k) => { delete store[k]; },
+  clear: () => { for (const k of Object.keys(store)) delete store[k]; },
   key: (i) => Object.keys(store)[i] || null,
   get length() { return Object.keys(store).length; },
 };
@@ -327,6 +328,14 @@ function sidebar() {
 
 const out = {};
 
+// ── startup hydration from persisted storage (reload path) ────────────────
+out.reload_state = {
+  flag: run('_showUnreadOnly'),
+  checked: run('document.getElementById("sessionUnreadToggle").checked'),
+  stored: run('(function(){ try { return localStorage.getItem("hermes-show-unread-only"); } catch (_e) { return null; } })()'),
+};
+
+
 // ── i18n: production setLocale + applyLocaleToDOM over the shipped markup ──
 out.locale = (function () {
   const result = {};
@@ -374,6 +383,8 @@ reset([], null);
 run('_activeProject = "proj-6590";');
 run('renderSessionListFromCache();');
 out.project_zero = JSON.parse(sidebar());
+run('_setUnreadOnly(true);');
+out.project_zero_unread = JSON.parse(sidebar());
 
 // ── (e1) active session is READ but must stay visible ──────────────────────
 reset([
@@ -395,6 +406,34 @@ markViewed('childrow', 1);
 run('_setUnreadOnly(true);');
 out.child_unread_parent_retained = JSON.parse(sidebar());
 
+// ── pinned read row stays visible (the filter never hides pinned rows) ─────
+reset([
+  { session_id: 'pinread', title: 'PinnedRead', message_count: 2, pinned: true, updated_at: Date.now() / 1000, session_source: 'webui' },
+  { session_id: 'plainread', title: 'PlainRead', message_count: 2, updated_at: Date.now() / 1000, session_source: 'webui' },
+], null);
+markViewed('pinread', 2);
+markViewed('plainread', 2);
+run('_setUnreadOnly(true);');
+out.pinned_read_retained = JSON.parse(sidebar());
+
+// ── render signature must change when the unread-only toggle flips ──────────
+reset([
+  { session_id: 'sigread', title: 'SigRead', message_count: 2, updated_at: Date.now() / 1000, session_source: 'webui' },
+], null);
+markViewed('sigread', 2);
+out.sig_filter_off = run('_sessionListRenderSignature()');
+run('_setUnreadOnly(true);');
+out.sig_filter_on = run('_sessionListRenderSignature()');
+
+// ── persistence: toggle writes storage and restore reads it back ────────────
+reset([], null);
+run('_setUnreadOnly(true);');
+out.persist_after_set = run('localStorage.getItem("hermes-show-unread-only")');
+run('_showUnreadOnly = false; _restoreUnreadOnly();');
+out.persist_after_restore = run('_showUnreadOnly');
+run('_setUnreadOnly(false);');
+out.persist_off = run('localStorage.getItem("hermes-show-unread-only")');
+
 // ── control: an unread row stays visible with the filter on ────────────────
 reset([
   { session_id: 'unread1', title: 'Unread', message_count: 6, updated_at: Date.now() / 1000, session_source: 'webui' },
@@ -409,12 +448,13 @@ process.stdout.write(JSON.stringify(out));
 """
 
 
-def _run_harness(locale_probe: list[str]) -> dict:
+def _run_harness(locale_probe: list[str], pre_store: dict[str, str] | None = None) -> dict:
     assert NODE is not None
     script = _HARNESS % {
         "repo": str(REPO),
         "markup": _toggle_markup(),
         "locale_probe": locale_probe,
+        "pre_store": json.dumps(pre_store or {}),
     }
     result = subprocess.run(
         [NODE, "-e", script],
@@ -430,6 +470,11 @@ def _run_harness(locale_probe: list[str]) -> dict:
 @pytest.fixture(scope="module")
 def harness():
     return _run_harness(["en", "pt", "de"])
+
+
+@pytest.fixture(scope="module")
+def reload_harness():
+    return _run_harness(["en"], pre_store={"hermes-show-unread-only": "1"})
 
 
 def test_every_locale_block_defines_the_toggle_strings():
@@ -482,9 +527,10 @@ def test_cli_source_with_zero_rows_keeps_only_the_cli_note(harness):
 
 
 def test_project_filter_with_zero_rows_keeps_only_the_project_note(harness):
-    out = harness["project_zero"]
-    assert out["rows"] == 0
-    assert out["notes"] == ["No sessions in this project yet."], out["notes"]
+    for phase in ("project_zero", "project_zero_unread"):
+        out = harness[phase]
+        assert out["rows"] == 0, phase
+        assert out["notes"] == ["No sessions in this project yet."], f"{phase}: {out['notes']}"
 
 
 def test_active_session_is_retained_even_when_read(harness):
@@ -500,3 +546,34 @@ def test_read_parent_with_unread_child_is_retained(harness):
 def test_unread_row_stays_visible_with_the_filter_on(harness):
     out = harness["unread_visible"]
     assert out["titles"] == ["Unread"], f"expected only the unread row, got {out['titles']}"
+
+
+def test_default_load_starts_with_the_filter_off(harness):
+    state = harness["reload_state"]
+    assert state["flag"] is False
+    assert state["checked"] is False
+    assert state["stored"] is None
+
+
+def test_persisted_toggle_is_restored_and_checked_on_load(reload_harness):
+    state = reload_harness["reload_state"]
+    assert state["stored"] == "1"
+    assert state["flag"] is True, "the persisted unread-only toggle must be restored on load"
+    assert state["checked"] is True, "the toggle checkbox must hydrate from the persisted value"
+
+
+def test_pinned_read_row_stays_visible_with_the_filter_on(harness):
+    out = harness["pinned_read_retained"]
+    assert out["titles"] == ["PinnedRead"], f"a pinned read row must survive the filter, got {out['titles']}"
+
+
+def test_render_signature_changes_when_the_filter_toggle_flips(harness):
+    assert harness["sig_filter_off"] != harness["sig_filter_on"], (
+        "the session list render signature must include _showUnreadOnly"
+    )
+
+
+def test_toggle_persists_and_restores_the_unread_filter(harness):
+    assert harness["persist_after_set"] == "1"
+    assert harness["persist_after_restore"] is True
+    assert harness["persist_off"] == "0"

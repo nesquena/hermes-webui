@@ -7785,6 +7785,7 @@ function _sessionListRenderSignature(){
       _activeSessionIdForSidebar(),
       search,
       _sessionSourceFilter,
+      !!_showUnreadOnly,
       !!_sessionSelectMode,
       (window._sidebarDensity==='detailed'?'d':'c'),
       !!_showAllProfiles,
@@ -11154,25 +11155,26 @@ function renderSessionListFromCache(){
   }
   // Unread-only filter: when active, hide sessions that have no unread state.
   // Always keep the active session visible so the user never loses track of it.
-  let filteredSessions = sessions;
+  const orderedSessions=[...sessions].sort(_sessionSidebarSortCompare);
+  let visibleSessions=orderedSessions;
   if(_showUnreadOnly){
-    const activeSidForFilter = _activeSessionIdForSidebar();
-    filteredSessions = sessions.filter(s => {
-      if(activeSidForFilter && _sessionLineageContainsSession(s, activeSidForFilter)) return true;
-      return _hasUnreadForSession(s) || !!s._child_session_has_unread;
+    const activeSidForFilter=_activeSessionIdForSidebar();
+    visibleSessions=orderedSessions.filter(s=>{
+      if(s.pinned) return true;
+      if(activeSidForFilter&&_sessionLineageContainsSession(s,activeSidForFilter)) return true;
+      return _hasUnreadForSession(s)||!!s._child_session_has_unread;
     });
   }
-  const orderedSessions=[...filteredSessions].sort(_sessionSidebarSortCompare);
   // Empty state when unread-only filter hides everything
-  if(_showUnreadOnly && sessions.length > 0 && orderedSessions.length === 0){
+  if(_showUnreadOnly && sessions.length > 0 && visibleSessions.length === 0){
     const empty=document.createElement('div');
     empty.className='session-empty-note';
     empty.textContent=typeof t === 'function' ? t('no_unread_conversations') : 'No unread conversations.';
     list.appendChild(empty);
   }
   // Separate pinned from unpinned
-  const pinned=orderedSessions.filter(s=>s.pinned);
-  const unpinned=orderedSessions.filter(s=>!s.pinned);
+  const pinned=visibleSessions.filter(s=>s.pinned);
+  const unpinned=visibleSessions.filter(s=>!s.pinned);
   // Date grouping: Pinned / Today / Yesterday / This week / Last week / Older
   const now=_serverNowMs();
   // Collapse state: in-memory authority, localStorage as best-effort
