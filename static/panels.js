@@ -10057,8 +10057,13 @@ async function _autosavePreferencesSettings(payload){
     }
     if(payload&&Object.prototype.hasOwnProperty.call(payload,'fade_text_effect')) window._fadeTextEffect=!!payload.fade_text_effect;
     if(payload&&Object.prototype.hasOwnProperty.call(payload,'show_subagent_sessions')){
-      window._showSubagentSessions=!!(saved&&saved.show_subagent_sessions!==false);
-      if(typeof renderSessionList==='function') void renderSessionList();
+      const prevShowSubagent=window._showSubagentSessions!==false;
+      const nextShowSubagent=!!(saved&&saved.show_subagent_sessions!==false);
+      window._showSubagentSessions=nextShowSubagent;
+      if(nextShowSubagent!==prevShowSubagent){
+        if(typeof renderSessionListFromCache==='function') renderSessionListFromCache();
+        else if(typeof renderSessionList==='function') void renderSessionList();
+      }
     }
     if(saved&&Object.prototype.hasOwnProperty.call(saved,'pinned_sessions_limit')) window._pinnedSessionsLimit=parseInt(saved.pinned_sessions_limit,10)||3;
     if(payload&&payload.show_tps!==undefined){
@@ -14204,7 +14209,7 @@ async function saveSettings(andClose){
   const showCronSessions=!!($('settingsShowCronSessions')||{}).checked;
   const showWebhookSessions=!!($('settingsShowWebhookSessions')||{}).checked;
   const showKanbanSessions=!!($('settingsShowKanbanSessions')||{}).checked;
-  const showSubagentSessions=!!($('settingsShowSubagentSessions')||{}).checked;
+  const showSubagentSessions=(($('settingsShowSubagentSessions')||{}).checked)!==false;
   const showPreviousMessagingSessions=!!($('settingsShowPreviousMessagingSessions')||{}).checked;
   const pinnedSessionsLimit=parseInt(($('settingsPinnedSessionsLimit')||{}).value,10)||3;
   const pw=($('settingsPassword')||{}).value;

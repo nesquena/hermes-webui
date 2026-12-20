@@ -326,3 +326,105 @@ def test_toggling_the_preference_swaps_nested_visibility_for_the_same_payload():
     assert out["backOn"]["children"]["webui_parent"] == ["delegated_child"], out["backOn"]
     for state in ("on", "off", "backOn"):
         assert out[state]["top"] == ["webui_parent"], (state, out[state])
+
+
+# ── 2026-12-19 review follow-ups (HTML copy, autosave repaint, Save guard) ──
+
+
+def test_index_html_subagent_description_matches_locale_copy():
+    """The inline fallback copy in index.html is shown before i18n applies; it
+    must not promise the parent-expansion behaviour the locale copy dropped."""
+    assert "through their parent" not in INDEX_HTML
+    lines = [ln for ln in INDEX_HTML.splitlines() if 'data-i18n="settings_desc_subagent_sessions"' in ln]
+    assert lines, "settings_desc_subagent_sessions fallback copy missing from index.html"
+    assert EXPECTED_EN_DESC in lines[0], lines[0]
+
+
+def test_subagent_field_sits_at_top_level_not_under_cli_sessions():
+    """show_subagent_sessions is independent of show_cli_sessions, so its field
+    must be flush with the other top-level settings fields (no margin-left)."""
+    lines = [ln for ln in INDEX_HTML.splitlines() if 'id="settingsShowSubagentSessionsField"' in ln]
+    assert lines, "settingsShowSubagentSessionsField missing from index.html"
+    assert "margin-left" not in lines[0], lines[0]
+    assert 'class="settings-field"' in lines[0], lines[0]
+
+
+def test_save_settings_missing_checkbox_keeps_the_default_on():
+    """A missing checkbox must not coerce undefined to a saved false."""
+    assert "const showSubagentSessions=!!($('settingsShowSubagentSessions')||{}).checked;" not in PANELS_JS
+    assert "const showSubagentSessions=(($('settingsShowSubagentSessions')||{}).checked)!==false;" in PANELS_JS
+
+
+_PANELS_PREAMBLE = r"""
+const src = __PANELS_JS__;
+function extractAsyncFunc(name) {
+  const re = new RegExp('function\\s+' + name + '\\s*\\(');
+  const m = src.search(re);
+  if (m < 0) throw new Error(name + ' not found');
+  const start = (src.slice(Math.max(0, m - 6), m) === 'async ') ? m - 6 : m;
+  let i = src.indexOf('{', m);
+  let depth = 1; i++;
+  while (depth > 0 && i < src.length) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}') depth--;
+    i++;
+  }
+  return src.slice(start, i);
+}
+global.window = global;
+global.document = { documentElement: { dataset: {} } };
+global.$ = function(){ return null; };
+global._settingsDirty = false;
+global._settingsHermesDefaultModelOnOpen = '';
+global._settingsHermesDefaultModelProviderOnOpen = null;
+global._settingsPreferencesAutosaveRetryPayload = null;
+global._setPreferencesAutosaveStatus = function(){};
+const calls = { cache: 0, list: 0 };
+global.renderSessionList = function(){ calls.list++; return Promise.resolve(); };
+global.renderSessionListFromCache = function(){ calls.cache++; };
+global._enqueueSettingsPost = function(req){ return Promise.resolve(JSON.parse(req.body)); };
+eval(extractAsyncFunc('_autosavePreferencesSettings'));
+"""
+
+
+def _run_panels_node(scenario: str) -> dict:
+    assert NODE is not None
+    source = _PANELS_PREAMBLE.replace("__PANELS_JS__", json.dumps(PANELS_JS)) + scenario
+    result = subprocess.run(
+        [NODE],
+        input=source,
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr)
+    return json.loads(result.stdout.strip())
+
+
+@needs_node
+def test_autosave_repaints_sidebar_only_when_the_subagent_value_changes():
+    """_preferencesPayloadFromUi() sends show_subagent_sessions on every
+    autosave, so an unchanged value must not refetch /api/sessions."""
+    out = _run_panels_node(
+        "(async()=>{\n"
+        "const r={};\n"
+        "window._showSubagentSessions=true; calls.cache=0; calls.list=0;\n"
+        "await _autosavePreferencesSettings({show_subagent_sessions:true});\n"
+        "r.same={cache:calls.cache,list:calls.list,flag:window._showSubagentSessions};\n"
+        "await _autosavePreferencesSettings({show_subagent_sessions:false});\n"
+        "r.flipOff={cache:calls.cache,list:calls.list,flag:window._showSubagentSessions};\n"
+        "await _autosavePreferencesSettings({show_subagent_sessions:true});\n"
+        "r.flipOn={cache:calls.cache,list:calls.list,flag:window._showSubagentSessions};\n"
+        "global.renderSessionListFromCache=undefined;\n"
+        "await _autosavePreferencesSettings({show_subagent_sessions:false});\n"
+        "r.fallback={cache:calls.cache,list:calls.list,flag:window._showSubagentSessions};\n"
+        "console.log(JSON.stringify(r));\n"
+        "})();"
+    )
+    assert out["same"] == {"cache": 0, "list": 0, "flag": True}, out
+    assert out["flipOff"] == {"cache": 1, "list": 0, "flag": False}, out
+    assert out["flipOn"] == {"cache": 2, "list": 0, "flag": True}, out
+    assert out["fallback"] == {"cache": 2, "list": 1, "flag": False}, out
