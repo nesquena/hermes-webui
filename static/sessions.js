@@ -2514,8 +2514,7 @@ async function newSession(flash, options={}){
     if(consumedExplicitModelOverride&&typeof _clearEmptyComposerModelOverride==='function'){
       _clearEmptyComposerModelOverride();
     }
-    const createdSession=data.session;
-    S.session=createdSession;if(typeof _adoptRegenerationRevision==='function') _adoptRegenerationRevision(createdSession);S.messages=createdSession.messages||[];
+    S.session=data.session;if(typeof _adoptRegenerationRevision==='function') _adoptRegenerationRevision(data.session);S.messages=data.session.messages||[];
     // #8356: New Chat takes the pane without going through loadSession(), so
     // an in-flight loadSession() for the previous session still owns the load
     // (its _loadingSessionId/_loadGeneration match) and its response can write
@@ -2649,7 +2648,7 @@ async function newSession(flash, options={}){
     // choice — the delayed completion keeps it and the render re-anchors it.
     if(typeof _retireProjectPickerForExplicitRepaint==='function') _retireProjectPickerForExplicitRepaint(newSessionClaim);
     if(typeof refreshSessionList==='function'){Promise.resolve(refreshSessionList('new-session',{force:true,keepProjectPicker:true})).catch(()=>{})}
-    return createdSession;
+    return data.session;
   })();
   try{
     return await _newSessionInFlight;
