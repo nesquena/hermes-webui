@@ -10308,6 +10308,16 @@ function _smoothFollowBottom(el, fixedTarget){
     if(_messageUserUnpinned||!_scrollPinned){ _smoothFollowRAF=0; return; }
     // P1 fix: Check _autoScrollFollow — if disabled, stop the chase.
     if(typeof window!=='undefined' && window._autoScrollFollow===false){ _smoothFollowRAF=0; return; }
+    // Yield to the reader's manual scrolling. When they are actively scrolling
+    // the message pane (wheel/touch/keyboard), the chase must not fight them —
+    // otherwise it overrides their scrollTop every frame and they can't read.
+    // Stop the chase; the next scrollIfPinned (when they stop or a new line
+    // lands) re-arms it. This is the "can't scroll, it keeps pushing me" fix.
+    if((typeof _recentMessageWheelIntent==='function'&&_recentMessageWheelIntent())
+      ||(typeof _recentMessageTouchScrollIntent==='function'&&_recentMessageTouchScrollIntent())
+      ||(typeof _recentMessageKeyScrollIntent==='function'&&_recentMessageKeyScrollIntent())){
+      _smoothFollowRAF=0; return;
+    }
     if(!_last)_last=ts;
     let dt=(ts-_last)/1000;
     // First frame has dt=0, and a harness can call step() with no timestamp
@@ -10332,7 +10342,13 @@ function _smoothFollowBottom(el, fixedTarget){
     const cur=el.scrollTop;
     const diff=target-cur;
     if(diff<=1 && Math.abs(_smoothFollowVel)<1){
-      el.scrollTop=target;
+      // Never yank the reader UP to a collapsed target. When the user has
+      // scrolled down past the collapsed scrollHeight (target is small, cur is
+      // large), writing scrollTop=target pulls them UP every frame — the "can't
+      // scroll down, it keeps pushing me up" symptom. Only write when moving
+      // DOWN; if the reader is already past the target, re-read the real bottom
+      // below and keep chasing down to it instead of snapping back up.
+      if(target>cur) el.scrollTop=target;
       // P1 fix: Don't reset velocity to 0 when the chase finishes. Keep the
       // velocity so the next chase (when scrollIfPinned is called again) starts
       // from a non-zero velocity instead of from 0. This prevents the viewport
