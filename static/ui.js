@@ -10306,7 +10306,7 @@ function _smoothFollowBottom(el, fixedTarget){
   let _last=0;
   const step=(ts)=>{
     if(_messageUserUnpinned||!_scrollPinned){ _smoothFollowRAF=0; return; }
-    // P1 fix: Check _autoScrollFollow — if disabled, stop the chase.
+    // P1 fix: Check window._autoScrollFollow — if disabled, stop the chase.
     if(typeof window!=='undefined' && window._autoScrollFollow===false){ _smoothFollowRAF=0; return; }
     // Yield to the reader's manual scrolling. When they are actively scrolling
     // the message pane (wheel/touch/keyboard), the chase must not fight them —
@@ -10359,7 +10359,7 @@ function _smoothFollowBottom(el, fixedTarget){
       // visible pause in the middle of the scroll. Carry a floor of momentum so
       // the re-arm glides from speed, reading as one continuous motion.
       if(Math.abs(_smoothFollowVel)<MIN_FOLLOW_VELOCITY) _smoothFollowVel=MIN_FOLLOW_VELOCITY;
-      _lastScrollTop=el.scrollTop;
+      _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
       const stableFrames=(el.__smoothStableTarget===target)?(el.__smoothStableFrames||0)+1:0;
       el.__smoothStableTarget=target;
       el.__smoothStableFrames=stableFrames;
@@ -10436,7 +10436,7 @@ function _smoothFollowBottom(el, fixedTarget){
     // deceleration as the gap closes.
     _smoothFollowVel = Math.min(_smoothFollowVel, Math.max(0,diff)/dt);
     el.scrollTop = cur + _smoothFollowVel*dt;
-    _lastScrollTop=el.scrollTop;
+    _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
     _smoothFollowRAF=requestAnimationFrame(step);
   };
   _smoothFollowRAF=requestAnimationFrame(step);

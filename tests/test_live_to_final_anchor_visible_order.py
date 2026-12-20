@@ -854,10 +854,10 @@ function _completeSettledAnchorSceneForTurn(messages,index,projected){{ return p
 function _anchorSceneHasOwnedOutcomes(){{ return false; }}
 function _anchorSceneHasWorklogWorthyRows(){{ return true; }}
 function _persistSettledAnchorScene(message,nextScene,index){{ persisted.push({{message,index,nextScene}}); }}
-function _attachProjectedAnchorSceneToLastAssistant(messages,targetMessage=null,targetIndex=null){{{attach}}}
-function _anchorSceneMessageRef(message){{{message_ref}}}
-function _settledAnchorRetryOwnerKey(messages,targetIndex,retryStreamId){{{owner_key}}}
-function _retrySettledAnchorScene(targetMessage,targetIndex,retryStreamId,retryRegistry,retryOwnerKey){{{retry}}}
+{attach}
+{message_ref}
+{owner_key}
+{retry}
 function scheduleRetry(targetMessage,targetIndex,retryStreamId,retryRegistry,retryOwnerKey){{
   deferredRetry=()=>_retrySettledAnchorScene(targetMessage,targetIndex,retryStreamId,retryRegistry,retryOwnerKey);
 }}
@@ -1696,9 +1696,7 @@ const summary = {{
   closest(selector) {{ return group; }},
   setAttribute(name, value) {{ this.attrs[name] = String(value); }}
 }};
-function _toggleActivityGroup(summary) {{
 {_function_body(UI_JS, "_toggleActivityGroup")}
-}}
 _toggleActivityGroup(summary);
 assert.strictEqual(collapsed, true);
 assert.strictEqual(open, false);

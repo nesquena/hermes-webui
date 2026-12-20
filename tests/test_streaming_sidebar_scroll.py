@@ -42,7 +42,7 @@ def test_scroll_if_pinned_skips_during_recent_non_message_scroll():
     assert guard_index >= 0 and settle_index >= 0 and guard_index < settle_index
 
     settle = _extract_fn(UI_JS, "_settleMessageScrollToBottom")
-    assert "_setMessageScrollToBottom();" in settle
+    assert "_setMessageScrollToBottom(explicit);" in settle
     assert "_recentNonMessageScrollIntent()" in settle
 
 

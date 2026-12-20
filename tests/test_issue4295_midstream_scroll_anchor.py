@@ -177,6 +177,7 @@ const assert = require('assert');
 let _messageUserUnpinned = false;
 let _scrollPinned = true;
 let _nearBottomCount = 2;
+const document = {{ getElementById(){{ return null; }} }};
 const messages = {{
   scrollTop: 4400,
   scrollHeight: 5500,
