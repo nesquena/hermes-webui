@@ -10106,6 +10106,9 @@ function startSessionStream(sid) {
         // attachLiveStream reconstructs the in-progress stream.
         S.busy = true;
         S.activeStreamId = streamId;
+        const _prevSessionStreamId = (S.session && S.session.session_id === sid)
+          ? String(S.session.active_stream_id || '').trim()
+          : '';
         if (S.session && S.session.session_id === sid) {
           S.session.active_stream_id = streamId;
           if (typeof d.pending_started_at === 'number') S.session.pending_started_at = d.pending_started_at;
@@ -10119,11 +10122,19 @@ function startSessionStream(sid) {
         if (typeof startApprovalPolling === 'function') startApprovalPolling(sid);
         if (typeof startClarifyPolling === 'function') startClarifyPolling(sid);
         if (typeof attachLiveStream === 'function') {
+          const _curInf = INFLIGHT[sid];
+          const _infHasOldLive = !!(Array.isArray(_curInf && _curInf.messages) && _curInf.messages.some(m => m && m._live));
+          const _hadLocalInflight = !!(_curInf && (_curInf.streamId === streamId || (!_curInf.streamId && !_infHasOldLive)));
+          if (_curInf && !_hadLocalInflight) delete INFLIGHT[sid];
           attachLiveStream(
             sid, streamId,
-            (S.session && S.session.pending_attachments) || [],
+            (_prevSessionStreamId && _prevSessionStreamId !== streamId) ? [] : ((S.session && S.session.pending_attachments) || []),
             recovered ? {reconnecting: true} : {},
           );
+          if (!_hadLocalInflight && INFLIGHT[sid]) {
+            INFLIGHT[sid]._serverTurnStarted = true;
+            INFLIGHT[sid].messages = (Array.isArray(INFLIGHT[sid].messages) ? INFLIGHT[sid].messages : []).filter(m => m && !m._live && !m._pending);
+          }
         }
         if (typeof renderSessionList === 'function') void renderSessionList();
       } catch (_) {}
