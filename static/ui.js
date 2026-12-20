@@ -10349,16 +10349,15 @@ function _smoothFollowBottom(el, fixedTarget){
     // inertia: it limits how fast the velocity can change per second, so a big
     // dump (a paragraph landing at once) accelerates gradually instead of
     // lurching. Normal streaming stays under the cap and is unaffected.
-    // omega=4/maxAccel=900 settles a 400px gap in ~0.85s. Slightly slower decel
-    // at the end (omega=3.5) makes the ease-out less abrupt on the last screen.
-    const omega=3.5;
+    // omega=4/maxAccel=1200 settles a 400px gap in ~0.7s. Faster convergence
+    // on medium dumps (40 lines, ~800px) so the last ~100px doesn't crawl.
+    const omega=4;
     const targetVel=diff*omega;
-    // Bigger accel cap: a 40-line dump lands as one ~800px block. At 400 px/s^2
-    // the chase can't ramp fast enough to cover it smoothly, so it lurches most
-    // of the gap then eases the tail. 900 px/s^2 lets the glide absorb a big dump
-    // continuously; normal small streaming stays well under the cap and is
-    // unaffected (the inertia ramp still smooths single-token steps).
-    const maxAccel=900;                        // px/s^2 — inertia on the accel ramp
+    // Bigger accel cap: a 40-line dump lands as one ~800px block. At 900 px/s^2
+    // the chase converges but the decel is gentle enough that the last ~100px
+    // crawls. 1200 px/s^2 lets the glide absorb the block faster; normal small
+    // streaming stays well under the cap and is unaffected.
+    const maxAccel=1200;                        // px/s^2 — inertia on the accel ramp
     let accel=(targetVel-_smoothFollowVel)*omega;
     if(accel>maxAccel) accel=maxAccel;
     // P1 fix: Prevent negative velocity. If accel would make velocity negative,
