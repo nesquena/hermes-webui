@@ -19262,7 +19262,12 @@ function renderLiveAnchorActivityScene(streamId, scene, opts){
   // group so _anchorSceneWorklogGroup builds a fresh live one (#7495 re-gate).
   const retainedGroup=blocks.querySelector(`.tool-worklog-group[data-anchor-scene-owner="1"][data-live-tool-call-group="1"][data-tool-worklog-key="${CSS.escape(activityKey)}"]`);
   blocks.querySelectorAll('[data-anchor-scene-owner="1"],[data-anchor-scene-row="1"]').forEach(el=>{
-    if(el!==retainedGroup&&!(retainedGroup&&retainedGroup.contains(el))) el.remove();
+    if(el===retainedGroup||(retainedGroup&&retainedGroup.contains(el))) return;
+    // Paragraph->tool / Thinking-line gap: the incoming scene has no rows yet.
+    // Keep the previous scene rows (prose/reasoning) on screen instead of
+    // sweeping them into a blank shell the bottom-pinned viewport lands on.
+    if(!rows.length&&el.getAttribute('data-anchor-scene-row')==='1') return;
+    el.remove();
   });
   blocks.querySelectorAll('.live-worklog[data-live-worklog-shell="1"],.tool-worklog-group[data-live-tool-call-group="1"],.tool-call-group[data-live-tool-call-group="1"],.tool-card-row[data-live-tid]:not(.transparent-event-row),.agent-activity-thinking[data-live-thinking="1"],.interim-collapse-toggle').forEach(el=>{
     if(el!==retainedGroup&&!(retainedGroup&&retainedGroup.contains(el))) el.remove();
@@ -19291,6 +19296,16 @@ function renderLiveAnchorActivityScene(streamId, scene, opts){
   if(typeof _startActivityElapsedTimer==='function') _startActivityElapsedTimer(group);
   _dedupeLiveProcessedWorklogAnchors(turn);
   if(typeof _moveLiveRunStatusToTurnEnd==='function') _moveLiveRunStatusToTurnEnd();
+  // Paragraph->tool / Thinking-line gap: hold the live turn's footprint while the
+  // incoming scene has no rows yet, so the bottom-pinned viewport never lands on
+  // a collapsed blank shell. Released in the rAF below once real rows paint.
+  if(!rows.length){
+    const heldHeight=turn.offsetHeight||0;
+    if(heldHeight>40){
+      turn.dataset.anchorBlankPlaceholder='1';
+      turn.style.minHeight=`${heldHeight}px`;
+    }
+  }
   _restoreMessageScrollSnapshotSameFrame(scrollSnapshot);
   _restoreLiveAnchorScrollSnapshotAfterRebuild(scrollSnapshot,scrollRebuildGuard);
   if(!scrollRebuildGuard.readerAwayFromBottom&&typeof scrollIfPinned==='function') scrollIfPinned();
@@ -19298,6 +19313,14 @@ function renderLiveAnchorActivityScene(streamId, scene, opts){
   // worklog row has been painted, so the answer stays on screen through the
   // rebuild instead of blanking between the bubble hide and the row paint.
   if(typeof requestAnimationFrame==='function') requestAnimationFrame(()=>{
+    // Gap: no real scene rows painted yet — keep the placeholder floor and the
+    // prose bubble on screen; they yield on the next render once rows arrive.
+    if(!rows.length) return;
+    // Real scene rows painted — drop the blank-shell placeholder floor that was
+    // held while the scene had no rows yet.
+    if(turn.dataset.anchorBlankPlaceholder==='1'){
+      turn.style.minHeight=''; delete turn.dataset.anchorBlankPlaceholder;
+    }
     blocks.querySelectorAll('[data-live-assistant="1"][data-anchor-prose-hide-pending="1"]').forEach(el=>{
       el.classList.add('assistant-segment-worklog-source');
       el.setAttribute('aria-hidden','true');
