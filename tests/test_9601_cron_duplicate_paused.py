@@ -57,37 +57,6 @@ def _payload(handler):
     return json.loads(handler.wfile.getvalue().decode("utf-8"))
 
 
-def _function_body(name: str) -> str:
-    marker = f"function {name}("
-    start = PANELS_JS.find(marker)
-    assert start != -1, f"{name} not found"
-    paren = PANELS_JS.find("(", start)
-    assert paren != -1, f"{name} params not found"
-    depth = 0
-    for idx in range(paren, len(PANELS_JS)):
-        ch = PANELS_JS[idx]
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0:
-                brace = PANELS_JS.find("{", idx)
-                break
-    else:
-        raise AssertionError(f"{name} params did not terminate")
-    assert brace != -1, f"{name} body not found"
-    depth = 0
-    for idx in range(brace, len(PANELS_JS)):
-        ch = PANELS_JS[idx]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return PANELS_JS[brace + 1 : idx]
-    raise AssertionError(f"{name} body did not terminate")
-
-
 @pytest.fixture
 def tmp_cron_dir(tmp_path, monkeypatch):
     """Point the real ``cron.jobs`` store at an isolated temp home."""
@@ -197,13 +166,13 @@ def test_falls_back_to_pause_job_when_create_job_lacks_paused(tmp_cron_dir, monk
     assert calls == [stored["id"]], "fallback must call pause_job for the new job"
 
 
-def test_duplicate_toast_uses_paused_string_and_keeps_normal_create_toast():
-    """The page asks for the paused copy, so the success toast must say so.
+def test_duplicate_toast_keys_exist_in_the_default_locale():
+    """The toast keys the duplicate flow selects must exist in i18n.js.
 
-    A source-level check is used because panels.js has no unit-test harness for
-    ``showToast``; the i18n key must exist for the toast to render.
+    Which key is selected, including navigation while the create request is in
+    flight, is driven behaviourally in
+    ``tests/test_issue9601_duplicate_toast_operation_owner.py``.
     """
-    body = _function_body("saveCronForm")
-    assert "t(_cronIsDuplicate ? 'cron_duplicated' : 'cron_job_created')" in body
     assert "cron_duplicated:" in I18N_JS
     assert "'Job duplicated (paused)'" in I18N_JS
+    assert "cron_job_created:" in I18N_JS
