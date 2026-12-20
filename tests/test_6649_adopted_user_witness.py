@@ -763,3 +763,65 @@ def test_restamped_tail_user_matches_master():
         ["user:go", "assistant:new answer"],
         1,
     )
+
+
+# =====================================================================
+# 2026-12-19 maintainer review — exact witness + multi-segment stamp order.
+# =====================================================================
+
+def test_exact_same_user_witness_with_saved_answer_is_duplicate():
+    """The loaded transcript's own user object is authoritative even when a
+    completed assistant sits after it. A same-shaped clone is not that exact
+    witness and must keep the conservative settled-turn boundary."""
+    body = """
+const existing = { role:'user', content:'go', _active_turn_user:true };
+const candidate = existing;
+const clone = { role:'user', content:'go', _active_turn_user:true };
+const list = [existing, { role:'assistant', content:'saved answer' }];
+console.log(JSON.stringify({
+  exact: _hasInflightTailUserDuplicate(list, candidate),
+  clone: _hasInflightTailUserDuplicate(list, clone),
+}));
+"""
+    payload = _run_payload(body)
+    assert payload["exact"] is True, (
+        "the exact loaded user object must prove same-turn ownership before "
+        "the completed-answer veto"
+    )
+    assert payload["clone"] is False, (
+        "a same-shaped clone is not the exact witness; the settled-turn "
+        "boundary must remain conservative"
+    )
+
+
+def test_multisegment_adopts_server_stamp_before_ownership_gate():
+    """An assistant-only/multi-segment recovery must adopt the server start
+    stamp before its early return, otherwise the provisional user cannot
+    prove ownership of the saved current-turn answer and the live segments
+    are appended beside it."""
+    body = """
+const result = _driveCase(
+  'r13_multisegment_stamp_before_gate',
+  { session_id: 'sid-r13', active_stream_id: 's1',
+    pending_started_at: 200, pending_user_message: 'go', messages: [] },
+  [
+    { role:'user', content:'go', timestamp:200 },
+    { role:'assistant', content:'new answer', timestamp:201 },
+  ],
+  [
+    { role:'user', content:'go', _pending:true, _ts:100 },
+    { role:'assistant', content:'new answer', _live:true, _liveSegmentSeq:1 },
+    { role:'assistant', content:'extra tail', _live:true, _liveSegmentSeq:2 },
+  ]
+);
+console.log(JSON.stringify(result));
+assert.strictEqual(result.prepared, true,
+  'the multi-segment path must see the adopted server stamp before its gate');
+assert.deepStrictEqual(result.rows, __EXPECTED__);
+assert.strictEqual(result.assistants, 2);
+"""
+    expected = ["user:go", "assistant:new answer", "assistant:extra tail"]
+    payload = _run_payload(body.replace("__EXPECTED__", json.dumps(expected)))
+    assert payload["rows"] == expected, payload["rows"]
+    assert payload["assistants"] == 2, payload["rows"]
+    assert payload["prepared"] is True, payload

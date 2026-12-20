@@ -4805,6 +4805,10 @@ function _hasInflightTailUserDuplicate(messages,candidate){
   for(let i=list.length-1;i>=0;i--){
     const msg=list[i];
     if(!msg) continue;
+    // The loaded transcript's own row is an authoritative witness even when
+    // a completed assistant follows it. A same-shaped clone is not this exact
+    // object and still goes through the identity/timestamp rules below.
+    if(msg===candidate) return true;
     if(String(msg.role||'')==='user'){
       if(typeof _isContextCompactionMessage==='function'&&_isContextCompactionMessage(msg)) continue;
       // The inflight-duplicate test proves CURRENT-turn ownership, so it must
@@ -5573,6 +5577,11 @@ function _restoreJournalPrompt(base,tail,session,snapshot,streamId,current){
 function _prepareRunningLiveTail(baseMessages,inflightMessages,session){
   const inflight=Array.isArray(inflightMessages)?inflightMessages:[];
   const liveMessages=inflight.filter(m=>m&&m.role==='assistant'&&m._live);
+  const firstLiveIdx=inflight.findIndex(m=>m&&m._live);
+  // Adopt the server start before EITHER ownership path. The multi-segment
+  // branch returns early, so doing this only below its gate leaves a
+  // provisional recovery user unstamped and rejects its own saved answer.
+  _adoptServerStartStampForRecoveryUser(session,inflight,firstLiveIdx);
   if(liveMessages.length>1){
     // The multi-segment projection proves live content exists, not that the
     // base transcript's settled answer belongs to THIS stream. In deferred
@@ -5651,14 +5660,6 @@ function _prepareRunningLiveTail(baseMessages,inflightMessages,session){
   // INFLIGHT snapshot. Reconciling the live row to that previous answer and
   // letting the merge text-dedupe it away would make the current response
   // disappear (#6649 greptile P1, "Current response can disappear").
-  const firstLiveIdx=inflight.findIndex(m=>m&&m._live);
-  // #6649 re-gate (2026-10-19): adopt the server's `pending_started_at` onto
-  // the provisional recovery user BEFORE the ownership scan below, so the
-  // both-stamped dedup branch can precision-match the SAME turn even when the
-  // server already saved an assistant row for it. Guarded by session/stream
-  // ownership plus prompt equality; the completed-answer boundary in
-  // `_hasInflightTailUserDuplicate` is untouched for genuinely different turns.
-  _adoptServerStartStampForRecoveryUser(session,inflight,firstLiveIdx);
   let turnUser=null;
   for(let i=firstLiveIdx-1;i>=0;i--){
     const msg=inflight[i];
