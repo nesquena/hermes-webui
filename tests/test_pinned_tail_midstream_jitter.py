@@ -103,6 +103,17 @@ let _lastMessageClientHeight = 0;
 let _nearBottomCount = 0;
 let _scrollPinned = false;
 const performance = { now: () => 0 };
+// ---- Glide API shim: the real _reanchorPinnedTailAfterRender delegates its
+// settled-max snap to jumpToBottom() (Glide refactor). Replicate what
+// _moveMessages(maxTop,{instant:true,asBottom:true}) observably does: hard snap
+// to the settled tail, pin the reader, arm the programmatic latch. ----
+function jumpToBottom(){
+  const maxTop=Math.max(0, el.scrollHeight-el.clientHeight);
+  el.scrollTop=maxTop;
+  _programmaticScroll=true;_programmaticScrollSetAt=performance.now();
+  _scrollPinned=true;
+  _nearBottomCount=2;
+}
 """
         + body
         + "\n"
@@ -222,11 +233,17 @@ def test_source_locks_call_site_and_settled_max_write():
         "the re-anchor must be scheduled via queueMicrotask, not called synchronously "
         "at the end of renderMessages (a sync call reads the transient short height)"
     )
-    # The helper writes the settled max (read fresh in the microtask), NOT scrollHeight.
+    # The helper computes the settled max (read fresh in the microtask) for its
+    # guard, then delegates the snap to the Glide API (jumpToBottom ->
+    # _moveMessages instant+asBottom), NOT scrollHeight.
     helper = _function_body(UI_JS, "_reanchorPinnedTailAfterRender")
     assert "const settledMax=Math.max(0, el.scrollHeight-el.clientHeight);" in helper
-    assert "el.scrollTop=settledMax;" in helper
+    assert "jumpToBottom();" in helper, (
+        "the re-anchor must delegate the settled-max snap to the Glide API "
+        "(jumpToBottom), which pins, arms the programmatic latch and carries the "
+        "#3319 rAF retry"
+    )
     assert "el.scrollTop=el.scrollHeight" not in helper, (
-        "must write the pre-computed settledMax, not scrollHeight (re-reading "
-        "scrollHeight reflows to the transient short value and re-clamps)"
+        "must write the pre-computed settledMax via the Glide snap, not scrollHeight "
+        "(re-reading scrollHeight reflows to the transient short value and re-clamps)"
     )

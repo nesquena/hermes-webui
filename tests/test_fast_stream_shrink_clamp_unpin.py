@@ -232,7 +232,7 @@ def test_input_tail_generation_is_consumed_once():
 def test_scroll_if_pinned_delegates_single_initial_write_to_settle():
     """The hot path must not pre-write before the settle writer runs."""
     start = UI_JS.index("function scrollIfPinned()")
-    end = UI_JS.index("function scrollToBottom()", start)
+    end = UI_JS.index("function scrollToBottom(", start)
     fn_src = UI_JS[start:end]
     script = f"""
 let directWrites=0;
