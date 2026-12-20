@@ -101,7 +101,7 @@ def test_same_frame_snapshot_preserves_bottom_distance_and_unpinned_state():
     wrapper = _function_body(UI_JS, "_renderMessagesWithScrollSnapshot")
 
     assert "bottom" in capture
-    assert "readerAwayFromBottom?false:_shouldFollowMessagesOnDomReplace()" in _compact(capture)
+    assert "(readerAwayFromBottom||_messageUserUnpinned||_scrollPinned===false)?false:_shouldFollowMessagesOnDomReplace()" in _compact(capture)
     assert "readerAwayFromBottom?true:_messageUserUnpinned" in _compact(capture)
     # Bounce fix (Sep 6 2026): pinned branch targets the POST-rebuild tail
     # (maxTop) exactly — the pre-rebuild bottom gap is stale after growth.

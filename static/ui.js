@@ -21974,7 +21974,15 @@ function _captureMessageScrollSnapshot(){
     bottom,
     scrollHeight:el.scrollHeight,
     inputGeneration:typeof _messageScrollInputGeneration==='number' ? _messageScrollInputGeneration : 0,
-    pinned:readerAwayFromBottom?false:_shouldFollowMessagesOnDomReplace(),
+    // A reader who explicitly scrolled away (_messageUserUnpinned) or was unpinned
+    // (_scrollPinned===false) is NOT a tail-follower, even when still within 250px of
+    // the bottom mid-stream. Classifying them as pinned:true made every live-turn
+    // rebuild take the `target=maxTop` branch and snap them to the tail, then re-pin
+    // them (_messageUserUnpinned=false) — the manual-scroll vibration: they scroll up,
+    // the next rebuild yanks them back to the bottom and re-pins, repeat. Keep
+    // pinned:false so the restore preserves their position (snapshot.top + anchor
+    // realign) and leaves them unpinned; only their own scrolling moves the view.
+    pinned:(readerAwayFromBottom||_messageUserUnpinned||_scrollPinned===false)?false:_shouldFollowMessagesOnDomReplace(),
     userUnpinned:readerAwayFromBottom?true:_messageUserUnpinned,
   };
 }
