@@ -18670,10 +18670,27 @@ function _anchorSceneWorklogGroup(blocks, opts){
 // because the signature returned null. On a long session (1109 messages) this
 // is expensive and runs on every token, making the keyboard unresponsive for
 // 3-4 seconds. Give non-tool rows a signature too, so they're only rebuilt
-// when they actually change.
+// when they actually change. The signature is computed on a SHAPE of the row,
+// not the full object: JSON.stringify on a 1109-message row is expensive.
+// Include only the fields that matter for the rebuild decision: role, row_id,
+// content length, tool name, and a content hash for prose rows.
 function _anchorSceneToolRenderSignature(row, opts){
   if(!row) return null;
-  return JSON.stringify([row,opts||{},document.documentElement.lang,
+  const role=String(row.role||'').trim();
+  const rowId=String(row.row_id||row.local_id||'').trim();
+  const contentLen=String(row.content||'').length;
+  const toolName=String(row.tool_name||row.tool||'').trim();
+  // For prose rows, include a cheap content hash (first 200 chars + length) so
+  // the signature changes when the content actually changes. For tool rows,
+  // the full content is needed because results can be corrected in place.
+  let contentSig='';
+  if(role==='assistant'||role==='activity'||role==='reasoning'){
+    const c=String(row.content||'');
+    contentSig=c.length>200?c.slice(0,200)+'|'+c.length:c;
+  } else {
+    contentSig=String(row.content||'');
+  }
+  return JSON.stringify([role,rowId,contentLen,toolName,contentSig,opts||{},document.documentElement.lang,
     typeof isSimplifiedToolCalling==='function'&&isSimplifiedToolCalling()]);
 }
 function _anchorSceneDataRowKey(row, streamId){
