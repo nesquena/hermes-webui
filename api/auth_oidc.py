@@ -511,6 +511,7 @@ def _verify_pinned_peer(conn: http.client.HTTPSConnection, expected_address: str
     peer_ip = _parse_ip_address(peer_raw)
     peer_ip = getattr(peer_ip, "ipv4_mapped", None) or peer_ip
     expected_ip = _parse_ip_address(expected_address)
+    expected_ip = getattr(expected_ip, "ipv4_mapped", None) or expected_ip
     if peer_ip is None or expected_ip is None or peer_ip != expected_ip:
         raise OIDCAuthError(
             f"OIDC endpoint peer address {peer_raw!r} did not match approved address {expected_address!r}",
@@ -756,6 +757,7 @@ def _is_disallowed_oidc_ip(address, *, allow_private: bool = False) -> bool:
         or candidate.is_multicast
         or candidate.is_unspecified
         or candidate.is_reserved
+        or getattr(candidate, "is_site_local", False)
     ):
         return True
     if allow_private and any(candidate in net for net in _EXEMPT_ORIGIN_PRIVATE_NETWORKS):
