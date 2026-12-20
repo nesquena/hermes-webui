@@ -22012,68 +22012,47 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
   const el=$('messages');
   if(!el||!snapshot||snapshot.pinned!==true||snapshot.userUnpinned===true) return false;
   const maxTop=Math.max(0,el.scrollHeight-el.clientHeight);
-  // Streaming glide fix: when the chase is actively gliding toward the tail, do
-  // NOT snap scrollTop to maxTop here. The rebuild grew scrollHeight, so the
-  // viewport is now `diff` px behind the tail — exactly the gap the chase is
-  // designed to close gradually. Snapping to maxTop defeats the glide: the
-  // chase sees diff=0, converges immediately with vel=0, and the next chunk
-  // repeats the snap. Result: staccato 24px jumps per chunk instead of a smooth
-  // continuous glide. Leave scrollTop where it is; the chase (started by
-  // scrollIfPinned() immediately after this) will ease it toward the new tail.
-  // Only snap when the chase is NOT running (e.g. a cold DOM replace with no
-  // active stream), so the viewport doesn't get stranded above the tail.
+  // Hybrid restore contract (option C — Sep 6 2026 bounce fix + smooth streaming):
+  //   * MID-STREAM (chase gliding OR a live turn on screen): do NOT snap scrollTop
+  //     to maxTop. The rebuild grew scrollHeight, so the viewport is now `diff` px
+  //     behind the tail — exactly the gap the chase is designed to close gradually.
+  //     Snapping to maxTop defeats the glide: the chase sees diff=0, converges
+  //     immediately with vel=0, and the next chunk repeats the snap — staccato 24px
+  //     jumps per chunk instead of a smooth continuous glide. Preserve the reader's
+  //     bottom-relative gap; the chase eases it toward the new tail.
+  //   * COLD (no active chase AND no live turn — e.g. a done-event DOM replace with
+  //     no stream running): target the POST-rebuild tail (maxTop) EXACTLY. The old
+  //     bottom-relative restore (maxTop - preBottom) lands the pinned reader
+  //     `preBottom` px short of the new tail — the "jump up then snap back down"
+  //     bounce on completion. Snapping to maxTop here is idempotent with the follow
+  //     writer and lands at the tail exactly (bottomDistance 0), so the reader never
+  //     sees the viewport jump.
   const chaseActive=(typeof _smoothFollowRAF!=='undefined')&&_smoothFollowRAF;
   // A live turn on screen means we're mid-stream even if S.busy/activeStreamId
   // flicker false between chunks — treat it as streaming so the rebuild defers to
-  // the smooth chase instead of snapping up to the steer box.
-  const streamingActive=(typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy))||!!document.getElementById('liveAssistantTurn');
-  // Pinned reader (we early-returned above if !pinned): preserve the reader's
-  // position RELATIVE TO THE BOTTOM (maxTop - snapshot.bottom) and let the chase
-  // glide to the new tail. The renderMessages innerHTML wipe collapses #msgInner
-  // to zero height and clamps scrollTop down (the jump-back-to-old-lines);
-  // restoring in the same frame means the reader never sees the clamped state.
-  //
-  // Why bottom-relative, not absolute preWipeTop: on 'done' the render window
-  // expands to ALL messages (scrollHeight can jump e.g. 1041 -> 85333). The old
-  // absolute preWipeTop (e.g. 61) then lands near the TOP of the huge transcript,
-  // so the reader jumps back to old lines and the chase re-scrolls ~85000px down —
-  // the sea-sick bounce on completion. Preserving the bottom-relative gap keeps the
-  // reader where they were relative to the tail (a short glide), across BOTH the
-  // streaming case and the done-event expand. When the chase is idle, start it so
-  // the reader glides to the new tail; when running, it picks up the new tail.
+  // the smooth chase instead of snapping up to the steer box. `document` is guarded
+  // so the node test harness (which declares no document) does not throw.
+  const streamingActive=(typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy))||(typeof document!=='undefined'&&!!document.getElementById('liveAssistantTurn'));
   const preBottom=Number(snapshot.bottom)||0;
-  // P1 fix: When the chase is actively gliding, do NOT snap scrollTop to the
-  // restored position. The rebuild grew scrollHeight, so the viewport is now
-  // `diff` px behind the tail — exactly the gap the chase is designed to close
-  // gradually. Snapping to maxTop-preBottom defeats the glide: the chase sees
-  // diff=0, converges immediately with vel=0, and the next chunk repeats the
-  // snap. Leave scrollTop where it is; the chase will ease it toward the new tail.
-  if(chaseActive){
-    // Don't snap on a GROW (the rebuild added content; the chase glides to the
-    // new tail). But on a SHRINK (content above the viewport settles, e.g. a tall
-    // tool row compacting) scrollHeight drops and the browser clamps scrollTop
-    // down, stranding the pinned reader below the new tail. Preserve the reader's
-    // bottom-relative gap against the NEW maxTop so they stay correctly placed;
-    // the chase picks up the new tail from there.
-    const prevHeight=Number(snapshot.scrollHeight)||0;
-    if(el.scrollHeight < prevHeight){
-      const shrunkenTop=Math.max(0,Math.min(maxTop-preBottom,maxTop));
-      el.scrollTop=shrunkenTop;
-    }
-    // Sync the tracking vars so sticky-unpin doesn't false-trigger.
-    _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
-    _messageUserUnpinned=false;
-    _scrollPinned=true;
-    _nearBottomCount=2;
-    if(typeof _reapplyBottomRelativeScrollAfterLayout==='function') _reapplyBottomRelativeScrollAfterLayout(el, preBottom);
-    return true;
+  if(chaseActive||streamingActive){
+    // Mid-stream: hard-write the reader to their bottom-relative gap against the NEW
+    // maxTop. On a SHRINK (content above the viewport settles, e.g. a tall tool row
+    // compacting) scrollHeight drops and the browser clamps scrollTop down — or the
+    // reader is left stranded below the (smaller) tail — and the chase only ever moves
+    // DOWN (`if(target>cur)`), so it cannot re-anchor them; this hard write snaps them
+    // back to newMaxTop. On a GROW this puts a pinned flush reader back at the tail the
+    // innerHTML wipe clamped away; the chase eases it toward the new tail between rebuilds.
+    const streamingTarget=Math.max(0,Math.min(maxTop-preBottom,maxTop));
+    el.scrollTop=streamingTarget;
+  } else {
+    // Cold path: target the POST-rebuild tail (maxTop) exactly — see the contract
+    // comment above. This is the branch the Sep 6 2026 CDP probe caught landing up
+    // to ~40px short of the tail (the stale pre-rebuild `bottom` gap) on every scene
+    // rebuild during a done-event expand.
+    const target=maxTop;
+    if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(el, target);
+    else el.scrollTop=target;
   }
-  const restoredTop=Math.max(0,Math.min(maxTop-preBottom,maxTop));
-  // Glide to the bottom-relative position instead of snapping it: a pinned reader
-  // watching text stream in sees each new line ease in (~2-3px/frame via the chase's
-  // velocity ramp) instead of jumping a full line height in one frame.
-  if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(el, restoredTop);
-  else el.scrollTop=restoredTop;
   if(typeof _reapplyBottomRelativeScrollAfterLayout==='function') _reapplyBottomRelativeScrollAfterLayout(el, preBottom);
   // Sync the tracking vars so sticky-unpin doesn't false-trigger, and keep the pin state.
   _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
