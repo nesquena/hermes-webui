@@ -274,7 +274,9 @@ def test_agent_title_callback_survives_stream_end(tmp_path, monkeypatch, clear):
             self.reasoning_config = self.ephemeral_system_prompt = None
 
         def run_conversation(self, **kwargs):
-            callbacks.append(self._on_session_title)
+            callback = getattr(self, '_on_session_title', None)
+            if callable(callback):
+                callbacks.append(callback)
             return {'messages': [
                 {'role': 'user', 'content': kwargs['persist_user_message']},
                 {'role': 'assistant', 'content': 'I checked the title update.'},
@@ -315,6 +317,7 @@ def test_agent_title_callback_survives_stream_end(tmp_path, monkeypatch, clear):
 
         events = subscribe_session_events()
         try:
+            assert callbacks, 'Expected WebUI to install an Agent session-title callback'
             if clear:
                 provisional = models.Session.load(sid).title
                 callbacks[0]('Old conversation summary', 'llm')
@@ -325,6 +328,198 @@ def test_agent_title_callback_survives_stream_end(tmp_path, monkeypatch, clear):
             event = events.get_nowait()
             assert event['session_id'] == sid
             assert event['reason'] == 'agent_title'
+        finally:
+            unsubscribe_session_events(events)
+    finally:
+        config._evict_session_agent(sid)
+
+
+def _setup_streaming_title_fixture(tmp_path, monkeypatch, sid):
+    from api import config, models, routes, streaming
+
+    monkeypatch.setattr(models, 'SESSION_DIR', tmp_path)
+    monkeypatch.setattr(models, 'SESSION_INDEX_FILE', tmp_path / '_index.json')
+    monkeypatch.setattr(streaming, 'SESSION_DIR', tmp_path)
+    monkeypatch.setattr(config, 'SESSION_DIR', tmp_path)
+    monkeypatch.setattr(routes, 'SESSION_DIR', tmp_path)
+    monkeypatch.setattr(models, '_sync_sidecar_from_state_db_if_newer', lambda *_a, **_kw: False)
+    monkeypatch.setattr('api.state_sync.sync_session_cwd_background', lambda *_a, **_kw: None)
+    monkeypatch.setattr(config, 'get_config', lambda *_a, **_kw: {})
+    monkeypatch.setattr(config, '_resolve_cli_toolsets', lambda *_a, **_kw: [])
+    monkeypatch.setitem(sys.modules, 'hermes_state', SimpleNamespace(SessionDB=lambda *_a, **_kw: object()))
+    monkeypatch.setattr(streaming, 'resolve_model_provider', lambda *_a, **_kw: ('gpt-4o', 'openai', None))
+    monkeypatch.setattr(streaming, '_title_exchange_for_unresolved_title', lambda _messages: (None, None))
+
+    callbacks = []
+
+    class ControlledAgent:
+        def __init__(self, **kwargs):
+            self.session_id = kwargs['session_id']
+            self.context_compressor = None
+            self.session_prompt_tokens = self.session_completion_tokens = 0
+            self.session_estimated_cost_usd = None
+            self.reasoning_config = self.ephemeral_system_prompt = None
+
+        def run_conversation(self, **kwargs):
+            cb = getattr(self, '_on_session_title', None)
+            if callable(cb):
+                callbacks.append(cb)
+            return {'messages': [
+                {'role': 'user', 'content': kwargs['persist_user_message']},
+                {'role': 'assistant', 'content': 'Reply for ' + kwargs['persist_user_message']},
+            ]}
+
+        def commit_memory_session(self):
+            pass
+
+    monkeypatch.setattr(streaming, '_get_ai_agent', lambda: ControlledAgent)
+    session = models.Session(session_id=sid, workspace=str(tmp_path), model='gpt-4o')
+    monkeypatch.setitem(models.SESSIONS, sid, session)
+
+    def run_turn(prompt, stream_id):
+        current = models.SESSIONS.get(sid) or models.Session.load(sid)
+        current.active_stream_id = stream_id
+        current.pending_user_message = prompt
+        current.pending_started_at = time.time()
+        current.pending_user_source = 'webui'
+        current.save()
+        models.SESSIONS[sid] = current
+        frames = Queue()
+        monkeypatch.setitem(config.STREAMS, stream_id, frames)
+        config.register_stream_owner(stream_id, sid)
+        streaming._run_agent_streaming(sid, prompt, 'gpt-4o', str(tmp_path), stream_id)
+        assert [frame[0] for frame in frames.queue if frame[0] in ('done', 'stream_end', 'apperror')] == [
+            'done', 'stream_end',
+        ]
+
+    return models, config, streaming, callbacks, run_turn
+
+
+def _post_route(monkeypatch, routes, path, payload):
+    import json
+
+    body = json.dumps(payload).encode()
+    handler = SimpleNamespace(headers={'Content-Length': str(len(body))}, rfile=BytesIO(body))
+    monkeypatch.setattr(routes, '_check_csrf', lambda _handler: True)
+    monkeypatch.setattr(routes, 'j', lambda _handler, data, status=200: data)
+    return routes.handle_post(handler, SimpleNamespace(path=path))
+
+
+@pytest.mark.parametrize('scenario', ['double_clear', 'delete', 'truncate', 'evicted_newer_disk'])
+def test_late_agent_title_preserves_newer_session_state(tmp_path, monkeypatch, scenario):
+    from api import routes
+    from api.session_events import subscribe_session_events, unsubscribe_session_events
+
+    sid = f'preserve-state-{scenario}'
+    models, config, streaming, callbacks, run_turn = _setup_streaming_title_fixture(tmp_path, monkeypatch, sid)
+    try:
+        run_turn('First conversation question', f'{sid}-s1')
+        if scenario == 'double_clear':
+            # First clear sets clear_generation to a UUID; second clear sees no
+            # messages and resets clear_generation back to None.
+            assert _post_route(monkeypatch, routes, '/api/session/clear', {'session_id': sid})['ok']
+            assert _post_route(monkeypatch, routes, '/api/session/clear', {'session_id': sid})['ok']
+            assert models.Session.load(sid).clear_generation is None
+            run_turn('Brand new conversation question', f'{sid}-s2')
+            before = models.Session.load(sid)
+            events = subscribe_session_events()
+            try:
+                for cb in callbacks[:1]:
+                    cb('Stale first conversation title', 'llm')
+                after = models.Session.load(sid)
+                assert after.title == before.title
+                assert after.messages == before.messages
+                assert events.empty()
+            finally:
+                unsubscribe_session_events(events)
+
+        elif scenario == 'delete':
+            resp = _post_route(monkeypatch, routes, '/api/session/delete', {'session_id': sid})
+            assert resp.get('ok') is True
+            session_file = tmp_path / f'{sid}.json'
+            assert not session_file.exists()
+            events = subscribe_session_events()
+            try:
+                for cb in callbacks:
+                    cb('Zombie title after delete', 'llm')
+                assert not session_file.exists()
+                assert events.empty()
+            finally:
+                unsubscribe_session_events(events)
+
+        elif scenario == 'truncate':
+            # Simulate /api/session/truncate changing truncation_watermark and starting fresh.
+            current = models.Session.load(sid)
+            current.messages = []
+            current.context_messages = []
+            current.truncation_watermark = time.time() + 5.0
+            current.title = 'Untitled'
+            current.llm_title_generated = False
+            current.manual_title = False
+            current.save()
+            models.SESSIONS[sid] = current
+            run_turn('Post-truncate conversation question', f'{sid}-s2')
+            before = models.Session.load(sid)
+            events = subscribe_session_events()
+            try:
+                for cb in callbacks[:1]:
+                    cb('Stale pre-truncate title', 'llm')
+                after = models.Session.load(sid)
+                assert after.title == before.title
+                assert after.messages == before.messages
+                assert events.empty()
+            finally:
+                unsubscribe_session_events(events)
+
+        elif scenario == 'evicted_newer_disk':
+            # Simulate a newer persisted mutation landing on disk with SESSIONS evicted
+            # (or after a pre-lock read). A callback must resolve under the session lock
+            # and preserve both the newer title and messages.
+            newer = models.Session.load(sid)
+            newer.messages.append({'role': 'user', 'content': 'Newer message after read'})
+            newer.title = 'Newer persisted manual title'
+            newer.manual_title = True
+            newer.save()
+            models.SESSIONS.pop(sid, None)
+
+            def fail_if_unlocked_read(*_args, **_kwargs):
+                raise AssertionError('callback must not read session outside the mutation lock')
+
+            monkeypatch.setattr(streaming, 'get_session', fail_if_unlocked_read)
+            events = subscribe_session_events()
+            try:
+                for cb in callbacks:
+                    cb('Stale callback title', 'llm')
+                after = models.Session.load(sid)
+                assert after.title == 'Newer persisted manual title'
+                assert any(m.get('content') == 'Newer message after read' for m in after.messages)
+                assert events.empty()
+            finally:
+                unsubscribe_session_events(events)
+    finally:
+        config._evict_session_agent(sid)
+
+
+def test_late_agent_title_reloads_metadata_only_stub(tmp_path, monkeypatch):
+    from api.session_events import subscribe_session_events, unsubscribe_session_events
+
+    sid = 'preserve-metadata-stub'
+    models, config, _streaming, callbacks, run_turn = _setup_streaming_title_fixture(tmp_path, monkeypatch, sid)
+    try:
+        run_turn('Investigate metadata stub title handling', f'{sid}-s1')
+        assert callbacks, 'Expected WebUI to install an Agent session-title callback'
+        original_messages = models.Session.load(sid).messages
+        stub = models.Session.load_metadata_only(sid)
+        assert stub is not None and getattr(stub, '_loaded_metadata_only', False)
+        models.SESSIONS[sid] = stub
+
+        events = subscribe_session_events()
+        try:
+            callbacks[0]('Metadata stub resolved title', 'llm')
+            after = models.Session.load(sid)
+            assert after.title == 'Metadata stub resolved title'
+            assert after.messages == original_messages
+            assert events.get_nowait()['reason'] == 'agent_title'
         finally:
             unsubscribe_session_events(events)
     finally:

@@ -7435,8 +7435,29 @@ def _human_title_failure_reason(status) -> str:
 _TITLE_RECOVERY_MAX_EXCHANGES = 3
 
 
+def _agent_title_snapshot(session):
+    """Capture ownership identity for a settled turn's late Agent title."""
+    messages = getattr(session, 'messages', None) or []
+    first_user = None
+    for msg in messages:
+        if isinstance(msg, dict) and msg.get('role') == 'user':
+            first_user = (_message_text(msg.get('content', '')), msg.get('timestamp'))
+            break
+    return {
+        'session_id': getattr(session, 'session_id', None),
+        'profile': getattr(session, 'profile', None) or 'default',
+        'clear_generation': getattr(session, 'clear_generation', None),
+        'created_at': getattr(session, 'created_at', None),
+        'truncation_watermark': getattr(session, 'truncation_watermark', None),
+        'first_user': first_user,
+    }
+
+
 def _agent_title_callback(session_id, profile, settled, title_state, *, clear_generation):
     """Mirror an Agent model title after its WebUI turn has settled."""
+    from api import routes as _routes
+    installed_deleted_gen = _routes._DELETED_SESSION_GENERATION.get(session_id, 0)
+
     def on_title(title, source):
         if source != 'llm' or not isinstance(title, str):
             return
@@ -7447,17 +7468,36 @@ def _agent_title_callback(session_id, profile, settled, title_state, *, clear_ge
         def apply_after_settle(turn):
             if turn.cancelled():
                 return
-            try:
-                session = get_session(session_id)
-            except KeyError:
-                return
+            from api.models import Session as _Session
+            expected_deleted_gen = title_state.get('deleted_generation', installed_deleted_gen)
+            expected = title_state.get('settled_snapshot')
+            expected_clear_gen = expected['clear_generation'] if expected is not None else clear_generation
             with _get_session_agent_lock(session_id):
+                if _routes._DELETED_SESSION_GENERATION.get(session_id, 0) != expected_deleted_gen:
+                    return
                 with LOCK:
-                    session = SESSIONS.get(session_id, session)
+                    session = SESSIONS.get(session_id)
+                    if session is not None and str(getattr(session, 'session_id', '') or '') != session_id:
+                        SESSIONS.pop(session_id, None)
+                        session = None
+                    elif session is not None and hasattr(SESSIONS, 'move_to_end'):
+                        SESSIONS.move_to_end(session_id)
+                if session is None:
+                    if session_id in _routes._DELETED_SESSION_IDS:
+                        return
+                    session = _Session.load(session_id)
+                    if session is None:
+                        return
+                elif getattr(session, '_loaded_metadata_only', False):
+                    loaded = _Session.load(session_id)
+                    if loaded is None:
+                        return
+                    session = loaded
                 if (
                     session.session_id != session_id
                     or (session.profile or 'default') != profile
-                    or session.clear_generation != clear_generation
+                    or getattr(session, 'read_only', False)
+                    or session.clear_generation != expected_clear_gen
                     or not session.path.is_file()
                     or session_has_manual_title(session)
                     or not session.messages
@@ -7465,6 +7505,14 @@ def _agent_title_callback(session_id, profile, settled, title_state, *, clear_ge
                     or session.title == title
                 ):
                     return
+                if expected is not None:
+                    current_snap = _agent_title_snapshot(session)
+                    if (
+                        current_snap['created_at'] != expected['created_at']
+                        or current_snap['truncation_watermark'] != expected['truncation_watermark']
+                        or current_snap['first_user'] != expected['first_user']
+                    ):
+                        return
                 if (
                     not _background_title_generation_eligible(session)
                     and session.title != title_state['fallback_title']
@@ -7473,6 +7521,11 @@ def _agent_title_callback(session_id, profile, settled, title_state, *, clear_ge
                 session.title = title
                 mark_session_title_generated(session)
                 session.save(touch_updated_at=False)
+                with LOCK:
+                    SESSIONS[session_id] = session
+                    if hasattr(SESSIONS, 'move_to_end'):
+                        SESSIONS.move_to_end(session_id)
+                    _evict_sessions_over_cap()
 
             # The Agent can finish after the per-turn stream has closed.
             from api.session_events import publish_session_list_changed
@@ -18946,6 +18999,7 @@ def _run_agent_streaming(
                 # background-title thread spawn below. (#4923 gate hardening)
                 pass
             if not ephemeral and s.session_id == session_id:
+                agent_title_state['settled_snapshot'] = _agent_title_snapshot(s)
                 agent_title_settled.set_result(None)
             if _bg_title_inputs:
                 threading.Thread(
