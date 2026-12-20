@@ -246,3 +246,124 @@ def test_handled_steers_removed_from_pending_list():
     assert m["result"] == ["Steer 2"], (
         "only the handled (promoted) steer leaves the pending list"
     )
+
+
+# --- relocation wiring: the top-right toast is GONE, the badge is wired ------
+
+_TRYSTER_FUNCS = [
+    "_steerOwnerIsCurrent",
+    "_steerSetComposerStatusForOwner",
+    "_steerRestoreText",
+    "_steerIndicatorText",
+    "_steerDraftRevision",
+    "_steerUncertainDrop",
+    "_steerTextWithPendingFiles",
+    "_trySteer",
+]
+# function_body extracts from the `function` keyword, dropping a leading `async`
+# keyword; re-attach it or the body's `await` throws SyntaxError in the harness.
+_ASYNC_FUNCS = {"_steerTextWithPendingFiles", "_trySteer"}
+
+
+def _trysteer_harness(ops_js: str) -> str:
+    """Harness that runs the REAL _trySteer through acceptance, with the
+    relocated-badge globals declared (window, the sid maps, the upload cache)."""
+    fns = "\n".join(
+        ("async " if name in _ASYNC_FUNCS else "") + function_body(CMDS_JS, name)
+        for name in _FUNCS + _TRYSTER_FUNCS
+    )
+    return f"""
+    const window = {{ _steerPending: [] }};
+    const S = {{ session: {{ session_id: 'sess-1' }}, messages: [], activeStreamId: null, pendingFiles: [] }};
+    const _steerDeletedTombstones = new Map();
+    let _steerUploadCache = null;
+    const _steerUncertainBySid = new Map();
+    const _steerAcceptedBySid = new Map();
+    const _els = {{}};
+    const toasts = [];
+    function _mkEl(tag){{
+      const el = {{
+        tag, id:'', className:'', textContent:'', dataset:{{}}, style:{{}},
+        firstChild:null, children:[], _html:'',
+        appendChild(c){{ this.children.push(c); if(!this.firstChild) this.firstChild=c; return c; }},
+        insertBefore(c,ref){{ this.children.unshift(c); this.firstChild=c; return c; }},
+        remove(){{ this._removed=true; }},
+        addEventListener(){{}}, setAttribute(){{}}, focus(){{}},
+        querySelector(){{return null;}}, querySelectorAll(){{return [];}}
+      }};
+      Object.defineProperty(el, 'innerHTML', {{
+        get(){{ return this._html; }},
+        set(v){{ this._html=v; if(v==='') this.children.length=0; }}
+      }});
+      return el;
+    }}
+    const document = {{
+      getElementById(id){{ if(!_els[id]){{ _els[id]=_mkEl('div'); _els[id].id=id; }} return _els[id]; }},
+      createElement(tag){{ return _mkEl(tag); }},
+      addEventListener(){{}}
+    }};
+    function fetch(){{ return Promise.resolve({{ ok:true, json:()=>Promise.resolve({{deleted_steers:[]}}) }}); }}
+    function requestAnimationFrame(fn){{ fn(); }}
+    function t(k){{ return k; }}
+    function $(id){{ return {{value:'', classList:{{add(){{}}, remove(){{}}}}, style:{{}}}}; }}
+    function showToast(msg){{ toasts.push(msg); }}
+    function renderTray(){{}}
+    function autoResize(){{}}
+    function renderMessages(){{}}
+    function _clearComposerDraft(){{}}
+    function queueSessionMessage(){{}}
+    function updateQueueBadge(){{}}
+    function _chatPayloadModelState(){{ return {{model:'m', model_provider:'p'}}; }}
+    async function api(url, opts){{ return {{accepted:true}}; }}
+    async function uploadPendingFiles(){{ return []; }}
+    function _stripSteerOobWrapper(t){{ return t; }}
+    function _currentSessionId(){{ return 'sess-1'; }}
+    function _currentStreamId(){{ return null; }}
+    function _steerSegCount(){{ return 0; }}
+    function _setupSteerResponseWatch(){{}}
+    function _removeSteerFromStreamMessages(k){{}}
+    function _applySteerDeleteFilter(){{ return false; }}
+    {fns}
+    let _result = null;
+    {ops_js}
+    console.log(JSON.stringify({{
+      pending: window._steerPending.map(s => ({{
+        id: s.id, text: s.text, permanent: s.permanent,
+        delivered: s.delivered || false, sessionId: s.sessionId
+      }})),
+      result: _result
+    }}));
+    """
+
+
+def test_trySteer_acceptance_wires_relocated_badge_not_top_right_toast():
+    """Joe's relocation directive, end to end through the REAL _trySteer:
+    on acceptance the old top-right 'delivered' toast is gone; instead the
+    badge state becomes 'processing' and the pending-steer area (in the
+    composer) renders the 'Steer processing' badge above the pending row."""
+    ops = """
+    _showSteerIndicator('hint');
+    const delivered = await _trySteer('hint', false);
+    const area = document.getElementById('steerPendingArea');
+    _result = {
+      delivered: delivered,
+      badgeState: window._steerBadgeState || null,
+      toasts: toasts,
+      areaChildren: area ? area.children.map(c => ({cls: c.className, text: c.textContent})) : null
+    };
+    """
+    m = _run_node(_trysteer_harness(ops))
+    r = m["result"]
+    assert r["delivered"] is True, "the harness must reach the accepted branch"
+    assert r["badgeState"] == "processing", (
+        "acceptance must set the relocated badge state to 'processing' "
+        "(the old top-right toast is gone)"
+    )
+    assert r["toasts"] == [], (
+        "no top-right toast may fire on a successful steer delivery"
+    )
+    assert r["areaChildren"], "the pending area must render after acceptance"
+    assert r["areaChildren"][0]["cls"].startswith("steer-status-badge"), (
+        "the badge renders in the pending-steer area, above the pending rows"
+    )
+    assert r["areaChildren"][0]["text"] == "Steer processing"
