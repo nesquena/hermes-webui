@@ -6169,6 +6169,17 @@ def _sync_sidecar_from_state_db_if_newer(session) -> bool:
             locked,
             state_messages=state_messages,
         )
+        # P1 fix (#8): drop steers the user deleted so the state.db sync does not
+        # resurrect them. The sidecar records deleted steers in locked.deleted_steers;
+        # state.db rows whose text matches must not re-enter the transcript. Mirrors
+        # the settlement-merge deleted-steer filter in api.streaming.
+        _deleted_steers = set(getattr(locked, "deleted_steers", None) or [])
+        if _deleted_steers:
+            from api.streaming import _is_deleted_steer_row
+            merged_messages = [
+                m for m in merged_messages
+                if not _is_deleted_steer_row(m, _deleted_steers)
+            ]
         # The baseline includes any proven WebUI-owned pending display row. Only
         # a later state.db row is an advance worth committing and clearing pending.
         if len(merged_messages) <= display_baseline_count:

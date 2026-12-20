@@ -12598,9 +12598,16 @@ def _merge_display_messages_after_agent_result(
             if _is_deleted_steer_row(m, _deleted_set):
                 continue
             if _skey is not None:
-                if _skey in _seen_steers:
+                # P1 fix (#6): include the timestamp in the dedupe key. The
+                # identity tuple is text-only, so two steers the user sent at
+                # different times with the same text collapsed into one. The
+                # settle re-append duplicates carry the original row's identical
+                # timestamp, so they still collapse; distinct sends (different
+                # timestamps) are preserved.
+                _dedupe_key = (_skey, m.get('timestamp'))
+                if _dedupe_key in _seen_steers:
                     continue
-                _seen_steers.add(_skey)
+                _seen_steers.add(_dedupe_key)
         _deduped.append(m)
     return _deduped
 
@@ -19928,6 +19935,24 @@ def _handle_chat_steer(handler, body: dict) -> bool:
         return bad(handler, "session_id required")
     if not text:
         return bad(handler, "text required")
+
+    # P1 fix (#7): a re-sent steer must not be filtered by the settlement merge.
+    # The merge drops any steer whose normalized text is in session.deleted_steers,
+    # so a steer the user deleted and then re-sent would vanish. Clear this text's
+    # tombstone now that the user is explicitly re-introducing it; the frontend
+    # already clears its own browser tombstone on a fresh send.
+    try:
+        _tsession = get_session(sid)
+        _ds = list(getattr(_tsession, "deleted_steers", None) or [])
+        if _ds:
+            _norm = _steer_deleted_identity(text)
+            if _norm and _norm in _ds:
+                _tsession.deleted_steers = [d for d in _ds if d != _norm]
+                _tsession.save()
+    except KeyError:
+        pass
+    except Exception:
+        logger.debug("steer tombstone clear failed for session %s", sid, exc_info=True)
 
     # A compression rotates agent.session_id without replacing the running
     # worker. Resolve the stream-bound instance BEFORE consulting the reusable
