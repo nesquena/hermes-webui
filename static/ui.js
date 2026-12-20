@@ -10449,13 +10449,15 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
     // inertia: it limits how fast the velocity can change per second, so a big
     // dump (a paragraph landing at once) accelerates gradually instead of
     // lurching. Normal streaming stays under the cap and is unaffected.
-    // omega=4/maxAccel=1200 settles a 400px gap in ~0.7s. Faster convergence
+    // omega=4/maxAccel=4000 settles a 400px gap in ~0.7s. Faster convergence
     // on medium dumps (40 lines, ~800px) so the last ~100px doesn't crawl.
     const targetVel=diff*GLIDE_OMEGA;
-    // maxAccel=1200 px/s^2 lets the glide absorb a 40-line ~800px block faster;
+    // maxAccel=4000 px/s^2 lets the glide absorb a 40-line ~800px block faster;
     // normal small streaming stays well under the cap and is unaffected.
-    // maxVel=2000 px/s caps a huge gap (160 lines) so it closes at a bounded,
-    // visible speed (~33px/frame at 60Hz) instead of teleporting.
+    // maxVel=5000 px/s caps a huge gap so it closes at a bounded, visible speed
+    // (~83px/frame at 60Hz) instead of teleporting. An 800px 40-line dump targets
+    // diff*omega = 3200 px/s, under the cap, and closes in well under a second;
+    // a 3600px gap is capped and takes ~0.7s.
     let accel=(targetVel-_smoothFollowVel)*GLIDE_OMEGA;
     if(accel>GLIDE_MAX_ACCEL) accel=GLIDE_MAX_ACCEL;
     if(accel<-GLIDE_MAX_ACCEL) accel=-GLIDE_MAX_ACCEL;
