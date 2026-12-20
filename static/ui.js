@@ -18665,8 +18665,13 @@ function _anchorSceneWorklogGroup(blocks, opts){
 // signature on the node, not in a global cache: removing a turn drops its cache,
 // and HTML-restored nodes take the normal build/rehydration path once. Include
 // the full row so in-place result/argument corrections cannot reuse stale HTML.
+// #CPU: non-tool rows (activity, prose, reasoning) were rebuilt every render
+// because the signature returned null. On a long session (1109 messages) this
+// is expensive and runs on every token, making the keyboard unresponsive for
+// 3-4 seconds. Give non-tool rows a signature too, so they're only rebuilt
+// when they actually change.
 function _anchorSceneToolRenderSignature(row, opts){
-  if(!row||row.role!=='tool') return null;
+  if(!row) return null;
   return JSON.stringify([row,opts||{},document.documentElement.lang,
     typeof isSimplifiedToolCalling==='function'&&isSimplifiedToolCalling()]);
 }
