@@ -7525,10 +7525,18 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
                 // DOM grew or same — preserve bottom-relative gap
                 _newTop=Math.max(0,Math.min(_newMaxTop-_preBottom,_newMaxTop));
               }
-              _doneEl.scrollTop=_newTop;
-              _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
-              _lastScrollTop=_doneEl.scrollTop;_lastMessageClientHeight=_doneEl.clientHeight;
-              if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(_doneEl);
+              // Restore the reader's position via the Glide API (same-frame snap to
+              // _newTop, pinned), then re-arm the streaming chase on the tail. The
+              // node harnesses extract this handler standalone, so fall back.
+              if(typeof jumpToAbsolute==='function'){
+                jumpToAbsolute(_newTop, {instant:true, pin:true});
+              } else {
+                _doneEl.scrollTop=_newTop;
+                _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
+                _lastScrollTop=_doneEl.scrollTop;_lastMessageClientHeight=_doneEl.clientHeight;
+              }
+              if(typeof followTail==='function') followTail();
+              else if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(_doneEl);
             } else if(typeof scrollToBottom==='function') scrollToBottom();
           }
           if(typeof noteWorkspaceMutationsFromToolCalls==='function') noteWorkspaceMutationsFromToolCalls(S.toolCalls);

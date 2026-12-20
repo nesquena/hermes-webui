@@ -6,6 +6,7 @@ true tail through scrollIfPinned()'s settle path without a redundant
 pre-write, and the settle path must keep retrying after the next layout frame.
 """
 import json
+import re
 import shutil
 import subprocess
 
@@ -39,16 +40,27 @@ def _extract_fn(src: str, name: str) -> str:
     raise AssertionError(f"{name} body did not close")
 
 
+def _glide_consts():
+    """The module-level Glide chase tuning constants _smoothFollowBottom reads.
+
+    Extracted from source so the node harnesses stay in sync with the real values
+    (the extracted function body does not include the module-level consts).
+    """
+    return "\n".join(re.findall(r"^const GLIDE_[A-Z_]+=\d+;", UI_JS, re.M))
+
+
 def test_scroll_to_bottom_retries_after_next_layout_frame():
     fn = _extract_fn(UI_JS, "_setMessageScrollToBottom")
-    # Bottom-follow uses a continuous rAF-eased chase (_smoothFollowBottom) instead
-    # of two direct el.scrollTop=el.scrollHeight writes. It runs once on the hot path
-    # and is retried on the next layout frame so a DOM rebuild that grows the
-    # transcript after the first write doesn't strand a pinned reader (#3319).
-    assert "_smoothFollowBottom(el)" in fn
-    assert fn.count("_smoothFollowBottom(el)") >= 2
-    assert "requestAnimationFrame(()=>{" in fn
-    assert fn.count("_lastScrollTop=el.scrollTop;") >= 2
+    # Bottom-follow delegates to the shared Glide core (_moveMessages): a hard snap
+    # (instant) or the continuous rAF-eased chase (_smoothFollowBottom) on the growing
+    # tail. The core runs the move once on the hot path and retries it on the next
+    # layout frame so a DOM rebuild that grows the transcript after the first write
+    # doesn't strand a pinned reader (#3319).
+    assert "_moveMessages(" in fn
+    core = _extract_fn(UI_JS, "_moveMessages")
+    assert "_smoothFollowBottom(el" in core
+    assert "requestAnimationFrame(()=>{" in core
+    assert "_lastScrollTop=el.scrollTop;" in core
 
 
 @_node_tests
@@ -65,6 +77,7 @@ global.cancelAnimationFrame=()=>{{}};
 let _messageUserUnpinned=false; let _scrollPinned=true;
 let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0;
 const el={{ scrollHeight:1000, clientHeight:300, scrollTop:0 }};
+{_glide_consts()}
 {fn_src}
 _smoothFollowBottom(el);
 let steps=0;
@@ -84,6 +97,7 @@ global.cancelAnimationFrame=()=>{{}};
 let _messageUserUnpinned=true; let _scrollPinned=true;
 let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0;
 const el={{ scrollHeight:1000, clientHeight:300, scrollTop:0 }};
+{_glide_consts()}
 {fn_src}
 _smoothFollowBottom(el);
 let steps=0;
@@ -118,6 +132,7 @@ let _messageUserUnpinned=false; let _scrollPinned=true;
 let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0; let _bottomRecheckTimer=0;
 // The element starts with a COLLAPSED scrollHeight: only a 20px scrollable tail.
 const el={{ scrollHeight:320, clientHeight:300, scrollTop:0 }};
+{_glide_consts()}
 {fn_src}
 {recheck_src}
 _smoothFollowBottom(el);
@@ -174,6 +189,7 @@ const _recentMessageTouchScrollIntent=()=>false;
 const _recentNonMessageScrollIntent=()=>false;
 const _setMessageScrollToBottom=()=>{{directWrites++;}};
 const _settleMessageScrollToBottom=()=>{{settleCalls++;}};
+{_glide_consts()}
 {fn_src}
 scrollIfPinned();
 console.log(JSON.stringify({{directWrites,settleCalls}}));
@@ -240,6 +256,7 @@ let _messageUserUnpinned=false; let _scrollPinned=true;
 let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0; let _bottomRecheckTimer=0;
 // Collapsed transcript: only a 20px scrollable tail.
 const el={{ scrollHeight:320, clientHeight:300, scrollTop:0 }};
+{_glide_consts()}
 {fn_src}
 {recheck_src}
 // Phase 1: chase converges at the collapsed tail (20px) and stops.

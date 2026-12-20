@@ -549,10 +549,11 @@ class TestDoneEventSmd:
             "live transcript DOM."
         )
         scroll_idx = fn.index("if(shouldFollowOnDone", render_idx)
-        assert "_smoothFollowBottom" in fn[scroll_idx:scroll_idx + 3000], (
+        window = fn[scroll_idx:scroll_idx + 4000]
+        assert ("followTail" in window or "_smoothFollowBottom" in window), (
             "After final render, done handler must re-follow to the bottom "
-            "(bottom-relative gap + smooth chase) when the user was pinned/near-bottom "
-            "before DOM replacement."
+            "(bottom-relative gap + smooth chase via the Glide API) when the user "
+            "was pinned/near-bottom before DOM replacement."
         )
         assert render_idx < scroll_idx, (
             "The done handler must only re-follow to bottom after the final render "
