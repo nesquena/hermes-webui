@@ -4501,6 +4501,29 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         const existingIdx=rows.findIndex(r=>_anchorSceneExistingRowKey(r)===key);
         if(isTextual&&existingIdx>=0){
           rows[existingIdx]={...rows[existingIdx],...row,display_hint:_anchorSceneRowDisplayHintForMode(row,sceneMode)};
+        }else if(row.role==='tool'&&existingIdx>=0){
+          const prev=rows[existingIdx];
+          const merged=typeof _anchorSceneMergeToolRows==='function'
+            ? _anchorSceneMergeToolRows(prev,row)
+            : (()=>{
+                const pt=(prev.tool&&typeof prev.tool==='object')?prev.tool:{};
+                const nt=(row.tool&&typeof row.tool==='object')?row.tool:{};
+                const pp=(prev.payload&&typeof prev.payload==='object')?prev.payload:{};
+                const np=(row.payload&&typeof row.payload==='object')?row.payload:{};
+                const mergedTool={...pt,...nt};
+                const mergedPayload={...pp,...np};
+                if(!String(nt.snippet||np.snippet||np.result||np.output||'').trim()){
+                  if(pt.snippet) mergedTool.snippet=pt.snippet;
+                  if(pp.snippet) mergedPayload.snippet=pp.snippet;
+                }
+                return {...prev,...row,tool:mergedTool,payload:mergedPayload};
+              })();
+          rows[existingIdx]={
+            ...merged,
+            display_hint:_anchorSceneRowDisplayHintForMode(merged,sceneMode),
+            order_index:prev.order_index,
+            seq:prev.seq,
+          };
         }
         return;
       }

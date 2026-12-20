@@ -18081,6 +18081,10 @@ function _anchorSceneMergeToolRows(prev, row){
     if(!mergedPayload.preview) mergedPayload.preview=prevPayload.preview||prevPreview;
   }
   if(nextSnippet) mergedTool.snippet=nextTool.snippet||nextPayload.snippet||nextPayload.result||nextPayload.output||nextSnippet;
+  else{
+    if(prevTool.snippet) mergedTool.snippet=prevTool.snippet;
+    if(prevPayload.snippet) mergedPayload.snippet=prevPayload.snippet;
+  }
   return Object.assign({},prev,row,{
     row_id:prev.row_id||row.row_id,
     order_index:prev.order_index??row.order_index,

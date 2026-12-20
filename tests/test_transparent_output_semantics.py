@@ -158,3 +158,162 @@ def test_explicit_result_fields_render_in_output(driver, field):
     assert "tool-card-result" in html
     assert "Hello, world!" in html
     assert '<span class="tool-arg-key">preview</span>' not in html
+
+
+def test_settled_scene_merges_tool_completed_snippet_into_tool_started_row():
+    """Regression: `_completeSettledAnchorSceneForTurn` previously dropped
+    `tool_completed` rows sharing the same `tool:<id>` key as `tool_started`,
+    discarding the result snippet and leaving only the invocation preview."""
+    messages_js = REPO_ROOT / "static" / "messages.js"
+    script = r"""
+'use strict';
+const fs = require('fs');
+const uiSrc = fs.readFileSync(process.argv[1], 'utf8');
+const msgSrc = fs.readFileSync(process.argv[2], 'utf8');
+
+function extractFunc(src, name) {
+  const start = src.indexOf('function ' + name + '(');
+  if (start < 0) throw new Error(name + ' not found');
+  let i = src.indexOf('{', start) + 1;
+  let depth = 1;
+  while (depth && i < src.length) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}') depth--;
+    i++;
+  }
+  return src.slice(start, i);
+}
+
+const esc = value => String(value)
+  .replaceAll('&', '&amp;')
+  .replaceAll('<', '&lt;')
+  .replaceAll('>', '&gt;')
+  .replaceAll('"', '&quot;');
+const _redactToolTargetLabel = value => value;
+const _anchorSceneCleanText = value => String(value || '').replace(/\s+/g, ' ').trim();
+const _anchorSceneTextKey = value => _anchorSceneCleanText(value).toLowerCase();
+const _anchorSceneActiveMode = () => 'transparent_stream';
+const _anchorSceneFinalAnswerText = msg => String((msg && msg.content) || '');
+const _anchorSceneRowsByMessageIndex = () => new Map();
+const _anchorSceneMessageRef = msg => JSON.stringify(msg);
+const _anchorSceneRowDisplayHintForMode = () => 'chronological_activity';
+const _anchorSceneRowLooksLikeFinalAnswer = () => false;
+const _anchorSceneRowTextOverlapsExisting = () => false;
+const _anchorSceneMessageRowsHaveThinking = () => false;
+const _anchorSceneTurnDurationForSettlement = () => undefined;
+const _anchorSceneExistingRowKey = eval('(' + extractFunc(msgSrc, '_anchorSceneExistingRowKey') + ')');
+const _anchorSceneRowHasLiveIdentity = eval('(' + extractFunc(msgSrc, '_anchorSceneRowHasLiveIdentity') + ')');
+const _anchorSceneSettleLiveRunningRow = eval('(' + extractFunc(msgSrc, '_anchorSceneSettleLiveRunningRow') + ')');
+const _anchorSceneMergeToolRows = eval('(' + extractFunc(uiSrc, '_anchorSceneMergeToolRows') + ')');
+const _completeSettledAnchorSceneForTurn = eval('(' + extractFunc(msgSrc, '_completeSettledAnchorSceneForTurn') + ')');
+const _anchorSceneToolCallFromRow = eval('(' + extractFunc(uiSrc, '_anchorSceneToolCallFromRow') + ')');
+const _transparentToolDetailHtml = eval('(' + extractFunc(uiSrc, '_transparentToolDetailHtml') + ')');
+
+const messages = [
+  { role: 'user', content: 'run echo' },
+  { role: 'assistant', content: 'OK' },
+];
+const projected = {
+  version: 'activity_scene_v1',
+  mode: 'transparent_stream',
+  identity: { session_id: 's1', stream_id: 'st1' },
+  lifecycle: { status: 'completed', terminal_state: 'completed' },
+  final_answer: 'OK',
+  activity_rows: [
+    {
+      row_id: 'st1:2',
+      kind: 'tool_started',
+      role: 'tool',
+      status: 'running',
+      stream_id: 'st1',
+      tool_call_id: 'call_1',
+      tool: { id: 'call_1', name: 'terminal', args: {}, preview: 'echo OUTPUT_TAB_CHECK_6769', snippet: '', done: false },
+      payload: { tid: 'call_1', name: 'terminal', args: {}, preview: 'echo OUTPUT_TAB_CHECK_6769', snippet: '', status: 'running', done: false },
+    },
+    {
+      row_id: 'st1:3',
+      kind: 'tool_completed',
+      role: 'tool',
+      status: 'completed',
+      stream_id: 'st1',
+      tool_call_id: 'call_1',
+      tool: { id: 'call_1', name: 'terminal', args: {}, preview: 'echo OUTPUT_TAB_CHECK_6769', snippet: '{"output": "OUTPUT_TAB_CHECK_6769", "exit_code": 0, "error": null}', done: true },
+      payload: { tid: 'call_1', name: 'terminal', args: {}, preview: 'echo OUTPUT_TAB_CHECK_6769', snippet: '{"output": "OUTPUT_TAB_CHECK_6769", "exit_code": 0, "error": null}', status: 'completed', done: true },
+    },
+    {
+      row_id: 'st1:5',
+      kind: 'terminal_status',
+      role: 'terminal',
+      status: 'completed',
+      stream_id: 'st1',
+      payload: { status: 'completed' },
+    },
+  ],
+};
+const settled = _completeSettledAnchorSceneForTurn(messages, 1, projected);
+const toolRows = settled.activity_rows.filter(r => r.role === 'tool');
+if (toolRows.length !== 1) throw new Error('expected 1 merged tool row, got ' + toolRows.length);
+const tc = _anchorSceneToolCallFromRow(toolRows[0], { settled: true });
+const html = _transparentToolDetailHtml(tc, 'Completed');
+process.stdout.write(JSON.stringify({ row: toolRows[0], html }));
+"""
+    res = subprocess.run(
+        [NODE, "-e", script, str(UI_JS), str(messages_js)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode == 0, res.stderr
+    data = json.loads(res.stdout)
+    assert data["row"]["kind"] == "tool_completed"
+    assert '"output": "OUTPUT_TAB_CHECK_6769"' in data["row"]["tool"]["snippet"]
+    # Full keeps invocation preview; Output renders actual tool result JSON.
+    assert '<span class="tool-arg-key">preview</span>' in data["html"]
+    assert "echo OUTPUT_TAB_CHECK_6769" in data["html"]
+    assert "tool-card-result" in data["html"]
+    assert "OUTPUT_TAB_CHECK_6769&quot;" in data["html"]
+
+
+def test_merge_tool_rows_preserves_snippet_when_followup_is_empty():
+    script = r"""
+'use strict';
+const fs = require('fs');
+const uiSrc = fs.readFileSync(process.argv[1], 'utf8');
+function extractFunc(src, name) {
+  const start = src.indexOf('function ' + name + '(');
+  if (start < 0) throw new Error(name + ' not found');
+  let i = src.indexOf('{', start) + 1;
+  let depth = 1;
+  while (depth && i < src.length) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}') depth--;
+    i++;
+  }
+  return src.slice(start, i);
+}
+const merge = eval('(' + extractFunc(uiSrc, '_anchorSceneMergeToolRows') + ')');
+const out = merge(
+  {
+    row_id: 'r1',
+    order_index: 0,
+    role: 'tool',
+    status: 'completed',
+    tool: { id: 'c1', name: 'terminal', args: {}, preview: 'echo hi', snippet: 'hi\n' },
+    payload: { tid: 'c1', preview: 'echo hi', snippet: 'hi\n' },
+  },
+  {
+    row_id: 'r2',
+    order_index: 1,
+    role: 'tool',
+    status: 'completed',
+    tool: { id: 'c1', name: 'terminal', args: {}, preview: 'echo hi', snippet: '' },
+    payload: { tid: 'c1', preview: 'echo hi', snippet: '' },
+  }
+);
+process.stdout.write(JSON.stringify(out));
+"""
+    res = subprocess.run([NODE, "-e", script, str(UI_JS)], capture_output=True, text=True, timeout=15)
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert out["tool"]["snippet"] == "hi\n"
+    assert out["payload"]["snippet"] == "hi\n"
