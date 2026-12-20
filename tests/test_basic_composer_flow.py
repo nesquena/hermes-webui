@@ -29,6 +29,7 @@ Coverage:
   7. the chase YIELDS to the reader's manual scrolling instead of fighting it.
 """
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -72,6 +73,10 @@ def _run_chase(setup: str, body: str) -> dict:
     """
     fn_src = _extract_fn(UI_JS, "_smoothFollowBottom")
     recheck_src = _extract_fn(UI_JS, "_scheduleBottomRecheck")
+    # The module-level Glide tuning constants _smoothFollowBottom reads. The
+    # extracted function body does not include them, so the harness must declare
+    # them — extracted from source so the values stay in sync with ui.js.
+    glide_consts = "\n".join(re.findall(r"^const GLIDE_[A-Z_]+=\d+;", UI_JS, re.M))
     script = f"""
 let pending=[]; let raf=0;
 global.requestAnimationFrame=(cb)=>{{ pending.push(cb); return ++raf; }};
@@ -87,6 +92,7 @@ let _wheelIntent=false, _touchIntent=false, _keyIntent=false;
 const _recentMessageWheelIntent=()=>_wheelIntent;
 const _recentMessageTouchScrollIntent=()=>_touchIntent;
 const _recentMessageKeyScrollIntent=()=>_keyIntent;
+{glide_consts}
 {setup}
 const el={{ scrollHeight:1000, clientHeight:300, scrollTop:0 }};
 {fn_src}
