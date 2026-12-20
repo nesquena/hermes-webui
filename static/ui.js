@@ -10251,7 +10251,7 @@ let _smoothFollowVel=0;      // scroll velocity, PERSISTS across frames
 // slow-down, symmetric. omega and maxAccel set the settle time; lower values
 // mean more inertia (smoother acceleration, slower catch-up). omega=2 /
 // maxAccel=200 settles a 400px gap in ~1.7s with ~3px/s acceleration jerk.
-function _smoothFollowBottom(el){
+function _smoothFollowBottom(el, fixedTarget){
   // A chase is already gliding toward the tail. Let it continue and pick up the
   // new tail on its next frame instead of cancel-and-restart — restarting resets
   // the frame timer and stutters the glide on every token. The velocity persists
@@ -10274,7 +10274,11 @@ function _smoothFollowBottom(el){
     // Cap dt to 100ms (6 frames at 60Hz) so a pause doesn't reverse the scroll.
     if(dt>0.1) dt=0.1;
     _last=ts;
-    const target=el.scrollHeight-el.clientHeight;
+    // fixedTarget: glide to a specific position (the bottom-relative restore)
+    // instead of the live tail, so a pinned reader eases to where they should be
+    // instead of snapping. Omit it (streaming follow) to chase the growing tail.
+    const target=(typeof fixedTarget==='number'&&isFinite(fixedTarget)&&fixedTarget>=0)
+      ?fixedTarget:(el.scrollHeight-el.clientHeight);
     const cur=el.scrollTop;
     const diff=target-cur;
     if(diff<=1 && Math.abs(_smoothFollowVel)<1){
@@ -21912,8 +21916,11 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
     return true;
   }
   const restoredTop=Math.max(0,Math.min(maxTop-preBottom,maxTop));
-  el.scrollTop=restoredTop;
-  if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(el);
+  // Glide to the bottom-relative position instead of snapping it: a pinned reader
+  // watching text stream in sees each new line ease in (~2-3px/frame via the chase's
+  // velocity ramp) instead of jumping a full line height in one frame.
+  if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(el, restoredTop);
+  else el.scrollTop=restoredTop;
   _reapplyBottomRelativeScrollAfterLayout(el, preBottom);
   // Sync the tracking vars so sticky-unpin doesn't false-trigger, and keep the pin state.
   _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
@@ -21938,7 +21945,11 @@ function _reapplyBottomRelativeScrollAfterLayout(el, preBottom){
     if(_messageUserUnpinned) return;
     const maxTop=Math.max(0,el.scrollHeight-el.clientHeight);
     const target=Math.max(0,Math.min(maxTop-(Number(preBottom)||0),maxTop));
-    if(el.scrollTop < target-40){
+    // Only correct a reader genuinely stranded at the very top (a collapsed
+    // scrollHeight clamped them to ~0). A reader who merely fell behind the tail
+    // by a grow is left to the chase's glide — snapping them here is the staccato
+    // line-height jump.
+    if(el.scrollTop < 200){
       el.scrollTop=target;
       _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
     }
