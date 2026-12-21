@@ -64,11 +64,24 @@ let _scrollPinned = true;
 let _nearBottomCount = 0;
 const S = {{ activeStreamId: 's1', busy: true }};
 const document = {{ getElementById: () => ({{}}) }};
-const messagesEl = {{
+const _messagesEl = {{
   scrollHeight: {after_scroll_height},   // AFTER the shrink
-  scrollTop: {before_top},                // reader was pinned at the old bottom
+  _scrollTop: {before_top},              // reader was pinned at the old bottom
   clientHeight: {client_height},
 }};
+// Browser-faithful scroller: the scrollTop setter clamps to [0, scrollHeight -
+// clientHeight], exactly like a real element. A plain object does not clamp,
+// which is what left the pinned reader stranded at the old 728 in the first
+// repro run — the production write (min(prevTop, effMaxTop) = 728) is clamped
+// to the new tail (628) by the DOM itself.
+Object.defineProperty(_messagesEl, 'scrollTop', {{
+  get() {{ return this._scrollTop; }},
+  set(v) {{
+    const maxTop = Math.max(0, this.scrollHeight - this.clientHeight);
+    this._scrollTop = Math.max(0, Math.min(v, maxTop));
+  }},
+}});
+const messagesEl = _messagesEl;
 const $ = (id) => id === 'messages' ? messagesEl : null;
 function _smoothFollowBottom(el) {{ /* no-op in repro */ }}
 {fn_src}
