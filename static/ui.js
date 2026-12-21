@@ -22258,6 +22258,16 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
   // so the node test harness (which declares no document) does not throw.
   const streamingActive=(typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy))||(typeof document!=='undefined'&&!!document.getElementById('liveAssistantTurn'));
   const preBottom=Number(snapshot.bottom)||0;
+  const prevTop=(snapshot&&Number.isFinite(Number(snapshot.top)))?Number(snapshot.top):0;
+  // A synchronous scrollHeight read right after a virtualized rebuild can be
+  // COLLAPSED — off-screen content-visibility:auto rows report zero intrinsic-size
+  // reserves — so maxTop is far smaller than the real content height (#blank-jump-to-
+  // start). Clamping the reader to that collapsed maxTop teleports them to the TOP of
+  // the session and the chase then climbs the whole transcript back down. Use the
+  // pre-rebuild scrollHeight as a floor: content only grows during a turn, so the
+  // real maxTop is never smaller than the one the snapshot recorded.
+  const snapMaxTop=Math.max(0,(Number(snapshot&&snapshot.scrollHeight)||0)-(el.clientHeight||0));
+  const effMaxTop=Math.max(maxTop,snapMaxTop);
   if(chaseActive||streamingActive){
     // Mid-stream. Two cases, and only one of them needs a write:
     //
@@ -22272,18 +22282,18 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
     // equal to the chunk height — the residual staccato that reads as small
     // jumps instead of one continuous glide. Preserving the actual position lets
     // the velocity integrator carry them down smoothly between rebuilds.
-    const prevTop=(snapshot&&Number.isFinite(Number(snapshot.top)))?Number(snapshot.top):0;
-    if(prevTop>maxTop){
-      el.scrollTop=Math.max(0,Math.min(maxTop-preBottom,maxTop));
+    if(prevTop>effMaxTop){
+      el.scrollTop=Math.max(0,Math.min(effMaxTop-preBottom,effMaxTop));
     } else {
-      el.scrollTop=Math.min(prevTop,maxTop);
+      el.scrollTop=Math.min(prevTop,effMaxTop);
     }
   } else {
-    // Cold path: target the POST-rebuild tail (maxTop) exactly — see the contract
+    // Cold path: target the POST-rebuild tail exactly — see the contract
     // comment above. This is the branch the Sep 6 2026 CDP probe caught landing up
     // to ~40px short of the tail (the stale pre-rebuild `bottom` gap) on every scene
-    // rebuild during a done-event expand.
-    const target=maxTop;
+    // rebuild during a done-event expand. Use effMaxTop so a COLLAPSED scrollHeight
+    // at completion cannot teleport the reader to the top of the session.
+    const target=effMaxTop;
     if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(el, target);
     else el.scrollTop=target;
   }
