@@ -264,6 +264,10 @@ const INFLIGHT = {};
 let _loadingSessionId = null;
 let _messageRenderWindowSid = null;
 let _messageUserUnpinned = false;
+// renderMessages' scroll-snapshot capture reads _scrollPinned (ui.js declares
+// it module-level with default true); the realm must have it or the extracted
+// body throws ReferenceError.
+let _scrollPinned = true;
 let _programmaticScroll = false;
 let _messageRenderScrollRestoreDepth = 0;
 let _programmaticScrollSetAt = 0;
