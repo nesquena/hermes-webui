@@ -10533,8 +10533,20 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
     // collapsed virtualized rows. Without this, the chase converges at a collapsed
     // scrollHeight, stops, and the reader is stranded above the real tail.
     void el.offsetHeight;
+    // Joe (2026-12-21): "going up and down a pixel or two about every second" during a
+    // long stream. The per-frame chase targets the RAW virtualized scrollHeight, which
+    // oscillates as content-visibility rows collapse/lay out. When the raw target dips
+    // below the current scrollTop the chase never writes (target>cur is false), so the
+    // browser's clamp-up on the collapsed height strands the reader above the tail until
+    // the height grows back and the chase pulls them down — a ~1px/sec oscillation. The
+    // restore path already carries a monotonic per-session tail floor (effMaxTop, set in
+    // _restorePinnedMessageScrollSnapshot); apply the SAME floor to the chase's target so
+    // it never regresses below the established tail. Keyed by session id, same as restore.
+    const _floorSid=(typeof S!=='undefined'&&S&&S.session&&S.session.session_id)||'';
+    const _tailFloor=(el.__smoothTailFloorSid===_floorSid)?(Number(el.__smoothTailFloor)||0):0;
+    const _rawTarget=(el.scrollHeight-el.clientHeight);
     const target=(typeof fixedTarget==='number'&&isFinite(fixedTarget)&&fixedTarget>=0)
-      ?fixedTarget:(el.scrollHeight-el.clientHeight);
+      ?fixedTarget:Math.max(_rawTarget,_tailFloor);
     let cur=el.scrollTop;
     // Hard directional check at every draw (Joe's design). The live-tail chase only
     // ever pushes DOWN (velocity clamped >=0 below). When the reader is actively
