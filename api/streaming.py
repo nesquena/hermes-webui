@@ -19900,6 +19900,42 @@ def _deliver_gateway_steer(sid: str, result: dict, text: str) -> dict:
     return result
 
 
+def _clear_steer_tombstone(sid: str, text: str) -> None:
+    """Drop this text's delete tombstone so the settlement merge keeps a steer
+    the user re-introduced. Runs under the per-session lock — the same one
+    /api/session/delete-steer holds — and re-reads the CURRENT deleted_steers
+    list before changing it, so a concurrent delete from another tab is not
+    clobbered (greptile P1 #4995311054)."""
+    _norm = _steer_deleted_identity(text)
+    if not _norm:
+        return
+    try:
+        with _get_session_agent_lock(sid):
+            try:
+                _tsession = get_session(sid)
+            except KeyError:
+                return
+            _ds = list(getattr(_tsession, "deleted_steers", None) or [])
+            if _norm in _ds:
+                _tsession.deleted_steers = [d for d in _ds if d != _norm]
+                _tsession.save()
+    except Exception:
+        logger.debug("steer tombstone clear failed for session %s", sid, exc_info=True)
+
+
+def _deliver_steer_with_tombstone(sid: str, result: dict, text: str) -> dict:
+    """Deliver the steer, then clear its delete tombstone ONLY when delivery is
+    accepted. Clearing it up front (the old behavior) meant a re-sent steer that
+    was rejected — no_cached_agent / not_running / stream_dead — still dropped its
+    tombstone, so a later settlement merge could resurrect the deleted row
+    (greptile P1 #4995311046). Keeping the deletion until acceptance is what the
+    user expects: a rejected re-send leaves the steer deleted."""
+    delivered = _deliver_gateway_steer(sid, result, text)
+    if isinstance(delivered, dict) and delivered.get("accepted"):
+        _clear_steer_tombstone(sid, text)
+    return delivered
+
+
 def _handle_chat_steer(handler, body: dict) -> bool:
     """Inject a /steer payload into the active agent for a session.
 
@@ -19936,23 +19972,11 @@ def _handle_chat_steer(handler, body: dict) -> bool:
     if not text:
         return bad(handler, "text required")
 
-    # P1 fix (#7): a re-sent steer must not be filtered by the settlement merge.
-    # The merge drops any steer whose normalized text is in session.deleted_steers,
-    # so a steer the user deleted and then re-sent would vanish. Clear this text's
-    # tombstone now that the user is explicitly re-introducing it; the frontend
-    # already clears its own browser tombstone on a fresh send.
-    try:
-        _tsession = get_session(sid)
-        _ds = list(getattr(_tsession, "deleted_steers", None) or [])
-        if _ds:
-            _norm = _steer_deleted_identity(text)
-            if _norm and _norm in _ds:
-                _tsession.deleted_steers = [d for d in _ds if d != _norm]
-                _tsession.save()
-    except KeyError:
-        pass
-    except Exception:
-        logger.debug("steer tombstone clear failed for session %s", sid, exc_info=True)
+    # The delete tombstone for this text is cleared ONLY after the steer is
+    # accepted (see _deliver_steer_with_tombstone / _clear_steer_tombstone), so a
+    # rejected re-send keeps its deletion and a concurrent delete from another tab
+    # is not clobbered. The frontend already clears its own browser tombstone on a
+    # fresh send.
 
     # A compression rotates agent.session_id without replacing the running
     # worker. Resolve the stream-bound instance BEFORE consulting the reusable
@@ -19965,7 +19989,7 @@ def _handle_chat_steer(handler, body: dict) -> bool:
     if stream_id:
         result = _steer_bound_stream(sid, stream_id, text)
         if result is not None:
-            return j(handler, _deliver_gateway_steer(sid, result, text))
+            return j(handler, _deliver_steer_with_tombstone(sid, result, text))
 
     with _cfg.SESSION_AGENT_CACHE_LOCK:
         cached = _cfg.SESSION_AGENT_CACHE.get(sid)
@@ -19985,7 +20009,7 @@ def _handle_chat_steer(handler, body: dict) -> bool:
                     with _cfg.ACTIVE_RUNS_LOCK:
                         active_run = dict((_cfg.ACTIVE_RUNS or {}).get(str(active_stream_id)) or {})
                     if active_run.get("backend") == "gateway":
-                        return j(handler, _deliver_gateway_steer(sid, {
+                        return j(handler, _deliver_steer_with_tombstone(sid, {
                             "accepted": False, "fallback": "gateway_steer_queued",
                             "stream_id": active_stream_id}, text))
                 except Exception:
@@ -20064,7 +20088,7 @@ def _handle_chat_steer(handler, body: dict) -> bool:
                         result = {"accepted": accepted, "fallback": None,
                                   "stream_id": active_stream_id}
 
-    return j(handler, _deliver_gateway_steer(sid, result, text))
+    return j(handler, _deliver_steer_with_tombstone(sid, result, text))
 
 
 # Bound on how long a server settle waits for the owning session's lock before

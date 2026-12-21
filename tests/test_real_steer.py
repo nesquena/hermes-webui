@@ -137,6 +137,101 @@ class TestHandleChatSteerHappyPath:
         assert body == {"accepted": True, "fallback": None, "stream_id": stream_id}
 
 
+class TestHandleChatSteerTombstoneClear:
+    """A re-sent steer's delete tombstone is cleared ONLY on accepted delivery.
+
+    greptile P1 #4995311046: the tombstone used to be cleared up front, so a
+    re-send that was rejected (no_cached_agent / not_running / stream_dead) still
+    dropped its deletion and a later settlement merge could resurrect the deleted
+    row. greptile P1 #4995311054: the clear copied deleted_steers and replaced the
+    whole list without the per-session lock, clobbering a concurrent delete from
+    another tab. The fix clears it under _get_session_agent_lock (the same lock
+    /api/session/delete-steer holds) and only once delivery is accepted.
+    """
+
+    def test_rejected_resend_keeps_the_tombstone(self, _clear_caches, monkeypatch):
+        from api.streaming import _handle_chat_steer
+        sid = "sid_rejected"
+        sess = MagicMock()
+        sess.active_stream_id = None
+        sess.deleted_steers = ["use python instead"]
+        sess.save = MagicMock()
+        # No agent in the cache -> no_cached_agent rejection.
+        with patch("api.streaming.get_session", return_value=sess):
+            handler = _make_handler()
+            _handle_chat_steer(handler, {"session_id": sid, "text": "Use Python instead"})
+        body = _captured_response(handler)
+        assert body["accepted"] is False
+        assert body["fallback"] == "no_cached_agent"
+        # The deletion survives: the tombstone was NOT cleared on a rejected send.
+        assert sess.deleted_steers == ["use python instead"]
+        sess.save.assert_not_called()
+
+    def test_accepted_steer_clears_the_tombstone(self, _clear_caches, monkeypatch):
+        from api.streaming import _handle_chat_steer
+        from api import config
+        from api.config import (
+            ACTIVE_RUNS, ACTIVE_RUNS_LOCK, SESSION_AGENT_CACHE,
+            SESSION_AGENT_CACHE_LOCK, STREAMS, STREAMS_LOCK,
+        )
+        sid, stream_id = "sid_accepted", "stream_accepted"
+        agent = MagicMock()
+        agent.steer = MagicMock(return_value=True)
+        with SESSION_AGENT_CACHE_LOCK:
+            SESSION_AGENT_CACHE[sid] = (agent, "sig")
+        with STREAMS_LOCK:
+            import queue as _q
+            STREAMS[stream_id] = _q.Queue()
+        monkeypatch.setattr(config, "STREAM_SESSION_OWNERS", {stream_id: sid})
+        with ACTIVE_RUNS_LOCK:
+            ACTIVE_RUNS[stream_id] = {"session_id": sid, "backend": "legacy", "phase": "running"}
+
+        sess = MagicMock()
+        sess.active_stream_id = stream_id
+        sess.deleted_steers = ["use python instead"]
+        sess.save = MagicMock()
+        with patch("api.streaming.get_session", return_value=sess):
+            handler = _make_handler()
+            _handle_chat_steer(handler, {"session_id": sid, "text": "Use Python instead"})
+        body = _captured_response(handler)
+        assert body["accepted"] is True
+        agent.steer.assert_called_once_with("Use Python instead")
+        # Accepted delivery drops the tombstone so the settlement merge keeps the row.
+        assert sess.deleted_steers == []
+        sess.save.assert_called_once()
+
+    def test_concurrent_delete_tombstone_is_not_clobbered(self, _clear_caches, monkeypatch):
+        """#4995311054: the clear re-reads deleted_steers under the per-session
+        lock, so a delete from another tab that lands first is preserved."""
+        from api.streaming import _clear_steer_tombstone
+        from api.config import _get_session_agent_lock
+        import threading
+
+        sid = "sid_concurrent"
+
+        class _Sess:
+            def __init__(self):
+                self.deleted_steers = ["use python instead"]
+                self.saved = 0
+
+            def save(self):
+                self.saved += 1
+
+        sess = _Sess()
+        monkeypatch.setattr("api.streaming.get_session", lambda _sid: sess)
+
+        lock = _get_session_agent_lock(sid)
+        # Another tab deletes a DIFFERENT steer and appends its tombstone. Hold the
+        # session lock first so the append lands before _clear_steer_tombstone
+        # re-reads under the lock (a stale copy-then-replace would lose it).
+        with lock:
+            sess.deleted_steers.append("other steer")
+        _clear_steer_tombstone(sid, "Use Python instead")
+        # Only our tombstone was removed; the concurrent delete's survives.
+        assert sess.deleted_steers == ["other steer"]
+        assert sess.saved == 1
+
+
 class TestHandleChatSteerFallbacks:
     """Each gate that fails returns a structured fallback the frontend can branch on."""
 
