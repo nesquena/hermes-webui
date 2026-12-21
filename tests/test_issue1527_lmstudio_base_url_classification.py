@@ -17,6 +17,8 @@ import pytest
 import api.config as config
 import api.profiles as profiles
 
+pytestmark = pytest.mark.usefixtures("probe_transport_via_urlopen")
+
 
 _API_KEY_ENV_VARS = (
     "ANTHROPIC_API_KEY",
