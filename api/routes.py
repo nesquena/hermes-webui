@@ -11653,7 +11653,12 @@ _CLI_LOOKUP_FALLBACK_SOURCES = tuple(
 )
 
 
-def _lookup_cli_session_metadata(session_id: str, *, all_profiles: bool = False) -> dict:
+def _lookup_cli_session_metadata(
+    session_id: str,
+    *,
+    all_profiles: bool = False,
+    enumerate_sessions: bool = True,
+) -> dict:
     if not session_id:
         return {}
     # perf: this runs on hot request paths (/api/session/import_cli,
@@ -11674,9 +11679,23 @@ def _lookup_cli_session_metadata(session_id: str, *, all_profiles: bool = False)
     # fast path is an optimisation, not a second source of truth (#8412 review:
     # git-info answered 404 for a session the enumeration did return).
     try:
-        for row in get_cli_sessions(all_profiles=all_profiles):
-            if row.get("session_id") == session_id:
-                return row
+        if enumerate_sessions:
+            for row in get_cli_sessions(all_profiles=all_profiles):
+                if row.get("session_id") == session_id:
+                    return row
+        else:
+            db_path = _active_state_db_path()
+            if db_path and Path(db_path).exists():
+                with closing(open_state_db_readonly(db_path)) as conn:
+                    db_row = conn.execute(
+                        "SELECT source FROM sessions WHERE id = ? LIMIT 1",
+                        (session_id,),
+                    ).fetchone()
+                source = db_row[0] if db_row else None
+                if source:
+                    row = get_cli_session_by_id(session_id, source, all_profiles=all_profiles)
+                    if row:
+                        return row
         for source in _CLI_LOOKUP_FALLBACK_SOURCES:
             row = get_cli_session_by_id(session_id, source, all_profiles=all_profiles)
             if row:
@@ -19097,7 +19116,7 @@ def handle_get(handler, parsed) -> bool:
             # otherwise the hidden-tab poll can never attach its renderer.
             # The helper keeps the #2782 deleted-WebUI-session 404 contract
             # and the #4911 source-ownership gate, so both endpoints agree.
-            cli_meta = _lookup_cli_session_metadata(sid)
+            cli_meta = _lookup_cli_session_metadata(sid, enumerate_sessions=False)
             _session_profile = (cli_meta or {}).get("profile") or None
             # Claude Code / Codex rows are profile-less by construction (they
             # live outside the Hermes profile tree), so exempt them from the
