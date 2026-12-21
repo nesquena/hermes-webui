@@ -114,7 +114,7 @@ def test_send_still_clears_composer_on_the_happy_path():
     )
     assert main_clear in MESSAGES_JS, "main send path must clear the persisted draft at send time"
 
-    # Salvage of #4750: the composer textarea capture + wipe was moved UP to run
+    # Salvage of #4750: the composer textarea capture was moved UP to run
     # immediately after capture (right after `_sendInProgressSid=activeSid;`) and
     # BEFORE `uploadPendingFiles()` / the forced-skill-directive await — so a
     # re-entrant/interrupt-mode send during the async window can't re-read the
@@ -122,16 +122,22 @@ def test_send_still_clears_composer_on_the_happy_path():
     capture = "const _submittedDraftTextForClear=$('msg').value||'';"
     assert capture in MESSAGES_JS, "send() must still capture the send-time draft text"
     capture_idx = MESSAGES_JS.index(capture)
-    # The textarea wipe sits immediately after the capture (same 120-char window).
+    # The send-time draft signature is bound immediately after the capture; the
+    # textarea wipe itself moved DOWN to the optimistic pass (instant-feedback
+    # reorder) — the prompt stays visible/yellow while the turn is admitted and
+    # is cleared there only if the draft is unchanged or was appended to.
     window_after_capture = MESSAGES_JS[capture_idx : capture_idx + 120]
-    assert "$('msg').value='';autoResize();" in window_after_capture, (
-        "the composer textarea wipe must sit immediately after the capture"
+    assert "_inflightSubmittedText=_submittedDraftTextForClear;" in window_after_capture, (
+        "the send-time draft signature must be bound immediately after the capture"
+    )
+    assert "if(_currentDraftVal===_submittedDraftTextForClear){" in MESSAGES_JS, (
+        "the optimistic pass must clear the UNCHANGED submitted draft"
     )
     upload_idx = MESSAGES_JS.index("uploaded=await uploadPendingFiles(")
     clear_idx = MESSAGES_JS.index(main_clear)
-    # THE FIX: capture+wipe happen before the upload await (closes the race)...
+    # THE FIX: capture happens before the upload await (closes the race)...
     assert capture_idx < upload_idx, (
-        "composer must be captured+cleared BEFORE the uploadPendingFiles() await "
+        "composer must be captured BEFORE the uploadPendingFiles() await "
         "so a re-entrant send can't re-read stale DOM text (salvage of #4750)"
     )
     # ...and the captured text is still what feeds the persisted-draft clear.
