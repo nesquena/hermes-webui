@@ -75,7 +75,7 @@ let pending=[]; let raf=0;
 global.requestAnimationFrame=(cb)=>{{ pending.push(cb); return ++raf; }};
 global.cancelAnimationFrame=()=>{{}};
 let _messageUserUnpinned=false; let _scrollPinned=true;
-let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0;
+let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0; let _smoothFollowAccel=0;
 const el={{ scrollHeight:1000, clientHeight:300, scrollTop:0 }};
 {_glide_consts()}
 {fn_src}
@@ -95,7 +95,7 @@ let pending=[]; let raf=0;
 global.requestAnimationFrame=(cb)=>{{ pending.push(cb); return ++raf; }};
 global.cancelAnimationFrame=()=>{{}};
 let _messageUserUnpinned=true; let _scrollPinned=true;
-let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0;
+let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0; let _smoothFollowAccel=0;
 const el={{ scrollHeight:1000, clientHeight:300, scrollTop:0 }};
 {_glide_consts()}
 {fn_src}
@@ -129,7 +129,7 @@ let timers=[];
 global.setTimeout=(cb,ms)=>{{ timers.push(cb); return timers.length; }};
 global.clearTimeout=()=>{{}};
 let _messageUserUnpinned=false; let _scrollPinned=true;
-let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0; let _bottomRecheckTimer=0;
+let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0; let _smoothFollowAccel=0; let _bottomRecheckTimer=0;
 // The element starts with a COLLAPSED scrollHeight: only a 20px scrollable tail.
 const el={{ scrollHeight:320, clientHeight:300, scrollTop:0 }};
 {_glide_consts()}
@@ -253,7 +253,7 @@ let timers=[];
 global.setTimeout=(cb,ms)=>{{ timers.push(cb); return timers.length; }};
 global.clearTimeout=()=>{{}};
 let _messageUserUnpinned=false; let _scrollPinned=true;
-let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0; let _bottomRecheckTimer=0;
+let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0; let _smoothFollowAccel=0; let _bottomRecheckTimer=0;
 // Collapsed transcript: only a 20px scrollable tail.
 const el={{ scrollHeight:320, clientHeight:300, scrollTop:0 }};
 {_glide_consts()}

@@ -85,7 +85,7 @@ let timers=[];
 global.setTimeout=(cb,ms)=>{{ timers.push(cb); return timers.length; }};
 global.clearTimeout=()=>{{}};
 let _messageUserUnpinned=false; let _scrollPinned=true;
-let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0; let _bottomRecheckTimer=0;
+let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0; let _smoothFollowAccel=0; let _bottomRecheckTimer=0;
 // Manual-scroll-intent collaborators (the chase yields to these). Default: no
 // recent intent, so the chase runs. Individual tests override them.
 let _wheelIntent=false, _touchIntent=false, _keyIntent=false;

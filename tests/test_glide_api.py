@@ -42,7 +42,7 @@ def _base(scroll_pinned=False, message_user_unpinned=False):
     let _lastScrollTop = 0;
     let _lastMessageClientHeight = 0;
     let _smoothFollowRAF = 0;
-    let _smoothFollowVel = 0;
+    let _smoothFollowVel = 0; let _smoothFollowAccel = 0;
     let _programmaticScroll = false;
     let _programmaticScrollSetAt = 0;
     let _lastMessageWheelIntentMs = -Infinity;
