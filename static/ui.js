@@ -9070,6 +9070,29 @@ let _lastMessageScrollIntentMs=-Infinity;
 // back to the bottom. Stamp a generic scroll-key intent so the suppression skips it.
 const MESSAGE_KEY_SCROLL_INTENT_SUPPRESS_MS=1200;
 let _lastMessageKeyScrollIntentMs=-Infinity;
+// ── Scroll direction state machine ─────────────────────────────────────────
+// Joe: "NEVER in a one-direction scroll is going the opposite direction acceptable.
+// That opposite motion is the judder." The reader's intended scroll direction is
+// stamped by the scroll listener on every real movedUp/movedDown (-1 up, +1 down,
+// 0 idle). It counts as active for READER_DIRECTION_WINDOW_MS so it survives the
+// gaps between wheel ticks during a continuous scroll. The chase checks it at every
+// draw and hard-stops instead of pushing opposite; on a reversal it resumes from
+// rest and ramps on purpose.
+let _readerScrollDir=0;
+let _readerScrollDirMs=-Infinity;
+const READER_DIRECTION_WINDOW_MS=600;
+// Ring buffer of opposing-direction suppressions. If the code is correct this stays
+// empty — every entry is a frame where the chase tried to move opposite the reader,
+// or a re-pin that would yank them back down mid scroll-up. Inspect via
+// window.__scrollDirLog. Joe: "it should never happen if our code was correct," so
+// each entry is a bug to chase down.
+const _opposingDirLog=[];
+function _logOpposingDir(kind,detail){
+  _opposingDirLog.push({t:Math.round(performance.now()),kind,detail:detail||null});
+  if(_opposingDirLog.length>200)_opposingDirLog.shift();
+  if(typeof window!=='undefined')window.__scrollDirLog=_opposingDirLog;
+  if(typeof console!=='undefined'&&console.warn)console.warn('[scroll-dir] opposing suppressed:',kind,detail);
+}
 let _newMessageCueVisible=false;
 let _lastMessageRenderAt=-Infinity;
 function _recentMessageRenderArtifactWindow(ms){
@@ -9514,6 +9537,10 @@ if(typeof window!=='undefined'){
       if(typeof _lastMessageScrollHeight!=='undefined') _lastMessageScrollHeight=el.scrollHeight;
       const movedUp=!grew&&!shrankNoIntent&&_lastScrollTop!==null&&top<_lastScrollTop-2;
       const movedDown=_lastScrollTop!==null&&top>_lastScrollTop+2;
+      // Stamp the reader's intended direction for the chase's directional gate and the
+      // re-pin bail. movedUp/movedDown are the authoritative user-scroll signal.
+      if(movedUp){ _readerScrollDir=-1; _readerScrollDirMs=performance.now(); }
+      else if(movedDown){ _readerScrollDir=1; _readerScrollDirMs=performance.now(); }
       // Fast-stream re-pin race: bind the target tail to the actual reader
       // input, not to the prior scroll callback. Streaming can add arbitrary
       // height between callbacks; only the wheel/touch/key/drag capture says
@@ -10444,6 +10471,27 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
     const target=(typeof fixedTarget==='number'&&isFinite(fixedTarget)&&fixedTarget>=0)
       ?fixedTarget:(el.scrollHeight-el.clientHeight);
     let cur=el.scrollTop;
+    // Hard directional check at every draw (Joe's design). The live-tail chase only
+    // ever pushes DOWN (velocity clamped >=0 below). When the reader is actively
+    // scrolling UP, that downward push is the opposing motion — the judder. Hard stop:
+    // no downward push this frame, drop momentum so a re-arm cannot carry it back
+    // down, and LOG it (it should never happen if the code is correct). When the
+    // reader stops or reverses to down, the chase resumes from rest and ramps back to
+    // the tail on purpose. Directional state is stamped by the scroll listener; typeof
+    // guards keep unit harnesses (which do not declare it) inert.
+    const _rd=(typeof _readerScrollDir==='number')?_readerScrollDir:0;
+    const _rdMs=(typeof _readerScrollDirMs==='number')?_readerScrollDirMs:-Infinity;
+    const _rdWin=(typeof READER_DIRECTION_WINDOW_MS==='number')?READER_DIRECTION_WINDOW_MS:600;
+    const _readerUp=(_rd===-1&&_rdMs!==-Infinity&&performance.now()-_rdMs<_rdWin);
+    if(_readerUp){
+      if(_smoothFollowVel>0||_smoothFollowAccel>0){
+        if(typeof _logOpposingDir==='function')_logOpposingDir('chase-down-during-up',{gap:Math.round(target-cur),vel:Math.round(_smoothFollowVel),acc:Math.round(_smoothFollowAccel)});
+      }
+      _smoothFollowVel=0; _smoothFollowAccel=0;
+      _lastScrollTop=cur;_lastMessageClientHeight=el.clientHeight;
+      _smoothFollowRAF=requestAnimationFrame(step);
+      return;
+    }
     const diff=target-cur;
     // Slow-stream creep: at or below GLIDE_CREEP_GAP, move at a constant velocity
     // instead of the accelerating chase. A constant speed never satisfies the
@@ -10808,6 +10856,13 @@ function scrollIfPinned(){
     // is never overridden. Uses the same _nearBottomCount debounce as the
     // scroll listener (~4859-4866).
     if(_recentNonMessageScrollIntent()||_recentMessageScrollIntent()||_recentMessageTouchScrollIntent()||_recentMessageWheelIntent()||_recentMessageKeyScrollIntent()){ _nearBottomCount=0; return; }
+    // Directional gate: the reader recently scrolled UP. Re-pinning here re-arms the
+    // chase, which pulls them back down — the vibration. Do not re-pin mid scroll-up;
+    // log it so we can see which re-arm is firing.
+    if((typeof _readerScrollDir==='number'&&_readerScrollDir===-1)&&(typeof _readerScrollDirMs==='number'&&performance.now()-_readerScrollDirMs<(typeof READER_DIRECTION_WINDOW_MS==='number'?READER_DIRECTION_WINDOW_MS:600))){
+      if(typeof _logOpposingDir==='function')_logOpposingDir('repin-during-up',{bottomDistance:typeof _messageBottomDistance==='function'?Math.round(_messageBottomDistance()):null,nearBottomCount:_nearBottomCount});
+      _nearBottomCount=0; return;
+    }
     // #shake: an explicitly-detached reader must return to the true bottom
     // (<=20px) to re-pin; a reader who merely lost the pin re-pins at <=80px.
     var rePinThreshold=_messageExplicitDetach?20:80;
