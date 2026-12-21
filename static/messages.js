@@ -1653,8 +1653,9 @@ function _stripProvisionalUserRows(){
 // 639ms warm at ~1000 messages. Running it first froze the screen 1.2-1.7s after
 // Return (POST dispatch 1233ms, user row 1247ms, red button 1721ms).
 //
-// The row is yellow while the turn is only locally admitted, then renderMessages()
-// rebuilds it in the normal (white) style. _stripProvisionalUserRows() removes any
+// The row renders in the normal user-bubble style (no tint, Joe 2026-12-21) while
+// the turn is only locally admitted; renderMessages() rebuilds it identically, so
+// there is no yellow flash on prompt entry. _stripProvisionalUserRows() removes any
 // leftover so the prompt is never shown twice.
 function _appendProvisionalUserRow(msg){
   try{
@@ -1676,8 +1677,10 @@ function _appendProvisionalUserRow(msg){
     }else{
       rendered=text.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
     }
-    // Yellow tint = "sent locally, not yet confirmed by the server".
-    row.innerHTML=`<div class="msg-body" style="background:#8a7500;color:#fffce8;">${rendered}</div>`;
+    // No tint (Joe 2026-12-21): the provisional row matches the normal user bubble,
+    // so there is no yellow flash on prompt entry. Prompt processing is fast enough
+    // that the instant-feedback tint is no longer needed.
+    row.innerHTML=`<div class="msg-body">${rendered}</div>`;
     inner.appendChild(row);
     if(typeof _applyUserRowIntrinsicHeight==='function'){ try{ _applyUserRowIntrinsicHeight(row,text); }catch(_e){} }
     if(typeof _setMessageScrollToBottom==='function'){ try{ _setMessageScrollToBottom(true); }catch(_e){} }
