@@ -329,7 +329,15 @@ class TestSendBusyBranchDispatch:
         branch_end = MESSAGES_JS.find("} else if(defaultMessageMode==='interrupt')", steer_idx)
         assert branch_end > steer_idx, "busy steer branch end not found"
         branch = MESSAGES_JS[steer_idx:branch_end]
-        assert "await _trySteer(text, /*explicitSteer=*/false)" in branch
+        # Background delivery: send() fires _trySteer WITHOUT awaiting the steer
+        # round-trip (immediate composer feedback), then returns. _trySteer owns
+        # failure recovery — draft restore and staged-file restore on failure —
+        # and clears staged files only after /api/chat/steer accepts.
+        assert "_trySteer(text, /*explicitSteer=*/false)" in branch
+        assert "await _trySteer(text, /*explicitSteer=*/false)" not in branch, (
+            "busy-steer dispatch must stay fire-and-forget: awaiting the upload "
+            "round-trip blocks the composer for the duration of the steer send"
+        )
         assert "_trySteer captures the owner session/files before awaiting uploads" in branch
         assert "_trySteer clears staged files only after /api/chat/steer accepts" in branch
         assert "_clearComposerDraft(S.session.session_id,text" not in branch
