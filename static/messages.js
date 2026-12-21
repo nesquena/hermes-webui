@@ -1680,7 +1680,7 @@ function _appendProvisionalUserRow(msg){
     row.innerHTML=`<div class="msg-body" style="background:#8a7500;color:#fffce8;">${rendered}</div>`;
     inner.appendChild(row);
     if(typeof _applyUserRowIntrinsicHeight==='function'){ try{ _applyUserRowIntrinsicHeight(row,text); }catch(_e){} }
-    if(typeof setMessageScrollToBottom==='function'){ try{ setMessageScrollToBottom(true); }catch(_e){} }
+    if(typeof _setMessageScrollToBottom==='function'){ try{ _setMessageScrollToBottom(true); }catch(_e){} }
   }catch(_e){}
 }
 
