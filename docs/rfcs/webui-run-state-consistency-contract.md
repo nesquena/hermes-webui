@@ -472,6 +472,26 @@ shifts (#5513, #5542).
 | Client-side unread stores (`localStorage`) | Projection written by the sidebar layer in `static/sessions.js` — viewed counts, completion markers, and per-session clear records (`SESSION_VIEWED_COUNTS_KEY`, `SESSION_COMPLETION_UNREAD_KEY`) | Browser `localStorage` under the origin, shared by every client on that origin; clear/tombstone records age out on the documented retention window | Concurrent clients may transiently lose a whole-map entry; merges and storage-event repair must re-assert held facts | Fold stored markers and clear records per session; never lower a count across a transcript generation or resurrect a cleared marker |
 | Derived model/context metadata | Two sources: the model catalog — source config (`config.yaml`, `_PROVIDER_MODELS`), the profile's own config and auth under its profile home, and the `/api/models` response — and the window/threshold values the indicator reads from session and stream usage (`context_length`, `threshold_tokens`) | Catalog cache only: the profile-scoped path from `_get_models_cache_path(profile)` — `models_cache.json` for the default profile, `models_cache.<profile>.json` for a named profile — plus in-memory `_available_models_cache` / `_available_models_cache_ts` TTL; the cached snapshot is keyed by a source fingerprint over every axis that can change the catalog (config.yaml, auth.json semantic content, `.env`, plugins, and the provider catalog). Usage values live with the session/stream payload and persist only as far as the session store does | Catalog may lag its source only within the TTL and must be invalidated when the source changes (#2443); usage may lag until the next payload, never across a resume or model switch | Catalog: re-read from `/api/models` after a source change. Usage: re-sync from the session/stream payload after a resume or model switch, before the UI renders context windows or compression thresholds (#2442) |
 
+### Claimed CLI refresh authority
+
+A claimed CLI/TUI sidecar can legitimately contain a longer visible transcript
+than `Session.context_messages`: the display may include stitched CLI turns
+that the Agent has already persisted in `state.db`. When that display was
+refreshed from `state.db` and still matches its opaque transcript signature,
+it is authoritative as the merge base for the next model history. A cold
+reload may lose the process-local signature; in that case the same authority
+is derived from the saved rows when every display row is present in
+`state.db`.
+
+Pending-state saves and repeated reconciliation do not consume this
+authority. A local transcript mutation invalidates the signature, and a
+Stop/error terminal row is not by itself evidence of a genuine refresh.
+Consequently, an Agent answer persisted before cancellation or failure stays
+eligible for the next worker's model history instead of being dropped merely
+because the visible display grew locally. Refresh signatures and related
+markers are internal metadata: they must remain opaque and must never appear
+in public session projections or exports.
+
 ## Core Invariants
 
 1. **Visible current turns enter model context.** If the user can see a current
