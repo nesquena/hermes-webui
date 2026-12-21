@@ -10342,8 +10342,15 @@ const GLIDE_OMEGA=2;
 // than trading it away. Measured settle times (omega=2):
 //   butter tier: 12px 1.17s, 50px 1.38s, 200px 2.30s, 600px 3.67s
 //   dump tier:   1800px 1.82s, 8061px 3.33s, 16654px 5.05s
-const GLIDE_BUTTER_GAP=600;    // px — at or below this, streaming gets butter inertia
-const GLIDE_BUTTER_ACCEL=120;  // px/s^2 — the validated buttery ramp
+// Slow/medium speed band. Joe: "there needs to be a max dv/dt at slow or medium
+// speed." dv/dt IS the acceleration, so this is a hard ceiling on how fast the
+// velocity may change while reading — independent of how large the gap happens to
+// be. Below GLIDE_MEDIUM_GAP the acceleration may never exceed GLIDE_MAX_DVDT, so
+// the motion has real mass at reading speeds. The old 600px threshold left medium
+// gaps (600-1200px) ramping up to ~590 px/s^2, which is why picking up speed felt
+// jumpy even though the slow band was buttery.
+const GLIDE_MEDIUM_GAP=1200;   // px — at or below this is slow/medium speed
+const GLIDE_MAX_DVDT=120;      // px/s^2 — hard max acceleration at slow/medium speed
 const GLIDE_DUMP_ACCEL=2000;   // px/s^2 — fast ramp so a large dump does not crawl
 // Width of the transition between the two tiers, in px of gap. The tiers were a
 // hard step: crossing 600px jumped the accel cap from 120 to 2000 in one frame —
@@ -10366,7 +10373,14 @@ const GLIDE_MIN_FOLLOW_VELOCITY=40;
 // acceleration changes that read as a jerk without adding perceptible delay.
 // Tighter values buy more weight but slow the glide: 4000 makes a 400px catch-up
 // 0.88s (+29%) and a 40-line dump 2.73s, which reads as sluggish.
-const GLIDE_JERK_MAX=12000;
+// Inertia, expressed as a RAMP TIME rather than a fixed jerk ceiling. With real
+// inertia the acceleration cannot change instantly, so the time to reach the accel
+// cap from zero is the meaningful quantity. A fixed GLIDE_JERK_MAX=12000 made the
+// butter tier's acceleration effectively instant: its 120 px/s^2 cap was reached in
+// 120/12000 = 10ms, i.e. instant acceleration with no mass — the opposite of what
+// inertia means. Scaling the jerk ceiling by the current accel cap instead gives
+// every regime the same ease-in regardless of how large the gap is.
+const GLIDE_ACCEL_RAMP=0.5;    // seconds — time to reach the accel cap from zero
 // Slow-stream creep. At slow stream speeds a chunk lands only a few px at a time,
 // so the gap stays small. The accelerating chase closes that gap, satisfies the
 // convergence test, and stops — then the recheck restarts it, which is the
@@ -10565,25 +10579,29 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
     // 5000 px/s and takes ~1.6s to close. Shorter dumps (~800px) target
     // diff*omega = 3200 px/s, stay under the cap, and close in well under a
     // second.
-    // Butter tiers, ramped continuously. Below GLIDE_BUTTER_GAP the cap is the
-    // buttery 120 px/s^2 exactly as before; above it the cap rises linearly to
-    // GLIDE_DUMP_ACCEL across GLIDE_RAMP_SPAN, so crossing the boundary is not a
-    // step. The old hard step jumped 120 -> 2000 in a single frame.
+    // Hard max dv/dt at slow/medium speed, ramping to the dump cap above the band.
+    // Below GLIDE_MEDIUM_GAP the acceleration is capped at GLIDE_MAX_DVDT no matter
+    // how large the gap is, so the velocity cannot change faster than that while
+    // reading. Above it the cap rises linearly to GLIDE_DUMP_ACCEL across
+    // GLIDE_RAMP_SPAN, so nothing discontinuous happens at the boundary.
     const _ad=Math.abs(diff);
-    const accelCap=(_ad<=GLIDE_BUTTER_GAP)?GLIDE_BUTTER_ACCEL
-      :Math.min(GLIDE_DUMP_ACCEL, GLIDE_BUTTER_ACCEL
-        + (GLIDE_DUMP_ACCEL-GLIDE_BUTTER_ACCEL)*((_ad-GLIDE_BUTTER_GAP)/GLIDE_RAMP_SPAN));
+    const accelCap=(_ad<=GLIDE_MEDIUM_GAP)?GLIDE_MAX_DVDT
+      :Math.min(GLIDE_DUMP_ACCEL, GLIDE_MAX_DVDT
+        + (GLIDE_DUMP_ACCEL-GLIDE_MAX_DVDT)*((_ad-GLIDE_MEDIUM_GAP)/GLIDE_RAMP_SPAN));
     let accel=(targetVel-_smoothFollowVel)*GLIDE_OMEGA;
     if(accel>accelCap) accel=accelCap;
     if(accel<-accelCap) accel=-accelCap;
     // Inertia: the acceleration may only change at a bounded rate, so the motion
     // has weight instead of responding instantly to the gap. Without this the
     // velocity tracks the gap through a first-order lag and the glide starts and
-    // arrives without mass. GLIDE_JERK_MAX limits d(accel)/dt, giving the ease-in,
-    // the coast, and the ease-out.
+    // arrives without mass. The ceiling is scaled by the CURRENT accel cap so the
+    // ramp time is constant across regimes: butter-tier acceleration takes
+    // GLIDE_ACCEL_RAMP seconds to build, and a large dump's does too. A fixed
+    // ceiling made the butter tier instant (120 px/s^2 in 10ms).
+    const jerkCap=accelCap/GLIDE_ACCEL_RAMP;
     let jerk=(accel-_smoothFollowAccel)*GLIDE_OMEGA;
-    if(jerk>GLIDE_JERK_MAX) jerk=GLIDE_JERK_MAX;
-    if(jerk<-GLIDE_JERK_MAX) jerk=-GLIDE_JERK_MAX;
+    if(jerk>jerkCap) jerk=jerkCap;
+    if(jerk<-jerkCap) jerk=-jerkCap;
     _smoothFollowAccel += jerk*dt;
     _smoothFollowVel += _smoothFollowAccel*dt;
     // Live-tail chase: never pull the reader backward (velocity stays >=0). A
