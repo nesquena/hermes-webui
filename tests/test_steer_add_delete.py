@@ -396,3 +396,24 @@ def test_deleting_last_steers_clears_stale_processing_badge():
     assert m["result"]["badgeState"] is None, (
         "the stale 'processing' badge must clear when the last pending steer is deleted"
     )
+
+
+def test_promo_rerender_preserves_scroll():
+    """The promoted-steer stream rebuild lands mid-stream: it must render with
+    preserveScroll so the reader's position is kept and the transcript re-grows
+    without an up/down vibration (Joe, 2026-12-21). Without it the snapshot is
+    only captured for pinned/manually-unpinned readers and the rebuild snaps
+    to the bottom."""
+    ops = """
+    _showSteerIndicator('Steer 1');
+    window._steerBadgeState='processing';
+    S.messages = [{ role: 'user', content: 'Steer 1 delivered' }];
+    let promoOpts = 'unset';
+    renderMessages = function(opts){ promoOpts = opts || null; };
+    _reappendSteerIndicator();
+    _result = { preserveScroll: !!(promoOpts && promoOpts.preserveScroll === true) };
+    """
+    m = _run_node(_steer_harness(ops))
+    assert m["result"]["preserveScroll"] is True, (
+        "the promo re-render must call renderMessages({preserveScroll:true})"
+    )

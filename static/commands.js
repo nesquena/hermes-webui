@@ -2152,7 +2152,11 @@ function _reappendSteerIndicator(){
     window._steerPromoRerenderPending=true;
     requestAnimationFrame(()=>{
       window._steerPromoRerenderPending=false;
-      if(typeof renderMessages==='function'){ try{ renderMessages(); }catch(_e){} }
+      // preserveScroll: the promo rebuild lands mid-stream. Without it the
+      // snapshot is only captured when the reader happens to be pinned or
+      // manually unpinned, so the rebuild snaps to the bottom and the reader
+      // sees a brief up/down vibration as the transcript re-grows (Joe, 2026-12-21).
+      if(typeof renderMessages==='function'){ try{ renderMessages({preserveScroll:true}); }catch(_e){} }
     });
   }
 }
