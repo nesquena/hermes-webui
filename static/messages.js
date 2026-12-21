@@ -1684,6 +1684,17 @@ function _appendProvisionalUserRow(msg){
   }catch(_e){}
 }
 
+// Resolve once the browser has had a chance to paint, so a DOM change made just
+// before this call is actually visible. Double rAF: the first schedules the next
+// frame, the second runs after at least one paint has committed. Falls back to a
+// macrotask yield where rAF is unavailable (tests / non-DOM contexts).
+function _yieldToPaint(){
+  return new Promise(resolve=>{
+    if(typeof requestAnimationFrame!=='function'){ setTimeout(resolve,0); return; }
+    requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()));
+  });
+}
+
 async function send(){
   if(S.session&&S.session.chat_read_only_reason){
     return;
@@ -2316,11 +2327,31 @@ async function send(){
     // feedback the user needs while the turn is admitted; it costs ~11ms.
     try{ setBusy(true); }catch(_busyErr){ S.busy=true; if(typeof updateSendBtn==='function'){ try{ updateSendBtn(); }catch(_e2){} } }
     _appendProvisionalUserRow(userMsg);
+    // Let the browser PAINT the red button + provisional yellow row before the
+    // expensive reconciliation blocks the main thread. Without this yield the row
+    // is appended and stripped inside one synchronous task and never painted, so
+    // Return gives no instant feedback (greptile P2 #4995485853).
+    await _yieldToPaint();
     renderMessages();
     _stripProvisionalUserRows();
     // The prompt is now drawn in the stream — only now is it safe to clear the
     // composer. Clearing earlier made the text vanish for seconds.
-    if(_composerEl){ _composerEl.style.background=''; _composerEl.style.color=''; _composerEl.value=''; if(typeof autoResize==='function')autoResize(); }
+    if(_composerEl){
+      // Clear only the UNCHANGED submitted draft. The textarea stays editable
+      // through uploadPendingFiles()/the forced-skill lookup, so the user can type
+      // a newer draft while files upload; that newer draft belongs to the next send
+      // and must not be erased (greptile P1 #4995485848). If they appended to the
+      // submitted text keep just the new part; if they replaced it keep their text.
+      // Reset the "sending" tint either way so the composer never stays yellow.
+      const _currentDraftVal=_composerEl.value||'';
+      _composerEl.style.background=''; _composerEl.style.color='';
+      if(_currentDraftVal===_submittedDraftTextForClear){
+        _composerEl.value='';
+      }else if(_submittedDraftTextForClear&&_currentDraftVal.startsWith(_submittedDraftTextForClear)){
+        _composerEl.value=_currentDraftVal.slice(_submittedDraftTextForClear.length);
+      }
+      if(typeof autoResize==='function')autoResize();
+    }
     _inflightSubmittedText=null;
     if(S.session&&!S.session.pending_started_at) S.session.pending_started_at=Date.now()/1000;
     if(typeof ensureLiveWorklogShell==='function') ensureLiveWorklogShell();
