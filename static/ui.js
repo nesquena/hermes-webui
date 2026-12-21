@@ -10336,9 +10336,15 @@ const GLIDE_OMEGA=2;
 // The two cases genuinely conflict: token streaming keeps small gaps and wants
 // heavy inertia, while a 40-line dump (~8061px) wants a fast ramp or it crawls.
 // Splitting by gap size gives each its own setting instead of compromising.
+//
+// Halved from 200/4000 on Joe's "scroll not too fast". A lower accel cap is both
+// slower AND more inertial, so it moves in the same direction as the butter rather
+// than trading it away. Measured settle times (omega=2):
+//   butter tier: 12px 1.17s, 50px 1.38s, 200px 2.30s, 600px 3.67s
+//   dump tier:   1800px 1.82s, 8061px 3.33s, 16654px 5.05s
 const GLIDE_BUTTER_GAP=600;    // px — at or below this, streaming gets butter inertia
-const GLIDE_BUTTER_ACCEL=200;  // px/s^2 — the validated buttery ramp
-const GLIDE_DUMP_ACCEL=4000;   // px/s^2 — fast ramp so a large dump does not crawl
+const GLIDE_BUTTER_ACCEL=120;  // px/s^2 — the validated buttery ramp
+const GLIDE_DUMP_ACCEL=2000;   // px/s^2 — fast ramp so a large dump does not crawl
 const GLIDE_MAX_VEL=5000;
 const GLIDE_MIN_FOLLOW_VELOCITY=40;
 // Inertia: acceleration itself may only change at a bounded rate (jerk, px/s^3).
