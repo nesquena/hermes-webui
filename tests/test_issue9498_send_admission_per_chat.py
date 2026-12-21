@@ -60,7 +60,7 @@ const calls = [];
 const out = {};
 const plain = value => JSON.parse(JSON.stringify(value, (k, v) => v === undefined ? null : v));
 const rec = (name, ...args) => calls.push({name, args: plain(args)});
-const input = {value: ''};
+const input = {value: '', style: {}};
 const SESSIONS = {
   A: {session_id:'A', workspace:'/a', profile:'pa', model:'model-a', model_provider:'prov-a', title:'Chat A'},
   B: {session_id:'B', workspace:'/b', profile:'pb', model:'model-b', model_provider:'prov-b', title:'Chat B'},
