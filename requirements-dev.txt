@@ -27,3 +27,7 @@ ruamel.yaml>=0.18
 # documented ./scripts/test.sh entry point instead of 500-ing on ModuleNotFoundError.
 psutil>=5.9
 requests
+# openai SDK: tests/test_title_reasoning_leaks.py's SDK-classification tests
+# pytest.importorskip it (and pull httpx with it), so without this they skip
+# silently instead of verifying the error-classification path.
+openai
