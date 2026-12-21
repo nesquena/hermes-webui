@@ -10455,9 +10455,12 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
     // maxAccel=4000 px/s^2 lets the glide absorb a 40-line ~800px block faster;
     // normal small streaming stays well under the cap and is unaffected.
     // maxVel=5000 px/s caps a huge gap so it closes at a bounded, visible speed
-    // (~83px/frame at 60Hz) instead of teleporting. An 800px 40-line dump targets
-    // diff*omega = 3200 px/s, under the cap, and closes in well under a second;
-    // a 3600px gap is capped and takes ~0.7s.
+    // (~83px/frame at 60Hz) instead of teleporting. A real 40-line prose dump
+    // grows scrollHeight by ~8061px (measured at 60Hz on a live 1025-message
+    // session), which exceeds the cap: the glide runs velocity-limited at
+    // 5000 px/s and takes ~1.6s to close. Shorter dumps (~800px) target
+    // diff*omega = 3200 px/s, stay under the cap, and close in well under a
+    // second.
     let accel=(targetVel-_smoothFollowVel)*GLIDE_OMEGA;
     if(accel>GLIDE_MAX_ACCEL) accel=GLIDE_MAX_ACCEL;
     if(accel<-GLIDE_MAX_ACCEL) accel=-GLIDE_MAX_ACCEL;
