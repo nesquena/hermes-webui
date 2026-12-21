@@ -9093,6 +9093,41 @@ function _logOpposingDir(kind,detail){
   if(typeof window!=='undefined')window.__scrollDirLog=_opposingDirLog;
   if(typeof console!=='undefined'&&console.warn)console.warn('[scroll-dir] opposing suppressed:',kind,detail);
 }
+// ── Vertical-position watchdog ─────────────────────────────────────────────
+// Joe: "put in a check that just remembers last vertical position and logs when
+// it's ever the wrong direction." Runs every frame while the transcript is open.
+// Remembers the last scrollTop. When the reader's stamped direction is up (-1) but
+// scrollTop INCREASED (moved down), or down (+1) but scrollTop DECREASED (moved
+// up), that frame is a wrong-direction move and gets logged with the delta. If the
+// code is correct this log stays empty. Inspect via window.__scrollDirWatch.
+let _watchLastTop=null;
+const _scrollDirWatch=[];
+function _watchScrollDirection(){
+  const el=(typeof document!=='undefined')?document.getElementById('messages'):null;
+  if(el){
+    const top=el.scrollTop;
+    const dir=(typeof _readerScrollDir==='number')?_readerScrollDir:0;
+    if(_watchLastTop!==null&&dir!==0){
+      const delta=top-_watchLastTop;
+      // Wrong direction: reader going up but scrollTop moved down, or vice versa.
+      if((dir===-1&&delta>0.5)||(dir===1&&delta<-0.5)){
+        _scrollDirWatch.push({t:Math.round(performance.now()),dir,delta:Math.round(delta*10)/10,from:Math.round(_watchLastTop),to:Math.round(top)});
+        if(_scrollDirWatch.length>300)_scrollDirWatch.shift();
+        if(typeof window!=='undefined')window.__scrollDirWatch=_scrollDirWatch;
+        if(typeof console!=='undefined'&&console.warn)console.warn('[scroll-watch] wrong direction dir='+dir+' delta='+delta.toFixed(1)+'px top '+Math.round(_watchLastTop)+'->'+Math.round(top));
+      }
+    }
+    _watchLastTop=top;
+  } else {
+    _watchLastTop=null;
+  }
+  if(typeof requestAnimationFrame==='function')requestAnimationFrame(_watchScrollDirection);
+}
+// Start the watchdog once the DOM is ready; it reschedules itself every frame.
+if(typeof document!=='undefined'){
+  if(document.readyState==='loading'){ document.addEventListener('DOMContentLoaded',()=>requestAnimationFrame(_watchScrollDirection)); }
+  else { requestAnimationFrame(_watchScrollDirection); }
+}
 let _newMessageCueVisible=false;
 let _lastMessageRenderAt=-Infinity;
 function _recentMessageRenderArtifactWindow(ms){
