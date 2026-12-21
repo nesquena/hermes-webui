@@ -325,14 +325,20 @@ def _trysteer_harness(ops_js: str) -> str:
     function _applySteerDeleteFilter(){{ return false; }}
     {fns}
     let _result = null;
-    {ops_js}
-    console.log(JSON.stringify({{
-      pending: window._steerPending.map(s => ({{
-        id: s.id, text: s.text, permanent: s.permanent,
-        delivered: s.delivered || false, sessionId: s.sessionId
-      }})),
-      result: _result
-    }}));
+    // The acceptance ops await _trySteer at the top level. Node 20 (the CI
+    // node) rejects top-level await in a CommonJS `node -e` script, so wrap the
+    // ops in an async IIFE — an async function body makes the await valid on
+    // every node version (greptile P1 #4995485852).
+    (async () => {{
+      {ops_js}
+      console.log(JSON.stringify({{
+        pending: window._steerPending.map(s => ({{
+          id: s.id, text: s.text, permanent: s.permanent,
+          delivered: s.delivered || false, sessionId: s.sessionId
+        }})),
+        result: _result
+      }}));
+    }})();
     """
 
 
