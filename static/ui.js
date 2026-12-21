@@ -10339,6 +10339,20 @@ const GLIDE_MIN_FOLLOW_VELOCITY=40;
 // Tighter values buy more weight but slow the glide: 4000 makes a 400px catch-up
 // 0.88s (+29%) and a 40-line dump 2.73s, which reads as sluggish.
 const GLIDE_JERK_MAX=12000;
+// Slow-stream creep. At slow stream speeds a chunk lands only a few px at a time,
+// so the gap stays small. The accelerating chase closes that gap, satisfies the
+// convergence test, and stops — then the recheck restarts it, which is the
+// "moves 3-4px, pauses a split second, moves 3-4px more" judder. While the gap is
+// small, move at a CONSTANT velocity instead: a constant speed never satisfies the
+// |vel|<1 convergence test, so the loop stays alive and the motion is an even
+// 1px at a time rather than a series of catch-up bursts.
+const GLIDE_CREEP_GAP=12;      // px — at or below this, creep instead of chase
+// 15 px/s = 0.25px/frame. Measured: a slow stream lands ~3.5px every 15 frames, so
+// content grows ~0.233px/frame — almost exactly this rate, which lets the reader
+// track continuously instead of catching up in a burst and waiting (stall frames
+// drop from 71 to 30 of 240). A faster creep outruns the content and stalls again:
+// 60 px/s (1px/frame) closes each chunk in ~3 frames then sits for ~12.
+const GLIDE_CREEP_VEL=15;
 function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
   // A chase is already gliding toward the tail. Let it continue and pick up the
   // new tail on its next frame instead of cancel-and-restart — restarting resets
@@ -10387,8 +10401,36 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
     void el.offsetHeight;
     const target=(typeof fixedTarget==='number'&&isFinite(fixedTarget)&&fixedTarget>=0)
       ?fixedTarget:(el.scrollHeight-el.clientHeight);
-    const cur=el.scrollTop;
+    let cur=el.scrollTop;
     const diff=target-cur;
+    // Slow-stream creep: at or below GLIDE_CREEP_GAP, move at a constant velocity
+    // instead of the accelerating chase. A constant speed never satisfies the
+    // |vel|<1 convergence test below, so the loop stays alive and the reader
+    // advances evenly instead of closing each small chunk gap in a burst and then
+    // stopping. Above the gap the normal chase takes over, so a large dump still
+    // eases in and out.
+    //
+    // Gated on a live stream. A constant velocity never converges, so on a FIXED
+    // target it would crawl the last 12px (15 px/s needs ~0.8s) and never stop —
+    // which stranded a chase 9px short of the tail in the pinned-scroll test and
+    // broke converge-and-stop. Only while content is actively growing does the
+    // creep describe what the reader wants: even motion that tracks the tail.
+    const creepLive=(typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy))||(typeof document!=='undefined'&&!!document.getElementById('liveAssistantTurn'));
+    if(!stopOnConverge && creepLive && diff>0 && diff<=GLIDE_CREEP_GAP){
+      _smoothFollowVel=GLIDE_CREEP_VEL;
+      _smoothFollowAccel=0;
+      // Accumulate fractionally but WRITE whole pixels. scrollTop is fractional,
+      // and the browser rounds it when painting, so a sub-pixel velocity renders as
+      // an irregular series of jumps — one frame lands on the same pixel, the next
+      // jumps. Accumulating the fraction and writing Math.round turns 0.25px/frame
+      // into an even 1px step every 4 frames: the "1 pixel at a time at an even
+      // rate" behaviour. The fraction is kept in cur so no motion is lost.
+      cur+=Math.min(GLIDE_CREEP_VEL*dt,diff);
+      el.scrollTop=Math.round(cur);
+      _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
+      _smoothFollowRAF=requestAnimationFrame(step);
+      return;
+    }
     // Converged: within 1px of the target. A fixed-target glide (stopOnConverge)
     // may approach from ABOVE (diff<0, gliding up), so measure |diff| there; the
     // live-tail chase approaches from below (diff>=0), keeping the diff<=1 test.
