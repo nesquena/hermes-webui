@@ -10510,10 +10510,14 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
         // restart the full 500ms minimum so the virtualized rows lay out and the
         // chase glides to the REAL tail before it is allowed to stop.
         el.__smoothChaseStart=0;
-        // Clear the monotonic tail floor with the chase: it is only valid while a
-        // turn is growing content. Clearing at the stop bounds it per turn so a
-        // stale floor cannot outrun a shorter session loaded later.
-        el.__smoothTailFloor=0;
+        // Do NOT clear the monotonic tail floor here. The done-event expand rebuild
+        // lands right after the chase stops, which is exactly when scrollHeight is
+        // COLLAPSED (off-screen content-visibility:auto rows report no reserve). With
+        // the floor zeroed at the stop, effMaxTop falls back to the collapsed maxTop,
+        // the cold path targets ~0, and the reader teleports to the TOP of the
+        // session — then the chase climbs the whole transcript back down. That is the
+        // "teleport to start then scroll all the way down". The floor is now keyed by
+        // session id at the read site instead, so a different session still starts fresh.
         // Safety net: if the bottom still moved after we stopped, the recheck
         // resumes the chase to the actual bottom.
         if(!stopOnConverge && typeof _scheduleBottomRecheck==='function') _scheduleBottomRecheck(el);
@@ -22367,9 +22371,13 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
   // and down" — each rebuild lands on a slightly different position derived from a
   // measurement that is not stable yet. Remember the highest tail seen this turn and
   // never write below it, so transient measurement noise cannot move the reader.
-  const tailFloor=Number(el.__smoothTailFloor)||0;
+  // Monotonic tail floor, keyed by session id so a newly loaded session is not
+  // pinned to the previous session's (possibly much larger) tail.
+  const _floorSid=(typeof S!=='undefined'&&S&&S.session&&S.session.session_id)||'';
+  const tailFloor=(el.__smoothTailFloorSid===_floorSid)?(Number(el.__smoothTailFloor)||0):0;
   const effMaxTop=Math.max(maxTop,snapMaxTop,tailFloor);
   el.__smoothTailFloor=effMaxTop;
+  el.__smoothTailFloorSid=_floorSid;
   if(chaseActive||streamingActive){
     // Mid-stream. Two cases, and only one of them needs a write:
     //
