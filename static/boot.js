@@ -2961,6 +2961,8 @@ $('modelSelect').onchange=async()=>{
   }
 };
 $('msg').addEventListener('input',()=>{
+  // A real edit ends prompt-history browsing; the edited text is the new draft.
+  if(typeof _endPromptHistory==='function') _endPromptHistory();
   updateSendBtn();
   scheduleComposerAutoResize();
   // Persist composer draft to server (debounced in _saveComposerDraft).
@@ -3088,6 +3090,144 @@ function _composerShouldSendOnKey(e){
   return !e.shiftKey;
 }
 window._composerShouldSendOnKey=_composerShouldSendOnKey;
+// Prompt history (#8665): ArrowUp recalls prompts already sent in this chat,
+// like a terminal, and ArrowDown walks back toward the present. Browsing starts
+// only from an empty composer or with the caret at the very start, so arrows
+// inside a draft keep moving the caret. Once browsing, the arrows own history
+// navigation; any real edit ends browsing, and ArrowDown past the newest prompt
+// restores the unsent draft. The list is derived from the loaded transcript on
+// each keypress: chat-scoped, survives reloads, needs no extra storage.
+let _promptHistory=null; // {sid, index, draft, shown, itemsKey}
+function _sentPromptsForHistory(messages){
+  const out=[]; // newest first
+  for(let i=(messages||[]).length-1;i>=0;i--){
+    const m=messages[i];
+    if(!m||m.role!=='user'||m._source==='process_wakeup') continue;
+    if(typeof _messageIsRenderable==='function'&&!_messageIsRenderable(m)) continue;
+    let text=typeof msgContent==='function'?msgContent(m):String(m.content||'').trim();
+    if(typeof _stripWorkspaceDisplayPrefix==='function') text=_stripWorkspaceDisplayPrefix(text);
+    if(typeof _stripAttachedFilesMarkerForDisplay==='function') text=_stripAttachedFilesMarkerForDisplay(text);
+    text=String(text||'').trim();
+    if(text&&out[out.length-1]!==text) out.push(text);
+  }
+  return out;
+}
+function _endPromptHistory(){ _promptHistory=null; }
+// The authoritative unsent draft while a recalled prompt is on screen.
+function _composerDraftValue(el){
+  const value=String((el&&el.value)||'');
+  const h=_promptHistory;
+  const sid=S&&S.session&&S.session.session_id;
+  if(h&&h.sid===sid&&h.shown===value) return String(h.draft||'');
+  return value;
+}
+// The unsent draft's detached files while a recalled prompt is on screen.
+function _composerDraftFilesValue(el){
+  const value=String((el&&el.value)||'');
+  const h=_promptHistory;
+  const sid=S&&S.session&&S.session.session_id;
+  if(h&&h.sid===sid&&h.shown===value) return Array.isArray(h.files)?[...h.files]:[];
+  return null;
+}
+// The unsent draft's attachments and named context blocks travel with its text
+// when browsing starts, so a recalled prompt is sent without them.
+function _stashPromptHistoryDraftAttachments(state){
+  if(!state||!S) return;
+  state.files=Array.isArray(S.pendingFiles)?[...S.pendingFiles]:[];
+  if(state.files.length){
+    S.pendingFiles=[];
+    if(typeof renderTray==='function') renderTray();
+  }
+  if(typeof _stashPendingSelectionsForPromptHistory==='function'){
+    state.selections=_stashPendingSelectionsForPromptHistory();
+  }
+}
+function _restorePromptHistoryDraftAttachments(state){
+  if(!state||!S) return;
+  const stashed=Array.isArray(state.files)?state.files:[];
+  const live=Array.isArray(S.pendingFiles)?S.pendingFiles:[];
+  const merged=stashed.concat(live.filter(f=>!stashed.includes(f)));
+  if(merged.length!==live.length){
+    S.pendingFiles=merged;
+    if(typeof renderTray==='function') renderTray();
+  }
+  if(state.selections&&typeof _restorePendingSelectionsForPromptHistory==='function'){
+    _restorePendingSelectionsForPromptHistory(state.selections);
+    state.selections=null;
+  }
+}
+// Put the unsent draft back in the composer and leave browsing.
+function _restorePromptHistoryDraft(el){
+  if(!el) return;
+  const h=_promptHistory;
+  const value=String(el.value||'');
+  const sid=S&&S.session&&S.session.session_id;
+  const sameSession=!!(h&&h.sid===sid);
+  const draft=sameSession&&h.shown===value?String(h.draft||''):value;
+  _promptHistory=null;
+  if(sameSession) _restorePromptHistoryDraftAttachments(h);
+  if(el.value!==draft){
+    el.value=draft;
+    if(typeof updateSendBtn==='function') updateSendBtn();
+    if(typeof autoResize==='function') autoResize();
+  }
+}
+// Pure step: dir < 0 walks older, dir > 0 newer. null keeps the native key.
+function _promptHistoryStep(state, dir, value, items){
+  if(dir<0){
+    if(!items.length) return null;
+    const cur=state||{index:-1,draft:value};
+    const index=Math.min(cur.index+1, items.length-1);
+    return {state:{...cur, index, shown:items[index]}, value:items[index]};
+  }
+  if(!state) return null;
+  const index=state.index-1;
+  if(index<0||!items[index]) return {state:null, value:state.draft};
+  return {state:{...state, index, shown:items[index]}, value:items[index]};
+}
+function _handlePromptHistoryKey(e, el){
+  if(!el||(e.key!=='ArrowUp'&&e.key!=='ArrowDown')) return false;
+  if(e.shiftKey||e.altKey||e.ctrlKey||e.metaKey||e.isComposing||e.keyCode===229||_imeComposing) return false;
+  const value=String(el.value||'');
+  const start=el.selectionStart, end=el.selectionEnd;
+  if(start!==end) return false;
+  const sid=S&&S.session&&S.session.session_id;
+  // A send, programmatic fill or chat switch invalidates a stale browse state.
+  if(_promptHistory&&(_promptHistory.sid!==sid||_promptHistory.shown!==value)){
+    if(_promptHistory.sid===sid) _restorePromptHistoryDraftAttachments(_promptHistory);
+    _promptHistory=null;
+  }
+  if(e.key==='ArrowUp'){
+    if(!_promptHistory&&start!==0) return false;
+  }else if(!_promptHistory){
+    return false;
+  }
+  const creating=!_promptHistory;
+  const items=_sentPromptsForHistory(S&&S.messages);
+  const itemsKey=items.join('\u0000');
+  // Undo/reload changed the transcript under us: keep the saved draft and start
+  // again from the newest prompt instead of indexing into a stale list.
+  if(_promptHistory&&_promptHistory.itemsKey!==itemsKey){
+    _promptHistory={..._promptHistory, index:-1, shown:value, itemsKey};
+  }
+  const step=_promptHistoryStep(_promptHistory, e.key==='ArrowUp'?-1:1, value, items);
+  if(!step) return false;
+  e.preventDefault();
+  if(step.state===null&&_promptHistory){
+    _restorePromptHistoryDraftAttachments(_promptHistory);
+  }else if(creating&&step.state){
+    _stashPromptHistoryDraftAttachments(step.state);
+  }
+  _promptHistory=step.state?{...step.state, sid, itemsKey}:null;
+  if(el.value!==step.value){
+    el.value=step.value;
+    if(typeof updateSendBtn==='function') updateSendBtn();
+    if(typeof autoResize==='function') autoResize();
+  }
+  // Leave the caret at the end, like a shell: typing continues the recalled prompt.
+  try{ el.setSelectionRange(el.value.length, el.value.length); }catch(_){}
+  return true;
+}
 $('msg').addEventListener('keydown',e=>{
   // Autocomplete navigation when dropdown is open
   const dd=$('cmdDropdown');
@@ -3107,6 +3247,9 @@ $('msg').addEventListener('keydown',e=>{
       return;
     }
   }
+  // ArrowUp/ArrowDown recall prompts sent in this chat when the slash dropdown
+  // is closed (#8665).
+  if(!dropdownOpen&&typeof _handlePromptHistoryKey==='function'&&_handlePromptHistoryKey(e, $('msg'))) return;
   // Send key: respect user preference.
   // On touch-primary devices (coarse pointer, no fine pointer co-existing),
   // default to Enter = newline regardless of whether the visual viewport has

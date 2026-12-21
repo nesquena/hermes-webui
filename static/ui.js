@@ -11734,6 +11734,9 @@ let _compressionPlaceholderSaved=null;
 function lockComposerForClarify(placeholderText){
   const input=$('msg');
   if(!input) return;
+  // #8665: put back an unsent draft that a recalled prompt was hiding, so the
+  // save below and any clarify answer appended to the composer use the draft.
+  if(typeof _restorePromptHistoryDraft==='function') _restorePromptHistoryDraft(input);
   // Save the current composer text as a server-side draft before locking,
   // so the user's draft is preserved if they switch sessions while a clarify
   // card is active (and survives page refresh / syncs across clients).

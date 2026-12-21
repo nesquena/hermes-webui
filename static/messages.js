@@ -1049,6 +1049,34 @@ function _clearPendingSelections(){
 }
 if(typeof window!=='undefined') window._clearPendingSelections=_clearPendingSelections;
 
+// #8665: prompt-history recall swaps the composer text, but the unsent draft's
+// named context blocks belong to that draft. Detach them while a recalled
+// prompt is shown and put them back when the draft returns.
+function _stashPendingSelectionsForPromptHistory(){
+  if(!_pendingSelections.length) return null;
+  const snapshot={items:_pendingSelections.map(s=>({...s})), counter:_selectionIdCounter};
+  _pendingSelections=[];
+  _renderSelectionChips();
+  return snapshot;
+}
+function _restorePendingSelectionsForPromptHistory(snapshot){
+  const items=snapshot&&Array.isArray(snapshot.items)?snapshot.items:[];
+  if(!items.length) return;
+  const live=_pendingSelections;
+  const merged=items.map(s=>({...s}));
+  for(const s of live){
+    if(!merged.some(x=>x.id===s.id)) merged.push(s);
+  }
+  _pendingSelections=merged;
+  let counter=Math.max(Number(snapshot.counter)||0, Number(_selectionIdCounter)||0);
+  for(const s of merged){
+    const m=/^ctx-(\d+)$/.exec(String(s.id||''));
+    if(m) counter=Math.max(counter, Number(m[1])||0);
+  }
+  _selectionIdCounter=counter;
+  _renderSelectionChips();
+}
+
 function _selectedContextPreview(text){
   const normalized=String(text||'').replace(/\r\n?/g,'\n').replace(/\n{3,}/g,'\n\n').trim();
   if(!normalized)return '';
@@ -1516,9 +1544,10 @@ function _restoreComposerDraftAfterFailedSend(draftText, filesSnapshot, sid, cle
       const stillVisible=(S.session&&S.session.session_id)===sid;
       if(stillVisible){
         const inp=$('msg');
-        const liveText=inp?String(inp.value||''):restore;
+        const liveText=inp?String((typeof _composerDraftValue==='function'?_composerDraftValue(inp):inp.value)||''):restore;
         persistedText=liveText;
-        persistedFiles=S.pendingFiles?[...S.pendingFiles]:files;
+        const browsingFiles=inp&&typeof _composerDraftFilesValue==='function'?_composerDraftFilesValue(inp):null;
+        persistedFiles=Array.isArray(browsingFiles)?browsingFiles:(S.pendingFiles?[...S.pendingFiles]:files);
         // #7855 CORE (round 6): the token survives the reload only if it is
         // persisted WITH this text. Pass it through; the save helper drops it
         // when the text is gone, so an abandoned draft cannot orphan a token.
@@ -1633,6 +1662,8 @@ async function send(){
   if(S.session&&S.session.chat_read_only_reason){
     return;
   }
+  // #8665: a submitted composer is no longer a prompt-history recall.
+  if(typeof _endPromptHistory==='function') _endPromptHistory();
   // Static guards expect _defaultMessageMode to stay near send() while the actual
   // read remains in the S.busy branch below.
   // _defaultMessageMode
