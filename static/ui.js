@@ -9546,7 +9546,13 @@ if(typeof window!=='undefined'){
       _scheduleMessageJumpScrollReconcile(_messageJumpScrollOwner.generation);
       return;
     }
-    if(_freshProgrammaticScrollActive()) return;
+    // During an active streaming chase the app writes scrollTop every frame, keeping
+    // the programmatic latch fresh. A blanket swallow here eats the reader's own
+    // wheel/touch/key scroll-up, leaving them pinned while the chase drags them back
+    // down toward the tail (the vibration). Let genuine reader scroll intent through
+    // even when the latch is fresh; pure programmatic writes (no reader intent) are
+    // still ignored, preserving the #1469/#1360/#1731 latch fixes.
+    if(_freshProgrammaticScrollActive() && !_recentMessageWheelIntent() && !_recentMessageTouchScrollIntent() && !_recentMessageKeyScrollIntent()) return;
     _scheduleMessageVirtualizedRender();
     _markMessageVirtualScrollActive();
     cancelAnimationFrame(_scrollRaf);
@@ -9711,6 +9717,7 @@ if(typeof window!=='undefined'){
     });
   });
 })();
+window.__scrollDbg=()=>{const el=(typeof document!=='undefined')?document.getElementById('messages'):null;return{unpinned:(typeof _messageUserUnpinned!=='undefined')?_messageUserUnpinned:null,pinned:(typeof _scrollPinned!=='undefined')?_scrollPinned:null,dir:(typeof _readerScrollDir!=='undefined')?_readerScrollDir:null,dirAge:(typeof _readerScrollDirMs!=='undefined'&&typeof performance!=='undefined')?(performance.now()-_readerScrollDirMs):null,raf:(typeof _smoothFollowRAF!=='undefined')?_smoothFollowRAF:null,vel:(typeof _smoothFollowVel!=='undefined')?_smoothFollowVel:null,acc:el?el.__smoothFollowPos:null,top:el?el.scrollTop:null,maxTop:el?(el.scrollHeight-el.clientHeight):null,prog:(typeof _programmaticScroll!=='undefined')?_programmaticScroll:null,progAge:(typeof _programmaticScrollSetAt!=='undefined'&&typeof performance!=='undefined')?(performance.now()-_programmaticScrollSetAt):null,wheelIntent:(typeof _recentMessageWheelIntent==='function')?_recentMessageWheelIntent():null};};
 function _fmtTokens(n){if(!n||n<0)return'0';if(n>=1e6)return(n/1e6).toFixed(1)+'M';if(n>=1e3)return(n/1e3).toFixed(1)+'k';return String(n);}
 function _formatTurnDuration(seconds){
   const n=Number(seconds);
