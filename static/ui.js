@@ -10276,9 +10276,14 @@ function _scheduleBottomRecheck(el){
       // of snapping. The snap read as "nothing happened, then jumped to the end":
       // the chase converged at a collapsed scrollHeight, stopped, and the recheck
       // wrote the tail instantly. A fixedTarget glide eases smoothly to the real
-      // bottom — omega=4/maxAccel=1200/maxVel=2000 gives a continuous motion for
-      // any gap size (a 1800px gap glides in ~1s, a 4800px gap in ~2.5s).
-      _smoothFollowVel=0;
+      // bottom — omega=4/maxAccel=4000/maxVel=5000 gives a continuous motion for
+      // any gap size (a 1800px gap glides in ~0.4s, an 8061px 40-line dump is
+      // velocity-capped and takes ~1.6s).
+      // Carry existing DOWNWARD momentum rather than zeroing it. Zeroing makes
+      // the recheck glide start from a standstill, so the reader sees a stall
+      // followed by a lurch — the residual "stalls then catches up" symptom on a
+      // re-armed chase. Only clamp upward velocity, which would fight the target.
+      if(_smoothFollowVel<0) _smoothFollowVel=0;
       _smoothFollowBottom(el, actualBottom);
     }
     // If still not at the bottom and we haven't hit the retry cap, re-check.
