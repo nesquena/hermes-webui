@@ -13,17 +13,15 @@ WORKSPACE_JS = (REPO / "static" / "workspace.js").read_text(encoding="utf-8")
 
 
 def _function_body(src: str, signature: str) -> str:
-    start = src.index(signature)
-    brace = src.index("{", start)
-    depth = 0
-    for i in range(brace, len(src)):
-        if src[i] == "{":
-            depth += 1
-        elif src[i] == "}":
-            depth -= 1
-            if depth == 0:
-                return src[start : i + 1]
-    raise AssertionError(f"function body not found: {signature}")
+    # Shared state-aware extractor (tests/_jsfn.function_body): the rewritten
+    # renderMessages carries braces inside string/template literals, which a
+    # naive brace counter misreads as the body never closing.
+    from tests._jsfn import function_body
+
+    name = signature.split("(", 1)[0]
+    if name.startswith("function "):
+        name = name[len("function "):]
+    return function_body(src, name.strip())
 
 
 def test_split_clean_leading_think_block():
