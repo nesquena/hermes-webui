@@ -10598,7 +10598,12 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
       // the re-arm glides from speed, reading as one continuous motion.
       if(Math.abs(_smoothFollowVel)<GLIDE_MIN_FOLLOW_VELOCITY) _smoothFollowVel=GLIDE_MIN_FOLLOW_VELOCITY;
       _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
-      const stableFrames=(el.__smoothStableTarget===target)?(el.__smoothStableFrames||0)+1:0;
+      // Float-safe stability test (Joe: never use === on floats; anything within
+      // 0.5px is "equal" at pixel resolution). The old `===target` compared floats
+      // exactly; a sub-pixel drift in the target (or a fixedTarget glide) would
+      // read as "changed" and reset the stable-frame counter, delaying convergence.
+      // Treat targets within 0.5px as the same.
+      const stableFrames=(typeof el.__smoothStableTarget==='number'&&Math.abs(el.__smoothStableTarget-target)<0.5)?(el.__smoothStableFrames||0)+1:0;
       el.__smoothStableTarget=target;
       el.__smoothStableFrames=stableFrames;
       // Force a layout read so scrollHeight reflects the laid-out content, not
