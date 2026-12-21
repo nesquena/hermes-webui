@@ -500,6 +500,22 @@ the fixture. `--cold` uses file-scoped `posix_fadvise`, not a global cache drop;
 it is advisory and unavailable on platforms without that API. Timings are
 synthetic, machine-dependent evidence, not a guaranteed session-switch speedup.
 
+**Large temporary files despite an index.** A covering index does not prevent a
+wide aggregation from spilling to disk. Session projection aggregates only narrow
+message fields (session ID, counts, role evidence and last activity) before joining
+them to session metadata. This keeps `model_config` and other session fields out
+of message-cardinality grouping. Bounded reads restrict that aggregation to the
+candidate IDs; unbounded source/project/ID reads restrict it to eligible IDs.
+Missing-index recency fallback and legacy-schema/NULL-role behavior are retained.
+
+`tests/test_sidebar_narrow_aggregation.py` forces file-backed sorting with a small
+cache and wide session metadata. Its Linux resource regression limits temporary
+writes for bounded/unbounded reads, both with and without indexes. This is not a
+promise that every possible result set fits in memory: sorting many returned
+sessions may still use temporary storage, but wide fields must not be multiplied
+by each session's message count. Do not force all SQLite temporary data into RAM
+to hide a spill; that can turn disk contention into an out-of-memory failure.
+
 **When to file a bug.** File a WebUI bug if the listing stays slow after the tool reports `existing` for all applicable indexes, including `idx_messages_session_timestamp_role`, if the tool reports `Incompatible index` on an untouched agent-created database, or if a read-only open fails on a local path. Include the tool's JSON output, the `PRAGMA index_list(messages)` result, and the sanitized error text.
 
 ---
