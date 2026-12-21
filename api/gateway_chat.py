@@ -1979,18 +1979,23 @@ def _record_gateway_run(session_id: str, stream_id: str, run_id: str, request=No
                 return
             previous = session.gateway_run
             previous_synced = bool(getattr(session, "gateway_history_synced", False))
+            previous_seen_id = int(getattr(session, "delegation_server_seen_id", 0) or 0)
             session.gateway_run = {"run_id": run_id, "stream_id": stream_id, **extra}
             if not run_id:
                 session.gateway_run["request"] = request
-            # A caller-history /v1/runs turn does not read state.db; clear sync before admission.
+            # A caller-history /v1/runs turn does not read state.db; freeze the server-history
+            # assistant boundary and clear sync before admission.
             if isinstance(request, dict) and "conversation_history" in request:
-                session.gateway_history_synced = False
+                from api.gateway_delegation_wakeup import mark_gateway_history_unsynced
+
+                mark_gateway_history_unsynced(session)
             session.save(touch_updated_at=False)
             # Only now can a restart reattach this run (#7293 drain accounting).
             if not _publish_gateway_run_durable(stream_id) and not run_id:
                 # Cancelled or detached while saving: withdraw the replayable request.
                 session.gateway_run = previous
                 session.gateway_history_synced = previous_synced
+                session.delegation_server_seen_id = previous_seen_id
                 try:
                     session.save(touch_updated_at=False)
                 finally:  # even a failed withdrawal never admits the run
@@ -3094,7 +3099,9 @@ def _reconcile_gateway_cancelled_context(session, stream_id, *, partial_text=Non
                 )
     # Interrupted turns are reconciled locally in context_messages; fall back to caller-supplied
     # history so the next turn carries the exact reconciled snapshot.
-    session.gateway_history_synced = False
+    from api.gateway_delegation_wakeup import mark_gateway_history_unsynced
+
+    mark_gateway_history_unsynced(session)
     return changed
 
 
@@ -3741,6 +3748,7 @@ def _run_gateway_chat_streaming(
             )
             previous_process_wakeup_pause = dict(getattr(s, "process_wakeup_pause", {}) or {})
             previous_gateway_history_synced = bool(getattr(s, "gateway_history_synced", False))
+            previous_delegation_server_seen_id = int(getattr(s, "delegation_server_seen_id", 0) or 0)
             # Stamp stable ids on the two new rows (shared with the display merge
             # below) so display and model-context copies share an id for the
             # fork/truncate aligner (#context-message-stable-id).
@@ -3827,12 +3835,18 @@ def _run_gateway_chat_streaming(
                 else model_provider
             )
             if run_used_server_history is True and not regeneration:
+                from api.gateway_delegation_wakeup import record_server_history_boundary
+
                 s.gateway_history_synced = True
+                record_server_history_boundary(s)
             elif run_used_server_history is False:
-                s.gateway_history_synced = False
+                from api.gateway_delegation_wakeup import mark_gateway_history_unsynced
+
+                mark_gateway_history_unsynced(s)
 
             def _restore_cancelled_success_writeback():
                 s.gateway_history_synced = previous_gateway_history_synced
+                s.delegation_server_seen_id = previous_delegation_server_seen_id
                 if pending_source in ("process_wakeup", "delegation_wakeup"):
                     s.context_messages = previous_context
                     s.messages = previous_messages

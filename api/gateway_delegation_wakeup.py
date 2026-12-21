@@ -309,8 +309,8 @@ class ClearedSinceReserve(Exception):
     """The session was cleared/truncated between reserve and admission: publish nothing."""
 
 
-def _is_server_synced(webui_sid: str) -> bool:
-    """True when *webui_sid*'s sidecar is synced to Gateway server-managed history."""
+def _server_sync_state(webui_sid: str) -> tuple[bool, int]:
+    """Return ``(gateway_history_synced, delegation_server_seen_id)`` under the session lock."""
     from api.config import _get_session_agent_lock
     from api.models import SessionFileNamesOtherSession, get_session
 
@@ -319,7 +319,14 @@ def _is_server_synced(webui_sid: str) -> bool:
             session = get_session(webui_sid)
         except SessionFileNamesOtherSession:
             raise OwnershipUnknown(webui_sid) from None
-        return bool(getattr(session, "gateway_history_synced", False))
+        seen = getattr(session, "delegation_server_seen_id", 0)
+        seen_id = seen if isinstance(seen, int) and not isinstance(seen, bool) and seen > 0 else 0
+        return bool(getattr(session, "gateway_history_synced", False)), seen_id
+
+
+def _is_server_synced(webui_sid: str) -> bool:
+    """True when *webui_sid*'s sidecar is synced to Gateway server-managed history."""
+    return _server_sync_state(webui_sid)[0]
 
 
 def _cutoff(webui_sid: str) -> float:
@@ -556,6 +563,70 @@ def _max_active_assistant_id(db_path: Path, state_sid: str) -> int:
         conn.close()
 
 
+def _state_db_for_session(session) -> Path | None:
+    """Resolve *session*'s profile ``state.db`` path using the same scan list as the poller."""
+    from api.profiles import _profiles_match
+
+    profile = getattr(session, "profile", None) or "default"
+    for name, db_path in _profile_state_dbs():
+        if _profiles_match(profile, name):
+            return db_path
+    return None
+
+
+def _max_active_assistant_id_for_session(session) -> int:
+    """Best-effort read-only latest active visible assistant ID across *session*'s compression lineage."""
+    if session is None:
+        return 0
+    sids: list[str] = []
+    for attr in ("session_id", "agent_session_id"):
+        val = str(getattr(session, attr, None) or "").strip()
+        if val and val not in sids:
+            sids.append(val)
+    if not sids:
+        return 0
+    try:
+        db_path = _state_db_for_session(session)
+        if db_path is None or not Path(db_path).is_file():
+            return 0
+        import sqlite3
+
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+        try:
+            top = 0
+            for sid in sids:
+                val = _max_active_assistant_id_conn(conn, sid)
+                if val > top:
+                    top = val
+            return top
+        finally:
+            conn.close()
+    except Exception:
+        return 0
+
+
+def record_server_history_boundary(session) -> int:
+    """Advance ``session.delegation_server_seen_id`` to the latest server-history assistant row."""
+    if session is None:
+        return 0
+    raw_prev = getattr(session, "delegation_server_seen_id", 0)
+    prev = raw_prev if isinstance(raw_prev, int) and not isinstance(raw_prev, bool) and raw_prev > 0 else 0
+    live = _max_active_assistant_id_for_session(session)
+    if live > prev:
+        session.delegation_server_seen_id = live
+        return live
+    return prev
+
+
+def mark_gateway_history_unsynced(session) -> None:
+    """Snapshot the server-history assistant boundary before clearing ``gateway_history_synced``."""
+    if session is None:
+        return
+    if bool(getattr(session, "gateway_history_synced", False)):
+        record_server_history_boundary(session)
+    session.gateway_history_synced = False
+
+
 def _read_sidecar_candidates(
     db_path: Path, state_sid: str, since: float, *, check_assistant: bool = True
 ) -> tuple[list[dict], int]:
@@ -640,7 +711,7 @@ def _rewound_and_assistant_state(
         conn.close()
 
 
-def _sidecar_state(webui_sid: str) -> tuple[float, set[int], dict | None, bool]:
+def _sidecar_state(webui_sid: str) -> tuple[float, set[int], dict | None, bool, int]:
     from api.config import _get_session_agent_lock
     from api.models import SessionFileNamesOtherSession, get_session
 
@@ -656,7 +727,9 @@ def _sidecar_state(webui_sid: str) -> tuple[float, set[int], dict | None, bool]:
         }
         res = getattr(session, "delegation_reservation", None)
         synced = bool(getattr(session, "gateway_history_synced", False))
-        return cutoff, consumed, (dict(res) if isinstance(res, dict) else None), synced
+        raw_seen = getattr(session, "delegation_server_seen_id", 0)
+        seen_id = raw_seen if isinstance(raw_seen, int) and not isinstance(raw_seen, bool) and raw_seen > 0 else 0
+        return cutoff, consumed, (dict(res) if isinstance(res, dict) else None), synced, seen_id
 
 
 def _mark_sidecar_consumed_if_synced(webui_sid: str, row_ids) -> bool:
@@ -672,7 +745,9 @@ def _mark_sidecar_consumed_if_synced(webui_sid: str, row_ids) -> bool:
             s = get_session(webui_sid)
         except SessionFileNamesOtherSession:
             raise OwnershipUnknown(webui_sid) from None
-        if not bool(getattr(s, "gateway_history_synced", False)):
+        raw_seen = getattr(s, "delegation_server_seen_id", 0)
+        seen_id = raw_seen if isinstance(raw_seen, int) and not isinstance(raw_seen, bool) and raw_seen > 0 else 0
+        if not bool(getattr(s, "gateway_history_synced", False)) and any(i > seen_id for i in added):
             return False
         existing = [
             int(i) for i in (getattr(s, "delegation_consumed_ids", None) or ())
@@ -807,24 +882,27 @@ def _claim_and_wake(db_path: Path, state_sid: str, webui_sid: str) -> int:
         return 0
     db = _open_lease_db(db_path)
     try:
-        server_synced = _is_server_synced(webui_sid)
+        server_synced, server_seen_id = _server_sync_state(webui_sid)
         cutoff = _cutoff(webui_sid)
         reserved = db.reserve_caller_history_deliveries(state_sid, RESERVATION_OWNER, RESERVATION_TTL_S)
         try:
             stale = set(_stale_ids(db_path, reserved, cutoff))  # cleared away since: retire, never publish
-            max_assistant = _max_active_assistant_id(db_path, state_sid) if (server_synced and reserved) else 0
-            answered_blank = [
+            live_max_assistant = _max_active_assistant_id(db_path, state_sid) if (server_synced and reserved) else 0
+            max_assistant = max(server_seen_id, live_max_assistant)
+            live_answered = [
                 r["id"] for r in reserved
                 if isinstance(r.get("content"), str)
                 and r["content"].strip()
                 and r["id"] not in stale
-                and r["id"] <= max_assistant
+                and server_seen_id < r["id"] <= live_max_assistant
             ]
-            if answered_blank and not _is_server_synced(webui_sid):
-                token = next((r.get("reservation_token") for r in reserved if r.get("reservation_token")), None)
-                if token:
-                    db.release_caller_history_deliveries(reservation_token=token, owner=RESERVATION_OWNER)
-                return 0
+            if live_answered:
+                cur_synced, cur_seen = _server_sync_state(webui_sid)
+                if not cur_synced and any(rid > cur_seen for rid in live_answered):
+                    token = next((r.get("reservation_token") for r in reserved if r.get("reservation_token")), None)
+                    if token:
+                        db.release_caller_history_deliveries(reservation_token=token, owner=RESERVATION_OWNER)
+                    return 0
             rows = [
                 r for r in reserved
                 if isinstance(r.get("content"), str)
@@ -845,15 +923,18 @@ def _claim_and_wake(db_path: Path, state_sid: str, webui_sid: str) -> int:
                 # must not publish stale results.
                 if float(getattr(s, "delegation_cutoff_ts", None) or 0.0) != cutoff:
                     raise ClearedSinceReserve(webui_sid)
+                raw_seen = getattr(s, "delegation_server_seen_id", 0)
+                live_seen_id = raw_seen if isinstance(raw_seen, int) and not isinstance(raw_seen, bool) and raw_seen > 0 else 0
                 rewound_ids, live_max_assistant = _rewound_and_assistant_state(
                     db_path,
                     state_sid,
                     [r["id"] for r in rows],
                     check_assistant=bool(getattr(s, "gateway_history_synced", False)),
                 )
+                effective_max = max(live_seen_id, live_max_assistant)
                 still_pending = [
                     r for r in rows
-                    if r["id"] not in rewound_ids and r["id"] > live_max_assistant
+                    if r["id"] not in rewound_ids and r["id"] > effective_max
                 ]
                 if not still_pending:
                     raise ClearedSinceReserve(webui_sid)
@@ -863,14 +944,14 @@ def _claim_and_wake(db_path: Path, state_sid: str, webui_sid: str) -> int:
                 return 1  # the wake turn's worker settles the lease and the back-off
             # Not admitted: nothing was published (or the launch rollback removed it).
             now_cutoff = _cutoff(webui_sid)
-            now_synced = _is_server_synced(webui_sid)
+            now_synced, now_seen_id = _server_sync_state(webui_sid)
             retired = set(_stale_ids(db_path, rows, now_cutoff)) if now_cutoff != cutoff else set()
             rewound_ids, live_max_assistant = _rewound_and_assistant_state(
                 db_path, state_sid, [r["id"] for r in rows], check_assistant=now_synced
             )
             retired.update(rewound_ids)
-            if now_synced:
-                retired.update(r["id"] for r in rows if r["id"] <= live_max_assistant)
+            effective_max = max(now_seen_id, live_max_assistant)
+            retired.update(r["id"] for r in rows if r["id"] <= effective_max)
             if retired:
                 db.commit_caller_history_deliveries(sorted(retired), RESERVATION_OWNER)
                 db.release_caller_history_deliveries(reservation_token=lease["token"], owner=RESERVATION_OWNER)
@@ -901,16 +982,17 @@ def _claim_and_wake_sidecar(db_path: Path, state_sid: str, webui_sid: str, since
         return 0
     if _retry_accepted_commit(webui_sid):
         return 0
-    cutoff, consumed_ids, existing_res, server_synced = _sidecar_state(webui_sid)
+    cutoff, consumed_ids, existing_res, server_synced, server_seen_id = _sidecar_state(webui_sid)
     if (
         isinstance(existing_res, dict)
         and existing_res.get("mode") == "sidecar"
         and float(existing_res.get("expires_at") or 0.0) > time.time()
     ):
         return 0
-    candidates, max_assistant = _read_sidecar_candidates(
+    candidates, live_max_assistant = _read_sidecar_candidates(
         db_path, state_sid, since, check_assistant=server_synced
     )
+    max_assistant = max(server_seen_id, live_max_assistant)
     rows = [
         r for r in candidates
         if r["id"] not in consumed_ids
@@ -919,10 +1001,10 @@ def _claim_and_wake_sidecar(db_path: Path, state_sid: str, webui_sid: str, since
         and isinstance(r.get("content"), str)
         and r["content"].strip()
     ]
-    if server_synced and max_assistant > 0:
+    if server_synced and live_max_assistant > 0:
         answered_ids = [
             r["id"] for r in candidates
-            if r["id"] not in consumed_ids and r["id"] <= max_assistant
+            if r["id"] not in consumed_ids and r["id"] <= live_max_assistant
         ]
         if answered_ids and not _mark_sidecar_consumed_if_synced(webui_sid, answered_ids):
             return 0
@@ -940,25 +1022,28 @@ def _claim_and_wake_sidecar(db_path: Path, state_sid: str, webui_sid: str, since
     }
 
     def on_admitted(s, stream_id):
-        # Re-check cutoff, consumed ids, active delivery rows, and (when server-synced) newer
-        # assistant turns under the session lock before publishing anything.
+        # Re-check cutoff, consumed ids, active delivery rows, durable server-history boundary,
+        # and (when server-synced) newer assistant turns under the session lock before publishing.
         if float(getattr(s, "delegation_cutoff_ts", None) or 0.0) != cutoff:
             raise ClearedSinceReserve(webui_sid)
         live_consumed = {
             int(i) for i in (getattr(s, "delegation_consumed_ids", None) or ())
             if isinstance(i, int) and not isinstance(i, bool) and i > 0
         }
+        raw_seen = getattr(s, "delegation_server_seen_id", 0)
+        live_seen_id = raw_seen if isinstance(raw_seen, int) and not isinstance(raw_seen, bool) and raw_seen > 0 else 0
         live_active_ids, live_max_assistant = _live_sidecar_state(
             db_path,
             state_sid,
             [r["id"] for r in rows],
             check_assistant=bool(getattr(s, "gateway_history_synced", False)),
         )
+        effective_max = max(live_seen_id, live_max_assistant)
         still_pending = [
             r for r in rows
             if r["id"] not in live_consumed
             and r["id"] in live_active_ids
-            and r["id"] > live_max_assistant
+            and r["id"] > effective_max
         ]
         if not still_pending:
             raise ClearedSinceReserve(webui_sid)
@@ -970,7 +1055,7 @@ def _claim_and_wake_sidecar(db_path: Path, state_sid: str, webui_sid: str, since
 
     if _start_wakeup(webui_sid, on_admitted):
         return 1
-    now_cutoff, now_consumed, _, now_synced = _sidecar_state(webui_sid)
+    now_cutoff, now_consumed, _, now_synced, now_seen_id = _sidecar_state(webui_sid)
     if now_cutoff != cutoff:
         return 0
     live_active_ids, live_max_assistant = _live_sidecar_state(
@@ -983,10 +1068,11 @@ def _claim_and_wake_sidecar(db_path: Path, state_sid: str, webui_sid: str, since
         ]
         if race_answered and not _mark_sidecar_consumed_if_synced(webui_sid, race_answered):
             return 0
+    effective_max = max(now_seen_id, live_max_assistant)
     if all(
         r["id"] in now_consumed
         or r["id"] not in live_active_ids
-        or r["id"] <= live_max_assistant
+        or r["id"] <= effective_max
         for r in rows
     ):
         _advance_sidecar_session_floor(db_path, state_sid, [r["id"] for r in candidates])

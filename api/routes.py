@@ -33564,7 +33564,9 @@ def _handle_chat_sync(handler, body):
                 getattr(s, "pending_user_source", None) or "webui",
             )
         s.context_messages = _next_context_messages
-        s.gateway_history_synced = False
+        from api.gateway_delegation_wakeup import mark_gateway_history_unsynced
+
+        mark_gateway_history_unsynced(s)
         s.messages = _merge_display_messages_after_agent_result(
             _previous_messages,
             _previous_context_messages,
@@ -36739,7 +36741,9 @@ def _handle_session_compress(handler, body):
             compressed_copy = copy.deepcopy(compressed)
             _stamp_missing_message_timestamps(compressed_copy)
             s.context_messages = compressed_copy
-            s.gateway_history_synced = False
+            from api.gateway_delegation_wakeup import mark_gateway_history_unsynced
+
+            mark_gateway_history_unsynced(s)
             s.active_stream_id = None
             s.pending_user_message = None
             s.pending_attachments = []

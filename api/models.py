@@ -1919,6 +1919,7 @@ class Session:
                  delegation_reservation=None,
                  delegation_cutoff_ts=None,
                  delegation_consumed_ids=None,
+                 delegation_server_seen_id: int=0,
                  skill_provenance=None,
                  **kwargs):
         self.session_id = session_id or uuid.uuid4().hex[:12]
@@ -2099,6 +2100,12 @@ class Session:
             if isinstance(delegation_consumed_ids, list)
             else []
         )
+        # Highest state.db active visible assistant row ID observed under server-managed history.
+        self.delegation_server_seen_id = (
+            delegation_server_seen_id
+            if isinstance(delegation_server_seen_id, int) and not isinstance(delegation_server_seen_id, bool) and delegation_server_seen_id > 0
+            else 0
+        )
         self.skill_provenance = _normalize_skill_provenance(skill_provenance)
         # #5854: a compact fingerprint of anchor_activity_scenes ({scene_key:
         # updated_at}) persisted BEFORE the messages array so the sidebar-poll
@@ -2270,7 +2277,7 @@ class Session:
             'enabled_toolsets', 'composer_draft',
             'process_wakeup_pause',
             'share_token', 'share_created_at',
-            'gateway_run', 'gateway_history_synced', 'delegation_reservation', 'delegation_cutoff_ts', 'delegation_consumed_ids',
+            'gateway_run', 'gateway_history_synced', 'delegation_reservation', 'delegation_cutoff_ts', 'delegation_consumed_ids', 'delegation_server_seen_id',
             'skill_provenance',
             'skill_provenance_generation',
         ]

@@ -1291,3 +1291,128 @@ def test_server_history_answered_delivery_stays_retired_after_later_unsync_and_r
 
     assert gdw.poll_once(0) == 0
     assert calls == []
+
+
+def test_answered_delivery_before_prefill_unsync_stays_retired_while_post_unsync_wakes_sidecar(sidecar_poller_env):
+    conn, _db_path, calls, _state = sidecar_poller_env
+    # Delivery 1 arrives and is answered by a server-history human turn BEFORE any poll runs.
+    rid_answered = _insert_delivery(conn, "sid1", "deleg_answered_before_prefill")
+    _insert_assistant(conn, "sid1", "server-history turn saw deleg_answered_before_prefill")
+
+    def prefill_caller_history_urlopen(req, *, timeout=None):
+        url = req.full_url
+        if url.endswith("/v1/runs"):
+            body = json.loads(req.data.decode("utf-8"))
+            assert "conversation_history" in body
+            return _JsonResp({"run_id": "run-pf-unsync"})
+        if url.endswith("/events"):
+            return _SseResp("prefill answer")
+        raise AssertionError(f"unexpected url: {url}")
+
+    s = get_session("sid1")
+    s.active_stream_id = "st-pf-unsync"
+    s.pending_user_message = "prefill follow-up"
+    s.pending_attachments = []
+    s.pending_started_at = time.time()
+    s.pending_user_source = "webui"
+    s.save()
+    with cfg.STREAMS_LOCK:
+        cfg.STREAMS["st-pf-unsync"] = cfg.create_stream_channel()
+    cfg.register_session_writeback_owner("sid1", "st-pf-unsync")
+    env_patch = {
+        "HERMES_WEBUI_CHAT_BACKEND": "gateway",
+        "HERMES_WEBUI_GATEWAY_USE_RUNS_API": "1",
+        "HERMES_WEBUI_GATEWAY_BASE_URL": "http://gw:8642",
+        "HERMES_WEBUI_GATEWAY_API_KEY": "test-key",
+    }
+    with patch.dict(os.environ, env_patch), \
+            patch.object(gateway_chat, "gateway_supports_approval", lambda *a, **k: True), \
+            patch.object(gateway_chat, "_gateway_reasoning_effort_for_request", lambda *a, **k: None), \
+            patch.object(streaming, "_load_webui_prefill_context", lambda _cfg: {"status": "not_configured", "source": "none", "label": "", "message_count": 0, "messages": []}), \
+            patch.object(streaming, "_prefill_messages_with_webui_context", lambda _ctx, _cfg: [{"role": "user", "content": "pf"}, {"role": "assistant", "content": "pa"}]), \
+            patch.object(gateway_chat.urllib.request, "urlopen", side_effect=prefill_caller_history_urlopen):
+        gateway_chat._run_gateway_chat_streaming("sid1", "prefill follow-up", "test-model", "/tmp", "st-pf-unsync", [])
+
+    saved = Session.load("sid1")
+    assert saved.gateway_history_synced is False
+    assert saved.delegation_consumed_ids == []
+
+    # Poll after prefill cleared sync: rid_answered must stay retired (never double-wake).
+    assert gdw.poll_once(0) == 0
+    assert calls == []
+
+    # A NEW delivery arriving after unsync, followed by another caller-history assistant row,
+    # must STILL wake because it is strictly newer than the frozen server-history boundary.
+    rid_new = _insert_delivery(conn, "sid1", "deleg_after_prefill_unsync")
+    _insert_assistant(conn, "sid1", "caller-history reply that never saw deleg_after_prefill_unsync")
+    assert gdw.poll_once(0) == 1
+    assert [c["sid"] for c in calls] == ["sid1"]
+    final = Session.load("sid1")
+    assert rid_new in final.delegation_consumed_ids
+    assert rid_answered not in final.delegation_consumed_ids
+    assert any(m.get("_delegation_delivery_id") == rid_new for m in final.context_messages)
+    assert not any(m.get("_delegation_delivery_id") == rid_answered for m in final.context_messages)
+
+
+def test_answered_delivery_before_prefill_unsync_stays_retired_lease_mode(sidecar_poller_env, monkeypatch):
+    conn, _db_path, calls, _state = sidecar_poller_env
+    rid_answered = _insert_delivery(conn, "sid1", "deleg_lease_answered_before_unsync", content="already seen")
+    _insert_assistant(conn, "sid1", "server-history reply")
+
+    s = get_session("sid1")
+    gdw.mark_gateway_history_unsynced(s)
+    s.save()
+    assert Session.load("sid1").gateway_history_synced is False
+
+    rid_unseen = _insert_delivery(conn, "sid1", "deleg_lease_after_unsync", content="must deliver")
+    _insert_assistant(conn, "sid1", "caller-history reply that missed rid_unseen")
+
+    committed = []
+
+    class _LeaseDB:
+        def __init__(self, _path):
+            pass
+
+        def reserve_caller_history_deliveries(self, sid, owner, ttl, limit=None):
+            return [
+                {"id": rid_answered, "session_id": sid, "content": "already seen", "reservation_token": "tok-b"},
+                {"id": rid_unseen, "session_id": sid, "content": "must deliver", "reservation_token": "tok-b"},
+            ]
+
+        def commit_caller_history_deliveries(self, token_or_ids, owner):
+            committed.append((token_or_ids, owner))
+            return 1
+
+        def release_caller_history_deliveries(self, **_kw):
+            return 0
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(gdw, "_session_db_cls", lambda: _LeaseDB)
+    assert gdw.poll_once(0) == 1
+    assert [c["sid"] for c in calls] == ["sid1"]
+    assert ([rid_answered], gdw.RESERVATION_OWNER) in committed
+    assert ("tok-b", gdw.RESERVATION_OWNER) in committed
+    ctx_ids = [m.get("_delegation_delivery_id") for m in Session.load("sid1").context_messages]
+    assert rid_unseen in ctx_ids
+    assert rid_answered not in ctx_ids
+
+
+def test_answered_delivery_before_unsync_stays_retired_across_restart_without_prior_poll(sidecar_poller_env):
+    conn, _db_path, calls, _state = sidecar_poller_env
+    _insert_delivery(conn, "sid1", "deleg_answered_before_compress_no_poll")
+    _insert_assistant(conn, "sid1", "server-history answer before compress")
+
+    # Manual compression or cancel reconciliation clears gateway_history_synced without bumping delegation_cutoff_ts.
+    s = get_session("sid1")
+    gateway_chat._reconcile_gateway_cancelled_context(s, "st-cancel-boundary")
+    s.save()
+    assert Session.load("sid1").delegation_cutoff_ts is None
+    assert Session.load("sid1").gateway_history_synced is False
+
+    # Even after simulated restart (floors cleared), the already-answered delivery never wakes.
+    gdw._FLOOR.clear()
+    gdw._SIDECAR_SESSION_FLOOR.clear()
+    assert gdw.poll_once(0) == 0
+    assert calls == []
