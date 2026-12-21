@@ -22464,7 +22464,20 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
   // overwritten. A stale pre-captured snapshot (pinned at capture time) would
   // otherwise yank the reader back to the tail and force auto-follow, silently
   // discarding their unpin intent. Preserve their current position and state.
-  if(_messageUserUnpinned){
+  //
+  // Directional guard (zero tolerance for opposite motion): also preserve when
+  // the reader is ACTIVELY scrolling up, even if _messageUserUnpinned has not yet
+  // been set. A gentle trackpad scroll-up (small deltaY) never trips the -30px
+  // sticky-unpin threshold, so it falls through to the mid-stream clamp-restore and
+  // the cold-path snap-to-tail below — both of which yank an up-scrolling reader
+  // back down toward the tail when a chunk lands (especially when the live turn is
+  // virtualized away between chunks and streamingActive flickers false). Keeping
+  // the reader's current position here means a chunk landing mid-up-scroll never
+  // moves them down.
+  const _rdUpActive=(typeof _readerScrollDir==='number'&&_readerScrollDir===-1)
+    &&(typeof _readerScrollDirMs==='number')
+    &&(performance.now()-_readerScrollDirMs<(typeof READER_DIRECTION_WINDOW_MS==='number'?READER_DIRECTION_WINDOW_MS:600));
+  if(_messageUserUnpinned||_rdUpActive){
     _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
     _scrollPinned=false;
     _nearBottomCount=0;
