@@ -196,12 +196,13 @@ def test_steer_is_rendered_reads_text_parts():
 # --- status badge lifecycle (Joe's relocation directive) --------------------
 
 def test_steer_processing_badge_renders_above_rows():
-    """When the AI is working the steers, a 'Steer processing' badge renders
-    above the pending rows in the pending-steer area (moved down from the
-    top-right toast)."""
+    """Joe's steer bug #1: the 'Steer processing' badge renders above the pending
+    rows ONLY when the agent is actively committing a steer (its row has landed in
+    the stream). A steer merely parked in the composer shows no badge."""
     ops = """
     _showSteerIndicator('Steer 1');
-    window._steerBadgeState='processing';
+    // The steer's row landing in the stream = the agent is actively working it.
+    S.messages = [{ role: 'user', content: 'Steer 1 topic' }];
     _renderPendingSteerArea();
     const area = document.getElementById('steerPendingArea');
     _result = area.children.map(c => ({cls: c.className, text: c.textContent}));
@@ -212,6 +213,31 @@ def test_steer_processing_badge_renders_above_rows():
         "the status badge must render above the pending rows"
     )
     assert m["result"][0]["text"] == "Steer processing"
+
+
+def test_parked_steer_shows_no_processing_badge():
+    """Joe's steer bug #1: a steer parked in the composer while the agent is busy
+    with the original prompt shows plain and visible — NO processing badge. The
+    user can see it sitting there, so a badge on it is redundant."""
+    ops = """
+    _showSteerIndicator('Steer 1');
+    _renderPendingSteerArea();
+    const area = document.getElementById('steerPendingArea');
+    _result = {
+      badgeState: window._steerBadgeState || null,
+      children: area ? area.children.map(c => ({cls: c.className, text: c.textContent})) : null
+    };
+    """
+    m = _run_node(_steer_harness(ops))
+    assert m["result"]["badgeState"] is None, (
+        "a parked steer must NOT light the processing badge"
+    )
+    assert all(not c["cls"].startswith("steer-status-badge") for c in m["result"]["children"]), (
+        "no status badge renders for a merely-parked steer"
+    )
+    assert any("steer-pending-row" in c["cls"] for c in m["result"]["children"]), (
+        "the parked steer still renders as a visible pending row"
+    )
 
 
 def test_steer_promotion_sets_delivered_badge():
@@ -354,11 +380,11 @@ def _trysteer_harness(ops_js: str) -> str:
     """
 
 
-def test_trySteer_acceptance_wires_relocated_badge_not_top_right_toast():
-    """Joe's relocation directive, end to end through the REAL _trySteer:
-    on acceptance the old top-right 'delivered' toast is gone; instead the
-    badge state becomes 'processing' and the pending-steer area (in the
-    composer) renders the 'Steer processing' badge above the pending row."""
+def test_trySteer_acceptance_shows_steer_no_processing_badge():
+    """Joe's steer bug #1, end to end through the REAL _trySteer: on acceptance the
+    steer shows up visibly in the pending box with NO processing badge (the user can
+    see it sitting there). The badge only appears later, when the agent starts
+    actively committing it. The old top-right 'delivered' toast is gone."""
     ops = """
     _showSteerIndicator('hint');
     const delivered = await _trySteer('hint', false);
@@ -373,18 +399,21 @@ def test_trySteer_acceptance_wires_relocated_badge_not_top_right_toast():
     m = _run_node(_trysteer_harness(ops))
     r = m["result"]
     assert r["delivered"] is True, "the harness must reach the accepted branch"
-    assert r["badgeState"] == "processing", (
-        "acceptance must set the relocated badge state to 'processing' "
-        "(the old top-right toast is gone)"
+    assert r["badgeState"] is None, (
+        "Joe's steer bug #1: acceptance shows the steer visibly in the pending box "
+        "with NO processing badge — the badge only appears when the agent starts "
+        "actively committing it"
     )
     assert r["toasts"] == [], (
         "no top-right toast may fire on a successful steer delivery"
     )
-    assert r["areaChildren"], "the pending area must render after acceptance"
-    assert r["areaChildren"][0]["cls"].startswith("steer-status-badge"), (
-        "the badge renders in the pending-steer area, above the pending rows"
+    assert r["areaChildren"], "the pending area must render the steer after acceptance"
+    assert "steer-pending-row" in r["areaChildren"][0]["cls"], (
+        "the steer renders as a visible pending row (not a status badge)"
     )
-    assert r["areaChildren"][0]["text"] == "Steer processing"
+    assert not any(c["cls"].startswith("steer-status-badge") for c in r["areaChildren"]), (
+        "no processing badge renders on a merely-accepted steer"
+    )
 
 
 def test_deleting_last_steers_clears_stale_processing_badge():
@@ -499,15 +528,18 @@ def test_delivered_badge_timer_clears_after_beat():
 
 def test_delivered_timer_does_not_wipe_a_newer_processing_badge():
     """Race: steer A promotes (badge='delivered', clear-timer armed); before the
-    timer fires, steer B is accepted (badge='processing'). The stale timer must
-    NOT null the state — B is actively being processed and its badge must survive.
-    """
+    timer fires, steer B is accepted AND starts being committed (its row lands in
+    the stream, badge='processing'). The stale timer must NOT null the state — B is
+    actively being processed and its badge must survive."""
     ops = """
     _showSteerIndicator('A');
     S.messages = [{ role: 'user', content: 'A delivered' }];
     _reappendSteerIndicator();
     _showSteerIndicator('B');
     const delivered = await _trySteer('B', false);
+    // Joe's steer bug #1: B becomes 'processing' once its row lands in the stream.
+    S.messages.push({ role: 'user', content: 'B topic' });
+    _renderPendingSteerArea();
     _fireTimers();
     const area = document.getElementById('steerPendingArea');
     _result = {

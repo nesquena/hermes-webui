@@ -1872,6 +1872,16 @@ function _renderPendingSteerArea(){
   // the last steer was deleted it is stale — clear it so it doesn't linger over an
   // empty composer (Joe, 2026-12-21). 'delivered' is left alone: it is the
   // transient post-promotion badge, cleared by its own 2500ms timer.
+  // Joe's steer bug #1 (2026-12-21): the processing badge means "the agent is
+  // actively committing/working the steers right now", NOT "steers exist". A steer
+  // parked in the composer while the agent is busy with the original prompt shows
+  // plain with delete enabled. The badge appears, and delete locks, the moment the
+  // agent starts responding to the steers (their rows are landing in the stream =
+  // being committed); it clears once they are promoted into permanent stream rows.
+  const _actedOn=(s)=>{ try{ return _steerIsRendered(s); }catch(_e){ return false; } };
+  const _beingActedOn=pending.some(_actedOn);
+  if(_beingActedOn){ window._steerBadgeState='processing'; }
+  else if(window._steerBadgeState==='processing'){ window._steerBadgeState=null; }
   if(!pending.length && window._steerBadgeState==='processing'){ window._steerBadgeState=null; }
   const badgeState=window._steerBadgeState||null;
   let area=document.getElementById('steerPendingArea');
@@ -1894,9 +1904,18 @@ function _renderPendingSteerArea(){
     const body=document.createElement('span'); body.className='steer-body'; body.textContent=s.text;
     const del=document.createElement('button');
     del.type='button'; del.className='steer-delete-btn';
-    del.title='Remove this steer'; del.setAttribute('aria-label','Remove this steer');
     del.textContent='\u00d7';
-    del.addEventListener('click',()=>{ _removePendingSteerById(s.id); });
+    if(badgeState==='processing'){
+      // Joe's steer bug #1: once the agent is processing a steer it is too late to
+      // delete it, so the delete control is locked while the processing badge is up.
+      del.disabled=true;
+      del.title='Being processed — cannot delete';
+      del.setAttribute('aria-label','Being processed, cannot delete');
+      del.className='steer-delete-btn steer-delete-locked';
+    }else{
+      del.title='Remove this steer'; del.setAttribute('aria-label','Remove this steer');
+      del.addEventListener('click',()=>{ _removePendingSteerById(s.id); });
+    }
     row.appendChild(del); row.appendChild(icon); row.appendChild(body); area.appendChild(row);
   });
 }
@@ -2660,11 +2679,12 @@ async function _trySteer(msg, explicitSteer){
       // it never re-adds, so a steer deleted while the POST was in flight stays gone.
       _markSteerDelivered(_steerIndicatorText(originalMsg,pendingFilesSnapshot));
     }
-    // Relocated steer status badge (Joe): the top-right "delivered" toast moves
-    // down onto the pending-steer area as "Steer processing" while the AI works
-    // the steer, then "Steer delivered" once it is promoted into the stream.
+    // Joe's steer bug #1: acceptance does NOT light the processing badge. The steer
+    // is now visible sitting in the pending box, so a badge on it is redundant. The
+    // badge only appears when the agent starts actively committing it — derived in
+    // _renderPendingSteerArea from _steerIsRendered (the steer's row landing in the
+    // stream). So just re-render the pending area here; no badge state is set.
     // typeof-guarded: the node test harnesses eval _trySteer without a window global.
-    if(typeof window!=='undefined')window._steerBadgeState='processing';
     if(typeof _renderPendingSteerArea==='function') _renderPendingSteerArea();
     return true;
   }
