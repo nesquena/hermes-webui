@@ -10481,6 +10481,15 @@ const GLIDE_CREEP_GAP=12;      // px — at or below this, creep instead of chas
 // drop from 71 to 30 of 240). A faster creep outruns the content and stalls again:
 // 60 px/s (1px/frame) closes each chunk in ~3 frames then sits for ~12.
 const GLIDE_CREEP_VEL=15;
+// Tail-floor large-dip reset threshold (px). A real-content dip below the tail
+// floor larger than this means the floor was latched on a height the content no
+// longer has (a rebuild spike re-collapsing, a worklog settle shrinking the
+// transcript) — drop the floor to the real tail. Smaller dips (Joe's 4-10px
+// vibration) keep the floor: the spacer holds the height. Measured against the
+// real failures: single-row collapse dips ~50-100px (one-shot, floor re-latches
+// on the next convergence), worklog settle shrinks 575-951px, spike re-collapse
+// is hundreds-to-thousands of px.
+const GLIDE_FLOOR_RESET_PX=60;
 function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
   // A chase is already gliding toward the tail. Let it continue and pick up the
   // new tail on its next frame instead of cancel-and-restart — restarting resets
@@ -10543,10 +10552,59 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
     // _restorePinnedMessageScrollSnapshot); apply the SAME floor to the chase's target so
     // it never regresses below the established tail. Keyed by session id, same as restore.
     const _floorSid=(typeof S!=='undefined'&&S&&S.session&&S.session.session_id)||'';
-    const _tailFloor=(el.__smoothTailFloorSid===_floorSid)?(Number(el.__smoothTailFloor)||0):0;
+    let _tailFloor=(el.__smoothTailFloorSid===_floorSid)?(Number(el.__smoothTailFloor)||0):0;
     const _rawTarget=(el.scrollHeight-el.clientHeight);
-    const target=(typeof fixedTarget==='number'&&isFinite(fixedTarget)&&fixedTarget>=0)
-      ?fixedTarget:Math.max(_rawTarget,_tailFloor);
+    const _isLiveTail=!(typeof fixedTarget==='number'&&isFinite(fixedTarget)&&fixedTarget>=0);
+    // Tail floor, redone after the 2026-12-21 screen-blanking rollback. The
+    // monotonic floor must NOT latch a transient rebuild spike. Two guards:
+    //
+    // (a) LARGE-DIP RESET: when the REAL content (scrollHeight minus the spacer)
+    // collapses far below the floor — a spike re-collapsing after a rebuild, or a
+    // worklog settle shrinking the transcript — the floor was latched on a height
+    // the content no longer has. Drop it to the real tail so the spacer shrinks
+    // and the reader is never held in blank space below the real last message.
+    // A few-px dip (Joe's 4-10px vibration — a virtualized row losing its
+    // remembered size) keeps the floor: the spacer below holds the height and
+    // the clamp-recovery snap restores the reader in one frame.
+    const _spacerHNow=(typeof el.__tailFloorSpacerH==='number')?el.__tailFloorSpacerH:0;
+    const _realTail=(el.scrollHeight-_spacerHNow)-el.clientHeight;
+    if(_tailFloor>0 && _isLiveTail && _realTail<_tailFloor-GLIDE_FLOOR_RESET_PX){
+      el.__smoothTailFloor=_realTail; el.__smoothTailFloorSid=_floorSid; _tailFloor=_realTail;
+    }
+    // Clamp detection: the raw tail dipped below the established floor — the
+    // browser clamped the pinned reader up. Flagged so the clamp-recovery snap
+    // below knows this is a real collapse, not a normal initial glide from a
+    // low position (which eases in via the main glide instead).
+    if(_isLiveTail && _rawTarget<_tailFloor){ el.__smoothClamped=true; }
+    const target=_isLiveTail?Math.max(_rawTarget,_tailFloor):fixedTarget;
+    // Bottom spacer: when scrollHeight collapses below floor+clientHeight, grow a
+    // spacer at the end of the scroller so the effective height never dips below
+    // the floor and the browser never clamps the pinned reader up. The spacer sits
+    // below the last row — off-screen when pinned to the tail — so its growth is
+    // invisible. It only fills a SMALL deficit: the large-dip reset above keeps the
+    // floor at real content, so the spacer never grows into a blank region below
+    // the real tail (the screen-blanking rollback).
+    if(_tailFloor>0 && _isLiveTail){
+      const _spacerHost=(typeof el.querySelector==='function')?el.querySelector('.messages-inner'):null;
+      const _host=_spacerHost||el;
+      const _realH=el.scrollHeight-_spacerHNow;
+      const _need=Math.max(0,_tailFloor+el.clientHeight-_realH);
+      if(_need>0){
+        let _spacer=el.__tailFloorSpacer;
+        if(!_spacer||_spacer.parentNode!==_host){
+          _spacer=document.createElement('div');
+          _spacer.className='tail-floor-spacer';
+          _spacer.setAttribute('aria-hidden','true');
+          _host.appendChild(_spacer);
+          el.__tailFloorSpacer=_spacer;
+        }
+        _spacer.style.height=_need+'px';
+        el.__tailFloorSpacerH=_need;
+      }else if(el.__tailFloorSpacer){
+        el.__tailFloorSpacer.style.height='0px';
+        el.__tailFloorSpacerH=0;
+      }
+    }
     let cur=el.scrollTop;
     // Hard directional check at every draw (Joe's design). The live-tail chase only
     // ever pushes DOWN (velocity clamped >=0 below). When the reader is actively
@@ -10571,6 +10629,26 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
       return;
     }
     const diff=target-cur;
+    // Clamp recovery (Joe 2026-12-21): the reader was clamped below the floor by a
+    // virtualization collapse. Once the height recovers to the floor, snap the reader
+    // back to the floored tail in ONE frame instead of creeping at GLIDE_CREEP_VEL
+    // (the 0.3-0.7s wobble). Gated on __smoothClamped (set when scrollHeight dipped
+    // below the floor) so a normal initial glide from a low position eases in via the
+    // main glide. Rule-2 guard: only snap when the floor is mostly REAL content — if
+    // the spacer is holding most of the height (a latched spike), glide instead.
+    if(_isLiveTail && _rawTarget>=_tailFloor && cur<_tailFloor-0.5 && diff>0 && el.__smoothClamped){
+      const _spacerH=(typeof el.__tailFloorSpacerH==='number')?el.__tailFloorSpacerH:0;
+      if(_spacerH<=_tailFloor*0.5){
+        el.__smoothClamped=false;
+        el.__smoothFollowPos=target;
+        _smoothFollowVel=GLIDE_MIN_FOLLOW_VELOCITY;
+        _smoothFollowAccel=0;
+        el.scrollTop=target;
+        _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
+        _smoothFollowRAF=requestAnimationFrame(step);
+        return;
+      }
+    }
     // Slow-stream creep: at or below GLIDE_CREEP_GAP, move at a constant velocity
     // instead of the accelerating chase. A constant speed never satisfies the
     // |vel|<1 convergence test below, so the loop stays alive and the reader
@@ -10595,7 +10673,14 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
       // browser rounds the integer for paint, but the accumulator keeps the fraction,
       // so the creep advances evenly (1px every ~4 frames) instead of freezing.
       if(typeof el.__smoothFollowPos!=='number'||!isFinite(el.__smoothFollowPos)) el.__smoothFollowPos=cur;
-      el.__smoothFollowPos+=Math.min(GLIDE_CREEP_VEL*dt,diff);
+      // Clamp recovery: while the raw tail is below the floor (collapsed height),
+      // pin the accumulator to the clamped position — no creep overshoot past the
+      // DOM's clamp. The snap above takes over the moment the height recovers.
+      if(_rawTarget<_tailFloor){
+        el.__smoothFollowPos=cur;
+      }else{
+        el.__smoothFollowPos+=Math.min(GLIDE_CREEP_VEL*dt,diff);
+      }
       cur=el.__smoothFollowPos;
       el.scrollTop=cur;
       _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
@@ -10612,6 +10697,13 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
       // scroll down, it keeps pushing me up" symptom. Only write when moving
       // DOWN; if the reader is already past the target, re-read the real bottom
       // below and keep chasing down to it instead of snapping back up.
+      // Settle-gated tail-floor lift: the chase has converged on the live tail —
+      // a settled-tail observation. Ratchet the floor up to it. Transient rebuild
+      // spikes never converge (the reader is still below them), so they never latch;
+      // only established tails do.
+      if(_isLiveTail && _rawTarget>_tailFloor){
+        el.__smoothTailFloor=_rawTarget; el.__smoothTailFloorSid=_floorSid; _tailFloor=_rawTarget;
+      }
       if(target>cur) el.scrollTop=target;
       el.__smoothFollowPos=el.scrollTop;
       // P1 fix: Don't reset velocity to 0 when the chase finishes. Keep the
