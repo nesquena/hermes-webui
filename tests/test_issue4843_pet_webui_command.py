@@ -69,6 +69,9 @@ def _run_pet_js(
             throw new Error('unexpected api path: ' + path);
           }},
         }};
+        // commands.js's steer delete-filter IIFE touches document when
+        // renderMessages isn't on window yet (always true in a commands-only realm).
+        ctx.document = {{ addEventListener(){{}}, getElementById(){{ return null; }}, hidden: false }};
         {hook_setup}
         vm.createContext(ctx);
         vm.runInContext({json.dumps(COMMANDS_JS)}, ctx);

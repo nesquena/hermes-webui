@@ -31,7 +31,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 COMMANDS_JS = (ROOT / "static" / "commands.js").read_text(encoding="utf-8")
 
-# `window` is intentionally absent, so commands.js keeps its module scope local.
+# `window` is absent from the bare vm realm, so the harness gives commands.js a
+# self-referential window+document shim (the steer exports and the delete-filter
+# IIFE touch both at top level; in the browser they always exist).
 _PRELUDE = """
 const skillsOffered = (matches) => matches.filter((m) => m && m.source === 'skill').map((m) => m.name).sort();
 const subArgsOffered = (matches) => matches.map((m) => String(m && m.value || '')).sort();
@@ -85,6 +87,8 @@ def _run_commands_js(script_body: str, skills: list) -> dict:
           __failSkillsOnce: () => {{ failSkillsOnce = true; }},
           __skillRequests: () => skillRequestCount
         }};
+        ctx.window=ctx;
+        if(!ctx.document) ctx.document={{ addEventListener(){{}}, getElementById(){{ return null; }}, hidden: false }};
         vm.createContext(ctx);
         vm.runInContext({json.dumps(COMMANDS_JS)}, ctx);
         (async () => {{
