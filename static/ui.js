@@ -9662,17 +9662,25 @@ if(typeof window!=='undefined'){
           _nearBottomCount=0;
           _messageUserUnpinned=false;
           _scrollPinned=true;
+          _messageExplicitDetach=false;
           if(typeof window!=='undefined'&&window._autoScrollFollow&&typeof _setMessageScrollToBottom==='function') _setMessageScrollToBottom();
         }else{
         _nearBottomCount=_nearBottomCount+1;
         if(_nearBottomCount>=2){
           // Only re-pin when the reader has genuinely reached the true bottom
-          // tail (<=80px). nearBottom spans a ~250px band, so proximity alone
+          // tail. nearBottom spans a ~250px band, so proximity alone
           // must NOT clear the sticky unpin flag (#4295) — a reader scanning the
           // last lines mid-stream would otherwise get yanked back to the bottom.
-          if(!_messageUserUnpinned||bottomDistance<=80){
+          // #shake: an explicitly-detached reader (deliberate wheel/touch/key
+          // scroll-up) must return to the TRUE bottom tail (<=20px) to re-pin;
+          // a merely-unpinned reader keeps the <=80px band. Re-pinning a
+          // detached reader on mere proximity inside the band is the
+          // manual-scroll detach shake: re-pin -> chase yank -> scroll-up again.
+          var rePinThreshold=_messageExplicitDetach?20:80;
+          if(!_messageUserUnpinned||bottomDistance<=rePinThreshold){
             _messageUserUnpinned=false;
             _scrollPinned=true;
+            _messageExplicitDetach=false;
           }
           _nearBottomCount=0;
         }

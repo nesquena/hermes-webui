@@ -61,6 +61,7 @@ let _messageScrollInputTailConsumedGeneration = 0;
 let _nearBottomCount = 0;
 let _scrollPinned = !payload.startUnpinned;
 let _messageUserUnpinned = !!payload.startUnpinned;
+let _messageExplicitDetach = false;
 let _newMessageCueVisible = false;
 let _messagesTruncated = false;
 const window = { _autoScrollFollow: true };
@@ -81,15 +82,15 @@ const step = new Function(
   'el','window','console',
   '_lastScrollTop','_lastMessageClientHeight','_lastMessageScrollHeight',
   '_messageScrollInputTailHeight','_messageScrollInputTailGeneration','_messageScrollInputTailConsumedGeneration',
-  '_nearBottomCount','_scrollPinned','_messageUserUnpinned','_newMessageCueVisible',
+  '_nearBottomCount','_scrollPinned','_messageUserUnpinned','_messageExplicitDetach','_newMessageCueVisible',
   '_cancelBottomSettle','_clearNewMessageScrollCue','_syncScrollToBottomCue',
   '_isSessionEndlessScrollEnabled','_messagesTruncated','_setMessageScrollToBottom',
   '_recentMessageRenderArtifactWindow','_recentMessageTouchScrollIntent',
   '_recentNonMessageScrollIntent','_recentMessageWheelIntent','_recentMessageKeyScrollIntent',
   payload.body + `
-return {_lastScrollTop,_lastMessageClientHeight,_lastMessageScrollHeight,_messageScrollInputTailHeight,_messageScrollInputTailGeneration,_messageScrollInputTailConsumedGeneration,_nearBottomCount,_scrollPinned,_messageUserUnpinned};
+return {_lastScrollTop,_lastMessageClientHeight,_lastMessageScrollHeight,_messageScrollInputTailHeight,_messageScrollInputTailGeneration,_messageScrollInputTailConsumedGeneration,_nearBottomCount,_scrollPinned,_messageUserUnpinned,_messageExplicitDetach};
 `);
-let st = {_lastScrollTop, _lastMessageClientHeight, _lastMessageScrollHeight, _messageScrollInputTailHeight, _messageScrollInputTailGeneration, _messageScrollInputTailConsumedGeneration, _nearBottomCount, _scrollPinned, _messageUserUnpinned};
+let st = {_lastScrollTop, _lastMessageClientHeight, _lastMessageScrollHeight, _messageScrollInputTailHeight, _messageScrollInputTailGeneration, _messageScrollInputTailConsumedGeneration, _nearBottomCount, _scrollPinned, _messageUserUnpinned, _messageExplicitDetach: false};
 for (const s of payload.samples) {
   if (Object.prototype.hasOwnProperty.call(s, 'inputTailHeight')) {
     st._messageScrollInputTailGeneration += 1;
@@ -99,7 +100,7 @@ for (const s of payload.samples) {
     s, window, console2,
     st._lastScrollTop, st._lastMessageClientHeight, st._lastMessageScrollHeight,
     st._messageScrollInputTailHeight, st._messageScrollInputTailGeneration, st._messageScrollInputTailConsumedGeneration,
-    st._nearBottomCount, st._scrollPinned, st._messageUserUnpinned, false,
+    st._nearBottomCount, st._scrollPinned, st._messageUserUnpinned, st._messageExplicitDetach, false,
     noop, noop, noop, () => false, false, noop,
     _recentMessageRenderArtifactWindow, _recentMessageTouchScrollIntent,
     _recentNonMessageScrollIntent, _recentMessageWheelIntent, _recentMessageKeyScrollIntent
@@ -502,14 +503,14 @@ const step = new Function(
   'el','window','console',
   '_lastScrollTop','_lastMessageClientHeight','_lastMessageScrollHeight',
   '_messageScrollInputTailHeight','_messageScrollInputTailGeneration','_messageScrollInputTailConsumedGeneration',
-  '_nearBottomCount','_scrollPinned','_messageUserUnpinned','_newMessageCueVisible',
+  '_nearBottomCount','_scrollPinned','_messageUserUnpinned','_messageExplicitDetach','_newMessageCueVisible',
   '_cancelBottomSettle','_clearNewMessageScrollCue','_syncScrollToBottomCue',
   '_isSessionEndlessScrollEnabled','_messagesTruncated','_setMessageScrollToBottom',
   '_recentMessageRenderArtifactWindow','_recentMessageTouchScrollIntent',
   '_recentNonMessageScrollIntent','_recentMessageWheelIntent','_recentMessageKeyScrollIntent',
-  payload.body + `return {_lastScrollTop,_lastMessageClientHeight,_lastMessageScrollHeight,_messageScrollInputTailHeight,_messageScrollInputTailGeneration,_messageScrollInputTailConsumedGeneration,_nearBottomCount,_scrollPinned,_messageUserUnpinned};`
+  payload.body + `return {_lastScrollTop,_lastMessageClientHeight,_lastMessageScrollHeight,_messageScrollInputTailHeight,_messageScrollInputTailGeneration,_messageScrollInputTailConsumedGeneration,_nearBottomCount,_scrollPinned,_messageUserUnpinned,_messageExplicitDetach};`
 );
-let st = {_lastScrollTop, _lastMessageClientHeight, _lastMessageScrollHeight, _messageScrollInputTailHeight, _messageScrollInputTailGeneration, _messageScrollInputTailConsumedGeneration, _nearBottomCount, _scrollPinned, _messageUserUnpinned};
+let st = {_lastScrollTop, _lastMessageClientHeight, _lastMessageScrollHeight, _messageScrollInputTailHeight, _messageScrollInputTailGeneration, _messageScrollInputTailConsumedGeneration, _nearBottomCount, _scrollPinned, _messageUserUnpinned, _messageExplicitDetach: false};
 // Scroll callback 1: BEFORE the nested-pane wheel (real event order) —
 // consumes nothing, just establishes _lastScrollTop.
 {
@@ -519,7 +520,7 @@ let st = {_lastScrollTop, _lastMessageClientHeight, _lastMessageScrollHeight, _m
     el, window, console,
     st._lastScrollTop, st._lastMessageClientHeight, st._lastMessageScrollHeight,
     st._messageScrollInputTailHeight, st._messageScrollInputTailGeneration, st._messageScrollInputTailConsumedGeneration,
-    st._nearBottomCount, st._scrollPinned, st._messageUserUnpinned, false,
+    st._nearBottomCount, st._scrollPinned, st._messageUserUnpinned, st._messageExplicitDetach, false,
     noop, noop, noop, () => false, false, noop,
     _recentMessageRenderArtifactWindow, _recentMessageTouchScrollIntent,
     _recentNonMessageScrollIntent, _recentMessageWheelIntent, _recentMessageKeyScrollIntent
@@ -576,7 +577,7 @@ st._messageScrollInputTailConsumedGeneration = _messageScrollInputTailConsumedGe
     el, window, console,
     st._lastScrollTop, st._lastMessageClientHeight, st._lastMessageScrollHeight,
     st._messageScrollInputTailHeight, st._messageScrollInputTailGeneration, st._messageScrollInputTailConsumedGeneration,
-    st._nearBottomCount, st._scrollPinned, st._messageUserUnpinned, false,
+    st._nearBottomCount, st._scrollPinned, st._messageUserUnpinned, st._messageExplicitDetach, false,
     noop, noop, noop, () => false, false, noop,
     _recentMessageRenderArtifactWindow, _recentMessageTouchScrollIntent,
     _recentNonMessageScrollIntent, _recentMessageWheelIntent, _recentMessageKeyScrollIntent
