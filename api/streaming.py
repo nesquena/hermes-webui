@@ -15107,6 +15107,15 @@ def _run_agent_streaming(
             target = AGENT_INSTANCES.get(stream_id) or agent
             if stream_id in STREAMS and not cancel_event.is_set():
                 update_active_run(stream_id, phase="finalizing")
+        # Suppress the live steer_delivered emission for THIS settle drain. The
+        # wrap on _drain_pending_steer would otherwise re-emit steers as promoted
+        # stream rows, but settle leftovers are queued for the NEXT turn via
+        # pending_steer_leftover — they must not be promoted into the current
+        # transcript. Restored below so a subsequent mid-turn drain still emits.
+        _suppressee = agent if agent is not None else target
+        _prev_emit = getattr(_suppressee, '_webui_steer_emit', None)
+        if _suppressee is not None:
+            _suppressee._webui_steer_emit = None
         leftovers = list(_returned_pending_steer)
         try:
             drain = getattr(target, '_drain_pending_steer', None)
@@ -15115,6 +15124,9 @@ def _run_agent_streaming(
                 leftovers.append(str(text))
         except Exception:
             logger.debug("Failed to drain pending steer for session %s", session_id)
+        finally:
+            if _suppressee is not None:
+                _suppressee._webui_steer_emit = _prev_emit
         if leftovers:
             put('pending_steer_leftover', {
                 'session_id': session_id, 'text': '\n'.join(leftovers),
@@ -16839,6 +16851,36 @@ def _run_agent_streaming(
                 return
             if not ephemeral:
                 _put_session_memory_status(put, session_id, stream_id, _profile_home)
+
+            # Live steer delivery (Joe's rule): when the agent absorbs a steer
+            # mid-turn, emit it as a stream row so the browser promotes it out of
+            # the pending list BEFORE the agent responds to it. The wrap on
+            # _drain_pending_steer fires at each absorption boundary; the settle
+            # drain suppresses emission via _webui_steer_emit=None. Installed once
+            # per agent (cached agents keep the wrap across turns; only the
+            # per-turn emitter below is refreshed).
+            if not getattr(agent, '_webui_steer_drain_wrapped', False):
+                _orig_steer_drain = agent._drain_pending_steer
+
+                def _webui_drain_with_emit():
+                    _steer_text = _orig_steer_drain()
+                    _emit = getattr(agent, '_webui_steer_emit', None)
+                    if _steer_text and callable(_emit):
+                        try:
+                            from agent.interrupt_control import last_drained_steer_parts
+                            for _part_text, _voice in last_drained_steer_parts(agent, _steer_text):
+                                _t = str(_part_text or '').strip()
+                                if _t:
+                                    _emit(_t)
+                        except Exception:
+                            logger.debug('[webui] steer_delivered emit failed for session %s', session_id, exc_info=True)
+                    return _steer_text
+
+                agent._drain_pending_steer = _webui_drain_with_emit
+                agent._webui_steer_drain_wrapped = True
+            agent._webui_steer_emit = lambda _steer_text: put(
+                'steer_delivered', {'text': _steer_text, 'session_id': session_id}
+            )
 
             # Cache publication is already fenced with Stop above. Keep LRU
             # eviction and any memory-provider close outside the stream lock.

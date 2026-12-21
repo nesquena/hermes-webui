@@ -340,3 +340,34 @@ def test_committed_steer_row_yellow_marker_wired():
     # The CSS must style the yellow marker and the locked delete control.
     assert ".steer-row-badge{" in style_css, "steer-row-badge CSS rule missing"
     assert ".steer-delete-btn.steer-delete-locked{" in style_css, "steer-delete-locked CSS rule missing"
+
+
+def test_steer_delivered_promotes_out_of_pending():
+    """Joe's steer bug #1 (visibility): each committed steer must leave the
+    pending list and land in the stream as its own row, BEFORE the agent responds
+    to it — not all batched at turn end.
+
+    Two wires:
+    1. Backend (streaming.py): the wrap on _drain_pending_steer emits a
+       steer_delivered stream event per drained steer at the absorption boundary.
+    2. Frontend (messages.js): the steer_delivered handler pushes the steer as a
+       committed user row (display_kind='steer' -> yellow marker) and calls
+       _reappendSteerIndicator() to promote it out of _steerPending.
+    """
+    from pathlib import Path
+    streaming_py = (Path(__file__).resolve().parent.parent / "api" / "streaming.py").read_text(encoding="utf-8")
+    messages_js = (Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
+
+    # Backend: the drain wrap must be installed and emit steer_delivered.
+    assert "_webui_steer_drain_wrapped" in streaming_py, "steer drain wrap guard missing in streaming.py"
+    assert "_webui_drain_with_emit" in streaming_py, "steer drain emit closure missing in streaming.py"
+    assert "'steer_delivered'" in streaming_py, "steer_delivered event emission missing in streaming.py"
+    assert "last_drained_steer_parts" in streaming_py, "per-part steer emission missing in streaming.py"
+    # The settle drain must suppress emission so leftovers queue for the next turn.
+    assert "_webui_steer_emit = None" in streaming_py, "settle drain suppression missing in streaming.py"
+
+    # Frontend: the steer_delivered handler must promote the steer.
+    assert "source.addEventListener('steer_delivered'" in messages_js, "steer_delivered handler missing in messages.js"
+    assert "display_kind:'steer'" in messages_js, "steer_delivered row not marked display_kind='steer' (no yellow marker)"
+    assert "_reappendSteerIndicator()" in messages_js, "steer_delivered handler does not promote out of pending"
+    assert "_steerIsRendered({text:txt})" in messages_js, "steer_delivered push lacks the already-rendered dedupe guard"

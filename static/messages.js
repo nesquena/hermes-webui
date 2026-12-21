@@ -7767,6 +7767,33 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       }catch(_){}
     });
 
+    source.addEventListener('steer_delivered',e=>{
+      // A steer was absorbed mid-turn at a tool-batch boundary. Emit it as a
+      // committed prompt row so it leaves the pending list and lands in the
+      // stream BEFORE the agent responds to it (Joe's rule). The agent already
+      // has the steer in its prompt; this is the visual promotion.
+      try{
+        const d=JSON.parse(e.data||'{}');
+        const sid=d.session_id||activeSid;
+        const txt=String(d.text||'').trim();
+        if(!txt||sid!==activeSid) return;
+        _applyToAnchor('steer_delivered',d,e);
+        if(!Array.isArray(S.messages)) S.messages=[];
+        // Dedupe: a steer already rendered as a user row (e.g. a mid-turn reload
+        // pulled the persisted row into the window) must not be pushed twice.
+        const alreadyRendered=(typeof _steerIsRendered==='function')&&_steerIsRendered({text:txt});
+        if(!alreadyRendered){
+          // Push the steer as a committed user row. display_kind='steer' makes
+          // _isSteerRow() attach the yellow "Steer" marker; the text head match
+          // flips _steerIsRendered() so _reappendSteerIndicator() promotes it out
+          // of the pending composer area.
+          S.messages.push({role:'user',content:txt,display_kind:'steer',_ts:Date.now()/1000});
+        }
+        if(typeof _reappendSteerIndicator==='function') _reappendSteerIndicator();
+        else if(typeof renderMessages==='function'){ try{ renderMessages({preserveScroll:true}); }catch(_e){} }
+      }catch(_){}
+    });
+
     source.addEventListener('compressing',e=>{
       // Context auto-compression is starting. Surface the same calm running
       // compression card as manual /compress while the summarizer LLM call runs.
