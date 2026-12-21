@@ -524,3 +524,145 @@ def test_late_agent_title_reloads_metadata_only_stub(tmp_path, monkeypatch):
             unsubscribe_session_events(events)
     finally:
         config._evict_session_agent(sid)
+
+
+@pytest.mark.parametrize(
+    'after_retry',
+    ['append_followup', 'truncate_same_boundary', 'truncate_after_followup'],
+)
+def test_late_agent_title_after_truncate_retry_fence(tmp_path, monkeypatch, after_retry):
+    from api import config, models, routes, streaming
+    from api.session_events import subscribe_session_events, unsubscribe_session_events
+
+    sid = f'truncate-retry-title-{after_retry}'
+    monkeypatch.setattr(models, 'SESSION_DIR', tmp_path)
+    monkeypatch.setattr(models, 'SESSION_INDEX_FILE', tmp_path / '_index.json')
+    monkeypatch.setattr(streaming, 'SESSION_DIR', tmp_path)
+    monkeypatch.setattr(config, 'SESSION_DIR', tmp_path)
+    monkeypatch.setattr(routes, 'SESSION_DIR', tmp_path)
+    monkeypatch.setattr(models, '_sync_sidecar_from_state_db_if_newer', lambda *_a, **_kw: False)
+    monkeypatch.setattr('api.state_sync.sync_session_cwd_background', lambda *_a, **_kw: None)
+    monkeypatch.setattr(config, 'get_config', lambda *_a, **_kw: {})
+    monkeypatch.setattr(config, '_resolve_cli_toolsets', lambda *_a, **_kw: [])
+    monkeypatch.setitem(sys.modules, 'hermes_state', SimpleNamespace(SessionDB=lambda *_a, **_kw: object()))
+    monkeypatch.setattr(streaming, 'resolve_model_provider', lambda *_a, **_kw: ('gpt-4o', 'openai', None))
+    monkeypatch.setattr(streaming, '_title_exchange_for_unresolved_title', lambda _messages: (None, None))
+
+    callbacks = []
+    turn_state = {'index': 0}
+
+    class ControlledAgent:
+        def __init__(self, **kwargs):
+            self.session_id = kwargs['session_id']
+            self.context_compressor = None
+            self.session_prompt_tokens = self.session_completion_tokens = 0
+            self.session_estimated_cost_usd = None
+            self.reasoning_config = self.ephemeral_system_prompt = None
+
+        def run_conversation(self, **kwargs):
+            cb = getattr(self, '_on_session_title', None)
+            if callable(cb):
+                callbacks.append(cb)
+            ts = 1700000000.0 + turn_state['index'] * 10.0
+            prompt = kwargs['persist_user_message']
+            history = list(kwargs.get('conversation_history') or [])
+            return {'messages': history + [
+                {'role': 'user', 'content': prompt, 'timestamp': ts},
+                {'role': 'assistant', 'content': 'Reply for ' + prompt, 'timestamp': ts + 0.1},
+            ]}
+
+        def commit_memory_session(self):
+            pass
+
+    monkeypatch.setattr(streaming, '_get_ai_agent', lambda: ControlledAgent)
+    session = models.Session(session_id=sid, workspace=str(tmp_path), model='gpt-4o')
+    monkeypatch.setitem(models.SESSIONS, sid, session)
+
+    def run_turn(prompt, stream_id):
+        turn_state['index'] += 1
+        ts = 1700000000.0 + turn_state['index'] * 10.0
+        current = models.SESSIONS.get(sid) or models.Session.load(sid)
+        current.active_stream_id = stream_id
+        current.pending_user_message = prompt
+        current.pending_started_at = ts
+        current.pending_user_source = 'webui'
+        current.save()
+        models.SESSIONS[sid] = current
+        frames = Queue()
+        monkeypatch.setitem(config.STREAMS, stream_id, frames)
+        config.register_stream_owner(stream_id, sid)
+        streaming._run_agent_streaming(sid, prompt, 'gpt-4o', str(tmp_path), stream_id)
+        assert [frame[0] for frame in frames.queue if frame[0] in ('done', 'stream_end', 'apperror')] == [
+            'done', 'stream_end',
+        ]
+        return models.Session.load(sid)
+
+    try:
+        # 1. Complete two exchanges, then truncate back to the first exchange.
+        run_turn('First exchange question', f'{sid}-t1')
+        s2 = run_turn('Second exchange question', f'{sid}-t2')
+        assert len(s2.messages) == 4
+        assert _post_route(monkeypatch, routes, '/api/session/truncate', {'session_id': sid, 'keep_count': 2})['ok']
+        truncated = models.Session.load(sid)
+        assert len(truncated.messages) == 2
+        assert truncated.truncation_watermark and truncated.truncation_watermark > 0
+        assert truncated.truncation_boundary == truncated.truncation_watermark
+
+        # 2. Complete the retry while its Agent title callback is still pending.
+        after_retry_session = run_turn('Retried second exchange question', f'{sid}-t3')
+        assert len(after_retry_session.messages) == 4
+        assert after_retry_session.truncation_watermark and after_retry_session.truncation_watermark > 0
+        retry_cb = callbacks[-1]
+
+        if after_retry == 'append_followup':
+            # 3. Complete an ordinary append-only follow-up; watermark advances.
+            after_followup = run_turn('Ordinary follow-up question', f'{sid}-t4')
+            assert len(after_followup.messages) == 6
+            assert after_followup.truncation_watermark > after_retry_session.truncation_watermark
+            events = subscribe_session_events()
+            try:
+                retry_cb('Retry summary title', 'llm')
+                after = models.Session.load(sid)
+                assert after.title == 'Retry summary title'
+                assert after.llm_title_generated is True
+                assert len(after.messages) == 6
+                event = events.get_nowait()
+                assert event['reason'] == 'agent_title'
+                assert event['session_id'] == sid
+            finally:
+                unsubscribe_session_events(events)
+
+        elif after_retry == 'truncate_same_boundary':
+            # Subsequent real truncation back to the exact same keep_count=2
+            # keeps truncation_boundary equal to ts(A1), while shrink/transcript
+            # generations advance.
+            assert _post_route(monkeypatch, routes, '/api/session/truncate', {'session_id': sid, 'keep_count': 2})['ok']
+            before = models.Session.load(sid)
+            assert len(before.messages) == 2
+            events = subscribe_session_events()
+            try:
+                retry_cb('Stale retry title after re-truncate', 'llm')
+                after = models.Session.load(sid)
+                assert after.title == before.title
+                assert after.messages == before.messages
+                assert events.empty()
+            finally:
+                unsubscribe_session_events(events)
+
+        elif after_retry == 'truncate_after_followup':
+            after_followup = run_turn('Ordinary follow-up question', f'{sid}-t4')
+            assert len(after_followup.messages) == 6
+            assert _post_route(monkeypatch, routes, '/api/session/truncate', {'session_id': sid, 'keep_count': 4})['ok']
+            before = models.Session.load(sid)
+            assert len(before.messages) == 4
+            events = subscribe_session_events()
+            try:
+                retry_cb('Stale retry title after later truncate', 'llm')
+                after = models.Session.load(sid)
+                assert after.title == before.title
+                assert after.messages == before.messages
+                assert events.empty()
+            finally:
+                unsubscribe_session_events(events)
+    finally:
+        config._evict_session_agent(sid)

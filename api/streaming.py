@@ -7448,7 +7448,9 @@ def _agent_title_snapshot(session):
         'profile': getattr(session, 'profile', None) or 'default',
         'clear_generation': getattr(session, 'clear_generation', None),
         'created_at': getattr(session, 'created_at', None),
-        'truncation_watermark': getattr(session, 'truncation_watermark', None),
+        'truncation_boundary': getattr(session, 'truncation_boundary', None),
+        'intentional_shrink_generation': getattr(session, 'intentional_shrink_generation', None),
+        'transcript_generation': getattr(session, 'transcript_generation', 0) or 0,
         'first_user': first_user,
     }
 
@@ -7509,7 +7511,9 @@ def _agent_title_callback(session_id, profile, settled, title_state, *, clear_ge
                     current_snap = _agent_title_snapshot(session)
                     if (
                         current_snap['created_at'] != expected['created_at']
-                        or current_snap['truncation_watermark'] != expected['truncation_watermark']
+                        or current_snap['truncation_boundary'] != expected['truncation_boundary']
+                        or current_snap['intentional_shrink_generation'] != expected['intentional_shrink_generation']
+                        or current_snap['transcript_generation'] != expected['transcript_generation']
                         or current_snap['first_user'] != expected['first_user']
                     ):
                         return
