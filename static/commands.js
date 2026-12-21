@@ -1868,6 +1868,11 @@ function _renderPendingSteerArea(){
   // Relocated steer status badge (Joe): "Steer processing" while the AI is working
   // the steers, "Steer delivered" once they are handled — moved down from the
   // top-right toast onto the pending-steer area.
+  // A 'processing' badge is only meaningful while steers are actually pending. If
+  // the last steer was deleted it is stale — clear it so it doesn't linger over an
+  // empty composer (Joe, 2026-12-21). 'delivered' is left alone: it is the
+  // transient post-promotion badge, cleared by its own 2500ms timer.
+  if(!pending.length && window._steerBadgeState==='processing'){ window._steerBadgeState=null; }
   const badgeState=window._steerBadgeState||null;
   let area=document.getElementById('steerPendingArea');
   if(!pending.length&&!badgeState){ if(area) area.remove(); return; }

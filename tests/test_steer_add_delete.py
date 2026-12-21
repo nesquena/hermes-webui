@@ -373,3 +373,26 @@ def test_trySteer_acceptance_wires_relocated_badge_not_top_right_toast():
         "the badge renders in the pending-steer area, above the pending rows"
     )
     assert r["areaChildren"][0]["text"] == "Steer processing"
+
+
+def test_deleting_last_steers_clears_stale_processing_badge():
+    """Joe (2026-12-21): the 'Steer processing' badge is only meaningful while
+    steers are actually pending. Deleting the last pending steer must clear the
+    stale badge so it doesn't linger over an empty composer. ('delivered' is
+    left alone — it is the transient post-promotion badge with its own timer.)"""
+    ops = """
+    _showSteerIndicator('Steer 1');
+    window._steerBadgeState='processing';
+    _renderPendingSteerArea();
+    const id1 = window._steerPending[0].id;
+    _removePendingSteerById(id1);
+    _result = {
+      badgeState: window._steerBadgeState || null,
+      pendingCount: window._steerPending.length
+    };
+    """
+    m = _run_node(_steer_harness(ops))
+    assert m["result"]["pendingCount"] == 0, "the deleted steer must leave the pending list"
+    assert m["result"]["badgeState"] is None, (
+        "the stale 'processing' badge must clear when the last pending steer is deleted"
+    )
