@@ -9584,8 +9584,15 @@ if(typeof window!=='undefined'){
       const movedDown=_lastScrollTop!==null&&top>_lastScrollTop+2;
       // Stamp the reader's intended direction for the chase's directional gate and the
       // re-pin bail. movedUp/movedDown are the authoritative user-scroll signal.
-      if(movedUp){ _readerScrollDir=-1; _readerScrollDirMs=performance.now(); }
-      else if(movedDown){ _readerScrollDir=1; _readerScrollDirMs=performance.now(); }
+      // Direction stamp uses a SENSITIVE epsilon (0.5px), separate from the 2px
+      // jitter filter that gates unpin/re-pin below. A slow trackpad scroll can
+      // move <2px per event; with the old 2px stamp threshold it never stamped
+      // direction, so the directional gate never fired and the chase kept pushing
+      // down during the reader's slow upward scroll — the opposing motion. Any
+      // real movement (>0.5px) now stamps direction.
+      const _dirDelta=_lastScrollTop!==null?top-_lastScrollTop:0;
+      if(_dirDelta<-0.5){ _readerScrollDir=-1; _readerScrollDirMs=performance.now(); }
+      else if(_dirDelta>0.5){ _readerScrollDir=1; _readerScrollDirMs=performance.now(); }
       // Fast-stream re-pin race: bind the target tail to the actual reader
       // input, not to the prior scroll callback. Streaming can add arbitrary
       // height between callbacks; only the wheel/touch/key/drag capture says
@@ -10554,14 +10561,17 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
     if(!stopOnConverge && creepLive && diff>0 && diff<=GLIDE_CREEP_GAP){
       _smoothFollowVel=GLIDE_CREEP_VEL;
       _smoothFollowAccel=0;
-      // Accumulate fractionally but WRITE whole pixels. scrollTop is fractional,
-      // and the browser rounds it when painting, so a sub-pixel velocity renders as
-      // an irregular series of jumps — one frame lands on the same pixel, the next
-      // jumps. Accumulating the fraction and writing Math.round turns 0.25px/frame
-      // into an even 1px step every 4 frames: the "1 pixel at a time at an even
-      // rate" behaviour. The fraction is kept in cur so no motion is lost.
+      // Accumulate fractionally AND write fractionally (all-float scroll math, Joe).
+      // scrollTop is fractional and Chrome preserves the fraction we write, so the
+      // sub-pixel position persists across frames and accumulates correctly:
+      // 100.25, 100.5, 100.75, 101.0 ... an even 0.25px/frame creep. The old code
+      // wrote Math.round(cur) AND re-read cur from that rounded scrollTop at the top
+      // of every frame, so the fraction was discarded each frame — at 0.25px/frame
+      // (below the 0.5px rounding threshold) the creep STALLED on the same integer
+      // and never advanced. The compositor rounds at paint regardless (unavoidable
+      // on a 1x display), but the position no longer stalls and the fraction is kept.
       cur+=Math.min(GLIDE_CREEP_VEL*dt,diff);
-      el.scrollTop=Math.round(cur);
+      el.scrollTop=cur;
       _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
       _smoothFollowRAF=requestAnimationFrame(step);
       return;
