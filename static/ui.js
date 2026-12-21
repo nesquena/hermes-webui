@@ -19287,14 +19287,23 @@ function renderLiveAnchorActivityScene(streamId, scene, opts){
   const retainedGroup=blocks.querySelector(`.tool-worklog-group[data-anchor-scene-owner="1"][data-live-tool-call-group="1"][data-tool-worklog-key="${CSS.escape(activityKey)}"]`);
   blocks.querySelectorAll('[data-anchor-scene-owner="1"],[data-anchor-scene-row="1"]').forEach(el=>{
     if(el===retainedGroup||(retainedGroup&&retainedGroup.contains(el))) return;
-    // Paragraph->tool / Thinking-line gap: the incoming scene has no rows yet.
-    // Keep the previous scene rows (prose/reasoning) on screen instead of
-    // sweeping them into a blank shell the bottom-pinned viewport lands on.
-    if(!rows.length&&el.getAttribute('data-anchor-scene-row')==='1') return;
+    // Paragraph->tool / Thinking-line gap: the incoming scene has no rows yet. Keep the
+    // previous scene rows (prose/reasoning) AND the live worklog group that holds them on
+    // screen instead of sweeping them into a blank shell the bottom-pinned viewport lands
+    // on. Without the live-group keep, a group whose worklog key drifted (or a retained-
+    // group miss) is removed here and its scene rows are detached with it (greptile P1
+    // #4994217383). A finalized group (interim boundary stripped its live flag) still
+    // falls through and is swept so #7495 rebuilds a fresh live one.
+    if(!rows.length&&(el.getAttribute('data-anchor-scene-row')==='1'||el.getAttribute('data-live-tool-call-group')==='1')) return;
     el.remove();
   });
   blocks.querySelectorAll('.live-worklog[data-live-worklog-shell="1"],.tool-worklog-group[data-live-tool-call-group="1"],.tool-call-group[data-live-tool-call-group="1"],.tool-card-row[data-live-tid]:not(.transparent-event-row),.agent-activity-thinking[data-live-thinking="1"],.interim-collapse-toggle').forEach(el=>{
-    if(el!==retainedGroup&&!(retainedGroup&&retainedGroup.contains(el))) el.remove();
+    if(el===retainedGroup||(retainedGroup&&retainedGroup.contains(el))) return;
+    // Gap (no incoming rows): keep the live worklog group / shell on screen so the
+    // previous prose/reasoning rows survive the gap; stale tool cards and the interim
+    // toggle are still swept (greptile P1 #4994217383).
+    if(!rows.length&&(el.getAttribute('data-live-tool-call-group')==='1'||el.getAttribute('data-live-worklog-shell')==='1')) return;
+    el.remove();
   });
   blocks.querySelectorAll('[data-live-assistant="1"]').forEach(el=>{
     // Incremental fold: defer BOTH the worklog-source class (display:none!important,

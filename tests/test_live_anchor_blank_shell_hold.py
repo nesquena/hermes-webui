@@ -116,12 +116,21 @@ function _renderLiveAnchorActivitySceneTransparent(){ return true; }
 const S={session:{session_id:'sid-1',pending_started_at:1},activeStreamId:'stream-1'};
 const oldRowA={removed:false, getAttribute(k){return k==='data-anchor-scene-row'?'1':null;}, remove(){this.removed=true;}};
 const oldRowB={removed:false, getAttribute(k){return k==='data-anchor-scene-row'?'1':null;}, remove(){this.removed=true;}};
+// The live worklog group the second sweep (.tool-worklog-group[data-live-tool-call-group])
+// removes on a gap when retainedGroup is null. Its scene rows (oldRowA/oldRowB) live in
+// its list, so removing the group erases them. greptile P1 #4994217383: the old mock
+// returned [] for this selector, so the sweep-erasure path was never exercised.
+const worklogList={children:[oldRowA,oldRowB],innerHTML:'rows',querySelectorAll(){return [oldRowA,oldRowB];}};
+const worklogGroup={dataset:{},classList:{add(){}},setAttribute(){},removed:false,
+  getAttribute(k){return k==='data-live-tool-call-group'?'1':null;},
+  remove(){this.removed=true;},querySelectorAll(){return [oldRowA,oldRowB];}};
 const proseBubble={removed:false,hidden:false,dataset:{},
   classList:{add(){}}, setAttribute(){}, remove(){this.removed=true;}};
 const blocks={
   querySelector(){ return null; },
   querySelectorAll(sel){
     if(sel.indexOf('data-anchor-scene-row')>=0||sel.indexOf('data-anchor-scene-owner')>=0) return [oldRowA,oldRowB];
+    if(sel.indexOf('data-live-tool-call-group')>=0||sel.indexOf('tool-worklog-group')>=0||sel.indexOf('live-worklog')>=0) return [worklogGroup];
     if(sel.indexOf('data-live-assistant')>=0) return [proseBubble];
     return [];
   },
@@ -163,6 +172,7 @@ while(callbacks.length) callbacks.shift()();
 console.log(JSON.stringify({
   rendered,
   oldRowRemoved:oldRowA.removed||oldRowB.removed,
+  worklogGroupRemoved:worklogGroup.removed||false,
   placeholder:turn.dataset.anchorBlankPlaceholder||'',
   minHeight:turn.style.minHeight||'',
 }));
@@ -224,11 +234,13 @@ def _blank_shell_harness(*, mode: str) -> str:
 def test_gap_scene_keeps_previous_rows_and_holds_footprint():
     """rows=[] (paragraph ended, tool/Thinking row not yet arrived): the sweep is
     skipped, the previous scene rows stay on screen, and the turn holds its height
-    as a placeholder. Neutering the early-return makes the sweep remove the rows."""
+    as a placeholder. Neutering the early-return makes the sweep remove the rows AND
+    the live worklog group that holds them (greptile P1 #4994217383)."""
     result = json.loads(_run_node(_blank_shell_harness(mode="gap")))
     assert result == {
         "rendered": True,
         "oldRowRemoved": False,
+        "worklogGroupRemoved": False,
         "placeholder": "1",
         "minHeight": "500px",
     }
