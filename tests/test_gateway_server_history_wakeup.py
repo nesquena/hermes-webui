@@ -618,7 +618,7 @@ def test_lease_api_mode_retires_row_already_answered_by_server_history_human_tur
 
 def test_hidden_interrupt_placeholder_assistant_does_not_suppress_wakeup(sidecar_poller_env):
     conn, _db_path, calls, _state = sidecar_poller_env
-    Session(session_id="s-hid", profile="default", messages=[], context_messages=[]).save()
+    Session(session_id="s-hid", profile="default", messages=[], context_messages=[], gateway_history_synced=True).save()
     _insert_session(conn, "s-hid")
     _insert_delivery(conn, "s-hid", "deleg-hid")
     _insert_assistant(conn, "s-hid", "", display_kind="hidden")
@@ -640,7 +640,7 @@ def test_fork_of_compressed_parent_does_not_suppress_parent_wakeup(sidecar_polle
         (json.dumps({"_branched_from": "s-par"}),),
     )
     conn.commit()
-    Session(session_id="s-par", profile="default", messages=[], context_messages=[]).save()
+    Session(session_id="s-par", profile="default", messages=[], context_messages=[], gateway_history_synced=True).save()
     _insert_delivery(conn, "s-par", "deleg-par")
     _insert_assistant(conn, "s-fork", "Unrelated reply in a branched fork")
     assert gdw.poll_once(time.time() - 3600) == 1
@@ -1004,3 +1004,290 @@ def test_multi_wave_upstream_main_runs_api_end_to_end(isolated_sessions, tmp_pat
         assert len(gateway_runs) == 4
     finally:
         conn.close()
+
+
+# ── Part 3: Greptile P1 regressions (caller-history unseen, inherited lineage, rewind race) ──
+
+
+def test_caller_history_turn_after_local_edit_does_not_skip_unseen_delivery_sidecar_mode(sidecar_poller_env):
+    conn, _db_path, calls, _state = sidecar_poller_env
+    s = get_session("sid1")
+    assert s.gateway_history_synced is True
+    session_ops.truncate_session_at_keep(s, 2)
+    s.save()
+    assert Session.load("sid1").gateway_history_synced is False
+    cutoff = float(Session.load("sid1").delegation_cutoff_ts or 0.0)
+
+    # Outstanding delegation finishes AFTER the local edit, then a caller-history human turn
+    # writes an assistant row without reading state.db.
+    rid = _insert_delivery(conn, "sid1", "deleg_after_edit", ts=cutoff + 5.0)
+    _insert_assistant(conn, "sid1", "caller-history reply that never saw deleg_after_edit", ts=cutoff + 6.0)
+
+    assert gdw.poll_once(0) == 1
+    assert [c["sid"] for c in calls] == ["sid1"]
+    saved = Session.load("sid1")
+    assert rid in saved.delegation_consumed_ids
+    assert any(m.get("_delegation_delivery_id") == rid for m in saved.context_messages)
+    assert gdw.poll_once(0) == 0
+
+
+def test_caller_history_turn_after_local_edit_does_not_commit_unseen_delivery_lease_mode(
+    sidecar_poller_env, monkeypatch,
+):
+    conn, _db_path, calls, _state = sidecar_poller_env
+    s = get_session("sid1")
+    session_ops.truncate_session_at_keep(s, 2)
+    s.save()
+    cutoff = float(Session.load("sid1").delegation_cutoff_ts or 0.0)
+    rid = _insert_delivery(conn, "sid1", "deleg_lease_after_edit", content="unseen lease result", ts=cutoff + 5.0)
+    _insert_assistant(conn, "sid1", "caller-history reply", ts=cutoff + 6.0)
+
+    committed = []
+
+    class _LeaseDB:
+        def __init__(self, _path):
+            pass
+
+        def reserve_caller_history_deliveries(self, sid, owner, ttl, limit=None):
+            return [{"id": rid, "session_id": sid, "content": "unseen lease result", "reservation_token": "tok-edit"}]
+
+        def commit_caller_history_deliveries(self, token_or_ids, owner):
+            committed.append((token_or_ids, owner))
+            return 1
+
+        def release_caller_history_deliveries(self, **_kw):
+            return 0
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(gdw, "_session_db_cls", lambda: _LeaseDB)
+    assert gdw.poll_once(0) == 1
+    assert [c["sid"] for c in calls] == ["sid1"]
+    assert committed == [("tok-edit", gdw.RESERVATION_OWNER)]
+    assert any(m.get("_delegation_delivery_id") == rid for m in Session.load("sid1").context_messages)
+
+
+def test_synced_prefill_caller_history_turn_clears_sync_at_record_and_keeps_delivery(sidecar_poller_env):
+    conn, _db_path, calls, _state = sidecar_poller_env
+    rid = _insert_delivery(conn, "sid1", "deleg_prefill_err")
+
+    def failing_caller_history_urlopen(req, *, timeout=None):
+        url = req.full_url
+        if url.endswith("/v1/runs"):
+            body = json.loads(req.data.decode("utf-8"))
+            assert "conversation_history" in body
+            # Gateway executes the caller-history turn and persists an assistant row, then stream fails.
+            _insert_assistant(conn, "sid1", "caller-history prefill reply")
+            return _JsonResp({"run_id": "run-prefill-err"})
+        raise RuntimeError("stream dropped before success writeback")
+
+    s = get_session("sid1")
+    s.active_stream_id = "st-pf-err"
+    s.pending_user_message = "prefill ask"
+    s.pending_attachments = []
+    s.pending_started_at = time.time()
+    s.pending_user_source = "webui"
+    s.save()
+    with cfg.STREAMS_LOCK:
+        cfg.STREAMS["st-pf-err"] = cfg.create_stream_channel()
+    cfg.register_session_writeback_owner("sid1", "st-pf-err")
+    env_patch = {
+        "HERMES_WEBUI_CHAT_BACKEND": "gateway",
+        "HERMES_WEBUI_GATEWAY_USE_RUNS_API": "1",
+        "HERMES_WEBUI_GATEWAY_BASE_URL": "http://gw:8642",
+        "HERMES_WEBUI_GATEWAY_API_KEY": "test-key",
+    }
+    with patch.dict(os.environ, env_patch), \
+            patch.object(gateway_chat, "gateway_supports_approval", lambda *a, **k: True), \
+            patch.object(gateway_chat, "_gateway_reasoning_effort_for_request", lambda *a, **k: None), \
+            patch.object(streaming, "_load_webui_prefill_context", lambda _cfg: {"status": "not_configured", "source": "none", "label": "", "message_count": 0, "messages": []}), \
+            patch.object(streaming, "_prefill_messages_with_webui_context", lambda _ctx, _cfg: [{"role": "user", "content": "pf"}, {"role": "assistant", "content": "pa"}]), \
+            patch.object(gateway_chat.urllib.request, "urlopen", side_effect=failing_caller_history_urlopen):
+        gateway_chat._run_gateway_chat_streaming("sid1", "prefill ask", "test-model", "/tmp", "st-pf-err", [])
+
+    assert Session.load("sid1").gateway_history_synced is False
+    assert gdw.poll_once(0) == 1
+    assert [c["sid"] for c in calls] == ["sid1"]
+    assert rid in Session.load("sid1").delegation_consumed_ids
+
+
+@pytest.mark.parametrize("marker", ["_branched_from", "_reset_from", "_delegate_from"])
+def test_inherited_lineage_marker_on_compression_continuation_retires_answered_delivery(sidecar_poller_env, marker):
+    conn, _db_path, calls, _state = sidecar_poller_env
+    conn.execute("ALTER TABLE sessions ADD COLUMN model_config TEXT")
+    conn.execute("ALTER TABLE sessions ADD COLUMN source TEXT")
+    # root -> branch (direct marker naming root) -> comp_cont (inherits marker naming root verbatim)
+    # branch -> direct_fork (direct marker naming branch) and bad_child (corrupt JSON)
+    conn.execute(
+        "INSERT OR REPLACE INTO sessions (id, parent_session_id, end_reason, model_config, source) "
+        "VALUES ('root', NULL, 'compression', NULL, 'api_server')"
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO sessions (id, parent_session_id, end_reason, model_config, source) "
+        "VALUES ('branch', 'root', 'compression', ?, 'api_server')",
+        (json.dumps({marker: "root"}),),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO sessions (id, parent_session_id, end_reason, model_config, source) "
+        "VALUES ('comp_cont', 'branch', NULL, ?, 'api_server')",
+        (json.dumps({marker: "root"}),),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO sessions (id, parent_session_id, end_reason, model_config, source) "
+        "VALUES ('direct_fork', 'branch', NULL, ?, 'api_server')",
+        (json.dumps({marker: "branch"}),),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO sessions (id, parent_session_id, end_reason, model_config, source) "
+        "VALUES ('bad_child', 'branch', NULL, '{malformed-json', 'api_server')"
+    )
+    conn.commit()
+
+    Session(session_id="root", messages=[], context_messages=[], gateway_history_synced=True).save()
+    Session(session_id="branch", messages=[], context_messages=[], gateway_history_synced=True).save()
+
+    # Delivery on branch answered in comp_cont (inherited ancestor marker) must NOT wake branch again.
+    _insert_delivery(conn, "branch", f"d_branch_{marker}")
+    _insert_assistant(conn, "comp_cont", "answered in compression continuation")
+    # Delivery on root must NOT be suppressed by comp_cont or branch (direct boundary from root).
+    root_rid = _insert_delivery(conn, "root", f"d_root_{marker}")
+    # Assistant replies on direct_fork and bad_child do not belong to branch or root.
+    _insert_assistant(conn, "direct_fork", "fork reply")
+    _insert_assistant(conn, "bad_child", "corrupt sibling reply")
+
+    assert set(gdw._compression_lineage_ids(conn, "branch")) == {"branch", "comp_cont"}
+    assert set(gdw._compression_lineage_ids(conn, "comp_cont")) == {"comp_cont", "branch"}
+    assert set(gdw._compression_lineage_ids(conn, "root")) == {"root"}
+
+    assert gdw.poll_once(0) == 1
+    assert [c["sid"] for c in calls] == ["root"]
+    assert root_rid in Session.load("root").delegation_consumed_ids
+
+
+def test_direct_marker_and_corrupt_model_config_do_not_suppress_parent_wakeup(sidecar_poller_env):
+    conn, _db_path, calls, _state = sidecar_poller_env
+    conn.execute("ALTER TABLE sessions ADD COLUMN model_config TEXT")
+    conn.execute("ALTER TABLE sessions ADD COLUMN source TEXT")
+    conn.execute(
+        "INSERT OR REPLACE INTO sessions (id, parent_session_id, end_reason, model_config, source) "
+        "VALUES ('p_chk', NULL, 'compression', NULL, 'api_server')"
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO sessions (id, parent_session_id, end_reason, model_config, source) "
+        "VALUES ('c_reset', 'p_chk', NULL, ?, 'api_server')",
+        (json.dumps({"_reset_from": "p_chk"}),),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO sessions (id, parent_session_id, end_reason, model_config, source) "
+        "VALUES ('c_bad', 'p_chk', NULL, '{not-json', 'api_server')"
+    )
+    conn.commit()
+    Session(session_id="p_chk", messages=[], context_messages=[], gateway_history_synced=True).save()
+    rid = _insert_delivery(conn, "p_chk", "d_p_chk")
+    _insert_assistant(conn, "c_reset", "reset child reply")
+    _insert_assistant(conn, "c_bad", "bad json child reply")
+
+    assert gdw.poll_once(0) == 1
+    assert [c["sid"] for c in calls] == ["p_chk"]
+    assert rid in Session.load("p_chk").delegation_consumed_ids
+
+
+def test_sidecar_rewound_delivery_between_read_and_admit_publishes_nothing(sidecar_poller_env):
+    conn, db_path, calls, state = sidecar_poller_env
+    rid = _insert_delivery(conn, "sid1", "deleg_rewound_in_gap")
+
+    def agent_rewinds_row(_sid):
+        conn.execute("UPDATE messages SET active = 0 WHERE id = ?", (rid,))
+        conn.commit()
+
+    state["before_admit"] = agent_rewinds_row
+    assert gdw.poll_once(0) == 0
+    assert len(calls) == 1
+    saved = Session.load("sid1")
+    assert saved.delegation_reservation is None
+    assert saved.delegation_consumed_ids == []
+    assert not any(m.get("_delegation_delivery_id") == rid for m in saved.context_messages)
+    assert (str(db_path), "sid1") not in gdw._BACKOFF
+
+
+def test_sidecar_partial_rewind_between_read_and_admit_publishes_only_active_row(sidecar_poller_env):
+    conn, _db_path, calls, state = sidecar_poller_env
+    rid1 = _insert_delivery(conn, "sid1", "deleg_rewound_1")
+    rid2 = _insert_delivery(conn, "sid1", "deleg_kept_2")
+
+    def agent_rewinds_first(_sid):
+        conn.execute("UPDATE messages SET active = 0 WHERE id = ?", (rid1,))
+        conn.commit()
+
+    state["before_admit"] = agent_rewinds_first
+    assert gdw.poll_once(0) == 1
+    assert len(calls) == 1
+    saved = Session.load("sid1")
+    assert saved.delegation_consumed_ids == [rid2]
+    published = [m.get("_delegation_delivery_id") for m in saved.context_messages if m.get("_source") == "process_wakeup"]
+    assert published == [rid2]
+
+
+def test_lease_mode_rewound_delivery_between_reserve_and_admit_publishes_nothing(
+    sidecar_poller_env, monkeypatch,
+):
+    conn, db_path, calls, state = sidecar_poller_env
+    rid = _insert_delivery(conn, "sid1", "deleg_lease_rewound", content="rewound lease result")
+
+    def agent_rewinds_row(_sid):
+        conn.execute("UPDATE messages SET active = 0 WHERE id = ?", (rid,))
+        conn.commit()
+
+    state["before_admit"] = agent_rewinds_row
+    committed = []
+    released = []
+
+    class _LeaseDB:
+        def __init__(self, _path):
+            pass
+
+        def reserve_caller_history_deliveries(self, sid, owner, ttl, limit=None):
+            return [{"id": rid, "session_id": sid, "content": "rewound lease result", "reservation_token": "tok-rw"}]
+
+        def commit_caller_history_deliveries(self, token_or_ids, owner):
+            committed.append((token_or_ids, owner))
+            return 1
+
+        def release_caller_history_deliveries(self, **kw):
+            released.append(kw)
+            return 1
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(gdw, "_session_db_cls", lambda: _LeaseDB)
+    assert gdw.poll_once(0) == 0
+    assert len(calls) == 1
+    saved = Session.load("sid1")
+    assert saved.delegation_reservation is None
+    assert not any(m.get("_delegation_delivery_id") == rid for m in saved.context_messages)
+    assert committed == [([rid], gdw.RESERVATION_OWNER)]
+    assert released == [{"reservation_token": "tok-rw", "owner": gdw.RESERVATION_OWNER}]
+    assert (str(db_path), "sid1") not in gdw._BACKOFF
+
+
+def test_server_history_answered_delivery_stays_retired_after_later_unsync_and_restart(sidecar_poller_env):
+    conn, _db_path, calls, _state = sidecar_poller_env
+    rid = _insert_delivery(conn, "sid1", "deleg_answered_before_compress")
+    _insert_assistant(conn, "sid1", "server-history turn saw this delivery")
+
+    assert gdw.poll_once(0) == 0
+    assert calls == []
+    assert rid in Session.load("sid1").delegation_consumed_ids
+
+    # Later manual compression or prefill switches session to caller-history without bumping cutoff,
+    # followed by WebUI restart clearing in-memory floors: the answered row must never wake again.
+    s = get_session("sid1")
+    s.gateway_history_synced = False
+    s.save()
+    gdw._FLOOR.clear()
+    gdw._SIDECAR_SESSION_FLOOR.clear()
+
+    assert gdw.poll_once(0) == 0
+    assert calls == []

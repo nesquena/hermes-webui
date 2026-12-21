@@ -1978,14 +1978,19 @@ def _record_gateway_run(session_id: str, stream_id: str, run_id: str, request=No
                     raise GatewayHandoffCancelled(stream_id)
                 return
             previous = session.gateway_run
+            previous_synced = bool(getattr(session, "gateway_history_synced", False))
             session.gateway_run = {"run_id": run_id, "stream_id": stream_id, **extra}
             if not run_id:
                 session.gateway_run["request"] = request
+            # A caller-history /v1/runs turn does not read state.db; clear sync before admission.
+            if isinstance(request, dict) and "conversation_history" in request:
+                session.gateway_history_synced = False
             session.save(touch_updated_at=False)
             # Only now can a restart reattach this run (#7293 drain accounting).
             if not _publish_gateway_run_durable(stream_id) and not run_id:
                 # Cancelled or detached while saving: withdraw the replayable request.
                 session.gateway_run = previous
+                session.gateway_history_synced = previous_synced
                 try:
                     session.save(touch_updated_at=False)
                 finally:  # even a failed withdrawal never admits the run
