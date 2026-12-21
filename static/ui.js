@@ -10345,6 +10345,14 @@ const GLIDE_OMEGA=2;
 const GLIDE_BUTTER_GAP=600;    // px — at or below this, streaming gets butter inertia
 const GLIDE_BUTTER_ACCEL=120;  // px/s^2 — the validated buttery ramp
 const GLIDE_DUMP_ACCEL=2000;   // px/s^2 — fast ramp so a large dump does not crawl
+// Width of the transition between the two tiers, in px of gap. The tiers were a
+// hard step: crossing 600px jumped the accel cap from 120 to 2000 in one frame —
+// a 16x lurch, which is exactly "as soon as it speeds up even a little it gets
+// jumpy and jerky". Faster output grows the gap past the threshold, so the reader
+// was smooth while slow and lurched the moment it picked up speed. Ramp the cap
+// continuously instead: identical to the butter below the threshold, rising to the
+// dump cap across this span, so nothing discontinuous happens at any speed.
+const GLIDE_RAMP_SPAN=2400;    // px — gap distance over which the cap rises butter -> dump
 const GLIDE_MAX_VEL=5000;
 const GLIDE_MIN_FOLLOW_VELOCITY=40;
 // Inertia: acceleration itself may only change at a bounded rate (jerk, px/s^3).
@@ -10557,9 +10565,14 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
     // 5000 px/s and takes ~1.6s to close. Shorter dumps (~800px) target
     // diff*omega = 3200 px/s, stay under the cap, and close in well under a
     // second.
-    // Butter tiers: small gaps (token streaming) get the low accel cap that
-    // produced the validated buttery scroll; a large dump gets the fast cap.
-    const accelCap=(Math.abs(diff)<=GLIDE_BUTTER_GAP)?GLIDE_BUTTER_ACCEL:GLIDE_DUMP_ACCEL;
+    // Butter tiers, ramped continuously. Below GLIDE_BUTTER_GAP the cap is the
+    // buttery 120 px/s^2 exactly as before; above it the cap rises linearly to
+    // GLIDE_DUMP_ACCEL across GLIDE_RAMP_SPAN, so crossing the boundary is not a
+    // step. The old hard step jumped 120 -> 2000 in a single frame.
+    const _ad=Math.abs(diff);
+    const accelCap=(_ad<=GLIDE_BUTTER_GAP)?GLIDE_BUTTER_ACCEL
+      :Math.min(GLIDE_DUMP_ACCEL, GLIDE_BUTTER_ACCEL
+        + (GLIDE_DUMP_ACCEL-GLIDE_BUTTER_ACCEL)*((_ad-GLIDE_BUTTER_GAP)/GLIDE_RAMP_SPAN));
     let accel=(targetVel-_smoothFollowVel)*GLIDE_OMEGA;
     if(accel>accelCap) accel=accelCap;
     if(accel<-accelCap) accel=-accelCap;
