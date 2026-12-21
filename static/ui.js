@@ -10454,6 +10454,10 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
         // restart the full 500ms minimum so the virtualized rows lay out and the
         // chase glides to the REAL tail before it is allowed to stop.
         el.__smoothChaseStart=0;
+        // Clear the monotonic tail floor with the chase: it is only valid while a
+        // turn is growing content. Clearing at the stop bounds it per turn so a
+        // stale floor cannot outrun a shorter session loaded later.
+        el.__smoothTailFloor=0;
         // Safety net: if the bottom still moved after we stopped, the recheck
         // resumes the chase to the actual bottom.
         if(!stopOnConverge && typeof _scheduleBottomRecheck==='function') _scheduleBottomRecheck(el);
@@ -22297,7 +22301,16 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
   // pre-rebuild scrollHeight as a floor: content only grows during a turn, so the
   // real maxTop is never smaller than the one the snapshot recorded.
   const snapMaxTop=Math.max(0,(Number(snapshot&&snapshot.scrollHeight)||0)-(el.clientHeight||0));
-  const effMaxTop=Math.max(maxTop,snapMaxTop);
+  // Monotonic tail floor. Content only grows during a turn, but a VIRTUALIZED
+  // scrollHeight is noisy: content-visibility:auto rows flip between collapsed
+  // (zero reserve) and measured as they lay out, so maxTop oscillates frame to
+  // frame. Writing the reader to that oscillating value is the "small vibration up
+  // and down" — each rebuild lands on a slightly different position derived from a
+  // measurement that is not stable yet. Remember the highest tail seen this turn and
+  // never write below it, so transient measurement noise cannot move the reader.
+  const tailFloor=Number(el.__smoothTailFloor)||0;
+  const effMaxTop=Math.max(maxTop,snapMaxTop,tailFloor);
+  el.__smoothTailFloor=effMaxTop;
   if(chaseActive||streamingActive){
     // Mid-stream. Two cases, and only one of them needs a write:
     //
