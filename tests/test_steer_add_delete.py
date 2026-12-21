@@ -49,13 +49,17 @@ def _steer_harness(ops_js: str) -> str:
     const S = {{ session: {{ session_id: 'sess-1' }}, messages: [], activeStreamId: null, pendingFiles: [] }};
     const _steerDeletedTombstones = new Map();
     const _els = {{}};
+    const _timers = [];
+    function setTimeout(fn, ms){{ _timers.push({{fn, ms}}); return _timers.length; }}
+    function clearTimeout(h){{ if(h >= 1 && h <= _timers.length) _timers.splice(h - 1, 1); }}
+    function _fireTimers(){{ while(_timers.length){{ const t = _timers.shift(); try{{ t.fn(); }} catch(_e){{}} }} }}
     function _mkEl(tag){{
       const el = {{
         tag, id:'', className:'', textContent:'', dataset:{{}}, style:{{}},
         firstChild:null, children:[], _html:'',
         appendChild(c){{ this.children.push(c); if(!this.firstChild) this.firstChild=c; return c; }},
         insertBefore(c,ref){{ this.children.unshift(c); this.firstChild=c; return c; }},
-        remove(){{ this._removed=true; }},
+        remove(){{ this._removed=true; if(_els[this.id]===this) delete _els[this.id]; }},
         addEventListener(){{}}, setAttribute(){{}}, focus(){{}},
         querySelector(){{return null;}}, querySelectorAll(){{return [];}}
       }};
@@ -64,7 +68,7 @@ def _steer_harness(ops_js: str) -> str:
         set(v){{ this._html=v; if(v==='') this.children.length=0; }}
       }});
       return el;
-    }}
+    }};
     const document = {{
       getElementById(id){{ if(!_els[id]){{ _els[id]=_mkEl('div'); _els[id].id=id; }} return _els[id]; }},
       createElement(tag){{ return _mkEl(tag); }},
@@ -73,7 +77,9 @@ def _steer_harness(ops_js: str) -> str:
     function fetch(){{ return Promise.resolve({{ ok:true, json:()=>Promise.resolve({{deleted_steers:[]}}) }}); }}
     function requestAnimationFrame(fn){{ fn(); }}
     function _stripSteerOobWrapper(t){{ return t; }}
-    function _currentSessionId(){{ return 'sess-1'; }}
+    // Mirrors production: reads the CURRENT session off S so a chat switch in the
+    // ops actually changes what _renderPendingSteerArea renders.
+    function _currentSessionId(){{ return (typeof S!=='undefined'&&S&&S.session)?S.session.session_id:null; }}
     function _currentStreamId(){{ return null; }}
     function _steerSegCount(){{ return 0; }}
     function _setupSteerResponseWatch(){{}}
@@ -281,13 +287,17 @@ def _trysteer_harness(ops_js: str) -> str:
     const _steerAcceptedBySid = new Map();
     const _els = {{}};
     const toasts = [];
+    const _timers = [];
+    function setTimeout(fn, ms){{ _timers.push({{fn, ms}}); return _timers.length; }}
+    function clearTimeout(h){{ if(h >= 1 && h <= _timers.length) _timers.splice(h - 1, 1); }}
+    function _fireTimers(){{ while(_timers.length){{ const t = _timers.shift(); try{{ t.fn(); }} catch(_e){{}} }} }}
     function _mkEl(tag){{
       const el = {{
         tag, id:'', className:'', textContent:'', dataset:{{}}, style:{{}},
         firstChild:null, children:[], _html:'',
         appendChild(c){{ this.children.push(c); if(!this.firstChild) this.firstChild=c; return c; }},
         insertBefore(c,ref){{ this.children.unshift(c); this.firstChild=c; return c; }},
-        remove(){{ this._removed=true; }},
+        remove(){{ this._removed=true; if(_els[this.id]===this) delete _els[this.id]; }},
         addEventListener(){{}}, setAttribute(){{}}, focus(){{}},
         querySelector(){{return null;}}, querySelectorAll(){{return [];}}
       }};
@@ -317,7 +327,9 @@ def _trysteer_harness(ops_js: str) -> str:
     async function api(url, opts){{ return {{accepted:true}}; }}
     async function uploadPendingFiles(){{ return []; }}
     function _stripSteerOobWrapper(t){{ return t; }}
-    function _currentSessionId(){{ return 'sess-1'; }}
+    // Mirrors production: reads the CURRENT session off S so a chat switch in the
+    // ops actually changes what _renderPendingSteerArea renders.
+    function _currentSessionId(){{ return (typeof S!=='undefined'&&S&&S.session)?S.session.session_id:null; }}
     function _currentStreamId(){{ return null; }}
     function _steerSegCount(){{ return 0; }}
     function _setupSteerResponseWatch(){{}}
@@ -416,4 +428,101 @@ def test_promo_rerender_preserves_scroll():
     m = _run_node(_steer_harness(ops))
     assert m["result"]["preserveScroll"] is True, (
         "the promo re-render must call renderMessages({preserveScroll:true})"
+    )
+
+
+# --- cross-chat session guard (render filter, end to end) --------------------
+
+def test_other_session_steers_do_not_render_in_current_composer():
+    """P1 fix #4980771701 end to end: a steer owned by chat A must NOT appear in
+    chat B's composer after switching sessions. The harness reads the current
+    session off S (mirroring production _currentSessionId), so the switch is real.
+    """
+    ops = """
+    _showSteerIndicator('Chat A steer');
+    S.session.session_id='sess-2';
+    _renderPendingSteerArea();
+    const awayArea = document.getElementById('steerPendingArea');
+    // Snapshot BEFORE switching back — the mock element is a live reference and
+    // the switch-back render repopulates it.
+    const awayRowCount = awayArea ? awayArea.children.filter(c => c.className.indexOf('steer-pending-row') === 0).length : -1;
+    S.session.session_id='sess-1';
+    _renderPendingSteerArea();
+    const backArea = document.getElementById('steerPendingArea');
+    const backRowCount = backArea ? backArea.children.filter(c => c.className.indexOf('steer-pending-row') === 0).length : -1;
+    _result = { awayRowCount: awayRowCount, backRowCount: backRowCount };
+    """
+    m = _run_node(_steer_harness(ops))
+    assert m["result"]["awayRowCount"] == 0, (
+        f"chat B's composer must not show chat A's steer, got {m['result']['awayRowCount']} rows"
+    )
+    assert m["result"]["backRowCount"] == 1, (
+        "switching back to the owning session must render the pending steer"
+    )
+
+
+def test_legacy_ownerless_steers_still_render():
+    """Backward compat: a pending entry with no sessionId (pre-fix legacy entry)
+    still renders — the session guard only hides steers OWNED by another session.
+    """
+    ops = """
+    window._steerPending.push({ id: 'legacy-1', text: 'Legacy steer', permanent: false });
+    _renderPendingSteerArea();
+    const area = document.getElementById('steerPendingArea');
+    _result = area.children.filter(c => c.className.indexOf('steer-pending-row') === 0).length;
+    """
+    m = _run_node(_steer_harness(ops))
+    assert m["result"] == 1, "an ownerless legacy steer must still render"
+
+
+# --- delivered-badge clear timer lifecycle ------------------------------------
+
+def test_delivered_badge_timer_clears_after_beat():
+    """The 'Steer delivered' badge is transient: promotion arms a 2500ms timer
+    that clears the badge state and re-renders. Firing the recorded timer must
+    clear it (the harness stubs setTimeout so the beat is deterministic).
+    """
+    ops = """
+    _showSteerIndicator('Steer 1');
+    S.messages = [{ role: 'user', content: 'Steer 1 delivered' }];
+    _reappendSteerIndicator();
+    const before = window._steerBadgeState;
+    _fireTimers();
+    _result = { before: before, after: window._steerBadgeState || null };
+    """
+    m = _run_node(_steer_harness(ops))
+    assert m["result"]["before"] == "delivered", "promotion must set the badge to 'delivered'"
+    assert m["result"]["after"] is None, (
+        "the delivered-badge timer must clear the badge after its beat"
+    )
+
+
+def test_delivered_timer_does_not_wipe_a_newer_processing_badge():
+    """Race: steer A promotes (badge='delivered', clear-timer armed); before the
+    timer fires, steer B is accepted (badge='processing'). The stale timer must
+    NOT null the state — B is actively being processed and its badge must survive.
+    """
+    ops = """
+    _showSteerIndicator('A');
+    S.messages = [{ role: 'user', content: 'A delivered' }];
+    _reappendSteerIndicator();
+    _showSteerIndicator('B');
+    const delivered = await _trySteer('B', false);
+    _fireTimers();
+    const area = document.getElementById('steerPendingArea');
+    _result = {
+      delivered: delivered,
+      badgeState: window._steerBadgeState || null,
+      areaTexts: area ? area.children.map(c => c.textContent) : []
+    };
+    """
+    m = _run_node(_trysteer_harness(ops))
+    r = m["result"]
+    assert r["delivered"] is True, "the harness must reach the accepted branch"
+    assert r["badgeState"] == "processing", (
+        f"the stale delivered-clear timer wiped the newer 'processing' badge "
+        f"(got {r['badgeState']!r}) — steer B is still being processed"
+    )
+    assert any(t == "Steer processing" for t in r["areaTexts"]), (
+        "the pending area must still show 'Steer processing' for steer B"
     )
