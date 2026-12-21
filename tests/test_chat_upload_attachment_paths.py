@@ -27,8 +27,12 @@ def test_attached_files_context_is_hidden_from_user_message_display():
     ui_src = (ROOT / "static" / "ui.js").read_text(encoding="utf-8")
 
     assert "function _stripAttachedFilesMarkerForDisplay" in ui_src
-    assert "_stripAttachedFilesMarkerForDisplay(_stripWorkspaceDisplayPrefix(content))" in ui_src
-    assert "const newRawText=String(displayContent).trim();" in ui_src
+    # The OOB-marker stripper is nested inside (added alongside the OOB marker
+    # work); the display chain must stay attached-files -> workspace-prefix -> OOB.
+    assert "_stripAttachedFilesMarkerForDisplay(_stripWorkspaceDisplayPrefix(_stripOobMarker(content)))" in ui_src
+    # The row's raw text is seeded from the stripped displayContent; the
+    # steer-combine rewrite seeds it via steerCombineText (ui.js render loop).
+    assert "let steerCombineText=String(displayContent).trim();" in ui_src
     assert "row.dataset.rawText=newRawText;" in ui_src
 
 
