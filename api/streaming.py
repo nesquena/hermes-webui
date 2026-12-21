@@ -16865,13 +16865,16 @@ def _run_agent_streaming(
                 def _webui_drain_with_emit():
                     _steer_text = _orig_steer_drain()
                     _emit = getattr(agent, '_webui_steer_emit', None)
+                    _emitted = getattr(agent, '_webui_steer_emitted', None)
                     if _steer_text and callable(_emit):
                         try:
                             from agent.interrupt_control import last_drained_steer_parts
                             for _part_text, _voice in last_drained_steer_parts(agent, _steer_text):
                                 _t = str(_part_text or '').strip()
-                                if _t:
+                                if _t and not (isinstance(_emitted, set) and _t in _emitted):
                                     _emit(_t)
+                                    if isinstance(_emitted, set):
+                                        _emitted.add(_t)
                         except Exception:
                             logger.debug('[webui] steer_delivered emit failed for session %s', session_id, exc_info=True)
                     return _steer_text
@@ -16881,6 +16884,7 @@ def _run_agent_streaming(
             agent._webui_steer_emit = lambda _steer_text: put(
                 'steer_delivered', {'text': _steer_text, 'session_id': session_id}
             )
+            agent._webui_steer_emitted = set()
 
             # Cache publication is already fenced with Stop above. Keep LRU
             # eviction and any memory-provider close outside the stream lock.
@@ -19862,6 +19866,34 @@ def _run_agent_streaming(
 _LOCAL_STEERABLE_PHASES = frozenset({"starting", "running"})
 
 
+def _emit_acceptance(agent, text: str) -> None:
+    """Emit steer_delivered at ACCEPTANCE time (Joe's steer bug #1).
+
+    A steer is only buffered by agent.steer(); the model sees it at the next
+    tool-result boundary, which during a single long tool call can be far away or
+    at turn end. Emitting here promotes the steer out of the pending box the
+    moment it is committed to the running prompt, so the user can follow what is
+    being worked on independently of the agent's next boundary. Deduped against
+    the drain-time emission via agent._webui_steer_emitted so a steer is not
+    shown twice.
+    """
+    _emit = getattr(agent, '_webui_steer_emit', None)
+    if not callable(_emit):
+        return
+    _t = str(text or '').strip()
+    if not _t:
+        return
+    _emitted = getattr(agent, '_webui_steer_emitted', None)
+    if isinstance(_emitted, set) and _t in _emitted:
+        return
+    try:
+        _emit(_t)
+        if isinstance(_emitted, set):
+            _emitted.add(_t)
+    except Exception:
+        logger.debug('[webui] acceptance steer_delivered emit failed', exc_info=True)
+
+
 def _steer_bound_stream(sid: str, stream_id: str, text: str) -> dict | None:
     """Deliver to a verified live worker; None retains cache-only compatibility.
 
@@ -19908,6 +19940,8 @@ def _steer_bound_stream(sid: str, stream_id: str, text: str) -> dict | None:
         except Exception:
             logger.debug("Stream-bound steer failed for session %s", sid, exc_info=True)
             return {"accepted": False, "fallback": "steer_error", "stream_id": stream_id}
+        if accepted:
+            _emit_acceptance(agent, text)
         return {"accepted": accepted, "fallback": None, "stream_id": stream_id}
 
 
@@ -20127,6 +20161,8 @@ def _handle_chat_steer(handler, body: dict) -> bool:
                         result = {"accepted": False, "fallback": "steer_error",
                                   "stream_id": active_stream_id}
                     else:
+                        if accepted:
+                            _emit_acceptance(agent, text)
                         result = {"accepted": accepted, "fallback": None,
                                   "stream_id": active_stream_id}
 

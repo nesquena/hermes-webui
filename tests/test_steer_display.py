@@ -371,3 +371,30 @@ def test_steer_delivered_promotes_out_of_pending():
     assert "display_kind:'steer'" in messages_js, "steer_delivered row not marked display_kind='steer' (no yellow marker)"
     assert "_reappendSteerIndicator()" in messages_js, "steer_delivered handler does not promote out of pending"
     assert "_steerIsRendered({text:txt})" in messages_js, "steer_delivered push lacks the already-rendered dedupe guard"
+
+
+def test_steer_acceptance_emits_delivered():
+    """Joe's steer bug #1 (timing): a steer must be promoted out of pending the
+    moment it is ACCEPTED into the running agent, not only when the agent's next
+    tool-result boundary drains it. During a single long tool call there is no
+    boundary, so drain-time-only emission lands at turn end — exactly the
+    batched-at-end behavior Joe reported.
+
+    Backend wires:
+    1. _emit_acceptance helper emits steer_delivered via the stream's put.
+    2. Both delivery paths (_steer_bound_stream and the cache-only path) call it
+       after agent.steer(text) succeeds.
+    3. agent._webui_steer_emitted dedupes acceptance vs drain emission so a steer
+       is not shown twice.
+    """
+    from pathlib import Path
+    streaming_py = (Path(__file__).resolve().parent.parent / "api" / "streaming.py").read_text(encoding="utf-8")
+
+    assert "def _emit_acceptance(agent, text: str)" in streaming_py, "acceptance emitter helper missing"
+    assert "_webui_steer_emitted" in streaming_py, "acceptance/drain dedupe set missing"
+    # Stream-bound path emits on acceptance (8/12-space indent).
+    assert "if accepted:\n            _emit_acceptance(agent, text)" in streaming_py, \
+        "stream-bound steer does not emit steer_delivered at acceptance"
+    # Cache-only path emits on acceptance (24/28-space indent).
+    assert "if accepted:\n                            _emit_acceptance(agent, text)" in streaming_py, \
+        "cache-only steer does not emit steer_delivered at acceptance"
