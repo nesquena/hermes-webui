@@ -9203,6 +9203,16 @@ function _recordNonMessageScrollIntent(e){
       if(dy<-2) dir=1;
       else if(dy>2) dir=-1;
     }
+    // Stamp the reader's intended direction at the AUTHORITATIVE input source
+    // (capture-phase wheel/touchmove), before any programmatic-scroll gating.
+    // During streaming the live-tail chase glides, so the scroll listener's
+    // _freshProgrammaticScrollActive() guard returns before it can record that
+    // the reader is scrolling up — leaving the chase's directional gate blind and
+    // letting it push down into an up-scroll (the vibration). This capture-phase
+    // stamp fires on every real reader gesture regardless of programmatic state,
+    // so the gate always knows which way the reader is moving. dir: -1 = up
+    // (toward earlier history), +1 = down (toward the tail).
+    if(dir!==0){ _readerScrollDir=dir; _readerScrollDirMs=performance.now(); }
     // Nested-pane consumed input must not mint re-pin authority: gate the
     // capture on the event target actually scrolling the transcript (#7494).
     // A pane pinned at the gesture's boundary chains the gesture to the
