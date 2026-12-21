@@ -13,29 +13,16 @@ import tempfile
 
 import pytest
 
+from tests._jsfn import function_body as _function_body
 
-REPO_ROOT = pathlib.Path(__file__).parent.parent
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 COMMANDS_JS = (REPO_ROOT / "static" / "commands.js").read_text(encoding="utf-8")
 UI_JS = (REPO_ROOT / "static" / "ui.js").read_text(encoding="utf-8")
 STYLE_CSS = (REPO_ROOT / "static" / "style.css").read_text(encoding="utf-8")
 I18N_JS = (REPO_ROOT / "static" / "i18n.js").read_text(encoding="utf-8")
 MESSAGES_JS = (REPO_ROOT / "static" / "messages.js").read_text(encoding="utf-8")
 NODE = shutil.which("node")
-
-
-def _function_body(src: str, name: str) -> str:
-    marker = f"function {name}"
-    start = src.index(marker)
-    brace = src.index("{", start)
-    depth = 0
-    for idx in range(brace, len(src)):
-        if src[idx] == "{":
-            depth += 1
-        elif src[idx] == "}":
-            depth -= 1
-            if depth == 0:
-                return src[start:idx + 1]
-    raise AssertionError(f"Could not extract {name}()")
 
 
 def _run_node(source: str) -> str:
