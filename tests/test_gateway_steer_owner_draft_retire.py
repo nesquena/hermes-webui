@@ -35,7 +35,7 @@ def _run(scenario):
         _slice(cmd, 'async function _steerPersistDraftForOwner(', '// #5459 gate'),
         _slice(cmd, 'async function _trySteer(', 'async function cmdTitle('),
     ]
-    leftover = _slice(msg, "source.addEventListener('pending_steer_leftover',", "source.addEventListener('compressing',")
+    leftover = _slice(msg, "source.addEventListener('pending_steer_leftover',", "source.addEventListener('steer_delivered',")
     leftover = leftover[leftover.index('e=>{'):leftover.rindex('});')] + '}'
     harness = r'''
 const assert=require('node:assert/strict');
