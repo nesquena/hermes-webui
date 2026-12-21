@@ -7782,6 +7782,14 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         const sid=d.session_id||activeSid;
         const txt=String(d.text||'').trim();
         if(!txt||sid!==activeSid) return;
+        // Joe steer bug #3 (2026-12-21): a reader pinned to the tail must NOT lose
+        // the tail when a steer lands mid-stream. The promo rebuild inserts the
+        // steer row ABOVE the live turn and restoreScroll preserves the reader's
+        // ABSOLUTE scrollTop, stranding them Δpx above the recovered tail (the
+        // chase then creeps). Capture near-bottom/pinned state BEFORE the rebuild;
+        // re-pin to the tail AFTER it (below).
+        const _el0=document.getElementById('messages');
+        const _wasPinned=!!_el0&&(_el0.scrollHeight-_el0.scrollTop-_el0.clientHeight)<=250;
         _applyToAnchor('steer_delivered',d,e);
         if(!Array.isArray(S.messages)) S.messages=[];
         // Dedupe: a steer already rendered as a user row (e.g. a mid-turn reload
@@ -7827,6 +7835,31 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         }catch(_){}
         if(typeof _reappendSteerIndicator==='function') _reappendSteerIndicator();
         else if(typeof renderMessages==='function'){ try{ renderMessages({preserveScroll:true}); }catch(_e){} }
+        // Joe steer bug #3: keep a pinned reader glued to the live tail through the
+        // promo rebuild. _reappendSteerIndicator schedules renderMessages on the
+        // next rAF; a nested second rAF runs AFTER that rebuild. The promo rebuild
+        // transiently COLLAPSES scrollHeight (and the composer grows as the pending
+        // row is added, shrinking clientHeight), so the tail is a moving target and
+        // the running chase converges short and strands the reader. Fix: cancel the
+        // converged chase, re-pin (pin:true), glide to the real bottom, then let
+        // _scheduleBottomRecheck retry every 400ms until the reader is genuinely at
+        // the REAL bottom — it re-reads the recovered scrollHeight each retry and
+        // carries downward momentum, so the catch-up completes instead of freezing.
+        if(_wasPinned){
+          requestAnimationFrame(()=>requestAnimationFrame(()=>{
+            try{
+              const _el=document.getElementById('messages');
+              const _streaming=(typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy));
+              if(!_el||!_streaming) return;
+              // Cancel any converged-but-short chase + re-pin + glide to the real
+              // bottom; _smoothFollowRAF becomes 0 so the recheck is allowed to glide.
+              if(typeof _moveMessages==='function') _moveMessages(_el.scrollHeight-_el.clientHeight, {});
+              if(typeof _scheduleBottomRecheck==='function') _scheduleBottomRecheck(_el);
+              else if(typeof _setMessageScrollToBottom==='function') _setMessageScrollToBottom();
+              else _el.scrollTop=_el.scrollHeight;
+            }catch(_){}
+          }));
+        }
       }catch(_){}
     });
 

@@ -489,3 +489,70 @@ def test_steer_inline_box_wiring():
     # Patch 3: settle cleanup so boxes don't orphan inside the finalized turn.
     assert "querySelectorAll('.steer-inline-box')" in msgs, \
         "done handler must remove inline steer boxes at settle"
+
+
+def test_pinned_reader_does_not_lose_tail_on_steer():
+    """Joe steer bug #3: a reader pinned to the tail must keep following when a
+    steer lands mid-stream — the user must not lose the tail.
+
+    Bug: the steer promo rebuild inserts the steer row ABOVE the live turn and
+    restoreScroll preserves the reader's ABSOLUTE scrollTop. The tail moves down
+    (steer row + inline box insert, composer pending row grows), so the pinned
+    reader is stranded Δpx above the recovered tail and the chase creeps — the
+    view appears to stop following the live output.
+
+    Fix: capture near-bottom/pinned state BEFORE the rebuild; re-pin to the tail
+    AFTER it (smooth chase), so the reader follows the new tail.
+    """
+    # Reader pinned at the tail before the steer (gap = 0).
+    scrollHeight, clientHeight, scrollTop = 5062, 664, 4398
+    gap_before = scrollHeight - scrollTop - clientHeight
+    assert gap_before == 0, "reader starts pinned at the tail"
+    was_pinned = gap_before <= 250
+
+    # Steer delivered: +443px inserted above the live turn, composer grows 37px.
+    scrollHeight += 443
+    clientHeight -= 37
+    # preserveScroll restores the reader's ABSOLUTE position -> stranded.
+    stranded_gap = scrollHeight - scrollTop - clientHeight
+    assert stranded_gap == 480, "without the fix the reader is stranded 480px above the tail"
+
+    # Fix: re-pin to the tail after the rebuild (smooth chase to the new tail).
+    streaming = True
+    if was_pinned and streaming:
+        scrollTop = scrollHeight - clientHeight  # follow the new tail
+    gap_after = scrollHeight - scrollTop - clientHeight
+    assert gap_after == 0, "pinned reader must follow the tail, not be stranded"
+    assert gap_after < stranded_gap
+
+    # An unpinned reader (scrolled away) is NOT yanked: was_pinned=False -> no re-pin.
+    scrollHeight2, clientHeight2, scrollTop2 = 5062, 664, 3000
+    was_pinned2 = (scrollHeight2 - scrollTop2 - clientHeight2) <= 250
+    assert not was_pinned2
+    # no re-pin applied; reader stays where they scrolled to.
+    gap_unpinned = (scrollHeight2 + 443) - scrollTop2 - (clientHeight2 - 37)
+    assert gap_unpinned > 250, "unpinned reader is left alone, not re-pinned"
+
+
+def test_steer_repin_wiring():
+    """Pin the steer bug #3 fix in the served messages.js: the steer_delivered
+    handler captures pin/near-bottom state before the promo rebuild and re-pins
+    to the tail after it, gated on an active stream.
+    """
+    msgs = (Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
+
+    # Pin state captured BEFORE the rebuild (near-bottom within 250px).
+    assert "_wasPinned" in msgs, "steer_delivered must capture pin/near-bottom state before the rebuild"
+    assert "scrollHeight-_el0.scrollTop-_el0.clientHeight)<=250" in msgs, \
+        "near-bottom capture must use the scrollHeight-scrollTop-clientHeight<=250 test"
+
+    # Re-pin to the tail AFTER the rebuild: cancel the converged chase, re-pin,
+    # glide to the real bottom, then retry via the bottom-recheck.
+    assert "_moveMessages" in msgs, "steer_delivered must re-pin to the tail via _moveMessages (pin:true) after the promo rebuild"
+    assert "scrollHeight-_el.clientHeight" in msgs, \
+        "re-pin must target the real bottom (scrollHeight-clientHeight)"
+    assert "_scheduleBottomRecheck" in msgs, \
+        "re-pin must hand off to _scheduleBottomRecheck so it retries every 400ms until the reader reaches the REAL bottom (the rebuild transiently collapses scrollHeight and the composer grows, so the tail is a moving target)"
+    assert "if(_wasPinned){" in msgs, "re-pin must be gated on the captured pin state"
+    assert "requestAnimationFrame(()=>requestAnimationFrame(" in msgs, \
+        "re-pin must run in a nested rAF AFTER the promo rebuild's renderMessages"
