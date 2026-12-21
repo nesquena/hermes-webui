@@ -76,7 +76,9 @@ global.requestAnimationFrame=(cb)=>{{ pending.push(cb); return ++raf; }};
 global.cancelAnimationFrame=()=>{{}};
 let _messageUserUnpinned=false; let _scrollPinned=true;
 let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0; let _smoothFollowAccel=0;
-const el={{ scrollHeight:1000, clientHeight:300, scrollTop:0 }};
+const _msgInner={{ appendChild(c){{ c.parentNode=_msgInner; }} }};
+const el={{ scrollHeight:1000, clientHeight:300, scrollTop:0, querySelector:(s)=>(s==='.messages-inner'?_msgInner:null) }};
+global.document=global.document||{{ createElement:()=>({{ className:'', style:{{}}, setAttribute(){{}}, parentNode:null }}), getElementById:()=>null }};
 {_glide_consts()}
 {fn_src}
 _smoothFollowBottom(el);
@@ -96,7 +98,9 @@ global.requestAnimationFrame=(cb)=>{{ pending.push(cb); return ++raf; }};
 global.cancelAnimationFrame=()=>{{}};
 let _messageUserUnpinned=true; let _scrollPinned=true;
 let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0; let _smoothFollowAccel=0;
-const el={{ scrollHeight:1000, clientHeight:300, scrollTop:0 }};
+const _msgInner={{ appendChild(c){{ c.parentNode=_msgInner; }} }};
+const el={{ scrollHeight:1000, clientHeight:300, scrollTop:0, querySelector:(s)=>(s==='.messages-inner'?_msgInner:null) }};
+global.document=global.document||{{ createElement:()=>({{ className:'', style:{{}}, setAttribute(){{}}, parentNode:null }}), getElementById:()=>null }};
 {_glide_consts()}
 {fn_src}
 _smoothFollowBottom(el);
@@ -131,7 +135,9 @@ global.clearTimeout=()=>{{}};
 let _messageUserUnpinned=false; let _scrollPinned=true;
 let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0; let _smoothFollowAccel=0; let _bottomRecheckTimer=0;
 // The element starts with a COLLAPSED scrollHeight: only a 20px scrollable tail.
-const el={{ scrollHeight:320, clientHeight:300, scrollTop:0 }};
+const _msgInner={{ appendChild(c){{ c.parentNode=_msgInner; }} }};
+const el={{ scrollHeight:320, clientHeight:300, scrollTop:0, querySelector:(s)=>(s==='.messages-inner'?_msgInner:null) }};
+global.document=global.document||{{ createElement:()=>({{ className:'', style:{{}}, setAttribute(){{}}, parentNode:null }}), getElementById:()=>null }};
 {_glide_consts()}
 {fn_src}
 {recheck_src}
@@ -255,7 +261,9 @@ global.clearTimeout=()=>{{}};
 let _messageUserUnpinned=false; let _scrollPinned=true;
 let _lastScrollTop=null; let _smoothFollowRAF=0; let _smoothFollowVel=0; let _smoothFollowAccel=0; let _bottomRecheckTimer=0;
 // Collapsed transcript: only a 20px scrollable tail.
-const el={{ scrollHeight:320, clientHeight:300, scrollTop:0 }};
+const _msgInner={{ appendChild(c){{ c.parentNode=_msgInner; }} }};
+const el={{ scrollHeight:320, clientHeight:300, scrollTop:0, querySelector:(s)=>(s==='.messages-inner'?_msgInner:null) }};
+global.document=global.document||{{ createElement:()=>({{ className:'', style:{{}}, setAttribute(){{}}, parentNode:null }}), getElementById:()=>null }};
 {_glide_consts()}
 {fn_src}
 {recheck_src}

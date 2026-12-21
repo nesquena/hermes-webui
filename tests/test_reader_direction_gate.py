@@ -67,7 +67,9 @@ let _readerScrollDir=-1; let _readerScrollDirMs=0; let READER_DIRECTION_WINDOW_M
 function _recentMessageWheelIntent(){{ return false; }}
 function _recentMessageTouchScrollIntent(){{ return false; }}
 function _recentMessageKeyScrollIntent(){{ return false; }}
-const el={{ scrollHeight:1000, clientHeight:300, scrollTop:0 }};
+const _msgInner={{ appendChild(c){{ c.parentNode=_msgInner; }} }};
+const el={{ scrollHeight:1000, clientHeight:300, scrollTop:0, querySelector:(s)=>(s==='.messages-inner'?_msgInner:null) }};
+global.document=global.document||{{ createElement:()=>({{ className:'', style:{{}}, setAttribute(){{}}, parentNode:null }}), getElementById:()=>null }};
 {_glide_consts()}
 {fn_src}
 _smoothFollowBottom(el);
