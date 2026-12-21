@@ -155,9 +155,12 @@ def test_live_picker_fixed_endpoint_fallback_does_not_follow_redirect(monkeypatc
     assert "landing-model" not in json.dumps(payload)
 
 
+# A zero budget takes the legacy direct read in _read_probe_payload; a positive
+# budget takes the threaded slice read. Both branches must refuse the redirect.
+@pytest.mark.parametrize("budget", (0, 4.0), ids=("direct-read", "threaded-read"))
 @pytest.mark.parametrize("code", (302, 307))
-def test_cold_catalog_custom_probe_does_not_follow_redirect(monkeypatch, tmp_path, code):
-    monkeypatch.setattr(config, "_LIVE_REBUILD_BUDGET_SECONDS", 0, raising=False)
+def test_cold_catalog_custom_probe_does_not_follow_redirect(monkeypatch, tmp_path, code, budget):
+    monkeypatch.setattr(config, "_LIVE_REBUILD_BUDGET_SECONDS", budget, raising=False)
     monkeypatch.setattr(config, "_models_cache_path", tmp_path / "models_cache.json")
     monkeypatch.setattr(config, "_get_auth_store_path", lambda: tmp_path / "auth.json")
 
