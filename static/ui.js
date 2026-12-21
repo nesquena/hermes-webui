@@ -24436,7 +24436,10 @@ function renderMessages(options){
       // instead of reading the stored message. This accumulates the whole
       // consecutive group (A+B, then A+B+C, etc.).
       const newRawText=steerCombineText;
-      const nextRowHtml=`${filesHtml}<div class="msg-body">${_getCachedRender(steerCombineText,isUser)}</div>${footHtml}`;
+      // Joe's steer bug #1: a committed steer keeps a small yellow "Steer" marker
+      // in the stream, marking it as delivered as an interruption to the prior prompt.
+      const _steerRowBadgeHtml=_isSteerRow(m)?'<span class="steer-row-badge" title="Delivered as an interruption (steer)">Steer</span>':'';
+      const nextRowHtml=`${filesHtml}${_steerRowBadgeHtml}<div class="msg-body">${_getCachedRender(steerCombineText,isUser)}</div>${footHtml}`;
       const userSessionMsgIdx=_messageSessionIndexForRawIdx(rawIdx);
       if(row){
         row.className='msg-row';

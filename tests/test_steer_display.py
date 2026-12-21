@@ -320,3 +320,23 @@ def test_immediate_show_before_network():
     try_steer(text)  # Background delivery
     # Dedupe prevents doubling
     assert len(pending) == 1  # Still 1, not 2
+
+
+def test_committed_steer_row_yellow_marker_wired():
+    """Joe's steer bug #1: committed steer rows get a small yellow 'Steer' marker.
+
+    Source-text assertion on ui.js + style.css — the badge is a render-path
+    addition in the stream row builder, not reachable from the commands.js node
+    harness. Neutering the badge wiring fails this test.
+    """
+    from pathlib import Path
+    ui_js = (Path(__file__).resolve().parent.parent / "static" / "ui.js").read_text(encoding="utf-8")
+    style_css = (Path(__file__).resolve().parent.parent / "static" / "style.css").read_text(encoding="utf-8")
+
+    # The badge ternary must be gated on _isSteerRow and prepended to the row HTML.
+    assert "_steerRowBadgeHtml=_isSteerRow(m)?" in ui_js, "steer row badge ternary missing in ui.js"
+    assert 'class="steer-row-badge"' in ui_js, "steer-row-badge span missing in ui.js row HTML"
+    assert '${_steerRowBadgeHtml}<div class="msg-body">' in ui_js, "badge not prepended to the committed steer row HTML"
+    # The CSS must style the yellow marker and the locked delete control.
+    assert ".steer-row-badge{" in style_css, "steer-row-badge CSS rule missing"
+    assert ".steer-delete-btn.steer-delete-locked{" in style_css, "steer-delete-locked CSS rule missing"
