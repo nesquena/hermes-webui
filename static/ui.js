@@ -10312,7 +10312,10 @@ function _scheduleBottomRecheck(el){
 // velocity ceiling (px/s) so a huge gap closes at a bounded, visible speed instead
 // of teleporting. GLIDE_MIN_FOLLOW_VELOCITY: momentum floor (px/s) carried across
 // chase convergence so the re-arm glide doesn't creep from ~0.
-const GLIDE_OMEGA=4;
+// Restored to the validated buttery value. Joe's "oh yesssssssss!!!!!!! MUCH
+// BETTER" scroll (9f7404b9b, Dec 18) ran omega=2. The Glide refactor (bfd9456a6)
+// raised it to 4, which halved the settle time and traded the inertia away.
+const GLIDE_OMEGA=2;
 // maxAccel=4000 px/s^2 and maxVel=5000 px/s are tuned for a REAL 40-line dump.
 // Measured at 60Hz on a live session: 40 long prose lines grow scrollHeight by
 // ~8061px, not the ~800px these constants were originally tuned against — a 10x
@@ -10324,7 +10327,18 @@ const GLIDE_OMEGA=4;
 // which is fast but still a continuous, decelerating glide with no lurch.
 // Small streaming gaps (a token landing, diff of a few px) stay far under both
 // caps, so normal streaming is unaffected.
-const GLIDE_MAX_ACCEL=4000;
+// Butter tiers. The buttery scroll (9f7404b9b) ran maxAccel=200 with no velocity
+// cap; the old comment said it plainly — "lower values mean more inertia (smoother
+// acceleration, slower catch-up). omega=2/maxAccel=200 settles a 400px gap in
+// ~1.7s". The Glide refactor raised this to 1200 and 731f3df93 to 4000 to fix a
+// 40-line dump, which is what cost the butter for normal streaming.
+//
+// The two cases genuinely conflict: token streaming keeps small gaps and wants
+// heavy inertia, while a 40-line dump (~8061px) wants a fast ramp or it crawls.
+// Splitting by gap size gives each its own setting instead of compromising.
+const GLIDE_BUTTER_GAP=600;    // px — at or below this, streaming gets butter inertia
+const GLIDE_BUTTER_ACCEL=200;  // px/s^2 — the validated buttery ramp
+const GLIDE_DUMP_ACCEL=4000;   // px/s^2 — fast ramp so a large dump does not crawl
 const GLIDE_MAX_VEL=5000;
 const GLIDE_MIN_FOLLOW_VELOCITY=40;
 // Inertia: acceleration itself may only change at a bounded rate (jerk, px/s^3).
@@ -10533,9 +10547,12 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
     // 5000 px/s and takes ~1.6s to close. Shorter dumps (~800px) target
     // diff*omega = 3200 px/s, stay under the cap, and close in well under a
     // second.
+    // Butter tiers: small gaps (token streaming) get the low accel cap that
+    // produced the validated buttery scroll; a large dump gets the fast cap.
+    const accelCap=(Math.abs(diff)<=GLIDE_BUTTER_GAP)?GLIDE_BUTTER_ACCEL:GLIDE_DUMP_ACCEL;
     let accel=(targetVel-_smoothFollowVel)*GLIDE_OMEGA;
-    if(accel>GLIDE_MAX_ACCEL) accel=GLIDE_MAX_ACCEL;
-    if(accel<-GLIDE_MAX_ACCEL) accel=-GLIDE_MAX_ACCEL;
+    if(accel>accelCap) accel=accelCap;
+    if(accel<-accelCap) accel=-accelCap;
     // Inertia: the acceleration may only change at a bounded rate, so the motion
     // has weight instead of responding instantly to the gap. Without this the
     // velocity tracks the gap through a first-order lag and the glide starts and
