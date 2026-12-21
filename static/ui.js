@@ -10419,7 +10419,15 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
       // stable AT the target. Otherwise (the live-tail chase) require the reader
       // within 100px of the real tail plus a 500ms minimum so virtualized rows lay out.
       const minAge=stopOnConverge?0:500;
-      if(stableFrames>=4 && (stopOnConverge||readerAtBottom) && chaseAge>=minAge){
+      // While a turn is still streaming, do NOT converge-and-stop. The chase would
+      // settle on a tiny gap (a chunk only adds a couple of px), hit
+      // stableFrames>=4 && chaseAge>=500, clear _smoothFollowRAF, and then the 400ms
+      // bottom recheck restarts it — which glides a couple of pixels, converges, and
+      // stops again. That is the "start-stop every couple pixels" jitter: each cycle
+      // covers only the gap one chunk added. Keeping the integrator alive lets the
+      // momentum carry across chunk boundaries as one continuous motion.
+      const streamLive=(typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy))||(typeof document!=='undefined'&&!!document.getElementById('liveAssistantTurn'));
+      if(stableFrames>=4 && (stopOnConverge||readerAtBottom) && chaseAge>=minAge && !(streamLive&&!stopOnConverge)){
         _smoothFollowRAF=0;
         el.__smoothStableFrames=0;
         el.__smoothStableTarget=null;
