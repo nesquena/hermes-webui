@@ -1097,6 +1097,8 @@ def truncate_session_at_keep(session, keep: int) -> tuple[int, int]:
         )
     session.truncation_watermark = _truncation_watermark_for(session.messages)
     session.truncation_boundary = session.truncation_watermark
+    # Local truncation/clear diverges from Gateway state.db; fall back to caller-supplied history.
+    session.gateway_history_synced = False
     # Gateway delegation results delivered before this point are cleared away with the transcript.
     session.delegation_cutoff_ts = time.time()
     return old_msg_count, old_ctx_count
@@ -1161,6 +1163,8 @@ def retry_last(session_id: str) -> dict[str, Any]:
             # Persist the original truncate cutoff so empty-sidecar recovery
             # can distinguish legitimate prefix from deleted suffix.
             s.truncation_boundary = s.truncation_watermark
+            s.gateway_history_synced = False
+            s.delegation_cutoff_ts = time.time()
             if isinstance(getattr(s, 'context_messages', None), list) and s.context_messages:
                 truncated_context = _truncate_context_before_row(
                     s.context_messages, history[last_user_idx]
@@ -1226,6 +1230,8 @@ def undo_last(session_id: str) -> dict[str, Any]:
             s.truncation_watermark = _truncation_watermark_for(s.messages)
             # Persist the original truncate cutoff.
             s.truncation_boundary = s.truncation_watermark
+            s.gateway_history_synced = False
+            s.delegation_cutoff_ts = time.time()
             if isinstance(getattr(s, 'context_messages', None), list) and s.context_messages:
                 truncated_context = _truncate_context_before_row(
                     s.context_messages, history[last_user_idx]

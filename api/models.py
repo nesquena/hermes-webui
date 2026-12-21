@@ -1915,8 +1915,10 @@ class Session:
                  share_token=None,
                  share_created_at=None,
                  gateway_run=None,
+                 gateway_history_synced: bool=False,
                  delegation_reservation=None,
                  delegation_cutoff_ts=None,
+                 delegation_consumed_ids=None,
                  skill_provenance=None,
                  **kwargs):
         self.session_id = session_id or uuid.uuid4().hex[:12]
@@ -2085,10 +2087,18 @@ class Session:
             _parse_nonnegative_int(kwargs.get('skill_provenance_generation')) or 0,
         )
         self.gateway_run = gateway_run if isinstance(gateway_run, dict) else None
+        # True only once Gateway state.db holds the authoritative transcript for /v1/runs.
+        self.gateway_history_synced = bool(gateway_history_synced)
         # Gateway delegation rows leased for this session's next accepted turn (api.gateway_delegation_wakeup).
         self.delegation_reservation = delegation_reservation if isinstance(delegation_reservation, dict) else None
         # Last clear/truncation: Gateway delegation rows written before it are never woken into context.
         self.delegation_cutoff_ts = delegation_cutoff_ts if isinstance(delegation_cutoff_ts, (int, float)) else None
+        # Delivery row IDs already accepted on a wake turn when Agent lacks caller-history lease APIs.
+        self.delegation_consumed_ids = (
+            sorted({i for i in delegation_consumed_ids if isinstance(i, int) and not isinstance(i, bool) and i > 0})
+            if isinstance(delegation_consumed_ids, list)
+            else []
+        )
         self.skill_provenance = _normalize_skill_provenance(skill_provenance)
         # #5854: a compact fingerprint of anchor_activity_scenes ({scene_key:
         # updated_at}) persisted BEFORE the messages array so the sidebar-poll
@@ -2260,7 +2270,7 @@ class Session:
             'enabled_toolsets', 'composer_draft',
             'process_wakeup_pause',
             'share_token', 'share_created_at',
-            'gateway_run', 'delegation_reservation', 'delegation_cutoff_ts',
+            'gateway_run', 'gateway_history_synced', 'delegation_reservation', 'delegation_cutoff_ts', 'delegation_consumed_ids',
             'skill_provenance',
             'skill_provenance_generation',
         ]
