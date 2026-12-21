@@ -172,19 +172,27 @@ def test_stream_done_collapses_in_place_after_disarm_with_render_fallback():
     # only for followers to re-settle at the tail. This makes keep-open genuinely
     # one-frame for everyone.
     #
-    # Round 10 (#6385): capture the scroll snapshot from the LIVE DOM before arming
-    # keep-open, so the collapse render below anchors to the content the reader was
-    # actually viewing — not to a stale intermediate state where the worklog was
-    # temporarily expanded. The pre-capture variable must be defined before arm and
-    # threaded into the collapse pass as `_prescrollSnapshot`.
+    # Round 10 (#6385): capture the scroll snapshot from the LIVE DOM before the
+    # first settled render (the render that forces the worklog open), so the
+    # collapse render below anchors to the content the reader was actually
+    # viewing — not to a stale intermediate state where the worklog was
+    # temporarily expanded. The arm call is state-only (it sets
+    # _keepSettledWorklogOpenForStreamId; no DOM write), so its position
+    # relative to the capture does not change what the snapshot sees — the
+    # load-bearing ordering is capture BEFORE the first settled render.
     pre_capture_idx = MESSAGES_JS.index("_doneLiveScrollSnapshot")
-    arm_idx = MESSAGES_JS.index("_armKeepSettledWorklogOpen")
-    assert pre_capture_idx < arm_idx, (
-        "_doneLiveScrollSnapshot must be captured before _armKeepSettledWorklogOpen "
-        "to snapshot the live (not expanded-worklog) DOM positions."
+    first_settle_render_idx = MESSAGES_JS.index("syncTopbar();renderMessages({preserveScroll:true});")
+    assert pre_capture_idx < first_settle_render_idx, (
+        "_doneLiveScrollSnapshot must be captured before the first settled render "
+        "(the render that forces the worklog open) so the snapshot reflects the "
+        "live DOM the reader was viewing, not the expanded-worklog state."
     )
     disarm_idx = MESSAGES_JS.index("_disarmKeepSettledWorklogOpen()")
-    after = MESSAGES_JS[disarm_idx : disarm_idx + 1100]
+    # The collapse/fallback/follower-settle chain spans ~4.7k chars after disarm
+    # (in-place collapse, snapshot restore, fallback render, then the
+    # shouldFollowOnDone block's scrollToBottom re-settle); keep the window wide
+    # enough to cover the whole chain.
+    after = MESSAGES_JS[disarm_idx : disarm_idx + 5000]
     # #6414: the preferred collapse is now in-place. The old second full
     # transcript render remains only as a fail-closed fallback when the exact
     # settled Worklog cannot be identified or collapsed.
