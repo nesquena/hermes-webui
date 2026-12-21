@@ -4,6 +4,10 @@ These tests deliberately avoid the reconciliation helpers.  They drive the real
 CLI/TUI refresh, the real streaming worker, real ``SessionDB`` writes, the real
 Stop/error settlement, and a second real worker that captures the history it
 hands to the model boundary.
+
+The fixture uses ``pytest.importorskip`` for the Agent store: local runs with
+the Agent checkout exercise the real SessionDB, while environments without it
+skip these cases instead of failing during fixture setup.
 """
 
 from __future__ import annotations
@@ -36,7 +40,7 @@ WORKER_EXCEPTION = "WORKER_EXCEPTION_9370"
 @pytest.fixture
 def worker_env(monkeypatch, tmp_path):
     """Isolate every WebUI registry used by the real worker lifecycle."""
-    from hermes_state import SessionDB
+    SessionDB = pytest.importorskip("hermes_state").SessionDB
 
     session_dir = tmp_path / "sessions"
     session_dir.mkdir()
