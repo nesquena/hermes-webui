@@ -24344,7 +24344,19 @@ function renderMessages(options){
         // ("continue") must stay visible while a steer with the same text is
         // pending. Composer steers persist as display_kind='steer' (or carry the
         // OOB/marker frame in content); ordinary prompts carry neither.
-        const isPending=_isSteerRow(m)&&pending.some(s=>!s.permanent&&String(s.text||'').trim().toLowerCase().slice(0,60)===contentHead);
+        let isPending=_isSteerRow(m)&&pending.some(s=>!s.permanent&&String(s.text||'').trim().toLowerCase().slice(0,60)===contentHead);
+        // Joe steer bug #2: while the live turn owns the stream, the steer's box
+        // renders INSIDE the live turn at the stream's end (the steer_delivered
+        // inline box). Hide the S.messages copy so exactly one box is visible,
+        // in the right place. On settle (busy=false) the persisted row takes over.
+        if(!isPending&&_isSteerRow(m)&&(typeof S!=='undefined')&&S&&S.busy){
+          const _lt=document.getElementById('liveAssistantTurn');
+          const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
+          if(_blocks){
+            const _key=contentText.slice(0,60).toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,30);
+            if(_key&&_blocks.querySelector('[data-steer-inline="'+_key+'"]')) isPending=true;
+          }
+        }
         if(isPending){
           // P1 fix (#3): row is null when node recycling is off (the normal render
           // path), so create it before touching style. Without this the pending

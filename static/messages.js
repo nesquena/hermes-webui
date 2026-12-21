@@ -7317,6 +7317,11 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         },_doneEvent);
         _scheduleAnchorRegistryCleanup();
         _clearAnchorProseIncrementalNode();
+        // Joe steer bug #2: drop the live-turn inline steer boxes before the
+        // settled transcript rebuilds — the persisted steer rows take over at
+        // their server-side positions. In-place settlement (no full rebuild)
+        // would otherwise orphan the boxes inside the finalized turn.
+        try{ document.querySelectorAll('.steer-inline-box').forEach(e=>e.remove()); }catch(_){}
         const isActiveSession=_isSessionCurrentPane(activeSid);
         const isSessionViewed=_isSessionActivelyViewed(activeSid);
         const completedSession=d.session||{session_id:activeSid};
@@ -7789,6 +7794,37 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           // of the pending composer area.
           S.messages.push({role:'user',content:txt,display_kind:'steer',_ts:Date.now()/1000});
         }
+        // Joe steer bug #2 (2026-12-21): the steer's box must land at the CURRENT
+        // END of the live stream — inside the live turn's block sequence — so the
+        // agent's response to the steer follows it and text produced BEFORE the
+        // steer stays before it. Pushing the row into S.messages alone renders it
+        // before the whole live turn node (the live turn is appended after all
+        // persisted rows), which inverted the sequence: steer box first, then all
+        // the pre-steer text. The S.messages copy stays hidden while the live turn
+        // owns the stream (ui.js isPending guard); on settle the persisted row
+        // takes over at its server-side position.
+        try{
+          const _lt=document.getElementById('liveAssistantTurn');
+          const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
+          if(_blocks){
+            const _key=txt.slice(0,60).toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,30);
+            if(_key&&!_blocks.querySelector('[data-steer-inline="'+_key+'"]')){
+              const _box=document.createElement('div');
+              _box.className='steer-permanent-box steer-inline-box';
+              _box.dataset.steerInline=_key;
+              const _badge=document.createElement('span');
+              _badge.className='steer-row-badge';
+              _badge.title='Delivered as an interruption (steer)';
+              _badge.textContent='Steer';
+              const _body=document.createElement('div');
+              _body.className='steer-body';
+              _body.textContent=txt;
+              _box.appendChild(_badge);
+              _box.appendChild(_body);
+              _blocks.appendChild(_box);
+            }
+          }
+        }catch(_){}
         if(typeof _reappendSteerIndicator==='function') _reappendSteerIndicator();
         else if(typeof renderMessages==='function'){ try{ renderMessages({preserveScroll:true}); }catch(_e){} }
       }catch(_){}

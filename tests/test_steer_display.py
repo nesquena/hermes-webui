@@ -398,3 +398,94 @@ def test_steer_acceptance_emits_delivered():
     # Cache-only path emits on acceptance (24/28-space indent).
     assert "if accepted:\n                            _emit_acceptance(agent, text)" in streaming_py, \
         "cache-only steer does not emit steer_delivered at acceptance"
+
+
+def test_steer_inline_box_at_stream_end_ordering():
+    """Joe steer bug #2: the stream order must reflect the real sequence.
+
+    Spec: text produced BEFORE the steer stays before it; the steer's box lands
+    at the CURRENT END of the live stream (inside the live turn's block
+    sequence); the agent's response to the steer follows the box.
+
+    Bug: steer_delivered pushed the row into S.messages only. The live turn node
+    is appended AFTER all persisted rows, so the steer box rendered at the START
+    of the response — before all the pre-steer text.
+
+    Fix mirrors (messages.js steer_delivered handler + ui.js isPending guard):
+    1. On delivery, an inline box is appended at the END of .assistant-turn-blocks.
+    2. The S.messages copy is hidden while busy + live turn + matching inline box.
+    3. Response segments appended after delivery land after the box.
+    """
+    # Live turn block sequence: pre-steer content exists at delivery time.
+    blocks = ['worklog-sieve-segment']
+    live_turn_present = True
+    busy = True
+    pending = []
+    s_messages = []
+
+    txt = 'Topic 1: state how many primes are below 10,000,000.'
+    key = ''.join(c for c in txt[:60].lower() if c.isalnum())[:30]
+
+    # --- steer_delivered handler mirror (messages.js) ---
+    s_messages.append({'role': 'user', 'content': txt, 'display_kind': 'steer'})
+    boxes = []  # inline boxes inside .assistant-turn-blocks, in DOM order
+    if live_turn_present:
+        if not any(b['key'] == key for b in boxes):
+            boxes.append({'key': key, 'text': txt})
+            blocks.append(('steer-inline-box', key))  # appended at the END
+
+    # (1) The box is at the current end of the stream: after the pre-steer segment.
+    assert blocks[-1] == ('steer-inline-box', key), \
+        "steer box must land at the current end of the live stream"
+    assert blocks.index(('steer-inline-box', key)) > blocks.index('worklog-sieve-segment'), \
+        "pre-steer text must stay before the steer box"
+
+    # (2) Exactly one visible box: the S.messages copy is hidden while the live
+    #     turn owns the stream and a matching inline box exists.
+    content_head = txt[:60].lower()
+    pending_match = any(not s['permanent'] and s['text'].strip().lower()[:60] == content_head
+                        for s in pending)
+    inline_match = (busy and live_turn_present
+                    and any(b['key'] == ''.join(c for c in txt[:60].lower() if c.isalnum())[:30]
+                            for b in boxes))
+    row_hidden = pending_match or inline_match
+    assert row_hidden, "S.messages copy must be hidden while the live turn owns the stream"
+    assert len(boxes) == 1, "exactly one visible steer box"
+
+    # (3) The response to the steer streams AFTER the box.
+    blocks.append('response-segment')
+    assert blocks == ['worklog-sieve-segment', ('steer-inline-box', key), 'response-segment'], \
+        "response to the steer must follow the steer box"
+
+    # (4) Settle: done removes the inline boxes; the persisted row takes over.
+    busy = False
+    boxes = []
+    row_visible_after_settle = not any(not s['permanent'] and s['text'].strip().lower()[:60] == content_head
+                                       for s in pending)
+    assert row_visible_after_settle, "persisted steer row must be visible at settle"
+
+
+def test_steer_inline_box_wiring():
+    """Pin the three patches of the steer bug #2 fix in the served source.
+
+    1. messages.js steer_delivered handler creates the inline box inside
+       #liveAssistantTurn .assistant-turn-blocks (data-steer-inline key).
+    2. ui.js render guard hides the S.messages copy while busy + inline box exist.
+    3. messages.js done handler removes .steer-inline-box boxes at settle.
+    """
+    msgs = (Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
+    ui = (Path(__file__).resolve().parent.parent / "static" / "ui.js").read_text(encoding="utf-8")
+
+    # Patch 1: inline box creation at the end of the live turn's blocks.
+    assert "steer-inline-box" in msgs, "inline steer box class missing from messages.js"
+    assert "data-steer-inline" in msgs, "inline box data-steer-inline key missing"
+    assert "_blocks.appendChild(_box)" in msgs, "inline box must be appended at the END of .assistant-turn-blocks"
+    assert "getElementById('liveAssistantTurn')" in msgs, "inline box must target the live turn"
+
+    # Patch 2: the S.messages copy is hidden while the live turn owns the stream.
+    assert "_blocks.querySelector('[data-steer-inline=\"'+_key+'\"]')" in ui, \
+        "ui.js render guard must hide the S.messages copy while an inline box exists"
+
+    # Patch 3: settle cleanup so boxes don't orphan inside the finalized turn.
+    assert "querySelectorAll('.steer-inline-box')" in msgs, \
+        "done handler must remove inline steer boxes at settle"
