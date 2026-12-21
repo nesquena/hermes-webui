@@ -10486,6 +10486,12 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
   // Track chase start so the minimum-duration guard knows how long the chase
   // has been running. Set once per chase; the convergence check uses it.
   if(!el.__smoothChaseStart) el.__smoothChaseStart=performance.now();
+  // Persistent float position accumulator (Joe: all scroll math in float, and at
+  // dpr=1 Chrome rounds scrollTop to whole pixels on WRITE — set 0.25 reads back 0).
+  // The creep's 0.25px/frame is below that rounding threshold, so writing the fraction
+  // to scrollTop alone stalls on the same integer. __smoothFollowPos keeps the true
+  // fractional position across frames; scrollTop gets the rounded value for display.
+  el.__smoothFollowPos=el.scrollTop;
   let _last=0;
   const step=(ts)=>{
     if(_messageUserUnpinned||!_scrollPinned){ _smoothFollowRAF=0; return; }
@@ -10540,6 +10546,7 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
         if(typeof _logOpposingDir==='function')_logOpposingDir('chase-down-during-up',{gap:Math.round(target-cur),vel:Math.round(_smoothFollowVel),acc:Math.round(_smoothFollowAccel)});
       }
       _smoothFollowVel=0; _smoothFollowAccel=0;
+      el.__smoothFollowPos=cur;
       _lastScrollTop=cur;_lastMessageClientHeight=el.clientHeight;
       _smoothFollowRAF=requestAnimationFrame(step);
       return;
@@ -10561,16 +10568,16 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
     if(!stopOnConverge && creepLive && diff>0 && diff<=GLIDE_CREEP_GAP){
       _smoothFollowVel=GLIDE_CREEP_VEL;
       _smoothFollowAccel=0;
-      // Accumulate fractionally AND write fractionally (all-float scroll math, Joe).
-      // scrollTop is fractional and Chrome preserves the fraction we write, so the
-      // sub-pixel position persists across frames and accumulates correctly:
-      // 100.25, 100.5, 100.75, 101.0 ... an even 0.25px/frame creep. The old code
-      // wrote Math.round(cur) AND re-read cur from that rounded scrollTop at the top
-      // of every frame, so the fraction was discarded each frame — at 0.25px/frame
-      // (below the 0.5px rounding threshold) the creep STALLED on the same integer
-      // and never advanced. The compositor rounds at paint regardless (unavoidable
-      // on a 1x display), but the position no longer stalls and the fraction is kept.
-      cur+=Math.min(GLIDE_CREEP_VEL*dt,diff);
+      // Persistent float accumulator (Joe: all scroll math in float). At dpr=1 Chrome
+      // rounds scrollTop to whole pixels on WRITE (set 0.25 -> reads back 0), so the
+      // 0.25px/frame creep stalls on the same integer if we only write the fraction to
+      // scrollTop. Keep the true fractional position in __smoothFollowPos (persists
+      // across frames), accumulate there, and write it to scrollTop for display — the
+      // browser rounds the integer for paint, but the accumulator keeps the fraction,
+      // so the creep advances evenly (1px every ~4 frames) instead of freezing.
+      if(typeof el.__smoothFollowPos!=='number'||!isFinite(el.__smoothFollowPos)) el.__smoothFollowPos=cur;
+      el.__smoothFollowPos+=Math.min(GLIDE_CREEP_VEL*dt,diff);
+      cur=el.__smoothFollowPos;
       el.scrollTop=cur;
       _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
       _smoothFollowRAF=requestAnimationFrame(step);
@@ -10587,6 +10594,7 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
       // DOWN; if the reader is already past the target, re-read the real bottom
       // below and keep chasing down to it instead of snapping back up.
       if(target>cur) el.scrollTop=target;
+      el.__smoothFollowPos=el.scrollTop;
       // P1 fix: Don't reset velocity to 0 when the chase finishes. Keep the
       // velocity so the next chase (when scrollIfPinned is called again) starts
       // from a non-zero velocity instead of from 0. This prevents the viewport
@@ -10730,6 +10738,7 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
     // wobble on glideToRelative(-d) / glideToTop over short distances.
     if(diff<0 && _smoothFollowVel < diff*GLIDE_OMEGA) _smoothFollowVel = diff*GLIDE_OMEGA;
     el.scrollTop = cur + _smoothFollowVel*dt;
+    el.__smoothFollowPos=el.scrollTop;
     _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
     _smoothFollowRAF=requestAnimationFrame(step);
   };
