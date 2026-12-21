@@ -253,8 +253,19 @@ def test_pinned_preserve_scroll_uses_bottom_distance_before_viewport_anchor():
     # a GROW it puts a pinned flush reader back at the tail the innerHTML wipe
     # clamped away, and the chase eases it toward the new tail between rebuilds.
     assert "const preBottom=Number(snapshot.bottom)||0;" in helper
-    assert "const streamingTarget=Math.max(0,Math.min(maxTop-preBottom,maxTop));" in helper
-    assert "el.scrollTop=streamingTarget;" in helper
+    # Mid-stream is a two-branch write (staccato fix + monotonic tail floor):
+    # CLAMPED (prevTop past the new effMaxTop — the innerHTML wipe collapsed
+    # scrollHeight and the browser clamped the reader up): restore the
+    # bottom-relative gap effMaxTop-preBottom against the tail floor. GREW (the
+    # normal streaming case): leave scrollTop where it is and let the velocity
+    # chase glide — hard-writing the gap on every chunk moves a flush reader in
+    # discrete chunk-height steps (the residual staccato). effMaxTop is the
+    # monotonic tail floor (max of current, snapshot, and remembered tail) so a
+    # collapsed virtualized scrollHeight cannot teleport the reader to the top.
+    assert "if(prevTop>effMaxTop){" in helper
+    assert "el.scrollTop=Math.max(0,Math.min(effMaxTop-preBottom,effMaxTop));" in helper
+    assert "el.scrollTop=Math.min(prevTop,effMaxTop);" in helper
+    assert "const effMaxTop=Math.max(maxTop,snapMaxTop,tailFloor);" in helper
     # Pin state kept + near-bottom counter seeded so the first near-bottom scroll
     # event doesn't downgrade the pin.
     assert "_messageUserUnpinned=false;" in helper
