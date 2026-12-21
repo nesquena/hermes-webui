@@ -2137,7 +2137,10 @@ function _reappendSteerIndicator(){
     window._steerBadgeState='delivered';
     if(window._steerBadgeClearTimer) clearTimeout(window._steerBadgeClearTimer);
     window._steerBadgeClearTimer=setTimeout(()=>{
-      window._steerBadgeState=null;
+      // Only clear if the badge is STILL 'delivered'. A steer accepted during
+      // the 2500ms beat has set 'processing'; nulling unconditionally would
+      // wipe the badge of the steer actively being worked on (race).
+      if(window._steerBadgeState==='delivered') window._steerBadgeState=null;
       if(typeof _renderPendingSteerArea==='function') _renderPendingSteerArea();
     },2500);
   }
