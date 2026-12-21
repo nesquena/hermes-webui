@@ -1278,7 +1278,7 @@ if(typeof document!=='undefined'){
 let _sendInProgress = false;
 let _sendInProgressSid = null;  // session_id of the in-flight send
 // Draft text owned by the send currently in flight. The composer keeps this text
-// visible (yellow) until it is drawn in the stream, so a re-entrant Enter during
+// visible until it is drawn in the stream, so a re-entrant Enter during
 // the pre-POST awaits would otherwise read the SAME text and queue it twice.
 let _inflightSubmittedText = null;
 // #9498: admission is per chat. The pair above is the lock of the chat sending
@@ -1645,8 +1645,8 @@ function _stripProvisionalUserRows(){
   }catch(_e){}
 }
 
-// Paint the user's just-sent message IMMEDIATELY as a provisional, yellow-tinted
-// row so Return gives instant visual feedback.
+// Paint the user's just-sent message IMMEDIATELY as a provisional row so Return
+// gives instant visual feedback.
 //
 // Why: renderMessages() reconciles EVERY message in the session to compute the
 // visible window even though only ~6 rows are in the DOM — measured 763ms cold /
@@ -1721,7 +1721,7 @@ async function send(){
   let _sendLockSid=null;  // the chat this invocation's lock is bound to, once known
   if (_sendInProgress) {
     const _text=_composerTextWithPendingSelections().trim();
-    // The composer deliberately keeps the in-flight send's text visible (yellow)
+    // The composer deliberately keeps the in-flight send's text visible
     // until it is drawn in the stream, so a second Enter during the pre-POST
     // awaits would read the SAME text and queue the same message twice. Swallow
     // it instead.
@@ -2234,12 +2234,13 @@ async function send(){
   // happy path.
   const _submittedDraftTextForClear=$('msg').value||'';
   _inflightSubmittedText=_submittedDraftTextForClear;
-  // Keep the prompt VISIBLE (yellow) instead of clearing it here. Clearing
+  // Keep the prompt VISIBLE instead of clearing it here. Clearing
   // immediately made the user's text vanish for the seconds the turn took to be
   // drawn in the stream, which reads as "my prompt was lost". It is cleared in
-  // the optimistic pass below, once the provisional row is actually drawn.
+  // the optimistic pass below, once the provisional row is actually drawn. No
+  // sending tint (Joe 2026-12-21): with response speed improved, the yellow
+  // flash is no longer needed as in-flight feedback.
   const _composerEl=$('msg');
-  if(_composerEl){ _composerEl.style.background='#8a7500'; _composerEl.style.color='#fffce8'; }
 
   // #5912 gate CORE fix: snapshot the pending files that belong to THIS send
   // BEFORE the await, and upload exactly that snapshot. Otherwise a re-entrant /
@@ -2330,7 +2331,7 @@ async function send(){
     // feedback the user needs while the turn is admitted; it costs ~11ms.
     try{ setBusy(true); }catch(_busyErr){ S.busy=true; if(typeof updateSendBtn==='function'){ try{ updateSendBtn(); }catch(_e2){} } }
     _appendProvisionalUserRow(userMsg);
-    // Let the browser PAINT the red button + provisional yellow row before the
+    // Let the browser PAINT the red button + provisional row before the
     // expensive reconciliation blocks the main thread. Without this yield the row
     // is appended and stripped inside one synchronous task and never painted, so
     // Return gives no instant feedback (greptile P2 #4995485853).
@@ -2345,7 +2346,8 @@ async function send(){
       // a newer draft while files upload; that newer draft belongs to the next send
       // and must not be erased (greptile P1 #4995485848). If they appended to the
       // submitted text keep just the new part; if they replaced it keep their text.
-      // Reset the "sending" tint either way so the composer never stays yellow.
+      // Reset the sending tint defensively (the tint itself was removed,
+      // Joe 2026-12-21) so the composer never carries a stale background.
       const _currentDraftVal=_composerEl.value||'';
       _composerEl.style.background=''; _composerEl.style.color='';
       if(_currentDraftVal===_submittedDraftTextForClear){
