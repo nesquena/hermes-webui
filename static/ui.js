@@ -22259,15 +22259,25 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
   const streamingActive=(typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy))||(typeof document!=='undefined'&&!!document.getElementById('liveAssistantTurn'));
   const preBottom=Number(snapshot.bottom)||0;
   if(chaseActive||streamingActive){
-    // Mid-stream: hard-write the reader to their bottom-relative gap against the NEW
-    // maxTop. On a SHRINK (content above the viewport settles, e.g. a tall tool row
-    // compacting) scrollHeight drops and the browser clamps scrollTop down — or the
-    // reader is left stranded below the (smaller) tail — and the chase only ever moves
-    // DOWN (`if(target>cur)`), so it cannot re-anchor them; this hard write snaps them
-    // back to newMaxTop. On a GROW this puts a pinned flush reader back at the tail the
-    // innerHTML wipe clamped away; the chase eases it toward the new tail between rebuilds.
-    const streamingTarget=Math.max(0,Math.min(maxTop-preBottom,maxTop));
-    el.scrollTop=streamingTarget;
+    // Mid-stream. Two cases, and only one of them needs a write:
+    //
+    // CLAMPED: the innerHTML wipe collapsed scrollHeight, so the browser clamped
+    // scrollTop UP to the smaller maxTop and the reader is stranded above the
+    // (new) tail. Restore the bottom-relative gap so they are not left short.
+    //
+    // GREW (the normal streaming case): the reader was NOT clamped. Leave
+    // scrollTop where it is and let the chase glide continuously to the new tail.
+    // Hard-writing maxTop-preBottom on EVERY chunk moves a flush reader
+    // (preBottom=0) straight to the new tail each time, i.e. in discrete steps
+    // equal to the chunk height — the residual staccato that reads as small
+    // jumps instead of one continuous glide. Preserving the actual position lets
+    // the velocity integrator carry them down smoothly between rebuilds.
+    const prevTop=(snapshot&&Number.isFinite(Number(snapshot.top)))?Number(snapshot.top):0;
+    if(prevTop>maxTop){
+      el.scrollTop=Math.max(0,Math.min(maxTop-preBottom,maxTop));
+    } else {
+      el.scrollTop=Math.min(prevTop,maxTop);
+    }
   } else {
     // Cold path: target the POST-rebuild tail (maxTop) exactly — see the contract
     // comment above. This is the branch the Sep 6 2026 CDP probe caught landing up
