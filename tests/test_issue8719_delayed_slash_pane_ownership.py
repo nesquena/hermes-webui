@@ -1315,6 +1315,25 @@ def test_empty_pane_slash_command_preexisting_load_session_restore():
     assert "api:new:sid-created-1" in still_pending["calls"], still_pending["calls"]
     assert "exec:/reload-mcp" in still_pending["calls"], still_pending["calls"]
 
+    phase2_still_loading = _run_vm(
+        "/reload-mcp",
+        """
+        _loadingSessionId = 'sid-restored';
+        _loadSessionGeneration = 1;
+        const p = send();
+        await tick();
+        S.session = { session_id: 'sid-restored', title: 'Restored', workspace: '/ws', profile: 'default' };
+        __releaseCommands();
+        await p; await tick();
+        return {};
+        """,
+        start_session=None,
+    )
+    assert phase2_still_loading["sid"] == "sid-restored", phase2_still_loading
+    assert phase2_still_loading["messages"] == [], phase2_still_loading
+    assert phase2_still_loading["composer"] == "/reload-mcp", phase2_still_loading
+    assert not [c for c in phase2_still_loading["calls"] if c.startswith("exec:")], phase2_still_loading["calls"]
+
 
 def test_pet_command_both_gates_block_handler_after_switch():
     """Both /pet gates prevent handlePetSlashCommand from running after a switch:
@@ -1341,8 +1360,6 @@ def test_pet_command_both_gates_block_handler_after_switch():
         __holdLoadDir(true);
         const createPromise = newSession(false, { awaitWorkspaceLoad: true, worktree: false });
         await tick();
-        S.session = null;
-        S.messages = [];
         const sendPromise = send();
         await tick();
         __releaseNew(); await tick();
@@ -1383,8 +1400,6 @@ def test_moa_gates_without_and_with_args_and_empty_pane_error_adoption():
         __holdLoadDir(true);
         const createPromise = newSession(false, { awaitWorkspaceLoad: true, worktree: false });
         await tick();
-        S.session = null;
-        S.messages = [];
         const sendPromise = send();
         await tick();
         __releaseCommands(); await tick();
@@ -1399,7 +1414,9 @@ def test_moa_gates_without_and_with_args_and_empty_pane_error_adoption():
         extra_setup=_GATE_SESSION_NEW,
     )
     assert "/api/commands/moa/resolve" not in no_args_during_new["apiCalls"], no_args_during_new["apiCalls"]
+    assert no_args_during_new["sid"] == "sid-B"
     assert no_args_during_new["messages"] == []
+    assert no_args_during_new["composer"] == "B draft"
 
     args_during_meta = _run_vm(
         "/moa compare options",
@@ -1431,6 +1448,8 @@ def test_moa_gates_without_and_with_args_and_empty_pane_error_adoption():
     )
     assert "/api/commands/moa/resolve" in args_during_resolve["apiCalls"]
     assert "/api/chat/start" not in args_during_resolve["apiCalls"], args_during_resolve["apiCalls"]
+    assert args_during_resolve["messages"] == []
+    assert args_during_resolve["composer"] == "B draft"
 
     args_empty_pending_load = _run_vm(
         "/moa compare options",
@@ -1448,7 +1467,7 @@ def test_moa_gates_without_and_with_args_and_empty_pane_error_adoption():
     assert "newSession" not in args_empty_pending_load["calls"], args_empty_pending_load["calls"]
     assert "/api/commands/moa/resolve" not in args_empty_pending_load["apiCalls"], args_empty_pending_load["apiCalls"]
 
-    empty_error_adopted = _run_vm(
+    empty_error_switched = _run_vm(
         "/moa compare options",
         """
         __failMoaResolve(true);
@@ -1465,10 +1484,115 @@ def test_moa_gates_without_and_with_args_and_empty_pane_error_adoption():
         start_session=None,
         use_real_new_session=True,
     )
-    assert "/api/commands/moa/resolve" in empty_error_adopted["apiCalls"]
-    assert empty_error_adopted["sid"] == "sid-B"
-    assert empty_error_adopted["messages"] == [], empty_error_adopted["messages"]
-    assert empty_error_adopted["composer"] == "B draft", empty_error_adopted["composer"]
+    assert "/api/commands/moa/resolve" in empty_error_switched["apiCalls"]
+    assert empty_error_switched["sid"] == "sid-B"
+    assert empty_error_switched["messages"] == [], empty_error_switched["messages"]
+    assert empty_error_switched["composer"] == "B draft", empty_error_switched["composer"]
+
+    empty_error_stay = _run_vm(
+        "/moa compare options",
+        """
+        __failMoaResolve(true);
+        const p = send();
+        await tick();
+        __releaseCommands();
+        await p; await tick();
+        return {};
+        """,
+        start_session=None,
+        use_real_new_session=True,
+    )
+    assert empty_error_stay["sid"] == "sid-created-1"
+    assert [m["role"] for m in empty_error_stay["messages"]] == ["user", "assistant"]
+    assert "MoA unavailable" in empty_error_stay["messages"][1]["content"]
+    assert empty_error_stay["composer"] == ""
+
+    pre_new_args_stay = _run_vm(
+        "/moa compare options",
+        """
+        const createPromise = newSession(false, { awaitWorkspaceLoad: true, worktree: false });
+        await tick();
+        const sendPromise = send();
+        await tick();
+        __releaseNew(); await tick();
+        __releaseCommands(); await tick();
+        await createPromise; await sendPromise; await tick();
+        return {};
+        """,
+        start_session=None,
+        use_real_new_session=True,
+        extra_setup=_GATE_SESSION_NEW,
+    )
+    assert pre_new_args_stay["sid"] == "sid-created-1"
+    assert "/api/commands/moa/resolve" in pre_new_args_stay["apiCalls"]
+    assert "/api/chat/start" in pre_new_args_stay["apiCalls"]
+
+    pre_new_args_switch = _run_vm(
+        "/moa compare options",
+        """
+        const createPromise = newSession(false, { awaitWorkspaceLoad: true, worktree: false });
+        await tick();
+        const sendPromise = send();
+        await tick();
+        __releaseNew(); await tick();
+        switchTo('sid-B', 'B draft', []);
+        __releaseCommands(); await tick();
+        await createPromise; await sendPromise; await tick();
+        return {};
+        """,
+        start_session=None,
+        use_real_new_session=True,
+        extra_setup=_GATE_SESSION_NEW,
+    )
+    assert pre_new_args_switch["sid"] == "sid-B"
+    assert "/api/commands/moa/resolve" not in pre_new_args_switch["apiCalls"]
+    assert "/api/chat/start" not in pre_new_args_switch["apiCalls"]
+    assert pre_new_args_switch["composer"] == "B draft"
+
+
+def test_sessions_command_with_preexisting_new_session_adopts_owner_only():
+    """/sessions clears composer when staying on the pane's own newly created chat
+    and preserves chat B's composer when switching away during renderSessionList."""
+    stay = _run_vm(
+        "/sessions",
+        """
+        __holdRenderSessionList(true);
+        const createPromise = newSession(false, { awaitWorkspaceLoad: true, worktree: false });
+        await tick();
+        const sendPromise = send();
+        await tick();
+        __releaseNew(); await tick();
+        __releaseRenderSessionList(); await tick();
+        await createPromise; await sendPromise; await tick();
+        return {};
+        """,
+        start_session=None,
+        use_real_new_session=True,
+        extra_setup=_GATE_SESSION_NEW,
+    )
+    assert stay["sid"] == "sid-created-1"
+    assert stay["composer"] == ""
+
+    switched = _run_vm(
+        "/sessions",
+        """
+        __holdRenderSessionList(true);
+        const createPromise = newSession(false, { awaitWorkspaceLoad: true, worktree: false });
+        await tick();
+        const sendPromise = send();
+        await tick();
+        __releaseNew(); await tick();
+        switchTo('sid-B', '/sessions', []);
+        __releaseRenderSessionList(); await tick();
+        await createPromise; await sendPromise; await tick();
+        return {};
+        """,
+        start_session=None,
+        use_real_new_session=True,
+        extra_setup=_GATE_SESSION_NEW,
+    )
+    assert switched["sid"] == "sid-B"
+    assert switched["composer"] == "/sessions"
 
 
 def test_builtin_composer_clear_and_typing_during_async_command():

@@ -1864,7 +1864,8 @@ async function send(){
       _slashOwner.sid=_createdSid;
       return _slashOwnerOnScreen();
     }
-    if(_slashStartLoadingSid&&S.session&&S.session.session_id===_slashStartLoadingSid){
+    if(_slashStartLoadingSid&&S.session&&S.session.session_id===_slashStartLoadingSid
+      &&!(typeof _loadingSessionId!=='undefined'&&_loadingSessionId)){
       const _sameLoad=(_slashStartLoadGen===null||typeof _loadSessionGeneration!=='number'||_loadSessionGeneration===_slashStartLoadGen);
       if(_sameLoad){
         _slashOwner.sid=_slashStartLoadingSid;
