@@ -127,7 +127,7 @@ def _run_vm(
         let _loadingSessionId = null;
         let _loadSessionGeneration = 0;
         async function newSession() {
-          calls.push('newSession');
+          __calls.push('newSession');
           const created = { session_id: 'sid-new', title: 'New', workspace: '/ws', profile: 'default', messages: [] };
           S.session = created;
           S.messages = [];
@@ -1146,4 +1146,413 @@ def test_empty_pane_bundle_skips_resolve_and_success_post_after_switching_to_idl
     assert during_resolve["composer"] == "B draft"
 
 
+_GATE_SESSION_NEW = """
+  const __origApi = api;
+  let __releaseNew = null;
+  const __newGate = new Promise(r => { __releaseNew = r; });
+  api = async (p, o) => { if (p === '/api/session/new') await __newGate; return __origApi(p, o); };
+"""
 
+
+@pytest.mark.parametrize("command", ["/plan A migration", "/reload-mcp"])
+def test_empty_pane_slash_command_survives_own_pending_creation(command):
+    """Empty-pane slash command must deliver into the pane's own pending
+    newSession() even when /api/session/new answers before /api/commands."""
+    out = _run_vm(
+        command,
+        """
+        const createPromise = newSession(false, {awaitWorkspaceLoad: true, worktree: false});
+        await tick();
+        const sendPromise = send();
+        await tick();
+        __releaseNew(); await tick();
+        __releaseCommands(); await tick();
+        await createPromise; await sendPromise; await tick();
+        return {};
+        """,
+        start_session=None,
+        use_real_new_session=True,
+        extra_setup=_GATE_SESSION_NEW,
+    )
+    assert out["sid"] == "sid-created-1", out
+    assert [m["role"] for m in out["messages"]] == ["user", "assistant"], out
+
+
+@pytest.mark.parametrize("command", ["/plan A migration", "/reload-mcp"])
+def test_empty_pane_slash_command_reverse_order_and_pending_load_dir(command):
+    """Empty-pane slash command delivers into sid-created-1 both when
+    /api/commands resolves before /api/session/new and when loadDir('.') is
+    still pending after /api/session/new installed S.session."""
+    rev = _run_vm(
+        command,
+        """
+        const createPromise = newSession(false, {awaitWorkspaceLoad: true, worktree: false});
+        await tick();
+        const sendPromise = send();
+        await tick();
+        __releaseCommands(); await tick();
+        __releaseNew(); await tick();
+        await createPromise; await sendPromise; await tick();
+        return {};
+        """,
+        start_session=None,
+        use_real_new_session=True,
+        extra_setup=_GATE_SESSION_NEW,
+    )
+    assert rev["sid"] == "sid-created-1", rev
+    assert [m["role"] for m in rev["messages"]] == ["user", "assistant"], rev
+
+    pending_dir = _run_vm(
+        command,
+        """
+        __holdLoadDir(true);
+        const createPromise = newSession(false, {awaitWorkspaceLoad: true, worktree: false});
+        await tick();
+        const sendPromise = send();
+        await tick();
+        __releaseNew(); await tick();
+        __releaseCommands(); await tick();
+        await sendPromise; await tick();
+        const beforeDirDone = { sid: S.session && S.session.session_id, roles: S.messages.map(m => m.role) };
+        __releaseLoadDir();
+        await createPromise; await tick();
+        return beforeDirDone;
+        """,
+        start_session=None,
+        use_real_new_session=True,
+        extra_setup=_GATE_SESSION_NEW,
+    )
+    assert pending_dir["result"] == {"sid": "sid-created-1", "roles": ["user", "assistant"]}, pending_dir
+
+
+@pytest.mark.parametrize("command", ["/plan A migration", "/reload-mcp"])
+def test_empty_pane_slash_command_drops_after_switching_past_own_created_chat(command):
+    """If the user switches to chat B after the empty pane's own newSession()
+    creates sid-created-1 and before /api/commands returns, the command drops."""
+    out = _run_vm(
+        command,
+        """
+        const createPromise = newSession(false, {awaitWorkspaceLoad: true, worktree: false});
+        await tick();
+        const sendPromise = send();
+        await tick();
+        __releaseNew(); await tick();
+        switchTo('sid-B', 'B draft', []);
+        __releaseCommands(); await tick();
+        await createPromise; await sendPromise; await tick();
+        return {};
+        """,
+        start_session=None,
+        use_real_new_session=True,
+        extra_setup=_GATE_SESSION_NEW,
+    )
+    assert out["sid"] == "sid-B", out
+    assert out["messages"] == [], out
+    assert out["composer"] == "B draft", out
+    assert not [c for c in out["calls"] if c.startswith("exec:")], out["calls"]
+
+
+def test_empty_pane_slash_command_preexisting_load_session_restore():
+    """Preexisting loadSession('sid-restored') on an empty pane: landing before
+    /api/commands adopts and delivers; switching to B afterward drops; remaining
+    pending allows execution."""
+    landed = _run_vm(
+        "/reload-mcp",
+        """
+        _loadingSessionId = 'sid-restored';
+        _loadSessionGeneration = 1;
+        const p = send();
+        await tick();
+        S.session = { session_id: 'sid-restored', title: 'Restored', workspace: '/ws', profile: 'default' };
+        _loadingSessionId = null;
+        __releaseCommands();
+        await p; await tick();
+        return {};
+        """,
+        start_session=None,
+    )
+    assert landed["sid"] == "sid-restored", landed
+    assert [m["role"] for m in landed["messages"]] == ["user", "assistant"], landed
+    assert "exec:/reload-mcp" in landed["calls"], landed["calls"]
+
+    switched = _run_vm(
+        "/reload-mcp",
+        """
+        _loadingSessionId = 'sid-restored';
+        _loadSessionGeneration = 1;
+        const p = send();
+        await tick();
+        S.session = { session_id: 'sid-restored', title: 'Restored', workspace: '/ws', profile: 'default' };
+        _loadingSessionId = null;
+        switchTo('sid-B', 'B draft', []);
+        _loadSessionGeneration++;
+        __releaseCommands();
+        await p; await tick();
+        return {};
+        """,
+        start_session=None,
+    )
+    assert switched["sid"] == "sid-B", switched
+    assert switched["messages"] == [], switched
+    assert switched["composer"] == "B draft", switched
+    assert not [c for c in switched["calls"] if c.startswith("exec:")], switched["calls"]
+
+    still_pending = _run_vm(
+        "/reload-mcp",
+        """
+        _loadingSessionId = 'sid-restored';
+        _loadSessionGeneration = 1;
+        const p = send();
+        await tick();
+        __releaseCommands();
+        await p; await tick();
+        return {};
+        """,
+        start_session=None,
+        use_real_new_session=True,
+    )
+    assert still_pending["sid"] == "sid-created-1", still_pending
+    assert "api:new:sid-created-1" in still_pending["calls"], still_pending["calls"]
+    assert "exec:/reload-mcp" in still_pending["calls"], still_pending["calls"]
+
+
+def test_pet_command_both_gates_block_handler_after_switch():
+    """Both /pet gates prevent handlePetSlashCommand from running after a switch:
+    gate 1 blocks a pending switch on an existing chat; gate 2 blocks after newSession."""
+    gate1_existing = _run_vm(
+        "/pet feed",
+        """
+        _loadingSessionId = 'sid-B';
+        _loadSessionGeneration++;
+        const p = send();
+        await p; await tick();
+        return {};
+        """,
+        extra_setup="""
+          handlePetSlashCommand = async () => { __calls.push('pet-ran'); return { handled: true, message: 'fed' }; };
+        """,
+    )
+    assert "pet-ran" not in gate1_existing["calls"], gate1_existing["calls"]
+    assert gate1_existing["messages"] == [], gate1_existing
+
+    gate2_after_new = _run_vm(
+        "/pet feed",
+        """
+        __holdLoadDir(true);
+        const createPromise = newSession(false, { awaitWorkspaceLoad: true, worktree: false });
+        await tick();
+        S.session = null;
+        S.messages = [];
+        const sendPromise = send();
+        await tick();
+        __releaseNew(); await tick();
+        switchTo('sid-B', 'B draft', []);
+        __releaseLoadDir();
+        await createPromise; await sendPromise; await tick();
+        return {};
+        """,
+        start_session=None,
+        use_real_new_session=True,
+        extra_setup=_GATE_SESSION_NEW
+        + "\n  handlePetSlashCommand = async () => { __calls.push('pet-ran'); return { handled: true, message: 'fed' }; };",
+    )
+    assert "pet-ran" not in gate2_after_new["calls"], gate2_after_new["calls"]
+    assert gate2_after_new["messages"] == [], gate2_after_new
+    assert gate2_after_new["composer"] == "B draft", gate2_after_new
+
+
+def test_moa_gates_without_and_with_args_and_empty_pane_error_adoption():
+    """Pins /moa gates with and without args plus empty-pane /moa error session adoption."""
+    no_args_during_meta = _run_vm(
+        "/moa",
+        """
+        const p = send();
+        await tick();
+        switchTo('sid-B', 'B draft', []);
+        __releaseCommands();
+        await p; await tick();
+        return {};
+        """,
+    )
+    assert "/api/commands/moa/resolve" not in no_args_during_meta["apiCalls"], no_args_during_meta["apiCalls"]
+    assert no_args_during_meta["composer"] == "B draft"
+
+    no_args_during_new = _run_vm(
+        "/moa",
+        """
+        __holdLoadDir(true);
+        const createPromise = newSession(false, { awaitWorkspaceLoad: true, worktree: false });
+        await tick();
+        S.session = null;
+        S.messages = [];
+        const sendPromise = send();
+        await tick();
+        __releaseCommands(); await tick();
+        __releaseNew(); await tick();
+        switchTo('sid-B', 'B draft', []);
+        __releaseLoadDir();
+        await createPromise; await sendPromise; await tick();
+        return {};
+        """,
+        start_session=None,
+        use_real_new_session=True,
+        extra_setup=_GATE_SESSION_NEW,
+    )
+    assert "/api/commands/moa/resolve" not in no_args_during_new["apiCalls"], no_args_during_new["apiCalls"]
+    assert no_args_during_new["messages"] == []
+
+    args_during_meta = _run_vm(
+        "/moa compare options",
+        """
+        const p = send();
+        await tick();
+        switchTo('sid-B', 'B draft', []);
+        __releaseCommands();
+        await p; await tick();
+        return {};
+        """,
+    )
+    assert "/api/commands/moa/resolve" not in args_during_meta["apiCalls"], args_during_meta["apiCalls"]
+    assert "/api/chat/start" not in args_during_meta["apiCalls"], args_during_meta["apiCalls"]
+
+    args_during_resolve = _run_vm(
+        "/moa compare options",
+        """
+        __holdMoaResolve(true);
+        const p = send();
+        await tick();
+        __releaseCommands();
+        await tick();
+        switchTo('sid-B', 'B draft', []);
+        __releaseMoaResolve();
+        await p; await tick();
+        return {};
+        """,
+    )
+    assert "/api/commands/moa/resolve" in args_during_resolve["apiCalls"]
+    assert "/api/chat/start" not in args_during_resolve["apiCalls"], args_during_resolve["apiCalls"]
+
+    args_empty_pending_load = _run_vm(
+        "/moa compare options",
+        """
+        const p = send();
+        await tick();
+        _loadingSessionId = 'sid-B';
+        _loadSessionGeneration++;
+        __releaseCommands();
+        await p; await tick();
+        return {};
+        """,
+        start_session=None,
+    )
+    assert "newSession" not in args_empty_pending_load["calls"], args_empty_pending_load["calls"]
+    assert "/api/commands/moa/resolve" not in args_empty_pending_load["apiCalls"], args_empty_pending_load["apiCalls"]
+
+    empty_error_adopted = _run_vm(
+        "/moa compare options",
+        """
+        __failMoaResolve(true);
+        __holdMoaResolve(true);
+        const p = send();
+        await tick();
+        __releaseCommands();
+        await tick();
+        switchTo('sid-B', 'B draft', []);
+        __releaseMoaResolve();
+        await p; await tick();
+        return {};
+        """,
+        start_session=None,
+        use_real_new_session=True,
+    )
+    assert "/api/commands/moa/resolve" in empty_error_adopted["apiCalls"]
+    assert empty_error_adopted["sid"] == "sid-B"
+    assert empty_error_adopted["messages"] == [], empty_error_adopted["messages"]
+    assert empty_error_adopted["composer"] == "B draft", empty_error_adopted["composer"]
+
+
+def test_builtin_composer_clear_and_typing_during_async_command():
+    """Built-in echo commands clear only on owner, and async commands preserve
+    newer composer edits typed while executing."""
+    cleared = _run_vm(
+        "/echo-test",
+        """
+        const p = send();
+        await p; await tick();
+        return {};
+        """,
+        extra_setup="""
+          COMMANDS.push({ name: 'echo-test', noEcho: false, fn: () => { __calls.push('builtin-ran'); } });
+        """,
+    )
+    assert "builtin-ran" in cleared["calls"]
+    assert cleared["composer"] == ""
+    assert cleared["renderCounts"]["hideCmdDropdown"] == 1
+
+    not_cleared_on_switch = _run_vm(
+        "/echo-test",
+        """
+        const p = send();
+        await p; await tick();
+        return {};
+        """,
+        extra_setup="""
+          COMMANDS.push({ name: 'echo-test', noEcho: false, fn: () => { _loadingSessionId = 'sid-B'; } });
+        """,
+    )
+    assert not_cleared_on_switch["composer"] == "/echo-test"
+    assert not_cleared_on_switch["renderCounts"]["hideCmdDropdown"] == 0
+
+    typed_during_async = _run_vm(
+        "/reload-mcp",
+        """
+        __holdAgentExec(true);
+        const p = send();
+        await tick();
+        __releaseCommands();
+        await tick();
+        __msgInput.value = 'still typing';
+        __releaseAgentExec();
+        await p; await tick();
+        return {};
+        """,
+    )
+    assert [m["role"] for m in typed_during_async["messages"]] == ["user", "assistant"]
+    assert typed_during_async["composer"] == "still typing"
+    assert typed_during_async["renderCounts"]["hideCmdDropdown"] == 0
+
+
+def test_bundle_resolve_posts_created_session_id_after_switch_during_render_list():
+    """resolveBundleCommand must send the newly created session_id in its POST
+    body (not chat B after switching during renderSessionList), and skip posting
+    /api/chat/start into B."""
+    bundles = [{"name": "mybundle", "description": "Test bundle"}]
+    out = _run_vm(
+        "/mybundle arg",
+        """
+        __holdRenderSessionList(true);
+        const p = send();
+        await tick();
+        __releaseCommands();
+        await tick();
+        switchTo('sid-B', 'B draft', []);
+        __releaseRenderSessionList();
+        await p; await tick();
+        return { bundleBody: __bundleBody };
+        """,
+        start_session=None,
+        use_real_new_session=True,
+        bundle_entries=bundles,
+        extra_setup="""
+          let __bundleBody = null;
+          const __origApi = api;
+          api = async (p, o) => {
+            if (p === '/api/commands/bundles/resolve') __bundleBody = JSON.parse((o && o.body) || '{}');
+            return __origApi(p, o);
+          };
+        """,
+    )
+    assert out["result"]["bundleBody"] == {"command": "/mybundle arg", "session_id": "sid-created-1"}, out["result"]
+    assert "/api/chat/start" not in out["apiCalls"], out["apiCalls"]
+    assert out["sid"] == "sid-B"
+    assert out["composer"] == "B draft"

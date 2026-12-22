@@ -1832,6 +1832,15 @@ async function send(){
   const _slashOwner={sid:S.session&&S.session.session_id||null,text};
   const _slashStartLoadingSid=(typeof _loadingSessionId!=='undefined'&&_loadingSessionId)||null;
   const _slashStartLoadGen=(typeof _loadSessionGeneration==='number')?_loadSessionGeneration:null;
+  const _slashStartCreatePromise=(!_slashOwner.sid&&typeof _newSessionInFlight!=='undefined'&&_newSessionInFlight)
+    ? _newSessionInFlight
+    : null;
+  let _slashStartCreateSid=null;
+  if(_slashStartCreatePromise&&typeof _slashStartCreatePromise.then==='function'){
+    _slashStartCreatePromise.then(_c=>{
+      if(_c&&_c.session_id) _slashStartCreateSid=_c.session_id;
+    },()=>{});
+  }
   const _slashOwnerOnScreen=()=>{
     if(!_slashOwner.sid) return false;
     return typeof _isSessionCurrentPane==='function'
@@ -1848,6 +1857,22 @@ async function send(){
     }
     return true;
   };
+  const _adoptPreexistingEmptyPaneSession=()=>{
+    if(_slashOwner.sid) return _slashOwnerOnScreen();
+    const _createdSid=(_slashStartCreatePromise&&_slashStartCreatePromise._createdSessionId)||_slashStartCreateSid||null;
+    if(_createdSid){
+      _slashOwner.sid=_createdSid;
+      return _slashOwnerOnScreen();
+    }
+    if(_slashStartLoadingSid&&S.session&&S.session.session_id===_slashStartLoadingSid){
+      const _sameLoad=(_slashStartLoadGen===null||typeof _loadSessionGeneration!=='number'||_loadSessionGeneration===_slashStartLoadGen);
+      if(_sameLoad){
+        _slashOwner.sid=_slashStartLoadingSid;
+        return _slashOwnerOnScreen();
+      }
+    }
+    return false;
+  };
   const _adoptCreatedSlashSession=(_created)=>{
     const _createdSid=(_created&&_created.session_id)
       ||((typeof _created==='undefined')&&(S.session&&S.session.session_id)||null);
@@ -1855,7 +1880,11 @@ async function send(){
     _slashOwner.sid=_createdSid;
     return _slashOwnerOnScreen();
   };
-  const _canCreateSlashOwnerSession=()=>_slashOwner.sid?_slashOwnerOnScreen():_slashOwnerIsEmptyPane();
+  const _canCreateSlashOwnerSession=()=>{
+    if(_slashOwner.sid) return _slashOwnerOnScreen();
+    if(_adoptPreexistingEmptyPaneSession()) return true;
+    return _slashOwnerIsEmptyPane();
+  };
   const _pushSlashRows=(rows)=>{
     if(!_slashOwnerOnScreen()) return false;
     for(const _row of rows) S.messages.push(_row);
@@ -1935,7 +1964,7 @@ async function send(){
         if(typeof _openProfileSwitchSessionBrowser==='function') _openProfileSwitchSessionBrowser();
         else if(typeof expandSidebar==='function') expandSidebar();
         if(typeof renderSessionList==='function') await renderSessionList();
-        if((_slashOwnerOnScreen()||_slashOwnerIsEmptyPane())&&_slashComposerMatchesOwner()){
+        if(_canCreateSlashOwnerSession()&&_slashComposerMatchesOwner()){
           const _el=$('msg');
           _el.value='';autoResize();
           hideCmdDropdown();
@@ -2066,6 +2095,8 @@ async function send(){
         // Keep a session created for /moa <args> local so error rows never
         // leak into another chat while a succeeding empty-pane /moa still
         // preserves #9498's pending-chat queue behavior.
+        _adoptPreexistingEmptyPaneSession();
+        if(_slashOwner.sid&&!_slashOwnerOnScreen()) return;
         let _moaCreatedSid=null;
         if(!S.session){
           if(!_slashOwnerIsEmptyPane()) return;

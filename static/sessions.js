@@ -2531,6 +2531,7 @@ async function newSession(flash, options={}){
     // #7855: a brand-new session starts with no restored-continuation draft.
     if(typeof _clearRestoredGoalContinuationDraft==='function') _clearRestoredGoalContinuationDraft();
     S._pendingSessionToolsets=null;
+    if(_newSessionInFlight&&data.session&&data.session.session_id) _newSessionInFlight._createdSessionId=data.session.session_id;
     if(_sessionSourceFilter==='cli') _sessionSourceFilter='webui';
     if(typeof _hydrateTodosFromSession==='function') _hydrateTodosFromSession(S.session);
     S.lastUsage={...(data.session.last_usage||{})};
