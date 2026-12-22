@@ -2193,12 +2193,13 @@ def test_reasoning_post_recovers_cli_identity_for_legacy_sidecar(
     assert on_disk.get("source_label") == "Hermes CLI"
 
 
-def test_reasoning_post_conservative_fallback_for_missing_state_db_row(
+def test_reasoning_post_conservative_fallback_for_missing_row_with_messages(
     tmp_path, monkeypatch,
 ):
-    """#9290 acceptance 3: a missing state.db row (source == \"\") keeps the
-    conservative CLI lookup, so unknown-origin sessions are never misclassified
-    as native.
+    """#9290 acceptance 3, narrowed by #9733: a chat with messages but no
+    state.db row (source == \"\") keeps the conservative CLI lookup, so
+    unknown-origin sessions are never misclassified as native. For empty chats
+    see ``test_reasoning_post_projection_for_chat_without_messages``.
     """
     sid = "missing-row-reasoning-9290"
     _setup_reasoning_session(tmp_path, monkeypatch, sid, source_db_value="")
@@ -2221,7 +2222,7 @@ def test_reasoning_post_conservative_fallback_for_missing_state_db_row(
     assert result is True
     assert captured["status"] == 200, f"expected 200, got {captured}"
     assert lookup_called, (
-        "missing state.db row must keep the conservative lookup"
+        "missing state.db row must keep the lookup for a chat with messages"
     )
     on_disk = _load_disk_session(tmp_path / "sessions", sid)
     assert on_disk["reasoning_effort"] == "high"
