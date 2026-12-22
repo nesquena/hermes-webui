@@ -8,18 +8,28 @@ plugin failed and consumes its lazy loader, so on a WebUI that never re-armed it
 test_cron_delivery_options.py::test_delivery_options_includes_common_platforms under load.
 
 These tests need no real Agent: the Agent modules the handler imports are replaced with fakes that
-model the Agent's overrun state (``failed_loads`` / ``rearm_failed_platform``).
+model the Agent's overrun state (``failed_loads`` / ``rearm_failed_platform``). Like the Agent, the fake
+keeps one failed-load record object per load attempt, so a still-stuck load keeps its identity.
 """
 
 from __future__ import annotations
 
 import sys
+import threading
 import time
 import types
+
+import pytest
 
 import api.routes as routes
 
 _TIMEOUT_ERROR = "load timed out after 10s (import + register() never returned)"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_rearm_wait_state(monkeypatch):
+    # The handler remembers, per process, which stuck loads it already waited for.
+    monkeypatch.setattr(routes, "_CRON_DELIVERY_REARM_WAITED", {}, raising=False)
 
 
 def _entry(name, env_var):
@@ -47,7 +57,9 @@ class _Manager:
 
     def __init__(self, registry, failed, *, alive_polls=0):
         self.registry = registry
-        self.failed = dict(failed)  # platform name -> (error text, entry it registers once loaded)
+        self.failed = {}  # platform name -> (failed-load record, entry it registers once loaded)
+        for name, (error, entry) in failed.items():
+            self.fail(name, error, entry)
         self.alive_polls = alive_polls  # rearm refuses this many times (abandoned import still running)
         self.rearm_calls = []
 
@@ -55,14 +67,17 @@ class _Manager:
     def _platform_name_from_manifest(manifest):
         return manifest.name[: -len("-platform")]
 
+    def fail(self, name, error, entry):
+        """A new load attempt of ``name`` failed: like the Agent, record it in a new object."""
+        record = types.SimpleNamespace(
+            manifest=types.SimpleNamespace(name=f"{name}-platform", kind="platform"),
+            error=error, load_failed=True, enabled=False,
+        )
+        self.registry.entries.pop(name, None)
+        self.failed[name] = (record, entry)
+
     def failed_loads(self):
-        return [
-            types.SimpleNamespace(
-                manifest=types.SimpleNamespace(name=f"{name}-platform", kind="platform"),
-                error=error, load_failed=True, enabled=False,
-            )
-            for name, (error, _entry) in self.failed.items()
-        ]
+        return [record for record, _entry in self.failed.values()]
 
     def rearm_failed_platform(self, name):
         self.rearm_calls.append(name)
@@ -71,7 +86,7 @@ class _Manager:
         if self.alive_polls > 0:
             self.alive_polls -= 1
             return False
-        _error, entry = self.failed.pop(name)
+        _record, entry = self.failed.pop(name)
         self.registry.deferred[name] = entry
         return True
 
@@ -161,7 +176,7 @@ def test_platform_rearmed_by_a_concurrent_request_is_still_offered(monkeypatch):
     def failed_loads():
         polls["n"] += 1
         if polls["n"] == 2 and "discord" in manager.failed:  # the other request wins the re-arm
-            _error, entry = manager.failed.pop("discord")
+            _record, entry = manager.failed.pop("discord")
             registry.deferred["discord"] = entry
         return real_failed_loads()
 
@@ -172,6 +187,123 @@ def test_platform_rearmed_by_a_concurrent_request_is_still_offered(monkeypatch):
 
     assert polls["n"] >= 2, "the handler never checked for overrun platforms"
     assert "discord" in values, values
+
+
+def _timed_open(monkeypatch):
+    started = time.monotonic()
+    values = _values(monkeypatch)
+    return values, time.monotonic() - started
+
+
+def test_a_load_that_stays_stuck_is_waited_for_once_not_on_every_open(monkeypatch):
+    # The picker form fetches the list on every open. While the abandoned import is still running,
+    # only the first open may spend the wait; later opens try the re-arm once and return at once.
+    wait_s = 1.0
+    monkeypatch.setattr(routes, "_CRON_DELIVERY_REARM_POLL_S", 0.01, raising=False)
+    monkeypatch.setattr(routes, "_CRON_DELIVERY_REARM_WAIT_S", wait_s, raising=False)
+    registry, manager = _overrun_state(alive_polls=10**6)  # the abandoned import never finishes
+    _install(monkeypatch, registry, manager)
+
+    first, first_s = _timed_open(monkeypatch)
+    calls_after_first = len(manager.rearm_calls)
+    second, second_s = _timed_open(monkeypatch)
+    third, third_s = _timed_open(monkeypatch)
+
+    assert first_s >= wait_s, first_s  # the first open waited for the abandoned import
+    assert second_s < wait_s / 3, (first_s, second_s)
+    assert third_s < wait_s / 3, (first_s, third_s)
+    assert first_s + second_s + third_s < 2 * wait_s, (first_s, second_s, third_s)
+    # Later opens still try the re-arm, once each, so the platform returns when the import ends.
+    assert manager.rearm_calls[calls_after_first:] == ["discord", "discord"]
+    for values in (first, second, third):
+        assert "discord" not in values  # still loading: omitted, not invented
+        assert {"telegram", "slack"} <= set(values)
+
+    manager.alive_polls = 0  # the abandoned import finished
+    fourth, fourth_s = _timed_open(monkeypatch)
+    assert "discord" in fourth, fourth
+    assert fourth_s < wait_s / 3, fourth_s
+
+
+def test_a_new_overrun_after_a_successful_rearm_gets_its_own_wait(monkeypatch):
+    wait_s = 1.0
+    monkeypatch.setattr(routes, "_CRON_DELIVERY_REARM_POLL_S", 0.01, raising=False)
+    monkeypatch.setattr(routes, "_CRON_DELIVERY_REARM_WAIT_S", wait_s, raising=False)
+    registry, manager = _overrun_state(alive_polls=10**6)
+    discord = _entry("discord", "DISCORD_HOME_CHANNEL")
+    _install(monkeypatch, registry, manager)
+
+    _values_1, first_s = _timed_open(monkeypatch)
+    _values_2, second_s = _timed_open(monkeypatch)
+    assert first_s >= wait_s, first_s
+    assert second_s < wait_s / 3, second_s
+
+    manager.alive_polls = 0  # the import finishes; the next open re-arms and offers the platform
+    healed, _ = _timed_open(monkeypatch)
+    assert "discord" in healed, healed
+
+    # The platform's next load overruns again (a new failed-load record): a new stuck load.
+    manager.fail("discord", _TIMEOUT_ERROR, discord)
+    manager.alive_polls = 10**6
+    new_values, new_s = _timed_open(monkeypatch)
+    again_values, again_s = _timed_open(monkeypatch)
+
+    assert new_s >= wait_s, new_s  # the new overrun gets its own wait
+    assert again_s < wait_s / 3, again_s  # and again only once
+    assert "discord" not in new_values and "discord" not in again_values
+
+
+def test_concurrent_opens_of_a_stuck_load_share_one_wait(monkeypatch):
+    # The server handles requests on concurrent threads: two opens that see the same stuck load at the
+    # same time must not both wait for it.
+    wait_s = 1.0
+    monkeypatch.setattr(routes, "_CRON_DELIVERY_REARM_POLL_S", 0.01, raising=False)
+    monkeypatch.setattr(routes, "_CRON_DELIVERY_REARM_WAIT_S", wait_s, raising=False)
+    registry, manager = _overrun_state(alive_polls=10**6)
+    _install(monkeypatch, registry, manager)
+    results = {}
+
+    def _j(_handler, payload, status=200, *_a, **_k):
+        results.setdefault(threading.get_ident(), {}).update(status=status)
+        return True
+
+    monkeypatch.setattr(routes, "j", _j)
+    start = threading.Barrier(2)
+    elapsed = []
+
+    def _open():
+        start.wait()
+        started = time.monotonic()
+        routes._handle_cron_delivery_options(object())
+        elapsed.append(time.monotonic() - started)
+
+    threads = [threading.Thread(target=_open) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+
+    assert [r["status"] for r in results.values()] == [200, 200], results
+    fast, slow = sorted(elapsed)
+    assert slow >= wait_s, elapsed
+    assert fast < wait_s / 3, elapsed
+
+
+def test_a_load_refused_at_the_abandoned_loader_cap_is_retried_without_waiting(monkeypatch):
+    # The Agent refuses a load, before starting any worker, while 8 abandoned loaders are still alive.
+    # That clears as they finish, so it is retried, and the re-arm succeeds at once (no wait).
+    monkeypatch.setattr(routes, "_CRON_DELIVERY_REARM_WAIT_S", 5.0, raising=False)
+    registry = _Registry([_entry("telegram", "TELEGRAM_HOME_CHANNEL")])
+    refused = ("not loaded: 8 abandoned plugin loader thread(s) are still running "
+               "(plugins.load_timeout_seconds); restart Hermes to retry")
+    manager = _Manager(registry, {"discord": (refused, _entry("discord", "DISCORD_HOME_CHANNEL"))})
+    _install(monkeypatch, registry, manager)
+
+    values, elapsed = _timed_open(monkeypatch)
+
+    assert manager.rearm_calls == ["discord"]
+    assert "discord" in values, values
+    assert elapsed < 1.0, elapsed
 
 
 def test_a_load_that_raised_is_not_retried(monkeypatch):

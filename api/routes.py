@@ -33847,55 +33847,105 @@ def _handle_cron_create(handler, body):
 
 
 # How long the cron delivery picker waits, in total, for an abandoned platform-plugin import
-# to finish so the platform can be re-armed. Spent only when a load overran its deadline.
+# to finish so the platform can be re-armed. Spent at most once per stuck load (see below).
 _CRON_DELIVERY_REARM_WAIT_S = 10.0
 _CRON_DELIVERY_REARM_POLL_S = 0.2
+# Error texts of the transient platform-load failures (both raised as the Agent's PluginLoadTimeout):
+# - "load timed out after Ns ...": the import overran the deadline; its abandoned worker may still finish.
+# - "not loaded: N abandoned plugin loader thread(s) are still running ...": refused before any worker
+#   started, because the process already holds the cap of live abandoned loaders. The Agent prunes
+#   finished loaders on every load, so the refusal clears once they finish. A retry of it starts no
+#   thread and fails at once while the cap still holds.
+# Any other failure (an import that raised, e.g. SDK not installed) fails the same way again and is
+# never retried.
+_CRON_DELIVERY_TRANSIENT_LOAD_ERRORS = ("timed out", "abandoned plugin loader thread")
+# The stuck loads whose bounded wait this process already spent, keyed by (id(manager), platform name).
+# The value is the Agent's failed-load record itself, compared by identity: the Agent builds a new
+# LoadedPlugin for every load attempt and keeps that same object in its plugin table until the platform
+# is re-armed or rediscovered. So the same record means the same still-stuck load (no new wait), and a
+# new record means a new failed load, for example a new overrun after a successful re-arm (one new wait).
+# Holding the record keeps its id from being reused. Entries are dropped once that name is no longer a
+# transient failure for that manager. Guarded by the lock: requests run on concurrent threads.
+_CRON_DELIVERY_REARM_WAITED = {}
+_CRON_DELIVERY_REARM_WAITED_LOCK = threading.Lock()
 
 
 def _cron_delivery_overrun_platforms(manager):
-    """Platform names whose last plugin load overran the Agent's per-plugin load deadline."""
+    """Platform plugins whose last load failed transiently: {platform name: failed-load record}."""
     failed_loads = getattr(manager, "failed_loads", None)
     name_of = getattr(manager, "_platform_name_from_manifest", None)
     if not callable(failed_loads) or not callable(name_of):
-        return set()
-    names = set()
+        return {}
+    overrun = {}
     for loaded in failed_loads():
         manifest = getattr(loaded, "manifest", None)
         if getattr(manifest, "kind", None) != "platform":
             continue
-        # Only deadline overruns are transient. An import that raised (SDK not installed) fails
-        # the same way again, so it is not retried on every picker open.
-        if "timed out" not in str(getattr(loaded, "error", "") or ""):
+        error = str(getattr(loaded, "error", "") or "")
+        if not any(marker in error for marker in _CRON_DELIVERY_TRANSIENT_LOAD_ERRORS):
             continue
         name = name_of(manifest)
         if isinstance(name, str) and name:
-            names.add(name)
-    return names
+            overrun[name] = loaded
+    return overrun
+
+
+def _claim_cron_delivery_rearm_waits(manager, overrun):
+    """The names in ``overrun`` whose bounded wait this request spends: each stuck load gets one wait.
+
+    A concurrent request that sees the same stuck load after the claim does not wait for it.
+    """
+    manager_id = id(manager)
+    with _CRON_DELIVERY_REARM_WAITED_LOCK:
+        waited = _CRON_DELIVERY_REARM_WAITED
+        for key in [k for k in waited if k[0] == manager_id and k[1] not in overrun]:
+            del waited[key]  # recovered or re-armed: a later failure is a new load with its own wait
+        claimed = set()
+        for name, record in overrun.items():
+            if waited.get((manager_id, name)) is not record:
+                waited[(manager_id, name)] = record
+                claimed.add(name)
+        return claimed
 
 
 def _rearm_overrun_cron_delivery_platforms(manager):
-    """Re-arm platform plugins whose load overran the Agent's deadline. True when any was re-armed.
+    """Re-arm platform plugins whose load failed transiently. True when any was re-armed.
 
     Materializing the registry imports every platform SDK, each bounded by the Agent's
     ``plugins.load_timeout_seconds`` (10 s by default). On a CPU-starved host the discord.py import
     can overrun it. The Agent then abandons the worker, marks the plugin failed and consumes its
     lazy loader, so the platform stays out of the registry, and out of this picker, until the
     process restarts. ``rearm_failed_platform`` (the Agent's recovery hook, also used by the gateway)
-    re-leases the loader. It refuses while the abandoned import is still running, so wait for that,
-    bounded by ``_CRON_DELIVERY_REARM_WAIT_S``.
+    re-leases the loader. It refuses while the abandoned import is still running.
+
+    Every request tries the re-arm once for each such platform. Only the first request to see a
+    given stuck load also waits for its abandoned import, polling up to ``_CRON_DELIVERY_REARM_WAIT_S``.
+    Later requests for the same stuck load do not wait, so an import that never returns costs one
+    wait in total, not one per picker open.
+
+    The wait is not a hard bound on the request: ``rearm_failed_platform`` takes the Agent's
+    discovery lock, which a concurrent request's platform load holds for up to the load deadline.
     """
     rearm = getattr(manager, "rearm_failed_platform", None)
     if not callable(rearm):
         return False
+    overrun = _cron_delivery_overrun_platforms(manager)
+    if not overrun:
+        return False
+    waits = _claim_cron_delivery_rearm_waits(manager, overrun)
     deadline = time.monotonic() + _CRON_DELIVERY_REARM_WAIT_S
     rearmed = False
-    pending = _cron_delivery_overrun_platforms(manager)
-    while pending:
-        for name in sorted(pending):
+    pending = sorted(overrun)
+    while True:
+        for name in pending:
             if rearm(name):
                 rearmed = True
-        # A re-armed plugin is a deferred placeholder again (no error), so it drops out here.
-        pending = _cron_delivery_overrun_platforms(manager)
+        if not waits:
+            break
+        # A re-armed plugin is a deferred placeholder again (no error), so it drops out here. Keep
+        # waiting only on the loads this request claimed that are still the same stuck load.
+        current = _cron_delivery_overrun_platforms(manager)
+        pending = sorted(name for name in waits if current.get(name) is overrun[name])
         if not pending or time.monotonic() >= deadline:
             break
         time.sleep(_CRON_DELIVERY_REARM_POLL_S)
