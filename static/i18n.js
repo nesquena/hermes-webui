@@ -28701,9 +28701,16 @@ function _i18nProcessedElapsedZh(duration) {
 function _i18nProcessedElapsedZhHant(duration) {
   return _i18nProcessedElapsed('已處理', duration);
 }
+// The generic fallback ("a tool") says nothing about an unrecognized tool, so that
+// category shows the tool's name first. The others keep their own fallback.
+function _i18nToolActionObject(map, kind, target, display, generic) {
+  const known = kind !== 'unknown' && map[kind];
+  const name = !known && display !== 'tool' ? display : '';
+  return target || name || (known || map.unknown).fallback || display || generic;
+}
 function _i18nToolActionLabelFromMap(map, kind, state, target, display, failed) {
   const verbs = map[kind] || map.unknown || _I18N_TOOL_ACTION_TEXT_EN.unknown;
-  const object = target || verbs.fallback || display || 'tool';
+  const object = _i18nToolActionObject(map, kind, target, display, 'tool');
   if (failed) return `Failed to ${verbs.fail || 'run'} ${object}`;
   return `${verbs[state] || verbs.running} ${object}`;
 }
@@ -28712,21 +28719,21 @@ function _i18nToolActionLabelEn(kind, state, target, display, failed) {
 }
 function _i18nToolActionLabelRu(kind, state, target, display, failed) {
   const verbs = _I18N_TOOL_ACTION_TEXT_RU[kind] || _I18N_TOOL_ACTION_TEXT_RU.unknown;
-  const object = target || verbs.fallback || display || 'инструмент';
+  const object = _i18nToolActionObject(_I18N_TOOL_ACTION_TEXT_RU, kind, target, display, 'инструмент');
   if (failed) return `Не удалось ${verbs.fail || 'выполнить'} ${object}`;
   return `${verbs[state] || verbs.running} ${object}`;
 }
 function _i18nToolActionLabelZh(kind, state, target, display, failed) {
   if (failed) {
     const verbs = _I18N_TOOL_ACTION_TEXT_ZH[kind] || _I18N_TOOL_ACTION_TEXT_ZH.unknown;
-    return `未能${verbs.fail || '运行'} ${target || verbs.fallback || display || '工具'}`;
+    return `未能${verbs.fail || '运行'} ${_i18nToolActionObject(_I18N_TOOL_ACTION_TEXT_ZH, kind, target, display, '工具')}`;
   }
   return _i18nToolActionLabelFromMap(_I18N_TOOL_ACTION_TEXT_ZH, kind, state, target, display, failed);
 }
 function _i18nToolActionLabelZhHant(kind, state, target, display, failed) {
   if (failed) {
     const verbs = _I18N_TOOL_ACTION_TEXT_ZH_HANT[kind] || _I18N_TOOL_ACTION_TEXT_ZH_HANT.unknown;
-    return `未能${verbs.fail || '執行'} ${target || verbs.fallback || display || '工具'}`;
+    return `未能${verbs.fail || '執行'} ${_i18nToolActionObject(_I18N_TOOL_ACTION_TEXT_ZH_HANT, kind, target, display, '工具')}`;
   }
   return _i18nToolActionLabelFromMap(_I18N_TOOL_ACTION_TEXT_ZH_HANT, kind, state, target, display, failed);
 }
@@ -28793,7 +28800,7 @@ function _i18nProcessedElapsedVi(duration) {
 }
 function _i18nToolActionLabelVi(kind, state, target, display, failed) {
   const verbs = _I18N_TOOL_ACTION_TEXT_VI[kind] || _I18N_TOOL_ACTION_TEXT_VI.unknown;
-  const object = target || verbs.fallback || display || 'công cụ';
+  const object = _i18nToolActionObject(_I18N_TOOL_ACTION_TEXT_VI, kind, target, display, 'công cụ');
   if (failed) return `Không thể ${verbs.fail || 'chạy'} ${object}`;
   return `${verbs[state] || verbs.running} ${object}`;
 }
@@ -28830,7 +28837,7 @@ function _i18nProcessedElapsedPl(duration) {
 }
 function _i18nToolActionLabelPl(kind, state, target, display, failed) {
   const verbs = _I18N_TOOL_ACTION_TEXT_PL[kind] || _I18N_TOOL_ACTION_TEXT_PL.unknown;
-  const object = target || verbs.fallback || display || 'narzędzie';
+  const object = _i18nToolActionObject(_I18N_TOOL_ACTION_TEXT_PL, kind, target, display, 'narzędzie');
   if (failed) return `Nie udało się ${verbs.fail || 'uruchomić'} ${object}`;
   return `${verbs[state] || verbs.running} ${object}`;
 }
@@ -28880,7 +28887,7 @@ function _i18nProcessedElapsedCs(duration) {
 }
 function _i18nToolActionLabelCs(kind, state, target, display, failed) {
   const verbs = _I18N_TOOL_ACTION_TEXT_CS[kind] || _I18N_TOOL_ACTION_TEXT_CS.unknown;
-  const object = target || verbs.fallback || display || 'nástroj';
+  const object = _i18nToolActionObject(_I18N_TOOL_ACTION_TEXT_CS, kind, target, display, 'nástroj');
   if (failed) return `Nepodařilo se ${verbs.fail || 'spustit'} ${object}`;
   return `${verbs[state] || verbs.running} ${object}`;
 }
