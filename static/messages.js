@@ -10142,12 +10142,19 @@ function startSessionStream(sid) {
         if (typeof startApprovalPolling === 'function') startApprovalPolling(sid);
         if (typeof startClarifyPolling === 'function') startClarifyPolling(sid);
         if (typeof attachLiveStream === 'function') {
-          _prepareServerInitiatedInflight(sid, streamId);
-          attachLiveStream(
-            sid, streamId,
-            (_prevSessionStreamId && _prevSessionStreamId !== streamId) ? [] : ((S.session && S.session.pending_attachments) || []),
-            recovered ? {reconnecting: true} : {},
-          );
+          const _hadLocal = _prepareServerInitiatedInflight(sid, streamId);
+          try {
+            attachLiveStream(
+              sid, streamId,
+              (_prevSessionStreamId && _prevSessionStreamId !== streamId) ? [] : ((S.session && S.session.pending_attachments) || []),
+              recovered ? {reconnecting: true} : {},
+            );
+          } catch (_attachErr) {
+            if (!_hadLocal && INFLIGHT[sid] && INFLIGHT[sid]._serverTurnStarted && INFLIGHT[sid].streamId === streamId) {
+              delete INFLIGHT[sid];
+            }
+            throw _attachErr;
+          }
         }
         if (typeof renderSessionList === 'function') void renderSessionList();
       } catch (_) {}

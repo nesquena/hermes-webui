@@ -5872,8 +5872,8 @@ function _reconcileEndedInflightAfterMsgs(sid, activeStreamId, snap, failed, sam
     const nextSid = _applySupersededStream(sid, det, activeStreamId, snap);
     if (failed) {
       S.messages = (Array.isArray(S.messages) ? S.messages : []).filter(m => m && !m._live && !m._pending);
+      S.toolCalls = [];
     }
-    S.toolCalls = [];
     _mergePendingSessionMessage(S.session, S.messages);
     if (typeof _hydrateTodosFromSession === 'function') _hydrateTodosFromSession(S.session);
     S.busy = true;
@@ -5913,8 +5913,8 @@ function _reconcileEndedInflightAfterMsgs(sid, activeStreamId, snap, failed, sam
   }
   if (failed) {
     S.messages = (Array.isArray(S.messages) ? S.messages : []).filter(m => m && !m._live && !m._pending);
+    S.toolCalls = [];
   }
-  S.toolCalls = [];
   if (typeof _hydrateTodosFromSession === 'function') _hydrateTodosFromSession(S.session);
   S.busy = false;
   S.activeStreamId = null;

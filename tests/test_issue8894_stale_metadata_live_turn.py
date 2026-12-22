@@ -1803,7 +1803,56 @@ function api(url){
     assert out["loading"] is None, out
     assert out["busy"] is True, out
     assert out["activeStreamId"] == "stream-3", out
-    assert any(c["streamId"] == "stream-3" for c in out["attachCalls"]), out["attachCalls"]
+    assert [r["content"] for r in out["rows"]] == ["history", "reply", "STREAM3"], out
+    assert any(
+        c["streamId"] == "stream-3" and c["reconnecting"] is True for c in out["attachCalls"]
+    ), out["attachCalls"]
+
+
+@pytest.mark.parametrize("msgs_reject", [False, True], ids=["msgs-ok", "msgs-rejected"])
+def test_ended_inflight_preserves_synced_session_tool_calls(msgs_reject):
+    """When INFLIGHT[sid] vanishes before messages=1 finishes, a successful fetch
+    must preserve fallback S.toolCalls populated by _syncToolCallsForLoadedMessages
+    while a failed fetch clears S.toolCalls."""
+    script = (
+        _prelude()
+        + f"""
+const REJECT={json.dumps(msgs_reject)};
+const TC=[{{name:'bash',tid:'tc-1',summary:'echo hi'}}];
+const HIST=[{{role:'user',content:'history',_ts:10}},{{role:'assistant',content:'done',_ts:11}}];
+const META={{session_id:'s1',active_stream_id:'stream-1',tool_calls:[],last_usage:{{}},message_count:2}};
+let deliverMsgs=null, toolCallsAtRender=null;
+_syncToolCallsForLoadedMessages=(msgs,sessionToolCalls)=>{{
+  if(!S.busy&&!S.activeStreamId) S.toolCalls=Array.isArray(sessionToolCalls)?sessionToolCalls.slice():[];
+}};
+renderMessages=()=>{{toolCallsAtRender=Array.isArray(S.toolCalls)?S.toolCalls.slice():null;}};
+function api(url){{
+  if(url.includes('messages=0')) return Promise.resolve({{session:{{...META}}}});
+  if(url.includes('messages=1')) return new Promise((res,rej)=>{{
+    deliverMsgs=()=>REJECT?rej(new Error('network down')):res({{session:{{...META,active_stream_id:null,tool_calls:TC,messages:HIST.map(m=>({{...m}}))}}}});
+  }});
+  throw new Error('unexpected '+url);
+}}
+(async()=>{{
+  S.session={{...META}};S.busy=true;S.activeStreamId='stream-1';S.toolCalls=[];
+  INFLIGHT.s1={{streamId:'stream-1',toolCalls:[],messages:[{{role:'user',content:'old',_ts:100,_pending:true}}]}};
+  const loading=loadSession('s1',{{force:true}});
+  await new Promise(r=>setImmediate(r));
+  delete INFLIGHT.s1;S.activeStreamId=null;S.busy=false;
+  deliverMsgs();
+  await loading;
+  process.stdout.write(JSON.stringify({{toolCallsAtRender,finalToolCalls:S.toolCalls}}));
+}})().catch(e=>{{console.error(String(e&&e.stack||e));process.exit(1);}});
+"""
+    )
+    out = _node(script)
+    if msgs_reject:
+        assert out["toolCallsAtRender"] == [], out
+        assert out["finalToolCalls"] == [], out
+    else:
+        expected = [{"name": "bash", "tid": "tc-1", "summary": "echo hi"}]
+        assert out["toolCallsAtRender"] == expected, out
+        assert out["finalToolCalls"] == expected, out
 
 
 @pytest.mark.parametrize("entry", ["server_turn_started", "hidden_tab_attach"])
@@ -1885,6 +1934,53 @@ process.stdout.write(JSON.stringify({
     assert out["activeStreamId"] is None, out
     assert out["sessionActiveStreamId"] is None, out
     assert out["hasInflight"] is False, out
+
+
+def test_server_turn_started_rollback_clears_created_inflight_and_preserves_local_prestart():
+    """When attachLiveStream throws synchronously inside server_turn_started, a
+    newly created _serverTurnStarted INFLIGHT[sid] must be removed so a subsequent
+    loadSession reattaches, while a pre-existing local pre-start entry is kept."""
+    script = (
+        _prelude()
+        + _server_turn_started_fn()
+        + """
+S.session={session_id:'s1',active_stream_id:'stream-1',pending_attachments:['old.png']};
+S.messages=[{role:'user',content:'history',_ts:10}];
+INFLIGHT.s1={streamId:'stream-1',messages:S.messages.slice(),toolCalls:[]};
+S.busy=false;S.activeStreamId=null;
+let shouldThrow=true;
+function attachLiveStream(sid,streamId,uploaded,opts){
+  if(shouldThrow) throw new Error('boom');
+  attachCalls.push({sid,streamId,reconnecting:!!(opts&&opts.reconnecting)});
+}
+fireServerTurnStarted({data:JSON.stringify({stream_id:'stream-2',pending_started_at:200,recovered:true})},'s1');
+const afterThrowHasInflight=Object.prototype.hasOwnProperty.call(INFLIGHT,'s1');
+shouldThrow=false;
+function api(url){
+  if(url.includes('messages=0')) return Promise.resolve({session:{session_id:'s1',active_stream_id:'stream-2',tool_calls:[],last_usage:{},message_count:1}});
+  return Promise.resolve({session:{session_id:'s1',active_stream_id:'stream-2',tool_calls:[],last_usage:{},message_count:1,messages:[{role:'user',content:'history',_ts:10}]}});
+}
+(async()=>{
+  await loadSession('s1',{force:true});
+  const reattachCalls=attachCalls.slice();
+  // Local pre-start entry must survive a synchronous attachLiveStream throw.
+  shouldThrow=true;
+  const local={messages:[{role:'user',content:'NEW',_ts:200,_pending:true}],toolCalls:[]};
+  INFLIGHT.s1=local;
+  S.busy=true;S.activeStreamId=null;S.session.active_stream_id=null;
+  fireServerTurnStarted({data:JSON.stringify({stream_id:'stream-3',pending_started_at:300})},'s1');
+  process.stdout.write(JSON.stringify({
+    afterThrowHasInflight,
+    reattachCalls,
+    keptLocal:INFLIGHT.s1===local,
+  }));
+})().catch(e=>{console.error(String(e&&e.stack||e));process.exit(1);});
+"""
+    )
+    out = _node(script)
+    assert out["afterThrowHasInflight"] is False, out
+    assert out["reattachCalls"] == [{"sid": "s1", "streamId": "stream-2", "reconnecting": True}], out
+    assert out["keptLocal"] is True, out
 
 
 def test_server_turn_started_with_live_token_still_merges_server_pending_prompt():
