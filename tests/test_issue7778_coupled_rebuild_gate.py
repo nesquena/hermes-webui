@@ -422,8 +422,9 @@ function _setCompressionSessionLock() {}
 function _captureWorklogDetailDisclosureState() { return null; }
 function _handoffStateForCurrentSession() { return null; }
 function _getVisibleMessagesWithIdx() { return [{ rawIdx: 0, m: S.messages[0] }]; }
+let VIRTUALIZED = true;
 function _currentMessageVirtualWindow() {
-  return { virtualized: false, start: 0, end: 1, topPad: 0, bottomPad: 0, total: 1, tailStart: 1 };
+  return { virtualized: VIRTUALIZED, start: 0, end: 1, topPad: 0, bottomPad: 0, total: 1, tailStart: 1 };
 }
 function _messageVirtualKeepTailCount() { return 0; }
 function _messageVirtualWindowKeyFor() { return 'w1'; }
@@ -707,6 +708,53 @@ out.stashFastPath.restore={
 };
 includeStashMarker=false;
 
+// ── Control 4: virtualization gates the cache-sync sweep ───────────────────
+// Same rebuild, same warm entry, only `virtualized` differs. A non-virtualized
+// render must not invoke the cache pass (no extra cache-selector query) and
+// must still highlight the block synchronously via highlightCode.
+function seedWarmEntry(){
+  const key = 'html\0' + RAW_FENCE;
+  const html = Prism.highlight(RAW_FENCE, Prism.languages.html, 'html')
+    + '<span class="token cache-marker-nv"></span>';
+  _codeHighlightCache.set(key, { html, sig: _prismGrammarSignature() });
+  _codeHighlightCacheBytes = _codeHighlightCacheUtf8Bytes(key) + _codeHighlightCacheUtf8Bytes(html);
+}
+function runCacheGateArm(virtualized){
+  VIRTUALIZED = virtualized;
+  _sessionHtmlCache.clear();
+  _sessionHtmlCacheSid = 'sid-OTHER';
+  S.session.session_id = 'sid-GATE';
+  _codeHighlightCache.clear();
+  _codeHighlightCacheBytes = 0;
+  seedWarmEntry();
+  let selectorQueries = 0;
+  const origQSA = inner.querySelectorAll;
+  inner.querySelectorAll = function(sel){
+    if (String(sel).indexOf('pre code:not([data-highlighted])') >= 0) selectorQueries++;
+    return origQSA.call(this, sel);
+  };
+  let restoreError = null;
+  try {
+    renderMessages({});
+  } catch (e) {
+    restoreError = String(e && e.stack || e);
+  } finally {
+    inner.querySelectorAll = origQSA;
+  }
+  const b = codeBlock();
+  return {
+    restoreError,
+    selectorQueries,
+    blockMarked: !!(b && b.dataset.highlighted === '1'),
+    cacheMarkerPresent: !!(b && b.innerHTML.indexOf('cache-marker-nv') >= 0),
+    keywordTokens: b ? tokenStats(b.innerHTML).keyword : -1,
+  };
+}
+out.cacheGate = {
+  nonvirtualized: runCacheGateArm(false),
+  virtualized: runCacheGateArm(true),
+};
+
 console.log(JSON.stringify(out));
 """
 
@@ -918,4 +966,44 @@ def test_armed_render_stash_publishes_and_same_input_render_hits_fast_path(drive
     )
     assert restore["selectorTokens"] > 0, (
         "the restored block has no selector tokens under the advanced grammar"
+    )
+
+
+def test_virtualization_gates_the_cache_sync_sweep(driver_path):
+    """Control 4: a populated cache must not add a cache-selector sweep to a
+    non-virtualized rebuild; the same rebuild under a virtualized window
+    applies the warm entry synchronously before highlightCode.
+
+    Both arms are the real renderMessages() with the same inputs and the same
+    warm per-block cache entry — only `virtualized` differs. A missing
+    virtualization gate makes the non-virtualized arm apply the cached HTML
+    and report a second selector query.
+    """
+    out = _run(driver_path)["cacheGate"]
+    nv = out["nonvirtualized"]
+    v = out["virtualized"]
+    assert nv["restoreError"] is None, (
+        f"the non-virtualized renderMessages() threw: {nv['restoreError']}"
+    )
+    assert v["restoreError"] is None, (
+        f"the virtualized renderMessages() threw: {v['restoreError']}"
+    )
+    assert nv["cacheMarkerPresent"] is False, (
+        "the non-virtualized rebuild applied the cached HTML — the cache pass "
+        "is not gated on virtualWindow.virtualized"
+    )
+    assert nv["selectorQueries"] == 1, (
+        "expected only highlightCode's selector query on a non-virtualized "
+        f"rebuild, observed {nv['selectorQueries']} cache-selector queries"
+    )
+    assert nv["blockMarked"] is True and nv["keywordTokens"] > 0, (
+        "the non-virtualized rebuild did not sync-highlight the block"
+    )
+    assert v["cacheMarkerPresent"] is True, (
+        "the virtualized warm rebuild did not apply the cached block before "
+        "the sync highlight"
+    )
+    assert v["selectorQueries"] == 2, (
+        "expected the cache pass plus highlightCode (2 selector queries) on "
+        f"the virtualized warm rebuild, observed {v['selectorQueries']}"
     )

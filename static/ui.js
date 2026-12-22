@@ -23567,7 +23567,12 @@ function renderMessages(options){
   // review fix for #7778 round-4: running the cache pass AFTER highlightCode
   // could never hit, because the sync highlight stamps every block
   // data-highlighted='1' first.
-  if(typeof _applyCachedCodeHighlights==='function') _applyCachedCodeHighlights(inner);
+  // Only a virtualized rebuild can paint its rows before the deferred Prism
+  // pass runs; a full (non-virtualized) render highlights synchronously in
+  // the same turn below and gets nothing from this extra selector sweep.
+  // Gate the sweep on virtualization so a populated cache never adds a
+  // second querySelectorAll pass to full transcript renders (#7778).
+  if(virtualWindow.virtualized&&typeof _applyCachedCodeHighlights==='function') _applyCachedCodeHighlights(inner);
   // Synchronously highlight code blocks, initialize structured tree views, and attach
   // copy buttons BEFORE the frame is painted so virtualized transcripts do not paint
   // unhighlighted raw text for one frame when scrolled into view (#7752).

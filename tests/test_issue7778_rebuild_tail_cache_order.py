@@ -116,6 +116,7 @@ function makePre() {
     nodeName: 'PRE',
     tagName: 'PRE',
     className: '',
+    classList: { add() {}, remove() {}, contains() { return false; } },
     _attrs: {},
     hasAttribute(n) { return Object.prototype.hasOwnProperty.call(this._attrs, n); },
     setAttribute(n, v) { this._attrs[n] = String(v); },
@@ -132,6 +133,7 @@ function makeCodeBlock(cls, text, inner) {
     textContent: text,
     _innerHTML: inner,
     dataset: {},
+    classList: { add() {}, remove() {}, contains() { return false; } },
     parentElement: pre,
     get innerHTML() { return this._innerHTML; },
     set innerHTML(v) { this._innerHTML = String(v); },
@@ -193,12 +195,14 @@ const REGION = uiSrc.slice(iStart, iEnd);
 const regionHasCachePass = REGION.indexOf('_applyCachedCodeHighlights(inner)') >= 0;
 const regionHasSyncHighlight = REGION.indexOf('highlightCode(inner)') >= 0;
 
-// The region is executed as-is. The identifiers it reads are supplied here.
+// The region is executed as-is. The identifiers it reads are supplied here —
+// `virtualWindow` included, since the cache pass is gated on virtualization.
 const runRegion = new Function(
   'inner', 'sid', 'INFLIGHT', 'hasTransientTranscriptUi',
   'highlightCode', 'addCopyButtons', 'initTreeViews',
   '_applyCachedCodeHighlights', '_captureMessageRecoveryOwnership',
   '_scrollAfterMessageRender', 'preserveScroll', 'scrollSnapshot',
+  'virtualWindow',
   REGION
 );
 
@@ -217,7 +221,8 @@ runRegion(
   container, 'sid-A', {}, false,
   highlightCode, addCopyButtons, initTreeViews,
   _applyCachedCodeHighlights, _captureMessageRecoveryOwnership,
-  _scrollAfterMessageRender, false, null
+  _scrollAfterMessageRender, false, null,
+  { virtualized: true }
 );
 
 const out = {};
@@ -229,6 +234,38 @@ out.cacheMarkerPresent = block.innerHTML.indexOf(CACHE_MARKER) >= 0;
 out.blockMarked = block.dataset.highlighted === '1';
 out.prismCallsOnBlock = prismCalls.filter((c) => c === block).length;
 out.prismCallsTotal = prismCalls.length;
+
+// ── Non-virtualized control: the same production region, but the window is not
+// virtualized. The cache pass must not run (no extra selector sweep), while the
+// synchronous highlightCode still highlights the block.
+let cachePassCalls = 0;
+const countingCachePass = function (containerArg) {
+  cachePassCalls++;
+  return _applyCachedCodeHighlights(containerArg);
+};
+const block2 = makeCodeBlock('language-html', RAW_FENCE, '');
+const container2 = makeContainer(block2);
+let selectorQueries = 0;
+const baseQuery = container2.querySelectorAll;
+container2.querySelectorAll = function (sel) {
+  selectorQueries++;
+  return baseQuery.call(this, sel);
+};
+const prismBefore = prismCalls.length;
+runRegion(
+  container2, 'sid-A', {}, false,
+  highlightCode, addCopyButtons, initTreeViews,
+  countingCachePass, _captureMessageRecoveryOwnership,
+  _scrollAfterMessageRender, false, null,
+  { virtualized: false }
+);
+out.nonVirtualized = {
+  cachePassCalls,
+  selectorQueries,
+  blockMarked: block2.dataset.highlighted === '1',
+  cacheMarkerPresent: block2.innerHTML.indexOf(CACHE_MARKER) >= 0,
+  prismCallsOnBlock: prismCalls.slice(prismBefore).filter((c) => c === block2).length,
+};
 
 console.log(JSON.stringify(out));
 """
@@ -294,4 +331,36 @@ def test_the_cached_block_is_restored_without_a_second_prism_pass(driver_path):
     assert out["blockMarked"] is True, (
         "the rebuilt block is not stamped data-highlighted='1' after the "
         "rebuild tail ran"
+    )
+
+
+def test_non_virtualized_rebuild_skips_the_cache_pass(driver_path):
+    """The cache-sync pass is gated on a virtualized window (#7778).
+
+    A full (non-virtualized) render runs the synchronous highlightCode in the
+    same turn, so the cache sweep has nothing to paint earlier; it must not
+    add a second cache-selector query to the DOM. The same production region,
+    run with virtualized:false, must not invoke the cache pass at all, while
+    the synchronous highlight still stamps and tokenizes the block.
+    """
+    out = _run(driver_path)["nonVirtualized"]
+    assert out["cachePassCalls"] == 0, (
+        "the cache pass ran on a non-virtualized rebuild — the render caller "
+        "must gate it on virtualWindow.virtualized"
+    )
+    assert out["selectorQueries"] == 1, (
+        "expected exactly the sync highlightCode selector query on a "
+        f"non-virtualized rebuild, observed {out['selectorQueries']} "
+        "querySelectorAll call(s) — the cache sweep added a second scan"
+    )
+    assert out["cacheMarkerPresent"] is False, (
+        "the non-virtualized rebuild applied cached HTML — the cache pass "
+        "should not have run"
+    )
+    assert out["blockMarked"] is True, (
+        "the non-virtualized rebuild did not synchronously highlight the block"
+    )
+    assert out["prismCallsOnBlock"] == 1, (
+        "the non-virtualized rebuild should tokenize the block once via the "
+        f"synchronous highlightCode, observed {out['prismCallsOnBlock']} Prism call(s)"
     )
