@@ -3392,7 +3392,7 @@ async function loadSession(sid){
         return;
       }
       _mF=true;
-      S.messages=inflightMessages;
+      if(INFLIGHT[sid])S.messages=inflightMessages;
     }
     if (!_isCurrentLoad()) {
       _rearmActiveSessionStream();
@@ -4480,6 +4480,7 @@ async function _ensureMessagesLoaded(sid, opts) {
   // The server now counts msg_limit by visible transcript rows by default; keep
   // the flag for compatibility with mixed-version deployments.
   const expandParam = boundedReloadLimit ? '&expand_renderable=1' : '';
+  const _sessionAtStart = S.session;
   let data;
   try {
     data = await api(
@@ -4492,6 +4493,27 @@ async function _ensureMessagesLoaded(sid, opts) {
   if (!_ownsLoad()) return;
   // Guard: api() may have redirected (401) and returned undefined.
   if (!data || !data.session) return;
+  const _settledDuringMsgs = !!(
+    _sessionAtStart &&
+    S.session &&
+    S.session.session_id === sid &&
+    S.session !== _sessionAtStart &&
+    !(typeof INFLIGHT !== 'undefined' && INFLIGHT && INFLIGHT[sid]) &&
+    !S.busy &&
+    !S.activeStreamId &&
+    Array.isArray(S.messages) &&
+    S.messages.length > 0 &&
+    !S.messages.some(m => m && (m._live || m._pending))
+  );
+  if (_settledDuringMsgs) {
+    const _curGen = Number(S.session.transcript_generation) || 0;
+    const _respGen = Number(data.session.transcript_generation) || 0;
+    const _curCount = Number(S.session.message_count) || S.messages.length;
+    const _respCount = Number(data.session.message_count) || (Array.isArray(data.session.messages) ? data.session.messages.length : 0);
+    if (_curGen > _respGen || (_curGen === _respGen && _curCount > _respCount)) {
+      return;
+    }
+  }
   _messagesTruncated = !!data.session._messages_truncated;
   _oldestIdx = data.session._messages_offset || 0;
   _msgLimitMax = data.session._msg_limit_max || _MSG_LIMIT_MAX;
@@ -5708,6 +5730,7 @@ function _snapshotLiveTurnBeforeMsgs(sid, a, ctx) {
     preStart: !!(ctx && ctx.preStart),
     pendingMsg: same ? String(S.session.pending_user_message || '').trim() : '',
     pendingStarted: same ? (Number(S.session.pending_started_at) || 0) : 0,
+    sessionObj: same ? S.session : null,
   };
 }
 
@@ -5911,9 +5934,13 @@ function _reconcileEndedInflightAfterMsgs(sid, activeStreamId, snap, failed, sam
     delete S.session.pending_user_source;
     delete S.session.runtime_journal_snapshot;
   }
+  const settledByDone = !!(snap && snap.sessionObj && S.session && S.session.session_id === sid && S.session !== snap.sessionObj);
   if (failed) {
     S.messages = (Array.isArray(S.messages) ? S.messages : []).filter(m => m && !m._live && !m._pending);
-    S.toolCalls = [];
+    if (!S.messages.length && snap && Array.isArray(snap.inflightMessages)) {
+      S.messages = snap.inflightMessages.filter(m => m && !m._live && !m._pending);
+    }
+    if (!settledByDone) S.toolCalls = [];
   }
   if (typeof _hydrateTodosFromSession === 'function') _hydrateTodosFromSession(S.session);
   S.busy = false;

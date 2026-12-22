@@ -2209,3 +2209,147 @@ S.session={...meta};S.activeStreamId=null;S.busy=false;
         {"sid": "s1", "streamId": "stream-2", "uploaded": ["new.png"], "reconnecting": True}
     ], out["attachCalls"]
 
+
+@pytest.mark.parametrize("msgs_outcome", ["rejected", "stale-success"])
+def test_done_arriving_during_messages_wait_is_not_hidden_by_reject_or_stale_success(msgs_outcome):
+    """If done renders the completed prompt/answer, replaces S.session, and deletes
+    INFLIGHT[sid] while messages=1 is pending, neither a failed fetch nor a stale
+    pre-done response may hide the completed turn or wipe its toolCalls."""
+    script = (
+        _prelude()
+        + f"""
+const OUTCOME={json.dumps(msgs_outcome)};
+const HIST=[{{role:'user',content:'history',_ts:10}},{{role:'assistant',content:'historical answer',_ts:11}}];
+const DONE_MSGS=[...HIST,{{role:'user',content:'NEW',_ts:200}},{{role:'assistant',content:'FINAL ANSWER',_ts:205}}];
+const META={{session_id:'s1',active_stream_id:'stream-1',tool_calls:[],last_usage:{{}},message_count:2,transcript_generation:0}};
+let deliverMsgs=null;
+function api(url){{
+  if(url.includes('messages=0')) return Promise.resolve({{session:{{...META}}}});
+  if(url.includes('messages=1')) return new Promise((res,rej)=>{{
+    deliverMsgs=()=>OUTCOME==='rejected'
+      ? rej(new Error('network down'))
+      : res({{session:{{...META,active_stream_id:null,message_count:2,transcript_generation:0,messages:HIST.map(m=>({{...m}}))}}}});
+  }});
+  throw new Error('unexpected '+url);
+}}
+(async()=>{{
+  S.session={{...META}};S.busy=true;S.activeStreamId='stream-1';S.messages=HIST.map(m=>({{...m}}));
+  INFLIGHT.s1={{streamId:'stream-1',toolCalls:[],messages:[...HIST,{{role:'user',content:'NEW',_ts:200,_pending:true}},{{role:'assistant',content:'partial',_live:true}}]}};
+  let err=null;
+  const loading=loadSession('s1',{{force:true}}).catch(e=>{{err=String(e&&e.message||e);}});
+  await new Promise(r=>setImmediate(r));
+  // Simulate done arriving mid-fetch.
+  S.session={{...META,active_stream_id:null,message_count:4,transcript_generation:0}};
+  S.messages=DONE_MSGS.map(m=>({{...m}}));
+  S.toolCalls=[{{name:'bash',tid:'tc-done'}}];
+  delete INFLIGHT.s1;S.activeStreamId=null;S.busy=false;
+  deliverMsgs();
+  await loading;
+  process.stdout.write(JSON.stringify({{
+    err,
+    loading:_loadingSessionId||null,
+    busy:S.busy,
+    activeStreamId:S.activeStreamId,
+    messageCount:S.session.message_count,
+    toolCalls:S.toolCalls,
+    rows:view(S.messages),
+  }}));
+}})().catch(e=>{{console.error(String(e&&e.stack||e));process.exit(1);}});
+"""
+    )
+    out = _node(script)
+    assert out["err"] is None, out
+    assert out["loading"] is None, out
+    assert out["busy"] is False, out
+    assert out["activeStreamId"] is None, out
+    assert out["messageCount"] == 4, out
+    assert out["toolCalls"] == [{"name": "bash", "tid": "tc-done"}], out
+    assert [r["content"] for r in out["rows"]] == ["history", "historical answer", "NEW", "FINAL ANSWER"], out
+
+
+@pytest.mark.parametrize("case", ["fresh-count", "higher-gen"])
+def test_fresh_messages_response_after_done_is_still_adopted(case):
+    """A messages=1 response at least as fresh as the done-settled session (equal
+    or higher message_count, or higher transcript_generation) must still be adopted."""
+    script = (
+        _prelude()
+        + f"""
+const CASE={json.dumps(case)};
+const HIST=[{{role:'user',content:'history',_ts:10}},{{role:'assistant',content:'historical answer',_ts:11}}];
+const FRESH_MSGS=CASE==='higher-gen'
+  ? [{{role:'user',content:'rewritten',_ts:300}}]
+  : [...HIST,{{role:'user',content:'NEW',_ts:200}},{{role:'assistant',content:'SERVER FINAL',_ts:206}}];
+const META={{session_id:'s1',active_stream_id:'stream-1',tool_calls:[],last_usage:{{}},message_count:2,transcript_generation:0}};
+let deliverMsgs=null;
+function api(url){{
+  if(url.includes('messages=0')) return Promise.resolve({{session:{{...META}}}});
+  if(url.includes('messages=1')) return new Promise(res=>{{
+    deliverMsgs=()=>res({{session:{{
+      ...META,
+      active_stream_id:null,
+      message_count:CASE==='higher-gen'?1:4,
+      transcript_generation:CASE==='higher-gen'?1:0,
+      messages:FRESH_MSGS.map(m=>({{...m}})),
+    }}}});
+  }});
+  throw new Error('unexpected '+url);
+}}
+(async()=>{{
+  S.session={{...META}};S.busy=true;S.activeStreamId='stream-1';S.messages=HIST.map(m=>({{...m}}));
+  INFLIGHT.s1={{streamId:'stream-1',toolCalls:[],messages:[...HIST,{{role:'user',content:'NEW',_ts:200,_pending:true}}]}};
+  const loading=loadSession('s1',{{force:true}});
+  await new Promise(r=>setImmediate(r));
+  S.session={{...META,active_stream_id:null,message_count:4,transcript_generation:0}};
+  S.messages=[...HIST,{{role:'user',content:'NEW',_ts:200}},{{role:'assistant',content:'OLD FINAL',_ts:205}}];
+  delete INFLIGHT.s1;S.activeStreamId=null;S.busy=false;
+  deliverMsgs();
+  await loading;
+  process.stdout.write(JSON.stringify({{rows:view(S.messages)}}));
+}})().catch(e=>{{console.error(String(e&&e.stack||e));process.exit(1);}});
+"""
+    )
+    out = _node(script)
+    if case == "higher-gen":
+        assert [r["content"] for r in out["rows"]] == ["rewritten"], out
+    else:
+        assert [r["content"] for r in out["rows"]] == ["history", "historical answer", "NEW", "SERVER FINAL"], out
+
+
+def test_failed_messages_after_start_rejected_falls_back_to_non_live_history():
+    """If messages=1 rejects after a rejected start (no done) while S.messages is
+    empty, _reconcileEndedInflightAfterMsgs falls back to non-live/non-pending rows
+    from snap.inflightMessages."""
+    script = (
+        _prelude()
+        + """
+const HIST=[{role:'user',content:'history',_ts:10},{role:'assistant',content:'historical answer',_ts:11}];
+const META={session_id:'s1',active_stream_id:'stream-1',tool_calls:[],last_usage:{},message_count:2};
+let failMsgs=null;
+function api(url){
+  if(url.includes('messages=0')) return Promise.resolve({session:{...META}});
+  if(url.includes('messages=1')) return new Promise((_,rej)=>{failMsgs=()=>rej(new Error('network down'));});
+  throw new Error('unexpected '+url);
+}
+(async()=>{
+  S.session={...META};S.busy=true;S.activeStreamId='stream-1';S.messages=[];
+  INFLIGHT.s1={streamId:'stream-1',toolCalls:[{name:'t',tid:'1'}],
+    messages:[...HIST,{role:'user',content:'REJECTED',_ts:200,_pending:true},{role:'assistant',content:'ghost',_live:true}]};
+  const loading=loadSession('s1',{force:true});
+  await new Promise(r=>setImmediate(r));
+  delete INFLIGHT.s1;S.activeStreamId=null;S.busy=false;
+  failMsgs();
+  await loading;
+  process.stdout.write(JSON.stringify({
+    busy:S.busy,
+    activeStreamId:S.activeStreamId,
+    toolCalls:S.toolCalls,
+    rows:view(S.messages),
+  }));
+})().catch(e=>{console.error(String(e&&e.stack||e));process.exit(1);});
+"""
+    )
+    out = _node(script)
+    assert out["busy"] is False, out
+    assert out["activeStreamId"] is None, out
+    assert out["toolCalls"] == [], out
+    assert [r["content"] for r in out["rows"]] == ["history", "historical answer"], out
