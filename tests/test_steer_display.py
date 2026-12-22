@@ -664,10 +664,10 @@ def test_processing_prompt_heartbeat_wiring():
     wire = msgs[wire_idx:wire_idx + 6000]
     assert "_processingPromptTimer=setTimeout(_processingPromptTick,1000)" in wire, \
         "heartbeat must tick once a second (setTimeout chain, not setInterval)"
-    assert "_line.textContent='Processing Prompt …'" in wire, \
-        "heartbeat line must read 'Processing Prompt …'"
-    assert "_blocks.appendChild(_line)" in wire, \
-        "heartbeat line must go into the live turn blocks (the stream, not a tool entry)"
+    assert "assistantText+=" in wire and "'Processing Prompt …\\n'" in wire, \
+        "heartbeat line must append into assistantText (source text, survives rebuilds)"
+    assert "syncInflightAssistantMessage()" in wire, \
+        "heartbeat must sync the inflight assistant message"
     assert "_terminalStateReached||_streamFinalized" in wire, \
         "heartbeat must not append after the stream finalizes"
     # Stopped on done and error.
@@ -678,11 +678,11 @@ def test_processing_prompt_heartbeat_wiring():
     assert "_stopProcessingPromptHeartbeat();" in msgs[err_idx:err_idx + 300], \
         "error handler must stop the heartbeat"
     # Per-steer: promotion starts a 10-second "Processing Steer N" once-per-second
-    # timer in the main stream (one steer at a time).
+    # timer into assistantText (one steer at a time).
     assert "_startSteerProcessing(_steerProcessingCount)" in msgs, \
         "drain promotion must start the per-steer processing timer"
-    assert "_line.textContent='Processing Steer '+n+' …'" in wire, \
-        "per-steer line must read 'Processing Steer N …'"
+    assert "'Processing Steer '+n+' …\\n'" in wire, \
+        "per-steer line must append into assistantText"
     assert "if(_ticks<10)" in wire, \
         "per-steer processing must run ten seconds then stop"
     assert "_stopSteerProcessing();" in msgs[done_idx:done_idx + 200], \

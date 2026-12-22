@@ -6867,14 +6867,14 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     };
     const _appendProcessingPromptLine=()=>{
       if(_terminalStateReached||_streamFinalized) return;
+      // Append into assistantText (the live turn's source text), NOT raw DOM:
+      // renderMessages rebuilds the live turn from assistantText, so raw DOM
+      // lines are wiped on every rebuild (the "output disappeared" bug), and
+      // the row is created from displayText immediately (no start delay).
       try{
-        const _lt=document.getElementById('liveAssistantTurn');
-        const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
-        if(!_blocks) return;
-        const _line=document.createElement('div');
-        _line.className='processing-prompt-line';
-        _line.textContent='Processing Prompt …';
-        _blocks.appendChild(_line);
+        assistantText+=(assistantText&&!assistantText.endsWith('\n')?'\n':'')+'Processing Prompt …\n';
+        if(typeof syncInflightAssistantMessage==='function') syncInflightAssistantMessage();
+        if(typeof _scheduleRender==='function') _scheduleRender();
       }catch(_){}
     };
     const _processingPromptTick=()=>{
@@ -6900,14 +6900,11 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       let _ticks=0;
       const _steerTick=()=>{
         if(_terminalStateReached||_streamFinalized) return;
+        // Into assistantText (source text), not raw DOM — survives rebuilds.
         try{
-          const _lt=document.getElementById('liveAssistantTurn');
-          const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
-          if(!_blocks) return;
-          const _line=document.createElement('div');
-          _line.className='processing-steer-line';
-          _line.textContent='Processing Steer '+n+' …';
-          _blocks.appendChild(_line);
+          assistantText+=(assistantText&&!assistantText.endsWith('\n')?'\n':'')+'Processing Steer '+n+' …\n';
+          if(typeof syncInflightAssistantMessage==='function') syncInflightAssistantMessage();
+          if(typeof _scheduleRender==='function') _scheduleRender();
         }catch(_){}
         _ticks++;
         if(_ticks<10) _steerProcessingTimer=setTimeout(_steerTick,1000);
