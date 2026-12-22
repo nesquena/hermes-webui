@@ -6824,6 +6824,7 @@ def _persistent_reasoning_offered(model, provider, base_url) -> bool:
     try:
         from api.profiles import expand_profile_config, get_active_hermes_home
         from hermes_cli.reasoning_persistent import persistent_available
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
         if not provider:
             _, provider, resolved_base_url = resolve_model_provider(model)
@@ -6858,12 +6859,18 @@ def _persistent_reasoning_offered(model, provider, base_url) -> bool:
             entry = providers.get(provider) if isinstance(providers, dict) else None
             if isinstance(entry, dict):
                 provider_cfg = entry
-        return bool(persistent_available(
-            provider,
-            model,
-            base_url=base_url or provider_cfg.get("base_url") or model_cfg.get("base_url"),
-            api_mode=_custom_record_api_mode(provider_cfg) or _custom_record_api_mode(model_cfg),
-        ))
+        # The rule reads the account catalog from the Hermes home; if this
+        # profile's home can't be set, the mode isn't offered.
+        token = set_hermes_home_override(str(home))
+        try:
+            return bool(persistent_available(
+                provider,
+                model,
+                base_url=base_url or provider_cfg.get("base_url") or model_cfg.get("base_url"),
+                api_mode=_custom_record_api_mode(provider_cfg) or _custom_record_api_mode(model_cfg),
+            ))
+        finally:
+            reset_hermes_home_override(token)
     except ImportError:
         pass
     except Exception:
@@ -7202,11 +7209,7 @@ def get_reasoning_status(
         provider_id=resolve_provider,
         base_url=resolve_base_url,
     )
-    from api.profiles import get_active_hermes_home, hermes_home_scope
-
-    # The persistent-mode rule reads the account catalog from the Hermes home.
-    with hermes_home_scope(get_active_hermes_home()):
-        persistent = _persistent_reasoning_offered(resolve_model, resolve_provider, base_url)
+    persistent = _persistent_reasoning_offered(resolve_model, resolve_provider, base_url)
     if persistent:
         supported_efforts = [*supported_efforts, PERSISTENT_REASONING_EFFORT]
     # supports_thinking_toggle: can the user turn thinking on/off at all? An

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import shutil
 import subprocess
@@ -68,14 +69,16 @@ def agent_stubs(monkeypatch):
     monkeypatch.setitem(sys.modules, "agent.reasoning_effort", reasoning_effort)
     monkeypatch.setitem(sys.modules, "agent", agent)
     monkeypatch.setitem(sys.modules, "agent.models_dev", models_dev)
+    try:
+        importlib.import_module("hermes_constants")
+    except ImportError:  # No Agent installed, as in CI.
+        homes = [str(profiles.get_active_hermes_home())]
+        constants = types.ModuleType("hermes_constants")
+        constants.get_hermes_home = lambda: Path(homes[-1])
+        constants.set_hermes_home_override = homes.append
+        constants.reset_hermes_home_override = lambda _token: homes.pop()
+        monkeypatch.setitem(sys.modules, "hermes_constants", constants)
     return rule
-
-
-def _agent_with_home_override():
-    hermes_constants = pytest.importorskip("hermes_constants")
-    if not hasattr(hermes_constants, "set_hermes_home_override"):
-        pytest.skip("Hermes Agent has no context-local home override")
-    return hermes_constants
 
 
 _RELAY = "https://relay.example/v1"
@@ -324,10 +327,22 @@ def test_status_read_expands_the_endpoint_from_the_active_profile_env(
     assert status["reasoning_effort"] == ("persistent" if offered else "max")
 
 
+def test_persistent_is_not_offered_when_the_profile_home_cannot_be_set(monkeypatch):
+    def refuse(_home):
+        raise RuntimeError("profile switch refused")
+
+    monkeypatch.setattr("hermes_constants.set_hermes_home_override", refuse)
+    status = config.get_reasoning_status(
+        model_id="gpt-6.3-astra", provider_id="openai-codex", effort_override="persistent"
+    )
+    assert "persistent" not in status["supported_efforts"]
+    assert status["reasoning_effort"] == "max"
+
+
 def test_status_read_checks_the_route_under_the_active_profile(
     isolated_reasoning_profiles, agent_stubs, monkeypatch
 ):
-    hermes_constants = _agent_with_home_override()
+    hermes_constants = importlib.import_module("hermes_constants")
     _root, work = isolated_reasoning_profiles
     monkeypatch.setattr(profiles, "_active_profile", "work")
     seen = []
