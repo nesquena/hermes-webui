@@ -12608,6 +12608,20 @@ def _parse_msg_limit(raw):
     return max(1, min(value, _MAX_MSG_LIMIT))
 
 
+def _window_has_final_exchange(rows) -> bool:
+    """True when a tail window holds its last assistant row and that row's prompt.
+
+    Regenerating keeps the prompt on screen and drops what follows, so a window
+    that starts mid-turn cannot drive it. The browser then widens the window
+    instead (#9731).
+    """
+    roles = [row.get("role") if isinstance(row, dict) else None for row in rows or []]
+    if "assistant" not in roles:
+        return False
+    last_assistant = len(roles) - 1 - roles[::-1].index("assistant")
+    return "user" in roles[:last_assistant]
+
+
 def _resolve_effective_msg_limit(raw_limit):
     """Resolve the effective ``msg_limit`` for ``GET /api/session``.
 
@@ -17693,6 +17707,12 @@ def _handle_session_get(handler, parsed) -> bool:
     # the flag no longer changes the server-side pagination semantics.
     _expand_renderable = query.get("expand_renderable", [None])[0]
     expand_renderable = str(_expand_renderable).strip() in ("1", "true", "True")
+    # ?regeneration=1 (#9731) asks a tail-window load for regeneration authority.
+    # The revision still hashes the server's full canonical transcript; only the
+    # response is windowed. Older pages (msg_before) never qualify.
+    _regeneration_window = (
+        query.get("regeneration", ["0"])[0] == "1" and msg_before is None
+    )
     try:
         _t1 = _time.monotonic()
         if _diag: _diag.stage("t1_after_get_session_check")
@@ -18204,7 +18224,10 @@ def _handle_session_get(handler, parsed) -> bool:
         if (
             load_messages
             and not raw.get("read_only")
-            and not _truncated
+            and (
+                not _truncated
+                or (_regeneration_window and _window_has_final_exchange(_truncated_msgs))
+            )
             and (not raw.get("is_cli_session") or imported_turn_marker)
         ):
             from api.session_ops import regeneration_authority, regeneration_state
@@ -22226,13 +22249,17 @@ def handle_post(handler, parsed) -> bool:
             )
         from api.config import _evict_session_agent
         _evict_session_agent(body["session_id"])
+        # #9731: the browser's edit flow already holds the rows it keeps, so it
+        # opts out of getting the whole remaining transcript back. Default stays
+        # the full response for other callers.
+        truncated_session = s.compact()
+        if body.get("include_messages") is not False:
+            truncated_session = truncated_session | {"messages": s.messages}
         return j(
             handler,
             {
                 "ok": True,
-                "session": public_session_projection(
-                    s.compact() | {"messages": s.messages}
-                ),
+                "session": public_session_projection(truncated_session),
             },
         )
 

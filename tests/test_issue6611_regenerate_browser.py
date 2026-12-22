@@ -134,14 +134,14 @@ def test_regenerate_response_has_no_truncate_or_generic_send_reentry():
     assert "await send(" not in body
 
 
-def test_regenerate_response_loads_the_full_session_before_requiring_revision():
+def test_regenerate_response_loads_authority_before_requiring_revision():
     source = (ROOT / "static" / "ui.js").read_text(encoding="utf-8")
     body = source[
         source.index("async function regenerateResponse"):
         source.index("// postProcessRenderedMessages")
     ]
     assert "if(!S.session || S.busy || !S.session.regeneration_revision) return;" not in body
-    assert body.index("await _ensureAllMessagesLoaded()") < body.index(
+    assert body.index("await _ensureRegenerationWindowLoaded()") < body.index(
         "if(!S.session.regeneration_revision)"
     )
 
@@ -153,6 +153,7 @@ def test_metadata_without_revision_loads_messages_before_regenerating():
         extract_function(sessions, "_adoptRegenerationRevision"),
         extract_function(sessions, "_ensureMessagesLoaded", "async function"),
         extract_function(sessions, "_ensureAllMessagesLoaded", "async function"),
+        extract_function(sessions, "_ensureRegenerationWindowLoaded", "async function"),
         extract_function(ui, "regenerateResponse", "async function"),
     ])
     script = f"""
@@ -160,7 +161,7 @@ const assert=require('node:assert/strict');
 const window={{}}, INFLIGHT={{}};
 let S, _messagesTruncated, _oldestIdx, _loadingOlder=false;
 let _loadingSessionId='s1', _loadSessionGeneration=1, _msgLimitMax=500;
-const _MSG_LIMIT_MAX=500;
+const _MSG_LIMIT_MAX=500, _INITIAL_MSG_LIMIT=30;
 function _clearSameSessionForceReloadHint(){{}}
 function _messageReloadLimitForSession(){{return 30;}}
 function _syncToolCallsForLoadedMessages(){{}}
@@ -191,8 +192,10 @@ async function startRegeneration(sid,revision){{accepted.push([sid,revision]);}}
     assert.equal(S.session.regeneration_revision,truncated?undefined:'full-revision');
     await regenerateResponse({{closest:()=>({{dataset:{{msgIdx:String(S.messages.length-1)}}}})}});
     assert.deepEqual(accepted,[['s1','full-revision']]);
-    assert.equal(requests.length,truncated?3:2);
-    if(truncated) assert.ok(requests[2].includes('messages=1&resolve_model=0&msg_limit=all'));
+    // The mock withholds the revision from every window, as an older server would:
+    // two windowed tries, then the full load still gets there (#9731).
+    assert.deepEqual(requests.slice(2).map(p=>p.split('msg_limit=')[1]),
+      truncated?['30&regeneration=1','500&regeneration=1','all']:[]);
     assert.equal(_loadingOlder,false);
   }}
   process.stdout.write('metadata -> messages -> regenerate ok (complete and truncated)');
