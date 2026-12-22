@@ -2084,6 +2084,71 @@ def test_reasoning_post_skips_cli_projection_for_webui_native_session(
     assert on_disk["reasoning_effort"] == "high"
 
 
+@pytest.mark.parametrize(
+    "case, enumerations",
+    [
+        ("no_row", 0), ("cli_row", 1), ("blank_source", 1), ("unreadable_db", 1),
+        ("missing_db", 1), ("claude_code", 1),
+    ],
+    ids=["no_row", "cli_row", "blank_source", "unreadable_db", "missing_db", "claude_code"],
+)
+def test_reasoning_post_projection_for_chat_without_messages(
+    tmp_path, monkeypatch, case, enumerations,
+):
+    """#9733: an unsent chat with no state.db row skips the CLI projection; an
+    unknown origin keeps it. Runs the real source read and metadata lookup.
+    """
+    import sqlite3
+
+    session_dir = _isolate_session_store(tmp_path, monkeypatch)
+    _stub_reasoning_profile_side_effects(monkeypatch)
+    db_path = tmp_path / "state.db"
+    monkeypatch.setattr(models, "_active_state_db_path", lambda: db_path)
+    if case == "claude_code":
+        # An import that was cleared after its second save, the one that stamps
+        # the source markers, never ran.
+        session = models.import_cli_session("claude_code_0123abcd", "Imported", [])
+    else:
+        session = models.new_session(workspace=str(tmp_path))
+    sid = session.session_id
+
+    if case == "unreadable_db":
+        db_path.write_bytes(b"not a sqlite database" * 100)
+    elif case != "missing_db":
+        conn = sqlite3.connect(str(db_path))
+        with conn:
+            conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT)")
+            if case in ("cli_row", "blank_source"):
+                source = "cli" if case == "cli_row" else ""
+                conn.execute("INSERT INTO sessions VALUES (?, ?)", (sid, source))
+        conn.close()
+
+    source_tag = {"cli_row": "cli", "claude_code": "claude_code"}.get(case)
+    cli_rows = [{
+        "session_id": sid,
+        "is_cli_session": True,
+        "source_tag": source_tag,
+        "raw_source": source_tag,
+    }] if source_tag else []
+    calls = []
+
+    def _get_cli_sessions(**_kw):
+        calls.append(_kw)
+        return cli_rows
+
+    monkeypatch.setattr(routes, "get_cli_sessions", _get_cli_sessions)
+    monkeypatch.setattr(routes, "lookup_cli_session_row", lambda *_a, **_kw: None)
+    captured = _capture_post(monkeypatch, {"effort": "high", "session_id": sid})
+
+    routes.handle_post(_FakeHandler(b"{}"), SimpleNamespace(path="/api/reasoning"))
+
+    assert captured["status"] == 200, f"expected 200, got {captured}"
+    on_disk = _load_disk_session(session_dir, sid)
+    assert on_disk["reasoning_effort"] == "high"
+    assert len(calls) == enumerations
+    assert on_disk.get("source_tag") == source_tag
+
+
 def test_reasoning_post_recovers_cli_identity_for_legacy_sidecar(
     tmp_path, monkeypatch,
 ):

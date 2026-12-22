@@ -11746,13 +11746,14 @@ def _session_deleted_tombstone_marks_was_webui(sid: str) -> bool:
         return False
 
 
-def _state_db_session_source(sid: str) -> str:
+def _state_db_session_source(sid: str) -> str | None:
     """Return the lowercased ``sessions.source`` for ``sid`` from state.db.
 
     Cheap single-row lookup used to distinguish delegated ``subagent`` children
     (which have a recoverable state.db transcript) from genuinely-deleted WebUI
-    sessions.  Returns "" on any error / missing row so callers fall back to
-    their existing behaviour.
+    sessions.  Returns "" when the database has no such row (or ``sid`` is
+    unsafe), and None when the source is unknown (missing or unreadable
+    database, or a row with a blank source).
     """
     if not sid or not is_safe_session_id(sid):
         return ""
@@ -11760,17 +11761,17 @@ def _state_db_session_source(sid: str) -> str:
         from api.models import _active_state_db_path
         db_path = _active_state_db_path()
         if not db_path or not Path(db_path).exists():
-            return ""
+            return None
         import sqlite3 as _sqlite
         with closing(_sqlite.connect(str(db_path))) as _conn:
             row = _conn.execute(
                 "SELECT source FROM sessions WHERE id = ?", (sid,)
             ).fetchone()
     except Exception:
-        return ""
+        return None
     if not row:
         return ""
-    return str(row[0] or "").strip().lower()
+    return str(row[0] or "").strip().lower() or None
 
 
 def _is_subagent_child_session_id(sid: str) -> bool:
@@ -12068,7 +12069,7 @@ def _claim_or_synthesize_cli_session(sid: str, cli_meta: dict = None):
             _session_index_marks_was_webui(sid)
             or (
                 _session_deleted_tombstone_marks_was_webui(sid)
-                and _state_db_session_source(sid) in ("", "webui", "fork")
+                and _state_db_session_source(sid) in ("", None, "webui", "fork")
             )
         )
         and not _is_subagent_child_session_id(sid)
@@ -21113,13 +21114,19 @@ def handle_post(handler, parsed) -> bool:
                 # markers (is_cli_session, read_only, source_tag, ...). A legacy
                 # imported sidecar can lack every one of those markers, so also
                 # consult the state.db `sessions.source` column: a row whose
-                # source is "webui" is positively native and needs no CLI
-                # re-stamp; any other value (including "", missing row, or an
-                # unknown source) keeps the conservative lookup.
+                # source is "webui" is positively native. #9733: a new chat has
+                # no row until its first send, so an empty chat without one has
+                # no CLI identity to recover, unless its id names a Claude Code
+                # transcript (those never have a row). Everything else, including
+                # an unknown source (None), looks up.
                 _reasoning_cli_meta = {}
                 if (
                     _session_requires_cli_metadata_lookup(reasoning_session)
-                    or _state_db_session_source(session_id) != "webui"
+                    or (_reasoning_source := _state_db_session_source(session_id)) not in ("", "webui")
+                    or (not _reasoning_source and (
+                        getattr(reasoning_session, "messages", None)
+                        or session_id.startswith(f"{CLAUDE_CODE_SOURCE}_")
+                    ))
                 ):
                     _reasoning_cli_meta = _lookup_cli_session_metadata(session_id) or {}
                 with _get_session_agent_lock(session_id):
