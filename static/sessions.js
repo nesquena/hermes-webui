@@ -2788,6 +2788,139 @@ async function _switchProfileForSessionLoad(profile){
   }
 }
 
+// ── Session switch cache ────────────────────────────────────────────────────
+// Opening a conversation costs two awaited GET /api/session calls (metadata,
+// then the messages tail). Switching back to one already loaded in this tab can
+// skip both: keep the last few payloads in memory, render from them, and let
+// the after-paint external-refresh probe re-sync when the server moved on.
+// An entry is only served while the sidebar row is server-idle and still
+// carries the same stamp (message_count / visible_message_count /
+// last_message_at); anything else falls back to the normal network load.
+// Payloads are cloned on serve so render-path mutations never leak back in.
+const _SESSION_SWITCH_CACHE_MAX = 8;
+const _sessionSwitchCache = new Map();
+
+function _sessionSwitchCacheClone(value){
+  if(value == null) return value;
+  try{
+    if(typeof structuredClone === 'function') return structuredClone(value);
+  }catch(_){}
+  try{ return JSON.parse(JSON.stringify(value)); }catch(_){ return null; }
+}
+
+function _sessionSwitchCacheStamp(session){
+  const s = session || {};
+  return {
+    message_count: Number(s.message_count || 0),
+    visible_message_count: Number(s.visible_message_count),
+    last_message_at: Number(s.last_message_at || s.updated_at || 0),
+  };
+}
+
+function _sessionSwitchCacheIdle(session){
+  if(!session || !session.session_id) return false;
+  if(typeof _isServerIdleSessionRow === 'function') return _isServerIdleSessionRow(session);
+  return !session.is_streaming && !session.active_stream_id &&
+    !session.pending_user_message && !session.has_pending_user_message && !session.pending_started_at;
+}
+
+function _sessionSwitchCacheRow(sid){
+  if(typeof _allSessions === 'undefined' || !Array.isArray(_allSessions)) return null;
+  return _allSessions.find(s => s && s.session_id === sid) || null;
+}
+
+function _sessionSwitchCacheTouch(sid, entry){
+  _sessionSwitchCache.delete(sid);
+  _sessionSwitchCache.set(sid, entry);
+  while(_sessionSwitchCache.size > _SESSION_SWITCH_CACHE_MAX){
+    const oldest = _sessionSwitchCache.keys().next().value;
+    _sessionSwitchCache.delete(oldest);
+  }
+}
+
+function _sessionSwitchCacheInvalidate(sid){
+  try{ if(sid) _sessionSwitchCache.delete(sid); }catch(_){}
+}
+
+// Metadata half: stored as soon as the messages=0 payload lands. A fresh
+// metadata payload drops the messages half (it described an older transcript).
+function _sessionSwitchCachePutMeta(sid, data){
+  try{
+    const session = data && data.session;
+    if(!sid || !session || session.session_id !== sid) return;
+    if(!_sessionSwitchCacheIdle(session)){ _sessionSwitchCache.delete(sid); return; }
+    _sessionSwitchCacheTouch(sid, {
+      meta: _sessionSwitchCacheClone(data),
+      stamp: _sessionSwitchCacheStamp(session),
+      msgs: null,
+      limit: null,
+      model_resolved: false,
+    });
+  }catch(_){}
+}
+
+// Messages half: stored on the entry created by the metadata half (same sid),
+// and it becomes the authoritative stamp (the messages payload carries the
+// merged visible count, the sidebar row compares against it).
+function _sessionSwitchCachePutMessages(sid, data, limit){
+  try{
+    const session = data && data.session;
+    if(!sid || !session || session.session_id !== sid) return;
+    if(!_sessionSwitchCacheIdle(session)){ _sessionSwitchCache.delete(sid); return; }
+    const entry = _sessionSwitchCache.get(sid);
+    const stamp = _sessionSwitchCacheStamp(session);
+    if(!entry || !entry.meta) return;
+    entry.msgs = _sessionSwitchCacheClone(data);
+    entry.limit = limit === undefined ? null : limit;
+    entry.stamp = stamp;
+    _sessionSwitchCacheTouch(sid, entry);
+  }catch(_){}
+}
+
+// Deferred model resolution lands after the first load; fold it into the
+// cached metadata so a cache hit can skip the resolve_model round trip.
+function _sessionSwitchCachePutResolvedModel(sid, session){
+  try{
+    const entry = _sessionSwitchCache.get(sid);
+    if(!entry || !entry.meta || !entry.meta.session || !session) return;
+    const target = entry.meta.session;
+    ['model','model_provider','context_length','threshold_tokens','last_prompt_tokens','post_compression_context_tokens_estimate']
+      .forEach(k => { if(session[k] !== undefined) target[k] = session[k]; });
+    entry.model_resolved = true;
+  }catch(_){}
+}
+
+// Lookup: both halves present, sidebar row server-idle, same stamp.
+function _sessionSwitchCacheLookup(sid){
+  try{
+    if(!sid) return null;
+    const entry = _sessionSwitchCache.get(sid);
+    if(!entry || !entry.meta || !entry.msgs) return null;
+    const row = _sessionSwitchCacheRow(sid);
+    if(!_sessionSwitchCacheIdle(row)) return null;
+    const rowStamp = _sessionSwitchCacheStamp(row);
+    if(rowStamp.last_message_at !== entry.stamp.last_message_at) return null;
+    const countMatches = rowStamp.message_count === entry.stamp.message_count;
+    const visibleMatches = Number.isFinite(rowStamp.visible_message_count) &&
+      rowStamp.visible_message_count === entry.stamp.visible_message_count;
+    if(!countMatches && !visibleMatches) return null;
+    _sessionSwitchCacheTouch(sid, entry);
+    return entry;
+  }catch(_){ return null; }
+}
+
+function _sessionSwitchCacheMessages(sid, limit){
+  try{
+    const entry = _sessionSwitchCache.get(sid);
+    if(!entry || !entry.msgs) return null;
+    const entryLimit = entry.limit === undefined ? null : entry.limit;
+    const wantLimit = limit === undefined ? null : limit;
+    if(entryLimit !== wantLimit) return null;
+    const copy = _sessionSwitchCacheClone(entry.msgs);
+    return (copy && copy.session) ? copy : null;
+  }catch(_){ return null; }
+}
+
 async function loadSession(sid){
   let opts = arguments[1] || {};
   const requestedSid=sid;
@@ -3026,8 +3159,17 @@ async function loadSession(sid){
   // repaired by the deferred resolver after S.session is assigned.
   // Guard against network/server failures to prevent a permanently stuck loading state.
   let data;
+  let _switchCacheHit = null;
   try {
-    data = await api(`/api/session?session_id=${encodeURIComponent(sid)}&messages=0&resolve_model=0`);
+    if (!forceReload) _switchCacheHit = _sessionSwitchCacheLookup(sid);
+    if (_switchCacheHit) {
+      data = _sessionSwitchCacheClone(_switchCacheHit.meta);
+      if (!data || !data.session) _switchCacheHit = null;
+    }
+    if (!_switchCacheHit) {
+      data = await api(`/api/session?session_id=${encodeURIComponent(sid)}&messages=0&resolve_model=0`);
+      _sessionSwitchCachePutMeta(sid, data);
+    }
   } catch(e) {
     const metadataErrorStatus=e.status;
     const profileMismatch=_sessionProfileMismatchFromError(e);
@@ -3219,7 +3361,7 @@ async function loadSession(sid){
     }
   }
   if(typeof _hydrateTodosFromSession==='function') _hydrateTodosFromSession(S.session);
-  S.session._modelResolutionDeferred=true;
+  S.session._modelResolutionDeferred=!(_switchCacheHit && _switchCacheHit.model_resolved);
   S.lastUsage={...(data.session.last_usage||{})};
   // Reset scroll-direction tracker only on real session switches so the new
   // chat's first scroll doesn't compare against the previous chat's scrollTop
@@ -3234,7 +3376,7 @@ async function loadSession(sid){
     try { window._resetScrollDirectionTracker(); } catch (_) {}
   }
   if(typeof _applyPendingSessionModelForSession==='function') _applyPendingSessionModelForSession(sid);
-  _resolveSessionModelForDisplaySoon(sid);
+  if(!_switchCacheHit || !_switchCacheHit.model_resolved) _resolveSessionModelForDisplaySoon(sid);
   // Sync workspace display immediately so the chip label reflects the new session's workspace
   // before any async message-loading begins (mirrors how model is handled).
   if(typeof syncTopbar==='function') syncTopbar();
@@ -3660,6 +3802,12 @@ async function loadSession(sid){
     _checkAndShowHandoffHint(sid);
   } else {
     _hideHandoffHint();
+  }
+  // A cache-served switch rendered from memory: probe the server once after
+  // paint so a transcript that moved on (another client, a finished turn) is
+  // reloaded by the existing external-refresh path instead of staying stale.
+  if (_switchCacheHit && typeof _deferSessionSideEffect === 'function') {
+    _deferSessionSideEffect(sid, () => { void refreshActiveSessionIfExternallyUpdated('switch-cache-revalidate'); });
   }
   // Extension post-load hook
   if(!opts.skipExtHooks && typeof _hermesNotifySessionOpen==='function'){
@@ -4254,6 +4402,7 @@ function _resolveSessionModelForDisplaySoon(sid){
       S.session.last_prompt_tokens=data.session.last_prompt_tokens||0;
       S.session.post_compression_context_tokens_estimate=data.session.post_compression_context_tokens_estimate||null;
       S.session._modelResolutionDeferred=false;
+      _sessionSwitchCachePutResolvedModel(sid, data.session);
       syncTopbar();
       if(typeof _syncCtxIndicator==='function'){
         const u=S.lastUsage||{};
@@ -4429,11 +4578,21 @@ async function _ensureMessagesLoaded(sid, opts) {
   // the flag for compatibility with mixed-version deployments.
   const expandParam = boundedReloadLimit ? '&expand_renderable=1' : '';
   let data;
+  let _servedFromSwitchCache = false;
+  // On a switch-cache hit the metadata came from memory and the entry's
+  // messages half is still present; a fresh metadata fetch above reset it to
+  // null (putMeta), so a non-null entry here is exactly the cache-hit case.
+  if (!opts.force) {
+    const cachedMessages = _sessionSwitchCacheMessages(sid, boundedReloadLimit);
+    if (cachedMessages) { data = cachedMessages; _servedFromSwitchCache = true; }
+  }
   try {
-    data = await api(
-      `/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0${reloadLimitParam}${expandParam}`,
-      {timeoutMs:120000}
-    );
+    if (!_servedFromSwitchCache) {
+      data = await api(
+        `/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0${reloadLimitParam}${expandParam}`,
+        {timeoutMs:120000}
+      );
+    }
   } finally {
     if (_ownsLoad()) _clearSameSessionForceReloadHint(sid);
   }
@@ -4548,6 +4707,9 @@ async function _ensureMessagesLoaded(sid, opts) {
       _setSessionViewedCount(sid, Number(S.session.message_count || msgs.length));
     }
     if(typeof syncTopbar==='function') syncTopbar();
+  }
+  if (!_servedFromSwitchCache) {
+    _sessionSwitchCachePutMessages(sid, data, boundedReloadLimit);
   }
 }
 

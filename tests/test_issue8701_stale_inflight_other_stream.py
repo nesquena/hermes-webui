@@ -20,6 +20,8 @@ from pathlib import Path
 
 import pytest
 
+from tests._switch_cache_src import switch_cache_source
+
 ROOT = Path(__file__).resolve().parents[1]
 SESSIONS_JS = (ROOT / "static" / "sessions.js").read_text(encoding="utf-8")
 UI_JS = (ROOT / "static" / "ui.js").read_text(encoding="utf-8")
@@ -142,6 +144,7 @@ def _prelude() -> str:
         parts.append("function _messageSessionIndexBase(){return _oldestIdx;}")
     parts.append(helpers)
     parts += [_function_source(SESSIONS_JS, n) for n in _SESSIONS_OPTIONAL if ("function " + n + "(") not in helpers]
+    parts.append(switch_cache_source())
     parts += [_function_source(SESSIONS_JS, "loadSession"), _function_source(SESSIONS_JS, "_ensureMessagesLoaded")]
     parts.append(
         "const view=(rows)=>rows.map(m=>m?({role:m.role,content:String(m.content),ts:m._ts===undefined?null:m._ts,"

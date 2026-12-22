@@ -15,6 +15,14 @@ def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def _switch_cache_source() -> str:
+    """The switch-cache block loadSession() calls (closure for the vm slices)."""
+    js = _read(SESSIONS_JS)
+    start = js.index("// ── Session switch cache")
+    end = js.index("\nasync function loadSession(sid){", start)
+    return "let _allSessions = [];\n" + js[start:end] + "\n"
+
+
 def _run_load_session_failures(*, statuses, sid, route, saved, current_sid=None,
                                run_boot_catch=False, switch_status=None) -> dict:
     """Run the real loadSession() error path with browser-owned restore state."""
@@ -34,6 +42,7 @@ def _run_load_session_failures(*, statuses, sid, route, saved, current_sid=None,
     catch_close = boot.index("}", catch_open)
     spec = json.dumps({
         "load": js[load_start:load_end],
+        "cache": _switch_cache_source(),
         "routeParser": js[route_start:route_end],
         "profileMismatchParser": js[mismatch_start:mismatch_end],
         "bootCatch": boot[catch_open + 1:catch_close],
@@ -91,7 +100,7 @@ const context = vm.createContext({{
     throw error;
   }}
 }});
-vm.runInContext(spec.profileMismatchParser + '\\n' + spec.routeParser + '\\n' + spec.load, context);
+vm.runInContext(spec.cache + '\\n' + spec.profileMismatchParser + '\\n' + spec.routeParser + '\\n' + spec.load, context);
 (async()=>{{
   for(let i=0;i<spec.statuses.length;i++){{
     const retrySid=context._sessionIdFromLocation() || localStorage.getItem('hermes-webui-session');
@@ -150,6 +159,7 @@ def _run_continuation_restore(responses, *, attempts=1, current_sid=None,
     ])
     spec = json.dumps({
         "load": js[load_start:load_end],
+        "cache": _switch_cache_source(),
         "routeParser": js[route_start:route_end],
         "profileMismatchParser": js[mismatch_start:mismatch_end],
         "draftDependencies": draft_dependencies,
@@ -229,7 +239,7 @@ const context=vm.createContext({{
   }}
 }});
 vm.runInContext(spec.draftDependencies+'\\n'+spec.draftRestore,context);
-vm.runInContext(spec.profileMismatchParser+'\\n'+spec.routeParser+'\\n'+spec.load,context);
+vm.runInContext(spec.cache+'\\n'+spec.profileMismatchParser+'\\n'+spec.routeParser+'\\n'+spec.load,context);
 (async()=>{{
   const errors=[];
   const attemptStates=[];

@@ -168,6 +168,35 @@ COMPOSER_DRAFT_HELPERS_SRC = "\n".join(
     )
 )
 
+# Function-slicing closure for the session switch cache: loadSession, and
+# _ensureMessagesLoaded through it, call these helpers and read the
+# `_allSessions` sidebar rows — the harness has to carry the real source so
+# the slice keeps running against the live cache code.
+SESSION_SWITCH_CACHE_SRC = "\n".join(
+    [
+        "const _SESSION_SWITCH_CACHE_MAX = 8;",
+        "const _sessionSwitchCache = new Map();",
+        "let _allSessions = [];",
+    ]
+    + [
+        _extract_function(SESSIONS_SRC, name)
+        for name in (
+            "_isServerIdleSessionRow",
+            "_sessionSwitchCacheClone",
+            "_sessionSwitchCacheStamp",
+            "_sessionSwitchCacheIdle",
+            "_sessionSwitchCacheRow",
+            "_sessionSwitchCacheTouch",
+            "_sessionSwitchCacheInvalidate",
+            "_sessionSwitchCachePutMeta",
+            "_sessionSwitchCachePutMessages",
+            "_sessionSwitchCachePutResolvedModel",
+            "_sessionSwitchCacheLookup",
+            "_sessionSwitchCacheMessages",
+        )
+    ]
+)
+
 
 def _normalise_ws(s: str) -> str:
     return re.sub(r"\s+", "", s)
@@ -443,6 +472,7 @@ __COMPOSER_DRAFT_HELPERS_SRC__
 __INFLIGHT_HAS_VISIBLE_STATE_SRC__
 __SELECT_LIVE_RECOVERY_INFLIGHT_SRC__
 __MERGE_PENDING_SESSION_MESSAGE_SRC__
+__SESSION_SWITCH_CACHE_SRC__
 __LOAD_SESSION_SRC__
 __ENSURE_MESSAGES_LOADED_SRC__
 
@@ -1062,6 +1092,7 @@ def test_loadsession_cross_session_ordering_and_stale_reject_behavior(tmp_path):
             "__MERGE_PENDING_SESSION_MESSAGE_SRC__", MERGE_PENDING_SESSION_MESSAGE_SRC
         )
         .replace("__COMPOSER_DRAFT_HELPERS_SRC__", COMPOSER_DRAFT_HELPERS_SRC)
+        .replace("__SESSION_SWITCH_CACHE_SRC__", SESSION_SWITCH_CACHE_SRC)
         .replace("__LOAD_SESSION_SRC__", LOAD_SESSION_SRC)
         .replace("__ENSURE_MESSAGES_LOADED_SRC__", ENSURE_MESSAGES_LOADED_SRC)
     )
@@ -1259,6 +1290,7 @@ def test_new_chat_pane_takeover_midflight_does_not_write_stale_rows(tmp_path):
             "__MERGE_PENDING_SESSION_MESSAGE_SRC__", MERGE_PENDING_SESSION_MESSAGE_SRC
         )
         .replace("__COMPOSER_DRAFT_HELPERS_SRC__", COMPOSER_DRAFT_HELPERS_SRC)
+        .replace("__SESSION_SWITCH_CACHE_SRC__", SESSION_SWITCH_CACHE_SRC)
         .replace("__LOAD_SESSION_SRC__", LOAD_SESSION_SRC)
         .replace("__ENSURE_MESSAGES_LOADED_SRC__", ENSURE_MESSAGES_LOADED_SRC)
     )
