@@ -2017,6 +2017,23 @@ def _resolve_hermes_home_override():
 
 
 @contextmanager
+def hermes_home_scope(home):
+    """Hold the Agent's context-local Hermes home on *home*; a no-op without a home or on Agents lacking it."""
+    mod = _resolve_hermes_home_override() if home else None
+    token = None
+    if mod is not None:
+        try:
+            token = mod.set_hermes_home_override(str(home))
+        except Exception:
+            logger.debug("Hermes home override failed; reading unscoped", exc_info=True)
+    try:
+        yield
+    finally:
+        if token is not None:
+            mod.reset_hermes_home_override(token)
+
+
+@contextmanager
 def profile_env_for_background_worker(
     session,
     purpose: str = "background worker",
