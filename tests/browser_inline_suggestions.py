@@ -39,7 +39,9 @@ and a suggestion's late draft save never overwriting the text the departing chat
 typed while its send was pending (check 29), keeps the attachments staged
 mid-send next to the parked one (check 30), and still reads that newest draft
 after the departing save has been acknowledged and its pending fallback removed
-(check 31).
+(check 31), and keeps the parked draft text when an untouched departing save
+carries only the send()-cleared empty composer next to a newer attachment
+(check 32).
 
 A final phase repeats the important parts in a 390x844 touch context (labels
 wrap, nothing overflows, no clipped labels, the keyboard hint is hidden, and a
@@ -1304,6 +1306,63 @@ def _review_checks(page, check):
           f"check31: the late save keeps the newer attachment next to the parked one (got {posts31!r})")
     page.evaluate("""() => {
       if (window.__realApi) window.api = window.__realApi;
+      _loadingSessionId = null;
+      S.session = { session_id: 'sid-A' };
+      S.pendingFiles = [];
+      renderTray();
+      document.getElementById('msg').value = '';
+    }""")
+
+
+    # ── Check 32: an untouched, send-cleared draft keeps the parked text ──
+    # Greptile P1 (discussion_r5015510679): click a suggestion with draft text
+    # and an attachment, let send() clear the composer, add ANOTHER attachment
+    # and switch chats before the send resolves. loadSession() saves the
+    # departing chat with its empty field text and the newer file; the late
+    # suggestion save must keep the parked draft text instead of accepting
+    # that empty value just because it is a string.
+    page.evaluate(INJECT_ROW_JS, ["row32", _json(["Weiter"]), True])
+    _wait(page, "() => { const r = document.querySelector('[data-test-row=\\\"row32\\\"]'); "
+                "return r && r.querySelectorAll('.inline-suggestion-btn').length === 1; }")
+    page.evaluate("""() => {
+      window._saveComposerDraft = window.__realSaveComposerDraft;
+      window.__draftPosts = [];
+      window._postComposerDraftPayload = function(sid, draft){
+        window.__draftPosts.push([sid, draft && draft.text,
+          (draft && (draft.files || []).map(f => f && f.name)) || []]);
+        return Promise.resolve();
+      };
+      S.session = { session_id: 'sid-T' };
+      _loadingSessionId = null;
+      document.getElementById('msg').value = 'alter Entwurf';
+      S.pendingFiles = [new File(['x'], 'entwurf-t.txt')];
+      renderTray();
+      window.send = function(){
+        // Mirror the real send(): the composer is cleared before any await.
+        document.getElementById('msg').value = '';
+        return new Promise(function(resolve){ window.__resolve32 = resolve; });
+      };
+    }""")
+    page.evaluate(CLICK_BUTTON_JS, ["row32", 0])
+    _wait(page, "() => typeof window.__resolve32 === 'function'")
+    page.evaluate("""() => {
+      const newer = new File(['y'], 'neu-t.png');
+      S.pendingFiles = [newer];
+      // The loader saves the departing chat: empty composer text (send alive)
+      // plus the file staged after the click.
+      _saveComposerDraftNow('sid-T', '', [newer]);
+      _loadingSessionId = 'sid-V';
+      window.__resolve32();
+    }""")
+    page.wait_for_timeout(700)
+    posts32 = page.evaluate("() => window.__draftPosts.slice()")
+    parked32 = [p for p in posts32 if p[0] == 'sid-T']
+    check(bool(parked32) and parked32[-1][1] == 'alter Entwurf',
+          f"check32: the untouched parked draft text survives an empty departing save (got {posts32!r})")
+    check(bool(parked32) and sorted(parked32[-1][2]) == ['entwurf-t.txt', 'neu-t.png'],
+          f"check32: both the parked and the newer attachment are persisted (got {posts32!r})")
+    page.evaluate("""() => {
+      window._postComposerDraftPayload = window.__realPostComposerDraftPayload;
       _loadingSessionId = null;
       S.session = { session_id: 'sid-A' };
       S.pendingFiles = [];
