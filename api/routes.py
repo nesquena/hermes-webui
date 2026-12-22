@@ -33846,6 +33846,62 @@ def _handle_cron_create(handler, body):
         return j(handler, {"error": str(e)}, status=400)
 
 
+# How long the cron delivery picker waits, in total, for an abandoned platform-plugin import
+# to finish so the platform can be re-armed. Spent only when a load overran its deadline.
+_CRON_DELIVERY_REARM_WAIT_S = 10.0
+_CRON_DELIVERY_REARM_POLL_S = 0.2
+
+
+def _cron_delivery_overrun_platforms(manager):
+    """Platform names whose last plugin load overran the Agent's per-plugin load deadline."""
+    failed_loads = getattr(manager, "failed_loads", None)
+    name_of = getattr(manager, "_platform_name_from_manifest", None)
+    if not callable(failed_loads) or not callable(name_of):
+        return set()
+    names = set()
+    for loaded in failed_loads():
+        manifest = getattr(loaded, "manifest", None)
+        if getattr(manifest, "kind", None) != "platform":
+            continue
+        # Only deadline overruns are transient. An import that raised (SDK not installed) fails
+        # the same way again, so it is not retried on every picker open.
+        if "timed out" not in str(getattr(loaded, "error", "") or ""):
+            continue
+        name = name_of(manifest)
+        if isinstance(name, str) and name:
+            names.add(name)
+    return names
+
+
+def _rearm_overrun_cron_delivery_platforms(manager):
+    """Re-arm platform plugins whose load overran the Agent's deadline. True when any was re-armed.
+
+    Materializing the registry imports every platform SDK, each bounded by the Agent's
+    ``plugins.load_timeout_seconds`` (10 s by default). On a CPU-starved host the discord.py import
+    can overrun it. The Agent then abandons the worker, marks the plugin failed and consumes its
+    lazy loader, so the platform stays out of the registry, and out of this picker, until the
+    process restarts. ``rearm_failed_platform`` (the Agent's recovery hook, also used by the gateway)
+    re-leases the loader. It refuses while the abandoned import is still running, so wait for that,
+    bounded by ``_CRON_DELIVERY_REARM_WAIT_S``.
+    """
+    rearm = getattr(manager, "rearm_failed_platform", None)
+    if not callable(rearm):
+        return False
+    deadline = time.monotonic() + _CRON_DELIVERY_REARM_WAIT_S
+    rearmed = False
+    pending = _cron_delivery_overrun_platforms(manager)
+    while pending:
+        for name in sorted(pending):
+            if rearm(name):
+                rearmed = True
+        # A re-armed plugin is a deferred placeholder again (no error), so it drops out here.
+        pending = _cron_delivery_overrun_platforms(manager)
+        if not pending or time.monotonic() >= deadline:
+            break
+        time.sleep(_CRON_DELIVERY_REARM_POLL_S)
+    return rearmed
+
+
 def _handle_cron_delivery_options(handler):
     """Return available delivery platforms for cron jobs."""
     # The Agent moved this authority from ``cron.scheduler`` to
@@ -33892,8 +33948,21 @@ def _handle_cron_delivery_options(handler):
             # profile's discovery can replace another's same-name adapter.
             if callable(getattr(platform_registry, "current_scope_key", None)):
                 _agent_plugins.discover_plugins()  # idempotent, scoped to the active profile home
+                # Materialize every platform first: a load can overrun the Agent's deadline here.
+                platform_registry.all_entries()
+                # A platform whose import overran the Agent's load deadline (a busy host) is
+                # otherwise missing until restart; re-arm it. Enumerate after that step even when
+                # this request re-armed nothing: a concurrent request may have re-armed it, and
+                # all_entries() then materializes it or waits for that in-flight load.
+                _get_manager = getattr(_agent_plugins, "get_plugin_manager", None)
+                if callable(_get_manager):
+                    try:
+                        _rearm_overrun_cron_delivery_platforms(_get_manager())
+                    except Exception:
+                        logger.debug("cron delivery options: platform re-arm failed", exc_info=True)
+                _entries = platform_registry.all_entries()
                 _names, _labels = set(), {}
-                for _entry in platform_registry.all_entries():
+                for _entry in _entries:
                     _name = getattr(_entry, "name", None)
                     if not isinstance(_name, str) or not _name:
                         continue

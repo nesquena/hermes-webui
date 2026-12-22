@@ -7,12 +7,30 @@ import json
 import urllib.request
 import urllib.error
 
+import pytest
+
 from tests._pytest_port import BASE
 
+# The first call to a fresh server imports every platform SDK: the Agent keeps a platform's label
+# and cron home-channel env var only in its adapter module, so there is no cheaper source. That is
+# ~1.8 s of CPU on an idle host, and the Agent bounds each plugin import by its own 10 s
+# ``plugins.load_timeout_seconds``. A CPU-starved test server (nice 19 next to busy neighbours) can
+# therefore spend more than the 10 s client timeout on the cold call alone. Pay it once with a
+# budget above that deadline; the tests below then exercise the warm endpoint at 10 s.
+_COLD_CALL_TIMEOUT_S = 90
 
-def get(path):
-    with urllib.request.urlopen(BASE + path, timeout=10) as r:
+
+def get(path, timeout=10):
+    with urllib.request.urlopen(BASE + path, timeout=timeout) as r:
         return json.loads(r.read()), r.status
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _warm_delivery_options():
+    try:
+        get("/api/crons/delivery-options", timeout=_COLD_CALL_TIMEOUT_S)
+    except Exception:
+        pass  # the tests below report any real failure with their own assertions
 
 
 def test_delivery_options_returns_200():
