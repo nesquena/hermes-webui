@@ -102,6 +102,14 @@
     // Der Chat, dem der Draft gehört — send() und das Warten auf /api/chat/start
     // können dauern, und der Nutzer kann in der Zwischenzeit den Chat wechseln.
     const ownerSid=_currentSid();
+    // Nach dem Klick leert send() das Feld; tippt der Nutzer danach, feuert
+    // 'input' und der gespeicherte Text des abgehenden Chats stammt wirklich
+    // von ihm. Ohne 'input' ist ein leerer gespeicherter Text nur die Folge
+    // des send()-Leerens und darf den geparkten Entwurf nicht ersetzen
+    // (Greptile P1, discussion_r5015510679).
+    let _draftTextEdited=false;
+    const _onDraftInput=function(){ _draftTextEdited=true; };
+    try{ msg.addEventListener('input',_onDraftInput); }catch(_){}
     // Die gestagten Anhänge gehören zum Entwurf, NICHT zur Vorschlags-Antwort:
     // send() lädt S.pendingFiles hoch und leert den Tray. Blieben sie während
     // des Klicks gestagt, gingen die Dateien des Entwurfs mit dem Vorschlag raus
@@ -129,6 +137,7 @@
       // schicken. literalSlash schickt das Label wörtlich als Chat-Nachricht.
       if(typeof fn==='function') await fn({literalSlash:true});
     }finally{
+      try{ msg.removeEventListener('input',_onDraftInput); }catch(_){}
       const _sameChat=_currentSid()===ownerSid;
       // Ein laufender Wechsel zu einem anderen Chat zählt schon als verlassen:
       // S.session nennt den alten Chat, bis der Loader das Ziel installiert,
@@ -167,7 +176,12 @@
         try{
           if(typeof _composerDraftLocalText==='function'){
             const _savedText=_composerDraftLocalText(ownerSid);
-            if(typeof _savedText==='string') _departedText=_savedText;
+            // Ein leerer gespeicherter Text ist ohne Nutzer-Eingabe nur das von
+            // send() geleerte Feld: dann bleibt der geparkte Entwurf die
+            // Wahrheit, sonst verlöre ein Anhang das ursprünglich Geschriebene
+            // (Greptile P1, discussion_r5015510679). Getippter Text oder ein
+            // explizites 'input'-Event haben Vorrang.
+            if(typeof _savedText==='string'&&(_savedText.trim()||_draftTextEdited)) _departedText=_savedText;
           }
         }catch(_){}
       }
