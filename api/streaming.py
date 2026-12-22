@@ -16877,14 +16877,21 @@ def _run_agent_streaming(
                                         _emitted.add(_t)
                         except Exception:
                             logger.debug('[webui] steer_delivered emit failed for session %s', session_id, exc_info=True)
+                    # Drain cycle complete: the next acceptance promotes immediately
+                    # again (one steer at a time per cycle).
+                    try:
+                        agent._webui_steer_first_acceptance = True
+                    except Exception:
+                        pass
                     return _steer_text
 
                 agent._drain_pending_steer = _webui_drain_with_emit
                 agent._webui_steer_drain_wrapped = True
-            agent._webui_steer_emit = lambda _steer_text: put(
-                'steer_delivered', {'text': _steer_text, 'session_id': session_id}
+            agent._webui_steer_emit = lambda _steer_text, phase='drain': put(
+                'steer_delivered', {'text': _steer_text, 'session_id': session_id, 'phase': phase}
             )
             agent._webui_steer_emitted = set()
+            agent._webui_steer_first_acceptance = True
 
             # Cache publication is already fenced with Stop above. Keep LRU
             # eviction and any memory-provider close outside the stream lock.
@@ -19867,15 +19874,23 @@ _LOCAL_STEERABLE_PHASES = frozenset({"starting", "running"})
 
 
 def _emit_acceptance(agent, text: str) -> None:
-    """Emit steer_delivered at ACCEPTANCE time (Joe's steer bug #1).
+    """Tag a steer as ACCEPTED into the running prompt (Joe's steer choreography).
 
-    A steer is only buffered by agent.steer(); the model sees it at the next
-    tool-result boundary, which during a single long tool call can be far away or
-    at turn end. Emitting here promotes the steer out of the pending box the
-    moment it is committed to the running prompt, so the user can follow what is
-    being worked on independently of the agent's next boundary. Deduped against
-    the drain-time emission via agent._webui_steer_emitted so a steer is not
-    shown twice.
+    Joe's spec: a steer sits in the composer's pending-steers area (marked
+    delivered/committed) and only moves INTO the stream at the agent's next
+    tool-result boundary (the drain). The FIRST acceptance in a drain cycle
+    promotes immediately (phase='drain') so at least one steer is processed
+    from the pending steers and copied into the stream right away — one at a
+    time is fine; subsequent acceptances emit phase='acceptance' and wait for
+    the drain. The drain-time emission (phase='drain') later promotes the rest
+    into the stream at the tail.
+
+    This replaces the old acceptance-time promotion (which rendered the steer in
+    the stream the moment it was accepted, so steers "instantly hit the stream"
+    instead of sitting in the pending area). Acceptance no longer adds to
+    _webui_steer_emitted, so the drain-time emission still fires for the same
+    steer (it dedupes against its own set); the two emissions are distinct
+    actions (pending-box mark vs stream promotion), not duplicates.
     """
     _emit = getattr(agent, '_webui_steer_emit', None)
     if not callable(_emit):
@@ -19883,13 +19898,26 @@ def _emit_acceptance(agent, text: str) -> None:
     _t = str(text or '').strip()
     if not _t:
         return
-    _emitted = getattr(agent, '_webui_steer_emitted', None)
-    if isinstance(_emitted, set) and _t in _emitted:
-        return
     try:
-        _emit(_t)
-        if isinstance(_emitted, set):
-            _emitted.add(_t)
+        # Joe (2026-12-22): at least one steer must be immediately processed from
+        # the pending steers and copied into the stream — one at a time is fine.
+        # So the FIRST acceptance in a drain cycle promotes immediately
+        # (phase='drain'); subsequent acceptances stay in the pending box
+        # (phase='acceptance') until the next drain boundary. The drain wrap
+        # resets the first-acceptance flag, so each boundary cycle promotes
+        # exactly one steer immediately.
+        _first = getattr(agent, '_webui_steer_first_acceptance', True)
+        if _first:
+            _emit(_t, phase='drain')
+            _emitted = getattr(agent, '_webui_steer_emitted', None)
+            if isinstance(_emitted, set):
+                _emitted.add(_t)
+            try:
+                agent._webui_steer_first_acceptance = False
+            except Exception:
+                pass
+        else:
+            _emit(_t, phase='acceptance')
     except Exception:
         logger.debug('[webui] acceptance steer_delivered emit failed', exc_info=True)
 

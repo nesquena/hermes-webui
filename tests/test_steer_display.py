@@ -556,3 +556,136 @@ def test_steer_repin_wiring():
     assert "if(_wasPinned){" in msgs, "re-pin must be gated on the captured pin state"
     assert "requestAnimationFrame(()=>requestAnimationFrame(" in msgs, \
         "re-pin must run in a nested rAF AFTER the promo rebuild's renderMessages"
+
+
+def test_steer_choreography_acceptance_vs_drain_phase():
+    """Joe's steer choreography (2026-12-21): a steer sits in the composer's
+    pending-steers area when ACCEPTED and only moves INTO the stream at the
+    agent's next tool-result boundary (the drain). Acceptance must NOT render it
+    in the stream — the old acceptance-time promotion made steers "instantly hit
+    the stream" instead of sitting in the pending area.
+
+    Backend: the steer_delivered emitter carries a phase ('acceptance' vs
+    'drain'); acceptance emits phase='acceptance' and no longer dedupes against
+    the drain set, so the drain-time emission still fires to promote into the
+    stream. Frontend: the steer_delivered handler, on phase='acceptance', keeps
+    the steer in the pending box (marked delivered) and returns BEFORE the stream
+    promotion; on phase='drain' (or absent) it promotes into the stream at the
+    tail.
+    """
+    from pathlib import Path
+    streaming_py = (Path(__file__).resolve().parent.parent / "api" / "streaming.py").read_text(encoding="utf-8")
+    msgs = (Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
+
+    # Backend: emitter carries a phase param; the FIRST acceptance promotes
+    # immediately (phase='drain'); subsequent acceptances stay pending
+    # (phase='acceptance').
+    assert "lambda _steer_text, phase='drain'" in streaming_py, \
+        "steer_delivered emitter must carry a phase (acceptance vs drain)"
+    assert "_emit(_t, phase='drain')" in streaming_py, \
+        "first acceptance must promote immediately with phase='drain'"
+    assert "_emit(_t, phase='acceptance')" in streaming_py, \
+        "subsequent acceptances must emit steer_delivered with phase='acceptance'"
+    assert "_webui_steer_first_acceptance" in streaming_py, \
+        "acceptance must track first-in-cycle promotion"
+    # The drain wrap resets the flag so each boundary cycle promotes one steer.
+    drain_idx = streaming_py.index("def _webui_drain_with_emit")
+    assert "_webui_steer_first_acceptance = True" in streaming_py[drain_idx:drain_idx + 2000], \
+        "drain wrap must reset the first-acceptance flag"
+
+    # Frontend: handler branches on phase.
+    assert "const _phase=d.phase||'drain';" in msgs, \
+        "steer_delivered handler must read the phase"
+    assert "_phase==='acceptance'" in msgs, \
+        "handler must branch on the acceptance phase"
+    # On acceptance: mark delivered in the pending box, no stream promotion.
+    assert "_markSteerDelivered(txt)" in msgs, \
+        "acceptance must mark the steer delivered in the pending box"
+    # The acceptance branch returns before the stream promotion (S.messages push),
+    # so an accepted steer is NOT pushed into the stream.
+    acc_idx = msgs.index("_phase==='acceptance'")
+    push_idx = msgs.index("S.messages.push({role:'user',content:txt,display_kind:'steer'")
+    assert acc_idx < push_idx, "acceptance branch must precede the stream promotion"
+
+
+def test_steer_choreography_phase_behavior():
+    """Behavioral mirror of Joe's steer choreography (2026-12-22): the FIRST
+    acceptance promotes immediately into the stream (one at a time); subsequent
+    acceptances sit in the pending box until the drain boundary, which promotes
+    them in send order.
+    """
+    pending = {}   # text -> delivered?
+    stream = []    # steer rows rendered in the stream
+    first_acceptance = True
+
+    def on_acceptance(text):
+        nonlocal first_acceptance
+        if first_acceptance:
+            first_acceptance = False
+            on_steer_delivered(text, 'drain')  # promote immediately
+        else:
+            on_steer_delivered(text, 'acceptance')  # stay pending
+
+    def on_steer_delivered(text, phase):
+        if phase == 'acceptance':
+            # stays in the pending box, marked delivered; NOT in the stream.
+            pending[text] = True
+            return
+        # phase == 'drain' (or absent): promote into the stream at the tail.
+        stream.append(text)
+        pending.pop(text, None)
+
+    # Joe sends three steers during the busy window.
+    on_acceptance("topic 1")
+    assert stream == ["topic 1"], "first steer promoted immediately into the stream"
+    assert pending == {}, "first steer left the pending box on immediate promotion"
+    on_acceptance("topic 2")
+    on_acceptance("topic 3")
+    assert list(pending) == ["topic 2", "topic 3"], "later steers pending, in order"
+    assert stream == ["topic 1"], "later steers not promoted yet"
+
+    # The agent's next tool-result boundary drains them.
+    first_acceptance = True  # drain resets the first-acceptance flag
+    on_steer_delivered("topic 2", 'drain')
+    on_steer_delivered("topic 3", 'drain')
+    assert stream == ["topic 1", "topic 2", "topic 3"], "stream order matches send order"
+    assert pending == {}, "all steers left the pending box at the drain"
+
+
+def test_processing_prompt_heartbeat_wiring():
+    """Joe (2026-12-22): while busy processing the main prompt, output
+    'Processing Prompt' about once a second into the permanent stream (the live
+    turn's blocks, not a tool/worklog entry). The heartbeat must start in
+    _wireSSE, append one line per second, and stop on done/error.
+    """
+    from pathlib import Path
+    msgs = (Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
+    wire_idx = msgs.index("function _wireSSE(source){")
+    wire = msgs[wire_idx:wire_idx + 6000]
+    assert "_processingPromptTimer=setTimeout(_processingPromptTick,1000)" in wire, \
+        "heartbeat must tick once a second (setTimeout chain, not setInterval)"
+    assert "_line.textContent='Processing Prompt …'" in wire, \
+        "heartbeat line must read 'Processing Prompt …'"
+    assert "_blocks.appendChild(_line)" in wire, \
+        "heartbeat line must go into the live turn blocks (the stream, not a tool entry)"
+    assert "_terminalStateReached||_streamFinalized" in wire, \
+        "heartbeat must not append after the stream finalizes"
+    # Stopped on done and error.
+    done_idx = msgs.index("source.addEventListener('done'")
+    assert "_stopProcessingPromptHeartbeat();" in msgs[done_idx:done_idx + 200], \
+        "done handler must stop the heartbeat"
+    err_idx = msgs.index("source.addEventListener('error'")
+    assert "_stopProcessingPromptHeartbeat();" in msgs[err_idx:err_idx + 300], \
+        "error handler must stop the heartbeat"
+    # Per-steer: promotion starts a 10-second "Processing Steer N" once-per-second
+    # timer in the main stream (one steer at a time).
+    assert "_startSteerProcessing(_steerProcessingCount)" in msgs, \
+        "drain promotion must start the per-steer processing timer"
+    assert "_line.textContent='Processing Steer '+n+' …'" in wire, \
+        "per-steer line must read 'Processing Steer N …'"
+    assert "if(_ticks<10)" in wire, \
+        "per-steer processing must run ten seconds then stop"
+    assert "_stopSteerProcessing();" in msgs[done_idx:done_idx + 200], \
+        "done handler must stop the per-steer timer"
+    assert "_stopSteerProcessing();" in msgs[err_idx:err_idx + 300], \
+        "error handler must stop the per-steer timer"

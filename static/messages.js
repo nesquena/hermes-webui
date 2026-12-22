@@ -6855,6 +6855,67 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     }};
     _bindSidebarIdleRecovery(LIVE_STREAMS[activeSid]);
 
+    // Joe (2026-12-22): while busy processing the main prompt, output
+    // "Processing Prompt" about once a second into the permanent stream (the
+    // live turn's blocks — NOT a tool/worklog entry). One line per second,
+    // appended to the live turn so it reads as stream output while the agent
+    // is deep-thinking. Cleared on done/error. setTimeout chain (not
+    // setInterval) so node harnesses that stub setTimeout can exit.
+    let _processingPromptTimer=null;
+    const _stopProcessingPromptHeartbeat=()=>{
+      if(_processingPromptTimer){clearTimeout(_processingPromptTimer);_processingPromptTimer=null;}
+    };
+    const _appendProcessingPromptLine=()=>{
+      if(_terminalStateReached||_streamFinalized) return;
+      try{
+        const _lt=document.getElementById('liveAssistantTurn');
+        const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
+        if(!_blocks) return;
+        const _line=document.createElement('div');
+        _line.className='processing-prompt-line';
+        _line.textContent='Processing Prompt …';
+        _blocks.appendChild(_line);
+      }catch(_){}
+    };
+    const _processingPromptTick=()=>{
+      _appendProcessingPromptLine();
+      if(_processingPromptTimer!==null) _processingPromptTimer=setTimeout(_processingPromptTick,1000);
+    };
+    _stopProcessingPromptHeartbeat();
+    _processingPromptTimer=setTimeout(_processingPromptTick,1000);
+
+    // Joe (2026-12-22): once a steer is acted on (promoted from the pending
+    // box into the stream), output "Processing Steer N" once per second into
+    // the main stream for ten seconds, then stop — the next tool-call boundary
+    // then allows more steers to be handled. One steer at a time: a new
+    // promotion stops the previous timer. The pending badge disappears on
+    // promotion via _reappendSteerIndicator().
+    let _steerProcessingCount=0;
+    let _steerProcessingTimer=null;
+    const _stopSteerProcessing=()=>{
+      if(_steerProcessingTimer){clearTimeout(_steerProcessingTimer);_steerProcessingTimer=null;}
+    };
+    const _startSteerProcessing=(n)=>{
+      _stopSteerProcessing();
+      let _ticks=0;
+      const _steerTick=()=>{
+        if(_terminalStateReached||_streamFinalized) return;
+        try{
+          const _lt=document.getElementById('liveAssistantTurn');
+          const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
+          if(!_blocks) return;
+          const _line=document.createElement('div');
+          _line.className='processing-steer-line';
+          _line.textContent='Processing Steer '+n+' …';
+          _blocks.appendChild(_line);
+        }catch(_){}
+        _ticks++;
+        if(_ticks<10) _steerProcessingTimer=setTimeout(_steerTick,1000);
+        else _steerProcessingTimer=null;
+      };
+      _steerProcessingTimer=setTimeout(_steerTick,1000);
+    };
+
     // Note on #631 Bug B: the original PR description stated the server
     // "replays buffered token events" on reconnect, and proposed resetting
     // the accumulators here so the re-sent tokens wouldn't double the prefix.
@@ -7274,6 +7335,8 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
 
     source.addEventListener('done',e=>{
       if(_streamFinalized) return;
+      _stopProcessingPromptHeartbeat();
+      _stopSteerProcessing();
       _clearStreamEndRecovery();
       if(_bailOutOfTerminalEventsFromStaleStream(source)) return;
       if(typeof _steerSettleTerminal==='function') _steerSettleTerminal(activeSid);
@@ -7782,6 +7845,21 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         const sid=d.session_id||activeSid;
         const txt=String(d.text||'').trim();
         if(!txt||sid!==activeSid) return;
+        const _phase=d.phase||'drain';
+        if(_phase==='acceptance'){
+          // Joe's steer choreography (2026-12-21): a steer sits in the composer's
+          // pending-steers area (marked delivered/committed) and only moves INTO
+          // the stream at the agent's next tool-result boundary (the drain). So on
+          // acceptance the steer must NOT render in the stream or be promoted out
+          // of the pending area — ensure it is visible in the pending box, then
+          // stop here. The drain-time emission (phase='drain') promotes it later.
+          try{
+            if(typeof _showSteerIndicator==='function') _showSteerIndicator(txt);
+            if(typeof _markSteerDelivered==='function') _markSteerDelivered(txt);
+          }catch(_){}
+          return;
+        }
+        // phase==='drain' (or legacy/absent): promote the steer into the stream.
         // Joe steer bug #3 (2026-12-21): a reader pinned to the tail must NOT lose
         // the tail when a steer lands mid-stream. The promo rebuild inserts the
         // steer row ABOVE the live turn and restoreScroll preserves the reader's
@@ -7835,6 +7913,11 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         }catch(_){}
         if(typeof _reappendSteerIndicator==='function') _reappendSteerIndicator();
         else if(typeof renderMessages==='function'){ try{ renderMessages({preserveScroll:true}); }catch(_e){} }
+        // Promoted: the pending badge disappears (above) and the steer is
+        // now being acted on — show "Processing Steer N" once per second
+        // for ten seconds in the main stream (one steer at a time).
+        _steerProcessingCount++;
+        if(typeof _startSteerProcessing==='function') _startSteerProcessing(_steerProcessingCount);
         // Joe steer bug #3: keep a pinned reader glued to the live tail through the
         // promo rebuild. _reappendSteerIndicator schedules renderMessages on the
         // next rAF; a nested second rAF runs AFTER that rebuild. The promo rebuild
@@ -8122,6 +8205,8 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       if(_bailOutOfTerminalEventsFromStaleStream(source) && !_streamFinalized){
         return;
       }
+      _stopProcessingPromptHeartbeat();
+      _stopSteerProcessing();
       if(_terminalStateReached || _streamFinalized){
         _closeSource(source);
         return;
