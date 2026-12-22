@@ -8090,6 +8090,13 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     else if(Array.isArray(m.content)){
       try{ body=m.content.map(p=>(p&&typeof p==='object')?(p.text||p.input_text||'')||'':String(p||'')).join(''); }catch(_){ body=''; }
     }
+    const declared=(m._content_truncated===true&&Number.isSafeInteger(m._content_original_chars)&&m._content_original_chars>=0)?m._content_original_chars:null;
+    if(String(m.role).toLowerCase()==='tool'&&body.length>0){
+      const originalLength=declared!==null?declared:body.length;
+      if(declared!==null||originalLength>4096){
+        return `${m.role}|${ts}|tool:${originalLength}|${body.slice(0,4096)}`;
+      }
+    }
     return `${m.role}|${ts}|${body}`;
   }
   const _EPHEMERAL_TURN_FIELDS=['_turnUsage','_turnDuration','_turnTps','_gatewayRouting','_statusCard','_anchor_stream_id','_anchor_activity_scene'];
