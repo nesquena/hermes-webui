@@ -681,6 +681,24 @@ def test_drain_promotes_one_steer_per_boundary():
     assert queue == [], "queue drained one at a time"
 
 
+def test_inline_steer_box_matches_final_form():
+    """Joe (2026-12-22): the intermediate inline steer box must look like
+    the FINAL form (a plain prompt line with the yellow Steer badge), not
+    a bordered accent box — otherwise it reads as a weird form that
+    vanishes at settle when the persisted row takes over.
+    """
+    from pathlib import Path
+    css = (Path(__file__).resolve().parent.parent / "static" / "style.css").read_text(encoding="utf-8")
+    inline = css[css.index(".assistant-turn-blocks>.steer-inline-box"):]
+    inline_rule = inline[:inline.index("}") + 1]
+    assert "background:transparent" in inline_rule, \
+        "inline steer box must not carry the accent-box background"
+    assert "border:none" in inline_rule, \
+        "inline steer box must not carry the accent-box border"
+    assert "border-left:none" in inline_rule, \
+        "inline steer box must not carry the accent left bar"
+
+
 def test_processing_prompt_heartbeat_wiring():
     """Joe (2026-12-22): while busy processing the main prompt, output
     'Processing Prompt' about once a second into the permanent stream (the live

@@ -2517,8 +2517,12 @@
   .steer-permanent-box .steer-line{display:block;}
   .steer-pending-row{opacity:.72;color:var(--text);}
   .steer-permanent-box{background:var(--accent-bg);border:1px solid var(--accent-bg-strong);border-left:3px solid var(--accent-text);border-radius:6px;margin:6px 0;color:var(--text);}
-  /* Joe steer bug #2: inline steer box at the live stream's end inside the live turn */
-  .assistant-turn-blocks>.steer-inline-box{align-self:stretch;}
+  /* Joe steer bug #2: inline steer box at the live stream's end inside the live turn.
+     Joe (2026-12-22): the intermediate inline box must look like the FINAL
+     form (a plain prompt line with the yellow Steer badge), not a bordered
+     accent box — otherwise it reads as a weird form that vanishes at settle
+     when the persisted row takes over. */
+  .assistant-turn-blocks>.steer-inline-box{align-self:stretch;background:transparent;border:none;border-left:none;border-radius:0;margin:0;padding:4px 10px;}
   .steer-badge{display:inline-block;font-size:10px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--accent-text);background:var(--accent-bg);border:1px solid var(--accent-bg-strong);border-radius:4px;padding:1px 6px;vertical-align:middle;line-height:1.6;font-style:normal;flex-shrink:0;}
   .steer-status-badge{align-self:flex-start;font-size:10px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;border-radius:4px;padding:2px 8px;line-height:1.6;margin-bottom:2px;}
   .steer-status-processing{color:var(--accent-text);background:var(--accent-bg);border:1px solid var(--accent-bg-strong);}
