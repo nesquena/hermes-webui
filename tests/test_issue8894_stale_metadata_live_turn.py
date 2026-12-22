@@ -53,6 +53,20 @@ _SESSIONS_OPTIONAL = (
     "_dropCurrentTurnAssistantMessages",
     "_inflightTurnOwnerStart",
     "_inflightNamesOtherStream",
+    "_captureLoadMetadataLiveState",
+    "_reconcileStaleMetadataSession",
+    "_snapshotLiveTurnBeforeMsgs",
+    "_hasOpenLiveStream",
+    "_detectPostMsgsSupersede",
+    "_inflightHasLiveOrPendingPrompt",
+    "_appendOptimisticUserTail",
+    "_stripStalePendingFieldsOnSupersede",
+    "_mergeSupersededInflightTail",
+    "_applySupersededStream",
+    "_reconcileInflightTailAfterMsgs",
+    "_reconcileEndedInflightAfterMsgs",
+    "_reconcileIdleAfterMsgsLoad",
+    "_reconcileIdleLoadFailure",
 )
 
 _STUBS = """
@@ -882,7 +896,7 @@ if(SCENARIO==='inflight-msgs-window'||SCENARIO==='inflight-msgs-rejected'){{
 
 @pytest.mark.parametrize("msgs_fresh", [True, False], ids=["fresh-msgs", "stale-msgs"])
 def test_server_turn_started_during_inflight_msgs_load_neutralizes_stale_inflight(msgs_fresh):
-    """CONFIRMED #2: server_turn_started advances S.activeStreamId to stream-2 while
+    """server_turn_started advances S.activeStreamId to stream-2 while
     INFLIGHT.s1 still holds stream-1 rows. Must NOT merge OLD/old partial onto stream-2."""
     script = (
         _prelude()
@@ -946,7 +960,7 @@ INFLIGHT.s1={{streamId:'stream-1',toolCalls:[{{name:'old_tool',tid:'t1'}}],
 
 @pytest.mark.parametrize("msgs_fresh", [True, False], ids=["fresh-msgs", "stale-msgs"])
 def test_server_turn_started_during_idle_branch_after_stream1_meta_replaces_or_strips_stale_pending(msgs_fresh):
-    """CONFIRMED #3: meta named stream-1 (no INFLIGHT -> idle branch), then
+    """Meta named stream-1 (no INFLIGHT -> idle branch), then
     server_turn_started advances to stream-2 during messages=1."""
     script = (
         _prelude()
@@ -1004,7 +1018,7 @@ S.activeStreamId='stream-1';
 
 
 def test_optimistic_user_tail_does_not_duplicate_earlier_non_pending_prompt():
-    """CONFIRMED #4: when INFLIGHT ends with [PREV (non-pending), NEW (_pending)] and
+    """When INFLIGHT ends with [PREV (non-pending), NEW (_pending)] and
     messages=1 returns [PREV, 'server replied'], PREV must NOT be duplicated after the reply."""
     script = (
         _prelude()
@@ -1039,7 +1053,7 @@ S.busy=false;
 
 
 def test_metadata_staleness_detects_inflight_stream_advance_even_if_active_stream_id_null():
-    """MINOR: if INFLIGHT[sid] advances to stream-2 while S.activeStreamId is still null
+    """If INFLIGHT[sid] advances to stream-2 while S.activeStreamId is still null
     and meta names null, loadSession must not delete INFLIGHT.s1 or clear S.busy."""
     script = (
         _prelude()
@@ -1083,13 +1097,75 @@ S.busy=false;
 
 def _server_turn_started_fn() -> str:
     msg_js = (ROOT / "static" / "messages.js").read_text(encoding="utf-8")
+    prep = _function_source(msg_js, "_prepareServerInitiatedInflight")
     idx = msg_js.index("addEventListener('server_turn_started',")
     end = msg_js.index("es.onerror =", idx)
     chunk = msg_js[idx:end]
-    # Extract the callback body between `async (e) => {` or `(e) => {` and `});`
     cb_start = chunk.index("{")
     cb_end = chunk.rindex("});")
-    return "function fireServerTurnStarted(e,sid)" + chunk[cb_start : cb_end + 1]
+    return prep + "\nfunction fireServerTurnStarted(e,sid)" + chunk[cb_start : cb_end + 1]
+
+
+def _attach_server_initiated_stream_fn() -> str:
+    msg_js = (ROOT / "static" / "messages.js").read_text(encoding="utf-8")
+    return (
+        _function_source(msg_js, "_prepareServerInitiatedInflight")
+        + "\n"
+        + _function_source(msg_js, "_attachServerInitiatedStream")
+    )
+
+
+def _real_attach_live_stream_harness() -> str:
+    msg_js = (ROOT / "static" / "messages.js").read_text(encoding="utf-8")
+    a_start = msg_js.index("function attachLiveStream(")
+    a_end = msg_js.index("\nfunction transcript(", a_start)
+    attach_src = msg_js[a_start:a_end]
+    return (
+        """
+var _STREAM_WAS_HIDDEN={};
+var _STREAM_NOTIFICATION_BACKGROUND={};
+var _desktopBackgroundedForNotifications=false;
+var createdSources=[];
+var location={href:'http://localhost/'};
+document.hidden=false;
+document.baseURI='http://localhost/';
+document.querySelector=()=>null;
+document.querySelectorAll=()=>[];
+document.createElement=()=>({setAttribute(){},classList:{add(){},remove(){}},appendChild(){},querySelector:()=>null});
+window.requestAnimationFrame=()=>1;
+class EventSource{
+  constructor(url){this.url=url;this.readyState=1;this.listeners={};createdSources.push(this);}
+  addEventListener(type,cb){(this.listeners[type]=this.listeners[type]||[]).push(cb);}
+  close(){this.readyState=2;}
+  emit(type,data){for(const cb of (this.listeners[type]||[])) cb({data:JSON.stringify(data)});}
+}
+EventSource.CONNECTING=0;EventSource.OPEN=1;EventSource.CLOSED=2;
+function requestAnimationFrame(){return 1;}
+function cancelAnimationFrame(){}
+function _bindStreamHiddenTracker(){}
+function closeOtherLiveStreams(){}
+function closeLiveStream(){}
+function _suspendSessionStreamForLiveChat(){}
+function _resumeSessionStreamAfterLiveChat(){}
+function _completeAutomaticCompressionOnLiveProgress(){}
+function _apiUrl(p){return p;}
+function _runJournalReplayFloorForInflight(){return 0;}
+function _runJournalReplayEventIdForInflight(){return '';}
+function _persistInflightState(){}
+function saveInflightState(){}
+function _resetStreamScrollFollow(){}
+function resetTurnWorkspaceMutations(){}
+function showLiveRunStatus(){}
+function _isSessionCurrentPane(sid){return !!(S.session&&S.session.session_id===sid);}
+function startClarifyPolling(){}
+function appendThinking(){}
+function _liveThinkingPlacement(){return null;}
+function _dispatchExtensionTurnLifecycle(){}
+function _scheduleAnchorRegistryCleanup(){}
+function _extractInlineThinkingFromContent(raw,existing){return {content:String(raw||''),reasoning:String(existing||'')};}
+"""
+        + attach_src
+    )
 
 
 def _realistic_attach_stub() -> str:
@@ -1110,9 +1186,9 @@ function watchInflightSession(){}
 
 @pytest.mark.parametrize("had_reattach", [True, False], ids=["with-reattach", "no-reattach"])
 def test_real_server_turn_started_during_inflight_msgs_load_drops_old_stream_state(had_reattach):
-    """REPRO_1 / REPRO_11: real server_turn_started clears stale stream-1 INFLIGHT
-    before attachLiveStream, marks _serverTurnStarted, drops OLD/old partial/old_tool,
-    merges NEW SERVER once, and avoids duplicate reconnect attachLiveStream calls."""
+    """Real server_turn_started clears stale stream-1 INFLIGHT before attachLiveStream,
+    marks _serverTurnStarted, drops OLD/old partial/old_tool, merges NEW SERVER once,
+    and avoids duplicate reconnect attachLiveStream calls."""
     script = (
         _prelude()
         + _realistic_attach_stub()
@@ -1167,7 +1243,7 @@ function appendLiveToolCard(tc,opts){{replayedTools.push({{tc,opts}});}}
 
 
 def test_real_server_turn_started_during_idle_msgs_load_keeps_new_server_prompt():
-    """REPRO_2: real server_turn_started creates INFLIGHT[sid] via attachLiveStream in
+    """Real server_turn_started creates INFLIGHT[sid] via attachLiveStream in
     the idle branch; loadSession must NOT treat it as a local prompt and drop NEW SERVER."""
     script = (
         _prelude()
@@ -1211,9 +1287,9 @@ S.activeStreamId='stream-1';
 
 
 def test_keep_stale_until_loaded_does_not_duplicate_non_pending_prev_row():
-    """REPRO_3 / REPRO_4: under keepStaleUntilLoaded, attachLiveStream copies S.messages
-    ending in non-pending PREV; when messages=1 returns [PREV, 'server replied'],
-    PREV must NOT be duplicated after the reply."""
+    """Under keepStaleUntilLoaded, attachLiveStream copies S.messages ending in
+    non-pending PREV; when messages=1 returns [PREV, 'server replied'], PREV must
+    NOT be duplicated after the reply."""
     script = (
         _prelude()
         + _realistic_attach_stub()
@@ -1250,9 +1326,9 @@ S.busy=false;
 @pytest.mark.parametrize("branch", ["idle", "inflight"])
 @pytest.mark.parametrize("att_mode", ["empty-array", "omitted"])
 def test_msgs_pending_snapshot_clears_explicit_null_and_omitted_stale_fields(branch, att_mode):
-    """REPRO_5 / REPRO_6 / REPRO_13 / REPRO_10: when messages=1 returns stream-2 with
-    null/empty/omitted pending fields, stale stream-1 pending_user_message,
-    pending_started_at, pending_attachments, and pending_user_source must be cleared."""
+    """When messages=1 returns stream-2 with null/empty/omitted pending fields,
+    stale stream-1 pending_user_message, pending_started_at, pending_attachments,
+    and pending_user_source must be cleared."""
     script = (
         _prelude()
         + f"""
@@ -1308,9 +1384,9 @@ if(BRANCH==='inflight'){{
 
 @pytest.mark.parametrize("mode", ["post-start", "pre-start"])
 def test_idle_branch_messages_rejection_preserves_mid_await_send(mode):
-    """REPRO_7 / REPRO_15: when idle-branch messages=1 rejects after a post-start or
-    pre-start send began mid-await, loadSession must NOT overwrite #msgInner with an
-    error message and must keep S.busy=true and JUST SENT visible."""
+    """When idle-branch messages=1 rejects after a post-start or pre-start send
+    began mid-await, loadSession must NOT overwrite #msgInner with an error message
+    and must keep S.busy=true and JUST SENT visible."""
     script = (
         _prelude()
         + f"""
@@ -1357,7 +1433,7 @@ S.busy=false;
 
 
 def test_pending_user_already_persisted_and_answered_is_not_duplicated():
-    """REPRO_8: when messages=1 already contains the just-sent prompt AND its reply
+    """When messages=1 already contains the just-sent prompt AND its reply
     ([PREV, NEW, replied]), _appendOptimisticUserTail must not append NEW a second time."""
     script = (
         _prelude()
@@ -1405,9 +1481,9 @@ S.busy=false;
     ids=["inflight", "idle", "inflight-recovered", "inflight-empty-streamId"],
 )
 def test_keep_stale_until_loaded_with_server_turn_started_preserves_final_answer(branch, recovered, empty_sid):
-    """CONFIRMED-1 / 1f: under keepStaleUntilLoaded:true, S.messages still holds
-    stream-1's _live partial row. When server_turn_started attaches stream-2, it must
-    strip copied _live/_pending rows so stream-1's finalized answer is NOT erased."""
+    """Under keepStaleUntilLoaded:true, S.messages still holds stream-1's _live
+    partial row. When server_turn_started attaches stream-2, it must strip copied
+    _live/_pending rows so stream-1's finalized answer is NOT erased."""
     script = (
         _prelude()
         + _realistic_attach_stub()
@@ -1464,8 +1540,8 @@ if(BRANCH==='inflight'){{
     ids=["u-missing-ts", "r-missing-ts", "clock-skew-15s"],
 )
 def test_append_optimistic_user_tail_dedups_missing_ts_and_clock_skew(r_ts, u_ts):
-    """CONFIRMED-2: missing timestamp on either side or <=60s client clock skew
-    must not duplicate an already-persisted + answered _pending user prompt."""
+    """Missing timestamp on either side or <=60s client clock skew must not
+    duplicate an already-persisted + answered _pending user prompt."""
     script = (
         _prelude()
         + f"""
@@ -1483,8 +1559,7 @@ process.stdout.write(JSON.stringify({{rows:view(merged)}}));
 
 
 def test_append_optimistic_user_tail_dedups_two_consecutive_pending_rows():
-    """CONFIRMED-2 (6c): two consecutive _pending user rows both persisted and answered
-    must not be duplicated."""
+    """Two consecutive _pending user rows both persisted and answered must not be duplicated."""
     script = (
         _prelude()
         + """
@@ -1516,7 +1591,7 @@ process.stdout.write(JSON.stringify({rows:view(merged)}));
 
 
 def test_idle_branch_rejection_with_keep_stale_preserves_loaded_history():
-    """MINOR H: under keepStaleUntilLoaded:true, idle-branch rejection after a mid-await
+    """Under keepStaleUntilLoaded:true, idle-branch rejection after a mid-await
     send keeps both already-loaded history rows and the new optimistic prompt."""
     script = (
         _prelude()
@@ -1559,3 +1634,482 @@ S.busy=false;
     assert out["busy"] is True, out
     assert out["activeStreamId"] == "stream-2", out
     assert [r["content"] for r in out["rows"]] == ["history", "historical answer", _NEW_PROMPT], out["rows"]
+
+
+@pytest.mark.parametrize("ending", ["start-rejected", "finished"])
+def test_reload_survives_newer_turn_that_ends_before_messages_answer(ending):
+    """When a newer turn starts during metadata wait and ends (start-rejected or
+    finished) before messages=1 lands, loadSession must settle cleanly to idle
+    without throwing or leaving _loadingSessionId stuck."""
+    script = (
+        _prelude()
+        + f"""
+const ENDING={json.dumps(ending)};
+const HIST=[{{role:'user',content:'history',_ts:10}},{{role:'assistant',content:'historical answer',_ts:11}}];
+const META={{session_id:'s1',active_stream_id:null,tool_calls:[],last_usage:{{}},message_count:2}};
+let deliverMeta=null, deliverMsgs=null;
+let yoloCalls=0;
+function _fetchYoloState(){{yoloCalls+=1;}}
+function api(url){{
+  if(url.includes('messages=0')) return new Promise(res=>{{deliverMeta=()=>res({{session:{{...META}}}});}});
+  if(url.includes('messages=1')) return new Promise(res=>{{deliverMsgs=()=>res({{session:{{...META,messages:HIST.map(m=>({{...m}}))}}}});}});
+  return Promise.resolve({{}});
+}}
+const tick=()=>new Promise(r=>setImmediate(r));
+const settle=async()=>{{for(let i=0;i<6;i++) await tick();}};
+(async()=>{{
+  S.session={{...META}};S.busy=false;S.messages=HIST.map(m=>({{...m}}));
+  let err=null;
+  const loading=loadSession('s1',{{force:true}}).catch(e=>{{err=String(e&&e.message||e);}});
+  await settle();
+  S.messages.push({{role:'user',content:'NEW',_ts:200,_pending:true}});S.busy=true;
+  S.session.pending_started_at=200;
+  INFLIGHT.s1={{messages:[...S.messages],uploaded:[],toolCalls:[]}};S.activeStreamId=null;
+  deliverMeta();await settle();
+  if(ENDING==='finished'){{
+    if(!INFLIGHT.s1) INFLIGHT.s1={{messages:[...S.messages],uploaded:[],toolCalls:[]}};
+    INFLIGHT.s1.streamId='stream-2';S.session={{...META,message_count:4}};
+  }}
+  delete INFLIGHT.s1;S.activeStreamId=null;S.busy=false;
+  deliverMsgs();await settle();
+  await loading;
+  process.stdout.write(JSON.stringify({{
+    err,
+    loading:_loadingSessionId||null,
+    busy:S.busy,
+    activeStreamId:S.activeStreamId,
+    rows:view(S.messages),
+    yoloCalls,
+  }}));
+}})();
+"""
+    )
+    out = _node(script)
+    assert out["err"] is None, out
+    assert out["loading"] is None, out
+    assert out["busy"] is False, out
+    assert out["activeStreamId"] is None, out
+    assert [r["content"] for r in out["rows"]] == ["history", "historical answer"], out
+    assert out["yoloCalls"] >= 1, out
+
+
+@pytest.mark.parametrize("msgs_reject", [False, True], ids=["msgs-ok", "msgs-rejected"])
+def test_attached_running_turn_ending_during_messages_wait_settles_to_idle(msgs_reject):
+    """When a reload starts on an attached running stream and that turn completes
+    during messages=1 (success or rejection), loadSession must settle cleanly to
+    idle, clear _loadingSessionId, run renderMessages/_fetchYoloState, and strip
+    leftover _live/_pending rows on rejection."""
+    script = (
+        _prelude()
+        + f"""
+const REJECT={json.dumps(msgs_reject)};
+const HIST=[{{role:'user',content:'history',_ts:10}},{{role:'assistant',content:'done reply',_ts:11}}];
+const META={{session_id:'s1',active_stream_id:'stream-1',pending_started_at:100,
+  pending_user_message:'running prompt',tool_calls:[],last_usage:{{}},message_count:2}};
+let deliverMsgs=null;
+let renderCalls=0, yoloCalls=0;
+renderMessages=()=>{{renderCalls+=1;}};
+function _fetchYoloState(){{yoloCalls+=1;}}
+function api(url){{
+  if(url.includes('messages=0')) return Promise.resolve({{session:{{...META}}}});
+  if(url.includes('messages=1')) return new Promise((res,rej)=>{{
+    deliverMsgs=()=>REJECT?rej(new Error('network down')):res({{session:{{...META,active_stream_id:null,messages:HIST.map(m=>({{...m}}))}}}});
+  }});
+  throw new Error('unexpected '+url);
+}}
+(async()=>{{
+  S.session={{...META}};S.busy=true;S.activeStreamId='stream-1';
+  INFLIGHT.s1={{streamId:'stream-1',toolCalls:[{{name:'t1',tid:'1'}}],
+    messages:[{{role:'user',content:'running prompt',_ts:100,_pending:true}},{{role:'assistant',content:'partial',_live:true}}]}};
+  let err=null;
+  const loading=loadSession('s1',{{force:true}}).catch(e=>{{err=String(e&&e.message||e);}});
+  await new Promise(r=>setImmediate(r));
+  delete INFLIGHT.s1;S.activeStreamId=null;S.busy=false;
+  deliverMsgs();
+  await loading;
+  process.stdout.write(JSON.stringify({{
+    err,
+    loading:_loadingSessionId||null,
+    busy:S.busy,
+    activeStreamId:S.activeStreamId,
+    sessionActiveStreamId:S.session.active_stream_id||null,
+    pendingMsg:S.session.pending_user_message||null,
+    rows:view(S.messages),
+    renderCalls,
+    yoloCalls,
+  }}));
+}})();
+"""
+    )
+    out = _node(script)
+    assert out["err"] is None, out
+    assert out["loading"] is None, out
+    assert out["busy"] is False, out
+    assert out["activeStreamId"] is None, out
+    assert out["sessionActiveStreamId"] is None, out
+    assert out["pendingMsg"] is None, out
+    assert out["renderCalls"] >= 1, out
+    assert out["yoloCalls"] >= 1, out
+    if msgs_reject:
+        assert out["rows"] == [], out
+    else:
+        assert [r["content"] for r in out["rows"]] == ["history", "done reply"], out
+
+
+def test_ended_inflight_with_concurrent_new_live_stream_stays_busy_and_reattaches():
+    """If the original INFLIGHT[sid] vanishes while a newer live stream-3 starts
+    for the same session without INFLIGHT[sid], loadSession must stay busy on
+    stream-3, reattach, and clear _loadingSessionId."""
+    script = (
+        _prelude()
+        + """
+const HIST=[{role:'user',content:'history',_ts:10},{role:'assistant',content:'reply',_ts:11}];
+const META={session_id:'s1',active_stream_id:'stream-1',pending_started_at:100,
+  pending_user_message:'OLD',tool_calls:[],last_usage:{},message_count:2};
+let deliverMsgs=null;
+function api(url){
+  if(url.includes('messages=0')) return Promise.resolve({session:{...META}});
+  if(url.includes('messages=1')) return new Promise(res=>{
+    deliverMsgs=()=>res({session:{...META,active_stream_id:'stream-3',pending_started_at:300,
+      pending_user_message:'STREAM3',messages:HIST.map(m=>({...m}))}});
+  });
+  throw new Error('unexpected '+url);
+}
+(async()=>{
+  S.session={...META};S.busy=true;S.activeStreamId='stream-1';
+  INFLIGHT.s1={streamId:'stream-1',toolCalls:[],messages:[{role:'user',content:'OLD',_ts:100,_pending:true}]};
+  let err=null;
+  const loading=loadSession('s1',{force:true}).catch(e=>{err=String(e&&e.message||e);});
+  await new Promise(r=>setImmediate(r));
+  delete INFLIGHT.s1;
+  S.busy=true;
+  S.activeStreamId='stream-3';
+  S.session.active_stream_id='stream-3';
+  deliverMsgs();
+  await loading;
+  process.stdout.write(JSON.stringify({
+    err,
+    loading:_loadingSessionId||null,
+    busy:S.busy,
+    activeStreamId:S.activeStreamId,
+    attachCalls,
+    rows:view(S.messages),
+  }));
+})();
+"""
+    )
+    out = _node(script)
+    assert out["err"] is None, out
+    assert out["loading"] is None, out
+    assert out["busy"] is True, out
+    assert out["activeStreamId"] == "stream-3", out
+    assert any(c["streamId"] == "stream-3" for c in out["attachCalls"]), out["attachCalls"]
+
+
+@pytest.mark.parametrize("entry", ["server_turn_started", "hidden_tab_attach"])
+def test_real_attach_live_stream_recovered_excludes_old_partial_answer(entry):
+    """With recovered:true and keepStaleUntilLoaded:true, both server_turn_started
+    and _attachServerInitiatedStream must prepare a clean INFLIGHT[sid] before
+    calling the real attachLiveStream so the next SSE token never appends to an
+    old _live answer or forwards stale pending_attachments from stream-1."""
+    script = (
+        _prelude()
+        + _real_attach_live_stream_harness()
+        + (_server_turn_started_fn() if entry == "server_turn_started" else _attach_server_initiated_stream_fn())
+        + f"""
+const ENTRY={json.dumps(entry)};
+S.session={{session_id:'s1',active_stream_id:'stream-1',pending_started_at:100,pending_attachments:['old.png']}};
+S.messages=[
+  {{role:'user',content:'old prompt',_ts:100,_pending:true}},
+  {{role:'assistant',content:'old partial',_live:true}},
+];
+INFLIGHT.s1={{streamId:'stream-1',messages:S.messages.slice(),uploaded:['old.png'],
+  toolCalls:[{{name:'old_tool',tid:'t1'}}],lastAssistantText:'old partial'}};
+S.busy=false;
+S.activeStreamId=null;
+let attachResult=true;
+if(ENTRY==='server_turn_started'){{
+  fireServerTurnStarted({{data:JSON.stringify({{stream_id:'stream-2',pending_started_at:200,recovered:true}})}},'s1');
+}}else{{
+  attachResult=_attachServerInitiatedStream('s1','stream-2',true);
+}}
+const es=createdSources[createdSources.length-1];
+if(!es) throw new Error('expected real attachLiveStream to open EventSource');
+es.emit('token',{{text:'fresh reply'}});
+process.stdout.write(JSON.stringify({{
+  attachResult,
+  url:es.url,
+  lastAssistantText:INFLIGHT.s1&&INFLIGHT.s1.lastAssistantText||'',
+  serverTurnStarted:!!(INFLIGHT.s1&&INFLIGHT.s1._serverTurnStarted),
+  uploaded:INFLIGHT.s1&&INFLIGHT.s1.uploaded||[],
+  messages:view((INFLIGHT.s1&&INFLIGHT.s1.messages)||[]),
+}}));
+"""
+    )
+    out = _node(script)
+    assert out["attachResult"] is True, out
+    assert "stream_id=stream-2" in out["url"], out
+    assert out["serverTurnStarted"] is True, out
+    assert out["uploaded"] == [], out
+    assert "fresh reply" in out["lastAssistantText"], out
+    assert "old partial" not in out["lastAssistantText"], out
+    assert all(m["content"] != "old partial" for m in out["messages"]), out
+
+
+def test_attach_server_initiated_stream_rollback_clears_created_inflight():
+    """When _attachServerInitiatedStream fails before handoff, it must remove
+    the newly created _serverTurnStarted INFLIGHT[sid] entry."""
+    script = (
+        _prelude()
+        + _attach_server_initiated_stream_fn()
+        + """
+S.session={session_id:'s1',active_stream_id:'stream-1',pending_attachments:['old.png']};
+S.messages=[{role:'user',content:'history',_ts:10}];
+INFLIGHT.s1={streamId:'stream-1',messages:S.messages.slice(),toolCalls:[]};
+S.busy=false;
+S.activeStreamId=null;
+function attachLiveStream(){throw new Error('boom');}
+const ok=_attachServerInitiatedStream('s1','stream-2',true);
+process.stdout.write(JSON.stringify({
+  ok,
+  busy:S.busy,
+  activeStreamId:S.activeStreamId,
+  sessionActiveStreamId:S.session.active_stream_id,
+  hasInflight:Object.prototype.hasOwnProperty.call(INFLIGHT,'s1'),
+}));
+"""
+    )
+    out = _node(script)
+    assert out["ok"] is False, out
+    assert out["busy"] is False, out
+    assert out["activeStreamId"] is None, out
+    assert out["sessionActiveStreamId"] is None, out
+    assert out["hasInflight"] is False, out
+
+
+def test_server_turn_started_with_live_token_still_merges_server_pending_prompt():
+    """_inflightHasLiveOrPendingPrompt must ignore _serverTurnStarted entries so a
+    live token arriving during messages=1 does not suppress NEW SERVER."""
+    script = (
+        _prelude()
+        + _realistic_attach_stub()
+        + _server_turn_started_fn()
+        + """
+const meta={session_id:'s1',active_stream_id:'stream-1',pending_started_at:100,
+  pending_user_message:'OLD',tool_calls:[],last_usage:{},message_count:2};
+const msgsSession={session_id:'s1',active_stream_id:'stream-2',pending_started_at:200,
+  pending_user_message:'NEW SERVER',tool_calls:[],last_usage:{},message_count:2,
+  messages:[{role:'user',content:'history',_ts:10},{role:'assistant',content:'historical answer',_ts:11}]};
+let deliverMsgs=null;
+function api(url){
+  if(url.includes('messages=0')) return Promise.resolve({session:JSON.parse(JSON.stringify(meta))});
+  if(url.includes('messages=1')) return new Promise(r=>{deliverMsgs=()=>r({session:JSON.parse(JSON.stringify(msgsSession))});});
+  throw new Error('unexpected '+url);
+}
+S.session=JSON.parse(JSON.stringify(meta));
+S.activeStreamId='stream-1';
+INFLIGHT.s1={streamId:'stream-1',toolCalls:[],messages:[{role:'user',content:'OLD',_ts:100,_pending:true}]};
+(async()=>{
+  const loading=loadSession('s1',{force:true});
+  await new Promise(r=>setImmediate(r));
+  fireServerTurnStarted({data:JSON.stringify({stream_id:'stream-2',pending_started_at:200})},'s1');
+  INFLIGHT.s1.messages.push({role:'assistant',content:'first token',_live:true});
+  deliverMsgs();
+  await loading;
+  process.stdout.write(JSON.stringify({
+    serverTurnStarted:!!INFLIGHT.s1._serverTurnStarted,
+    rows:view(S.messages),
+  }));
+})();
+"""
+    )
+    out = _node(script)
+    assert out["serverTurnStarted"] is True, out
+    contents = [r["content"] for r in out["rows"]]
+    assert contents.count("NEW SERVER") == 1, out["rows"]
+    assert "first token" in contents, out["rows"]
+
+
+@pytest.mark.parametrize("branch", ["inflight", "idle"])
+def test_pre_start_send_sets_busy_before_render_messages(branch):
+    """Both in-flight (_bp) and idle (_idleRec.preStart) branches must assert
+    S.busy=true before renderMessages() paints."""
+    script = (
+        _prelude()
+        + f"""
+const BRANCH={json.dumps(branch)};
+const meta={{session_id:'s1',active_stream_id:null,tool_calls:[],last_usage:{{}},message_count:2}};
+const msgsSession={{...meta,messages:[{{role:'user',content:'history',_ts:10}},{{role:'assistant',content:'reply',_ts:11}}]}};
+let deliverMeta=null, deliverMsgs=null, busyAtRender=null;
+renderMessages=()=>{{busyAtRender=S.busy;}};
+function api(url){{
+  if(url.includes('messages=0')) return new Promise(r=>{{deliverMeta=()=>r({{session:JSON.parse(JSON.stringify(meta))}});}});
+  if(url.includes('messages=1')) return new Promise(r=>{{deliverMsgs=()=>r({{session:JSON.parse(JSON.stringify(msgsSession))}});}});
+  throw new Error('unexpected '+url);
+}}
+S.session=JSON.parse(JSON.stringify(meta));S.busy=false;S.activeStreamId=null;
+(async()=>{{
+  const loading=loadSession('s1',{{force:true}});
+  if(BRANCH==='inflight'){{
+    S.busy=true;S.activeStreamId=null;
+    INFLIGHT.s1={{toolCalls:[],messages:[{{role:'user',content:'NEW',_ts:200,_pending:true}}]}};
+    deliverMeta();await new Promise(r=>setImmediate(r));deliverMsgs();
+  }}else{{
+    deliverMeta();await new Promise(r=>setImmediate(r));
+    S.busy=true;S.activeStreamId=null;
+    INFLIGHT.s1={{toolCalls:[],messages:[{{role:'user',content:'NEW',_ts:200,_pending:true}}]}};
+    deliverMsgs();
+  }}
+  await loading;
+  process.stdout.write(JSON.stringify({{busyAtRender,finalBusy:S.busy,rows:view(S.messages)}}));
+}})();
+"""
+    )
+    out = _node(script)
+    assert out["busyAtRender"] is True, out
+    assert out["finalBusy"] is True, out
+    assert [r["content"] for r in out["rows"]] == ["history", "reply", "NEW"], out
+
+
+def test_ensure_messages_loaded_same_stream_guard_and_null_clear():
+    """_ensureMessagesLoaded must ignore pending fields from a different stream
+    and clear stale pending_user_message when the same stream explicitly sends null."""
+    script = (
+        _prelude()
+        + """
+let resp=null;
+function api(){return Promise.resolve({session:resp});}
+(async()=>{
+  // Cross-stream: must NOT adopt OLD or create _msgsPendingSnapshot.
+  S.session={session_id:'s1',active_stream_id:'stream-2',pending_user_message:'NEW',pending_started_at:200};
+  resp={session_id:'s1',active_stream_id:'stream-1',pending_user_message:'OLD',pending_started_at:100,messages:[]};
+  await _ensureMessagesLoaded('s1',{force:true,loadGeneration:_loadSessionGeneration});
+  const cross={
+    pendingMsg:S.session.pending_user_message||null,
+    hasSnapshot:Object.prototype.hasOwnProperty.call(S.session,'_msgsPendingSnapshot'),
+  };
+  // Same-stream explicit null: must clear stale pending_user_message.
+  S.session={session_id:'s1',active_stream_id:'stream-1',pending_user_message:'OLD',pending_started_at:100};
+  resp={session_id:'s1',active_stream_id:'stream-1',pending_user_message:null,pending_started_at:null,messages:[]};
+  await _ensureMessagesLoaded('s1',{force:true,loadGeneration:_loadSessionGeneration});
+  const same={
+    pendingMsg:S.session.pending_user_message||null,
+    pendingStarted:S.session.pending_started_at||null,
+    hasSnapshot:Object.prototype.hasOwnProperty.call(S.session,'_msgsPendingSnapshot'),
+  };
+  process.stdout.write(JSON.stringify({cross,same}));
+})();
+"""
+    )
+    out = _node(script)
+    assert out["cross"] == {"pendingMsg": "NEW", "hasSnapshot": False}, out
+    assert out["same"] == {"pendingMsg": None, "pendingStarted": None, "hasSnapshot": True}, out
+
+
+@pytest.mark.parametrize("branch", ["inflight", "idle"])
+def test_non_superseded_load_clears_msgs_pending_snapshot(branch):
+    """Non-superseded loads in both in-flight and idle branches must delete
+    S.session._msgsPendingSnapshot before returning."""
+    script = (
+        _prelude()
+        + f"""
+const BRANCH={json.dumps(branch)};
+const meta={{session_id:'s1',active_stream_id:'stream-1',pending_started_at:100,
+  pending_user_message:'PROMPT',tool_calls:[],last_usage:{{}},message_count:1}};
+const msgsSession={{...meta,messages:[{{role:'user',content:'history',_ts:10}}]}};
+function api(url){{
+  if(url.includes('messages=0')) return Promise.resolve({{session:JSON.parse(JSON.stringify(meta))}});
+  if(url.includes('messages=1')) return Promise.resolve({{session:JSON.parse(JSON.stringify(msgsSession))}});
+  throw new Error('unexpected '+url);
+}}
+S.session=JSON.parse(JSON.stringify(meta));S.activeStreamId='stream-1';S.busy=true;
+if(BRANCH==='inflight'){{
+  INFLIGHT.s1={{streamId:'stream-1',toolCalls:[],messages:[{{role:'user',content:'PROMPT',_ts:100,_pending:true}}]}};
+}}
+(async()=>{{
+  await loadSession('s1',{{force:true}});
+  process.stdout.write(JSON.stringify({{
+    hasSnapshot:Object.prototype.hasOwnProperty.call(S.session,'_msgsPendingSnapshot'),
+  }}));
+}})();
+"""
+    )
+    out = _node(script)
+    assert out["hasSnapshot"] is False, out
+
+
+@pytest.mark.parametrize("branch", ["inflight", "idle"])
+def test_pending_prompt_suppression_when_server_wording_differs(branch):
+    """When an optimistic _pending user prompt for stream-2 is present in INFLIGHT,
+    both branches must suppress merging a differently worded server pending_user_message."""
+    script = (
+        _prelude()
+        + f"""
+const BRANCH={json.dumps(branch)};
+const meta=BRANCH==='idle'
+  ? {{session_id:'s1',active_stream_id:null,tool_calls:[],last_usage:{{}},message_count:1}}
+  : {{session_id:'s1',active_stream_id:'stream-1',pending_started_at:100,pending_user_message:'OLD',tool_calls:[],last_usage:{{}},message_count:1}};
+const msgsSession={{session_id:'s1',active_stream_id:'stream-2',pending_started_at:200,
+  pending_user_message:'SERVER WORDING',tool_calls:[],last_usage:{{}},message_count:1,
+  messages:[{{role:'user',content:'history',_ts:10}}]}};
+let deliverMsgs=null;
+function api(url){{
+  if(url.includes('messages=0')) return Promise.resolve({{session:JSON.parse(JSON.stringify(meta))}});
+  if(url.includes('messages=1')) return new Promise(r=>{{deliverMsgs=()=>r({{session:JSON.parse(JSON.stringify(msgsSession))}});}});
+  throw new Error('unexpected '+url);
+}}
+S.session=JSON.parse(JSON.stringify(meta));S.activeStreamId=meta.active_stream_id;S.busy=BRANCH==='inflight';
+if(BRANCH==='inflight'){{
+  INFLIGHT.s1={{streamId:'stream-1',toolCalls:[],messages:[{{role:'user',content:'OLD',_ts:100,_pending:true}}]}};
+}}
+(async()=>{{
+  const loading=loadSession('s1',{{force:true}});
+  await new Promise(r=>setImmediate(r));
+  S.busy=true;S.activeStreamId='stream-2';S.session.active_stream_id='stream-2';
+  S.session.pending_user_message='SERVER WORDING';S.session.pending_started_at=200;
+  INFLIGHT.s1={{streamId:'stream-2',toolCalls:[],messages:[{{role:'user',content:'OPTIMISTIC WORDING',_ts:200,_pending:true}}]}};
+  deliverMsgs();
+  await loading;
+  process.stdout.write(JSON.stringify({{rows:view(S.messages)}}));
+}})();
+"""
+    )
+    out = _node(script)
+    contents = [r["content"] for r in out["rows"]]
+    assert "OPTIMISTIC WORDING" in contents, out["rows"]
+    assert "SERVER WORDING" not in contents, out["rows"]
+
+
+def test_reconcile_idle_load_failure_reattaches_when_live_stream_absent():
+    """When idle-branch messages=1 rejects after a newer stream-2 starts and
+    LIVE_STREAMS has no open entry for stream-2, _reconcileIdleLoadFailure must
+    call attachLiveStream(sid, 'stream-2', ..., {reconnecting: true})."""
+    script = (
+        _prelude()
+        + """
+const meta={session_id:'s1',active_stream_id:null,tool_calls:[],last_usage:{},message_count:1};
+let failMsgs=null;
+function api(url){
+  if(url.includes('messages=0')) return Promise.resolve({session:{...meta}});
+  if(url.includes('messages=1')) return new Promise((_,rej)=>{failMsgs=()=>rej(new Error('network down'));});
+  throw new Error('unexpected '+url);
+}
+S.session={...meta};S.activeStreamId=null;S.busy=false;
+(async()=>{
+  const loading=loadSession('s1',{force:true});
+  await new Promise(r=>setImmediate(r));
+  S.busy=true;S.activeStreamId='stream-2';S.session.active_stream_id='stream-2';
+  S.session.pending_user_message='NEW';
+  S.session.pending_attachments=['new.png'];
+  INFLIGHT.s1={streamId:'stream-2',toolCalls:[],messages:[{role:'user',content:'NEW',_ts:200,_pending:true}]};
+  failMsgs();
+  await loading;
+  process.stdout.write(JSON.stringify({attachCalls}));
+})();
+"""
+    )
+    out = _node(script)
+    assert out["attachCalls"] == [
+        {"sid": "s1", "streamId": "stream-2", "uploaded": ["new.png"], "reconnecting": True}
+    ], out["attachCalls"]
+
