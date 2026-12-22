@@ -590,8 +590,14 @@ def test_steer_choreography_acceptance_vs_drain_phase():
         "acceptance must track first-in-cycle promotion"
     # The drain wrap resets the flag so each boundary cycle promotes one steer.
     drain_idx = streaming_py.index("def _webui_drain_with_emit")
-    assert "_webui_steer_first_acceptance = True" in streaming_py[drain_idx:drain_idx + 2000], \
+    assert "_webui_steer_first_acceptance = True" in streaming_py[drain_idx:drain_idx + 3000], \
         "drain wrap must reset the first-acceptance flag"
+    # One steer per drain boundary: drained parts queue in
+    # _webui_steer_unpromoted and exactly one is emitted per call.
+    assert "_webui_steer_unpromoted" in streaming_py, \
+        "drain must queue unpromoted steers"
+    assert "_queue.pop(0)" in streaming_py, \
+        "drain must emit exactly one queued steer per boundary"
 
     # Frontend: handler branches on phase.
     assert "const _phase=d.phase||'drain';" in msgs, \
@@ -650,6 +656,29 @@ def test_steer_choreography_phase_behavior():
     on_steer_delivered("topic 3", 'drain')
     assert stream == ["topic 1", "topic 2", "topic 3"], "stream order matches send order"
     assert pending == {}, "all steers left the pending box at the drain"
+
+
+def test_drain_promotes_one_steer_per_boundary():
+    """Joe (2026-12-22): steers sent at intervals must each get their own
+    turn — prompt output between steers, not all merged into one prompt.
+    The drain queues drained parts and emits exactly ONE per boundary.
+    """
+    emitted = []
+    queue = []
+
+    def drain(parts):
+        queue.extend(parts)
+        if queue:
+            emitted.append(queue.pop(0))
+
+    drain(["topic 1", "topic 2", "topic 3"])
+    assert emitted == ["topic 1"], "one steer per drain boundary"
+    assert queue == ["topic 2", "topic 3"], "rest stay queued for later boundaries"
+    drain([])  # next boundary, nothing new drained
+    assert emitted == ["topic 1", "topic 2"], "next boundary promotes the next steer"
+    drain([])
+    assert emitted == ["topic 1", "topic 2", "topic 3"], "one per boundary, in order"
+    assert queue == [], "queue drained one at a time"
 
 
 def test_processing_prompt_heartbeat_wiring():

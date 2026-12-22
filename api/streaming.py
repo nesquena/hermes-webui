@@ -16866,15 +16866,34 @@ def _run_agent_streaming(
                     _steer_text = _orig_steer_drain()
                     _emit = getattr(agent, '_webui_steer_emit', None)
                     _emitted = getattr(agent, '_webui_steer_emitted', None)
-                    if _steer_text and callable(_emit):
+                    _queue = getattr(agent, '_webui_steer_unpromoted', None)
+                    if not isinstance(_queue, list):
+                        _queue = []
+                        try:
+                            agent._webui_steer_unpromoted = _queue
+                        except Exception:
+                            pass
+                    if _steer_text:
                         try:
                             from agent.interrupt_control import last_drained_steer_parts
                             for _part_text, _voice in last_drained_steer_parts(agent, _steer_text):
                                 _t = str(_part_text or '').strip()
                                 if _t and not (isinstance(_emitted, set) and _t in _emitted):
-                                    _emit(_t)
-                                    if isinstance(_emitted, set):
-                                        _emitted.add(_t)
+                                    # Queue the drained parts; promote exactly ONE
+                                    # per drain boundary (Joe, 2026-12-22: steers
+                                    # sent at intervals must each get their own
+                                    # turn — prompt output between steers, not
+                                    # all merged into one prompt).
+                                    _queue.append(_t)
+                        except Exception:
+                            logger.debug('[webui] steer_delivered emit failed for session %s', session_id, exc_info=True)
+                    if _queue and callable(_emit):
+                        try:
+                            _t = _queue.pop(0)
+                            if not (isinstance(_emitted, set) and _t in _emitted):
+                                _emit(_t)
+                                if isinstance(_emitted, set):
+                                    _emitted.add(_t)
                         except Exception:
                             logger.debug('[webui] steer_delivered emit failed for session %s', session_id, exc_info=True)
                     # Drain cycle complete: the next acceptance promotes immediately
@@ -16892,6 +16911,7 @@ def _run_agent_streaming(
             )
             agent._webui_steer_emitted = set()
             agent._webui_steer_first_acceptance = True
+            agent._webui_steer_unpromoted = []
 
             # Cache publication is already fenced with Stop above. Keep LRU
             # eviction and any memory-provider close outside the stream lock.
