@@ -3129,6 +3129,27 @@ function _composerDraftFilesValue(el){
   if(h&&h.sid===sid&&h.shown===value) return Array.isArray(h.files)?[...h.files]:[];
   return null;
 }
+// A recalled prompt that fits one visual line has no row above its end, so
+// repeated ArrowUp can keep walking history without stealing vertical caret
+// movement inside multiline or soft-wrapped prompts.
+let _promptHistoryMeasureCanvas=null;
+function _promptHistoryFitsOneVisualLine(el, value){
+  const text=String(value||'');
+  if(!text||text.indexOf('\n')!==-1) return false;
+  try{
+    if(typeof document==='undefined'||typeof getComputedStyle!=='function') return false;
+    const cs=getComputedStyle(el);
+    if(!_promptHistoryMeasureCanvas) _promptHistoryMeasureCanvas=document.createElement('canvas');
+    const ctx=_promptHistoryMeasureCanvas.getContext('2d');
+    if(!ctx) return false;
+    ctx.font=[cs.fontStyle,cs.fontWeight,cs.fontSize,cs.fontFamily].filter(Boolean).join(' ');
+    const spacing=parseFloat(cs.letterSpacing)||0;
+    const textWidth=ctx.measureText(text).width+Math.max(0,text.length-1)*spacing;
+    const padX=(parseFloat(cs.paddingLeft)||0)+(parseFloat(cs.paddingRight)||0);
+    const avail=Number((el&&el.clientWidth)||0)-padX;
+    return avail>0&&textWidth<=avail+0.5;
+  }catch(_){ return false; }
+}
 // The unsent draft's attachments and named context blocks travel with its text
 // when browsing starts, so a recalled prompt is sent without them.
 function _stashPromptHistoryDraftAttachments(state){
@@ -3142,7 +3163,7 @@ function _stashPromptHistoryDraftAttachments(state){
     state.selections=_stashPendingSelectionsForPromptHistory();
   }
 }
-function _restorePromptHistoryDraftAttachments(state){
+function _restorePromptHistoryDraftAttachments(state, opts){
   if(!state||!S) return;
   const stashed=Array.isArray(state.files)?state.files:[];
   const live=Array.isArray(S.pendingFiles)?S.pendingFiles:[];
@@ -3152,12 +3173,12 @@ function _restorePromptHistoryDraftAttachments(state){
     if(typeof renderTray==='function') renderTray();
   }
   if(state.selections&&typeof _restorePendingSelectionsForPromptHistory==='function'){
-    _restorePendingSelectionsForPromptHistory(state.selections);
+    if(!(opts&&opts.dropSelections)) _restorePendingSelectionsForPromptHistory(state.selections);
     state.selections=null;
   }
 }
 // Put the unsent draft back in the composer and leave browsing.
-function _restorePromptHistoryDraft(el){
+function _restorePromptHistoryDraft(el, opts){
   if(!el) return;
   const h=_promptHistory;
   const value=String(el.value||'');
@@ -3165,7 +3186,7 @@ function _restorePromptHistoryDraft(el){
   const sameSession=!!(h&&h.sid===sid);
   const draft=sameSession&&h.shown===value?String(h.draft||''):value;
   _promptHistory=null;
-  if(sameSession) _restorePromptHistoryDraftAttachments(h);
+  if(sameSession) _restorePromptHistoryDraftAttachments(h, opts);
   if(el.value!==draft){
     el.value=draft;
     if(typeof updateSendBtn==='function') updateSendBtn();
@@ -3198,8 +3219,15 @@ function _handlePromptHistoryKey(e, el){
     _promptHistory=null;
   }
   if(e.key==='ArrowUp'){
-    if(!_promptHistory&&start!==0) return false;
-  }else if(!_promptHistory){
+    const atStart=start===0;
+    if(!atStart){
+      // History owns Up at the top boundary: the start of the text, or the end
+      // of a single-visual-line preview while already browsing. Multiline and
+      // soft-wrapped prompts keep native vertical caret movement until the
+      // caret reaches the start.
+      if(!(_promptHistory&&start===value.length&&_promptHistoryFitsOneVisualLine(el,value))) return false;
+    }
+  }else if(!_promptHistory||start!==value.length){
     return false;
   }
   const creating=!_promptHistory;

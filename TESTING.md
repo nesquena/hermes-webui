@@ -13,10 +13,12 @@ wakeups and compaction rows, stripping the workspace/attachment display
 prefixes); repeated `ArrowUp` walks older and `ArrowDown` walks newer, restoring
 the unsent draft past the newest prompt. Arrows inside a non-empty draft keep
 moving the caret until `ArrowUp` reaches the start. While a recalled prompt is
-shown, `ArrowUp`/`ArrowDown` keep walking history; typing edits the recalled
-prompt and ends browsing. The unsent draft's attachments and named context
-blocks are detached from the recalled prompt and restored with the draft.
-Another chat's prompts never appear.
+shown, Up/Down still move the caret inside multiline or soft-wrapped text;
+reaching the start/end (a single-line recalled prompt walks from its end)
+continues walking history. Typing edits the recalled prompt and ends browsing.
+The unsent draft's attachments and named context blocks are detached from the
+recalled prompt and restored with the draft. Another chat's prompts never
+appear.
 
 ## Desktop session sidebar compatibility (#7415)
 

@@ -2516,7 +2516,9 @@ async function newSession(flash, options={}){
     }
     // #8665: New Chat carries the composer text into the new session. If a
     // sent prompt was recalled with ArrowUp, carry the unsent draft instead.
-    if(typeof _restorePromptHistoryDraft==='function') _restorePromptHistoryDraft($('msg'));
+    // Named context blocks are cleared by the New Chat contract (#2543), so
+    // they are not restored into the new chat.
+    if(typeof _restorePromptHistoryDraft==='function') _restorePromptHistoryDraft($('msg'), {dropSelections:true});
     S.session=data.session;if(typeof _adoptRegenerationRevision==='function') _adoptRegenerationRevision(data.session);S.messages=data.session.messages||[];
     // #8356: New Chat takes the pane without going through loadSession(), so
     // an in-flight loadSession() for the previous session still owns the load

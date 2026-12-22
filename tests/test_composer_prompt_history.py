@@ -56,10 +56,14 @@ function key(k, extra={}){
   return {handled, prevented, value:el.value, caret:el.selectionStart};
 }
 function caret(n){el.selectionStart=el.selectionEnd=n;}
+_promptHistoryFitsOneVisualLine=function(el,value){return String(value||'').indexOf('\n')===-1;};
 const out={};
 // Empty composer: Up walks newest -> older, deduping repeats and skipping wake-ups.
 out.up1=key('ArrowUp');
 out.up2=key('ArrowUp');
+// While browsing a multiline prompt, Up at the end keeps native caret movement.
+out.upAtEndMultiline=key('ArrowUp');
+caret(0);
 out.up3=key('ArrowUp');
 out.upAtOldest=key('ArrowUp');
 // Down walks newer and past the newest restores the empty draft.
@@ -122,6 +126,8 @@ def test_keys_walk_the_chat_history_and_restore_the_draft():
     out = _run_scenario()
     assert out["up1"] == {"handled": True, "prevented": True, "value": "third prompt", "caret": len("third prompt")}
     assert out["up2"]["value"] == "second\nprompt"
+    assert out["upAtEndMultiline"]["handled"] is False
+    assert out["upAtEndMultiline"]["value"] == "second\nprompt"
     assert out["up3"]["value"] == "first prompt"
     assert out["upAtOldest"]["value"] == "first prompt"
     assert out["down1"]["value"] == "second\nprompt"
@@ -236,6 +242,11 @@ def test_browser_recalls_chat_prompts_and_restores_draft(page):
     page.evaluate(_SETUP, _FIXTURE)
     assert _press(page, "ArrowUp") == {"value": "third prompt", "caret": len("third prompt")}
     assert _press(page, "ArrowUp")["value"] == "second\nprompt"
+    # While browsing a multiline prompt, Up at its end keeps native caret movement.
+    native_up = _press(page, "ArrowUp")
+    assert native_up["value"] == "second\nprompt"
+    assert native_up["caret"] < len("second\nprompt")
+    page.evaluate("() => $('msg').setSelectionRange(0, 0)")
     assert _press(page, "ArrowUp")["value"] == "first prompt"
     assert _press(page, "ArrowUp")["value"] == "first prompt"
     assert _press(page, "ArrowDown")["value"] == "second\nprompt"
@@ -275,7 +286,10 @@ def test_browser_arrows_inside_a_draft_stay_native(page):
 def test_browser_shortened_history_keeps_draft_and_never_inserts_undefined(page):
     page.evaluate(_SETUP, _FIXTURE)
     page.evaluate("() => { const el=$('msg'); el.value='draft2'; el.setSelectionRange(0,0); }")
-    assert _press(page, "ArrowUp", 3)["value"] == "first prompt"
+    assert _press(page, "ArrowUp")["value"] == "third prompt"
+    assert _press(page, "ArrowUp")["value"] == "second\nprompt"
+    page.evaluate("() => $('msg').setSelectionRange(0, 0)")
+    assert _press(page, "ArrowUp")["value"] == "first prompt"
     page.evaluate("() => { S.messages = S.messages.slice(0, 3); $('msg').setSelectionRange($('msg').value.length, $('msg').value.length); }")
     assert _press(page, "ArrowUp")["value"] == "second\nprompt"
     assert _press(page, "ArrowDown")["value"] == "draft2"
@@ -339,10 +353,13 @@ def test_browser_new_chat_carries_the_unsent_draft_not_the_recall(page):
         """() => {
           S.messages = [{role:'user',content:'p1'},{role:'assistant',content:'ok'},{role:'user',content:'p2'}];
           const el=$('msg'); el.value='unsent draft'; el.focus(); el.setSelectionRange(0,0);
+          S.pendingFiles=[{name:'note.txt', size:3, type:'text/plain', path:'/tmp/note.txt'}];
+          _addNamedContextBlock('quoted line');
         }"""
     )
     before = page.evaluate("() => S.session && S.session.session_id")
     assert _press(page, "ArrowUp")["value"] == "p2"
+    assert page.evaluate("() => window._hasPendingSelections()") is False
     # The fresh test profile shows onboarding over the chrome; invoke the real
     # button handler directly so the click still runs newSession().
     page.evaluate("() => $('btnNewChat').click()")
@@ -352,6 +369,9 @@ def test_browser_new_chat_carries_the_unsent_draft_not_the_recall(page):
         timeout=15000,
     )
     assert page.evaluate("() => $('msg').value") == "unsent draft"
+    assert page.evaluate("() => S.pendingFiles.map(f => f.name)") == ["note.txt"]
+    assert page.evaluate("() => window._hasPendingSelections()") is False
+    assert page.evaluate("() => _composerTextWithPendingSelections()") == "unsent draft"
 
 
 def test_browser_recall_detaches_and_restores_draft_attachments_and_context_blocks(page):
@@ -404,6 +424,70 @@ def test_browser_sending_a_recalled_prompt_does_not_add_the_hidden_draft_items(p
     assert "[Attached files:" not in bodies[-1].get("message", "")
 
 
+def test_browser_failed_new_chat_keeps_recall_and_down_restores_draft(page):
+    page.route(
+        "**/api/session/new",
+        lambda route: route.fulfill(
+            status=500, content_type="application/json", body=json.dumps({"error": "nope"})
+        ),
+    )
+    page.evaluate(
+        """() => {
+          S.messages = [{role:'user',content:'p1'},{role:'assistant',content:'ok'},{role:'user',content:'p2'}];
+          const el=$('msg'); el.value='unsent draft'; el.focus(); el.setSelectionRange(0,0);
+        }"""
+    )
+    before = page.evaluate("() => S.session && S.session.session_id")
+    assert _press(page, "ArrowUp")["value"] == "p2"
+    page.evaluate("() => $('btnNewChat').click()")
+    page.wait_for_timeout(500)
+    assert page.evaluate("() => S.session && S.session.session_id") == before
+    assert page.evaluate("() => $('msg').value") == "p2"
+    assert _press(page, "ArrowDown")["value"] == "unsent draft"
+
+
+def test_browser_real_cmd_undo_shortened_history_never_inserts_undefined(page):
+    def pairs(n):
+        out = []
+        for i in range(1, n + 1):
+            out.append({"role": "user", "content": f"p{i}"})
+            out.append({"role": "assistant", "content": f"a{i}"})
+        return out
+
+    level = {"users": 4}
+
+    def _session_route(route):
+        from urllib.parse import urlsplit
+
+        req = route.request
+        path = urlsplit(req.url).path
+        if req.method == "POST" and path == "/api/session/undo":
+            level["users"] -= 1
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"removed_count": 2}),
+            )
+        elif req.method == "GET" and path == "/api/session":
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"session": {"messages": pairs(level["users"])}}),
+            )
+        else:
+            route.continue_()
+
+    page.route("**/api/session**", _session_route)
+    page.evaluate(_SETUP, pairs(4))
+    page.evaluate("() => { const el=$('msg'); el.value='draft2'; el.focus(); el.setSelectionRange(0,0); }")
+    for expected in ("p4", "p3", "p2", "p1"):
+        assert _press(page, "ArrowUp")["value"] == expected
+    page.evaluate("async () => { await cmdUndo(); await cmdUndo(); }")
+    assert page.evaluate("() => S.messages.filter(m => m.role === 'user').map(m => m.content)") == ["p1", "p2"]
+    assert _press(page, "ArrowUp")["value"] == "p2"
+    assert _press(page, "ArrowDown")["value"] == "draft2"
+
+
 def test_browser_failed_send_persist_keeps_the_hidden_draft(page):
     posts = []
     page.on(
@@ -432,7 +516,112 @@ def test_browser_failed_send_persist_keeps_the_hidden_draft(page):
     assert [f.get("name") for f in posts[-1].get("files", [])] == ["note.txt"]
 
 
-def test_browser_long_wrapped_prompt_browses_like_a_shell(page):
+def test_browser_chat_switch_keeps_goal_continuation_token_while_recalling(page):
+    created = page.evaluate(
+        """async () => {
+          const mk = async () => (await (await fetch('/api/session/new', {
+            method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({workspace: null, profile: 'default'})
+          })).json()).session.session_id;
+          return [await mk(), await mk()];
+        }"""
+    )
+    sid_a, sid_b = created
+    posts = []
+    page.on(
+        "request",
+        lambda req: posts.append(json.loads(req.post_data or "{}"))
+        if req.method == "POST" and req.url.endswith("/api/session/draft")
+        else None,
+    )
+    page.evaluate(
+        """async ({sidA}) => {
+          await loadSession(sidA);
+          S.messages = [{role:'user',content:'latest'},{role:'assistant',content:'ok'}];
+          S.pendingFiles = [{name:'note.txt', size:3, type:'text/plain', path:'/tmp/note.txt'}];
+          const el=$('msg'); el.value='unsent original draft'; el.focus(); el.setSelectionRange(0,0);
+          _setRestoredGoalContinuationDraft('cont-1', 'unsent original draft');
+        }""",
+        {"sidA": sid_a},
+    )
+    assert _press(page, "ArrowUp")["value"] == "latest"
+    assert page.evaluate("() => _peekRestoredGoalContinuationDraft()") == {
+        "id": "cont-1",
+        "text": "unsent original draft",
+    }
+    page.evaluate("async ({sidB}) => { await loadSession(sidB); }", {"sidB": sid_b})
+    saved = [p for p in posts if p.get("session_id") == sid_a]
+    assert saved, posts
+    assert saved[-1].get("text") == "unsent original draft"
+    assert saved[-1].get("goal_continuation_id") == "cont-1"
+    assert [f.get("name") for f in saved[-1].get("files", [])] == ["note.txt"]
+
+
+def test_browser_delayed_failed_send_persist_keeps_draft_files_and_token(page):
+    posts = []
+    page.on(
+        "request",
+        lambda req: posts.append(json.loads(req.post_data or "{}"))
+        if req.method == "POST" and req.url.endswith("/api/session/draft")
+        else None,
+    )
+    page.evaluate(_SETUP, _FIXTURE)
+    sid = page.evaluate("() => S.session.session_id")
+    page.evaluate(
+        """() => {
+          window.__clearPromise = new Promise(resolve => { window.__resolveClear = resolve; });
+          const el=$('msg');
+          el.value = '';
+          el.focus();
+          _restoreComposerDraftAfterFailedSend(
+            'failed draft',
+            [{name:'note.txt', size:3, type:'text/plain', path:'/tmp/note.txt'}],
+            S.session.session_id,
+            window.__clearPromise,
+            'cont-1'
+          );
+          el.setSelectionRange(0, 0);
+        }"""
+    )
+    assert page.evaluate("() => $('msg').value") == "failed draft"
+    assert page.evaluate("() => _peekRestoredGoalContinuationDraft()") == {
+        "id": "cont-1",
+        "text": "failed draft",
+    }
+    assert _press(page, "ArrowUp")["value"] == "third prompt"
+    assert page.evaluate("() => S.pendingFiles.length") == 0
+    page.evaluate("() => window.__resolveClear()")
+    for _ in range(30):
+        if posts:
+            break
+        page.wait_for_timeout(100)
+    saved = [p for p in posts if p.get("session_id") == sid]
+    assert saved, posts
+    assert saved[-1].get("text") == "failed draft"
+    assert saved[-1].get("goal_continuation_id") == "cont-1"
+    assert [f.get("name") for f in saved[-1].get("files", [])] == ["note.txt"]
+    assert _press(page, "ArrowDown")["value"] == "failed draft"
+    assert page.evaluate("() => S.pendingFiles.map(f => f.name)") == ["note.txt"]
+
+
+def test_browser_clarify_expiry_rescue_appends_to_draft_not_recall(page):
+    page.evaluate(_SETUP, _FIXTURE)
+    page.evaluate(
+        """() => {
+          const el=$('msg'); el.value='unsent D'; el.focus(); el.setSelectionRange(0,0);
+          lockComposerForClarify('Clarification needed');
+          _ensureClarifyCardDom();
+          _clarifySessionId = S.session.session_id;
+          _clarifySignature = 'sig-1';
+          const input=$('clarifyInput');
+          input.value='answer C';
+          _stashClarifyDraft('expired');
+        }"""
+    )
+    assert page.evaluate("() => $('msg').value") == "unsent D\n\nanswer C"
+
+
+def test_browser_wrapped_prompt_keeps_native_caret_until_history_boundary(page):
     messages = [
         {"role": "user", "content": "older short"},
         {"role": "assistant", "content": "ok"},
@@ -442,11 +631,39 @@ def test_browser_long_wrapped_prompt_browses_like_a_shell(page):
     ]
     page.evaluate(_SETUP, messages)
     assert _press(page, "ArrowUp") == {"value": _LONG, "caret": len(_LONG)}
-    # Browsing owns the arrows: Up keeps walking history, like a shell.
+    page.evaluate("() => { const el=$('msg'); el.setSelectionRange(el.value.length, el.value.length); }")
+    up_rows = []
+    for _ in range(80):
+        s = _press(page, "ArrowUp")
+        up_rows.append(s)
+        if s["value"] != _LONG or s["caret"] == 0:
+            break
+    assert len(up_rows) >= 3, up_rows
+    assert all(s["value"] == _LONG for s in up_rows), up_rows
+    assert 0 < up_rows[0]["caret"] < len(_LONG), up_rows
+    assert up_rows[-1]["caret"] == 0
+    # The caret is now at the top boundary, so the next Up walks older.
     assert _press(page, "ArrowUp") == {"value": "two\nlines", "caret": len("two\nlines")}
-    assert _press(page, "ArrowUp")["value"] == "older short"
-    assert _press(page, "ArrowDown")["value"] == "two\nlines"
+    page.evaluate("() => $('msg').setSelectionRange(0, 0)")
+    assert _press(page, "ArrowUp") == {"value": "older short", "caret": len("older short")}
+    assert _press(page, "ArrowDown") == {"value": "two\nlines", "caret": len("two\nlines")}
     assert _press(page, "ArrowDown") == {"value": _LONG, "caret": len(_LONG)}
-    # Typing at the end edits the recalled prompt and ends browsing.
+    # Down from the start of the long prompt walks the wrapped rows natively.
+    page.evaluate("() => $('msg').setSelectionRange(0, 0)")
+    down_rows = []
+    for _ in range(80):
+        s = _press(page, "ArrowDown")
+        down_rows.append(s)
+        if s["value"] != _LONG or s["caret"] == len(_LONG):
+            break
+    assert len(down_rows) >= 3, down_rows
+    assert all(s["value"] == _LONG for s in down_rows), down_rows
+    assert 0 < down_rows[0]["caret"] < len(_LONG), down_rows
+    assert down_rows[-1]["caret"] == len(_LONG)
+    assert _press(page, "ArrowDown")["value"] == ""
+    # Typing at the end edits a recalled prompt and ends browsing.
+    page.evaluate(_SETUP, messages)
+    assert _press(page, "ArrowUp")["value"] == _LONG
     page.keyboard.type(" tail")
     assert _state(page)["value"] == _LONG + " tail"
+    assert _press(page, "ArrowDown")["value"] == _LONG + " tail"
