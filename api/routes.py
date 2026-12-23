@@ -32709,9 +32709,78 @@ def _restore_chat_start_compression_recovery(session, recovery, cleanup_result=N
     draft a concurrent writer saved while this turn was being admitted is lost
     on a failed launch -- the launch-failure cleanup has already restored that
     object, and this restore would overwrite it.
+
+    The two field assignments below update the caller's IN-MEMORY view only and
+    never touch the disk; the durable write happens exclusively on the
+    canonical object re-resolved under the session lock (see
+    ``_save_chat_start_compression_recovery``). tests/test_issue7193_eager_start_rollback.py
+    relies on those in-memory fields.
     """
     session.compression_recovery = recovery
     session.recommended_recovery_action = recovery.get("recommended_action")
+    sid = str(getattr(session, "session_id", "") or "").strip()
+    if not sid:
+        logger.debug("Skipped compression recovery save: session id is empty")
+        return None
+    try:
+        with _get_session_agent_lock(sid):
+            # Fail closed (AGENTS.md): never resurrect a deleted session. The
+            # sidecar restore and the save all happen INSIDE this lock, after
+            # the session is confirmed alive and resolvable.
+            if sid in _DELETED_SESSION_IDS:
+                logger.debug(
+                    "Skipped compression recovery save for deleted session %s", sid
+                )
+                return None
+            try:
+                canonical = get_session(sid)
+            except KeyError:
+                canonical = None
+            if canonical is None:
+                logger.debug(
+                    "Skipped compression recovery save: session %s no longer resolves",
+                    sid,
+                )
+                return None
+            if sid in _DELETED_SESSION_IDS:
+                logger.debug(
+                    "Skipped compression recovery save for deleted session %s", sid
+                )
+                return None
+            return _save_chat_start_compression_recovery(
+                canonical,
+                recovery=recovery,
+                cleanup_result=cleanup_result,
+                _fallback_path=session.path,
+            )
+    except Exception as lock_err:
+        # The lock acquisition itself (or an unexpected error inside the
+        # locked block) must never fall back to saving the caller's object:
+        # that would recreate a sidecar the delete route just removed. Return
+        # the exception object per the helper's contract (None = ok/skipped).
+        logger.debug(
+            "Skipped compression recovery save after lock/parse error for %s",
+            sid,
+            exc_info=True,
+        )
+        return lock_err
+
+
+def _save_chat_start_compression_recovery(
+    session,
+    *,
+    recovery=None,
+    cleanup_result=None,
+    _fallback_path=None,
+):
+    """Persist the restored recovery fields on the canonical object.
+
+    Caller holds ``_get_session_agent_lock(sid)`` and has already confirmed the
+    session is alive and resolvable. The sidecar/backup protection and the save
+    run here, inside the lock, against ``session`` (the canonical object) --
+    never the caller's outside object. Returns None on success/skip, the
+    exception object on failure.
+    """
     if cleanup_result and cleanup_result.get("backup_provenance") is not None:
         if not cleanup_result.get("sidecar_restored"):
             try:
@@ -32724,8 +32793,36 @@ def _restore_chat_start_compression_recovery(session, recovery, cleanup_result=N
                     exc_info=True,
                 )
                 return None
-        return _save_chat_start_compression_recovery(session, recovery=recovery)
-    backup_path = Path(session.path).with_suffix(".json.bak")
+        # The entry sidecar was just restored from the captured bytes; re-resolve
+        # straight from disk so the save writes THAT state. get_session() would
+        # keep a cache resident whose message count is not strictly behind the
+        # restored sidecar (the loader only reloads when disk is AHEAD), so it
+        # can pin pre-restore content; Session.load bypasses the cache.
+        try:
+            canonical = Session.load(str(getattr(session, "session_id", "") or ""))
+        except Exception:
+            canonical = None
+        if canonical is None:
+            logger.debug(
+                "Skipped compression recovery save: session %s no longer resolves after sidecar restore",
+                getattr(session, "session_id", None),
+            )
+            return None
+        session = canonical
+        if recovery is not None:
+            session.compression_recovery = recovery
+            session.recommended_recovery_action = recovery.get("recommended_action")
+        try:
+            session.save()
+        except Exception as restore_err:
+            logger.exception(
+                "failed to restore compression recovery after chat start rejection for %s",
+                getattr(session, "session_id", None),
+            )
+            return restore_err
+        return None
+    base_path = session.path if session.path is not None else _fallback_path
+    backup_path = Path(base_path).with_suffix(".json.bak")
     try:
         backup_path.read_bytes()
     except FileNotFoundError:
@@ -32737,49 +32834,9 @@ def _restore_chat_start_compression_recovery(session, recovery, cleanup_result=N
             exc_info=True,
         )
         return None
-    return _save_chat_start_compression_recovery(session, recovery=recovery)
-
-
-def _save_chat_start_compression_recovery(session, *, recovery=None):
-    """Persist the restored recovery fields on the object the lock resolves.
-
-    The caller's object is only a fallback for a session that no longer resolves
-    (deleted, or an unreadable metadata-only stub): saving it then is the
-    pre-existing behaviour and is not reached for a live session.
-    """
-    sid = str(getattr(session, "session_id", "") or "").strip()
-    target = session
-    if sid:
-        try:
-            with _get_session_agent_lock(sid):
-                try:
-                    canonical = get_session(sid)
-                except KeyError:
-                    canonical = None
-                if canonical is not None:
-                    if recovery is not None:
-                        canonical.compression_recovery = recovery
-                        canonical.recommended_recovery_action = recovery.get(
-                            "recommended_action"
-                        )
-                    target = canonical
-                try:
-                    target.save()
-                except Exception as restore_err:
-                    logger.exception(
-                        "failed to restore compression recovery after chat start rejection for %s",
-                        sid,
-                    )
-                    return restore_err
-                return None
-        except Exception as lock_err:
-            logger.debug(
-                "Falling back to the caller object for compression recovery restore of %s",
-                sid,
-                exc_info=True,
-            )
-            if isinstance(lock_err, Exception) and target is not session:
-                return lock_err
+    if recovery is not None:
+        session.compression_recovery = recovery
+        session.recommended_recovery_action = recovery.get("recommended_action")
     try:
         session.save()
     except Exception as restore_err:
@@ -33267,9 +33324,12 @@ def _handle_chat_start(handler, body, diag=None):
                 return bad(handler, f"failed to restore compression recovery: {_sanitize_error(restore_err)}", 500)
             return j(handler, {"error": response["error"]}, status=501)
         status = int(response.pop("_status", 200) or 200)
-        # A 404 from admission means the session is gone; the recovery restore
-        # falls back to saving the caller object when the session no longer
-        # resolves, which would recreate the deleted sidecar. Skip it then.
+        # A 404 from admission means the session is gone. The restore helper
+        # itself is fail-closed inside the session lock and never rebuilds a
+        # deleted sidecar (it re-resolves the canonical object and skips when
+        # the session no longer resolves); skipping the restore for 404 here is
+        # a double guard only, since the handler's outside object must never be
+        # the one saved for a deleted session.
         if status >= 400 and status != 404 and recovery_cleared_for_start is not None:
             restore_err = _restore_cleared_recovery()
             if restore_err is not None:

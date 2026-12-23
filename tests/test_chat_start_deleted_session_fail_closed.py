@@ -15,6 +15,7 @@ Real code: _handle_chat_start, /api/session/delete via handle_post, admission
 under the session lock, _prepare_chat_start_session_for_stream and the real
 Session store. Stand-ins: CSRF and the worker target (captured, never run).
 """
+import copy
 import io
 import json
 import urllib.parse
@@ -291,3 +292,172 @@ def test_start_session_turn_deleted_before_admission_fails_closed(store, monkeyp
     assert int((resp or {}).get("_status", 200) or 200) == 404, resp
     assert not sidecar.exists(), "deleted session sidecar was recreated by start_session_turn"
     assert worker_calls == [], "a turn worker was launched for a deleted session"
+
+
+def test_failed_launch_recovery_restore_after_delete_does_not_recreate_sidecar(store, monkeypatch):
+    """A launch that fails AFTER admission must not resurrect a session deleted
+    before the handler's recovery restore runs.
+
+    The admission clears compression_recovery and the failed launch makes the
+    handler restore it. A real delete commits in that window (the admission has
+    released the session lock); the restore helper re-resolves the canonical
+    object under the session lock and skips when the session is gone -- it must
+    never fall back to saving the handler's outside object, which would write
+    the deleted sidecar right back and clear its tombstone.
+    """
+    import api.models as models
+    import api.routes as routes
+
+    directory, sessions = store
+    sidecar = _seed_persisted(directory, sessions, recovery=True)
+    worker_calls = []
+    monkeypatch.setattr(routes, "_run_agent_streaming", lambda *a, **k: worker_calls.append((a, k)))
+    monkeypatch.setattr(routes, "webui_gateway_chat_enabled", lambda _cfg: False)
+
+    real_thread = routes.threading.Thread
+
+    class _BoomThread(real_thread):
+        def __init__(self, *a, **k):
+            if k.get("target") is routes._run_agent_streaming:
+                raise RuntimeError("worker launch failed")
+            super().__init__(*a, **k)
+
+    monkeypatch.setattr(routes.threading, "Thread", _BoomThread)
+
+    real_restore = routes._restore_chat_start_compression_recovery
+    delete_seen = {}
+
+    def delete_then_restore(session, recovery, cleanup_result=None):
+        # By the time the handler restores a failed launch, the admission has
+        # released the session lock, so the real delete commits first.
+        if "deleted" not in delete_seen:
+            hd = _post("/api/session/delete", {"session_id": SID})
+            delete_seen["status"] = hd.status
+            delete_seen["deleted"] = True
+        return real_restore(session, recovery, cleanup_result)
+
+    monkeypatch.setattr(routes, "_restore_chat_start_compression_recovery", delete_then_restore)
+
+    h = _Handler()
+    with pytest.raises(RuntimeError, match="worker launch failed"):
+        routes._handle_chat_start(h, {
+            "session_id": SID,
+            "message": "rewrite the budget table for Q3",
+            "profile": "default",
+        })
+
+    assert delete_seen.get("status") == 200, delete_seen
+    assert not sidecar.exists(), "recovery restore recreated the deleted sidecar"
+    assert SID in models._load_webui_deleted_session_tombstone(), (
+        "recovery restore cleared the deleted session's durable tombstone"
+    )
+    assert worker_calls == []
+
+
+def test_restore_sidecar_compensation_does_not_revive_deleted_sidecar(store, monkeypatch):
+    """The backup-provenance sidecar compensation is also fail-closed.
+
+    The restore's sidecar branch rebuilds the entry sidecar from captured bytes
+    before saving. For a session a real delete removed, that compensation must
+    not run at all: the deleted-id check happens first, inside the lock, so the
+    sidecar stays gone and the cleanup result stays unclaimed.
+    """
+    import api.models as models
+    import api.routes as routes
+
+    directory, sessions = store
+    sidecar = _seed_persisted(directory, sessions, recovery=True)
+    session = models.Session.load(SID)
+    recovery = copy.deepcopy(session.compression_recovery)
+    provenance = (
+        session.path,
+        session.path.read_bytes(),
+        session.path.with_suffix(".json.bak"),
+        False,  # had_backup
+        None,
+        False,  # sidecar_unknown
+    )
+    cleanup_result = {
+        "backup_provenance": provenance,
+        "backup_unknown": False,
+        "sidecar_restored": False,
+    }
+
+    hd = _post("/api/session/delete", {"session_id": SID})
+    assert hd.status == 200, bytes(hd.body)
+    assert not sidecar.exists()
+
+    result = routes._restore_chat_start_compression_recovery(
+        session, recovery, cleanup_result
+    )
+    assert result is None, result
+    assert not sidecar.exists(), "the sidecar compensation recreated the deleted sidecar"
+    assert cleanup_result["sidecar_restored"] is False, (
+        "the compensation claimed a sidecar restore for a deleted session"
+    )
+
+
+def test_restore_keyerror_never_saves_the_caller_object(store, monkeypatch):
+    """KeyError from get_session (gone, not deleted) must skip the save entirely.
+
+    The restore must not fall back to saving the caller's in-memory object when
+    the session no longer resolves: that would recreate a sidecar for a session
+    that is gone, exactly the resurrection the deleted-id guard prevents.
+    """
+    import api.models as models
+    import api.routes as routes
+
+    directory, sessions = store
+    session = models.Session(session_id=SID)
+    save_calls = []
+
+    def spy(*a, **k):
+        save_calls.append(1)
+
+    monkeypatch.setattr(session, "save", spy)
+    assert SID not in routes._DELETED_SESSION_IDS
+
+    def boom_get(sid, *a, **k):
+        raise KeyError(sid)
+
+    monkeypatch.setattr(routes, "get_session", boom_get)
+
+    result = routes._restore_chat_start_compression_recovery(
+        session, {"terminal_state": "compression_exhausted", "recommended_action": "start_focused_continuation"}
+    )
+    assert result is None, result
+    assert save_calls == [], "the restore saved the caller object when the session no longer resolves"
+    assert not (directory / f"{SID}.json").exists()
+
+
+def test_restore_lock_failure_returns_exception_and_never_saves(store, monkeypatch):
+    """A lock-acquisition failure must return the exception, never save the caller object.
+
+    The old fallback saved the caller object on any lock/parse error, which
+    could recreate a sidecar the delete route just removed. The fail-closed
+    contract: return the exception object and touch nothing.
+    """
+    import api.models as models
+    import api.routes as routes
+
+    directory, sessions = store
+    session = models.Session(session_id=SID)
+    save_calls = []
+
+    def spy(*a, **k):
+        save_calls.append(1)
+
+    monkeypatch.setattr(session, "save", spy)
+
+    def boom_lock(sid):
+        raise RuntimeError("lock boom")
+
+    monkeypatch.setattr(routes, "_get_session_agent_lock", boom_lock)
+
+    result = routes._restore_chat_start_compression_recovery(
+        session, {"terminal_state": "compression_exhausted", "recommended_action": "start_focused_continuation"}
+    )
+    assert isinstance(result, RuntimeError)
+    assert str(result) == "lock boom"
+    assert save_calls == [], "the restore saved the caller object after a lock failure"
+    assert not (directory / f"{SID}.json").exists()
