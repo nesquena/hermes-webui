@@ -9663,9 +9663,95 @@ def _lookup_proved_sidebar_reconcile(
             return None
         proved_revision, proved_total = entry
         if proved_revision != revision:
-            del _SIDEBAR_RECONCILE_PROVED[key]
             return None
         return proved_total
+
+
+def _sidebar_reconcile_revision_is_growth(
+    older: tuple[object, ...],
+    newer: tuple[object, ...],
+) -> bool:
+    """Return True only when *newer* is an append-only growth of *older*."""
+    if not isinstance(older, tuple) or not isinstance(newer, tuple):
+        return False
+    if len(older) != 6 or len(newer) != 6:
+        return False
+    (
+        old_count_raw,
+        old_active_raw,
+        old_last_raw,
+        old_boundary,
+        old_pending,
+        old_hidden,
+    ) = older
+    (
+        new_count_raw,
+        new_active_raw,
+        new_last_raw,
+        new_boundary,
+        new_pending,
+        new_hidden,
+    ) = newer
+    if (
+        old_count_raw is None
+        or new_count_raw is None
+        or old_active_raw is None
+        or new_active_raw is None
+        or old_last_raw is None
+        or new_last_raw is None
+    ):
+        return False
+    if any(
+        isinstance(val, bool)
+        for val in (
+            old_count_raw,
+            new_count_raw,
+            old_active_raw,
+            new_active_raw,
+            old_last_raw,
+            new_last_raw,
+        )
+    ):
+        return False
+    try:
+        old_count = int(old_count_raw)
+        new_count = int(new_count_raw)
+        old_active = int(old_active_raw)
+        new_active = int(new_active_raw)
+        old_last = float(old_last_raw)
+        new_last = float(new_last_raw)
+    except (TypeError, ValueError):
+        return False
+    if not (new_count >= old_count and new_active >= old_active and new_last >= old_last):
+        return False
+    if new_boundary != old_boundary:
+        return False
+    if new_pending != old_pending:
+        return False
+    if new_hidden != old_hidden:
+        return False
+    return True
+
+
+def _proved_sidebar_reconcile_floor(
+    session_id: str,
+    store_scope: str,
+    revision: tuple[object, ...],
+) -> int | None:
+    """Return the proved visible total when *revision* matches or is an append-only growth."""
+    key = (store_scope, session_id)
+    with _SIDEBAR_RECONCILE_PROVED_LOCK:
+        entry = _SIDEBAR_RECONCILE_PROVED.get(key)
+        if entry is None:
+            return None
+        proved_revision, proved_total = entry
+        if proved_revision == revision or _sidebar_reconcile_revision_is_growth(
+            proved_revision,
+            revision,
+        ):
+            return proved_total
+        del _SIDEBAR_RECONCILE_PROVED[key]
+        return None
 
 
 def _record_proved_sidebar_reconcile(
@@ -10051,12 +10137,13 @@ def _apply_sidebar_state_db_override_rows(
                     if time.monotonic() >= reconcile_deadline:
                         # #9493 / #9497: the aggregate walk budget is spent.
                         # Re-apply a proved total for this store, session and
-                        # exact source revision when available; otherwise keep
-                        # the existing visible_message_count (never credit the
-                        # raw state.db delta, which includes archived rows) and
-                        # retain the session for priority retry next build.
+                        # exact or append-only-grown source revision when
+                        # available; otherwise keep the existing
+                        # visible_message_count (never credit the raw state.db
+                        # delta, which includes archived rows) and retain the
+                        # session for priority retry next build.
                         proved_total = (
-                            _lookup_proved_sidebar_reconcile(
+                            _proved_sidebar_reconcile_floor(
                                 str(sid),
                                 store_scope,
                                 reconcile_revision,
