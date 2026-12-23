@@ -312,6 +312,9 @@ def test_regeneration_lock_winner_blocks_a_later_normal_send(monkeypatch):
     from api import routes
 
     session = _session()
+    # The locked admission re-resolve looks the session up in SESSIONS; this
+    # hand-rolled in-memory session is not persisted, so register it there.
+    monkeypatch.setitem(routes.SESSIONS, session.session_id, session)
     accepted = threading.Event()
     normal_checked = threading.Event()
     normal_result = {}

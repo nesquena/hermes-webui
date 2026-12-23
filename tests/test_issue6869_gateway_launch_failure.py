@@ -71,6 +71,9 @@ def test_gateway_thread_start_failure_releases_writeback_owner_and_stream_state(
 
     for index in range(3):
         session = _make_session(f"session-launch-failure-{index}")
+        # The locked admission re-resolve looks the session up in SESSIONS;
+        # this hand-rolled in-memory session is not persisted, so register it.
+        monkeypatch.setitem(routes.SESSIONS, session.session_id, session)
         try:
             routes._start_chat_stream_for_session(
                 session,
