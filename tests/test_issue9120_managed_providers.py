@@ -2097,7 +2097,7 @@ MAIN_PROFILE = {"model": {"provider": "custom", "default": "m0", "base_url": MAI
         ({"model": {"api_key": KEY}}, "https://MAIN.invalid:443/v2/"),
         ({"model": {"api_key": KEY, "base_url": MAIN}}, "https://main.invalid/v2"),
     ],
-    ids=["other-path", "main-endpoint", "same-origin-spelled-differently", "declared-for-the-main-endpoint"],
+    ids=["other-path", "main-endpoint", "main-host-spelled-differently", "declared-for-the-main-endpoint"],
 )
 def test_a_keyless_custom_fallback_on_the_main_host_is_judged_by_the_main_key(
     installation, caplog, managed, entry_url
@@ -2113,7 +2113,7 @@ def test_a_keyless_custom_fallback_on_the_main_host_is_judged_by_the_main_key(
 @pytest.mark.parametrize(
     "profile, managed, entry",
     [
-        # Another host, scheme or port is another origin: no main key goes there.
+        # Another host, scheme or port.
         (MAIN_PROFILE, {"model": {"api_key": KEY}}, _fallback_entry("custom", base_url="https://other-host.invalid/v2")),
         (MAIN_PROFILE, {"model": {"api_key": KEY}}, _fallback_entry("custom", base_url="http://main.invalid/v2")),
         (MAIN_PROFILE, {"model": {"api_key": KEY}}, _fallback_entry("custom", base_url="https://main.invalid:8443/v2")),

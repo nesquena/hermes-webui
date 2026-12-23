@@ -50,8 +50,8 @@ view — a managed `custom_providers:` list or `model:` block is not applied by 
 scope.
 
 WebUI checks the credential a route carries against the managed file before it
-sends that credential. A credential that comes from the managed file is sent
-only to an endpoint that the same managed holder declares in that file
+sends that credential. The rule: a credential that comes from the managed file
+may go only to an endpoint that the same managed holder declares in that file
 (`providers:`, `custom_providers:`, `model:` and `model_aliases:`; in a `model:`
 block `api` is a key, not an endpoint). The check looks at the credential
 itself, not at the provider's name: a literal value of any YAML type, including
@@ -64,7 +64,9 @@ longer credential. A value the profile writes literally in its own
 The check runs for streaming and sync chat, the 401 self-heal retries, each
 fallback route (a refused fallback is left out of the chain), a route that
 carries no key of its own (judged with the key the named record would supply),
-and the catalog and live-model probes that attach a key. The ledger is built
+and WebUI's own catalog and live-model probes. This covers the routes and
+probes WebUI builds itself. Requests the Agent makes on its own are outside
+this change. The ledger is built
 from the managed file alone, so an endpoint a profile adds to a managed record
 is not declared. A record whose only endpoint is not a literal URL, or a route
 with no URL, may not carry the managed credential anywhere. When a managed file

@@ -4656,11 +4656,14 @@ def _managed_verdict_document(document: dict) -> dict:
     return copy.deepcopy(_LAST_READABLE_MANAGED.get(_managed_location(), {}))
 
 
-# ── Managed credentials stay on the endpoints their managed record declares ──
+# ── Managed credentials are checked against the endpoints their record declares ──
 #
 # Before WebUI sends a credential that comes from the managed (administrator)
 # config file, it checks that the endpoint is one the same managed holder
-# declares in that file. The
+# declares in that file. WebUI checks these keys on chat, streaming, the retries,
+# fallback routes, routes without a key of their own, and WebUI's own catalog and
+# live-model probes. This covers the routes and probes WebUI builds itself.
+# Requests the Agent makes on its own are outside this change. The
 # rule is judged where the final (endpoint, credential) pair exists, by the
 # credential itself rather than by provider name, because a provider name does
 # not reliably identify which record supplied the credential a route carries. A
@@ -5338,7 +5341,7 @@ def _resolve_fallback_entry(entry: dict) -> dict:
 
 
 def _url_origin(url: object) -> tuple:
-    """``(scheme, host, port)`` of an endpoint, compared the way the Agent compares origins.
+    """``(scheme, host, port)`` of an endpoint, with the scheme's default port filled in.
 
     ``("", "", 0)`` when the endpoint has no host or a port that cannot be read.
     """
@@ -5358,11 +5361,7 @@ def _url_origin(url: object) -> tuple:
 
 
 def _router_generic_custom(provider: object) -> bool:
-    """True when the Agent's router takes ``provider`` down its generic ``custom`` branch.
-
-    A local-server alias also reaches that branch but never borrows the main
-    key, so it does not count.
-    """
+    """True when ``provider`` names the generic ``custom`` provider (a local-server alias does not)."""
     original = str(provider or "").strip().lower()
     if not original:
         return False
@@ -5395,12 +5394,11 @@ def _merged_main_model() -> dict:
 
 
 def _main_origin_key_holder(state: _ManagedRouteState, entry: dict, entry_url: object) -> str | None:
-    """The managed holder of the main key a keyless ``custom`` fallback entry would carry.
+    """The managed holder of the main key that a keyless ``custom`` fallback entry is judged with.
 
-    For a ``custom`` entry that names an endpoint and no key of its own, the
-    Agent's router attaches the main ``model.api_key`` when the entry's endpoint
-    has the main ``model.base_url``'s origin (scheme, host and port). That key
-    is judged at the entry's endpoint.
+    A ``custom`` entry that names an endpoint and no key of its own, on the
+    scheme, host and port of the main ``model.base_url``, is judged with the
+    main ``model.api_key`` at the entry's endpoint.
     """
     if not entry_url or not _router_generic_custom(entry.get("provider")):
         return None
@@ -5473,7 +5471,7 @@ def managed_fallback_routes(entries: object) -> list:
 
 
 def managed_credential_allows(credential: object, url: object) -> bool:
-    """True when ``credential`` may be sent to ``url`` (for probes that attach one)."""
+    """True when ``credential`` may be sent to ``url`` (for WebUI's own catalog and live-model probes)."""
     state = _current_managed_route_state()
     holder = _managed_pair_verdict(state, credential, url) if state else None
     if holder is not None:
