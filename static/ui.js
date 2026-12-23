@@ -1534,14 +1534,19 @@ function _isTouchLikeMessageViewport(el){
   // iOS WebKit is touch (pointer:coarse) but overflow-anchor is inert there, so the
   // refusal's premise fails — treat it like desktop (keep the semantic realign).
   if(_isIOSWebKit()) return false;
+  // Greptile P1: .messages sets overflow-anchor:none in the stylesheet,
+  // so native anchoring is OFF on Android too — a coarse pointer must
+  // not skip the correction assuming native anchoring. A transient
+  // inline 'none' (the realign's own scroll-write, restored next
+  // frame) is NOT permanent — only the CSS-declared value counts.
+  try{
+    if(typeof _browserOverflowAnchorActive==='function'
+       && el.style && el.style.overflowAnchor!=='none'
+       && !_browserOverflowAnchorActive(el)) return false;
+  }catch(_){}
   try{
     if(typeof matchMedia==='function' && matchMedia('(pointer:coarse)').matches) return true;
   }catch(_){}
-  // Best-effort fallback for the (today essentially non-existent) no-matchMedia
-  // environment: the computed-anchor probe can transiently read 'none' during a
-  // realign burst (see comment above), so on such a touch device this could
-  // re-admit the original yank. matchMedia('(pointer:coarse)') is universally
-  // supported in every browser this UI targets, so the primary path is what runs.
   return _browserOverflowAnchorActive(el);
 }
 function _suppressBrowserOverflowAnchor(container){
@@ -9227,7 +9232,10 @@ function _recordNonMessageScrollIntent(e){
     // stamp fires on every real reader gesture regardless of programmatic state,
     // so the gate always knows which way the reader is moving. dir: -1 = up
     // (toward earlier history), +1 = down (toward the tail).
-    if(dir!==0){ _readerScrollDir=dir; _readerScrollDirMs=performance.now(); }
+    // Greptile P2: stamp only when the gesture reaches the transcript —
+    // scrolling inside a nested tool panel must not stamp the transcript's
+    // direction and clear _scrollPinned on the next rebuild.
+    if(dir!==0 && _isTranscriptScrollTarget(target,el,dir)){ _readerScrollDir=dir; _readerScrollDirMs=performance.now(); }
     // Nested-pane consumed input must not mint re-pin authority: gate the
     // capture on the event target actually scrolling the transcript (#7494).
     // A pane pinned at the gesture's boundary chains the gesture to the
@@ -9612,8 +9620,14 @@ if(typeof window!=='undefined'){
       // down during the reader's slow upward scroll — the opposing motion. Any
       // real movement (>0.5px) now stamps direction.
       const _dirDelta=_lastScrollTop!==null?top-_lastScrollTop:0;
-      if(_dirDelta<-0.5){ _readerScrollDir=-1; _readerScrollDirMs=performance.now(); }
-      else if(_dirDelta>0.5){ _readerScrollDir=1; _readerScrollDirMs=performance.now(); }
+      // Greptile P1: layout-driven movements (viewport grew, content
+      // shrank without intent) must not stamp direction — the browser
+      // moving scrollTop up is not reader input, and a streaming
+      // rebuild within 600ms would then clear _scrollPinned.
+      if(!grew && !shrankNoIntent){
+        if(_dirDelta<-0.5){ _readerScrollDir=-1; _readerScrollDirMs=performance.now(); }
+        else if(_dirDelta>0.5){ _readerScrollDir=1; _readerScrollDirMs=performance.now(); }
+      }
       // Fast-stream re-pin race: bind the target tail to the actual reader
       // input, not to the prior scroll callback. Streaming can add arbitrary
       // height between callbacks; only the wheel/touch/key/drag capture says
@@ -10610,7 +10624,13 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
     if(_tailFloor>0 && _isLiveTail){
       const _spacerHost=(typeof el.querySelector==='function')?el.querySelector('.messages-inner'):null;
       const _host=_spacerHost||el;
-      const _realH=el.scrollHeight-_spacerHNow;
+      // Greptile P1: renderMessages() clears msgInner, removing the spacer
+      // while __tailFloorSpacerH stays recorded — subtracting a detached
+      // spacer's height undercounts real content and grows blank space.
+      // Only subtract when the spacer is still attached to its host.
+      const _spacerAttached=(typeof el.__tailFloorSpacer==='object'&&el.__tailFloorSpacer&&el.__tailFloorSpacer.parentNode===_host);
+      const _spacerHNow2=_spacerAttached?_spacerHNow:0;
+      const _realH=el.scrollHeight-_spacerHNow2;
       const _need=Math.max(0,_tailFloor+el.clientHeight-_realH);
       if(_need>0){
         let _spacer=el.__tailFloorSpacer;
@@ -10654,19 +10674,22 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
     const diff=target-cur;
     // Clamp recovery (Joe 2026-12-21): the reader was clamped below the floor by a
     // virtualization collapse. Once the height recovers to the floor, snap the reader
-    // back to the floored tail in ONE frame instead of creeping at GLIDE_CREEP_VEL
-    // (the 0.3-0.7s wobble). Gated on __smoothClamped (set when scrollHeight dipped
-    // below the floor) so a normal initial glide from a low position eases in via the
-    // main glide. Rule-2 guard: only snap when the floor is mostly REAL content — if
-    // the spacer is holding most of the height (a latched spike), glide instead.
+    // back to the FLOOR (the lost position) in ONE frame instead of creeping at
+    // GLIDE_CREEP_VEL (the 0.3-0.7s wobble). Gated on __smoothClamped (set when
+    // scrollHeight dipped below the floor) so a normal initial glide from a low
+    // position eases in via the main glide. Rule-2 guard: only snap when the floor
+    // is mostly REAL content — if the spacer is holding most of the height (a
+    // latched spike), glide instead. Greptile P1: snapping to `target` (the latest
+    // bottom) would skip an entire block of new text that arrived during the dip
+    // (8px dip + 1000px of new text) — new growth belongs to the eased chase.
     if(_isLiveTail && _rawTarget>=_tailFloor && cur<_tailFloor-0.5 && diff>0 && el.__smoothClamped){
       const _spacerH=(typeof el.__tailFloorSpacerH==='number')?el.__tailFloorSpacerH:0;
       if(_spacerH<=_tailFloor*0.5){
         el.__smoothClamped=false;
-        el.__smoothFollowPos=target;
+        el.__smoothFollowPos=_tailFloor;
         _smoothFollowVel=GLIDE_MIN_FOLLOW_VELOCITY;
         _smoothFollowAccel=0;
-        el.scrollTop=target;
+        el.scrollTop=_tailFloor;
         _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
         _smoothFollowRAF=requestAnimationFrame(step);
         return;
@@ -24429,7 +24452,11 @@ function renderMessages(options){
         // inline box). Hide the S.messages copy so exactly one box is visible,
         // in the right place. On settle (busy=false) the persisted row takes over.
         if(!isPending&&_isSteerRow(m)&&(typeof S!=='undefined')&&S&&S.busy){
-          const _lt=document.getElementById('liveAssistantTurn');
+          // Greptile P2: after innerHTML='' the live turn is detached —
+          // check _preservedLiveTurn too, or the saved row is drawn
+          // before the live response and the preserved turn re-attaches
+          // a duplicate box.
+          const _lt=document.getElementById('liveAssistantTurn')||_preservedLiveTurn;
           const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
           if(_blocks){
             const _key=contentText.slice(0,60).toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,30);

@@ -14733,6 +14733,76 @@ def _refresh_cached_agent_primary_runtime_snapshot(agent) -> None:
             rt['is_anthropic_oauth'] = getattr(agent, '_is_anthropic_oauth')
 
 
+def _install_webui_steer_hooks(agent, put, session_id):
+    """Install the steer-drain wrapper and per-turn emitter on an agent.
+    Called for the initial agent and for credential-recovery replacements
+    (greptile P2: heal agents ran without the hook, so their steers
+    never emitted steer_delivered)."""
+    # Live steer delivery (Joe's rule): when the agent absorbs a steer
+    # mid-turn, emit it as a stream row so the browser promotes it out of
+    # the pending list BEFORE the agent responds to it. The wrap on
+    # _drain_pending_steer fires at each absorption boundary; the settle
+    # drain suppresses emission via _webui_steer_emit=None. Installed once
+    # per agent (cached agents keep the wrap across turns; only the
+    # per-turn emitter below is refreshed).
+    # Install only when the agent actually has a callable
+    # _drain_pending_steer — legacy agents without it must not fail
+    # before run_conversation().
+    if not getattr(agent, '_webui_steer_drain_wrapped', False) \
+       and callable(getattr(agent, '_drain_pending_steer', None)):
+        _orig_steer_drain = agent._drain_pending_steer
+
+        def _webui_drain_with_emit():
+            _steer_text = _orig_steer_drain()
+            _emit = getattr(agent, '_webui_steer_emit', None)
+            _emitted = getattr(agent, '_webui_steer_emitted', None)
+            _queue = getattr(agent, '_webui_steer_unpromoted', None)
+            if not isinstance(_queue, list):
+                _queue = []
+                try:
+                    agent._webui_steer_unpromoted = _queue
+                except Exception:
+                    pass
+            if _steer_text:
+                try:
+                    from agent.interrupt_control import last_drained_steer_parts
+                    for _part_text, _voice in last_drained_steer_parts(agent, _steer_text):
+                        _t = str(_part_text or '').strip()
+                        if _t and not (isinstance(_emitted, set) and _t in _emitted):
+                            # Queue the drained parts; promote exactly ONE
+                            # per drain boundary (Joe, 2026-12-22: steers
+                            # sent at intervals must each get their own
+                            # turn — prompt output between steers, not
+                            # all merged into one prompt).
+                            _queue.append(_t)
+                except Exception:
+                    logger.debug('[webui] steer_delivered emit failed for session %s', session_id, exc_info=True)
+            if _queue and callable(_emit):
+                try:
+                    _t = _queue.pop(0)
+                    if not (isinstance(_emitted, set) and _t in _emitted):
+                        _emit(_t)
+                        if isinstance(_emitted, set):
+                            _emitted.add(_t)
+                except Exception:
+                    logger.debug('[webui] steer_delivered emit failed for session %s', session_id, exc_info=True)
+            # Drain cycle complete: the next acceptance promotes immediately
+            # again (one steer at a time per cycle).
+            try:
+                agent._webui_steer_first_acceptance = True
+            except Exception:
+                pass
+            return _steer_text
+
+        agent._drain_pending_steer = _webui_drain_with_emit
+        agent._webui_steer_drain_wrapped = True
+    agent._webui_steer_emit = lambda _steer_text, phase='drain': put(
+        'steer_delivered', {'text': _steer_text, 'session_id': session_id, 'phase': phase}
+    )
+    agent._webui_steer_emitted = set()
+    agent._webui_steer_first_acceptance = True
+    agent._webui_steer_unpromoted = []
+
 def _run_agent_streaming(
     session_id,
     msg_text,
@@ -16936,70 +17006,8 @@ def _run_agent_streaming(
             if not ephemeral:
                 _put_session_memory_status(put, session_id, stream_id, _profile_home)
 
-            # Live steer delivery (Joe's rule): when the agent absorbs a steer
-            # mid-turn, emit it as a stream row so the browser promotes it out of
-            # the pending list BEFORE the agent responds to it. The wrap on
-            # _drain_pending_steer fires at each absorption boundary; the settle
-            # drain suppresses emission via _webui_steer_emit=None. Installed once
-            # per agent (cached agents keep the wrap across turns; only the
-            # per-turn emitter below is refreshed).
-            # Greptile P1: install the wrapper only when the agent actually
-            # has a callable _drain_pending_steer — legacy agents without
-            # it must not fail before run_conversation().
-            if not getattr(agent, '_webui_steer_drain_wrapped', False) \
-               and callable(getattr(agent, '_drain_pending_steer', None)):
-                _orig_steer_drain = agent._drain_pending_steer
+            _install_webui_steer_hooks(agent, put, session_id)
 
-                def _webui_drain_with_emit():
-                    _steer_text = _orig_steer_drain()
-                    _emit = getattr(agent, '_webui_steer_emit', None)
-                    _emitted = getattr(agent, '_webui_steer_emitted', None)
-                    _queue = getattr(agent, '_webui_steer_unpromoted', None)
-                    if not isinstance(_queue, list):
-                        _queue = []
-                        try:
-                            agent._webui_steer_unpromoted = _queue
-                        except Exception:
-                            pass
-                    if _steer_text:
-                        try:
-                            from agent.interrupt_control import last_drained_steer_parts
-                            for _part_text, _voice in last_drained_steer_parts(agent, _steer_text):
-                                _t = str(_part_text or '').strip()
-                                if _t and not (isinstance(_emitted, set) and _t in _emitted):
-                                    # Queue the drained parts; promote exactly ONE
-                                    # per drain boundary (Joe, 2026-12-22: steers
-                                    # sent at intervals must each get their own
-                                    # turn — prompt output between steers, not
-                                    # all merged into one prompt).
-                                    _queue.append(_t)
-                        except Exception:
-                            logger.debug('[webui] steer_delivered emit failed for session %s', session_id, exc_info=True)
-                    if _queue and callable(_emit):
-                        try:
-                            _t = _queue.pop(0)
-                            if not (isinstance(_emitted, set) and _t in _emitted):
-                                _emit(_t)
-                                if isinstance(_emitted, set):
-                                    _emitted.add(_t)
-                        except Exception:
-                            logger.debug('[webui] steer_delivered emit failed for session %s', session_id, exc_info=True)
-                    # Drain cycle complete: the next acceptance promotes immediately
-                    # again (one steer at a time per cycle).
-                    try:
-                        agent._webui_steer_first_acceptance = True
-                    except Exception:
-                        pass
-                    return _steer_text
-
-                agent._drain_pending_steer = _webui_drain_with_emit
-                agent._webui_steer_drain_wrapped = True
-            agent._webui_steer_emit = lambda _steer_text, phase='drain': put(
-                'steer_delivered', {'text': _steer_text, 'session_id': session_id, 'phase': phase}
-            )
-            agent._webui_steer_emitted = set()
-            agent._webui_steer_first_acceptance = True
-            agent._webui_steer_unpromoted = []
 
             # Cache publication is already fenced with Stop above. Keep LRU
             # eviction and any memory-provider close outside the stream lock.
@@ -19426,6 +19434,10 @@ def _run_agent_streaming(
                     # Delta callbacks close over `agent`; the replacement, not
                     # the failed original, owns any successful retry output.
                     agent = _heal_agent
+                    # Greptile P2: install the same steer-delivery hooks on
+                    # the replacement, or its steers never emit
+                    # steer_delivered and stay pending until settlement.
+                    _install_webui_steer_hooks(_heal_agent, put, session_id)
                     _agent_sig = _compute_agent_cache_signature(
                         resolved_model,
                         resolved_api_key,
