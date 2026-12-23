@@ -4853,10 +4853,38 @@ class _ManagedRouteState:
         return _managed_fingerprint("own", text) in self.own
 
 
+def _normalized_managed_document(doc: dict) -> dict:
+    """``doc`` with its endpoint spellings read the way the Agent reads them.
+
+    ``model.api_base`` and a top-level ``base_url`` or ``api_base`` all declare
+    ``model.base_url`` for the Agent (``_normalize_root_model_keys``). Without
+    that helper, a local equivalent covers exactly those three spellings.
+    """
+    try:
+        from hermes_cli.config import _normalize_root_model_keys
+    except ImportError:
+        _normalize_root_model_keys = None
+    if callable(_normalize_root_model_keys):
+        try:
+            normalized = _normalize_root_model_keys(doc)
+            if isinstance(normalized, dict):
+                return normalized
+        except Exception:
+            logger.debug("managed model section not normalised; using the local equivalent")
+    model = doc.get("model")
+    model = dict(model) if isinstance(model, dict) else ({"default": model} if model else {})
+    if model.get("base_url"):
+        return doc
+    for spelling in (doc.get("base_url"), doc.get("api_base"), model.get("api_base")):
+        if spelling:
+            return {**doc, "model": {**model, "base_url": spelling}}
+    return doc
+
+
 def _build_managed_route_state(home=None) -> _ManagedRouteState:
     """Read the managed document once and fingerprint it (empty without a managed file)."""
     doc = _managed_scope_mapping()
-    ledger = _managed_credential_ledger(doc) if doc else {}
+    ledger = _managed_credential_ledger(_normalized_managed_document(doc)) if doc else {}
     if not ledger:
         return _ManagedRouteState({}, frozenset())
     return _ManagedRouteState(ledger, _profile_own_values(home if home is not None else _active_profile_home()))

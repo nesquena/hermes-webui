@@ -1660,3 +1660,26 @@ def test_a_value_the_profile_does_not_write_itself_stays_managed(installation, m
     with config.managed_provider_read_scope():
         with pytest.raises(config.CustomProviderRouteError):
             config.raise_for_custom_provider_route(_route(OTHER, KEY, provider="custom"))
+
+
+@pytest.mark.parametrize(
+    "managed",
+    [
+        {"model": {"provider": "custom", "api_base": URL, "api_key": KEY}},
+        {"base_url": URL, "model": {"provider": "custom", "api_key": KEY}},
+        {"api_base": URL, "model": {"provider": "custom", "api_key": KEY}},
+    ],
+    ids=["model.api_base", "root base_url", "root api_base"],
+)
+@pytest.mark.parametrize("agent_helper", [True, False], ids=["agent-helper", "local"])
+def test_every_endpoint_spelling_declares_the_managed_endpoint(
+    installation, monkeypatch, managed, agent_helper
+):
+    if not agent_helper:
+        agent_config = pytest.importorskip("hermes_cli.config")
+        monkeypatch.delattr(agent_config, "_normalize_root_model_keys", raising=False)
+    _manage(installation, managed)
+    route = _route(URL, KEY, provider="custom")
+    assert config.raise_for_custom_provider_route(route) is route
+    with pytest.raises(config.CustomProviderRouteError):
+        config.raise_for_custom_provider_route(_route(OTHER, KEY, provider="custom"))
