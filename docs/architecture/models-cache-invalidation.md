@@ -59,11 +59,20 @@ pool row — not at the provider's name. It runs in `raise_for_custom_provider_r
 which every chat, retry and auxiliary route passes, and before each catalog or
 live-model probe that attaches a key. The ledger is built from the managed file
 alone, so an endpoint a profile adds to a managed record is not declared, and it
-does not depend on the read scope above. A record with no literal endpoint, or a
-route with no URL, may not carry the managed credential anywhere. A value that is
+does not depend on the read scope above. A record whose only endpoint is not a
+literal URL, or a route with no URL, may not carry the managed credential
+anywhere. A value that is
 one whole `${VAR}` reference belongs to the profile environment and is not
 managed; use `key_env` or such a reference when profiles supply their own
 endpoint or credential.
+
+A managed record that writes no endpoint at all counts as declaring the
+provider's official endpoint as the Agent knows it: the bundled provider
+profile's `base_url`, then the built-in provider registry's address. For a
+provider the Agent has no such address for (for example `groq` and the Google
+provider), write `base_url` next to the key in the managed file. An endpoint
+written as a `${VAR}` reference, including a managed `model.base_url: ${VAR}`,
+is not treated as declared; write the literal URL instead.
 
 ## Codex catalog and routing
 

@@ -4728,25 +4728,62 @@ def _managed_route_key(url: object) -> str:
 
 
 def _managed_credential_holders(doc: dict):
-    """Yield ``(label, record, credential_fields, url_fields)`` for each managed holder."""
+    """Yield ``(label, record, credential_fields, url_fields, provider)`` for each managed holder.
+
+    ``provider`` names the provider whose official endpoint a record without an
+    endpoint of its own may use (``None`` for a custom provider row).
+    """
     providers = doc.get("providers")
     if isinstance(providers, dict):
         for name, record in providers.items():
             if isinstance(record, dict):
-                yield f"providers.{name}", record, _MANAGED_RECORD_CREDENTIAL_FIELDS, _MANAGED_RECORD_URL_FIELDS
+                yield f"providers.{name}", record, _MANAGED_RECORD_CREDENTIAL_FIELDS, _MANAGED_RECORD_URL_FIELDS, name
     rows = doc.get("custom_providers")
     if isinstance(rows, list):
         for index, record in enumerate(rows):
             if isinstance(record, dict):
-                yield f"custom_providers[{index}]", record, _MANAGED_RECORD_CREDENTIAL_FIELDS, _MANAGED_RECORD_URL_FIELDS
+                yield f"custom_providers[{index}]", record, _MANAGED_RECORD_CREDENTIAL_FIELDS, _MANAGED_RECORD_URL_FIELDS, None
     model = doc.get("model")
     if isinstance(model, dict):
-        yield "model", model, _MANAGED_MODEL_CREDENTIAL_FIELDS, _MANAGED_MODEL_URL_FIELDS
+        yield "model", model, _MANAGED_MODEL_CREDENTIAL_FIELDS, _MANAGED_MODEL_URL_FIELDS, model.get("provider")
     aliases = doc.get("model_aliases")
     if isinstance(aliases, dict):
         for name, record in aliases.items():
             if isinstance(record, dict):
-                yield f"model_aliases.{name}", record, _MANAGED_MODEL_CREDENTIAL_FIELDS, _MANAGED_MODEL_URL_FIELDS
+                yield (
+                    f"model_aliases.{name}", record, _MANAGED_MODEL_CREDENTIAL_FIELDS,
+                    _MANAGED_MODEL_URL_FIELDS, record.get("provider"),
+                )
+
+
+def _official_route_key(provider: object) -> str:
+    """The provider's official endpoint as the Agent knows it, compared like any endpoint.
+
+    The bundled provider profile's ``base_url`` first, then the built-in
+    registry's ``inference_base_url``. Empty when the Agent knows none.
+    """
+    name = str(provider or "").strip()
+    for candidate in dict.fromkeys((name, name.lower())):
+        if not candidate:
+            continue
+        url = ""
+        try:
+            from providers import bundled_profile
+
+            url = getattr(bundled_profile(candidate), "base_url", "") or ""
+        except Exception:
+            url = ""
+        if not url:
+            try:
+                from hermes_cli.auth import PROVIDER_REGISTRY
+
+                url = getattr(PROVIDER_REGISTRY.get(candidate), "inference_base_url", "") or ""
+            except Exception:
+                url = ""
+        key = _managed_route_key(url) if isinstance(url, str) else ""
+        if key:
+            return key
+    return ""
 
 
 def _managed_ledger_add(ledger: dict, kind: str, text: str, whole: bool, holder: tuple) -> None:
@@ -4771,7 +4808,7 @@ def _managed_credential_ledger(doc: dict) -> dict:
     credential, which leaves every route unchanged.
     """
     ledger: dict = {}
-    for label, record, credential_fields, url_fields in _managed_credential_holders(doc):
+    for label, record, credential_fields, url_fields, provider in _managed_credential_holders(doc):
         # Only literal URLs the managed file itself writes are declared. A
         # ``${VAR}`` endpoint stays undeclared (fail closed).
         routes = frozenset(
@@ -4783,6 +4820,11 @@ def _managed_credential_ledger(doc: dict) -> dict:
             )
             if key
         )
+        if not routes and provider and not any(record.get(field) for field in url_fields):
+            # A record that writes no endpoint at all declares the provider's
+            # official one, as the Agent knows it.
+            official = _official_route_key(provider)
+            routes = frozenset((official,)) if official else routes
         holder = (routes, label)
         for field in credential_fields:
             for text, whole in _managed_secret_values(record.get(field)):

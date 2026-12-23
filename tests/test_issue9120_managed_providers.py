@@ -1683,3 +1683,46 @@ def test_every_endpoint_spelling_declares_the_managed_endpoint(
     assert config.raise_for_custom_provider_route(route) is route
     with pytest.raises(config.CustomProviderRouteError):
         config.raise_for_custom_provider_route(_route(OTHER, KEY, provider="custom"))
+
+
+@pytest.mark.parametrize(
+    "managed",
+    [
+        {"providers": {"deepseek": {"api_key": KEY}}},
+        {"model": {"provider": "deepseek", "api_key": KEY}},
+    ],
+    ids=["provider-record", "model-block"],
+)
+def test_a_managed_record_without_an_endpoint_declares_the_providers_official_one(
+    installation, managed
+):
+    _manage(installation, managed)
+    route = _route("https://API.deepseek.com/v1/", KEY, provider="deepseek")
+    assert config.raise_for_custom_provider_route(route) is route
+    for elsewhere in (OTHER, "https://api.deepseek.com/v2", "", None):
+        with pytest.raises(config.CustomProviderRouteError):
+            config.raise_for_custom_provider_route(_route(elsewhere, KEY, provider="deepseek"))
+
+
+def test_a_provider_without_a_known_official_endpoint_needs_a_declared_one(installation):
+    groq = "https://api.groq.com/openai/v1"
+    _manage(installation, {"providers": {"groq": {"api_key": KEY}}})
+    with pytest.raises(config.CustomProviderRouteError):
+        config.raise_for_custom_provider_route(_route(groq, KEY, provider="groq"))
+    _manage(installation, {"providers": {"groq": {"api_key": KEY, "base_url": groq}}})
+    route = _route(groq, KEY, provider="groq")
+    assert config.raise_for_custom_provider_route(route) is route
+
+
+def test_a_record_with_a_reference_endpoint_does_not_fall_back_to_the_official_one(
+    installation, monkeypatch
+):
+    monkeypatch.setenv("FIXTURE_ENDPOINT", "https://api.deepseek.com/v1")
+    _manage(
+        installation,
+        {"providers": {"deepseek": {"api_key": KEY, "base_url": "${FIXTURE_ENDPOINT}"}}},
+    )
+    with pytest.raises(config.CustomProviderRouteError):
+        config.raise_for_custom_provider_route(
+            _route("https://api.deepseek.com/v1", KEY, provider="deepseek")
+        )
