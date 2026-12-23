@@ -23372,6 +23372,15 @@ function _scrollAfterMessageRender(preserveScroll, scrollSnapshot){
       if(_el){
         const _preBottom=Number(scrollSnapshot.bottom)||0;
         const _maxTop=Math.max(0,_el.scrollHeight-_el.clientHeight);
+        // At settle (no active stream) the gap write moves scrollTop UP by
+        // preBottom, then the chase/snap moves it back down — the bump.
+        // Pinned means pinned: snap to maxTop directly.
+        const _settled=!(typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy))&&!document.getElementById('liveAssistantTurn');
+        if(_settled){
+          _el.scrollTop=_maxTop;
+          _lastScrollTop=_el.scrollTop;_lastMessageClientHeight=_el.clientHeight;
+          return;
+        }
         _el.scrollTop=Math.max(0,Math.min(_maxTop-_preBottom,_maxTop));
         _lastScrollTop=_el.scrollTop;_lastMessageClientHeight=_el.clientHeight;
         if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(_el);
