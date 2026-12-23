@@ -14,11 +14,15 @@ const _AGENT_COMMANDS_RUN_ON_WEBUI = new Set([
 ]);
 // Single switch for the steer-test heartbeat/processing lines: OFF in
 // normal processing; ON only with ?steer_test=1 (Joe, 2026-12-23).
-window._steerTestMode = (() => {
+// The flag must NOT share the function's name: in a classic script the
+// window property and the global binding are the same, so assigning a
+// boolean here overwrites the function and every heartbeat exits at the
+// typeof check (greptile: "Steer test mode stays off").
+window._steerTestModeFlag = (() => {
   try { return new URLSearchParams(location.search).has('steer_test'); }
   catch (_) { return false; }
 })();
-function _steerTestMode() { return !!window._steerTestMode; }
+function _steerTestMode() { return !!window._steerTestModeFlag; }
 function _fallbackNonDispatchableAgentCommandCheck(_agentCmd){
   // Degraded-mode fallback used only when the real dispatchability helper
   // (_isWebuiDispatchableAgentCommand from commands.js) is absent. Mirrors the

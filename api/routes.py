@@ -22337,6 +22337,10 @@ def handle_post(handler, parsed) -> bool:
             if s is None:
                 return bad(handler, "Session not found", 404)
             # Remove every matching steer row from the transcript.
+            # Greptile P2 (#28): pass the ORIGINAL content to _norm_steer
+            # (which extracts text parts) — str() on a text-part list
+            # compares against its Python repr and never matches, so the
+            # delete reports success while removing nothing.
             before = len(s.messages or [])
             s.messages = [
                 m for m in (s.messages or [])
@@ -22347,7 +22351,7 @@ def handle_post(handler, parsed) -> bool:
                         m.get("display_kind") == "steer"
                         or "[OUT-OF-BAND USER MESSAGE" in str(m.get("content") or "")
                     )
-                    and _norm_steer(str(m.get("content") or "")) == normalized
+                    and _norm_steer(m.get("content")) == normalized
                 )
             ]
             removed = before - len(s.messages)

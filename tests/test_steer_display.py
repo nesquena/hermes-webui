@@ -909,8 +909,18 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
         "done/recovery must keep the render window bounded (issue #8989)"
     assert "if(typeof _resetAssistantSegment==='function'){ try{ _resetAssistantSegment(); }catch(_){} }" in msgs, \
         "drain promotion must force a new live segment below the steer box (issue #9520)"
-    # Joe's order bug (live): previous-run inline boxes must not be
-    # restored into the NEW turn — they belong to persisted rows.
+    # Greptile 0/5 #12: the test-mode flag must not overwrite the
+    # _steerTestMode() function (classic-script global binding).
+    assert "window._steerTestModeFlag" in msgs, \
+        "test-mode flag must be a separate property from the function"
+    assert "function _steerTestMode() { return !!window._steerTestModeFlag; }" in msgs, \
+        "_steerTestMode() must read the flag property"
+    # Greptile 0/5 #19/#21: marker strip only for complete frames.
+    assert "const openIdx=t.indexOf('[OUT-OF-BAND USER MESSAGE')" in ui, \
+        "marker strip must require both markers (complete frame only)"
+    # Greptile 0/5 #29: slash steers create a pending row before delivery.
+    assert "if(typeof _showSteerIndicator==='function') _showSteerIndicator(msg);" in cmds, \
+        "cmdSteer must create the pending entry before _trySteer"
     assert "streamId:(typeof S!=='undefined'&&S.activeStreamId)||null" in msgs, \
         "inline boxes must record their run's stream id"
     assert "boxes[k].streamId!==_curStreamId" in msgs, \

@@ -24228,16 +24228,27 @@ function renderMessages(options){
     }
     // Strip OOB steer marker from user rows: the raw [OUT-OF-BAND USER MESSAGE ...] wrapper
     // should not leak into the display. Extract the user's actual text.
+    // Greptile P2 (#19/#21): strip only a COMPLETE, unambiguous wrapper
+    // (opening before closing, single frame). Malformed, nested, or
+    // pasted frames are deliberately preserved by the backend — stripping
+    // the markers independently would lose their text on screen.
     const _stripOobMarker=(txt)=>{
       if(!isUser) return txt;
       let t=String(txt||'');
-      // Strip [OUT-OF-BAND USER MESSAGE ...] header
-      t=t.replace(/^\[OUT-OF-BAND USER MESSAGE[^\]]*\]\s*/,'');
-      // Strip [/OUT-OF-BAND USER MESSAGE] footer
-      t=t.replace(/\s*\[\/OUT-OF-BAND USER MESSAGE\]\s*$/,'');
-      // Strip {STEER_MARKER...} wrappers
-      t=t.replace(/^\{STEER_MARKER[_A-Z]*\}\s*/,'');
-      t=t.replace(/\s*\{STEER_MARKER[_A-Z]*\}$/,'');
+      const openIdx=t.indexOf('[OUT-OF-BAND USER MESSAGE');
+      const closeIdx=t.indexOf('[/OUT-OF-BAND USER MESSAGE]');
+      if(openIdx>=0 && closeIdx>openIdx){
+        const bracketEnd=t.indexOf(']', openIdx);
+        if(bracketEnd>=0 && bracketEnd<closeIdx){
+          t=t.slice(bracketEnd+1, closeIdx).replace(/^\s*\n/,'').replace(/\s*\n$/,'').trim();
+        }
+      }
+      // {STEER_MARKER...} wrappers: same complete-frame rule.
+      const mOpen=t.match(/^\{STEER_MARKER[_A-Z]*\}\s*/);
+      const mClose=t.match(/\s*\{STEER_MARKER[_A-Z]*\}\s*$/);
+      if(mOpen && mClose && t.length>mOpen[0].length+mClose[0].length){
+        t=t.slice(mOpen[0].length, t.length-mClose[0].length).trim();
+      }
       return t;
     };
     const displayContent=isUser?_stripAttachedFilesMarkerForDisplay(_stripWorkspaceDisplayPrefix(_stripOobMarker(content))):content;

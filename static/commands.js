@@ -1784,6 +1784,12 @@ async function cmdSteer(args){
     return;
   }
   if(!S.session){showToast(t('no_active_session'));return;}
+  // Greptile P2 (#29): create the pending attempt entry BEFORE delivery
+  // so /steer shows a pending row (deduped in _showSteerIndicator, so
+  // the success path's call does not double it). _markSteerDelivered
+  // only updates an existing entry — without this, slash steers never
+  // appear pending.
+  if(typeof _showSteerIndicator==='function') _showSteerIndicator(msg);
   await _trySteer(msg, /*explicitSteer=*/true);
 }
 
