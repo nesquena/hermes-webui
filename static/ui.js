@@ -1719,9 +1719,14 @@ function _compensateScrollForMeasurementDelta(renderFn){
   // Pinned means pinned: a pinned reader stays at the tail — never shift
   // scrollTop by the topPad delta (a measured spacer shrinking pulls the
   // viewport up a few px, then the recheck glides back down). Snap to
-  // maxTop instead.
+  // maxTop instead, using the established tail floor when the current
+  // scrollHeight is still collapsed (rows not yet measured) — a raw
+  // read snaps UP to a too-small maxTop, then the next measurement
+  // re-render snaps DOWN.
   if(_scrollPinned&&!_messageUserUnpinned){
-    container.scrollTop=Math.max(0,container.scrollHeight-container.clientHeight);
+    const _rawMaxTop=Math.max(0,container.scrollHeight-container.clientHeight);
+    const _floor=(typeof container.__smoothTailFloor==='number'&&isFinite(container.__smoothTailFloor))?container.__smoothTailFloor:0;
+    container.scrollTop=(_floor>0 && _rawMaxTop<_floor-(typeof GLIDE_FLOOR_RESET_PX!=='undefined'?GLIDE_FLOOR_RESET_PX:1000))?_rawMaxTop:Math.max(_rawMaxTop,_floor);
     _lastScrollTop=container.scrollTop;
     _deferClearProgrammaticScroll();
     return;
