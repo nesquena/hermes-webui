@@ -247,11 +247,13 @@ def test_a_changed_transcript_invalidates_the_proved_count(monkeypatch, tmp_path
         {"role": "assistant", "content": "a2", "timestamp": now - 200},
     ])
 
-    # The next build is deferred again for this row (the filler claims the
-    # budget first and charges it).
+    # The next build must not re-apply the proved total for the older state
+    # revision. The unchanged filler already has a proof covering its own
+    # current revision, so the pending row is walked first (#9497 r5) and
+    # the response reports the fresh total.
     clock["t"] += 0.0
     deferred = _visible("probe-tail")
-    assert deferred == 2, (
+    assert deferred == 4, (
         "a proved total for an older state revision must not be re-applied to "
         f"a transcript that has since changed; got {deferred}"
     )

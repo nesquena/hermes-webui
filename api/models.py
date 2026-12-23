@@ -9765,9 +9765,87 @@ def _apply_sidebar_state_db_override_rows(
             else:
                 remaining_sessions.append(session)
         deferred_sessions.sort(key=lambda s: deferred_rank[str(s.get('session_id'))])
-        ordered_sessions = deferred_sessions + remaining_sessions
+        base_sessions = deferred_sessions + remaining_sessions
     else:
-        ordered_sessions = sessions
+        base_sessions = sessions
+
+    def _row_has_proved_reconcile(session: dict) -> bool:
+        row_sid = session.get('session_id')
+        if not row_sid or row_sid not in metadata:
+            return False
+        entry = metadata[row_sid]
+        if entry.get('_state_db_source') not in ('webui', 'subagent'):
+            return False
+        try:
+            current_count = max(0, int(session.get('message_count') or 0))
+            state_count = max(0, int(entry.get('_state_db_message_count') or 0))
+        except (TypeError, ValueError):
+            current_count = 0
+            state_count = 0
+        try:
+            current_last = max(
+                float(session.get('last_message_at') or 0),
+                float(session.get('updated_at') or 0),
+            )
+        except (TypeError, ValueError):
+            current_last = 0.0
+        try:
+            state_last = float(entry.get('_state_db_last_message_at') or 0)
+        except (TypeError, ValueError):
+            state_last = 0.0
+        if not (state_count > current_count and (state_last <= 0 or state_last > current_last)):
+            return False
+        try:
+            raw_visible = session.get('visible_message_count')
+            old_visible = int(raw_visible) if raw_visible is not None else None
+            current_visible = (
+                old_visible if (old_visible is not None and old_visible >= 0) else None
+            )
+        except (TypeError, ValueError):
+            current_visible = None
+        if current_visible is None:
+            return False
+        expected_state_count = None
+        raw_active_count = entry.get('_state_db_active_message_count')
+        if raw_active_count is not None:
+            try:
+                expected_state_count = max(0, int(raw_active_count))
+            except (TypeError, ValueError):
+                expected_state_count = None
+        pending_source = str(session.get('pending_user_source') or '').strip().lower()
+        pending_hidden_materialized = (
+            pending_source == 'delegation_wakeup'
+            and _pending_hidden_row_materialized(session)
+        )
+        truncation_boundary = session.get('truncation_boundary') or 0
+        reconcile_revision: tuple[object, ...] = (
+            state_count,
+            expected_state_count,
+            state_last,
+            truncation_boundary,
+            pending_source,
+            pending_hidden_materialized,
+        )
+        return (
+            _lookup_proved_sidebar_reconcile(
+                str(row_sid),
+                store_scope,
+                reconcile_revision,
+            )
+            is not None
+        )
+
+    if has_count_metadata:
+        unproved_sessions: list[dict] = []
+        proved_sessions: list[dict] = []
+        for session in base_sessions:
+            if _row_has_proved_reconcile(session):
+                proved_sessions.append(session)
+            else:
+                unproved_sessions.append(session)
+        ordered_sessions = unproved_sessions + proved_sessions
+    else:
+        ordered_sessions = base_sessions
     for session in ordered_sessions:
         sid = session.get('session_id')
         if sid not in metadata:

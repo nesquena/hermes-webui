@@ -29,9 +29,31 @@ from __future__ import annotations
 
 import time
 
+import pytest
+
 from api import models
 
 SIDEBAR_RECONCILE_BUDGET = "HERMES_WEBUI_SIDEBAR_RECONCILE_BUDGET_SECONDS"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_reconcile_registries():
+    """The proof/deferral registries are process-wide; keep tests independent."""
+    deferred = getattr(models, "_SIDEBAR_RECONCILE_DEFERRED", None)
+    proved = getattr(models, "_SIDEBAR_RECONCILE_PROVED", None)
+    saved_deferred = dict(deferred) if deferred is not None else None
+    saved_proved = dict(proved) if proved is not None else None
+    if deferred is not None:
+        deferred.clear()
+    if proved is not None:
+        proved.clear()
+    yield
+    if deferred is not None:
+        deferred.clear()
+        deferred.update(saved_deferred or {})
+    if proved is not None:
+        proved.clear()
+        proved.update(saved_proved or {})
 
 
 # ---------------------------------------------------------------------------
