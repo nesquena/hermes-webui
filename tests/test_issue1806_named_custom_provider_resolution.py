@@ -2362,6 +2362,73 @@ def test_self_heal_retry_resolves_managed_only_provider_through_real_scope(
         restore()
 
 
+def test_the_agent_gets_only_the_fallback_routes_the_managed_check_allows(monkeypatch):
+    """The fallback chain is judged inside the managed view before the Agent sees it.
+
+    The primary route's scope has closed by the time the chain is built, so the
+    check must enter the managed view itself; the Agent then receives only the
+    entries the check allows, in their order.
+    """
+    import api.streaming as streaming
+
+    refused = {"provider": "custom", "model": "m2", "base_url": "https://refused.invalid/v1"}
+    kept = {"provider": "custom", "model": "m1", "base_url": "https://kept.invalid/v1"}
+    scope_cfg = {
+        "model": {"default": "active/model", "provider": "custom:active"},
+        "custom_providers": [
+            {"name": "omni", "base_url": _LIST_ROW_URL, "api_key": _LIST_ROW_KEY},
+        ],
+    }
+    calls = _install_fake_managed_scope(monkeypatch, scope_cfg)
+    judged = []
+
+    def fake_check(entries):
+        in_view = getattr(config._thread_ctx, "provider_read_config", None) is not None
+        judged.append(([entry["base_url"] for entry in entries], in_view))
+        return [entry for entry in entries if entry["base_url"] != refused["base_url"]]
+
+    monkeypatch.setattr(streaming, "managed_fallback_routes", fake_check)
+    profile_cfg = {
+        "model": {"default": "active/model", "provider": "custom:active"},
+        "fallback_providers": [refused, kept],
+    }
+    monkeypatch.setattr(
+        config, "get_config_for_profile_home", lambda *_a, **_kw: copy.deepcopy(profile_cfg)
+    )
+    session_id = "session-9120-fallback-chain"
+    stream_id, q, captured, restore = _setup_production_composed_runtime(
+        monkeypatch,
+        {"model": {"default": "active/model", "provider": "custom:active"}},
+        {
+            "provider": "custom:omni",
+            "base_url": _LIST_ROW_URL,
+            "api_key": _LIST_ROW_KEY,
+        },
+        session_id=session_id,
+    )
+    try:
+        streaming.STREAMS[stream_id] = q
+        streaming._run_agent_streaming(
+            session_id=session_id,
+            msg_text="hello",
+            model=_RETRY_MODEL,
+            workspace="/tmp",
+            stream_id=stream_id,
+        )
+        apperrors = _drain_apperrors(q)
+        history = captured.get("init_kwargs_history", [])
+        assert len(history) == 1, (history, apperrors)
+        assert judged == [([refused["base_url"], kept["base_url"]], True)], judged
+        assert history[0]["fallback_model"] == [
+            {**kept, "api_key": None, "key_env": None}
+        ], history[0]["fallback_model"]
+        assert len(calls) >= 2, calls
+    finally:
+        streaming.STREAMS.pop(stream_id, None)
+        streaming.AGENT_INSTANCES.pop(stream_id, None)
+        restore()
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Identity-owned selection, and the two ways a route can be "keyless"
 #

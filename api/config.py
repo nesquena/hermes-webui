@@ -5142,6 +5142,107 @@ def _managed_route_refusal(provider: object, holder: str) -> dict:
     }
 
 
+def _current_managed_document() -> dict:
+    """The managed document of the scope this thread is in, else one read now."""
+    scope = getattr(_thread_ctx, "managed_scope", None)
+    if scope is not None:
+        return scope[1]
+    return _managed_scope_mapping()
+
+
+def _router_named_record(provider: object) -> dict | None:
+    """The named record the Agent's own router takes a key from for ``provider``.
+
+    When the Agent is not handed a complete (key, endpoint) pair it resolves the
+    route itself (``agent.auxiliary_client.resolve_provider_client``). For a
+    provider without a dedicated branch there (or a local-server alias), that
+    router uses the named ``providers:`` / ``custom_providers:`` record
+    (``_get_named_custom_provider``) and attaches that record's key. The record
+    is looked up the same way here, in the profile's view merged with the
+    managed file as the Agent merges it. ``None`` when the router reads no such
+    record for the provider.
+    """
+    name = str(provider or "").strip()
+    if not name:
+        return None
+    try:
+        from hermes_cli.config import _deep_merge
+        from hermes_cli.runtime_provider_custom import _get_named_custom_provider
+    except ImportError:
+        return None
+    original = name.lower()
+    normalized = original
+    dedicated: object = ()
+    local_aliases: object = ()
+    try:
+        from agent import auxiliary_client as router
+
+        normalized = router._normalize_aux_provider(name) or original
+        dedicated = router._EXPLICIT_PROVIDER_BRANCHES
+        local_aliases = router._LOCAL_SERVER_ALIASES
+    except Exception:
+        logger.debug("Agent provider router not inspected for the managed credential check")
+    if normalized in dedicated and original.removeprefix("custom:") not in local_aliases:
+        return None
+    view = _provider_read_config()
+    document = _current_managed_document()
+    try:
+        if isinstance(document, dict) and document:
+            view = _deep_merge(copy.deepcopy(view), copy.deepcopy(document))
+        for candidate in dict.fromkeys((original, normalized)):
+            record = _get_named_custom_provider(candidate, config=view, resolve_credentials=False)
+            if isinstance(record, dict):
+                return record
+    except Exception:
+        logger.debug("named provider record not read for the managed credential check")
+    return None
+
+
+def _router_record_holder(state: _ManagedRouteState, record: dict | None, urls: list) -> str | None:
+    """The managed holder whose key the router's ``record`` would send to an undeclared endpoint."""
+    if not isinstance(record, dict):
+        return None
+    for kind, field in (("cmd", "key_cmd"), ("lit", "api_key")):
+        text = str(record.get(field) or "").strip()
+        if not text:
+            continue
+        for url in urls:
+            holder = _managed_text_verdict(state, kind, text, url)
+            if holder is not None:
+                return holder
+    return None
+
+
+# Marks a primary route for :func:`_managed_bundle_holder` (a fallback entry
+# passes the endpoint it names, which may be ``None``).
+_PRIMARY_ROUTE = object()
+
+
+def _managed_bundle_holder(state: _ManagedRouteState, bundle: dict, *, fallback_url: object = _PRIMARY_ROUTE) -> str | None:
+    """The managed holder ``bundle`` would carry off its declared endpoints; ``None`` when allowed.
+
+    ``fallback_url`` is given for a fallback entry: the endpoint the entry
+    names (or ``None``), which the Agent's switch passes its router
+    explicitly. The router's own key for the entry's provider is judged there,
+    or at the record's own endpoint.
+    """
+    base_url = bundle.get("base_url")
+    pairs = [(bundle.get("api_key"), base_url)]
+    pairs.extend((key, url or base_url) for key, url in _credential_pool_rows(bundle.get("credential_pool")))
+    for credential, url in pairs:
+        holder = _managed_pair_verdict(state, credential, url)
+        if holder is not None:
+            return holder
+    if fallback_url is _PRIMARY_ROUTE:
+        return None
+    record = _router_named_record(bundle.get("provider"))
+    if record is None:
+        return None
+    endpoint = fallback_url or record.get("base_url")
+    urls = [endpoint] if isinstance(endpoint, str) and endpoint.strip() else []
+    return _router_record_holder(state, record, urls)
+
+
 def managed_credential_route_error(bundle: object) -> dict | None:
     """Refusal verdict when ``bundle`` would carry a managed credential off its endpoints.
 
@@ -5154,14 +5255,85 @@ def managed_credential_route_error(bundle: object) -> dict | None:
     state = _current_managed_route_state()
     if not state:
         return None
-    base_url = bundle.get("base_url")
-    pairs = [(bundle.get("api_key"), base_url)]
-    pairs.extend((key, url or base_url) for key, url in _credential_pool_rows(bundle.get("credential_pool")))
-    for credential, url in pairs:
-        holder = _managed_pair_verdict(state, credential, url)
-        if holder is not None:
-            return _managed_route_refusal(bundle.get("provider"), holder)
+    holder = _managed_bundle_holder(state, bundle)
+    if holder is not None:
+        return _managed_route_refusal(bundle.get("provider"), holder)
     return None
+
+
+def _resolve_fallback_entry(entry: dict) -> dict:
+    """The runtime the Agent resolves for one fallback entry; ``{}`` when it resolves none."""
+    try:
+        from hermes_cli.fallback_config import fallback_entry_runtime_kwargs
+        from hermes_cli.runtime_provider import resolve_runtime_provider
+    except ImportError:
+        return {}
+    try:
+        kwargs = fallback_entry_runtime_kwargs(entry)
+        try:
+            from api.oauth import resolve_runtime_provider_with_anthropic_env_lock
+        except ImportError:
+            runtime = resolve_runtime_provider(**kwargs)
+        else:
+            runtime = resolve_runtime_provider_with_anthropic_env_lock(resolve_runtime_provider, **kwargs)
+    except Exception:
+        logger.debug("fallback entry resolved no runtime for the managed credential check")
+        return {}
+    return runtime if isinstance(runtime, dict) else {}
+
+
+def _fallback_entry_holder(state: _ManagedRouteState, entry: dict) -> str | None:
+    """The managed holder a fallback entry's route would carry off its declared endpoints."""
+    entry_url = str(entry.get("base_url") or "").strip() or None
+    runtime = _resolve_fallback_entry(entry)
+    explicit_key = None
+    try:
+        from hermes_cli.fallback_config import resolve_entry_api_key
+
+        explicit_key = resolve_entry_api_key(entry)
+    except Exception:
+        explicit_key = str(entry.get("api_key") or "").strip() or None
+    bundle = {
+        "provider": entry.get("provider"),
+        "api_key": runtime.get("api_key") or explicit_key,
+        # The Agent's switch sends to the entry's own endpoint when it names one.
+        "base_url": entry_url or runtime.get("base_url"),
+        "credential_pool": runtime.get("credential_pool"),
+    }
+    if explicit_key:
+        holder = _managed_pair_verdict(state, explicit_key, bundle["base_url"])
+        if holder is not None:
+            return holder
+        # The switch sends the entry's own key; the router does not add one.
+        bundle["provider"] = None
+    return _managed_bundle_holder(state, bundle, fallback_url=entry_url)
+
+
+def managed_fallback_routes(entries: object) -> list:
+    """The fallback entries the managed credential check allows, in their order.
+
+    Each entry gets the primary route's verdict before the Agent may switch to
+    it: its runtime is resolved the way the Agent resolves a fallback entry
+    (``fallback_entry_runtime_kwargs``), sent to the entry's own ``base_url``
+    when it names one, and also judged by the key the Agent's router would
+    attach for its provider. A refused entry is left out of the chain rather
+    than failing the chat: the Agent already treats every fallback entry as
+    optional and skips one it cannot use. Call it inside the profile's
+    :func:`managed_provider_read_scope`.
+    """
+    chain = [entry for entry in (entries or []) if isinstance(entry, dict)]
+    state = _current_managed_route_state()
+    if not state or not chain:
+        return chain
+    kept = []
+    for entry in chain:
+        holder = _fallback_entry_holder(state, entry)
+        if holder is None:
+            kept.append(entry)
+            continue
+        _managed_route_refusal(entry.get("provider"), holder)
+        logger.warning("Leaving the %s fallback route out of the chain", entry.get("provider") or "provider")
+    return kept
 
 
 def managed_credential_allows(credential: object, url: object) -> bool:

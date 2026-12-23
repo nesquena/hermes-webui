@@ -1797,3 +1797,106 @@ def test_an_unreadable_managed_file_lets_only_the_profiles_own_credentials_throu
     check()
     with config.managed_provider_read_scope():
         check()
+
+
+# ── fallback routes get the same verdict as the primary route ──────────────
+
+
+def _fallback_entry(provider, model="m1", base_url=None, api_key=None, key_env=None):
+    """A fallback entry in the shape the streaming path hands the Agent."""
+    return {
+        "model": model,
+        "provider": provider,
+        "base_url": base_url,
+        "api_key": api_key,
+        "key_env": key_env,
+    }
+
+
+def _fallback_routes(installation, profile, managed, chain):
+    write_yaml(installation.profile, profile)
+    _manage(installation, managed)
+    with config.managed_provider_read_scope(None):
+        return config.managed_fallback_routes(chain)
+
+
+@pytest.mark.parametrize(
+    "profile, managed, entry",
+    [
+        (
+            # The entry names its own endpoint for a provider whose managed key
+            # is declared for another one.
+            {"model": {"provider": "openrouter", "default": "m0"}},
+            {"providers": {"openai-api": {"api_key": KEY, "base_url": URL}}},
+            _fallback_entry("openai-api", base_url=OTHER),
+        ),
+        (
+            {"model": {"provider": "openrouter", "default": "m0"}},
+            {"providers": {"example-relay": {"api_key": KEY, "base_url": URL}}},
+            _fallback_entry("example-relay", base_url=OTHER),
+        ),
+        (
+            # The profile sets the provider's endpoint; the managed file holds
+            # only its key.
+            {
+                "model": {"provider": "openrouter", "default": "m0"},
+                "providers": {"deepseek": {"base_url": OTHER}},
+            },
+            {"providers": {"deepseek": {"api_key": KEY}}},
+            _fallback_entry("deepseek"),
+        ),
+        (
+            {
+                "model": {"provider": "openrouter", "default": "m0"},
+                "providers": {"example-relay": {"base_url": OTHER}},
+            },
+            {"providers": {"example-relay": {"api_key": KEY}}},
+            _fallback_entry("example-relay"),
+        ),
+    ],
+    ids=["entry-endpoint-builtin", "entry-endpoint-named", "profile-endpoint-builtin", "profile-endpoint-named"],
+)
+def test_a_fallback_route_that_would_carry_a_managed_key_elsewhere_is_left_out(
+    installation, caplog, profile, managed, entry
+):
+    kept = _fallback_entry("custom", base_url=OTHER, api_key="profile-own")
+    chain = [entry, kept]
+    with caplog.at_level("WARNING"):
+        allowed = _fallback_routes(installation, profile, managed, chain)
+    assert allowed == [kept]
+    assert KEY not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "managed, entry",
+    [
+        (
+            {"providers": {"example-relay": {"api_key": KEY, "base_url": URL}}},
+            _fallback_entry("example-relay", base_url=URL),
+        ),
+        (
+            {"providers": {"example-relay": {"api_key": KEY, "base_url": URL}}},
+            _fallback_entry("example-relay"),
+        ),
+        (
+            {"providers": {"deepseek": {"api_key": KEY}}},
+            _fallback_entry("deepseek"),
+        ),
+        (
+            {"providers": {"example-relay": {"api_key": KEY, "base_url": URL}}},
+            _fallback_entry("custom", base_url=OTHER, api_key="profile-own"),
+        ),
+    ],
+    ids=["declared-endpoint", "record-endpoint", "official-endpoint", "own-key-and-server"],
+)
+def test_a_fallback_route_that_keeps_a_managed_key_on_its_endpoint_stays_in_the_chain(
+    installation, managed, entry
+):
+    profile = {"model": {"provider": "openrouter", "default": "m0"}}
+    assert _fallback_routes(installation, profile, managed, [entry]) == [entry]
+
+
+def test_without_managed_credentials_the_fallback_chain_is_unchanged(installation):
+    chain = [_fallback_entry("example-relay", base_url=OTHER), _fallback_entry("deepseek")]
+    profile = {"model": {"provider": "openrouter", "default": "m0"}}
+    assert _fallback_routes(installation, profile, {}, chain) == chain

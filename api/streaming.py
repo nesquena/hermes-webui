@@ -51,6 +51,7 @@ from api.config import (
     merge_model_alias_runtime_bundle,
     resolve_custom_provider_connection,
     managed_provider_read_scope,
+    managed_fallback_routes,
     apply_custom_provider_connection_authority,
     merge_custom_provider_runtime_bundle,
     CustomProviderRouteError,
@@ -16444,6 +16445,14 @@ def _run_agent_streaming(
                         continue
                     _fallback_seen.add(_identity)
                     _fallback_chain.append(_fb_entry)
+            # Each fallback route gets the primary route's managed credential
+            # verdict before the Agent may switch to it. The primary scope has
+            # closed by now, so the check enters its own (one managed read).
+            if _fallback_chain:
+                with profiles_api.profile_scope_for_detached_worker(
+                    _resolved_profile_name, "fallback route check", logger_override=logger
+                ), managed_provider_read_scope(_resolved_profile_name):
+                    _fallback_chain = managed_fallback_routes(_fallback_chain)
             _fallback_resolved = _fallback_chain or None
 
             # Build kwargs defensively — guard newer params so the WebUI
