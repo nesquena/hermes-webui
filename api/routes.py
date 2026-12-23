@@ -12575,6 +12575,16 @@ def _window_start_including_recent_steer(source, start_idx):
     return oldest_steer_idx
 
 
+# Server-side ceiling on the ?msg_limit= tail-window size. A client could
+# otherwise request msg_limit=1000000 and force the server to assemble and
+# serialize an unbounded message payload (the frontend's own pagination grows
+# by ~30 at a time, with one outline-jump path asking for 9999). The ceiling is
+# generous — far above any legitimate visible-row window — so real pagination is
+# unaffected; it only caps the pathological/oversized request. When the request
+# exceeds the ceiling the response is silently clamped and _messages_truncated
+# is set (the existing truncation signal already covers "more rows exist").
+_MAX_MSG_LIMIT = 500
+
 def _message_window_for_display(messages, msg_limit=None, msg_before=None, expand_renderable=False) -> tuple[list, int]:
     """Return a paginated message window plus its offset in ``messages``.
 
@@ -12598,11 +12608,9 @@ def _message_window_for_display(messages, msg_limit=None, msg_before=None, expan
         return [], 0
     if not msg_limit:
         return source, 0
-    # Greptile P2: clamp the visible-row budget to the same ceiling as
-    # _parse_msg_limit — a raw msg_limit=9999 (or a steer walk-back
-    # past it) must not return an unbounded window. The steer
-    # walk-back below stays capped at 200 rows past the start.
-    limit = max(1, min(int(msg_limit), 500))
+    # Clamp the visible-row budget to the shared _MAX_MSG_LIMIT ceiling
+    # (same mechanism as _parse_msg_limit — no duplicated literal).
+    limit = max(1, min(int(msg_limit), _MAX_MSG_LIMIT))
     end_idx = len(source)
     last_renderable_idx = None
     for idx in range(end_idx - 1, -1, -1):
@@ -12647,15 +12655,7 @@ def _message_window_for_display(messages, msg_limit=None, msg_before=None, expan
 
 
 _LIMITED_TOOL_CONTENT_MAX_CHARS = 4096
-# Server-side ceiling on the ?msg_limit= tail-window size. A client could
-# otherwise request msg_limit=1000000 and force the server to assemble and
-# serialize an unbounded message payload (the frontend's own pagination grows
-# by ~30 at a time, with one outline-jump path asking for 9999). The ceiling is
-# generous — far above any legitimate visible-row window — so real pagination is
-# unaffected; it only caps the pathological/oversized request. When the request
-# exceeds the ceiling the response is silently clamped and _messages_truncated
-# is set (the existing truncation signal already covers "more rows exist").
-_MAX_MSG_LIMIT = 500
+
 
 
 def _parse_msg_limit(raw):

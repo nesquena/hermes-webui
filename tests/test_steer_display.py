@@ -832,9 +832,9 @@ def test_heartbeat_log_durable():
     assert "s.processing_log = log" in routes, \
         "endpoint must append to session.processing_log and save"
     # Frontend accumulation + persist + render.
-    assert "window._heartbeatLog.push('Processing Prompt …')" in msgs, \
-        "Prompt lines must accumulate into the durable log"
-    assert "window._heartbeatLog.push(_text)" in msgs, \
+    assert "window._heartbeatLogBySid[activeSid].push('Processing Prompt …')" in msgs, \
+        "Prompt lines must accumulate into the durable log (session-keyed)"
+    assert "window._heartbeatLogBySid[activeSid].push(_text)" in msgs, \
         "Steer lines must accumulate into the durable log"
     assert "api('/api/session/heartbeat'" in msgs, \
         "settle must POST the accumulated log"
@@ -918,8 +918,9 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
     # Greptile 0/5 #19/#21: marker strip only for complete frames.
     assert "const openIdx=t.indexOf('[OUT-OF-BAND USER MESSAGE')" in ui, \
         "marker strip must require both markers (complete frame only)"
-    # Greptile 0/5 #29: slash steers create a pending row before delivery.
-    assert "if(typeof _showSteerIndicator==='function') _showSteerIndicator(msg);" in cmds, \
+    # Greptile 0/5 #29: slash steers create a pending row before delivery
+    # (with the attachment label for file-only steers).
+    assert "if(typeof _showSteerIndicator==='function') _showSteerIndicator(_steerIndicatorText(msg,_filesSnap));" in cmds, \
         "cmdSteer must create the pending entry before _trySteer"
     assert "streamId:(typeof S!=='undefined'&&S.activeStreamId)||null" in msgs, \
         "inline boxes must record their run's stream id"

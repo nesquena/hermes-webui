@@ -8,8 +8,8 @@ The WebUI display code is a three-layer system: backend (Python), frontend state
 
 ### Backend (Python)
 
-- `api/routes.py` — HTTP endpoints: `/api/session` (message list), `/api/sessions` (list), `/api/chat` (send), `/api/chat/steer` (mid-turn steer injection)
-- `api/streaming.py` — SSE streaming, steer delivery to the agent, OOB marker unwrapping
+- `api/routes.py` — HTTP endpoints: `/api/session` (message list), `/api/sessions` (list), `/api/chat` (send), `/api/chat/steer` (mid-turn steer injection), `/api/session/delete-steer` (persist a steer deletion in `session.deleted_steers`), `/api/session/heartbeat` (persist the steer-test `processing_log`)
+- `api/streaming.py` — SSE streaming, steer delivery to the agent, OOB marker unwrapping; emits `steer_delivered` (acceptance and drain phases) and `pending_steer_leftover` (per steer on cancel/error)
 - SQLite session store — messages persisted with `role`, `content`, `display_kind`, `display_content`
 
 ### Frontend State (JS)

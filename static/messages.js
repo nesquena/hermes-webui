@@ -6976,8 +6976,11 @@ function _snapToTailIfPinned(snapshot){
       // restore then lands them lower (the first steer pushed down by the
       // processing prompt). The durable heartbeat log persists separately.
       try{
-        if(!window._heartbeatLog) window._heartbeatLog=[];
-        window._heartbeatLog.push('Processing Prompt …');
+        // Greptile P2: key the log by session — two chats streaming at
+        // once must not mix heartbeat lines under the wrong chat.
+        if(!window._heartbeatLogBySid) window._heartbeatLogBySid={};
+        if(!window._heartbeatLogBySid[activeSid]) window._heartbeatLogBySid[activeSid]=[];
+        window._heartbeatLogBySid[activeSid].push('Processing Prompt …');
         // Buffer for rebuild-restore (token renders wipe raw DOM lines).
         if(!window._processingPromptBuffer) window._processingPromptBuffer=[];
         window._processingPromptBuffer.push('Processing Prompt …');
@@ -6995,14 +6998,15 @@ function _snapToTailIfPinned(snapshot){
     // settle (done/cancel) — live-only DOM fades, the log survives.
     window._persistHeartbeatLog=async (sid)=>{
       try{
-        const _log=window._heartbeatLog||[];
+        const _log=(window._heartbeatLogBySid&&window._heartbeatLogBySid[sid])||[];
         if(!_log.length||!sid||typeof api!=='function') return;
-        window._heartbeatLog=[];
+        window._heartbeatLogBySid[sid]=[];
         const _resp=await api('/api/session/heartbeat',{method:'POST',retries:0,body:JSON.stringify({session_id:sid,lines:_log})}).catch(()=>null);
         // The done payload was built before this POST, so merge the posted
-        // lines locally for immediate rendering.
+        // lines locally for immediate rendering — only for the owning
+        // session, not whichever session is visible.
         window._postedHeartbeatLog=_log;
-        if(S.session) S.session.processing_log=_log;
+        if(S.session && S.session.session_id===sid) S.session.processing_log=_log;
       }catch(_){}
     };
     // Render the durable processing_log (from the session projection) after
@@ -7066,8 +7070,9 @@ function _snapToTailIfPinned(snapshot){
           const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
           const _box=_blocks&&key?_blocks.querySelector('[data-steer-inline="'+key+'"]'):null;
           const _text='Processing Steer '+n+' …';
-          if(!window._heartbeatLog) window._heartbeatLog=[];
-          window._heartbeatLog.push(_text);
+          if(!window._heartbeatLogBySid) window._heartbeatLogBySid={};
+          if(!window._heartbeatLogBySid[activeSid]) window._heartbeatLogBySid[activeSid]=[];
+          window._heartbeatLogBySid[activeSid].push(_text);
           if(!window._processingSteerBuffer) window._processingSteerBuffer=[];
           window._processingSteerBuffer.push({key:key||'',text:_text});
           if(_box){
@@ -7088,9 +7093,10 @@ function _snapToTailIfPinned(snapshot){
       // Emit ONE line immediately on promotion — the settle drain can
       // promote several steers at once, and the 1s timer would otherwise
       // leave only the last one visible ("Steer 1 processing" but never
-      // Steer 2/3). The timer then continues the 10s cadence.
+      // Steer 2/3). _steerTick() already schedules its next tick; a
+      // second schedule here would fire twice per second and overwrite
+      // the first timer handle (greptile P2).
       _steerTick();
-      _steerProcessingTimer=setTimeout(_steerTick,1000);
     };
     // Re-append buffered Processing Steer lines AND inline steer boxes after
     // a renderMessages rebuild wiped the live turn (called from

@@ -1789,7 +1789,11 @@ async function cmdSteer(args){
   // the success path's call does not double it). _markSteerDelivered
   // only updates an existing entry — without this, slash steers never
   // appear pending.
-  if(typeof _showSteerIndicator==='function') _showSteerIndicator(msg);
+  // Greptile P1: file-only steers must store the attachment label, not
+  // an empty string — a blank entry can't match the drain event's
+  // attachment note, so it stays blank and deletion skips the server.
+  const _filesSnap=(typeof S!=='undefined'&&Array.isArray(S.pendingFiles))?S.pendingFiles.slice():[];
+  if(typeof _showSteerIndicator==='function') _showSteerIndicator(_steerIndicatorText(msg,_filesSnap));
   await _trySteer(msg, /*explicitSteer=*/true);
 }
 
@@ -2123,7 +2127,9 @@ function _removePendingSteerById(id){
     // remaining entries; cancel any pending clear timer so an old
     // promotion timer cannot hide a newer status either.
     if(window._steerBadgeClearTimer){ clearTimeout(window._steerBadgeClearTimer); window._steerBadgeClearTimer=null; }
-    if(window._steerBadgeState==='processing' && !_steerPendingList().some(s=>!s.permanent)){
+    // Greptile P2: 'delivered' must clear too — a delete while it shows
+    // otherwise leaves it visible indefinitely over an empty composer.
+    if((window._steerBadgeState==='processing'||window._steerBadgeState==='delivered') && !_steerPendingList().some(s=>!s.permanent)){
       window._steerBadgeState=null; _renderPendingSteerArea();
     }
     // The x button was just removed from the DOM, so focus is lost and the
@@ -2775,6 +2781,11 @@ async function _trySteer(msg, explicitSteer){
       model_provider:ownerModelState.model_provider,
       profile:ownerProfile,
     });
+    // Greptile P1: the instruction moved to the next-message queue —
+    // remove the pending entry so it doesn't appear in both places.
+    // (Deleting it here does NOT cancel the queued message; use the
+    // local-only removal, not the tombstone/server delete path.)
+    if(typeof _removeSteerIndicator==='function') _removeSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot));
     if(typeof updateQueueBadge==='function')updateQueueBadge(ownerSid);
     if(ownerSid&&typeof _clearComposerDraft==='function') _clearComposerDraft(ownerSid,_steerRestoreText(originalMsg,explicitSteer),pendingFilesSnapshot);
     // Joe's steer bug #1 (queued path): clear the live composer input too,

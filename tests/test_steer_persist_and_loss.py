@@ -26,6 +26,30 @@ STEER LOSS
 """
 import pytest
 
+from api.streaming import _merge_display_messages_after_agent_result
+
+
+def test_production_merge_dedupes_steer_and_keeps_order():
+    # Greptile P2: exercise the REAL merge function (not a Python
+    # re-implementation) so reverting the dedup/order fixes fails here.
+    previous = [
+        {"role": "user", "content": "prompt one", "timestamp": 1},
+        {"role": "assistant", "content": "answer one", "timestamp": 2},
+        {"role": "user", "content": "steer one", "display_kind": "steer", "timestamp": 3},
+    ]
+    result = [
+        {"role": "user", "content": "prompt one", "timestamp": 1},
+        {"role": "assistant", "content": "answer one", "timestamp": 2},
+        {"role": "user", "content": "steer one", "display_kind": "steer", "timestamp": 3},
+        {"role": "user", "content": "prompt two", "timestamp": 4},
+    ]
+    merged = _merge_display_messages_after_agent_result(
+        previous, previous, result, "prompt two")
+    assert merged.count({"role": "user", "content": "steer one",
+                        "display_kind": "steer", "timestamp": 3}) == 1
+    contents = [m.get("content") for m in merged]
+    assert contents.index("steer one") < contents.index("prompt two")
+
 
 # ── Writer 1: cancel-side already-persisted check ────────────────────────────
 
