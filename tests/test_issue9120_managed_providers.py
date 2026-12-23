@@ -1726,3 +1726,74 @@ def test_a_record_with_a_reference_endpoint_does_not_fall_back_to_the_official_o
         config.raise_for_custom_provider_route(
             _route("https://api.deepseek.com/v1", KEY, provider="deepseek")
         )
+
+
+# ── one managed read per scope, and a managed file that cannot be read ───────
+
+
+def test_a_scope_reads_the_managed_file_once_for_all_of_its_verdicts(installation, monkeypatch):
+    _manage(installation, {"providers": {"openrouter": {"api_key": KEY, "base_url": URL}}})
+    reads = []
+    real_read = config._managed_scope_mapping
+
+    def counted_read():
+        reads.append(1)
+        return real_read()
+
+    monkeypatch.setattr(config, "_managed_scope_mapping", counted_read)
+    with config.managed_provider_read_scope():
+        # The managed file changes after the scope was entered: every verdict
+        # inside the scope, a nested scope's too, keeps the read made at entry.
+        write_yaml(installation.managed, {})
+        with config.managed_provider_read_scope():
+            for _ in range(3):
+                with pytest.raises(config.CustomProviderRouteError):
+                    config.raise_for_custom_provider_route(_route(OTHER, KEY))
+            assert not config.managed_credential_allows(KEY, OTHER)
+        with pytest.raises(config.CustomProviderRouteError):
+            config.raise_for_custom_provider_route(_route(OTHER, KEY))
+    assert len(reads) == 1
+    assert getattr(config._thread_ctx, "managed_scope", None) is None
+    # Outside the scope the next verdict reads the file as it is now.
+    route = _route(OTHER, KEY)
+    assert config.raise_for_custom_provider_route(route) is route
+
+
+@pytest.mark.parametrize("damage", ["directory", "malformed", "not-a-mapping"])
+def test_an_unreadable_managed_file_lets_only_the_profiles_own_credentials_through(
+    installation, monkeypatch, damage
+):
+    monkeypatch.setenv("FIXTURE_SERVER_COPY", KEY)
+    write_yaml(
+        installation.profile,
+        {**SELECTION, "providers": {"mine": {"api_key": "profile-own-key", "base_url": OTHER}}},
+    )
+    installation.managed.unlink()
+    if damage == "directory":
+        installation.managed.mkdir()
+    elif damage == "malformed":
+        installation.managed.write_text("providers: [unclosed\n", encoding="utf-8")
+    else:
+        installation.managed.write_text("- a list\n", encoding="utf-8")
+    config.reload_config()
+    config.invalidate_models_cache()
+
+    def check():
+        # The profile's own keys: one from its config.yaml, one from its .env file.
+        for own_key in ("profile-own-key", "fixture-only"):
+            own = _route(OTHER, own_key, provider="custom")
+            assert config.raise_for_custom_provider_route(own) is own
+        for keyless in (None, "no-key-required"):
+            route = _route(OTHER, keyless)
+            assert config.raise_for_custom_provider_route(route) is route
+        with pytest.raises(config.CustomProviderRouteError) as excinfo:
+            config.raise_for_custom_provider_route(_route(URL, KEY))
+        assert excinfo.value.message == config._MANAGED_UNREADABLE_MESSAGE
+        assert excinfo.value.reason == config.CUSTOM_ROUTE_NO_CREDENTIAL
+        assert KEY not in str(excinfo.value) + excinfo.value.hint
+        assert not config.managed_credential_allows(KEY, URL)
+        assert config.managed_credential_allows("profile-own-key", OTHER)
+
+    check()
+    with config.managed_provider_read_scope():
+        check()

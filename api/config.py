@@ -3375,21 +3375,45 @@ def managed_provider_read_scope(profile=None):
     Read the profile file by identity: the global cache has already expanded
     references against process env and cannot safely be the base for this merge.
     Keep key_env lookups under the same binding as template expansion.
+
+    The managed file is read once when the scope is entered. The managed
+    credential check reuses that read for every verdict inside the scope
+    (:func:`_current_managed_route_state`), and a scope nested inside another one
+    for the same profile home reuses the outer read. The previous state is
+    restored on exit.
     """
-    managed = _managed_scope_mapping().get("providers")
+    from api.profiles import get_hermes_home_for_profile
+
+    home = get_hermes_home_for_profile(profile) if profile else _active_profile_home()
+    home_key = str(Path(home).expanduser())
+    previous_scope = getattr(_thread_ctx, "managed_scope", None)
+    if previous_scope is not None and previous_scope[0] == home_key:
+        document, state = previous_scope[1], previous_scope[2]
+    else:
+        document = _managed_scope_mapping()
+        state = _managed_route_state_for(document, home)
+    _thread_ctx.managed_scope = (home_key, document, state)
+    try:
+        with _managed_provider_view(home, document.get("providers")):
+            yield
+    finally:
+        _thread_ctx.managed_scope = previous_scope
+
+
+@contextmanager
+def _managed_provider_view(home, managed):
+    """The provider read view of :func:`managed_provider_read_scope` for one managed read."""
     if not isinstance(managed, dict) or not managed:
         yield
         return
 
     from api.profiles import (
         expand_profile_config,
-        get_hermes_home_for_profile,
         load_profile_config,
         profile_env_binding,
     )
     from hermes_cli.config import _deep_merge
 
-    home = get_hermes_home_for_profile(profile) if profile else _active_profile_home()
     path = isolated_profile_config_path(home)
     env = profile_env_binding(home)
     # Parse through the profile loader, pinned to the isolated config source, so
@@ -3408,8 +3432,10 @@ def managed_provider_read_scope(profile=None):
         # elsewhere in the profile document cannot escape this scope and take
         # down the catalog or chat with a 500. A cyclic document is served
         # unexpanded, exactly as the profile loader serves it.
+        # The managed read can be shared with a nested scope, so the view
+        # never holds its objects.
         view = expand_profile_config(
-            home, _deep_merge(raw, {"providers": managed}), env=env
+            home, _deep_merge(raw, {"providers": copy.deepcopy(managed)}), env=env
         )
         assert isinstance(view, dict)  # a mapping merged and expanded as a mapping
         _apply_config_defaults(view)
@@ -4571,6 +4597,17 @@ def _provider_identity_sources(config: object) -> tuple:
     return (_with_managed_scope(raw), _with_managed_scope(get_config_snapshot()))
 
 
+class _UnreadableManagedConfig(dict):
+    """An empty managed mapping standing for a managed file that exists but could not be read.
+
+    Every reader that merges the managed file sees an empty mapping, exactly as
+    before. The managed credential check sees the marker and fails closed
+    (:func:`_managed_pair_verdict`).
+    """
+
+    __slots__ = ()
+
+
 def _managed_scope_mapping() -> dict:
     try:
         from hermes_cli.managed_scope import load_managed_config
@@ -4585,8 +4622,10 @@ def _managed_scope_mapping() -> dict:
     except ImportError:
         return {}
     except Exception:
+        # The strict reader raises only for a managed file (or directory) that is
+        # present but cannot be read or parsed; a missing file is simply absent.
         logger.debug("managed configuration unreadable; using profile configuration")
-        return {}
+        return _UnreadableManagedConfig()
 
 
 # ── Managed credentials stay on the endpoints their managed record declares ──
@@ -4875,20 +4914,23 @@ class _ManagedRouteState:
     """What the managed credential check needs: the ledger and the profile's own values.
 
     Holds keyed fingerprints only, so neither its repr nor a log line can carry a
-    credential.
+    credential. ``unreadable`` is set when a managed file exists but could not be
+    read or parsed; the check then lets through only the profile's own values.
     """
 
-    __slots__ = ("ledger", "own")
+    __slots__ = ("ledger", "own", "unreadable")
 
-    def __init__(self, ledger: dict, own: frozenset):
+    def __init__(self, ledger: dict, own: frozenset, unreadable: bool = False):
         self.ledger = ledger
         self.own = own
+        self.unreadable = unreadable
 
     def __bool__(self) -> bool:
-        return bool(self.ledger)
+        return bool(self.ledger) or self.unreadable
 
     def __repr__(self) -> str:
-        return f"<managed route state: {len(self.ledger)} kinds>"
+        state = ", unreadable" if self.unreadable else ""
+        return f"<managed route state: {len(self.ledger)} kinds{state}>"
 
     def owns(self, text: str) -> bool:
         """True when ``text`` is written literally in the profile's own files."""
@@ -4923,16 +4965,30 @@ def _normalized_managed_document(doc: dict) -> dict:
     return doc
 
 
+def _managed_route_state_for(doc: dict, home=None) -> _ManagedRouteState:
+    """Fingerprint one managed document read (empty without a managed file)."""
+    unreadable = isinstance(doc, _UnreadableManagedConfig)
+    ledger = _managed_credential_ledger(_normalized_managed_document(doc)) if doc else {}
+    if not ledger and not unreadable:
+        return _ManagedRouteState({}, frozenset())
+    own = _profile_own_values(home if home is not None else _active_profile_home())
+    return _ManagedRouteState(ledger, own, unreadable)
+
+
 def _build_managed_route_state(home=None) -> _ManagedRouteState:
     """Read the managed document once and fingerprint it (empty without a managed file)."""
-    doc = _managed_scope_mapping()
-    ledger = _managed_credential_ledger(_normalized_managed_document(doc)) if doc else {}
-    if not ledger:
-        return _ManagedRouteState({}, frozenset())
-    return _ManagedRouteState(ledger, _profile_own_values(home if home is not None else _active_profile_home()))
+    return _managed_route_state_for(_managed_scope_mapping(), home)
 
 
 def _current_managed_route_state() -> _ManagedRouteState:
+    """The state of the managed scope this thread is in, else one read now.
+
+    Inside :func:`managed_provider_read_scope` every verdict uses the state built
+    when the scope was entered, so the managed file is read once for all of them.
+    """
+    scope = getattr(_thread_ctx, "managed_scope", None)
+    if scope is not None:
+        return scope[2]
     return _build_managed_route_state()
 
 
@@ -4982,6 +5038,10 @@ def _managed_text_holders(table: dict, kind: str, text: str) -> list:
     return found
 
 
+# The holder label of a refusal made because the managed file could not be read.
+_MANAGED_UNREADABLE_HOLDER = "an unreadable managed config"
+
+
 def _managed_pair_verdict(state: _ManagedRouteState, credential: object, url: object) -> str | None:
     """The managed holder whose credential may not go to ``url``; ``None`` when allowed."""
     if credential is None or not state:
@@ -4991,12 +5051,27 @@ def _managed_pair_verdict(state: _ManagedRouteState, credential: object, url: ob
         if command is None:
             return None
         if command is _UNREADABLE_COMMAND:
+            if state.unreadable:
+                return _MANAGED_UNREADABLE_HOLDER
             return "a key_cmd credential" if state.ledger.get("cmd") else None
         kind, text = "cmd", str(command).strip()
     else:
         kind, text = "lit", str(credential).strip()
+    return _managed_text_verdict(state, kind, text, url)
+
+
+def _managed_text_verdict(state: _ManagedRouteState, kind: str, text: str, url: object) -> str | None:
+    """:func:`_managed_pair_verdict` for a literal (``"lit"``) or ``key_cmd`` (``"cmd"``) text."""
+    if not text:
+        return None
+    if state.unreadable:
+        # A managed file exists but could not be read, so which values it holds
+        # is unknown: only a value the profile writes itself may be sent.
+        if not _managed_secret_usable(text) or state.owns(text):
+            return None
+        return _MANAGED_UNREADABLE_HOLDER
     table = state.ledger.get(kind)
-    if not table or not text:
+    if not table:
         return None
     # A value the profile writes literally in its own files is the profile's.
     if state.owns(text):
@@ -5035,6 +5110,36 @@ def _credential_pool_rows(pool: object) -> list[tuple[object, object]]:
 
 _MANAGED_ROUTE_MESSAGE = "The managed credential has no matching administrator-configured endpoint."
 _MANAGED_ROUTE_HINT = "Pin the provider endpoint alongside its managed credential, or use a profile-scoped key_env."
+_MANAGED_UNREADABLE_MESSAGE = (
+    "The managed configuration could not be read, so only a credential written in this profile's own files can be used."
+)
+_MANAGED_UNREADABLE_HINT = (
+    "Ask the administrator to fix the managed config file, or write the key in this profile's config.yaml or .env."
+)
+
+
+def _managed_route_refusal(provider: object, holder: str) -> dict:
+    """The refusal verdict for a route the managed credential check stops."""
+    unreadable = holder == _MANAGED_UNREADABLE_HOLDER
+    if unreadable:
+        logger.warning(
+            "Refusing the %s route: the managed config could not be read and the "
+            "credential is not written in the profile's own files",
+            provider or "provider",
+        )
+    else:
+        logger.warning(
+            "Refusing the %s route: a credential from the managed config (%s) "
+            "is not declared for this endpoint",
+            provider or "provider",
+            holder,
+        )
+    return {
+        "reason": CUSTOM_ROUTE_NO_CREDENTIAL,
+        "provider": provider,
+        "message": _MANAGED_UNREADABLE_MESSAGE if unreadable else _MANAGED_ROUTE_MESSAGE,
+        "hint": _MANAGED_UNREADABLE_HINT if unreadable else _MANAGED_ROUTE_HINT,
+    }
 
 
 def managed_credential_route_error(bundle: object) -> dict | None:
@@ -5055,18 +5160,7 @@ def managed_credential_route_error(bundle: object) -> dict | None:
     for credential, url in pairs:
         holder = _managed_pair_verdict(state, credential, url)
         if holder is not None:
-            logger.warning(
-                "Refusing the %s route: a credential from the managed config (%s) "
-                "is not declared for this endpoint",
-                bundle.get("provider") or "provider",
-                holder,
-            )
-            return {
-                "reason": CUSTOM_ROUTE_NO_CREDENTIAL,
-                "provider": bundle.get("provider"),
-                "message": _MANAGED_ROUTE_MESSAGE,
-                "hint": _MANAGED_ROUTE_HINT,
-            }
+            return _managed_route_refusal(bundle.get("provider"), holder)
     return None
 
 
@@ -5074,7 +5168,12 @@ def managed_credential_allows(credential: object, url: object) -> bool:
     """True when ``credential`` may be sent to ``url`` (for probes that attach one)."""
     state = _current_managed_route_state()
     holder = _managed_pair_verdict(state, credential, url) if state else None
-    if holder is not None:
+    if holder == _MANAGED_UNREADABLE_HOLDER:
+        logger.warning(
+            "Skipping a probe: the managed config could not be read and the credential "
+            "is not written in the profile's own files",
+        )
+    elif holder is not None:
         logger.warning(
             "Skipping a probe: a credential from the managed config (%s) is not declared for this endpoint",
             holder,
