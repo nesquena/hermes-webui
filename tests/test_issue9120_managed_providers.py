@@ -2237,3 +2237,36 @@ def test_a_sync_chat_without_a_key_is_judged_by_the_key_the_agent_would_attach(
     else:
         assert (status, kind) == (400, "custom_provider_unroutable")
         assert constructed == []
+
+
+# A keyless endpoint keeps the "no key" placeholder the route had before managed
+# records were read here; a record the profile declares itself keeps WebUI's own.
+LOCAL_SERVER = "http://127.0.0.1:9/v1"
+
+
+@pytest.mark.parametrize("provider", ["vllm", "deep-infra"])
+def test_a_keyless_endpoint_from_the_managed_file_reaches_the_agent_as_no_key_required(
+    installation, monkeypatch, tmp_path, provider
+):
+    write_yaml(installation.profile, {"model": {"provider": provider, "default": "m1"}})
+    _manage(installation, {"providers": {provider: {"base_url": LOCAL_SERVER}}})
+    status, kind, constructed = chat_as(monkeypatch, tmp_path, "m1", provider)
+    assert (status, kind) == (200, None)
+    assert constructed == [("m1", LOCAL_SERVER, "no-key-required")]
+
+
+@pytest.mark.parametrize("provider", ["vllm", "deep-infra"])
+def test_a_keyless_endpoint_the_profile_declares_keeps_its_placeholder(
+    installation, monkeypatch, tmp_path, provider
+):
+    write_yaml(
+        installation.profile,
+        {
+            "model": {"provider": provider, "default": "m1"},
+            "providers": {provider: {"base_url": LOCAL_SERVER}},
+        },
+    )
+    _manage(installation, {"providers": {"example-relay": {"api_key": KEY, "base_url": URL}}})
+    status, kind, constructed = chat_as(monkeypatch, tmp_path, "m1", provider)
+    assert (status, kind) == (200, None)
+    assert constructed == [("m1", LOCAL_SERVER, config.KEYLESS_CUSTOM_API_KEY)]

@@ -5994,6 +5994,37 @@ def resolve_custom_provider_connection(
 # into a 401.
 KEYLESS_CUSTOM_API_KEY = "dummy-key"
 
+# The placeholder a keyless endpoint gets when only the managed config declares
+# it. Such a route reached the Agent with this value before WebUI read managed
+# records, and both WebUI and the Agent recognise it as "no key", so it keeps it.
+MANAGED_KEYLESS_API_KEY = "no-key-required"
+
+
+def _keyless_placeholder(custom: dict) -> str:
+    """The keyless placeholder for the endpoint of ``custom``'s record.
+
+    :data:`KEYLESS_CUSTOM_API_KEY` for a record the profile declares itself;
+    :data:`MANAGED_KEYLESS_API_KEY` when the managed config of the current read
+    scope declares the record's endpoint (managed values win per leaf, so the
+    endpoint in use is the managed one).
+    """
+    scope = getattr(_thread_ctx, "managed_scope", None)
+    managed = scope[1].get("providers") if scope and isinstance(scope[1], dict) else None
+    if not isinstance(managed, dict) or not managed:
+        return KEYLESS_CUSTOM_API_KEY
+    try:
+        record, _source, _exact, _status = _select_custom_provider_record(
+            custom.get("provider_id") or "", custom.get("slug") or "", {"providers": managed}
+        )
+    except Exception:
+        # The merged view already selected this record, so a managed-only
+        # selection cannot normally fail; if it does, use the value both sides
+        # read as "no key".
+        return MANAGED_KEYLESS_API_KEY
+    if _custom_record_base_url(record):
+        return MANAGED_KEYLESS_API_KEY
+    return KEYLESS_CUSTOM_API_KEY
+
 # The constructor-routing fields AIAgent takes beside provider/base_url/api_key.
 # They travel with the connection: a bundle that replaces the endpoint and the
 # credential but leaves these behind builds an agent whose wire protocol
@@ -6798,7 +6829,7 @@ def _custom_provider_runtime_bundle_with_provenance(
                 # (pool, api_key, key_env, CUSTOM_<SLUG>_API_KEY, key_cmd,
                 # host-gated env) and the runtime offering nothing either, is the
                 # endpoint provably keyless.
-                bundle["api_key"] = KEYLESS_CUSTOM_API_KEY
+                bundle["api_key"] = _keyless_placeholder(custom)
             else:
                 # The record DECLARES a credential source that did not yield one
                 # here (e.g. a ``key_cmd`` whose token provider could not be
