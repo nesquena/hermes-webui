@@ -158,7 +158,6 @@ def test_chat_start_refuses_retag_when_session_becomes_nonempty_or_pinned(
     the outside one, already carrying the new profile) and refuse, leaving the
     persisted owner, the canonical object and the pending message untouched.
     """
-    import api.models as models
     import api.routes as routes
 
     directory, sessions = store

@@ -247,7 +247,6 @@ def test_goal_refuses_retag_when_session_becomes_nonempty_or_pinned(
     refuses, leaving the persisted owner, the canonical object and the pending
     message untouched, and no goal kickoff running.
     """
-    import api.models as models
     import api.routes as routes
 
     directory, sessions = store

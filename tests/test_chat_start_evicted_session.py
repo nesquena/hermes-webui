@@ -11,6 +11,7 @@ import io
 import json
 import sys
 import threading
+import time
 import types
 import urllib.parse
 from collections import OrderedDict
@@ -77,9 +78,37 @@ def store(tmp_path, monkeypatch):
         s.save(touch_updated_at=False)
     sessions.clear()
     config.SESSION_AGENT_CACHE.clear()
+    _clear_stream_state(config, routes)
     yield directory, sessions
     config.SESSION_AGENT_CACHE.clear()
     routes._session_list_cache_clear()
+    _clear_stream_state(config, routes)
+
+
+def _clear_stream_state(config, routes):
+    """Drop every stream/run registration this module's turns leave behind.
+
+    ``_active_stream_ids()`` unions ``models.STREAMS`` with ``config.ACTIVE_RUNS``.
+    A turn that launches a worker leaves entries in both (plus the owner map and
+    the writeback-owner map), so ``_cli_sessions_streaming_freeze_marker()``
+    keeps answering a marker for the rest of the process -- and that bypasses
+    the ``_CLI_SESSIONS_CACHE_TTL_SECONDS`` gate, which makes an unrelated test
+    asserting a disabled cache defers fail. Clearing the real registries here
+    keeps this module from leaking into its neighbours.
+    """
+    import api.models as models
+
+    for registry in (
+        getattr(models, "STREAMS", None),
+        getattr(config, "STREAMS", None),
+        getattr(config, "ACTIVE_RUNS", None),
+        getattr(config, "STREAM_SESSION_OWNERS", None),
+        getattr(config, "STREAM_GOAL_RELATED", None),
+        getattr(routes, "STREAMS", None),
+        getattr(config, "SESSION_WRITEBACK_OWNERS", None),
+    ):
+        if registry is not None:
+            registry.clear()
 
 
 def _post(path, body):
@@ -181,6 +210,12 @@ def test_chat_start_and_turn_keep_a_concurrent_write(store, monkeypatch, evicted
     assert h.status == 200, bytes(h.body)
     after_start = _disk(directory)
     channel = config.STREAMS[json.loads(bytes(h.body))["stream_id"]]
+    # Thread.start() does not wait for the target: await the captured worker
+    # launch before reading calls[0] so the assertions are deterministic.
+    deadline = time.monotonic() + 5.0
+    while not calls and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert calls, "the worker launch was never captured"
     _run_worker(*calls[0], during_turn=other_request if write == "rename_during_turn" else None)
     end = _disk(directory)
     done = "done" in [e[0] for e in channel._offline_buffer]
