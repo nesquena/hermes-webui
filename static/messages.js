@@ -6893,11 +6893,13 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         if(typeof _settleRAF!=='undefined'&&_settleRAF){ cancelAnimationFrame(_settleRAF); }
         const _el=document.getElementById('messages');
         if(_el){
-          // Use the established tail floor when available: a collapsed
-          // scrollHeight read (virtualized rows not yet laid out) would
-          // snap to a too-small maxTop, then a late re-snap shakes.
+          // Use the established tail floor when available, but reset it when
+          // the DOM shrank below it (a smaller render window) — a stale
+          // floor would snap DOWN after the shrink's UP clamp. Same rule
+          // as the chase's LARGE-DIP RESET.
+          const _rawMaxTop=Math.max(0,_el.scrollHeight-_el.clientHeight);
           const _floor=(typeof _el.__smoothTailFloor==='number'&&isFinite(_el.__smoothTailFloor))?_el.__smoothTailFloor:0;
-          const _maxTop=Math.max(Math.max(0,_el.scrollHeight-_el.clientHeight),_floor);
+          const _maxTop=(_floor>0 && _rawMaxTop<_floor-(typeof GLIDE_FLOOR_RESET_PX!=='undefined'?GLIDE_FLOOR_RESET_PX:1000))?_rawMaxTop:Math.max(_rawMaxTop,_floor);
           if(typeof jumpToAbsolute==='function') jumpToAbsolute(_maxTop,{instant:true,pin:true});
           else{
             _el.scrollTop=_maxTop;

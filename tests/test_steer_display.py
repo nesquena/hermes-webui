@@ -884,8 +884,8 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
         "GREW branch must use the bottom-relative gap on window expansion"
     assert "if(el.scrollTop < target-200){" in ui, \
         "reapply must only fire when stranded below the gap (never snap a mid-glide reader back up)"
-    assert "const _floor=(typeof _el.__smoothTailFloor==='number'&&isFinite(_el.__smoothTailFloor))?_el.__smoothTailFloor:0;" in msgs, \
-        "settle snap must target the established tail floor, not a collapsed read"
+    assert "const _maxTop=(_floor>0 && _rawMaxTop<_floor-(typeof GLIDE_FLOOR_RESET_PX!=='undefined'?GLIDE_FLOOR_RESET_PX:1000))?_rawMaxTop:Math.max(_rawMaxTop,_floor);" in msgs, \
+        "settle snap must reset a stale floor on shrink (no up-then-down bump)"
     assert "_el.__smoothFollowPos=_el.scrollTop;" in msgs, \
         "snap must reset the chase accumulator (stale pos re-writes scrollTop up)"
     assert "if(stopOnConverge && diff<0 && _smoothFollowVel < diff*GLIDE_OMEGA) _smoothFollowVel = diff*GLIDE_OMEGA;" in ui, \
