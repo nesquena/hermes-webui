@@ -878,6 +878,7 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
     # Bug 1b: the ui.js absolute restores must never map a pinned reader
     # to the top of an expanded DOM.
     ui = (Path(__file__).resolve().parent.parent / "static" / "ui.js").read_text(encoding="utf-8")
+    cmds = (Path(__file__).resolve().parent.parent / "static" / "commands.js").read_text(encoding="utf-8")
     assert "el.scrollTop=(snapshot&&snapshot.pinned===true)?maxTop:Math.max(0,Math.min(Number(snapshot.top)||0,maxTop));" in ui, \
         "pinned fallback must snap to maxTop, not snapshot.top"
     assert "else if(effMaxTop-preBottom>prevTop+200){" in ui, \
@@ -908,6 +909,17 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
         "done/recovery must keep the render window bounded (issue #8989)"
     assert "if(typeof _resetAssistantSegment==='function'){ try{ _resetAssistantSegment(); }catch(_){} }" in msgs, \
         "drain promotion must force a new live segment below the steer box (issue #9520)"
+    # Joe's steer bug #1: acceptance must clear the live composer input,
+    # not just the saved draft (steer shown in both places at once).
+    assert "Joe's steer bug #1: acceptance cleared the SAVED draft but left the" in cmds, \
+        "accepted steer must clear the live input"
+    assert "Joe's steer bug #1 (queued path)" in cmds, \
+        "queued steer must also clear the live input"
+    # Joe's steer bug #2: done handler must re-render the pending box
+    # AFTER marking entries permanent.
+    done_idx=msgs.find("if(typeof _steerPendingList==='function'){")
+    assert done_idx>=0 and msgs.find("_renderPendingSteerArea", done_idx)>=0, \
+        "done must re-render the pending box after marking permanent (steer bug #2)"
     assert "textLen:(typeof assistantText==='string'?assistantText.length:0)" in msgs, \
         "steer boundary must record assistantText length at promotion (issue #9520)"
     assert "if(boxes[k].segCount===0){" in msgs, \

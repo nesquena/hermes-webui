@@ -2683,6 +2683,17 @@ async function _trySteer(msg, explicitSteer){
       _steerAcceptedBySid.set(ownerSid,acc);
     }
     if(ownerSid&&typeof _clearComposerDraft==='function') _clearComposerDraft(ownerSid,_steerRestoreText(originalMsg,explicitSteer),pendingFilesSnapshot);
+    // Joe's steer bug #1: acceptance cleared the SAVED draft but left the
+    // steer text in the live composer input, so the pending box and the
+    // prompt window showed the same steer at once. Clear the live input
+    // too when this session is still being looked at.
+    if(_steerOwnerIsCurrent(ownerSid)){
+      const inp=$('msg');
+      if(inp && String(inp.value||'').trim()===String(originalMsg||'').trim()){
+        inp.value='';
+        if(typeof autoResize==='function')autoResize();
+      }
+    }
     // Show a transient steer indicator in the chat (NOT in S.messages — it must
     // survive the done event's S.messages=d.session.messages replacement).
     // The indicator self-removes when the turn completes (done/cancel/error
@@ -2720,6 +2731,16 @@ async function _trySteer(msg, explicitSteer){
     });
     if(typeof updateQueueBadge==='function')updateQueueBadge(ownerSid);
     if(ownerSid&&typeof _clearComposerDraft==='function') _clearComposerDraft(ownerSid,_steerRestoreText(originalMsg,explicitSteer),pendingFilesSnapshot);
+    // Joe's steer bug #1 (queued path): clear the live composer input too,
+    // not just the saved draft, so the queued steer isn't shown in both
+    // places at once.
+    if(_steerOwnerIsCurrent(ownerSid)){
+      const inp=$('msg');
+      if(inp && String(inp.value||'').trim()===String(originalMsg||'').trim()){
+        inp.value='';
+        if(typeof autoResize==='function')autoResize();
+      }
+    }
     if(_steerOwnerIsCurrent(ownerSid)&&typeof S!=='undefined'&&Array.isArray(S.pendingFiles)&&S.pendingFiles.length&&pendingFilesSnapshot.length){
       const _queued=new Set(pendingFilesSnapshot);
       const _remaining=S.pendingFiles.filter(f=>!_queued.has(f));

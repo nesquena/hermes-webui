@@ -7898,6 +7898,11 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           try{
             if(typeof _steerPendingList==='function'){
               _steerPendingList().forEach(s=>{ if(s && s.sessionId===activeSid) s.permanent=true; });
+              // Re-render the pending box AFTER marking permanent — the
+              // _reappendSteerIndicator() render above ran before the
+              // marking, so the box still showed the entry as pending
+              // after the prompt ended (Joe's steer bug #2).
+              if(typeof _renderPendingSteerArea==='function'){ try{ _renderPendingSteerArea(); }catch(_){} }
             }
           }catch(_){}
           const _doneLiveScrollSnapshot=typeof _captureMessageScrollSnapshot==='function'
