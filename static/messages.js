@@ -3220,6 +3220,20 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     _clearClarifyForOwner('terminal');
     if(_isActiveSession()){
       S.activeStreamId=null;
+      // Cancel: preserve what the live turn showed (Prompt processing
+      // output, assistant prose) into S.messages before the settle render
+      // wipes the live turn — otherwise everything disappears on cancel.
+      try{
+        if(assistantText && Array.isArray(S.messages)){
+          const _last=S.messages[S.messages.length-1];
+          if(!(_last&&_last.role==='assistant'&&String(_last.content||'')===assistantText)){
+            S.messages.push({role:'assistant',content:assistantText});
+          }
+        }
+      }catch(_){}
+      // Promote drain-flagged steers to permanent so their rows show
+      // (not hidden by the isPending guard) after the settle render.
+      if(typeof _reappendSteerIndicator==='function'){ try{ _reappendSteerIndicator(); }catch(_){} }
       clearLiveToolCards();if(!assistantText)removeThinking();
       renderMessages({preserveScroll:true});
     }
@@ -6930,16 +6944,38 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       };
       _steerProcessingTimer=setTimeout(_steerTick,1000);
     };
-    // Re-append buffered Processing Steer lines after a renderMessages
-    // rebuild wiped the live turn (called from _reappendSteerIndicator's
-    // rAF, after its renderMessages).
+    // Re-append buffered Processing Steer lines AND inline steer boxes after
+    // a renderMessages rebuild wiped the live turn (called from
+    // _reappendSteerIndicator's rAF, after its renderMessages). Boxes are
+    // restored at their recorded block index — not pushed to the bottom by
+    // later prompt output.
     window.__reappendProcessingSteerLines=()=>{
       try{
-        const buf=window._processingSteerBuffer||[];
-        if(!buf.length) return;
         const _lt=document.getElementById('liveAssistantTurn');
         const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
         if(!_blocks) return;
+        // Restore missing inline boxes at their recorded index.
+        const boxes=window._steerInlineBoxes||{};
+        for(const k of Object.keys(boxes)){
+          if(_blocks.querySelector('[data-steer-inline="'+k+'"]')) continue;
+          const _box=document.createElement('div');
+          _box.className='steer-permanent-box steer-inline-box';
+          _box.dataset.steerInline=k;
+          const _badge=document.createElement('span');
+          _badge.className='steer-row-badge';
+          _badge.title='Delivered as an interruption (steer)';
+          _badge.textContent='Steer';
+          const _body=document.createElement('div');
+          _body.className='steer-body';
+          _body.textContent=boxes[k].text;
+          _box.appendChild(_badge);
+          _box.appendChild(_body);
+          const _idx=Math.min(boxes[k].index||0,_blocks.children.length);
+          if(_idx<_blocks.children.length) _blocks.insertBefore(_box,_blocks.children[_idx]);
+          else _blocks.appendChild(_box);
+        }
+        const buf=window._processingSteerBuffer||[];
+        if(!buf.length) return;
         // Clear stale copies first (rebuild may have kept some).
         _blocks.querySelectorAll('.processing-steer-line').forEach(e=>e.remove());
         const byKey={};
@@ -7946,6 +7982,11 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             const _key=txt.slice(0,60).toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,30);
             _steerInlineKey=_key;
             if(_key&&!_blocks.querySelector('[data-steer-inline="'+_key+'"]')){
+              // Record the box's position (index among blocks) so rebuilds
+              // restore it where it was promoted, not pushed to the bottom
+              // by later prompt output.
+              if(!window._steerInlineBoxes) window._steerInlineBoxes={};
+              window._steerInlineBoxes[_key]={text:txt,index:_blocks.children.length};
               const _box=document.createElement('div');
               _box.className='steer-permanent-box steer-inline-box';
               _box.dataset.steerInline=_key;

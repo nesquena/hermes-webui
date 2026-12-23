@@ -1878,7 +1878,15 @@ function _renderPendingSteerArea(){
   // plain with delete enabled. The badge appears, and delete locks, the moment the
   // agent starts responding to the steers (their rows are landing in the stream =
   // being committed); it clears once they are promoted into permanent stream rows.
-  const _actedOn=(s)=>{ try{ return _steerIsRendered(s); }catch(_e){ return false; } };
+  // The badge must only stay on while a steer is being promoted into the
+  // stream (Joe, 2026-12-22) — a persisted-row match alone is not
+  // "being acted on" (the backend persists steers immediately, so that
+  // test would keep the badge on for every pending steer). Only a
+  // drain-promoted steer still pending counts.
+  const _actedOn=(s)=>{ try{
+    const _k=String(s.text||'').trim().toLowerCase();
+    return !!(window._steerDrainPromoted && window._steerDrainPromoted.has(_k));
+  }catch(_e){ return false; } };
   const _beingActedOn=pending.some(_actedOn);
   if(_beingActedOn){ window._steerBadgeState='processing'; }
   else if(window._steerBadgeState==='processing'){ window._steerBadgeState=null; }

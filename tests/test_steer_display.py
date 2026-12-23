@@ -743,6 +743,35 @@ def test_leftover_per_steer_and_pending_restore():
         "leftover handler must restore the steer into the pending box"
 
 
+def test_inline_box_position_preserved_and_cancel_preserves():
+    """Joe (2026-12-22): (1) the final form must stay where it was
+    promoted — rebuilds restore the inline box at its recorded block
+    index, not pushed to the bottom. (2) the processing badge only
+    stays on while a steer is being promoted (drain flag), not on any
+    persisted-row match. (3) on cancel, assistantText is preserved
+    into S.messages before the settle render wipes the live turn.
+    """
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    cmds = (root / "static" / "commands.js").read_text(encoding="utf-8")
+    msgs = (root / "static" / "messages.js").read_text(encoding="utf-8")
+    # (1) box position buffer + restore at recorded index.
+    assert "window._steerInlineBoxes[_key]={text:txt,index:_blocks.children.length}" in msgs, \
+        "promotion must record the inline box's block index"
+    assert "_blocks.insertBefore(_box,_blocks.children[_idx])" in msgs, \
+        "rebuilds must restore the box at its recorded index"
+    # (2) badge gated on drain flag.
+    assert "window._steerDrainPromoted.has(_k)" in cmds, \
+        "badge must only stay on while a steer is being promoted"
+    assert "_actedOn=(s)=>{ try{ return _steerIsRendered(s)" not in cmds, \
+        "badge must not be based on persisted-row match alone"
+    # (3) cancel preserves assistantText.
+    fin = msgs[msgs.index("function _finalizeStreamEndFallback"):]
+    fin = fin[:fin.index("renderMessages({preserveScroll:true})")]
+    assert "S.messages.push({role:'assistant',content:assistantText})" in fin, \
+        "cancel must preserve the live turn content into S.messages"
+
+
 def test_processing_prompt_heartbeat_wiring():
     """Joe (2026-12-22): while busy processing the main prompt, output
     'Processing Prompt' about once a second into the permanent stream (the live
