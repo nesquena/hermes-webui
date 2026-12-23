@@ -4828,12 +4828,26 @@ def _official_route_key(provider: object) -> str:
     """The provider's official endpoint as the Agent knows it, compared like any endpoint.
 
     The bundled provider profile's ``base_url`` first, then the built-in
-    registry's ``inference_base_url``. Empty when the Agent knows none.
+    registry's ``inference_base_url``, for the name as written and then for the
+    provider id the Agent's ``normalize_provider`` gives it (so an alternative
+    spelling finds its provider's endpoint). Last, the Agent's table of direct
+    API endpoints. Empty when the Agent knows none. A step whose table the
+    installed Agent lacks is skipped.
     """
     name = str(provider or "").strip()
-    for candidate in dict.fromkeys((name, name.lower())):
-        if not candidate:
-            continue
+    if not name:
+        return ""
+    candidates = [name, name.lower()]
+    try:
+        from hermes_cli.models import normalize_provider
+
+        canonical = normalize_provider(name)
+        if isinstance(canonical, str) and canonical.strip():
+            candidates.append(canonical.strip())
+    except Exception:
+        logger.debug("provider id not normalised for the managed credential check")
+    candidates = list(dict.fromkeys(candidates))
+    for candidate in candidates:
         url = ""
         try:
             from providers import bundled_profile
@@ -4848,6 +4862,18 @@ def _official_route_key(provider: object) -> str:
                 url = getattr(PROVIDER_REGISTRY.get(candidate), "inference_base_url", "") or ""
             except Exception:
                 url = ""
+        key = _managed_route_key(url) if isinstance(url, str) else ""
+        if key:
+            return key
+    try:
+        from hermes_cli.runtime_provider_custom import _DIRECT_API_BASE_URLS
+    except Exception:
+        return ""
+    for candidate in candidates:
+        try:
+            url = _DIRECT_API_BASE_URLS.get(candidate.lower())
+        except Exception:
+            return ""
         key = _managed_route_key(url) if isinstance(url, str) else ""
         if key:
             return key

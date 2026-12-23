@@ -1705,6 +1705,28 @@ def test_a_managed_record_without_an_endpoint_declares_the_providers_official_on
             config.raise_for_custom_provider_route(_route(elsewhere, KEY, provider="deepseek"))
 
 
+@pytest.mark.parametrize(
+    "provider, official",
+    [
+        ("openai", "https://api.openai.com/v1"),
+        ("x-ai", "https://api.x.ai/v1"),
+        ("grok", "https://api.x.ai/v1"),
+        ("kimi", "https://api.moonshot.ai/v1"),
+        ("moonshot", "https://api.moonshot.ai/v1"),
+        ("glm", "https://api.z.ai/api/paas/v4"),
+        ("z-ai", "https://api.z.ai/api/paas/v4"),
+        ("qwen", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
+        ("hf", "https://router.huggingface.co/v1"),
+    ],
+)
+def test_a_provider_spelled_another_way_finds_its_official_endpoint(installation, provider, official):
+    _manage(installation, {"providers": {provider: {"api_key": KEY}}})
+    route = _route(official, KEY, provider=provider)
+    assert config.raise_for_custom_provider_route(route) is route
+    with pytest.raises(config.CustomProviderRouteError):
+        config.raise_for_custom_provider_route(_route(OTHER, KEY, provider=provider))
+
+
 def test_a_provider_without_a_known_official_endpoint_needs_a_declared_one(installation):
     groq = "https://api.groq.com/openai/v1"
     _manage(installation, {"providers": {"groq": {"api_key": KEY}}})

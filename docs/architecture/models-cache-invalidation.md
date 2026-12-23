@@ -86,7 +86,10 @@ reads the managed file itself.
 
 A managed record that writes no endpoint at all counts as declaring the
 provider's official endpoint as the Agent knows it: the bundled provider
-profile's `base_url`, then the built-in provider registry's address. For a
+profile's `base_url`, then the built-in provider registry's address, looked up
+for the provider name as written and then for the provider id the Agent
+normalises it to (so `x-ai` finds the `xai` address), and last the Agent's table
+of direct API addresses. For a
 provider the Agent has no such address for (for example `groq` and the Google
 provider), write `base_url` next to the key in the managed file. An endpoint
 written as a `${VAR}` reference, including a managed `model.base_url: ${VAR}`,
