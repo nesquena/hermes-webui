@@ -226,3 +226,88 @@ def test_goal_retag_reaches_the_persisted_session(store, monkeypatch, tmp_path, 
         "the requested profile claim was lost: the persisted session reverted to "
         f"{disk.get('profile')!r}"
     )
+
+
+@pytest.mark.parametrize("evicted", [True, False], ids=["evicted-in-gap", "resident"])
+@pytest.mark.parametrize(
+    "blocker",
+    ["pending_user_message", "pinned"],
+    ids=["concurrent-writer-pending", "concurrent-writer-pinned"],
+)
+def test_goal_refuses_retag_when_session_becomes_nonempty_or_pinned(
+    store, monkeypatch, tmp_path, evicted, blocker
+):
+    """A concurrent writer filling/pinning the session after the eligibility
+    check must refuse the goal retag (409) instead of overwriting the owner.
+
+    Same shape as the chat-start contract: the re-apply of the profile claim
+    on the canonical admitted object re-runs the emptiness/pin checks under
+    the session lock (no same_owner short-circuit -- with no eviction the
+    admitted object IS the outside one, already carrying the new profile) and
+    refuses, leaving the persisted owner, the canonical object and the pending
+    message untouched, and no goal kickoff running.
+    """
+    import api.models as models
+    import api.routes as routes
+
+    directory, sessions = store
+    calls = []
+    monkeypatch.setattr(routes, "_run_agent_streaming", lambda *a, **k: calls.append((a, k)))
+
+    real_get = routes.get_session
+
+    def get_then_gap(sid, *args, **kwargs):
+        session = real_get(sid, *args, **kwargs)
+        if sid == SID and evicted:
+            # LRU eviction (cap 1): the outside object leaves the cache before
+            # admission re-resolves the canonical one under the session lock.
+            sessions.pop(sid, None)
+        return session
+
+    monkeypatch.setattr(routes, "get_session", get_then_gap)
+
+    injected = {}
+    real_under_lock = routes._resolve_session_under_lock
+
+    def resolve_under_lock_then_blocker(sid, outside=None):
+        canonical = real_under_lock(sid, outside)
+        if sid == SID and not injected:
+            injected["done"] = True
+            if blocker == "pending_user_message":
+                canonical.pending_user_message = "concurrent writer prompt"
+            else:
+                canonical.pinned = True
+        return canonical
+
+    monkeypatch.setattr(routes, "_resolve_session_under_lock", resolve_under_lock_then_blocker)
+
+    handler = _Handler(tmp_path=tmp_path)
+    routes._handle_goal_command(handler, {
+        "session_id": SID,
+        "profile": "beta",
+        "args": "ship the feature",
+        "workspace": str(tmp_path),
+        "model": MODEL,
+        "model_provider": PROVIDER,
+    })
+    assert handler.status == 409, bytes(handler.body)
+    disk = json.loads((directory / f"{SID}.json").read_text(encoding="utf-8"))
+    assert disk.get("profile") == "alpha", (
+        "the goal retag overwrote a session a concurrent writer had just filled/pinned: "
+        f"persisted profile is {disk.get('profile')!r}"
+    )
+    # The canonical object must not carry the lock-outside retag residue.
+    resident = sessions.get(SID)
+    if resident is not None:
+        assert getattr(resident, "profile", None) == "alpha", (
+            f"canonical profile is {getattr(resident, 'profile', None)!r}, not alpha"
+        )
+    assert calls == [], "a goal kickoff worker was launched for a refused retag"
+    if blocker == "pending_user_message":
+        if resident is not None:
+            assert getattr(resident, "pending_user_message", None) == "concurrent writer prompt", (
+                "the refused kickoff overwrote the concurrent writer's pending message"
+            )
+        assert disk.get("pending_user_message") != "ship the feature", (
+            "the refused kickoff's prompt leaked into the persisted pending state"
+        )

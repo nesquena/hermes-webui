@@ -1026,15 +1026,77 @@ def _retag_empty_session_profile(session, requested_profile):
         return requested_profile, "retagged"
 
 
-def _session_profile_mismatch_response(handler, session_id, session_profile):
+def _apply_admitted_profile_retag(admitted, requested_profile, previous_profile):
+    """Re-apply a profile retag on the canonical admitted object, fail-closed.
+
+    The handler retagged the object resolved OUTSIDE the session lock. Between
+    that eligibility check and the admission, a concurrent writer can make the
+    session nonempty or pinned -- or, with no eviction, ``admitted`` IS that
+    outside object and already carries the new profile. So the re-apply must
+    re-run the emptiness/pin checks instead of short-circuiting on the owner:
+    an owner match would be our own lock-outside write, not a fresh check.
+
+    Runs under the session lock (the caller holds ``_get_session_agent_lock``);
+    LOCK is taken only for the field reads/writes below, keeping the
+    session_lock -> LOCK order used by the admission publish. It never calls
+    ``_retag_empty_session_profile`` (which takes LOCK itself).
+
+    Returns ``(applied, reason, current_profile)``.
+    """
+    from api.gateway_sessions import external_session
+
+    with LOCK:
+        session_profile = getattr(admitted, "profile", None)
+        if (
+            getattr(admitted, "read_only", False)
+            or getattr(admitted, "is_cli_session", False)
+            or external_session(vars(admitted))
+        ):
+            return False, "external", session_profile
+        has_persisted_turns = bool(
+            getattr(admitted, "messages", None)
+            or getattr(admitted, "context_messages", None)
+            or getattr(admitted, "pending_user_message", None)
+        )
+        is_pinned = bool(getattr(admitted, "pinned", False))
+        if has_persisted_turns:
+            if _profiles_match(session_profile, requested_profile):
+                # The profile is still the value our lock-outside retag wrote
+                # (no concurrent writer claimed it again): undo that write.
+                admitted.profile = previous_profile
+            return False, "nonempty", getattr(admitted, "profile", None)
+        if is_pinned:
+            if _profiles_match(session_profile, requested_profile):
+                admitted.profile = previous_profile
+            return False, "pinned_empty", getattr(admitted, "profile", None)
+        admitted.profile = requested_profile
+        return True, "retagged", requested_profile
+
+
+def _session_profile_mismatch_payload(session_id, session_profile):
+    """The refusal dict a retag intent returns on the canonical admitted object.
+
+    Mirrors ``_session_profile_mismatch_response``: a real profile answers 409
+    with the current owner, a missing one answers 404 like the
+    ``bad(handler, "Session not found", 404)`` branch.
+    """
     if session_profile:
-        return j(handler, {
+        return {
             "error": "Session belongs to a different profile",
             "code": "session_profile_mismatch",
             "session_id": session_id,
             "profile": session_profile,
-        }, status=409)
-    return bad(handler, "Session not found", 404)
+            "_status": 409,
+        }
+    return {"error": "Session not found", "_status": 404}
+
+
+def _session_profile_mismatch_response(handler, session_id, session_profile):
+    payload = _session_profile_mismatch_payload(session_id, session_profile)
+    status = int(payload.pop("_status", 200) or 200)
+    if status == 404:
+        return bad(handler, "Session not found", 404)
+    return j(handler, payload, status=status)
 
 
 def _chat_start_requested_profile(body):
@@ -31283,7 +31345,19 @@ def _start_chat_stream_for_session(
                 was_hidden_empty_session = _is_hidden_empty_session(s)
                 try:
                     if on_admitted is not None:
-                        on_admitted(s, stream_id)
+                        _admission_refusal = on_admitted(s, stream_id)
+                        if (
+                            isinstance(_admission_refusal, dict)
+                            and int(_admission_refusal.get("_status", 200) or 200) >= 400
+                        ):
+                            # The admission refused (e.g. a profile retag intent
+                            # found the session nonempty/pinned under the lock).
+                            # _prepare_chat_start_session_for_stream has not run,
+                            # so no pending state, active_stream_id or stream
+                            # registration exists to clean up; give back the
+                            # continuation markers 31281 consumed.
+                            restore_consumed_continuation_markers()
+                            return _admission_refusal
                     _prepare_chat_start_session_for_stream(
                         s,
                         msg=msg,
@@ -32299,6 +32373,7 @@ def _handle_goal_command(handler, body):
         except ImportError:
             requested_profile = ""
     if requested_profile and not _profiles_match(getattr(s, "profile", None), requested_profile):
+        _prior_profile_before_retag = getattr(s, "profile", None)
         session_profile, retag_result = _retag_empty_session_profile(
             s, requested_profile
         )
@@ -32311,12 +32386,26 @@ def _handle_goal_command(handler, body):
         if retag_result == "retagged":
             # #9404: the canonical object re-resolved under the lock still
             # carries the previous owner; re-apply the claim on the admitted
-            # object or the save reverts the profile.
-            _admitted_intents.append(
-                lambda admitted, _owner=requested_profile: setattr(
-                    admitted, "profile", _owner
+            # object or the save reverts the profile. The re-apply re-checks
+            # emptiness/pin under the lock (fail-closed: a concurrent writer
+            # may have filled or pinned the session since the check above) and
+            # returns a refusal dict the admission turns into an HTTP error.
+            def _retag_admitted_intent(admitted, _owner=requested_profile, _prev=_prior_profile_before_retag):
+                _applied, _reason, _cur_profile = _apply_admitted_profile_retag(
+                    admitted, _owner, _prev
                 )
-            )
+                if _applied:
+                    return None
+                if _reason == "external":
+                    return {
+                        "error": "Session belongs to a different profile",
+                        "_status": 403,
+                    }
+                return _session_profile_mismatch_payload(
+                    admitted.session_id, _cur_profile
+                )
+
+            _admitted_intents.append(_retag_admitted_intent)
 
     current_stream_id = getattr(s, "active_stream_id", None)
     stream_running = False
@@ -32391,8 +32480,15 @@ def _handle_goal_command(handler, body):
         # Runs under the session lock on the canonical object, before pending
         # state is saved. Launch-failure cleanup restores the pre-launch
         # snapshot on that same canonical object if the worker cannot start.
+        # An intent may refuse the admission (e.g. the profile retag re-check
+        # found the session nonempty/pinned): the first refusal dict wins and
+        # is returned to _start_chat_stream_for_session, which turns it into
+        # the HTTP error and rolls the consumed continuation markers back.
         for _intent in _admitted_intents:
-            _intent(admitted)
+            _refusal = _intent(admitted)
+            if _refusal is not None:
+                return _refusal
+        return None
 
     previous_goal_state = None
     if will_kickoff:
@@ -32865,6 +32961,7 @@ def _handle_chat_start(handler, body, diag=None):
                 requested_profile
                 and _profiles_match(requested_profile, active_profile)
             ):
+                _prior_profile_before_retag = getattr(s, "profile", None)
                 session_profile, retag_result = (
                     _retag_empty_session_profile(s, requested_profile)
                 )
@@ -32875,12 +32972,23 @@ def _handle_chat_start(handler, body, diag=None):
                 if retag_result == "retagged":
                     # #9404: the canonical object re-resolved under the lock
                     # still carries the previous owner; re-apply the claim on
-                    # the admitted object or the save reverts the profile.
-                    _admitted_intents.append(
-                        lambda admitted, _owner=requested_profile: setattr(
-                            admitted, "profile", _owner
+                    # the admitted object or the save reverts the profile. The
+                    # re-apply re-checks emptiness/pin under the lock
+                    # (fail-closed: a concurrent writer may have filled or
+                    # pinned the session since the check above) and returns a
+                    # refusal dict the admission turns into an HTTP error,
+                    # exactly like the non-same_owner branches above.
+                    def _retag_admitted_intent(admitted, _owner=requested_profile, _prev=_prior_profile_before_retag):
+                        _applied, _reason, _cur_profile = _apply_admitted_profile_retag(
+                            admitted, _owner, _prev
                         )
-                    )
+                        if _applied:
+                            return None
+                        return _session_profile_mismatch_payload(
+                            admitted.session_id, _cur_profile
+                        )
+
+                    _admitted_intents.append(_retag_admitted_intent)
             else:
                 return _session_profile_mismatch_response(
                     handler, body.get("session_id", ""), session_profile
@@ -33107,9 +33215,16 @@ def _handle_chat_start(handler, body, diag=None):
             # pending state is saved, so the intents publish atomically with
             # the admitted turn. A launch that then fails rolls them back
             # through the pre-launch snapshot, which the launch-failure cleanup
-            # restores onto the canonical object it resolves itself.
+            # restores onto the canonical object it resolves itself. An intent
+            # may refuse the admission (e.g. the profile retag re-check found
+            # the session nonempty/pinned): the first refusal dict wins and is
+            # returned to _start_chat_stream_for_session, which turns it into
+            # the HTTP error and rolls the consumed continuation markers back.
             for _intent in _admitted_intents:
-                _intent(admitted)
+                _refusal = _intent(admitted)
+                if _refusal is not None:
+                    return _refusal
+            return None
 
         def _restore_cleared_recovery():
             if recovery_cleared_for_start is None:
