@@ -6881,6 +6881,11 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     function _snapToTailIfPinned(){
       try{
         if(_messageUserUnpinned||!_scrollPinned) return;
+        // Cancel the tail chase first — the COLD restore starts a glide
+        // from the clamped (near-top) scrollTop, and its accumulator would
+        // overwrite this snap every frame (the delayed jump + long scroll).
+        if(typeof _smoothFollowRAF!=='undefined'&&_smoothFollowRAF){ cancelAnimationFrame(_smoothFollowRAF); _smoothFollowRAF=0; }
+        if(typeof _settleRAF!=='undefined'&&_settleRAF){ cancelAnimationFrame(_settleRAF); }
         const _el=document.getElementById('messages');
         if(_el){
           const _maxTop=Math.max(0,_el.scrollHeight-_el.clientHeight);

@@ -869,6 +869,8 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
     assert "function _snapToTailIfPinned(){" in msgs, "shared pinned snap helper must exist"
     assert "if(_messageUserUnpinned||!_scrollPinned) return;" in msgs, \
         "helper must only snap when pinned (manual scroll breaks the pin)"
+    assert "cancelAnimationFrame(_smoothFollowRAF)" in msgs, \
+        "snap must cancel the tail chase first (its accumulator overwrites the snap)"
     assert "if((_doneLiveScrollSnapshot&&_doneLiveScrollSnapshot.pinned)||shouldFollowOnDone) _snapToTailIfPinned();" in done, \
         "done handler must snap via the helper"
     assert msgs.count("_snapToTailIfPinned();")>=3, \
