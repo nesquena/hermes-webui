@@ -10719,6 +10719,12 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
       // browser rounds the integer for paint, but the accumulator keeps the fraction,
       // so the creep advances evenly (1px every ~4 frames) instead of freezing.
       if(typeof el.__smoothFollowPos!=='number'||!isFinite(el.__smoothFollowPos)) el.__smoothFollowPos=cur;
+      // Greptile P2: outside restores (e.g. _reapplyBottomRelativeScrollAfterLayout)
+      // move scrollTop without updating __smoothFollowPos — the next creep
+      // frame would overwrite the move from the stale accumulator (backward
+      // jump). Reconcile when the gap exceeds browser rounding (0.5px),
+      // preserving the fraction only when the difference is pure rounding.
+      if(Math.abs(el.__smoothFollowPos-cur)>0.5) el.__smoothFollowPos=cur;
       // Clamp recovery: while the raw tail is below the floor (collapsed height),
       // pin the accumulator to the clamped position — no creep overshoot past the
       // DOM's clamp. The snap above takes over the moment the height recovers.

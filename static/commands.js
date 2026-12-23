@@ -2188,6 +2188,18 @@ function _reappendSteerIndicator(){
   const pending=_steerPendingList();
   const segs=_steerSegCount();
   let promoted=false;
+  // Greptile P2: track work-start separately from promotion — set
+  // 'processing' BEFORE marking entries permanent, so the pending
+  // render sees the processing state and the delete lock; promotion
+  // then flips it to 'delivered'.
+  if(pending.some(s=>!s.permanent && window._steerDrainPromoted && window._steerDrainPromoted.has(String(s.text||'').trim().toLowerCase()))){
+    window._steerBadgeState='processing';
+    if(window._steerBadgeClearTimer){ clearTimeout(window._steerBadgeClearTimer); window._steerBadgeClearTimer=null; }
+    // Render the processing state (with the delete lock) BEFORE
+    // marking entries permanent — otherwise the badge skips straight
+    // to 'delivered' and the lock never appears on this path.
+    if(typeof _renderPendingSteerArea==='function') _renderPendingSteerArea();
+  }
   pending.forEach(s=>{
     // Joe (2026-12-22): pending removal must wait for DRAIN promotion, not
     // just a persisted-row match. The backend persists steers immediately,
