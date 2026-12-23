@@ -2136,6 +2136,19 @@ function _steerIsRendered(s){
     return c.includes(head)||head.includes(c.slice(0,60));
   });
 }
+// Drain promotion is DOM-only (the inline box lands in the live turn and
+// persists at settle) — S.messages may not carry the row yet, so a
+// drain-flagged steer whose inline box is in the DOM IS in the stream
+// and must leave the pending box even when _steerIsRendered() is false.
+function _steerInlineBoxPresent(s){
+  try{
+    const lt=document.getElementById('liveAssistantTurn');
+    const blocks=lt?lt.querySelector('.assistant-turn-blocks'):null;
+    if(!blocks) return false;
+    const key=String(s.text||'').trim().toLowerCase();
+    return !!key && !!blocks.querySelector('[data-steer-inline="'+key+'"]');
+  }catch(_e){ return false; }
+}
 // Runs on every renderMessages rebuild. A steer leaves the pending composer area
 // only once it is confirmed present in the rendered message list. Promoting a
 // steer that hasn't reached S.messages (e.g. it falls outside the truncated render
@@ -2163,7 +2176,7 @@ function _reappendSteerIndicator(){
     // nothing visible (s2/s3 vanished). Only a steer the drain handler
     // flagged (window._steerDrainPromoted) may leave the pending box.
     const _k=String(s.text||'').trim().toLowerCase();
-    if(!s.permanent && window._steerDrainPromoted && window._steerDrainPromoted.has(_k) && _steerIsRendered(s)){ s.permanent=true; s.permSegs=segs; promoted=true; }
+    if(!s.permanent && window._steerDrainPromoted && window._steerDrainPromoted.has(_k) && (_steerIsRendered(s)||_steerInlineBoxPresent(s))){ s.permanent=true; s.permSegs=segs; promoted=true; }
   });
   if(promoted){
     // The relocated badge replaces "Steer processing" with "Steer delivered" once

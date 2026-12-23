@@ -909,8 +909,15 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
         "done/recovery must keep the render window bounded (issue #8989)"
     assert "if(typeof _resetAssistantSegment==='function'){ try{ _resetAssistantSegment(); }catch(_){} }" in msgs, \
         "drain promotion must force a new live segment below the steer box (issue #9520)"
-    # Joe's steer bug #1: acceptance must clear the live composer input,
-    # not just the saved draft (steer shown in both places at once).
+    # Joe's pending-still-shown bug: a drain-flagged steer whose inline
+    # box is in the live turn IS committed to the stream, even before the
+    # persisted row lands in S.messages — promotion must accept either.
+    assert "function _steerInlineBoxPresent(s){" in cmds, \
+        "promotion must accept the DOM inline box, not only S.messages"
+    assert "(_steerIsRendered(s)||_steerInlineBoxPresent(s))" in cmds, \
+        "promotion gate must be rendered OR inline-box present"
+    assert "data-steer-inline" in cmds, \
+        "inline-box check must query the drain box marker"
     assert "Joe's steer bug #1: acceptance cleared the SAVED draft but left the" in cmds, \
         "accepted steer must clear the live input"
     assert "Joe's steer bug #1 (queued path)" in cmds, \
