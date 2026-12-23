@@ -888,6 +888,8 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
         "settle snap must target the established tail floor, not a collapsed read"
     assert "_el.__smoothFollowPos=_el.scrollTop;" in msgs, \
         "snap must reset the chase accumulator (stale pos re-writes scrollTop up)"
+    assert "if(stopOnConverge && diff<0 && _smoothFollowVel < diff*GLIDE_OMEGA) _smoothFollowVel = diff*GLIDE_OMEGA;" in ui, \
+        "upward glide clamp must be fixed-target only (live-tail chase never pulls backward)"
     # Bug 2: settle must promote ALL pending entries unconditionally.
     assert "_steerPendingList().forEach(s=>{ if(s && s.sessionId===activeSid) s.permanent=true; })" in done, \
         "settle must promote every pending steer for this session"

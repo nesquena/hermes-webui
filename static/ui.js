@@ -10854,8 +10854,12 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
     // Upward glide: never exceed the asymptotic closing speed (diff*omega). The
     // reader eases INTO the target from above instead of crossing it at speed and
     // coasting past — that crossing-then-reversal is the overshoot-then-correct
-    // wobble on glideToRelative(-d) / glideToTop over short distances.
-    if(diff<0 && _smoothFollowVel < diff*GLIDE_OMEGA) _smoothFollowVel = diff*GLIDE_OMEGA;
+    // wobble on glideToRelative(-d) / glideToTop over short distances. Only
+    // fixed-target glides (stopOnConverge) may move UP; the live-tail chase
+    // must never pull the reader backward — a residual velocity plus a
+    // slightly-shrunk target gave a negative diff and a tiny up bump.
+    if(stopOnConverge && diff<0 && _smoothFollowVel < diff*GLIDE_OMEGA) _smoothFollowVel = diff*GLIDE_OMEGA;
+    if(!stopOnConverge && _smoothFollowVel<0) _smoothFollowVel=0;
     el.scrollTop = cur + _smoothFollowVel*dt;
     el.__smoothFollowPos=el.scrollTop;
     _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
