@@ -3246,6 +3246,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       if(typeof _reappendSteerIndicator==='function'){ try{ _reappendSteerIndicator(); }catch(_){} }
       clearLiveToolCards();if(!assistantText)removeThinking();
       renderMessages({preserveScroll:true});
+      _snapToTailIfPinned();
       if(typeof window._renderProcessingLog==='function') window._renderProcessingLog();
     }
     renderSessionList();
@@ -6871,6 +6872,27 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   }
 
   function _wireSSE(source){
+    // Pinned means pinned: snap to maxTop synchronously after a settle
+    // render. Only a manual scroll breaks the pin; an unpinned reader
+    // keeps their position. Used by the done handler, the stream-end
+    // fallback, and the settled-session recovery render — the delayed
+    // recovery render otherwise restores a stale absolute position and
+    // the reader jumps to the start, then the chase climbs back down.
+    function _snapToTailIfPinned(){
+      try{
+        if(_messageUserUnpinned||!_scrollPinned) return;
+        const _el=document.getElementById('messages');
+        if(_el){
+          const _maxTop=Math.max(0,_el.scrollHeight-_el.clientHeight);
+          if(typeof jumpToAbsolute==='function') jumpToAbsolute(_maxTop,{instant:true,pin:true});
+          else{
+            _el.scrollTop=_maxTop;
+            _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
+            _lastScrollTop=_el.scrollTop;_lastMessageClientHeight=_el.clientHeight;
+          }
+        } else if(typeof scrollToBottom==='function') scrollToBottom();
+      }catch(_){}
+    }
     const existingLive=LIVE_STREAMS[activeSid];
     if(existingLive&&existingLive.source&&existingLive.source!==source){
       if(typeof existingLive.dispose==='function') existingLive.dispose(true);
@@ -7868,21 +7890,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           // pre-expand pixel position maps to the wrong place. The only
           // thing that breaks the pin is a manual scroll (snapshot.pinned
           // is false then), and an unpinned reader keeps their position.
-          try{
-            const _pinned=(_doneLiveScrollSnapshot&&_doneLiveScrollSnapshot.pinned)||shouldFollowOnDone;
-            if(_pinned){
-              const _doneEl=document.getElementById('messages');
-              if(_doneEl){
-                const _maxTop=Math.max(0,_doneEl.scrollHeight-_doneEl.clientHeight);
-                if(typeof jumpToAbsolute==='function') jumpToAbsolute(_maxTop,{instant:true,pin:true});
-                else{
-                  _doneEl.scrollTop=_maxTop;
-                  _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
-                  _lastScrollTop=_doneEl.scrollTop;_lastMessageClientHeight=_doneEl.clientHeight;
-                }
-              } else if(typeof scrollToBottom==='function') scrollToBottom();
-            }
-          }catch(_){}
+          if((_doneLiveScrollSnapshot&&_doneLiveScrollSnapshot.pinned)||shouldFollowOnDone) _snapToTailIfPinned();
           if(typeof noteWorkspaceMutationsFromToolCalls==='function') noteWorkspaceMutationsFromToolCalls(S.toolCalls);
           loadDir('.', { preservePreview: true });
           // TTS auto-read: speak the last assistant response if enabled (#499)
@@ -8993,6 +9001,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         // above — otherwise their rows render hidden on cancel.
         if(typeof _reappendSteerIndicator==='function'){ try{ _reappendSteerIndicator(); }catch(_){} }
         renderMessages({preserveScroll:true});
+        _snapToTailIfPinned();
         if(typeof window._renderProcessingLog==='function') window._renderProcessingLog();
         if(typeof _restoreMessageRenderWindowAfterSettledRender==='function') _restoreMessageRenderWindowAfterSettledRender();
         if(typeof projectSessionArtifactsForOwner==='function') projectSessionArtifactsForOwner(completedSid);

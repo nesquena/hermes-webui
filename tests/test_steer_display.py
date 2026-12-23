@@ -864,12 +864,15 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
     from pathlib import Path
     msgs = (Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
     done = msgs[msgs.index("source.addEventListener('done'"):]
-    # Bug 1: pinned means pinned — snap to maxTop synchronously, no gap/
-    # fraction math. Only a manual scroll breaks the pin.
-    assert "const _pinned=(_doneLiveScrollSnapshot&&_doneLiveScrollSnapshot.pinned)||shouldFollowOnDone;" in done, \
-        "settle must snap to maxTop whenever the reader was pinned"
-    assert "const _maxTop=Math.max(0,_doneEl.scrollHeight-_doneEl.clientHeight);" in done, \
-        "pinned settle must target maxTop, not a pre-expand pixel position"
+    # Bug 1: pinned means pinned — one shared helper snaps to maxTop
+    # synchronously after every settle render (done, fallback, recovery).
+    assert "function _snapToTailIfPinned(){" in msgs, "shared pinned snap helper must exist"
+    assert "if(_messageUserUnpinned||!_scrollPinned) return;" in msgs, \
+        "helper must only snap when pinned (manual scroll breaks the pin)"
+    assert "if((_doneLiveScrollSnapshot&&_doneLiveScrollSnapshot.pinned)||shouldFollowOnDone) _snapToTailIfPinned();" in done, \
+        "done handler must snap via the helper"
+    assert msgs.count("_snapToTailIfPinned();")>=3, \
+        "fallback and recovery renders must also snap via the helper"
     # Bug 2: settle must promote ALL pending entries unconditionally.
     assert "_steerPendingList().forEach(s=>{ if(s && s.sessionId===activeSid) s.permanent=true; })" in done, \
         "settle must promote every pending steer for this session"
