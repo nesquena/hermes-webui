@@ -1512,3 +1512,40 @@ def test_live_model_lookup_never_sends_a_managed_key_to_another_endpoint(
     finally:
         routes._clear_live_models_cache()
     assert not [url for url, auth in sent if auth and KEY in auth]
+
+
+@pytest.mark.parametrize(
+    "endpoint, probed",
+    [(OTHER, False), (URL, True)],
+    ids=["undeclared-endpoint", "declared-endpoint"],
+)
+def test_live_model_lookup_of_a_custom_endpoint_keeps_a_managed_key_on_its_declared_endpoint(
+    installation, monkeypatch, endpoint, probed
+):
+    from io import BytesIO
+    from urllib import request
+
+    agent_models = pytest.importorskip("hermes_cli.models")
+    monkeypatch.setattr(agent_models, "provider_model_ids", lambda *a, **kw: [])
+    # A profile key equal to a managed one counts as managed.
+    write_yaml(
+        installation.profile,
+        {"model": {"provider": "custom", "base_url": endpoint, "api_key": KEY, "default": "m1"}},
+    )
+    _manage(installation, {"providers": {"custom": {"api_key": KEY, "base_url": URL}}})
+    routes._clear_live_models_cache()
+    sent = []
+
+    def fake_open(req, **kwargs):
+        sent.append((req.full_url, req.get_header("Authorization")))
+        return BytesIO(b'{"data": [{"id": "discovered-live"}]}')
+
+    monkeypatch.setattr(request, "urlopen", fake_open)
+    try:
+        routes._handle_live_models(
+            SimpleNamespace(headers={}), urlparse("/api/models/live?provider=custom")
+        )
+    finally:
+        routes._clear_live_models_cache()
+    keyed = [url for url, auth in sent if auth and KEY in auth]
+    assert keyed == ([URL + "/models"] if probed else [])
