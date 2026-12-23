@@ -5213,6 +5213,24 @@ def _router_record_holder(state: _ManagedRouteState, record: dict | None, urls: 
     return None
 
 
+def _router_endpoints(provider: object, base_url: object, record_url: object) -> list:
+    """The endpoint the Agent pairs with its router's key for a route without a complete pair.
+
+    The Agent passes ``provider_bound_base_url(provider, base_url)`` to its
+    router as the explicit endpoint, and the router falls back to the record's
+    own endpoint. Without that helper both candidates are judged.
+    """
+    candidates = [url for url in (base_url, record_url) if isinstance(url, str) and url.strip()]
+    try:
+        from hermes_cli.route_identity import provider_bound_base_url
+
+        bound = provider_bound_base_url(provider, base_url)
+    except Exception:
+        return candidates
+    chosen = bound or record_url
+    return [chosen] if isinstance(chosen, str) and chosen.strip() else []
+
+
 # Marks a primary route for :func:`_managed_bundle_holder` (a fallback entry
 # passes the endpoint it names, which may be ``None``).
 _PRIMARY_ROUTE = object()
@@ -5233,13 +5251,19 @@ def _managed_bundle_holder(state: _ManagedRouteState, bundle: dict, *, fallback_
         holder = _managed_pair_verdict(state, credential, url)
         if holder is not None:
             return holder
-    if fallback_url is _PRIMARY_ROUTE:
+    primary = fallback_url is _PRIMARY_ROUTE
+    if primary and bundle.get("api_key") and base_url:
         return None
+    # The Agent uses a pair it is given only when both halves are set; without
+    # one (and for a fallback switch) its router attaches the key itself.
     record = _router_named_record(bundle.get("provider"))
     if record is None:
         return None
-    endpoint = fallback_url or record.get("base_url")
-    urls = [endpoint] if isinstance(endpoint, str) and endpoint.strip() else []
+    if primary:
+        urls = _router_endpoints(bundle.get("provider"), base_url, record.get("base_url"))
+    else:
+        endpoint = fallback_url or record.get("base_url")
+        urls = [endpoint] if isinstance(endpoint, str) and endpoint.strip() else []
     return _router_record_holder(state, record, urls)
 
 
@@ -5248,7 +5272,9 @@ def managed_credential_route_error(bundle: object) -> dict | None:
 
     Checks the bundle's own credential against its ``base_url`` and every row of
     its ``credential_pool`` against the row's endpoint (or the bundle's). One
-    managed row at an undeclared endpoint refuses the whole route.
+    managed row at an undeclared endpoint refuses the whole route. A route
+    without both a key and an endpoint is also judged by the key the Agent's
+    router would attach for its provider (:func:`_router_named_record`).
     """
     if not isinstance(bundle, dict):
         return None

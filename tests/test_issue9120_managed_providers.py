@@ -1,5 +1,6 @@
 """Managed provider routing survives the Agent removing pinned leaves on save."""
 
+import contextlib
 from types import SimpleNamespace
 from urllib.parse import urlparse
 
@@ -1900,3 +1901,91 @@ def test_without_managed_credentials_the_fallback_chain_is_unchanged(installatio
     chain = [_fallback_entry("example-relay", base_url=OTHER), _fallback_entry("deepseek")]
     profile = {"model": {"provider": "openrouter", "default": "m0"}}
     assert _fallback_routes(installation, profile, {}, chain) == chain
+
+
+# ── a route without a key is judged by the key the Agent would attach ──────
+
+
+def _profile_endpoint_managed_key(installation, provider, managed_record=None):
+    """The profile sets ``provider``'s endpoint; the managed file holds its key."""
+    write_yaml(
+        installation.profile,
+        {
+            "model": {"provider": provider, "default": "m1"},
+            "providers": {provider: {"base_url": OTHER}},
+        },
+    )
+    _manage(installation, {"providers": {provider: managed_record or {"api_key": KEY}}})
+
+
+@pytest.mark.parametrize("provider", ["azure-foundry", "example-relay"])
+def test_a_route_without_a_key_is_judged_by_the_key_the_agent_would_attach(
+    installation, provider
+):
+    _profile_endpoint_managed_key(installation, provider)
+    for scope in (contextlib.nullcontext(), config.managed_provider_read_scope(None)):
+        with scope:
+            for key, url in ((None, OTHER), ("", OTHER), (None, None)):
+                with pytest.raises(config.CustomProviderRouteError) as excinfo:
+                    config.raise_for_custom_provider_route(
+                        {"provider": provider, "base_url": url, "api_key": key}
+                    )
+                assert KEY not in str(excinfo.value) + excinfo.value.hint
+
+
+@pytest.mark.parametrize("url", [URL, None])
+def test_a_route_without_a_key_keeps_a_managed_key_on_its_declared_endpoint(installation, url):
+    write_yaml(installation.profile, {"model": {"provider": "azure-foundry", "default": "m1"}})
+    _manage(installation, {"providers": {"azure-foundry": {"api_key": KEY, "base_url": URL}}})
+    route = {"provider": "azure-foundry", "base_url": url, "api_key": None}
+    with config.managed_provider_read_scope(None):
+        assert config.raise_for_custom_provider_route(route) is route
+
+
+def test_a_route_without_a_key_keeps_the_profiles_own_record(installation):
+    write_yaml(
+        installation.profile,
+        {
+            "model": {"provider": "azure-foundry", "default": "m1"},
+            "providers": {"azure-foundry": {"base_url": OTHER, "api_key": "profile-own"}},
+        },
+    )
+    _manage(installation, {"providers": {"example-relay": {"api_key": KEY, "base_url": URL}}})
+    route = {"provider": "azure-foundry", "base_url": OTHER, "api_key": None}
+    with config.managed_provider_read_scope(None):
+        assert config.raise_for_custom_provider_route(route) is route
+
+
+def test_the_streaming_bundle_without_a_key_is_judged_by_the_key_the_agent_would_attach(
+    installation,
+):
+    from api import streaming
+
+    _profile_endpoint_managed_key(installation, "azure-foundry")
+    runtime = {"provider": "azure-foundry", "base_url": OTHER, "api_key": None}
+    with config.managed_provider_read_scope(None):
+        bundle = streaming._resolve_runtime_connection_bundle(
+            "azure-foundry", None, OTHER, runtime,
+            profile_name=None, custom_provider_lookup="azure-foundry",
+        )
+        assert KEY not in repr(bundle)
+        with pytest.raises(config.CustomProviderRouteError):
+            config.raise_for_custom_provider_route(bundle)
+
+
+@pytest.mark.parametrize("declared", [False, True], ids=["profile-endpoint", "declared-endpoint"])
+def test_a_sync_chat_without_a_key_is_judged_by_the_key_the_agent_would_attach(
+    installation, monkeypatch, tmp_path, declared
+):
+    if declared:
+        write_yaml(installation.profile, {"model": {"provider": "azure-foundry", "default": "m1"}})
+        _manage(installation, {"providers": {"azure-foundry": {"api_key": KEY, "base_url": URL}}})
+    else:
+        _profile_endpoint_managed_key(installation, "azure-foundry")
+    status, kind, constructed = chat_as(monkeypatch, tmp_path, "m1", "azure-foundry")
+    if declared:
+        assert status == 200, (status, kind)
+        assert len(constructed) == 1
+    else:
+        assert (status, kind) == (400, "custom_provider_unroutable")
+        assert constructed == []
