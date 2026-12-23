@@ -906,6 +906,8 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
         "GREW branch must snap to effMaxTop when near the tail (no gap up-write)"
     assert "_messageRenderWindowSize=Math.max(typeof _currentMessageRenderWindowSize==='function'?_currentMessageRenderWindowSize():50, _messageRenderableMessageCount());" not in msgs, \
         "done/recovery must keep the render window bounded (issue #8989)"
+    assert "if(typeof _resetAssistantSegment==='function'){ try{ _resetAssistantSegment(); }catch(_){} }" in msgs, \
+        "drain promotion must force a new live segment below the steer box (issue #9520)"
     assert "textLen:(typeof assistantText==='string'?assistantText.length:0)" in msgs, \
         "steer boundary must record assistantText length at promotion (issue #9520)"
     assert "if(boxes[k].segCount===0){" in msgs, \

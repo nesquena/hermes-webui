@@ -8114,6 +8114,12 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
               _box.appendChild(_badge);
               _box.appendChild(_body);
               _blocks.appendChild(_box);
+              // Issue #9520: the steer is a display boundary. Force the live
+              // turn to start a NEW segment for subsequent prose (reset
+              // segmentStart to the current assistantText length), so
+              // later output renders below this box instead of extending
+              // the earlier live segment above it.
+              if(typeof _resetAssistantSegment==='function'){ try{ _resetAssistantSegment(); }catch(_){} }
             }
           }
         }catch(_){}
