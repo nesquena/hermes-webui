@@ -902,6 +902,8 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
         "shrink branch must snap to effMaxTop when near the tail (no short-by-preBottom up)"
     assert ui.count("if(_preBottom<=120){")+ui.count("if(preBottom<=120){")>=2, \
         "both pinned branches must snap to maxTop when near the tail (no gap up-write)"
+    assert ui.count("(preBottom<=120)?effMaxTop")>=3, \
+        "GREW branch must snap to effMaxTop when near the tail (no gap up-write)"
     css = (Path(__file__).resolve().parent.parent / "static" / "style.css").read_text(encoding="utf-8")
     assert ".messages{flex:1;overflow-y:auto;overflow-x:hidden;display:flex;flex-direction:column;min-height:0;position:relative;z-index:0;-webkit-overflow-scrolling:touch;touch-action:pan-y;overscroll-behavior-y:none;overflow-anchor:none;}" in css, \
         "message pane must disable browser overflow anchoring (it re-anchors scrollTop on late layout)"

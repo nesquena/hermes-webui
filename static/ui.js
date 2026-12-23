@@ -22713,10 +22713,11 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
     } else if(effMaxTop-preBottom>prevTop+200){
       // Render-window expansion (done): the pre-expand prevTop maps to the
       // TOP of the expanded DOM — never restore it. Keep the reader at
-      // their bottom-relative gap instead.
-      el.scrollTop=Math.max(0,Math.min(effMaxTop-preBottom,effMaxTop));
+      // the tail when near it; gap preservation is only for mid-glide
+      // readers (>120px behind).
+      el.scrollTop=(preBottom<=120)?effMaxTop:Math.max(0,Math.min(effMaxTop-preBottom,effMaxTop));
     } else {
-      el.scrollTop=Math.min(prevTop,effMaxTop);
+      el.scrollTop=(preBottom<=120)?effMaxTop:Math.min(prevTop,effMaxTop);
     }
   } else {
     // Cold path: target the POST-rebuild tail exactly — see the contract
