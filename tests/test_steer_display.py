@@ -886,6 +886,8 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
         "reapply must only fire when stranded below the gap (never snap a mid-glide reader back up)"
     assert "const _floor=(typeof _el.__smoothTailFloor==='number'&&isFinite(_el.__smoothTailFloor))?_el.__smoothTailFloor:0;" in msgs, \
         "settle snap must target the established tail floor, not a collapsed read"
+    assert "_el.__smoothFollowPos=_el.scrollTop;" in msgs, \
+        "snap must reset the chase accumulator (stale pos re-writes scrollTop up)"
     # Bug 2: settle must promote ALL pending entries unconditionally.
     assert "_steerPendingList().forEach(s=>{ if(s && s.sessionId===activeSid) s.permanent=true; })" in done, \
         "settle must promote every pending steer for this session"

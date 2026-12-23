@@ -6904,6 +6904,11 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
             _lastScrollTop=_el.scrollTop;_lastMessageClientHeight=_el.clientHeight;
           }
+          // Reset the chase accumulator to the snapped position — a stale
+          // __smoothFollowPos (from the wipe-clamped position) would make
+          // the next chase write scrollTop back up, then glide down.
+          _el.__smoothFollowPos=_el.scrollTop;
+          _smoothFollowVel=0;_smoothFollowAccel=0;
         } else if(typeof scrollToBottom==='function') scrollToBottom();
       }catch(_){}
     }
