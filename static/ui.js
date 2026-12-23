@@ -1716,6 +1716,16 @@ function _compensateScrollForMeasurementDelta(renderFn){
   // a rendered row on screen, and the anchor it was captured against is no longer
   // a reading position worth preserving.
   if(recoveryApplied) return;
+  // Pinned means pinned: a pinned reader stays at the tail — never shift
+  // scrollTop by the topPad delta (a measured spacer shrinking pulls the
+  // viewport up a few px, then the recheck glides back down). Snap to
+  // maxTop instead.
+  if(_scrollPinned&&!_messageUserUnpinned){
+    container.scrollTop=Math.max(0,container.scrollHeight-container.clientHeight);
+    _lastScrollTop=container.scrollTop;
+    _deferClearProgrammaticScroll();
+    return;
+  }
   if(!anchorBefore) return;
   if(scrollTopBefore<1){
     const spacer=container.querySelector('[data-virtual-spacer="before"]');

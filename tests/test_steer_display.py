@@ -894,6 +894,8 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
         "pinned snapshot must snap to maxTop before the anchor restore (never anchor-restore pinned)"
     assert ui.count("if(snapshot&&snapshot.pinned===true){")>=2, \
         "both snapshot-restore functions must guard pinned before the anchor path"
+    assert "if(_scrollPinned&&!_messageUserUnpinned){\n    container.scrollTop=Math.max(0,container.scrollHeight-container.clientHeight);" in ui, \
+        "measurement compensation must snap pinned readers to maxTop, never shift by padDelta"
     css = (Path(__file__).resolve().parent.parent / "static" / "style.css").read_text(encoding="utf-8")
     assert ".messages{flex:1;overflow-y:auto;overflow-x:hidden;display:flex;flex-direction:column;min-height:0;position:relative;z-index:0;-webkit-overflow-scrolling:touch;touch-action:pan-y;overscroll-behavior-y:none;overflow-anchor:none;}" in css, \
         "message pane must disable browser overflow anchoring (it re-anchors scrollTop on late layout)"
