@@ -11,7 +11,8 @@ Each picker open re-arms such a platform without waiting, before it enumerates t
 The request must not sleep or poll for an abandoned import: the frontend gives the picker 30 s, and
 on a fresh process with two stuck imports the Agent's own deadlines already spend 20 s of it.
 A re-armed platform loads again inside that enumeration (up to one load deadline), so an open
-re-arms at most one platform, and a platform whose re-armed load overran again is not retried.
+re-arms at most one platform, only one request at a time may re-arm, and a platform whose retried
+overrun overran again is not retried.
 
 These tests need no real Agent: the Agent modules the handler imports are replaced with fakes that
 model the Agent's overrun state (``failed_loads`` / ``rearm_failed_platform``).
@@ -58,8 +59,10 @@ def clock(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _fresh_rearm_record(monkeypatch):
-    # The handler remembers, per plugin manager, which platforms it already re-armed.
+    # The handler remembers, per plugin manager, which overruns it already retried, and lets one
+    # request at a time re-arm.
     monkeypatch.setattr(routes, "_CRON_DELIVERY_REARMED", {}, raising=False)
+    monkeypatch.setattr(routes, "_CRON_DELIVERY_REARM_TURN", threading.Lock(), raising=False)
 
 
 def _entry(name, env_var):
@@ -270,6 +273,43 @@ def test_a_cap_refusal_after_a_rearm_stays_retryable(monkeypatch, clock):
     assert manager.rearm_calls == ["discord", "discord"]
 
 
+def test_refused_twice_then_first_real_overrun_gets_its_retry(monkeypatch, clock):
+    # A cap refusal ran no import, so re-arming it is not a retry of an overrun: when the platform's
+    # first real import then overruns, it still gets its one retry.
+    refused = ("not loaded: 8 abandoned plugin loader thread(s) are still running "
+               "(plugins.load_timeout_seconds); restart Hermes to retry")
+    registry, manager = _overrun_state()
+    discord = _entry("discord", "DISCORD_HOME_CHANNEL")
+    _install(monkeypatch, registry, manager)
+    manager.fail("discord", refused, discord)
+    _values(monkeypatch)  # re-armed, refused again: no import ran
+    manager.fail("discord", refused, discord)
+    _values(monkeypatch)  # re-armed: the first real import overruns
+    manager.fail("discord", _TIMEOUT_ERROR, discord)
+
+    assert "discord" in _values(monkeypatch)  # its one retry
+    assert manager.rearm_calls == ["discord", "discord", "discord"]
+
+
+def test_an_open_while_another_request_holds_the_rearm_turn_does_not_rearm(monkeypatch, clock):
+    # Overlapping opens must not each re-arm (and reload) a different platform behind the Agent's
+    # discovery lock: only the request holding the turn re-arms; the others just enumerate.
+    registry, manager = _overrun_state()
+    _install(monkeypatch, registry, manager)
+
+    assert routes._CRON_DELIVERY_REARM_TURN.acquire(blocking=False)  # another request's turn
+    try:
+        values = _values(monkeypatch)
+    finally:
+        routes._CRON_DELIVERY_REARM_TURN.release()
+    assert manager.rearm_calls == []
+    assert "discord" not in values and {"telegram", "slack"} <= set(values)
+
+    assert "discord" in _values(monkeypatch)  # the next open takes the turn
+    assert manager.rearm_calls == ["discord"]
+    assert clock.sleeps == []
+
+
 def test_platform_rearmed_by_a_concurrent_request_is_still_offered(monkeypatch, clock):
     # Two picker requests overlap. Between this request's failed-load check and its own re-arm call,
     # the other request re-arms the platform. This request re-arms nothing itself, yet it must
@@ -324,7 +364,9 @@ def test_concurrent_opens_of_a_stuck_load_both_return_without_waiting(monkeypatc
     for _status, values in results.values():
         assert "discord" not in values and {"telegram", "slack"} <= set(values)
     assert clock.sleeps == []
-    assert manager.rearm_calls == ["discord", "discord"]
+    # Each open holding the re-arm turn tries the re-arm once (the Agent refuses it while the import
+    # still runs); when the two opens overlap, only the one holding the turn tries.
+    assert manager.rearm_calls in (["discord"], ["discord", "discord"]), manager.rearm_calls
 
 
 def test_a_load_refused_at_the_abandoned_loader_cap_is_retried(monkeypatch, clock):

@@ -33856,14 +33856,20 @@ def _handle_cron_create(handler, body):
 # never retried.
 _CRON_DELIVERY_OVERRUN_ERROR = "timed out"
 _CRON_DELIVERY_TRANSIENT_LOAD_ERRORS = (_CRON_DELIVERY_OVERRUN_ERROR, "abandoned plugin loader thread")
-# Platforms this process has already re-armed, per plugin manager: id(manager) -> (manager, names).
-# Holding the manager keeps its id from being reused. A re-armed platform loads again on the request
-# thread, bounded by the load deadline, so a platform whose re-armed load ALSO overran is not
-# re-armed again: an import that always overruns would otherwise cost one deadline on a later picker
-# open every time its abandoned worker ends. Guarded by the lock (requests run on concurrent threads);
-# the lock is never held across an Agent call.
+# Platforms whose overrun this process has already retried, per plugin manager:
+# id(manager) -> (manager, names). Holding the manager keeps its id from being reused. A re-armed
+# platform loads again on the request thread, bounded by the load deadline, so a platform whose
+# retried load ALSO overran is not re-armed again: an import that always overruns would otherwise cost
+# one deadline on a later picker open every time its abandoned worker ends. Only a re-arm of an
+# overrun is recorded: a load refused at the abandoned-loader cap ran no import, so its first real
+# overrun still gets its one retry. Guarded by the lock (requests run on concurrent threads); the lock
+# is never held across an Agent call.
 _CRON_DELIVERY_REARMED = {}
 _CRON_DELIVERY_REARMED_LOCK = threading.Lock()
+# At most one request at a time may re-arm (taken without blocking; see _handle_cron_delivery_options).
+# Overlapping opens otherwise queue on the Agent's discovery lock behind each other's reloads and each
+# re-arm (and reload) a different platform, adding one load deadline per queued open.
+_CRON_DELIVERY_REARM_TURN = threading.Lock()
 
 
 def _cron_delivery_overrun_platforms(manager):
@@ -33919,8 +33925,9 @@ def _rearm_overrun_cron_delivery_platforms(manager):
         if overran and name in done:
             continue  # its re-armed load overran again: leave it out, as master does
         if rearm(name):
-            with _CRON_DELIVERY_REARMED_LOCK:
-                _CRON_DELIVERY_REARMED.setdefault(key, (manager, set()))[1].add(name)
+            if overran:  # a cap refusal ran no import: its first real overrun keeps its retry
+                with _CRON_DELIVERY_REARMED_LOCK:
+                    _CRON_DELIVERY_REARMED.setdefault(key, (manager, set()))[1].add(name)
             return True  # one re-armed load per open
     return False
 
@@ -33970,21 +33977,30 @@ def _handle_cron_delivery_options(handler):
             # Agent commit right after the per-home managers); otherwise one
             # profile's discovery can replace another's same-name adapter.
             if callable(getattr(platform_registry, "current_scope_key", None)):
-                _agent_plugins.discover_plugins()  # idempotent, scoped to the active profile home
                 # A platform whose import overran the Agent's load deadline on an earlier open (a busy
                 # host) is otherwise missing until restart. Re-arm it, without waiting, before the one
                 # enumeration below: all_entries() then loads it again. A fresh process has no failed
                 # loads yet, so its first open runs the same loads as without this step. Enumerate even
                 # when this request re-armed nothing: a concurrent request may have re-armed it, and
                 # all_entries() then materializes it or waits for that in-flight load.
-                _get_manager = getattr(_agent_plugins, "get_plugin_manager", None)
-                if callable(_get_manager):
-                    try:
-                        _rearm_overrun_cron_delivery_platforms(_get_manager())
-                    except Exception:
-                        logger.debug("cron delivery options: platform re-arm failed", exc_info=True)
+                # Only one request at a time may re-arm. The turn is taken (without blocking) before
+                # discover_plugins(), which waits on the Agent's discovery lock too: a request that
+                # queued there behind another's reload must not then re-arm and reload a second platform.
+                _turn = _CRON_DELIVERY_REARM_TURN.acquire(blocking=False)
+                try:
+                    _agent_plugins.discover_plugins()  # idempotent, scoped to the active profile home
+                    _get_manager = getattr(_agent_plugins, "get_plugin_manager", None)
+                    if _turn and callable(_get_manager):
+                        try:
+                            _rearm_overrun_cron_delivery_platforms(_get_manager())
+                        except Exception:
+                            logger.debug("cron delivery options: platform re-arm failed", exc_info=True)
+                    _entries = platform_registry.all_entries()
+                finally:
+                    if _turn:
+                        _CRON_DELIVERY_REARM_TURN.release()
                 _names, _labels = set(), {}
-                for _entry in platform_registry.all_entries():
+                for _entry in _entries:
                     _name = getattr(_entry, "name", None)
                     if not isinstance(_name, str) or not _name:
                         continue
