@@ -7908,6 +7908,13 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             }
           }
         }catch(_){}
+        // Flag this steer as drain-promoted so _reappendSteerIndicator()
+        // removes it from the pending box now (and only now — persisted-row
+        // matches alone must not yank pending steers out).
+        try{
+          if(!window._steerDrainPromoted) window._steerDrainPromoted=new Set();
+          window._steerDrainPromoted.add(String(txt||'').trim().toLowerCase());
+        }catch(_){}
         if(typeof _reappendSteerIndicator==='function') _reappendSteerIndicator();
         else if(typeof renderMessages==='function'){ try{ renderMessages({preserveScroll:true}); }catch(_e){} }
         // Promoted: the pending badge disappears (above) and the steer is

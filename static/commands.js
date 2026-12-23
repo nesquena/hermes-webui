@@ -2147,7 +2147,15 @@ function _reappendSteerIndicator(){
   const segs=_steerSegCount();
   let promoted=false;
   pending.forEach(s=>{
-    if(!s.permanent && _steerIsRendered(s)){ s.permanent=true; s.permSegs=segs; promoted=true; }
+    // Joe (2026-12-22): pending removal must wait for DRAIN promotion, not
+    // just a persisted-row match. The backend persists steers immediately,
+    // so _steerIsRendered() matches while the steer is still pending — its
+    // stream row is hidden by the isPending guard until the drain promotes
+    // it, so promoting on match alone yanks it out of the pending box with
+    // nothing visible (s2/s3 vanished). Only a steer the drain handler
+    // flagged (window._steerDrainPromoted) may leave the pending box.
+    const _k=String(s.text||'').trim().toLowerCase();
+    if(!s.permanent && window._steerDrainPromoted && window._steerDrainPromoted.has(_k) && _steerIsRendered(s)){ s.permanent=true; s.permSegs=segs; promoted=true; }
   });
   if(promoted){
     // The relocated badge replaces "Steer processing" with "Steer delivered" once

@@ -699,6 +699,27 @@ def test_inline_steer_box_matches_final_form():
         "inline steer box must not carry the accent left bar"
 
 
+def test_pending_removal_gated_on_drain_promotion():
+    """Joe (2026-12-22): pending steers must stay in the pending box until
+    DRAIN promotion — a persisted-row match alone must not yank them out
+    (their stream row is hidden by the isPending guard until the drain
+    promotes it; s2/s3 vanished). _reappendSteerIndicator must require
+    the drain-promoted flag, and the drain handler must set it.
+    """
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    cmds = (root / "static" / "commands.js").read_text(encoding="utf-8")
+    msgs = (root / "static" / "messages.js").read_text(encoding="utf-8")
+    # commands.js gate.
+    assert "window._steerDrainPromoted && window._steerDrainPromoted.has(_k)" in cmds, \
+        "pending removal must require the drain-promoted flag"
+    # messages.js drain handler sets the flag before _reappendSteerIndicator().
+    flag_idx = msgs.index("window._steerDrainPromoted.add")
+    reappend_idx = msgs.index("if(typeof _reappendSteerIndicator==='function') _reappendSteerIndicator();", flag_idx)
+    assert flag_idx < reappend_idx, \
+        "drain handler must flag the steer before re-appending indicators"
+
+
 def test_processing_prompt_heartbeat_wiring():
     """Joe (2026-12-22): while busy processing the main prompt, output
     'Processing Prompt' about once a second into the permanent stream (the live
