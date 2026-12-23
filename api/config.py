@@ -4596,7 +4596,11 @@ def _managed_scope_mapping() -> dict:
 # rule is judged where the final (endpoint, credential) pair exists, by the
 # credential itself rather than by provider name, because a provider name does
 # not reliably identify which record supplied the credential a route carries. A
-# credential that does not come from the managed file is not affected.
+# credential that does not come from the managed file is not affected, and a
+# value the profile writes literally in its own config.yaml or .env is the
+# profile's own. A managed value is compared with the whole credential; one of
+# 16 characters or more is also looked for inside a longer credential, and a
+# key_cmd command is compared as a whole.
 #
 # The ledger holds keyed fingerprints only, so neither its repr nor a log line can
 # carry a credential. It is read from the managed document alone (no profile file
@@ -4617,6 +4621,11 @@ _ENV_REFERENCE_RE = re.compile(r"\$\{[^{}]+\}")
 _COMMAND_IDENTITY_PREFIX = "cmd:"
 # A command credential whose command cannot be read without running it.
 _UNREADABLE_COMMAND = object()
+# A managed value is looked for INSIDE a longer credential only from this length
+# on. A shorter one counts only when it is the whole credential: short values
+# (a local server's throwaway key, a fixed prefix) are common in keys that a
+# profile owns.
+_MANAGED_CONTAINMENT_MIN = 16
 
 
 def _managed_fingerprint(kind: str, text: str) -> bytes:
@@ -4643,16 +4652,22 @@ def _managed_secret_usable(text: str) -> bool:
     return len(text) >= 4
 
 
-def _managed_secret_pieces(value: object) -> list[str]:
-    """The literal pieces of a managed credential value, of any YAML type.
+def _managed_secret_values(value: object) -> list[tuple[str, bool]]:
+    """``(text, whole)`` for each literal value of a managed credential field.
 
-    Every scalar leaf counts (a mapping or list value can gain leaves from a
-    profile merged into it, which changes its string form but not the managed
-    leaves inside it). A value that is ONE whole ``${VAR}`` reference belongs to
-    the profile environment and is skipped; the literal text around a reference
-    inside a longer value stays managed.
+    A scalar is one value. A mapping or list contributes each scalar leaf and its
+    own string form (a profile merged into it changes that string form but not
+    the managed leaves inside it). A value that is ONE whole ``${VAR}`` reference
+    belongs to the profile environment and is skipped. The fixed text around a
+    reference inside a longer value is not a credential on its own: it is kept
+    only when it is long enough to be looked for inside a credential, and is
+    never compared as a whole credential (``whole`` is False).
     """
-    pieces: list[str] = []
+    values: list[tuple[str, bool]] = []
+
+    def add(text: str, whole: bool) -> None:
+        if _managed_secret_usable(text):
+            values.append((text, whole))
 
     def visit(item: object, depth: int = 0) -> None:
         if item is None or depth > 32:
@@ -4668,17 +4683,20 @@ def _managed_secret_pieces(value: object) -> list[str]:
         text = str(item).strip()
         if _ENV_REFERENCE_RE.fullmatch(text):
             return
-        for part in _ENV_REFERENCE_RE.split(text):
-            part = part.strip()
-            if _managed_secret_usable(part):
-                pieces.append(part)
+        if _ENV_REFERENCE_RE.search(text):
+            for part in _ENV_REFERENCE_RE.split(text):
+                part = part.strip()
+                if len(part) >= _MANAGED_CONTAINMENT_MIN:
+                    add(part, False)
+            return
+        add(text, True)
 
     visit(value)
     if isinstance(value, (dict, list, tuple)):
         whole = str(value).strip()
-        if "${" not in whole and _managed_secret_usable(whole):
-            pieces.append(whole)
-    return pieces
+        if "${" not in whole:
+            add(whole, True)
+    return values
 
 
 def _managed_route_key(url: object) -> str:
@@ -4731,18 +4749,27 @@ def _managed_credential_holders(doc: dict):
                 yield f"model_aliases.{name}", record, _MANAGED_MODEL_CREDENTIAL_FIELDS, _MANAGED_MODEL_URL_FIELDS
 
 
-def _managed_credential_ledger() -> dict:
-    """``{kind: {length: {fingerprint: [(declared route keys, holder label), ...]}}}``.
+def _managed_ledger_add(ledger: dict, kind: str, text: str, whole: bool, holder: tuple) -> None:
+    table = ledger.setdefault(kind, {"whole": {}, "inside": {}, "prefix": {}})
+    fingerprint = _managed_fingerprint(kind, text)
+    if whole:
+        table["whole"].setdefault(fingerprint, []).append(holder)
+    # A key_cmd command is compared as a whole; any other long value is also
+    # looked for inside a longer credential, found through its fixed-length prefix.
+    if len(text) >= _MANAGED_CONTAINMENT_MIN and not (kind == "cmd" and whole):
+        table["inside"].setdefault((len(text), fingerprint), []).append(holder)
+        prefix = _managed_fingerprint(kind + "<", text[:_MANAGED_CONTAINMENT_MIN])
+        table["prefix"].setdefault(prefix, set()).add((len(text), fingerprint))
+
+
+def _managed_credential_ledger(doc: dict) -> dict:
+    """``{kind: {"whole": ..., "inside": ..., "prefix": ...}}`` for a managed document.
 
     ``kind`` is ``"lit"`` for literal values and ``"cmd"`` for ``key_cmd``
-    commands. Built from the managed document alone on every call; the Agent's
-    reader is stat-cached, so this costs a copy of a small mapping and a few
-    keyed hashes. Empty when there is no managed file, which leaves every route
-    unchanged.
+    commands. Each entry maps a keyed fingerprint to the ``(declared route keys,
+    holder label)`` pairs that hold the value. Empty when the document holds no
+    credential, which leaves every route unchanged.
     """
-    doc = _managed_scope_mapping()
-    if not doc:
-        return {}
     ledger: dict = {}
     for label, record, credential_fields, url_fields in _managed_credential_holders(doc):
         # Only literal URLs the managed file itself writes are declared. A
@@ -4756,14 +4783,87 @@ def _managed_credential_ledger() -> dict:
             )
             if key
         )
-        values = [("lit", piece) for field in credential_fields for piece in _managed_secret_pieces(record.get(field))]
+        holder = (routes, label)
+        for field in credential_fields:
+            for text, whole in _managed_secret_values(record.get(field)):
+                _managed_ledger_add(ledger, "lit", text, whole, holder)
         command = record.get("key_cmd")
         if isinstance(command, str):
-            values.extend(("cmd", piece) for piece in _managed_secret_pieces(command))
-        for kind, piece in values:
-            holders = ledger.setdefault(kind, {}).setdefault(len(piece), {})
-            holders.setdefault(_managed_fingerprint(kind, piece), []).append((routes, label))
+            for text, whole in _managed_secret_values(command):
+                _managed_ledger_add(ledger, "cmd", text, whole, holder)
     return ledger
+
+
+def _profile_own_values(home) -> frozenset:
+    """Fingerprints of the values written literally in a profile's own files.
+
+    Reads the profile's raw ``config.yaml`` (never the view merged with the
+    managed file) and its ``.env``. A ``${VAR}`` reference is not a literal value.
+    """
+    texts: list[str] = []
+
+    def visit(item: object, depth: int = 0) -> None:
+        if item is None or depth > 32:
+            return
+        if isinstance(item, dict):
+            for child in item.values():
+                visit(child, depth + 1)
+            return
+        if isinstance(item, (list, tuple)):
+            for child in item:
+                visit(child, depth + 1)
+            return
+        text = str(item).strip()
+        if "${" not in text and _managed_secret_usable(text):
+            texts.append(text)
+
+    try:
+        from api.profiles import _read_profile_dotenv, load_profile_config
+
+        path = isolated_profile_config_path(home)
+        visit(load_profile_config(home, raw=True, config_path=path) if path is not None else {})
+        visit(list(_read_profile_dotenv(Path(home).expanduser()).values()))
+    except Exception:
+        logger.debug("profile files unreadable for the managed credential check")
+        return frozenset()
+    return frozenset(_managed_fingerprint("own", text) for text in texts)
+
+
+class _ManagedRouteState:
+    """What the managed credential check needs: the ledger and the profile's own values.
+
+    Holds keyed fingerprints only, so neither its repr nor a log line can carry a
+    credential.
+    """
+
+    __slots__ = ("ledger", "own")
+
+    def __init__(self, ledger: dict, own: frozenset):
+        self.ledger = ledger
+        self.own = own
+
+    def __bool__(self) -> bool:
+        return bool(self.ledger)
+
+    def __repr__(self) -> str:
+        return f"<managed route state: {len(self.ledger)} kinds>"
+
+    def owns(self, text: str) -> bool:
+        """True when ``text`` is written literally in the profile's own files."""
+        return _managed_fingerprint("own", text) in self.own
+
+
+def _build_managed_route_state(home=None) -> _ManagedRouteState:
+    """Read the managed document once and fingerprint it (empty without a managed file)."""
+    doc = _managed_scope_mapping()
+    ledger = _managed_credential_ledger(doc) if doc else {}
+    if not ledger:
+        return _ManagedRouteState({}, frozenset())
+    return _ManagedRouteState(ledger, _profile_own_values(home if home is not None else _active_profile_home()))
+
+
+def _current_managed_route_state() -> _ManagedRouteState:
+    return _build_managed_route_state()
 
 
 def _command_credential_command(credential: object):
@@ -4787,38 +4887,57 @@ def _command_credential_command(credential: object):
     return command if isinstance(command, str) else _UNREADABLE_COMMAND
 
 
-def _managed_pair_verdict(ledger: dict, credential: object, url: object) -> str | None:
+def _managed_text_holders(table: dict, kind: str, text: str) -> list:
+    """The holder lists whose managed value is ``text``, or (when long) inside it."""
+    found = []
+    holders = table["whole"].get(_managed_fingerprint(kind, text))
+    if holders:
+        found.append(holders)
+    prefixes = table["prefix"]
+    width = _MANAGED_CONTAINMENT_MIN
+    if not prefixes or len(text) < width:
+        return found
+    seen: set = set()
+    for start in range(len(text) - width + 1):
+        candidates = prefixes.get(_managed_fingerprint(kind + "<", text[start:start + width]))
+        if not candidates:
+            continue
+        for entry in candidates:
+            length, fingerprint = entry
+            if entry in seen or start + length > len(text):
+                continue
+            if _managed_fingerprint(kind, text[start:start + length]) == fingerprint:
+                seen.add(entry)
+                found.append(table["inside"][entry])
+    return found
+
+
+def _managed_pair_verdict(state: _ManagedRouteState, credential: object, url: object) -> str | None:
     """The managed holder whose credential may not go to ``url``; ``None`` when allowed."""
-    if credential is None or not ledger:
+    if credential is None or not state:
         return None
     if callable(credential):
         command = _command_credential_command(credential)
         if command is None:
             return None
         if command is _UNREADABLE_COMMAND:
-            return "a key_cmd credential" if ledger.get("cmd") else None
+            return "a key_cmd credential" if state.ledger.get("cmd") else None
         kind, text = "cmd", str(command).strip()
     else:
         kind, text = "lit", str(credential).strip()
-    table = ledger.get(kind)
+    table = state.ledger.get(kind)
     if not table or not text:
         return None
+    # A value the profile writes literally in its own files is the profile's.
+    if state.owns(text):
+        return None
     route = _managed_route_key(url)
-    for length, fingerprints in table.items():
-        if length > len(text):
-            continue
-        seen: set[bytes] = set()
-        for start in range(len(text) - length + 1):
-            digest = _managed_fingerprint(kind, text[start:start + length])
-            holders = fingerprints.get(digest)
-            if holders is None or digest in seen:
-                continue
-            seen.add(digest)
-            # The same value under several holders may go to any of their
-            # declared endpoints; no declared endpoint, or no route URL at all,
-            # means it may go nowhere.
-            if not route or not any(route in routes for routes, _label in holders):
-                return holders[0][1]
+    for holders in _managed_text_holders(table, kind, text):
+        # The same value under several holders may go to any of their
+        # declared endpoints; no declared endpoint, or no route URL at all,
+        # means it may go nowhere.
+        if not route or not any(route in routes for routes, _label in holders):
+            return holders[0][1]
     return None
 
 
@@ -4857,14 +4976,14 @@ def managed_credential_route_error(bundle: object) -> dict | None:
     """
     if not isinstance(bundle, dict):
         return None
-    ledger = _managed_credential_ledger()
-    if not ledger:
+    state = _current_managed_route_state()
+    if not state:
         return None
     base_url = bundle.get("base_url")
     pairs = [(bundle.get("api_key"), base_url)]
     pairs.extend((key, url or base_url) for key, url in _credential_pool_rows(bundle.get("credential_pool")))
     for credential, url in pairs:
-        holder = _managed_pair_verdict(ledger, credential, url)
+        holder = _managed_pair_verdict(state, credential, url)
         if holder is not None:
             logger.warning(
                 "Refusing the %s route: a credential from the managed config (%s) "
@@ -4883,8 +5002,8 @@ def managed_credential_route_error(bundle: object) -> dict | None:
 
 def managed_credential_allows(credential: object, url: object) -> bool:
     """True when ``credential`` may be sent to ``url`` (for probes that attach one)."""
-    ledger = _managed_credential_ledger()
-    holder = _managed_pair_verdict(ledger, credential, url) if ledger else None
+    state = _current_managed_route_state()
+    holder = _managed_pair_verdict(state, credential, url) if state else None
     if holder is not None:
         logger.warning(
             "Skipping a probe: a credential from the managed config (%s) is not declared for this endpoint",

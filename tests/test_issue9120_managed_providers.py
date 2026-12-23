@@ -1470,13 +1470,23 @@ def test_without_a_managed_file_the_route_is_returned_unchanged(installation, mo
     assert route == before
 
 
-def test_context_length_lookup_keeps_a_managed_key_on_its_declared_endpoint(installation):
-    # A profile key equal to a managed one counts as managed.
+def test_context_length_lookup_keeps_a_managed_key_on_its_declared_endpoint(
+    installation, monkeypatch
+):
+    # The profile reads the managed value from the server environment, not from
+    # its own files, so the value is still the managed one.
+    monkeypatch.setenv("FIXTURE_SERVER_COPY", KEY)
     write_yaml(
         installation.profile,
         {
             **SELECTION,
-            "providers": {"example-relay": {"api": OTHER, "api_key": KEY, "models": [MODEL]}},
+            "providers": {
+                "example-relay": {
+                    "api": OTHER,
+                    "api_key": "${FIXTURE_SERVER_COPY}",
+                    "models": [MODEL],
+                }
+            },
         },
     )
     _manage(installation, {"providers": {"example-relay": {"base_url": URL, "api_key": KEY}}})
@@ -1492,9 +1502,14 @@ def test_live_model_lookup_never_sends_a_managed_key_to_another_endpoint(
 
     agent_models = pytest.importorskip("hermes_cli.models")
     monkeypatch.setattr(agent_models, "provider_model_ids", lambda *a, **kw: [])
+    # Read from the server environment, not from the profile's own files.
+    monkeypatch.setenv("FIXTURE_SERVER_COPY", KEY)
     write_yaml(
         installation.profile,
-        {"model": {"provider": "nvidia", "default": "m1"}, "providers": {"nvidia": {"api_key": KEY}}},
+        {
+            "model": {"provider": "nvidia", "default": "m1"},
+            "providers": {"nvidia": {"api_key": "${FIXTURE_SERVER_COPY}"}},
+        },
     )
     _manage(installation, {"providers": {"nvidia": {"api_key": KEY, "base_url": URL}}})
     routes._clear_live_models_cache()
@@ -1527,10 +1542,18 @@ def test_live_model_lookup_of_a_custom_endpoint_keeps_a_managed_key_on_its_decla
 
     agent_models = pytest.importorskip("hermes_cli.models")
     monkeypatch.setattr(agent_models, "provider_model_ids", lambda *a, **kw: [])
-    # A profile key equal to a managed one counts as managed.
+    # Read from the server environment, not from the profile's own files.
+    monkeypatch.setenv("FIXTURE_SERVER_COPY", KEY)
     write_yaml(
         installation.profile,
-        {"model": {"provider": "custom", "base_url": endpoint, "api_key": KEY, "default": "m1"}},
+        {
+            "model": {
+                "provider": "custom",
+                "base_url": endpoint,
+                "api_key": "${FIXTURE_SERVER_COPY}",
+                "default": "m1",
+            }
+        },
     )
     _manage(installation, {"providers": {"custom": {"api_key": KEY, "base_url": URL}}})
     routes._clear_live_models_cache()
@@ -1549,3 +1572,91 @@ def test_live_model_lookup_of_a_custom_endpoint_keeps_a_managed_key_on_its_decla
         routes._clear_live_models_cache()
     keyed = [url for url, auth in sent if auth and KEY in auth]
     assert keyed == ([URL + "/models"] if probed else [])
+
+
+# ── whole values, long values and values the profile owns ───────────────────
+
+
+def test_a_short_managed_value_counts_only_as_the_whole_credential(installation):
+    _manage(
+        installation,
+        {"providers": {"example-relay": {"api_key": "mgd-short-7", "base_url": URL}}},
+    )
+    with pytest.raises(config.CustomProviderRouteError):
+        config.raise_for_custom_provider_route(_route(OTHER, "mgd-short-7", provider="custom"))
+    route = _route(OTHER, "profile-mgd-short-7-own", provider="custom")
+    assert config.raise_for_custom_provider_route(route) is route
+
+
+def test_a_long_managed_value_is_found_inside_a_longer_credential(installation):
+    _manage(installation, {"providers": {"example-relay": {"api_key": KEY, "base_url": URL}}})
+    for credential in ("prefix-" + KEY, KEY + "-suffix", "a" + KEY + "b"):
+        with pytest.raises(config.CustomProviderRouteError):
+            config.raise_for_custom_provider_route(_route(OTHER, credential, provider="custom"))
+    route = _route(URL, "prefix-" + KEY, provider="custom")
+    assert config.raise_for_custom_provider_route(route) is route
+
+
+def test_short_fixed_text_around_a_reference_is_not_a_managed_value(installation):
+    _manage(
+        installation,
+        {
+            "providers": {
+                "example-relay": {"api_key": "sk-fix-${FIXTURE_TEAM_TOKEN}", "base_url": URL},
+                "other-relay": {"api_key": KEY, "base_url": URL},
+            }
+        },
+    )
+    route = _route(OTHER, "sk-fix-profile-own-token", provider="custom")
+    assert config.raise_for_custom_provider_route(route) is route
+
+
+def test_a_managed_key_cmd_is_compared_as_a_whole_command(installation):
+    command_token_source = pytest.importorskip("agent.command_token_source")
+    command = "printf " + KEY
+    _manage(
+        installation,
+        {"providers": {"example-relay": {"key_cmd": command, "base_url": URL}}},
+    )
+    same = command_token_source.CommandTokenSource(command, "x")
+    with pytest.raises(config.CustomProviderRouteError):
+        config.raise_for_custom_provider_route(_route(OTHER, same, provider="custom"))
+    longer = command_token_source.CommandTokenSource(command + " | tr a-z A-Z", "x")
+    route = _route(OTHER, longer, provider="custom")
+    assert config.raise_for_custom_provider_route(route) is route
+
+
+@pytest.mark.parametrize("where", ["config", "env"])
+def test_a_value_written_in_the_profiles_own_files_is_the_profiles_own(installation, where):
+    if where == "config":
+        write_yaml(
+            installation.profile,
+            {**SELECTION, "providers": {"mine": {"api_key": KEY, "base_url": OTHER}}},
+        )
+    else:
+        (installation.home / ".env").write_text("FIXTURE_OWN_KEY=" + KEY + "\n")
+    _manage(installation, {"providers": {"example-relay": {"api_key": KEY, "base_url": URL}}})
+    route = _route(OTHER, KEY, provider="custom")
+    assert config.raise_for_custom_provider_route(route) is route
+
+
+def test_a_value_the_profile_does_not_write_itself_stays_managed(installation, monkeypatch):
+    # The profile names the record and reads a reference from the server
+    # environment; neither makes the managed value its own.
+    monkeypatch.setenv("FIXTURE_SERVER_COPY", KEY)
+    write_yaml(
+        installation.profile,
+        {
+            **SELECTION,
+            "providers": {
+                "example-relay": {"api": OTHER},
+                "mine": {"api_key": "${FIXTURE_SERVER_COPY}", "base_url": OTHER},
+            },
+        },
+    )
+    _manage(installation, {"providers": {"example-relay": {"api_key": KEY, "base_url": URL}}})
+    with pytest.raises(config.CustomProviderRouteError):
+        config.raise_for_custom_provider_route(_route(OTHER, KEY, provider="custom"))
+    with config.managed_provider_read_scope():
+        with pytest.raises(config.CustomProviderRouteError):
+            config.raise_for_custom_provider_route(_route(OTHER, KEY, provider="custom"))
