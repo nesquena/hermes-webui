@@ -49,22 +49,38 @@ back through Settings. Only the managed `providers` mapping is merged into this
 view — a managed `custom_providers:` list or `model:` block is not applied by the
 scope.
 
-A credential written in the managed file may only be sent to an endpoint that the
-same managed holder declares in that file (`providers:`, `custom_providers:`,
-`model:` and `model_aliases:`; in a `model:` block `api` is a key, not an
-endpoint). The check looks at the credential a route actually carries — a
-literal value of any YAML type, including the values inside a mapping or list, a
-`key_cmd` command (read from the token source, never run) and every credential
-pool row — not at the provider's name. It runs in `raise_for_custom_provider_route`,
-which every chat, retry and auxiliary route passes, and before each catalog or
-live-model probe that attaches a key. The ledger is built from the managed file
-alone, so an endpoint a profile adds to a managed record is not declared, and it
-does not depend on the read scope above. A record whose only endpoint is not a
-literal URL, or a route with no URL, may not carry the managed credential
-anywhere. A value that is
-one whole `${VAR}` reference belongs to the profile environment and is not
-managed; use `key_env` or such a reference when profiles supply their own
-endpoint or credential.
+WebUI checks the credential a route carries against the managed file before it
+sends that credential. A credential that comes from the managed file is sent
+only to an endpoint that the same managed holder declares in that file
+(`providers:`, `custom_providers:`, `model:` and `model_aliases:`; in a `model:`
+block `api` is a key, not an endpoint). The check looks at the credential
+itself, not at the provider's name: a literal value of any YAML type, including
+the values inside a mapping or list, a `key_cmd` command (read from the token
+source, never run) and every credential pool row. A managed value matches when
+it is the whole credential; one of 16 characters or more also matches inside a
+longer credential. A value the profile writes literally in its own
+`config.yaml` or `.env` is the profile's own and passes.
+
+The check runs for streaming and sync chat, the 401 self-heal retries, each
+fallback route (a refused fallback is left out of the chain), a route that
+carries no key of its own (judged with the key the named record would supply),
+and the catalog and live-model probes that attach a key. The ledger is built
+from the managed file alone, so an endpoint a profile adds to a managed record
+is not declared. A record whose only endpoint is not a literal URL, or a route
+with no URL, may not carry the managed credential anywhere. When a managed file
+exists but cannot be read or parsed, only credentials the profile writes itself
+are sent. A value that is one whole `${VAR}` reference belongs to the profile
+environment and is not managed; use `key_env` or such a reference when profiles
+supply their own endpoint or credential.
+
+State: `managed_provider_read_scope` reads the managed file once when a request
+enters it and keeps that read, with the provider view and the credential ledger,
+in thread-local state (`_thread_ctx.managed_scope` and
+`_thread_ctx.provider_read_config`). The 401 self-heal and retry re-resolutions
+read through that view. The state exists only inside the scope, a nested scope
+for the same profile home reuses it, and the previous state is restored on exit,
+so nothing carries over to another request. A route judged outside any scope
+reads the managed file itself.
 
 A managed record that writes no endpoint at all counts as declaring the
 provider's official endpoint as the Agent knows it: the bundled provider

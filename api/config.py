@@ -4630,8 +4630,9 @@ def _managed_scope_mapping() -> dict:
 
 # ── Managed credentials stay on the endpoints their managed record declares ──
 #
-# A credential written in the managed (administrator) config file may leave the
-# process only for a URL that the same managed holder declares in that file. The
+# Before WebUI sends a credential that comes from the managed (administrator)
+# config file, it checks that the endpoint is one the same managed holder
+# declares in that file. The
 # rule is judged where the final (endpoint, credential) pair exists, by the
 # credential itself rather than by provider name, because a provider name does
 # not reliably identify which record supplied the credential a route carries. A
