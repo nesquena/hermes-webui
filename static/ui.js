@@ -22687,6 +22687,11 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
     // the velocity integrator carry them down smoothly between rebuilds.
     if(prevTop>effMaxTop){
       el.scrollTop=Math.max(0,Math.min(effMaxTop-preBottom,effMaxTop));
+    } else if(effMaxTop-preBottom>prevTop+200){
+      // Render-window expansion (done): the pre-expand prevTop maps to the
+      // TOP of the expanded DOM — never restore it. Keep the reader at
+      // their bottom-relative gap instead.
+      el.scrollTop=Math.max(0,Math.min(effMaxTop-preBottom,effMaxTop));
     } else {
       el.scrollTop=Math.min(prevTop,effMaxTop);
     }
@@ -22758,7 +22763,10 @@ function _restoreMessageScrollSnapshot(snapshot){
   }
   if(!restoredViaAnchor){
     _programmaticScroll=true;_programmaticScrollSetAt=performance.now();
-    el.scrollTop=Math.max(0,Math.min(Number(snapshot.top)||0,maxTop));
+    // Pinned means pinned: never restore the absolute snapshot.top (a
+    // pre-expand pixel position maps to the top of the expanded DOM —
+    // the jump-to-start + long re-scroll). Snap to maxTop instead.
+    el.scrollTop=(snapshot&&snapshot.pinned===true)?maxTop:Math.max(0,Math.min(Number(snapshot.top)||0,maxTop));
   }
   // Sync _lastScrollTop after programmatic restore so sticky-unpin does not false-trigger (#1731).
   _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;

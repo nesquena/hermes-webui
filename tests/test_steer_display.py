@@ -875,6 +875,13 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
         "done handler must snap via the helper with its pre-render snapshot"
     assert "_snapToTailIfPinned(_fbSnap);" in msgs and "_snapToTailIfPinned(_recSnap);" in msgs, \
         "fallback and recovery renders must snap with pre-render snapshots"
+    # Bug 1b: the ui.js absolute restores must never map a pinned reader
+    # to the top of an expanded DOM.
+    ui = (Path(__file__).resolve().parent.parent / "static" / "ui.js").read_text(encoding="utf-8")
+    assert "el.scrollTop=(snapshot&&snapshot.pinned===true)?maxTop:Math.max(0,Math.min(Number(snapshot.top)||0,maxTop));" in ui, \
+        "pinned fallback must snap to maxTop, not snapshot.top"
+    assert "else if(effMaxTop-preBottom>prevTop+200){" in ui, \
+        "GREW branch must use the bottom-relative gap on window expansion"
     # Bug 2: settle must promote ALL pending entries unconditionally.
     assert "_steerPendingList().forEach(s=>{ if(s && s.sessionId===activeSid) s.permanent=true; })" in done, \
         "settle must promote every pending steer for this session"
