@@ -2083,6 +2083,74 @@ def test_a_fallback_route_without_a_key_keeps_a_managed_key_on_its_declared_endp
     assert _fallback_routes(installation, profile, managed, [entry]) == [entry]
 
 
+# ── a keyless custom fallback on the main model's host ───────────────────────
+
+MAIN = "https://main.invalid/v1"
+MAIN_PROFILE = {"model": {"provider": "custom", "default": "m0", "base_url": MAIN}}
+
+
+@pytest.mark.parametrize(
+    "managed, entry_url",
+    [
+        ({"model": {"api_key": KEY}}, "https://main.invalid/v2"),
+        ({"model": {"api_key": KEY}}, MAIN),
+        ({"model": {"api_key": KEY}}, "https://MAIN.invalid:443/v2/"),
+        ({"model": {"api_key": KEY, "base_url": MAIN}}, "https://main.invalid/v2"),
+    ],
+    ids=["other-path", "main-endpoint", "same-origin-spelled-differently", "declared-for-the-main-endpoint"],
+)
+def test_a_keyless_custom_fallback_on_the_main_host_is_judged_by_the_main_key(
+    installation, caplog, managed, entry_url
+):
+    entry = _fallback_entry("custom", base_url=entry_url)
+    kept = _fallback_entry("custom", base_url=OTHER, api_key="profile-own")
+    with caplog.at_level("WARNING"):
+        allowed = _fallback_routes(installation, MAIN_PROFILE, managed, [entry, kept])
+    assert allowed == [kept]
+    assert KEY not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "profile, managed, entry",
+    [
+        # Another host, scheme or port is another origin: no main key goes there.
+        (MAIN_PROFILE, {"model": {"api_key": KEY}}, _fallback_entry("custom", base_url="https://other-host.invalid/v2")),
+        (MAIN_PROFILE, {"model": {"api_key": KEY}}, _fallback_entry("custom", base_url="http://main.invalid/v2")),
+        (MAIN_PROFILE, {"model": {"api_key": KEY}}, _fallback_entry("custom", base_url="https://main.invalid:8443/v2")),
+        # The managed file declares the main endpoint for its key.
+        (MAIN_PROFILE, {"model": {"api_key": KEY, "base_url": MAIN}}, _fallback_entry("custom", base_url=MAIN)),
+        # The entry carries its own key.
+        (
+            MAIN_PROFILE,
+            {"model": {"api_key": KEY}},
+            _fallback_entry("custom", base_url="https://main.invalid/v2", api_key="profile-own"),
+        ),
+        (
+            MAIN_PROFILE,
+            {"model": {"api_key": KEY}},
+            _fallback_entry("custom", base_url="https://main.invalid/v2", key_env="FIXTURE_RELAY_KEY"),
+        ),
+        # The main key is the profile's own.
+        (
+            {"model": {**MAIN_PROFILE["model"], "api_key": "profile-main-key"}},
+            {"providers": {"example-relay": {"api_key": KEY, "base_url": URL}}},
+            _fallback_entry("custom", base_url="https://main.invalid/v2"),
+        ),
+    ],
+    ids=[
+        "other-host",
+        "other-scheme",
+        "other-port",
+        "declared-main-endpoint",
+        "entry-own-key",
+        "entry-key-env",
+        "profile-own-main-key",
+    ],
+)
+def test_a_custom_fallback_the_main_key_rule_allows_stays_in_the_chain(installation, profile, managed, entry):
+    assert _fallback_routes(installation, profile, managed, [entry]) == [entry]
+
+
 # ── a route without a key is judged by the key the Agent would attach ──────
 
 

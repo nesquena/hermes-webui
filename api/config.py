@@ -5337,6 +5337,83 @@ def _resolve_fallback_entry(entry: dict) -> dict:
     return runtime if isinstance(runtime, dict) else {}
 
 
+def _url_origin(url: object) -> tuple:
+    """``(scheme, host, port)`` of an endpoint, compared the way the Agent compares origins.
+
+    ``("", "", 0)`` when the endpoint has no host or a port that cannot be read.
+    """
+    text = url.strip() if isinstance(url, str) else ""
+    if not text:
+        return ("", "", 0)
+    try:
+        parts = urlparse(text if "://" in text else f"//{text}")
+        host = (parts.hostname or "").lower().rstrip(".")
+        port = parts.port
+    except ValueError:
+        return ("", "", 0)
+    if not host:
+        return ("", "", 0)
+    scheme = (parts.scheme or "").lower()
+    return (scheme, host, {"https": 443, "http": 80}.get(scheme, 0) if port is None else port)
+
+
+def _router_generic_custom(provider: object) -> bool:
+    """True when the Agent's router takes ``provider`` down its generic ``custom`` branch.
+
+    A local-server alias also reaches that branch but never borrows the main
+    key, so it does not count.
+    """
+    original = str(provider or "").strip().lower()
+    if not original:
+        return False
+    normalized = original
+    local_aliases: object = ()
+    try:
+        from agent import auxiliary_client as router
+
+        normalized = router._normalize_aux_provider(original) or original
+        local_aliases = router._LOCAL_SERVER_ALIASES
+    except Exception:
+        logger.debug("Agent provider router not inspected for the managed credential check")
+    return normalized == "custom" and original.removeprefix("custom:") not in local_aliases
+
+
+def _merged_main_model() -> dict:
+    """The main ``model:`` section as the Agent reads it: the profile's, with the managed one merged on top."""
+    view = _provider_read_config()
+    main = _normalized_managed_document(view if isinstance(view, dict) else {}).get("model")
+    main = copy.deepcopy(main) if isinstance(main, dict) else {}
+    document = _current_managed_document()
+    managed = _normalized_managed_document(document).get("model") if isinstance(document, dict) else None
+    if not isinstance(managed, dict) or not managed:
+        return main
+    try:
+        from hermes_cli.config import _deep_merge
+    except ImportError:
+        return {**main, **copy.deepcopy(managed)}
+    return _deep_merge(main, copy.deepcopy(managed))
+
+
+def _main_origin_key_holder(state: _ManagedRouteState, entry: dict, entry_url: object) -> str | None:
+    """The managed holder of the main key a keyless ``custom`` fallback entry would carry.
+
+    For a ``custom`` entry that names an endpoint and no key of its own, the
+    Agent's router attaches the main ``model.api_key`` when the entry's endpoint
+    has the main ``model.base_url``'s origin (scheme, host and port). That key
+    is judged at the entry's endpoint.
+    """
+    if not entry_url or not _router_generic_custom(entry.get("provider")):
+        return None
+    main = _merged_main_model()
+    key = main.get("api_key")
+    origin = _url_origin(entry_url)
+    if not isinstance(key, str) or not key.strip() or not origin[1]:
+        return None
+    if origin != _url_origin(main.get("base_url")):
+        return None
+    return _managed_text_verdict(state, "lit", key.strip(), entry_url)
+
+
 def _fallback_entry_holder(state: _ManagedRouteState, entry: dict) -> str | None:
     """The managed holder a fallback entry's route would carry off its declared endpoints."""
     entry_url = str(entry.get("base_url") or "").strip() or None
@@ -5361,6 +5438,10 @@ def _fallback_entry_holder(state: _ManagedRouteState, entry: dict) -> str | None
             return holder
         # The switch sends the entry's own key; the router does not add one.
         bundle["provider"] = None
+    else:
+        holder = _main_origin_key_holder(state, entry, entry_url)
+        if holder is not None:
+            return holder
     return _managed_bundle_holder(state, bundle, fallback_url=entry_url)
 
 
