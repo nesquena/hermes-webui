@@ -906,6 +906,10 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
         "GREW branch must snap to effMaxTop when near the tail (no gap up-write)"
     assert "_messageRenderWindowSize=Math.max(typeof _currentMessageRenderWindowSize==='function'?_currentMessageRenderWindowSize():50, _messageRenderableMessageCount());" not in msgs, \
         "done/recovery must keep the render window bounded (issue #8989)"
+    assert "textLen:(typeof assistantText==='string'?assistantText.length:0)" in msgs, \
+        "steer boundary must record assistantText length at promotion (issue #9520)"
+    assert "if(boxes[k].segCount===0){" in msgs, \
+        "restore must place segCount-0 steers by the text boundary, not below all text"
     css = (Path(__file__).resolve().parent.parent / "static" / "style.css").read_text(encoding="utf-8")
     assert ".messages{flex:1;overflow-y:auto;overflow-x:hidden;display:flex;flex-direction:column;min-height:0;position:relative;z-index:0;-webkit-overflow-scrolling:touch;touch-action:pan-y;overscroll-behavior-y:none;overflow-anchor:none;}" in css, \
         "message pane must disable browser overflow anchoring (it re-anchors scrollTop on late layout)"

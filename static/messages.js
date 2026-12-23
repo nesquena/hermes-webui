@@ -7092,10 +7092,22 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           _box.appendChild(_badge);
           _box.appendChild(_body);
           const _segs=_blocks.querySelectorAll('.assistant-segment');
-          const _target=_segs[boxes[k].segCount-1];
-          if(_target&&_target.nextSibling) _blocks.insertBefore(_box,_target.nextSibling);
-          else if(_target) _blocks.appendChild(_box);
-          else _blocks.appendChild(_box);
+          if(boxes[k].segCount===0){
+            // No segment had rendered at promotion (#9520): place by the
+            // text boundary — first if no text yet, else after the first
+            // segment (the pre-steer text), so later output stays below.
+            if(Number(boxes[k].textLen||0)===0){
+              if(_segs.length) _blocks.insertBefore(_box,_segs[0]);
+              else _blocks.appendChild(_box);
+            } else if(_segs.length){
+              _blocks.insertBefore(_box,_segs[0].nextSibling||_segs[_segs.length-1]);
+            } else _blocks.appendChild(_box);
+          } else {
+            const _target=_segs[boxes[k].segCount-1];
+            if(_target&&_target.nextSibling) _blocks.insertBefore(_box,_target.nextSibling);
+            else if(_target) _blocks.appendChild(_box);
+            else _blocks.appendChild(_box);
+          }
         }
         const buf=window._processingSteerBuffer||[];
         if(buf.length){
@@ -8078,9 +8090,12 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
               // blocks present at promotion — segments are the stable unit
               // across rebuilds (raw children count shifts as segments
               // re-split, which pushed the box down). Restore after the
-              // Nth segment, never at the bottom.
+              // Nth segment, never at the bottom. Also record the
+              // assistantText length at promotion (#9520): if no segment
+              // had rendered yet (segCount 0), the restore places the box
+              // by the text boundary instead of below all later text.
               if(!window._steerInlineBoxes) window._steerInlineBoxes={};
-              window._steerInlineBoxes[_key]={text:txt,segCount:_blocks.querySelectorAll('.assistant-segment').length};
+              window._steerInlineBoxes[_key]={text:txt,segCount:_blocks.querySelectorAll('.assistant-segment').length,textLen:(typeof assistantText==='string'?assistantText.length:0)};
               // Render exactly like a normal user prompt row (msg-row +
               // msg-body + the small yellow Steer badge) — not a distinct
               // bordered box (Joe: steers must show in the stream the same
