@@ -187,7 +187,7 @@ def _shape_a(env):
 def test_shape_a_edit_cuts_the_displayed_row_not_one_late(env):
     shown = _shape_a(env)
     keep = _texts(shown).index("Q3")  # what submitEdit sends for an edit of Q3
-    assert env.truncate(SID_A, keep)["status"] == 200
+    assert env.truncate(SID_A, keep, _target(shown[keep]))["status"] == 200
 
     # The sidecar now holds exactly what the user saw before the edited row.
     assert _texts(env.saved(SID_A)["messages"]) == ["Q1", "A1", "Q2"]
@@ -201,11 +201,57 @@ def test_shape_a_edit_cuts_the_displayed_row_not_one_late(env):
     assert "Q3" not in _texts(loaded.context_messages)
 
 
-def test_shape_a_with_matching_target_identity(env):
+def test_a_request_without_target_identity_keeps_the_positional_sidecar_cut(env):
+    """A page from before #9739 sends no target_message: its keep_count is cut exactly as before."""
     shown = _shape_a(env)
     keep = _texts(shown).index("Q3")
+    assert env.truncate(SID_A, keep)["status"] == 200
+    assert env.saved(SID_A)["messages"] == SIDECAR_A[:keep]
+
+
+def test_a_masked_secret_in_the_edited_prompt_still_matches(env):
+    """GET and `done` mask credentials, so the browser's target text is the masked form (review 6479317018)."""
+    key = "sk-" + "proj-" + "A1b2C3d4" * 6  # synthetic, built at run time
+    sidecar = copy.deepcopy(SIDECAR_A)
+    state = copy.deepcopy(STATE_A)
+    for rows in (sidecar, state):
+        rows[-2]["content"] = f"Q3 uses {key} for the call"
+    env.sidecar(SID_A, sidecar)
+    env.state_db(SID_A, state)
+    shown = env.display(SID_A)
+    keep = 3
+    assert shown[keep]["role"] == "user" and key not in shown[keep]["content"], "precondition: GET masks the key"
     assert env.truncate(SID_A, keep, _target(shown[keep]))["status"] == 200
     assert _texts(env.saved(SID_A)["messages"]) == ["Q1", "A1", "Q2"]
+
+
+def test_a_target_without_a_timestamp_matches_on_its_text(env):
+    shown = _shape_a(env)
+    keep = _texts(shown).index("Q3")
+    target = dict(_target(shown[keep]), timestamp=None)
+    assert env.truncate(SID_A, keep, target)["status"] == 200
+    assert _texts(env.saved(SID_A)["messages"]) == ["Q1", "A1", "Q2"]
+
+
+def test_tool_cards_move_with_their_rows_when_display_rows_replace_the_sidecar(env):
+    sid = "issue9739_tool_cards"
+    sidecar = [_row("user", "Q1", 1000), _row("assistant", "A1", 1001),
+               _row("user", "Q3", 3000), _row("assistant", "A3", 3001),
+               _row("user", "Q4", 4000), _row("assistant", "A4", 4001)]
+    state = sidecar[:2] + [_row("user", "Q2", 2000), _row("assistant", "A2", 2001)] + sidecar[2:]
+    cards = [{"name": "terminal", "tid": "t-a3", "assistant_msg_idx": 3},
+             {"name": "terminal", "tid": "t-a4", "assistant_msg_idx": 5}]
+    env.sidecar(sid, sidecar, tool_calls=copy.deepcopy(cards))
+    env.state_db(sid, state)
+    shown = env.display(sid)
+    assert _texts(shown) == ["Q1", "A1", "Q2", "Q3", "A3", "Q4", "A4"]
+    keep = _texts(shown).index("Q4")
+    assert env.truncate(sid, keep, _target(shown[keep]))["status"] == 200
+    saved = env.saved(sid)
+    assert _texts(saved["messages"]) == ["Q1", "A1", "Q2", "Q3", "A3"]
+    owners = {c["tid"]: c["assistant_msg_idx"] for c in saved["tool_calls"]}
+    assert saved["messages"][owners["t-a3"]]["content"] == "A3"  # still on its own row, not on Q3
+    assert owners["t-a4"] >= len(saved["messages"])  # its row was cut: past the end, as after a plain cut
 
 
 def test_target_identity_for_another_row_cuts_nothing(env):

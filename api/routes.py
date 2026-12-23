@@ -17714,8 +17714,10 @@ def _session_display_messages_for_truncate(s) -> list:
 def _truncate_target_matches(messages, keep, target) -> bool:
     """Return whether ``messages[keep]`` is the row the browser is editing (#9739).
 
-    A shared message id decides; otherwise role, timestamp (to the second, as
-    the merge keys compare it) and, when sent, the exact content must agree.
+    A shared message id decides. Otherwise the role must agree, the timestamp
+    must agree to the second (as the merge keys compare it) unless the browser
+    sent none with the row's text, and the text, when sent, must match either
+    the saved row or the credential-masked form GET /api/session shows.
     """
     from api.models import (
         _content_identity_for_key,
@@ -17730,12 +17732,66 @@ def _truncate_target_matches(messages, keep, target) -> bool:
     target_id = target.get("message_id")
     if row_id_valid and row_id is not None and target_id not in (None, ""):
         return str(target_id).strip() == row_id
-    if _normalized_message_timestamp_for_key(row.get("timestamp")) != _normalized_message_timestamp_for_key(
-        target.get("timestamp")
+    content = target.get("content")
+    if not (isinstance(content, str) and target.get("timestamp") is None) and (
+        _normalized_message_timestamp_for_key(row.get("timestamp"))
+        != _normalized_message_timestamp_for_key(target.get("timestamp"))
     ):
         return False
-    content = target.get("content")
-    return not isinstance(content, str) or _content_identity_for_key(row.get("content")) == _content_identity_for_key(content)
+    if not isinstance(content, str):
+        return True
+    wanted = _content_identity_for_key(content)
+    if _content_identity_for_key(row.get("content")) == wanted:
+        return True
+    # GET /api/session and the `done` payload mask credentials (api_redact_enabled),
+    # so for a row carrying a secret the browser only ever holds the masked text.
+    shown = (redact_session_data({"messages": [row]}).get("messages") or [None])[0]
+    return isinstance(shown, dict) and _content_identity_for_key(shown.get("content")) == wanted
+
+
+def _truncate_at_edited_row(s, keep, target):
+    """Cut ``s`` just before the row the browser is editing (#9739). Caller holds the session lock.
+
+    keep_count indexes the transcript GET /api/session shows (snapshot-parent
+    stitch + state.db rows), which can differ from the sidecar; a browser still
+    holding a settled turn's `done` rows counts the sidecar instead. The target
+    identity picks which. When the kept prefix is the sidecar's own the cut is
+    the plain sidecar slice; otherwise the kept display rows become the
+    sidecar. Returns the old (message, context) counts, or (None, None) with
+    nothing changed when ``target`` is at neither position.
+    """
+    from api.session_ops import truncate_session_at_keep
+
+    display = _session_display_messages_for_truncate(s)
+    if not _truncate_target_matches(display, keep, target):
+        if not _truncate_target_matches(s.messages or [], keep, target):
+            return None, None
+        display = list(s.messages or [])
+    owners = _display_exact_owner_positions(s, display)  # sidecar position -> display position
+    keeps_sidecar_prefix = keep <= len(s.messages or []) and all(owners.get(i) == i for i in range(keep))
+    counts = truncate_session_at_keep(s, keep, source_messages=None if keeps_sidecar_prefix else display)
+    if not keeps_sidecar_prefix:
+        # Tool cards move with their rows, so none lands on a different kept row;
+        # a card whose row was cut points past the end, as after a plain cut.
+        for card in getattr(s, "tool_calls", None) or []:
+            if isinstance(card, dict) and type(card.get("assistant_msg_idx")) is int and card["assistant_msg_idx"] in owners:
+                card["assistant_msg_idx"] = owners[card["assistant_msg_idx"]]
+    # A compression continuation cut inside its snapshot parent's transcript
+    # would get the cut rows stitched back from that parent, which ignores this
+    # watermark. Detach it as /clear does (#5553).
+    parent_sid = getattr(s, "parent_session_id", None)
+    if parent_sid:
+        try:
+            parent = get_session(parent_sid)
+        except Exception:
+            parent = None
+        if getattr(parent, "pre_compression_snapshot", False) and not _messages_start_with_visible_prefix(
+            s.messages, getattr(parent, "messages", None) or [],
+        ):
+            s.parent_session_id = None
+            s.compression_anchor_visible_idx = None
+            s.compression_anchor_message_key = None
+    return counts
 
 
 def _handle_session_get(handler, parsed) -> bool:
@@ -22280,36 +22336,14 @@ def handle_post(handler, parsed) -> bool:
                 return bad(handler, "Session not found", 404)
             from api.session_ops import truncate_session_at_keep
 
-            # #9739: keep_count indexes the transcript GET /api/session shows
-            # (snapshot-parent stitch + state.db rows), which can differ from
-            # this sidecar. Cut that list; when its kept prefix is not exactly
-            # the sidecar's own prefix, the kept rows become the sidecar.
-            display = _session_display_messages_for_truncate(s)
-            if target is not None and not _truncate_target_matches(display, keep, target):
-                # A browser still showing a settled turn's sidecar rows counts those.
-                if not _truncate_target_matches(s.messages or [], keep, target):
+            if target is None:
+                # No row identity (a page from before #9739): the positional
+                # sidecar cut, exactly as before.
+                old_msg_count, old_ctx_count = truncate_session_at_keep(s, keep)
+            else:
+                old_msg_count, old_ctx_count = _truncate_at_edited_row(s, keep, target)
+                if old_msg_count is None:
                     return bad(handler, "The message being edited is no longer at that position. Reload and try again.", 409)
-                display = list(s.messages or [])
-            owners = _display_exact_owner_positions(s, display)
-            keeps_sidecar_prefix = keep <= len(s.messages or []) and all(owners.get(i) == i for i in range(keep))
-            old_msg_count, old_ctx_count = truncate_session_at_keep(
-                s, keep, source_messages=None if keeps_sidecar_prefix else display,
-            )
-            # A compression continuation cut inside its snapshot parent's
-            # transcript would get the cut rows stitched back from that parent,
-            # which ignores this watermark. Detach it as /clear does (#5553).
-            _parent_sid = getattr(s, "parent_session_id", None)
-            if _parent_sid:
-                try:
-                    _parent = get_session(_parent_sid)
-                except Exception:
-                    _parent = None
-                if getattr(_parent, "pre_compression_snapshot", False) and not _messages_start_with_visible_prefix(
-                    s.messages, getattr(_parent, "messages", None) or [],
-                ):
-                    s.parent_session_id = None
-                    s.compression_anchor_visible_idx = None
-                    s.compression_anchor_message_key = None
             s.save()
             _publish_saved_session(body["session_id"], s)
             logger.info(
