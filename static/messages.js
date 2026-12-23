@@ -7007,6 +7007,11 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           if(!_terminalStateReached&&!_streamFinalized) _processingPromptTimer=setTimeout(_processingPromptTick,1000);
         }
       };
+      // Emit ONE line immediately on promotion — the settle drain can
+      // promote several steers at once, and the 1s timer would otherwise
+      // leave only the last one visible ("Steer 1 processing" but never
+      // Steer 2/3). The timer then continues the 10s cadence.
+      _steerTick();
       _steerProcessingTimer=setTimeout(_steerTick,1000);
     };
     // Re-append buffered Processing Steer lines AND inline steer boxes after
@@ -7823,7 +7828,16 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           // Promote drain-flagged steers BEFORE the settle render so their
           // persisted rows render visible (not hidden by the isPending
           // guard) and the inline boxes are not wiped without a restore.
+          // The backend settle drains every pending steer, so promote ALL
+          // remaining pending entries unconditionally — the drain-flag gate
+          // can miss one whose emission raced the done event, and a
+          // non-permanent entry hides its stream row at settle.
           if(typeof _reappendSteerIndicator==='function'){ try{ _reappendSteerIndicator(); }catch(_){} }
+          try{
+            if(typeof _steerPendingList==='function'){
+              _steerPendingList().forEach(s=>{ if(s && s.sessionId===activeSid) s.permanent=true; });
+            }
+          }catch(_){}
           const _doneLiveScrollSnapshot=typeof _captureMessageScrollSnapshot==='function'
             ? _captureMessageScrollSnapshot()
             : null;
@@ -7843,7 +7857,15 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           }
           if(typeof _restoreMessageRenderWindowAfterSettledRender==='function') _restoreMessageRenderWindowAfterSettledRender();
           if(typeof window._renderProcessingLog==='function') window._renderProcessingLog();
-          if(shouldFollowOnDone){
+          // Restore the tail position whenever the reader was at/near the
+          // tail before the render — not only when shouldFollowOnDone
+          // (which can be false after a steer re-pin scroll event). The
+          // first renderMessages restores the ABSOLUTE pre-expand scrollTop
+          // (near the top of the expanded transcript); without this
+          // synchronous gap restore the reader jumps to the start, then the
+          // tail-follower glides all the way down.
+          if(shouldFollowOnDone||(_doneLiveScrollSnapshot&&Number(_doneLiveScrollSnapshot.bottom||0)<=120)){
+            try{
             // Pinned tail-follower on 'done'. The render window just expanded to ALL
             // messages (scrollHeight can jump e.g. 5276 -> 89795), so the ABSOLUTE
             // pre-wipe scrollTop now sits near the TOP of the expanded transcript —
@@ -7894,6 +7916,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
               if(typeof followTail==='function') followTail();
               else if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(_doneEl);
             } else if(typeof scrollToBottom==='function') scrollToBottom();
+            }catch(_){}
           }
           if(typeof noteWorkspaceMutationsFromToolCalls==='function') noteWorkspaceMutationsFromToolCalls(S.toolCalls);
           loadDir('.', { preservePreview: true });
