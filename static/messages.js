@@ -6893,7 +6893,11 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         if(typeof _settleRAF!=='undefined'&&_settleRAF){ cancelAnimationFrame(_settleRAF); }
         const _el=document.getElementById('messages');
         if(_el){
-          const _maxTop=Math.max(0,_el.scrollHeight-_el.clientHeight);
+          // Use the established tail floor when available: a collapsed
+          // scrollHeight read (virtualized rows not yet laid out) would
+          // snap to a too-small maxTop, then a late re-snap shakes.
+          const _floor=(typeof _el.__smoothTailFloor==='number'&&isFinite(_el.__smoothTailFloor))?_el.__smoothTailFloor:0;
+          const _maxTop=Math.max(Math.max(0,_el.scrollHeight-_el.clientHeight),_floor);
           if(typeof jumpToAbsolute==='function') jumpToAbsolute(_maxTop,{instant:true,pin:true});
           else{
             _el.scrollTop=_maxTop;

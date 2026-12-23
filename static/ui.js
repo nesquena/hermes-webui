@@ -22729,11 +22729,10 @@ function _reapplyBottomRelativeScrollAfterLayout(el, preBottom){
     if(_messageUserUnpinned) return;
     const maxTop=Math.max(0,el.scrollHeight-el.clientHeight);
     const target=Math.max(0,Math.min(maxTop-(Number(preBottom)||0),maxTop));
-    // Only correct a reader genuinely stranded at the very top (a collapsed
-    // scrollHeight clamped them to ~0). A reader who merely fell behind the tail
-    // by a grow is left to the chase's glide — snapping them here is the staccato
-    // line-height jump.
-    if(el.scrollTop < 200){
+    // Correct a reader stranded above the real tail by >200px (a collapsed
+    // scrollHeight at snap time, or a clamp). A reader merely behind the
+    // tail by a small grow is left to the chase's glide.
+    if(el.scrollTop < maxTop-200){
       el.scrollTop=target;
       _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
     }

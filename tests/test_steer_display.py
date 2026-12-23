@@ -882,6 +882,10 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
         "pinned fallback must snap to maxTop, not snapshot.top"
     assert "else if(effMaxTop-preBottom>prevTop+200){" in ui, \
         "GREW branch must use the bottom-relative gap on window expansion"
+    assert "if(el.scrollTop < maxTop-200){" in ui, \
+        "reapply must correct any reader stranded >200px above the real tail"
+    assert "const _floor=(typeof _el.__smoothTailFloor==='number'&&isFinite(_el.__smoothTailFloor))?_el.__smoothTailFloor:0;" in msgs, \
+        "settle snap must target the established tail floor, not a collapsed read"
     # Bug 2: settle must promote ALL pending entries unconditionally.
     assert "_steerPendingList().forEach(s=>{ if(s && s.sessionId===activeSid) s.permanent=true; })" in done, \
         "settle must promote every pending steer for this session"
