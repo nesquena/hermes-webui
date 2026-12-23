@@ -1666,7 +1666,7 @@ function _stripProvisionalUserRows(){
 // leftover so the prompt is never shown twice.
 function _appendProvisionalUserRow(msg){
   try{
-    const inner=(typeof document!=='undefined')?document.getElementById('messages'):null;
+    const inner=(typeof document!=='undefined')?document.getElementById('msgInner'):null;
     if(!inner||!msg) return;
     const rawIdx=(typeof S!=='undefined'&&S&&Array.isArray(S.messages))?Math.max(0,S.messages.length-1):0;
     const text=String(msg.display_content||msg.content||'');

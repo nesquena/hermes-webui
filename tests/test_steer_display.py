@@ -896,8 +896,8 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
         "both snapshot-restore functions must guard pinned before the anchor path"
     assert "container.scrollTop=(_floor>0 && _rawMaxTop<_floor-(typeof GLIDE_FLOOR_RESET_PX!=='undefined'?GLIDE_FLOOR_RESET_PX:1000))?_rawMaxTop:Math.max(_rawMaxTop,_floor);" in ui, \
         "measurement compensation snap must use the tail floor (no collapsed-read up snap)"
-    assert "if(_preBottom<=120){" in ui, \
-        "near-tail pinned branch must snap to maxTop, not the gap (no up-then-down bump)"
+    assert "const inner=(typeof document!=='undefined')?document.getElementById('msgInner'):null;" in msgs, \
+        "provisional user row must append to #msgInner, not #messages (right-edge print)"
     assert "el.scrollTop=(preBottom<=120)?effMaxTop:Math.max(0,Math.min(effMaxTop-preBottom,effMaxTop));" in ui, \
         "shrink branch must snap to effMaxTop when near the tail (no short-by-preBottom up)"
     assert ui.count("if(_preBottom<=120){")+ui.count("if(preBottom<=120){")>=2, \
