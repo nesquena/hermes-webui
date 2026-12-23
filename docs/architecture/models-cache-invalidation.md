@@ -68,10 +68,12 @@ and the catalog and live-model probes that attach a key. The ledger is built
 from the managed file alone, so an endpoint a profile adds to a managed record
 is not declared. A record whose only endpoint is not a literal URL, or a route
 with no URL, may not carry the managed credential anywhere. When a managed file
-exists but cannot be read or parsed, only credentials the profile writes itself
-are sent. A value that is one whole `${VAR}` reference belongs to the profile
-environment and is not managed; use `key_env` or such a reference when profiles
-supply their own endpoint or credential.
+exists but cannot be read or parsed (a directory this user may not read counts
+too), the check reads it once more; if it is still unreadable, routes are
+judged against the last copy of the file this process read, and with no earlier
+copy nothing managed is in play. A value that is one whole `${VAR}` reference
+belongs to the profile environment and is not managed; use `key_env` or such a
+reference when profiles supply their own endpoint or credential.
 
 State: `managed_provider_read_scope` reads the managed file once when a request
 enters it and keeps that read, with the provider view and the credential ledger,

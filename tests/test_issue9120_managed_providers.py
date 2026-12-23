@@ -1760,44 +1760,111 @@ def test_a_scope_reads_the_managed_file_once_for_all_of_its_verdicts(installatio
     assert config.raise_for_custom_provider_route(route) is route
 
 
-@pytest.mark.parametrize("damage", ["directory", "malformed", "not-a-mapping"])
-def test_an_unreadable_managed_file_lets_only_the_profiles_own_credentials_through(
-    installation, monkeypatch, damage
-):
-    monkeypatch.setenv("FIXTURE_SERVER_COPY", KEY)
-    write_yaml(
-        installation.profile,
-        {**SELECTION, "providers": {"mine": {"api_key": "profile-own-key", "base_url": OTHER}}},
-    )
+_DAMAGE = ["directory", "malformed", "not-a-mapping", "not-permitted"]
+
+
+@contextlib.contextmanager
+def _damaged_managed_file(installation, damage):
+    """The managed file exists but cannot be read or parsed while the block runs."""
     installation.managed.unlink()
     if damage == "directory":
         installation.managed.mkdir()
     elif damage == "malformed":
         installation.managed.write_text("providers: [unclosed\n", encoding="utf-8")
-    else:
+    elif damage == "not-a-mapping":
         installation.managed.write_text("- a list\n", encoding="utf-8")
-    config.reload_config()
-    config.invalidate_models_cache()
+    else:
+        installation.managed.parent.chmod(0)
+    try:
+        config.reload_config()
+        config.invalidate_models_cache()
+        yield
+    finally:
+        installation.managed.parent.chmod(0o755)
 
-    def check():
-        # The profile's own keys: one from its config.yaml, one from its .env file.
-        for own_key in ("profile-own-key", "fixture-only"):
-            own = _route(OTHER, own_key, provider="custom")
-            assert config.raise_for_custom_provider_route(own) is own
-        for keyless in (None, "no-key-required"):
-            route = _route(OTHER, keyless)
-            assert config.raise_for_custom_provider_route(route) is route
+
+def _check_unreadable_routes(managed_key_elsewhere_allowed):
+    # The profile's own keys: one from its config.yaml, one from its .env file.
+    for own_key in ("profile-own-key", "fixture-only"):
+        own = _route(OTHER, own_key, provider="custom")
+        assert config.raise_for_custom_provider_route(own) is own
+    for keyless in (None, "no-key-required"):
+        route = _route(OTHER, keyless)
+        assert config.raise_for_custom_provider_route(route) is route
+    declared = _route(URL, KEY)
+    assert config.raise_for_custom_provider_route(declared) is declared
+    elsewhere = _route(OTHER, KEY)
+    if managed_key_elsewhere_allowed:
+        assert config.raise_for_custom_provider_route(elsewhere) is elsewhere
+    else:
         with pytest.raises(config.CustomProviderRouteError) as excinfo:
-            config.raise_for_custom_provider_route(_route(URL, KEY))
-        assert excinfo.value.message == config._MANAGED_UNREADABLE_MESSAGE
+            config.raise_for_custom_provider_route(elsewhere)
+        assert excinfo.value.message == config._MANAGED_ROUTE_MESSAGE
         assert excinfo.value.reason == config.CUSTOM_ROUTE_NO_CREDENTIAL
         assert KEY not in str(excinfo.value) + excinfo.value.hint
-        assert not config.managed_credential_allows(KEY, URL)
-        assert config.managed_credential_allows("profile-own-key", OTHER)
+    assert config.managed_credential_allows(KEY, OTHER) is managed_key_elsewhere_allowed
+    assert config.managed_credential_allows("profile-own-key", OTHER)
 
-    check()
+
+@pytest.mark.parametrize("damage", _DAMAGE)
+def test_an_unreadable_managed_file_is_judged_by_the_last_copy_this_process_read(
+    installation, monkeypatch, damage
+):
+    monkeypatch.setattr(config, "_LAST_READABLE_MANAGED", {})
+    write_yaml(
+        installation.profile,
+        {**SELECTION, "providers": {"mine": {"api_key": "profile-own-key", "base_url": OTHER}}},
+    )
+    _manage(installation, {"providers": {"openrouter": {"api_key": KEY, "base_url": URL}}})
+    assert config.raise_for_custom_provider_route(_route(URL, KEY))  # this process reads the file
+    with _damaged_managed_file(installation, damage):
+        _check_unreadable_routes(managed_key_elsewhere_allowed=False)
+        with config.managed_provider_read_scope():
+            _check_unreadable_routes(managed_key_elsewhere_allowed=False)
+
+
+@pytest.mark.parametrize("damage", _DAMAGE)
+def test_an_unreadable_managed_file_never_read_before_holds_no_managed_credential(
+    installation, monkeypatch, damage
+):
+    write_yaml(
+        installation.profile,
+        {**SELECTION, "providers": {"mine": {"api_key": "profile-own-key", "base_url": OTHER}}},
+    )
+    write_yaml(installation.managed, {"providers": {"openrouter": {"api_key": KEY, "base_url": URL}}})
+    monkeypatch.setattr(config, "_LAST_READABLE_MANAGED", {})
+    with _damaged_managed_file(installation, damage):
+        _check_unreadable_routes(managed_key_elsewhere_allowed=True)
+        with config.managed_provider_read_scope():
+            _check_unreadable_routes(managed_key_elsewhere_allowed=True)
+
+
+@pytest.mark.parametrize("recovers", [True, False], ids=["readable-again", "still-unreadable"])
+def test_an_unreadable_managed_file_is_read_once_more_when_a_route_is_judged(
+    installation, monkeypatch, recovers
+):
+    _manage(installation, {"providers": {"openrouter": {"api_key": KEY, "base_url": URL}}})
+    monkeypatch.setattr(config, "_LAST_READABLE_MANAGED", {})
+    reads = []
+    real_read = config._managed_scope_mapping
+
+    def flaky_read():
+        reads.append(1)
+        if len(reads) == 1 or not recovers:
+            return config._UnreadableManagedConfig()
+        return real_read()
+
+    monkeypatch.setattr(config, "_managed_scope_mapping", flaky_read)
     with config.managed_provider_read_scope():
-        check()
+        for _ in range(3):
+            route = _route(OTHER, KEY)
+            if recovers:
+                with pytest.raises(config.CustomProviderRouteError):
+                    config.raise_for_custom_provider_route(route)
+            else:
+                assert config.raise_for_custom_provider_route(route) is route
+    # One read when the scope is entered and one more for its verdicts.
+    assert len(reads) == 2
 
 
 # ── fallback routes get the same verdict as the primary route ──────────────
