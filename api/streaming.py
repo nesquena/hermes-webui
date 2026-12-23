@@ -12609,6 +12609,48 @@ def _merge_display_messages_after_agent_result(
                     continue
                 _seen_steers.add(_dedupe_key)
         _deduped.append(m)
+    # Joe's order bug: a new prompt can be appended to the agent context
+    # while the previous turn is still draining its steers, so the merge
+    # can place the newest user row BEFORE the previous turn's steer
+    # rows. Everything from the previous prompt must stay ahead of the
+    # newest prompt. Move steer rows after the current user row that
+    # already existed in previous_display (previous turn's steers) to
+    # just before it, preserving their order. Steers from this turn
+    # (not in previous_display) stay after the prompt.
+    _prev_steer_keys = {
+        _message_identity(m)
+        for m in (previous_display or [])
+        if isinstance(m, dict) and m.get('role') == 'user'
+        and (m.get('display_kind') == 'steer'
+             or '[OUT-OF-BAND USER MESSAGE' in _message_text(m.get('content')))
+    }
+    _cur_idx = next(
+        (i for i, m in enumerate(_deduped)
+         if isinstance(m, dict) and m.get('role') == 'user'
+         and (_message_identity(m) == current_user_key
+              or _looks_like_current_user_turn(m, msg_text))),
+        None,
+    )
+    if _cur_idx is not None and _prev_steer_keys:
+        _moved = []
+        _kept = []
+        for i, m in enumerate(_deduped):
+            if i > _cur_idx and isinstance(m, dict) and m.get('role') == 'user' \
+               and (m.get('display_kind') == 'steer'
+                    or '[OUT-OF-BAND USER MESSAGE' in _message_text(m.get('content'))) \
+               and _message_identity(m) in _prev_steer_keys:
+                _moved.append(m)
+            else:
+                _kept.append(m)
+        if _moved:
+            _insert_at = next(
+                (i for i, m in enumerate(_kept)
+                 if isinstance(m, dict) and m.get('role') == 'user'
+                 and (_message_identity(m) == current_user_key
+                      or _looks_like_current_user_turn(m, msg_text))),
+                len(_kept),
+            )
+            _deduped = _kept[:_insert_at] + _moved + _kept[_insert_at:]
     return _deduped
 
 
