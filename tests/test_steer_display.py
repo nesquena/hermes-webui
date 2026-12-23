@@ -806,6 +806,42 @@ def test_settle_carries_promoted_steers():
         "match must be substring (durable rows carry the OOB wrapper)"
 
 
+def test_heartbeat_log_durable():
+    """Joe (2026-12-22): heartbeat output must be PERMANENT, not live-only
+    DOM. The log is durable session state (processing_log field + compact
+    projection + /api/session/heartbeat), accumulated client-side and
+    POSTed before the settle fetch, rendered from the session projection.
+    """
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    models = (root / "api" / "models.py").read_text(encoding="utf-8")
+    routes = (root / "api" / "routes.py").read_text(encoding="utf-8")
+    msgs = (root / "static" / "messages.js").read_text(encoding="utf-8")
+    # Backend field + projection.
+    assert "self.processing_log = kwargs.get('processing_log') or []" in models, \
+        "Session must carry a processing_log field"
+    assert "'processing_log': list(getattr(self, 'processing_log', None) or [])" in models, \
+        "compact() must emit processing_log"
+    # Endpoint.
+    assert 'parsed.path == "/api/session/heartbeat"' in routes, \
+        "backend must expose /api/session/heartbeat"
+    assert "s.processing_log = log" in routes, \
+        "endpoint must append to session.processing_log and save"
+    # Frontend accumulation + persist + render.
+    assert "window._heartbeatLog.push('Processing Prompt …')" in msgs, \
+        "Prompt lines must accumulate into the durable log"
+    assert "window._heartbeatLog.push(_text)" in msgs, \
+        "Steer lines must accumulate into the durable log"
+    assert "api('/api/session/heartbeat'" in msgs, \
+        "settle must POST the accumulated log"
+    assert "window._renderProcessingLog" in msgs, \
+        "settle must render the durable log from the session projection"
+    # Persist BEFORE the settle fetch.
+    settle = msgs[msgs.index("async function _restoreSettledSession"):]
+    assert "await window._persistHeartbeatLog(activeSid)" in settle[:3000], \
+        "heartbeat POST must precede the durable-tail fetch"
+
+
 def test_processing_prompt_heartbeat_wiring():
     """Joe (2026-12-22): while busy processing the main prompt, output
     'Processing Prompt' about once a second into the permanent stream (the live

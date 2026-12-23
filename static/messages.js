@@ -3220,6 +3220,9 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     _clearClarifyForOwner('terminal');
     if(_isActiveSession()){
       S.activeStreamId=null;
+      // Persist the heartbeat log durably BEFORE the settle render wipes
+      // the live turn, so Prompt/Steer processing output survives cancel.
+      if(typeof window._persistHeartbeatLog==='function') window._persistHeartbeatLog(activeSid);
       // Cancel: preserve what the live turn showed (Prompt processing
       // output, assistant prose) into S.messages before the settle render
       // wipes the live turn — otherwise everything disappears on cancel.
@@ -3236,6 +3239,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       if(typeof _reappendSteerIndicator==='function'){ try{ _reappendSteerIndicator(); }catch(_){} }
       clearLiveToolCards();if(!assistantText)removeThinking();
       renderMessages({preserveScroll:true});
+      if(typeof window._renderProcessingLog==='function') window._renderProcessingLog();
     }
     renderSessionList();
     _setActivePaneIdleIfOwner();
@@ -6891,8 +6895,39 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       // the row is created from displayText immediately (no start delay).
       try{
         assistantText+=(assistantText&&!assistantText.endsWith('\n')?'\n':'')+'Processing Prompt …\n';
+        if(!window._heartbeatLog) window._heartbeatLog=[];
+        window._heartbeatLog.push('Processing Prompt …');
         if(typeof syncInflightAssistantMessage==='function') syncInflightAssistantMessage();
         if(typeof _scheduleRender==='function') _scheduleRender();
+      }catch(_){}
+    };
+    // Persist the accumulated heartbeat log as durable session state at
+    // settle (done/cancel) — live-only DOM fades, the log survives.
+    window._persistHeartbeatLog=async (sid)=>{
+      try{
+        const _log=window._heartbeatLog||[];
+        if(!_log.length||!sid||typeof api!=='function') return;
+        window._heartbeatLog=[];
+        await api('/api/session/heartbeat',{method:'POST',retries:0,body:JSON.stringify({session_id:sid,lines:_log})}).catch(()=>{});
+      }catch(_){}
+    };
+    // Render the durable processing_log (from the session projection) as a
+    // block at the end of the transcript after a settle render.
+    window._renderProcessingLog=()=>{
+      try{
+        const _log=(S.session&&Array.isArray(S.session.processing_log))?S.session.processing_log:[];
+        if(!_log.length) return;
+        const _inner=document.getElementById('msgInner');
+        if(!_inner||_inner.querySelector('.processing-log-block')) return;
+        const _block=document.createElement('div');
+        _block.className='processing-log-block';
+        _log.forEach(t=>{
+          const _line=document.createElement('div');
+          _line.className='processing-log-line';
+          _line.textContent=t;
+          _block.appendChild(_line);
+        });
+        _inner.appendChild(_block);
       }catch(_){}
     };
     const _processingPromptTick=()=>{
@@ -6929,6 +6964,8 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
           const _box=_blocks&&key?_blocks.querySelector('[data-steer-inline="'+key+'"]'):null;
           const _text='Processing Steer '+n+' …';
+          if(!window._heartbeatLog) window._heartbeatLog=[];
+          window._heartbeatLog.push(_text);
           if(!window._processingSteerBuffer) window._processingSteerBuffer=[];
           window._processingSteerBuffer.push({key:key||'',text:_text});
           if(_box){
@@ -8777,6 +8814,9 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       return returnStatus?'stale':false;
     }
     try{
+      // Persist the heartbeat log BEFORE fetching the durable tail, so the
+      // fetched session carries it (done/cancel permanence).
+      if(typeof window._persistHeartbeatLog==='function') await window._persistHeartbeatLog(activeSid);
       // Bounded tail: a bare reload used to pull and re-redact the whole
       // transcript on every stream-end settle/reconnect recovery (#7310/#7625).
       // The Load-earlier paging gate is restored from the response below.
@@ -8921,6 +8961,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           _messageRenderWindowSize=Math.max(typeof _currentMessageRenderWindowSize==='function'?_currentMessageRenderWindowSize():50, _messageRenderableMessageCount());
         }
         syncTopbar();renderMessages({preserveScroll:true});
+        if(typeof window._renderProcessingLog==='function') window._renderProcessingLog();
         if(typeof _restoreMessageRenderWindowAfterSettledRender==='function') _restoreMessageRenderWindowAfterSettledRender();
         if(typeof projectSessionArtifactsForOwner==='function') projectSessionArtifactsForOwner(completedSid);
       }

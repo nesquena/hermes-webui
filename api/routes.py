@@ -22374,6 +22374,45 @@ def handle_post(handler, parsed) -> bool:
             },
         )
 
+    if parsed.path == "/api/session/heartbeat":
+        # Persist the turn's processing heartbeat log (Prompt/Steer processing
+        # lines) as durable session state — NOT a message, so the model
+        # never sees it. The UI posts the accumulated lines at settle
+        # (done/cancel) so heartbeat output survives the live-turn wipe.
+        # Body: {session_id, lines: [...]}
+        try:
+            require(body, "session_id")
+        except ValueError as e:
+            return bad(handler, str(e))
+        if _session_is_subagent_view_only(body["session_id"]):
+            return bad(handler, "Subagent sessions are view-only", 400)
+        try:
+            s = get_session(body["session_id"])
+        except KeyError:
+            return bad(handler, "Session not found", 404)
+        lines = [str(x).strip() for x in (body.get("lines") or []) if str(x).strip()]
+        if not lines:
+            return bad(handler, "Empty heartbeat lines", 400)
+        with _get_session_agent_lock(body["session_id"]):
+            try:
+                s = _resolve_session_under_lock(body["session_id"], s)
+            except KeyError:
+                s = None
+            if s is None:
+                return bad(handler, "Session not found", 404)
+            log = list(getattr(s, "processing_log", None) or [])
+            log.extend(lines[-200:])
+            s.processing_log = log
+            s.save()
+            _publish_saved_session(body["session_id"], s)
+        return j(
+            handler,
+            {
+                "ok": True,
+                "processing_log": list(getattr(s, "processing_log", None) or []),
+            },
+        )
+
     if parsed.path == "/api/session/branch":
         # Fork a conversation from any message point (#465).
         # Accepts: {session_id, keep_count?, title?}

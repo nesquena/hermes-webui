@@ -1971,6 +1971,10 @@ class Session:
         # machine that loads this session. Replaces the frontend-only
         # localStorage tombstone (per-browser, never synced).
         self.deleted_steers = kwargs.get('deleted_steers') or []
+        # Processing heartbeat log (Prompt/Steer processing lines). Durable
+        # session state, NOT a message — the model never sees it; the UI
+        # renders it after settle so heartbeat output survives cancel.
+        self.processing_log = kwargs.get('processing_log') or []
         self.created_at = created_at or time.time()
         self.updated_at = updated_at or time.time()
         self.pinned = bool(pinned)
@@ -2968,6 +2972,9 @@ class Session:
             # deleted across reloads and across every machine that opens the session
             # (the database is the source of truth, not browser localStorage).
             'deleted_steers': list(getattr(self, 'deleted_steers', None) or []),
+            # Processing heartbeat log persisted at settle (done/cancel) so
+            # Prompt/Steer processing output is durable, not live-only DOM.
+            'processing_log': list(getattr(self, 'processing_log', None) or []),
             # Only emit 'parent_session_id' when set (the /branch fork link, #1342).
             # Sessions without a fork must not leak None — see test_session_lineage_metadata_api.
             **({'parent_session_id': self.parent_session_id} if self.parent_session_id else {}),
