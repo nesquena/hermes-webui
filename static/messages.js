@@ -6995,7 +6995,8 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         const _lt=document.getElementById('liveAssistantTurn');
         const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
         if(!_blocks) return;
-        // Restore missing inline boxes at their recorded index.
+        // Restore missing inline boxes after the recorded segment count
+        // (stable across rebuilds), not at the bottom.
         const boxes=window._steerInlineBoxes||{};
         for(const k of Object.keys(boxes)){
           if(_blocks.querySelector('[data-steer-inline="'+k+'"]')) continue;
@@ -7011,8 +7012,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           _body.textContent=boxes[k].text;
           _box.appendChild(_badge);
           _box.appendChild(_body);
-          const _idx=Math.min(boxes[k].index||0,_blocks.children.length);
-          if(_idx<_blocks.children.length) _blocks.insertBefore(_box,_blocks.children[_idx]);
+          const _segs=_blocks.querySelectorAll('.assistant-segment');
+          const _target=_segs[boxes[k].segCount-1];
+          if(_target&&_target.nextSibling) _blocks.insertBefore(_box,_target.nextSibling);
+          else if(_target) _blocks.appendChild(_box);
           else _blocks.appendChild(_box);
         }
         const buf=window._processingSteerBuffer||[];
@@ -8023,11 +8026,13 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             const _key=txt.slice(0,60).toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,30);
             _steerInlineKey=_key;
             if(_key&&!_blocks.querySelector('[data-steer-inline="'+_key+'"]')){
-              // Record the box's position (index among blocks) so rebuilds
-              // restore it where it was promoted, not pushed to the bottom
-              // by later prompt output.
+              // Record the box's position as the count of .assistant-segment
+              // blocks present at promotion — segments are the stable unit
+              // across rebuilds (raw children count shifts as segments
+              // re-split, which pushed the box down). Restore after the
+              // Nth segment, never at the bottom.
               if(!window._steerInlineBoxes) window._steerInlineBoxes={};
-              window._steerInlineBoxes[_key]={text:txt,index:_blocks.children.length};
+              window._steerInlineBoxes[_key]={text:txt,segCount:_blocks.querySelectorAll('.assistant-segment').length};
               const _box=document.createElement('div');
               _box.className='steer-permanent-box steer-inline-box';
               _box.dataset.steerInline=_key;
@@ -8960,7 +8965,11 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         if(typeof _messageRenderableMessageCount==='function'&&typeof _messageRenderWindowSize!=='undefined'){
           _messageRenderWindowSize=Math.max(typeof _currentMessageRenderWindowSize==='function'?_currentMessageRenderWindowSize():50, _messageRenderableMessageCount());
         }
-        syncTopbar();renderMessages({preserveScroll:true});
+        syncTopbar();
+        // Lift the isPending guard for drain-promoted steers carried forward
+        // above — otherwise their rows render hidden on cancel.
+        if(typeof _reappendSteerIndicator==='function'){ try{ _reappendSteerIndicator(); }catch(_){} }
+        renderMessages({preserveScroll:true});
         if(typeof window._renderProcessingLog==='function') window._renderProcessingLog();
         if(typeof _restoreMessageRenderWindowAfterSettledRender==='function') _restoreMessageRenderWindowAfterSettledRender();
         if(typeof projectSessionArtifactsForOwner==='function') projectSessionArtifactsForOwner(completedSid);

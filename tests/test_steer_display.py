@@ -755,11 +755,11 @@ def test_inline_box_position_preserved_and_cancel_preserves():
     root = Path(__file__).resolve().parent.parent
     cmds = (root / "static" / "commands.js").read_text(encoding="utf-8")
     msgs = (root / "static" / "messages.js").read_text(encoding="utf-8")
-    # (1) box position buffer + restore at recorded index.
-    assert "window._steerInlineBoxes[_key]={text:txt,index:_blocks.children.length}" in msgs, \
-        "promotion must record the inline box's block index"
-    assert "_blocks.insertBefore(_box,_blocks.children[_idx])" in msgs, \
-        "rebuilds must restore the box at its recorded index"
+    # (1) box position buffer + restore after the recorded segment count.
+    assert "segCount:_blocks.querySelectorAll('.assistant-segment').length" in msgs, \
+        "promotion must record the inline box's segment count"
+    assert "const _target=_segs[boxes[k].segCount-1]" in msgs, \
+        "rebuilds must restore the box after the recorded segment"
     # (2) badge gated on drain flag.
     assert "window._steerDrainPromoted.has(_k)" in cmds, \
         "badge must only stay on while a steer is being promoted"
@@ -804,6 +804,10 @@ def test_settle_carries_promoted_steers():
         "missing promoted steers must be inserted before the last assistant row"
     assert ".includes(_t)" in settle, \
         "match must be substring (durable rows carry the OOB wrapper)"
+    # Guard lift: promoted steers carried forward must be marked permanent
+    # before the settle render, else the isPending guard hides them on cancel.
+    assert "_reappendSteerIndicator();" in settle, \
+        "settle must lift the isPending guard for carried-forward steers"
 
 
 def test_heartbeat_log_durable():

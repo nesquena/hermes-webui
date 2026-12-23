@@ -2197,7 +2197,7 @@ function _reappendSteerIndicator(){
       if(typeof renderMessages==='function'){ try{ renderMessages({preserveScroll:true}); }catch(_e){} }
       // Re-append buffered "Processing Steer N" lines after the rebuild wiped
       // the live turn (they belong after the final form, not in assistantText).
-      requestAnimationFrame(()=>{ if(typeof window.__reappendProcessingSteerLines==='function') window.__reappendProcessingSteerLines(); });
+      requestAnimationFrame(()=>{ if(typeof window.__reappendProcessingSteerLines==='function') window.__reappendProcessingSteerLines(); if(typeof window._renderProcessingLog==='function') window._renderProcessingLog(); });
     });
   }
 }
