@@ -7863,14 +7863,15 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           }
           if(typeof _restoreMessageRenderWindowAfterSettledRender==='function') _restoreMessageRenderWindowAfterSettledRender();
           if(typeof window._renderProcessingLog==='function') window._renderProcessingLog();
-          // Restore the tail position whenever the reader was at/near the
-          // tail before the render — not only when shouldFollowOnDone
-          // (which can be false after a steer re-pin scroll event). The
-          // first renderMessages restores the ABSOLUTE pre-expand scrollTop
-          // (near the top of the expanded transcript); without this
-          // synchronous gap restore the reader jumps to the start, then the
-          // tail-follower glides all the way down.
-          if(shouldFollowOnDone||(_doneLiveScrollSnapshot&&Number(_doneLiveScrollSnapshot.bottom||0)<=120)){
+          // Restore the tail position whenever the reader was a tail-follower
+          // before the render (snapshot.pinned) — not only when
+          // shouldFollowOnDone (which can be false after a steer re-pin
+          // scroll event, or while the chase is still gliding behind the
+          // tail by >120px). The first renderMessages restores the ABSOLUTE
+          // pre-expand scrollTop (near the top of the expanded transcript);
+          // without this synchronous gap restore the reader jumps to the
+          // start, then the tail-follower glides all the way down.
+          if(shouldFollowOnDone||(_doneLiveScrollSnapshot&&(_doneLiveScrollSnapshot.pinned||Number(_doneLiveScrollSnapshot.bottom||0)<=120))){
             try{
             // Pinned tail-follower on 'done'. The render window just expanded to ALL
             // messages (scrollHeight can jump e.g. 5276 -> 89795), so the ABSOLUTE
