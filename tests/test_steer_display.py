@@ -866,15 +866,15 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
     done = msgs[msgs.index("source.addEventListener('done'"):]
     # Bug 1: pinned means pinned — one shared helper snaps to maxTop
     # synchronously after every settle render (done, fallback, recovery).
-    assert "function _snapToTailIfPinned(){" in msgs, "shared pinned snap helper must exist"
-    assert "if(_messageUserUnpinned||!_scrollPinned) return;" in msgs, \
-        "helper must only snap when pinned (manual scroll breaks the pin)"
+    assert "function _snapToTailIfPinned(snapshot){" in msgs, "shared pinned snap helper must exist"
+    assert "if(snapshot&&snapshot.pinned!==true) return;" in msgs, \
+        "snap must gate on the pre-render snapshot pinned state, not live flags"
     assert "cancelAnimationFrame(_smoothFollowRAF)" in msgs, \
         "snap must cancel the tail chase first (its accumulator overwrites the snap)"
-    assert "if((_doneLiveScrollSnapshot&&_doneLiveScrollSnapshot.pinned)||shouldFollowOnDone) _snapToTailIfPinned();" in done, \
-        "done handler must snap via the helper"
-    assert msgs.count("_snapToTailIfPinned();")>=3, \
-        "fallback and recovery renders must also snap via the helper"
+    assert "_snapToTailIfPinned(_doneLiveScrollSnapshot);" in done, \
+        "done handler must snap via the helper with its pre-render snapshot"
+    assert "_snapToTailIfPinned(_fbSnap);" in msgs and "_snapToTailIfPinned(_recSnap);" in msgs, \
+        "fallback and recovery renders must snap with pre-render snapshots"
     # Bug 2: settle must promote ALL pending entries unconditionally.
     assert "_steerPendingList().forEach(s=>{ if(s && s.sessionId===activeSid) s.permanent=true; })" in done, \
         "settle must promote every pending steer for this session"

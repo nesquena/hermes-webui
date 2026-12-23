@@ -3245,8 +3245,9 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       // (not hidden by the isPending guard) after the settle render.
       if(typeof _reappendSteerIndicator==='function'){ try{ _reappendSteerIndicator(); }catch(_){} }
       clearLiveToolCards();if(!assistantText)removeThinking();
+      const _fbSnap=typeof _captureMessageScrollSnapshot==='function'?_captureMessageScrollSnapshot():null;
       renderMessages({preserveScroll:true});
-      _snapToTailIfPinned();
+      _snapToTailIfPinned(_fbSnap);
       if(typeof window._renderProcessingLog==='function') window._renderProcessingLog();
     }
     renderSessionList();
@@ -6878,9 +6879,13 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     // fallback, and the settled-session recovery render — the delayed
     // recovery render otherwise restores a stale absolute position and
     // the reader jumps to the start, then the chase climbs back down.
-    function _snapToTailIfPinned(){
+    function _snapToTailIfPinned(snapshot){
       try{
-        if(_messageUserUnpinned||!_scrollPinned) return;
+        // Snapshot is captured BEFORE the render — the live flags can be
+        // reset by the restore itself, so the pre-render pinned state is
+        // the truth. Only a manual scroll breaks the pin.
+        if(snapshot&&snapshot.pinned!==true) return;
+        if(!snapshot&&(_messageUserUnpinned||!_scrollPinned)) return;
         // Cancel the tail chase first — the COLD restore starts a glide
         // from the clamped (near-top) scrollTop, and its accumulator would
         // overwrite this snap every frame (the delayed jump + long scroll).
@@ -7895,7 +7900,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           // pre-expand pixel position maps to the wrong place. The only
           // thing that breaks the pin is a manual scroll (snapshot.pinned
           // is false then), and an unpinned reader keeps their position.
-          if((_doneLiveScrollSnapshot&&_doneLiveScrollSnapshot.pinned)||shouldFollowOnDone) _snapToTailIfPinned();
+          if((_doneLiveScrollSnapshot&&_doneLiveScrollSnapshot.pinned)||shouldFollowOnDone) _snapToTailIfPinned(_doneLiveScrollSnapshot);
           if(typeof noteWorkspaceMutationsFromToolCalls==='function') noteWorkspaceMutationsFromToolCalls(S.toolCalls);
           loadDir('.', { preservePreview: true });
           // TTS auto-read: speak the last assistant response if enabled (#499)
@@ -9005,8 +9010,9 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         // Lift the isPending guard for drain-promoted steers carried forward
         // above — otherwise their rows render hidden on cancel.
         if(typeof _reappendSteerIndicator==='function'){ try{ _reappendSteerIndicator(); }catch(_){} }
+        const _recSnap=typeof _captureMessageScrollSnapshot==='function'?_captureMessageScrollSnapshot():null;
         renderMessages({preserveScroll:true});
-        _snapToTailIfPinned();
+        _snapToTailIfPinned(_recSnap);
         if(typeof window._renderProcessingLog==='function') window._renderProcessingLog();
         if(typeof _restoreMessageRenderWindowAfterSettledRender==='function') _restoreMessageRenderWindowAfterSettledRender();
         if(typeof projectSessionArtifactsForOwner==='function') projectSessionArtifactsForOwner(completedSid);
