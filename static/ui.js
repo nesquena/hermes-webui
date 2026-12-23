@@ -22705,7 +22705,11 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
     // jumps instead of one continuous glide. Preserving the actual position lets
     // the velocity integrator carry them down smoothly between rebuilds.
     if(prevTop>effMaxTop){
-      el.scrollTop=Math.max(0,Math.min(effMaxTop-preBottom,effMaxTop));
+      // Shrink: snap to the new tail (effMaxTop) when near the tail —
+      // effMaxTop-preBottom leaves the reader preBottom px short (the
+      // small up that never comes back down). Gap preservation is only
+      // for mid-glide readers (>120px behind).
+      el.scrollTop=(preBottom<=120)?effMaxTop:Math.max(0,Math.min(effMaxTop-preBottom,effMaxTop));
     } else if(effMaxTop-preBottom>prevTop+200){
       // Render-window expansion (done): the pre-expand prevTop maps to the
       // TOP of the expanded DOM — never restore it. Keep the reader at
