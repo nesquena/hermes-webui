@@ -22757,6 +22757,15 @@ function _restoreMessageScrollSnapshot(snapshot){
     return;
   }
   if(_restorePinnedMessageScrollSnapshot(snapshot)) return;
+  // Pinned means pinned: never anchor-restore (it can move the viewport
+  // up a few px to align a row, then the recheck glides back down).
+  if(snapshot&&snapshot.pinned===true){
+    _programmaticScroll=true;_programmaticScrollSetAt=performance.now();
+    el.scrollTop=maxTop;
+    _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
+    _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
+    return;
+  }
   let restoredViaAnchor=(snapshot.anchor&&typeof _restoreMessageViewportAnchor==='function')
     ? _restoreMessageViewportAnchor(snapshot.anchor,0)
     : false;

@@ -890,6 +890,8 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
         "snap must reset the chase accumulator (stale pos re-writes scrollTop up)"
     assert "if(stopOnConverge && diff<0 && _smoothFollowVel < diff*GLIDE_OMEGA) _smoothFollowVel = diff*GLIDE_OMEGA;" in ui, \
         "upward glide clamp must be fixed-target only (live-tail chase never pulls backward)"
+    assert "if(snapshot&&snapshot.pinned===true){\n    _programmaticScroll=true;_programmaticScrollSetAt=performance.now();\n    el.scrollTop=maxTop;" in ui, \
+        "pinned snapshot must snap to maxTop before the anchor restore (never anchor-restore pinned)"
     css = (Path(__file__).resolve().parent.parent / "static" / "style.css").read_text(encoding="utf-8")
     assert ".messages{flex:1;overflow-y:auto;overflow-x:hidden;display:flex;flex-direction:column;min-height:0;position:relative;z-index:0;-webkit-overflow-scrolling:touch;touch-action:pan-y;overscroll-behavior-y:none;overflow-anchor:none;}" in css, \
         "message pane must disable browser overflow anchoring (it re-anchors scrollTop on late layout)"
