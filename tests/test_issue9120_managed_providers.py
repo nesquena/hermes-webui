@@ -1727,6 +1727,24 @@ def test_a_provider_spelled_another_way_finds_its_official_endpoint(installation
         config.raise_for_custom_provider_route(_route(OTHER, KEY, provider=provider))
 
 
+@pytest.mark.parametrize(
+    "provider, official",
+    [
+        ("alibaba-coding", "https://coding-intl.dashscope.aliyuncs.com/v1"),
+        ("alibaba_coding", "https://coding-intl.dashscope.aliyuncs.com/v1"),
+        ("alibaba_coding_plan", "https://coding-intl.dashscope.aliyuncs.com/v1"),
+        ("kimi-for-coding", "https://api.moonshot.ai/v1"),
+        ("qwen-cli", "https://portal.qwen.ai/v1"),
+    ],
+)
+def test_a_provider_named_by_an_alias_finds_its_official_endpoint(installation, provider, official):
+    _manage(installation, {"providers": {provider: {"api_key": KEY}}})
+    route = _route(official, KEY, provider=provider)
+    assert config.raise_for_custom_provider_route(route) is route
+    with pytest.raises(config.CustomProviderRouteError):
+        config.raise_for_custom_provider_route(_route(OTHER, KEY, provider=provider))
+
+
 def test_a_provider_without_a_known_official_endpoint_needs_a_declared_one(installation):
     groq = "https://api.groq.com/openai/v1"
     _manage(installation, {"providers": {"groq": {"api_key": KEY}}})

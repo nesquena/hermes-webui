@@ -4833,8 +4833,9 @@ def _official_route_key(provider: object) -> str:
     The bundled provider profile's ``base_url`` first, then the built-in
     registry's ``inference_base_url``, for the name as written and then for the
     provider id the Agent's ``normalize_provider`` gives it (so an alternative
-    spelling finds its provider's endpoint). Last, the Agent's table of direct
-    API endpoints. Empty when the Agent knows none. A step whose table the
+    spelling finds its provider's endpoint). Then the Agent's table of direct
+    API endpoints. Last, the same steps for the provider the Agent's provider
+    alias table names. Empty when the Agent knows none. A step whose table the
     installed Agent lacks is skipped.
     """
     name = str(provider or "").strip()
@@ -4850,6 +4851,31 @@ def _official_route_key(provider: object) -> str:
     except Exception:
         logger.debug("provider id not normalised for the managed credential check")
     candidates = list(dict.fromkeys(candidates))
+    key = _official_route_key_among(candidates)
+    if key:
+        return key
+    try:
+        from hermes_cli.auth import _PROVIDER_ALIASES
+    except Exception:
+        return ""
+    aliased = []
+    for candidate in candidates:
+        try:
+            target = _PROVIDER_ALIASES.get(candidate.lower())
+        except Exception:
+            return ""
+        if isinstance(target, str) and target.strip():
+            aliased.append(target.strip())
+    aliased = [target for target in dict.fromkeys(aliased) if target not in candidates]
+    return _official_route_key_among(aliased) if aliased else ""
+
+
+def _official_route_key_among(candidates: list) -> str:
+    """The first official endpoint the Agent knows for ``candidates``, else empty.
+
+    The bundled profile, then the registry, for each name in turn; then the
+    table of direct API endpoints for each name in turn.
+    """
     for candidate in candidates:
         url = ""
         try:
