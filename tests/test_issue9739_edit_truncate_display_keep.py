@@ -1,0 +1,382 @@
+"""#9739: an edit's keep_count indexes the transcript GET /api/session shows.
+
+submitEdit computes ``keep_count`` as a position in the merged list that
+``GET /api/session?msg_limit=all`` returns (sidecar + state.db rows + the
+pre_compression_snapshot parent stitch). ``POST /api/session/truncate`` used to
+apply it to the sidecar's own ``session.messages``, so when the two lists
+differed the edit cut a different row than the one the user edited:
+
+* shape A: a state.db-only user row before the edited prompt made the cut land
+  one row late, so the original prompt survived next to the edited one;
+* shape B: in a compressed continuation the cut rows came back from the
+  snapshot parent on the next GET, and an edit on such a row cut nothing.
+
+These tests drive the real ``routes.handle_get`` / ``routes.handle_post``. Only
+CSRF, the request body and the response capture are stubbed; the session
+directory and a minimal state.db live under ``tmp_path``. All data is synthetic.
+"""
+
+import copy
+import json
+import shutil
+import sqlite3
+import subprocess
+from pathlib import Path
+from urllib.parse import urlparse
+
+import pytest
+
+import api.config as config
+import api.models as models
+import api.routes as routes
+
+REPO = Path(__file__).resolve().parents[1]
+NODE = shutil.which("node")
+
+
+def _row(role, content, ts):
+    return {"role": role, "content": content, "timestamp": float(ts)}
+
+
+class _FakeHandler:
+    def __init__(self, path, command="GET"):
+        self.path = path
+        self.command = command
+        self.headers = {"Content-Type": "application/json", "Content-Length": "0", "Host": "127.0.0.1"}
+        self.client_address = ("127.0.0.1", 50000)
+
+    def send_response(self, *_a):
+        pass
+
+    def send_header(self, *_a):
+        pass
+
+    def end_headers(self):
+        pass
+
+
+class _Env:
+    def __init__(self, session_dir, db_path, captured, body):
+        self.session_dir = session_dir
+        self.db_path = db_path
+        self.captured = captured
+        self.body = body
+        self.sids = []
+
+    def sidecar(self, sid, messages, **extra):
+        self.sids.append(sid)
+        session = models.Session(
+            session_id=sid, title=f"t {sid}", model="test/mock-model",
+            messages=copy.deepcopy(messages), context_messages=copy.deepcopy(messages), **extra,
+        )
+        session.save()
+        self.drop(sid)
+
+    def state_db(self, sid, rows):
+        con = sqlite3.connect(self.db_path)
+        con.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY, source TEXT, parent_session_id TEXT, started_at REAL,
+                ended_at REAL, end_reason TEXT, title TEXT, message_count INTEGER DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL,
+                content TEXT, tool_call_id TEXT, tool_calls TEXT, tool_name TEXT, timestamp REAL,
+                active INTEGER DEFAULT 1);
+            """
+        )
+        con.execute("INSERT INTO sessions (id, source, started_at, message_count) VALUES (?,?,?,?)",
+                    (sid, "webui", rows[0]["timestamp"], len(rows)))
+        for r in rows:
+            con.execute("INSERT INTO messages (session_id, role, content, timestamp) VALUES (?,?,?,?)",
+                        (sid, r["role"], r["content"], r["timestamp"]))
+        con.commit()
+        con.close()
+
+    def drop(self, sid):
+        with models.LOCK:
+            models.SESSIONS.pop(sid, None)
+
+    def display(self, sid):
+        url = f"/api/session?session_id={sid}&messages=1&resolve_model=0&msg_limit=all"
+        routes.handle_get(_FakeHandler(url), urlparse(url))
+        assert "ok" in self.captured, self.captured
+        # Same filter as sessions.js: (data.session.messages || []).filter(m => m && m.role)
+        return [m for m in self.captured["ok"]["session"]["messages"] if m and m.get("role")]
+
+    def truncate(self, sid, keep, target=None):
+        self.body.clear()
+        self.body.update({"session_id": sid, "keep_count": keep})
+        if target is not None:
+            self.body["target_message"] = target
+        routes.handle_post(_FakeHandler("/api/session/truncate", "POST"), urlparse("/api/session/truncate"))
+        return dict(self.captured)
+
+    def saved(self, sid):
+        return json.loads((self.session_dir / f"{sid}.json").read_text(encoding="utf-8"))
+
+
+@pytest.fixture
+def env(monkeypatch, tmp_path):
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    for module in (config, models, routes):
+        monkeypatch.setattr(module, "SESSION_DIR", session_dir, raising=False)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", session_dir / "_index.json")
+    db_path = tmp_path / "state.db"
+    monkeypatch.setattr(models, "_active_state_db_path", lambda: db_path)
+    monkeypatch.setattr(models, "_agent_state_db_path",
+                        lambda *, profile=None: db_path if db_path.exists() else None)
+    monkeypatch.setattr(config, "_evict_session_agent", lambda *_a, **_k: None)
+    monkeypatch.setattr(routes, "_check_csrf", lambda _h: True)
+    captured, body = {}, {}
+
+    def _j(_h, obj, *a, **k):
+        captured.clear()
+        captured.update(ok=obj, status=k.get("status", a[0] if a else 200))
+        return True
+
+    def _bad(_h, msg, status=400):
+        captured.clear()
+        captured.update(error=msg, status=status)
+        return True
+
+    monkeypatch.setattr(routes, "j", _j)
+    monkeypatch.setattr(routes, "bad", _bad)
+    monkeypatch.setattr(routes, "read_body", lambda _h: dict(body))
+    routes._lineage_display_cache.clear()
+    e = _Env(session_dir, db_path, captured, body)
+    yield e
+    for sid in e.sids:
+        e.drop(sid)
+    routes._lineage_display_cache.clear()
+
+
+def _texts(rows):
+    return [m.get("content") for m in rows]
+
+
+def _target(row):
+    """The identity submitEdit sends for the edited row."""
+    return {
+        "role": row["role"],
+        "timestamp": row.get("timestamp"),
+        "message_id": row.get("message_id") or row.get("id"),
+        "content": row["content"] if isinstance(row.get("content"), str) else None,
+    }
+
+
+# ── shape A: a state.db-only user row before the edited prompt ────────────────
+
+SID_A = "issue9739_shape_a"
+SIDECAR_A = [_row("user", "Q1", 1000), _row("assistant", "A1", 1001),
+             _row("user", "Q3", 3000), _row("assistant", "A3", 3001)]
+STATE_A = [_row("user", "Q1", 1000), _row("assistant", "A1", 1001),
+           _row("user", "Q2", 2000), _row("assistant", "A2", 2001),
+           _row("user", "Q3", 3000), _row("assistant", "A3", 3001)]
+
+
+def _shape_a(env):
+    env.sidecar(SID_A, SIDECAR_A)
+    env.state_db(SID_A, STATE_A)
+    shown = env.display(SID_A)
+    assert _texts(shown) == ["Q1", "A1", "Q2", "Q3", "A3"], "precondition: GET shows the state.db-only Q2"
+    return shown
+
+
+def test_shape_a_edit_cuts_the_displayed_row_not_one_late(env):
+    shown = _shape_a(env)
+    keep = _texts(shown).index("Q3")  # what submitEdit sends for an edit of Q3
+    assert env.truncate(SID_A, keep)["status"] == 200
+
+    # The sidecar now holds exactly what the user saw before the edited row.
+    assert _texts(env.saved(SID_A)["messages"]) == ["Q1", "A1", "Q2"]
+    assert _texts(env.display(SID_A)) == ["Q1", "A1", "Q2"]
+    env.drop(SID_A)
+    assert _texts(env.display(SID_A)) == ["Q1", "A1", "Q2"]
+    # The original prompt does not reach the model next to the edited one.
+    loaded = models.Session.load(SID_A)
+    context = models.reconciled_state_db_messages_for_session(loaded, prefer_context=True)
+    assert "Q3" not in _texts(context)
+    assert "Q3" not in _texts(loaded.context_messages)
+
+
+def test_shape_a_with_matching_target_identity(env):
+    shown = _shape_a(env)
+    keep = _texts(shown).index("Q3")
+    assert env.truncate(SID_A, keep, _target(shown[keep]))["status"] == 200
+    assert _texts(env.saved(SID_A)["messages"]) == ["Q1", "A1", "Q2"]
+
+
+def test_target_identity_for_another_row_cuts_nothing(env):
+    shown = _shape_a(env)
+    before = (env.session_dir / f"{SID_A}.json").read_bytes()
+    keep = _texts(shown).index("Q3")
+    wrong = _target(shown[_texts(shown).index("Q2")])
+    result = env.truncate(SID_A, keep, wrong)
+    assert result["status"] == 409
+    assert (env.session_dir / f"{SID_A}.json").read_bytes() == before
+    live = models.SESSIONS.get(SID_A)
+    assert live is None or _texts(live.messages) == ["Q1", "A1", "Q3", "A3"]
+    assert _texts(env.display(SID_A)) == ["Q1", "A1", "Q2", "Q3", "A3"]
+
+
+def test_target_identity_rejects_a_non_object(env):
+    _shape_a(env)
+    before = (env.session_dir / f"{SID_A}.json").read_bytes()
+    assert env.truncate(SID_A, 3, "Q3")["status"] == 400
+    assert (env.session_dir / f"{SID_A}.json").read_bytes() == before
+
+
+def test_target_identity_in_sidecar_coordinates_still_cuts_the_edited_row(env):
+    """A settled turn's `done` payload carries the sidecar rows, so that browser counts those."""
+    _shape_a(env)
+    keep = 2  # Q3's index in the sidecar rows the browser holds
+    assert env.truncate(SID_A, keep, _target(SIDECAR_A[keep]))["status"] == 200
+    assert _texts(env.saved(SID_A)["messages"]) == ["Q1", "A1"]
+    assert _texts(env.display(SID_A)) == ["Q1", "A1"]
+
+
+# ── shape B: compression continuation with a pre_compression_snapshot parent ──
+
+PARENT_B = "issue9739_shape_b_parent"
+CHILD_B = "issue9739_shape_b_child"
+PARENT_ROWS = [_row("user", "P1", 1000), _row("assistant", "R1", 1001),
+               _row("user", "P2", 2000), _row("assistant", "R2", 2001),
+               _row("user", "P3", 3000), _row("assistant", "R3", 3001)]
+CHILD_ROWS = PARENT_ROWS + [_row("user", "P4", 4000), _row("assistant", "R4", 4001)]
+
+
+def test_shape_b_cut_rows_do_not_come_back_from_the_snapshot_parent(env):
+    env.sidecar(PARENT_B, PARENT_ROWS, pre_compression_snapshot=True)
+    env.sidecar(CHILD_B, CHILD_ROWS, parent_session_id=PARENT_B,
+                compression_anchor_visible_idx=5, compression_anchor_message_key={"role": "assistant"})
+    shown = env.display(CHILD_B)
+    assert _texts(shown) == _texts(CHILD_ROWS)
+
+    keep = _texts(shown).index("P2")
+    assert env.truncate(CHILD_B, keep, _target(shown[keep]))["status"] == 200
+    assert _texts(env.display(CHILD_B)) == ["P1", "R1"]
+    env.drop(CHILD_B)
+    assert _texts(env.display(CHILD_B)) == ["P1", "R1"]
+    saved = env.saved(CHILD_B)
+    assert saved["parent_session_id"] is None
+    assert saved["compression_anchor_visible_idx"] is None
+    # The archived snapshot itself is untouched.
+    assert _texts(env.saved(PARENT_B)["messages"]) == _texts(PARENT_ROWS)
+
+
+def test_shape_b_edit_on_a_row_that_already_came_back_is_not_a_noop(env):
+    """A child an earlier edit already cut (master behaviour) shows the parent's rows again."""
+    env.sidecar(PARENT_B, PARENT_ROWS, pre_compression_snapshot=True)
+    env.sidecar(CHILD_B, PARENT_ROWS[:2], parent_session_id=PARENT_B,
+                truncation_watermark=1001.0, truncation_boundary=1001.0)
+    shown = env.display(CHILD_B)
+    assert _texts(shown) == _texts(PARENT_ROWS), "precondition: the cut rows are back"
+
+    keep = _texts(shown).index("P3")
+    assert env.truncate(CHILD_B, keep, _target(shown[keep]))["status"] == 200
+    assert _texts(env.saved(CHILD_B)["messages"]) == ["P1", "R1", "P2", "R2"]
+    env.drop(CHILD_B)
+    assert _texts(env.display(CHILD_B)) == ["P1", "R1", "P2", "R2"]
+
+
+# ── controls: when the displayed prefix is the sidecar's own, nothing changes ──
+
+SID_C = "issue9739_aligned"
+
+
+def test_aligned_prefix_truncates_the_sidecar_exactly_as_before(env):
+    rows = [_row("user", "U1", 1000), _row("assistant", "B1", 1001),
+            _row("user", "U2", 2000), _row("assistant", "B2", 2001)]
+    rows[1]["reasoning"] = "kept verbatim"
+    env.sidecar(SID_C, rows)
+    # A state.db-only turn AFTER the cut must not change how the prefix is kept.
+    env.state_db(SID_C, rows + [_row("user", "U3", 3000), _row("assistant", "B3", 3001)])
+    shown = env.display(SID_C)
+    assert _texts(shown) == ["U1", "B1", "U2", "B2", "U3", "B3"]
+
+    keep = _texts(shown).index("U2")
+    assert env.truncate(SID_C, keep, _target(shown[keep]))["status"] == 200
+    saved = env.saved(SID_C)
+    assert saved["messages"] == rows[:keep]
+    assert saved["context_messages"] == rows[:keep]
+    assert saved["truncation_watermark"] == 1001.0
+    assert saved["truncation_boundary"] == 1001.0
+    assert saved["delegation_cutoff_ts"]
+
+
+def test_cut_after_the_compression_point_keeps_the_snapshot_lineage(env):
+    env.sidecar(PARENT_B, PARENT_ROWS, pre_compression_snapshot=True)
+    env.sidecar(CHILD_B, CHILD_ROWS, parent_session_id=PARENT_B,
+                compression_anchor_visible_idx=5, compression_anchor_message_key={"role": "assistant"})
+    shown = env.display(CHILD_B)
+    keep = _texts(shown).index("P4")
+    assert env.truncate(CHILD_B, keep, _target(shown[keep]))["status"] == 200
+    saved = env.saved(CHILD_B)
+    assert saved["messages"] == CHILD_ROWS[:keep]
+    assert saved["parent_session_id"] == PARENT_B
+    assert saved["compression_anchor_visible_idx"] == 5
+    env.drop(CHILD_B)
+    assert _texts(env.display(CHILD_B)) == _texts(CHILD_ROWS[:keep])
+
+
+# ── browser contract: submitEdit names the row and reuses its failure path ────
+
+_HARNESS = r"""
+const calls = [];
+const statuses = [];
+const S = {session: {session_id: 's1'}, busy: false, messages: [
+  {role: 'user', content: 'Q1', timestamp: 1000},
+  {role: 'assistant', content: 'A1', timestamp: 1001},
+  {role: 'user', content: 'Q3', timestamp: 3000},
+]};
+let _submitEditInFlight = false, _oldestIdx = 0;
+const api = async (path, opts) => {
+  calls.push({path, body: JSON.parse(opts.body)});
+  const err = new Error('The message being edited is no longer at that position. Reload and try again.');
+  err.status = 409;
+  throw err;
+};
+const setStatus = (text) => { statuses.push(text); };
+const send = async () => { calls.push('send'); };
+const renderMessages = () => { calls.push('render'); };
+const _deliberateSessionModelPick = () => null;
+const _reArmRecoveryPick = () => {};
+const _ensureAllMessagesLoaded = async () => {};
+const $ = () => ({value: ''});
+const t = (k) => k + ': ';
+SOURCE
+submitEdit(2, 'Q3 edited').then(() => {
+  process.stdout.write(JSON.stringify({calls, statuses, kept: S.messages.length, inFlight: _submitEditInFlight}));
+});
+"""
+
+
+def _function_source(src, name):
+    start = src.index(f"async function {name}(")
+    depth, i = 0, src.index("{", start)
+    while True:
+        if src[i] == "{":
+            depth += 1
+        elif src[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return src[start:i + 1]
+        i += 1
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_submit_edit_sends_the_edited_row_and_a_409_uses_the_existing_failure_path():
+    ui_js = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
+    src = _HARNESS.replace("SOURCE", _function_source(ui_js, "submitEdit"))
+    out = json.loads(subprocess.run([NODE, "-e", src], capture_output=True, text=True,
+                                    timeout=30, check=True).stdout)
+    assert out["calls"] == [{"path": "/api/session/truncate", "body": {
+        "session_id": "s1", "keep_count": 2,
+        "target_message": {"role": "user", "timestamp": 3000, "message_id": None, "content": "Q3"},
+    }}]
+    # The existing catch reports it; nothing is sliced, rendered or sent.
+    assert out["statuses"] == ["edit_failed: The message being edited is no longer at that position. Reload and try again."]
+    assert out["kept"] == 3
+    assert out["inFlight"] is False

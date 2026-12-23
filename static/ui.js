@@ -25575,6 +25575,15 @@ async function submitEdit(msgIdx, newText) {
   try {
     const initialSid = S.session.session_id;
     const absoluteKeepCount = _oldestIdx + msgIdx;
+    // #9739: name the edited row too, so the server refuses (409) a keep_count
+    // that does not point at it instead of cutting a different row.
+    const editedRow = S.messages[typeof _messageRawIdxForSessionIndex==='function' ? _messageRawIdxForSessionIndex(absoluteKeepCount) : msgIdx];
+    const targetMessage = editedRow ? {
+      role: editedRow.role,
+      timestamp: editedRow.timestamp ?? null,
+      message_id: editedRow.message_id || editedRow.id || null,
+      content: typeof editedRow.content === 'string' ? editedRow.content : null,
+    } : undefined;
     // #5924: capture the deliberate-pick signal up front (pre-network), scoped to
     // initialSid — a non-default session model (vs profile default), which is
     // inference-free and survives the failed send's marker consumption. See
@@ -25587,7 +25596,8 @@ async function submitEdit(msgIdx, newText) {
     try {
       await api('/api/session/truncate', {method:'POST', body:JSON.stringify({
         session_id: initialSid,
-        keep_count: absoluteKeepCount
+        keep_count: absoluteKeepCount,
+        target_message: targetMessage
       })});
       // #5924 SILENT-race guard: a session switch during the truncate await must not
       // let this recovery apply session A's intent (truncate/re-arm/send) to the
