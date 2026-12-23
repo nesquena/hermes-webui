@@ -272,9 +272,13 @@ def test_final_drain_fences_steer(worker_scene, monkeypatch, registered, rotated
         worker.result(timeout=10)
     emitted = list(scene.events.queue)
     assert not [payload for event, payload in emitted if event == "apperror"]
+    # Joe's general rule: on completion pending steers drain into the stream
+    # (steer_delivered), never left as pending_steer_leftovers.
     leftovers = [payload["text"] for event, payload in emitted if event == "pending_steer_leftover"]
-    assert leftovers == (["guidance"] if first == "steer" else [])
-    assert scene.drained == (["guidance"] if first == "steer" else [""])
+    delivered = [payload["text"] for event, payload in emitted if event == "steer_delivered"]
+    assert leftovers == []
+    assert delivered == (["guidance"] if first == "steer" else [])
+    assert 'guidance' in scene.drained if first == 'steer' else scene.drained == [""]
     assert scene.agent.pending == []
     assert finalizing_edges == [True], "final drain admission must close under the stream lock"
     assert "run" not in config.ACTIVE_RUNS

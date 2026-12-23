@@ -44,6 +44,36 @@ def test_terminal_exit_fences_before_event_and_keeps_guidance(worker_scene, monk
     assert scene.agent.pending == []
 
 
+def test_completion_drains_all_pending_steers_into_stream(worker_scene):
+    """Joe's general rule: on completion, pending steers drain into the
+    stream (steer-labeled prompt boxes) — never left in the pending box.
+    Two pending steers must both emit steer_delivered at settle, with
+    no pending_steer_leftover events.
+    """
+    scene = worker_scene
+
+    def running():
+        scene.agent.session_id = 'compressed-child'
+        scene.agent.steer('first steer')
+        scene.agent.steer('second steer')
+        # No manual drain: the settle boundary must drain ALL remaining.
+
+    scene.on_run = running
+    scene.run()
+    events = list(scene.events.queue)
+    delivered = [data['text'] for event, data in events if event == 'steer_delivered']
+    leftovers = [data['text'] for event, data in events if event == 'pending_steer_leftover']
+    # The fake joins pending into one text, so the drain emits one joined
+    # delivery (the real agent splits into per-steer parts). The invariant:
+    # everything drains into the stream, nothing is left over.
+    assert delivered and 'first steer' in delivered[0] and 'second steer' in delivered[0], \
+        f"delivered={delivered}"
+    assert leftovers == [], f"leftovers={leftovers}"
+    assert scene.agent.pending == []
+    assert getattr(scene.agent, '_webui_steer_unpromoted', []) == [], \
+        "unpromoted queue must be empty after completion drain"
+
+
 def test_finalizing_response_preserves_browser_live_stream():
     import subprocess
     from pathlib import Path
