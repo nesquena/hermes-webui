@@ -1894,7 +1894,13 @@ function _renderPendingSteerArea(){
     return !!(window._steerDrainPromoted && window._steerDrainPromoted.has(_k));
   }catch(_e){ return false; } };
   const _beingActedOn=pending.some(_actedOn);
-  if(_beingActedOn){ window._steerBadgeState='processing'; }
+  if(_beingActedOn){
+    // Greptile P2: a new "processing" status must cancel the old
+    // promotion clear timer — otherwise it fires mid-status and hides
+    // a steer still pending.
+    if(window._steerBadgeClearTimer){ clearTimeout(window._steerBadgeClearTimer); window._steerBadgeClearTimer=null; }
+    window._steerBadgeState='processing';
+  }
   else if(window._steerBadgeState==='processing'){ window._steerBadgeState=null; }
   if(!pending.length && window._steerBadgeState==='processing'){ window._steerBadgeState=null; }
   const badgeState=window._steerBadgeState||null;
@@ -2111,6 +2117,15 @@ function _removePendingSteerById(id){
       }
     }
     _renderPendingSteerArea();
+    // Greptile P2: deleting the last pending steer must recompute the
+    // badge — a stale "Steer processing" over an empty list is wrong.
+    // _renderPendingSteerArea already recomputes badgeState from the
+    // remaining entries; cancel any pending clear timer so an old
+    // promotion timer cannot hide a newer status either.
+    if(window._steerBadgeClearTimer){ clearTimeout(window._steerBadgeClearTimer); window._steerBadgeClearTimer=null; }
+    if(window._steerBadgeState==='processing' && !_steerPendingList().some(s=>!s.permanent)){
+      window._steerBadgeState=null; _renderPendingSteerArea();
+    }
     // The x button was just removed from the DOM, so focus is lost and the
     // composer's :focus-within outline disappears. Refocus the input to keep it.
     const inp=document.getElementById('msg'); if(inp) inp.focus();

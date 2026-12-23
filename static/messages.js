@@ -1705,7 +1705,13 @@ function _appendProvisionalUserRow(msg){
 function _yieldToPaint(){
   return new Promise(resolve=>{
     if(typeof requestAnimationFrame!=='function'){ setTimeout(resolve,0); return; }
-    requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()));
+    // Greptile P1: hidden tabs pause rAF — a send must not wait for a
+    // paint that never comes. Bounded fallback resolves after 100ms
+    // regardless (the paint wait is best-effort, not a gate).
+    let _done=false;
+    const _finish=()=>{ if(!_done){ _done=true; resolve(); } };
+    setTimeout(_finish,100);
+    requestAnimationFrame(()=>requestAnimationFrame(_finish));
   });
 }
 
@@ -2341,14 +2347,32 @@ async function send(){
     // 1247ms, red button 1721ms). Flipping the button red first is the
     // feedback the user needs while the turn is admitted; it costs ~11ms.
     try{ setBusy(true); }catch(_busyErr){ S.busy=true; if(typeof updateSendBtn==='function'){ try{ updateSendBtn(); }catch(_e2){} } }
+    // Joe's tail rule: if the reader is on the tail, the only way to lose
+    // it is a manual scroll. Capture the pin BEFORE the provisional row
+    // and the renderMessages() rebuild (which resets scroll) — then
+    // re-pin after the rebuild, so posting a prompt never drops a
+    // pinned reader off the tail.
+    const _wasPinnedBeforePush=(typeof _scrollPinned!=='undefined'&&_scrollPinned)
+      || (typeof _messageUserUnpinned==='undefined'||!_messageUserUnpinned);
     _appendProvisionalUserRow(userMsg);
     // Let the browser PAINT the red button + provisional row before the
     // expensive reconciliation blocks the main thread. Without this yield the row
     // is appended and stripped inside one synchronous task and never painted, so
     // Return gives no instant feedback (greptile P2 #4995485853).
     await _yieldToPaint();
-    renderMessages();
-    _stripProvisionalUserRows();
+    // Greptile P1: the paint yield lets the user switch chats. Recheck
+    // ownership — if the original chat is no longer on screen, skip the
+    // pane render/clear/re-pin (the send itself still proceeds below).
+    const _stillOnScreen=(typeof _isSessionCurrentPane==='function') ? _isSessionCurrentPane(activeSid) : true;
+    if(_stillOnScreen){
+      renderMessages();
+      _stripProvisionalUserRows();
+      if(_wasPinnedBeforePush && typeof _setMessageScrollToBottom==='function'){
+        try{ _setMessageScrollToBottom(true); }catch(_e){}
+      }
+    }else{
+      _stripProvisionalUserRows();
+    }
     // The prompt is now drawn in the stream — only now is it safe to clear the
     // composer. Clearing earlier made the text vanish for seconds.
     if(_composerEl){
@@ -6876,6 +6900,42 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     }
   }
 
+function _snapToTailIfPinned(snapshot){
+  try{
+    // Snapshot is captured BEFORE the render — the live flags can be
+    // reset by the restore itself, so the pre-render pinned state is
+    // the truth. Only a manual scroll breaks the pin.
+    if(snapshot&&snapshot.pinned!==true) return;
+    if(!snapshot&&(_messageUserUnpinned||!_scrollPinned)) return;
+    // Cancel the tail chase first — the COLD restore starts a glide
+    // from the clamped (near-top) scrollTop, and its accumulator would
+    // overwrite this snap every frame (the delayed jump + long scroll).
+    if(typeof _smoothFollowRAF!=='undefined'&&_smoothFollowRAF){ cancelAnimationFrame(_smoothFollowRAF); _smoothFollowRAF=0; }
+    if(typeof _settleRAF!=='undefined'&&_settleRAF){ cancelAnimationFrame(_settleRAF); }
+    const _el=document.getElementById('messages');
+    if(_el){
+      // Use the established tail floor when available, but reset it when
+      // the DOM shrank below it (a smaller render window) — a stale
+      // floor would snap DOWN after the shrink's UP clamp. Same rule
+      // as the chase's LARGE-DIP RESET.
+      const _rawMaxTop=Math.max(0,_el.scrollHeight-_el.clientHeight);
+      const _floor=(typeof _el.__smoothTailFloor==='number'&&isFinite(_el.__smoothTailFloor))?_el.__smoothTailFloor:0;
+      const _maxTop=(_floor>0 && _rawMaxTop<_floor-(typeof GLIDE_FLOOR_RESET_PX!=='undefined'?GLIDE_FLOOR_RESET_PX:1000))?_rawMaxTop:Math.max(_rawMaxTop,_floor);
+      if(typeof jumpToAbsolute==='function') jumpToAbsolute(_maxTop,{instant:true,pin:true});
+      else{
+        _el.scrollTop=_maxTop;
+        _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
+        _lastScrollTop=_el.scrollTop;_lastMessageClientHeight=_el.clientHeight;
+      }
+      // Reset the chase accumulator to the snapped position — a stale
+      // __smoothFollowPos (from the wipe-clamped position) would make
+      // the next chase write scrollTop back up, then glide down.
+      _el.__smoothFollowPos=_el.scrollTop;
+      _smoothFollowVel=0;_smoothFollowAccel=0;
+    } else if(typeof scrollToBottom==='function') scrollToBottom();
+  }catch(_){}
+}
+
   function _wireSSE(source){
     // Pinned means pinned: snap to maxTop synchronously after a settle
     // render. Only a manual scroll breaks the pin; an unpinned reader
@@ -6883,41 +6943,6 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     // fallback, and the settled-session recovery render — the delayed
     // recovery render otherwise restores a stale absolute position and
     // the reader jumps to the start, then the chase climbs back down.
-    function _snapToTailIfPinned(snapshot){
-      try{
-        // Snapshot is captured BEFORE the render — the live flags can be
-        // reset by the restore itself, so the pre-render pinned state is
-        // the truth. Only a manual scroll breaks the pin.
-        if(snapshot&&snapshot.pinned!==true) return;
-        if(!snapshot&&(_messageUserUnpinned||!_scrollPinned)) return;
-        // Cancel the tail chase first — the COLD restore starts a glide
-        // from the clamped (near-top) scrollTop, and its accumulator would
-        // overwrite this snap every frame (the delayed jump + long scroll).
-        if(typeof _smoothFollowRAF!=='undefined'&&_smoothFollowRAF){ cancelAnimationFrame(_smoothFollowRAF); _smoothFollowRAF=0; }
-        if(typeof _settleRAF!=='undefined'&&_settleRAF){ cancelAnimationFrame(_settleRAF); }
-        const _el=document.getElementById('messages');
-        if(_el){
-          // Use the established tail floor when available, but reset it when
-          // the DOM shrank below it (a smaller render window) — a stale
-          // floor would snap DOWN after the shrink's UP clamp. Same rule
-          // as the chase's LARGE-DIP RESET.
-          const _rawMaxTop=Math.max(0,_el.scrollHeight-_el.clientHeight);
-          const _floor=(typeof _el.__smoothTailFloor==='number'&&isFinite(_el.__smoothTailFloor))?_el.__smoothTailFloor:0;
-          const _maxTop=(_floor>0 && _rawMaxTop<_floor-(typeof GLIDE_FLOOR_RESET_PX!=='undefined'?GLIDE_FLOOR_RESET_PX:1000))?_rawMaxTop:Math.max(_rawMaxTop,_floor);
-          if(typeof jumpToAbsolute==='function') jumpToAbsolute(_maxTop,{instant:true,pin:true});
-          else{
-            _el.scrollTop=_maxTop;
-            _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
-            _lastScrollTop=_el.scrollTop;_lastMessageClientHeight=_el.clientHeight;
-          }
-          // Reset the chase accumulator to the snapped position — a stale
-          // __smoothFollowPos (from the wipe-clamped position) would make
-          // the next chase write scrollTop back up, then glide down.
-          _el.__smoothFollowPos=_el.scrollTop;
-          _smoothFollowVel=0;_smoothFollowAccel=0;
-        } else if(typeof scrollToBottom==='function') scrollToBottom();
-      }catch(_){}
-    }
     const existingLive=LIVE_STREAMS[activeSid];
     if(existingLive&&existingLive.source&&existingLive.source!==source){
       if(typeof existingLive.dispose==='function') existingLive.dispose(true);
@@ -7593,7 +7618,13 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       _cancelThrottledSnapshotTimer();
       const _doneData=JSON.parse(e.data);
       const _doneEvent=e;
+      const _doneStreamId=streamId;
       const _finishDone=()=>{
+        // Greptile P2: the fade delay lets the user switch chats. Only
+        // act if this stream still owns the pane — otherwise A's
+        // delayed cleanup would remove B's boxes/scroll.
+        if(typeof _isSessionCurrentPane==='function' && !_isSessionCurrentPane(activeSid)) return;
+        if(typeof S!=='undefined' && S.activeStreamId && S.activeStreamId!==_doneStreamId) return;
         // Bug A fix: cancel any pending rAF and mark stream finalized before
         // the DOM is settled by renderMessages, so no trailing token/reasoning rAF
         // can reintroduce a stale thinking card or duplicate content.

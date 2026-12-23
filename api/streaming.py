@@ -16943,7 +16943,11 @@ def _run_agent_streaming(
             # drain suppresses emission via _webui_steer_emit=None. Installed once
             # per agent (cached agents keep the wrap across turns; only the
             # per-turn emitter below is refreshed).
-            if not getattr(agent, '_webui_steer_drain_wrapped', False):
+            # Greptile P1: install the wrapper only when the agent actually
+            # has a callable _drain_pending_steer — legacy agents without
+            # it must not fail before run_conversation().
+            if not getattr(agent, '_webui_steer_drain_wrapped', False) \
+               and callable(getattr(agent, '_drain_pending_steer', None)):
                 _orig_steer_drain = agent._drain_pending_steer
 
                 def _webui_drain_with_emit():
@@ -20033,6 +20037,7 @@ def _steer_bound_stream(sid: str, stream_id: str, text: str) -> dict | None:
     """
     from api import config as cfg
 
+    _pending_acceptance = None
     with cfg.STREAMS_LOCK:
         agent = cfg.AGENT_INSTANCES.get(stream_id)
         owner = cfg.stream_owner_session_id(stream_id)
@@ -20072,9 +20077,14 @@ def _steer_bound_stream(sid: str, stream_id: str, text: str) -> dict | None:
         except Exception:
             logger.debug("Stream-bound steer failed for session %s", sid, exc_info=True)
             return {"accepted": False, "fallback": "steer_error", "stream_id": stream_id}
-        if accepted:
-            _emit_acceptance(agent, text)
-        return {"accepted": accepted, "fallback": None, "stream_id": stream_id}
+        # Greptile P1: _emit_acceptance() calls put() (journal writes) —
+        # publishing under STREAMS_LOCK delays Stop across chats. Defer
+        # the emission until after the lock is released.
+        _pending_acceptance = (agent, text) if accepted else None
+        result = {"accepted": accepted, "fallback": None, "stream_id": stream_id}
+    if _pending_acceptance:
+        _emit_acceptance(*_pending_acceptance)
+    return result
 
 
 def _deliver_gateway_steer(sid: str, result: dict, text: str) -> dict:
@@ -20268,6 +20278,7 @@ def _handle_chat_steer(handler, body: dict) -> bool:
     # owns this run: Gateway resolves to its own outcome, the explicit local
     # tag may enqueue, and a missing, empty, or foreign backend fails closed.
     result = {"accepted": False, "fallback": "stream_dead", "stream_id": None}
+    _pending_acceptance = None
     with _cfg.STREAMS_LOCK:
         if active_stream_id in _cfg.STREAMS:
             owner = _cfg.stream_owner_session_id(active_stream_id)
@@ -20293,11 +20304,13 @@ def _handle_chat_steer(handler, body: dict) -> bool:
                         result = {"accepted": False, "fallback": "steer_error",
                                   "stream_id": active_stream_id}
                     else:
-                        if accepted:
-                            _emit_acceptance(agent, text)
+                        # Greptile P1: defer _emit_acceptance() until after
+                        # STREAMS_LOCK is released (put() does journal writes).
+                        _pending_acceptance = (agent, text) if accepted else None
                         result = {"accepted": accepted, "fallback": None,
                                   "stream_id": active_stream_id}
-
+    if _pending_acceptance:
+        _emit_acceptance(*_pending_acceptance)
     return j(handler, _deliver_steer_with_tombstone(sid, result, text))
 
 

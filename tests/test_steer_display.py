@@ -392,12 +392,12 @@ def test_steer_acceptance_emits_delivered():
 
     assert "def _emit_acceptance(agent, text: str)" in streaming_py, "acceptance emitter helper missing"
     assert "_webui_steer_emitted" in streaming_py, "acceptance/drain dedupe set missing"
-    # Stream-bound path emits on acceptance (8/12-space indent).
-    assert "if accepted:\n            _emit_acceptance(agent, text)" in streaming_py, \
-        "stream-bound steer does not emit steer_delivered at acceptance"
-    # Cache-only path emits on acceptance (24/28-space indent).
-    assert "if accepted:\n                            _emit_acceptance(agent, text)" in streaming_py, \
-        "cache-only steer does not emit steer_delivered at acceptance"
+    # Stream-bound and cache-only paths emit on acceptance, deferred
+    # until after STREAMS_LOCK is released (put() does journal writes).
+    assert streaming_py.count("_pending_acceptance = (agent, text) if accepted else None") == 2, \
+        "both steer paths must defer acceptance emission past the lock"
+    assert streaming_py.count("if _pending_acceptance:\n        _emit_acceptance(*_pending_acceptance)") == 2, \
+        "deferred acceptance emission must fire after lock release"
 
 
 def test_steer_inline_box_at_stream_end_ordering():
