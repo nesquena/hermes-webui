@@ -15121,16 +15121,26 @@ def _run_agent_streaming(
             drain = getattr(target, '_drain_pending_steer', None)
             text = drain() if callable(drain) else None
             if text:
-                leftovers.append(str(text))
+                # One leftover event PER steer (not one joined blob): a joined
+                # blob loses per-steer identity, so on cancel the 2nd pending
+                # steer never gets restored. Split into parts like the drain.
+                try:
+                    from agent.interrupt_control import last_drained_steer_parts
+                    _parts = [str(p or '').strip() for p, _v in
+                              last_drained_steer_parts(agent, text) if str(p or '').strip()]
+                except Exception:
+                    _parts = [str(text)]
+                leftovers.extend(_parts)
         except Exception:
             logger.debug("Failed to drain pending steer for session %s", session_id)
         finally:
             if _suppressee is not None:
                 _suppressee._webui_steer_emit = _prev_emit
-        if leftovers:
-            put('pending_steer_leftover', {
-                'session_id': session_id, 'text': '\n'.join(leftovers),
-            })
+        for _leftover in leftovers:
+            if _leftover:
+                put('pending_steer_leftover', {
+                    'session_id': session_id, 'text': _leftover,
+                })
 
     def put(event, data):
         nonlocal _stream_end_published

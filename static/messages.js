@@ -6895,22 +6895,66 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     const _stopSteerProcessing=()=>{
       if(_steerProcessingTimer){clearTimeout(_steerProcessingTimer);_steerProcessingTimer=null;}
     };
-    const _startSteerProcessing=(n)=>{
+    const _startSteerProcessing=(n, key)=>{
+      // Prompt processing pauses while a steer is being processed — no
+      // interleaving. Resumes after the 10s window.
+      _stopProcessingPromptHeartbeat();
       _stopSteerProcessing();
       let _ticks=0;
       const _steerTick=()=>{
         if(_terminalStateReached||_streamFinalized) return;
-        // Into assistantText (source text), not raw DOM — survives rebuilds.
+        // After the FINAL FORM: append into the DOM immediately after the
+        // inline steer box, not into assistantText (which renders ABOVE
+        // the box). Buffered so rebuilds can re-append them.
         try{
-          assistantText+=(assistantText&&!assistantText.endsWith('\n')?'\n':'')+'Processing Steer '+n+' …\n';
-          if(typeof syncInflightAssistantMessage==='function') syncInflightAssistantMessage();
-          if(typeof _scheduleRender==='function') _scheduleRender();
+          const _lt=document.getElementById('liveAssistantTurn');
+          const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
+          const _box=_blocks&&key?_blocks.querySelector('[data-steer-inline="'+key+'"]'):null;
+          const _text='Processing Steer '+n+' …';
+          if(!window._processingSteerBuffer) window._processingSteerBuffer=[];
+          window._processingSteerBuffer.push({key:key||'',text:_text});
+          if(_box){
+            const _line=document.createElement('div');
+            _line.className='processing-steer-line';
+            _line.textContent=_text;
+            _box.insertAdjacentElement('afterend',_line);
+          }
         }catch(_){}
         _ticks++;
         if(_ticks<10) _steerProcessingTimer=setTimeout(_steerTick,1000);
-        else _steerProcessingTimer=null;
+        else{
+          _steerProcessingTimer=null;
+          // Steer window done: prompt processing resumes.
+          if(!_terminalStateReached&&!_streamFinalized) _processingPromptTimer=setTimeout(_processingPromptTick,1000);
+        }
       };
       _steerProcessingTimer=setTimeout(_steerTick,1000);
+    };
+    // Re-append buffered Processing Steer lines after a renderMessages
+    // rebuild wiped the live turn (called from _reappendSteerIndicator's
+    // rAF, after its renderMessages).
+    window.__reappendProcessingSteerLines=()=>{
+      try{
+        const buf=window._processingSteerBuffer||[];
+        if(!buf.length) return;
+        const _lt=document.getElementById('liveAssistantTurn');
+        const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
+        if(!_blocks) return;
+        // Clear stale copies first (rebuild may have kept some).
+        _blocks.querySelectorAll('.processing-steer-line').forEach(e=>e.remove());
+        const byKey={};
+        buf.forEach(b=>{(byKey[b.key]=byKey[b.key]||[]).push(b.text);});
+        for(const k of Object.keys(byKey)){
+          const _box=_blocks.querySelector('[data-steer-inline="'+k+'"]');
+          if(!_box) continue;
+          byKey[k].forEach(t=>{
+            const _line=document.createElement('div');
+            _line.className='processing-steer-line';
+            _line.textContent=t;
+            _box.insertAdjacentElement('afterend',_line);
+          });
+        }
+      }catch(_){}
     };
 
     // Note on #631 Bug B: the original PR description stated the server
@@ -7817,6 +7861,13 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         const txt=String(d.text||'').trim();
         if(!txt||sid!==activeSid) return;
         _applyToAnchor('pending_steer_leftover',d,e);
+        // Joe (2026-12-22): a pending steer on cancel must never be lost —
+        // it goes into the permanent stream or back into the prompt box.
+        // Restore it into the pending box (dedupe keeps an existing entry;
+        // re-adds one that was dropped), so it stays editable.
+        try{
+          if(typeof _showSteerIndicator==='function') _showSteerIndicator(txt);
+        }catch(_){}
         if(typeof queueSessionMessage==='function'){
           const _modelState=_chatPayloadModelState();
           queueSessionMessage(sid,{
@@ -7886,11 +7937,14 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         // the pre-steer text. The S.messages copy stays hidden while the live turn
         // owns the stream (ui.js isPending guard); on settle the persisted row
         // takes over at its server-side position.
+        let _steerInlineKey='';
         try{
           const _lt=document.getElementById('liveAssistantTurn');
           const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
+          _steerInlineKey='';
           if(_blocks){
             const _key=txt.slice(0,60).toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,30);
+            _steerInlineKey=_key;
             if(_key&&!_blocks.querySelector('[data-steer-inline="'+_key+'"]')){
               const _box=document.createElement('div');
               _box.className='steer-permanent-box steer-inline-box';
@@ -7919,9 +7973,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         else if(typeof renderMessages==='function'){ try{ renderMessages({preserveScroll:true}); }catch(_e){} }
         // Promoted: the pending badge disappears (above) and the steer is
         // now being acted on — show "Processing Steer N" once per second
-        // for ten seconds in the main stream (one steer at a time).
+        // for ten seconds in the main stream, AFTER the final form
+        // (one steer at a time).
         _steerProcessingCount++;
-        if(typeof _startSteerProcessing==='function') _startSteerProcessing(_steerProcessingCount);
+        if(typeof _startSteerProcessing==='function') _startSteerProcessing(_steerProcessingCount, _steerInlineKey||'');
         // Joe steer bug #3: keep a pinned reader glued to the live tail through the
         // promo rebuild. _reappendSteerIndicator schedules renderMessages on the
         // next rAF; a nested second rAF runs AFTER that rebuild. The promo rebuild

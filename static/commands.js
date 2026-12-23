@@ -2187,6 +2187,9 @@ function _reappendSteerIndicator(){
       // manually unpinned, so the rebuild snaps to the bottom and the reader
       // sees a brief up/down vibration as the transcript re-grows (Joe, 2026-12-21).
       if(typeof renderMessages==='function'){ try{ renderMessages({preserveScroll:true}); }catch(_e){} }
+      // Re-append buffered "Processing Steer N" lines after the rebuild wiped
+      // the live turn (they belong after the final form, not in assistantText).
+      requestAnimationFrame(()=>{ if(typeof window.__reappendProcessingSteerLines==='function') window.__reappendProcessingSteerLines(); });
     });
   }
 }

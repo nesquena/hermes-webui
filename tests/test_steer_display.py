@@ -720,6 +720,29 @@ def test_pending_removal_gated_on_drain_promotion():
         "drain handler must flag the steer before re-appending indicators"
 
 
+def test_leftover_per_steer_and_pending_restore():
+    """Joe (2026-12-22): on cancel, pending steers must never be lost —
+    each goes into the permanent stream or back into the prompt box.
+    The backend settle emits one pending_steer_leftover PER steer (no
+    joined blob), and the frontend restores each into the pending box.
+    """
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    py = (root / "api" / "streaming.py").read_text(encoding="utf-8")
+    msgs = (root / "static" / "messages.js").read_text(encoding="utf-8")
+    settle_idx = py.index("def _settle_pending_steer")
+    settle = py[settle_idx:settle_idx + 4000]
+    assert "'\\n'.join(leftovers)" not in settle, \
+        "settle must not join leftovers into one blob"
+    assert "for _leftover in leftovers:" in settle, \
+        "settle must emit one leftover event per steer"
+    # Frontend restores each leftover into the pending box.
+    leftover_idx = msgs.index("source.addEventListener('pending_steer_leftover'")
+    handler = msgs[leftover_idx:leftover_idx + 1500]
+    assert "_showSteerIndicator(txt)" in handler, \
+        "leftover handler must restore the steer into the pending box"
+
+
 def test_processing_prompt_heartbeat_wiring():
     """Joe (2026-12-22): while busy processing the main prompt, output
     'Processing Prompt' about once a second into the permanent stream (the live
@@ -746,13 +769,20 @@ def test_processing_prompt_heartbeat_wiring():
     assert "_stopProcessingPromptHeartbeat();" in msgs[err_idx:err_idx + 300], \
         "error handler must stop the heartbeat"
     # Per-steer: promotion starts a 10-second "Processing Steer N" once-per-second
-    # timer into assistantText (one steer at a time).
-    assert "_startSteerProcessing(_steerProcessingCount)" in msgs, \
-        "drain promotion must start the per-steer processing timer"
-    assert "'Processing Steer '+n+' …\\n'" in wire, \
-        "per-steer line must append into assistantText"
+    # timer AFTER the final form (DOM after the inline box, buffered for
+    # rebuild re-append); Prompt heartbeat pauses during the window.
+    assert "_startSteerProcessing(_steerProcessingCount, _steerInlineKey||'')" in msgs, \
+        "drain promotion must start the per-steer processing timer with the box key"
+    assert "_box.insertAdjacentElement('afterend',_line)" in wire, \
+        "Processing Steer lines must go after the final form, not in assistantText"
+    assert "window._processingSteerBuffer.push" in wire, \
+        "Processing Steer lines must be buffered for rebuild re-append"
+    assert "window.__reappendProcessingSteerLines" in msgs, \
+        "rebuilds must re-append buffered Processing Steer lines"
     assert "if(_ticks<10)" in wire, \
         "per-steer processing must run ten seconds then stop"
+    assert "_stopProcessingPromptHeartbeat();" in wire, \
+        "Prompt heartbeat must pause while a steer is being processed"
     assert "_stopSteerProcessing();" in msgs[done_idx:done_idx + 200], \
         "done handler must stop the per-steer timer"
     assert "_stopSteerProcessing();" in msgs[err_idx:err_idx + 300], \
