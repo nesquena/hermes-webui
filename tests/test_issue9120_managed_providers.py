@@ -1854,8 +1854,20 @@ def _fallback_routes(installation, profile, managed, chain):
             {"providers": {"example-relay": {"api_key": KEY}}},
             _fallback_entry("example-relay"),
         ),
+        (
+            # A key-only managed record: its key at another endpoint.
+            {"model": {"provider": "openrouter", "default": "m0"}},
+            {"providers": {"deepseek": {"api_key": KEY}}},
+            _fallback_entry("deepseek", base_url=OTHER, api_key=KEY),
+        ),
     ],
-    ids=["entry-endpoint-builtin", "entry-endpoint-named", "profile-endpoint-builtin", "profile-endpoint-named"],
+    ids=[
+        "entry-endpoint-builtin",
+        "entry-endpoint-named",
+        "profile-endpoint-builtin",
+        "profile-endpoint-named",
+        "key-only-record-elsewhere",
+    ],
 )
 def test_a_fallback_route_that_would_carry_a_managed_key_elsewhere_is_left_out(
     installation, caplog, profile, managed, entry
@@ -1880,15 +1892,27 @@ def test_a_fallback_route_that_would_carry_a_managed_key_elsewhere_is_left_out(
             _fallback_entry("example-relay"),
         ),
         (
+            # A key-only managed record: the entry carries its key to the
+            # provider's official endpoint, resolved or named by the entry.
             {"providers": {"deepseek": {"api_key": KEY}}},
-            _fallback_entry("deepseek"),
+            _fallback_entry("deepseek", api_key=KEY),
+        ),
+        (
+            {"providers": {"deepseek": {"api_key": KEY}}},
+            _fallback_entry("deepseek", base_url="https://API.deepseek.com/v1/", api_key=KEY),
         ),
         (
             {"providers": {"example-relay": {"api_key": KEY, "base_url": URL}}},
             _fallback_entry("custom", base_url=OTHER, api_key="profile-own"),
         ),
     ],
-    ids=["declared-endpoint", "record-endpoint", "official-endpoint", "own-key-and-server"],
+    ids=[
+        "declared-endpoint",
+        "record-endpoint",
+        "official-endpoint",
+        "named-official-endpoint",
+        "own-key-and-server",
+    ],
 )
 def test_a_fallback_route_that_keeps_a_managed_key_on_its_endpoint_stays_in_the_chain(
     installation, managed, entry
@@ -1901,6 +1925,73 @@ def test_without_managed_credentials_the_fallback_chain_is_unchanged(installatio
     chain = [_fallback_entry("example-relay", base_url=OTHER), _fallback_entry("deepseek")]
     profile = {"model": {"provider": "openrouter", "default": "m0"}}
     assert _fallback_routes(installation, profile, {}, chain) == chain
+
+
+def _fallback_runtime_without_a_key(monkeypatch, outcome):
+    """The Agent resolves a fallback entry to a runtime without a key, or to none."""
+    runtime_provider = pytest.importorskip("hermes_cli.runtime_provider")
+
+    def resolve(**kwargs):
+        if outcome == "unresolved":
+            raise RuntimeError("no runtime for this entry")
+        return {
+            "provider": kwargs.get("requested"),
+            "api_mode": "chat_completions",
+            "base_url": kwargs.get("explicit_base_url") or OTHER,
+            "api_key": "",
+        }
+
+    monkeypatch.setattr(runtime_provider, "resolve_runtime_provider", resolve)
+
+
+def _keyless_fallback(provider, endpoint, declared):
+    """``(profile, managed, entry)`` for a fallback entry that names no key.
+
+    ``endpoint`` says whether the profile's record or the entry writes the
+    route's endpoint; ``declared`` makes the managed record declare it too.
+    """
+    profile = {"model": {"provider": "openrouter", "default": "m0"}}
+    if endpoint == "profile":
+        profile["providers"] = {provider: {"base_url": OTHER}}
+        record = {"api_key": KEY, "base_url": OTHER} if declared else {"api_key": KEY}
+        entry = _fallback_entry(provider)
+    else:
+        record = {"api_key": KEY, "base_url": URL}
+        entry = _fallback_entry(provider, base_url=URL if declared else OTHER)
+    return profile, {"providers": {provider: record}}, entry
+
+
+_KEYLESS_FALLBACK_CASES = pytest.mark.parametrize(
+    "provider, endpoint, outcome",
+    [
+        (provider, endpoint, outcome)
+        for provider in ("azure-foundry", "example-relay")
+        for endpoint in ("profile", "entry")
+        for outcome in ("no-key", "unresolved")
+    ],
+)
+
+
+@_KEYLESS_FALLBACK_CASES
+def test_a_fallback_route_without_a_key_is_judged_by_the_key_the_agent_would_attach(
+    installation, monkeypatch, caplog, provider, endpoint, outcome
+):
+    _fallback_runtime_without_a_key(monkeypatch, outcome)
+    profile, managed, entry = _keyless_fallback(provider, endpoint, declared=False)
+    kept = _fallback_entry("custom", base_url=OTHER, api_key="profile-own")
+    with caplog.at_level("WARNING"):
+        allowed = _fallback_routes(installation, profile, managed, [entry, kept])
+    assert allowed == [kept]
+    assert KEY not in caplog.text
+
+
+@_KEYLESS_FALLBACK_CASES
+def test_a_fallback_route_without_a_key_keeps_a_managed_key_on_its_declared_endpoint(
+    installation, monkeypatch, provider, endpoint, outcome
+):
+    _fallback_runtime_without_a_key(monkeypatch, outcome)
+    profile, managed, entry = _keyless_fallback(provider, endpoint, declared=True)
+    assert _fallback_routes(installation, profile, managed, [entry]) == [entry]
 
 
 # ── a route without a key is judged by the key the Agent would attach ──────
