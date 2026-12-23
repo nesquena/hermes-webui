@@ -6724,6 +6724,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       const parsed=_cachedParsed&&_cachedParsedText===assistantText&&_cachedParsedReasoning===liveReasoningText ? _cachedParsed : _parseStreamState();
       _cachedParsed=null;
       _renderLiveThinking(parsed);
+      // Restore inline steer boxes (at recorded index) + Processing Steer
+      // lines after EVERY live render — heartbeat/token rebuilds wipe them
+      // otherwise, pushing the final form down (Joe, 2026-12-22).
+      if(typeof window.__reappendProcessingSteerLines==='function') window.__reappendProcessingSteerLines();
       const displayText = segmentStart===0
         ? parsed.displayText                          // first segment: uses think-tag stripping
         : _stripXmlToolCalls(assistantText.slice(segmentStart));

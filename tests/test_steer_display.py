@@ -772,6 +772,21 @@ def test_inline_box_position_preserved_and_cancel_preserves():
         "cancel must preserve the live turn content into S.messages"
 
 
+def test_restore_after_every_live_render():
+    """Joe (2026-12-22): the final form and Processing Steer lines must
+    survive EVERY live render — heartbeat/token rebuilds wipe the live
+    turn blocks, so the restore must run after _renderLiveThinking, not
+    only on promotion rebuilds (otherwise prompt processing pushes the
+    final form down).
+    """
+    from pathlib import Path
+    msgs = (Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
+    idx = msgs.index("_renderLiveThinking(parsed);")
+    after = msgs[idx:idx + 400]
+    assert "window.__reappendProcessingSteerLines()" in after, \
+        "every live render must restore inline boxes + Processing Steer lines"
+
+
 def test_processing_prompt_heartbeat_wiring():
     """Joe (2026-12-22): while busy processing the main prompt, output
     'Processing Prompt' about once a second into the permanent stream (the live
