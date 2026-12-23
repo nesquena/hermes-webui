@@ -787,6 +787,25 @@ def test_restore_after_every_live_render():
         "every live render must restore inline boxes + Processing Steer lines"
 
 
+def test_settle_carries_promoted_steers():
+    """Joe (2026-12-22): drain-promoted steer rows must survive the settle
+    fetch — _restoreSettledSession replaces S.messages wholesale with the
+    durable tail, which can race the agent's append, dropping promoted
+    steers on cancel. Promoted rows missing from the tail are carried
+    forward (substring match, since durable rows carry the OOB wrapper).
+    """
+    from pathlib import Path
+    msgs = (Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
+    idx = msgs.index("async function _restoreSettledSession")
+    settle = msgs[idx:idx + 20000]
+    assert "window._steerDrainPromoted" in settle, \
+        "settle must carry drain-promoted steer rows forward"
+    assert "_resolvedMessages.splice(_insertAt,0,..._missing)" in settle, \
+        "missing promoted steers must be inserted before the last assistant row"
+    assert ".includes(_t)" in settle, \
+        "match must be substring (durable rows carry the OOB wrapper)"
+
+
 def test_processing_prompt_heartbeat_wiring():
     """Joe (2026-12-22): while busy processing the main prompt, output
     'Processing Prompt' about once a second into the permanent stream (the live

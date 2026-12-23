@@ -8871,6 +8871,28 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         const _resolvedMessages=_preserveCurrentTranscript
           ? [..._stagedMessages,..._currentVisibleMessages.slice(_truncatedRecovery?_stagedSuffixStart+_stagedMessages.length:_stagedMessages.length)]
           : _stagedMessages;
+        // Joe (2026-12-22): drain-promoted steer rows pushed into S.messages
+        // during the live turn must survive the settle fetch — the durable
+        // tail can race the agent's append, and replacing S.messages wholesale
+        // drops promoted steers on cancel. Carry forward any drain-promoted
+        // user rows missing from the fetched tail (before the last assistant
+        // row, so they precede the response).
+        try{
+          const _promotedTexts=new Set();
+          if(window._steerDrainPromoted) window._steerDrainPromoted.forEach(t=>_promotedTexts.add(String(t||'').trim().toLowerCase()));
+          const _have=new Set(_resolvedMessages.map(m=>String(m&&m.content||'').trim().toLowerCase()));
+          // Durable steer rows carry the [OUT-OF-BAND] wrapper, so match by
+          // substring to avoid duplicating an already-durable row.
+          const _missing=_currentMessages.filter(m=>{
+            const _t=String(m&&m.content||'').trim().toLowerCase();
+            return m&&m.role==='user'&&_promotedTexts.has(_t)&&!_resolvedMessages.some(r=>String(r&&r.content||'').toLowerCase().includes(_t));
+          });
+          if(_missing.length){
+            const _lastAsstIdx=_resolvedMessages.map((m,i)=>({m,i})).filter(x=>x.m&&x.m.role==='assistant').pop();
+            const _insertAt=_lastAsstIdx?_lastAsstIdx.i:_resolvedMessages.length;
+            _resolvedMessages.splice(_insertAt,0,..._missing);
+          }
+        }catch(_){}
         S.messages=_filterRecoveryControlMessages(_resolvedMessages || []);
         _attachProjectedAnchorSceneToLastAssistant(S.messages);
         if(typeof _hydrateTodosFromSession==='function') _hydrateTodosFromSession(S.session);
