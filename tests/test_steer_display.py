@@ -850,6 +850,16 @@ def test_heartbeat_log_durable():
         "done handler must persist the heartbeat log before _finishDone"
 
 
+def test_processing_log_is_steer_test_only_and_not_at_tail():
+    from pathlib import Path
+    msgs = (Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
+    pl = msgs[msgs.index("window._renderProcessingLog=()=>{"):]
+    assert "if(typeof _steerTestMode!=='function'||!_steerTestMode()) return;" in pl[:400], \
+        "processing-log block must be steer-test only"
+    assert "_inner.insertBefore(_block,_last)" in pl, \
+        "block must be inserted before the last child so the tail stays on permanent content"
+
+
 def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line():
     from pathlib import Path
     msgs = (Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")

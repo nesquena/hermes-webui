@@ -6933,9 +6933,13 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         if(S.session) S.session.processing_log=_log;
       }catch(_){}
     };
-    // Render the durable processing_log (from the session projection) as a
-    // block at the end of the transcript after a settle render.
+    // Render the durable processing_log (from the session projection) after
+    // a settle render — steer-test only (normal processing shows neither
+    // the live lines nor this block). Insert BEFORE the last child so the
+    // tail stays on the permanent content (the assistant answer), not on
+    // a block of transient 'Processing Prompt …' lines.
     window._renderProcessingLog=()=>{
+      if(typeof _steerTestMode!=='function'||!_steerTestMode()) return;
       try{
         const _log=(S.session&&Array.isArray(S.session.processing_log)&&S.session.processing_log.length)?S.session.processing_log:(window._postedHeartbeatLog||[]);
         if(!_log.length) return;
@@ -6949,7 +6953,9 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           _line.textContent=t;
           _block.appendChild(_line);
         });
-        _inner.appendChild(_block);
+        const _last=_inner.lastElementChild;
+        if(_last) _inner.insertBefore(_block,_last);
+        else _inner.appendChild(_block);
       }catch(_){}
     };
     const _processingPromptTick=()=>{
