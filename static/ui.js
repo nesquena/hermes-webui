@@ -22991,6 +22991,16 @@ function _restoreMessageScrollSnapshotSameFrame(snapshot){
     return;
   }
   if(_restorePinnedMessageScrollSnapshot(snapshot)) return;
+  // Pinned means pinned: never anchor-restore (it can move the viewport
+  // up a few px to align a row, then the recheck glides back down).
+  if(snapshot&&snapshot.pinned===true){
+    _programmaticScroll=true;_programmaticScrollSetAt=performance.now();
+    const _maxTop=Math.max(0,el.scrollHeight-el.clientHeight);
+    el.scrollTop=_maxTop;
+    _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
+    _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
+    return;
+  }
   // A delayed rAF restore must not overwrite a position the reader changed
   // after capture. Recent-intent timestamps are lossy; the generation is
   // monotonic and therefore preserves snapshot ownership exactly.
