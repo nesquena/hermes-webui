@@ -1,7 +1,10 @@
 import pytest
+from tests import test_issue9120_managed_providers as _managed
 from tests.test_issue9120_managed_providers import (
-    KEY, URL, _manage, chat_as, installation, write_yaml,
+    KEY, URL, _manage, chat_as, write_yaml,
 )
+
+installation = _managed.installation  # the shared fixture, re-exported for this module
 
 OFFICE = "http://office-box:11434/v1"
 MINE = "http://localhost:11434/v1"
