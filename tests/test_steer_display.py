@@ -909,9 +909,15 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
         "done/recovery must keep the render window bounded (issue #8989)"
     assert "if(typeof _resetAssistantSegment==='function'){ try{ _resetAssistantSegment(); }catch(_){} }" in msgs, \
         "drain promotion must force a new live segment below the steer box (issue #9520)"
-    # Joe's pending-still-shown bug: a drain-flagged steer whose inline
-    # box is in the live turn IS committed to the stream, even before the
-    # persisted row lands in S.messages — promotion must accept either.
+    # Joe's order bug (live): previous-run inline boxes must not be
+    # restored into the NEW turn — they belong to persisted rows.
+    assert "streamId:(typeof S!=='undefined'&&S.activeStreamId)||null" in msgs, \
+        "inline boxes must record their run's stream id"
+    assert "boxes[k].streamId!==_curStreamId" in msgs, \
+        "restore must skip previous-run boxes (newest prompt must be last)"
+    # Joe's pending bug: restored boxes must re-trigger promotion.
+    assert "Restored boxes are committed to the stream — re-run promotion" in msgs, \
+        "restore must re-run _reappendSteerIndicator after landing boxes"
     assert "function _steerInlineBoxPresent(s){" in cmds, \
         "promotion must accept the DOM inline box, not only S.messages"
     assert "(_steerIsRendered(s)||_steerInlineBoxPresent(s))" in cmds, \

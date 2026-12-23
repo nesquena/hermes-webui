@@ -7076,7 +7076,14 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         // Restore missing inline boxes after the recorded segment count
         // (stable across rebuilds), not at the bottom.
         const boxes=window._steerInlineBoxes||{};
+        const _curStreamId=(typeof S!=='undefined'&&S.activeStreamId)||null;
         for(const k of Object.keys(boxes)){
+          // Previous-run boxes belong to the persisted rows (rendered by
+          // renderMessages after settle) — restoring them into the NEW
+          // turn puts the previous prompt's steers below the newest
+          // prompt (Joe's order bug). Only restore boxes from the
+          // current run.
+          if(boxes[k].streamId && _curStreamId && boxes[k].streamId!==_curStreamId) continue;
           if(_blocks.querySelector('[data-steer-inline="'+k+'"]')) continue;
           const _box=document.createElement('div');
           _box.className='msg-row';
@@ -7137,6 +7144,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             _blocks.appendChild(_line);
           });
         }
+        // Restored boxes are committed to the stream — re-run promotion
+        // so pending entries whose box just landed leave the pending box
+        // (otherwise a committed steer stays shown as pending).
+        if(typeof _reappendSteerIndicator==='function'){ try{ _reappendSteerIndicator(); }catch(_){} }
       }catch(_){}
     };
 
@@ -8100,7 +8111,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
               // had rendered yet (segCount 0), the restore places the box
               // by the text boundary instead of below all later text.
               if(!window._steerInlineBoxes) window._steerInlineBoxes={};
-              window._steerInlineBoxes[_key]={text:txt,segCount:_blocks.querySelectorAll('.assistant-segment').length,textLen:(typeof assistantText==='string'?assistantText.length:0)};
+              window._steerInlineBoxes[_key]={text:txt,segCount:_blocks.querySelectorAll('.assistant-segment').length,textLen:(typeof assistantText==='string'?assistantText.length:0),streamId:(typeof S!=='undefined'&&S.activeStreamId)||null};
               // Render exactly like a normal user prompt row (msg-row +
               // msg-body + the small yellow Steer badge) — not a distinct
               // bordered box (Joe: steers must show in the stream the same
