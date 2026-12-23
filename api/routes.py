@@ -28439,6 +28439,7 @@ def _handle_session_sse_stream(handler, parsed):
             recover_stream_id = active_stream_id_for_session(sid)
             captured_stream_id = None
             captured_pending_started_at = None
+            snapshot_taken = False
             if recover_stream_id:
                 recover_session = None
                 try:
@@ -28451,13 +28452,22 @@ def _handle_session_sse_stream(handler, parsed):
                     )
                 if recover_session is not None:
                     try:
-                        with _get_session_agent_lock(sid):
-                            captured_stream_id = getattr(
-                                recover_session, "active_stream_id", None
-                            )
-                            captured_pending_started_at = getattr(
-                                recover_session, "pending_started_at", None
-                            )
+                        # The per-session agent lock is held across slow worker
+                        # work (e.g. credential retry provider calls and
+                        # periodic checkpoints) and the SSE handler has a
+                        # subscriber lease; fail closed instead of stalling.
+                        session_lock = _get_session_agent_lock(sid)
+                        if session_lock.acquire(blocking=False):
+                            try:
+                                captured_stream_id = getattr(
+                                    recover_session, "active_stream_id", None
+                                )
+                                captured_pending_started_at = getattr(
+                                    recover_session, "pending_started_at", None
+                                )
+                                snapshot_taken = True
+                            finally:
+                                session_lock.release()
                     except Exception:
                         logger.debug(
                             "session-stream recovery snapshot failed for %s",
@@ -28466,7 +28476,8 @@ def _handle_session_sse_stream(handler, parsed):
                         )
                         captured_stream_id = None
                         captured_pending_started_at = None
-                if captured_stream_id is None:
+                        snapshot_taken = False
+                if snapshot_taken and captured_stream_id is None:
                     # A metadata stub or an externally owned run may not carry
                     # an active stream id; fall back to the live registry so
                     # existing recovery still works. There is no session-side
@@ -28481,6 +28492,7 @@ def _handle_session_sse_stream(handler, parsed):
             # below own the reconnect.
             snapshot_is_coherent = bool(
                 recover_stream_id
+                and snapshot_taken
                 and captured_stream_id == recover_stream_id
                 and active_stream_id_for_session(sid) == recover_stream_id
             )

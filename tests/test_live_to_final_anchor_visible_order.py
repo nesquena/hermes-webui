@@ -487,11 +487,16 @@ def test_server_started_turn_payload_carries_pending_started_at():
     # #9563: the on-subscribe recovery takes ONE session snapshot — the stream id
     # and the pending start timestamp are read together under the per-session
     # agent lock — and the frame carries that captured value. The session read
-    # still runs outside the lock so admission is never blocked by recovery.
+    # still runs outside the lock so admission is never blocked by recovery, and
+    # the lock is only taken without waiting: a held agent lock (a live worker
+    # across a credential retry or checkpoint save) must not stall the SSE
+    # handler's subscriber lease, so the recovery fails closed instead.
     recovery = ROUTES_PY.split('"source": "subscribe_recovery"', 1)[0]
     block = recovery.rsplit("recover_stream_id = active_stream_id_for_session(sid)", 1)[-1]
     assert "recover_session = get_session(sid, metadata_only=True)" in block
-    assert "with _get_session_agent_lock(sid):" in block
+    assert "session_lock = _get_session_agent_lock(sid)" in block
+    assert "if session_lock.acquire(blocking=False):" in block
+    assert "with _get_session_agent_lock(sid):" not in block
     assert "captured_pending_started_at = getattr(" in block
     assert 'recover_session, "pending_started_at", None' in block
     assert "captured_stream_id = getattr(" in block

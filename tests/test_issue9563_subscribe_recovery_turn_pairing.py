@@ -279,3 +279,38 @@ def test_recovery_does_not_start_or_cancel_a_turn(monkeypatch):
     assert saved == []
     assert set(config.ACTIVE_RUNS) == active_before
     assert set(config.CANCEL_FLAGS) == cancel_before
+
+
+def test_subscribe_recovery_never_waits_for_a_held_session_lock(monkeypatch):
+    """(e) A busy per-session agent lock must not stall the subscription.
+
+    The agent lock is held by a live worker across slow work (the
+    returned-error credential retry runs the provider call under it, and the
+    periodic checkpoint writes the sidecar under it). The (re)subscribing SSE
+    handler runs on a request thread with a subscriber lease, so waiting on
+    that lock stalls the subscription past its lease. The handler must stay
+    responsive; without the lock the recovery cannot prove one turn's pair,
+    so no mixed frame may be emitted (the pre-#9563 read is unlocked and
+    emits the frame from the session stub).
+    """
+    _patch_session(
+        monkeypatch,
+        SimpleNamespace(active_stream_id="stream-A", pending_started_at=111.0),
+    )
+    _patch_live(monkeypatch, "stream-A")
+    _patch_gap_counts(monkeypatch)
+
+    held = config._get_session_agent_lock("s-busy-lock")
+    assert held.acquire(blocking=False), "fixture lock already held"
+    try:
+        handler, _channel = _run_stream(monkeypatch, "s-busy-lock")
+    finally:
+        held.release()
+
+    events = _events(handler.wfile.body)
+    assert events and events[0][0] == "initial"
+    # Any recovery frame that is emitted must carry one turn's own pair; the
+    # fail-closed omission is also acceptable while the lock is held.
+    for frame in _server_turn_started(events):
+        assert frame["stream_id"] == "stream-A"
+        assert frame["pending_started_at"] == 111.0
