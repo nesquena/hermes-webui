@@ -22729,10 +22729,11 @@ function _reapplyBottomRelativeScrollAfterLayout(el, preBottom){
     if(_messageUserUnpinned) return;
     const maxTop=Math.max(0,el.scrollHeight-el.clientHeight);
     const target=Math.max(0,Math.min(maxTop-(Number(preBottom)||0),maxTop));
-    // Correct a reader stranded above the real tail by >200px (a collapsed
-    // scrollHeight at snap time, or a clamp). A reader merely behind the
-    // tail by a small grow is left to the chase's glide.
-    if(el.scrollTop < maxTop-200){
+    // Only correct a reader stranded BELOW their bottom-relative gap (a
+    // collapsed scrollHeight at snap time, or a clamp). A reader mid-glide
+    // toward the tail (already past the gap) must not be snapped back UP
+    // to the gap — that is the down-then-up shake.
+    if(el.scrollTop < target-200){
       el.scrollTop=target;
       _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
     }
