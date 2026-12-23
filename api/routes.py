@@ -32280,6 +32280,13 @@ def _handle_goal_command(handler, body):
     except KeyError:
         return bad(handler, "Session not found", 404)
 
+    # #9404: the session resolved above is OUTSIDE the admission lock. LRU
+    # eviction (or a concurrent writer) can replace it before the canonical
+    # object is resolved, so every lock-outside mutation below (the profile
+    # retag, the explicit pick) is INTENT until on_admitted applies it to that
+    # canonical object. Copying this stale object would discard metadata saved
+    # in the gap.
+    _admitted_intents = []
     requested_profile = str(body.get("profile") or "").strip()
     if requested_profile:
         try:
@@ -32298,6 +32305,15 @@ def _handle_goal_command(handler, body):
         if retag_result == "pinned_empty":
             return _session_profile_mismatch_response(
                 handler, body.get("session_id", ""), session_profile
+            )
+        if retag_result == "retagged":
+            # #9404: the canonical object re-resolved under the lock still
+            # carries the previous owner; re-apply the claim on the admitted
+            # object or the save reverts the profile.
+            _admitted_intents.append(
+                lambda admitted, _owner=requested_profile: setattr(
+                    admitted, "profile", _owner
+                )
             )
 
     current_stream_id = getattr(s, "active_stream_id", None)
@@ -32352,12 +32368,6 @@ def _handle_goal_command(handler, body):
     )
     workspace = model = model_provider = normalized_model = None
     explicit_model_pick = bool(body.get("explicit_model_pick"))
-    # #9404: the session resolved above is OUTSIDE the admission lock. LRU
-    # eviction (or a concurrent writer) can replace it before the canonical
-    # object is resolved, so an explicit pick is intent until on_admitted
-    # applies it to that canonical object. Copying this stale object would
-    # discard metadata saved in the gap.
-    _admitted_intents = []
 
     def _record_explicit_pick_intent() -> None:
         if not explicit_model_pick:
@@ -32834,6 +32844,12 @@ def _handle_chat_start(handler, body, diag=None):
         active_profile = _get_active_profile_name()
         if _requested_profile_invalid:
             return bad(handler, "invalid profile", 400)
+        # #9404: the retag below mutates the object resolved OUTSIDE the
+        # session lock, but the admission saves the canonical object re-resolved
+        # under that lock. Record every outside mutation as an intent that
+        # on_admitted re-applies to the admitted object instead of copying the
+        # stale object over it (which would drop a concurrent writer's save).
+        _admitted_intents = []
         session_profile = getattr(s, "profile", None)
         if not _session_visible_to_active_profile(session_profile, handler):
             from api.gateway_sessions import external_session
@@ -32853,6 +32869,15 @@ def _handle_chat_start(handler, body, diag=None):
                 if retag_result not in ("same_owner", "retagged"):
                     return _session_profile_mismatch_response(
                         handler, body.get("session_id", ""), session_profile
+                    )
+                if retag_result == "retagged":
+                    # #9404: the canonical object re-resolved under the lock
+                    # still carries the previous owner; re-apply the claim on
+                    # the admitted object or the save reverts the profile.
+                    _admitted_intents.append(
+                        lambda admitted, _owner=requested_profile: setattr(
+                            admitted, "profile", _owner
+                        )
                     )
             else:
                 return _session_profile_mismatch_response(
@@ -32977,7 +33002,6 @@ def _handle_chat_start(handler, body, diag=None):
         # or the canonical object -- the one that actually gets saved -- never
         # sees it. Never copy the outside object over the canonical one: that
         # would drop whatever a concurrent writer saved meanwhile.
-        _admitted_intents = []
         try:
             if explicit_model_pick and regeneration is None:
                 from api.models import model_explicit_pick_signature as _mk_sig
