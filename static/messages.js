@@ -3133,8 +3133,11 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     // guard must never stall a card that already holds text.
     //
     // The `_streamFinalized` escape keeps a genuinely 1-2 character segment from
-    // being swallowed when the turn ends before a second chunk arrives.
-    if(_reasoningBoundarySegment && !_streamFinalized && text.length<_REASONING_FRAGMENT_MIN_CHARS){
+    // being swallowed when the turn ends before a second chunk arrives. Closing
+    // flag escape: a tool/interim boundary that is about to reset the
+    // accumulator closes this segment now, so a still-deferred short segment
+    // must be committed rather than deferred past its reset.
+    if(_reasoningBoundarySegment && !_streamFinalized && !_reasoningSegmentClosing && text.length<_REASONING_FRAGMENT_MIN_CHARS){
       _reasoningRenderPending=true;
       return;
     }
@@ -3160,6 +3163,18 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   // message by 30-50% and miss the m.reasoning field used by the thinking card.
   function _splitThinkFromContent(rawContent, existingReasoning){
     return _extractInlineThinkingFromContent(rawContent, existingReasoning, {streaming:false});
+  }
+  // A tool/interim boundary ends the current reasoning segment before clearing
+  // its accumulator. Fragment deferral only makes sense while more chunks can
+  // still join this segment; once the segment is closed, commit whatever text it
+  // already accumulated so a 1-2 character segment reaches the registry first.
+  function _flushCompletedReasoningSegment(){
+    _reasoningSegmentClosing=true;
+    try{
+      _flushPendingReasoningRender();
+    }finally{
+      _reasoningSegmentClosing=false;
+    }
   }
   function syncInflightAssistantMessage(){
     const inflight=INFLIGHT[activeSid];
@@ -3342,6 +3357,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
   // The turn's own first segment is NOT guarded — #5720 requires that opener to
   // paint immediately, and it is not the reported symptom.
   let _reasoningBoundarySegment=false;
+  // True only inside _flushCompletedReasoningSegment(): the current reasoning
+  // segment is being closed by a tool/interim boundary, so its short first
+  // paint must not defer past the accumulator reset that follows.
+  let _reasoningSegmentClosing=false;
   // Minimum length for a boundary segment's first paint to be worth its own card.
   // Observed post-boundary openers are 1-2 chars; the chunk carrying real text
   // arrives within ~0.3s. Deliberately low so a short-but-real opener (e.g.
@@ -6776,7 +6795,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         return;
       }
       if(reasoningEcho) _stripLiveReasoningEcho(visible);
-      _flushPendingReasoningRender();
+      _flushCompletedReasoningSegment();
       liveReasoningText='';
       // Interim prose also ends the reasoning segment: the next reasoning chunk
       // opens a boundary segment whose first paint is guarded.
@@ -6881,6 +6900,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         ? (_parseStreamState().displayText||'')
         : _stripXmlToolCalls(assistantText.slice(segmentStart));
       if(String(pendingDisplayTextBeforeTool||'').trim()) _upsertAnchorProcessProse(pendingDisplayTextBeforeTool,{sealed:true,render:false});
+      // Close the current reasoning segment before the tool event is applied
+      // and before the accumulator reset below, so a deferred 1-2 char segment
+      // reaches the reasoning registry ahead of the tool row.
+      _flushCompletedReasoningSegment();
       _applyToAnchor('tool',{...d,...tc},e,null,{render:false});
 
       if(S.session&&S.session.session_id===activeSid&&typeof scheduleRenderSessionArtifacts==='function') scheduleRenderSessionArtifacts();
