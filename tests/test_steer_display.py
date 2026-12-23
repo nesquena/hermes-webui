@@ -846,6 +846,32 @@ def test_heartbeat_log_durable():
         "heartbeat POST must precede the durable-tail fetch"
 
 
+def test_settle_completion_drains_cancel_restores():
+    """Joe's general rule (2026-12-22): after a prompt finishes OR is
+    canceled, pending steers are never left in the pending box. On
+    completion they drain into the stream (steer-labeled prompt boxes);
+    only on cancel do they go back into the prompt box (editable).
+    """
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    streaming = (root / "api" / "streaming.py").read_text(encoding="utf-8")
+    msgs = (root / "static" / "messages.js").read_text(encoding="utf-8")
+    settle = streaming[streaming.index("def _settle_pending_steer"):]
+    assert "_cancelled = cancel_event.is_set() or not completed" in settle, \
+        "settle must distinguish cancel/error from completion"
+    assert "if _cancelled and _suppressee is not None:" in settle, \
+        "emission suppression must apply only on cancel"
+    assert "while True:" in settle, \
+        "completion must loop the drain until the queue is empty"
+    # Frontend: leftover = prompt box restore only, never auto-queue.
+    leftover = msgs[msgs.index("source.addEventListener('pending_steer_leftover'"):]
+    leftover = leftover[:leftover.index("source.addEventListener('steer_delivered'")]
+    assert "_showSteerIndicator(txt)" in leftover, \
+        "cancel leftovers must restore into the prompt box"
+    assert "queueSessionMessage" not in leftover, \
+        "cancel leftovers must not auto-queue as next-turn messages"
+
+
 def test_processing_prompt_heartbeat_wiring():
     """Joe (2026-12-22): while busy processing the main prompt, output
     'Processing Prompt' about once a second into the permanent stream (the live

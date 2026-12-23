@@ -7931,34 +7931,18 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
     });
 
     source.addEventListener('pending_steer_leftover',e=>{
-      // The agent finished its turn with steer text still stashed (no
-      // tool-result boundary fired). Match the CLI's leftover-delivery
-      // behaviour: queue the leftover text as a next-turn user message
-      // so the existing drain in setBusy(false) ships it.
+      // Cancel only: a pending steer at cancel time goes back into the
+      // prompt box (editable) — never auto-queued as a next-turn message,
+      // so the user decides: erase it, or hit Enter to keep it.
       try{
         const d=JSON.parse(e.data||'{}');
         const sid=d.session_id||activeSid;
         const txt=String(d.text||'').trim();
         if(!txt||sid!==activeSid) return;
         _applyToAnchor('pending_steer_leftover',d,e);
-        // Joe (2026-12-22): a pending steer on cancel must never be lost —
-        // it goes into the permanent stream or back into the prompt box.
-        // Restore it into the pending box (dedupe keeps an existing entry;
-        // re-adds one that was dropped), so it stays editable.
         try{
           if(typeof _showSteerIndicator==='function') _showSteerIndicator(txt);
         }catch(_){}
-        if(typeof queueSessionMessage==='function'){
-          const _modelState=_chatPayloadModelState();
-          queueSessionMessage(sid,{
-            text:txt,files:[],
-            model:_modelState.model,
-            model_provider:_modelState.model_provider,
-            profile:S.activeProfile||'default',
-          });
-          if(typeof updateQueueBadge==='function') updateQueueBadge(sid);
-          showToast(t('steer_leftover_queued'),3000);
-        }
         if(typeof _steerReconcileLeftover==='function') _steerReconcileLeftover(sid,txt);
       }catch(_){}
     });

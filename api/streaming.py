@@ -15095,7 +15095,7 @@ def _run_agent_streaming(
         if isinstance(text, str) and text:
             _returned_pending_steer.append(text)
 
-    def _settle_pending_steer():
+    def _settle_pending_steer(completed=False):
         # Single terminal boundary for success, returned errors, exceptions and
         # successful self-heal. Admission closes before the last slot consumer;
         # registry locks never cover SSE writes or Agent drain callbacks.
@@ -15107,34 +15107,47 @@ def _run_agent_streaming(
             target = AGENT_INSTANCES.get(stream_id) or agent
             if stream_id in STREAMS and not cancel_event.is_set():
                 update_active_run(stream_id, phase="finalizing")
-        # Suppress the live steer_delivered emission for THIS settle drain. The
-        # wrap on _drain_pending_steer would otherwise re-emit steers as promoted
-        # stream rows, but settle leftovers are queued for the NEXT turn via
-        # pending_steer_leftover — they must not be promoted into the current
-        # transcript. Restored below so a subsequent mid-turn drain still emits.
+        # Joe's general rule (2026-12-22): after a prompt finishes OR is
+        # canceled, pending steers are NEVER left in the pending box. On
+        # completion they drain into the stream (steer-labeled prompt
+        # boxes); only on cancel do they go back into the prompt box.
+        # So: completion does NOT suppress emission — drain normally and
+        # loop until the unpromoted queue is empty (the wrap emits one
+        # per call). Cancel suppresses emission and queues leftovers.
+        _cancelled = cancel_event.is_set() or not completed
         _suppressee = agent if agent is not None else target
-        _prev_emit = getattr(_suppressee, '_webui_steer_emit', None)
-        if _suppressee is not None:
+        _prev_emit = getattr(_suppressee, '_webui_steer_emit', None) if _cancelled else None
+        if _cancelled and _suppressee is not None:
             _suppressee._webui_steer_emit = None
         leftovers = list(_returned_pending_steer)
         try:
             drain = getattr(target, '_drain_pending_steer', None)
-            text = drain() if callable(drain) else None
-            if text:
-                # One leftover event PER steer (not one joined blob): a joined
-                # blob loses per-steer identity, so on cancel the 2nd pending
-                # steer never gets restored. Split into parts like the drain.
-                try:
-                    from agent.interrupt_control import last_drained_steer_parts
-                    _parts = [str(p or '').strip() for p, _v in
-                              last_drained_steer_parts(agent, text) if str(p or '').strip()]
-                except Exception:
-                    _parts = [str(text)]
-                leftovers.extend(_parts)
+            if callable(drain):
+                if _cancelled:
+                    text = drain()
+                    if text:
+                        # One leftover event PER steer (not one joined blob): a joined
+                        # blob loses per-steer identity, so on cancel the 2nd pending
+                        # steer never gets restored. Split into parts like the drain.
+                        try:
+                            from agent.interrupt_control import last_drained_steer_parts
+                            _parts = [str(p or '').strip() for p, _v in
+                                      last_drained_steer_parts(agent, text) if str(p or '').strip()]
+                        except Exception:
+                            _parts = [str(text)]
+                        leftovers.extend(_parts)
+                else:
+                    # Completion: drain ALL remaining into the stream. The wrap
+                    # emits one per call; loop until the queue is empty.
+                    while True:
+                        text = drain()
+                        _q = getattr(target, '_webui_steer_unpromoted', None)
+                        if not text and not (isinstance(_q, list) and _q):
+                            break
         except Exception:
             logger.debug("Failed to drain pending steer for session %s", session_id)
         finally:
-            if _suppressee is not None:
+            if _cancelled and _suppressee is not None:
                 _suppressee._webui_steer_emit = _prev_emit
         for _leftover in leftovers:
             if _leftover:
@@ -15145,7 +15158,7 @@ def _run_agent_streaming(
     def put(event, data):
         nonlocal _stream_end_published
         if event in ('done', 'apperror', 'stream_end'):
-            _settle_pending_steer()
+            _settle_pending_steer(event in ('done', 'stream_end'))
         # If cancelled, drop all further events except the cancel event itself
         if cancel_event.is_set() and not _success_writeback_committed and event not in ('cancel', 'apperror'):
             return
