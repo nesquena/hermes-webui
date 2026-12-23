@@ -49,6 +49,22 @@ back through Settings. Only the managed `providers` mapping is merged into this
 view — a managed `custom_providers:` list or `model:` block is not applied by the
 scope.
 
+A credential written in the managed file may only be sent to an endpoint that the
+same managed holder declares in that file (`providers:`, `custom_providers:`,
+`model:` and `model_aliases:`; in a `model:` block `api` is a key, not an
+endpoint). The check looks at the credential a route actually carries — a
+literal value of any YAML type, including the values inside a mapping or list, a
+`key_cmd` command (read from the token source, never run) and every credential
+pool row — not at the provider's name. It runs in `raise_for_custom_provider_route`,
+which every chat, retry and auxiliary route passes, and before each catalog or
+live-model probe that attaches a key. The ledger is built from the managed file
+alone, so an endpoint a profile adds to a managed record is not declared, and it
+does not depend on the read scope above. A record with no literal endpoint, or a
+route with no URL, may not carry the managed credential anywhere. A value that is
+one whole `${VAR}` reference belongs to the profile environment and is not
+managed; use `key_env` or such a reference when profiles supply their own
+endpoint or credential.
+
 ## Codex catalog and routing
 
 The configured default is checked against the active provider's own group

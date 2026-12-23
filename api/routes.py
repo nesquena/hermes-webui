@@ -28715,7 +28715,7 @@ def _handle_live_models(handler, parsed):
                                         _base_url = str(getattr(_lm_entry, "base_url", "") or "").strip()
                     except ImportError:
                         pass
-                if _base_url and _api_key:
+                if _base_url and _api_key and api_config.managed_credential_allows(_api_key, _base_url):
                     try:
                         import urllib.request
                         import json
@@ -28818,7 +28818,7 @@ def _handle_live_models(handler, parsed):
                             )
                             if _active_provider == provider:
                                 _key = _model_cfg.get("api_key")
-                    if _key:
+                    if _key and api_config.managed_credential_allows(_key, _ep):
                         _req = urllib.request.Request(
                             f"{_ep}/models",
                             headers={"Authorization": f"Bearer {_key}"},

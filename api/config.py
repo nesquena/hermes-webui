@@ -4295,9 +4295,11 @@ def raise_for_custom_provider_route(bundle: dict) -> dict:
 
     The single chokepoint every AIAgent-constructing consumer goes through, so
     "this route is unresolvable" cannot degrade into "resolve it some other way"
-    at the constructor.
+    at the constructor. It is also where a credential from the managed config
+    file is held to the endpoints its managed record declares
+    (:func:`managed_credential_route_error`).
     """
-    verdict = custom_provider_route_error(bundle)
+    verdict = custom_provider_route_error(bundle) or managed_credential_route_error(bundle)
     if verdict is None:
         return bundle
     raise CustomProviderRouteError(
@@ -4585,6 +4587,310 @@ def _managed_scope_mapping() -> dict:
     except Exception:
         logger.debug("managed configuration unreadable; using profile configuration")
         return {}
+
+
+# ── Managed credentials stay on the endpoints their managed record declares ──
+#
+# A credential written in the managed (administrator) config file may leave the
+# process only for a URL that the same managed holder declares in that file. The
+# rule is judged where the final (endpoint, credential) pair exists, by the
+# credential itself rather than by provider name, because a provider name does
+# not reliably identify which record supplied the credential a route carries. A
+# credential that does not come from the managed file is not affected.
+#
+# The ledger holds keyed fingerprints only, so neither its repr nor a log line can
+# carry a credential. It is read from the managed document alone (no profile file
+# is merged in), so an endpoint a profile adds to a managed record never counts as
+# declared, and it does not depend on ``managed_provider_read_scope``: a route
+# built outside that scope is judged the same way.
+
+_MANAGED_FINGERPRINT_KEY = os.urandom(32)
+
+# Holder fields. In a ``model:`` block (and a model alias) the Agent reads ``api``
+# as a key, not as an address, so there it is a credential field.
+_MANAGED_RECORD_CREDENTIAL_FIELDS = ("api_key", "apiKey")
+_MANAGED_RECORD_URL_FIELDS = ("base_url", "url", "api", "baseUrl")
+_MANAGED_MODEL_CREDENTIAL_FIELDS = ("api_key", "apiKey", "api")
+_MANAGED_MODEL_URL_FIELDS = ("base_url", "url", "baseUrl")
+
+_ENV_REFERENCE_RE = re.compile(r"\$\{[^{}]+\}")
+_COMMAND_IDENTITY_PREFIX = "cmd:"
+# A command credential whose command cannot be read without running it.
+_UNREADABLE_COMMAND = object()
+
+
+def _managed_fingerprint(kind: str, text: str) -> bytes:
+    return hashlib.blake2b(
+        f"{kind}\0{text}".encode("utf-8", "surrogatepass"),
+        key=_MANAGED_FINGERPRINT_KEY,
+        digest_size=16,
+    ).digest()
+
+
+def _managed_secret_usable(text: str) -> bool:
+    """True for a value that can act as a credential (never a keyless placeholder)."""
+    if not text or text in ("no-key-required", KEYLESS_CUSTOM_API_KEY):
+        return False
+    try:
+        from hermes_cli.auth import has_usable_secret
+    except ImportError:
+        has_usable_secret = None
+    if callable(has_usable_secret):
+        try:
+            return bool(has_usable_secret(text))
+        except Exception:
+            pass
+    return len(text) >= 4
+
+
+def _managed_secret_pieces(value: object) -> list[str]:
+    """The literal pieces of a managed credential value, of any YAML type.
+
+    Every scalar leaf counts (a mapping or list value can gain leaves from a
+    profile merged into it, which changes its string form but not the managed
+    leaves inside it). A value that is ONE whole ``${VAR}`` reference belongs to
+    the profile environment and is skipped; the literal text around a reference
+    inside a longer value stays managed.
+    """
+    pieces: list[str] = []
+
+    def visit(item: object, depth: int = 0) -> None:
+        if item is None or depth > 32:
+            return
+        if isinstance(item, dict):
+            for child in item.values():
+                visit(child, depth + 1)
+            return
+        if isinstance(item, (list, tuple)):
+            for child in item:
+                visit(child, depth + 1)
+            return
+        text = str(item).strip()
+        if _ENV_REFERENCE_RE.fullmatch(text):
+            return
+        for part in _ENV_REFERENCE_RE.split(text):
+            part = part.strip()
+            if _managed_secret_usable(part):
+                pieces.append(part)
+
+    visit(value)
+    if isinstance(value, (dict, list, tuple)):
+        whole = str(value).strip()
+        if "${" not in whole and _managed_secret_usable(whole):
+            pieces.append(whole)
+    return pieces
+
+
+def _managed_route_key(url: object) -> str:
+    """An endpoint for comparison: scheme and host fold case, the path does not."""
+    if not isinstance(url, str):
+        return ""
+    text = url.strip().rstrip("/")
+    if not text:
+        return ""
+    try:
+        from hermes_cli.route_identity import normalize_route_base_url
+    except ImportError:
+        normalize_route_base_url = None
+    if callable(normalize_route_base_url):
+        try:
+            return str(normalize_route_base_url(text) or "").rstrip("/")
+        except Exception:
+            pass
+    try:
+        parts = urlparse(text)
+    except ValueError:
+        return text
+    if not parts.scheme or not parts.netloc:
+        return text
+    userinfo, _, host = parts.netloc.rpartition("@")
+    netloc = f"{userinfo}@{host.lower()}" if userinfo else host.lower()
+    query = f"?{parts.query}" if parts.query else ""
+    return f"{parts.scheme.lower()}://{netloc}{parts.path.rstrip('/')}{query}"
+
+
+def _managed_credential_holders(doc: dict):
+    """Yield ``(label, record, credential_fields, url_fields)`` for each managed holder."""
+    providers = doc.get("providers")
+    if isinstance(providers, dict):
+        for name, record in providers.items():
+            if isinstance(record, dict):
+                yield f"providers.{name}", record, _MANAGED_RECORD_CREDENTIAL_FIELDS, _MANAGED_RECORD_URL_FIELDS
+    rows = doc.get("custom_providers")
+    if isinstance(rows, list):
+        for index, record in enumerate(rows):
+            if isinstance(record, dict):
+                yield f"custom_providers[{index}]", record, _MANAGED_RECORD_CREDENTIAL_FIELDS, _MANAGED_RECORD_URL_FIELDS
+    model = doc.get("model")
+    if isinstance(model, dict):
+        yield "model", model, _MANAGED_MODEL_CREDENTIAL_FIELDS, _MANAGED_MODEL_URL_FIELDS
+    aliases = doc.get("model_aliases")
+    if isinstance(aliases, dict):
+        for name, record in aliases.items():
+            if isinstance(record, dict):
+                yield f"model_aliases.{name}", record, _MANAGED_MODEL_CREDENTIAL_FIELDS, _MANAGED_MODEL_URL_FIELDS
+
+
+def _managed_credential_ledger() -> dict:
+    """``{kind: {length: {fingerprint: [(declared route keys, holder label), ...]}}}``.
+
+    ``kind`` is ``"lit"`` for literal values and ``"cmd"`` for ``key_cmd``
+    commands. Built from the managed document alone on every call; the Agent's
+    reader is stat-cached, so this costs a copy of a small mapping and a few
+    keyed hashes. Empty when there is no managed file, which leaves every route
+    unchanged.
+    """
+    doc = _managed_scope_mapping()
+    if not doc:
+        return {}
+    ledger: dict = {}
+    for label, record, credential_fields, url_fields in _managed_credential_holders(doc):
+        # Only literal URLs the managed file itself writes are declared. A
+        # ``${VAR}`` endpoint stays undeclared (fail closed).
+        routes = frozenset(
+            key
+            for key in (
+                _managed_route_key(record.get(field))
+                for field in url_fields
+                if isinstance(record.get(field), str) and "${" not in record.get(field)
+            )
+            if key
+        )
+        values = [("lit", piece) for field in credential_fields for piece in _managed_secret_pieces(record.get(field))]
+        command = record.get("key_cmd")
+        if isinstance(command, str):
+            values.extend(("cmd", piece) for piece in _managed_secret_pieces(command))
+        for kind, piece in values:
+            holders = ledger.setdefault(kind, {}).setdefault(len(piece), {})
+            holders.setdefault(_managed_fingerprint(kind, piece), []).append((routes, label))
+    return ledger
+
+
+def _command_credential_command(credential: object):
+    """The command behind a ``key_cmd`` token source, read without running it.
+
+    ``None`` for any other callable. A token source whose command cannot be read
+    returns :data:`_UNREADABLE_COMMAND`, which fails closed when the managed file
+    declares a ``key_cmd``.
+    """
+    identity = getattr(credential, "cache_identity", None)
+    if isinstance(identity, str) and identity.startswith(_COMMAND_IDENTITY_PREFIX):
+        return identity[len(_COMMAND_IDENTITY_PREFIX):]
+    try:
+        from agent.command_token_source import CommandTokenSource
+    except ImportError:
+        return None
+    if not isinstance(credential, CommandTokenSource):
+        return None
+    # Agents older than ``cache_identity`` keep the command on the instance.
+    command = getattr(credential, "_command", None)
+    return command if isinstance(command, str) else _UNREADABLE_COMMAND
+
+
+def _managed_pair_verdict(ledger: dict, credential: object, url: object) -> str | None:
+    """The managed holder whose credential may not go to ``url``; ``None`` when allowed."""
+    if credential is None or not ledger:
+        return None
+    if callable(credential):
+        command = _command_credential_command(credential)
+        if command is None:
+            return None
+        if command is _UNREADABLE_COMMAND:
+            return "a key_cmd credential" if ledger.get("cmd") else None
+        kind, text = "cmd", str(command).strip()
+    else:
+        kind, text = "lit", str(credential).strip()
+    table = ledger.get(kind)
+    if not table or not text:
+        return None
+    route = _managed_route_key(url)
+    for length, fingerprints in table.items():
+        if length > len(text):
+            continue
+        seen: set[bytes] = set()
+        for start in range(len(text) - length + 1):
+            digest = _managed_fingerprint(kind, text[start:start + length])
+            holders = fingerprints.get(digest)
+            if holders is None or digest in seen:
+                continue
+            seen.add(digest)
+            # The same value under several holders may go to any of their
+            # declared endpoints; no declared endpoint, or no route URL at all,
+            # means it may go nowhere.
+            if not route or not any(route in routes for routes, _label in holders):
+                return holders[0][1]
+    return None
+
+
+def _credential_pool_rows(pool: object) -> list[tuple[object, object]]:
+    """``(credential, endpoint)`` for each row of a credential pool; never mints."""
+    entries = getattr(pool, "entries", None)
+    if not callable(entries):
+        return []
+    try:
+        rows = list(entries())
+    except Exception:
+        logger.debug("credential pool rows unreadable for the managed credential check")
+        return []
+    pairs = []
+    for row in rows:
+        try:
+            key = getattr(row, "runtime_api_key", None)
+            url = getattr(row, "runtime_base_url", None)
+        except Exception:
+            key = getattr(row, "access_token", None)
+            url = getattr(row, "base_url", None)
+        pairs.append((key, url))
+    return pairs
+
+
+_MANAGED_ROUTE_MESSAGE = "The managed credential has no matching administrator-configured endpoint."
+_MANAGED_ROUTE_HINT = "Pin the provider endpoint alongside its managed credential, or use a profile-scoped key_env."
+
+
+def managed_credential_route_error(bundle: object) -> dict | None:
+    """Refusal verdict when ``bundle`` would carry a managed credential off its endpoints.
+
+    Checks the bundle's own credential against its ``base_url`` and every row of
+    its ``credential_pool`` against the row's endpoint (or the bundle's). One
+    managed row at an undeclared endpoint refuses the whole route.
+    """
+    if not isinstance(bundle, dict):
+        return None
+    ledger = _managed_credential_ledger()
+    if not ledger:
+        return None
+    base_url = bundle.get("base_url")
+    pairs = [(bundle.get("api_key"), base_url)]
+    pairs.extend((key, url or base_url) for key, url in _credential_pool_rows(bundle.get("credential_pool")))
+    for credential, url in pairs:
+        holder = _managed_pair_verdict(ledger, credential, url)
+        if holder is not None:
+            logger.warning(
+                "Refusing the %s route: a credential from the managed config (%s) "
+                "is not declared for this endpoint",
+                bundle.get("provider") or "provider",
+                holder,
+            )
+            return {
+                "reason": CUSTOM_ROUTE_NO_CREDENTIAL,
+                "provider": bundle.get("provider"),
+                "message": _MANAGED_ROUTE_MESSAGE,
+                "hint": _MANAGED_ROUTE_HINT,
+            }
+    return None
+
+
+def managed_credential_allows(credential: object, url: object) -> bool:
+    """True when ``credential`` may be sent to ``url`` (for probes that attach one)."""
+    ledger = _managed_credential_ledger()
+    holder = _managed_pair_verdict(ledger, credential, url) if ledger else None
+    if holder is not None:
+        logger.warning(
+            "Skipping a probe: a credential from the managed config (%s) is not declared for this endpoint",
+            holder,
+        )
+    return holder is None
 
 
 def _with_managed_scope(view: object) -> object:
@@ -11812,6 +12118,8 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                 endpoint_url = _models_endpoint_for_base_url(base)
                 headers = {}
                 key = str(api_key or "").strip()
+                if key and not managed_credential_allows(key, base):
+                    return [], _custom_endpoint_error(provider)
                 if key:
                     headers["Authorization"] = f"Bearer {key}"
 
@@ -11995,14 +12303,14 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
 
             api_key = ""
             if isinstance(model_cfg, dict):
-                api_key = (model_cfg.get("api_key") or "").strip()
+                api_key = str(model_cfg.get("api_key") or "").strip()
             if not api_key:
                 providers_cfg = cfg.get("providers", {})
                 if isinstance(providers_cfg, dict):
                     for provider_key in filter(None, [active_provider, "custom"]):
                         provider_cfg = providers_cfg.get(provider_key, {})
                         if isinstance(provider_cfg, dict):
-                            api_key = (provider_cfg.get("api_key") or "").strip()
+                            api_key = str(provider_cfg.get("api_key") or "").strip()
                             if api_key:
                                 break
             if not api_key:
@@ -12574,7 +12882,7 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                         lm_cfg = _get_provider_cfg("lmstudio")
                         lm_base_url = _get_provider_base_url("lmstudio") or ""
                         lm_api_key = str(lm_cfg.get("api_key") or "").strip()
-                        if lm_base_url:
+                        if lm_base_url and managed_credential_allows(lm_api_key, lm_base_url):
                             headers = {"User-Agent": "OpenAI/Python 1.0"}
                             if lm_api_key:
                                 headers["Authorization"] = f"Bearer {lm_api_key}"
