@@ -12598,7 +12598,11 @@ def _message_window_for_display(messages, msg_limit=None, msg_before=None, expan
         return [], 0
     if not msg_limit:
         return source, 0
-    limit = max(1, int(msg_limit))
+    # Greptile P2: clamp the visible-row budget to the same ceiling as
+    # _parse_msg_limit — a raw msg_limit=9999 (or a steer walk-back
+    # past it) must not return an unbounded window. The steer
+    # walk-back below stays capped at 200 rows past the start.
+    limit = max(1, min(int(msg_limit), 500))
     end_idx = len(source)
     last_renderable_idx = None
     for idx in range(end_idx - 1, -1, -1):

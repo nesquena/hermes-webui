@@ -19358,6 +19358,11 @@ function _anchorScenePlaceChildren(parent, nodes){
   Array.from(parent.children).forEach(node=>{if(!keep.has(node)) node.remove();});
 }
 function _renderAnchorSceneRowsIntoWorklog(group, rows, opts){
+  // Greptile P1: an empty scene must not erase the retained worklog.
+  // Return before any removal — the height read happens afterward, so
+  // rebuilding an empty scene would measure the already-shortened
+  // turn. Callers that already guard (rows.length) are unaffected.
+  if(!rows || !rows.length) return false;
   const list=_toolWorklogListEl(group);
   if(!group||!list) return false;
   const existing=new Map();
