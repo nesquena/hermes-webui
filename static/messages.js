@@ -7005,14 +7005,15 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         for(const k of Object.keys(boxes)){
           if(_blocks.querySelector('[data-steer-inline="'+k+'"]')) continue;
           const _box=document.createElement('div');
-          _box.className='steer-permanent-box steer-inline-box';
+          _box.className='msg-row';
+          _box.dataset.role='user';
           _box.dataset.steerInline=k;
           const _badge=document.createElement('span');
           _badge.className='steer-row-badge';
           _badge.title='Delivered as an interruption (steer)';
           _badge.textContent='Steer';
           const _body=document.createElement('div');
-          _body.className='steer-body';
+          _body.className='msg-body';
           _body.textContent=boxes[k].text;
           _box.appendChild(_badge);
           _box.appendChild(_body);
@@ -8026,15 +8027,20 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
               // Nth segment, never at the bottom.
               if(!window._steerInlineBoxes) window._steerInlineBoxes={};
               window._steerInlineBoxes[_key]={text:txt,segCount:_blocks.querySelectorAll('.assistant-segment').length};
+              // Render exactly like a normal user prompt row (msg-row +
+              // msg-body + the small yellow Steer badge) — not a distinct
+              // bordered box (Joe: steers must show in the stream the same
+              // as a prompt).
               const _box=document.createElement('div');
-              _box.className='steer-permanent-box steer-inline-box';
+              _box.className='msg-row';
+              _box.dataset.role='user';
               _box.dataset.steerInline=_key;
               const _badge=document.createElement('span');
               _badge.className='steer-row-badge';
               _badge.title='Delivered as an interruption (steer)';
               _badge.textContent='Steer';
               const _body=document.createElement('div');
-              _body.className='steer-body';
+              _body.className='msg-body';
               _body.textContent=txt;
               _box.appendChild(_badge);
               _box.appendChild(_body);

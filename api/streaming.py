@@ -15115,14 +15115,29 @@ def _run_agent_streaming(
         # loop until the unpromoted queue is empty (the wrap emits one
         # per call). Cancel suppresses emission and queues leftovers.
         _cancelled = cancel_event.is_set() or not completed
-        _suppressee = agent if agent is not None else target
-        _prev_emit = getattr(_suppressee, '_webui_steer_emit', None) if _cancelled else None
-        if _cancelled and _suppressee is not None:
-            _suppressee._webui_steer_emit = None
+        _suppressees = [a for a in (agent, target) if a is not None]
+        _prev_emits = {}
+        if _cancelled:
+            for _s in _suppressees:
+                _prev_emits[id(_s)] = getattr(_s, '_webui_steer_emit', None)
+                try:
+                    _s._webui_steer_emit = None
+                except Exception:
+                    pass
         leftovers = list(_returned_pending_steer)
+        # Drain from BOTH the registered instance and the worker's local
+        # `agent`: a self-heal can swap AGENT_INSTANCES while the pending
+        # queue (and the wrap) lives on the other instance. Draining only
+        # one leaves the other's steers stranded (S3 never processed).
+        _drain_targets = []
+        for _cand in (target, agent):
+            if _cand is not None and _cand not in _drain_targets:
+                _drain_targets.append(_cand)
         try:
-            drain = getattr(target, '_drain_pending_steer', None)
-            if callable(drain):
+            for _dt in _drain_targets:
+                drain = getattr(_dt, '_drain_pending_steer', None)
+                if not callable(drain):
+                    continue
                 if _cancelled:
                     text = drain()
                     if text:
@@ -15132,7 +15147,7 @@ def _run_agent_streaming(
                         try:
                             from agent.interrupt_control import last_drained_steer_parts
                             _parts = [str(p or '').strip() for p, _v in
-                                      last_drained_steer_parts(agent, text) if str(p or '').strip()]
+                                      last_drained_steer_parts(_dt, text) if str(p or '').strip()]
                         except Exception:
                             _parts = [str(text)]
                         leftovers.extend(_parts)
@@ -15141,14 +15156,18 @@ def _run_agent_streaming(
                     # emits one per call; loop until the queue is empty.
                     while True:
                         text = drain()
-                        _q = getattr(target, '_webui_steer_unpromoted', None)
+                        _q = getattr(_dt, '_webui_steer_unpromoted', None)
                         if not text and not (isinstance(_q, list) and _q):
                             break
         except Exception:
             logger.debug("Failed to drain pending steer for session %s", session_id)
         finally:
-            if _cancelled and _suppressee is not None:
-                _suppressee._webui_steer_emit = _prev_emit
+            if _cancelled:
+                for _s in _suppressees:
+                    try:
+                        _s._webui_steer_emit = _prev_emits.get(id(_s))
+                    except Exception:
+                        pass
         for _leftover in leftovers:
             if _leftover:
                 put('pending_steer_leftover', {

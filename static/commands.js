@@ -2180,13 +2180,15 @@ function _reappendSteerIndicator(){
     },2500);
   }
   _renderPendingSteerArea();
-  // Fix: a promoted steer must appear in the stream. The done-event render can
-  // build its rows before the steer is promoted here (or before the steer lands
-  // in S.messages), so the stream row is left hidden/absent while the composer
-  // row is removed — the steer vanishes from view. Schedule ONE guarded re-render
-  // so the promoted steer's stream row is rebuilt visible. The guard prevents a
-  // re-entrancy loop (renderMessages calls this function at its tail).
-  if(promoted && !window._steerPromoRerenderPending){
+  // Mid-stream (busy/active stream): do NOT rebuild the transcript. The
+  // drain handler already inserted the inline box (DOM-only) — that IS the
+  // visible promotion. A renderMessages wipe destroys the live turn and the
+  // browser clamps scrollTop to top (teardown-to-top), then the re-pin
+  // glides back down — the bounce Joe reported (jumps back to the previous
+  // prompt, then scrolls down again). The pending-area render above is
+  // targeted (composer only) and suffices. Only rebuild when settled.
+  const _streaming=(typeof S!=='undefined'&&S&&(S.busy||S.activeStreamId));
+  if(promoted && !window._steerPromoRerenderPending && !_streaming){
     window._steerPromoRerenderPending=true;
     requestAnimationFrame(()=>{
       window._steerPromoRerenderPending=false;

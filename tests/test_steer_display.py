@@ -850,6 +850,26 @@ def test_heartbeat_log_durable():
         "done handler must persist the heartbeat log before _finishDone"
 
 
+def test_midstream_promo_no_rebuild_and_prompt_row_shape():
+    from pathlib import Path
+    cmds = (Path(__file__).resolve().parent.parent / "static" / "commands.js").read_text(encoding="utf-8")
+    msgs = (Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
+    # Bug 1: mid-stream promotion must NOT rebuild the transcript (the wipe
+    # destroys the live turn and clamps scrollTop to top — the bounce).
+    reapp = cmds[cmds.index("function _reappendSteerIndicator()"):]
+    assert "const _streaming=(typeof S!=='undefined'&&S&&(S.busy||S.activeStreamId))" in reapp, \
+        "mid-stream promotions must skip the renderMessages rebuild"
+    assert "promoted && !window._steerPromoRerenderPending && !_streaming" in reapp
+    # Bug 2: the inline steer box must render like a normal prompt row
+    # (msg-row + msg-body), not a distinct bordered box.
+    drain = msgs[msgs.index("source.addEventListener('steer_delivered'"):]
+    assert "_box.className='msg-row'" in drain and "_box.dataset.role='user'" in drain, \
+        "inline steer box must be a user prompt row"
+    assert "_body.className='msg-body'" in drain
+    assert "steer-permanent-box steer-inline-box" not in drain, \
+        "distinct bordered box must not be used for live steers"
+
+
 def test_settle_completion_drains_cancel_restores():
     """Joe's general rule (2026-12-22): after a prompt finishes OR is
     canceled, pending steers are never left in the pending box. On
@@ -863,8 +883,10 @@ def test_settle_completion_drains_cancel_restores():
     settle = streaming[streaming.index("def _settle_pending_steer"):]
     assert "_cancelled = cancel_event.is_set() or not completed" in settle, \
         "settle must distinguish cancel/error from completion"
-    assert "if _cancelled and _suppressee is not None:" in settle, \
-        "emission suppression must apply only on cancel"
+    assert "for _s in _suppressees:" in settle, \
+        "emission suppression must apply to every drain target on cancel"
+    assert "_drain_targets" in settle, \
+        "settle must drain both the registered instance and the worker agent"
     assert "while True:" in settle, \
         "completion must loop the drain until the queue is empty"
     # Frontend: leftover = prompt box restore only, never auto-queue.
