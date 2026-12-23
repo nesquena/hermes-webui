@@ -12,6 +12,13 @@ const _AGENT_COMMANDS_RUN_ON_WEBUI = new Set([
   'reload-mcp','reload-skills','codex-runtime','credits',
   'reload_mcp','reload_skills','codex_runtime','credits'
 ]);
+// Single switch for the steer-test heartbeat/processing lines: OFF in
+// normal processing; ON only with ?steer_test=1 (Joe, 2026-12-23).
+window._steerTestMode = (() => {
+  try { return new URLSearchParams(location.search).has('steer_test'); }
+  catch (_) { return false; }
+})();
+function _steerTestMode() { return !!window._steerTestMode; }
 function _fallbackNonDispatchableAgentCommandCheck(_agentCmd){
   // Degraded-mode fallback used only when the real dispatchability helper
   // (_isWebuiDispatchableAgentCommand from commands.js) is absent. Mirrors the
@@ -6888,17 +6895,28 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       if(_processingPromptTimer){clearTimeout(_processingPromptTimer);_processingPromptTimer=null;}
     };
     const _appendProcessingPromptLine=()=>{
+      // Steer-test only: normal processing shows no heartbeat lines.
+      if(typeof _steerTestMode!=='function'||!_steerTestMode()) return;
       if(_terminalStateReached||_streamFinalized) return;
-      // Append into assistantText (the live turn's source text), NOT raw DOM:
-      // renderMessages rebuilds the live turn from assistantText, so raw DOM
-      // lines are wiped on every rebuild (the "output disappeared" bug), and
-      // the row is created from displayText immediately (no start delay).
+      // Append as a buffered DOM line at the end of the live turn's blocks
+      // (like the steer tick) — NOT into assistantText. Rebuilding the live
+      // turn from assistantText wipes inline steer boxes and the segCount
+      // restore then lands them lower (the first steer pushed down by the
+      // processing prompt). The durable heartbeat log persists separately.
       try{
-        assistantText+=(assistantText&&!assistantText.endsWith('\n')?'\n':'')+'Processing Prompt …\n';
         if(!window._heartbeatLog) window._heartbeatLog=[];
         window._heartbeatLog.push('Processing Prompt …');
-        if(typeof syncInflightAssistantMessage==='function') syncInflightAssistantMessage();
-        if(typeof _scheduleRender==='function') _scheduleRender();
+        // Buffer for rebuild-restore (token renders wipe raw DOM lines).
+        if(!window._processingPromptBuffer) window._processingPromptBuffer=[];
+        window._processingPromptBuffer.push('Processing Prompt …');
+        const _lt=document.getElementById('liveAssistantTurn');
+        const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
+        if(_blocks){
+          const _line=document.createElement('div');
+          _line.className='processing-prompt-line';
+          _line.textContent='Processing Prompt …';
+          _blocks.appendChild(_line);
+        }
       }catch(_){}
     };
     // Persist the accumulated heartbeat log as durable session state at
@@ -6953,6 +6971,8 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       if(_steerProcessingTimer){clearTimeout(_steerProcessingTimer);_steerProcessingTimer=null;}
     };
     const _startSteerProcessing=(n, key)=>{
+      // Steer-test only: normal processing shows no "Processing Steer N" lines.
+      if(typeof _steerTestMode!=='function'||!_steerTestMode()) return;
       // Prompt processing pauses while a steer is being processed — no
       // interleaving. Resumes after the 10s window.
       _stopProcessingPromptHeartbeat();
@@ -7024,19 +7044,31 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           else _blocks.appendChild(_box);
         }
         const buf=window._processingSteerBuffer||[];
-        if(!buf.length) return;
-        // Clear stale copies first (rebuild may have kept some).
-        _blocks.querySelectorAll('.processing-steer-line').forEach(e=>e.remove());
-        const byKey={};
-        buf.forEach(b=>{(byKey[b.key]=byKey[b.key]||[]).push(b.text);});
-        for(const k of Object.keys(byKey)){
-          const _box=_blocks.querySelector('[data-steer-inline="'+k+'"]');
-          if(!_box) continue;
-          byKey[k].forEach(t=>{
+        if(buf.length){
+          // Clear stale copies first (rebuild may have kept some).
+          _blocks.querySelectorAll('.processing-steer-line').forEach(e=>e.remove());
+          const byKey={};
+          buf.forEach(b=>{(byKey[b.key]=byKey[b.key]||[]).push(b.text);});
+          for(const k of Object.keys(byKey)){
+            const _box=_blocks.querySelector('[data-steer-inline="'+k+'"]');
+            if(!_box) continue;
+            byKey[k].forEach(t=>{
+              const _line=document.createElement('div');
+              _line.className='processing-steer-line';
+              _line.textContent=t;
+              _box.insertAdjacentElement('afterend',_line);
+            });
+          }
+        }
+        // Restore buffered Processing Prompt lines at the end of the blocks.
+        const pbuf=window._processingPromptBuffer||[];
+        if(pbuf.length){
+          _blocks.querySelectorAll('.processing-prompt-line').forEach(e=>e.remove());
+          pbuf.forEach(t=>{
             const _line=document.createElement('div');
-            _line.className='processing-steer-line';
+            _line.className='processing-prompt-line';
             _line.textContent=t;
-            _box.insertAdjacentElement('afterend',_line);
+            _blocks.appendChild(_line);
           });
         }
       }catch(_){}
@@ -7788,6 +7820,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           // collapsing a tall worklog above an unpinned reader moves their answer
           // before the snapshot is taken. Capturing before the first render retains
           // the position the reader was viewing.
+          // Promote drain-flagged steers BEFORE the settle render so their
+          // persisted rows render visible (not hidden by the isPending
+          // guard) and the inline boxes are not wiped without a restore.
+          if(typeof _reappendSteerIndicator==='function'){ try{ _reappendSteerIndicator(); }catch(_){} }
           const _doneLiveScrollSnapshot=typeof _captureMessageScrollSnapshot==='function'
             ? _captureMessageScrollSnapshot()
             : null;

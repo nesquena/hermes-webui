@@ -850,6 +850,38 @@ def test_heartbeat_log_durable():
         "done handler must persist the heartbeat log before _finishDone"
 
 
+def test_heartbeat_and_steer_processing_are_steer_test_only():
+    from pathlib import Path
+    msgs = (Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
+    # Single switch: ?steer_test=1 enables heartbeat/processing lines;
+    # normal processing shows neither.
+    assert "window._steerTestMode" in msgs and "has('steer_test')" in msgs, \
+        "steer-test mode must be a single URL switch"
+    hb = msgs[msgs.index("const _appendProcessingPromptLine"):]
+    assert "if(typeof _steerTestMode!=='function'||!_steerTestMode()) return;" in hb[:400], \
+        "Processing Prompt heartbeat must be steer-test only"
+    sp = msgs[msgs.index("const _startSteerProcessing"):]
+    assert "if(typeof _steerTestMode!=='function'||!_steerTestMode()) return;" in sp[:400], \
+        "Processing Steer lines must be steer-test only"
+
+
+def test_done_promotes_before_settle_render_and_heartbeat_is_dom_line():
+    from pathlib import Path
+    msgs = (Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
+    # Done handler must promote drain-flagged steers BEFORE its first
+    # renderMessages, or the isPending guard hides every steer row at settle
+    # and the inline boxes are wiped without a restore.
+    done = msgs[msgs.index("source.addEventListener('done'"):]
+    promo = done.index("if(typeof _reappendSteerIndicator==='function'){ try{ _reappendSteerIndicator(); }catch(_){} }")
+    first_render = done.index("syncTopbar();renderMessages({preserveScroll:true});")
+    assert promo < first_render, "done must promote steers before the settle render"
+    # Heartbeat must be a buffered DOM line, not assistantText (the rebuild
+    # wipes inline steer boxes and the segCount restore pushes them down).
+    hb = msgs[msgs.index("const _appendProcessingPromptLine"):]
+    assert "processing-prompt-line" in hb and "_processingPromptBuffer" in hb
+    assert "assistantText+=" not in hb[:1200], "heartbeat must not append into assistantText"
+
+
 def test_midstream_promo_no_rebuild_and_prompt_row_shape():
     from pathlib import Path
     cmds = (Path(__file__).resolve().parent.parent / "static" / "commands.js").read_text(encoding="utf-8")
@@ -910,10 +942,11 @@ def test_processing_prompt_heartbeat_wiring():
     wire = msgs[wire_idx:wire_idx + 12000]
     assert "_processingPromptTimer=setTimeout(_processingPromptTick,1000)" in wire, \
         "heartbeat must tick once a second (setTimeout chain, not setInterval)"
-    assert "assistantText+=" in wire and "'Processing Prompt …\\n'" in wire, \
-        "heartbeat line must append into assistantText (source text, survives rebuilds)"
-    assert "syncInflightAssistantMessage()" in wire, \
-        "heartbeat must sync the inflight assistant message"
+    hb_idx = msgs.index("const _appendProcessingPromptLine")
+    hb = msgs[hb_idx:hb_idx + 2200]
+    assert "processing-prompt-line" in hb and "_processingPromptBuffer" in hb, \
+        "heartbeat line must be a buffered DOM line (assistantText rebuilds wipe steer boxes)"
+    assert "assistantText+=" not in hb, "heartbeat must not append into assistantText"
     assert "_terminalStateReached||_streamFinalized" in wire, \
         "heartbeat must not append after the stream finalizes"
     # Stopped on done and error.
