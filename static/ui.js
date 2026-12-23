@@ -23441,6 +23441,14 @@ function _scrollAfterMessageRender(preserveScroll, scrollSnapshot){
     if(el){
       const preBottom=Number(scrollSnapshot.bottom)||0;
       const maxTop=Math.max(0,el.scrollHeight-el.clientHeight);
+      // Near the tail, the gap write moves scrollTop UP by preBottom, then
+      // the chase glides back down — the bump. Snap to maxTop directly.
+      if(preBottom<=120){
+        el.scrollTop=maxTop;
+        _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
+        _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
+        return;
+      }
       el.scrollTop=Math.max(0,Math.min(maxTop-preBottom,maxTop));
       _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
       _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
