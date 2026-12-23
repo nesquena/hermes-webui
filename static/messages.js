@@ -7839,11 +7839,12 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           // delivered the final messages and tool calls.
           if(typeof window!=='undefined') window._streamJustFinished=true;
           setTimeout(()=>{ if(typeof window!=='undefined') window._streamJustFinished=false; }, 5000);
-          // Expand render window to cover all messages so the done render
-          // doesn't hide Activity behind a tiny window (winSize=50).
-          if(typeof _messageRenderableMessageCount==='function'&&typeof _messageRenderWindowSize!=='undefined'){
-            _messageRenderWindowSize=Math.max(typeof _currentMessageRenderWindowSize==='function'?_currentMessageRenderWindowSize():50, _messageRenderableMessageCount());
-          }
+          // Keep the render window bounded (issue #8989): expanding to the
+          // full session on done makes every later render/sync run over the
+          // whole transcript (scrollHeight jumps to 100k+ px). The current
+          // turn's Activity is at the tail, so it stays visible in the
+          // bounded window; older messages load via the "Load earlier"
+          // button only when the user scrolls up.
           // #4650 review: the agent turn that just completed may have changed
           // server-side reasoning config (e.g. a `/reasoning <level>` slash
           // command writes agent.reasoning_effort) WITHOUT changing the model/
@@ -9013,10 +9014,9 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           S.toolCalls=[];
         }
         if(isSessionViewed) _markSessionViewed(completedSid, session.message_count ?? S.messages.length);
-        // Expand render window so the settled render doesn't hide Activity.
-        if(typeof _messageRenderableMessageCount==='function'&&typeof _messageRenderWindowSize!=='undefined'){
-          _messageRenderWindowSize=Math.max(typeof _currentMessageRenderWindowSize==='function'?_currentMessageRenderWindowSize():50, _messageRenderableMessageCount());
-        }
+        // Keep the render window bounded (issue #8989): no expansion to
+        // the full session on the settled render — older messages load
+        // via the "Load earlier" button only when the user scrolls up.
         syncTopbar();
         // Lift the isPending guard for drain-promoted steers carried forward
         // above — otherwise their rows render hidden on cancel.
