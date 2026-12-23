@@ -90,8 +90,9 @@ A managed record that writes no endpoint at all counts as declaring the
 provider's official endpoint as the Agent knows it: the bundled provider
 profile's `base_url`, then the built-in provider registry's address, looked up
 for the provider name as written and then for the provider id the Agent
-normalises it to (so `x-ai` finds the `xai` address), and last the Agent's table
-of direct API addresses. For a
+normalises it to (so `x-ai` finds the `xai` address), then the Agent's table
+of direct API addresses, and last the same lookups for the provider an alias
+such as `kimi-for-coding` stands for. For a
 provider the Agent has no such address for (for example `groq` and the Google
 provider), write `base_url` next to the key in the managed file. An endpoint
 written as a `${VAR}` reference, including a managed `model.base_url: ${VAR}`,
