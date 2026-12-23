@@ -896,8 +896,8 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
         "both snapshot-restore functions must guard pinned before the anchor path"
     assert "container.scrollTop=(_floor>0 && _rawMaxTop<_floor-(typeof GLIDE_FLOOR_RESET_PX!=='undefined'?GLIDE_FLOOR_RESET_PX:1000))?_rawMaxTop:Math.max(_rawMaxTop,_floor);" in ui, \
         "measurement compensation snap must use the tail floor (no collapsed-read up snap)"
-    assert "const _settled=!(typeof S!=='undefined'&&S&&(S.activeStreamId||S.busy))&&!document.getElementById('liveAssistantTurn');" in ui, \
-        "settle pinned branch must snap to maxTop, not the gap (no up-then-down bump)"
+    assert "if(_preBottom<=120){" in ui, \
+        "near-tail pinned branch must snap to maxTop, not the gap (no up-then-down bump)"
     css = (Path(__file__).resolve().parent.parent / "static" / "style.css").read_text(encoding="utf-8")
     assert ".messages{flex:1;overflow-y:auto;overflow-x:hidden;display:flex;flex-direction:column;min-height:0;position:relative;z-index:0;-webkit-overflow-scrolling:touch;touch-action:pan-y;overscroll-behavior-y:none;overflow-anchor:none;}" in css, \
         "message pane must disable browser overflow anchoring (it re-anchors scrollTop on late layout)"
