@@ -1702,23 +1702,37 @@ def expand_profile_config(home, raw, *, env: Optional[dict] = None):
             _thread_ctx.env = previous_env
 
 
-def load_profile_config(home, *, env: Optional[dict] = None) -> dict:
+def load_profile_config(
+    home, *, env: Optional[dict] = None, raw: bool = False,
+    config_path: "Path | str | None" = None,
+) -> dict:
     """Return the profile's config.yaml with every ``${VAR}`` expanded under that
     profile's env binding (see ``expand_profile_config``); ``{}`` when the file
     is missing or unparsable. Parsed fresh on every call, like the readers it
     replaced, so an out-of-band edit is never served stale.
+
+    ``raw=True`` returns the parsed document UN-expanded, for a caller that must
+    expand a merged view itself under the same binding (``api.config``'s managed
+    provider read scope); the parse and its error handling stay in this helper.
+    ``config_path`` pins the file to an explicit isolated config source instead
+    of ``<home>/config.yaml``.
     """
-    config_path = Path(home).expanduser() / 'config.yaml'
+    config_path = (
+        Path(config_path).expanduser() if config_path is not None
+        else Path(home).expanduser() / 'config.yaml'
+    )
     try:
-        raw = yaml.safe_load(config_path.read_text(encoding='utf-8')) if config_path.exists() else {}
+        loaded = yaml.safe_load(config_path.read_text(encoding='utf-8')) if config_path.exists() else {}
     except Exception as exc:
         # #9322: no traceback/snippet — the parser's message quotes the bad line,
         # which may hold a value the operator does not want in a log file.
         logger.debug("Failed to load profile config %s: %s", config_path, type(exc).__name__)
         return {}
-    if not isinstance(raw, dict) or not raw:
+    if not isinstance(loaded, dict) or not loaded:
         return {}
-    expanded = expand_profile_config(home, raw, env=env)
+    if raw:
+        return loaded
+    expanded = expand_profile_config(home, loaded, env=env)
     return expanded if isinstance(expanded, dict) else {}
 
 
