@@ -6908,14 +6908,18 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
         const _log=window._heartbeatLog||[];
         if(!_log.length||!sid||typeof api!=='function') return;
         window._heartbeatLog=[];
-        await api('/api/session/heartbeat',{method:'POST',retries:0,body:JSON.stringify({session_id:sid,lines:_log})}).catch(()=>{});
+        const _resp=await api('/api/session/heartbeat',{method:'POST',retries:0,body:JSON.stringify({session_id:sid,lines:_log})}).catch(()=>null);
+        // The done payload was built before this POST, so merge the posted
+        // lines locally for immediate rendering.
+        window._postedHeartbeatLog=_log;
+        if(S.session) S.session.processing_log=_log;
       }catch(_){}
     };
     // Render the durable processing_log (from the session projection) as a
     // block at the end of the transcript after a settle render.
     window._renderProcessingLog=()=>{
       try{
-        const _log=(S.session&&Array.isArray(S.session.processing_log))?S.session.processing_log:[];
+        const _log=(S.session&&Array.isArray(S.session.processing_log)&&S.session.processing_log.length)?S.session.processing_log:(window._postedHeartbeatLog||[]);
         if(!_log.length) return;
         const _inner=document.getElementById('msgInner');
         if(!_inner||_inner.querySelector('.processing-log-block')) return;
@@ -7458,6 +7462,10 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
       if(_streamFinalized) return;
       _stopProcessingPromptHeartbeat();
       _stopSteerProcessing();
+      // Persist the heartbeat log durably before the settle render. Fire-and-
+      // forget (local merge covers immediate rendering); the POST lands
+      // independently so the done path stays synchronous.
+      if(typeof window._persistHeartbeatLog==='function') window._persistHeartbeatLog(activeSid);
       _clearStreamEndRecovery();
       if(_bailOutOfTerminalEventsFromStaleStream(source)) return;
       if(typeof _steerSettleTerminal==='function') _steerSettleTerminal(activeSid);
@@ -7797,6 +7805,7 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
             _restoreMessageScrollSnapshotSameFrame(_doneLiveScrollSnapshot);
           }
           if(typeof _restoreMessageRenderWindowAfterSettledRender==='function') _restoreMessageRenderWindowAfterSettledRender();
+          if(typeof window._renderProcessingLog==='function') window._renderProcessingLog();
           if(shouldFollowOnDone){
             // Pinned tail-follower on 'done'. The render window just expanded to ALL
             // messages (scrollHeight can jump e.g. 5276 -> 89795), so the ABSOLUTE

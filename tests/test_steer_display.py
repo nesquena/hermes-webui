@@ -844,6 +844,10 @@ def test_heartbeat_log_durable():
     settle = msgs[msgs.index("async function _restoreSettledSession"):]
     assert "await window._persistHeartbeatLog(activeSid)" in settle[:3000], \
         "heartbeat POST must precede the durable-tail fetch"
+    # The primary done handler must also persist before _finishDone renders.
+    done = msgs[msgs.index("source.addEventListener('done'"):]
+    assert "window._persistHeartbeatLog(activeSid)" in done[:2000], \
+        "done handler must persist the heartbeat log before _finishDone"
 
 
 def test_settle_completion_drains_cancel_restores():
@@ -881,7 +885,7 @@ def test_processing_prompt_heartbeat_wiring():
     from pathlib import Path
     msgs = (Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
     wire_idx = msgs.index("function _wireSSE(source){")
-    wire = msgs[wire_idx:wire_idx + 6000]
+    wire = msgs[wire_idx:wire_idx + 12000]
     assert "_processingPromptTimer=setTimeout(_processingPromptTick,1000)" in wire, \
         "heartbeat must tick once a second (setTimeout chain, not setInterval)"
     assert "assistantText+=" in wire and "'Processing Prompt …\\n'" in wire, \
