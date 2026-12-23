@@ -864,11 +864,12 @@ def test_settle_gap_restore_and_unconditional_promotion_and_immediate_steer_line
     from pathlib import Path
     msgs = (Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
     done = msgs[msgs.index("source.addEventListener('done'"):]
-    # Bug 1: gap restore must run on the pre-render snapshot pinned flag
-    # (mid-glide readers can be >120px behind the tail), not only on
-    # shouldFollowOnDone.
-    assert "shouldFollowOnDone||(_doneLiveScrollSnapshot&&(_doneLiveScrollSnapshot.pinned||Number(_doneLiveScrollSnapshot.bottom||0)<=120))" in done, \
-        "settle must restore the tail gap for any tail-follower"
+    # Bug 1: pinned means pinned — snap to maxTop synchronously, no gap/
+    # fraction math. Only a manual scroll breaks the pin.
+    assert "const _pinned=(_doneLiveScrollSnapshot&&_doneLiveScrollSnapshot.pinned)||shouldFollowOnDone;" in done, \
+        "settle must snap to maxTop whenever the reader was pinned"
+    assert "const _maxTop=Math.max(0,_doneEl.scrollHeight-_doneEl.clientHeight);" in done, \
+        "pinned settle must target maxTop, not a pre-expand pixel position"
     # Bug 2: settle must promote ALL pending entries unconditionally.
     assert "_steerPendingList().forEach(s=>{ if(s && s.sessionId===activeSid) s.permanent=true; })" in done, \
         "settle must promote every pending steer for this session"

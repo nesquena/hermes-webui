@@ -7863,68 +7863,26 @@ function attachLiveStream(activeSid, streamId, uploaded=[], options={}){
           }
           if(typeof _restoreMessageRenderWindowAfterSettledRender==='function') _restoreMessageRenderWindowAfterSettledRender();
           if(typeof window._renderProcessingLog==='function') window._renderProcessingLog();
-          // Restore the tail position whenever the reader was a tail-follower
-          // before the render (snapshot.pinned) — not only when
-          // shouldFollowOnDone (which can be false after a steer re-pin
-          // scroll event, or while the chase is still gliding behind the
-          // tail by >120px). The first renderMessages restores the ABSOLUTE
-          // pre-expand scrollTop (near the top of the expanded transcript);
-          // without this synchronous gap restore the reader jumps to the
-          // start, then the tail-follower glides all the way down.
-          if(shouldFollowOnDone||(_doneLiveScrollSnapshot&&(_doneLiveScrollSnapshot.pinned||Number(_doneLiveScrollSnapshot.bottom||0)<=120))){
-            try{
-            // Pinned tail-follower on 'done'. The render window just expanded to ALL
-            // messages (scrollHeight can jump e.g. 5276 -> 89795), so the ABSOLUTE
-            // pre-wipe scrollTop now sits near the TOP of the expanded transcript —
-            // the reader jumps back to old lines, then re-scrolls ~84000px down (the
-            // sea-sick bounce on completion). Preserve the BOTTOM-relative gap instead:
-            // the reader was ~115px above the tail; keep them ~115px above the new tail
-            // and glide to it. _doneLiveScrollSnapshot was captured from the live DOM
-            // BEFORE the expand, so its bottom gap is the reader's true pre-expand gap.
-            //
-            // After the window restore, the DOM may have collapsed (worklog finalize)
-            // shrinking scrollHeight dramatically (e.g. 1923 -> 976). The reader's
-            // absolute position (1789) now exceeds the new maxTop (842), so clamping
-            // to maxTop puts them at the bottom of the collapsed view — a 947px upward
-            // jump. Instead, preserve the reader's position RELATIVE to the content:
-            // if they were at gap=0 (bottom) of the pre-collapse DOM, keep them at the
-            // bottom of the post-collapse DOM. If they were reading mid-content, keep
-            // them at the same fraction of the content height.
-            const _doneEl=document.getElementById('messages');
-            if(_doneEl){
-              const _preSh=_doneLiveScrollSnapshot?(Number(_doneLiveScrollSnapshot.scrollHeight)||0):0;
-              const _preTop=_doneLiveScrollSnapshot?(Number(_doneLiveScrollSnapshot.top)||0):0;
-              const _preBottom=_doneLiveScrollSnapshot?(Number(_doneLiveScrollSnapshot.bottom)||0):0;
-              const _preCh=_preSh-_preTop-_preBottom; // derive clientHeight from snapshot
-              const _newSh=_doneEl.scrollHeight;
-              const _newCh=_doneEl.clientHeight;
-              const _newMaxTop=Math.max(0,_newSh-_newCh);
-              // If the DOM collapsed (shrink), preserve the reader's fraction of content.
-              // If it expanded (render window grow), preserve bottom-relative gap.
-              let _newTop;
-              if(_preSh>0 && _newSh<_preSh){
-                // DOM shrank — preserve fraction of content height
-                const _frac=_preSh>0?(_preTop+_preCh)/_preSh:1;
-                _newTop=Math.max(0,Math.min(_newMaxTop,Math.round(_frac*_newSh-_newCh)));
-              }else{
-                // DOM grew or same — preserve bottom-relative gap
-                _newTop=Math.max(0,Math.min(_newMaxTop-_preBottom,_newMaxTop));
-              }
-              // Restore the reader's position via the Glide API (same-frame snap to
-              // _newTop, pinned), then re-arm the streaming chase on the tail. The
-              // node harnesses extract this handler standalone, so fall back.
-              if(typeof jumpToAbsolute==='function'){
-                jumpToAbsolute(_newTop, {instant:true, pin:true});
-              } else {
-                _doneEl.scrollTop=_newTop;
-                _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
-                _lastScrollTop=_doneEl.scrollTop;_lastMessageClientHeight=_doneEl.clientHeight;
-              }
-              if(typeof followTail==='function') followTail();
-              else if(typeof _smoothFollowBottom==='function') _smoothFollowBottom(_doneEl);
-            } else if(typeof scrollToBottom==='function') scrollToBottom();
-            }catch(_){}
-          }
+          // Pinned means pinned: snap to the tail (maxTop), synchronously.
+          // No gap/fraction math — the render window just expanded, so any
+          // pre-expand pixel position maps to the wrong place. The only
+          // thing that breaks the pin is a manual scroll (snapshot.pinned
+          // is false then), and an unpinned reader keeps their position.
+          try{
+            const _pinned=(_doneLiveScrollSnapshot&&_doneLiveScrollSnapshot.pinned)||shouldFollowOnDone;
+            if(_pinned){
+              const _doneEl=document.getElementById('messages');
+              if(_doneEl){
+                const _maxTop=Math.max(0,_doneEl.scrollHeight-_doneEl.clientHeight);
+                if(typeof jumpToAbsolute==='function') jumpToAbsolute(_maxTop,{instant:true,pin:true});
+                else{
+                  _doneEl.scrollTop=_maxTop;
+                  _messageUserUnpinned=false;_scrollPinned=true;_nearBottomCount=2;
+                  _lastScrollTop=_doneEl.scrollTop;_lastMessageClientHeight=_doneEl.clientHeight;
+                }
+              } else if(typeof scrollToBottom==='function') scrollToBottom();
+            }
+          }catch(_){}
           if(typeof noteWorkspaceMutationsFromToolCalls==='function') noteWorkspaceMutationsFromToolCalls(S.toolCalls);
           loadDir('.', { preservePreview: true });
           // TTS auto-read: speak the last assistant response if enabled (#499)
