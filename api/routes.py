@@ -33846,10 +33846,6 @@ def _handle_cron_create(handler, body):
         return j(handler, {"error": str(e)}, status=400)
 
 
-# How long the cron delivery picker waits, in total, for an abandoned platform-plugin import
-# to finish so the platform can be re-armed. Spent at most once per stuck load (see below).
-_CRON_DELIVERY_REARM_WAIT_S = 10.0
-_CRON_DELIVERY_REARM_POLL_S = 0.2
 # Error texts of the transient platform-load failures (both raised as the Agent's PluginLoadTimeout):
 # - "load timed out after Ns ...": the import overran the deadline; its abandoned worker may still finish.
 # - "not loaded: N abandoned plugin loader thread(s) are still running ...": refused before any worker
@@ -33858,25 +33854,25 @@ _CRON_DELIVERY_REARM_POLL_S = 0.2
 #   thread and fails at once while the cap still holds.
 # Any other failure (an import that raised, e.g. SDK not installed) fails the same way again and is
 # never retried.
-_CRON_DELIVERY_TRANSIENT_LOAD_ERRORS = ("timed out", "abandoned plugin loader thread")
-# The stuck loads whose bounded wait this process already spent, keyed by (id(manager), platform name).
-# The value is the Agent's failed-load record itself, compared by identity: the Agent builds a new
-# LoadedPlugin for every load attempt and keeps that same object in its plugin table until the platform
-# is re-armed or rediscovered. So the same record means the same still-stuck load (no new wait), and a
-# new record means a new failed load, for example a new overrun after a successful re-arm (one new wait).
-# Holding the record keeps its id from being reused. Entries are dropped once that name is no longer a
-# transient failure for that manager. Guarded by the lock: requests run on concurrent threads.
-_CRON_DELIVERY_REARM_WAITED = {}
-_CRON_DELIVERY_REARM_WAITED_LOCK = threading.Lock()
+_CRON_DELIVERY_OVERRUN_ERROR = "timed out"
+_CRON_DELIVERY_TRANSIENT_LOAD_ERRORS = (_CRON_DELIVERY_OVERRUN_ERROR, "abandoned plugin loader thread")
+# Platforms this process has already re-armed, per plugin manager: id(manager) -> (manager, names).
+# Holding the manager keeps its id from being reused. A re-armed platform loads again on the request
+# thread, bounded by the load deadline, so a platform whose re-armed load ALSO overran is not
+# re-armed again: an import that always overruns would otherwise cost one deadline on a later picker
+# open every time its abandoned worker ends. Guarded by the lock (requests run on concurrent threads);
+# the lock is never held across an Agent call.
+_CRON_DELIVERY_REARMED = {}
+_CRON_DELIVERY_REARMED_LOCK = threading.Lock()
 
 
 def _cron_delivery_overrun_platforms(manager):
-    """Platform plugins whose last load failed transiently: {platform name: failed-load record}."""
+    """Platform plugins whose last load failed transiently: sorted (name, overran_deadline) pairs."""
     failed_loads = getattr(manager, "failed_loads", None)
     name_of = getattr(manager, "_platform_name_from_manifest", None)
     if not callable(failed_loads) or not callable(name_of):
-        return {}
-    overrun = {}
+        return []
+    found = {}
     for loaded in failed_loads():
         manifest = getattr(loaded, "manifest", None)
         if getattr(manifest, "kind", None) != "platform":
@@ -33886,70 +33882,47 @@ def _cron_delivery_overrun_platforms(manager):
             continue
         name = name_of(manifest)
         if isinstance(name, str) and name:
-            overrun[name] = loaded
-    return overrun
-
-
-def _claim_cron_delivery_rearm_waits(manager, overrun):
-    """The names in ``overrun`` whose bounded wait this request spends: each stuck load gets one wait.
-
-    A concurrent request that sees the same stuck load after the claim does not wait for it.
-    """
-    manager_id = id(manager)
-    with _CRON_DELIVERY_REARM_WAITED_LOCK:
-        waited = _CRON_DELIVERY_REARM_WAITED
-        for key in [k for k in waited if k[0] == manager_id and k[1] not in overrun]:
-            del waited[key]  # recovered or re-armed: a later failure is a new load with its own wait
-        claimed = set()
-        for name, record in overrun.items():
-            if waited.get((manager_id, name)) is not record:
-                waited[(manager_id, name)] = record
-                claimed.add(name)
-        return claimed
+            found[name] = _CRON_DELIVERY_OVERRUN_ERROR in error
+    return sorted(found.items())
 
 
 def _rearm_overrun_cron_delivery_platforms(manager):
-    """Re-arm platform plugins whose load failed transiently. True when any was re-armed.
+    """Re-arm platform plugins whose last load failed transiently, without waiting. True when any was.
 
     Materializing the registry imports every platform SDK, each bounded by the Agent's
     ``plugins.load_timeout_seconds`` (10 s by default). On a CPU-starved host the discord.py import
     can overrun it. The Agent then abandons the worker, marks the plugin failed and consumes its
     lazy loader, so the platform stays out of the registry, and out of this picker, until the
     process restarts. ``rearm_failed_platform`` (the Agent's recovery hook, also used by the gateway)
-    re-leases the loader. It refuses while the abandoned import is still running.
+    re-leases the loader, so the next registry enumeration loads the platform again.
 
-    Every request tries the re-arm once for each such platform. Only the first request to see a
-    given stuck load also waits for its abandoned import, polling up to ``_CRON_DELIVERY_REARM_WAIT_S``.
-    Later requests for the same stuck load do not wait, so an import that never returns costs one
-    wait in total, not one per picker open.
+    Each call never sleeps or polls. The Agent refuses while the abandoned import is still running,
+    so an import that never returns costs one refused call per picker open, and the platform stays
+    out, as on master. Once the import has ended, a later open re-arms it.
 
-    The wait is not a hard bound on the request: ``rearm_failed_platform`` takes the Agent's
-    discovery lock, which a concurrent request's platform load holds for up to the load deadline.
+    Cost bound: the re-armed platform loads again in this request's enumeration, for up to the load
+    deadline. So each call re-arms at most ONE platform (the rest stay for later opens), and a
+    platform whose re-armed load overran again is never re-armed again in this process. An open
+    therefore adds at most one load deadline, and a fresh process's first open (no failed loads yet)
+    adds nothing. A load refused at the abandoned-loader cap ran no import, so it stays retryable.
+
+    ``rearm_failed_platform`` takes the Agent's discovery lock, which a concurrent request's platform
+    load holds for up to the load deadline. Master's enumeration waits for that same in-flight load.
     """
     rearm = getattr(manager, "rearm_failed_platform", None)
     if not callable(rearm):
         return False
-    overrun = _cron_delivery_overrun_platforms(manager)
-    if not overrun:
-        return False
-    waits = _claim_cron_delivery_rearm_waits(manager, overrun)
-    deadline = time.monotonic() + _CRON_DELIVERY_REARM_WAIT_S
-    rearmed = False
-    pending = sorted(overrun)
-    while True:
-        for name in pending:
-            if rearm(name):
-                rearmed = True
-        if not waits:
-            break
-        # A re-armed plugin is a deferred placeholder again (no error), so it drops out here. Keep
-        # waiting only on the loads this request claimed that are still the same stuck load.
-        current = _cron_delivery_overrun_platforms(manager)
-        pending = sorted(name for name in waits if current.get(name) is overrun[name])
-        if not pending or time.monotonic() >= deadline:
-            break
-        time.sleep(_CRON_DELIVERY_REARM_POLL_S)
-    return rearmed
+    key = id(manager)
+    with _CRON_DELIVERY_REARMED_LOCK:
+        done = set(_CRON_DELIVERY_REARMED.get(key, (None, ()))[1])
+    for name, overran in _cron_delivery_overrun_platforms(manager):
+        if overran and name in done:
+            continue  # its re-armed load overran again: leave it out, as master does
+        if rearm(name):
+            with _CRON_DELIVERY_REARMED_LOCK:
+                _CRON_DELIVERY_REARMED.setdefault(key, (manager, set()))[1].add(name)
+            return True  # one re-armed load per open
+    return False
 
 
 def _handle_cron_delivery_options(handler):
@@ -33998,11 +33971,11 @@ def _handle_cron_delivery_options(handler):
             # profile's discovery can replace another's same-name adapter.
             if callable(getattr(platform_registry, "current_scope_key", None)):
                 _agent_plugins.discover_plugins()  # idempotent, scoped to the active profile home
-                # Materialize every platform first: a load can overrun the Agent's deadline here.
-                platform_registry.all_entries()
-                # A platform whose import overran the Agent's load deadline (a busy host) is
-                # otherwise missing until restart; re-arm it. Enumerate after that step even when
-                # this request re-armed nothing: a concurrent request may have re-armed it, and
+                # A platform whose import overran the Agent's load deadline on an earlier open (a busy
+                # host) is otherwise missing until restart. Re-arm it, without waiting, before the one
+                # enumeration below: all_entries() then loads it again. A fresh process has no failed
+                # loads yet, so its first open runs the same loads as without this step. Enumerate even
+                # when this request re-armed nothing: a concurrent request may have re-armed it, and
                 # all_entries() then materializes it or waits for that in-flight load.
                 _get_manager = getattr(_agent_plugins, "get_plugin_manager", None)
                 if callable(_get_manager):
@@ -34010,9 +33983,8 @@ def _handle_cron_delivery_options(handler):
                         _rearm_overrun_cron_delivery_platforms(_get_manager())
                     except Exception:
                         logger.debug("cron delivery options: platform re-arm failed", exc_info=True)
-                _entries = platform_registry.all_entries()
                 _names, _labels = set(), {}
-                for _entry in _entries:
+                for _entry in platform_registry.all_entries():
                     _name = getattr(_entry, "name", None)
                     if not isinstance(_name, str) or not _name:
                         continue
