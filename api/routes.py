@@ -31179,17 +31179,19 @@ def _start_chat_stream_for_session(
             # under the lock (the same helper the rename/draft routes use,
             # #7738) so admission and settlement share one object, and that
             # object carries the metadata a concurrent writer saved meanwhile.
-            _admitted = None
             try:
                 _admitted = _resolve_session_under_lock(s.session_id, s)
             except KeyError:
-                # The session is gone (deleted, or an unreadable metadata-only
-                # stub). Keep the outside object: the admission below reports
-                # the refusal, exactly as it did before this re-resolve.
                 _admitted = None
-            _canonical = _admitted is not None
-            if _canonical:
-                s = _admitted
+            if _admitted is None:
+                # Fail closed (AGENTS.md identity check-then-use rule, and the
+                # _DELETED_SESSION_IDS contract #7738): the session was deleted
+                # or cannot be resolved under its lock. Saving the outside
+                # object here would recreate its deleted sidecar. A
+                # never-persisted New Conversation shell returns that shell
+                # from _resolve_session_under_lock above and admits normally.
+                return {"error": "Session not found", "_status": 404}
+            s = _admitted
             locked_stream_id = getattr(s, "active_stream_id", None)
             if locked_stream_id:
                 if _active_stream_blocks_chat_start(s, locked_stream_id):
@@ -31303,7 +31305,7 @@ def _start_chat_stream_for_session(
                     # one has to be published so the worker resolves it too.
                     # The pending state is saved and active_stream_id is set,
                     # so this object is not evictable.
-                    if _canonical and isinstance(s, Session):
+                    if isinstance(s, Session):
                         with LOCK:
                             _resident = SESSIONS.get(s.session_id)
                         if _resident is not s:
@@ -33150,7 +33152,10 @@ def _handle_chat_start(handler, body, diag=None):
                 return bad(handler, f"failed to restore compression recovery: {_sanitize_error(restore_err)}", 500)
             return j(handler, {"error": response["error"]}, status=501)
         status = int(response.pop("_status", 200) or 200)
-        if status >= 400 and recovery_cleared_for_start is not None:
+        # A 404 from admission means the session is gone; the recovery restore
+        # falls back to saving the caller object when the session no longer
+        # resolves, which would recreate the deleted sidecar. Skip it then.
+        if status >= 400 and status != 404 and recovery_cleared_for_start is not None:
             restore_err = _restore_cleared_recovery()
             if restore_err is not None:
                 return bad(handler, f"failed to restore compression recovery: {_sanitize_error(restore_err)}", 500)

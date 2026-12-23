@@ -245,6 +245,7 @@ def test_a_failed_launch_retires_its_claim_and_does_not_lock_the_stream(monkeypa
     session = _LaunchSession(
         pending_age_seconds=_REPAIR_STALE_PENDING_GRACE_SECONDS + 5
     )
+    monkeypatch.setitem(routes.SESSIONS, session.session_id, session)
     monkeypatch.setattr(routes, "get_session", lambda sid: session)
 
     with pytest.raises(RuntimeError):
@@ -455,6 +456,7 @@ def test_the_real_launch_path_blocks_a_second_start_and_runs_its_worker(monkeypa
     session = _LaunchSession(
         pending_age_seconds=_REPAIR_STALE_PENDING_GRACE_SECONDS + 5
     )
+    monkeypatch.setitem(routes.SESSIONS, session.session_id, session)
 
     result = routes._start_chat_stream_for_session(
         session,
