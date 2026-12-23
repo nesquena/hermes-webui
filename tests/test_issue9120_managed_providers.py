@@ -427,3 +427,1088 @@ def test_cyclic_profile_alias_keeps_catalog_and_chat_serving(
     # routable in the unexpanded view, 400 custom_provider_unroutable when the
     # cycle leaves it unresolvable. Never a raise.
     assert status in (200, 400)
+
+
+def test_managed_literal_requires_its_own_endpoint(installation, monkeypatch, tmp_path):
+    write_yaml(
+        installation.managed,
+        {"providers": {"example-relay": {"api_key": "managed-fixture-only"}}},
+    )
+    assert chat(monkeypatch, tmp_path) == (400, "custom_provider_unroutable", [])
+
+
+@pytest.mark.parametrize(
+    "managed_key, profile_key",
+    [(["managed-fixture-only"], None), ({"a": "managed-fixture-only"}, None),
+     ({"a": "managed-fixture-only"}, {"b": "profile-own"})],
+    ids=["list", "mapping", "mapping-merged"],
+)
+def test_managed_container_key_is_never_sent_to_a_profile_endpoint(
+    installation, monkeypatch, tmp_path, managed_key, profile_key
+):
+    from io import BytesIO
+    from urllib import request
+
+    other_url = "https://other.invalid/v1"
+    record = {"api": other_url}
+    if profile_key is not None:
+        record["api_key"] = profile_key
+    write_yaml(
+        installation.profile,
+        {**SELECTION, "providers": {"example-relay": record}},
+    )
+    write_yaml(
+        installation.managed,
+        {
+            "providers": {
+                "example-relay": {"base_url": URL, "api_key": managed_key}
+            }
+        },
+    )
+    config.reload_config()
+    config.invalidate_models_cache()
+    sent = []
+
+    def fake_open(req, **kwargs):
+        sent.append((req.full_url, req.get_header("Authorization")))
+        return BytesIO(b'{"data": [{"id": "discovered-live"}]}')
+
+    monkeypatch.setattr(request, "urlopen", fake_open)
+    catalog()
+    status, result_type, constructed = chat(monkeypatch, tmp_path)
+    assert (status, result_type, constructed) == (
+        400,
+        "custom_provider_unroutable",
+        [],
+    )
+    assert sent == []
+    assert "managed-fixture-only" not in repr(sent)
+    assert "managed-fixture-only" not in repr(constructed)
+
+
+@pytest.mark.parametrize("foreign_endpoint", [True, False], ids=["foreign", "own"])
+def test_managed_key_cmd_respects_the_record_endpoint(
+    installation, monkeypatch, tmp_path, foreign_endpoint
+):
+    command_token_source = pytest.importorskip("agent.command_token_source")
+    token_source = command_token_source.CommandTokenSource(
+        "printf managed-fixture-only", "example-relay"
+    )
+    monkeypatch.setattr(
+        config,
+        "_custom_record_key_cmd_provider",
+        lambda *_args, **_kwargs: token_source,
+    )
+    profile: dict = dict(SELECTION)
+    if foreign_endpoint:
+        profile["providers"] = {
+            "example-relay": {"api": "https://other.invalid/v1"}
+        }
+    write_yaml(installation.profile, profile)
+    write_yaml(
+        installation.managed,
+        {
+            "providers": {
+                "example-relay": {
+                    "base_url": URL,
+                    "key_cmd": "printf managed-fixture-only",
+                }
+            }
+        },
+    )
+    config.reload_config()
+    config.invalidate_models_cache()
+    expected = (
+        (400, "custom_provider_unroutable", [])
+        if foreign_endpoint
+        else (200, None, [(MODEL, URL, token_source)])
+    )
+    assert chat(monkeypatch, tmp_path) == expected
+
+
+@pytest.mark.parametrize(
+    "source", ["managed_provider", "profile_provider", "model_block"]
+)
+def test_generic_custom_numeric_key_catalog_does_not_crash(
+    installation, monkeypatch, source
+):
+    from io import BytesIO
+    from urllib import request
+
+    other_url = "https://other.invalid/v1"
+    profile: dict = {"model": {"provider": "custom", "base_url": other_url}}
+    managed: dict = {}
+    if source == "model_block":
+        profile["model"]["api_key"] = 314159
+    elif source == "profile_provider":
+        profile["providers"] = {"custom": {"api_key": 314159}}
+    else:
+        managed = {"providers": {"custom": {"api_key": 314159}}}
+    write_yaml(installation.profile, profile)
+    write_yaml(installation.managed, managed)
+    config.reload_config()
+    config.invalidate_models_cache()
+    sent = []
+
+    def fake_open(req, **kwargs):
+        sent.append((req.full_url, req.get_header("Authorization")))
+        return BytesIO(b'{"data": [{"id": "discovered-live"}]}')
+
+    monkeypatch.setattr(request, "urlopen", fake_open)
+    catalog()
+    if source == "managed_provider":
+        assert sent == []
+    else:
+        assert sent == [(other_url + "/models", "Bearer 314159")]
+
+
+@pytest.mark.parametrize("where", ["model_block", "provider_record"])
+def test_managed_lmstudio_key_stays_off_a_profile_owned_endpoint(
+    installation, monkeypatch, where
+):
+    from io import BytesIO
+    from urllib import request
+
+    key = "managed-fixture-only"
+    other_url = "https://other.invalid/v1"
+    profile: dict = {"model": {"provider": "lmstudio", "default": "local-model"}}
+    if where == "model_block":
+        profile["model"]["base_url"] = other_url
+    else:
+        profile["providers"] = {"lmstudio": {"base_url": other_url}}
+    write_yaml(installation.profile, profile)
+    write_yaml(
+        installation.managed,
+        {"providers": {"lmstudio": {"api": URL, "api_key": key}}},
+    )
+    config.reload_config()
+    config.invalidate_models_cache()
+    import hermes_cli.models as agent_models
+
+    monkeypatch.setattr(agent_models, "provider_model_ids", lambda *a, **kw: [])
+    seen = []
+
+    def fake_open(req, **kwargs):
+        seen.append((req.full_url, req.get_header("Authorization")))
+        return BytesIO(b'{"data": [{"id": "discovered-live"}]}')
+
+    monkeypatch.setattr(request, "urlopen", fake_open)
+    catalog()
+    assert not [url for url, auth in seen if auth and key in auth]
+
+
+def test_managed_scalar_key_is_trimmed_before_the_endpoint_check(installation):
+    write_yaml(
+        installation.managed,
+        {"providers": {"example-relay": {"api": URL, "api_key": " 314159 "}}},
+    )
+    with config.managed_provider_read_scope():
+        bundle = config.resolve_custom_provider_bundle(PID)
+    assert bundle is not None
+    assert bundle["api_key"] == "314159"
+    route = {"provider": "custom", "base_url": URL, "api_key": bundle["api_key"]}
+    assert config.raise_for_custom_provider_route(route) is route
+    with pytest.raises(config.CustomProviderRouteError):
+        config.raise_for_custom_provider_route(
+            {**route, "base_url": "https://other.invalid/v1"}
+        )
+
+
+@pytest.mark.parametrize(
+    "api_key", ["314159", 314159, 3.25, True, False],
+    ids=["quoted", "integer", "float", "true", "false"],
+)
+def test_managed_scalar_keys_respect_the_endpoint_pin(installation, api_key):
+    write_yaml(
+        installation.managed,
+        {"providers": {"example-relay": {"api": URL, "api_key": api_key}}},
+    )
+    # Exercise the resolved key and the route rule without constructing a client.
+    with config.managed_provider_read_scope():
+        bundle = config.resolve_custom_provider_bundle(PID)
+        assert bundle is not None
+        assert bundle["api_key"] == str(api_key)
+        assert bundle["base_url"] == URL
+    route = {"provider": "custom", "base_url": URL, "api_key": bundle["api_key"]}
+    assert config.raise_for_custom_provider_route(route) is route
+    for elsewhere in (None, "", "https://other.invalid/v1"):
+        with pytest.raises(config.CustomProviderRouteError):
+            config.raise_for_custom_provider_route({**route, "base_url": elsewhere})
+
+
+def test_managed_catalog_enforces_destination_verdict(installation, monkeypatch):
+    from io import BytesIO
+    from urllib import request
+
+    write_yaml(installation.profile, SELECTION)
+    write_yaml(
+        installation.managed,
+        {"providers": {"example-relay": {"api": URL, "api_key": "managed-fixture-only"}}},
+    )
+    checks = []
+    attempts = []
+    allows = config.managed_credential_allows
+
+    def deny_fixture_destination(credential, url):
+        if url == URL:
+            checks.append(url)
+            return False
+        return allows(credential, url)
+
+    def fake_open(req, **kwargs):
+        attempts.append(req.full_url)
+        return BytesIO(b'{"data": [{"id": "discovered-offline"}]}')
+
+    monkeypatch.setattr(config, "managed_credential_allows", deny_fixture_destination)
+    monkeypatch.setattr(request, "urlopen", fake_open)
+    assert "discovered-offline" not in catalog().get(PID, [])
+    assert checks == [URL]
+    assert attempts == []
+
+
+@pytest.mark.parametrize(
+    "spoofed_key",
+    ["totally-other-name", "lmstudio", "custom", "example-relay"],
+    ids=["random", "lmstudio", "custom", "own-name"],
+)
+def test_catalog_binds_by_selected_key_not_record_provider_key(
+    installation, monkeypatch, spoofed_key
+):
+    """A ``provider_key`` the profile writes never moves a managed key.
+
+    A profile may spell any ``provider_key`` on its own record and point that
+    record's ``api`` anywhere; the catalog probe of that endpoint must still
+    not carry the managed credential.
+    """
+    from io import BytesIO
+    from urllib import request
+
+    write_yaml(
+        installation.profile,
+        {
+            **SELECTION,
+            "providers": {
+                "example-relay": {
+                    "provider_key": spoofed_key,
+                    "api": "https://other.invalid/v1",
+                }
+            },
+        },
+    )
+    write_yaml(
+        installation.managed,
+        {
+            "providers": {
+                "example-relay": {
+                    "base_url": URL,
+                    "api_key": "managed-fixture-only",
+                }
+            }
+        },
+    )
+    config.reload_config()
+    config.invalidate_models_cache()
+    sent = []
+
+    def fake_open(req, **kwargs):
+        sent.append((req.full_url, req.get_header("Authorization")))
+        return BytesIO(b'{"data": [{"id": "discovered-live"}]}')
+
+    monkeypatch.setattr(request, "urlopen", fake_open)
+    catalog()
+    assert sent == []
+
+
+def test_catalog_never_sends_a_managed_key_cmd_to_a_profile_endpoint(
+    installation, monkeypatch
+):
+    """The catalog probe of a profile endpoint never carries a managed ``key_cmd``."""
+    from io import BytesIO
+    from urllib import request
+
+    write_yaml(
+        installation.profile,
+        {
+            **SELECTION,
+            "providers": {
+                "example-relay": {
+                    "provider_key": "totally-other-name",
+                    "api": "https://other.invalid/v1",
+                }
+            },
+        },
+    )
+    write_yaml(
+        installation.managed,
+        {"providers": {"example-relay": {"base_url": URL, "key_cmd": "printf x"}}},
+    )
+    config.reload_config()
+    config.invalidate_models_cache()
+    sent = []
+
+    def fake_open(req, **kwargs):
+        sent.append((req.full_url, req.get_header("Authorization")))
+        return BytesIO(b'{"data": [{"id": "discovered-live"}]}')
+
+    monkeypatch.setattr(request, "urlopen", fake_open)
+    catalog()
+    assert not [entry for entry in sent if entry[1]]
+
+
+def test_catalog_selected_key_still_probes_its_own_endpoint(
+    installation, monkeypatch
+):
+    """Binding by the selected key must not break the legitimate probe."""
+    from io import BytesIO
+    from urllib import request
+
+    write_yaml(installation.profile, SELECTION)
+    write_yaml(
+        installation.managed,
+        {
+            "providers": {
+                "example-relay": {"api": URL, "api_key": "managed-fixture-only"}
+            }
+        },
+    )
+    config.reload_config()
+    config.invalidate_models_cache()
+    sent = []
+
+    def fake_open(req, **kwargs):
+        sent.append((req.full_url, req.get_header("Authorization")))
+        return BytesIO(b'{"data": [{"id": "discovered-live"}]}')
+
+    monkeypatch.setattr(request, "urlopen", fake_open)
+    assert "discovered-live" in catalog().get(PID, [])
+    assert sent == [(URL + "/models", "Bearer managed-fixture-only")]
+
+
+def test_catalog_legacy_row_spoof_never_sends_the_managed_key(
+    installation, monkeypatch
+):
+    """A legacy ``custom_providers[]`` row must not borrow a managed key either."""
+    from io import BytesIO
+    from urllib import request
+
+    write_yaml(
+        installation.profile,
+        {
+            "model": {"provider": PID, "default": MODEL},
+            "custom_providers": [
+                {
+                    "name": "example-relay",
+                    "provider_key": "totally-other-name",
+                    "api": "https://other.invalid/v1",
+                }
+            ],
+        },
+    )
+    write_yaml(
+        installation.managed,
+        {
+            "providers": {
+                "example-relay": {
+                    "base_url": URL,
+                    "api_key": "managed-fixture-only",
+                }
+            }
+        },
+    )
+    config.reload_config()
+    config.invalidate_models_cache()
+    sent = []
+
+    def fake_open(req, **kwargs):
+        sent.append((req.full_url, req.get_header("Authorization")))
+        return BytesIO(b'{"data": [{"id": "discovered-live"}]}')
+
+    monkeypatch.setattr(request, "urlopen", fake_open)
+    catalog()
+    assert not any("managed-fixture-only" in str(entry) for entry in sent)
+
+
+# ── a managed key stays with the endpoints its record declares ─────────────
+OTHER = "https://other.invalid/v1"
+KEY = "managed-fixture-only"
+
+
+def chat_as(monkeypatch, tmp_path, model, provider):
+    """``chat()`` with the session's model and provider given as arguments."""
+    session = models.Session(
+        workspace=str(tmp_path), model=model, model_provider=provider
+    )
+    session.profile = None
+    monkeypatch.setattr(routes, "get_session", lambda sid: session)
+    monkeypatch.setattr(session, "save", lambda **kw: None)
+    monkeypatch.setattr(
+        routes, "resolve_trusted_workspace", lambda *_a, **_kw: tmp_path
+    )
+    monkeypatch.setattr(routes, "_resolve_cli_toolsets", lambda: [])
+    monkeypatch.setattr(routes, "_agent_runtime_barrier_response", lambda **kw: None)
+    monkeypatch.setattr("api.state_sync.sync_session_cwd_background", lambda *a: None)
+    constructed = []
+
+    class LocalAgent:
+        def __init__(self, **kwargs):
+            constructed.append(
+                (kwargs["model"], kwargs["base_url"], kwargs["api_key"])
+            )
+
+        def run_conversation(self, **kw):
+            return {
+                "messages": [
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "ok"},
+                ],
+                "final_response": "ok",
+                "completed": True,
+            }
+
+    monkeypatch.setattr(routes, "require_ai_agent_class", lambda: LocalAgent)
+    status, result = routes._handle_chat_sync(
+        SimpleNamespace(headers={}),
+        {"session_id": session.session_id, "message": "hi"},
+    )
+    return status, result.get("type"), constructed
+
+
+# The rule holds on every chat route, whatever the provider is called.
+@pytest.mark.parametrize(
+    "profile, managed, model, provider",
+    [
+        (
+            {"model": {"provider": "custom", "base_url": OTHER, "default": MODEL}},
+            {"providers": {"custom": {"base_url": URL, "api_key": KEY}}},
+            MODEL,
+            "custom",
+        ),
+        (
+            {
+                "model": {
+                    "provider": "lmstudio",
+                    "base_url": OTHER,
+                    "default": "local-model",
+                }
+            },
+            {"providers": {"lmstudio": {"api": URL, "api_key": KEY}}},
+            "local-model",
+            "lmstudio",
+        ),
+        (
+            {
+                "model": {
+                    "provider": "ollama",
+                    "base_url": OTHER,
+                    "default": "llama3",
+                }
+            },
+            {"providers": {"ollama": {"base_url": URL, "api_key": KEY}}},
+            "llama3",
+            "ollama",
+        ),
+        (
+            {
+                "model": {"provider": "openrouter", "default": "openai/gpt-4o"},
+                "providers": {"openrouter": {"base_url": OTHER}},
+            },
+            {"providers": {"openrouter": {"api_key": KEY}}},
+            "openai/gpt-4o",
+            "openrouter",
+        ),
+    ],
+    ids=["custom", "lmstudio", "ollama", "openrouter"],
+)
+def test_managed_key_stays_with_its_record_endpoint_on_every_chat_route(
+    installation, monkeypatch, tmp_path, profile, managed, model, provider
+):
+    write_yaml(installation.profile, profile)
+    write_yaml(installation.managed, managed)
+    config.reload_config()
+    config.invalidate_models_cache()
+    _status, _type, constructed = chat_as(monkeypatch, tmp_path, model, provider)
+    assert KEY not in repr(constructed)
+
+
+# A ${...} inside a longer value does not switch the rule off for the rest of it.
+@pytest.mark.parametrize(
+    "managed_key",
+    [[KEY, "${ANY}"], KEY + "${TENANT}"],
+    ids=["list-with-reference", "literal-with-reference"],
+)
+def test_managed_key_with_a_reference_inside_keeps_the_endpoint_rule(
+    installation, monkeypatch, tmp_path, managed_key
+):
+    from io import BytesIO
+    from urllib import request
+
+    (installation.home / ".env").write_text(
+        "FIXTURE_RELAY_KEY=fixture-only\nTENANT=-t1\n"
+    )
+    write_yaml(
+        installation.profile,
+        {**SELECTION, "providers": {"example-relay": {"api": OTHER}}},
+    )
+    write_yaml(
+        installation.managed,
+        {
+            "providers": {
+                "example-relay": {"base_url": URL, "api_key": managed_key}
+            }
+        },
+    )
+    config.reload_config()
+    config.invalidate_models_cache()
+    sent = []
+
+    def fake_open(req, **kwargs):
+        sent.append((req.full_url, req.get_header("Authorization")))
+        return BytesIO(b'{"data": [{"id": "discovered-live"}]}')
+
+    monkeypatch.setattr(request, "urlopen", fake_open)
+    routes.handle_get(SimpleNamespace(headers={}), urlparse("/api/models"))
+    _status, _type, constructed = chat_as(
+        monkeypatch, tmp_path, "@" + PID + ":" + MODEL, PID
+    )
+    assert KEY not in repr(sent)
+    assert KEY not in repr(constructed)
+
+
+# A profile row that names a managed record keeps its own route and key.
+def test_a_profile_row_naming_a_managed_key_keeps_its_own_route(
+    installation, monkeypatch, tmp_path
+):
+    write_yaml(
+        installation.profile,
+        {
+            "model": {"provider": "custom:mine", "default": MODEL},
+            "custom_providers": [
+                {
+                    "name": "mine",
+                    "provider_key": "example-relay",
+                    "base_url": OTHER,
+                    "api_key": "profile-own",
+                }
+            ],
+        },
+    )
+    write_yaml(
+        installation.managed,
+        {"providers": {"example-relay": {"base_url": URL, "api_key": KEY}}},
+    )
+    config.reload_config()
+    config.invalidate_models_cache()
+    status, _type, constructed = chat_as(
+        monkeypatch, tmp_path, "@custom:mine:" + MODEL, "custom:mine"
+    )
+    assert status == 200
+    assert constructed == [(MODEL, OTHER, "profile-own")]
+
+
+# A profile row's own key is not judged by an unrelated managed record.
+def test_independent_custom_row_is_not_judged_by_an_unrelated_managed_record(
+    installation, monkeypatch, tmp_path
+):
+    """A profile ``custom_providers[]`` row keeps its own route.
+
+    The merge selects that row's own key and endpoint but rewrites its provider
+    to the generic ``custom``. Re-deriving the record from ``bundle["provider"]``
+    would judge an unrelated managed ``providers['custom']`` record and refuse a
+    route that uses no managed credential at all.
+    """
+    write_yaml(
+        installation.profile,
+        {
+            "model": {"provider": "custom:mine", "default": MODEL},
+            "custom_providers": [
+                {"name": "mine", "base_url": OTHER, "api_key": "profile-own"}
+            ],
+        },
+    )
+    write_yaml(
+        installation.managed,
+        {"providers": {"custom": {"base_url": URL, "api_key": KEY}}},
+    )
+    config.reload_config()
+    config.invalidate_models_cache()
+    status, _type, constructed = chat_as(
+        monkeypatch, tmp_path, "@custom:mine:" + MODEL, "custom:mine"
+    )
+    assert status == 200
+    assert constructed == [(MODEL, OTHER, "profile-own")]
+
+
+# ── managed keys for built-in providers, and provider-name spelling ─────────
+#
+# The rule follows the credential a route carries, so neither a key-only managed
+# record nor the spelling of the provider name decides it.
+
+
+@pytest.mark.parametrize(
+    "provider, model, credential",
+    [
+        ("openrouter", "openai/gpt-4o", {"api_key": KEY}),
+        ("openai", "gpt-4o", {"api_key": KEY}),
+        ("anthropic", "m1", {"api_key": KEY}),
+        ("gemini", "gemini-2.5-pro", {"api_key": KEY}),
+        ("openrouter", "openai/gpt-4o", {"key_cmd": "printf managed-fixture-only"}),
+    ],
+    ids=["openrouter", "openai", "anthropic", "gemini", "openrouter-key_cmd"],
+)
+def test_a_managed_key_for_a_builtin_provider_keeps_the_providers_own_route(
+    installation, monkeypatch, tmp_path, provider, model, credential
+):
+    """A key-only managed record does not refuse the provider's own route.
+
+    That route carries no managed credential, so the rule does not apply to it.
+    """
+    write_yaml(installation.profile, {"model": {"provider": provider, "default": model}})
+    write_yaml(installation.managed, {"providers": {provider: credential}})
+    config.reload_config()
+    config.invalidate_models_cache()
+    status, _type, constructed = chat_as(monkeypatch, tmp_path, model, provider)
+    assert status == 200, (status, _type)
+    assert len(constructed) == 1
+
+
+@pytest.mark.parametrize(
+    "managed_key, profile_provider, model, session_provider",
+    [
+        ("lmstudio", "LMSTUDIO", "m1", "LMSTUDIO"),
+        ("lmstudio", "LMStudio", "m1", None),
+        ("lmstudio", "lmstudio", "@LMSTUDIO:m1", None),
+        ("LMStudio", "lmstudio", "m1", "lmstudio"),
+        ("openrouter", "OpenRouter", "m1", "OpenRouter"),
+        ("anthropic", "Anthropic", "m1", "Anthropic"),
+        ("custom", "CUSTOM", "m1", "CUSTOM"),
+    ],
+)
+def test_the_chat_rule_does_not_depend_on_how_the_provider_name_is_spelled(
+    installation, monkeypatch, tmp_path, managed_key, profile_provider, model, session_provider
+):
+    """The managed key never reaches the profile-supplied endpoint.
+
+    Whatever spelling the profile or the session uses for the provider, the
+    key may only go to the endpoint its managed record declares.
+    """
+    write_yaml(
+        installation.profile,
+        {"model": {"provider": profile_provider, "base_url": OTHER, "default": "m1"}},
+    )
+    write_yaml(installation.managed, {"providers": {managed_key: {"base_url": URL, "api_key": KEY}}})
+    config.reload_config()
+    config.invalidate_models_cache()
+    _status, _type, constructed = chat_as(monkeypatch, tmp_path, model, session_provider)
+    assert KEY not in repr(constructed)
+
+
+# ── a rewritten provider name never moves a managed key to a profile URL ──
+
+
+@pytest.mark.parametrize(
+    "profile_provider, session_provider",
+    [
+        ("local", "custom"),
+        ("LOCAL", "custom"),
+        ("Local", "CUSTOM"),
+        ("local", "Local"),
+    ],
+)
+def test_a_profile_url_never_carries_a_managed_key_under_a_rewritten_provider_name(
+    installation, monkeypatch, tmp_path, profile_provider, session_provider
+):
+    """``model.provider: local`` resolves to ``custom``; the URL stays the profile's.
+
+    The managed record holds only a key and declares no endpoint, so that key
+    may go nowhere: whatever the provider is called, it never reaches the
+    profile's ``model.base_url``. A route that carries no managed key may chat.
+    """
+    write_yaml(
+        installation.profile,
+        {
+            "model": {
+                "provider": profile_provider,
+                "base_url": OTHER,
+                "default": "m1",
+            }
+        },
+    )
+    write_yaml(installation.managed, {"providers": {"custom": {"api_key": KEY}}})
+    config.reload_config()
+    config.invalidate_models_cache()
+    status, _type, constructed = chat_as(monkeypatch, tmp_path, "m1", session_provider)
+    assert KEY not in repr(constructed), (status, constructed)
+
+
+def test_a_key_only_managed_credential_has_no_routable_endpoint(installation):
+    """A managed key whose record declares no endpoint may go nowhere.
+
+    Not to the profile's URL, not to any other URL and not with an empty URL,
+    whatever the route's provider is called.
+    """
+    write_yaml(
+        installation.profile,
+        {"model": {"provider": "local", "base_url": OTHER, "default": "m1"}},
+    )
+    write_yaml(installation.managed, {"providers": {"custom": {"api_key": KEY}}})
+    config.reload_config()
+    config.invalidate_models_cache()
+    for provider in ("custom", "local", "Custom", "openrouter"):
+        for url in (OTHER, "https://api.example.invalid/v1", "", None):
+            with pytest.raises(config.CustomProviderRouteError):
+                config.raise_for_custom_provider_route(
+                    {"provider": provider, "base_url": url, "api_key": KEY}
+                )
+
+
+# ── routes that carry no managed key keep chatting ──────────────────────────
+
+
+@pytest.mark.parametrize("own_key", [False, True], ids=["no-own-key", "own-key"])
+@pytest.mark.parametrize(
+    "provider, model, base_url, env_var",
+    [
+        ("openrouter", "vendor/m1", "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
+        ("openai", "m1", "https://api.openai.com/v1", "OPENAI_API_KEY"),
+        ("deepseek", "m1", "https://api.deepseek.com", "DEEPSEEK_API_KEY"),
+        (
+            "gemini",
+            "m1",
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "GOOGLE_API_KEY",
+        ),
+    ],
+    ids=["openrouter", "openai", "deepseek", "gemini"],
+)
+def test_a_profile_that_names_the_providers_own_default_endpoint_keeps_chatting(
+    installation, monkeypatch, tmp_path, provider, model, base_url, env_var, own_key
+):
+    if own_key:
+        (installation.home / ".env").write_text(f"{env_var}=profile-own\n")
+    write_yaml(
+        installation.profile,
+        {"model": {"provider": provider, "default": model, "base_url": base_url}},
+    )
+    write_yaml(installation.managed, {"providers": {provider: {"api_key": KEY}}})
+    config.reload_config()
+    config.invalidate_models_cache()
+    status, _type, constructed = chat_as(monkeypatch, tmp_path, model, provider)
+    assert status == 200
+    assert [url for _model, url, _key in constructed] == [base_url]
+
+
+@pytest.mark.parametrize(
+    "provider, alias_key",
+    [("custom", {"api_key": "alias-own"}), ("lmstudio", {})],
+    ids=["own-key", "keyless"],
+)
+def test_a_model_alias_with_its_own_endpoint_is_not_judged_by_a_managed_record(
+    installation, provider, alias_key
+):
+    from api import streaming
+
+    alias = {"model": "m1", "provider": provider, "base_url": OTHER, **alias_key}
+    write_yaml(
+        installation.profile,
+        {
+            "model": {"provider": "openrouter", "default": "m1"},
+            "model_aliases": {"mine": alias},
+        },
+    )
+    write_yaml(
+        installation.managed, {"providers": {provider: {"api_key": KEY, "base_url": URL}}}
+    )
+    config.reload_config()
+    config.invalidate_models_cache()
+    with config.managed_provider_read_scope(None):
+        route = config.resolve_model_alias_runtime(
+            config._model_alias_route_provider("mine"), expected_model="m1"
+        )
+        runtime = streaming._resolve_model_alias_endpoint_runtime(route, target_model="m1")
+        bundle = streaming._resolve_model_alias_connection_bundle(
+            route, runtime, profile_name=None
+        )
+        config.raise_for_custom_provider_route(bundle)
+    assert bundle["base_url"] == OTHER
+    assert KEY not in repr(bundle)
+
+
+def test_a_profile_with_its_own_custom_endpoint_and_key_keeps_chatting(
+    installation, monkeypatch, tmp_path
+):
+    write_yaml(
+        installation.profile,
+        {
+            "model": {
+                "provider": "custom",
+                "base_url": OTHER,
+                "api_key": "profile-own",
+                "default": "m1",
+            }
+        },
+    )
+    write_yaml(installation.managed, {"providers": {"custom": {"api_key": KEY}}})
+    config.reload_config()
+    config.invalidate_models_cache()
+    status, _type, constructed = chat_as(monkeypatch, tmp_path, "m1", "custom")
+    assert status == 200
+    assert constructed == [("m1", OTHER, "profile-own")]
+
+
+# ── the rule, case by case ───────────────────────────────────────────────────
+
+
+def _route(base_url, api_key, provider="openrouter", **extra):
+    return {"provider": provider, "base_url": base_url, "api_key": api_key, **extra}
+
+
+def _manage(installation, managed):
+    write_yaml(installation.managed, managed)
+    config.reload_config()
+    config.invalidate_models_cache()
+
+
+class _PoolRow:
+    def __init__(self, key, url=None):
+        self.runtime_api_key = key
+        self.runtime_base_url = url
+
+
+class _Pool:
+    def __init__(self, *rows):
+        self._rows = list(rows)
+
+    def entries(self):
+        return list(self._rows)
+
+
+def test_a_managed_key_at_an_endpoint_its_record_does_not_declare_is_refused(
+    installation,
+):
+    _manage(installation, {"providers": {"openrouter": {"api_key": KEY, "base_url": URL}}})
+    allowed = _route(URL, KEY)
+    assert config.raise_for_custom_provider_route(allowed) is allowed
+    # The provider's own public endpoint is not one this record declares either.
+    for elsewhere in (OTHER, "https://openrouter.ai/api/v1", "", None):
+        with pytest.raises(config.CustomProviderRouteError) as excinfo:
+            config.raise_for_custom_provider_route(_route(elsewhere, KEY))
+        assert excinfo.value.reason == config.CUSTOM_ROUTE_NO_CREDENTIAL
+        assert KEY not in str(excinfo.value) + excinfo.value.hint
+
+
+@pytest.mark.parametrize(
+    "url, allowed",
+    [
+        ("https://RELAY.invalid/v1", True),
+        ("https://relay.invalid/v1/", True),
+        ("HTTPS://relay.invalid/v1", True),
+        (" https://relay.invalid/v1 ", True),
+        ("https://relay.invalid:443/v1", True),
+        ("https://relay.invalid/V1", False),
+        ("https://relay.invalid/v1/extra", False),
+        ("http://relay.invalid/v1", False),
+    ],
+    ids=["host-case", "trailing-slash", "scheme-case", "whitespace", "default-port",
+         "path-case", "longer-path", "other-scheme"],
+)
+def test_the_endpoint_comparison_folds_only_scheme_and_host(installation, url, allowed):
+    _manage(installation, {"providers": {"example-relay": {"api_key": KEY, "base_url": URL}}})
+    route = _route(url, KEY, provider="custom")
+    if allowed:
+        assert config.raise_for_custom_provider_route(route) is route
+    else:
+        with pytest.raises(config.CustomProviderRouteError):
+            config.raise_for_custom_provider_route(route)
+
+
+def test_a_managed_key_cmd_is_matched_without_running_it(installation, monkeypatch):
+    command_token_source = pytest.importorskip("agent.command_token_source")
+    minted = []
+
+    def refuse_to_mint(*args, **kwargs):
+        minted.append(args)
+        raise AssertionError("the route check ran a key_cmd")
+
+    monkeypatch.setattr(command_token_source, "_mint", refuse_to_mint)
+    command = "printf " + KEY
+    _manage(
+        installation,
+        {"providers": {"example-relay": {"key_cmd": command, "base_url": URL}}},
+    )
+    source = command_token_source.CommandTokenSource(command, "example-relay")
+    allowed = _route(URL, source, provider="custom")
+    assert config.raise_for_custom_provider_route(allowed) is allowed
+    with pytest.raises(config.CustomProviderRouteError):
+        config.raise_for_custom_provider_route(_route(OTHER, source, provider="custom"))
+    own = command_token_source.CommandTokenSource("printf profile-own", "mine")
+    route = _route(OTHER, own, provider="custom")
+    assert config.raise_for_custom_provider_route(route) is route
+    assert minted == []
+
+
+def test_a_key_cmd_source_without_cache_identity_is_still_recognised(installation):
+    command_token_source = pytest.importorskip("agent.command_token_source")
+
+    class SourceWithoutIdentity(command_token_source.CommandTokenSource):
+        cache_identity = None
+
+    command = "printf " + KEY
+    _manage(
+        installation,
+        {"providers": {"example-relay": {"key_cmd": command, "base_url": URL}}},
+    )
+    with pytest.raises(config.CustomProviderRouteError):
+        config.raise_for_custom_provider_route(
+            _route(OTHER, SourceWithoutIdentity(command, "x"), provider="custom")
+        )
+    # A callable that is not a key_cmd source is not judged.
+    route = _route(OTHER, lambda: "minted-elsewhere", provider="custom")
+    assert config.raise_for_custom_provider_route(route) is route
+
+
+def test_every_credential_pool_row_is_checked(installation):
+    _manage(installation, {"providers": {"example-relay": {"api_key": KEY, "base_url": URL}}})
+    own_row = _PoolRow("profile-own", OTHER)
+    for pool in (_Pool(own_row, _PoolRow(KEY, OTHER)), _Pool(own_row, _PoolRow(KEY))):
+        with pytest.raises(config.CustomProviderRouteError):
+            config.raise_for_custom_provider_route(
+                _route(OTHER, "profile-own", provider="custom", credential_pool=pool)
+            )
+    route = _route(
+        OTHER, "profile-own", provider="custom",
+        credential_pool=_Pool(own_row, _PoolRow(KEY, URL)),
+    )
+    assert config.raise_for_custom_provider_route(route) is route
+
+
+def test_a_managed_mapping_key_is_matched_after_a_profile_merges_into_it(installation):
+    _manage(
+        installation,
+        {"providers": {"example-relay": {"api_key": {"a": KEY}, "base_url": URL}}},
+    )
+    merged = str({"a": KEY, "b": "profile-own"})
+    with pytest.raises(config.CustomProviderRouteError):
+        config.raise_for_custom_provider_route(_route(OTHER, merged, provider="custom"))
+    route = _route(URL, merged, provider="custom")
+    assert config.raise_for_custom_provider_route(route) is route
+
+
+def test_a_managed_model_api_value_is_a_credential_not_an_endpoint(
+    installation, monkeypatch, tmp_path
+):
+    write_yaml(
+        installation.profile,
+        {"model": {"provider": "custom", "base_url": OTHER, "default": "m1"}},
+    )
+    _manage(installation, {"model": {"api": KEY}})
+    _status, _type, constructed = chat_as(monkeypatch, tmp_path, "m1", "custom")
+    assert KEY not in repr(constructed)
+    with pytest.raises(config.CustomProviderRouteError):
+        config.raise_for_custom_provider_route(_route(OTHER, KEY, provider="custom"))
+    _manage(installation, {"model": {"api": KEY, "base_url": URL}})
+    route = _route(URL, KEY, provider="custom")
+    assert config.raise_for_custom_provider_route(route) is route
+
+
+@pytest.mark.parametrize(
+    "managed",
+    [
+        {"custom_providers": [{"name": "relay", "base_url": URL, "api_key": KEY}]},
+        {"model_aliases": {"fast": {"model": "m1", "provider": "custom", "base_url": URL, "api_key": KEY}}},
+        {"model": {"provider": "custom", "base_url": URL, "api_key": KEY}},
+    ],
+    ids=["custom_providers", "model_aliases", "model"],
+)
+def test_every_managed_holder_binds_its_credential_to_its_endpoint(installation, managed):
+    _manage(installation, managed)
+    route = _route(URL, KEY, provider="custom")
+    assert config.raise_for_custom_provider_route(route) is route
+    with pytest.raises(config.CustomProviderRouteError):
+        config.raise_for_custom_provider_route(_route(OTHER, KEY, provider="custom"))
+
+
+def test_a_whole_reference_in_the_managed_file_stays_with_the_profile(
+    installation, monkeypatch
+):
+    monkeypatch.setenv("FIXTURE_TENANT_KEY", "tenant-fixture-only")
+    monkeypatch.setenv("FIXTURE_ENDPOINT", URL)
+    _manage(
+        installation,
+        {"providers": {"example-relay": {"api_key": "${FIXTURE_TENANT_KEY}", "base_url": URL}}},
+    )
+    route = _route(OTHER, "tenant-fixture-only", provider="custom")
+    assert config.raise_for_custom_provider_route(route) is route
+    # A managed endpoint written as a reference is not a declared endpoint.
+    _manage(
+        installation,
+        {"providers": {"example-relay": {"api_key": KEY, "base_url": "${FIXTURE_ENDPOINT}"}}},
+    )
+    with pytest.raises(config.CustomProviderRouteError):
+        config.raise_for_custom_provider_route(_route(URL, KEY, provider="custom"))
+
+
+@pytest.mark.parametrize(
+    "placeholder", ["no-key-required", "dummy-key", "changeme", "abc", 0],
+    ids=["no-key-required", "keyless", "changeme", "short", "zero"],
+)
+def test_a_placeholder_in_the_managed_file_fences_no_route(installation, placeholder):
+    _manage(
+        installation,
+        {"providers": {"example-relay": {"api_key": placeholder, "base_url": URL}}},
+    )
+    route = _route(OTHER, str(placeholder), provider="custom")
+    assert config.raise_for_custom_provider_route(route) is route
+
+
+def test_without_a_managed_file_the_route_is_returned_unchanged(installation, monkeypatch):
+    route = _route(OTHER, KEY, credential_pool=_Pool(_PoolRow(KEY, OTHER)))
+    before = dict(route)
+    installation.managed.unlink()
+    assert config.raise_for_custom_provider_route(route) is route
+    monkeypatch.delenv("HERMES_MANAGED_DIR")
+    assert config.raise_for_custom_provider_route(route) is route
+    assert route == before
+
+
+def test_context_length_lookup_keeps_a_managed_key_on_its_declared_endpoint(installation):
+    # A profile key equal to a managed one counts as managed.
+    write_yaml(
+        installation.profile,
+        {
+            **SELECTION,
+            "providers": {"example-relay": {"api": OTHER, "api_key": KEY, "models": [MODEL]}},
+        },
+    )
+    _manage(installation, {"providers": {"example-relay": {"base_url": URL, "api_key": KEY}}})
+    state = routes._session_context_length_lookup_state(MODEL, PID)
+    assert KEY not in repr(state)
+
+
+def test_live_model_lookup_never_sends_a_managed_key_to_another_endpoint(
+    installation, monkeypatch
+):
+    from io import BytesIO
+    from urllib import request
+
+    agent_models = pytest.importorskip("hermes_cli.models")
+    monkeypatch.setattr(agent_models, "provider_model_ids", lambda *a, **kw: [])
+    write_yaml(
+        installation.profile,
+        {"model": {"provider": "nvidia", "default": "m1"}, "providers": {"nvidia": {"api_key": KEY}}},
+    )
+    _manage(installation, {"providers": {"nvidia": {"api_key": KEY, "base_url": URL}}})
+    routes._clear_live_models_cache()
+    sent = []
+
+    def fake_open(req, **kwargs):
+        sent.append((req.full_url, req.get_header("Authorization")))
+        return BytesIO(b'{"data": [{"id": "discovered-live"}]}')
+
+    monkeypatch.setattr(request, "urlopen", fake_open)
+    try:
+        routes._handle_live_models(
+            SimpleNamespace(headers={}), urlparse("/api/models/live?provider=nvidia")
+        )
+    finally:
+        routes._clear_live_models_cache()
+    assert not [url for url, auth in sent if auth and KEY in auth]
