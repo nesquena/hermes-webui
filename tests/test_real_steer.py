@@ -433,6 +433,9 @@ class TestFrontendWiring:
         assert "result&&result.accepted" in body or "result.accepted" in body
         assert "result&&result.fallback==='gateway_steer_queued'" in body
         assert "queueSessionMessage(ownerSid" in body
+        assert "_removeSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot), ownerSid)" in body, (
+            "queued-steer pending cleanup must scope to ownerSid, not the chat now on screen"
+        )
         assert "cancelStream" not in body, "fallback path must not cancel the stream"
         assert "inp.value" in body, "fallback path must restore the composer draft"
 

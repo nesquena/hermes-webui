@@ -2790,7 +2790,9 @@ async function _trySteer(msg, explicitSteer){
     // remove the pending entry so it doesn't appear in both places.
     // (Deleting it here does NOT cancel the queued message; use the
     // local-only removal, not the tombstone/server delete path.)
-    if(typeof _removeSteerIndicator==='function') _removeSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot));
+    // Scope to ownerSid — after a chat switch the cleanup must still
+    // remove the ORIGINAL chat's indicator, not the chat now on screen.
+    if(typeof _removeSteerIndicator==='function') _removeSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot), ownerSid);
     if(typeof updateQueueBadge==='function')updateQueueBadge(ownerSid);
     if(ownerSid&&typeof _clearComposerDraft==='function') _clearComposerDraft(ownerSid,_steerRestoreText(originalMsg,explicitSteer),pendingFilesSnapshot);
     // Joe's steer bug #1 (queued path): clear the live composer input too,
