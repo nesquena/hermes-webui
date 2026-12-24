@@ -211,7 +211,7 @@ def test_a_request_without_target_identity_keeps_the_positional_sidecar_cut(env)
 
 
 def test_a_masked_secret_in_the_edited_prompt_still_matches(env):
-    """GET and `done` mask credentials, so the browser's target text is the masked form (review 6479317018)."""
+    """GET and `done` mask credentials, so the browser's target text is the masked form."""
     key = "sk-" + "proj-" + "A1b2C3d4" * 6  # synthetic, built at run time
     sidecar = copy.deepcopy(SIDECAR_A)
     state = copy.deepcopy(STATE_A)
@@ -270,7 +270,7 @@ def _card_rows(env, sid):
 
 
 def test_tool_cards_keep_their_owner_when_a_cumulative_continuation_is_cut_on_display_rows(env):
-    # #9744 review F2, on the continuation shape the scoped fix still cuts on display rows:
+    # The continuation shape this fix still cuts on display rows:
     # the child's saved rows start with its snapshot parent's (what compression writes
     # today) and state.db holds a row the saved file lacks, so the kept display rows
     # replace the sidecar. Each card must stay on its own row (A3's card must not slide
@@ -329,20 +329,81 @@ def test_target_identity_rejects_a_non_object(env):
     assert (env.session_dir / f"{SID_A}.json").read_bytes() == before
 
 
-def test_a_keep_count_in_sidecar_coordinates_is_refused(env):
-    """No page of a session without a parent link counts the sidecar's rows.
+def test_a_saved_row_position_cuts_there_only_with_its_timestamp(env):
+    """A page can hold the saved rows themselves, so their position cuts when the row's timestamp agrees.
 
-    GET and `done` both hand it the merged list (see the next test), so Q3's
-    sidecar position (2) is where the page holds Q2: refuse, change nothing.
-    #9744 accepted this as a settled page's coordinates; the scoped fix dropped
-    that fallback.
+    The final payload sends session.messages as they are when there is no
+    regeneration revision (a background-job turn last, a CLI import; see the
+    payload test below). So when GET's list doesn't match, the saved row at
+    keep_count is taken if role, second and text agree, where master cut too.
+    Without a timestamp that match is too weak: refuse and change nothing.
     """
     _shape_a(env)
-    keep = 2  # Q3's index in the sidecar rows, not in the list the page holds
+    keep = 2  # Q3's index in the saved rows, not in GET's list
     before = (env.session_dir / f"{SID_A}.json").read_bytes()
-    assert env.truncate(SID_A, keep, _target(SIDECAR_A[keep]))["status"] == 409
+    assert env.truncate(SID_A, keep, dict(_target(SIDECAR_A[keep]), timestamp=None))["status"] == 409
     assert (env.session_dir / f"{SID_A}.json").read_bytes() == before
-    assert _texts(env.display(SID_A)) == ["Q1", "A1", "Q2", "Q3", "A3"]
+    assert env.truncate(SID_A, keep, _target(SIDECAR_A[keep]))["status"] == 200
+    assert _texts(env.saved(SID_A)["messages"]) == ["Q1", "A1"]
+
+
+@pytest.mark.parametrize("last_turn", ["process_wakeup", "delegation_wakeup", "cli_import"])
+def test_a_page_holding_the_saved_rows_cuts_at_the_edited_row(env, last_turn):
+    """Without a regeneration revision the final payload carries the saved rows, not GET's merged list.
+
+    That happens when the last turn is a background-job turn or the session was
+    imported from the CLI. Q2 is only in state.db, so the page holds Q3 at a
+    different position from GET; master cut right here, and so must the edit.
+    """
+    from api.streaming import _session_payload_with_full_messages
+
+    sid = f"issue9739_payload_{last_turn}"
+    extra = dict(is_cli_session=True, source_tag="cli", raw_source="cli") if last_turn == "cli_import" else {}
+    q4 = _row("user", "Q4", 4000)
+    if last_turn != "cli_import":
+        q4["_source"] = last_turn
+    sidecar = [_row("user", "Q1", 1000), _row("assistant", "A1", 1001),
+               _row("user", "Q3", 3000), _row("assistant", "A3", 3001), q4, _row("assistant", "A4", 4001)]
+    state = [r for n in (1, 2, 3, 4) for r in (_row("user", f"Q{n}", n * 1000), _row("assistant", f"A{n}", n * 1000 + 1))]
+    env.sidecar(sid, sidecar, **extra)
+    env.state_db(sid, state)
+    payload = _session_payload_with_full_messages(models.get_session(sid))
+    assert not payload.get("regeneration_revision"), "precondition: no revision, so the saved rows are sent"
+    held = payload["messages"]
+    keep = _texts(held).index("Q3")
+    assert _texts(env.display(sid)).index("Q3") != keep, "precondition: the page's list and GET's disagree"
+    env.drop(sid)
+    assert env.truncate(sid, keep, _target(held[keep]))["status"] == 200
+    assert _texts(env.saved(sid)["messages"]) == ["Q1", "A1"]
+
+
+def test_a_messaging_chat_edit_cuts_as_master_and_keeps_tool_cards_on_kept_answers(env):
+    """GET reads a messaging chat's rows through another reader than `done`, so its edit takes master's cut.
+
+    Saved [Q1, A1, Q2, A2] with the same rows in state.db and a card on A1 and on
+    A2. Editing Q2 must leave A1's card on A1 and save exactly what a target-less
+    (master) cut saves.
+    """
+    rows = [_row("user", "Q1", 1000), _row("assistant", "A1", 1001),
+            _row("user", "Q2", 2000), _row("assistant", "A2", 2001)]
+    cards = [{"name": "terminal", "tid": "t-a1", "assistant_msg_idx": 1},
+             {"name": "terminal", "tid": "t-a2", "assistant_msg_idx": 3}]
+    messaging = dict(session_source="messaging", source_tag="telegram", raw_source="telegram")
+    results = {}
+    for sid, with_target in (("issue9739_messaging_edit", True), ("issue9739_messaging_plain", False)):
+        env.sidecar(sid, rows, tool_calls=copy.deepcopy(cards), **messaging)
+        env.state_db(sid, rows)
+        shown = env.display(sid)
+        assert _texts(shown) == ["Q1", "A1", "Q2", "A2"]
+        assert env.truncate(sid, 2, _target(shown[2]) if with_target else None)["status"] == 200
+        saved = env.saved(sid)
+        results[with_target] = (saved["messages"], saved["tool_calls"])
+    assert results[True] == results[False]
+    messages, saved_cards = results[True]
+    assert _texts(messages) == ["Q1", "A1"]
+    assert {c["tid"]: c["assistant_msg_idx"] for c in saved_cards}["t-a1"] == 1
+    env.drop("issue9739_messaging_edit")
+    assert _card_rows(env, "issue9739_messaging_edit")[0].get("t-a1") == "A1"
 
 
 @pytest.mark.parametrize("sidecar, shown", [
@@ -351,7 +412,7 @@ def test_a_keep_count_in_sidecar_coordinates_is_refused(env):
     (["Q1", "Q2"], ["Q1", "A1", "Q2", "A2", "Q3", "A3"]),  # ... after them
 ], ids=["middle", "before", "after"])
 def test_done_hands_a_parentless_page_the_same_list_as_get(env, sidecar, shown):
-    """Why the parentless path can trust GET's list: `done` sends the same rows (r6 probe)."""
+    """For an ordinary last turn, `done` hands a parentless page the same rows GET shows."""
     from api.streaming import _session_payload_with_full_messages
 
     turn = {f"Q{n}": [_row("user", f"Q{n}", n * 1000), _row("assistant", f"A{n}", n * 1000 + 1)] for n in (1, 2, 3)}
@@ -380,13 +441,13 @@ def test_each_target_field_alone_refuses_a_wrong_row(env, field, value):
 
 
 @pytest.mark.parametrize("change, status, kept", [
-    # The row's own id does not vouch for other text (the #9744 id rule cut here).
+    # The row's own id does not vouch for other text.
     ({"message_id": "m3", "content": "Q3, other text"}, 409, ["Q1", "A1", "Q3", "A3"]),
     # Another id alone does not refuse: role, second and text decide.
     ({"message_id": "m-other"}, 200, ["Q1", "A1"]),
 ], ids=["same-id-other-text", "other-id-same-row"])
 def test_a_message_id_does_not_decide_the_match(env, change, status, kept):
-    """The scoped fix removed #9744's id rule: a page can hold ids from another list."""
+    """Ids restart in every session, so a page can hold ids from another list: role, second and text decide."""
     sid = "issue9739_ids"
     rows = [dict(_row("user", "Q1", 1000), message_id="m1"), dict(_row("assistant", "A1", 1001), message_id="m2"),
             dict(_row("user", "Q3", 3000), message_id="m3"), dict(_row("assistant", "A3", 3001), message_id="m4")]
@@ -399,7 +460,7 @@ def test_a_message_id_does_not_decide_the_match(env, change, status, kept):
         assert (env.session_dir / f"{sid}.json").read_bytes() == before
 
 
-# ── review 6495255399: settled edits, forks of compressed sources, unsent rows ──
+# ── settled edits, forks of compressed sources, unsent rows ──
 
 def test_an_edit_of_a_row_that_was_never_sent_is_not_refused(env):
     """/api/chat/start failed, so only the browser holds the row (no timestamp, no id)."""
@@ -467,7 +528,7 @@ def test_an_edit_inside_a_forks_shared_rows_keeps_the_fork_link(env):
     env.drop(fork_sid)
     assert _texts(env.display(fork_sid)) == ["P1", "R1"]
 
-# ── review 6496223384: unsent rows below GET's length, same-words parents, unplaced cards ──
+# ── unsent rows below GET's length, same-words parents, unplaced cards ──
 
 UNSENT = {"role": "user", "timestamp": None, "message_id": None, "content": "never sent"}
 
@@ -510,7 +571,7 @@ def test_a_child_that_opens_with_the_parents_first_words_keeps_the_parent_turns(
     assert env.saved(child_sid)["parent_session_id"] == parent_sid
 
 
-# ── the page's side of the edit identity (review 6496223384, items 3 and 4) ──
+# ── the page's side of the edit identity ──
 
 _UI_JS = (Path(__file__).resolve().parents[1] / "static" / "ui.js").read_text(encoding="utf-8")
 _MESSAGES_JS = (Path(__file__).resolve().parents[1] / "static" / "messages.js").read_text(encoding="utf-8")
@@ -601,9 +662,9 @@ def test_shape_b_cut_rows_do_not_come_back_from_the_snapshot_parent(env):
 
 # ── own-turns continuations: the legacy positional cut, exactly ──────────────
 #
-# The scoped fix uses GET's list only where every list a page can hold is that
-# list: sessions with no parent link, and continuations whose saved rows start
-# with the parent's. A continuation that stores only its own turns keeps the
+# The fix uses GET's list for sessions with no parent link and for
+# continuations whose saved rows start with the parent's (messaging chats keep
+# the positional cut). A continuation that stores only its own turns keeps the
 # cut a request without target_message gets (master's), target or not: each
 # case below must leave the same file and the same GET as that legacy cut.
 # Several are master's known wrong results (#9739 shape B), kept on purpose.
@@ -612,7 +673,7 @@ _CANCELLED = {"_error": True, "provider_details": "Task cancelled.", "provider_d
 
 
 def _own_stitched_child_with_cards(env, sfx):
-    """#9744 review F2's fixture: an own-turns child whose rows GET stitches after the parent's."""
+    """An own-turns child whose rows GET stitches after the parent's, with tool cards."""
     parent_sid, child_sid = f"issue9739_own_f2_parent{sfx}", f"issue9739_own_f2_child{sfx}"
     parent = [_row("user", "U1", 1000), _row("assistant", "A1", 1001),
               _row("user", "U2", 2000), _row("assistant", "A2", 2001)]

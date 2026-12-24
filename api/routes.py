@@ -17753,14 +17753,17 @@ def _truncate_at_edited_row(s, keep, target):
     """Cut ``s`` just before the row the browser is editing (#9739). Caller holds the session lock.
 
     keep_count indexes the transcript GET /api/session shows (snapshot-parent
-    stitch + state.db rows). Every list the page can hold is that list only
-    for a session with no parent link and for a continuation whose saved rows
-    already start with its parent's; a continuation that holds only its own
-    turns keeps the legacy positional sidecar cut. Otherwise ``target`` must be
-    the row at keep_count in GET's list. When the kept prefix is the sidecar's
-    own the cut is the plain sidecar slice; otherwise the kept display rows
-    become the sidecar. Returns the old (message, context) counts, or
-    (None, None) with nothing changed when ``target`` isn't at that position.
+    stitch + state.db rows) for a session with no parent link and for a
+    continuation whose saved rows already start with its parent's. A
+    continuation that holds only its own turns, and a messaging chat (GET
+    merges its rows through another reader than `done`), keep the legacy
+    positional sidecar cut. Otherwise ``target`` must be the row at keep_count
+    in GET's list or, with its timestamp, the saved row there: a final payload
+    with no regeneration revision carries the saved rows themselves. When the
+    kept prefix is the sidecar's own the cut is the plain sidecar slice;
+    otherwise the kept display rows become the sidecar. Returns the old
+    (message, context) counts, or (None, None) with nothing changed when
+    ``target`` isn't at that position.
     """
     from api.session_ops import truncate_session_at_keep
 
@@ -17772,6 +17775,10 @@ def _truncate_at_edited_row(s, keep, target):
         # Only a continuation that already holds its parent's turns shows one list everywhere.
         if not getattr(_parent, "messages", None) or not _messages_start_with_visible_prefix(s.messages, _parent.messages):
             return truncate_session_at_keep(s, keep)
+    cli_meta = _lookup_cli_session_metadata(s.session_id) if _session_requires_cli_metadata_lookup(s) else {}
+    if _is_messaging_session_record(s) or _is_messaging_session_record(cli_meta):
+        # GET merges a messaging session's rows from another reader than `done` does.
+        return truncate_session_at_keep(s, keep)
     display_owners = {}  # saved position -> display position, as GET places tool cards
     display = _session_display_messages_for_truncate(s, owner_positions=display_owners)
     if not _truncate_target_matches(display, keep, target):
@@ -17783,6 +17790,10 @@ def _truncate_at_edited_row(s, keep, target):
         ):
             # A row only the browser holds (its send never started): nothing to cut.
             return len(saved), len(getattr(s, "context_messages", None) or [])
+        if target.get("timestamp") is not None and _truncate_target_matches(saved, keep, target):
+            # A final payload with no regeneration revision (a background-job
+            # turn last, an imported session) carries the saved rows themselves.
+            return truncate_session_at_keep(s, keep)
         return None, None
     owners = _display_exact_owner_positions(s, display)  # sidecar position -> display position
     keeps_sidecar_prefix = keep <= len(s.messages or []) and all(owners.get(i) == i for i in range(keep))
