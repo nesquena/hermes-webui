@@ -10659,7 +10659,7 @@ function _smoothFollowBottom(el, fixedTarget, stopOnConverge){
     // guards keep unit harnesses (which do not declare it) inert.
     const _rd=(typeof _readerScrollDir==='number')?_readerScrollDir:0;
     const _rdMs=(typeof _readerScrollDirMs==='number')?_readerScrollDirMs:-Infinity;
-    const _rdWin=(typeof READER_DIRECTION_WINDOW_MS==='number')?READER_DIRECTION_WINDOW_MS:600;
+    const _rdWin=READER_DIRECTION_WINDOW_MS;
     const _readerUp=(_rd===-1&&_rdMs!==-Infinity&&performance.now()-_rdMs<_rdWin);
     if(_readerUp){
       if(_smoothFollowVel>0||_smoothFollowAccel>0){
@@ -11095,7 +11095,7 @@ function scrollIfPinned(){
     // Directional gate: the reader recently scrolled UP. Re-pinning here re-arms the
     // chase, which pulls them back down — the vibration. Do not re-pin mid scroll-up;
     // log it so we can see which re-arm is firing.
-    if((typeof _readerScrollDir==='number'&&_readerScrollDir===-1)&&(typeof _readerScrollDirMs==='number'&&performance.now()-_readerScrollDirMs<(typeof READER_DIRECTION_WINDOW_MS==='number'?READER_DIRECTION_WINDOW_MS:600))){
+    if((typeof _readerScrollDir==='number'&&_readerScrollDir===-1)&&(typeof _readerScrollDirMs==='number'&&performance.now()-_readerScrollDirMs<READER_DIRECTION_WINDOW_MS)){
       if(typeof _logOpposingDir==='function')_logOpposingDir('repin-during-up',{bottomDistance:typeof _messageBottomDistance==='function'?Math.round(_messageBottomDistance()):null,nearBottomCount:_nearBottomCount});
       _nearBottomCount=0; return;
     }
@@ -22672,7 +22672,7 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
   // moves them down.
   const _rdUpActive=(typeof _readerScrollDir==='number'&&_readerScrollDir===-1)
     &&(typeof _readerScrollDirMs==='number')
-    &&(performance.now()-_readerScrollDirMs<(typeof READER_DIRECTION_WINDOW_MS==='number'?READER_DIRECTION_WINDOW_MS:600));
+    &&(performance.now()-_readerScrollDirMs<READER_DIRECTION_WINDOW_MS);
   if(_messageUserUnpinned||_rdUpActive){
     _lastScrollTop=el.scrollTop;_lastMessageClientHeight=el.clientHeight;
     _scrollPinned=false;
