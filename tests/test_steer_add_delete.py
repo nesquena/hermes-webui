@@ -200,6 +200,19 @@ def test_remove_steer_indicator_scoped_to_session():
     )
 
 
+def test_heartbeat_timer_stopped_on_all_exits():
+    """The 1s Processing Prompt tick must end on every exit — cancel,
+    stream_end, and dispose (non-reconnect), not just done/error."""
+    msgs = (REPO / "static" / "messages.js").read_text(encoding="utf-8")
+    assert msgs.count("_stopProcessingPromptHeartbeat()") >= 5, (
+        "stop must be called from done, error, cancel, stream_end, and dispose"
+    )
+    tick = msgs[msgs.index("const _processingPromptTick"):msgs.index("const _processingPromptTick")+200]
+    assert "_terminalStateReached||_streamFinalized" in tick, (
+        "tick must self-stop once terminal state is reached"
+    )
+
+
 def test_inline_box_lookup_uses_stream_scoped_key():
     """renderMessages() and _steerInlineBoxPresent must look up the
     stream-scoped data-steer-inline key, or the S.messages copy is

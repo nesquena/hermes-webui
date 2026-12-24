@@ -6955,7 +6955,7 @@ function _snapToTailIfPinned(snapshot){
     }
     LIVE_STREAMS[activeSid]={streamId,source,dispose:(reconnecting=false)=>{
       if(reconnecting) _flushPendingSegmentRender();
-      else _streamFinalized=true;
+      else { _streamFinalized=true; _stopProcessingPromptHeartbeat(); }
       _cancelAnimationFramePendingStreamRender();
     }};
     _bindSidebarIdleRecovery(LIVE_STREAMS[activeSid]);
@@ -7043,6 +7043,7 @@ function _snapToTailIfPinned(snapshot){
       }catch(_){}
     };
     const _processingPromptTick=()=>{
+      if(_terminalStateReached||_streamFinalized) return;
       _appendProcessingPromptLine();
       if(_processingPromptTimer!==null) _processingPromptTimer=setTimeout(_processingPromptTick,1000);
     };
@@ -8047,6 +8048,7 @@ function _snapToTailIfPinned(snapshot){
         return;
       }
       _clearStreamEndRecovery();
+      _stopProcessingPromptHeartbeat();
       if(_bailOutOfTerminalEventsFromStaleStream(source)) return;
       try{
         const d=JSON.parse(e.data||'{}');
@@ -8611,6 +8613,7 @@ function _snapToTailIfPinned(snapshot){
     source.addEventListener('cancel',e=>{
       if(_bailOutOfTerminalEventsFromStaleStream(source)) return;
       _clearStreamEndRecovery();
+      _stopProcessingPromptHeartbeat();
       if(typeof _steerSettleTerminal==='function') _steerSettleTerminal(activeSid);
       _terminalStateReached=true;
       if(_persistTimer){clearTimeout(_persistTimer);_persistTimer=null;}
