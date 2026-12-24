@@ -3935,6 +3935,8 @@ def _session_list_cache_certified_stamp(
         or len(pre_build_stamp) != 8
         or len(post) != 8
     ):
+        if external_index_write_changed and post is None:
+            return None
         return pre_build_stamp
     if external_index_write_changed:
         if any(

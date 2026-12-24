@@ -307,3 +307,18 @@ def test_external_index_write_scope_cleans_up_active_on_exception():
     post_ver, post_active = models.external_session_index_write_state()
     assert post_active == 0
     assert post_ver == pre_ver + 2
+
+
+def test_external_index_write_with_unreadable_post_stamp_refuses_certification():
+    pre = ("db-1", "wal-1", "gw-1", (1000, 123), "settings-1", "fp-1", "allp-1", 1)
+    original = routes._session_list_cache_source_stamp_snapshot
+    try:
+        routes._session_list_cache_source_stamp_snapshot = lambda _key: None
+        assert (
+            routes._session_list_cache_certified_stamp(
+                ("k",), pre, external_index_write_changed=True
+            )
+            is None
+        )
+    finally:
+        routes._session_list_cache_source_stamp_snapshot = original

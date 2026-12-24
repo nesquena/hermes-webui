@@ -678,8 +678,10 @@ def external_session_index_write_state() -> tuple[int, int]:
 
 @contextmanager
 def external_session_index_write_scope():
-    """Bracket an external ``_index.json`` mutation across replace/unlink and fsync.
+    """Bracket an external ``_index.json`` mutation across replace/unlink.
 
+    Temp-file flush/fsync happen before entering this scope; ``_atomic_write_text``
+    in ``api/streaming.py`` also performs its parent-dir fsync inside it.
     Tracking both ``active`` and a monotonic ``version`` (bumped on enter and in
     ``finally``) closes the window where a writer pauses before or after replacing
     ``_index.json`` while a cache builder inspects the post-build stamp.
