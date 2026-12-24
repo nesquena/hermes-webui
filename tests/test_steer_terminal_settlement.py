@@ -48,7 +48,8 @@ def test_cancel_guard_allows_pending_steer_leftover():
     """Terminal settlement on Stop must emit pending_steer_leftover —
     the cancel guard must not drop it (only cancel/apperror were
     allowed before)."""
-    src = (REPO / "api" / "streaming.py").read_text(encoding="utf-8")
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parent.parent / "api" / "streaming.py").read_text(encoding="utf-8")
     assert "event not in ('cancel', 'apperror', 'pending_steer_leftover')" in src, (
         "cancel guard must allow pending_steer_leftover through"
     )
