@@ -333,6 +333,7 @@ def test_checkpoint_and_suffix_come_from_one_coherent_read(
     try:
         if hold_suffix_read:
             writer = threading.Thread(target=failed_append)
+            observed["writer"] = writer
             writer.start()
             try:
                 assert failed_append_parked.wait(20), (thread_errors, suffix_read_waiting.is_set())
