@@ -214,6 +214,15 @@ def test_recovery_bar_respects_manual_scroll():
     )
 
 
+def test_inflight_flag_reset_on_early_returns():
+    """_inflightSubmittedText must reset on every early return after it
+    is set — a stale value swallows a later identical send."""
+    msgs = (REPO / "static" / "messages.js").read_text(encoding="utf-8")
+    assert msgs.count("_inflightSubmittedText=null") >= 3, (
+        "reset must cover the happy path plus the upload-error and empty-text exits"
+    )
+
+
 def test_leftover_restore_respects_tombstone():
     """Stop must not resurrect a deleted steer: the leftover handler
     restores via _showSteerIndicator with the tombstone guard
