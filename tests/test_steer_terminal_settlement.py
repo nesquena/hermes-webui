@@ -44,6 +44,16 @@ def test_terminal_exit_fences_before_event_and_keeps_guidance(worker_scene, monk
     assert scene.agent.pending == []
 
 
+def test_cancel_guard_allows_pending_steer_leftover():
+    """Terminal settlement on Stop must emit pending_steer_leftover —
+    the cancel guard must not drop it (only cancel/apperror were
+    allowed before)."""
+    src = (REPO / "api" / "streaming.py").read_text(encoding="utf-8")
+    assert "event not in ('cancel', 'apperror', 'pending_steer_leftover')" in src, (
+        "cancel guard must allow pending_steer_leftover through"
+    )
+
+
 def test_completion_drains_all_pending_steers_into_stream(worker_scene):
     """Joe's general rule: on completion, pending steers drain into the
     stream (steer-labeled prompt boxes) — never left in the pending box.

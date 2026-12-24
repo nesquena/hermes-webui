@@ -15327,7 +15327,9 @@ def _run_agent_streaming(
         if event in ('done', 'apperror', 'stream_end'):
             _settle_pending_steer(event in ('done', 'stream_end'))
         # If cancelled, drop all further events except the cancel event itself
-        if cancel_event.is_set() and not _success_writeback_committed and event not in ('cancel', 'apperror'):
+        # and pending_steer_leftover (terminal settlement must emit leftovers
+        # so the browser can restore them into the prompt box).
+        if cancel_event.is_set() and not _success_writeback_committed and event not in ('cancel', 'apperror', 'pending_steer_leftover'):
             return
         event_id = None
         if run_journal is not None:
