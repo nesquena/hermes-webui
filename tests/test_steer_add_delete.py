@@ -169,6 +169,21 @@ def test_steer_mark_delivered_flags_entry():
     assert m["pending"][0]["delivered"] is True
 
 
+def test_remove_steer_indicator_scoped_to_session():
+    """A failure in chat B must not remove chat A's pending steer when the
+    labels are identical (file-only 'Attached files: notes.txt')."""
+    ops = """
+    window._steerPending.push({ text: 'Attached files: notes.txt', sessionId: 'chat-a', permanent: false });
+    window._steerPending.push({ text: 'Attached files: notes.txt', sessionId: 'chat-b', permanent: false });
+    _removeSteerIndicator('Attached files: notes.txt', 'chat-b');
+    _result = window._steerPending.map(s => s.sessionId);
+    """
+    m = _run_node(_steer_harness(ops))
+    assert m["result"] == ["chat-a"], (
+        "removal must be scoped to the owning session, not label-only"
+    )
+
+
 def test_steer_is_rendered_matches_user_row():
     """A pending steer matches a rendered user row by its 60-char text head."""
     ops = """
