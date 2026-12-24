@@ -254,6 +254,53 @@ def test_tool_cards_move_with_their_rows_when_display_rows_replace_the_sidecar(e
     assert owners["t-a4"] >= len(saved["messages"])  # its row was cut: past the end, as after a plain cut
 
 
+def _card_rows(env, sid):
+    """GET's tid -> owner row text for the cards it places, plus any it shows unplaced."""
+    env.display(sid)
+    session = env.captured["ok"]["session"]
+    placed, unplaced = {}, set()
+    for card in session["tool_calls"]:
+        idx = card.get("assistant_msg_idx")
+        if type(idx) is int and 0 <= idx < len(session["messages"]):
+            placed[card["tid"]] = session["messages"][idx]["content"]
+        else:
+            unplaced.add(card["tid"])
+    return placed, unplaced
+
+
+def test_tool_cards_keep_their_owner_when_a_stitched_child_is_cut_on_display_rows(env):
+    # #9744 review F2: in a child stitched from a snapshot parent every display row is a
+    # copy, so object identity proves no owner. The composed lineage map GET places
+    # cards with must move them, or a card keeps its old child index and lands on
+    # whatever kept row now sits there (A3's card on A1, A4's cut card on U3).
+    parent_sid, child_sid = "issue9739_f2_parent", "issue9739_f2_child"
+    parent = [_row("user", "U1", 1000), _row("assistant", "A1", 1001),
+              _row("user", "U2", 2000), _row("assistant", "A2", 2001)]
+    a3 = dict(_row("assistant", "A3 partial", 3001), _partial=True)
+    cancelled = dict(_row("assistant", "Task cancelled.", 3002), _error=True,
+                     provider_details="Task cancelled.", provider_details_label="Cancellation details")
+    child = [_row("user", "U3", 3000), a3, cancelled, _row("user", "U4", 4000), _row("assistant", "A4", 4001)]
+    cards = [{"name": "terminal", "tid": "t-a3", "assistant_msg_idx": 1},
+             {"name": "terminal", "tid": "t-a4", "assistant_msg_idx": 4}]
+    env.sidecar(parent_sid, parent, pre_compression_snapshot=True)
+    env.sidecar(child_sid, child, parent_session_id=parent_sid, tool_calls=copy.deepcopy(cards),
+                compression_anchor_visible_idx=3,
+                compression_anchor_message_key={"role": "assistant", "content": "A2", "timestamp": 2001.0})
+    shown = env.display(child_sid)
+    assert _texts(shown) == _texts(parent + child)
+    assert _card_rows(env, child_sid) == ({"t-a3": "A3 partial", "t-a4": "A4"}, set())
+    keep = _texts(shown).index("U4")
+    assert env.truncate(child_sid, keep, _target(shown[keep]))["status"] == 200
+    saved = env.saved(child_sid)
+    assert _texts(saved["messages"]) == _texts(parent + child)[:keep]
+    owners = {c["tid"]: c["assistant_msg_idx"] for c in saved["tool_calls"]}
+    assert saved["messages"][owners["t-a3"]]["content"] == "A3 partial"
+    assert owners["t-a4"] >= len(saved["messages"])  # its row was cut: past the end
+    assert _card_rows(env, child_sid) == ({"t-a3": "A3 partial"}, set())  # GET hides the cut card
+    env.drop(child_sid)
+    assert _card_rows(env, child_sid) == ({"t-a3": "A3 partial"}, set())
+
+
 def test_target_identity_for_another_row_cuts_nothing(env):
     shown = _shape_a(env)
     before = (env.session_dir / f"{SID_A}.json").read_bytes()

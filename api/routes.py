@@ -17688,11 +17688,15 @@ def _full_display_messages_from_state_rows(s, state_db_messages, *, owner_positi
     return _all_msgs
 
 
-def _session_display_messages_for_truncate(s) -> list:
+def _session_display_messages_for_truncate(s, *, owner_positions=None) -> list:
     """Return the transcript GET /api/session?msg_limit=all shows for ``s`` (#9739).
 
     The browser's edit keep_count indexes this list, not ``s.messages``.
+    ``owner_positions``, when given, receives the saved-row -> display-row map
+    GET places tool cards with; it stays empty on the messaging-session path.
     """
+    if owner_positions is not None:
+        owner_positions.clear()
     sid = s.session_id
     cli_meta = _lookup_cli_session_metadata(sid) if _session_requires_cli_metadata_lookup(s) else {}
     state_db_messages = []
@@ -17708,7 +17712,7 @@ def _session_display_messages_for_truncate(s) -> list:
         if backstop is not None:
             reader_kwargs["limit"] = backstop
         state_db_messages = get_state_db_session_messages(sid, **reader_kwargs)
-    return _full_display_messages_from_state_rows(s, state_db_messages)
+    return _full_display_messages_from_state_rows(s, state_db_messages, owner_positions=owner_positions)
 
 
 def _truncate_target_matches(messages, keep, target) -> bool:
@@ -17762,20 +17766,28 @@ def _truncate_at_edited_row(s, keep, target):
     """
     from api.session_ops import truncate_session_at_keep
 
-    display = _session_display_messages_for_truncate(s)
+    display_owners = {}  # saved position -> display position, as GET places tool cards
+    display = _session_display_messages_for_truncate(s, owner_positions=display_owners)
     if not _truncate_target_matches(display, keep, target):
         if not _truncate_target_matches(s.messages or [], keep, target):
             return None, None
         display = list(s.messages or [])
+        display_owners = {}
     owners = _display_exact_owner_positions(s, display)  # sidecar position -> display position
     keeps_sidecar_prefix = keep <= len(s.messages or []) and all(owners.get(i) == i for i in range(keep))
     counts = truncate_session_at_keep(s, keep, source_messages=None if keeps_sidecar_prefix else display)
     if not keeps_sidecar_prefix:
-        # Tool cards move with their rows, so none lands on a different kept row;
-        # a card whose row was cut points past the end, as after a plain cut.
+        # Tool cards move with their rows, so none lands on a different kept row.
+        # The owner is the same object in the display list, else the row GET's
+        # lineage map places the card on (a stitched child's display rows are all
+        # copies). A card whose row was cut, or that GET can't place and so hides,
+        # points past the end, as after a plain cut.
+        past_end = len(display)
         for card in getattr(s, "tool_calls", None) or []:
-            if isinstance(card, dict) and type(card.get("assistant_msg_idx")) is int and card["assistant_msg_idx"] in owners:
-                card["assistant_msg_idx"] = owners[card["assistant_msg_idx"]]
+            if isinstance(card, dict) and type(card.get("assistant_msg_idx")) is int:
+                owner = card["assistant_msg_idx"]
+                moved = owners.get(owner, display_owners.get(owner))
+                card["assistant_msg_idx"] = moved if type(moved) is int else past_end
     # A compression continuation cut inside its snapshot parent's transcript
     # would get the cut rows stitched back from that parent, which ignores this
     # watermark. Detach it as /clear does (#5553).
