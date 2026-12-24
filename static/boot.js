@@ -2739,11 +2739,20 @@ $('btnNewChat').onclick=async()=>{
   // queued a second full list read in front of the composer focus (#7936).
   await newSession();closeMobileSidebar();$('msg').focus();
 };
-$('btnDownload').onclick=()=>{
-  if(!S.session)return;
+$('btnDownload').onclick=async()=>{
+  const owner=S.session;
+  const sid=owner&&owner.session_id;
+  if(!owner||!sid)return;
+  if(typeof _messagesTruncated!=='undefined'&&_messagesTruncated
+     &&!S.busy&&!S.activeStreamId
+     &&typeof _ensureAllMessagesLoaded==='function'){
+    try{await _ensureAllMessagesLoaded();}catch(_){}
+    if(S.session!==owner||!S.session||S.session.session_id!==sid)return;
+    if(typeof _sessionLeftScreen==='function'&&_sessionLeftScreen(owner))return;
+  }
   const blob=new Blob([transcript()],{type:'text/markdown'});
   const a=document.createElement('a');a.href=URL.createObjectURL(blob);
-  a.download=`hermes-${S.session.session_id}.md`;a.click();URL.revokeObjectURL(a.href);
+  a.download=`hermes-${sid}.md`;a.click();URL.revokeObjectURL(a.href);
 };
 function _buildSessionExportUrl(sessionId,params){
   const url=new URL('api/session/export',document.baseURI||location.href);
