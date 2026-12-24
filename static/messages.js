@@ -1694,7 +1694,10 @@ function _appendProvisionalUserRow(msg){
     row.innerHTML=`<div class="msg-body">${rendered}</div>`;
     inner.appendChild(row);
     if(typeof _applyUserRowIntrinsicHeight==='function'){ try{ _applyUserRowIntrinsicHeight(row,text); }catch(_e){} }
-    if(typeof _setMessageScrollToBottom==='function'){ try{ _setMessageScrollToBottom(true); }catch(_e){} }
+    // Only scroll to the bottom if the reader is pinned — a manual scroll
+    // during the paint yield must not be overridden by this append.
+    if((typeof _scrollPinned==='undefined'||_scrollPinned)&&(typeof _messageUserUnpinned==='undefined'||!_messageUserUnpinned)
+      &&typeof _setMessageScrollToBottom==='function'){ try{ _setMessageScrollToBottom(true); }catch(_e){} }
   }catch(_e){}
 }
 
@@ -2348,12 +2351,9 @@ async function send(){
     // feedback the user needs while the turn is admitted; it costs ~11ms.
     try{ setBusy(true); }catch(_busyErr){ S.busy=true; if(typeof updateSendBtn==='function'){ try{ updateSendBtn(); }catch(_e2){} } }
     // Joe's tail rule: if the reader is on the tail, the only way to lose
-    // it is a manual scroll. Capture the pin BEFORE the provisional row
-    // and the renderMessages() rebuild (which resets scroll) — then
-    // re-pin after the rebuild, so posting a prompt never drops a
-    // pinned reader off the tail.
-    const _wasPinnedBeforePush=(typeof _scrollPinned!=='undefined'&&_scrollPinned)
-      || (typeof _messageUserUnpinned==='undefined'||!_messageUserUnpinned);
+    // it is a manual scroll. The provisional append and the post-yield
+    // re-pin both check the CURRENT pin state, so a manual scroll during
+    // the paint yield is never overridden.
     _appendProvisionalUserRow(userMsg);
     // Let the browser PAINT the red button + provisional row before the
     // expensive reconciliation blocks the main thread. Without this yield the row
@@ -2364,10 +2364,14 @@ async function send(){
     // ownership — if the original chat is no longer on screen, skip the
     // pane render/clear/re-pin (the send itself still proceeds below).
     const _stillOnScreen=(typeof _isSessionCurrentPane==='function') ? _isSessionCurrentPane(activeSid) : true;
+    // Re-check the pin AFTER the yield — a manual scroll during the
+    // paint wait must not be overridden by the re-pin.
+    const _stillPinned=(typeof _scrollPinned!=='undefined'&&_scrollPinned)
+      && (typeof _messageUserUnpinned==='undefined'||!_messageUserUnpinned);
     if(_stillOnScreen){
       renderMessages();
       _stripProvisionalUserRows();
-      if(_wasPinnedBeforePush && typeof _setMessageScrollToBottom==='function'){
+      if(_stillPinned && typeof _setMessageScrollToBottom==='function'){
         try{ _setMessageScrollToBottom(true); }catch(_e){}
       }
     }else{

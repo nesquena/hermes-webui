@@ -200,6 +200,21 @@ def test_remove_steer_indicator_scoped_to_session():
     )
 
 
+def test_posting_never_overrides_manual_scroll():
+    """A manual scroll during the paint yield must not be overridden:
+    the provisional append and the post-yield re-pin both check the
+    CURRENT pin state (not a pre-yield snapshot)."""
+    msgs = (REPO / "static" / "messages.js").read_text(encoding="utf-8")
+    # Provisional append: gated on the current pin flags.
+    prov = msgs[msgs.index("function _appendProvisionalUserRow"):msgs.index("function _yieldToPaint")]
+    assert "_scrollPinned" in prov and "_messageUserUnpinned" in prov, (
+        "provisional append must gate the bottom-scroll on the current pin state"
+    )
+    # Post-yield re-pin: re-checks the pin after the yield.
+    assert "_stillPinned" in msgs, "post-yield re-pin must re-check the pin state"
+    assert "_wasPinnedBeforePush" not in msgs, "stale pre-yield pin must not be used"
+
+
 def test_steer_is_rendered_matches_user_row():
     """A pending steer matches a rendered user row by its 60-char text head."""
     ops = """
