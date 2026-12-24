@@ -8085,7 +8085,9 @@ function _snapToTailIfPinned(snapshot){
         if(!txt||sid!==activeSid) return;
         _applyToAnchor('pending_steer_leftover',d,e);
         try{
-          if(typeof _showSteerIndicator==='function') _showSteerIndicator(txt);
+          // Restore as a non-fresh send: a deleted steer (tombstone) must
+          // not resurrect on Stop — fromAcceptance keeps the tombstone check.
+          if(typeof _showSteerIndicator==='function') _showSteerIndicator(txt,{fromAcceptance:true});
         }catch(_){}
         if(typeof _steerReconcileLeftover==='function') _steerReconcileLeftover(sid,txt);
       }catch(_){}

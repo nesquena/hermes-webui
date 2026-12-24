@@ -200,6 +200,17 @@ def test_remove_steer_indicator_scoped_to_session():
     )
 
 
+def test_leftover_restore_respects_tombstone():
+    """Stop must not resurrect a deleted steer: the leftover handler
+    restores via _showSteerIndicator with the tombstone guard
+    (fromAcceptance), not as a fresh send that clears the tombstone."""
+    msgs = (REPO / "static" / "messages.js").read_text(encoding="utf-8")
+    leftover = msgs[msgs.index("source.addEventListener('pending_steer_leftover'"):msgs.index("source.addEventListener('steer_delivered'")]
+    assert "_showSteerIndicator(txt,{fromAcceptance:true})" in leftover, (
+        "leftover restore must keep the tombstone check"
+    )
+
+
 def test_heartbeat_timer_stopped_on_all_exits():
     """The 1s Processing Prompt tick must end on every exit — cancel,
     stream_end, and dispose (non-reconnect), not just done/error."""
