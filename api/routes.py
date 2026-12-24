@@ -22345,19 +22345,27 @@ def handle_post(handler, parsed) -> bool:
             # (which extracts text parts) — str() on a text-part list
             # compares against its Python repr and never matches, so the
             # delete reports success while removing nothing.
-            before = len(s.messages or [])
-            s.messages = [
-                m for m in (s.messages or [])
-                if not (
-                    isinstance(m, dict)
-                    and m.get("role") == "user"
+            # Remove only the MOST RECENT matching steer row — the pending
+            # one being deleted. Earlier identical steers from previous
+            # turns must stay (text alone cannot distinguish them).
+            _last_match_idx = None
+            for _i, _m in enumerate(s.messages or []):
+                if (
+                    isinstance(_m, dict)
+                    and _m.get("role") == "user"
                     and (
-                        m.get("display_kind") == "steer"
-                        or "[OUT-OF-BAND USER MESSAGE" in str(m.get("content") or "")
+                        _m.get("display_kind") == "steer"
+                        or "[OUT-OF-BAND USER MESSAGE" in str(_m.get("content") or "")
                     )
-                    and _norm_steer(m.get("content")) == normalized
-                )
-            ]
+                    and _norm_steer(_m.get("content")) == normalized
+                ):
+                    _last_match_idx = _i
+            before = len(s.messages or [])
+            if _last_match_idx is not None:
+                s.messages = [
+                    m for _i, m in enumerate(s.messages or [])
+                    if _i != _last_match_idx
+                ]
             removed = before - len(s.messages)
             # Record the deletion so the merge skips it on the next settle.
             ds = list(getattr(s, "deleted_steers", None) or [])

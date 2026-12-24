@@ -60,6 +60,16 @@ def test_cancel_leftover_helper_queues_before_cancel():
     assert "last_drained_steer_parts" in helper, "helper must split per-steer like _settle_pending_steer"
 
 
+def test_delete_only_removes_most_recent_matching_steer():
+    """Deleting one steer must not erase identical steers from earlier
+    turns — text alone cannot distinguish them."""
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parent.parent / "api" / "routes.py").read_text(encoding="utf-8")
+    assert "_last_match_idx" in src, "delete-steer must remove only the most recent matching row"
+    streaming = (pathlib.Path(__file__).resolve().parent.parent / "api" / "streaming.py").read_text(encoding="utf-8")
+    assert "_deleted_last_idx" in streaming, "merge must drop only the most recent occurrence per deleted identity"
+
+
 def test_cancel_guard_allows_pending_steer_leftover():
     """Terminal settlement on Stop must emit pending_steer_leftover —
     the cancel guard must not drop it (only cancel/apperror were

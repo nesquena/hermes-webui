@@ -12153,7 +12153,15 @@ def _merge_display_messages_after_agent_result(
         # session.deleted_steers must not survive in the transcript.
         _del_set = set(deleted_steers or [])
         if _del_set:
-            return [m for m in previous_display if not _is_deleted_steer_row(m, _del_set)]
+            # Only the MOST RECENT occurrence of each deleted identity —
+            # earlier identical steers from previous turns stay.
+            _last_idx = {}
+            for _i, _m in enumerate(previous_display):
+                if _is_deleted_steer_row(_m, _del_set):
+                    _last_idx[_steer_deleted_identity(_m.get('content'))] = _i
+            return [m for _i, m in enumerate(previous_display)
+                    if not (_is_deleted_steer_row(m, _del_set)
+                            and _last_idx.get(_steer_deleted_identity(m.get('content'))) == _i)]
         return previous_display
     active_turn_row_index = _find_active_turn_checkpoint_index(
         result_messages, previous_context, _active_turn_identity, msg_text,
@@ -12580,9 +12588,20 @@ def _merge_display_messages_after_agent_result(
     # Also drop steers the user deleted (recorded in session.deleted_steers) so
     # the merge does not re-append them from the AI's context.
     _deleted_set = set(deleted_steers or [])
+    # Only the MOST RECENT occurrence of each deleted identity is dropped —
+    # earlier identical steers from previous turns must stay.
+    _deleted_last_idx = {}
+    for _i, _m in enumerate(merged):
+        if isinstance(_m, dict) and _m.get('role') == 'user' and (
+            _m.get('display_kind') == 'steer'
+            or '[OUT-OF-BAND USER MESSAGE' in _message_text(_m.get('content'))
+        ):
+            _ident = _steer_deleted_identity(_m.get('content'))
+            if _ident in _deleted_set:
+                _deleted_last_idx[_ident] = _i
     _seen_steers = set()
     _deduped = []
-    for m in merged:
+    for _i, m in enumerate(merged):
         if (
             isinstance(m, dict)
             and m.get('role') == 'user'
@@ -12595,7 +12614,9 @@ def _merge_display_messages_after_agent_result(
             # Drop if the user deleted this steer. The identity normalization is
             # shared with the /api/session/delete-steer endpoint (_steer_deleted_identity)
             # so a display_kind=None steer carrying the OOB marker matches too.
-            if _is_deleted_steer_row(m, _deleted_set):
+            # Drop only the MOST RECENT occurrence of a deleted identity —
+            # earlier identical steers from previous turns stay.
+            if _is_deleted_steer_row(m, _deleted_set) and _deleted_last_idx.get(_steer_deleted_identity(m.get('content'))) == _i:
                 continue
             if _skey is not None:
                 # P1 fix (#6): include the timestamp in the dedupe key. The
