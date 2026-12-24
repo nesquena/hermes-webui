@@ -989,7 +989,7 @@ def test_done_promotes_before_settle_render_and_heartbeat_is_dom_line():
     # Heartbeat must be a buffered DOM line, not assistantText (the rebuild
     # wipes inline steer boxes and the segCount restore pushes them down).
     hb = msgs[msgs.index("const _appendProcessingPromptLine"):]
-    assert "processing-prompt-line" in hb and "_processingPromptBuffer" in hb
+    assert "processing-prompt-line" in hb and "_processingPromptBufferBySid" in hb
     assert "assistantText+=" not in hb[:1200], "heartbeat must not append into assistantText"
 
 
@@ -1055,7 +1055,7 @@ def test_processing_prompt_heartbeat_wiring():
         "heartbeat must tick once a second (setTimeout chain, not setInterval)"
     hb_idx = msgs.index("const _appendProcessingPromptLine")
     hb = msgs[hb_idx:hb_idx + 2200]
-    assert "processing-prompt-line" in hb and "_processingPromptBuffer" in hb, \
+    assert "processing-prompt-line" in hb and "_processingPromptBufferBySid" in hb, \
         "heartbeat line must be a buffered DOM line (assistantText rebuilds wipe steer boxes)"
     assert "assistantText+=" not in hb, "heartbeat must not append into assistantText"
     assert "_terminalStateReached||_streamFinalized" in wire, \
@@ -1074,7 +1074,7 @@ def test_processing_prompt_heartbeat_wiring():
         "drain promotion must start the per-steer processing timer with the box key"
     assert "_box.insertAdjacentElement('afterend',_line)" in wire, \
         "Processing Steer lines must go after the final form, not in assistantText"
-    assert "window._processingSteerBuffer.push" in wire, \
+    assert "window._processingSteerBufferBySid[activeSid].push" in wire, \
         "Processing Steer lines must be buffered for rebuild re-append"
     assert "window.__reappendProcessingSteerLines" in msgs, \
         "rebuilds must re-append buffered Processing Steer lines"

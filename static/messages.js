@@ -6986,8 +6986,11 @@ function _snapToTailIfPinned(snapshot){
         if(!window._heartbeatLogBySid[activeSid]) window._heartbeatLogBySid[activeSid]=[];
         window._heartbeatLogBySid[activeSid].push('Processing Prompt …');
         // Buffer for rebuild-restore (token renders wipe raw DOM lines).
-        if(!window._processingPromptBuffer) window._processingPromptBuffer=[];
-        window._processingPromptBuffer.push('Processing Prompt …');
+        // Keyed by session — two chats streaming at once must not mix
+        // buffered prompt lines.
+        if(!window._processingPromptBufferBySid) window._processingPromptBufferBySid={};
+        if(!window._processingPromptBufferBySid[activeSid]) window._processingPromptBufferBySid[activeSid]=[];
+        window._processingPromptBufferBySid[activeSid].push('Processing Prompt …');
         const _lt=document.getElementById('liveAssistantTurn');
         const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
         if(_blocks){
@@ -7007,9 +7010,10 @@ function _snapToTailIfPinned(snapshot){
         window._heartbeatLogBySid[sid]=[];
         const _resp=await api('/api/session/heartbeat',{method:'POST',retries:0,body:JSON.stringify({session_id:sid,lines:_log})}).catch(()=>null);
         // The done payload was built before this POST, so merge the posted
-        // lines locally for immediate rendering — only for the owning
-        // session, not whichever session is visible.
-        window._postedHeartbeatLog=_log;
+        // lines locally for immediate rendering — keyed by session, so a
+        // chat without a processing_log never shows another chat's lines.
+        if(!window._postedHeartbeatLogBySid) window._postedHeartbeatLogBySid={};
+        window._postedHeartbeatLogBySid[sid]=_log;
         if(S.session && S.session.session_id===sid) S.session.processing_log=_log;
       }catch(_){}
     };
@@ -7021,7 +7025,7 @@ function _snapToTailIfPinned(snapshot){
     window._renderProcessingLog=()=>{
       if(typeof _steerTestMode!=='function'||!_steerTestMode()) return;
       try{
-        const _log=(S.session&&Array.isArray(S.session.processing_log)&&S.session.processing_log.length)?S.session.processing_log:(window._postedHeartbeatLog||[]);
+        const _log=(S.session&&Array.isArray(S.session.processing_log)&&S.session.processing_log.length)?S.session.processing_log:((window._postedHeartbeatLogBySid&&S.session&&window._postedHeartbeatLogBySid[S.session.session_id])||[]);
         if(!_log.length) return;
         const _inner=document.getElementById('msgInner');
         if(!_inner||_inner.querySelector('.processing-log-block')) return;
@@ -7077,8 +7081,9 @@ function _snapToTailIfPinned(snapshot){
           if(!window._heartbeatLogBySid) window._heartbeatLogBySid={};
           if(!window._heartbeatLogBySid[activeSid]) window._heartbeatLogBySid[activeSid]=[];
           window._heartbeatLogBySid[activeSid].push(_text);
-          if(!window._processingSteerBuffer) window._processingSteerBuffer=[];
-          window._processingSteerBuffer.push({key:key||'',text:_text});
+          if(!window._processingSteerBufferBySid) window._processingSteerBufferBySid={};
+          if(!window._processingSteerBufferBySid[activeSid]) window._processingSteerBufferBySid[activeSid]=[];
+          window._processingSteerBufferBySid[activeSid].push({key:key||'',text:_text});
           if(_box){
             const _line=document.createElement('div');
             _line.className='processing-steer-line';
@@ -7155,7 +7160,8 @@ function _snapToTailIfPinned(snapshot){
             else _blocks.appendChild(_box);
           }
         }
-        const buf=window._processingSteerBuffer||[];
+        const _curSid=(typeof S!=='undefined'&&S&&S.session&&S.session.session_id)||'';
+        const buf=(window._processingSteerBufferBySid&&window._processingSteerBufferBySid[_curSid])||[];
         if(buf.length){
           // Clear stale copies first (rebuild may have kept some).
           _blocks.querySelectorAll('.processing-steer-line').forEach(e=>e.remove());
@@ -7172,8 +7178,7 @@ function _snapToTailIfPinned(snapshot){
             });
           }
         }
-        // Restore buffered Processing Prompt lines at the end of the blocks.
-        const pbuf=window._processingPromptBuffer||[];
+        const pbuf=(window._processingPromptBufferBySid&&window._processingPromptBufferBySid[_curSid])||[];
         if(pbuf.length){
           _blocks.querySelectorAll('.processing-prompt-line').forEach(e=>e.remove());
           pbuf.forEach(t=>{
@@ -8144,7 +8149,7 @@ function _snapToTailIfPinned(snapshot){
           const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
           _steerInlineKey='';
           if(_blocks){
-            const _key=txt.slice(0,60).toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,30);
+            const _key=((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'+txt.slice(0,60).toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,30);
             _steerInlineKey=_key;
             if(_key&&!_blocks.querySelector('[data-steer-inline="'+_key+'"]')){
               // Record the box's position as the count of .assistant-segment

@@ -200,6 +200,21 @@ def test_remove_steer_indicator_scoped_to_session():
     )
 
 
+def test_buffers_scoped_by_session_and_stream():
+    """Heartbeat/buffer/inline-box stores must be keyed by session or
+    stream — a chat must never show another chat's updates."""
+    msgs = (REPO / "static" / "messages.js").read_text(encoding="utf-8")
+    assert "_postedHeartbeatLogBySid" in msgs, "posted heartbeat log must be keyed by session"
+    assert "_processingPromptBufferBySid" in msgs, "prompt buffer must be keyed by session"
+    assert "_processingSteerBufferBySid" in msgs, "steer buffer must be keyed by session"
+    assert "window._processingPromptBuffer=" not in msgs and "window._processingSteerBuffer=" not in msgs, (
+        "page-wide buffers must not exist"
+    )
+    assert "((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'+txt.slice" in msgs, (
+        "inline-box keys must include the stream id"
+    )
+
+
 def test_posting_never_overrides_manual_scroll():
     """A manual scroll during the paint yield must not be overridden:
     the provisional append and the post-yield re-pin both check the
