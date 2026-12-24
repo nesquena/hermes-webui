@@ -200,6 +200,20 @@ def test_remove_steer_indicator_scoped_to_session():
     )
 
 
+def test_inline_box_lookup_uses_stream_scoped_key():
+    """renderMessages() and _steerInlineBoxPresent must look up the
+    stream-scoped data-steer-inline key, or the S.messages copy is
+    drawn alongside the inline box (steer appears twice)."""
+    ui = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
+    assert "((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'+contentText.slice" in ui, (
+        "renderMessages inline-box lookup must use the stream-scoped key"
+    )
+    cmds = (REPO / "static" / "commands.js").read_text(encoding="utf-8")
+    assert "((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'+String(s.text||'').slice" in cmds, (
+        "_steerInlineBoxPresent must use the writer's stream-scoped key format"
+    )
+
+
 def test_buffers_scoped_by_session_and_stream():
     """Heartbeat/buffer/inline-box stores must be keyed by session or
     stream — a chat must never show another chat's updates."""

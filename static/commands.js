@@ -2177,7 +2177,7 @@ function _steerInlineBoxPresent(s){
     const lt=document.getElementById('liveAssistantTurn');
     const blocks=lt?lt.querySelector('.assistant-turn-blocks'):null;
     if(!blocks) return false;
-    const key=String(s.text||'').trim().toLowerCase();
+    const key=((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'+String(s.text||'').slice(0,60).toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,30);
     return !!key && !!blocks.querySelector('[data-steer-inline="'+key+'"]');
   }catch(_e){ return false; }
 }

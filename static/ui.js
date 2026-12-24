@@ -24475,7 +24475,7 @@ function renderMessages(options){
           const _lt=document.getElementById('liveAssistantTurn')||_preservedLiveTurn;
           const _blocks=_lt?_lt.querySelector('.assistant-turn-blocks'):null;
           if(_blocks){
-            const _key=contentText.slice(0,60).toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,30);
+            const _key=((typeof S!=='undefined'&&S.activeStreamId)||'')+'|'+contentText.slice(0,60).toLowerCase().replace(/[^a-z0-9]/g,'').slice(0,30);
             if(_key&&_blocks.querySelector('[data-steer-inline="'+_key+'"]')) isPending=true;
           }
         }
