@@ -163,9 +163,17 @@ Each frame:
 Converges when |diff| <= 1 and |vel| < 1
 ```
 
-### Done-Event Scroll (the fix from c7304b997)
+### Done-Event Scroll
 
-1. Expand render window to all messages
+The render window stays **bounded** (default ~50) on `done` — completion
+does NOT expand it to the full session (issue #8989; older messages load
+only via the "Load earlier messages" button when the user scrolls up).
+
+1. Promote drain-flagged steers BEFORE the settle render (`_reappendSteerIndicator`),
+   then mark every remaining pending entry `permanent=true` — the backend
+   settle drains every pending steer, so the settle promotes ALL remaining
+   entries unconditionally (the drain-flag gate can miss one whose emission
+   raced the `done` event, and a non-permanent entry hides its stream row).
 2. Capture `_doneLiveScrollSnapshot` from live DOM
 3. Render with worklog kept open
 4. Collapse worklog in-place (DOM shrinks, e.g. 4592→4017px)
@@ -173,7 +181,6 @@ Converges when |diff| <= 1 and |vel| < 1
 6. Restore scroll:
    - DOM shrank → preserve fraction: `(top+ch)/preSh * newSh - newCh`
    - DOM grew → preserve bottom gap: `maxTop - preBottom`
-7. Restore render window to default (~50)
 
 **Result:** No 575px jump-back to previous user prompt.
 
@@ -185,7 +192,9 @@ Converges when |diff| <= 1 and |vel| < 1
 4. **Clean display** — OOB markers (header + footer + steer markers) stripped at render time.
 5. **Adjacent steers combine** — `prevText + '\n' + curText` into one row, previous hidden.
 6. **No done-jump** — snapshot captured after collapse, fraction-preserving restore.
-7. **Steers never vanish** — `_steerIsRendered` confirms presence in `S.messages` before promoting.
+7. **Steers never vanish** — promotion is drain-gated (`window._steerDrainPromoted`,
+   plus inline-box presence via `_steerInlineBoxPresent`); at settle the done
+   handler promotes ALL remaining pending entries unconditionally.
 8. **Render window** — backend caps message list (~50). Steers outside the window stay in composer until confirmed rendered.
 
 ## Common Mistakes to Avoid
@@ -218,7 +227,11 @@ Converges when |diff| <= 1 and |vel| < 1
 
 **Mistake:** Promoting a steer from the composer to the stream without confirming it's actually rendered in `S.messages`.
 
-**Fix:** `_steerIsRendered(s)` checks if the steer text matches a user row in `S.messages` (by 60-char head match). Only promote if rendered. Otherwise, steer stays in the composer.
+**Fix:** Promotion is drain-gated: `_reappendSteerIndicator` promotes only
+entries flagged by the drain (`window._steerDrainPromoted`) and confirmed
+present (`_steerIsRendered` or `_steerInlineBoxPresent`). At settle, the
+done handler promotes ALL remaining pending entries unconditionally — the
+backend settle drains every pending steer.
 
 ### 6. Adjacent Steers Not Combining
 
