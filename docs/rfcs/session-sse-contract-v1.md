@@ -246,7 +246,7 @@ gate rather than inventing values without source support.
 ## Authoritative emitted events (`/api/chat/stream`)
 
 These are the **real wire `event:` names** emitted by `api/streaming.py` today
-(24 names). Clients and docs must use this table — not the semantic draft above —
+(25 names). Clients and docs must use this table — not the semantic draft above —
 when integrating with the live chat SSE relay.
 
 | Wire name | Role |
@@ -272,7 +272,8 @@ when integrating with the live chat SSE relay.
 | `context_status` | Context window / usage status |
 | `goal` | Goal / plan card update |
 | `goal_continue` | Goal continuation signal |
-| `pending_steer_leftover` | Leftover steer text after interrupt |
+| `pending_steer_leftover` | Leftover steer text after interrupt — **one event per leftover steer** (cancel/error settle emits one per remaining pending steer) |
+| `steer_delivered` | Steer absorbed mid-turn at a tool-batch boundary (acceptance phase and drain phase) |
 | `state_saved` | Durable state write acknowledgment |
 | `todo_state` | Todo / checklist panel update |
 
