@@ -200,6 +200,20 @@ def test_remove_steer_indicator_scoped_to_session():
     )
 
 
+def test_recovery_bar_respects_manual_scroll():
+    """The steer failure recovery bar must not re-pin a reader who
+    scrolled up (_messageUserUnpinned) — only a genuine return to
+    the tail clears it."""
+    cmds = (REPO / "static" / "commands.js").read_text(encoding="utf-8")
+    recovery = cmds[cmds.index("Glide to reveal the recovery bar"):cmds.index("Glide to reveal the recovery bar")+700]
+    assert "typeof _scrollPinned!=='undefined'&&_scrollPinned" in recovery, (
+        "recovery bar re-pin must be gated on current pin state"
+    )
+    assert "_messageUserUnpinned" in recovery, (
+        "recovery bar must respect the manual-scroll flag"
+    )
+
+
 def test_leftover_restore_respects_tombstone():
     """Stop must not resurrect a deleted steer: the leftover handler
     restores via _showSteerIndicator with the tombstone guard
