@@ -205,3 +205,105 @@ def test_background_rebuild_does_not_certify_concurrent_external_index_write(tmp
     finally:
         _join_background_rebuilds()
         routes._session_list_cache_clear()
+
+
+def test_external_index_write_paused_after_replace_is_not_certified_as_fresh(tmp_path, monkeypatch):
+    """If an external writer replaces _index.json and pauses before exiting its scope,
+    the cache builder must still observe active > 0 and refuse to fold the new stat
+    into the stale payload's certified stamp.
+    """
+    _store(tmp_path, monkeypatch, show_cli=False)
+    ws_old = str(tmp_path / "ws_old_pause")
+    ws_new = str(tmp_path / "ws_new_pause")
+    (tmp_path / "ws_old_pause").mkdir()
+    (tmp_path / "ws_new_pause").mkdir()
+
+    sid = "sess_9704_pause_after_replace"
+    _save_session(tmp_path, sid, "Before Pause Save", ws_old, ts=1000.0)
+    routes._clear_session_list_cache()
+
+    real_replace = models._safe_replace
+    real_build = routes._build_session_list_cache_payload
+    replaced = threading.Event()
+    release_writer = threading.Event()
+    writer_holder: dict[str, threading.Thread] = {}
+    pause_armed = {"active": False, "paused_once": False}
+    build_count = {"n": 0}
+
+    def pausing_replace(src, dst):
+        real_replace(src, dst)
+        if (
+            pause_armed["active"]
+            and not pause_armed["paused_once"]
+            and str(dst).endswith("_index.json")
+        ):
+            pause_armed["paused_once"] = True
+            replaced.set()
+            assert release_writer.wait(timeout=5), "timed out waiting to release paused writer"
+
+    def racing_build(*args, **kwargs):
+        build_count["n"] += 1
+        payload = real_build(*args, **kwargs)
+        if build_count["n"] == 1:
+            pause_armed["active"] = True
+
+            def external_save():
+                s = models.Session.load(sid)
+                assert s is not None
+                s.workspace = ws_new
+                s.title = "After Paused Replace"
+                s.save(touch_updated_at=False)
+
+            writer = threading.Thread(target=external_save)
+            writer_holder["t"] = writer
+            writer.start()
+            assert replaced.wait(timeout=5), "writer did not reach post-replace pause"
+        return payload
+
+    monkeypatch.setattr(models, "_safe_replace", pausing_replace)
+    monkeypatch.setattr(routes, "_build_session_list_cache_payload", racing_build)
+
+    try:
+        # First GET builds stale rows and certifies while the writer is paused
+        # right after _safe_replace() inside external_session_index_write_scope().
+        h1 = _Handler("/api/sessions")
+        routes.handle_get(h1, urlparse(h1.path))
+        assert h1.status == 200
+        assert pause_armed["paused_once"]
+        assert models.external_session_index_write_state()[1] >= 1
+
+        release_writer.set()
+        writer_holder["t"].join(timeout=5)
+        assert not writer_holder["t"].is_alive()
+        assert models.external_session_index_write_state()[1] == 0
+
+        # Next GET inside TTL must rebuild and return the new title.
+        h2 = _Handler("/api/sessions")
+        routes.handle_get(h2, urlparse(h2.path))
+        assert h2.status == 200
+        rows = {r["session_id"]: r for r in json.loads(h2.wfile.getvalue())["sessions"]}
+        assert rows[sid]["title"] == "After Paused Replace", (
+            f"stale title certified while writer paused after replace (builds={build_count['n']})"
+        )
+        assert build_count["n"] >= 2
+    finally:
+        release_writer.set()
+        t = writer_holder.get("t")
+        if t is not None and t.is_alive():
+            t.join(timeout=5)
+
+
+def test_external_index_write_scope_cleans_up_active_on_exception():
+    pre_ver, pre_active = models.external_session_index_write_state()
+    assert pre_active == 0
+    try:
+        with models.external_session_index_write_scope():
+            mid_ver, mid_active = models.external_session_index_write_state()
+            assert mid_active == 1
+            assert mid_ver == pre_ver + 1
+            raise RuntimeError("boom")
+    except RuntimeError:
+        pass
+    post_ver, post_active = models.external_session_index_write_state()
+    assert post_active == 0
+    assert post_ver == pre_ver + 2
