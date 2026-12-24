@@ -15432,8 +15432,33 @@ def _run_agent_streaming(
                 if cache_signature is not None:
                     from api.config import SESSION_AGENT_CACHE, SESSION_AGENT_CACHE_LOCK
                     with SESSION_AGENT_CACHE_LOCK:
+                        _old_entry = SESSION_AGENT_CACHE.get(session_id)
                         SESSION_AGENT_CACHE[session_id] = (candidate, cache_signature)
                         SESSION_AGENT_CACHE.move_to_end(session_id)
+                    # Steer handoff: if a NEW agent replaced a cached one,
+                    # pending steers accepted into the old agent's queue must
+                    # move to the new agent, or they drain only at settle —
+                    # hours later, appended mid-tool-block near the tail.
+                    # (The dual-target settle drain stays as the safety net.)
+                    try:
+                        _old_agent = _old_entry[0] if _old_entry else None
+                        if _old_agent is not None and _old_agent is not candidate:
+                            _parts = vars(_old_agent).get("_pending_steer_parts") or []
+                            if _parts and callable(getattr(candidate, "steer", None)):
+                                for _p in _parts:
+                                    _t = getattr(_p, "text", None) or str(_p)
+                                    if _t:
+                                        candidate.steer(_t)
+                                # Clear the old queue so the settle drain does
+                                # not re-emit the same steers as leftovers.
+                                try:
+                                    from agent.interrupt_control import _drop_pending_steers
+                                    _drop_pending_steers(_old_agent)
+                                except Exception:
+                                    vars(_old_agent)["_pending_steer_parts"] = []
+                                    vars(_old_agent)["_pending_steer"] = None
+                    except Exception:
+                        logger.debug("Steer handoff on agent replacement failed", exc_info=True)
                 if not ephemeral:
                     try:
                         # Pure in-memory bookkeeping; no Agent/provider call.

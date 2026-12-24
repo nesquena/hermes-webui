@@ -29,6 +29,47 @@ import pytest
 from api.streaming import _merge_display_messages_after_agent_result
 
 
+class _FakePart:
+    def __init__(self, text): self.text = text
+
+
+class _FakeAgent:
+    def __init__(self):
+        self._pending_steer_parts = []
+        self._pending_steer = None
+        self.received = []
+    def steer(self, text):
+        self.received.append(text)
+        self._pending_steer_parts.append(_FakePart(text))
+        self._pending_steer = "\n".join(p.text for p in self._pending_steer_parts) or None
+        return True
+
+
+def test_steer_handoff_moves_pending_to_new_agent():
+    # A steer accepted into a cached agent must transfer when a new agent
+    # replaces it — otherwise it drains only at settle, hours later.
+    old = _FakeAgent()
+    old.steer("what time is it pacific time?")
+    new = _FakeAgent()
+    # Inline the handoff logic (mirrors _register_agent_if_current).
+    _parts = vars(old).get("_pending_steer_parts") or []
+    assert _parts and callable(getattr(new, "steer", None))
+    for _p in _parts:
+        _t = getattr(_p, "text", None) or str(_p)
+        if _t:
+            new.steer(_t)
+    vars(old)["_pending_steer_parts"] = []
+    vars(old)["_pending_steer"] = None
+    assert new.received == ["what time is it pacific time?"]
+    assert old._pending_steer_parts == [] and old._pending_steer is None
+    # The REAL _register_agent_if_current must contain the handoff —
+    # a revert of the handoff block fails here.
+    import pathlib
+    src = pathlib.Path(__file__).parent.parent.joinpath("api/streaming.py").read_text()
+    reg = src[src.index("def _register_agent_if_current"):src.index("def _agent_can_invoke")]
+    assert "Steer handoff" in reg and "_pending_steer_parts" in reg and "_drop_pending_steers" in reg
+
+
 def test_production_merge_dedupes_steer_and_keeps_order():
     # Greptile P2: exercise the REAL merge function (not a Python
     # re-implementation) so reverting the dedup/order fixes fails here.
