@@ -330,6 +330,92 @@ def test_target_identity_in_sidecar_coordinates_still_cuts_the_edited_row(env):
     assert _texts(env.display(SID_A)) == ["Q1", "A1"]
 
 
+def _assert_refused(env, sid, keep, target):
+    before = (env.session_dir / f"{sid}.json").read_bytes()
+    assert env.truncate(sid, keep, target)["status"] == 409
+    assert (env.session_dir / f"{sid}.json").read_bytes() == before
+
+
+@pytest.mark.parametrize("field, value", [
+    ("role", "assistant"),          # Q3's time and text, but another role
+    ("timestamp", 3500.0),          # Q3's role and text, but another second
+    ("content", "Q3, other text"),  # Q3's role and time, but neither the saved nor the masked text
+])
+def test_each_target_field_alone_refuses_a_wrong_row(env, field, value):
+    shown = _shape_a(env)
+    keep = _texts(shown).index("Q3")
+    _assert_refused(env, SID_A, keep, dict(_target(shown[keep]), **{field: value}))
+
+
+def test_a_different_message_id_refuses_even_when_everything_else_matches(env):
+    sid = "issue9739_ids"
+    rows = [dict(_row("user", "Q1", 1000), message_id="m1"), dict(_row("assistant", "A1", 1001), message_id="m2"),
+            dict(_row("user", "Q3", 3000), message_id="m3"), dict(_row("assistant", "A3", 3001), message_id="m4")]
+    env.sidecar(sid, rows)
+    shown = env.display(sid)
+    _assert_refused(env, sid, 2, dict(_target(rows[2]), message_id="m-other"))
+    assert _texts(env.display(sid)) == _texts(shown)
+
+
+# ── review 6495255399: settled edits, forks of compressed sources, unsent rows ──
+
+def test_an_edit_of_a_row_that_was_never_sent_is_not_refused(env):
+    """/api/chat/start failed, so only the browser holds the row (no timestamp, no id)."""
+    shown = _shape_a(env)
+    target = {"role": "user", "timestamp": None, "message_id": None, "content": "never sent"}
+    assert env.truncate(SID_A, len(shown), target)["status"] == 200
+    assert env.saved(SID_A)["messages"] == SIDECAR_A
+    assert _texts(env.display(SID_A)) == _texts(shown)
+
+
+def test_a_missing_row_inside_the_saved_transcript_is_still_refused(env):
+    shown = _shape_a(env)
+    target = {"role": "user", "timestamp": None, "message_id": None, "content": "never sent"}
+    _assert_refused(env, SID_A, len(shown) - 2, target)
+
+
+@pytest.mark.parametrize("with_state_db", [False, True])
+def test_editing_a_settled_turn_of_a_stitched_child_keeps_the_parent_turns(env, with_state_db):
+    """`done` hands the browser the child's own rows, so its keep_count counts those."""
+    parent_sid, child_sid = "issue9739_settled_parent", "issue9739_settled_child"
+    parent = [_row("user", "U1", 1000), _row("assistant", "A1", 1001)]
+    child = [_row("user", "U2", 2000), _row("assistant", "A2", 2001),
+             _row("user", "U3", 3000), _row("assistant", "A3", 3001)]
+    env.sidecar(parent_sid, parent, pre_compression_snapshot=True)
+    env.sidecar(child_sid, child, parent_session_id=parent_sid)
+    if with_state_db:
+        env.state_db(child_sid, child)
+    assert _texts(env.display(child_sid)) == ["U1", "A1", "U2", "A2", "U3", "A3"]
+    assert env.truncate(child_sid, 2, _target(child[2]))["status"] == 200
+    env.drop(child_sid)
+    assert _texts(env.display(child_sid)) == ["U1", "A1", "U2", "A2"]
+
+
+def test_a_settled_edit_inside_replayed_parent_rows_still_detaches(env):
+    parent_sid, child_sid = "issue9739_replay_parent", "issue9739_replay_child"
+    parent = [_row("user", "U1", 1000), _row("assistant", "A1", 1001),
+              _row("user", "U2", 2000), _row("assistant", "A2", 2001)]
+    env.sidecar(parent_sid, parent, pre_compression_snapshot=True)
+    env.sidecar(child_sid, parent[:2] + parent[2:3], parent_session_id=parent_sid,
+                truncation_watermark=2000.0, truncation_boundary=2000.0)
+    assert env.truncate(child_sid, 2, _target(parent[2]))["status"] == 200
+    env.drop(child_sid)
+    assert _texts(env.display(child_sid)) == ["U1", "A1"]
+
+
+def test_editing_a_fork_whose_source_was_compressed_keeps_the_fork_link(env):
+    source_sid, fork_sid = "issue9739_fork_source", "issue9739_fork"
+    source = [_row("user", "Q1", 1000), _row("assistant", "A1", 1001), _row("user", "Q2", 2000)]
+    fork = source[:2] + [_row("user", "F1", 3000), _row("assistant", "G1", 3001), _row("user", "F2", 4000)]
+    env.sidecar(source_sid, source, pre_compression_snapshot=True)
+    env.sidecar(fork_sid, fork, parent_session_id=source_sid, session_source="fork")
+    shown = env.display(fork_sid)
+    assert _texts(shown) == _texts(fork)
+    assert env.truncate(fork_sid, 4, _target(shown[4]))["status"] == 200
+    assert _texts(env.saved(fork_sid)["messages"]) == _texts(fork[:4])
+    assert env.saved(fork_sid)["parent_session_id"] == source_sid
+
+
 # ── shape B: compression continuation with a pre_compression_snapshot parent ──
 
 PARENT_B = "issue9739_shape_b_parent"

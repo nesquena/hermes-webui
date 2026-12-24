@@ -17767,12 +17767,23 @@ def _truncate_at_edited_row(s, keep, target):
     from api.session_ops import truncate_session_at_keep
 
     display_owners = {}  # saved position -> display position, as GET places tool cards
+    first_saved = list(s.messages or [])[:1]
+    cut_display = True
     display = _session_display_messages_for_truncate(s, owner_positions=display_owners)
     if not _truncate_target_matches(display, keep, target):
-        if not _truncate_target_matches(s.messages or [], keep, target):
+        saved = s.messages or []
+        if (
+            keep >= max(len(display), len(saved))
+            and target.get("timestamp") is None
+            and target.get("message_id") in (None, "")
+        ):
+            # A row only the browser holds (its send never started): nothing to cut.
+            return len(saved), len(getattr(s, "context_messages", None) or [])
+        if not _truncate_target_matches(saved, keep, target):
             return None, None
-        display = list(s.messages or [])
+        display = list(saved)
         display_owners = {}
+        cut_display = False
     owners = _display_exact_owner_positions(s, display)  # sidecar position -> display position
     keeps_sidecar_prefix = keep <= len(s.messages or []) and all(owners.get(i) == i for i in range(keep))
     counts = truncate_session_at_keep(s, keep, source_messages=None if keeps_sidecar_prefix else display)
@@ -17797,8 +17808,16 @@ def _truncate_at_edited_row(s, keep, target):
             parent = get_session(parent_sid)
         except Exception:
             parent = None
-        if getattr(parent, "pre_compression_snapshot", False) and not _messages_start_with_visible_prefix(
-            s.messages, getattr(parent, "messages", None) or [],
+        parent_rows = getattr(parent, "messages", None) or []
+        # GET never stitches a non-fork snapshot into a fork (the same source test as
+        # _webui_sidecar_lineage_messages_for_display), and a child cut among its own
+        # rows loses no parent row: both keep their link.
+        def _source(obj):
+            return str(getattr(obj, "session_source", "") or "").strip().lower()
+        stitched = _source(s) != "fork" or _source(parent) == "fork"
+        holds_parent_rows = cut_display or _messages_start_with_visible_prefix(first_saved, parent_rows[:1])
+        if getattr(parent, "pre_compression_snapshot", False) and stitched and holds_parent_rows and not (
+            _messages_start_with_visible_prefix(s.messages, parent_rows)
         ):
             s.parent_session_id = None
             s.compression_anchor_visible_idx = None
