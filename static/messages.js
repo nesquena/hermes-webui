@@ -6920,7 +6920,7 @@ function _snapToTailIfPinned(snapshot){
       // as the chase's LARGE-DIP RESET.
       const _rawMaxTop=Math.max(0,_el.scrollHeight-_el.clientHeight);
       const _floor=(typeof _el.__smoothTailFloor==='number'&&isFinite(_el.__smoothTailFloor))?_el.__smoothTailFloor:0;
-      const _maxTop=(_floor>0 && _rawMaxTop<_floor-(typeof GLIDE_FLOOR_RESET_PX!=='undefined'?GLIDE_FLOOR_RESET_PX:1000))?_rawMaxTop:Math.max(_rawMaxTop,_floor);
+      const _maxTop=(_floor>0 && _rawMaxTop<_floor-(typeof GLIDE_FLOOR_RESET_PX!=='undefined'?GLIDE_FLOOR_RESET_PX:60))?_rawMaxTop:Math.max(_rawMaxTop,_floor);
       if(typeof jumpToAbsolute==='function') jumpToAbsolute(_maxTop,{instant:true,pin:true});
       else{
         _el.scrollTop=_maxTop;

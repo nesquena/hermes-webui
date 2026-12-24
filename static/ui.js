@@ -1731,7 +1731,7 @@ function _compensateScrollForMeasurementDelta(renderFn){
   if(typeof _scrollPinned!=='undefined'&&_scrollPinned&&(typeof _messageUserUnpinned==='undefined'||!_messageUserUnpinned)){
     const _rawMaxTop=Math.max(0,container.scrollHeight-container.clientHeight);
     const _floor=(typeof container.__smoothTailFloor==='number'&&isFinite(container.__smoothTailFloor))?container.__smoothTailFloor:0;
-    container.scrollTop=(_floor>0 && _rawMaxTop<_floor-(typeof GLIDE_FLOOR_RESET_PX!=='undefined'?GLIDE_FLOOR_RESET_PX:1000))?_rawMaxTop:Math.max(_rawMaxTop,_floor);
+    container.scrollTop=(_floor>0 && _rawMaxTop<_floor-(typeof GLIDE_FLOOR_RESET_PX!=='undefined'?GLIDE_FLOOR_RESET_PX:60))?_rawMaxTop:Math.max(_rawMaxTop,_floor);
     _lastScrollTop=container.scrollTop;
     _deferClearProgrammaticScroll();
     return;
