@@ -60,7 +60,7 @@ def _run_node(source: str) -> dict:
 
 def _glide_consts():
     """Module-level Glide chase tuning constants _smoothFollowBottom reads."""
-    return "\n".join(re.findall(r"^const GLIDE_[A-Z_]+=[\d.]+;", UI_JS, re.M))
+    return "\n".join(re.findall(r"^(?:const GLIDE_[A-Z_]+|const READER_DIRECTION_WINDOW_MS)=[\d.]+;", UI_JS, re.M))
 
 
 # Shared harness prologue: synthetic 60Hz clock, mini-DOM on el, live-stream state.
