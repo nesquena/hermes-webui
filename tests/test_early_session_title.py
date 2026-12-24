@@ -666,3 +666,202 @@ def test_late_agent_title_after_truncate_retry_fence(tmp_path, monkeypatch, afte
                 unsubscribe_session_events(events)
     finally:
         config._evict_session_agent(sid)
+
+
+def test_apply_session_list_payload_syncs_active_topbar_title_during_stream_cooldown():
+    import json
+    from tests.test_anchor_fallback_ownership import ROOT, _function_source, _run_node_script
+
+    sessions_js = (ROOT / "static" / "sessions.js").read_text(encoding="utf-8")
+    apply_src = _function_source(sessions_js, "_applySessionListPayload")
+    sync_src = (
+        _function_source(sessions_js, "_syncActiveSessionTitleFromServer")
+        if "function _syncActiveSessionTitleFromServer(" in sessions_js
+        else ""
+    )
+    script = f"""
+const window = {{ _streamJustFinished: true }};
+const _optimisticallyRemovedSessionIds = new Set();
+let _otherProfileCount = 0, _archivedWebuiCount = 0, _archivedCliCount = 0;
+let _serverWebuiSessionCount = null, _serverCliSessionCount = null;
+let _serverTimeDelta = 0, _serverTz = '';
+let _sidebarReferenceSessions = [], _allSessions = [], _allSessionsScope = null, _allProjects = [];
+let _sessionListLoadError = null, _sessionListHasLoadedOnce = true;
+let _sessionListFirstRenderAnimated = true, _sessionListSkeletonActive = false;
+let _sessionListRefreshAnimationPending = false, _lastSessionListRenderSig = 'sig-1';
+let _renamingSid = null, _sessionActionMenu = null, _projectPickerTeardown = null;
+let _showAllProfiles = false, _activeProject = null, _sessionSourceFilter = 'all';
+let _cronPollGeneration = 0;
+let syncTopbarCalls = 0;
+const S = {{
+  activeProfile: 'default',
+  session: {{
+    session_id: 'sid-live',
+    title: 'Provisional prompt title',
+    display_title: 'Provisional prompt title',
+    message_count: 2,
+    last_message_at: 100,
+    updated_at: 100,
+  }},
+}};
+function _sendInProgressFor() {{ return false; }}
+function syncTopbar() {{ syncTopbarCalls += 1; }}
+function _reconcileActiveSessionIdleStateFromList() {{}}
+function _mergeOptimisticFirstTurnSessions(rows) {{ return rows; }}
+function _requestedSessionSidebarSource() {{ return 'webui'; }}
+function _sessionListExcludeHiddenEnabled() {{ return false; }}
+function _recordSessionProfileCount() {{}}
+function _syncSessionAttentionSoundState() {{}}
+function _pruneLineageReportCacheToVisibleSessions() {{}}
+function _markPollingCompletionUnreadTransitions() {{}}
+function _isSessionEffectivelyStreaming() {{ return false; }}
+function startStreamingPoll() {{}}
+function stopStreamingPoll() {{}}
+function ensureSessionTimeRefreshPoll() {{}}
+function ensureActiveSessionExternalRefreshPoll() {{}}
+function animateNextSessionListRefresh() {{}}
+function ensureSessionEventsSSE() {{}}
+function _sessionListRenderSignature() {{ return 'sig-1'; }}
+function _purgeStaleInflightEntries() {{}}
+function renderSessionListFromCache() {{}}
+{sync_src}
+{apply_src}
+_applySessionListPayload({{
+  sessions: [{{
+    session_id: 'sid-live',
+    title: 'Agent Final Title',
+    display_title: 'Agent Final Title',
+    message_count: 2,
+    last_message_at: 100,
+    updated_at: 100,
+  }}],
+  active_profile: 'default',
+}}, {{ projects: [] }}, {{ unreadGen: 0 }});
+console.log(JSON.stringify({{
+  title: S.session.title,
+  display_title: S.session.display_title,
+  syncTopbarCalls,
+}}));
+"""
+    result = json.loads(_run_node_script(script))
+    assert result == {
+        "title": "Agent Final Title",
+        "display_title": "Agent Final Title",
+        "syncTopbarCalls": 1,
+    }
+
+
+def test_external_refresh_syncs_active_title_without_timestamp_or_count_change():
+    import json
+    from tests.test_anchor_fallback_ownership import ROOT, _function_source, _run_node_script
+
+    sessions_js = (ROOT / "static" / "sessions.js").read_text(encoding="utf-8")
+    refresh_src = "async " + _function_source(sessions_js, "refreshActiveSessionIfExternallyUpdated")
+    sync_src = (
+        _function_source(sessions_js, "_syncActiveSessionTitleFromServer")
+        if "function _syncActiveSessionTitleFromServer(" in sessions_js
+        else ""
+    )
+    script = f"""
+let _activeSessionExternalRefreshInFlight = false;
+let _loadingSessionId = null;
+let _renamingSid = null;
+let syncTopbarCalls = 0;
+const S = {{
+  busy: false,
+  activeStreamId: null,
+  session: {{
+    session_id: 'sid-fallback',
+    title: 'Provisional title',
+    display_title: 'Provisional title',
+    message_count: 2,
+    last_message_at: 100,
+    updated_at: 100,
+  }},
+}};
+const _isMessageReaderUnpinned = () => false;
+const _isDelegatedSubagentRow = () => false;
+const _isExternalSession = () => false;
+const _drainSessionUpdatedPendingCount = () => {{}};
+const _sendInProgressFor = () => false;
+const syncTopbar = () => {{ syncTopbarCalls += 1; }};
+const loadSession = async () => {{ throw new Error('must not reload transcript'); }};
+const renderSessionList = async () => {{}};
+const api = async () => ({{
+  session: {{
+    session_id: 'sid-fallback',
+    title: 'Agent Settled Title',
+    display_title: 'Agent Settled Title',
+    message_count: 2,
+    last_message_at: 100,
+    updated_at: 100,
+  }},
+}});
+{sync_src}
+{refresh_src}
+(async () => {{
+  const outcome = await refreshActiveSessionIfExternallyUpdated('event-active-session');
+  console.log(JSON.stringify({{
+    outcome,
+    title: S.session.title,
+    display_title: S.session.display_title,
+    syncTopbarCalls,
+  }}));
+}})();
+"""
+    result = json.loads(_run_node_script(script))
+    assert result == {
+        "outcome": "unchanged",
+        "title": "Agent Settled Title",
+        "display_title": "Agent Settled Title",
+        "syncTopbarCalls": 1,
+    }
+
+
+def test_sync_active_session_title_guards_rename_inflight_and_untitled():
+    import json
+    from tests.test_anchor_fallback_ownership import ROOT, _function_source, _run_node_script
+
+    sessions_js = (ROOT / "static" / "sessions.js").read_text(encoding="utf-8")
+    assert "function _syncActiveSessionTitleFromServer(" in sessions_js
+    sync_src = _function_source(sessions_js, "_syncActiveSessionTitleFromServer")
+    script = f"""
+let syncTopbarCalls = 0;
+let _renamingSid = 'sid-1';
+let sendInProgress = false;
+const S = {{
+  session: {{ session_id: 'sid-1', title: 'Local Title', display_title: 'Local Title' }},
+}};
+const _sendInProgressFor = (sid) => sendInProgress && sid === 'sid-1';
+const syncTopbar = () => {{ syncTopbarCalls += 1; }};
+{sync_src}
+const whileRenaming = _syncActiveSessionTitleFromServer({{ session_id: 'sid-1', title: 'Remote Title' }});
+_renamingSid = null;
+sendInProgress = true;
+const whileSending = _syncActiveSessionTitleFromServer({{ session_id: 'sid-1', title: 'Remote Title' }});
+sendInProgress = false;
+const regressUntitled = _syncActiveSessionTitleFromServer({{ session_id: 'sid-1', title: 'Untitled' }});
+const otherSid = _syncActiveSessionTitleFromServer({{ session_id: 'sid-2', title: 'Other Title' }});
+const applied = _syncActiveSessionTitleFromServer({{ session_id: 'sid-1', title: 'Remote Title', display_title: 'Remote Display' }});
+console.log(JSON.stringify({{
+  whileRenaming,
+  whileSending,
+  regressUntitled,
+  otherSid,
+  applied,
+  title: S.session.title,
+  display_title: S.session.display_title,
+  syncTopbarCalls,
+}}));
+"""
+    result = json.loads(_run_node_script(script))
+    assert result == {
+        "whileRenaming": False,
+        "whileSending": False,
+        "regressUntitled": False,
+        "otherSid": False,
+        "applied": True,
+        "title": "Remote Title",
+        "display_title": "Remote Display",
+        "syncTopbarCalls": 1,
+    }
