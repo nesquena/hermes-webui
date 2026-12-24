@@ -1894,7 +1894,7 @@ function _renderPendingSteerArea(){
   // test would keep the badge on for every pending steer). Only a
   // drain-promoted steer still pending counts.
   const _actedOn=(s)=>{ try{
-    const _k=String(s.text||'').trim().toLowerCase();
+    const _k=(s.sessionId||'')+'|'+String(s.text||'').trim().toLowerCase();
     return !!(window._steerDrainPromoted && window._steerDrainPromoted.has(_k));
   }catch(_e){ return false; } };
   const _beingActedOn=pending.some(_actedOn);
@@ -2203,7 +2203,7 @@ function _reappendSteerIndicator(){
   // 'processing' BEFORE marking entries permanent, so the pending
   // render sees the processing state and the delete lock; promotion
   // then flips it to 'delivered'.
-  if(pending.some(s=>!s.permanent && window._steerDrainPromoted && window._steerDrainPromoted.has(String(s.text||'').trim().toLowerCase()))){
+  if(pending.some(s=>!s.permanent && window._steerDrainPromoted && window._steerDrainPromoted.has((s.sessionId||'')+'|'+String(s.text||'').trim().toLowerCase()))){
     window._steerBadgeState='processing';
     if(window._steerBadgeClearTimer){ clearTimeout(window._steerBadgeClearTimer); window._steerBadgeClearTimer=null; }
     // Render the processing state (with the delete lock) BEFORE
@@ -2219,8 +2219,8 @@ function _reappendSteerIndicator(){
     // it, so promoting on match alone yanks it out of the pending box with
     // nothing visible (s2/s3 vanished). Only a steer the drain handler
     // flagged (window._steerDrainPromoted) may leave the pending box.
-    const _k=String(s.text||'').trim().toLowerCase();
-    if(!s.permanent && window._steerDrainPromoted && window._steerDrainPromoted.has(_k) && (_steerIsRendered(s)||_steerInlineBoxPresent(s))){ s.permanent=true; s.permSegs=segs; promoted=true; }
+    const _k=(s.sessionId||'')+'|'+String(s.text||'').trim().toLowerCase();
+    if(!s.permanent && window._steerDrainPromoted && window._steerDrainPromoted.has(_k) && (_steerIsRendered(s)||_steerInlineBoxPresent(s))){ s.permanent=true; s.permSegs=segs; promoted=true; window._steerDrainPromoted.delete(_k); }
   });
   if(promoted){
     // The relocated badge replaces "Steer processing" with "Steer delivered" once

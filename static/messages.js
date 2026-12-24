@@ -8185,7 +8185,9 @@ function _snapToTailIfPinned(snapshot){
         // matches alone must not yank pending steers out).
         try{
           if(!window._steerDrainPromoted) window._steerDrainPromoted=new Set();
-          window._steerDrainPromoted.add(String(txt||'').trim().toLowerCase());
+          // Scope by session (AGENTS.md: caches scoped by complete identity)
+          // so a drain in one chat cannot mark another chat's matching steer.
+          window._steerDrainPromoted.add((typeof activeSid!=='undefined'&&activeSid?activeSid:'')+'|'+String(txt||'').trim().toLowerCase());
         }catch(_){}
         if(typeof _reappendSteerIndicator==='function') _reappendSteerIndicator();
         else if(typeof renderMessages==='function'){ try{ renderMessages({preserveScroll:true}); }catch(_e){} }
@@ -9055,7 +9057,11 @@ function _snapToTailIfPinned(snapshot){
         // row, so they precede the response).
         try{
           const _promotedTexts=new Set();
-          if(window._steerDrainPromoted) window._steerDrainPromoted.forEach(t=>_promotedTexts.add(String(t||'').trim().toLowerCase()));
+          if(window._steerDrainPromoted) window._steerDrainPromoted.forEach(t=>{
+            const _p=String(t||'').indexOf('|');
+            if(_p>=0 && String(t).slice(0,_p)!==activeSid) return; // other chat's drain
+            _promotedTexts.add(String(t||'').slice(_p>=0?_p+1:0).trim().toLowerCase());
+          });
           const _have=new Set(_resolvedMessages.map(m=>String(m&&m.content||'').trim().toLowerCase()));
           // Durable steer rows carry the [OUT-OF-BAND] wrapper, so match by
           // substring to avoid duplicating an already-durable row.
