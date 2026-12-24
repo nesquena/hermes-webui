@@ -25,15 +25,6 @@ The authoritative `event:` names on `/api/chat/stream` are listed in the
 
 ## Gateway probe scope (important for non-browser clients)
 
-## Steer events
-
-The chat-turn relay (`/api/chat/stream`) also carries steer lifecycle events:
-
-- `steer_delivered` — a steer was accepted (`phase: 'acceptance'`) or drained into the stream (`phase: 'drain'`). The browser promotes the pending entry to a stream row on drain.
-- `pending_steer_leftover` — on cancel/error, one event per un-drained steer (emission suppressed for the drain; the browser restores it to the prompt box).
-
-Steer deletions persist via `POST /api/session/delete-steer` (stored in `session.deleted_steers`); the steer-test heartbeat log persists via `POST /api/session/heartbeat` (`session.processing_log`).
-
 `GET /api/sessions/gateway/stream?probe=1` returns a JSON capability payload
 for the **optional gateway stream only** instead of holding an SSE connection:
 
@@ -64,6 +55,15 @@ sessions setting. The `scope`, `session_stream_available`, and
 infer it from the status code. Clients that only need session updates should
 use `/api/session/stream` directly; the gateway probe is only relevant for
 clients that display CLI/TUI/messaging sessions.
+
+## Steer events
+
+The chat-turn relay (`/api/chat/stream`) also carries steer lifecycle events:
+
+- `steer_delivered` — a steer was accepted (`phase: 'acceptance'`) or drained into the stream (`phase: 'drain'`). The browser promotes the pending entry to a stream row on drain.
+- `pending_steer_leftover` — on cancel/error, one event per un-drained steer (emission suppressed for the drain; the browser restores it to the prompt box).
+
+Steer deletions persist via `POST /api/session/delete-steer` (stored in `session.deleted_steers`); the steer-test heartbeat log persists via `POST /api/session/heartbeat` (`session.processing_log`).
 
 ## Gateway watcher projection lifecycle
 

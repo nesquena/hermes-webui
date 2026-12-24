@@ -103,15 +103,22 @@ Scroll management (pinned/follow/chase)
    - `ui.js` render: if steer matches a non-permanent entry in `_steerPending` → hide stream row (`display:none`)
    - Steer is ONLY visible in the composer
 
-5. **PROMOTION (done event)**
-   - `_reappendSteerIndicator()` runs on every `renderMessages` rebuild
-   - If `_steerIsRendered(s)` → `s.permanent = true`
-   - Steer removed from composer pending area
-   - Stream row becomes visible (no longer hidden)
+5. **PROMOTION (drain, not done)**
+   - The backend emits `steer_delivered` at acceptance and at drain. Only the
+     drain phase promotes: the drain handler appends a DOM inline box in the
+     live turn and flags the entry in `window._steerDrainPromoted`.
+   - `_reappendSteerIndicator()` promotes only entries flagged in
+     `window._steerDrainPromoted` AND rendered (`_steerIsRendered` or an
+     inline box present). It marks `s.permanent = true` and removes the entry
+     from the pending box.
+   - On `done`, `_reappendSteerIndicator()` runs BEFORE the settle render so
+     drain-flagged steers are promoted before the `isPending` hide guard can
+     wipe them. On cancel/error, pending steers are restored to the prompt box
+     (one `pending_steer_leftover` event per steer).
 
 6. **STREAM DISPLAY**
    - User row renders with clean text (OOB markers stripped)
-   - Adjacent steers combine into one visual row
+   - Adjacent steers combine into one visual row (deferred — not implemented)
 
 ## The Scroll System
 

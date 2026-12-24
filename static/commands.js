@@ -2657,7 +2657,7 @@ async function _trySteer(msg, explicitSteer){
       if(typeof renderTray==='function')renderTray();
       // P1 fix (#4982749957, #4982753159): Remove the optimistic steer entry
       // when upload fails. Without this, a rejected steer stays marked as pending.
-      if(typeof _removeSteerIndicator==='function') _removeSteerIndicator(originalMsg);
+      if(typeof _removeSteerIndicator==='function') _removeSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot));
     }else{
       await _steerPersistDraftForOwner(ownerSid,originalMsg,explicitSteer,pendingFilesSnapshot);
     }
@@ -2682,7 +2682,7 @@ async function _trySteer(msg, explicitSteer){
       if(typeof renderTray==='function')renderTray();
       // P1 fix (#4982749957, #4982753159): Remove the optimistic steer entry
       // when steer text is empty.
-      if(typeof _removeSteerIndicator==='function') _removeSteerIndicator(originalMsg);
+      if(typeof _removeSteerIndicator==='function') _removeSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot));
     }else{
       await _steerPersistDraftForOwner(ownerSid,originalMsg,explicitSteer,pendingFilesSnapshot);
     }

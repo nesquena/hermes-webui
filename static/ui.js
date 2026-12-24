@@ -25580,13 +25580,19 @@ function renderMessages(options){
           // the rebuilt turn was already stamped at build time, see above.)
           // Greptile P1: the inline steer boxes are SIBLINGS of the segment
           // in .assistant-turn-blocks, not children of it — a segment-only
-          // swap drops them. Carry the preserved turn's steer boxes into the
-          // rebuilt turn's blocks before the swap.
+          // swap drops them. Carry the preserved turn's steer boxes into
+          // the rebuilt turn's blocks, inserted BEFORE the tail segment
+          // (their recorded position), not appended at the end — appending
+          // would put the steer BELOW post-steer text.
           const _presBlocks=_preservedLiveTurn?_preservedLiveTurn.querySelector('.assistant-turn-blocks'):null;
           const _rebBlocks=_rebuilt?_rebuilt.querySelector('.assistant-turn-blocks'):null;
           if(_presBlocks&&_rebBlocks){
             _presBlocks.querySelectorAll('[data-steer-inline]').forEach(_box=>{
-              _rebBlocks.appendChild(_box);
+              if(_rebuiltSeg&&_rebBlocks.contains(_rebuiltSeg)){
+                _rebBlocks.insertBefore(_box,_rebuiltSeg);
+              }else{
+                _rebBlocks.appendChild(_box);
+              }
             });
           }
           _rebuiltSeg.replaceWith(_preservedSeg);
