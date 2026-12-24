@@ -17811,6 +17811,10 @@ def _truncate_at_edited_row(s, keep, target):
         if i not in owners and _session_message_merge_key(row) in shown_at:
             owners[i] = shown_at[_session_message_merge_key(row)]
     keeps_sidecar_prefix = keep <= len(s.messages or []) and all(owners.get(i) == i for i in range(keep))
+    if not keeps_sidecar_prefix and getattr(s, "context_messages", None):
+        # The kept rows can include ones only state.db holds: cut the history the next
+        # send would use, or the model gets their answers without their prompts.
+        s.context_messages = reconciled_state_db_messages_for_session(s, prefer_context=True)
     counts = truncate_session_at_keep(s, keep, source_messages=None if keeps_sidecar_prefix else display)
     if not keeps_sidecar_prefix:
         # Tool cards move with their rows, so none lands on a different kept row.

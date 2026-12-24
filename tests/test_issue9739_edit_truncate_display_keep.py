@@ -574,6 +574,23 @@ def test_a_state_db_row_inside_the_parents_rows_keeps_cards_and_the_link(env):
     assert _texts(env.display(child_sid)) == ["Q1", "A1"]
 
 
+def test_edit_keeps_the_prompts_of_state_db_turns_in_the_model_history(env):
+    """Kept rows that only state.db holds must reach the history the next send uses, with their
+    prompts, so the model and the page agree after the edit."""
+    sid = "issue9739_state_tail"
+    side = [_row("user", "Q1", 1000), _row("assistant", "A1", 1001)]
+    later = [_row("user", "Q2", 2000), _row("assistant", "A2", 2001),
+             _row("user", "Q3", 3000), _row("assistant", "A3", 3001)]
+    env.sidecar(sid, side)
+    env.state_db(sid, side + later)
+    shown = env.display(sid)
+    assert _texts(shown) == ["Q1", "A1", "Q2", "A2", "Q3", "A3"]
+    assert env.truncate(sid, 4, _target(shown[4]))["status"] == 200
+    env.drop(sid)
+    history = models.reconciled_state_db_messages_for_session(models.get_session(sid), prefer_context=True)
+    assert _texts(history) == _texts(env.display(sid)) == ["Q1", "A1", "Q2", "A2"]
+
+
 # ── unsent rows below GET's length, same-words parents, unplaced cards ──
 
 UNSENT = {"role": "user", "timestamp": None, "message_id": None, "content": "never sent"}
