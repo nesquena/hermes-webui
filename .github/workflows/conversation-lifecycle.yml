@@ -16,6 +16,7 @@ on:
       - 'tests/sidebar_terminal_barrier_server.py'
       - 'tests/browser_historical_transcript_hydration.py'
       - 'tests/browser_virtual_transcript_anchor.py'
+      - 'tests/browser_outline_virtual_jump_cue.py'
       - 'tests/browser_reconnect_scene_redraw.py'
       - 'tests/browser_settle_visibility_7676.py'
       - 'tests/browser_approval_first_click.py'
@@ -36,6 +37,7 @@ on:
       - 'tests/sidebar_terminal_barrier_server.py'
       - 'tests/browser_historical_transcript_hydration.py'
       - 'tests/browser_virtual_transcript_anchor.py'
+      - 'tests/browser_outline_virtual_jump_cue.py'
       - 'tests/browser_reconnect_scene_redraw.py'
       - 'tests/browser_settle_visibility_7676.py'
       - 'tests/browser_approval_first_click.py'
@@ -82,6 +84,8 @@ jobs:
             script: tests/browser_historical_transcript_hydration.py
           - name: virtual-transcript-anchor
             script: tests/browser_virtual_transcript_anchor.py
+          - name: outline-virtual-jump-cue
+            script: tests/browser_outline_virtual_jump_cue.py
           - name: reconnect-scene-redraw
             script: tests/browser_reconnect_scene_redraw.py
             browsers: chromium
@@ -145,6 +149,7 @@ jobs:
           # matrix entry uploaded no evidence. Point it at the one directory
           # the upload step below collects.
           VIRTUAL_ANCHOR_ARTIFACT_DIR: lifecycle-artifacts
+          OUTLINE_JUMP_CUE_ARTIFACT_DIR: lifecycle-artifacts
           LIFECYCLE_SCENARIO: ${{ matrix.scenario }}
           BROWSERS: ${{ matrix.browsers }}
         run: python ${{ matrix.script }}
