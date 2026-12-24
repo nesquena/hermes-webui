@@ -46,7 +46,7 @@ def _glide_consts():
     Extracted from source so the node harnesses stay in sync with the real values
     (the extracted function body does not include the module-level consts).
     """
-    return "\n".join(re.findall(r"^const GLIDE_[A-Z_]+=[\d.]+;", UI_JS, re.M))
+    return "\n".join(re.findall(r"^(?:const GLIDE_[A-Z_]+|const READER_DIRECTION_WINDOW_MS)=[\d.]+;", UI_JS, re.M))
 
 
 def test_scroll_to_bottom_retries_after_next_layout_frame():
