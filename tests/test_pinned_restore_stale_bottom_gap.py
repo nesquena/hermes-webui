@@ -120,7 +120,45 @@ def _run_pinned_restore(snapshot_bottom, snapshot_scroll_height, live_scroll_hei
     return json.loads(result.stdout.strip())
 
 
-# ── Executed behavioral tests ────────────────────────────────────────────────
+def _run_pinned_restore_streaming(snapshot_bottom, snapshot_scroll_height, live_scroll_height,
+                                 client_height=1040, snapshot_top=0, initial_top=9000):
+    """Streaming-active variant: chase/streaming on, so the GREW branch
+    must preserve prevTop and let the chase glide (no snap to effMaxTop)."""
+    harness = _PINNED_RESTORE_HARNESS.format(
+        fn_source=_extract_fn(UI_JS, "_restorePinnedMessageScrollSnapshot"),
+        snapshot_bottom=snapshot_bottom,
+        snapshot_scroll_height=snapshot_scroll_height,
+        live_scroll_height=live_scroll_height,
+        client_height=client_height,
+        snapshot_top=snapshot_top,
+        initial_top=initial_top,
+    )
+    harness = harness.replace(
+        "const performance = { now(){ return 1234; } };",
+        "const S = { busy: true, activeStreamId: 'turn-1' };\n"
+        "let _smoothFollowRAF = 1;\n"
+        "const performance = { now(){ return 1234; } };",
+    )
+    result = subprocess.run([NODE_BIN, "-e", harness], capture_output=True, text=True, timeout=30)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr)
+    return json.loads(result.stdout.strip())
+
+
+@_node_tests
+def test_grew_branch_preserves_prevtop_for_chase_glide():
+    """Mid-stream GREW (content grew, reader not clamped, preBottom=80
+    within the 120px window): the restore must preserve prevTop
+    (snapshot.top) and let the chase glide — snapping to effMaxTop
+    covers the 60-110px gap in one write, defeating the smooth glide."""
+    # Flush reader: prevTop = snapMaxTop(9410) - preBottom(80) = 9330.
+    # effMaxTop = max(live 10560-1040=9520, snap 10450-1040=9410) = 9520.
+    # Growth (9520-9410=110px) is within the 200px expansion guard → GREW.
+    m = _run_pinned_restore_streaming(snapshot_bottom=80, snapshot_scroll_height=10450,
+                                      live_scroll_height=10560, client_height=1040,
+                                      snapshot_top=9330, initial_top=9330)
+    assert m["writes"] == [9330], f"GREW must preserve prevTop 9330, got {m['writes']}"
+    assert m["restored"] is True
 
 @_node_tests
 def test_pinned_restore_targets_post_rebuild_tail_not_stale_gap():

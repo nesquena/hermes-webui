@@ -22751,7 +22751,12 @@ function _restorePinnedMessageScrollSnapshot(snapshot){
       // readers (>120px behind).
       el.scrollTop=(preBottom<=120)?effMaxTop:Math.max(0,Math.min(effMaxTop-preBottom,effMaxTop));
     } else {
-      el.scrollTop=(preBottom<=120)?effMaxTop:Math.min(prevTop,effMaxTop);
+      // GREW: the reader was NOT clamped — preserve prevTop and let the
+      // chase glide to the new tail. Snapping to effMaxTop when
+      // preBottom<=120 covers the measured 60-110px gap in one write,
+      // defeating the smooth glide (chase sees diff=0). Leave the
+      // position; the velocity integrator carries the reader down.
+      el.scrollTop=Math.min(prevTop,effMaxTop);
     }
   } else {
     // Cold path: target the POST-rebuild tail exactly — see the contract
