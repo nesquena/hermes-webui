@@ -18,6 +18,7 @@ directory and a minimal state.db live under ``tmp_path``. All data is synthetic.
 
 import copy
 import json
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -414,6 +415,124 @@ def test_editing_a_fork_whose_source_was_compressed_keeps_the_fork_link(env):
     assert env.truncate(fork_sid, 4, _target(shown[4]))["status"] == 200
     assert _texts(env.saved(fork_sid)["messages"]) == _texts(fork[:4])
     assert env.saved(fork_sid)["parent_session_id"] == source_sid
+
+
+# ── review 6496223384: unsent rows below GET's length, same-words parents, unplaced cards ──
+
+UNSENT = {"role": "user", "timestamp": None, "message_id": None, "content": "never sent"}
+
+
+def test_an_unsent_row_after_a_settled_turn_of_a_stitched_child_is_not_refused(env):
+    """The page counts the child's own rows after `done`, so the row sits below GET's length."""
+    parent_sid, child_sid = "issue9739_unsent_parent", "issue9739_unsent_child"
+    parent = [_row("user", "U1", 1000), _row("assistant", "A1", 1001)]
+    child = [_row("user", "U2", 2000), _row("assistant", "A2", 2001)]
+    env.sidecar(parent_sid, parent, pre_compression_snapshot=True)
+    env.sidecar(child_sid, child, parent_session_id=parent_sid)
+    assert env.truncate(child_sid, len(child), UNSENT)["status"] == 200
+    assert env.saved(child_sid)["messages"] == child
+    env.drop(child_sid)
+    assert _texts(env.display(child_sid)) == ["U1", "A1", "U2", "A2"]
+
+
+def test_an_unsent_row_past_the_sidecar_but_not_past_get_is_not_refused(env):
+    shown = _shape_a(env)
+    assert len(SIDECAR_A) < len(shown)
+    assert env.truncate(SID_A, len(SIDECAR_A), UNSENT)["status"] == 200
+    assert env.saved(SID_A)["messages"] == SIDECAR_A
+    assert _texts(env.display(SID_A)) == _texts(shown)
+
+
+def test_a_child_that_opens_with_the_parents_first_words_keeps_the_parent_turns(env):
+    """Both segments start with "continue", but the child stores only its own turns."""
+    parent_sid, child_sid = "issue9739_same_parent", "issue9739_same_child"
+    parent = [_row("user", "continue", 1000), _row("assistant", "A1", 1001),
+              _row("user", "Q2", 2000), _row("assistant", "A2", 2001)]
+    child = [_row("user", "continue", 3000), _row("assistant", "A3", 3001),
+             _row("user", "Q4", 4000), _row("assistant", "A4", 4001)]
+    env.sidecar(parent_sid, parent, pre_compression_snapshot=True)
+    env.sidecar(child_sid, child, parent_session_id=parent_sid)
+    before = _texts(env.display(child_sid))
+    assert env.truncate(child_sid, 2, _target(child[2]))["status"] == 200
+    env.drop(child_sid)
+    after = _texts(env.display(child_sid))
+    assert after == before[:before.index("Q4")]
+    assert env.saved(child_sid)["parent_session_id"] == parent_sid
+
+
+def test_a_cut_card_no_map_can_place_goes_past_the_end(env):
+    """A snapshot parent ending in a cancelled turn, merged with state.db, leaves the child's rows in no owner map."""
+    parent_sid, child_sid = "issue9739_unplaced_parent", "issue9739_unplaced_child"
+    parent = [_row("user", "Q0", 1000), dict(_row("assistant", "A0", 1001), _partial=True),
+              dict(_row("assistant", "Task cancelled.", 1002), _error=True,
+                   provider_details="Task cancelled.", provider_details_label="Cancellation details")]
+    child = [_row("user", "Q1", 1003), _row("assistant", "A1", 1004),
+             _row("user", "Q2", 1005), _row("assistant", "A2", 1010)]
+    env.sidecar(parent_sid, parent, pre_compression_snapshot=True)
+    env.sidecar(child_sid, child, parent_session_id=parent_sid,
+                tool_calls=[{"name": "terminal", "tid": "t-a2", "assistant_msg_idx": 3}])
+    env.state_db(child_sid, child)
+    shown = env.display(child_sid)
+    keep = _texts(shown).index("Q2")
+    assert env.truncate(child_sid, keep, _target(shown[keep]))["status"] == 200
+    saved = env.saved(child_sid)
+    assert _texts(saved["messages"]) == _texts(shown)[:keep]
+    assert saved["tool_calls"][0]["assistant_msg_idx"] >= len(saved["messages"])
+
+
+def test_editing_a_settled_child_that_has_a_state_db_only_turn_is_not_refused(env):
+    """`done` sends the child's rows merged with state.db: neither the sidecar nor GET's list."""
+    from api.streaming import _session_payload_with_full_messages
+
+    parent_sid, child_sid = "issue9739_merged_parent", "issue9739_merged_child"
+    parent = [_row("user", "Q1", 1000), _row("assistant", "A1", 1001)]
+    child = [_row("user", "Q2", 2000), _row("assistant", "A2", 2001),
+             _row("user", "Q4", 4000), _row("assistant", "A4", 4001)]
+    env.sidecar(parent_sid, parent, pre_compression_snapshot=True)
+    env.sidecar(child_sid, child, parent_session_id=parent_sid)
+    env.state_db(child_sid, child[:2] + [_row("user", "Q3", 3000)] + child[2:])
+    done = _session_payload_with_full_messages(models.get_session(child_sid))["messages"]
+    assert _texts(done) == ["Q2", "A2", "Q3", "Q4", "A4"]
+    assert env.truncate(child_sid, 3, _target(done[3]))["status"] == 200
+    env.drop(child_sid)
+    assert _texts(env.display(child_sid)) == ["Q1", "A1", "Q2", "A2", "Q3"]
+    assert env.saved(child_sid)["parent_session_id"] == parent_sid
+
+
+# ── the page's side of the edit identity (review 6496223384, items 3 and 4) ──
+
+_UI_JS = (Path(__file__).resolve().parents[1] / "static" / "ui.js").read_text(encoding="utf-8")
+_MESSAGES_JS = (Path(__file__).resolve().parents[1] / "static" / "messages.js").read_text(encoding="utf-8")
+
+
+def _js_function(src, name):
+    match = re.search(r"(?:async\s+)?function\s+" + re.escape(name) + r"\s*\(", src)
+    assert match, f"{name} not found"
+    i = src.index("{", match.start()) + 1
+    depth = 1
+    while depth:
+        depth += {"{": 1, "}": -1}.get(src[i], 0)
+        i += 1
+    return src[match.start():i]
+
+
+def test_the_edited_row_is_taken_when_the_editor_opens_not_when_send_is_clicked():
+    """A 409 replaces S.messages; a second click must still name the row the user opened."""
+    body = _js_function(_UI_JS, "editMessage")
+    opened = body.index("const openedRow =")
+    assert opened < body.index(".msg-edit-send').onclick")
+    assert "await submitEdit(msgIdx, newText, openedRow);" in body
+    submit = _js_function(_UI_JS, "submitEdit")
+    assert submit.startswith("async function submitEdit(msgIdx, newText, openedRow)")
+    assert "const editedRow = openedRow ||" in submit
+
+
+def test_the_target_text_is_what_the_page_posted():
+    """A failed turn's saved row carries the [Attached files: ...] line the page never showed."""
+    send = _js_function(_MESSAGES_JS, "send")
+    assert "_sentText:msgText" in send
+    submit = _js_function(_UI_JS, "submitEdit")
+    assert "content: editedRow._sentText ||" in submit
 
 
 # ── shape B: compression continuation with a pre_compression_snapshot parent ──

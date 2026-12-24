@@ -17773,14 +17773,19 @@ def _truncate_at_edited_row(s, keep, target):
     if not _truncate_target_matches(display, keep, target):
         saved = s.messages or []
         if (
-            keep >= max(len(display), len(saved))
+            keep >= min(len(display), len(saved))
             and target.get("timestamp") is None
             and target.get("message_id") in (None, "")
         ):
             # A row only the browser holds (its send never started): nothing to cut.
             return len(saved), len(getattr(s, "context_messages", None) or [])
         if not _truncate_target_matches(saved, keep, target):
-            return None, None
+            # `done` sends the session's own rows merged with state.db, no parent rows.
+            from api.session_ops import regeneration_state
+
+            saved = regeneration_state(s)[0]
+            if not _truncate_target_matches(saved, keep, target):
+                return None, None
         display = list(saved)
         display_owners = {}
         cut_display = False
@@ -17815,7 +17820,10 @@ def _truncate_at_edited_row(s, keep, target):
         def _source(obj):
             return str(getattr(obj, "session_source", "") or "").strip().lower()
         stitched = _source(s) != "fork" or _source(parent) == "fork"
-        holds_parent_rows = cut_display or _messages_start_with_visible_prefix(first_saved, parent_rows[:1])
+        holds_parent_rows = cut_display or (
+            [_session_message_merge_key(row) for row in first_saved]
+            == [_session_message_merge_key(row) for row in parent_rows[:1]]
+        )
         if getattr(parent, "pre_compression_snapshot", False) and stitched and holds_parent_rows and not (
             _messages_start_with_visible_prefix(s.messages, parent_rows)
         ):
