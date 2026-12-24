@@ -26,7 +26,7 @@ STEER LOSS
 """
 import pytest
 
-from api.streaming import _merge_display_messages_after_agent_result
+from api.streaming import _merge_display_messages_after_agent_result, _handoff_pending_steers
 
 
 class _FakePart:
@@ -46,28 +46,22 @@ class _FakeAgent:
 
 
 def test_steer_handoff_moves_pending_to_new_agent():
-    # A steer accepted into a cached agent must transfer when a new agent
-    # replaces it — otherwise it drains only at settle, hours later.
+    # Exercise the REAL _handoff_pending_steers: copy-before-clear, so a
+    # clear-first regression loses the queue and fails here.
     old = _FakeAgent()
     old.steer("what time is it pacific time?")
     new = _FakeAgent()
-    # Inline the handoff logic (mirrors _register_agent_if_current).
-    _parts = vars(old).get("_pending_steer_parts") or []
-    assert _parts and callable(getattr(new, "steer", None))
-    for _p in _parts:
-        _t = getattr(_p, "text", None) or str(_p)
-        if _t:
-            new.steer(_t)
-    vars(old)["_pending_steer_parts"] = []
-    vars(old)["_pending_steer"] = None
+    assert _handoff_pending_steers(old, new) == 1
     assert new.received == ["what time is it pacific time?"]
     assert old._pending_steer_parts == [] and old._pending_steer is None
-    # The REAL _register_agent_if_current must contain the handoff —
-    # a revert of the handoff block fails here.
+    # Same-agent and empty-queue cases are no-ops.
+    assert _handoff_pending_steers(new, new) == 0
+    assert _handoff_pending_steers(_FakeAgent(), new) == 0
+    # _register_agent_if_current must call the real function.
     import pathlib
     src = pathlib.Path(__file__).parent.parent.joinpath("api/streaming.py").read_text()
     reg = src[src.index("def _register_agent_if_current"):src.index("def _agent_can_invoke")]
-    assert "Steer handoff" in reg and "_pending_steer_parts" in reg and "_drop_pending_steers" in reg
+    assert "_handoff_pending_steers(_old_agent, candidate)" in reg
 
 
 def test_production_merge_dedupes_steer_and_keeps_order():

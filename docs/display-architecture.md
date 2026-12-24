@@ -118,7 +118,9 @@ Scroll management (pinned/follow/chase)
 
 6. **STREAM DISPLAY**
    - User row renders with clean text (OOB markers stripped)
-   - Adjacent steers combine into one visual row (deferred — not implemented)
+   - Adjacent steers combine into one visual row (render: `static/ui.js`
+     joins consecutive steer rows with `steerCombineText` and hides the
+     previous row)
 
 ## The Scroll System
 

@@ -14733,6 +14733,42 @@ def _refresh_cached_agent_primary_runtime_snapshot(agent) -> None:
             rt['is_anthropic_oauth'] = getattr(agent, '_is_anthropic_oauth')
 
 
+def _handoff_pending_steers(old_agent, candidate):
+    """Move pending steers from a replaced cached agent into the new one.
+
+    Copy BEFORE clearing — clearing first would lose the queue. Returns
+    the number of steers transferred.
+    """
+    if old_agent is None or old_agent is candidate:
+        return 0
+    if not callable(getattr(candidate, "steer", None)):
+        return 0
+    try:
+        _parts = vars(old_agent).get("_pending_steer_parts") or []
+    except Exception:
+        return 0
+    moved = 0
+    for _p in _parts:
+        _t = getattr(_p, "text", None) or str(_p)
+        if _t:
+            try:
+                candidate.steer(_t)
+                moved += 1
+            except Exception:
+                pass
+    if moved:
+        try:
+            from agent.interrupt_control import _drop_pending_steers
+            _drop_pending_steers(old_agent)
+        except Exception:
+            try:
+                vars(old_agent)["_pending_steer_parts"] = []
+                vars(old_agent)["_pending_steer"] = None
+            except Exception:
+                pass
+    return moved
+
+
 def _install_webui_steer_hooks(agent, put, session_id):
     """Install the steer-drain wrapper and per-turn emitter on an agent.
     Called for the initial agent and for credential-recovery replacements
@@ -15442,21 +15478,7 @@ def _run_agent_streaming(
                     # (The dual-target settle drain stays as the safety net.)
                     try:
                         _old_agent = _old_entry[0] if _old_entry else None
-                        if _old_agent is not None and _old_agent is not candidate:
-                            _parts = vars(_old_agent).get("_pending_steer_parts") or []
-                            if _parts and callable(getattr(candidate, "steer", None)):
-                                for _p in _parts:
-                                    _t = getattr(_p, "text", None) or str(_p)
-                                    if _t:
-                                        candidate.steer(_t)
-                                # Clear the old queue so the settle drain does
-                                # not re-emit the same steers as leftovers.
-                                try:
-                                    from agent.interrupt_control import _drop_pending_steers
-                                    _drop_pending_steers(_old_agent)
-                                except Exception:
-                                    vars(_old_agent)["_pending_steer_parts"] = []
-                                    vars(_old_agent)["_pending_steer"] = None
+                        _handoff_pending_steers(_old_agent, candidate)
                     except Exception:
                         logger.debug("Steer handoff on agent replacement failed", exc_info=True)
                 if not ephemeral:

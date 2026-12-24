@@ -2066,11 +2066,16 @@ window._applySteerDeleteFilter=function(){
 // P1 fix (#4982749957, #4982753159): Remove the optimistic steer entry when
 // _trySteer fails. Without this, a rejected steer stays marked as pending
 // even though the instruction was not delivered.
-function _removeSteerIndicator(text){
+function _removeSteerIndicator(text, sid){
   const cleaned=_stripSteerOobWrapper(text);
   const key=String(cleaned||'').trim().toLowerCase();
   const list=_steerPendingList();
-  const idx=list.findIndex(s=>!s.permanent&&String(s.text||'').trim().toLowerCase()===key);
+  // Greptile P2: scope to the owning session — a file-only label
+  // ('Attached files: notes.txt') is identical across chats, so a
+  // failure in chat B must not remove chat A's pending steer.
+  const _curSid=sid||((typeof S!=='undefined'&&S.session)?S.session.session_id:null);
+  const idx=list.findIndex(s=>!s.permanent&&String(s.text||'').trim().toLowerCase()===key
+    &&(!_curSid||!s.sessionId||s.sessionId===_curSid));
   if(idx>=0){
     list.splice(idx,1);
     _renderPendingSteerArea();
@@ -2657,7 +2662,7 @@ async function _trySteer(msg, explicitSteer){
       if(typeof renderTray==='function')renderTray();
       // P1 fix (#4982749957, #4982753159): Remove the optimistic steer entry
       // when upload fails. Without this, a rejected steer stays marked as pending.
-      if(typeof _removeSteerIndicator==='function') _removeSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot));
+      if(typeof _removeSteerIndicator==='function') _removeSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot), ownerSid);
     }else{
       await _steerPersistDraftForOwner(ownerSid,originalMsg,explicitSteer,pendingFilesSnapshot);
     }
@@ -2682,7 +2687,7 @@ async function _trySteer(msg, explicitSteer){
       if(typeof renderTray==='function')renderTray();
       // P1 fix (#4982749957, #4982753159): Remove the optimistic steer entry
       // when steer text is empty.
-      if(typeof _removeSteerIndicator==='function') _removeSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot));
+      if(typeof _removeSteerIndicator==='function') _removeSteerIndicator(_steerIndicatorText(originalMsg,pendingFilesSnapshot), ownerSid);
     }else{
       await _steerPersistDraftForOwner(ownerSid,originalMsg,explicitSteer,pendingFilesSnapshot);
     }
