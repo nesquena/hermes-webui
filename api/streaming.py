@@ -15324,7 +15324,7 @@ def _run_agent_streaming(
 
     def put(event, data):
         nonlocal _stream_end_published
-        if event in ('done', 'apperror', 'stream_end'):
+        if event in ('done', 'apperror', 'stream_end', 'cancel'):
             _settle_pending_steer(event in ('done', 'stream_end'))
         # If cancelled, drop all further events except the cancel event itself
         # and pending_steer_leftover (terminal settlement must emit leftovers
@@ -20475,6 +20475,39 @@ def cancel_stream(
                 logger.debug("Failed to interrupt agent for stream %s", stream_id, exc_info=True)
 
 
+def _emit_cancel_pending_steer_leftovers(agent, q, session_id):
+    """Queue pending_steer_leftover frames BEFORE the cancel frame.
+
+    Stop can finish while the provider call is still unwinding: the
+    worker's finally may queue leftovers after the SSE relay has
+    already stopped and the browser has closed its EventSource. The
+    cancel path must settle accepted pending steers itself, before
+    queuing 'cancel', so the browser can restore them into the
+    prompt box."""
+    if not agent or not q:
+        return
+    try:
+        parts = list(vars(agent).get("_pending_steer_parts") or [])
+        if not parts and callable(getattr(agent, "_drain_pending_steer", None)):
+            try:
+                drained = agent._drain_pending_steer()
+                if drained:
+                    parts = [drained]
+            except Exception:
+                pass
+        for part in parts:
+            text = getattr(part, 'text', None) or (str(part) if not isinstance(part, (tuple, list)) else str(part[0] if part else ''))
+            if text:
+                try:
+                    q.put_nowait(('pending_steer_leftover', {
+                        'session_id': session_id, 'text': str(text),
+                    }))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
 def _cancel_stream_impl(
     stream_id: str,
     reason: str | None = None,
@@ -21134,6 +21167,10 @@ def _cancel_stream_impl(
             except Exception:
                 logger.debug("Failed to note cancel event_id %s for stream %s", _cancel_event_id, stream_id, exc_info=True)
         try:
+            # Settle accepted pending steers BEFORE the cancel frame — the
+            # relay stops on 'cancel' and the browser closes its
+            # EventSource, so leftovers queued later are never received.
+            _emit_cancel_pending_steer_leftovers(agent, q, _cancel_session_id)
             _payload = _cancel_event_payload('Cancelled by user', session=_cancel_session_payload)
             if reason:
                 _payload['message'] = str(reason)

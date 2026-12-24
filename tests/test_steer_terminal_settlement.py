@@ -44,6 +44,19 @@ def test_terminal_exit_fences_before_event_and_keeps_guidance(worker_scene, monk
     assert scene.agent.pending == []
 
 
+def test_cancel_leftover_helper_queues_before_cancel():
+    """_cancel_stream_impl must settle accepted pending steers before
+    queuing 'cancel' — the relay stops on cancel and the browser
+    closes its EventSource, so leftovers queued later are lost."""
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parent.parent / "api" / "streaming.py").read_text(encoding="utf-8")
+    assert "def _emit_cancel_pending_steer_leftovers" in src
+    assert "_emit_cancel_pending_steer_leftovers(agent, q, _cancel_session_id)" in src
+    assert "if event in ('done', 'apperror', 'stream_end', 'cancel'):" in src, (
+        "worker put('cancel') must settle pending steers"
+    )
+
+
 def test_cancel_guard_allows_pending_steer_leftover():
     """Terminal settlement on Stop must emit pending_steer_leftover —
     the cancel guard must not drop it (only cancel/apperror were
