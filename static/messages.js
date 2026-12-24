@@ -7115,8 +7115,8 @@ function _snapToTailIfPinned(snapshot){
         for(const k of Object.keys(boxes)){
           // Previous-run boxes belong to the persisted rows (rendered by
           // renderMessages after settle) — restoring them into the NEW
-          // turn puts the previous prompt's steers below the newest
-          // prompt (Joe's order bug). Only restore boxes from the
+          // turn puts the previous message's steers below the newest
+          // message (Joe's order bug). Only restore boxes from the
           // current run.
           if(boxes[k].streamId && _curStreamId && boxes[k].streamId!==_curStreamId) continue;
           if(_blocks.querySelector('[data-steer-inline="'+k+'"]')) continue;
@@ -7975,7 +7975,7 @@ function _snapToTailIfPinned(snapshot){
             _restoreMessageScrollSnapshotSameFrame(_doneLiveScrollSnapshot);
           }
           if(typeof _restoreMessageRenderWindowAfterSettledRender==='function') _restoreMessageRenderWindowAfterSettledRender();
-          if(typeof window._renderProcessingLog==='function') window._renderProcessingLog();
+          if(typeof window!=='undefined'&&typeof window._renderProcessingLog==='function') window._renderProcessingLog();
           // Pinned means pinned: snap to the tail (maxTop), synchronously.
           // No gap/fraction math — the render window just expanded, so any
           // pre-expand pixel position maps to the wrong place. The only
@@ -8952,7 +8952,7 @@ function _snapToTailIfPinned(snapshot){
     try{
       // Persist the heartbeat log BEFORE fetching the durable tail, so the
       // fetched session carries it (done/cancel permanence).
-      if(typeof window._persistHeartbeatLog==='function') await window._persistHeartbeatLog(activeSid);
+      if(typeof window!=='undefined'&&typeof window._persistHeartbeatLog==='function') await window._persistHeartbeatLog(activeSid);
       // Bounded tail: a bare reload used to pull and re-redact the whole
       // transcript on every stream-end settle/reconnect recovery (#7310/#7625).
       // The Load-earlier paging gate is restored from the response below.
@@ -9102,7 +9102,7 @@ function _snapToTailIfPinned(snapshot){
         const _recSnap=typeof _captureMessageScrollSnapshot==='function'?_captureMessageScrollSnapshot():null;
         renderMessages({preserveScroll:true});
         _snapToTailIfPinned(_recSnap);
-        if(typeof window._renderProcessingLog==='function') window._renderProcessingLog();
+        if(typeof window!=='undefined'&&typeof window._renderProcessingLog==='function') window._renderProcessingLog();
         if(typeof _restoreMessageRenderWindowAfterSettledRender==='function') _restoreMessageRenderWindowAfterSettledRender();
         if(typeof projectSessionArtifactsForOwner==='function') projectSessionArtifactsForOwner(completedSid);
       }

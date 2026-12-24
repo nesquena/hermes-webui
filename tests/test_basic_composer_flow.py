@@ -157,7 +157,7 @@ def test_prompt_is_displayed_optimistically_before_chat_start():
     assert opt_idx >= 0, (
         "the optimistic pass must push the user message and render it immediately"
     )
-    window = MESSAGES_JS[opt_idx:opt_idx + 1200]
+    window = MESSAGES_JS[opt_idx:opt_idx + 2400]
     assert "setBusy(true)" in window, (
         "the send button must be flipped red in the optimistic pass"
     )

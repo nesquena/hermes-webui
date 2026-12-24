@@ -8,7 +8,6 @@ These tests detect the issues we've been fixing:
 - Steer disappearing
 - Adjacent steer combining
 """
-import pytest
 from pathlib import Path
 
 

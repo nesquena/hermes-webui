@@ -24,7 +24,6 @@ STEER LOSS
            Fix: only other sessions' steers are cleared; the current session's
            undelivered steers survive until handled or deleted.
 """
-import pytest
 
 from api.streaming import _merge_display_messages_after_agent_result, _handoff_pending_steers
 

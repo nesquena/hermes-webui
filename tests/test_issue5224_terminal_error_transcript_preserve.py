@@ -130,6 +130,7 @@ function buildRuntime() {
   globalThis.finalizeThinkingCard = () => calls.push('finalizeThinkingCard');
   globalThis.syncTopbar = () => calls.push('syncTopbar');
   globalThis.renderMessages = () => calls.push('renderMessages');
+  globalThis._snapToTailIfPinned = () => calls.push('snapToTail');
   globalThis.renderSessionList = () => calls.push('renderSessionList');
   globalThis._setActivePaneIdleIfOwner = () => calls.push('setActivePaneIdle');
   globalThis.setBusy = () => calls.push('setBusy');

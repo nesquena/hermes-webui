@@ -203,6 +203,7 @@ def test_steer_processing_badge_renders_above_rows():
     _showSteerIndicator('Steer 1');
     // The steer's row landing in the stream = the agent is actively working it.
     S.messages = [{ role: 'user', content: 'Steer 1 topic' }];
+    window._steerDrainPromoted = new Set(['steer 1']);
     _renderPendingSteerArea();
     const area = document.getElementById('steerPendingArea');
     _result = area.children.map(c => ({cls: c.className, text: c.textContent}));
@@ -247,6 +248,7 @@ def test_steer_promotion_sets_delivered_badge():
     _showSteerIndicator('Steer 1');
     window._steerBadgeState='processing';
     S.messages = [{ role: 'user', content: 'Steer 1 delivered' }];
+    window._steerDrainPromoted = new Set(['steer 1']);
     _reappendSteerIndicator();
     const area = document.getElementById('steerPendingArea');
     _result = {
@@ -271,6 +273,7 @@ def test_handled_steers_removed_from_pending_list():
     _showSteerIndicator('Steer 1');
     _showSteerIndicator('Steer 2');
     S.messages = [{ role: 'user', content: 'Steer 1 delivered' }];
+    window._steerDrainPromoted = new Set(['steer 1']);
     _reappendSteerIndicator();
     _result = window._steerPending.filter(s => !s.permanent).map(s => s.text);
     """
@@ -451,6 +454,7 @@ def test_promo_rerender_preserves_scroll():
     S.messages = [{ role: 'user', content: 'Steer 1 delivered' }];
     let promoOpts = 'unset';
     renderMessages = function(opts){ promoOpts = opts || null; };
+    window._steerDrainPromoted = new Set(['steer 1']);
     _reappendSteerIndicator();
     _result = { preserveScroll: !!(promoOpts && promoOpts.preserveScroll === true) };
     """
@@ -514,6 +518,7 @@ def test_delivered_badge_timer_clears_after_beat():
     ops = """
     _showSteerIndicator('Steer 1');
     S.messages = [{ role: 'user', content: 'Steer 1 delivered' }];
+    window._steerDrainPromoted = new Set(['steer 1']);
     _reappendSteerIndicator();
     const before = window._steerBadgeState;
     _fireTimers();
@@ -534,11 +539,13 @@ def test_delivered_timer_does_not_wipe_a_newer_processing_badge():
     ops = """
     _showSteerIndicator('A');
     S.messages = [{ role: 'user', content: 'A delivered' }];
+    window._steerDrainPromoted = new Set(['a']);
     _reappendSteerIndicator();
     _showSteerIndicator('B');
     const delivered = await _trySteer('B', false);
     // Joe's steer bug #1: B becomes 'processing' once its row lands in the stream.
     S.messages.push({ role: 'user', content: 'B topic' });
+    window._steerDrainPromoted = new Set(['b']);
     _renderPendingSteerArea();
     _fireTimers();
     const area = document.getElementById('steerPendingArea');

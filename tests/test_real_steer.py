@@ -205,7 +205,6 @@ class TestHandleChatSteerTombstoneClear:
         lock, so a delete from another tab that lands first is preserved."""
         from api.streaming import _clear_steer_tombstone
         from api.config import _get_session_agent_lock
-        import threading
 
         sid = "sid_concurrent"
 
@@ -416,7 +415,7 @@ class TestFrontendWiring:
     def test_cmd_steer_calls_endpoint(self):
         idx = self.cmds.find("async function cmdSteer(")
         assert idx >= 0
-        body = self.cmds[idx:idx + 600]
+        body = self.cmds[idx:idx + 1400]
         # Should call _trySteer (which calls the endpoint), not directly cancelStream
         assert "_trySteer" in body, "cmdSteer must delegate to _trySteer"
 
@@ -1193,12 +1192,16 @@ class TestFrontendWiring:
         subprocess.run([node, "-e", script], check=True, capture_output=True, text=True)
 
     def test_pending_steer_leftover_listener(self):
-        """Frontend must listen for pending_steer_leftover SSE events and queue them."""
+        """Frontend must listen for pending_steer_leftover SSE events and
+        restore them into the prompt box (cancel only — never auto-queued)."""
         idx = self.msgs.find("addEventListener('pending_steer_leftover'")
         assert idx >= 0, "messages.js must add a listener for pending_steer_leftover"
         block = self.msgs[idx:idx + 600]
-        assert "queueSessionMessage" in block, (
-            "pending_steer_leftover handler must queue the leftover text for the next turn"
+        assert "_showSteerIndicator" in block, (
+            "pending_steer_leftover handler must restore the steer into the prompt box"
+        )
+        assert "queueSessionMessage" not in block, (
+            "leftover steers must NOT auto-queue as next-turn messages"
         )
 
 
@@ -1245,7 +1248,7 @@ class TestLeftoverDelivery:
         on the same turn."""
         src = (Path(__file__).parent.parent / "api" / "streaming.py").read_text(encoding="utf-8")
         # Find the drain invocation and the next put('done', ...) AFTER it
-        drain_idx = src.find("_settle_pending_steer()", src.index("    def put(event, data):", src.index("def _run_agent_streaming(")))
+        drain_idx = src.find("_settle_pending_steer(", src.index("    def put(event, data):", src.index("def _run_agent_streaming(")))
         assert drain_idx >= 0
         done_idx = src.find("put('done'", drain_idx)
         assert done_idx >= 0

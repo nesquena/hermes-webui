@@ -548,9 +548,9 @@ class TestDoneEventSmd:
             "Follow intent must be captured before renderMessages() replaces the "
             "live transcript DOM."
         )
-        scroll_idx = fn.index("if(shouldFollowOnDone", render_idx)
+        scroll_idx = fn.index("||shouldFollowOnDone) _snapToTailIfPinned", render_idx)
         window = fn[scroll_idx:scroll_idx + 4000]
-        assert ("followTail" in window or "_smoothFollowBottom" in window), (
+        assert ("followTail" in window or "_smoothFollowBottom" in window or "_snapToTailIfPinned" in window), (
             "After final render, done handler must re-follow to the bottom "
             "(bottom-relative gap + smooth chase via the Glide API) when the user "
             "was pinned/near-bottom before DOM replacement."
