@@ -653,6 +653,36 @@ def _index_entry_exists(session_id: str, in_memory_ids=None) -> bool:
     return p.exists()
 
 
+_INDEX_WRITE_VERSION_LOCK = threading.Lock()
+_external_session_index_write_version = 0
+_session_list_builder_scope_state = threading.local()
+
+
+@contextmanager
+def session_list_builder_scope():
+    """Mark session-index writes on the current thread as builder-owned."""
+    depth = getattr(_session_list_builder_scope_state, "depth", 0)
+    _session_list_builder_scope_state.depth = depth + 1
+    try:
+        yield
+    finally:
+        _session_list_builder_scope_state.depth = depth
+
+
+def external_session_index_write_version() -> int:
+    with _INDEX_WRITE_VERSION_LOCK:
+        return _external_session_index_write_version
+
+
+def record_external_session_index_write() -> None:
+    """Bump the external index write counter unless the caller is inside a list builder."""
+    if getattr(_session_list_builder_scope_state, "depth", 0) > 0:
+        return
+    global _external_session_index_write_version
+    with _INDEX_WRITE_VERSION_LOCK:
+        _external_session_index_write_version += 1
+
+
 def _write_session_index(updates=None, *, session_dir: Path | None = None, session_index_file: Path | None = None):
     """Update the session index file.
 
@@ -715,6 +745,7 @@ def _write_session_index(updates=None, *, session_dir: Path | None = None, sessi
                     f.flush()
                     os.fsync(f.fileno())
                 _safe_replace(_tmp, session_index_file)
+                record_external_session_index_write()
             except Exception:
                 # Best-effort cleanup of stale tmp on failure
                 try:
@@ -762,6 +793,7 @@ def _write_session_index(updates=None, *, session_dir: Path | None = None, sessi
                     f.flush()
                     os.fsync(f.fileno())
                 _safe_replace(_tmp, session_index_file)
+                record_external_session_index_write()
             except Exception:
                 try:
                     _tmp.unlink(missing_ok=True)
@@ -809,6 +841,7 @@ def prune_session_from_index(session_id: str) -> None:
                     f.flush()
                     os.fsync(f.fileno())
                 _safe_replace(_tmp, SESSION_INDEX_FILE)
+                record_external_session_index_write()
             except Exception:
                 try:
                     _tmp.unlink(missing_ok=True)
