@@ -63,6 +63,25 @@ def test_steer_handoff_moves_pending_to_new_agent():
     assert "_handoff_pending_steers(_old_agent, candidate)" in reg
 
 
+def test_delete_only_drops_most_recent_identical_steer():
+    # Behavioral: two identical "continue" steers, one deleted — only
+    # the MOST RECENT occurrence drops; the earlier one stays.
+    previous = [
+        {"role": "user", "content": "prompt one", "timestamp": 1},
+        {"role": "assistant", "content": "answer one", "timestamp": 2},
+        {"role": "user", "content": "continue", "display_kind": "steer", "timestamp": 3},
+        {"role": "assistant", "content": "answer two", "timestamp": 4},
+        {"role": "user", "content": "continue", "display_kind": "steer", "timestamp": 5},
+    ]
+    result = list(previous) + [{"role": "assistant", "content": "answer three", "timestamp": 6}]
+    merged = _merge_display_messages_after_agent_result(
+        previous, previous, result, "prompt two",
+        deleted_steers=["continue"])
+    steers = [m for m in merged if m.get("display_kind") == "steer"]
+    assert len(steers) == 1, f"only the most recent identical steer drops: {steers}"
+    assert steers[0]["timestamp"] == 3, "the earlier identical steer must stay"
+
+
 def test_production_merge_dedupes_steer_and_keeps_order():
     # Greptile P2: exercise the REAL merge function (not a Python
     # re-implementation) so reverting the dedup/order fixes fails here.
