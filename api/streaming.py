@@ -20487,23 +20487,31 @@ def _emit_cancel_pending_steer_leftovers(agent, q, session_id):
     if not agent or not q:
         return
     try:
-        parts = list(vars(agent).get("_pending_steer_parts") or [])
-        if not parts and callable(getattr(agent, "_drain_pending_steer", None)):
+        # Drain the queue (clearing it, so the worker's finally does not
+        # re-emit the same leftovers) and split per-steer via
+        # last_drained_steer_parts — the same single settlement path as
+        # _settle_pending_steer, so both paths report the same leftovers.
+        drain = getattr(agent, '_drain_pending_steer', None)
+        if callable(drain):
             try:
-                drained = agent._drain_pending_steer()
-                if drained:
-                    parts = [drained]
+                text = drain()
             except Exception:
-                pass
-        for part in parts:
-            text = getattr(part, 'text', None) or (str(part) if not isinstance(part, (tuple, list)) else str(part[0] if part else ''))
+                text = None
             if text:
                 try:
-                    q.put_nowait(('pending_steer_leftover', {
-                        'session_id': session_id, 'text': str(text),
-                    }))
+                    from agent.interrupt_control import last_drained_steer_parts
+                    _parts = [str(p or '').strip() for p, _v in
+                              last_drained_steer_parts(agent, text) if str(p or '').strip()]
                 except Exception:
-                    pass
+                    _parts = [str(text)]
+                for _leftover in _parts:
+                    if _leftover:
+                        try:
+                            q.put_nowait(('pending_steer_leftover', {
+                                'session_id': session_id, 'text': _leftover,
+                            }))
+                        except Exception:
+                            pass
     except Exception:
         pass
 

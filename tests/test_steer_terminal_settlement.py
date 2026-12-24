@@ -55,6 +55,9 @@ def test_cancel_leftover_helper_queues_before_cancel():
     assert "if event in ('done', 'apperror', 'stream_end', 'cancel'):" in src, (
         "worker put('cancel') must settle pending steers"
     )
+    helper = src[src.index("def _emit_cancel_pending_steer_leftovers"):src.index("def _cancel_stream_impl")]
+    assert "drain()" in helper, "helper must DRAIN the queue (clearing it), not read _pending_steer_parts"
+    assert "last_drained_steer_parts" in helper, "helper must split per-steer like _settle_pending_steer"
 
 
 def test_cancel_guard_allows_pending_steer_leftover():
