@@ -2283,7 +2283,7 @@ async function send(){
   setComposerStatus(_submittedFiles.length?'Uploading…':'');
   let uploaded=[];
   try{uploaded=await uploadPendingFiles({files:_submittedFiles, sessionId:activeSid, clearPending:false});}
-  catch(e){if(!text){setComposerStatus(`Upload error: ${e.message}`);_inflightSubmittedText=null;return;}}
+  catch(e){if(!text){setComposerStatus(`Upload error: ${e.message}`);if(_inflightSubmittedText===_submittedDraftTextForClear)_inflightSubmittedText=null;return;}}
   // Clear the uploading status now that upload is done — if we don't clear here
   // it stays visible for the entire duration of the agent stream, since
   // setComposerStatus('') is only called in setBusy(false), not setBusy(true).
@@ -2316,7 +2316,7 @@ async function send(){
       }
     }
   }
-  if(!msgText){setComposerStatus('Nothing to send');_inflightSubmittedText=null;return;}
+  if(!msgText){setComposerStatus('Nothing to send');if(_inflightSubmittedText===_submittedDraftTextForClear)_inflightSubmittedText=null;return;}
   // Composer textarea + persisted draft were already captured and cleared
   // immediately after capture (above, salvage of #4750 + #5912 gate fix) to close
   // the re-entrant double-send race AND avoid clobbering a draft typed during the
@@ -2396,7 +2396,7 @@ async function send(){
       }
       if(typeof autoResize==='function')autoResize();
     }
-    _inflightSubmittedText=null;
+    if(_inflightSubmittedText===_submittedDraftTextForClear)_inflightSubmittedText=null;
     if(S.session&&!S.session.pending_started_at) S.session.pending_started_at=Date.now()/1000;
     if(typeof ensureLiveWorklogShell==='function') ensureLiveWorklogShell();
     else appendThinking('',{pending:true});

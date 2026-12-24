@@ -221,6 +221,9 @@ def test_inflight_flag_reset_on_early_returns():
     assert msgs.count("_inflightSubmittedText=null") >= 3, (
         "reset must cover the happy path plus the upload-error and empty-text exits"
     )
+    assert msgs.count("if(_inflightSubmittedText===_submittedDraftTextForClear)") >= 3, (
+        "reset must only clear the flag when it still holds this invocation's value"
+    )
 
 
 def test_leftover_restore_respects_tombstone():
