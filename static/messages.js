@@ -2207,7 +2207,7 @@ async function send(){
   // upload window. _composerDraftClearPromise / _submittedDraftFilesForClear are
   // set there; nothing to re-declare here.
   const displayText=_slashDisplayTextOverride||text||(uploaded.length?`Uploaded: ${uploadedNames.join(', ')}`:'(file upload)');
-  const userMsg={role:'user',content:displayText,attachments:uploaded.length?uploadedNames:undefined,_ts:Date.now()/1000,_pending:true};
+  const userMsg={role:'user',content:displayText,_sentText:msgText,attachments:uploaded.length?uploadedNames:undefined,_ts:Date.now()/1000,_pending:true};
   // #7882 (greptile round-4 P2): visible-length of the transcript BEFORE the
   // optimistic push — the local tail the server could already know. Passed to
   // every upsertActiveSessionForLocalTurn call of this send so the visible-count

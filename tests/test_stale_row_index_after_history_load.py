@@ -68,7 +68,7 @@ def test_edit_send_uses_current_row_index():
     body = _function(UI_JS, "editMessage")
     send = body[body.index(".msg-edit-send').onclick"):]
     assert "msgIdx = _rowCurrentRawIdx(row, msgIdx);" in send
-    assert send.index("_rowCurrentRawIdx(row, msgIdx)") < send.index("await submitEdit(msgIdx, newText)")
+    assert send.index("_rowCurrentRawIdx(row, msgIdx)") < send.index("await submitEdit(msgIdx, newText, openedRow)")
 
 
 def test_regenerate_uses_current_row_index():
