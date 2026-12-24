@@ -2601,7 +2601,11 @@ async function startRegeneration(sessionId, regenerationRevision){
     S.activeStreamId=streamId;
     S.session.active_stream_id=streamId;
     S.session.regeneration_revision=null;
-    if(typeof response.pending_started_at==='number')S.session.pending_started_at=response.pending_started_at;
+    if(typeof response.pending_started_at==='number'){
+      S.session.pending_started_at=response.pending_started_at;
+      // The server restamps the kept prompt with this time; an edit after a failed run sends it back.
+      retained.timestamp=response.pending_started_at;
+    }
     if(response.title&&typeof applySessionTitleUpdate==='function')applySessionTitleUpdate(sid,response.title);
     if(!INFLIGHT[sid])INFLIGHT[sid]={messages:S.messages.slice(),uploaded:[],toolCalls:[]};
     markInflight(sid,streamId);

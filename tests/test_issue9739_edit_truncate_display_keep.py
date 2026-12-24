@@ -941,3 +941,62 @@ def test_submit_edit_sends_the_edited_row_and_a_409_uses_the_existing_failure_pa
     assert out["statuses"] == ["edit_failed: The message being edited is no longer at that position. Reload and try again."]
     assert out["kept"] == 3
     assert out["inFlight"] is False
+
+
+_REGEN_THEN_EDIT = r"""
+const calls = [];
+const statuses = [];
+const S = {session: {session_id: 's1'}, busy: false, messages: [
+  {role: 'user', content: 'Q1', timestamp: 1000},
+  {role: 'assistant', content: 'A1', timestamp: 1001},
+  {role: 'user', content: 'Q2', timestamp: 2000},
+  {role: 'assistant', content: 'A2', timestamp: 2001},
+]};
+const INFLIGHT = {};
+let _submitEditInFlight = false, _oldestIdx = 0;
+const api = async (path, opts) => {
+  calls.push({path, body: JSON.parse(opts.body)});
+  // The server restamps the kept prompt with pending_started_at when the regeneration starts.
+  if (path === '/api/chat/start') return {stream_id: 'st1', pending_started_at: 2500.25};
+  const err = new Error('stop here');
+  err.status = 409;
+  throw err;
+};
+const setStatus = (text) => { statuses.push(text); };
+const setBusy = (busy) => { S.busy = busy; };
+const send = async () => { calls.push('send'); };
+const renderMessages = () => {};
+const markInflight = () => {};
+const attachLiveStream = () => {};
+const _deliberateSessionModelPick = () => null;
+const _reArmRecoveryPick = () => {};
+const _ensureAllMessagesLoaded = async () => {};
+const $ = () => ({value: ''});
+const t = (k) => k + ': ';
+REGEN
+EDIT
+startRegeneration('s1', 'rev-1').then(async () => {
+  // The run then fails with an error event that carries no session (for example "No LLM provider
+  // configured"), so nothing reloads the transcript: the page keeps the rows it has.
+  S.busy = false;
+  delete S.messages[2]._pending;
+  await submitEdit(2, 'Q2 edited');
+  process.stdout.write(JSON.stringify({calls, statuses}));
+});
+"""
+
+
+@pytest.mark.skipif(NODE is None, reason="node is not installed")
+def test_an_edit_after_a_regeneration_that_failed_without_a_session_sends_the_restamped_time():
+    """Starting a regeneration restamps the kept prompt with pending_started_at on the server. A failed
+    run whose error event carries no session never reloads the page, so the page must take that time
+    from the start response, or the edit's target misses the saved row and every try gets a 409."""
+    messages_js = (REPO / "static" / "messages.js").read_text(encoding="utf-8")
+    ui_js = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
+    src = (_REGEN_THEN_EDIT.replace("REGEN", _function_source(messages_js, "startRegeneration"))
+           .replace("EDIT", _function_source(ui_js, "submitEdit")))
+    out = json.loads(subprocess.run([NODE, "-e", src], capture_output=True, text=True,
+                                    timeout=30, check=True).stdout)
+    assert [c["path"] for c in out["calls"]] == ["/api/chat/start", "/api/session/truncate"]
+    assert out["calls"][1]["body"]["target_message"] == {
+        "role": "user", "timestamp": 2500.25, "message_id": None, "content": "Q2"}
