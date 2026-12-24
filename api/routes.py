@@ -17749,6 +17749,12 @@ def _truncate_target_matches(messages, keep, target) -> bool:
     return isinstance(shown, dict) and _content_identity_for_key(shown.get("content")) == wanted
 
 
+def _holds_rows_in_order(messages, wanted) -> bool:
+    """Return whether ``messages`` has every row of ``wanted``, in order (others may sit between)."""
+    kept = iter([_session_message_visible_key(row) for row in messages or []])
+    return all(_session_message_visible_key(row) in kept for row in wanted or [])
+
+
 def _truncate_at_edited_row(s, keep, target):
     """Cut ``s`` just before the row the browser is editing (#9739). Caller holds the session lock.
 
@@ -17773,7 +17779,7 @@ def _truncate_at_edited_row(s, keep, target):
         except Exception:
             _parent = None
         # Only a continuation that already holds its parent's turns shows one list everywhere.
-        if not getattr(_parent, "messages", None) or not _messages_start_with_visible_prefix(s.messages, _parent.messages):
+        if not getattr(_parent, "messages", None) or not _holds_rows_in_order(s.messages, _parent.messages):
             return truncate_session_at_keep(s, keep)
     cli_meta = _lookup_cli_session_metadata(s.session_id) if _session_requires_cli_metadata_lookup(s) else {}
     if _is_messaging_session_record(s) or _is_messaging_session_record(cli_meta):
@@ -17796,6 +17802,14 @@ def _truncate_at_edited_row(s, keep, target):
             return truncate_session_at_keep(s, keep)
         return None, None
     owners = _display_exact_owner_positions(s, display)  # sidecar position -> display position
+    # Where GET merged the parent's rows in, the display holds the parent's copy of a
+    # row the sidecar also has: find it by the key that merge used.
+    shown_at = {}
+    for i, row in enumerate(display):
+        shown_at.setdefault(_session_message_merge_key(row), i)
+    for i, row in enumerate(s.messages or []):
+        if i not in owners and _session_message_merge_key(row) in shown_at:
+            owners[i] = shown_at[_session_message_merge_key(row)]
     keeps_sidecar_prefix = keep <= len(s.messages or []) and all(owners.get(i) == i for i in range(keep))
     counts = truncate_session_at_keep(s, keep, source_messages=None if keeps_sidecar_prefix else display)
     if not keeps_sidecar_prefix:
@@ -17826,9 +17840,7 @@ def _truncate_at_edited_row(s, keep, target):
         def _source(obj):
             return str(getattr(obj, "session_source", "") or "").strip().lower()
         stitched = _source(s) != "fork" or _source(parent) == "fork"
-        if getattr(parent, "pre_compression_snapshot", False) and stitched and not (
-            _messages_start_with_visible_prefix(s.messages, parent_rows)
-        ):
+        if getattr(parent, "pre_compression_snapshot", False) and stitched and not _holds_rows_in_order(s.messages, parent_rows):
             s.parent_session_id = None
             s.compression_anchor_visible_idx = None
             s.compression_anchor_message_key = None

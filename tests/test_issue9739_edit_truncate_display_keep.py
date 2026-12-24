@@ -528,6 +528,52 @@ def test_an_edit_inside_a_forks_shared_rows_keeps_the_fork_link(env):
     env.drop(fork_sid)
     assert _texts(env.display(fork_sid)) == ["P1", "R1"]
 
+
+def test_a_state_db_row_inside_the_parents_rows_keeps_cards_and_the_link(env):
+    """Rotating compression writes its summary row into state.db, stamped inside the span it replaced.
+
+    GET keeps the parent's copy of each shared row, so the kept rows are found by merge key.
+    Editing the last prompt must leave every card on its own row and keep the parent link
+    (no parent row is cut). A second edit, inside the parent's rows, then detaches as clear
+    does, and the cut rows don't come back.
+    """
+    parent_sid, child_sid = "issue9739_rot_parent", "issue9739_rot_child"
+
+    def turn(n):
+        return [_row("user", f"Q{n}", n * 1000), _row("assistant", f"A{n}", n * 1000 + 1)]
+
+    env.sidecar(parent_sid, turn(1) + turn(2) + turn(3), pre_compression_snapshot=True)
+    child = turn(1) + turn(2) + turn(3) + turn(4)
+    cards = [{"name": "terminal", "tid": f"t-{m['content']}", "assistant_msg_idx": i}
+             for i, m in enumerate(child) if m["role"] == "assistant"]
+    env.sidecar(child_sid, child, tool_calls=copy.deepcopy(cards), parent_session_id=parent_sid)
+    env.state_db(child_sid, sorted(child + [_row("user", "SUMMARY", 2500)], key=lambda r: r["timestamp"]))
+    shown = env.display(child_sid)
+    assert _texts(shown) == ["Q1", "A1", "Q2", "A2", "SUMMARY", "Q3", "A3", "Q4", "A4"], "precondition"
+
+    keep = _texts(shown).index("Q4")
+    assert env.truncate(child_sid, keep, _target(shown[keep]))["status"] == 200
+    saved = env.saved(child_sid)
+    assert _texts(saved["messages"]) == ["Q1", "A1", "Q2", "A2", "SUMMARY", "Q3", "A3"]
+    assert saved["parent_session_id"] == parent_sid
+    rows = saved["messages"]
+    owners = {c["tid"]: c["assistant_msg_idx"] for c in saved["tool_calls"]}
+    for tid in ("t-A1", "t-A2", "t-A3"):
+        assert rows[owners[tid]]["content"] == tid[2:], (tid, owners)
+    env.drop(child_sid)
+    placed, unplaced = _card_rows(env, child_sid)
+    assert {k: v for k, v in placed.items() if k != "t-A4"} == {"t-A1": "A1", "t-A2": "A2", "t-A3": "A3"}
+
+    shown = env.display(child_sid)
+    keep = _texts(shown).index("Q2")
+    assert env.truncate(child_sid, keep, _target(shown[keep]))["status"] == 200
+    saved = env.saved(child_sid)
+    assert _texts(saved["messages"]) == ["Q1", "A1"]
+    assert saved["parent_session_id"] is None
+    env.drop(child_sid)
+    assert _texts(env.display(child_sid)) == ["Q1", "A1"]
+
+
 # ── unsent rows below GET's length, same-words parents, unplaced cards ──
 
 UNSENT = {"role": "user", "timestamp": None, "message_id": None, "content": "never sent"}
