@@ -21,11 +21,17 @@ blanket bail ate the reader's scroll event and nothing unpinned.
 """
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
 REPO = Path(__file__).resolve().parents[1]
 UI_JS = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
+NODE = shutil.which("node") or str(Path.home() / ".local/bin/node")
+_node_available = Path(NODE).exists()
+_node_tests = pytest.mark.skipif(not _node_available, reason="node not available")
 
 
 def _scroll_listener_registration() -> str:
@@ -92,12 +98,13 @@ function _freshProgrammaticScrollActive() { return true; }
 
 
 def _run_node(source: str) -> dict:
-    proc = subprocess.run(["node", "-e", source], capture_output=True, text=True)
+    proc = subprocess.run([NODE, "-e", source], capture_output=True, text=True)
     if proc.returncode != 0:
         raise AssertionError(f"node harness failed:\n{proc.stderr}")
     return json.loads(proc.stdout.strip())
 
 
+@_node_tests
 def test_reader_wheel_up_through_fresh_latch_unpins():
     """Streaming chase keeps the latch fresh, but a reader's own wheel scroll-up
     must still reach the movedUp/unpin branch — this is the vibration fix."""
@@ -139,6 +146,7 @@ def test_reader_wheel_up_through_fresh_latch_unpins():
     )
 
 
+@_node_tests
 def test_pure_programmatic_write_still_bails_without_reader_intent():
     """Contrast case: a chase/DOM write with NO recent reader intent must still
     short-circuit the listener (#1469/#1360/#1731 latch preservation)."""
@@ -171,6 +179,7 @@ def test_pure_programmatic_write_still_bails_without_reader_intent():
     assert metrics["pinned"] is True, "The pinned follower stays pinned."
 
 
+@_node_tests
 def test_reader_touch_up_also_bypasses_the_latch():
     """Touch scroll-up (trackpad/mobile) carries the same intent bypass."""
     registration = _scroll_listener_registration()
@@ -188,6 +197,7 @@ def test_reader_touch_up_also_bypasses_the_latch():
     assert metrics["dir"] == -1
 
 
+@_node_tests
 def test_bail_expression_carries_all_three_intent_terms():
     """Needle lock: the bail must name all three reader-intent bypasses so a
     future rewrite cannot silently drop one (each channel is a real detach path)."""

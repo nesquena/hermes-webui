@@ -27,17 +27,23 @@ flag on re-pin, including on the decisive caught-input-tail re-pin.
 """
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 from tests._jsfn import function_body
 
 REPO = Path(__file__).resolve().parents[1]
 UI_JS = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
+NODE = shutil.which("node") or str(Path.home() / ".local/bin/node")
+_node_available = Path(NODE).exists()
+_node_tests = pytest.mark.skipif(not _node_available, reason="node not available")
 
 
 def _run_node(source: str) -> dict:
-    proc = subprocess.run(["node", "-e", source], capture_output=True, text=True)
+    proc = subprocess.run([NODE, "-e", source], capture_output=True, text=True)
     if proc.returncode != 0:
         raise AssertionError(f"node harness failed:\n{proc.stderr}")
     return json.loads(proc.stdout.strip())
@@ -77,6 +83,7 @@ def _scrollifpinned_harness(bottom_distance: int, explicit_detach: bool, calls: 
     """
 
 
+@_node_tests
 def test_explicitly_detached_reader_within_80px_stays_detached():
     """A reader who deliberately scrolled up 50px (inside the old 80px re-pin band)
     must stay detached — the re-pin must not yank them back while they sit above
@@ -92,6 +99,7 @@ def test_explicitly_detached_reader_within_80px_stays_detached():
     assert metrics["explicitDetach"] is True, "the explicit-detach flag stays set"
 
 
+@_node_tests
 def test_explicitly_detached_reader_at_true_bottom_re_pins():
     """When the explicitly-detached reader returns to the true bottom (<=20px),
     the re-pin fires and clears the detach flag."""
@@ -101,6 +109,7 @@ def test_explicitly_detached_reader_at_true_bottom_re_pins():
     assert metrics["explicitDetach"] is False, "the re-pin clears the explicit-detach flag"
 
 
+@_node_tests
 def test_merely_unpinned_reader_within_80px_still_re_pins():
     """A reader who merely lost the pin (not an explicit detach) still re-pins at
     <=80px — the fix must not break the normal re-pin path."""
@@ -191,11 +200,12 @@ for (const s of payload.samples) {
 }
 console.log(JSON.stringify(st));
 """ % payload
-    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30)
+    proc = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, proc.stderr
     return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
+@_node_tests
 def test_detached_reader_nudging_down_near_tail_stays_detached():
     """The oscillation core: an explicitly-detached reader 50px above the tail
     nudges back down two ticks, landing ~30px above the bottom (inside the old
@@ -215,6 +225,7 @@ def test_detached_reader_nudging_down_near_tail_stays_detached():
     assert st["_messageExplicitDetach"] is True
 
 
+@_node_tests
 def test_detached_reader_returning_to_true_bottom_re_pins_and_clears_flag():
     """When the detached reader actively returns to the true bottom (<=20px),
     the listener re-pins and clears the detach flag so the normal 80px band
@@ -232,6 +243,7 @@ def test_detached_reader_returning_to_true_bottom_re_pins_and_clears_flag():
     )
 
 
+@_node_tests
 def test_merely_unpinned_reader_nudging_down_within_80px_re_pins():
     """Contrast: a reader who merely lost the pin (no explicit detach) still
     re-pins at <=80px — the dynamic threshold must not break the normal path."""
@@ -245,6 +257,7 @@ def test_merely_unpinned_reader_nudging_down_within_80px_re_pins():
     assert st["_messageUserUnpinned"] is False
 
 
+@_node_tests
 def test_detached_reader_catching_input_tail_repins_immediately_and_clears_flag():
     """The decisive caught-input-tail re-pin (fast-stream race path) also
     re-pins an explicitly-detached reader immediately and must clear the
