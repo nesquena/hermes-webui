@@ -160,6 +160,12 @@ SETTLE_MS = 600
 LONG_PRESS_MS = 700
 MIN_TOUCH_ROW_PX = 44
 PROJECTS = ["Research", "Client work", "Reading list"]
+# The picker presents its project rows alphabetically (#6393): a base-sensitivity
+# collation with a project_id tie-break (static/sessions.js, _projectsSortedByName).
+# The seeds above are creation order; the expectations below are presentation order,
+# measured with that shipped comparator (V8/ICU) so a reordering regression reddens
+# this gate instead of hiding behind creation order.
+PROJECTS_ORDER = ["Client work", "Reading list", "Research"]
 LONG_PROJECTS = [
     "Quartalsbericht und Budgetplanung für das kommende Geschäftsjahr",
     "Kundengespräche",
@@ -174,6 +180,18 @@ LONG_PROJECTS = [
     "Release notes",
     "Experiments",
 ]
+# Presentation order of LONG_PROJECTS: the shipped comparator puts the CJK name
+# last and the German/Latin ones first, so the End/ArrowUp row is 読書メモ.
+LONG_PROJECTS_LAST = "読書メモ"
+
+
+def _project_id(seed, name):
+    """The id of a seeded project, looked up by name.
+
+    ``seed["projects"]`` follows ``PROJECTS`` (creation order); the picker lists
+    them in ``PROJECTS_ORDER``, so row position and creation position differ.
+    """
+    return seed["projects"][PROJECTS.index(name)]
 
 
 def _wait_for_health(timeout=30):
@@ -347,7 +365,7 @@ def _check_single(page, seed):
         return [f"  [single] {problem}"]
     picker = page.evaluate(PICKER_JS, SINGLE)
     texts = [row["text"] for row in picker["rows"]]
-    expected = ["No project", *PROJECTS, "+ New project"]
+    expected = ["No project", *PROJECTS_ORDER, "+ New project"]
     if texts != expected:
         fail(f"rows are {texts}, expected {expected}")
     if picker["role"] != "menu":
@@ -369,10 +387,11 @@ def _check_single(page, seed):
     if failures:
         return failures
 
-    # Arrows wrap, Home and End jump.
+    # Arrows wrap, Home and End jump. Focus opens on the session's current
+    # project (Research), which the alphabetical order now places last.
     steps = [
-        ("ArrowDown", PROJECTS[1]),
-        ("ArrowUp", PROJECTS[0]),
+        ("ArrowDown", "+ New project"),
+        ("ArrowUp", PROJECTS_ORDER[-1]),
         ("Home", "No project"),
         ("ArrowUp", "+ New project"),
         ("ArrowDown", "No project"),
@@ -455,9 +474,12 @@ def _check_single(page, seed):
     problem = _open_single_picker(page, alpha)
     if problem:
         return failures + [f"  [single] reopen: {problem}"]
+    # The first project row in presentation order, reached from either end so
+    # the assertion does not depend on where focus happened to open.
+    page.keyboard.press("Home")
     page.keyboard.press("ArrowDown")
     page.keyboard.press("Enter")
-    target = {"session_id": alpha, "project_id": seed["projects"][1]}
+    target = {"session_id": alpha, "project_id": _project_id(seed, PROJECTS_ORDER[0])}
     if not _wait_until(page, f"!document.querySelector('{SINGLE}')"):
         fail("Enter on a project did not close the picker")
     page.wait_for_timeout(300)
@@ -486,7 +508,7 @@ def _check_single(page, seed):
     if not _wait_until(page, f"!document.querySelector('{SINGLE}')"):
         fail("a click on a project did not close the picker")
     page.wait_for_timeout(300)
-    if moves != [{"session_id": alpha, "project_id": seed["projects"][0]}]:
+    if moves != [{"session_id": alpha, "project_id": _project_id(seed, PROJECTS_ORDER[0])}]:
         fail(f"a click on a project sent {moves}")
 
     # The two labels follow the interface language.
@@ -562,12 +584,12 @@ def _check_batch(page, seed):
     if [row["role"] for row in picker["rows"]] != ["menuitem"] * len(picker["rows"]):
         fail(f"row roles are {[row['role'] for row in picker['rows']]}")
     texts = [row["text"] for row in picker["rows"]]
-    if texts != ["Kein Projekt", *PROJECTS]:
+    if texts != ["Kein Projekt", *PROJECTS_ORDER]:
         fail(f"rows are {texts}")
     if [row["text"] for row in picker["rows"] if row["focused"]] != ["Kein Projekt"]:
         fail("focus did not open on the first row")
     page.keyboard.press("End")
-    if _focused_text(page) != PROJECTS[-1]:
+    if _focused_text(page) != PROJECTS_ORDER[-1]:
         fail(f"End moved focus to {_focused_text(page)!r}")
     on_move_button = (
         "(() => { const a = document.activeElement; return !!a && a.isConnected"
@@ -2074,6 +2096,7 @@ ROW_IN_BOX_JS = """() => {
     text: row.textContent.trim(),
     inside: rect.top >= top - 0.5 && rect.bottom <= bottom + 0.5,
     scrolls: picker.scrollHeight > picker.clientHeight + 1,
+    belowFold: row.offsetTop + row.offsetHeight > picker.clientHeight,
   };
 }"""
 
@@ -2089,8 +2112,12 @@ def _check_long_list(page, seed):
         return [f"  [long list] {opened['problem']}"]
     if not opened["scrolls"]:
         failures.append("  [long list] the picker does not scroll inside itself")
-    if opened["text"] != LONG_PROJECTS[-1]:
-        failures.append(f"  [long list] focus opened on {opened['text']!r}, expected the current project")
+    if opened["text"] != LONG_PROJECTS_LAST:
+        failures.append(f"  [long list] focus opened on {opened['text']!r}, expected {LONG_PROJECTS_LAST!r}")
+    if not opened.get("belowFold"):
+        failures.append(
+            "  [long list] fixture must start the focused row below the picker's fold so inside proves opening-scroll reveal"
+        )
     if not opened["inside"]:
         failures.append(f"  [long list] on open the focused row {opened['text']!r} is outside the picker's box")
     for key, want in (("End", "+ New project"), ("Home", "No project"), ("ArrowUp", "+ New project")):
@@ -2131,7 +2158,7 @@ def _check_batch_long_list(page, seed):
         return [f"  [batch long list] {first['problem']}"]
     if not first["taller"]:
         failures.append("  [batch long list] the batch picker fits the window: the long list was not seeded")
-    for key, want in (("End", LONG_PROJECTS[-1]), ("Home", "No project"), ("ArrowUp", LONG_PROJECTS[-1])):
+    for key, want in (("End", LONG_PROJECTS_LAST), ("Home", "No project"), ("ArrowUp", LONG_PROJECTS_LAST)):
         page.keyboard.press(key)
         page.wait_for_timeout(150)
         state = page.evaluate(FOCUSED_ROW_ON_SCREEN_JS)
@@ -2785,7 +2812,7 @@ def main():
                 headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"]
             )
             ctx, page, errors = _new_page(
-                browser, wait_for_rows=False, viewport={"width": 1440, "height": 900}
+                browser, wait_for_rows=False, viewport={"width": 1440, "height": 900}, locale="en-US"
             )
             if page is None:
                 print(f"SETUP FAIL: {errors}", file=sys.stderr)
@@ -2951,25 +2978,27 @@ def main():
                 failures.extend(f"  [⋮ menu keys, short window] pageerror: {err}" for err in errors)
                 ctx.close()
 
-            ctx, page, errors = _new_page(browser, viewport={"width": 1440, "height": 420})
+            ctx, page, errors = _new_page(browser, viewport={"width": 1440, "height": 420}, locale="en-US")
             if page is None:
                 failures.append(f"  [long list] {errors}")
             else:
-                # The conversation goes into the last of them, so its current
+                # The conversation goes into the project presented last, so its current
                 # project starts below the picker's fold.
                 page.evaluate(
-                    """async ({names, sid}) => {
+                    """async ({names, targetName, sid}) => {
                       const post = (path, body) => fetch(path, {
                         method: 'POST', headers: {'Content-Type': 'application/json'},
                         body: JSON.stringify(body),
                       }).then(response => response.json());
-                      let last = null;
-                      for (const name of names)
-                        last = (await post('/api/projects/create', {name, color: '#f5c542'})).project.project_id;
-                      await post('/api/session/move', {session_id: sid, project_id: last});
+                      let targetId = null;
+                      for (const name of names) {
+                        const pid = (await post('/api/projects/create', {name, color: '#f5c542'})).project.project_id;
+                        if (name === targetName) targetId = pid;
+                      }
+                      await post('/api/session/move', {session_id: sid, project_id: targetId});
                       await renderSessionList();
                     }""",
-                    {"names": LONG_PROJECTS, "sid": seed["alpha"]},
+                    {"names": LONG_PROJECTS, "targetName": LONG_PROJECTS_LAST, "sid": seed["alpha"]},
                 )
                 found = _check_long_list(page, seed)
                 failures.extend(found)
