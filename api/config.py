@@ -1840,12 +1840,40 @@ def _custom_provider_entries(
     return entries
 
 
+def _normalize_configured_models(raw_models: object) -> object:
+    """Normalize serialized config shapes without turning metadata mappings into lists."""
+    if isinstance(raw_models, str):
+        stripped = raw_models.strip()
+        if stripped.startswith("["):
+            import ast
+            import json
+
+            try:
+                decoded = json.loads(stripped)
+            except ValueError:
+                try:
+                    decoded = ast.literal_eval(stripped)
+                except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+                    decoded = None
+            if isinstance(decoded, list):
+                return decoded
+        return [raw_models]
+    if isinstance(raw_models, (dict, list, tuple)):
+        return raw_models
+    return []
+
+
 def _configured_model_ids(raw_models: object) -> list[str]:
     """Return ordered model IDs from supported config allowlist shapes."""
-    if isinstance(raw_models, dict):
-        candidates = (key for key in raw_models if isinstance(key, str))
-    elif isinstance(raw_models, list):
-        candidates = raw_models
+    normalized = _normalize_configured_models(raw_models)
+    if isinstance(normalized, dict):
+        candidates = (
+            key for key in normalized
+            if isinstance(key, str)
+            and key not in ("__explicit_model_allowlist__", "__discovered_model_catalog__")
+        )
+    elif isinstance(normalized, (list, tuple)):
+        candidates = normalized
     else:
         return []
 
@@ -1882,21 +1910,55 @@ def _provider_models_are_discovered_catalog(provider_cfg: object) -> bool:
 
     A provider entry marked ``models_discovered: true`` carries a per-model *metadata*
     mapping written by Hermes discovery, not a hand-curated allowlist — so the live
-    ``/v1/models`` catalog is authoritative. But an explicit ``discover_models: false``
+    ``/v1/models`` catalog is authoritative. Older Hermes versions wrote the same
+    signal as an in-mapping sentinel. But an explicit ``discover_models: false``
     re-pins the configured mapping as the source of truth, so honor that opt-out.
     """
+    if not isinstance(provider_cfg, dict):
+        return False
+    models = provider_cfg.get("models")
+    legacy_discovered = (
+        isinstance(models, dict)
+        and models.get("__discovered_model_catalog__") is True
+    )
     return (
-        isinstance(provider_cfg, dict)
-        and provider_cfg.get("models_discovered") is True
+        (provider_cfg.get("models_discovered") is True or legacy_discovered)
         and _provider_discover_allowed(provider_cfg)
     )
+
+
+def _provider_models_are_pinned_allowlist(provider_cfg: object) -> bool:
+    """True when ``models:`` is a hand-curated allowlist that live discovery must not widen.
+
+    Mirrors ``api.routes._custom_provider_allowlist_ids`` so the ``/api/models``
+    catalog and the ``/api/models/live`` route agree on what counts as a pin:
+
+    * a list/string-shaped ``models`` is a plain allowlist;
+    * a dict-shaped mapping is per-model *metadata* written by the Hermes setup
+      flow (``hermes_cli/model_switch.py::_save_custom_provider``) — its keys must
+      not narrow the picker to the saved default — unless the provider explicitly
+      opts out with ``discover_models: false``;
+    * a discovered catalog (``models_discovered: true`` without the opt-out)
+      defers to the live probe and is never a pin.
+    """
+    if not isinstance(provider_cfg, dict):
+        return False
+    if _provider_models_are_discovered_catalog(provider_cfg):
+        return False
+    models = _normalize_configured_models(provider_cfg.get("models"))
+    if isinstance(models, (list, tuple)):
+        return bool(_configured_model_ids(models))
+    if isinstance(models, dict):
+        return bool(_configured_model_ids(models)) and not _provider_discover_allowed(provider_cfg)
+    return False
 
 
 def _configured_model_options(raw_models: object) -> list[dict[str, str]]:
     """Return picker option rows from supported config allowlist shapes."""
     labels: dict[str, str] = {}
-    if isinstance(raw_models, list):
-        for item in raw_models:
+    normalized = _normalize_configured_models(raw_models)
+    if isinstance(normalized, (list, tuple)):
+        for item in normalized:
             if not isinstance(item, dict):
                 continue
             candidate = item.get("id") or item.get("model") or item.get("name")
@@ -1907,16 +1969,17 @@ def _configured_model_options(raw_models: object) -> list[dict[str, str]]:
             labels[model_id] = label
     return [
         {"id": model_id, "label": labels.get(model_id, model_id)}
-        for model_id in _configured_model_ids(raw_models)
+        for model_id in _configured_model_ids(normalized)
     ]
 
 
 def _configured_model_explicit_labels(raw_models: object) -> dict[str, str]:
     """Read explicit labels without changing custom catalogs' fallback labels."""
-    if not isinstance(raw_models, list):
+    normalized = _normalize_configured_models(raw_models)
+    if not isinstance(normalized, (list, tuple)):
         return {}
     labelled = [
-        row for row in raw_models
+        row for row in normalized
         if isinstance(row, dict) and str(row.get("label") or "").strip()
     ]
     return {row["id"]: row["label"] for row in _configured_model_options(labelled)}
@@ -11818,9 +11881,12 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                         continue
                     if not (entry.get("name") or "").strip():
                         continue
-                    configured_models = entry.get("models")
-                    if (isinstance(configured_models, (dict, list)) and len(configured_models) > 0
-                            and not _provider_models_are_discovered_catalog(entry)):
+                    if not _provider_discover_allowed(entry):
+                        continue
+                    if (
+                        _configured_model_ids(entry.get("models"))
+                        and not _provider_models_are_discovered_catalog(entry)
+                    ):
                         continue
                     count += 1
             # The LM Studio provider-group branch re-probes the same
@@ -11977,10 +12043,9 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                     # patch). Without this check, ZenMux and similar aggregator
                     # gateways would show hundreds of online models instead of
                     # the user's curated list.
-                    _cp_configured_models = _cp.get("models")
+                    _cp_is_pinned = _provider_models_are_pinned_allowlist(_cp)
                     _cp_has_configured_models = (
-                        isinstance(_cp_configured_models, (dict, list))
-                        and len(_cp_configured_models) > 0
+                        bool(_configured_model_ids(_cp.get("models")))
                         and not _provider_models_are_discovered_catalog(_cp)
                     )
                     if (
@@ -11993,14 +12058,18 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                         auto_detected_models_by_provider.pop(_slug, None)
                     _live_models = auto_detected_models_by_provider.get(_slug)
                     _live_error = None
-                    if _cp_has_configured_models:
-                        # Skip the live /v1/models probe when an allowlist
-                        # exists — the curated list wins and probe failures
-                        # should not surface as a user-facing diagnostic in
-                        # that case. Still respect any pre-warm result that
-                        # ``auto_detected_models_by_provider`` already
-                        # populated (cheap to keep).
-                        if _live_models is None:
+                    if not _provider_discover_allowed(_cp):
+                        # The Agent treats discover_models:false as a hard opt-out
+                        # even when no plural models mapping exists. Drop the shared
+                        # pre-warm from the fallback map too, otherwise an empty
+                        # named group silently re-adopts it below.
+                        auto_detected_models_by_provider.pop(_slug, None)
+                        _live_models = []
+                    elif _cp_has_configured_models:
+                        # Static native catalogs keep their existing no-probe
+                        # contract (#8428). Only a real allowlist also drops a
+                        # shared pre-warm; metadata-only mappings keep it.
+                        if _cp_is_pinned or _live_models is None:
                             _live_models = []
                     elif _live_models is None:
                         _live_models, _live_error = _read_custom_endpoint_models(
