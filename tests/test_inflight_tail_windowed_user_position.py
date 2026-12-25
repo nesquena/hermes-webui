@@ -742,12 +742,15 @@ def test_zero_offset_canonical_prompt_stays_unmarked():
 // Full transcript already carries the canonical prompt; the INFLIGHT tail
 // mirrors it. Real callers drop current-turn assistant rows first, so the
 // tail user row is the last row and dedupe keeps the canonical copy in place.
+// (#8895: the canonical prompt row carries the running turn's start — its
+// _ts matches pending_started_at, as the server stamps it — so the saved
+// answer that follows it is dropped as a running-turn assistant row.)
 let base = [
-  {role:'user', content:'saved prompt', _ts:10},
-  {role:'assistant', content:'saved answer', _ts:11},
+  {role:'user', content:'saved prompt', _ts:100},
+  {role:'assistant', content:'saved answer', _ts:101},
 ];
 const inflight = [
-  {role:'user', content:'saved prompt', _ts:10, _pending:true},
+  {role:'user', content:'saved prompt', _ts:100, _pending:true},
   {role:'assistant', _live:true, content:'working on it'},
 ];
 const dropped = _dropCurrentTurnAssistantMessages(base);

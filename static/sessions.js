@@ -3361,9 +3361,9 @@ async function loadSession(sid){
       _rearmActiveSessionStream();
       return;
     }
-    const liveTailPrepared=_prepareRunningLiveTail(S.messages,inflightMessages);
+    const liveTailPrepared=_prepareRunningLiveTail(S.messages,inflightMessages,S.session);
     if(liveTailPrepared){
-      S.messages=_dropCurrentTurnAssistantMessages(S.messages);
+      S.messages=_dropCurrentTurnAssistantMessages(S.messages,S.session);
     }
     S.messages=_mergeInflightTailMessages(S.messages,inflightMessages,
       _inflightTurnOwnerStart(S.session,INFLIGHT[sid],activeStreamId),
@@ -4917,8 +4917,29 @@ function _mergePendingSessionMessage(session,messages){
   return true;
 }
 
-function _currentTurnAssistantText(messages){
+function _currentTurnAssistantText(messages, session){
   const list=Array.isArray(messages)?messages:[];
+  const startedAt=Number(session&&session.pending_started_at);
+  if(Number.isFinite(startedAt)&&startedAt>0){
+    // #8895: only the running turn's own persisted rows — stamped at/after
+    // pending_started_at. Without that boundary the scan below starts after
+    // the last persisted user row, which can be an internal wakeup prompt or
+    // an earlier turn's prompt when the running prompt isn't persisted yet;
+    // the previous turn's completed reply was then treated as "current"
+    // progress, copied into the live bubble and its own row dropped.
+    const eps=(typeof _PENDING_ACTIVE_TURN_TS_EPSILON==='number'&&_PENDING_ACTIVE_TURN_TS_EPSILON>0)
+      ?_PENDING_ACTIVE_TURN_TS_EPSILON:1e-6;
+    const parts=[];
+    for(const msg of list){
+      if(!msg||msg.role!=='assistant'||msg._live) continue;
+      const raw=msg._ts!=null?msg._ts:msg.timestamp;
+      const ts=Number(raw);
+      if(!Number.isFinite(ts)||ts<startedAt-eps) continue;
+      const text=_messageComparableText(msg);
+      if(text) parts.push(text);
+    }
+    return parts.join('\n\n').trim();
+  }
   let start=-1;
   for(let i=list.length-1;i>=0;i--){
     if(list[i]&&list[i].role==='user'){start=i;break;}
@@ -4937,8 +4958,45 @@ function _compactTranscriptText(text){
   return String(text||'').replace(/\s+/g,' ').trim();
 }
 
-function _dropCurrentTurnAssistantMessages(messages){
+// #8895: drop only the persisted assistant rows that belong to the RUNNING
+// turn — the stale partial copies the live INFLIGHT tail is about to
+// re-project. Anchoring on "the last persisted user row" also matched a
+// PREVIOUS turn's prompt whenever the running prompt was not among the loaded
+// rows (deferred save / pending-only prompt) or when the last persisted user
+// row was an internal prompt that never renders as a normal user bubble
+// (delegation_wakeup, process_wakeup, goal_continuation). It then removed
+// that previous turn's completed reply from the transcript until the next
+// reload — a long turn's final answer just vanished while the new turn ran.
+//
+// Anchor at the running turn's own prompt row instead (identity from the
+// pending-turn metadata: the server's `_active_turn_user` marker, the active
+// turn token, or a timestamp equal to `pending_started_at`, which the server
+// stamps onto that row). When that row is not among the loaded rows there is
+// nothing proven stale to drop: keep the persisted transcript (a transient
+// duplicate is harmless; hiding a reply is not). Without a running-turn start
+// (legacy payloads / synthetic callers) keep the historical last-user-row
+// anchor.
+function _dropCurrentTurnAssistantMessages(messages, session){
   const list=Array.isArray(messages)?messages:[];
+  const owner=session||(typeof S!=='undefined'&&S?S.session:null);
+  const startedAt=Number(owner&&owner.pending_started_at);
+  if(Number.isFinite(startedAt)&&startedAt>0){
+    const eps=(typeof _PENDING_ACTIVE_TURN_TS_EPSILON==='number'&&_PENDING_ACTIVE_TURN_TS_EPSILON>0)
+      ?_PENDING_ACTIVE_TURN_TS_EPSILON:1e-6;
+    let start=-1;
+    for(let i=list.length-1;i>=0;i--){
+      const msg=list[i];
+      if(!msg||String(msg.role||'')!=='user') continue;
+      if(typeof _isContextCompactionMessage==='function'&&_isContextCompactionMessage(msg)) continue;
+      if(msg._active_turn_user===true){start=i;break;}
+      if(typeof _activeTurnTokenMatches==='function'&&_activeTurnTokenMatches(msg,owner)){start=i;break;}
+      const raw=msg._ts!=null?msg._ts:msg.timestamp;
+      const ts=Number(raw);
+      if(Number.isFinite(ts)&&Math.abs(ts-startedAt)<=eps){start=i;break;}
+    }
+    if(start<0) return list;
+    return list.filter((msg,idx)=>idx<=start||!(msg&&msg.role==='assistant'));
+  }
   let start=-1;
   for(let i=list.length-1;i>=0;i--){
     if(list[i]&&list[i].role==='user'){start=i;break;}
@@ -5169,14 +5227,14 @@ function _projectInflightMessagesForActivityBursts(inflight){
   return [...messages.slice(0,replaceStartIdx),...projected,...messages.slice(liveIdx+1)];
 }
 
-function _prepareRunningLiveTail(baseMessages,inflightMessages){
+function _prepareRunningLiveTail(baseMessages,inflightMessages,session){
   const inflight=Array.isArray(inflightMessages)?inflightMessages:[];
   const liveMessages=inflight.filter(m=>m&&m.role==='assistant'&&m._live);
   if(liveMessages.length>1) return liveMessages.some(m=>!!_messageComparableText(m));
   const live=liveMessages[0]||null;
   if(!live) return false;
   const liveText=_messageComparableText(live);
-  const persistedText=_currentTurnAssistantText(baseMessages);
+  const persistedText=_currentTurnAssistantText(baseMessages,session);
   if(persistedText){
     const compactPersisted=_compactTranscriptText(persistedText);
     const compactLive=_compactTranscriptText(liveText);
