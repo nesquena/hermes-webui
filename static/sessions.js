@@ -2860,6 +2860,10 @@ async function loadSession(sid){
   if (currentSid !== sid && typeof _messageUserUnpinned !== 'undefined') {
     _messageUserUnpinned = false;
     _scrollPinned = true;
+    // _messageExplicitDetach is shared across chats — a detach in the
+    // previous chat must not select the 20px re-pin threshold in the
+    // new chat. Reset it with the other scroll state.
+    if (typeof _messageExplicitDetach !== 'undefined') _messageExplicitDetach = false;
   }
   stopApprovalPolling();hideApprovalCard(forceReload);
   if(typeof stopSessionStream==='function') stopSessionStream();

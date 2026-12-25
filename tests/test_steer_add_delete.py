@@ -214,6 +214,18 @@ def test_recovery_bar_respects_manual_scroll():
     )
 
 
+def test_loadSession_resets_explicit_detach():
+    """loadSession resets scroll state for a fresh chat — including
+    _messageExplicitDetach, or the new chat inherits the 20px
+    re-pin threshold from a detach in the previous chat."""
+    import pathlib
+    sessions = (pathlib.Path(__file__).resolve().parent.parent / "static" / "sessions.js").read_text(encoding="utf-8")
+    reset = sessions[sessions.index("Reset scroll state for fresh session"):sessions.index("Reset scroll state for fresh session")+500]
+    assert "_messageExplicitDetach = false" in reset, (
+        "session switch must reset the shared explicit-detach flag"
+    )
+
+
 def test_promoted_entries_removed_from_pending_list():
     """Promoted (permanent) steer entries must be removed from
     window._steerPending — otherwise they pile up across turns/sessions
