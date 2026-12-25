@@ -3217,6 +3217,7 @@ def _settle_result_messages(
         verification_nudge_provenance=verification_nudge_provenance,
         deleted_steers=getattr(session, 'deleted_steers', None),
         steer_ids=getattr(session, 'steer_ids', None),
+        session_id=getattr(session, 'session_id', None),
     )
     trusted_agent_input = (
         active_turn_identity.get('trusted_agent_input_text')
@@ -5522,8 +5523,10 @@ def _steer_deleted_identity(text) -> str:
     return ' '.join(t.split()).lower()[:500]
 
 
-def _is_deleted_steer_row(m, deleted_set) -> bool:
-    """True if m is a steer row whose identity is in deleted_set (session.deleted_steers)."""
+def _is_deleted_steer_row(m, deleted_set, session_id=None) -> bool:
+    """True if m is a steer row whose identity is in deleted_set (session.deleted_steers).
+    The dual primary key is session_id:steer_id — a steer_id alone must
+    never match across chats."""
     if not deleted_set:
         return False
     if not (
@@ -5535,10 +5538,13 @@ def _is_deleted_steer_row(m, deleted_set) -> bool:
         )
     ):
         return False
-    # Id-first: a deleted_steers entry of the form 'id:<steer_id>' matches
-    # only the row stamped with that id — no text matching.
-    if m.get('steer_id') and ('id:' + str(m.get('steer_id'))) in deleted_set:
-        return True
+    # Dual-key first: session_id:steer_id, or the legacy id:<steer_id>.
+    if m.get('steer_id'):
+        _sid = str(m.get('steer_id'))
+        if session_id and f"{session_id}:{_sid}" in deleted_set:
+            return True
+        if ('id:' + _sid) in deleted_set:
+            return True
     return _steer_deleted_identity(m.get('content')) in deleted_set
 
 
@@ -12081,6 +12087,7 @@ def _merge_display_messages_after_agent_result(
     verification_nudge_provenance=None,
     deleted_steers=None,
     steer_ids=None,
+    session_id=None,
 ):
     """Keep UI transcript durable while allowing model context to compact.
 
@@ -12163,10 +12170,10 @@ def _merge_display_messages_after_agent_result(
             # earlier identical steers from previous turns stay.
             _last_idx = {}
             for _i, _m in enumerate(previous_display):
-                if _is_deleted_steer_row(_m, _del_set):
+                if _is_deleted_steer_row(_m, _del_set, session_id):
                     _last_idx[_steer_deleted_identity(_m.get('content'))] = _i
             return [m for _i, m in enumerate(previous_display)
-                    if not (_is_deleted_steer_row(m, _del_set)
+                    if not (_is_deleted_steer_row(m, _del_set, session_id)
                             and _last_idx.get(_steer_deleted_identity(m.get('content'))) == _i)]
         return previous_display
     active_turn_row_index = _find_active_turn_checkpoint_index(
@@ -12613,7 +12620,7 @@ def _merge_display_messages_after_agent_result(
     # earlier identical steers from previous turns must stay.
     _deleted_last_idx = {}
     for _i, _m in enumerate(merged):
-        if _is_deleted_steer_row(_m, _deleted_set):
+        if _is_deleted_steer_row(_m, _deleted_set, session_id):
             # Key by id when stamped, else by text identity.
             _deleted_last_idx[_m.get('steer_id') or _steer_deleted_identity(_m.get('content'))] = _i
     _seen_steers = set()
@@ -12633,7 +12640,7 @@ def _merge_display_messages_after_agent_result(
             # so a display_kind=None steer carrying the OOB marker matches too.
             # Drop only the MOST RECENT occurrence of a deleted identity —
             # earlier identical steers from previous turns stay.
-            if _is_deleted_steer_row(m, _deleted_set) and _deleted_last_idx.get(m.get('steer_id') or _steer_deleted_identity(m.get('content'))) == _i:
+            if _is_deleted_steer_row(m, _deleted_set, session_id) and _deleted_last_idx.get(m.get('steer_id') or _steer_deleted_identity(m.get('content'))) == _i:
                 continue
             if _skey is not None:
                 # P1 fix (#6): include the timestamp in the dedupe key. The

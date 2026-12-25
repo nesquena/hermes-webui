@@ -22373,9 +22373,10 @@ def handle_post(handler, parsed) -> bool:
                 ]
             removed = before - len(s.messages)
             # Record the deletion so the merge skips it on the next settle —
-            # by id when known, by normalized text otherwise.
+            # by the dual primary key session_id:steer_id when known,
+            # by normalized text otherwise.
             ds = list(getattr(s, "deleted_steers", None) or [])
-            _key = ('id:' + steer_id) if steer_id else normalized
+            _key = (f"{body['session_id']}:{steer_id}") if steer_id else normalized
             if _key and _key not in ds:
                 ds.append(_key)
             s.deleted_steers = ds

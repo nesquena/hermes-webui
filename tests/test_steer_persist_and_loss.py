@@ -73,10 +73,20 @@ def test_merge_stamps_steer_id_and_drops_by_id():
     result = list(previous) + [{"role": "assistant", "content": "answer", "timestamp": 4}]
     merged = _merge_display_messages_after_agent_result(
         previous, previous, result, "prompt one",
-        deleted_steers=["id:steer-1"],
-        steer_ids=[{"steer_id": "steer-1", "text": "continue now"}])
+        deleted_steers=["sess-1:steer-1"],
+        steer_ids=[{"steer_id": "steer-1", "text": "continue now"}],
+        session_id="sess-1")
     steers = [m for m in merged if m.get("display_kind") == "steer"]
     assert len(steers) == 0, "deleted by id must drop the stamped row"
+    # Dual key: another session's deletion must not drop this session's row.
+    merged_other = _merge_display_messages_after_agent_result(
+        list(previous), list(previous), list(result), "prompt one",
+        deleted_steers=["other-sess:steer-1"],
+        steer_ids=[{"steer_id": "steer-1", "text": "continue now"}],
+        session_id="sess-1")
+    assert len([m for m in merged_other if m.get("display_kind") == "steer"]) == 1, (
+        "session_id:steer_id must not match across sessions"
+    )
 
 
 def test_delete_only_drops_most_recent_identical_steer():
