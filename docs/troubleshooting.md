@@ -711,6 +711,25 @@ python3 -c "import agent.memory_manager as m; print('claim_instance:', callable(
 
 ---
 
+## A named profile reports a key as missing that the default profile has
+
+**Symptom.** A chat or a background job (for example title generation or compression) in a named profile reports a provider or tool as not configured, while the default profile works with the same key.
+
+**Why.** With a current Hermes Agent, named profiles no longer inherit keys from the default profile's `.env`. Each profile needs its own.
+
+**Diagnostic commands.** Replace `KEY_NAME` with the key the profile reports as missing, `<name>` with the profile's name, and `~/.hermes` with your Hermes home if it is elsewhere. Each command prints a count, never a value (a missing `.env` prints an error instead).
+
+```bash
+grep -cE '^[[:space:]]*(export[[:space:]]+)?KEY_NAME[[:space:]]*=[[:space:]]*[^[:space:]#]' ~/.hermes/.env                  # set in the default profile's .env?
+grep -cE '^[[:space:]]*(export[[:space:]]+)?KEY_NAME[[:space:]]*=[[:space:]]*[^[:space:]#]' ~/.hermes/profiles/<name>/.env  # set in the named profile's own .env?
+```
+
+**Fix.** Add the key to the named profile's own `.env` (`~/.hermes/profiles/<name>/.env`) as a plain `KEY_NAME=value` line, then restart WebUI.
+
+**When to file a bug.** File a WebUI bug if the key is in the profile's own `.env` or set in its Settings, WebUI was restarted, and the profile still reports the key as missing. If a named profile reads a value that exists only in another profile's `.env`, report it privately through the repository's Security tab ("Report a vulnerability") rather than in a public issue.
+
+---
+
 ## Other troubleshooting
 
 This document grows over time. If a recurring failure mode isn't covered here yet, add it via PR. The format for each entry: **Symptom → Why → Diagnostic commands → Fix → When to file a bug**.

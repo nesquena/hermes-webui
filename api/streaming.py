@@ -15173,6 +15173,8 @@ def _run_agent_streaming(
     _streaming_cron_profile_home_token = None
     _turn_pending_source = 'webui'
     _streaming_hermes_home_override_ctx = (None, None, False)
+    # #9187: the routed Agent secret scope held for the whole turn (None: not bound).
+    _turn_secret_scope_handle = None
     # #8517 all-r2 finding 2: memory runs only on a turn that verifiably holds its
     # session's profile home; set right after the turn-level override below.
     _turn_memory_reason = 'the turn-level profile home was not established'
@@ -15419,6 +15421,15 @@ def _run_agent_streaming(
             _profile_home,
         )
         _streaming_hermes_home_override_ctx = _set_streaming_hermes_home_override(_profile_home)
+        # #9187: a turn for another profile than the process's own runs under that profile's routed
+        # Agent secret scope until the outermost finally (construction, run_conversation, tool
+        # threads that copy the context), so get_secret/get_env_value never fall through to the
+        # server's os.environ: it holds the root .env and values other profiles' saves wrote.
+        try:
+            from api.profiles import bind_routed_profile_secret_scope
+            _turn_secret_scope_handle = bind_routed_profile_secret_scope(_profile_home)
+        except ImportError:
+            _turn_secret_scope_handle = None
         # #8517 all-r2 finding 2: the override set here is held until the outermost
         # finally, across construction AND run_conversation (memory hooks, built-in
         # MEMORY.md writes). A construction-time scope alone does not cover the turn,
@@ -19663,6 +19674,10 @@ def _run_agent_streaming(
         if _acquired_streaming_skill_home_patch_lock:
             _SKILL_HOME_MODULE_PATCH_LOCK.release()
             _acquired_streaming_skill_home_patch_lock = False
+        if _turn_secret_scope_handle is not None:
+            from api.profiles import reset_routed_profile_secret_scope
+            reset_routed_profile_secret_scope(_turn_secret_scope_handle)
+            _turn_secret_scope_handle = None
         _reset_streaming_hermes_home_override(*_streaming_hermes_home_override_ctx)
         # xsession wakeup misroute root fix (Option 1): restore the per-turn
         # session-identity context-locals (reset-token semantics). MUST run on
