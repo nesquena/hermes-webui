@@ -2222,6 +2222,13 @@ function _reappendSteerIndicator(){
     const _k=(s.sessionId||'')+'|'+String(s.text||'').trim().toLowerCase();
     if(!s.permanent && window._steerDrainPromoted && window._steerDrainPromoted.has(_k) && (_steerIsRendered(s)||_steerInlineBoxPresent(s))){ s.permanent=true; s.permSegs=segs; promoted=true; window._steerDrainPromoted.delete(_k); }
   });
+  // Drop promoted entries from the pending list — permanent entries pile
+  // up across turns/sessions otherwise, and _setupSteerResponseWatch
+  // would keep firing _reappendSteerIndicator on every segment.
+  if(promoted){
+    window._steerPending=pending.filter(s=>!s.permanent);
+    if(typeof _renderPendingSteerArea==='function') _renderPendingSteerArea();
+  }
   if(promoted){
     // The relocated badge replaces "Steer processing" with "Steer delivered" once
     // the steer is promoted into the stream. Transient (like the old toast): clear

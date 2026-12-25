@@ -214,6 +214,20 @@ def test_recovery_bar_respects_manual_scroll():
     )
 
 
+def test_promoted_entries_removed_from_pending_list():
+    """Promoted (permanent) steer entries must be removed from
+    window._steerPending — otherwise they pile up across turns/sessions
+    and _setupSteerResponseWatch fires on every segment."""
+    cmds = (REPO / "static" / "commands.js").read_text(encoding="utf-8")
+    assert "window._steerPending=pending.filter(s=>!s.permanent)" in cmds, (
+        "promotion must drop permanent entries from the pending list"
+    )
+    msgs = (REPO / "static" / "messages.js").read_text(encoding="utf-8")
+    assert "window._steerPending=_steerPendingList().filter(s=>!s.permanent)" in msgs, (
+        "settle marking must also drop permanent entries"
+    )
+
+
 def test_inflight_flag_reset_on_early_returns():
     """_inflightSubmittedText must reset on every early return after it
     is set — a stale value swallows a later identical send."""

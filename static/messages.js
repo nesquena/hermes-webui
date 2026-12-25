@@ -7960,6 +7960,8 @@ function _snapToTailIfPinned(snapshot){
           try{
             if(typeof _steerPendingList==='function'){
               _steerPendingList().forEach(s=>{ if(s && s.sessionId===activeSid) s.permanent=true; });
+              // Drop promoted entries so they do not pile up across turns.
+              if(Array.isArray(window._steerPending)) window._steerPending=_steerPendingList().filter(s=>!s.permanent);
               // Re-render the pending box AFTER marking permanent — the
               // _reappendSteerIndicator() render above ran before the
               // marking, so the box still showed the entry as pending
