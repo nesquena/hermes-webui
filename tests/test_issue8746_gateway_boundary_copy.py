@@ -444,7 +444,7 @@ console.log(JSON.stringify({ codes, locales: out }));
 
 @pytest.mark.skipif(NODE is None, reason="node required for locale probe")
 def test_all_fifteen_locales_keys_and_signatures():
-    """All 15 locales have the 4 keys, (2, 3) produce both numbers, no_runs returns string."""
+    """All 16 locales have the 4 keys, (2, 3) produce both numbers, no_runs returns string."""
     proc = subprocess.run(
         [NODE, "-e", _LOCALE_PROBE_JS, str(I18N_JS)],
         capture_output=True,
@@ -453,7 +453,7 @@ def test_all_fifteen_locales_keys_and_signatures():
     )
     assert proc.returncode == 0, proc.stderr
     data = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert len(data["codes"]) == 15
+    assert len(data["codes"]) == 16
 
     for code, keys in data["locales"].items():
         # 1. message_agent(2, 3) contains 2 and 3, and both WebUI and Gateway
