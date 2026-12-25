@@ -2531,6 +2531,7 @@ async function newSession(flash, options={}){
     // #7855: a brand-new session starts with no restored-continuation draft.
     if(typeof _clearRestoredGoalContinuationDraft==='function') _clearRestoredGoalContinuationDraft();
     S._pendingSessionToolsets=null;
+    if(_newSessionInFlight&&data.session&&data.session.session_id) _newSessionInFlight._createdSessionId=data.session.session_id;
     if(_sessionSourceFilter==='cli') _sessionSourceFilter='webui';
     if(typeof _hydrateTodosFromSession==='function') _hydrateTodosFromSession(S.session);
     S.lastUsage={...(data.session.last_usage||{})};
@@ -2648,6 +2649,7 @@ async function newSession(flash, options={}){
     // choice — the delayed completion keeps it and the render re-anchors it.
     if(typeof _retireProjectPickerForExplicitRepaint==='function') _retireProjectPickerForExplicitRepaint(newSessionClaim);
     if(typeof refreshSessionList==='function'){Promise.resolve(refreshSessionList('new-session',{force:true,keepProjectPicker:true})).catch(()=>{})}
+    return data.session;
   })();
   try{
     return await _newSessionInFlight;

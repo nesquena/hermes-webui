@@ -1585,7 +1585,10 @@ function _setComposerAfterCliOnlyExplainer(value,owner){
   const el=$('msg');
   if(owner){
     const currentSid=S.session&&S.session.session_id||null;
-    if(!owner.sid||currentSid!==owner.sid) return;
+    const ownerOnScreen=!!(owner.sid&&(typeof _isSessionCurrentPane==='function'
+      ? _isSessionCurrentPane(owner.sid)
+      : currentSid===owner.sid));
+    if(!ownerOnScreen) return;
     if(el&&String(el.value||'').trim()!==String(owner.text||'').trim()) return;
   }
   if(el){
@@ -1827,6 +1830,80 @@ async function send(){
   // writes after those awaits go through
   // _setComposerAfterCliOnlyExplainer(value,_slashOwner).
   const _slashOwner={sid:S.session&&S.session.session_id||null,text};
+  const _slashStartLoadingSid=(typeof _loadingSessionId!=='undefined'&&_loadingSessionId)||null;
+  const _slashStartLoadGen=(typeof _loadSessionGeneration==='number')?_loadSessionGeneration:null;
+  const _slashStartCreatePromise=(!_slashOwner.sid&&typeof _newSessionInFlight!=='undefined'&&_newSessionInFlight)
+    ? _newSessionInFlight
+    : null;
+  let _slashStartCreateSid=null;
+  if(_slashStartCreatePromise&&typeof _slashStartCreatePromise.then==='function'){
+    _slashStartCreatePromise.then(_c=>{
+      if(_c&&_c.session_id) _slashStartCreateSid=_c.session_id;
+    },()=>{});
+  }
+  const _slashOwnerOnScreen=()=>{
+    if(!_slashOwner.sid) return false;
+    return typeof _isSessionCurrentPane==='function'
+      ? _isSessionCurrentPane(_slashOwner.sid)
+      : !!(S.session&&S.session.session_id===_slashOwner.sid);
+  };
+  const _slashOwnerIsEmptyPane=()=>{
+    if(_slashOwner.sid) return false;
+    if(S.session&&S.session.session_id) return false;
+    if(typeof _loadingSessionId!=='undefined'&&_loadingSessionId){
+      const samePreexistingLoad=_loadingSessionId===_slashStartLoadingSid
+        &&(_slashStartLoadGen===null||typeof _loadSessionGeneration!=='number'||_loadSessionGeneration===_slashStartLoadGen);
+      if(!samePreexistingLoad) return false;
+    }
+    return true;
+  };
+  const _adoptPreexistingEmptyPaneSession=()=>{
+    if(_slashOwner.sid) return _slashOwnerOnScreen();
+    const _createdSid=(_slashStartCreatePromise&&_slashStartCreatePromise._createdSessionId)||_slashStartCreateSid||null;
+    if(_createdSid){
+      _slashOwner.sid=_createdSid;
+      return _slashOwnerOnScreen();
+    }
+    if(_slashStartLoadingSid&&S.session&&S.session.session_id===_slashStartLoadingSid
+      &&!(typeof _loadingSessionId!=='undefined'&&_loadingSessionId)){
+      const _sameLoad=(_slashStartLoadGen===null||typeof _loadSessionGeneration!=='number'||_loadSessionGeneration===_slashStartLoadGen);
+      if(_sameLoad){
+        _slashOwner.sid=_slashStartLoadingSid;
+        return _slashOwnerOnScreen();
+      }
+    }
+    return false;
+  };
+  const _adoptCreatedSlashSession=(_created)=>{
+    const _createdSid=(_created&&_created.session_id)
+      ||((typeof _created==='undefined')&&(S.session&&S.session.session_id)||null);
+    if(!_createdSid) return false;
+    _slashOwner.sid=_createdSid;
+    return _slashOwnerOnScreen();
+  };
+  const _canCreateSlashOwnerSession=()=>{
+    if(_slashOwner.sid) return _slashOwnerOnScreen();
+    if(_adoptPreexistingEmptyPaneSession()) return true;
+    return _slashOwnerIsEmptyPane();
+  };
+  const _pushSlashRows=(rows)=>{
+    if(!_slashOwnerOnScreen()) return false;
+    for(const _row of rows) S.messages.push(_row);
+    renderMessages();
+    return true;
+  };
+  const _slashComposerMatchesOwner=()=>{
+    const _el=$('msg');
+    return !!(_el&&String(_el.value||'').trim()===String(_slashOwner.text||'').trim());
+  };
+  const _clearSlashComposerIfOwner=()=>{
+    if(!_slashOwnerOnScreen()) return;
+    if(_slashComposerMatchesOwner()){
+      const _el=$('msg');
+      _el.value='';autoResize();
+      hideCmdDropdown();
+    }
+  };
   // Slash command intercept -- local commands handled without agent round-trip.
   // We push the user message BEFORE running the handler for echo-worthy
   // commands so chat order is correct: some handlers (e.g. cmdHelp) push
@@ -1839,7 +1916,9 @@ async function send(){
     if(_cmd){
       let _pushedUser=false;
       if(!_cmd.noEcho){
-        if(!S.session){await newSession();}
+        if(!_canCreateSlashOwnerSession()) return;
+        if(!S.session){await newSession().then(_adoptCreatedSlashSession);}
+        if(!_slashOwnerOnScreen()) return;
         S.messages.push({role:'user',content:text,_ts:Date.now()/1000});
         _pushedUser=true;
         renderMessages();
@@ -1852,13 +1931,18 @@ async function send(){
         if(_pushedUser){S.messages.pop();renderMessages();}
         // Fall through to normal send path
       } else {
-        $('msg').value='';autoResize();hideCmdDropdown();return;
+        if(_cmd.noEcho){
+          $('msg').value='';autoResize();hideCmdDropdown();return;
+        }
+        _clearSlashComposerIfOwner();return;
       }
     }
     if(_parsedCmd&&!_cmd){
       if(_parsedCmd.name==='pet'){
-        if(!S.session){await newSession();}
-        S.messages.push({role:'user',content:text,_ts:Date.now()/1000});
+        if(!_canCreateSlashOwnerSession()) return;
+        if(!S.session){await newSession().then(_adoptCreatedSlashSession);}
+        if(!_slashOwnerOnScreen()) return;
+        const _petUserTs=Date.now()/1000;
         let _petOutput=null;
         try{
           _petOutput=typeof handlePetSlashCommand==='function'
@@ -1867,11 +1951,12 @@ async function send(){
         }catch(e){
           _petOutput={handled:false,message:`Desktop Companion command error: ${e&&e.message||e}`};
         }
+        const _petRows=[{role:'user',content:text,_ts:_petUserTs}];
         if(_petOutput&&_petOutput.message){
-          S.messages.push({role:'assistant',content:String(_petOutput.message),_ts:Date.now()/1000});
+          _petRows.push({role:'assistant',content:String(_petOutput.message),_ts:Date.now()/1000});
         }
-        renderMessages();
-        $('msg').value='';autoResize();hideCmdDropdown();return;
+        if(!_pushSlashRows(_petRows)) return;
+        _clearSlashComposerIfOwner();return;
       }
       if(_parsedCmd.name==='sessions' || _parsedCmd.name==='resume'){
         // Open the native WebUI session browser rather than sending as chat text (#6224).
@@ -1880,7 +1965,12 @@ async function send(){
         if(typeof _openProfileSwitchSessionBrowser==='function') _openProfileSwitchSessionBrowser();
         else if(typeof expandSidebar==='function') expandSidebar();
         if(typeof renderSessionList==='function') await renderSessionList();
-        $('msg').value='';autoResize();hideCmdDropdown();return;
+        if(_canCreateSlashOwnerSession()&&_slashComposerMatchesOwner()){
+          const _el=$('msg');
+          _el.value='';autoResize();
+          hideCmdDropdown();
+        }
+        return;
       }
       const _agentCmdMeta=typeof getAgentCommandMetadata==='function'
         ? await getAgentCommandMetadata(_parsedCmd.name)
@@ -1896,24 +1986,30 @@ async function send(){
       // plugin commands all resolve through their own branches, and a bundle
       // command may still be waiting.
       const _registryUnavailable=!!(_agentCmdMeta&&_agentCmdMeta.available===false);
-      if(_agentCmd&&_agentCmd.cli_only){
-        if(!S.session){await newSession(false,{pickerClaimEpoch:_sendProjectPickerClaim});_slashOwner.sid=S.session&&S.session.session_id||null;}
-        S.messages.push({role:'user',content:text,_ts:Date.now()/1000});
-        S.messages.push({role:'assistant',content:cliOnlyCommandResponse(_parsedCmd.name,_agentCmd,_parsedCmd.args),_ts:Date.now()/1000});
-        renderMessages();
-        // Prompt-style commands (plan/review/learn) tell the user their
-        // request is already in the composer, so leave it there, reworded to
-        // keep the command's intent, instead of clearing it (#7683 review
-        // round 3 + UX gate). Clearing it forced a full retype of the prompt.
+      const _finishCliOnlyExplainer=()=>{
+        const _composerUnchanged=_slashComposerMatchesOwner();
+        // Prompt-style commands (plan/review/learn) keep the request in the
+        // composer, reworded to keep the command's intent, so the user sends
+        // it instead of retyping (#7683 review round 3 + UX gate).
         if(typeof isPromptStyleCliOnlyCommand==='function'
            && isPromptStyleCliOnlyCommand(_agentCmd.name||_parsedCmd.name)){
           _setComposerAfterCliOnlyExplainer(typeof promptStyleComposerText==='function'
             ? promptStyleComposerText(_agentCmd.name||_parsedCmd.name,text)
             : text.replace(/^\s*\/\S+\s*/,''),_slashOwner);
-          hideCmdDropdown();
-          return;
+        } else {
+          _setComposerAfterCliOnlyExplainer('',_slashOwner);
         }
-        _setComposerAfterCliOnlyExplainer('',_slashOwner);hideCmdDropdown();return;
+        if(_composerUnchanged) hideCmdDropdown();
+      };
+      if(_agentCmd&&_agentCmd.cli_only){
+        if(!_canCreateSlashOwnerSession()) return;
+        if(!S.session){await newSession(false,{pickerClaimEpoch:_sendProjectPickerClaim}).then(_adoptCreatedSlashSession);}
+        if(!_pushSlashRows([
+          {role:'user',content:text,_ts:Date.now()/1000},
+          {role:'assistant',content:cliOnlyCommandResponse(_parsedCmd.name,_agentCmd,_parsedCmd.args),_ts:Date.now()/1000},
+        ])) return;
+        _finishCliOnlyExplainer();
+        return;
       }
       // Non-dispatchable registry commands (e.g. /agents) must not leak as
       // plain text to the model. Route them through the CLI-only explainer
@@ -1933,27 +2029,21 @@ async function send(){
           ? !_isWebuiDispatchableAgentCommand(_agentCmd)
           : _fallbackNonDispatchableAgentCommandCheck(_agentCmd)
       )){
-        if(!S.session){await newSession(false,{pickerClaimEpoch:_sendProjectPickerClaim});_slashOwner.sid=S.session&&S.session.session_id||null;}
-        S.messages.push({role:'user',content:text,_ts:Date.now()/1000});
-        S.messages.push({role:'assistant',content:cliOnlyCommandResponse(_parsedCmd.name,_agentCmd,_parsedCmd.args),_ts:Date.now()/1000});
-        renderMessages();
-        // Prompt-style commands (plan/review/learn) keep the request in the
-        // composer, reworded to keep the command's intent, so the user sends
-        // it instead of retyping (#7683 review round 3 + UX gate).
-        if(typeof isPromptStyleCliOnlyCommand==='function'
-           && isPromptStyleCliOnlyCommand(_agentCmd.name||_parsedCmd.name)){
-          _setComposerAfterCliOnlyExplainer(typeof promptStyleComposerText==='function'
-            ? promptStyleComposerText(_agentCmd.name||_parsedCmd.name,text)
-            : text.replace(/^\s*\/\S+\s*/,''),_slashOwner);
-          hideCmdDropdown();
-          return;
-        }
-        _setComposerAfterCliOnlyExplainer('',_slashOwner);hideCmdDropdown();return;
+        if(!_canCreateSlashOwnerSession()) return;
+        if(!S.session){await newSession(false,{pickerClaimEpoch:_sendProjectPickerClaim}).then(_adoptCreatedSlashSession);}
+        if(!_pushSlashRows([
+          {role:'user',content:text,_ts:Date.now()/1000},
+          {role:'assistant',content:cliOnlyCommandResponse(_parsedCmd.name,_agentCmd,_parsedCmd.args),_ts:Date.now()/1000},
+        ])) return;
+        _finishCliOnlyExplainer();
+        return;
       }
       const _agentCmdName=String(_agentCmd&&_agentCmd.name||_parsedCmd&&_parsedCmd.name||'').trim().toLowerCase();
       if(_AGENT_COMMANDS_RUN_ON_WEBUI.has(_agentCmdName)){
-        if(!S.session){await newSession(false,{pickerClaimEpoch:_sendProjectPickerClaim});}
-        S.messages.push({role:'user',content:text,_ts:Date.now()/1000});
+        if(!_canCreateSlashOwnerSession()) return;
+        if(!S.session){await newSession(false,{pickerClaimEpoch:_sendProjectPickerClaim}).then(_adoptCreatedSlashSession);}
+        if(!_slashOwnerOnScreen()) return;
+        const _agentUserTs=Date.now()/1000;
         let _agentOutput='(no output)';
         try{
           _agentOutput=typeof executeAgentCommand==='function'
@@ -1962,13 +2052,17 @@ async function send(){
         }catch(e){
           _agentOutput=`Agent command error: ${e&&e.message||e}`;
         }
-        S.messages.push({role:'assistant',content:String(_agentOutput||'(no output)'),_ts:Date.now()/1000});
-        renderMessages();
-        $('msg').value='';autoResize();hideCmdDropdown();return;
+        if(!_pushSlashRows([
+          {role:'user',content:text,_ts:_agentUserTs},
+          {role:'assistant',content:String(_agentOutput||'(no output)'),_ts:Date.now()/1000},
+        ])) return;
+        _clearSlashComposerIfOwner();return;
       }
       if(_agentCmd&&_agentCmd.category==='Plugin'){
-        if(!S.session){await newSession(false,{pickerClaimEpoch:_sendProjectPickerClaim});}
-        S.messages.push({role:'user',content:text,_ts:Date.now()/1000});
+        if(!_canCreateSlashOwnerSession()) return;
+        if(!S.session){await newSession(false,{pickerClaimEpoch:_sendProjectPickerClaim}).then(_adoptCreatedSlashSession);}
+        if(!_slashOwnerOnScreen()) return;
+        const _pluginUserTs=Date.now()/1000;
         let _pluginOutput='(no output)';
         try{
           _pluginOutput=typeof executeAgentPluginCommand==='function'
@@ -1977,49 +2071,88 @@ async function send(){
         }catch(e){
           _pluginOutput=`Plugin command error: ${e&&e.message||e}`;
         }
-        S.messages.push({role:'assistant',content:String(_pluginOutput||'(no output)'),_ts:Date.now()/1000});
-        renderMessages();
-        $('msg').value='';autoResize();hideCmdDropdown();return;
+        if(!_pushSlashRows([
+          {role:'user',content:text,_ts:_pluginUserTs},
+          {role:'assistant',content:String(_pluginOutput||'(no output)'),_ts:Date.now()/1000},
+        ])) return;
+        _clearSlashComposerIfOwner();return;
       }
       if(_agentCmdName==='moa'){
         const _moaArgs=(text.split(/\s+/).slice(1).join(' ')||'').trim();
-        if(!S.session){await newSession(false,{pickerClaimEpoch:_sendProjectPickerClaim});}
+        if(_slashOwner.sid&&!_slashOwnerOnScreen()) return;
+        const _moaUserTs=Date.now()/1000;
         if(!_moaArgs){
+          if(!_canCreateSlashOwnerSession()) return;
+          if(!S.session){await newSession(false,{pickerClaimEpoch:_sendProjectPickerClaim}).then(_adoptCreatedSlashSession);}
+          if(!_slashOwnerOnScreen()) return;
           let _moaUsage='/moa <prompt>';
           try{const _moaCfgU=await api('/api/commands/moa/resolve');_moaUsage=_moaCfgU.usage||_moaUsage;}catch(_eu){}
-          S.messages.push({role:'user',content:text,_ts:Date.now()/1000});
-          S.messages.push({role:'assistant',content:_moaUsage,_ts:Date.now()/1000});
-          renderMessages();$('msg').value='';autoResize();hideCmdDropdown();return;
+          if(!_pushSlashRows([
+            {role:'user',content:text,_ts:_moaUserTs},
+            {role:'assistant',content:_moaUsage,_ts:Date.now()/1000},
+          ])) return;
+          _clearSlashComposerIfOwner();return;
+        }
+        // Keep a session created for /moa <args> local so error rows never
+        // leak into another chat while a succeeding empty-pane /moa still
+        // preserves #9498's pending-chat queue behavior.
+        _adoptPreexistingEmptyPaneSession();
+        if(_slashOwner.sid&&!_slashOwnerOnScreen()) return;
+        let _moaCreatedSid=null;
+        if(!S.session){
+          if(!_slashOwnerIsEmptyPane()) return;
+          await newSession(false,{pickerClaimEpoch:_sendProjectPickerClaim}).then(_c=>{
+            _moaCreatedSid=(_c&&_c.session_id)||((typeof _c==='undefined')&&(S.session&&S.session.session_id)||null);
+          });
         }
         try{
           await api('/api/commands/moa/resolve');
+          if(_slashOwner.sid&&!_slashOwnerOnScreen()) return;
           _slashDisplayTextOverride=text;
           text=_moaArgs;
           _pendingMoaConfig=true;
         }catch(_e){
-          S.messages.push({role:'user',content:text,_ts:Date.now()/1000});
-          S.messages.push({role:'assistant',content:'MoA unavailable: '+(_e&&_e.message||_e),_ts:Date.now()/1000});
-          renderMessages();$('msg').value='';autoResize();hideCmdDropdown();return;
+          if(!_slashOwner.sid&&_moaCreatedSid) _slashOwner.sid=_moaCreatedSid;
+          if(!_pushSlashRows([
+            {role:'user',content:text,_ts:_moaUserTs},
+            {role:'assistant',content:'MoA unavailable: '+(_e&&_e.message||_e),_ts:Date.now()/1000},
+          ])) return;
+          _clearSlashComposerIfOwner();return;
         }
       }
       const _bundleCmd=!_agentCmd&&typeof getBundleCommandMetadata==='function'
         ? await getBundleCommandMetadata(_parsedCmd.name)
         : null;
       if(_bundleCmd){
+        if(!_canCreateSlashOwnerSession()) return;
+        const _bundleUserTs=Date.now()/1000;
         try{
           const _bundleResolved=typeof resolveBundleCommand==='function'
             ? await resolveBundleCommand(text,_bundleCmd)
             : null;
+          const _bundleCreatedSid=_bundleCmd&&_bundleCmd._createdSessionId||null;
+          if(typeof _bundleCmd==='object'&&_bundleCmd) delete _bundleCmd._createdSessionId;
+          if(!_slashOwner.sid&&_bundleCreatedSid){
+            _slashOwner.sid=_bundleCreatedSid;
+          }
+          if(_slashOwner.sid&&!_slashOwnerOnScreen()) return;
           const _bundleMessage=String(_bundleResolved&&_bundleResolved.message||'').trim();
           if(!_bundleMessage) throw new Error('Bundle command runtime returned no invocation text.');
           _slashDisplayTextOverride=text;
           text=_bundleMessage;
         }catch(e){
-          if(!S.session){await newSession(false,{pickerClaimEpoch:_sendProjectPickerClaim});}
-          S.messages.push({role:'user',content:text,_ts:Date.now()/1000});
-          S.messages.push({role:'assistant',content:`Bundle command error: ${e&&e.message||e}`,_ts:Date.now()/1000});
-          renderMessages();
-          $('msg').value='';autoResize();hideCmdDropdown();return;
+          const _bundleCreatedSid=_bundleCmd&&_bundleCmd._createdSessionId||null;
+          if(typeof _bundleCmd==='object'&&_bundleCmd) delete _bundleCmd._createdSessionId;
+          if(!_slashOwner.sid&&_bundleCreatedSid){
+            _slashOwner.sid=_bundleCreatedSid;
+          }
+          if(!_canCreateSlashOwnerSession()) return;
+          if(!S.session){await newSession(false,{pickerClaimEpoch:_sendProjectPickerClaim}).then(_adoptCreatedSlashSession);}
+          if(!_pushSlashRows([
+            {role:'user',content:text,_ts:_bundleUserTs},
+            {role:'assistant',content:`Bundle command error: ${e&&e.message||e}`,_ts:Date.now()/1000},
+          ])) return;
+          _clearSlashComposerIfOwner();return;
         }
       }
       // #7683 [CORE]: the fail-closed guard runs LAST, after every dispatch
@@ -2056,16 +2189,21 @@ async function send(){
           ? (await loadSkillCommands()).find(skill => _skillVariants.includes(skill.name))
           : null;
       if(_commandShapedSlashName&&!_bundleCmd&&!_skillCmd&&_registryUnavailable&&_agentCmdName!=='moa'){
-        if(!S.session){await newSession(false,{pickerClaimEpoch:_sendProjectPickerClaim});}
-        S.messages.push({role:'user',content:text,_ts:Date.now()/1000});
-        S.messages.push({role:'assistant',content:'Command metadata is temporarily unavailable — please try again.',_ts:Date.now()/1000});
-        renderMessages();
+        if(!_canCreateSlashOwnerSession()) return;
+        if(!S.session){await newSession(false,{pickerClaimEpoch:_sendProjectPickerClaim}).then(_adoptCreatedSlashSession);}
+        if(!_pushSlashRows([
+          {role:'user',content:text,_ts:Date.now()/1000},
+          {role:'assistant',content:'Command metadata is temporarily unavailable — please try again.',_ts:Date.now()/1000},
+        ])) return;
         // Keep the text in the composer so "try again" is one keypress
         // instead of a retype (#8717). Mark it dismissed: a slash-command
         // loader that lands late must not reopen the list on that same text,
         // or the next Enter picks a match instead of retrying.
-        if(typeof markSlashDropdownDismissed==='function') markSlashDropdownDismissed();
-        hideCmdDropdown();return;
+        if(_slashComposerMatchesOwner()){
+          if(typeof markSlashDropdownDismissed==='function') markSlashDropdownDismissed();
+          hideCmdDropdown();
+        }
+        return;
       }
     }
   }
