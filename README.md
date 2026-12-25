@@ -383,6 +383,16 @@ and keeps the first plain line(s) as the goal. `/goal gate …` is refused with 
 gates rerun shell commands after every turn and WebUI has no rule yet for who may add them.
 Use `/goal -- <text>` for a goal that starts with a control word such as `gate` or `pause`.
 
+`/subgoal` manages criteria attached to an existing goal. `/subgoal` alone lists them;
+`/subgoal <text>` appends one; `/subgoal remove <index>` drops one by its 1-based index;
+`/subgoal clear` drops them all. Criteria never replace the parent goal, never change its
+turn budget, and never start a run: the agent reads them at the next turn boundary, and the
+judge must see every criterion satisfied before it may report the goal done. The command
+needs an active goal (`/goal <text>` first) and an Agent whose goal state carries subgoals.
+With `HERMES_WEBUI_RUNTIME_ADAPTER=runner-local` it returns HTTP 501 (`status: unsupported`)
+without touching goal state, and an older Agent without subgoal support returns the same
+unsupported response instead of silently accepting criteria it would never evaluate.
+
 Server-initiated turns retain the pre-session stale-Agent-runtime barrier. It
 runs before loading the session; named-profile alias and Gateway routing happen
 only after admission. A stale default local runtime can therefore reject a wakeup
