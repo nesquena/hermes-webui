@@ -775,6 +775,7 @@ def truncate_context_for_display_keep(
     keep: int,
     *,
     return_boundary_index: bool = False,
+    drop_when_only_unkept_match: bool = False,
 ) -> list:
     """Align model context with display prefix ``full_messages[:keep]``."""
     def _result(rows, boundary_index=None):
@@ -1064,6 +1065,26 @@ def truncate_context_for_display_keep(
                 if resolved is not None:
                     return _result(ctx[:resolved + 1], resolved)
 
+    # When the caller opts into dropping stale compressed context (truncate/edit),
+    # and alignment found zero kept rows in ``ctx`` while at least one removed
+    # row (>= keep) did match in ``ctx``, the cut lands strictly before the
+    # context's kept tail. Keeping the fallback prefix would retain removed
+    # rows and/or a summary describing removed turns (#9745). Return ``[]`` so
+    # ``_session_context_messages`` falls back to the truncated ``session.messages``.
+    if (
+        drop_when_only_unkept_match
+        and keep < len(msgs)
+        and not any(
+            matches[i] is not None or ambiguous_matches[i] is not None
+            for i in range(keep)
+        )
+        and any(
+            matches[i] is not None or ambiguous_matches[i] is not None
+            for i in range(keep, len(msgs))
+        )
+    ):
+        return _result([])
+
     # Final fallback preserves #5096 behavior when alignment is unreliable
     # (no display row resolved to a context index, or keep >= len(msgs)).
     prefix_len = max(0, len(ctx) - len(msgs))
@@ -1094,6 +1115,7 @@ def truncate_session_at_keep(session, keep: int) -> tuple[int, int]:
             session.context_messages,
             full_messages,
             keep,
+            drop_when_only_unkept_match=True,
         )
     session.truncation_watermark = _truncation_watermark_for(session.messages)
     session.truncation_boundary = session.truncation_watermark
