@@ -19000,9 +19000,21 @@ def handle_get(handler, parsed) -> bool:
             if reasoning_session is not None:
                 from api.profiles import get_hermes_home_for_profile
 
+                profile_home = get_hermes_home_for_profile(
+                    getattr(reasoning_session, "profile", None) or "default"
+                )
+                effort_kwargs["profile_home"] = profile_home
+                session_effort = getattr(reasoning_session, "reasoning_effort", None)
+                if getattr(reasoning_session, "reasoning_effort_inherited", False):
+                    # Inherited profile default, not a saved pick: resolve it
+                    # for the requested model (greptile P1, 2026-12-18).
+                    session_effort = None
                 effort_kwargs["effort_override"] = effective_session_reasoning_effort(
-                    getattr(reasoning_session, "reasoning_effort", None),
-                    get_hermes_home_for_profile(getattr(reasoning_session, "profile", None)),
+                    session_effort,
+                    profile_home,
+                    model_id=model_id,
+                    provider_id=provider_id,
+                    base_url=base_url,
                 )
         return j(
             handler,
@@ -20896,6 +20908,7 @@ def handle_post(handler, parsed) -> bool:
                 model=session.model,
                 model_provider=session.model_provider,
                 reasoning_effort=getattr(session, "reasoning_effort", None),
+                reasoning_effort_inherited=getattr(session, "reasoning_effort_inherited", False),
                 messages=copy.deepcopy(copy_messages),
                 tool_calls=copy.deepcopy(session.tool_calls),
                 # Reset ephemeral / per-session-instance flags. Duplicating an
@@ -21165,6 +21178,9 @@ def handle_post(handler, parsed) -> bool:
                             # baseline. Memory changes only after the write
                             # lands; the persisted previous value is returned
                             # for the rollbacks below.
+                            previous_effort_inherited = getattr(
+                                reasoning_session, "reasoning_effort_inherited", False
+                            )
                             previous_effort = set_session_reasoning_effort(
                                 reasoning_session, normalized_effort
                             )
@@ -21182,6 +21198,7 @@ def handle_post(handler, parsed) -> bool:
                                 # new value.
                                 set_session_reasoning_effort(
                                     reasoning_session, previous_effort, profile=saved_profile,
+                                    inherited=previous_effort_inherited,
                                 )
                             except Exception:
                                 logger.warning(
@@ -21194,12 +21211,27 @@ def handle_post(handler, parsed) -> bool:
                         try:
                             from api.profiles import get_hermes_home_for_profile
 
+                            # #7170 (droopanu, 2026-11-06): pass the request's
+                            # model context so the per-model
+                            # ``agent.reasoning_overrides`` entry is updated on
+                            # this path too. Without it a stale override (e.g.
+                            # ``gpt-5.4: low``) kept winning for later sessions
+                            # of that model, and "Default" did not clear it.
+                            # The model/provider arguments are POSITIONAL so a
+                            # test double of the shape ``lambda effort, *_a``
+                            # keeps working.
                             write_reasoning_effort(
-                                effort, get_hermes_home_for_profile(reasoning_profile)
+                                effort,
+                                get_hermes_home_for_profile(reasoning_profile),
+                                model_id,
+                                provider_id,
                             )
                         except Exception:
                             try:
-                                set_session_reasoning_effort(reasoning_session, previous_effort)
+                                set_session_reasoning_effort(
+                                    reasoning_session, previous_effort,
+                                    inherited=previous_effort_inherited,
+                                )
                             except Exception:
                                 # The sidecar and memory kept the new value;
                                 # surface the original profile-write error.
@@ -21230,6 +21262,7 @@ def handle_post(handler, parsed) -> bool:
                         provider_id=provider_id,
                         base_url=base_url,
                         effort_override=normalized_effort,
+                        profile_home=get_hermes_home_for_profile(reasoning_profile or "default"),
                     ),
                 )
             return bad(handler, "reasoning: must supply 'display' or 'effort'")
@@ -22368,6 +22401,7 @@ def handle_post(handler, parsed) -> bool:
             model=source.model,
             model_provider=getattr(source, "model_provider", None),
             reasoning_effort=getattr(source, "reasoning_effort", None),
+            reasoning_effort_inherited=getattr(source, "reasoning_effort_inherited", False),
             profile=getattr(source, "profile", None),
             title=branch_title,
             messages=copy.deepcopy(forked_messages),  # detached: child settlement must not edit source rows
@@ -29671,6 +29705,7 @@ def _handle_btw(handler, body):
     )
     # Inherit the parent's session-owned effort alongside its model.
     ephemeral.reasoning_effort = getattr(s, 'reasoning_effort', None)
+    ephemeral.reasoning_effort_inherited = getattr(s, 'reasoning_effort_inherited', False)
     # Copy conversation history for context (agent reads from messages)
     ephemeral.messages = list(s.messages or [])
     ephemeral.title = f"btw: {question[:60]}"
@@ -29757,6 +29792,7 @@ def _handle_background(handler, body):
         profile=getattr(s, 'profile', None),
     )
     bg.reasoning_effort = getattr(s, 'reasoning_effort', None)
+    bg.reasoning_effort_inherited = getattr(s, 'reasoning_effort_inherited', False)
     bg.title = f"bg: {prompt[:60]}"
     bg.save()
     from api.session_ops import snapshot_session_state
@@ -30658,6 +30694,19 @@ def _start_regeneration_stream_locked(
             "goal_related": goal_related,
         }
         worker_kwargs["regeneration"] = True
+        # #7170: same dispatch-time session-profile config snapshot as the
+        # normal /api/chat/start path — the detached gateway worker must not
+        # resolve config on its own thread (ambient profile leak).
+        from api.gateway_chat import (
+            _gateway_session_endpoint,
+            _gateway_session_env,
+            _gateway_session_owner_cfg,
+        )
+
+        worker_kwargs["session_cfg"] = _gateway_session_owner_cfg(s)
+        # Capture the address and its matching key as one decision.
+        worker_kwargs["session_base_url"], worker_kwargs["session_api_key"] = _gateway_session_endpoint(s)
+        worker_kwargs["session_env"] = _gateway_session_env(s)
     else:
         worker_kwargs = _local_agent_worker_kwargs(
             model_provider=model_provider,
@@ -31321,6 +31370,24 @@ def _start_chat_stream_for_session(
                         from api.gateway_chat import _mark_gateway_run_starting
 
                         _mark_gateway_run_starting(stream_id)
+                        # #7170: capture the session-owning profile's config
+                        # snapshot at dispatch time (the request thread) and hand
+                        # it to the detached gateway worker, which uses it for
+                        # per-model reasoning override selection and
+                        # model-capability coercion. The worker cannot resolve
+                        # config itself — a detached thread has no per-request
+                        # profile context and would read the process-global
+                        # profile instead.
+                        from api.gateway_chat import (
+                            _gateway_session_endpoint,
+                            _gateway_session_env,
+                            _gateway_session_owner_cfg,
+                        )
+
+                        worker_kwargs["session_cfg"] = _gateway_session_owner_cfg(s)
+                        # Capture the address and its matching key as one decision.
+                        worker_kwargs["session_base_url"], worker_kwargs["session_api_key"] = _gateway_session_endpoint(s)
+                        worker_kwargs["session_env"] = _gateway_session_env(s)
                     thr = threading.Thread(
                         target=worker_target,
                         args=(s.session_id, msg, model, workspace, stream_id, attachments),
@@ -32160,6 +32227,7 @@ def _handle_session_compression_recovery_start(handler, body):
                 model=getattr(source, "model", None),
                 model_provider=getattr(source, "model_provider", None),
                 reasoning_effort=getattr(source, "reasoning_effort", None),
+                reasoning_effort_inherited=getattr(source, "reasoning_effort_inherited", False),
                 messages=[],
                 tool_calls=[],
                 pinned=False,
@@ -38263,11 +38331,17 @@ def _handle_session_import(handler, body):
             reasoning_effort = api_config.normalize_reasoning_effort(reasoning_effort)
         except ValueError:
             reasoning_effort = None
+    # Round-trip the provenance flag: an export of a session whose effort was
+    # only the inherited profile default (reasoning_effort_inherited=True) must
+    # not come back as an explicit pick that survives a model switch. Absent
+    # (old exports) keeps the historical explicit-pick reading.
+    reasoning_effort_inherited = bool(body.get("reasoning_effort_inherited")) if reasoning_effort is not None else False
     s = Session(
         title=title,
         workspace=workspace,
         model=model,
         reasoning_effort=reasoning_effort,
+        reasoning_effort_inherited=reasoning_effort_inherited,
         messages=messages,
         tool_calls=strip_public_internal_fields(raw_tool_calls),
         profile=get_active_profile_name(),

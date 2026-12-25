@@ -1864,6 +1864,7 @@ class Session:
                  model=DEFAULT_MODEL,
                  model_provider=None,
                  reasoning_effort=None,
+                 reasoning_effort_inherited: bool=False,
                  messages=None, created_at=None, updated_at=None,
                  tool_calls=None, pinned: bool=False, archived: bool=False,
                  project_id: str=None, profile=None,
@@ -1951,6 +1952,13 @@ class Session:
         # The effort this object last loaded or saved; save() uses it to tell
         # an own change from a stale snapshot (#7881).
         self._reasoning_effort_saved = self.reasoning_effort
+        # True while reasoning_effort is only the profile default snapshotted
+        # at creation (#7881), not a user pick. Readers resolve an inherited
+        # snapshot against the current model instead of treating it as a saved
+        # pick, so switching models picks up the new model's override/default
+        # (greptile P1, 2026-12-18).
+        self.reasoning_effort_inherited = bool(reasoning_effort_inherited)
+        self._reasoning_effort_inherited_saved = self.reasoning_effort_inherited
         # #5979: signature of the model the user DELIBERATELY picked this session
         # (``"<model>\x1f<provider>"``), or None. Used by the streaming resolver
         # to preserve a custom-proxy vendor namespace on a COLD catalog ONLY when
@@ -2188,6 +2196,10 @@ class Session:
                 # return) or failed (raise) save below cannot leave the
                 # adopted value looking like this object's own change.
                 self._reasoning_effort_saved = on_disk
+                on_disk_inherited = _persisted_reasoning_effort_inherited(self.path)
+                if on_disk_inherited is not _REASONING_EFFORT_ABSENT:
+                    self.reasoning_effort_inherited = on_disk_inherited
+                    self._reasoning_effort_inherited_saved = on_disk_inherited
         # #8399: the share pair carries the same stale-snapshot class, and a
         # writer that resolved its copy before a share create/revoke and saves
         # after it puts its own older pair back -- orphaning a live snapshot on
@@ -2231,7 +2243,7 @@ class Session:
         # without parsing the full messages array (which may be 400KB+).
         # Fields are listed in the order they should appear in the JSON file.
         METADATA_FIELDS = [
-            'session_id', 'title', 'workspace', 'created_workspace', 'model', 'model_provider', 'reasoning_effort', 'model_explicit_pick_signature', 'created_at', 'updated_at',
+            'session_id', 'title', 'workspace', 'created_workspace', 'model', 'model_provider', 'reasoning_effort', 'reasoning_effort_inherited', 'model_explicit_pick_signature', 'created_at', 'updated_at',
             'pinned', 'archived', 'project_id', 'profile',
             'input_tokens', 'output_tokens', 'estimated_cost',
             'cache_read_tokens', 'cache_write_tokens',
@@ -2273,6 +2285,7 @@ class Session:
             )
         meta = {k: getattr(self, k, None) for k in METADATA_FIELDS}
         written_reasoning_effort = meta.get('reasoning_effort')
+        written_reasoning_effort_inherited = bool(meta.get('reasoning_effort_inherited'))
         # #5854: message_count and a compact anchor-scene fingerprint go in the
         # metadata prefix (BEFORE messages) so load_metadata_only() and the
         # sidebar-poll freshness check never have to parse the full (250-480KB)
@@ -2570,6 +2583,7 @@ class Session:
         # The value this save actually wrote, not one set on the live object
         # after the payload was built.
         self._reasoning_effort_saved = written_reasoning_effort
+        self._reasoning_effort_inherited_saved = written_reasoning_effort_inherited
         self._share_token_saved = self.share_token
         self._share_created_at_saved = self.share_created_at
 
@@ -6523,6 +6537,41 @@ def _persisted_reasoning_effort(path):
     return _normalize_persisted_reasoning_effort(data['reasoning_effort'])
 
 
+def _persisted_reasoning_effort_inherited(path):
+    """The sidecar's persisted ``reasoning_effort_inherited`` flag.
+
+    Same absence contract as :func:`_persisted_reasoning_effort`: only a
+    missing file or a parsed sidecar without the key returns
+    ``_REASONING_EFFORT_ABSENT`` (legacy sidecars predate the flag). A sidecar
+    that exists but cannot be read raises OSError so save() fails closed.
+    """
+    parsed = None
+    try:
+        raw = _read_metadata_json_prefix(path)
+        parsed = json.loads(raw) if raw else None
+    except FileNotFoundError:
+        return _REASONING_EFFORT_ABSENT
+    except (OSError, ValueError):
+        parsed = None
+    if isinstance(parsed, dict) and 'reasoning_effort_inherited' in parsed:
+        return bool(parsed['reasoning_effort_inherited'])
+    try:
+        text = Path(path).read_text(encoding='utf-8')
+    except FileNotFoundError:
+        return _REASONING_EFFORT_ABSENT
+    except UnicodeDecodeError:
+        text = None
+    data = None
+    if text is not None:
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
+    if not isinstance(data, dict) or 'reasoning_effort_inherited' not in data:
+        return _REASONING_EFFORT_ABSENT
+    return bool(data['reasoning_effort_inherited'])
+
+
 _SHARE_FIELDS_ABSENT = object()
 
 
@@ -6658,7 +6707,7 @@ def _set_sidecar_metadata_fields(data: dict, fields: dict) -> dict:
 _KEEP_PERSISTED_PROFILE = object()
 
 
-def _write_persisted_reasoning_effort(sid, value, identity_source=None, profile=_KEEP_PERSISTED_PROFILE):
+def _write_persisted_reasoning_effort(sid, value, identity_source=None, profile=_KEEP_PERSISTED_PROFILE, inherited=False):
     """Replace ONLY ``reasoning_effort`` in ``sid``'s LATEST sidecar (#7881).
 
     The caller holds ``_session_persist_lock(sid)``, so no save can land
@@ -6691,7 +6740,10 @@ def _write_persisted_reasoning_effort(sid, value, identity_source=None, profile=
     if not isinstance(data, dict):
         return None
     previous = _normalize_persisted_reasoning_effort(data.get('reasoning_effort'))
-    fields = {'reasoning_effort': value}
+    fields = {
+        'reasoning_effort': value,
+        'reasoning_effort_inherited': bool(inherited),
+    }
     if profile is not _KEEP_PERSISTED_PROFILE:
         fields['profile'] = profile
     if (
@@ -6748,7 +6800,7 @@ def _write_persisted_reasoning_effort(sid, value, identity_source=None, profile=
     return previous, data
 
 
-def set_session_reasoning_effort(session_id_or_session, value, *, profile=_KEEP_PERSISTED_PROFILE):
+def set_session_reasoning_effort(session_id_or_session, value, *, profile=_KEEP_PERSISTED_PROFILE, inherited=False):
     """Persist an explicit reasoning-effort pick for one session (#7881).
 
     Writes only ``reasoning_effort`` against the LATEST sidecar under the
@@ -6796,26 +6848,35 @@ def set_session_reasoning_effort(session_id_or_session, value, *, profile=_KEEP_
         if session is None:
             session = cached
         result = _write_persisted_reasoning_effort(
-            sid, normalized, identity_source=session, profile=profile,
+            sid, normalized, identity_source=session, profile=profile, inherited=inherited,
         )
         if result is None:
             if session is None:
                 raise KeyError(sid)
             previous = getattr(session, 'reasoning_effort', None)
             previous_baseline = getattr(session, '_reasoning_effort_saved', previous)
+            previous_inherited = getattr(session, 'reasoning_effort_inherited', False)
+            previous_inherited_baseline = getattr(
+                session, '_reasoning_effort_inherited_saved', previous_inherited
+            )
             session.reasoning_effort = normalized
+            session.reasoning_effort_inherited = bool(inherited)
             try:
                 # A preference change is not conversation activity.
                 session.save(touch_updated_at=False)
             except Exception:
                 session.reasoning_effort = previous
                 session._reasoning_effort_saved = previous_baseline
+                session.reasoning_effort_inherited = previous_inherited
+                session._reasoning_effort_inherited_saved = previous_inherited_baseline
                 raise
         else:
             previous = result[0]
         for target in {id(o): o for o in (session, cached) if o is not None}.values():
             target.reasoning_effort = normalized
             target._reasoning_effort_saved = normalized
+            target.reasoning_effort_inherited = bool(inherited)
+            target._reasoning_effort_inherited_saved = bool(inherited)
         return previous
 
 
@@ -7999,12 +8060,20 @@ def _profile_default_model_state(profile=None):
     return default_model or get_effective_default_model(), default_provider
 
 
-def _profile_default_reasoning_effort(profile=None):
+def _profile_default_reasoning_effort(
+    profile=None,
+    *,
+    model_id=None,
+    provider_id=None,
+):
     """Return the profile reasoning preference for a newly-created session."""
     try:
         from api.profiles import get_hermes_home_for_profile
         return _cfg.effective_session_reasoning_effort(
-            None, get_hermes_home_for_profile(profile),
+            None,
+            get_hermes_home_for_profile(profile),
+            model_id=model_id,
+            provider_id=provider_id,
         )
     except Exception:
         # Stay legacy (None) so the turn-time fallback still reads the profile
@@ -8059,7 +8128,12 @@ def new_session(workspace=None, model=None, profile=None, model_provider=None, p
         workspace=workspace_path or get_last_workspace(profile=profile),
         model=effective_model,
         model_provider=effective_model_provider,
-        reasoning_effort=_profile_default_reasoning_effort(profile),
+        reasoning_effort=_profile_default_reasoning_effort(
+            profile,
+            model_id=effective_model,
+            provider_id=effective_model_provider,
+        ),
+        reasoning_effort_inherited=True,
         profile=profile,
         project_id=project_id,
         personality=None,
