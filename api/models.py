@@ -10490,6 +10490,7 @@ def import_cli_session(
     created_at=None,
     updated_at=None,
     parent_session_id=None,
+    workspace=None,
 ):
     """Create a new WebUI session populated with CLI/agent messages.
 
@@ -10500,7 +10501,7 @@ def import_cli_session(
     s = Session(
         session_id=session_id,
         title=title,
-        workspace=get_last_workspace(profile=profile),
+        workspace=workspace or get_last_workspace(profile=profile),
         model=model,
         messages=messages,
         profile=profile,
@@ -12451,10 +12452,13 @@ def _load_cli_sessions_uncached(
         else:
             _archived = bool(row.get('archived'))
         _display_title = _title or f'{_source.title()} Session'
+        # A cold import uses this projection before the first sidecar exists.
+        # Its workspace must follow the conversation even after a project switch.
+        recorded_cwd = row.get('cwd') if _source in ('local', 'desktop', 'tui', 'cli') else None
         cli_session = {
             'session_id': sid,
             'title': _display_title,
-            'workspace': _cli_workspace(),
+            'workspace': recorded_cwd or _cli_workspace(),
             'model': row['model'] or None,
             'message_count': row['message_count'] or row['actual_message_count'] or 0,
             'created_at': row['started_at'],

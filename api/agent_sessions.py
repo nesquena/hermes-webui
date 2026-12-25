@@ -829,7 +829,7 @@ def _project_agent_session_rows(rows: list[dict]) -> list[dict]:
         # touched standalone sessions — exactly the inverse of what a user
         # expects from "Show agent sessions" sorted by activity.
         for key in (
-            'id', 'model', 'message_count', 'actual_message_count', 'actual_user_message_count',
+            'id', 'model', 'cwd', 'message_count', 'actual_message_count', 'actual_user_message_count',
             'ended_at', 'end_reason', 'last_activity', 'archived',
         ):
             if key in tip:
@@ -1003,6 +1003,7 @@ def read_importable_agent_session_rows(
         platform_expr = _optional_col('platform', session_cols)
         archived_expr = _optional_col('archived', session_cols)
         project_id_expr = _optional_col('project_id', session_cols)
+        cwd_expr = _optional_col('cwd', session_cols)
         # Older/minimal state.db schemas can have NO ``messages`` table at all,
         # or a ``messages`` table without a ``session_id`` / ``timestamp`` column.
         # The projection SQL below joins ``messages`` and aggregates
@@ -1209,6 +1210,7 @@ def read_importable_agent_session_rows(
                    {origin_user_id_expr},
                    {platform_expr},
                    {project_id_expr},
+                   {cwd_expr},
                    {parent_expr},
                    {ended_expr},
                    {end_reason_expr},
