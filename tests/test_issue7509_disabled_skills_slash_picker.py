@@ -327,6 +327,33 @@ def test_both_profile_switch_paths_drop_the_slash_skill_caches():
         assert invalidate_call > switch_call, f"{label}: caches dropped before the switch request"
 
 
+def test_unavailable_catalog_is_retried_by_both_skill_loaders(monkeypatch):
+    from tests.test_skills_module_missing import _get_skills
+
+    try:
+        unavailable = _get_skills(monkeypatch, ModuleNotFoundError(name="agent"))
+    except ModuleNotFoundError:
+        # Earlier servers return HTTP 500, which the browser API rejects.
+        unavailable = None
+    result = _run_commands_js(
+        f"const unavailable = {json.dumps(unavailable)};" + """
+        const healthy = api;
+        api = async () => {
+          if (!unavailable) throw new Error('HTTP 500');
+          return unavailable;
+        };
+        await loadSkillCommands();
+        await _loadSlashSkillSubArgs();
+        api = healthy;
+        const commands = await loadSkillCommands();
+        const names = await _loadSlashSkillSubArgs();
+        return {commands: commands.map(c => c.name), names};
+        """,
+        MIXED_SKILLS,
+    )
+    assert result == {"commands": ["alpha-legacy", "gamma-live"], "names": ["alpha-legacy", "gamma-live"]}
+
+
 def test_transient_skills_failure_does_not_wedge_the_picker():
     """A failed /api/skills must not latch an empty cache as authoritative.
 

@@ -392,6 +392,7 @@ before the session's named-profile Gateway ownership is known.
 - **Chat** -- session list, search, pin, archive, projects, new conversation
 - **Tasks** -- view, create, edit, run, pause/resume, delete cron jobs; run history; completion alerts; a **Scripts** subtab for a read-only browse of the profile's `~/.hermes/scripts/` directory (see [docs/scripts-panel.md](docs/scripts-panel.md))
 - **Skills** -- list all skills by category, search, preview, create/edit/delete; linked files viewer
+  - When the Agent skills modules are missing, the panel reports that skills are unavailable. `GET /api/skills` returns an empty list with `skills_unavailable: true`. Opening the picker again retries the catalog.
 - **Memory** -- view and edit MEMORY.md and USER.md inline
 - **Profiles** -- create, switch, delete agent profiles; clone config
 - **Todos** -- live task list from the current session; hidden while the in-chat task list toggle is on, which also disables the workspace-panel Todos tab
