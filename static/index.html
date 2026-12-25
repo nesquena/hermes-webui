@@ -1073,6 +1073,14 @@
               <input type="hidden" id="settingsFontSize" value="default">
             </div>
             <div class="settings-field">
+              <label data-i18n="settings_label_icon_tint">App icon tint</label>
+              <div style="display:flex;align-items:center;gap:10px;margin-top:4px">
+                <input type="color" id="settingsIconTint" value="#08EBF1" oninput="_pickIconTint(this.value)" style="width:40px;height:28px;padding:0;border:1px solid var(--border2);border-radius:6px;background:none;cursor:pointer">
+                <button type="button" class="btn-secondary" style="font-size:12px;padding:4px 10px" onclick="_pickIconTint('#08EBF1')" data-i18n="font_size_default">Default</button>
+              </div>
+              <div style="font-size:11px;color:var(--muted);margin-top:4px" data-i18n="settings_desc_icon_tint">Tint color for the browser tab and scalable app icon. Raster fallbacks and Safari icons keep the default colour.</div>
+            </div>
+            <div class="settings-field">
               <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
                 <input type="checkbox" id="settingsWorkspacePanelOpen" style="width:15px;height:15px;accent-color:var(--accent)">
                 <span data-i18n="settings_label_workspace_panel_open">Keep workspace panel open by default</span>

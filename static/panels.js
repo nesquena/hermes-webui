@@ -9468,6 +9468,9 @@ function _appearancePayloadFromUi(){
     theme: ($('settingsTheme')||{}).value || localStorage.getItem('hermes-theme') || 'dark',
     skin: ($('settingsSkin')||{}).value || localStorage.getItem('hermes-skin') || 'default',
     font_size: ($('settingsFontSize')||{}).value || localStorage.getItem('hermes-font-size') || 'default',
+    icon_tint: (typeof _normalizeIconTint==='function')
+      ? _normalizeIconTint(($('settingsIconTint')||{}).value || localStorage.getItem('hermes-icon-tint') || '#08EBF1')
+      : (($('settingsIconTint')||{}).value || localStorage.getItem('hermes-icon-tint') || '#08EBF1'),
     chat_activity_display_mode: chatActivityModeSel&&(chatActivityModeSel.value==='transparent_stream'||chatActivityModeSel.value==='hide_all_activity')
       ? chatActivityModeSel.value
       : 'compact_worklog',
@@ -9572,13 +9575,34 @@ function _scheduleAppearanceAutosave(){
   _settingsAppearanceAutosaveTimer=setTimeout(()=>_autosaveAppearanceSettings(payload),350);
 }
 
+function _applyServerIconTint(serverValue, requestSeq){
+  const currentSeq=(typeof _iconTintEditSeq==='number')?_iconTintEditSeq:0;
+  if(currentSeq!==requestSeq) return false;
+  const tint=(typeof _normalizeIconTint==='function')
+    ? _normalizeIconTint(serverValue)
+    : (typeof serverValue==='string'&&/^#[0-9A-Fa-f]{6}$/.test(serverValue.trim())?serverValue.trim().toUpperCase():'#08EBF1');
+  if(typeof _writeSettingsStorageMirror==='function'){
+    _writeSettingsStorageMirror('hermes-icon-tint',tint);
+  }else{
+    try{ localStorage.setItem('hermes-icon-tint',tint); }catch(_){}
+  }
+  const input=(typeof $==='function')?$('settingsIconTint'):null;
+  if(input) input.value=tint;
+  if(typeof _applyIconTint==='function') _applyIconTint(tint);
+  return true;
+}
+
 async function _autosaveAppearanceSettings(payload){
+  const iconTintSeqAtSend=(typeof _iconTintEditSeq==='number')?_iconTintEditSeq:0;
   try{
     const saved=await _enqueueSettingsPost({method:'POST',body:JSON.stringify(payload)});
     _settingsAppearanceAutosaveRetryPayload=null;
     _rememberAppearanceSaved(payload);
     if(saved&&saved.font_size){
       localStorage.setItem('hermes-font-size',saved.font_size);
+    }
+    if(saved&&Object.prototype.hasOwnProperty.call(saved,'icon_tint')&&typeof _applyServerIconTint==='function'){
+      _applyServerIconTint(saved.icon_tint, iconTintSeqAtSend);
     }
     if(saved){
       window._sessionJumpButtonsEnabled=!!saved.session_jump_buttons;
@@ -10236,8 +10260,11 @@ function _syncSettingsMaxTokensPlaceholder(field, fallbackValue){
     : 'No override';
 }
 
+let _settingsLoadIconTintSeq=0;
+
 async function loadSettingsPanel(){
   try{
+    _settingsLoadIconTintSeq=(typeof _iconTintEditSeq==='number')?_iconTintEditSeq:0;
     const settings=await api('/api/settings');
     checkWebUIVersionSkew(settings);
     // Populate the version badges from the server — keeps them in sync with git
@@ -10279,6 +10306,9 @@ async function loadSettingsPanel(){
     const fontSizeSel=$('settingsFontSize');
     if(fontSizeSel) fontSizeSel.value=fontSizeVal;
     if(typeof _syncFontSizePicker==='function') _syncFontSizePicker(fontSizeVal);
+    if(typeof _applyServerIconTint==='function'){
+      _applyServerIconTint(settings.icon_tint, _settingsLoadIconTintSeq);
+    }
     const jumpButtonsCb=$('settingsSessionJumpButtons');
     if(jumpButtonsCb){
       jumpButtonsCb.checked=!!settings.session_jump_buttons;
@@ -14198,6 +14228,9 @@ async function saveSettings(andClose){
   const theme=($('settingsTheme')||{}).value||'dark';
   const skin=($('settingsSkin')||{}).value||'default';
   const fontSize=($('settingsFontSize')||{}).value||localStorage.getItem('hermes-font-size')||'default';
+  const iconTint=(typeof _normalizeIconTint==='function')
+    ? _normalizeIconTint(($('settingsIconTint')||{}).value||localStorage.getItem('hermes-icon-tint')||'#08EBF1')
+    : (($('settingsIconTint')||{}).value||localStorage.getItem('hermes-icon-tint')||'#08EBF1');
   const language=($('settingsLanguage')||{}).value||'en';
   const sidebarDensity=($('settingsSidebarDensity')||{}).value==='detailed'?'detailed':'compact';
   const defaultMessageMode=($('settingsDefaultMessageMode')||{}).value||'steer';
@@ -14209,6 +14242,7 @@ async function saveSettings(andClose){
   body.theme=theme;
   body.skin=skin;
   body.font_size=fontSize;
+  body.icon_tint=iconTint;
   body.session_jump_buttons=!!($('settingsSessionJumpButtons')||{}).checked;
   body.session_endless_scroll=!!($('settingsSessionEndlessScroll')||{}).checked;
   body.chat_activity_display_mode=((($('settingsChatActivityDisplayMode')||{}).value==='transparent_stream')
