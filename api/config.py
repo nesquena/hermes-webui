@@ -14888,11 +14888,20 @@ _COMPOSER_CONTROL_ORDER_KEYS = {
     key for key in _SETTINGS_DEFAULTS if key.startswith("hide_composer_")
 }
 _SETTINGS_THEME_VALUES = {"light", "dark", "system"}
+# Must accept exactly the skins the picker offers (`_SKINS` in static/boot.js,
+# id = `(value || name).toLowerCase()`). A miss is silently rewritten to the
+# theme's fallback skin on save AND load (#9694); parity is pinned by
+# tests/test_issue9694_skin_allowlist_parity.py.
 _SETTINGS_SKIN_VALUES = {
     "default",
     "ares",
     "mono",
     "graphite",
+    "github",
+    "codex",
+    "terracotta",
+    "hepburn",
+    "neon",
     "slate",
     "poseidon",
     "sisyphus",
