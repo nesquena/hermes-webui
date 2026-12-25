@@ -149,3 +149,50 @@ def test_outdated_index_without_format_marker_rebuilds_complete_row_owner_once(
     by_id_second = {row["session_id"]: row for row in second}
     assert by_id_second["late-profile"]["profile"] == "work"
     assert rebuild_calls == 1
+
+
+def test_refresh_eligible_late_profile_sidecar_keeps_real_owner(tmp_path, monkeypatch):
+    """A prefix with message_count but no profile must full-load so refresh keeps 'work'."""
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    index_file = session_dir / "_index.json"
+    monkeypatch.setattr(models, "SESSION_DIR", session_dir)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", index_file)
+    monkeypatch.setattr(models, "SESSIONS", {})
+
+    sidecar_path = session_dir / "late-refresh.json"
+    sidecar_path.write_text(
+        json.dumps(
+            {
+                "session_id": "late-refresh",
+                "title": "Late Refresh",
+                "created_at": 1.0,
+                "updated_at": 1.6,
+                "message_count": 2,
+                "messages": [
+                    {"role": "user", "content": "hi", "timestamp": 1.0},
+                    {"role": "assistant", "content": "hello", "timestamp": 1.6},
+                ],
+                "profile": "work",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = Session.load_metadata_only("late-refresh")
+    assert loaded is not None
+    assert loaded._metadata_profile_present is False
+
+    # Refresh-eligible row (missing last_message_at, e.g. after a pending turn).
+    refresh_row = {
+        "session_id": "late-refresh",
+        "title": "Late Refresh",
+        "profile": "work",
+        "message_count": 2,
+        "has_pending_user_message": True,
+    }
+    refreshed = models._refresh_index_rows_from_sidecar_metadata(
+        [refresh_row],
+        index_message_counts={"late-refresh": 2},
+    )
+    assert refreshed[0]["profile"] == "work"

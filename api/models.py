@@ -2763,6 +2763,7 @@ class Session:
             needed = {'session_id', 'title', 'created_at', 'updated_at'}
             if not needed.issubset(parsed.keys()):
                 return cls.load(sid)
+            _metadata_profile_present = 'profile' in parsed
             # #8852: mark a stub whose body names another session, as
             # Session.load does, so writers that bypass save() refuse it too.
             _names_other_session = parsed.get('session_id') != sid
@@ -2842,6 +2843,7 @@ class Session:
             # session must reload it with metadata_only=False first.
             # See #1558 — v0.50.279 _clear_stale_stream_state() data-loss bug.
             session._loaded_metadata_only = True
+            session._metadata_profile_present = _metadata_profile_present
             if _names_other_session:
                 session._sidecar_names_other_session = sid
             return session
@@ -8553,6 +8555,15 @@ def _refresh_index_rows_from_sidecar_metadata(
         if not sidecar:
             out.append(session)
             continue
+        # #9012: when a metadata-only prefix omitted 'profile' (e.g. an outside
+        # writer placed it after 'messages'), load the full sidecar so refresh
+        # never overwrites a real owner with None.
+        if getattr(sidecar, '_loaded_metadata_only', False) and not getattr(
+            sidecar, '_metadata_profile_present', True
+        ):
+            full_sidecar = Session.load(sid)
+            if full_sidecar is not None:
+                sidecar = full_sidecar
         compact = sidecar.compact(include_runtime=True)
         refreshed = dict(session)
         # #7882 re-gate finding 2: the checkpoint fact must come from the
