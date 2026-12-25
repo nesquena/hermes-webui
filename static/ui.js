@@ -9279,6 +9279,7 @@ function _resetScrollDirectionTracker(){
   _lastMessageKeyScrollIntentMs=-Infinity;
   clearTimeout(_deferredOlderMessagesTimer);
   _deferredOlderMessagesTimer=0;
+  _attachKeyboardShrinkObserver();
 }
 function _resetStreamScrollFollow(){
   // Cancel any in-flight jump owner FIRST: a new stream is a definitive
@@ -9614,6 +9615,50 @@ if(typeof window!=='undefined'){
     });
   });
 })();
+// Android Firefox's soft keyboard shrinks the layout viewport, so the flex:1
+// #messages pane loses height and strands the reader above the bottom. The
+// scroll listener reads that clamp as a reader scroll, so the trigger is one
+// observer on the pane. Keyboard, composer and IME take height only, so a
+// width change is discarded; so is a grow, where the engine clamps scrollTop
+// to the smaller maximum. Auto-follow off and an active jump owner are discarded too,
+// the first because the reader opted out of being moved, the second because the jump
+// owner holds the pane until it settles.
+let _keyboardShrinkEl=null;
+let _keyboardShrinkObserver=null;
+let _keyboardShrinkLastWidth=null;
+let _keyboardShrinkLastHeight=null;
+function _onKeyboardShrinkResize(){
+  const el=document.getElementById('messages');
+  if(!el) return;
+  // A re-render can swap the pane; re-observe the live one rather than judge
+  // the box against a detached node.
+  if(el!==_keyboardShrinkEl){ _attachKeyboardShrinkObserver(); return; }
+  const width=el.clientWidth;
+  const height=el.clientHeight;
+  const widthChanged=width!==_keyboardShrinkLastWidth;
+  const heightChanged=height!==_keyboardShrinkLastHeight;
+  const grew=height>_keyboardShrinkLastHeight;
+  _keyboardShrinkLastWidth=width;
+  _keyboardShrinkLastHeight=height;
+  if(widthChanged||!heightChanged||grew||window._autoScrollFollow===false) return;
+  if(typeof _messageJumpScrollOwner!=='undefined'&&_messageJumpScrollOwner) return;
+  _repinMessagesAfterComposerResize();
+}
+function _attachKeyboardShrinkObserver(){
+  // A session switch can replace the pane: tolerate a null node, re-seed.
+  const el=document.getElementById('messages');
+  if(!el) return;
+  _keyboardShrinkLastWidth=el.clientWidth;
+  _keyboardShrinkLastHeight=el.clientHeight;
+  if(_keyboardShrinkEl===el||!window.ResizeObserver) return;
+  try{
+    if(!_keyboardShrinkObserver) _keyboardShrinkObserver=new ResizeObserver(_onKeyboardShrinkResize);
+    _keyboardShrinkObserver.disconnect();
+    _keyboardShrinkObserver.observe(el,{box:'border-box'});
+    _keyboardShrinkEl=el;
+  }catch(_){ }
+}
+_attachKeyboardShrinkObserver();
 function _fmtTokens(n){if(!n||n<0)return'0';if(n>=1e6)return(n/1e6).toFixed(1)+'M';if(n>=1e3)return(n/1e3).toFixed(1)+'k';return String(n);}
 function _formatTurnDuration(seconds){
   const n=Number(seconds);
