@@ -415,6 +415,9 @@ _ALLOWED = {
     ("yaml_compat.py", "safe_load"): _LOADER,
     ("profiles.py", "load_profile_config"): "THE helper",
     ("routes.py", "_read_profile_model_config"): "value reader: expands via expand_profile_config",
+    # #9540: the background-notification gate reads the OWNING profile's resolved config file and
+    # expands it under that profile's .env binding (no process-env fallback).
+    ("background_process.py", "_gate_config_view"): "value reader: expands via expand_profile_config (#9540)",
     ("profiles.py", "_profile_secret_env_names"): "reads ${NAME} reference NAMES; expanding destroys them",
     ("config.py", "_declares_model_provider_kind"): "plugin.yaml, not config.yaml",
     ("profiles.py", "_profile_visible_from_meta"): "profile.yaml, not config.yaml",
@@ -477,6 +480,7 @@ def test_routed_value_readers_go_through_the_helper():
         ("providers.py", "_clean_provider_key_from_config"): "expand_profile_config",
         ("onboarding.py", "apply_onboarding_setup"): "expand_profile_config",
         ("skill_runtime.py", "profile_external_skill_dirs"): "profile_env_binding",
+        ("background_process.py", "_gate_config_view"): "expand_profile_config",
     }
     for (module, function), helper in expected.items():
         tree = ast.parse((API_DIR / module).read_text(encoding="utf-8"))
