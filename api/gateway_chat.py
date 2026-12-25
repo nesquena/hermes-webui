@@ -1292,6 +1292,23 @@ def _gateway_run_headers(session_id, api_key) -> dict:
     return headers
 
 
+def _should_use_gateway_server_history(
+    session,
+    *,
+    active_row_excluded: bool,
+    has_prefill_history: bool,
+    regeneration: bool = False,
+) -> bool:
+    """True when Gateway state.db holds authoritative history and /v1/runs should omit conversation_history."""
+    if session is None or not bool(getattr(session, "gateway_history_synced", False)):
+        return False
+    if regeneration or active_row_excluded or has_prefill_history:
+        return False
+    if getattr(session, "truncation_watermark", None) == 0.0:
+        return False
+    return True
+
+
 def _run_gateway_runs_api_streaming(
     session_id, msg_text, model, workspace, stream_id,
     base_url, api_key, prefill_messages, body_extras,
@@ -1300,6 +1317,7 @@ def _run_gateway_runs_api_streaming(
     active_provider: str = "",
     on_run_id=None,
     on_seq=None,
+    regeneration: bool = False,
 ):
     """Submit via POST /v1/runs and relay SSE events including approval."""
     try:
@@ -1382,6 +1400,7 @@ def _run_gateway_runs_api_streaming(
                 if not _recovered_user_row_is_kept(prev_role, next_role):
                     continue
             conversation_history.append({"role": role, "content": content})
+        has_prefill_history = False
         for entry in prefill_messages or []:
             if not isinstance(entry, dict):
                 continue
@@ -1398,6 +1417,7 @@ def _run_gateway_runs_api_streaming(
             if content is not None:
                 content = _strip_oob_blocks(content)
             conversation_history.append({"role": role, "content": content})
+            has_prefill_history = True
         run_input = message_content
         if isinstance(run_input, list):
             run_input = [{"role": "user", "content": run_input}]
@@ -1409,47 +1429,54 @@ def _run_gateway_runs_api_streaming(
         }
         if instructions_parts:
             run_body["instructions"] = "\n\n".join(part for part in instructions_parts if part)
-        if conversation_history:
-            run_body["conversation_history"] = conversation_history
-        elif (
-            active_row_excluded
-            or bool(getattr(session, "context_messages", None))
-            # 0.0 is the truncate-to-empty sentinel every deliberate
-            # emptying stamps (/clear, retry, undo, truncate keep=0 via
-            # session_ops._truncation_watermark_for([])); the eager-mode
-            # chat-start checkpoint appends the NEW prompt to messages but
-            # never advances a 0.0 watermark, so this holds in both save
-            # modes. A brand-new or imported session has no watermark.
-            or getattr(session, "truncation_watermark", None) == 0.0
-        ):
-            # The outbound history is empty ON PURPOSE and the webui KNOWS
-            # it: the retained active-turn row was excluded and nothing else
-            # survived the filters (regenerate), context_messages HAD rows
-            # that were all filtered away, or the session was deliberately
-            # emptied (0.0 truncate-to-empty watermark — /clear, retry,
-            # undo, truncate keep=0; api/routes.py /api/session/clear). Keep
-            # the key non-empty with a sentinel so the admission handler
-            # takes this body as-is instead of falling back to its stored
-            # transcript and resurrecting deleted turns (re-gate 2026-10-06
-            # item 2; #8166 Greptile 2026-10-08: /clear leaves the gateway
-            # store intact, so its pre-clear transcript resurrected
-            # wholesale).
-            # The sentinel is a USER row: the Anthropic-native converter
-            # keeps the LAST system row, so a system sentinel replaced the
-            # cached prompt + WebUI instructions wholesale on every
-            # deliberate-empty lane (re-gate 2026-10-13 item 2).
-            # Any other empty-history shape OMITS the key so the admission
-            # handler falls back to its own stored transcript exactly as on
-            # master: a brand-new session's first deferred-mode turn
-            # (messages empty, context empty, NO watermark) and an imported
-            # CLI/legacy session (messages populated, context empty).
-            # api/gateway_chat.py 73955fec had fired the sentinel for EVERY
-            # empty outbound history, so imported sessions ran blind
-            # (re-gate 2026-10-12 14:04 UTC).
-            # The prompt travels in `input` only.
-            run_body["conversation_history"] = [
-                {"role": "user", "content": "No earlier conversation turns."}
-            ]
+        use_server_history = _should_use_gateway_server_history(
+            session,
+            active_row_excluded=active_row_excluded,
+            has_prefill_history=has_prefill_history,
+            regeneration=regeneration,
+        )
+        if not use_server_history:
+            if conversation_history:
+                run_body["conversation_history"] = conversation_history
+            elif (
+                active_row_excluded
+                or bool(getattr(session, "context_messages", None))
+                # 0.0 is the truncate-to-empty sentinel every deliberate
+                # emptying stamps (/clear, retry, undo, truncate keep=0 via
+                # session_ops._truncation_watermark_for([])); the eager-mode
+                # chat-start checkpoint appends the NEW prompt to messages but
+                # never advances a 0.0 watermark, so this holds in both save
+                # modes. A brand-new or imported session has no watermark.
+                or getattr(session, "truncation_watermark", None) == 0.0
+            ):
+                # The outbound history is empty ON PURPOSE and the webui KNOWS
+                # it: the retained active-turn row was excluded and nothing else
+                # survived the filters (regenerate), context_messages HAD rows
+                # that were all filtered away, or the session was deliberately
+                # emptied (0.0 truncate-to-empty watermark — /clear, retry,
+                # undo, truncate keep=0; api/routes.py /api/session/clear). Keep
+                # the key non-empty with a sentinel so the admission handler
+                # takes this body as-is instead of falling back to its stored
+                # transcript and resurrecting deleted turns (re-gate 2026-10-06
+                # item 2; #8166 Greptile 2026-10-08: /clear leaves the gateway
+                # store intact, so its pre-clear transcript resurrected
+                # wholesale).
+                # The sentinel is a USER row: the Anthropic-native converter
+                # keeps the LAST system row, so a system sentinel replaced the
+                # cached prompt + WebUI instructions wholesale on every
+                # deliberate-empty lane (re-gate 2026-10-13 item 2).
+                # Any other empty-history shape OMITS the key so the admission
+                # handler falls back to its own stored transcript exactly as on
+                # master: a brand-new session's first deferred-mode turn
+                # (messages empty, context empty, NO watermark) and an imported
+                # CLI/legacy session (messages populated, context empty).
+                # api/gateway_chat.py 73955fec had fired the sentinel for EVERY
+                # empty outbound history, so imported sessions ran blind
+                # (re-gate 2026-10-12 14:04 UTC).
+                # The prompt travels in `input` only.
+                run_body["conversation_history"] = [
+                    {"role": "user", "content": "No earlier conversation turns."}
+                ]
         update_active_run(stream_id, phase="gateway-request")
         # Persist the exact body first: a restart before the run id is saved replays this admission.
         if on_run_id is not None:
@@ -1951,14 +1978,24 @@ def _record_gateway_run(session_id: str, stream_id: str, run_id: str, request=No
                     raise GatewayHandoffCancelled(stream_id)
                 return
             previous = session.gateway_run
+            previous_synced = bool(getattr(session, "gateway_history_synced", False))
+            previous_seen_id = int(getattr(session, "delegation_server_seen_id", 0) or 0)
             session.gateway_run = {"run_id": run_id, "stream_id": stream_id, **extra}
             if not run_id:
                 session.gateway_run["request"] = request
+            # A caller-history /v1/runs turn does not read state.db; freeze the server-history
+            # assistant boundary and clear sync before admission.
+            if isinstance(request, dict) and "conversation_history" in request:
+                from api.gateway_delegation_wakeup import mark_gateway_history_unsynced
+
+                mark_gateway_history_unsynced(session)
             session.save(touch_updated_at=False)
             # Only now can a restart reattach this run (#7293 drain accounting).
             if not _publish_gateway_run_durable(stream_id) and not run_id:
                 # Cancelled or detached while saving: withdraw the replayable request.
                 session.gateway_run = previous
+                session.gateway_history_synced = previous_synced
+                session.delegation_server_seen_id = previous_seen_id
                 try:
                     session.save(touch_updated_at=False)
                 finally:  # even a failed withdrawal never admits the run
@@ -3060,6 +3097,11 @@ def _reconcile_gateway_cancelled_context(session, stream_id, *, partial_text=Non
                     "interrupted prompt is not the context tail",
                     stream_id,
                 )
+    # Interrupted turns are reconciled locally in context_messages; fall back to caller-supplied
+    # history so the next turn carries the exact reconciled snapshot.
+    from api.gateway_delegation_wakeup import mark_gateway_history_unsynced
+
+    mark_gateway_history_unsynced(session)
     return changed
 
 
@@ -3252,6 +3294,7 @@ def _run_gateway_chat_streaming(
     runs_api_pending_marked = True
     preserve_gateway_pending = False
     canonical_snapshot = None
+    run_used_server_history = None
 
     def put_gateway_event(event, data):
         if cancel_event.is_set() and not success_writeback_committed and event not in ("cancel", "error", "apperror"):
@@ -3375,6 +3418,9 @@ def _run_gateway_chat_streaming(
             if _gw_overrides.get("service_tier"):
                 body_extras["service_tier"] = _gw_overrides["service_tier"]
             def record_run(run_id, request=None, **extra):
+                nonlocal run_used_server_history
+                if isinstance(request, dict):
+                    run_used_server_history = "conversation_history" not in request
                 _record_gateway_run(
                     session_id, stream_id, run_id, request=request,
                     regeneration=bool(regeneration), goal_related=bool(goal_related), **extra,
@@ -3383,11 +3429,14 @@ def _run_gateway_chat_streaming(
                     _settle_delegation_reservation(session_id, stream_id, accepted=True)
             try:
                 if _use_session_rpc:
+                    run_used_server_history = True
                     final_text, usage, canonical_snapshot = run_session(
                         s, stream_id, msg_text, emit=put_gateway_event, cancel=cancel_event,
                         record=record_run, saved=reattach_run,
                     )
                 elif reattach_run:
+                    if isinstance(reattach_run.get("request"), dict):
+                        run_used_server_history = "conversation_history" not in reattach_run["request"]
                     run_id = str(reattach_run.get("run_id") or "").strip()
                     if not run_id:
                         # Crashed between admission and saving the id: the same key returns the original run.
@@ -3414,6 +3463,7 @@ def _run_gateway_chat_streaming(
                         session=s,
                         active_provider=(model_provider or ""),
                         on_run_id=record_run,
+                        regeneration=bool(regeneration),
                     )
             except SessionTransportDisconnected as exc:
                 preserve_gateway_pending = True
@@ -3487,6 +3537,16 @@ def _run_gateway_chat_streaming(
                 "stream": True,
                 "messages": [*prefill_messages, {"role": "user", "content": message_content}],
             }
+            has_non_system_prefill = any(
+                isinstance(entry, dict) and str(entry.get("role") or "").strip().lower() in {"user", "assistant"}
+                for entry in (prefill_messages or [])
+            )
+            run_used_server_history = (
+                (bool(getattr(s, "gateway_history_synced", False)) or not bool(getattr(s, "context_messages", None)))
+                and not has_non_system_prefill
+                and not regeneration
+                and getattr(s, "truncation_watermark", None) != 0.0
+            )
             if model_provider:
                 body["provider"] = model_provider
             body.update(_gateway_reasoning_body_fields(reasoning_effort))
@@ -3687,6 +3747,8 @@ def _run_gateway_chat_streaming(
                 previous_context, active_turn_identity,
             )
             previous_process_wakeup_pause = dict(getattr(s, "process_wakeup_pause", {}) or {})
+            previous_gateway_history_synced = bool(getattr(s, "gateway_history_synced", False))
+            previous_delegation_server_seen_id = int(getattr(s, "delegation_server_seen_id", 0) or 0)
             # Stamp stable ids on the two new rows (shared with the display merge
             # below) so display and model-context copies share an id for the
             # fork/truncate aligner (#context-message-stable-id).
@@ -3772,8 +3834,19 @@ def _run_gateway_chat_streaming(
                 if persisted_model_provider is not None
                 else model_provider
             )
+            if run_used_server_history is True and not regeneration:
+                from api.gateway_delegation_wakeup import record_server_history_boundary
+
+                s.gateway_history_synced = True
+                record_server_history_boundary(s)
+            elif run_used_server_history is False:
+                from api.gateway_delegation_wakeup import mark_gateway_history_unsynced
+
+                mark_gateway_history_unsynced(s)
 
             def _restore_cancelled_success_writeback():
+                s.gateway_history_synced = previous_gateway_history_synced
+                s.delegation_server_seen_id = previous_delegation_server_seen_id
                 if pending_source in ("process_wakeup", "delegation_wakeup"):
                     s.context_messages = previous_context
                     s.messages = previous_messages

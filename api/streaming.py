@@ -3187,6 +3187,9 @@ def _settle_result_messages(
         if result_messages
         else list(next_context_messages or [])
     )
+    from api.gateway_delegation_wakeup import mark_gateway_history_unsynced
+
+    mark_gateway_history_unsynced(session)
     # Call-scoped protection handoff (#7237 review blocker 1, nesquena-hermes
     # 2026-09-28): the protected-row set is computed and consumed INSIDE this
     # settle call. The old module global (PROVEN_CURRENT_TURN_ROWS) could be
