@@ -1249,6 +1249,15 @@ async function _applyManualCompressionResult(data, focusTopic, visibleCount, com
       anchorMessageKey: data?.session?.compression_anchor_message_key||null,
     });
   }
+  // #8668 gate (idle action controls): the final compression render must paint
+  // from the idle state. renderMessages() derives Edit/Regenerate from S.busy,
+  // and this was the command's last render — clearing busy afterwards left the
+  // composer idle while both controls stayed hidden until another action
+  // redrew the transcript (greptile #8668). Clear ONLY the flag here: the
+  // sidebar reconcile may have cleared it already, and setBusy(false) is not
+  // idempotent (it drains one queued message) — the caller owns that single
+  // release/drain after this render.
+  S.busy=false;
   if(typeof setComposerStatus==='function') setComposerStatus('');
   renderMessages();
   if(typeof _setCompressionSessionLock==='function') _setCompressionSessionLock(null);
@@ -1301,6 +1310,11 @@ async function resumeManualCompressionForSession(sid){
         anchorVisibleIdx:Math.max(0, visibleMessages.length-1),
         anchorMessageKey:null,
       });
+      // #8668 gate: this render is the pane's last one for the failed resume
+      // too — paint it idle, or Edit/Regenerate stay hidden behind a busy
+      // flag that only the finally-block clears after the render. Clear only
+      // the flag; the finally-block owns the single release/drain.
+      S.busy=false;
       renderMessages();
     }
   }finally{
@@ -1391,6 +1405,8 @@ async function _runManualCompression(focusTopic){
     showToast('Compression failed: '+e.message);
     return;
   }
+  // The apply path cleared the busy flag before its final render; this call
+  // owns the single UI release and queue drain for the command.
   if(typeof setBusy==='function') setBusy(false);
 }
 

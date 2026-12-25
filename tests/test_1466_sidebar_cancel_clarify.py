@@ -15,6 +15,62 @@ SESSIONS_JS = (ROOT / "static" / "sessions.js").read_text(encoding="utf-8")
 def _function_body(src: str, name: str, window: int = 1800) -> str:
     idx = src.find(f"function {name}(")
     assert idx >= 0, f"{name} not found"
+    # Slice to the matching closing brace rather than a fixed character window:
+    # the window silently truncated longer bodies, so assertions about code the
+    # function legitimately gained (or moved) failed for no behavioural reason.
+    # Strings, template literals and comments are skipped so their braces do not
+    # skew the depth.
+    depth = 0
+    started = False
+    quote = None
+    escaped = False
+    line_comment = False
+    block_comment = False
+    pos = idx
+    while pos < len(src):
+        ch = src[pos]
+        nxt = src[pos + 1] if pos + 1 < len(src) else ""
+        if line_comment:
+            if ch == "\n":
+                line_comment = False
+            pos += 1
+            continue
+        if block_comment:
+            if ch == "*" and nxt == "/":
+                block_comment = False
+                pos += 2
+                continue
+            pos += 1
+            continue
+        if quote:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == quote:
+                quote = None
+            pos += 1
+            continue
+        if ch == "/" and nxt == "/":
+            line_comment = True
+            pos += 2
+            continue
+        if ch == "/" and nxt == "*":
+            block_comment = True
+            pos += 2
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+            pos += 1
+            continue
+        if ch == "{":
+            depth += 1
+            started = True
+        elif ch == "}":
+            depth -= 1
+            if started and depth == 0:
+                return src[idx : pos + 1]
+        pos += 1
     return src[idx : idx + window]
 
 

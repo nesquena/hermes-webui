@@ -136,7 +136,11 @@ def test_session_switch_clears_deferred_active_refresh_reason():
 def test_deferred_active_refresh_keeps_idle_reconcile_over_poll():
     defer = _function_body(SESSIONS_JS, "function _deferActiveSessionExternalRefresh")
     assert "const nextReason = reason || 'poll';" in defer
-    assert "_deferredActiveSessionExternalRefreshReason==='idle-reconcile'&&nextReason==='poll'" in defer
+    # An idle-reconcile is the strongest pending recovery: it is the only reason
+    # that recognizes a stranded prompt on an unchanged message count, so it
+    # must survive poll AND the visible/focus reasons a tab switch produces
+    # (greptile #8668). Weaker reasons never replace it.
+    assert "if(_deferredActiveSessionExternalRefreshReason==='idle-reconcile') return;" in defer
     assert "_deferredActiveSessionExternalRefreshReason = nextReason;" in defer
 
 
