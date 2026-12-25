@@ -2972,6 +2972,11 @@ class Session:
             # deleted across reloads and across every machine that opens the session
             # (the database is the source of truth, not browser localStorage).
             'deleted_steers': list(getattr(self, 'deleted_steers', None) or []),
+            # Steer acceptance records (sessionId:steerId dual key). The UI
+            # seeds its per-session integer counter from the max steer_id
+            # on load, so a new steer never reuses an id whose deletion
+            # is still recorded.
+            'steer_ids': list(getattr(self, 'steer_ids', None) or []),
             # Processing heartbeat log persisted at settle (done/cancel) so
             # Prompt/Steer processing output is durable, not live-only DOM.
             'processing_log': list(getattr(self, 'processing_log', None) or []),
@@ -6183,9 +6188,10 @@ def _sync_sidecar_from_state_db_if_newer(session) -> bool:
         _deleted_steers = set(getattr(locked, "deleted_steers", None) or [])
         if _deleted_steers:
             from api.streaming import _is_deleted_steer_row
+            _sync_sid = getattr(locked, "session_id", None)
             merged_messages = [
                 m for m in merged_messages
-                if not _is_deleted_steer_row(m, _deleted_steers)
+                if not _is_deleted_steer_row(m, _deleted_steers, _sync_sid)
             ]
         # The baseline includes any proven WebUI-owned pending display row. Only
         # a later state.db row is an advance worth committing and clearing pending.

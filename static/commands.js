@@ -1844,6 +1844,14 @@ function _seedSteerTombstonesFromSession(){
       // not hide a steer with the same text in chat B.
       for(const k of ds){ const tk=sid+'|'+k; if(k&&!_steerDeletedTombstones.has(tk)) _steerDeletedTombstones.set(tk,Date.now()); }
     }
+    // Seed the per-session steer_id counter from the acceptance records so
+    // a new steer never reuses an id whose deletion is still recorded —
+    // the counter must not restart at 1 on every page load.
+    if(typeof window!=='undefined' && Array.isArray(sess.steer_ids)){
+      let _max=0;
+      for(const r of sess.steer_ids){ const n=parseInt(String(r&&r.steer_id||'0'),10); if(Number.isFinite(n)&&n>_max) _max=n; }
+      if(_max>0) window._steerSeqBySid=(window._steerSeqBySid||{})[sid]=Math.max(window._steerSeqBySid[sid]||0,_max);
+    }
   }catch(_e){}
 }
 window._seedSteerTombstonesFromSession=_seedSteerTombstonesFromSession;
@@ -2044,6 +2052,9 @@ window._applySteerDeleteFilter=function(){
     if(!m||m.role!=='user') return true;
     const isSteer=m.display_kind==='steer'||rawText(m).includes('[OUT-OF-BAND USER MESSAGE');
     if(!isSteer) return true;
+    // Dual primary key first: sid|sid:steer_id — a bare id must never
+    // match across sessions. Text fallback for legacy rows.
+    if(m.steer_id && _steerDeletedTombstones.has(curSid+'|'+curSid+':'+m.steer_id)) return false;
     return !_steerDeletedTombstones.has(curSid+'|'+normText(m));
   });
   return S.messages.length!==before;

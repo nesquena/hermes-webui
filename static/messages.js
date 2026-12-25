@@ -6969,6 +6969,23 @@ function _snapToTailIfPinned(snapshot){
     let _processingPromptTimer=null;
     const _stopProcessingPromptHeartbeat=()=>{
       if(_processingPromptTimer){clearTimeout(_processingPromptTimer);_processingPromptTimer=null;}
+      // Terminal exit: clear the inline-box registry for this stream and
+      // the per-session buffers — entries must not replay into later
+      // turns (old steer lines reappearing). Persisted rows render
+      // themselves after settle.
+      if(typeof window!=='undefined'){
+        const _sid=(typeof S!=='undefined'&&S&&S.session&&S.session.session_id)||null;
+        const _strm=(typeof S!=='undefined'&&S.activeStreamId)||null;
+        if(window._steerInlineBoxes){
+          for(const _k of Object.keys(window._steerInlineBoxes)){
+            if(_strm&&window._steerInlineBoxes[_k]&&window._steerInlineBoxes[_k].streamId===_strm) delete window._steerInlineBoxes[_k];
+          }
+        }
+        if(_sid){
+          if(window._processingSteerBufferBySid) delete window._processingSteerBufferBySid[_sid];
+          if(window._processingPromptBufferBySid) delete window._processingPromptBufferBySid[_sid];
+        }
+      }
     };
     const _appendProcessingPromptLine=()=>{
       // Steer-test only: normal processing shows no heartbeat lines.

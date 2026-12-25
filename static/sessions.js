@@ -3191,6 +3191,9 @@ async function loadSession(sid){
   S.session=data.session;
   if(typeof _adoptRegenerationRevision==='function') _adoptRegenerationRevision(data.session);
   if(typeof _clearEmptyComposerModelOverride==='function') _clearEmptyComposerModelOverride();
+  // Seed the steer-delete tombstones from the authoritative database record
+  // so a deleted steer stays deleted across reloads and machines.
+  if(window._seedSteerTombstonesFromSession) window._seedSteerTombstonesFromSession();
   // Loading a real existing session abandons any pre-session toolset override
   // staged on the empty composer before any deferred refresh work runs.
   S._pendingSessionToolsets=null;

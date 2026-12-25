@@ -225,6 +225,22 @@ def test_drain_promotes_exactly_one_per_boundary():
     assert "promote exactly ONE" in drain, "one-per-boundary must be documented in code"
 
 
+def test_seed_seeds_steer_counter_and_loadsession_seeds_tombstones():
+    """The counter must seed from session.steer_ids (no restart at 1), and
+    loadSession must call the seeder so deletes persist across reloads."""
+    import pathlib
+    cmds = (pathlib.Path(__file__).resolve().parent.parent / "static" / "commands.js").read_text(encoding="utf-8")
+    seed = cmds[cmds.index("function _seedSteerTombstonesFromSession"):cmds.index("window._seedSteerTombstonesFromSession")]
+    assert "window._steerSeqBySid" in seed, "counter must seed from session.steer_ids"
+    assert "Math.max(window._steerSeqBySid[sid]||0,_max)" in seed, "counter must not restart below the max"
+    sessions = (pathlib.Path(__file__).resolve().parent.parent / "static" / "sessions.js").read_text(encoding="utf-8")
+    load = sessions[sessions.index("async function loadSession"):sessions.index("async function loadSession")+4000]
+    assert "_seedSteerTombstonesFromSession" in load, "loadSession must seed tombstones"
+    # The delete filter must check the dual key sid|sid:steer_id.
+    filt = cmds[cmds.index("window._applySteerDeleteFilter"):cmds.index("window._applySteerDeleteFilter")+1200]
+    assert "curSid+'|'+curSid+':'+m.steer_id" in filt, "filter must check the dual key"
+
+
 def test_steer_lookups_use_composite_key():
     """All pending-entry lookups must use sessionId + steerId/text — IDs
     restart per session, so id-alone or text-alone lookups can hit

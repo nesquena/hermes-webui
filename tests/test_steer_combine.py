@@ -25,7 +25,9 @@ def _extract():
     """Pull the real combine logic out of static/ui.js."""
     src = UI_JS.read_text()
     lines = src.split("\n")
-    is_steer_row = next(l.strip() for l in lines if "const _isSteerRow=" in l)
+    is_steer_row_start = src.index("const _isSteerRow=")
+    is_steer_row_end = src.index("};", is_steer_row_start) + 2
+    is_steer_row = src[is_steer_row_start:is_steer_row_end]
     start = src.index("let steerCombineText=String(displayContent).trim();")
     end = src.index("const newRawText=steerCombineText;", start)
     combine_block = src[start:end]
