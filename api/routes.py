@@ -28421,22 +28421,86 @@ def _handle_session_sse_stream(handler, parsed):
         # Idempotent: the frontend dedupes by (session_id, stream_id) — if the
         # original frame WAS delivered this is a harmless no-op there.
         try:
+            # One coherent turn snapshot, then a liveness re-check (#9563).
+            #
+            # `stream_id` and `pending_started_at` are written together on the
+            # session record at turn admission, under the per-session agent
+            # lock. Reading BOTH under that same lock yields a single
+            # generation: the stream id and the pending start timestamp always
+            # belong to the same turn. The previous shape took `stream_id` from
+            # ACTIVE_RUNS and `pending_started_at` from a later get_session; a
+            # turn that ended and admitted its successor between those two
+            # reads produced a frame pairing A's `stream_id` with B's
+            # `pending_started_at`.
+            #
+            # `get_session` runs OUTSIDE the lock (it may touch disk) and the
+            # lock is released before any SSE write, so turn admission is never
+            # blocked by recovery.
             recover_stream_id = active_stream_id_for_session(sid)
+            captured_stream_id = None
+            captured_pending_started_at = None
+            snapshot_taken = False
             if recover_stream_id:
-                pending_started_at = None
+                recover_session = None
                 try:
                     recover_session = get_session(sid, metadata_only=True)
-                    pending_started_at = getattr(recover_session, "pending_started_at", None)
                 except Exception:
                     logger.debug(
-                        "session-stream recovery could not read pending_started_at for %s",
+                        "session-stream recovery could not read session %s",
                         sid,
                         exc_info=True,
                     )
+                if recover_session is not None:
+                    try:
+                        # The per-session agent lock is held across slow worker
+                        # work (e.g. credential retry provider calls and
+                        # periodic checkpoints) and the SSE handler has a
+                        # subscriber lease; fail closed instead of stalling.
+                        session_lock = _get_session_agent_lock(sid)
+                        if session_lock.acquire(blocking=False):
+                            try:
+                                captured_stream_id = getattr(
+                                    recover_session, "active_stream_id", None
+                                )
+                                captured_pending_started_at = getattr(
+                                    recover_session, "pending_started_at", None
+                                )
+                                snapshot_taken = True
+                            finally:
+                                session_lock.release()
+                    except Exception:
+                        logger.debug(
+                            "session-stream recovery snapshot failed for %s",
+                            sid,
+                            exc_info=True,
+                        )
+                        captured_stream_id = None
+                        captured_pending_started_at = None
+                        snapshot_taken = False
+                if snapshot_taken and captured_stream_id is None:
+                    # A metadata stub or an externally owned run may not carry
+                    # an active stream id; fall back to the live registry so
+                    # existing recovery still works. There is no session-side
+                    # turn id to cross in that case.
+                    captured_stream_id = recover_stream_id
+
+            # Outside the lock: the snapshot must name the SAME turn the live
+            # registry read named, and that turn must still be the live one. A
+            # disagreement means the snapshot straddles a turn boundary (the
+            # previous turn's stream id with the successor's pending state), so
+            # emit NO recovery frame and let the completed-during-gap branch
+            # below own the reconnect.
+            snapshot_is_coherent = bool(
+                recover_stream_id
+                and snapshot_taken
+                and captured_stream_id == recover_stream_id
+                and active_stream_id_for_session(sid) == recover_stream_id
+            )
+            if snapshot_is_coherent:
                 _sse(handler, 'server_turn_started', {
                     "session_id": sid,
                     "stream_id": recover_stream_id,
-                    "pending_started_at": pending_started_at,
+                    "pending_started_at": captured_pending_started_at,
                     "source": "subscribe_recovery",
                     "recovered": True,
                 })
