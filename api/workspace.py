@@ -1863,6 +1863,10 @@ def dir_signature(workspace: Path, rel: str = '.', entries: list[dict] | None = 
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()
 
 
+# Same NUL-byte sniff window git uses to classify a file as binary.
+_BINARY_SNIFF_BYTES = 8000
+
+
 def read_file_content(workspace: Path, rel: str) -> dict:
     target = safe_resolve_ws(workspace, rel)
     if not target.is_file():
@@ -1883,6 +1887,8 @@ def read_file_content(workspace: Path, rel: str) -> dict:
         from api.office_documents import preview_office_document
 
         return preview_office_document(rel, raw)
+    if b'\x00' in raw[:_BINARY_SNIFF_BYTES]:
+        return {'path': rel, 'binary': True, 'content': '', 'size': len(raw), 'lines': 0}
     content = raw.decode('utf-8', errors='replace')
     return {'path': rel, 'content': content, 'size': len(raw), 'lines': content.count('\n') + 1}
 
