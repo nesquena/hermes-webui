@@ -1761,6 +1761,26 @@ def _backfill_approval_entry_facade():
         _approval_mod._ApprovalEntry = _entry_cls
 
 
+# ── Model-discovery probe transport seam ─────────────────────────────────────
+# Model-discovery probes open through api.config._urlopen_no_redirect, a
+# no-redirect opener, not through urllib.request.urlopen. Modules whose tests
+# fake the probe network by patching urllib.request.urlopen opt in with
+#     pytestmark = pytest.mark.usefixtures("probe_transport_via_urlopen")
+# so their fakes keep serving the probe. The redirect refusal itself is covered
+# over real HTTP by tests/test_provider_probe_no_redirect.py, which does not use
+# this fixture.
+@pytest.fixture
+def probe_transport_via_urlopen(monkeypatch):
+    import urllib.request
+
+    from api import config as _config
+
+    def _via_urlopen(req, timeout):
+        return urllib.request.urlopen(req, timeout=timeout)
+
+    monkeypatch.setattr(_config, "_urlopen_no_redirect", _via_urlopen)
+
+
 # ── Per-test session cleanup ──────────────────────────────────────────────────
 
 @pytest.fixture(autouse=True)

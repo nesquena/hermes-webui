@@ -30,6 +30,8 @@ from tests.test_issue7481_custom_probe_budget_fairness import (
     _models_by_provider,
 )
 
+pytestmark = pytest.mark.usefixtures("probe_transport_via_urlopen")
+
 
 @pytest.fixture
 def isolate_models_catalog_state(monkeypatch, request, tmp_path):

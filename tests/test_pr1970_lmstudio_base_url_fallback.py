@@ -22,6 +22,8 @@ import types
 import api.config as config
 import pytest
 
+pytestmark = pytest.mark.usefixtures("probe_transport_via_urlopen")
+
 
 class _RestoreCfg:
     """Context manager: snapshot cfg, restore on exit (test isolation)."""
