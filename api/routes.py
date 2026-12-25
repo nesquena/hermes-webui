@@ -3441,6 +3441,24 @@ def _build_session_list_cache_payload(
                 for key in ("source_tag", "raw_source", "session_source", "source_label"):
                     if not s.get(key) and meta.get(key):
                         s[key] = meta[key]
+                # #8762/#7681: an imported legacy Desktop sidecar can report
+                # zero user turns because its local copy has no role-bearing
+                # transcript. When the owning state.db row proves the count is
+                # unknown, preserve that uncertainty on the copy too; otherwise
+                # the copy masks the projection's NULL and renders a confident
+                # "0 user turns" while still owing its visibility to the state
+                # row's unknown-marker escape. Keep the copy (and its pin), but
+                # never launder unknown into a known count.
+                state_meta = cli_by_profile_id.get(
+                    (_sidebar_profile_group_key(s.get("profile")), s.get("session_id"))
+                )
+                if (
+                    state_meta is not None
+                    and state_meta.get("user_message_count_unknown")
+                    and _is_desktop_sidecar_row(s)
+                ):
+                    s["user_message_count"] = None
+                    s["user_message_count_unknown"] = 1
                 # #8791: an opened delegated child's sidecar carries neither its
                 # relationship nor its parent's compression lineage until the
                 # lineage enrichment, which runs after the sidebar bucket is
