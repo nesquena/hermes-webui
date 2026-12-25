@@ -26,6 +26,9 @@ _CRON_RUN_TS_RE = re.compile(r"\d{8}_\d{6}")
 
 
 _SESSIONS_CACHE_TTL_SECONDS = 2.5
+# Ceiling for the adaptive idle TTL, so a pathologically slow store cannot make
+# the sidebar serve arbitrarily old payloads.
+_SESSIONS_CACHE_ADAPTIVE_TTL_MAX_SECONDS = 30.0
 # #4808: while a turn is actively streaming the frontend polls /api/sessions on a
 # fixed cadence (static/sessions.js `_streamingPollMs`). With the idle TTL of
 # 2.5s, the entry expires between streaming polls, so each poll can find it stale
@@ -47,6 +50,9 @@ _SESSIONS_CACHE_MAX_ENTRIES = 64
 _SESSIONS_CACHE_WAIT_SECONDS = 0.25
 _SESSIONS_CACHE_STALE_WAIT_SECONDS = 0.10
 _SESSIONS_CACHE: OrderedDict[tuple, tuple[float, tuple, dict]] = OrderedDict()
+# #9474/#9477: measured rebuild duration per cache key, so a slow build scales
+# only that key's idle window and is dropped whenever its entry leaves the cache.
+_SESSIONS_CACHE_BUILD_SECONDS: dict[tuple, float] = {}
 _SESSIONS_CACHE_LOCK = threading.RLock()
 _SESSIONS_CACHE_INFLIGHT: dict[tuple, threading.Event] = {}
 _SESSIONS_CACHE_GLOBAL_INVALIDATION_VERSION = 0
@@ -392,6 +398,26 @@ def _session_list_cache_key(
 _ALL_PROFILES_STAMP_ROSTER_INCOMPLETE = ALL_PROFILES_ROSTER_INCOMPLETE
 
 
+def _sessions_cache_effective_ttl(key: tuple) -> float:
+    """Idle freshness window for ``key``, never shorter than the rebuild it caches.
+
+    A TTL below the rebuild duration cannot be satisfied: the entry expires
+    before (or just as) the next poll arrives, so consecutive polls each pay the
+    full rebuild. Scale the window to twice the entry's last measured build,
+    bounded by ``_SESSIONS_CACHE_ADAPTIVE_TTL_MAX_SECONDS`` so a very slow store
+    still refreshes eventually. (#9474/#9477)
+    """
+    with _SESSIONS_CACHE_LOCK:
+        duration_for_key = _SESSIONS_CACHE_BUILD_SECONDS.get(key, 0.0)
+    return max(
+        _SESSIONS_CACHE_TTL_SECONDS,
+        min(
+            _SESSIONS_CACHE_ADAPTIVE_TTL_MAX_SECONDS,
+            duration_for_key * 2.0,
+        ),
+    )
+
+
 def _session_list_cache_probe(
     key: tuple,
     allow_stale: bool = False,
@@ -416,10 +442,11 @@ def _session_list_cache_probe(
                 _SESSIONS_CACHE.move_to_end(key)
                 return _session_list_cache_copy_payload(payload), _SESSION_LIST_CACHE_STALE_SOURCE
             _SESSIONS_CACHE.pop(key, None)
+            _SESSIONS_CACHE_BUILD_SECONDS.pop(key, None)
             return None, _SESSION_LIST_CACHE_MISSING
         # #4808: widen the freshness window while a turn is streaming so the fixed
         # streaming poll cadence doesn't force a full rebuild on every poll.
-        ttl = _SESSIONS_CACHE_TTL_SECONDS
+        ttl = _sessions_cache_effective_ttl(key)
         if _session_list_cache_streaming_freeze_marker() is not None:
             ttl = _SESSIONS_CACHE_STREAMING_TTL_SECONDS
         if (now - ts) < ttl:
@@ -429,6 +456,7 @@ def _session_list_cache_probe(
             _SESSIONS_CACHE.move_to_end(key)
             return _session_list_cache_copy_payload(payload), _SESSION_LIST_CACHE_STALE_AGE
         _SESSIONS_CACHE.pop(key, None)
+        _SESSIONS_CACHE_BUILD_SECONDS.pop(key, None)
         return None, _SESSION_LIST_CACHE_MISSING
 
 
@@ -454,6 +482,7 @@ def _session_list_cache_set(
     *,
     expected_invalidation_stamp: tuple[int, int] | None = None,
     source_stamp=None,
+    build_seconds: float = 0.0,
 ) -> bool:
     """Store a built payload under the source stamp it was certified against.
 
@@ -487,9 +516,15 @@ def _session_list_cache_set(
         ):
             return False
         _SESSIONS_CACHE[key] = (time.monotonic(), stamp, bounded)
+        if build_seconds > 0:
+            # Scale the next idle freshness window to how long this rebuild took.
+            _SESSIONS_CACHE_BUILD_SECONDS[key] = float(build_seconds)
+        else:
+            _SESSIONS_CACHE_BUILD_SECONDS.pop(key, None)
         _SESSIONS_CACHE.move_to_end(key)
         while len(_SESSIONS_CACHE) > _SESSIONS_CACHE_MAX_ENTRIES:
-            _SESSIONS_CACHE.popitem(last=False)
+            evicted_key, _ = _SESSIONS_CACHE.popitem(last=False)
+            _SESSIONS_CACHE_BUILD_SECONDS.pop(evicted_key, None)
     return True
 
 
@@ -503,6 +538,7 @@ def _session_list_cache_clear(profile: str | None = None) -> None:
             _SESSIONS_CACHE_ALL_PROFILES_INVALIDATION_VERSION += 1
             _SESSIONS_CACHE_PROFILE_INVALIDATION_VERSION.clear()
             _SESSIONS_CACHE.clear()
+            _SESSIONS_CACHE_BUILD_SECONDS.clear()
             return
         _SESSIONS_CACHE_ALL_PROFILES_INVALIDATION_VERSION += 1
         _SESSIONS_CACHE_PROFILE_INVALIDATION_VERSION[normalized_profile] = (
@@ -512,9 +548,11 @@ def _session_list_cache_clear(profile: str | None = None) -> None:
             cache_profile, cache_all_profiles, *_rest = cache_key
             if cache_all_profiles:
                 _SESSIONS_CACHE.pop(cache_key, None)
+                _SESSIONS_CACHE_BUILD_SECONDS.pop(cache_key, None)
                 continue
             if _profiles_match(cache_profile, normalized_profile):
                 _SESSIONS_CACHE.pop(cache_key, None)
+                _SESSIONS_CACHE_BUILD_SECONDS.pop(cache_key, None)
 
 
 def _clear_session_list_cache(profile: str | None = None) -> None:
