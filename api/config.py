@@ -14753,6 +14753,17 @@ def _alias_session_agent_lock(
 
 # ── Settings persistence ─────────────────────────────────────────────────────
 
+def _normalize_instance_name(value: object) -> str | None:
+    """Normalize an instance label, returning None for invalid input."""
+    if not isinstance(value, str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return value.strip()[:80].rstrip()
+
+
 _SETTINGS_DEFAULTS = {
     "default_workspace": str(DEFAULT_WORKSPACE),
     "onboarding_completed": False,
@@ -14847,6 +14858,10 @@ _SETTINGS_DEFAULTS = {
     "bot_name": os.getenv(
         "HERMES_WEBUI_BOT_NAME", "Hermes"
     ),  # display name for the assistant
+    # #7611: optional deployment label (e.g. "Production") decorated onto the
+    # browser/desktop window title and app titlebar so side-by-side instances
+    # are distinguishable. Empty by default -> title behaves exactly as before.
+    "instance_name": _normalize_instance_name(os.getenv("HERMES_WEBUI_INSTANCE_NAME")) or "",
     "sound_enabled": False,  # play notification sound when assistant finishes
     "rtl": False,  # right-to-left chat layout (chat messages + composer only)
     "notifications_enabled": False,  # browser notification when tab is in background
@@ -14983,7 +14998,9 @@ def persisted_speech_settings_keys() -> list[str]:
     return sorted(_extract_persisted_speech_keys(_read_raw_settings_file()))
 
 
-def _settings_payload_for_write(settings: dict, persisted_speech_keys: set[str]) -> dict:
+def _settings_payload_for_write(
+    settings: dict, persisted_speech_keys: set[str], *, persist_instance_name: bool = True
+) -> dict:
     persisted = {
         k: v
         for k, v in settings.items()
@@ -14992,6 +15009,8 @@ def _settings_payload_for_write(settings: dict, persisted_speech_keys: set[str])
     for speech_key in _SETTINGS_SPEECH_KEYS:
         if speech_key not in persisted_speech_keys:
             persisted.pop(speech_key, None)
+    if not persist_instance_name:
+        persisted.pop("instance_name", None)
     return persisted
 
 
@@ -15012,9 +15031,12 @@ def load_settings() -> dict:
                 k: v
                 for k, v in stored.items()
                 if k not in _SETTINGS_LEGACY_DROP_KEYS
-                and k != _SETTINGS_PERSISTED_SPEECH_KEYS_FIELD
+                and k not in {_SETTINGS_PERSISTED_SPEECH_KEYS_FIELD, "instance_name"}
             }
         )
+        stored_instance_name = _normalize_instance_name(stored.get("instance_name"))
+        if stored_instance_name is not None:
+            settings["instance_name"] = stored_instance_name
         if (
             "default_message_mode" not in stored
             and "busy_input_mode" in stored
@@ -15281,8 +15303,15 @@ def _coerce_provider_cost_budget(value: Any) -> float | None:
 
 def save_settings(settings: dict) -> dict:
     """Save settings to disk. Returns the merged settings. Ignores unknown keys."""
+    # Keep concurrent preferences saves from writing back an older instance name.
+    with _SETTINGS_WRITE_LOCK:
+        return _save_settings_locked(settings)
+
+
+def _save_settings_locked(settings: dict) -> dict:
     raw_settings = _read_raw_settings_file()
     persisted_speech_keys = _extract_persisted_speech_keys(raw_settings)
+    persist_instance_name = _normalize_instance_name(raw_settings.get("instance_name")) is not None
     current = load_settings()
     applied_speech_keys: set[str] = set()
     if (
@@ -15371,6 +15400,12 @@ def save_settings(settings: dict) -> dict:
             if k == "tts_voice":
                 if not isinstance(v, str) or len(v) > 200 or "\x00" in v:
                     continue
+            if k == "instance_name":
+                v = _normalize_instance_name(v)
+                if v is None:
+                    continue
+                # Store an explicit empty value so it can override the env default.
+                persist_instance_name = True
             # Validate language codes (BCP-47-like: 'en', 'zh', 'fr', 'zh-CN')
             if k == "language" and (
                 not isinstance(v, str) or not _SETTINGS_LANG_RE.match(v)
@@ -15425,15 +15460,16 @@ def save_settings(settings: dict) -> dict:
     )
     effective_persisted_speech_keys = set(persisted_speech_keys)
     effective_persisted_speech_keys.update(applied_speech_keys)
-    persisted = _settings_payload_for_write(current, effective_persisted_speech_keys)
+    persisted = _settings_payload_for_write(
+        current, effective_persisted_speech_keys, persist_instance_name=persist_instance_name
+    )
     SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write_settings_text(
         SETTINGS_FILE,
         json.dumps(persisted, ensure_ascii=False, indent=2),
     )
     global _SETTINGS_WRITE_VERSION
-    with _SETTINGS_WRITE_LOCK:
-        _SETTINGS_WRITE_VERSION += 1
+    _SETTINGS_WRITE_VERSION += 1
     # Invalidate the in-memory password hash cache so the next call to
     # get_password_hash() picks up the new value from disk immediately.
     if _password_changed:
@@ -15467,14 +15503,17 @@ if _settings_file_exists:
     if _startup_settings.get("default_workspace") != str(DEFAULT_WORKSPACE):
         _startup_settings["default_workspace"] = str(DEFAULT_WORKSPACE)
         try:
-            startup_persisted_speech_keys = _extract_persisted_speech_keys(
-                _read_raw_settings_file()
-            )
+            startup_raw_settings = _read_raw_settings_file()
+            startup_persisted_speech_keys = _extract_persisted_speech_keys(startup_raw_settings)
             _atomic_write_settings_text(
                 SETTINGS_FILE,
                 json.dumps(
                     _settings_payload_for_write(
-                        _startup_settings, startup_persisted_speech_keys
+                        _startup_settings,
+                        startup_persisted_speech_keys,
+                        persist_instance_name=_normalize_instance_name(
+                            startup_raw_settings.get("instance_name")
+                        ) is not None,
                     ),
                     ensure_ascii=False,
                     indent=2,

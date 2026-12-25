@@ -11,6 +11,41 @@ function assistantDisplayName(){
   if(S.activeProfile&&S.activeProfile!=='default') return S.activeProfile.charAt(0).toUpperCase()+S.activeProfile.slice(1);
   return window._botName||'Hermes';
 }
+
+// #7611: optional deployment label for multi-instance setups (e.g. "Production").
+// Operators running several WebUI deployments side by side had no way to tell
+// their tabs apart, because every instance rendered the same generic title.
+// Empty by default, so a single-instance deployment is byte-identical to before.
+//
+// Each document.title owner passes its freshly written base to the decorator.
+// Calls without a base refresh the existing decoration.
+let _lastInstanceTitleBase=null;
+let _lastInstanceTitle=null;
+function instanceDisplayName(){
+  let raw=(typeof window!=='undefined'&&window._instanceName!=null)?String(window._instanceName):'';
+  // Whitespace-ish controls (\t \n \v \f \r) become spaces so words don't run
+  // together; every other control char — NUL especially, which would truncate
+  // the value in C-level consumers — is dropped outright.
+  raw=raw.replace(/[\t\n\v\f\r]+/g,' ');
+  raw=raw.replace(/[\u0000-\u0008\u000e-\u001f\u007f]/g,'');
+  raw=raw.replace(/\s+/g,' ').trim();
+  return raw.length>80?Array.from(raw).slice(0,80).join('').trim():raw;
+}
+function _instanceTitleSuffix(){
+  const name=instanceDisplayName();
+  return name?' \u2022 '+name:'';
+}
+function _applyInstanceTitle(baseTitle){
+  const suffix=_instanceTitleSuffix();
+  const current=document.title||'';
+  // A fresh title can be identical to our previous output. An explicit base
+  // takes precedence, so a later clear still preserves that owner's text.
+  const base=baseTitle??(current===_lastInstanceTitle?_lastInstanceTitleBase:current);
+  const title=base.endsWith(suffix)?base:base+suffix;
+  if(current!==title) document.title=title;
+  _lastInstanceTitleBase=base;
+  _lastInstanceTitle=document.title;
+}
 const INFLIGHT={};  // keyed by session_id while request in-flight
 const SESSION_QUEUES={};  // keyed by session_id for queued follow-up turns
 const MAX_UPLOAD_BYTES=(window.__HERMES_CONFIG__&&window.__HERMES_CONFIG__.maxUploadBytes)||20*1024*1024;
@@ -15906,6 +15941,7 @@ function _topbarMessageMetaText(){
 function syncTopbar(){
   if(!S.session){
     document.title=assistantDisplayName();
+    if(typeof _applyInstanceTitle==='function') _applyInstanceTitle(document.title);
     if(typeof syncWorkspaceDisplays==='function') syncWorkspaceDisplays();
     if(typeof _syncWorkspaceHeadingState==='function') _syncWorkspaceHeadingState();
     if(typeof syncModelChip==='function') syncModelChip();
@@ -15932,6 +15968,9 @@ function syncTopbar(){
   if(typeof activeSessionHasPendingPromptAttention==='function'&&activeSessionHasPendingPromptAttention()){
     document.title='● '+document.title;
   }
+  // #7611: decorate AFTER the attention dot so the dot stays leading and the
+  // instance label stays last (most scannable at the right edge of a tab).
+  if(typeof _applyInstanceTitle==='function') _applyInstanceTitle(document.title);
   const _topbarMeta=$('topbarMeta');
   if(_topbarMeta){
     let sourceLabel=(S.session&&(S.session.source_label||S.session.source_tag||S.session.raw_source))||'';
