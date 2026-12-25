@@ -16710,6 +16710,59 @@ def _run_agent_streaming(
                         agent = None
 
                 if agent is not None:
+                    # #9397: Cancelled workers must not mutate a shared cached
+                    # Agent.  A Stop that clears active_stream_id early lets a
+                    # resend start a new worker while this one is still starting.
+                    # Without this guard the old worker rebinds callbacks and
+                    # adopts a per-request SessionDB on the borrowed Agent before
+                    # _register_agent_if_current() notices the cancel — leaking
+                    # a handle and leaving both workers on the same Agent.
+                    with STREAMS_LOCK:
+                        _pre_admission_cancelled = (
+                            cancel_event.is_set() or stream_id not in STREAMS
+                        )
+                    if _pre_admission_cancelled:
+                        # A cache hit is a borrowed reusable object, not this
+                        # worker's private candidate. Relinquish it BEFORE
+                        # terminal cleanup: a successor may already be running
+                        # on it, and the outer finally's
+                        # _settle_pending_steer() falls back to this local
+                        # reference — draining it here would eat the
+                        # successor's accepted Steer guidance. Same rule as
+                        # the rejected-admission path in
+                        # _register_agent_if_current(): no drain, close or
+                        # interrupt of the borrowed Agent.
+                        #
+                        # This request's own per-request SessionDB was never
+                        # adopted because cache-hit reuse never ran: close it
+                        # here so a cancelled cache hit keeps the same
+                        # deterministic cleanup as a successful reuse (which
+                        # closes or adopts the handle). Leaking it would strand
+                        # an open state.db handle per cancelled resend.
+                        _unused_session_db = _session_db
+                        if (
+                            _unused_session_db is not None
+                            and _unused_session_db is getattr(agent, "_session_db", None)
+                        ):
+                            _unused_session_db = None
+                        agent = None
+                        if _unused_session_db is not None:
+                            try:
+                                _unused_session_db.close()
+                            except Exception:
+                                logger.debug(
+                                    "Failed to close unused session_db handle on cancelled cached Agent reuse",
+                                    exc_info=True,
+                                )
+                        with _agent_lock:
+                            _finalize_cancelled_turn(
+                                s, ephemeral=ephemeral,
+                                message='Task cancelled before start.',
+                                stream_id=stream_id,
+                            )
+                        put('cancel', _cancel_event_payload('Cancelled by user'))
+                        return
+
                     # Refresh per-turn callbacks — these close over request-scoped
                     # objects (put queue, cancel_event) that are new each request.
                     agent.stream_delta_callback = _agent_kwargs.get('stream_delta_callback')
@@ -16747,10 +16800,18 @@ def _run_agent_streaming(
                         agent._api_call_count = 0
                     # Reset interrupt state from a prior cancel so the reused
                     # agent does not think it is still interrupted.
-                    if hasattr(agent, '_interrupted'):
-                        agent._interrupted = False
-                    if hasattr(agent, '_interrupt_message'):
-                        agent._interrupt_message = None
+                    # #9397: Current Agent versions track the interrupt request
+                    # in ``_interrupt_requested`` and expose ``clear_interrupt()``.
+                    # Prefer that method; fall back to direct attribute resets
+                    # for older Agents that lack it.
+                    _clear_interrupt = getattr(agent, 'clear_interrupt', None)
+                    if callable(_clear_interrupt):
+                        _clear_interrupt()
+                    else:
+                        if hasattr(agent, '_interrupted'):
+                            agent._interrupted = False
+                        if hasattr(agent, '_interrupt_message'):
+                            agent._interrupt_message = None
                 else:
                     # #8517: memory bound to this session's profile, else not cached.
                     agent, _cache_new_agent = construct_profile_scoped_agent(
