@@ -1840,7 +1840,13 @@ Complete list of all HTTP endpoints as of Sprint 1 (v0.3).
                                `regeneration_revision`. Existing summary reads
                                still detect external transcript growth. Clients
                                obtain regeneration authority on the message-load
-                               path before regenerating. Existing read-only,
+                               path before regenerating. A tail-window load may add
+                               `regeneration=1` to receive the revision when the
+                               window holds the whole final turn; it still hashes
+                               the full canonical transcript (#9731). Without that
+                               flag a truncated response never carries one, and the
+                               browser falls back to a wider window, then
+                               `msg_limit=all`. Existing read-only,
                                `_messages_truncated`, and imported-turn ownership
                                gates remain in force. Cached messages bypass a load
                                only with current same-session authority. A returning

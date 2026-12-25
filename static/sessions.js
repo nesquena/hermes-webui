@@ -5608,6 +5608,10 @@ function _transcriptIsFresh(before) {
 // (or finished) a turn would otherwise replace the transcript and hide it.
 async function _ensureAllMessagesLoaded(opts) {
   const rejectIfStale = !!(opts && opts.rejectIfStale);
+  // #9731: with regenerationLimit, load that many tail rows plus the revision
+  // instead of the full transcript. Resolves false, with nothing replaced, when
+  // the server withholds the revision for that window.
+  const regenerationLimit = Number(opts && opts.regenerationLimit) || 0;
   if (!S.session) return false;
   if (!_messagesTruncated) return true;
   if (_loadingOlder) {
@@ -5629,7 +5633,9 @@ async function _ensureAllMessagesLoaded(opts) {
   try {
     const sid = S.session.session_id;
     const freshness = rejectIfStale ? _transcriptFreshnessSnapshot() : null;
-    const data = await api(`/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0&msg_limit=all`, {timeoutMs:120000});
+    const data = regenerationLimit
+      ? await api(`/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0&msg_limit=${regenerationLimit}&regeneration=1`, {timeoutMs:120000})
+      : await api(`/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0&msg_limit=all`, {timeoutMs:120000});
     // Guard: api() may have redirected (401) and returned undefined.
     if (!data || !data.session) return false;
     // Session may have been switched while we awaited. Bail rather than
@@ -5638,6 +5644,7 @@ async function _ensureAllMessagesLoaded(opts) {
     if (_loadingSessionId !== null && _loadingSessionId !== sid) return false;
     // Checked before ANY mutation below (messages, tool calls, paging, counts).
     if (freshness && !_transcriptIsFresh(freshness)) return false;
+    if (regenerationLimit && !data.session.regeneration_revision) return false;
     const msgs = (data.session.messages || []).filter(m => m && m.role);
     // Bump the generation BEFORE the wholesale replace so any racing
     // prefetch (whose snapshot was taken before this call's mutex
@@ -5659,6 +5666,10 @@ async function _ensureAllMessagesLoaded(opts) {
     _messagesTruncated = false;
     _oldestIdx = 0;
     _syncToolCallsForLoadedMessages(msgs, data.session.tool_calls);
+    if (regenerationLimit) {
+      _messagesTruncated = !!data.session._messages_truncated;
+      _oldestIdx = Number(data.session._messages_offset) || 0;
+    }
     if (S.session && S.session.session_id === sid) {
       S.session.message_count = Number(data.session.message_count || msgs.length);
       // #7882 (greptile round-5 P2): full transcript landed — re-baseline the
@@ -5710,6 +5721,21 @@ async function _ensureAllMessagesLoaded(opts) {
   } finally {
     _loadingOlder = false;
   }
+}
+
+// Get regeneration authority without downloading the transcript (#9731). Never
+// ask for fewer rows than are loaded, so the window can't shrink. A turn longer
+// than that gets one try at the server's ceiling, then the full load.
+async function _ensureRegenerationWindowLoaded() {
+  if (!S.session || !_messagesTruncated) return;
+  const sid = S.session.session_id;
+  const loaded = Math.max(_INITIAL_MSG_LIMIT, (S.messages || []).length);
+  for (const limit of new Set([loaded, _msgLimitMax])) {
+    if (limit > _msgLimitMax || limit < loaded) continue;
+    if (await _ensureAllMessagesLoaded({ regenerationLimit: limit })) return;
+    if (!S.session || S.session.session_id !== sid) return;
+  }
+  await _ensureAllMessagesLoaded();
 }
 
 const SESSION_ARCHIVED_PAGE_SIZE = 100;

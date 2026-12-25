@@ -25580,20 +25580,25 @@ async function submitEdit(msgIdx, newText) {
     // inference-free and survives the failed send's marker consumption. See
     // _deliberateSessionModelPick. null → no re-arm → server resolution runs.
     const _recoveryPick=_deliberateSessionModelPick(initialSid);
-    if(typeof _ensureAllMessagesLoaded==='function'){
-      await _ensureAllMessagesLoaded();
+    // #9731: no full-history load. keep_count is already absolute, and the rows
+    // to keep are the loaded window's head. Only wait out a history load that is
+    // already running, so it can't put the truncated rows back afterwards.
+    while(typeof _loadingOlder!=='undefined' && _loadingOlder){
+      await new Promise(resolve=>setTimeout(resolve,16));
     }
     if(!S.session || S.session.session_id !== initialSid) return;
     try {
       await api('/api/session/truncate', {method:'POST', body:JSON.stringify({
         session_id: initialSid,
-        keep_count: absoluteKeepCount
+        keep_count: absoluteKeepCount,
+        include_messages: false
       })});
       // #5924 SILENT-race guard: a session switch during the truncate await must not
       // let this recovery apply session A's intent (truncate/re-arm/send) to the
       // newly-visible session.
       if(!S.session || S.session.session_id !== initialSid) return;
-      S.messages = S.messages.slice(0, absoluteKeepCount);
+      // Read _oldestIdx again: older rows may have been prepended meanwhile.
+      S.messages = S.messages.slice(0, Math.max(0, absoluteKeepCount - _oldestIdx));
       renderMessages();
       $('msg').value = newText;
       // #5924 (Facet 1 + Facet 4): edit-resubmit is a recovery send. Re-arm the
@@ -25617,8 +25622,8 @@ async function regenerateResponse(btn) {
   const clickedRowIdx=parseInt(row.dataset.msgIdx,10);
   const clickedAbsoluteIndex=_oldestIdx+(typeof _rowCurrentRawIdx==='function'?_rowCurrentRawIdx(row,clickedRowIdx):clickedRowIdx);
   const initialSid = S.session.session_id;
-  if(typeof _ensureAllMessagesLoaded==='function'){
-    await _ensureAllMessagesLoaded();
+  if(typeof _ensureRegenerationWindowLoaded==='function'){
+    await _ensureRegenerationWindowLoaded();
   }
   if(!S.session || S.session.session_id !== initialSid) return;
   if(!S.session.regeneration_revision){ setStatus(t('regen_failed')); return; }
@@ -25626,7 +25631,7 @@ async function regenerateResponse(btn) {
   for(let i=S.messages.length-1;i>=0;i--){
     if(S.messages[i]?.role==='assistant'){latestAssistantIndex=i;break;}
   }
-  if(clickedAbsoluteIndex!==latestAssistantIndex){
+  if(latestAssistantIndex<0||clickedAbsoluteIndex!==_oldestIdx+latestAssistantIndex){
     setStatus(t('regen_failed'));
     return;
   }
