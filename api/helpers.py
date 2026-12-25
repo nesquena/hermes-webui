@@ -38,6 +38,14 @@ _PUBLIC_MESSAGE_INTERNAL_FIELDS = frozenset({
     "_webui_unmatched_native_image_mirror",
 })
 
+# Session-level process state that must never reach a public payload. The
+# #9370 refresh marker is an opaque digest, but it is still internal
+# reconciliation state: the export path snapshots ``session.__dict__``, so an
+# unlisted attribute would ride into the public response.
+_PUBLIC_SESSION_INTERNAL_FIELDS = frozenset({
+    "_cli_refreshed_messages_tail_fingerprint",
+})
+
 
 # Storage full (#9167): a write that hits ENOSPC/EDQUOT is not an internal bug, and the
 # user can fix it by freeing space. Report it instead of the generic 500.
@@ -2087,6 +2095,8 @@ def redact_session_data(session_dict: dict) -> dict:
     _active_turn_token = build_active_turn_token(session_dict.get("active_stream_id"), session_dict.get("pending_started_at"))
     for key, value in session_dict.items():
         if key in _PUBLIC_MESSAGE_INTERNAL_FIELDS:
+            continue
+        if key in _PUBLIC_SESSION_INTERNAL_FIELDS:
             continue
         if key == 'title' and isinstance(value, str):
             result[key] = _redact_text(value, _enabled=_enabled)
