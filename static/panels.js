@@ -7865,6 +7865,8 @@ async function switchToProfile(name) {
     if (typeof _clearEmptyComposerModelOverride === 'function') _clearEmptyComposerModelOverride();
     S.activeProfile = data.active || name;
     S.activeProfileIsDefault = !!data.is_default;
+    // Requests from this window now run as the new profile; other windows keep their own.
+    if(typeof HermesWindowProfile!=='undefined'&&HermesWindowProfile) HermesWindowProfile.pin(S.activeProfile);
     // The switch's optimistic chip already claims the new profile, but the
     // localStorage hidden_tabs / tab_order mirror still holds the PREVIOUS
     // profile's snapshot until _refreshProfileSwitchBackground()'s
