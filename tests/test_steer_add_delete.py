@@ -248,16 +248,16 @@ def test_processing_log_retention_cap():
     assert "s.processing_log = log[-200:]" in block, "accumulated log must be capped at 200"
 
 
-def test_clear_steer_tombstone_clears_dual_key():
-    """Accepting a steer must clear its session_id:steer_id deletion marker,
-    not only the legacy normalized-text marker — otherwise stale markers
-    build up in session.deleted_steers."""
+def test_clear_steer_tombstone_clears_previous_attempts_only():
+    """Acceptance must clear markers for PREVIOUS attempts of the same text,
+    never the marker for this attempt's own steer_id — a delete recorded
+    after acceptance must survive, or a settlement resurrects the steer."""
     import pathlib
     src = (pathlib.Path(__file__).resolve().parent.parent / "api" / "streaming.py").read_text(encoding="utf-8")
     clear = src[src.index("def _clear_steer_tombstone"):src.index("def _deliver_steer_with_tombstone")]
-    assert "def _clear_steer_tombstone(sid: str, text: str, steer_id=None)" in clear
-    assert '_dual = f"{sid}:{steer_id}"' in clear, "dual-key marker must be cleared"
-    assert '_dual in _ds' in clear, "dual-key marker removal must run"
+    assert "_r.get('steer_id') != str(steer_id)" in clear, "current attempt's marker must never be cleared"
+    assert "_prev_ids" in clear, "previous-attempt ids must be collected"
+    assert 'f"{sid}:{_pid}"' in clear, "previous-attempt dual markers must be cleared"
     deliver = src[src.index("def _deliver_steer_with_tombstone"):src.index("def _handle_chat_steer")]
     assert "_clear_steer_tombstone(sid, text, steer_id)" in deliver, "acceptance must pass steer_id"
 

@@ -20222,17 +20222,26 @@ def _deliver_gateway_steer(sid: str, result: dict, text: str) -> dict:
 
 
 def _clear_steer_tombstone(sid: str, text: str, steer_id=None) -> None:
-    """Drop this steer's delete tombstone so the settlement merge keeps a steer
-    the user re-introduced. Runs under the per-session lock — the same one
+    """Drop delete tombstones for PREVIOUS attempts of this text — never the
+    marker for this attempt's own steer_id. A delete recorded after this
+    attempt's acceptance must survive (the user dismissed it); clearing its
+    own marker would let a later settlement or state sync resurrect the
+    instruction. Runs under the per-session lock — the same one
     /api/session/delete-steer holds — and re-reads the CURRENT deleted_steers
     list before changing it, so a concurrent delete from another tab is not
-    clobbered (greptile P1 #4995311054). Clears both the dual-key
-    session_id:steer_id marker and the legacy normalized-text marker — the
-    dual-key form is what /api/session/delete-steer now stores, so clearing
-    only the text form left stale markers building up."""
+    clobbered (greptile P1 #4995311054)."""
     _norm = _steer_deleted_identity(text)
-    _dual = f"{sid}:{steer_id}" if steer_id else None
-    if not _norm and not _dual:
+    _prev_ids = []
+    if steer_id:
+        try:
+            _prevsession = get_session(sid)
+            for _r in (getattr(_prevsession, 'steer_ids', None) or []):
+                if isinstance(_r, dict) and _r.get('steer_id') != str(steer_id) \
+                        and _steer_deleted_identity(_r.get('text')) == _norm:
+                    _prev_ids.append(str(_r.get('steer_id')))
+        except Exception:
+            pass
+    if not _norm and not _prev_ids:
         return
     try:
         with _get_session_agent_lock(sid):
@@ -20245,9 +20254,12 @@ def _clear_steer_tombstone(sid: str, text: str, steer_id=None) -> None:
             if _norm and _norm in _ds:
                 _ds = [d for d in _ds if d != _norm]
                 _changed = True
-            if _dual and _dual in _ds:
-                _ds = [d for d in _ds if d != _dual]
-                _changed = True
+            # Clear only previous-attempt dual markers, never this attempt's.
+            for _pid in _prev_ids:
+                _dual = f"{sid}:{_pid}"
+                if _dual in _ds:
+                    _ds = [d for d in _ds if d != _dual]
+                    _changed = True
             if _changed:
                 _tsession.deleted_steers = _ds
                 _tsession.save()
