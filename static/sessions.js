@@ -64,10 +64,17 @@ const _composerDraftPostPromisesBySid = new Map();
 let _composerDraftIntentSequence = 0;
 const _COMPOSER_DRAFT_RESTORE_SUPPRESS_MS = 30000;
 
-function _setComposerDraftLocalIntent(sid, text, files) {
+// #7855: an intent also records the goal-continuation token its POST sends, so
+// a refused write restores the token with the exact text it belongs to. The
+// fallback is process-local: it survives session switches in this page, never
+// a full reload (its File objects and token are lost then, like the map).
+function _setComposerDraftLocalIntent(sid, text, files, goalContinuationId='') {
   const intent = Object.freeze({
     text: String(text || ''),
     files: Object.freeze(Array.isArray(files) ? files.filter(Boolean).slice() : []),
+    goalContinuationId: (typeof _normalizeGoalContinuationId === 'function')
+      ? _normalizeGoalContinuationId(goalContinuationId)
+      : String(goalContinuationId || '').trim(),
     sequence: ++_composerDraftIntentSequence,
   });
   _composerDraftLocalFallbackBySid.set(sid, intent);
@@ -262,7 +269,6 @@ function _saveComposerDraft(sid, text, files) {
   const liveFiles = Array.isArray(files) ? files.filter(Boolean).slice() : [];
   const normalizedFiles = _composerDraftFilesForPersist(files);
   const normalizedDraft = { text: normalizedText, files: normalizedFiles };
-  const intent = _setComposerDraftLocalIntent(sid, normalizedText, liveFiles);
   if (_composerDraftHasPayload(normalizedText, normalizedFiles)) {
     _clearComposerDraftRestoreSuppression(sid);
     _composerDraftKnownPayloadSessions.add(sid);
@@ -284,6 +290,11 @@ function _saveComposerDraft(sid, text, files) {
   const _restoredCont = (typeof _peekRestoredGoalContinuationDraft === 'function')
     ? _peekRestoredGoalContinuationDraft()
     : null;
+  // The fallback intent carries the token this autosave will POST: the timer
+  // re-derives the same value from the same schedule-time snapshot and text.
+  const _scheduledContId = (_restoredCont && _restoredCont.id
+      && String(_restoredCont.text || '').trim() === normalizedText.trim()) ? _restoredCont.id : '';
+  const intent = _setComposerDraftLocalIntent(sid, normalizedText, liveFiles, _scheduledContId);
   _draftSaveTimer = setTimeout(() => {
     let _autosaveContId = '';
     if (_restoredCont && _restoredCont.id
@@ -343,6 +354,10 @@ function _handleComposerDraftPostFailure(error, sid, text, files, intent=null) {
       const metadataFiles = typeof _composerDraftFilesForPersist === 'function'
         ? _composerDraftFilesForPersist(reportedFiles) : reportedFiles;
       S.session.composer_draft = { text: reportedText, files: metadataFiles };
+      // #7855: only the latest intent's own token (an edited intent has none).
+      // Omitted when empty; the restore treats a missing and an empty id alike.
+      const reportedContId = latest ? String(latest.goalContinuationId || '') : '';
+      if (reportedContId) S.session.composer_draft.goal_continuation_id = reportedContId;
     }
   }
   if (!suppressed && _composerDraftHasPayload(reportedText, reportedFiles)
@@ -510,7 +525,7 @@ function _saveComposerDraftNow(sid, text, files, goalContinuationId) {
       && !_composerDraftLocalFallbackBySid.has(sid)) {
     return Promise.resolve();
   }
-  const intent = _setComposerDraftLocalIntent(sid, normalizedText, liveFiles);
+  const intent = _setComposerDraftLocalIntent(sid, normalizedText, liveFiles, normalizedGoalContId);
   return _postComposerDraftPayload(sid, normalizedDraft, intent, normalizedGoalContId);
 }
 
@@ -584,10 +599,14 @@ function _restoreComposerDraft(draft, targetSid, opts={}) {
   // it was stored with, exactly like the in-page restore does. Without this the
   // reload restored the words and left the token on the server, and the retry
   // posted goal_continuation_id: None.
+  // A winning local fallback means its save never landed, so the server
+  // draft's token is stale or empty: re-bind the fallback's own token instead.
   if (typeof _setRestoredGoalContinuationDraft === 'function') {
-    const _restoredContId = draft && typeof draft.goal_continuation_id === 'string'
-      ? draft.goal_continuation_id.trim()
-      : '';
+    const _restoredContId = useLocalFallback
+      ? String(localFallback.goalContinuationId || '').trim()
+      : (draft && typeof draft.goal_continuation_id === 'string'
+        ? draft.goal_continuation_id.trim()
+        : '');
     if (_restoredContId) {
       _setRestoredGoalContinuationDraft(_restoredContId, text);
     } else if (typeof _clearRestoredGoalContinuationDraft === 'function') {
