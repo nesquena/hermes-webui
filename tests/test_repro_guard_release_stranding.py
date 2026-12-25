@@ -43,19 +43,18 @@ def _extract_fn(src: str, name: str) -> str:
 
 def _run_guard_release(*, pre_height: int, post_height: int, client_height: int,
                        reader_top: int) -> dict:
-    """Model guard-arm -> shrink -> guard-release against mocks.
-
-    reader_top is where the pinned reader's scrollTop sits BEFORE the shrink
-    (the chase keeps them a few px behind the exact old tail).
-    """
+    """Drive the REAL two-frame release: arm the guard, let layout settle
+    (first rAF), shrink the content (the browser sees post_height), then
+    the second rAF releases the pin and restores the snapshot. Asserts the
+    reader ends at the captured scrollTop, not clamped to the new tail."""
     guard_fn = _extract_fn(UI_JS, "_prepareLiveAnchorScrollRebuildGuard")
+    restore_fn = _extract_fn(UI_JS, "_restoreLiveAnchorScrollSnapshotAfterRebuild")
     script = f"""
 const S = {{ activeStreamId: 's1', busy: true }};
 let _messageUserUnpinned = false;
 let _scrollPinned = true;
 let _nearBottomCount = 0;
 const document = {{ getElementById: (id) => id === 'liveAssistantTurn' ? {{}} : null }};
-
 const msgInner = {{ style: {{ minHeight: '' }}, dataset: {{}} }};
 const messagesEl = {{
   scrollHeight: {pre_height},
@@ -63,10 +62,16 @@ const messagesEl = {{
   clientHeight: {client_height},
 }};
 const $ = (id) => id === 'messages' ? messagesEl : id === 'msgInner' ? msgInner : null;
+let _rafQueue = [];
+const requestAnimationFrame = (cb) => _rafQueue.push(cb);
+function _restoreMessageScrollSnapshotSameFrame(snapshot) {{
+  // Pinned restore: put scrollTop back to the captured position.
+  messagesEl.scrollTop = snapshot.top;
+}}
 
 {guard_fn}
+{restore_fn}
 
-// 1. Guard armed at the pre-rebuild height.
 const scrollSnapshot = {{
   scrollHeight: {pre_height}, top: {reader_top}, bottom: {pre_height} - {reader_top} - {client_height},
   pinned: true, userUnpinned: false,
@@ -74,22 +79,26 @@ const scrollSnapshot = {{
 const guard = _prepareLiveAnchorScrollRebuildGuard(scrollSnapshot);
 const armedMinHeight = msgInner.style.minHeight;
 
-// 2. Worklog row settles: real content shrinks, but the guard still holds
-//    minHeight, so scrollHeight stays at the held height — no clamp.
-//    (scrollHeight stays at the held height; nothing to do here.)
-const heldHeight = messagesEl.scrollHeight;
-
-// 3. Guard RELEASED: minHeight restored to the previous value ('' in the
-//    harness) — the browser never sees the shrunk height because the
-//    release lands before paint.
-guard.release();
-const minHeightAfterRelease = msgInner.style.minHeight;
+// Production two-frame release: first frame lets layout settle, then the
+// content shrinks (browser sees post_height); second frame releases the
+// pin and restores the snapshot.
+_restoreLiveAnchorScrollSnapshotAfterRebuild(scrollSnapshot, guard);
+const _firstFrame = _rafQueue.shift();
+if (_firstFrame) _firstFrame();
+messagesEl.scrollHeight = {post_height};  // shrink visible after layout
+// Browser clamps a stranded scrollTop with no JS write — the jump.
+const _newMaxTop = Math.max(0, messagesEl.scrollHeight - messagesEl.clientHeight);
+messagesEl.scrollTop = Math.min(messagesEl.scrollTop, _newMaxTop);
+const _secondFrame = _rafQueue.shift();
+if (_secondFrame) _secondFrame();
+const newMaxTop = Math.max(0, messagesEl.scrollHeight - messagesEl.clientHeight);
 
 console.log(JSON.stringify({{
   armedMinHeight,
-  heldHeight,
-  minHeightAfterRelease,
-  scrollTopPreserved: messagesEl.scrollTop,
+  minHeightAfterRelease: msgInner.style.minHeight,
+  scrollTopAfterRelease: messagesEl.scrollTop,
+  newMaxTop,
+  scrollTopPreserved: messagesEl.scrollTop === {reader_top},
 }}));
 """
     r = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
@@ -107,6 +116,6 @@ def test_guard_holds_minheight_and_releases_cleanly():
                              reader_top=725)
     print("GUARD OUT:", out)
     assert out["armedMinHeight"] == "1000px", f"guard did not arm minHeight: {out}"
-    assert out["heldHeight"] == 1000, f"scrollHeight must stay at held height: {out}"
     assert out["minHeightAfterRelease"] == "", f"release must restore previous minHeight: {out}"
-    assert out["scrollTopPreserved"] == 725, f"scrollTop must be preserved, not clamped: {out}"
+    assert out["scrollTopAfterRelease"] == 725, f"snapshot restore must put scrollTop back to 725, not clamp to {out['newMaxTop']}: {out}"
+    assert out["scrollTopPreserved"] is True, f"scrollTop must be preserved through the two-frame release: {out}"
