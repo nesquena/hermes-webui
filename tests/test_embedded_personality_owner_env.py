@@ -10,6 +10,8 @@ detached thread, so it has the same exposure.
 
 from types import SimpleNamespace
 
+import pytest
+
 import api.config as api_config
 from api import profiles as profiles_mod
 from api import streaming
@@ -106,4 +108,58 @@ def test_embedded_personality_builtin_defaults_survive_for_named_owner(tmp_path,
     prompt = streaming._resolve_session_personality_prompt(session, fallback)
 
     assert prompt and prompt.startswith("You are a concise assistant")
+
+
+def test_embedded_personality_active_named_owner_reads_owner_dotenv(tmp_path, monkeypatch):
+    """The owner's own .env binds even when the owner IS the process-active profile.
+
+    The ambient config path (owner home == ambient home) answers with the
+    process-env-expanded cache, so an owner-scoped ``bind_profile_env`` read
+    must expand the raw file under the owner's binding instead of borrowing
+    the server value.
+    """
+    monkeypatch.delenv("HERMES_CONFIG_PATH", raising=False)
+    base = _base_home(tmp_path, monkeypatch, active_profile="owner-a")
+    home = _write_owner(
+        base, "owner-a", "${PERSONALITY_TEXT}", "PERSONALITY_TEXT=%s\n" % OWNED
+    )
+    monkeypatch.setenv("PERSONALITY_TEXT", FOREIGN)
+    api_config.reload_config()
+    fallback = api_config.get_config_for_profile_home(home, isolate_config_override=True)
+    session = SimpleNamespace(profile="owner-a", personality="same-name")
+
+    prompt = streaming._resolve_session_personality_prompt(session, fallback)
+
+    assert prompt == OWNED
+    assert FOREIGN not in (prompt or "")
+
+
+@pytest.mark.parametrize("owner_read", ["raises", "non-dict"])
+def test_embedded_personality_unreadable_owner_defines_no_personality(
+    tmp_path, monkeypatch, owner_read
+):
+    """An owner that cannot be read fails closed to no personality.
+
+    The caller's fallback ``_cfg`` is unbound (its ``${VAR}`` may already have
+    expanded from the server environment), and the Gateway read answers ``{}``
+    for the same owner. The embedded read must not fall back to it.
+    """
+    base = _base_home(tmp_path, monkeypatch)
+    _write_owner(base, "owner-a", "OWNED_DEFINITION")
+    fallback = {"agent": {"personalities": {"same-name": FOREIGN}}}
+
+    if owner_read == "raises":
+        def _boom(*_a, **_kw):
+            raise RuntimeError("owner config unreadable")
+
+        monkeypatch.setattr(api_config, "get_config_for_profile_home", _boom)
+    else:
+        monkeypatch.setattr(
+            api_config, "get_config_for_profile_home", lambda *_a, **_kw: None
+        )
+    session = SimpleNamespace(profile="owner-a", personality="same-name")
+
+    prompt = streaming._resolve_session_personality_prompt(session, fallback)
+
+    assert prompt is None
 

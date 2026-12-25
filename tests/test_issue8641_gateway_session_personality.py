@@ -1047,3 +1047,37 @@ def test_embedded_turn_missing_named_home_defines_no_personality(tmp_path, monke
 
     assert "You are a concise assistant" not in prompt
     assert "WebUI progress guidance" in prompt
+
+
+def test_gateway_turn_active_named_owner_expands_personality_from_owner_env(tmp_path, monkeypatch):
+    """Owner-env binding also holds when the named owner IS the process-active profile.
+
+    The ambient fast path answers with the process-env-expanded config cache;
+    the owner-scoped personality read must still expand the owner's own
+    ``${VAR}`` binding instead of borrowing the server value.
+    """
+    base = _real_loader_base(tmp_path, monkeypatch, "owner-a")
+    owner_home = base / "profiles" / "owner-a"
+    owner_home.mkdir(parents=True, exist_ok=True)
+    (owner_home / ".env").write_text(
+        "PERSONALITY_TEXT=OWNED_PROFILE_ENV_PERSONALITY_CANARY\n", encoding="utf-8",
+    )
+    (owner_home / "config.yaml").write_text(
+        "agent:\n"
+        "  personalities:\n"
+        "    same-name: ${PERSONALITY_TEXT}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("HERMES_CONFIG_PATH", raising=False)
+    monkeypatch.setenv("PERSONALITY_TEXT", "FOREIGN_PROCESS_ENV_PERSONALITY_CANARY")
+    api_config.reload_config()
+    spy = []
+
+    system_prompt, _ = _gateway_turn(
+        tmp_path, monkeypatch, {}, "same-name",
+        tag="active-owner-env-binding", spy=spy, profile="owner-a",
+    )
+
+    assert spy[-1]["personality"] == "OWNED_PROFILE_ENV_PERSONALITY_CANARY"
+    assert "OWNED_PROFILE_ENV_PERSONALITY_CANARY" in system_prompt
+    assert "FOREIGN_PROCESS_ENV_PERSONALITY_CANARY" not in system_prompt

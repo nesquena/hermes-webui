@@ -1017,18 +1017,36 @@ def get_config_for_profile_home(
     config (profiles-are-islands).
 
     ``bind_profile_env=True`` is for owner-scoped instruction reads
-    (``agent.personalities``): the direct profile-file read expands ``${VAR}``
+    (``agent.personalities``): every path — including the ambient one, whose
+    cached dict is pinned to the process environment — expands ``${VAR}``
     under that profile's own env binding instead of the live process
     environment (#3961); paired with ``allow_root_config_override=False``, it
     also denies the root profile's external ``HERMES_CONFIG_PATH`` authority.
-    The ambient/in-memory fast paths stay unchanged for every caller.
+    An in-memory/rebound config override is returned as-is for every caller.
     """
     source = _profile_home_config_source(
         profile_home, isolate_config_override=isolate_config_override,
         allow_root_config_override=allow_root_config_override,
     )
     if source is _AMBIENT_CONFIG:
-        return get_config()
+        if not bind_profile_env or not profile_home:
+            return get_config()
+        # The ambient cache pins ${VAR} expansion to the unscoped process
+        # environment (see _refresh_config_cache), so it cannot answer an
+        # owner-scoped read: an owner whose home IS the ambient one would
+        # still expand its personality references from the server env
+        # (#8641). Keep an in-memory/rebound override as-is; otherwise expand
+        # the raw file under this owner's own env binding.
+        ambient = get_config()
+        if ambient is not _cfg_cache or _cfg_has_in_memory_overrides():
+            return ambient
+        from api.profiles import load_profile_config
+
+        profile_cfg = load_profile_config(Path(profile_home).expanduser())
+        if not isinstance(profile_cfg, dict):
+            profile_cfg = {}
+        _apply_config_defaults(profile_cfg)
+        return profile_cfg
     if source is None:
         return {}
     # Read the profile file directly and apply documented defaults locally so the

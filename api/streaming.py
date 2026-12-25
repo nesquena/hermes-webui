@@ -1760,8 +1760,11 @@ def _owner_bound_personality_config(session, fallback: Optional[dict]) -> Option
     produces ``_cfg`` so every supported configuration channel remains intact:
     an ambient/in-memory config, an owning-home override, and a missing home
     (``{}`` — a home that no longer exists owns no personalities, so no
-    built-in default is invented for it). Only the direct profile-file read is
-    asked to bind the profile's own env (``bind_profile_env``).
+    built-in default is invented for it). Every path expands ``${VAR}`` under
+    the owner's own env binding (``bind_profile_env``). An owner that cannot
+    be read degrades to ``{}`` — no personality — like the Gateway read,
+    never to the caller's unbound ``_cfg`` whose references may already have
+    expanded from the server environment.
 
     Root/default sessions keep *fallback* -- the ambient reader is already
     bound to the launch-time env snapshot (``api.paths.STARTUP_ENV``).
@@ -1781,15 +1784,15 @@ def _owner_bound_personality_config(session, fallback: Optional[dict]) -> Option
             allow_root_config_override=False, bind_profile_env=True,
         )
         if not isinstance(cfg, dict):
-            return fallback
+            return {}
         return cfg
     except Exception:
         logger.debug(
             "personality: could not read the config owned by session profile %r; "
-            "keeping the caller's config",
+            "treating that owner as defining no personalities",
             profile_name, exc_info=True,
         )
-        return fallback
+        return {}
 
 
 def _resolve_session_personality_prompt(
