@@ -1250,15 +1250,14 @@ def undo_last(session_id: str) -> dict[str, Any]:
     }
 
 
-def session_status(session_id: str) -> dict[str, Any]:
-    """Return a snapshot of session state for /status.
+def status_payload(session) -> dict[str, Any]:
+    """Return the /status snapshot for an already-resolved session object.
 
-    Webui equivalent of gateway/run.py:_handle_status_command. The agent's
-    "agent_running" comes from `session_key in self._running_agents`; the
-    webui equivalent is whether the session has an active stream
-    (active_stream_id is set).
+    Shared by :func:`session_status` (WebUI sidecar path) and the
+    state.db-only foreign-session fallback in ``GET /api/session/status``
+    (#9568), so both branches answer with the exact same field set.
     """
-    s = get_session(session_id)
+    s = session
     inp = int(s.input_tokens or 0)
     out = int(s.output_tokens or 0)
     profile = getattr(s, 'profile', None) or 'default'
@@ -1267,6 +1266,10 @@ def session_status(session_id: str) -> dict[str, Any]:
         hermes_home = str(get_hermes_home_for_profile(profile))
     except Exception:
         hermes_home = ''
+    # Only a stream that is actually LIVE in this process is surfaced; see
+    # the long note below. ``agent_running`` is derived from the same value so
+    # the two fields can never disagree about a stale/ghost stream.
+    live_stream_id = _live_active_stream_id(s)
     return {
         'session_id': s.session_id,
         'title': s.title,
@@ -1285,7 +1288,7 @@ def session_status(session_id: str) -> dict[str, Any]:
         ),
         'created_at': s.created_at,
         'updated_at': s.updated_at,
-        'agent_running': bool(getattr(s, 'active_stream_id', None)),
+        'agent_running': bool(live_stream_id),
         # Expose the stream id itself (not just the agent_running bool) so a
         # hidden-tab poller can attach the live renderer to a server-initiated
         # turn (self-wake / cron / restart hook) without opening the persistent
@@ -1301,12 +1304,23 @@ def session_status(session_id: str) -> dict[str, Any]:
         # only if it's in STREAMS (SSE channel open) or ACTIVE_RUNS (worker
         # bookkeeping). Otherwise report None so the poller waits for a REAL
         # server_turn_started instead of latching a ghost.
-        'active_stream_id': _live_active_stream_id(s),
+        'active_stream_id': live_stream_id,
         'input_tokens': inp,
         'output_tokens': out,
         'total_tokens': inp + out,
         'estimated_cost': s.estimated_cost,
     }
+
+
+def session_status(session_id: str) -> dict[str, Any]:
+    """Return a snapshot of session state for /status.
+
+    Webui equivalent of gateway/run.py:_handle_status_command. The agent's
+    "agent_running" comes from `session_key in self._running_agents`; the
+    webui equivalent is whether the session has an active stream
+    (active_stream_id is set).
+    """
+    return status_payload(get_session(session_id))
 
 
 def session_usage(session_id: str) -> dict[str, Any]:
