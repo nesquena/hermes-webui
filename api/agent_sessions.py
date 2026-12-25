@@ -1028,25 +1028,41 @@ def read_importable_agent_session_rows(
                 messages_index_present = False
 
 
+        message_stats_sql = ""
         if use_messages_join:
-            actual_count_expr = f"COUNT(m.{count_col})"
+            # Aggregate narrow message fields BEFORE joining session metadata.
+            # Grouping the wide join repeats model_config on every message and
+            # can spill gigabytes even when the message index is covering.
+            role_count = "COUNT(m.role)" if 'role' in message_cols else "0"
+            user_count = (
+                "COUNT(CASE WHEN LOWER(m.role) = 'user' THEN 1 END)"
+                if 'role' in message_cols else f"COUNT(m.{count_col})"
+            )
+            activity = "MAX(m.timestamp)" if messages_has_timestamp else "NULL"
+            message_stats_sql = f"""message_stats AS (
+                SELECT m.session_id, COUNT(m.{count_col}) AS actual_message_count,
+                       {role_count} AS known_role_count,
+                       {user_count} AS user_message_count,
+                       {activity} AS last_activity
+                FROM messages m
+                {{stats_where}}
+                GROUP BY m.session_id
+            )"""
+            actual_count_expr = "COALESCE(ms.actual_message_count, 0)"
             if 'role' in message_cols:
                 # NULL-only roles carry no evidence about who spoke. Keep the
                 # legacy message-count fallback for that Desktop session only;
                 # known assistant/tool-only sessions must still stay hidden.
                 user_message_count_expr = (
                     "CASE WHEN LOWER(COALESCE(s.source, '')) = 'desktop' "
-                    "AND COUNT(m.role) = 0 "
-                    f"THEN COUNT(m.{count_col}) "
-                    "ELSE COUNT(CASE WHEN LOWER(m.role) = 'user' THEN 1 END) END"
+                    "AND COALESCE(ms.known_role_count, 0) = 0 "
+                    "THEN COALESCE(ms.actual_message_count, 0) "
+                    "ELSE COALESCE(ms.user_message_count, 0) END"
                 )
             else:
-                # Legacy schemas cannot prove message roles. Preserve their
-                # positive-message fallback instead of hiding Desktop history.
-                user_message_count_expr = f"COUNT(m.{count_col})"
-            last_activity_expr = "MAX(m.timestamp)" if messages_has_timestamp else "NULL"
-            join_clause = "LEFT JOIN messages m ON m.session_id = s.id"
-            group_by_clause = "GROUP BY s.id"
+                user_message_count_expr = actual_count_expr
+            last_activity_expr = "ms.last_activity"
+            join_clause = "LEFT JOIN message_stats ms ON ms.session_id = s.id"
         else:
             # No usable messages table: use the denormalized per-session counts
             # and ``started_at`` so the rows still surface in the sidebar.
@@ -1054,9 +1070,9 @@ def read_importable_agent_session_rows(
             user_message_count_expr = "s.message_count"
             last_activity_expr = "NULL"
             join_clause = ""
-            group_by_clause = ""
 
-        order_by_clause = "ORDER BY s.started_at DESC"
+        # GROUP BY previously emitted tied activity groups in session-id order.
+        order_by_clause = "ORDER BY s.started_at DESC, s.id" if use_messages_join else "ORDER BY s.started_at DESC"
         latest_messages_cte = None
         candidate_order_clause = "ORDER BY s.started_at DESC"
 
@@ -1176,7 +1192,7 @@ def read_importable_agent_session_rows(
             and not messages_index_present
         )
         if use_preaggregated_candidate_order:
-            order_by_clause = "ORDER BY COALESCE(MAX(m.timestamp), s.started_at) DESC"
+            order_by_clause = "ORDER BY COALESCE(ms.last_activity, s.started_at) DESC, s.id"
             latest_messages_cte = (
                 "latest_messages AS (\n"
                 "                    SELECT mx.session_id AS session_id, MAX(mx.timestamp) AS last_message_at\n"
@@ -1186,7 +1202,7 @@ def read_importable_agent_session_rows(
             )
             candidate_order_clause = "ORDER BY COALESCE(lm.last_message_at, s.started_at) DESC, s.started_at DESC"
         elif use_messages_join and messages_has_timestamp:
-            order_by_clause = "ORDER BY COALESCE(MAX(m.timestamp), s.started_at) DESC"
+            order_by_clause = "ORDER BY COALESCE(ms.last_activity, s.started_at) DESC, s.id"
             candidate_order_clause = (
                 "ORDER BY COALESCE(\n"
                 "                        (SELECT MAX(mx.timestamp) FROM messages mx WHERE mx.session_id = s.id),\n"
@@ -1269,13 +1285,17 @@ def read_importable_agent_session_rows(
                     candidate_order_clause=candidate_order_clause,
                 )
 
+            if use_messages_join:
+                candidate_cte += ", " + message_stats_sql.format(
+                    stats_where="WHERE m.session_id IN (SELECT id FROM candidates)"
+                )
+
             candidate_sql = f"""
                 {candidate_cte}
                 {select_sql}
                 FROM sessions s
                 JOIN candidates c ON c.id = s.id
                 {join_clause}
-                {group_by_clause}
                 {order_by_clause}
                 """
             # Compression segments and the post-projection visibility filters are
@@ -1356,13 +1376,26 @@ def read_importable_agent_session_rows(
                 row['parent_source'] = None
             return _result(selected, window_exhausted)
 
+        stats_prefix = ""
+        result_where = " AND ".join(where_clauses)
+        if use_messages_join:
+            # Narrow even unbounded source/project/id queries before counting:
+            # unrelated histories must not turn an exact-id read into a full scan.
+            stats_prefix = (
+                "WITH eligible_sessions AS (SELECT s.id FROM sessions s WHERE "
+                + result_where + "), "
+                + message_stats_sql.format(
+                    stats_where="WHERE m.session_id IN (SELECT id FROM eligible_sessions)"
+                )
+            )
+            result_where = "s.id IN (SELECT id FROM eligible_sessions)"
         cur.execute(
             f"""
+            {stats_prefix}
             {select_sql}
             FROM sessions s
             {join_clause}
-            WHERE {' AND '.join(where_clauses)}
-            {group_by_clause}
+            WHERE {result_where}
             {order_by_clause}
             """,
             params,

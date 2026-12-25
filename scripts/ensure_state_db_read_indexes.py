@@ -48,6 +48,11 @@ from api.agent_sessions import state_db_file_uri  # same UNC-aware URI as the re
 INDEXES = {
     "idx_messages_session": ("messages", (("session_id", "BINARY"), ("timestamp", "BINARY"))),
     "idx_messages_session_role": ("messages", (("session_id", "BINARY"), ("role", "NOCASE"))),
+    # The sidebar computes counts, user-role evidence and MAX(timestamp) in
+    # one join. Neither of the two narrower indexes covers that aggregate;
+    # without this index SQLite fetches transcript-table pages for every row.
+    "idx_messages_session_timestamp_role": ("messages", tuple((c, "BINARY") for c in
+        ("session_id", "timestamp", "role"))),
     "idx_sessions_webui_fingerprint": ("sessions", tuple((c, "BINARY") for c in
         ("source", "id", "message_count", "last_activity_at"))),
 }

@@ -460,6 +460,16 @@ sqlite3 "file:$HOME/.hermes/state.db?mode=ro" "PRAGMA index_list(messages)"
 
 `idx_messages_session` should be listed. If it is not, the agent has not created it and WebUI will not create it for you.
 
+The timestamp index alone does not cover the sidebar's combined message count,
+user-role count and latest-activity aggregate. Even with that index present,
+SQLite can fetch large transcript-table pages to read `role` on every matching
+message. The maintenance tool also creates
+`idx_messages_session_timestamp_role(session_id, timestamp, role)` so this
+aggregate can use one covering index without changing counts, ordering or
+visibility. The existing timestamp-only and case-insensitive role indexes remain
+in place for their other consumers. The additional index costs disk space and
+write work on message updates; it is never built automatically by a reader.
+
 **Fix.** Create the covering read indexes in an explicit drained maintenance window: stop the agent (and any gateway/cron runner) writing to that `state.db`, then run:
 
 ```bash
@@ -472,7 +482,41 @@ python3 scripts/ensure_state_db_read_indexes.py --db ~/.hermes/state.db --confir
 - It is idempotent and prints a JSON status per index (`created` / `existing` / `skipped`). `skipped` means this database's schema lacks a column that index keys on (an older agent); the indexes the schema does support are still created. An existing index with a different table, key shape or collation is reported as `Incompatible index` and never replaced; an index that is not covering (`EXPLAIN QUERY PLAN`) is reported as `Index is not covering`.
 - Windows UNC profiles (`HERMES_HOME=\\server\share\...`) are supported: readers and this tool build the empty-authority URI `file:////server/share/state.db` that the bundled SQLite accepts.
 
-**When to file a bug.** File a WebUI bug if the listing stays slow after the tool reports `existing` for `idx_messages_session`, if the tool reports `Incompatible index` on an untouched agent-created database, or if a read-only open fails on a local path. Include the tool's JSON output, the `PRAGMA index_list(messages)` result, and the sanitized error text.
+**Reproduce the read-plan comparison without real session data.**
+
+```bash
+python3 scripts/benchmark_sidebar_read_indexes.py
+# Optional on POSIX: request eviction of only the disposable fixture's file cache.
+python3 scripts/benchmark_sidebar_read_indexes.py --cold
+```
+
+The benchmark builds and removes its own synthetic database; it never opens an
+existing profile database. It compares the actual sidebar projection before and
+after maintenance, requires identical projected rows and a covering message-join
+plan, and reports timings and added database bytes. The defaults use about
+190 MB of temporary storage (40,000 messages with 4 KiB bodies). Use
+`--sessions`, `--messages-per-session`, `--body-bytes`, and `--repeats` to vary
+the fixture. `--cold` uses file-scoped `posix_fadvise`, not a global cache drop;
+it is advisory and unavailable on platforms without that API. Timings are
+synthetic, machine-dependent evidence, not a guaranteed session-switch speedup.
+
+**Large temporary files despite an index.** A covering index does not prevent a
+wide aggregation from spilling to disk. Session projection aggregates only narrow
+message fields (session ID, counts, role evidence and last activity) before joining
+them to session metadata. This keeps `model_config` and other session fields out
+of message-cardinality grouping. Bounded reads restrict that aggregation to the
+candidate IDs; unbounded source/project/ID reads restrict it to eligible IDs.
+Missing-index recency fallback and legacy-schema/NULL-role behavior are retained.
+
+`tests/test_sidebar_narrow_aggregation.py` forces file-backed sorting with a small
+cache and wide session metadata. Its Linux resource regression limits temporary
+writes for bounded/unbounded reads, both with and without indexes. This is not a
+promise that every possible result set fits in memory: sorting many returned
+sessions may still use temporary storage, but wide fields must not be multiplied
+by each session's message count. Do not force all SQLite temporary data into RAM
+to hide a spill; that can turn disk contention into an out-of-memory failure.
+
+**When to file a bug.** File a WebUI bug if the listing stays slow after the tool reports `existing` for all applicable indexes, including `idx_messages_session_timestamp_role`, if the tool reports `Incompatible index` on an untouched agent-created database, or if a read-only open fails on a local path. Include the tool's JSON output, the `PRAGMA index_list(messages)` result, and the sanitized error text.
 
 ---
 
