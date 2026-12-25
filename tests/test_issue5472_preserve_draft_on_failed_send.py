@@ -71,9 +71,10 @@ def test_helper_has_new_signature_and_guards():
     assert "S.pendingFiles=files;" in body
     # The deferred persist is stale-aware: re-reads the LIVE composer when the
     # failed session is still visible (Codex #5488 catch), rather than the
-    # captured snapshot.
+    # captured snapshot. A recalled prompt-history display (static/boot.js
+    # _composerDraftValue) resolves to the hidden unsent draft (#8665).
     assert "const stillVisible=(S.session&&S.session.session_id)===sid;" in body
-    assert "const liveText=inp?String(inp.value||''):restore;" in body
+    assert "const liveText=inp?String((typeof _composerDraftValue==='function'?_composerDraftValue(inp):inp.value)||''):restore;" in body
 
 
 def test_send_captures_immutable_snapshot_before_rewrites_and_upload():

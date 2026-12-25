@@ -200,6 +200,7 @@ If an AI assistant is helping with install, reinstall, bootstrap, provider setup
 - Send a message while one is processing -- it queues automatically
 - Edit any past user message inline and regenerate from that point
 - Retry the last assistant response with one click
+- Composer prompt history -- with the composer empty or the caret at the very start, `ArrowUp` recalls prompts already sent in this chat and `ArrowDown` walks back toward the present, restoring your unsent draft past the newest prompt. Inside a recalled multiline or soft-wrapped prompt, Up/Down keep moving the caret until they reach the start/end (a single-line recalled prompt walks history from its end); typing edits the recalled prompt and ends browsing. The draft's attachments and named context blocks are detached from the recalled prompt and restored with the draft
 - Cancel a running task directly from the composer footer (Stop button next to Send)
 - Tool call cards inline -- each shows the tool name, args, and result snippet; expand/collapse all toggle for multi-tool turns
 - Subagent delegation cards -- child agent activity shown with distinct icon and indented border

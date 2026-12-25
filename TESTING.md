@@ -1,5 +1,25 @@
 # Hermes Web UI: Browser Testing Plan
 
+## Composer prompt history (#8665)
+
+Run `./scripts/test.sh -q tests/test_composer_prompt_history.py`. The Node cases
+drive the real helpers from `static/boot.js`; the browser cases use the real
+page and textarea in Chromium, including the draft save/restore path across a
+chat switch, New Chat, and a clarification lock.
+
+Manual check: open a chat with several sent prompts. With the composer empty or
+the caret at the very start, `ArrowUp` recalls the newest sent prompt (skipping
+wakeups and compaction rows, stripping the workspace/attachment display
+prefixes); repeated `ArrowUp` walks older and `ArrowDown` walks newer, restoring
+the unsent draft past the newest prompt. Arrows inside a non-empty draft keep
+moving the caret until `ArrowUp` reaches the start. While a recalled prompt is
+shown, Up/Down still move the caret inside multiline or soft-wrapped text;
+reaching the start/end (a single-line recalled prompt walks from its end)
+continues walking history. Typing edits the recalled prompt and ends browsing.
+The unsent draft's attachments and named context blocks are detached from the
+recalled prompt and restored with the draft. Another chat's prompts never
+appear.
+
 ## Desktop session sidebar compatibility (#7415)
 
 Run `./scripts/test.sh -q tests/test_desktop_session_sidebar_visibility.py`.
