@@ -67,6 +67,9 @@ def _pieces() -> list[str]:
         _optional_function(MESSAGES_JS, "_residentMergeIdentityKey"),
         _optional_function(MESSAGES_JS, "_mergeResidentPrefix"),
         _optional_function(MESSAGES_JS, "_doneResidentMergeOptions"),
+        # #8994 — the paging-cursor decision, kept out of the done handler so
+        # the #4970 fixed-window regression test stays inside its slice.
+        _optional_function(MESSAGES_JS, "_adoptDonePagingCursor"),
         "const _EPHEMERAL_TURN_FIELDS=['_turnUsage','_turnDuration','_turnTps','_gatewayRouting','_statusCard','_anchor_stream_id','_anchor_activity_scene'];",
         _extract_function(MESSAGES_JS, "_isHistoricalAnchorActivityScene"),
         "function msgContent(m){return (m && m.content)||'';}",
