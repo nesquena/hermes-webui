@@ -273,7 +273,7 @@ when integrating with the live chat SSE relay.
 | `goal` | Goal / plan card update |
 | `goal_continue` | Goal continuation signal |
 | `pending_steer_leftover` | Leftover steer text after interrupt — **one event per leftover steer** (cancel/error settle emits one per remaining pending steer) |
-| `steer_delivered` | Steer absorbed mid-turn at a tool-batch boundary (acceptance phase and drain phase) |
+| `steer_delivered` | Steer accepted or drained mid-turn (phase='drain' on first acceptance in a cycle, promoting immediately; phase='acceptance' for later sends until the next drain boundary) |
 | `state_saved` | Durable state write acknowledgment |
 | `todo_state` | Todo / checklist panel update |
 
