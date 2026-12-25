@@ -272,7 +272,7 @@ when integrating with the live chat SSE relay.
 | `context_status` | Context window / usage status |
 | `goal` | Goal / plan card update |
 | `goal_continue` | Goal continuation signal |
-| `pending_steer_leftover` | Leftover steer text after interrupt — **one event per leftover steer** (cancel/error settle emits one per remaining pending steer) |
+| `pending_steer_leftover` | Leftover steer text after interrupt — **one event per leftover steer** (cancel/error settle emits one per remaining pending steer). Steer identity is the dual primary key `sessionId:steerId`, so a leftover or delete in one chat never affects another chat's steer. |
 | `steer_delivered` | Steer accepted or drained mid-turn (phase='drain' on first acceptance in a cycle, promoting immediately; phase='acceptance' for later sends until the next drain boundary) |
 | `state_saved` | Durable state write acknowledgment |
 | `todo_state` | Todo / checklist panel update |

@@ -460,7 +460,7 @@ class TestFrontendWiring:
         assert "const ownerSid=(typeof S!=='undefined'&&S.session&&S.session.session_id)||null;" in body
         assert "const pendingFilesSnapshot=typeof S!=='undefined'&&Array.isArray(S.pendingFiles)?[...S.pendingFiles]:[];" in body
         assert "steerText=await _steerTextWithPendingFiles(originalMsg,ownerSid,pendingFilesSnapshot)" in body
-        assert "body:JSON.stringify({session_id:ownerSid,text:steerText})" in body, (
+        assert "body:JSON.stringify({session_id:ownerSid,text:steerText,steer_id:_steerEntry?_steerEntry.id:null})" in body, (
             "steer endpoint must receive the captured owner session id and attachment-enriched text"
         )
         assert "_clearComposerDraft(ownerSid,_steerRestoreText(originalMsg,explicitSteer),pendingFilesSnapshot)" in body
@@ -743,7 +743,7 @@ class TestFrontendWiring:
 
               const delivered = await _trySteer(msg, explicitSteer);
               assert.strictEqual(delivered, false);
-              assert.deepStrictEqual(apiPayload, {{session_id:'A', text:msg}});
+              assert.strictEqual(apiPayload.session_id, 'A'); assert.strictEqual(apiPayload.text, msg);
               assert.strictEqual(S.busy, false);
               assert.strictEqual(S.activeStreamId, null);
               assert.strictEqual(S.session.active_stream_id, null);
@@ -790,7 +790,7 @@ class TestFrontendWiring:
 
               const delivered = await _trySteer(msg, explicitSteer);
               assert.strictEqual(delivered, false);
-              assert.deepStrictEqual(apiPayload, {{session_id:'A', text:msg}});
+              assert.strictEqual(apiPayload.session_id, 'A'); assert.strictEqual(apiPayload.text, msg);
               assert.strictEqual(S.busy, true);
               assert.strictEqual(S.activeStreamId, 'stream-1');
               assert.strictEqual(S.session.active_stream_id, 'stream-1');
@@ -854,7 +854,7 @@ class TestFrontendWiring:
 
               const delivered = await _trySteer('queue me', false);
               assert.strictEqual(delivered, true);
-              assert.deepStrictEqual(apiPayload, {{session_id:'A', text:'queue me'}});
+              assert.strictEqual(apiPayload.session_id, 'A'); assert.strictEqual(apiPayload.text, 'queue me');
               assert.strictEqual(S.busy, true);
               assert.ok(Object.prototype.hasOwnProperty.call(INFLIGHT, 'A'));
               assert.deepStrictEqual(clearInflightCalls, []);

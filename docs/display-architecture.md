@@ -83,6 +83,22 @@ Scroll management (pinned/follow/chase)
                     into one visual row
 ```
 
+### Identity: dual primary key `sessionId:steerId`
+
+Every steer carries a unique `steer_id` (the frontend pending entry's `id`,
+generated at `_showSteerIndicator`). The backend records it on acceptance
+(`session.steer_ids`, capped at 50) and the settlement merge stamps it once
+onto the persisted steer row. All later matching — delete, settlement-merge
+drop, dedup — is by the **dual primary key `sessionId:steerId`**, never by
+text alone.
+
+Why the session half matters: a `steer_id` alone must never match across
+chats. Two chats can hold identical steer text (e.g. "continue"), and a
+text-only or id-only key would let a delete/promotion in one chat affect
+the other chat's steer. The `sessionId` half makes the key session-scoped,
+so cross-session interactions are impossible by construction. Text
+matching remains only as a fallback for legacy rows predating `steer_id`.
+
 ### Flow
 
 1. **SEND (while busy)**

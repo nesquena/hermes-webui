@@ -2708,7 +2708,7 @@ async function _trySteer(msg, explicitSteer){
   _steerUncertainBySid.get(ownerSid).add(inflight);
   try{
     // Steering is not idempotent: never resend it automatically.
-    const _steerEntry=_steerPendingList().find(s=>!s.permanent&&String(s.text||'').trim().toLowerCase()===steerText.trim().toLowerCase());
+    const _steerEntry=(typeof _steerPendingList==='function')?_steerPendingList().find(s=>!s.permanent&&String(s.text||'').trim().toLowerCase()===steerText.trim().toLowerCase()):null;
     result=await api('/api/chat/steer',{
       method:'POST',
       retries:0,
