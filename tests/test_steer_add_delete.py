@@ -225,6 +225,19 @@ def test_drain_promotes_exactly_one_per_boundary():
     assert "promote exactly ONE" in drain, "one-per-boundary must be documented in code"
 
 
+def test_stop_heartbeat_uses_closure_identity():
+    """Terminal cleanup must use the closure's own activeSid/streamId, never
+    the global S.session / S.activeStreamId — when one stream ends while
+    another chat is visibly streaming, global reads clear the wrong chat."""
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
+    stop = src[src.index("const _stopProcessingPromptHeartbeat"):src.index("const _appendProcessingPromptLine")]
+    assert "streamId===streamId" in stop, "inline-box cleanup must use the closure streamId"
+    assert "delete window._processingSteerBufferBySid[activeSid]" in stop, "buffer cleanup must use the closure activeSid"
+    assert "S.activeStreamId" not in stop, "global activeStreamId must not be read here"
+    assert "S.session.session_id" not in stop, "global session must not be read here"
+
+
 def test_processing_log_retention_cap():
     """The heartbeat endpoint must cap the accumulated log at 200 lines —
     otherwise every settle grows it forever and Session.to_dict() ships
