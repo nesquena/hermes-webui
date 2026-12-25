@@ -413,6 +413,7 @@ def test_chat_start_recovers_from_an_orphaned_stream(monkeypatch, tmp_path):
     )
     config.STREAMS[orphan_stream] = queue.Queue()
     config.register_stream_owner(orphan_stream, session.session_id)
+    monkeypatch.setitem(routes.SESSIONS, session.session_id, session)
     _patch_stream_start(monkeypatch)
 
     try:

@@ -1026,15 +1026,77 @@ def _retag_empty_session_profile(session, requested_profile):
         return requested_profile, "retagged"
 
 
-def _session_profile_mismatch_response(handler, session_id, session_profile):
+def _apply_admitted_profile_retag(admitted, requested_profile, previous_profile):
+    """Re-apply a profile retag on the canonical admitted object, fail-closed.
+
+    The handler retagged the object resolved OUTSIDE the session lock. Between
+    that eligibility check and the admission, a concurrent writer can make the
+    session nonempty or pinned -- or, with no eviction, ``admitted`` IS that
+    outside object and already carries the new profile. So the re-apply must
+    re-run the emptiness/pin checks instead of short-circuiting on the owner:
+    an owner match would be our own lock-outside write, not a fresh check.
+
+    Runs under the session lock (the caller holds ``_get_session_agent_lock``);
+    LOCK is taken only for the field reads/writes below, keeping the
+    session_lock -> LOCK order used by the admission publish. It never calls
+    ``_retag_empty_session_profile`` (which takes LOCK itself).
+
+    Returns ``(applied, reason, current_profile)``.
+    """
+    from api.gateway_sessions import external_session
+
+    with LOCK:
+        session_profile = getattr(admitted, "profile", None)
+        if (
+            getattr(admitted, "read_only", False)
+            or getattr(admitted, "is_cli_session", False)
+            or external_session(vars(admitted))
+        ):
+            return False, "external", session_profile
+        has_persisted_turns = bool(
+            getattr(admitted, "messages", None)
+            or getattr(admitted, "context_messages", None)
+            or getattr(admitted, "pending_user_message", None)
+        )
+        is_pinned = bool(getattr(admitted, "pinned", False))
+        if has_persisted_turns:
+            if _profiles_match(session_profile, requested_profile):
+                # The profile is still the value our lock-outside retag wrote
+                # (no concurrent writer claimed it again): undo that write.
+                admitted.profile = previous_profile
+            return False, "nonempty", getattr(admitted, "profile", None)
+        if is_pinned:
+            if _profiles_match(session_profile, requested_profile):
+                admitted.profile = previous_profile
+            return False, "pinned_empty", getattr(admitted, "profile", None)
+        admitted.profile = requested_profile
+        return True, "retagged", requested_profile
+
+
+def _session_profile_mismatch_payload(session_id, session_profile):
+    """The refusal dict a retag intent returns on the canonical admitted object.
+
+    Mirrors ``_session_profile_mismatch_response``: a real profile answers 409
+    with the current owner, a missing one answers 404 like the
+    ``bad(handler, "Session not found", 404)`` branch.
+    """
     if session_profile:
-        return j(handler, {
+        return {
             "error": "Session belongs to a different profile",
             "code": "session_profile_mismatch",
             "session_id": session_id,
             "profile": session_profile,
-        }, status=409)
-    return bad(handler, "Session not found", 404)
+            "_status": 409,
+        }
+    return {"error": "Session not found", "_status": 404}
+
+
+def _session_profile_mismatch_response(handler, session_id, session_profile):
+    payload = _session_profile_mismatch_payload(session_id, session_profile)
+    status = int(payload.pop("_status", 200) or 200)
+    if status == 404:
+        return bad(handler, "Session not found", 404)
+    return j(handler, payload, status=status)
 
 
 def _chat_start_requested_profile(body):
@@ -31167,6 +31229,31 @@ def _start_chat_stream_for_session(
     journal_event = {}
     while True:
         with session_lock:
+            # #9404: the session was resolved OUTSIDE this lock, and the LRU
+            # eviction can drop that object in between. A concurrent writer on
+            # the same conversation (a rename, a draft) then publishes a
+            # DIFFERENT object for the same id, so admitting the turn on the
+            # outside-resolved object splits the session's identity: the
+            # admitted object carries the turn while the worker's later
+            # get_session() resolves the other one, whose active_stream_id is
+            # not this stream -- the writeback is skipped as stale and the
+            # turn never reaches the sidecar. Re-resolve the canonical object
+            # under the lock (the same helper the rename/draft routes use,
+            # #7738) so admission and settlement share one object, and that
+            # object carries the metadata a concurrent writer saved meanwhile.
+            try:
+                _admitted = _resolve_session_under_lock(s.session_id, s)
+            except KeyError:
+                _admitted = None
+            if _admitted is None:
+                # Fail closed (AGENTS.md identity check-then-use rule, and the
+                # _DELETED_SESSION_IDS contract #7738): the session was deleted
+                # or cannot be resolved under its lock. Saving the outside
+                # object here would recreate its deleted sidecar. A
+                # never-persisted New Conversation shell returns that shell
+                # from _resolve_session_under_lock above and admits normally.
+                return {"error": "Session not found", "_status": 404}
+            s = _admitted
             locked_stream_id = getattr(s, "active_stream_id", None)
             if locked_stream_id:
                 if _active_stream_blocks_chat_start(s, locked_stream_id):
@@ -31258,7 +31345,19 @@ def _start_chat_stream_for_session(
                 was_hidden_empty_session = _is_hidden_empty_session(s)
                 try:
                     if on_admitted is not None:
-                        on_admitted(s, stream_id)
+                        _admission_refusal = on_admitted(s, stream_id)
+                        if (
+                            isinstance(_admission_refusal, dict)
+                            and int(_admission_refusal.get("_status", 200) or 200) >= 400
+                        ):
+                            # The admission refused (e.g. a profile retag intent
+                            # found the session nonempty/pinned under the lock).
+                            # _prepare_chat_start_session_for_stream has not run,
+                            # so no pending state, active_stream_id or stream
+                            # registration exists to clean up; give back the
+                            # continuation markers 31281 consumed.
+                            restore_consumed_continuation_markers()
+                            return _admission_refusal
                     _prepare_chat_start_session_for_stream(
                         s,
                         msg=msg,
@@ -31269,6 +31368,22 @@ def _start_chat_stream_for_session(
                         stream_id=stream_id,
                         source=source,
                     )
+                    # #9404: the admitted object must be the one the cache
+                    # holds, or the worker's get_session() resolves a second
+                    # object for this id -- one without this turn's
+                    # active_stream_id, so the settlement writeback is skipped
+                    # as stale and the turn never reaches the sidecar. The
+                    # re-resolve above returns the CACHE RESIDENT when there
+                    # is one (already published); it returns a fresh object
+                    # only when the session was evicted in the gap, and that
+                    # one has to be published so the worker resolves it too.
+                    # The pending state is saved and active_stream_id is set,
+                    # so this object is not evictable.
+                    if isinstance(s, Session):
+                        with LOCK:
+                            _resident = SESSIONS.get(s.session_id)
+                        if _resident is not s:
+                            _publish_saved_session(s.session_id, s)
                     diag.stage("turn_journal_submitted") if diag else None
                     try:
                         from api.turn_journal import append_turn_journal_event
@@ -32241,6 +32356,13 @@ def _handle_goal_command(handler, body):
     except KeyError:
         return bad(handler, "Session not found", 404)
 
+    # #9404: the session resolved above is OUTSIDE the admission lock. LRU
+    # eviction (or a concurrent writer) can replace it before the canonical
+    # object is resolved, so every lock-outside mutation below (the profile
+    # retag, the explicit pick) is INTENT until on_admitted applies it to that
+    # canonical object. Copying this stale object would discard metadata saved
+    # in the gap.
+    _admitted_intents = []
     requested_profile = str(body.get("profile") or "").strip()
     if requested_profile:
         try:
@@ -32251,6 +32373,7 @@ def _handle_goal_command(handler, body):
         except ImportError:
             requested_profile = ""
     if requested_profile and not _profiles_match(getattr(s, "profile", None), requested_profile):
+        _prior_profile_before_retag = getattr(s, "profile", None)
         session_profile, retag_result = _retag_empty_session_profile(
             s, requested_profile
         )
@@ -32260,6 +32383,29 @@ def _handle_goal_command(handler, body):
             return _session_profile_mismatch_response(
                 handler, body.get("session_id", ""), session_profile
             )
+        if retag_result == "retagged":
+            # #9404: the canonical object re-resolved under the lock still
+            # carries the previous owner; re-apply the claim on the admitted
+            # object or the save reverts the profile. The re-apply re-checks
+            # emptiness/pin under the lock (fail-closed: a concurrent writer
+            # may have filled or pinned the session since the check above) and
+            # returns a refusal dict the admission turns into an HTTP error.
+            def _retag_admitted_intent(admitted, _owner=requested_profile, _prev=_prior_profile_before_retag):
+                _applied, _reason, _cur_profile = _apply_admitted_profile_retag(
+                    admitted, _owner, _prev
+                )
+                if _applied:
+                    return None
+                if _reason == "external":
+                    return {
+                        "error": "Session belongs to a different profile",
+                        "_status": 403,
+                    }
+                return _session_profile_mismatch_payload(
+                    admitted.session_id, _cur_profile
+                )
+
+            _admitted_intents.append(_retag_admitted_intent)
 
     current_stream_id = getattr(s, "active_stream_id", None)
     stream_running = False
@@ -32313,6 +32459,37 @@ def _handle_goal_command(handler, body):
     )
     workspace = model = model_provider = normalized_model = None
     explicit_model_pick = bool(body.get("explicit_model_pick"))
+
+    def _record_explicit_pick_intent() -> None:
+        if not explicit_model_pick:
+            return
+        try:
+            from api.models import model_explicit_pick_signature as _mk_sig
+
+            _pick_signature = _mk_sig(model, model_provider)
+            s.model_explicit_pick_signature = _pick_signature
+            _admitted_intents.append(
+                lambda admitted, _sig=_pick_signature: setattr(
+                    admitted, "model_explicit_pick_signature", _sig
+                )
+            )
+        except Exception:
+            pass
+
+    def _apply_admitted_intents(admitted, _stream_id=None):
+        # Runs under the session lock on the canonical object, before pending
+        # state is saved. Launch-failure cleanup restores the pre-launch
+        # snapshot on that same canonical object if the worker cannot start.
+        # An intent may refuse the admission (e.g. the profile retag re-check
+        # found the session nonempty/pinned): the first refusal dict wins and
+        # is returned to _start_chat_stream_for_session, which turns it into
+        # the HTTP error and rolls the consumed continuation markers back.
+        for _intent in _admitted_intents:
+            _refusal = _intent(admitted)
+            if _refusal is not None:
+                return _refusal
+        return None
+
     previous_goal_state = None
     if will_kickoff:
         try:
@@ -32353,12 +32530,7 @@ def _handle_goal_command(handler, body):
         # /goal launch after a deliberate custom-provider pick must survive a
         # cold streaming catalog exactly like /api/chat/start does; otherwise the
         # provider reverts to the profile default mid-session.
-        try:
-            if explicit_model_pick:
-                from api.models import model_explicit_pick_signature as _mk_sig
-                s.model_explicit_pick_signature = _mk_sig(model, model_provider)
-        except Exception:
-            pass
+        _record_explicit_pick_intent()
         previous_goal_state = goal_state_snapshot(s.session_id, profile_home=profile_home)
 
     def _legacy_goal_update(session_id: str, _action: str, text: str) -> dict:
@@ -32486,14 +32658,7 @@ def _handle_goal_command(handler, body):
                 profile=getattr(s, "profile", None),
                 explicit_model_pick=explicit_model_pick,
             )
-            # #6703 parity: same explicit-pick signature stamping on the
-            # kickoff-prompt fallback resolution path as /api/chat/start.
-            try:
-                if explicit_model_pick:
-                    from api.models import model_explicit_pick_signature as _mk_sig
-                    s.model_explicit_pick_signature = _mk_sig(model, model_provider)
-            except Exception:
-                pass
+            _record_explicit_pick_intent()
         gateway_owned = webui_gateway_chat_enabled(get_config())
         try:
             stream_response = _start_run(
@@ -32508,6 +32673,7 @@ def _handle_goal_command(handler, body):
                 route="/api/goal",
                 gateway_chat_enabled=gateway_owned,
                 goal_related=True,
+                on_admitted=_apply_admitted_intents,
             )
         except Exception:
             _rollback_goal_after_failed_kickoff()
@@ -32535,9 +32701,86 @@ def _is_silent_control_message(message) -> bool:
 
 
 def _restore_chat_start_compression_recovery(session, recovery, cleanup_result=None):
-    """Restore recovery metadata without replacing an unreadable backup."""
+    """Restore recovery metadata without replacing an unreadable backup.
+
+    #9404: only the two recovery fields are written, and they are written onto
+    the CURRENT authoritative object under the session lock. Saving the caller's
+    object instead re-publishes everything it still carries, so a rename or
+    draft a concurrent writer saved while this turn was being admitted is lost
+    on a failed launch -- the launch-failure cleanup has already restored that
+    object, and this restore would overwrite it.
+
+    The two field assignments below update the caller's IN-MEMORY view only and
+    never touch the disk; the durable write happens exclusively on the
+    canonical object re-resolved under the session lock (see
+    ``_save_chat_start_compression_recovery``). tests/test_issue7193_eager_start_rollback.py
+    relies on those in-memory fields.
+    """
     session.compression_recovery = recovery
     session.recommended_recovery_action = recovery.get("recommended_action")
+    sid = str(getattr(session, "session_id", "") or "").strip()
+    if not sid:
+        logger.debug("Skipped compression recovery save: session id is empty")
+        return None
+    try:
+        with _get_session_agent_lock(sid):
+            # Fail closed (AGENTS.md): never resurrect a deleted session. The
+            # sidecar restore and the save all happen INSIDE this lock, after
+            # the session is confirmed alive and resolvable.
+            if sid in _DELETED_SESSION_IDS:
+                logger.debug(
+                    "Skipped compression recovery save for deleted session %s", sid
+                )
+                return None
+            try:
+                canonical = get_session(sid)
+            except KeyError:
+                canonical = None
+            if canonical is None:
+                logger.debug(
+                    "Skipped compression recovery save: session %s no longer resolves",
+                    sid,
+                )
+                return None
+            if sid in _DELETED_SESSION_IDS:
+                logger.debug(
+                    "Skipped compression recovery save for deleted session %s", sid
+                )
+                return None
+            return _save_chat_start_compression_recovery(
+                canonical,
+                recovery=recovery,
+                cleanup_result=cleanup_result,
+                _fallback_path=session.path,
+            )
+    except Exception as lock_err:
+        # The lock acquisition itself (or an unexpected error inside the
+        # locked block) must never fall back to saving the caller's object:
+        # that would recreate a sidecar the delete route just removed. Return
+        # the exception object per the helper's contract (None = ok/skipped).
+        logger.debug(
+            "Skipped compression recovery save after lock/parse error for %s",
+            sid,
+            exc_info=True,
+        )
+        return lock_err
+
+
+def _save_chat_start_compression_recovery(
+    session,
+    *,
+    recovery=None,
+    cleanup_result=None,
+    _fallback_path=None,
+):
+    """Persist the restored recovery fields on the canonical object.
+
+    Caller holds ``_get_session_agent_lock(sid)`` and has already confirmed the
+    session is alive and resolvable. The sidecar/backup protection and the save
+    run here, inside the lock, against ``session`` (the canonical object) --
+    never the caller's outside object. Returns None on success/skip, the
+    exception object on failure.
+    """
     if cleanup_result and cleanup_result.get("backup_provenance") is not None:
         if not cleanup_result.get("sidecar_restored"):
             try:
@@ -32550,8 +32793,36 @@ def _restore_chat_start_compression_recovery(session, recovery, cleanup_result=N
                     exc_info=True,
                 )
                 return None
-        return _save_chat_start_compression_recovery(session)
-    backup_path = Path(session.path).with_suffix(".json.bak")
+        # The entry sidecar was just restored from the captured bytes; re-resolve
+        # straight from disk so the save writes THAT state. get_session() would
+        # keep a cache resident whose message count is not strictly behind the
+        # restored sidecar (the loader only reloads when disk is AHEAD), so it
+        # can pin pre-restore content; Session.load bypasses the cache.
+        try:
+            canonical = Session.load(str(getattr(session, "session_id", "") or ""))
+        except Exception:
+            canonical = None
+        if canonical is None:
+            logger.debug(
+                "Skipped compression recovery save: session %s no longer resolves after sidecar restore",
+                getattr(session, "session_id", None),
+            )
+            return None
+        session = canonical
+        if recovery is not None:
+            session.compression_recovery = recovery
+            session.recommended_recovery_action = recovery.get("recommended_action")
+        try:
+            session.save()
+        except Exception as restore_err:
+            logger.exception(
+                "failed to restore compression recovery after chat start rejection for %s",
+                getattr(session, "session_id", None),
+            )
+            return restore_err
+        return None
+    base_path = session.path if session.path is not None else _fallback_path
+    backup_path = Path(base_path).with_suffix(".json.bak")
     try:
         backup_path.read_bytes()
     except FileNotFoundError:
@@ -32563,10 +32834,9 @@ def _restore_chat_start_compression_recovery(session, recovery, cleanup_result=N
             exc_info=True,
         )
         return None
-    return _save_chat_start_compression_recovery(session)
-
-
-def _save_chat_start_compression_recovery(session):
+    if recovery is not None:
+        session.compression_recovery = recovery
+        session.recommended_recovery_action = recovery.get("recommended_action")
     try:
         session.save()
     except Exception as restore_err:
@@ -32729,6 +32999,12 @@ def _handle_chat_start(handler, body, diag=None):
         active_profile = _get_active_profile_name()
         if _requested_profile_invalid:
             return bad(handler, "invalid profile", 400)
+        # #9404: the retag below mutates the object resolved OUTSIDE the
+        # session lock, but the admission saves the canonical object re-resolved
+        # under that lock. Record every outside mutation as an intent that
+        # on_admitted re-applies to the admitted object instead of copying the
+        # stale object over it (which would drop a concurrent writer's save).
+        _admitted_intents = []
         session_profile = getattr(s, "profile", None)
         if not _session_visible_to_active_profile(session_profile, handler):
             from api.gateway_sessions import external_session
@@ -32742,6 +33018,7 @@ def _handle_chat_start(handler, body, diag=None):
                 requested_profile
                 and _profiles_match(requested_profile, active_profile)
             ):
+                _prior_profile_before_retag = getattr(s, "profile", None)
                 session_profile, retag_result = (
                     _retag_empty_session_profile(s, requested_profile)
                 )
@@ -32749,6 +33026,26 @@ def _handle_chat_start(handler, body, diag=None):
                     return _session_profile_mismatch_response(
                         handler, body.get("session_id", ""), session_profile
                     )
+                if retag_result == "retagged":
+                    # #9404: the canonical object re-resolved under the lock
+                    # still carries the previous owner; re-apply the claim on
+                    # the admitted object or the save reverts the profile. The
+                    # re-apply re-checks emptiness/pin under the lock
+                    # (fail-closed: a concurrent writer may have filled or
+                    # pinned the session since the check above) and returns a
+                    # refusal dict the admission turns into an HTTP error,
+                    # exactly like the non-same_owner branches above.
+                    def _retag_admitted_intent(admitted, _owner=requested_profile, _prev=_prior_profile_before_retag):
+                        _applied, _reason, _cur_profile = _apply_admitted_profile_retag(
+                            admitted, _owner, _prev
+                        )
+                        if _applied:
+                            return None
+                        return _session_profile_mismatch_payload(
+                            admitted.session_id, _cur_profile
+                        )
+
+                    _admitted_intents.append(_retag_admitted_intent)
             else:
                 return _session_profile_mismatch_response(
                     handler, body.get("session_id", ""), session_profile
@@ -32865,10 +33162,23 @@ def _handle_chat_start(handler, body, diag=None):
         # the model/provider changes, since the streaming side recomputes and
         # compares). This survives same-model follow-up sends (the onchange marker
         # is one-shot) yet can't outlive a real switch.
+        # #9404: this handler mutates the session object it resolved OUTSIDE the
+        # session lock, but the admission re-resolves the canonical object under
+        # that lock. Anything written here is therefore INTENT, not state: it has
+        # to be re-applied to the admitted object (on_admitted, under the lock)
+        # or the canonical object -- the one that actually gets saved -- never
+        # sees it. Never copy the outside object over the canonical one: that
+        # would drop whatever a concurrent writer saved meanwhile.
         try:
             if explicit_model_pick and regeneration is None:
                 from api.models import model_explicit_pick_signature as _mk_sig
-                s.model_explicit_pick_signature = _mk_sig(model, model_provider)
+                _pick_signature = _mk_sig(model, model_provider)
+                s.model_explicit_pick_signature = _pick_signature
+                _admitted_intents.append(
+                    lambda admitted, _sig=_pick_signature: setattr(
+                        admitted, "model_explicit_pick_signature", _sig
+                    )
+                )
         except Exception:
             pass
         catalog_profile_provider = _pp_provider
@@ -32957,6 +33267,22 @@ def _handle_chat_start(handler, body, diag=None):
             start_run_kwargs["moa_config"] = moa_config
         recovery_cleared_for_start = None
         recovery_restore_error = None
+        def _apply_admitted_intents(admitted, _stream_id=None):
+            # Runs under the session lock on the CANONICAL object, before the
+            # pending state is saved, so the intents publish atomically with
+            # the admitted turn. A launch that then fails rolls them back
+            # through the pre-launch snapshot, which the launch-failure cleanup
+            # restores onto the canonical object it resolves itself. An intent
+            # may refuse the admission (e.g. the profile retag re-check found
+            # the session nonempty/pinned): the first refusal dict wins and is
+            # returned to _start_chat_stream_for_session, which turns it into
+            # the HTTP error and rolls the consumed continuation markers back.
+            for _intent in _admitted_intents:
+                _refusal = _intent(admitted)
+                if _refusal is not None:
+                    return _refusal
+            return None
+
         def _restore_cleared_recovery():
             if recovery_cleared_for_start is None:
                 return None
@@ -32969,6 +33295,16 @@ def _handle_chat_start(handler, body, diag=None):
         if recovery and regeneration is None:
             recovery_cleared_for_start = copy.deepcopy(recovery)
             clear_compression_recovery(s)
+            # #9404: the admission re-resolves the canonical object under the
+            # session lock, so clearing the outside object is not enough -- the
+            # canonical one still carries the stale record and is the object
+            # that gets saved. Re-apply the clear to whatever object is admitted
+            # (on_admitted runs under the lock, before the pending state is
+            # saved). It is a targeted field clear, never a copy of the stale
+            # object, so concurrent metadata a writer saved in the gap survives.
+            _admitted_intents.append(lambda admitted: clear_compression_recovery(admitted))
+
+        start_run_kwargs["on_admitted"] = _apply_admitted_intents
         try:
             response = _start_run(
                 s,
@@ -32988,7 +33324,13 @@ def _handle_chat_start(handler, body, diag=None):
                 return bad(handler, f"failed to restore compression recovery: {_sanitize_error(restore_err)}", 500)
             return j(handler, {"error": response["error"]}, status=501)
         status = int(response.pop("_status", 200) or 200)
-        if status >= 400 and recovery_cleared_for_start is not None:
+        # A 404 from admission means the session is gone. The restore helper
+        # itself is fail-closed inside the session lock and never rebuilds a
+        # deleted sidecar (it re-resolves the canonical object and skips when
+        # the session no longer resolves); skipping the restore for 404 here is
+        # a double guard only, since the handler's outside object must never be
+        # the one saved for a deleted session.
+        if status >= 400 and status != 404 and recovery_cleared_for_start is not None:
             restore_err = _restore_cleared_recovery()
             if restore_err is not None:
                 return bad(handler, f"failed to restore compression recovery: {_sanitize_error(restore_err)}", 500)
