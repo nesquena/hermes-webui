@@ -1,0 +1,151 @@
+"""Index rows must not retain a stale profile owner across metadata refresh or upgrade (#9012)."""
+
+from __future__ import annotations
+
+import json
+
+from api import models
+from api.models import Session
+
+
+def test_refresh_replaces_stale_profile_with_sidecar_none(tmp_path, monkeypatch):
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    index_file = session_dir / "_index.json"
+    monkeypatch.setattr(models, "SESSION_DIR", session_dir)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", index_file)
+    monkeypatch.setattr(models, "SESSIONS", {})
+
+    root_session = Session(
+        session_id="root-owned",
+        title="Root profile title",
+        profile=None,
+        messages=[
+            {"role": "user", "content": "hi", "timestamp": 1.0},
+            {"role": "assistant", "content": "hello", "timestamp": 1.5},
+        ],
+    )
+    root_session.save()
+
+    # Refresh-eligible stale row (message_count is None) holding an old owner.
+    stale_row = {
+        "session_id": "root-owned",
+        "title": "Old title",
+        "profile": "work",
+        "message_count": None,
+    }
+    refreshed = models._refresh_index_rows_from_sidecar_metadata(
+        [stale_row],
+        index_message_counts={},
+    )
+
+    assert len(refreshed) == 1
+    assert refreshed[0]["title"] == "Root profile title"
+    assert refreshed[0]["message_count"] == 2
+    assert refreshed[0]["profile"] is None
+
+
+def test_refresh_updates_profile_to_named_sidecar_owner(tmp_path, monkeypatch):
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    index_file = session_dir / "_index.json"
+    monkeypatch.setattr(models, "SESSION_DIR", session_dir)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", index_file)
+    monkeypatch.setattr(models, "SESSIONS", {})
+
+    work_session = Session(
+        session_id="work-owned",
+        title="Work profile title",
+        profile="work",
+        messages=[
+            {"role": "user", "content": "hi", "timestamp": 1.0},
+            {"role": "assistant", "content": "hello", "timestamp": 1.5},
+        ],
+    )
+    work_session.save()
+
+    stale_row = {
+        "session_id": "work-owned",
+        "title": "Old title",
+        "profile": None,
+        "message_count": None,
+    }
+    refreshed = models._refresh_index_rows_from_sidecar_metadata(
+        [stale_row],
+        index_message_counts={},
+    )
+
+    assert len(refreshed) == 1
+    assert refreshed[0]["title"] == "Work profile title"
+    assert refreshed[0]["message_count"] == 2
+    assert refreshed[0]["profile"] == "work"
+
+
+def test_outdated_index_without_format_marker_rebuilds_complete_row_owner_once(
+    tmp_path, monkeypatch
+):
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    index_file = session_dir / "_index.json"
+    monkeypatch.setattr(models, "SESSION_DIR", session_dir)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", index_file)
+    monkeypatch.setattr(models, "SESSIONS", {})
+
+    # Sidecar with ``profile`` stored after ``messages`` (the pre-#9006 layout).
+    sidecar_path = session_dir / "late-profile.json"
+    sidecar_path.write_text(
+        json.dumps(
+            {
+                "session_id": "late-profile",
+                "title": "Work late profile",
+                "created_at": 1.0,
+                "updated_at": 1.6,
+                "message_count": 2,
+                "messages": [
+                    {"role": "user", "content": "hi", "timestamp": 1.0},
+                    {"role": "assistant", "content": "hello", "timestamp": 1.6},
+                ],
+                "profile": "work",
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Pre-#9006 complete index row with stale ``profile: null`` and no format marker.
+    index_file.write_text(
+        json.dumps(
+            [
+                {
+                    "session_id": "late-profile",
+                    "title": "Work late profile",
+                    "created_at": 1.0,
+                    "updated_at": 1.6,
+                    "last_message_at": 1.6,
+                    "message_count": 2,
+                    "profile": None,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    rebuild_calls = 0
+    real_write = models._write_session_index
+
+    def _counting_write(updates=None, **kwargs):
+        nonlocal rebuild_calls
+        if updates is None:
+            rebuild_calls += 1
+        return real_write(updates=updates, **kwargs)
+
+    monkeypatch.setattr(models, "_write_session_index", _counting_write)
+
+    first = models.all_sessions(include_lineage_metadata=False)
+    by_id = {row["session_id"]: row for row in first}
+    assert by_id["late-profile"]["profile"] == "work"
+    assert rebuild_calls == 1
+
+    # Second poll uses the current format marker and does not rebuild again.
+    second = models.all_sessions(include_lineage_metadata=False)
+    by_id_second = {row["session_id"]: row for row in second}
+    assert by_id_second["late-profile"]["profile"] == "work"
+    assert rebuild_calls == 1
