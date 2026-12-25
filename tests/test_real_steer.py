@@ -493,7 +493,7 @@ class TestFrontendWiring:
         assert "_steerSetComposerStatusForOwner(ownerSid,t('uploading')||'Uploading…')" in steer_helpers
         assert "_steerSetComposerStatusForOwner(ownerSid,'')" in steer_helpers
         assert "function _steerIndicatorText" in steer_helpers
-        assert "_markSteerDelivered(_steerIndicatorText(originalMsg,pendingFilesSnapshot))" in try_body, (
+        assert "_markSteerDelivered(_steerIndicatorText(originalMsg,pendingFilesSnapshot), ownerSid)" in try_body, (
             "visible steer indicator must use original text or a file-only display label, not attachment tool instructions"
         )
         assert "_markSteerDelivered(steerText)" not in try_body
