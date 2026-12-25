@@ -265,6 +265,7 @@ const smd = await import(process.env.SMD_PATH);
 (0, eval)(extractFunc('_appendTransparentFadeText'));
 (0, eval)(extractFunc('_transparentLiveRowAttributePairs'));
 (0, eval)(extractFunc('_transparentLiveRowInteractiveState'));
+(0, eval)(extractFunc('_restoreTransparentLiveRowFocus'));
 (0, eval)(extractFunc('_rehydrateTransparentLiveRow'));
 (0, eval)(extractFunc('_refreshTransparentFadeProseRow'));
 
@@ -353,6 +354,7 @@ def test_live_prose_row_with_cursor_still_appends_incrementally():
 (0, eval)(extractFunc('_appendTransparentFadeText'));
 (0, eval)(extractFunc('_transparentLiveRowAttributePairs'));
 (0, eval)(extractFunc('_transparentLiveRowInteractiveState'));
+(0, eval)(extractFunc('_restoreTransparentLiveRowFocus'));
 (0, eval)(extractFunc('_rehydrateTransparentLiveRow'));
 (0, eval)(extractFunc('_refreshTransparentFadeProseRow'));
 
@@ -413,6 +415,7 @@ const messagesSrc = readFileSync(process.env.MESSAGES_JS_PATH, 'utf8');
   extractFunc('_appendTransparentFadeText'),
   extractFunc('_transparentLiveRowAttributePairs'),
   extractFunc('_transparentLiveRowInteractiveState'),
+  extractFunc('_restoreTransparentLiveRowFocus'),
   extractFunc('_rehydrateTransparentLiveRow'),
   extractFunc('_refreshTransparentFadeProseRow'),
   extractFunc('_refreshTransparentLiveRow'),

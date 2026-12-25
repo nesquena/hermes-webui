@@ -1035,9 +1035,14 @@ def test_transparent_interrupted_status_on_settled_tools():
 
 
 def test_transparent_tool_completion_preserves_expand_state():
-    """Tool completion rebuilds the row; it must carry over the user's open state
-    and Full/Output detail tab. (Trifecta O-Bug2.)"""
-    assert "_setTransparentCardOpen(_newCard,true)" in UI_JS
+    """Tool completion reconciles the row in place; it must carry over the user's
+    open state and Full/Output detail tab. (Trifecta O-Bug2 + #8506.)"""
+    append_start = UI_JS.index("function appendLiveToolCard(")
+    transparent_start = UI_JS.index("if(isTransparentStream())", append_start)
+    nontransparent_start = UI_JS.index("if(anchor)", transparent_start)
+    transparent_branch = UI_JS[transparent_start:nontransparent_start]
+    assert "_refreshTransparentLiveRow(existing,replacement,{preserveEventAt:replacementTs});" in transparent_branch
+    assert "existing.replaceWith(replacement)" not in transparent_branch
 
 
 def test_transparent_entrance_animation_is_live_turn_only():
