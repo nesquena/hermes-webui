@@ -46,8 +46,18 @@ if str(_REPO_ROOT) not in sys.path:
 from api.agent_sessions import state_db_file_uri  # same UNC-aware URI as the readers
 
 INDEXES = {
+    # The sidebar candidate-ordering path checks this exact name; keep it
+    # even though its keys are a prefix of idx_messages_session_ts_role.
     "idx_messages_session": ("messages", (("session_id", "BINARY"), ("timestamp", "BINARY"))),
     "idx_messages_session_role": ("messages", (("session_id", "BINARY"), ("role", "NOCASE"))),
+    # Covers COUNT(m.id), COUNT(m.role), the conditional user-role count,
+    # and MAX(m.timestamp) on the native messages schema. Its INTEGER
+    # PRIMARY KEY id aliases rowid, which is stored in the secondary index.
+    # Without all three explicit keys SQLite may read message content pages.
+    "idx_messages_session_ts_role": (
+        "messages",
+        (("session_id", "BINARY"), ("timestamp", "BINARY"), ("role", "BINARY")),
+    ),
     "idx_sessions_webui_fingerprint": ("sessions", tuple((c, "BINARY") for c in
         ("source", "id", "message_count", "last_activity_at"))),
 }
