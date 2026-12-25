@@ -41,7 +41,8 @@ mid-send next to the parked one (check 30), and still reads that newest draft
 after the departing save has been acknowledged and its pending fallback removed
 (check 31), and keeps the parked draft text when an untouched departing save
 carries only the send()-cleared empty composer next to a newer attachment
-(check 32).
+(check 32), and ignores typing in a chat opened after the switch when deciding
+whether the send-cleared departing text is a user edit (check 33).
 
 A final phase repeats the important parts in a 390x844 touch context (labels
 wrap, nothing overflows, no clipped labels, the keyboard hint is hidden, and a
@@ -1363,6 +1364,68 @@ def _review_checks(page, check):
           f"check32: both the parked and the newer attachment are persisted (got {posts32!r})")
     page.evaluate("""() => {
       window._postComposerDraftPayload = window.__realPostComposerDraftPayload;
+      _loadingSessionId = null;
+      S.session = { session_id: 'sid-A' };
+      S.pendingFiles = [];
+      renderTray();
+      document.getElementById('msg').value = '';
+    }""")
+
+    # ── Check 33: typing in another chat is not an edit of the parked draft ──
+    # Greptile P2 (discussion_r5052612610): the input listener sits on the
+    # shared #msg field. After clicking a suggestion in chat A (send() clears
+    # the field), switching to chat B and typing there fires 'input'; the late
+    # save for A must still read A's empty departing save as the send() clear
+    # and keep the parked draft text instead of erasing it.
+    page.evaluate(INJECT_ROW_JS, ["row33", _json(["Weiter"]), True])
+    _wait(page, "() => { const r = document.querySelector('[data-test-row=\\\"row33\\\"]'); "
+                "return r && r.querySelectorAll('.inline-suggestion-btn').length === 1; }")
+    page.evaluate("""() => {
+      window._saveComposerDraft = window.__realSaveComposerDraft;
+      window.__draftPosts = [];
+      window._postComposerDraftPayload = function(sid, draft){
+        window.__draftPosts.push([sid, draft && draft.text,
+          (draft && (draft.files || []).map(f => f && f.name)) || []]);
+        return Promise.resolve();
+      };
+      S.session = { session_id: 'sid-W' };
+      _loadingSessionId = null;
+      document.getElementById('msg').value = 'alter Entwurf';
+      S.pendingFiles = [new File(['x'], 'entwurf-w.txt')];
+      renderTray();
+      // The draft was already autosaved before the click (the normal state of
+      // a composed draft), so the loader's empty departing save really fires
+      // instead of taking the untouched-empty fast path.
+      _saveComposerDraftNow('sid-W', 'alter Entwurf', S.pendingFiles.slice());
+      window.__draftPosts.length = 0;
+      window.send = function(){
+        // Mirror the real send(): the composer is cleared before any await.
+        document.getElementById('msg').value = '';
+        return new Promise(function(resolve){ window.__resolve33 = resolve; });
+      };
+    }""")
+    page.evaluate(CLICK_BUTTON_JS, ["row33", 0])
+    _wait(page, "() => typeof window.__resolve33 === 'function'")
+    page.evaluate("""() => {
+      // The user switches to chat B before the send resolves: the loader saves
+      // A's departing draft with the send-cleared empty text, then the user
+      // types into the shared composer while B is open.
+      _saveComposerDraftNow('sid-W', '', []);
+      S.session = { session_id: 'sid-X' };
+      _loadingSessionId = null;
+      const msg = document.getElementById('msg');
+      msg.value = 'Entwurf in B';
+      msg.dispatchEvent(new Event('input', { bubbles: true }));
+      window.__resolve33();
+    }""")
+    page.wait_for_timeout(700)
+    posts33 = page.evaluate("() => window.__draftPosts.slice()")
+    parked33 = [p for p in posts33 if p[0] == 'sid-W']
+    check(bool(parked33) and parked33[-1][1] == 'alter Entwurf',
+          f"check33: typing in another chat does not erase the parked draft text (got {posts33!r})")
+    check(bool(parked33) and sorted(parked33[-1][2]) == ['entwurf-w.txt'],
+          f"check33: the parked attachment is still persisted (got {posts33!r})")
+    page.evaluate("""() => {
       _loadingSessionId = null;
       S.session = { session_id: 'sid-A' };
       S.pendingFiles = [];

@@ -106,9 +106,16 @@
     // 'input' und der gespeicherte Text des abgehenden Chats stammt wirklich
     // von ihm. Ohne 'input' ist ein leerer gespeicherter Text nur die Folge
     // des send()-Leerens und darf den geparkten Entwurf nicht ersetzen
-    // (Greptile P1, discussion_r5015510679).
+    // (Greptile P1, discussion_r5015510679). Der Listener hängt am geteilten
+    // #msg-Feld: Eingaben in einem inzwischen geöffneten anderen Chat sind
+    // kein Edit dieses Entwurfs und dürfen den geparkten Text nicht als
+    // "vom Nutzer getippt" markieren, sonst ersetzt ein leeres abgehendes Save
+    // den Entwurf dieses Chats (Greptile P2, discussion_r5052612610).
     let _draftTextEdited=false;
-    const _onDraftInput=function(){ _draftTextEdited=true; };
+    const _onDraftInput=function(){
+      if(!_ownerPaneStillCurrent(ownerSid)) return;
+      _draftTextEdited=true;
+    };
     try{ msg.addEventListener('input',_onDraftInput); }catch(_){}
     // Die gestagten Anhänge gehören zum Entwurf, NICHT zur Vorschlags-Antwort:
     // send() lädt S.pendingFiles hoch und leert den Tray. Blieben sie während
