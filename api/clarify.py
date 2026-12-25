@@ -28,13 +28,20 @@ _clarify_sse_subscribers: dict[str, list[queue.Queue]] = {}
 class _ClarifyEntry:
     """One pending clarify request inside a session."""
 
-    __slots__ = ("event", "data", "result", "clarify_id")
+    __slots__ = ("event", "data", "result", "clarify_id", "deadline")
 
     def __init__(self, data: dict):
         self.event = threading.Event()
         self.data = data
+        timeout = data.get("timeout_seconds", 0)
+        self.deadline = time.monotonic() + timeout if timeout > 0 else None
         self.result: Optional[str] = None
         self.clarify_id: str = data.get("clarify_id", "") or uuid.uuid4().hex[:12]
+
+    def remaining_seconds(self) -> float | None:
+        # Check the same monotonic deadline under the lock used by hold_pending.
+        with _lock:
+            return None if self.deadline is None else self.deadline - time.monotonic()
 
 
 def register_gateway_notify(session_key: str, cb) -> None:
@@ -179,6 +186,23 @@ def submit_pending(session_key: str, data: dict) -> _ClarifyEntry:
         except Exception:
             pass
     return entry
+
+
+def hold_pending(session_key: str, clarify_id: str) -> dict | None:
+    """Pause one locally timed question, including retries from another tab."""
+    with _lock:
+        entries = _gateway_queues.get(session_key, ())
+        entry = next((e for e in entries if e.clarify_id == clarify_id), None)
+        if entry is None:
+            return None
+        if entry.data.get("held"):
+            return dict(entry.data)
+        if not entry.data.get("can_hold") or entry.deadline is None or time.monotonic() >= entry.deadline:
+            return None
+        entry.deadline = None
+        entry.data.update(held=True, can_hold=False, expires_at=0, timeout_seconds=0)
+        _clarify_sse_notify(session_key, entries[0].data, len(entries))
+        return dict(entry.data)
 
 
 def get_pending(session_key: str) -> dict | None:

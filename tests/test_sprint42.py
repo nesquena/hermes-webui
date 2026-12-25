@@ -475,6 +475,7 @@ class TestRuntimeRouteInjection(unittest.TestCase):
         self.assertEqual(result["clarify_result"], "selected")
         self.assertEqual(len(result["payloads"]), 1)
         self.assertEqual(result["payloads"][0]["timeout_seconds"], 300)
+        self.assertTrue(result["payloads"][0]["can_hold"])
 
     def test_clarify_callback_accepts_questions_list_contract(self):
         """#7922: current Hermes Agent calls ``clarify_callback(questions)`` with

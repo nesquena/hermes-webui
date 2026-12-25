@@ -1548,16 +1548,20 @@ def _await_clarify_response(entry, timeout, cancel_evt) -> tuple[str, bool]:
     because of cancellation or a finite timeout without a user response (the
     caller should clear pending and fall back), False when the user answered.
     """
+    remaining_seconds = getattr(entry, "remaining_seconds", None)
     deadline = None if timeout <= 0 else time.monotonic() + timeout
     while True:
         if cancel_evt.is_set():
             return "", True
-        wait_for = 1.0
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return "", True
-            wait_for = min(1.0, remaining)
+        if remaining_seconds is not None:
+            remaining = remaining_seconds()
+        else:
+            remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            if entry.event.is_set():
+                return str(entry.result or "").strip(), False
+            return "", True
+        wait_for = 1.0 if remaining is None else min(1.0, remaining)
         if entry.event.wait(timeout=wait_for):
             return str(entry.result or "").strip(), False
 
@@ -15605,18 +15609,20 @@ def _run_agent_streaming(
                 'choices_offered': choices_list,
                 'session_id': sid,
                 'kind': 'clarify',
+                'can_hold': timeout > 0,
                 'requested_at': time.time(),
                 'timeout_seconds': timeout,
             }
             try:
-                from api.clarify import submit_pending as _submit_clarify_pending, clear_pending as _clear_clarify_pending
+                from api.clarify import resolve_clarify_by_id, submit_pending as _submit_clarify_pending
             except ImportError:
                 return None
 
             entry = _submit_clarify_pending(sid, data)
             response, expired = _await_clarify_response(entry, timeout, cancel_evt)
             if expired:
-                _clear_clarify_pending(sid)
+                # Another question in this session may be paused or newly queued.
+                resolve_clarify_by_id(sid, entry.clarify_id, "")
             return response, expired
 
         def _clarify_callback_impl(question, choices, sid, cancel_evt, put_event):

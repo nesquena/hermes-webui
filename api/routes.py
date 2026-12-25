@@ -22678,6 +22678,18 @@ def handle_post(handler, parsed) -> bool:
         return _handle_approval_respond(handler, body)
 
     # ── Clarify (POST) ──
+    if parsed.path == "/api/clarify/hold":
+        from api.clarify import hold_pending
+
+        sid = body.get("session_id")
+        clarify_id = body.get("clarify_id")
+        if not all(isinstance(value, str) and value.strip() for value in (sid, clarify_id)):
+            return bad(handler, "session_id and clarify_id are required")
+        pending = hold_pending(sid, clarify_id)
+        if pending is None:
+            return j(handler, {"ok": False, "error": "Cannot pause this clarification."}, status=409)
+        return j(handler, {"ok": True, "pending": pending})
+
     if parsed.path == "/api/clarify/respond":
         return _handle_clarify_respond(handler, body)
 
@@ -28536,6 +28548,7 @@ def _handle_clarify_inject(handler, parsed):
                 "choices_offered": choices,
                 "session_id": sid,
                 "kind": "clarify",
+                "can_hold": True,
             },
         )
         return j(handler, {"ok": True, "session_id": sid})
