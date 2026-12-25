@@ -15,8 +15,15 @@ the behaviours Joe's directive names:
 - OOB / STEER_MARKER wrappers are stripped via _stripOob
 """
 import json
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
+
+NODE = shutil.which("node") or str(Path.home() / ".local/bin/node")
+_node_available = Path(NODE).exists()
+_node_tests = pytest.mark.skipif(not _node_available, reason="node not available")
 
 UI_JS = Path(__file__).resolve().parent.parent / "static" / "ui.js"
 
@@ -72,7 +79,7 @@ for (let vi = 0; vi < renderVisWithIdx.length; vi++) {{
 }}
 console.log(JSON.stringify(out));
 """
-    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+    proc = subprocess.run([NODE, "-e", script], capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr)
     return json.loads(proc.stdout.strip().splitlines()[-1])
@@ -82,6 +89,7 @@ def _steer(raw_idx, content, display_kind="steer"):
     return {"rawIdx": raw_idx, "m": {"role": "user", "content": content, "display_kind": display_kind}, "displayContent": content}
 
 
+@_node_tests
 def test_two_adjacent_steers_combine_into_one_row():
     out = _render([_steer(0, "Steer 1"), _steer(1, "Steer 2")])
     assert out[0]["hidden"] is True
@@ -90,6 +98,7 @@ def test_two_adjacent_steers_combine_into_one_row():
     assert out[1]["text"] == "Steer 1\nSteer 2"
 
 
+@_node_tests
 def test_three_consecutive_steers_accumulate_without_losing_the_first():
     out = _render([_steer(0, "Steer 1"), _steer(1, "Steer 2"), _steer(2, "Steer 3")])
     assert out[0]["hidden"] is True
@@ -99,6 +108,7 @@ def test_three_consecutive_steers_accumulate_without_losing_the_first():
     assert out[2]["text"] == "Steer 1\nSteer 2\nSteer 3"
 
 
+@_node_tests
 def test_steers_across_the_render_window_gap_do_not_combine():
     out = _render([_steer(0, "Steer 1"), _steer(5, "Steer 2")])
     # rawIdx 0 and 5 are not actually adjacent — renderVisWithIdx adjacency is a
@@ -109,6 +119,7 @@ def test_steers_across_the_render_window_gap_do_not_combine():
     assert out[1]["text"] == "Steer 2"
 
 
+@_node_tests
 def test_text_part_content_is_extracted_not_stringified():
     out = _render([
         _steer(0, "Steer 1"),
@@ -118,6 +129,7 @@ def test_text_part_content_is_extracted_not_stringified():
     assert "[object Object]" not in out[1]["text"]
 
 
+@_node_tests
 def test_oob_wrapper_is_stripped_from_the_combined_text():
     out = _render([
         _steer(0, "Steer 1"),

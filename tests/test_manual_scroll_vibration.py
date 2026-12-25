@@ -19,8 +19,15 @@ pre-fix tree and pass only on the fixed tree.
 """
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
+
+NODE = shutil.which("node") or str(Path.home() / ".local/bin/node")
+_node_available = Path(NODE).exists()
+_node_tests = pytest.mark.skipif(not _node_available, reason="node not available")
 
 from tests._jsfn import function_body
 
@@ -29,12 +36,13 @@ UI_JS = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
 
 
 def _run_node(source: str) -> dict:
-    proc = subprocess.run(["node", "-e", source], capture_output=True, text=True)
+    proc = subprocess.run([NODE, "-e", source], capture_output=True, text=True)
     if proc.returncode != 0:
         raise AssertionError(f"node harness failed:\n{proc.stderr}")
     return json.loads(proc.stdout.strip())
 
 
+@_node_tests
 def test_unpinned_near_bottom_reader_is_not_classified_as_pinned():
     """A reader who scrolled away but is still near the bottom mid-stream must be
     pinned:false so rebuilds preserve their position instead of snapping to tail."""
@@ -69,6 +77,7 @@ def test_unpinned_near_bottom_reader_is_not_classified_as_pinned():
     )
 
 
+@_node_tests
 def test_pinned_follower_at_bottom_still_follows_tail():
     """The fix must not break the normal tail-follower: a reader AT the bottom who has
     NOT scrolled away (_messageUserUnpinned=false) stays pinned during streaming."""

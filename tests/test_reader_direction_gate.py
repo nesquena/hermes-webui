@@ -27,14 +27,19 @@ old behavior — yank back to the tail — fires).
 
 import json
 import re
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 from tests._jsfn import function_body
 
 REPO = Path(__file__).resolve().parents[1]
 UI_JS = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
-NODE = "node"
+NODE = shutil.which("node") or str(Path.home() / ".local/bin/node")
+_node_available = Path(NODE).exists()
+_node_tests = pytest.mark.skipif(not _node_available, reason="node not available")
 
 
 def _run_node(source: str) -> dict:
@@ -49,6 +54,7 @@ def _glide_consts():
     return "\n".join(re.findall(r"^const GLIDE_[A-Z_]+=[\d.]+;", UI_JS, re.M))
 
 
+@_node_tests
 def test_chase_hard_stops_while_reader_scrolls_up_and_resumes_after_window():
     """The live-tail chase only ever pushes DOWN. While the reader is actively
     scrolling up, that downward push is the opposing motion — the judder. The
@@ -100,6 +106,7 @@ console.log(JSON.stringify({{heldAtTop, momentumDropped, loopStillAlive, resumed
     )
 
 
+@_node_tests
 def test_scrollifpinned_bails_repin_during_active_scroll_up():
     """A reader inside the re-pin band who is actively scrolling up must not be
     re-pinned — the re-arm pulls them back down (the vibration). Contrast: with
@@ -155,6 +162,7 @@ def test_scrollifpinned_bails_repin_during_active_scroll_up():
     )
 
 
+@_node_tests
 def test_restore_snapshot_preserves_position_during_active_scroll_up():
     """When a chunk lands mid-up-scroll, _restorePinnedMessageScrollSnapshot must
     preserve the reader's current position even though _messageUserUnpinned is
