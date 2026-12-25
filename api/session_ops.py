@@ -804,7 +804,7 @@ def truncate_context_for_display_keep(
     # made wire-safe on the send path (streaming: ``_sanitize_messages_for_api``
     # strips unanswered tool_calls; gateway: it forwards no tool_calls/tool rows
     # at all), so we do not re-do that trimming here.
-    if len(ctx) == len(msgs):
+    if len(ctx) == len(msgs) and not drop_when_only_unkept_match:
         return _result(ctx[:keep], min(keep, len(ctx)) - 1)
 
     def _row_signature(row: Any) -> tuple[str, ...] | None:
@@ -1111,12 +1111,22 @@ def truncate_session_at_keep(session, keep: int) -> tuple[int, int]:
     session._metadata_visible_message_count = None
     _stamp_intentional_shrink_generation(session, old_msg_count, len(session.messages))
     if isinstance(getattr(session, 'context_messages', None), list):
-        session.context_messages = truncate_context_for_display_keep(
-            session.context_messages,
+        old_context = session.context_messages
+        truncated_context = truncate_context_for_display_keep(
+            old_context,
             full_messages,
             keep,
             drop_when_only_unkept_match=True,
         )
+        if old_context and not truncated_context and session.messages:
+            # #9745: Gateway /v1/runs reads context_messages directly (it does
+            # not fall back to session.messages like local streaming). When a
+            # non-empty edit drops a stale compressed context, rebuild from the
+            # kept transcript rows so neither local sends nor Gateway omit
+            # conversation_history and resurrect deleted turns.
+            session.context_messages = copy.deepcopy(session.messages)
+        else:
+            session.context_messages = truncated_context
     session.truncation_watermark = _truncation_watermark_for(session.messages)
     session.truncation_boundary = session.truncation_watermark
     # Gateway delegation results delivered before this point are cleared away with the transcript.
