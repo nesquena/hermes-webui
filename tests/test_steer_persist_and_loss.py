@@ -63,6 +63,22 @@ def test_steer_handoff_moves_pending_to_new_agent():
     assert "_handoff_pending_steers(_old_agent, candidate)" in reg
 
 
+def test_merge_stamps_steer_id_and_drops_by_id():
+    # Acceptance records stamp steer_id onto the row once; deletion then
+    # matches by id, not text — whitespace/case differences cannot escape.
+    previous = [
+        {"role": "user", "content": "prompt one", "timestamp": 1},
+        {"role": "user", "content": "continue  now", "display_kind": "steer", "timestamp": 3},
+    ]
+    result = list(previous) + [{"role": "assistant", "content": "answer", "timestamp": 4}]
+    merged = _merge_display_messages_after_agent_result(
+        previous, previous, result, "prompt one",
+        deleted_steers=["id:steer-1"],
+        steer_ids=[{"steer_id": "steer-1", "text": "continue now"}])
+    steers = [m for m in merged if m.get("display_kind") == "steer"]
+    assert len(steers) == 0, "deleted by id must drop the stamped row"
+
+
 def test_delete_only_drops_most_recent_identical_steer():
     # Behavioral: two identical "continue" steers, one deleted — only
     # the MOST RECENT occurrence drops; the earlier one stays.

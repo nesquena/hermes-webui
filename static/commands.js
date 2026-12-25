@@ -2092,7 +2092,7 @@ function _removePendingSteerById(id){
   if(idx>=0){
     const s=list[idx];
     list.splice(idx,1);
-    const key=String(s.text||'').trim().toLowerCase();
+    const key=String(s.text||'').trim().toLowerCase().replace(/\s+/g,' ').slice(0,500);
     // P1 fix (#5): scope the tombstone by the steer's owning session.
     const sid=s.sessionId||((typeof S!=='undefined'&&S.session)?S.session.session_id:null);
     const tombKey=(sid||'')+'|'+key;
@@ -2109,7 +2109,7 @@ function _removePendingSteerById(id){
         api('/api/session/delete-steer',{
           method:'POST',
           retries:0,
-          body:JSON.stringify({session_id:sid,text:s.text})
+          body:JSON.stringify({session_id:sid,text:s.text,steer_id:s.id})
         }).then(data=>{
           if(data&&Array.isArray(data.deleted_steers)){
             // Merge the server's deleted_steers into the local tombstone set so
@@ -2708,10 +2708,11 @@ async function _trySteer(msg, explicitSteer){
   _steerUncertainBySid.get(ownerSid).add(inflight);
   try{
     // Steering is not idempotent: never resend it automatically.
+    const _steerEntry=_steerPendingList().find(s=>!s.permanent&&String(s.text||'').trim().toLowerCase()===steerText.trim().toLowerCase());
     result=await api('/api/chat/steer',{
       method:'POST',
       retries:0,
-      body:JSON.stringify({session_id:ownerSid,text:steerText}),
+      body:JSON.stringify({session_id:ownerSid,text:steerText,steer_id:_steerEntry?_steerEntry.id:null}),
     });
   }catch(e){
     // Keep the active stream running and restore the draft. With no HTTP reply

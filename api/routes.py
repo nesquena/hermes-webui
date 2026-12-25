@@ -22323,6 +22323,7 @@ def handle_post(handler, parsed) -> bool:
         except KeyError:
             return bad(handler, "Session not found", 404)
         raw = str(body.get("text") or "")
+        steer_id = str(body.get("steer_id") or "").strip() or None
         # Normalize the same way the frontend does: strip the OOB marker and the
         # workspace prefix, collapse whitespace, lowercase. This is the identity
         # key stored in session.deleted_steers and matched by the merge.
@@ -22331,7 +22332,7 @@ def handle_post(handler, parsed) -> bool:
         # to drop deleted steers (api/streaming.py _steer_deleted_identity).
         _norm_steer = _steer_deleted_identity
         normalized = _norm_steer(raw)
-        if not normalized:
+        if not normalized and not steer_id:
             return bad(handler, "Empty steer text", 400)
         with _get_session_agent_lock(body["session_id"]):
             try:
@@ -22345,21 +22346,25 @@ def handle_post(handler, parsed) -> bool:
             # (which extracts text parts) — str() on a text-part list
             # compares against its Python repr and never matches, so the
             # delete reports success while removing nothing.
-            # Remove only the MOST RECENT matching steer row — the pending
-            # one being deleted. Earlier identical steers from previous
-            # turns must stay (text alone cannot distinguish them).
+            # Id-first: remove the row stamped with this steer_id, if any.
+            # Text fallback: remove only the MOST RECENT matching steer row.
             _last_match_idx = None
-            for _i, _m in enumerate(s.messages or []):
-                if (
-                    isinstance(_m, dict)
-                    and _m.get("role") == "user"
-                    and (
-                        _m.get("display_kind") == "steer"
-                        or "[OUT-OF-BAND USER MESSAGE" in str(_m.get("content") or "")
-                    )
-                    and _norm_steer(_m.get("content")) == normalized
-                ):
-                    _last_match_idx = _i
+            if steer_id:
+                for _i, _m in enumerate(s.messages or []):
+                    if isinstance(_m, dict) and _m.get('steer_id') == steer_id:
+                        _last_match_idx = _i
+            if _last_match_idx is None and normalized:
+                for _i, _m in enumerate(s.messages or []):
+                    if (
+                        isinstance(_m, dict)
+                        and _m.get("role") == "user"
+                        and (
+                            _m.get("display_kind") == "steer"
+                            or "[OUT-OF-BAND USER MESSAGE" in str(_m.get("content") or "")
+                        )
+                        and _norm_steer(_m.get("content")) == normalized
+                    ):
+                        _last_match_idx = _i
             before = len(s.messages or [])
             if _last_match_idx is not None:
                 s.messages = [
@@ -22367,10 +22372,12 @@ def handle_post(handler, parsed) -> bool:
                     if _i != _last_match_idx
                 ]
             removed = before - len(s.messages)
-            # Record the deletion so the merge skips it on the next settle.
+            # Record the deletion so the merge skips it on the next settle —
+            # by id when known, by normalized text otherwise.
             ds = list(getattr(s, "deleted_steers", None) or [])
-            if normalized not in ds:
-                ds.append(normalized)
+            _key = ('id:' + steer_id) if steer_id else normalized
+            if _key and _key not in ds:
+                ds.append(_key)
             s.deleted_steers = ds
             s.save()
             _publish_saved_session(body["session_id"], s)

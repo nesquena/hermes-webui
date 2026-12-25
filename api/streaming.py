@@ -3216,6 +3216,7 @@ def _settle_result_messages(
         source=source,
         verification_nudge_provenance=verification_nudge_provenance,
         deleted_steers=getattr(session, 'deleted_steers', None),
+        steer_ids=getattr(session, 'steer_ids', None),
     )
     trusted_agent_input = (
         active_turn_identity.get('trusted_agent_input_text')
@@ -5534,6 +5535,10 @@ def _is_deleted_steer_row(m, deleted_set) -> bool:
         )
     ):
         return False
+    # Id-first: a deleted_steers entry of the form 'id:<steer_id>' matches
+    # only the row stamped with that id — no text matching.
+    if m.get('steer_id') and ('id:' + str(m.get('steer_id'))) in deleted_set:
+        return True
     return _steer_deleted_identity(m.get('content')) in deleted_set
 
 
@@ -12075,6 +12080,7 @@ def _merge_display_messages_after_agent_result(
     source: str = "webui",
     verification_nudge_provenance=None,
     deleted_steers=None,
+    steer_ids=None,
 ):
     """Keep UI transcript durable while allowing model context to compact.
 
@@ -12416,6 +12422,21 @@ def _merge_display_messages_after_agent_result(
         candidates = turn_candidates
 
     merged = previous_display[:]
+    # Stamp steer_id on steer rows lacking one, from the acceptance
+    # records — a one-time stamp by normalized text, after which all
+    # matching is by id, not text.
+    if steer_ids:
+        _id_by_text = {}
+        for _rec in (steer_ids or []):
+            if isinstance(_rec, dict) and _rec.get('steer_id') and _rec.get('text'):
+                _id_by_text.setdefault(_rec['text'], _rec['steer_id'])
+        for _m in merged:
+            if (isinstance(_m, dict) and _m.get('role') == 'user'
+                    and _m.get('display_kind') == 'steer'
+                    and not _m.get('steer_id')):
+                _sid = _id_by_text.get(_steer_deleted_identity(_m.get('content')))
+                if _sid:
+                    _m['steer_id'] = _sid
     seen = {_message_identity(m) for m in merged}
     current_user_key = _message_identity({'role': 'user', 'content': msg_text})
     current_user_in_candidates = any(
@@ -12592,13 +12613,9 @@ def _merge_display_messages_after_agent_result(
     # earlier identical steers from previous turns must stay.
     _deleted_last_idx = {}
     for _i, _m in enumerate(merged):
-        if isinstance(_m, dict) and _m.get('role') == 'user' and (
-            _m.get('display_kind') == 'steer'
-            or '[OUT-OF-BAND USER MESSAGE' in _message_text(_m.get('content'))
-        ):
-            _ident = _steer_deleted_identity(_m.get('content'))
-            if _ident in _deleted_set:
-                _deleted_last_idx[_ident] = _i
+        if _is_deleted_steer_row(_m, _deleted_set):
+            # Key by id when stamped, else by text identity.
+            _deleted_last_idx[_m.get('steer_id') or _steer_deleted_identity(_m.get('content'))] = _i
     _seen_steers = set()
     _deduped = []
     for _i, m in enumerate(merged):
@@ -12616,7 +12633,7 @@ def _merge_display_messages_after_agent_result(
             # so a display_kind=None steer carrying the OOB marker matches too.
             # Drop only the MOST RECENT occurrence of a deleted identity —
             # earlier identical steers from previous turns stay.
-            if _is_deleted_steer_row(m, _deleted_set) and _deleted_last_idx.get(_steer_deleted_identity(m.get('content'))) == _i:
+            if _is_deleted_steer_row(m, _deleted_set) and _deleted_last_idx.get(m.get('steer_id') or _steer_deleted_identity(m.get('content'))) == _i:
                 continue
             if _skey is not None:
                 # P1 fix (#6): include the timestamp in the dedupe key. The
@@ -20223,7 +20240,7 @@ def _clear_steer_tombstone(sid: str, text: str) -> None:
         logger.debug("steer tombstone clear failed for session %s", sid, exc_info=True)
 
 
-def _deliver_steer_with_tombstone(sid: str, result: dict, text: str) -> dict:
+def _deliver_steer_with_tombstone(sid: str, result: dict, text: str, steer_id=None) -> dict:
     """Deliver the steer, then clear its delete tombstone ONLY when delivery is
     accepted. Clearing it up front (the old behavior) meant a re-sent steer that
     was rejected — no_cached_agent / not_running / stream_dead — still dropped its
@@ -20232,6 +20249,18 @@ def _deliver_steer_with_tombstone(sid: str, result: dict, text: str) -> dict:
     user expects: a rejected re-send leaves the steer deleted."""
     delivered = _deliver_gateway_steer(sid, result, text)
     if isinstance(delivered, dict) and delivered.get("accepted"):
+        if steer_id:
+            try:
+                from api.sessions import get_session as _gs
+                _s = _gs(sid)
+                _ids = getattr(_s, 'steer_ids', None)
+                if not isinstance(_ids, list):
+                    _ids = []
+                    _s.steer_ids = _ids
+                _ids.append({'steer_id': str(steer_id), 'text': _steer_deleted_identity(text)})
+                _s.steer_ids = _ids[-50:]
+            except Exception:
+                pass
         _clear_steer_tombstone(sid, text)
     return delivered
 
@@ -20267,6 +20296,7 @@ def _handle_chat_steer(handler, body: dict) -> bool:
 
     sid = str((body or {}).get("session_id", "") or "").strip()
     text = str((body or {}).get("text", "") or "").strip()
+    steer_id = str((body or {}).get("steer_id", "") or "").strip() or None
     if not sid:
         return bad(handler, "session_id required")
     if not text:
@@ -20289,7 +20319,7 @@ def _handle_chat_steer(handler, body: dict) -> bool:
     if stream_id:
         result = _steer_bound_stream(sid, stream_id, text)
         if result is not None:
-            return j(handler, _deliver_steer_with_tombstone(sid, result, text))
+            return j(handler, _deliver_steer_with_tombstone(sid, result, text, steer_id))
 
     with _cfg.SESSION_AGENT_CACHE_LOCK:
         cached = _cfg.SESSION_AGENT_CACHE.get(sid)
@@ -20311,7 +20341,7 @@ def _handle_chat_steer(handler, body: dict) -> bool:
                     if active_run.get("backend") == "gateway":
                         return j(handler, _deliver_steer_with_tombstone(sid, {
                             "accepted": False, "fallback": "gateway_steer_queued",
-                            "stream_id": active_stream_id}, text))
+                            "stream_id": active_stream_id}, text, steer_id))
                 except Exception:
                     logger.warning(
                         "Gateway ownership lookup failed before steer fallback for session=%s stream_id=%s",
@@ -20393,7 +20423,7 @@ def _handle_chat_steer(handler, body: dict) -> bool:
                                   "stream_id": active_stream_id}
     if _pending_acceptance:
         _emit_acceptance(*_pending_acceptance)
-    return j(handler, _deliver_steer_with_tombstone(sid, result, text))
+    return j(handler, _deliver_steer_with_tombstone(sid, result, text, steer_id))
 
 
 # Bound on how long a server settle waits for the owning session's lock before
