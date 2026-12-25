@@ -225,6 +225,18 @@ def test_drain_promotes_exactly_one_per_boundary():
     assert "promote exactly ONE" in drain, "one-per-boundary must be documented in code"
 
 
+def test_ispending_extracts_text_parts():
+    """A steer saved as text parts must extract part text, not '[object
+    Object]' — otherwise the pending check misses it and the steer shows
+    in stream, inline box, and composer at once."""
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parent.parent / "static" / "ui.js").read_text(encoding="utf-8")
+    block = src[src.index("if(typeof window._steerPendingList==='function')"):src.index("if(typeof window._steerPendingList==='function')")+700]
+    assert "Array.isArray(_rawC)" in block, "contentText must extract text parts"
+    assert "p&&p.text" in block, "part text must be extracted"
+    assert "String(m.display_content||m.content||'')" not in block, "bare String() must not be used"
+
+
 def test_steer_id_is_per_session_integer_counter():
     """The dual key sessionId:steerId lets each session index its own steers
     starting at 1 — no global uniqueness needed."""
