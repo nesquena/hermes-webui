@@ -14600,6 +14600,26 @@ SESSION_AGENT_CACHE_MAX = _env_int("HERMES_WEBUI_AGENT_CACHE_MAX", 25)
 SESSION_AGENT_CACHE_LOCK = threading.Lock()
 
 
+def _cancel_agent_prompt_cache_warming(agent, reason: str) -> None:
+    """Stop the Agent's prompt-cache warmer before WebUI closes its ``_session_db``.
+
+    The warmer runs on its own timer thread and reads the Agent's persistence
+    handle on each tick; closing the handle first makes that tick raise
+    "persistence handle used after close" in the timer thread (#9706). The
+    Agent's own ``close()`` cancels warming before releasing its stores; WebUI
+    eviction closes only the handle, so it cancels warming itself. Agent builds
+    without the module have no warmer to stop. Never raises.
+    """
+    try:
+        from agent.prompt_cache_lifecycle import cancel_prompt_cache_warming
+    except Exception:
+        return
+    try:
+        cancel_prompt_cache_warming(agent, reason)
+    except Exception:
+        logger.debug("Failed to cancel prompt-cache warming (%s)", reason, exc_info=True)
+
+
 def _evict_session_agent(session_id: str) -> None:
     """Remove a cached agent for a session (on delete, clear, or model switch).
 
@@ -14651,6 +14671,7 @@ def _evict_session_agent(session_id: str) -> None:
         should_close = False
         logger.debug("Lifecycle commit on eviction failed for %s", session_id, exc_info=True)
     if should_close and getattr(agent, '_session_db', None) is not None:
+        _cancel_agent_prompt_cache_warming(agent, "webui_eviction")
         try:
             agent._session_db.close()
         except Exception:
