@@ -87,15 +87,30 @@ def test_embedded_personality_undefined_ref_stays_unresolved(tmp_path, monkeypat
     assert FOREIGN not in (prompt or "")
 
 
-def test_embedded_personality_root_session_keeps_caller_config(tmp_path, monkeypatch):
-    """Control: a root/default session keeps the ambient config it was given."""
-    _base_home(tmp_path, monkeypatch)
+def test_embedded_personality_root_session_binds_root_env_not_process_env(tmp_path, monkeypatch):
+    """Root/default sessions bind root's own env, never the mirrored process env.
+
+    A named-profile worker mirrors its ``.env`` into ``os.environ``; the root
+    read must expand ``${VAR}`` from the launch-time snapshot under root's own
+    ``.env`` (``profile_env_binding(root_home)``), not from that mirrored
+    value or from the caller's ambient ``_cfg``.
+    """
+    monkeypatch.delenv("HERMES_CONFIG_PATH", raising=False)
+    base = _base_home(tmp_path, monkeypatch, active_profile="default")
+    (base / "config.yaml").write_text(
+        "agent:\n  personalities:\n    same-name: ${PERSONALITY_TEXT}\n",
+        encoding="utf-8",
+    )
+    (base / ".env").write_text("PERSONALITY_TEXT=ROOT_OWNED_CANARY\n", encoding="utf-8")
+    monkeypatch.setenv("PERSONALITY_TEXT", "NAMED_PROFILE_MIRROR_CANARY")
+    api_config.reload_config()
     session = SimpleNamespace(profile="default", personality="same-name")
-    cfg = {"agent": {"personalities": {"same-name": "ROOT_AMBIENT_PERSONALITY"}}}
+    fallback = {"agent": {"personalities": {"same-name": "NAMED_PROFILE_MIRROR_CANARY"}}}
 
-    prompt = streaming._resolve_session_personality_prompt(session, cfg)
+    prompt = streaming._resolve_session_personality_prompt(session, fallback)
 
-    assert prompt == "ROOT_AMBIENT_PERSONALITY"
+    assert prompt == "ROOT_OWNED_CANARY"
+    assert "NAMED_PROFILE_MIRROR_CANARY" not in (prompt or "")
 
 
 def test_embedded_personality_builtin_defaults_survive_for_named_owner(tmp_path, monkeypatch):

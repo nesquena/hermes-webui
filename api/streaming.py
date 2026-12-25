@@ -1766,19 +1766,19 @@ def _owner_bound_personality_config(session, fallback: Optional[dict]) -> Option
     never to the caller's unbound ``_cfg`` whose references may already have
     expanded from the server environment.
 
-    Root/default sessions keep *fallback* -- the ambient reader is already
-    bound to the launch-time env snapshot (``api.paths.STARTUP_ENV``).
+    Root/default sessions read the root profile home through the same
+    owner-bound reader: its binding is the launch-time env snapshot
+    (``api.paths.STARTUP_ENV``) under root's own ``.env``, never the live
+    ``os.environ`` that a process-wide profile switch or a named-profile
+    worker mirrors into. Returning the caller's ambient ``_cfg`` here would
+    let a named profile's mirrored value expand root's ``${VAR}``.
     """
     profile_name = str(getattr(session, "profile", None) or "").strip()
-    if not profile_name:
-        return fallback
     try:
         from api import profiles as _profiles
         from api.config import get_config_for_profile_home
 
-        if _profiles._is_root_profile(profile_name):
-            return fallback
-        home = _profiles.get_hermes_home_for_profile(profile_name)
+        home = _profiles.get_hermes_home_for_profile(profile_name or "default")
         cfg = get_config_for_profile_home(
             home, isolate_config_override=True,
             allow_root_config_override=False, bind_profile_env=True,
