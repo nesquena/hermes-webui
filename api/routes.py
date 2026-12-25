@@ -33621,6 +33621,7 @@ def _selected_profile_snapshot_updates(
     *,
     provider,
     model,
+    no_agent: bool = False,
 ) -> dict[str, str | None]:
     selected_profile = str(profile or "").strip()
     if not selected_profile or (provider is not None and model is not None):
@@ -33647,7 +33648,7 @@ def _selected_profile_snapshot_updates(
                     provider=provider,
                     model=model,
                     base_url=None,
-                    no_agent=False,
+                    no_agent=no_agent,
                 )
     except Exception:
         logger.warning(
@@ -33781,8 +33782,11 @@ def _cron_pause_created_job(job: dict) -> dict:
 
 
 def _handle_cron_create(handler, body):
+    # A script-only (no_agent) job carries its script instead of a prompt;
+    # Duplicate on such a job must not be rejected or turned into an agent job.
+    no_agent = body.get("no_agent") is True
     try:
-        require(body, "prompt", "schedule")
+        require(body, *(("script", "schedule") if no_agent else ("prompt", "schedule")))
     except ValueError as e:
         return bad(handler, str(e))
     try:
@@ -33795,6 +33799,10 @@ def _handle_cron_create(handler, body):
         # ``false`` pauses: null, 0, "" and "false" create an active job.
         create_paused = body.get("enabled") is False
         create_kwargs = {}
+        if no_agent:
+            create_kwargs.update(no_agent=True, script=body["script"])
+            if body.get("workdir"):
+                create_kwargs["workdir"] = body["workdir"]
         if create_paused and _callable_accepts_kwarg(create_job, "paused"):
             create_kwargs["paused"] = True
             if _callable_names_kwarg(create_job, "paused_reason"):
@@ -33814,6 +33822,7 @@ def _handle_cron_create(handler, body):
                     profile,
                     provider=requested_provider,
                     model=requested_model,
+                    no_agent=no_agent,
                 )
             )
         if not toast_notifications:
@@ -33828,7 +33837,7 @@ def _handle_cron_create(handler, body):
         jobs_lock = _cron_create_paused_jobs_lock if create_paused else _cron_agent_jobs_lock
         with jobs_lock():
             job = create_job(
-                prompt=body["prompt"],
+                prompt=body.get("prompt") or "",
                 schedule=body["schedule"],
                 name=body.get("name") or None,
                 deliver=body.get("deliver") or "local",
