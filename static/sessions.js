@@ -62,6 +62,24 @@ const _composerDraftLocalFallbackBySid = new Map();
 const _composerDraftLatestIntentSequenceBySid = new Map();
 const _composerDraftPostPromisesBySid = new Map();
 let _composerDraftIntentSequence = 0;
+// Recovery can save a draft without putting it in the visible composer (for
+// example when chat-start admission is uncertain). Until the user edits or the
+// draft is restored, an unchanged blank composer is not evidence that they
+// deleted that recovery; a session-switch flush must not erase it.
+const _composerDraftUnrestoredRecoveryBySid = new Map();
+function _markComposerDraftUnrestoredRecovery(sid, text, files) {
+  if (!sid || !_composerDraftHasPayload(text, files)) return;
+  _composerDraftUnrestoredRecoveryBySid.set(sid, _composerDraftPayloadSignature(text, files));
+}
+function _hasComposerDraftUnrestoredRecovery(sid) {
+  return !!(sid && _composerDraftUnrestoredRecoveryBySid.has(sid));
+}
+function _clearComposerDraftUnrestoredRecovery(sid) {
+  if (sid) _composerDraftUnrestoredRecoveryBySid.delete(sid);
+}
+function _composerDraftUnrestoredRecoveryMatches(sid, text, files) {
+  return sid && _composerDraftUnrestoredRecoveryBySid.get(sid) === _composerDraftPayloadSignature(text, files);
+}
 const _COMPOSER_DRAFT_RESTORE_SUPPRESS_MS = 30000;
 
 function _setComposerDraftLocalIntent(sid, text, files) {
@@ -257,6 +275,10 @@ async function _restoreRememberedNewChatDraftSession() {
 
 function _saveComposerDraft(sid, text, files) {
   if (!sid) return;
+  // This debounced writer is driven by the composer's input event. Once the
+  // user edits, their visible composer becomes the newer intent even if the
+  // network write is still pending.
+  if (typeof _clearComposerDraftUnrestoredRecovery === 'function') _clearComposerDraftUnrestoredRecovery(sid);
   clearTimeout(_draftSaveTimer);
   const normalizedText = String(text || '');
   const liveFiles = Array.isArray(files) ? files.filter(Boolean).slice() : [];
@@ -594,6 +616,11 @@ function _restoreComposerDraft(draft, targetSid, opts={}) {
       _clearRestoredGoalContinuationDraft();
     }
   }
+  if (typeof _composerDraftUnrestoredRecoveryMatches === 'function'
+      && _composerDraftUnrestoredRecoveryMatches(restoreSid, text, files)
+      && typeof _clearComposerDraftUnrestoredRecovery === 'function') {
+    _clearComposerDraftUnrestoredRecovery(restoreSid);
+  }
   // Files restoration is skipped for now (requires S.pendingFiles plumbing).
 }
 
@@ -611,6 +638,10 @@ function _clearComposerDraft(sid, text, files) {
   // the field entirely would leave a stored continuation token behind after
   // the draft was submitted, and the next session to restore that draft would
   // inherit it.
+  // The local payload cursor must become empty even though the POST is async:
+  // retyping the same text after submission is a new draft intent, not the
+  // pre-clear payload continuing unchanged.
+  _noteComposerDraftPayload(sid, '', []);
   const intent = _setComposerDraftLocalIntent(sid, '', []);
   return _postComposerDraftPayload(sid, { text: '', files: [] }, intent).catch(() => {
     if (_composerDraftLocalFallbackBySid.get(sid) === intent) {
@@ -2919,7 +2950,10 @@ async function loadSession(sid){
     if(typeof _clearQueueCardDisplay==='function') _clearQueueCardDisplay(currentSid);
     const draftText = ($('msg') || {}).value || '';
     const draftFiles = S.pendingFiles ? [...S.pendingFiles] : [];
-    try {
+    const unchangedBlankRecovery = !draftText && !draftFiles.length
+      && typeof _hasComposerDraftUnrestoredRecovery === 'function'
+      && _hasComposerDraftUnrestoredRecovery(currentSid);
+    if (!unchangedBlankRecovery) try {
       // #7855 (round 7): the departing session's restored continuation token
       // must travel with the exact text it belongs to, or a return to this
       // session restores an ordinary draft and the retry loses the goal.

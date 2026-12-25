@@ -259,9 +259,13 @@ __SEND__
       await send(step.cont ? {goalContinuationId: step.cont} : undefined);
       await tick();
       // The started turn (if any) finishes before the user's next action.
-      S.busy = false;
-      S.activeStreamId = null;
-      for(const sid of Object.keys(INFLIGHT)) delete INFLIGHT[sid];
+      // Lost-response recovery probes can opt out so they inspect the exact
+      // uncertain state send() leaves behind instead of an artificial cleanup.
+      if(!step.keepRecoveryOpen){
+        S.busy = false;
+        S.activeStreamId = null;
+        for(const sid of Object.keys(INFLIGHT)) delete INFLIGHT[sid];
+      }
     }
   }
   console.log(JSON.stringify({calls, starts, drafts: DRAFTS, composer: input.value, snaps: SNAPS,
