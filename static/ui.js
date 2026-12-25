@@ -16376,6 +16376,22 @@ function _subagentOpenWorklogTurn(inner){
   const answered=!!last&&last.role==='assistant'&&!(Array.isArray(last.tool_calls)&&last.tool_calls.length)&&!!String(msgContent(last)||'').trim();
   return answered?null:lastTurn;
 }
+// Expand inner tool groups in an open subagent worklog when no thinking or prose rows exist.
+function _openToolOnlySubagentWorklog(group){
+  if(!group||!_isDelegatedSubagentTranscript()) return;
+  if(group.getAttribute('data-collapsed')==='true'||(group.classList&&group.classList.contains('tool-call-group-collapsed'))) return;
+  const list=_toolWorklogListEl(group);
+  if(!list||list.querySelector('.agent-activity-thinking,.wl-reason')) return;
+  list.querySelectorAll('.tool-group[data-tool-worklog-tool-group="1"],.tool-worklog-tool-group').forEach(tg=>{
+    if(typeof _setWorklogDetailDisclosureOpen==='function') _setWorklogDetailDisclosureOpen(tg, true);
+    else{
+      tg.classList.add('open');
+      tg.classList.remove('tool-worklog-tool-group-collapsed');
+      const head=tg.querySelector('.tool-group-head,.tool-worklog-tool-group-head');
+      if(head) head.setAttribute('aria-expanded','true');
+    }
+  });
+}
 function _worklogDetailsExpandedDefault(){
   return window._worklogDetailsExpandedByDefault===true;
 }
@@ -23890,6 +23906,7 @@ function renderMessages(options){
         if(state.group===runningGroup) state.group.setAttribute('data-subagent-running','1');
         else state.group.removeAttribute('data-subagent-running');
         _syncToolCallGroupSummary(state.group);
+        if(typeof _openToolOnlySubagentWorklog==='function') _openToolOnlySubagentWorklog(state.group);
       });
     }else{
       // ── transparent_stream path: individual expandable event rows ──
