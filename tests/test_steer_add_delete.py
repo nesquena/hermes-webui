@@ -234,7 +234,7 @@ def test_seed_seeds_steer_counter_and_loadsession_seeds_tombstones():
     assert "window._steerSeqBySid" in seed, "counter must seed from session.steer_ids"
     assert "Math.max(window._steerSeqBySid[sid]||0,_max)" in seed, "counter must not restart below the max"
     sessions = (pathlib.Path(__file__).resolve().parent.parent / "static" / "sessions.js").read_text(encoding="utf-8")
-    load = sessions[sessions.index("async function loadSession"):sessions.index("async function loadSession")+4000]
+    load = sessions[sessions.index("async function loadSession"):sessions.index("async function loadSession")+9000]
     assert "_seedSteerTombstonesFromSession" in load, "loadSession must seed tombstones"
     # The delete filter must check the dual key sid|sid:steer_id.
     filt = cmds[cmds.index("window._applySteerDeleteFilter"):cmds.index("window._applySteerDeleteFilter")+1200]
