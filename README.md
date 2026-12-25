@@ -314,7 +314,7 @@ If an AI assistant is helping with install, reinstall, bootstrap, provider setup
 - Approval and clarification browser alerts notify once per pending owner when its session is not actively viewed. Local approval dismissal hides attention without resolving the prompt; resolution, replacement, and cancellation retire that owner's alert state. Denied or failed notification delivery can retry while the prompt remains pending.
 
 ### Slash commands
-- Type `/` in the composer for autocomplete dropdown
+- Type `/` in the composer for autocomplete. Moving focus elsewhere on the page or pressing Escape on the list dismisses suggestions until you edit the text again.
 - Plain skills match case-insensitive keywords in their name or description; built-in, agent/plugin, and bundle commands keep prefix matching and take precedence over a same-slug skill
 - Built-in: `/help`, `/clear`, `/compress [focus topic]`, `/compact` (alias), `/model <name>`, `/workspace <name>`, `/new`, `/usage`, `/theme`
 - Arrow keys navigate, Tab/Enter select, Escape closes

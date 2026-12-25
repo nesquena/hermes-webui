@@ -2991,6 +2991,7 @@ $('msg').addEventListener('input',()=>{
     getComposerPathAutocompleteMatches(text,cursor).then(matches=>{
       const ta=$('msg');
       if(!ta||ta.value!==text||ta.selectionStart!==cursor) return;
+      if(typeof slashDropdownDismissedFor==='function'&&slashDropdownDismissedFor(text)) return;
       if(matches.length)showCmdDropdown(matches); else hideCmdDropdown();
     }).catch(()=>hideCmdDropdown());
   } else {
@@ -3139,8 +3140,12 @@ $('msg').addEventListener('keydown',e=>{
 // switching windows keeps the list, as before.
 $('msg').addEventListener('blur',()=>{
   const dd=$('cmdDropdown');
-  if(!dd||!dd.classList.contains('open')||!document.hasFocus()||dd.matches(':hover')) return;
-  hideCmdDropdown();
+  if(!dd||!document.hasFocus()) return;
+  // A lookup can outlive focus even before its first match is visible.
+  if(dd.classList.contains('open')){
+    if(dd.matches(':hover')) return;
+    hideCmdDropdown();
+  }
   if(typeof markSlashDropdownDismissed==='function') markSlashDropdownDismissed();
 });
 // B14: Cmd/Ctrl+K creates a new chat from anywhere
