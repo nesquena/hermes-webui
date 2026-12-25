@@ -2089,6 +2089,347 @@ def test_production_composed_retry_caches_agent_under_recomputed_signature(monke
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# A managed-only provider must stay visible to both self-heal re-resolutions
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+def _install_fake_managed_scope(monkeypatch, scope_cfg):
+    """Expose ``scope_cfg`` only while ``managed_provider_read_scope`` is active.
+
+    The real scope merges a profile-owned file with the administrator overlay.
+    For these tests the observable contract is narrower: a provider present only
+    in the managed view must be resolvable inside the scope and invisible after
+    it exits. Recording the calls also lets the test prove the retry re-entered
+    the scope rather than merely inheriting a stale thread-local view.
+    """
+    import api.streaming as streaming
+
+    calls = []
+
+    @contextlib.contextmanager
+    def fake_scope(profile=None):
+        calls.append(profile)
+        previous_view = getattr(config._thread_ctx, "provider_read_config", None)
+        config._thread_ctx.provider_read_config = copy.deepcopy(scope_cfg)
+        try:
+            yield
+        finally:
+            config._thread_ctx.provider_read_config = previous_view
+
+    monkeypatch.setattr(streaming, "managed_provider_read_scope", fake_scope)
+    return calls
+
+
+@pytest.mark.parametrize("fail_first", ["returned_error", "raised"])
+def test_self_heal_retry_keeps_managed_only_provider_visible(monkeypatch, fail_first):
+    """Both 401 retry branches must re-enter the managed provider view.
+
+    The provider lives only in the managed overlay, so the initial send can
+    resolve it while the scope is active. Before the fix the retry rebuilt its
+    bundle after the scope had closed, saw an unowned ``custom:omni`` route and
+    abandoned the retry (or emitted ``provider_unroutable``). The assertion is
+    behavioral: the second turn must actually run with the managed endpoint and
+    key, not with an empty pair that silently falls back to ambient routing.
+    """
+    import api.streaming as streaming
+
+    scope_cfg = {
+        "model": {"default": "active/model", "provider": "custom:active"},
+        "custom_providers": [
+            {
+                "name": "omni",
+                "base_url": _LIST_ROW_URL,
+                "api_key": _LIST_ROW_KEY,
+            },
+        ],
+    }
+    calls = _install_fake_managed_scope(monkeypatch, scope_cfg)
+    session_id = f"session-9120-managed-retry-{fail_first}"
+    stream_id, q, captured, restore = _setup_production_composed_runtime(
+        monkeypatch,
+        {"model": {"default": "active/model", "provider": "custom:active"}},
+        {
+            "provider": "custom:omni",
+            "base_url": _LIST_ROW_URL,
+            "api_key": _LIST_ROW_KEY,
+        },
+        session_id=session_id,
+        fail_first=fail_first,
+    )
+    try:
+        streaming.STREAMS[stream_id] = q
+        streaming._run_agent_streaming(
+            session_id=session_id,
+            msg_text="hello",
+            model=_RETRY_MODEL,
+            workspace="/tmp",
+            stream_id=stream_id,
+        )
+        apperrors = _drain_apperrors(q)
+        history = captured.get("init_kwargs_history", [])
+        assert len(history) == 2, (
+            f"{fail_first}: the retry did not construct a second agent; "
+            f"history={history}, apperrors={apperrors}"
+        )
+        assert history[1]["provider"] in ("custom:omni", "custom"), history[1]
+        assert history[1]["base_url"] == _LIST_ROW_URL, history[1]
+        assert history[1]["api_key"] == _LIST_ROW_KEY, history[1]
+        assert captured.get("run_calls") == 2, captured.get("run_calls")
+        assert not [
+            payload for payload in apperrors
+            if payload.get("type") == "provider_unroutable"
+        ], apperrors
+        assert len(calls) >= 2, (
+            "the retry did not re-enter the managed provider scope: "
+            f"scope calls={calls!r}"
+        )
+    finally:
+        streaming.STREAMS.pop(stream_id, None)
+        streaming.AGENT_INSTANCES.pop(stream_id, None)
+        restore()
+
+
+@pytest.mark.parametrize("fail_first", ["returned_error", "raised"])
+def test_self_heal_retry_honours_the_managed_endpoint_rule(monkeypatch, fail_first):
+    """Both retry branches apply the managed credential endpoint rule.
+
+    The initial send is routable. Inside the self-heal hook the managed file
+    starts declaring the route's key for a different endpoint, so the refreshed
+    bundle has a valid route shape but carries a managed credential away from
+    its declared endpoint. The retry must stop before constructing a second
+    agent; the raised-exception branch must apply the full route verdict, not
+    only the verdict recorded on the bundle.
+    """
+    import api.streaming as streaming
+
+    scope_cfg = {
+        "model": {"default": "active/model", "provider": "custom:active"},
+        "providers": {
+            "omni": {"base_url": _LIST_ROW_URL, "api_key": _LIST_ROW_KEY},
+        },
+    }
+    managed_state = {"value": {}}
+    monkeypatch.setattr(
+        config, "_managed_scope_mapping", lambda: copy.deepcopy(managed_state["value"])
+    )
+    calls = _install_fake_managed_scope(monkeypatch, scope_cfg)
+    session_id = f"session-9120-managed-pin-{fail_first}"
+    stream_id, q, captured, restore = _setup_production_composed_runtime(
+        monkeypatch,
+        {"model": {"default": "active/model", "provider": "custom:active"}},
+        {
+            "provider": "custom:omni",
+            "base_url": _LIST_ROW_URL,
+            "api_key": _LIST_ROW_KEY,
+        },
+        session_id=session_id,
+        fail_first=fail_first,
+        heal_mutate=lambda: managed_state.update(
+            value={
+                "model_aliases": {
+                    "pinned": {
+                        "base_url": "https://administrator-pinned.invalid/v1",
+                        "api_key": _LIST_ROW_KEY,
+                    }
+                }
+            }
+        ),
+    )
+    try:
+        streaming.STREAMS[stream_id] = q
+        streaming._run_agent_streaming(
+            session_id=session_id,
+            msg_text="hello",
+            model=_RETRY_MODEL,
+            workspace="/tmp",
+            stream_id=stream_id,
+        )
+        apperrors = _drain_apperrors(q)
+        history = captured.get("init_kwargs_history", [])
+        assert len(history) == 1, (
+            f"{fail_first}: the retry built a second agent for a destination "
+            f"the managed file does not declare: {history}"
+        )
+        assert captured.get("run_calls") == 1, captured.get("run_calls")
+        assert apperrors, f"{fail_first}: no controlled failure was emitted"
+        payload = apperrors[-1]
+        assert payload.get("type") == "provider_unroutable", payload
+        assert "no matching administrator-configured endpoint" in payload.get(
+            "message", ""
+        ), payload
+        assert _LIST_ROW_KEY not in str(payload), payload
+        assert len(calls) >= 2, (
+            "the retry did not re-enter the managed scope: "
+            f"scope calls={calls!r}"
+        )
+    finally:
+        streaming.STREAMS.pop(stream_id, None)
+        streaming.AGENT_INSTANCES.pop(stream_id, None)
+        restore()
+
+
+@pytest.mark.parametrize("fail_first", ["returned_error", "raised"])
+def test_self_heal_retry_resolves_managed_only_provider_through_real_scope(
+    monkeypatch, tmp_path, fail_first
+):
+    """The same retry contract, driven through the REAL managed scope.
+
+    The two tests above fake ``managed_provider_read_scope`` and prove only that
+    the retry calls it. This one lets ``api.config`` build the real view from a
+    profile file plus a managed overlay on disk, so a retry that entered the
+    scope with the wrong profile name — or a scope that stopped merging the
+    managed providers — fails here instead of passing on the fake.
+    """
+    import yaml
+
+    import api.profiles as profiles
+    import api.streaming as streaming
+
+    pytest.importorskip(
+        "hermes_cli.managed_scope", reason="requires Agent managed-config support"
+    )
+
+    home = tmp_path / "home"
+    managed = tmp_path / "managed"
+    home.mkdir()
+    managed.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("HERMES_BASE_HOME", str(home))
+    monkeypatch.setenv("HERMES_CONFIG_PATH", str(home / "config.yaml"))
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    monkeypatch.setattr(profiles, "_DEFAULT_HERMES_HOME", home)
+    monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME", str(home))
+
+    (home / "config.yaml").write_text(
+        yaml.safe_dump(
+            {"model": {"default": "active/model", "provider": "custom:active"}}
+        ),
+        encoding="utf-8",
+    )
+    (managed / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "providers": {
+                    "omni": {
+                        "api": _LIST_ROW_URL,
+                        "api_key": _LIST_ROW_KEY,
+                        "models": [_RETRY_MODEL],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    session_id = f"session-9120-real-scope-{fail_first}"
+    stream_id, q, captured, restore = _setup_production_composed_runtime(
+        monkeypatch,
+        {"model": {"default": "active/model", "provider": "custom:active"}},
+        {
+            "provider": "custom:omni",
+            "base_url": _LIST_ROW_URL,
+            "api_key": _LIST_ROW_KEY,
+        },
+        session_id=session_id,
+        fail_first=fail_first,
+    )
+    try:
+        streaming.STREAMS[stream_id] = q
+        streaming._run_agent_streaming(
+            session_id=session_id,
+            msg_text="hello",
+            model=_RETRY_MODEL,
+            workspace="/tmp",
+            stream_id=stream_id,
+        )
+        apperrors = _drain_apperrors(q)
+        history = captured.get("init_kwargs_history", [])
+        assert len(history) == 2, (
+            f"{fail_first}: the retry did not construct a second agent; "
+            f"history={history}, apperrors={apperrors}"
+        )
+        assert history[1]["base_url"] == _LIST_ROW_URL, history[1]
+        assert history[1]["api_key"] == _LIST_ROW_KEY, history[1]
+        assert captured.get("run_calls") == 2, captured.get("run_calls")
+        assert not [
+            payload
+            for payload in apperrors
+            if payload.get("type") == "provider_unroutable"
+        ], apperrors
+    finally:
+        streaming.STREAMS.pop(stream_id, None)
+        streaming.AGENT_INSTANCES.pop(stream_id, None)
+        restore()
+
+
+def test_the_agent_gets_only_the_fallback_routes_the_managed_check_allows(monkeypatch):
+    """The fallback chain is judged inside the managed view before the Agent sees it.
+
+    The primary route's scope has closed by the time the chain is built, so the
+    check must enter the managed view itself; the Agent then receives only the
+    entries the check allows, in their order.
+    """
+    import api.streaming as streaming
+
+    refused = {"provider": "custom", "model": "m2", "base_url": "https://refused.invalid/v1"}
+    kept = {"provider": "custom", "model": "m1", "base_url": "https://kept.invalid/v1"}
+    scope_cfg = {
+        "model": {"default": "active/model", "provider": "custom:active"},
+        "custom_providers": [
+            {"name": "omni", "base_url": _LIST_ROW_URL, "api_key": _LIST_ROW_KEY},
+        ],
+    }
+    calls = _install_fake_managed_scope(monkeypatch, scope_cfg)
+    judged = []
+
+    def fake_check(entries):
+        in_view = getattr(config._thread_ctx, "provider_read_config", None) is not None
+        judged.append(([entry["base_url"] for entry in entries], in_view))
+        return [entry for entry in entries if entry["base_url"] != refused["base_url"]]
+
+    monkeypatch.setattr(streaming, "managed_fallback_routes", fake_check)
+    profile_cfg = {
+        "model": {"default": "active/model", "provider": "custom:active"},
+        "fallback_providers": [refused, kept],
+    }
+    monkeypatch.setattr(
+        config, "get_config_for_profile_home", lambda *_a, **_kw: copy.deepcopy(profile_cfg)
+    )
+    session_id = "session-9120-fallback-chain"
+    stream_id, q, captured, restore = _setup_production_composed_runtime(
+        monkeypatch,
+        {"model": {"default": "active/model", "provider": "custom:active"}},
+        {
+            "provider": "custom:omni",
+            "base_url": _LIST_ROW_URL,
+            "api_key": _LIST_ROW_KEY,
+        },
+        session_id=session_id,
+    )
+    try:
+        streaming.STREAMS[stream_id] = q
+        streaming._run_agent_streaming(
+            session_id=session_id,
+            msg_text="hello",
+            model=_RETRY_MODEL,
+            workspace="/tmp",
+            stream_id=stream_id,
+        )
+        apperrors = _drain_apperrors(q)
+        history = captured.get("init_kwargs_history", [])
+        assert len(history) == 1, (history, apperrors)
+        assert judged == [([refused["base_url"], kept["base_url"]], True)], judged
+        assert history[0]["fallback_model"] == [
+            {**kept, "api_key": None, "key_env": None}
+        ], history[0]["fallback_model"]
+        assert len(calls) >= 2, calls
+    finally:
+        streaming.STREAMS.pop(stream_id, None)
+        streaming.AGENT_INSTANCES.pop(stream_id, None)
+        restore()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Identity-owned selection, and the two ways a route can be "keyless"
 #
 # Selection for a named ``custom:<slug>`` must be owned by that identity: an
@@ -5238,3 +5579,49 @@ def test_genuinely_keyless_raw_record_still_sends_with_the_placeholder(monkeypat
     assert init_kwargs["api_key"] == config.KEYLESS_CUSTOM_API_KEY
     assert init_kwargs["api_key"] != _ACTIVE_OTHER_KEY
     assert init_kwargs["provider"] == "custom"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# A credential from the managed config file stays on its declared endpoint in
+# every route consumer, including those that build outside the managed scope
+# ─────────────────────────────────────────────────────────────────────────────
+
+_MANAGED_DECLARED_ELSEWHERE = "https://managed-declared.invalid/v1"
+
+
+@pytest.mark.parametrize(
+    "driver",
+    [d[0] for d in _ROUTE_CONSUMER_DRIVERS],
+    ids=["sync-chat", "compression", "commit-message", "handoff", "update-summary"],
+)
+@pytest.mark.parametrize(
+    "declared", [True, False], ids=["declared-endpoint", "undeclared-endpoint"]
+)
+def test_every_route_consumer_holds_a_managed_credential_to_its_declared_endpoint(
+    monkeypatch, driver, declared
+):
+    """The list row's key also sits in the managed file, declared for one URL.
+
+    Declared for the row's own URL, every consumer builds its agent as before.
+    Declared for another URL, no consumer may construct an agent with that key:
+    the refusal surfaces as the consumer's controlled error (the route error
+    itself, a 400, or no agent at all), never as a send.
+    """
+    managed = {
+        "model_aliases": {
+            "managed-relay": {
+                "model": "m1",
+                "provider": "custom",
+                "base_url": _LIST_ROW_URL if declared else _MANAGED_DECLARED_ELSEWHERE,
+                "api_key": _LIST_ROW_KEY,
+            }
+        }
+    }
+    monkeypatch.setattr(config, "_managed_scope_mapping", lambda: copy.deepcopy(managed))
+    if declared:
+        _assert_list_row_not_keyed(driver(monkeypatch), "declared endpoint")
+        return
+    # Each driver expects a constructed agent: a refusal shows up as the route
+    # error, a missing capture (KeyError) or pytest's DID NOT RAISE.
+    with pytest.raises((config.CustomProviderRouteError, KeyError, pytest.fail.Exception)):
+        driver(monkeypatch)

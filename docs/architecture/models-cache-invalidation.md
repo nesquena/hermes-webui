@@ -24,7 +24,7 @@ which the #7556 review flagged as an undocumented runtime contract.
   `_sync_models_cache_provenance()` must run at every site that publishes or
   invalidates the snapshot, so the tuple can never tear.
 
-## The five source axes
+## The source axes
 
 `_models_cache_source_fingerprint()` is the single chokepoint. A cache is served
 only when every axis matches the value recorded in the cache — the disk reader
@@ -33,7 +33,8 @@ the fingerprint captured at publish time.
 
 | Axis | Identity | Why it is fingerprinted this way |
 | --- | --- | --- |
-| `config_yaml` | stat identity: `mtime_ns` + size (`_models_cache_file_fingerprint`) | The file is rewritten only on deliberate user edits, and any edit can change the provider/model set, so the cheap conservative identity wins. |
+| `config_yaml` | stat identity: `mtime_ns` + size (`_models_cache_file_fingerprint`) | The file is rewritten only on deliberate user edits, and any edit can change the provider/model set, so the cheap conservative identity wins. When the managed overlay defines `providers`, the axis pins the profile's own `config.yaml` — the file the managed view reads — instead of a `HERMES_CONFIG_PATH` override, which the Agent never reads. |
+| `managed_config` (when present) | Managed file path, mtime/ctime in nanoseconds, size and inode; no file contents | The catalog also reads administrator-pinned provider leaves. Edits, creation and removal must invalidate the catalog even when the profile file is untouched. With no managed file, the legacy fingerprint is unchanged. |
 | `auth_json` | content hash with a volatile-key deny-list (`_auth_store_semantic_fingerprint`, `_AUTH_FINGERPRINT_VOLATILE_KEYS`) | The credential store is rewritten roughly every 14 minutes by credential-pool / OAuth refresh; none of those rotating fields feed `detected_providers` or the returned catalog, and stat identity made the 24h cache churn on every refresh (RCA `t_d127953d` / `t_16551f61`). |
 | `env` | `[key, HMAC-SHA256(signing key, value)]` per non-empty `.env` entry, parsed by `providers._load_env_file` (`_models_cache_env_fingerprint`); plaintext values are never recorded | Env keys decide `detected_providers` and values such as `LM_BASE_URL` decide which endpoint is probed, so both key and value changes invalidate. |
 | `plugins` | `[relpath, mtime_ns, size]` of every non-bytecode file of each model-provider plugin, discovered like `providers._scan_home_layer`, flat manifests parsed with PyYAML like the agent (`_models_cache_plugin_fingerprint`) | The loader execs plugin code that builds `fallback_models`, so any file edit must invalidate, even without a `version` bump. |
@@ -41,6 +42,53 @@ the fingerprint captured at publish time.
 
 The over-budget stale fallback (`_load_stale_models_cache_from_disk`) tolerates a stale
 `_webui_version` but never a source-fingerprint mismatch: such a snapshot is a wrong catalog.
+
+The managed `providers` overlay is request-owned. Catalog and chat expand references
+and resolve `key_env` using the consuming profile; they do not write the overlay
+back through Settings. Only the managed `providers` mapping is merged into this
+view — a managed `custom_providers:` list or `model:` block is not applied by the
+scope.
+
+WebUI checks the credential a route carries against the managed file before it
+sends that credential. A credential that comes from the managed file is sent
+only to an endpoint that the same managed holder declares in that file
+(`providers:`, `custom_providers:`, `model:` and `model_aliases:`; in a `model:`
+block `api` is a key, not an endpoint). The check looks at the credential
+itself, not at the provider's name: a literal value of any YAML type, including
+the values inside a mapping or list, a `key_cmd` command (read from the token
+source, never run) and every credential pool row. A managed value matches when
+it is the whole credential; one of 16 characters or more also matches inside a
+longer credential. A value the profile writes literally in its own
+`config.yaml` or `.env` is the profile's own and passes.
+
+The check runs for streaming and sync chat, the 401 self-heal retries, each
+fallback route (a refused fallback is left out of the chain), a route that
+carries no key of its own (judged with the key the named record would supply),
+and the catalog and live-model probes that attach a key. The ledger is built
+from the managed file alone, so an endpoint a profile adds to a managed record
+is not declared. A record whose only endpoint is not a literal URL, or a route
+with no URL, may not carry the managed credential anywhere. When a managed file
+exists but cannot be read or parsed, only credentials the profile writes itself
+are sent. A value that is one whole `${VAR}` reference belongs to the profile
+environment and is not managed; use `key_env` or such a reference when profiles
+supply their own endpoint or credential.
+
+State: `managed_provider_read_scope` reads the managed file once when a request
+enters it and keeps that read, with the provider view and the credential ledger,
+in thread-local state (`_thread_ctx.managed_scope` and
+`_thread_ctx.provider_read_config`). The 401 self-heal and retry re-resolutions
+read through that view. The state exists only inside the scope, a nested scope
+for the same profile home reuses it, and the previous state is restored on exit,
+so nothing carries over to another request. A route judged outside any scope
+reads the managed file itself.
+
+A managed record that writes no endpoint at all counts as declaring the
+provider's official endpoint as the Agent knows it: the bundled provider
+profile's `base_url`, then the built-in provider registry's address. For a
+provider the Agent has no such address for (for example `groq` and the Google
+provider), write `base_url` next to the key in the managed file. An endpoint
+written as a `${VAR}` reference, including a managed `model.base_url: ${VAR}`,
+is not treated as declared; write the literal URL instead.
 
 ## Codex catalog and routing
 

@@ -50,6 +50,8 @@ from api.config import (
     resolve_model_alias_runtime,
     merge_model_alias_runtime_bundle,
     resolve_custom_provider_connection,
+    managed_provider_read_scope,
+    managed_fallback_routes,
     apply_custom_provider_connection_authority,
     merge_custom_provider_runtime_bundle,
     CustomProviderRouteError,
@@ -58,7 +60,6 @@ from api.config import (
     raise_for_unresolved_model_alias_route,
     CUSTOM_ROUTE_NO_CREDENTIAL,
     CUSTOM_ROUTE_NO_ENDPOINT,
-    custom_provider_route_error,
     raise_for_custom_provider_route,
     _parse_provider_qualified_model_id,
     model_with_provider_context,
@@ -16275,7 +16276,7 @@ def _run_agent_streaming(
             _session_requested_provider = None
             with profiles_api.profile_scope_for_detached_worker(
                 _resolved_profile_name, "model + credential resolution", logger_override=logger
-            ):
+            ), managed_provider_read_scope(_resolved_profile_name):
                 warm_models_catalog_provenance_if_cold()
                 _alias_route = resolve_model_alias_runtime(provider_context, expected_model=model)
                 if _alias_route is not None:
@@ -16474,6 +16475,14 @@ def _run_agent_streaming(
                         continue
                     _fallback_seen.add(_identity)
                     _fallback_chain.append(_fb_entry)
+            # Each fallback route gets the primary route's managed credential
+            # verdict before the Agent may switch to it. The primary scope has
+            # closed by now, so the check enters its own (one managed read).
+            if _fallback_chain:
+                with profiles_api.profile_scope_for_detached_worker(
+                    _resolved_profile_name, "fallback route check", logger_override=logger
+                ), managed_provider_read_scope(_resolved_profile_name):
+                    _fallback_chain = managed_fallback_routes(_fallback_chain)
             _fallback_resolved = _fallback_chain or None
 
             # Build kwargs defensively — guard newer params so the WebUI
@@ -17574,30 +17583,34 @@ def _run_agent_streaming(
                             # return a different runtime authority, and a
                             # custom-provider override must clear its
                             # credential_pool / api_mode / ACP fields here too.
-                            if _alias_route is not None:
-                                _runtime_bundle = _resolve_model_alias_connection_bundle(
-                                    _alias_route,
-                                    _heal_rt,
-                                    profile_name=_resolved_profile_name,
-                                )
-                            else:
-                                _runtime_bundle = _resolve_runtime_connection_bundle(
-                                    resolved_provider, resolved_api_key, resolved_base_url, _heal_rt,
-                                    profile_name=_resolved_profile_name,
-                                    custom_provider_lookup=_session_requested_provider,
-                                )
-                            # The re-resolve can turn a previously routable named
-                            # route terminal (the record's key_cmd stopped
-                            # minting, the pool drained, the row was edited
-                            # mid-turn). Abandon the retry BEFORE _AIAgent and
-                            # before the SESSION_AGENT_CACHE write below: healing
-                            # a 401 by handing the constructor an incomplete pair
-                            # is exactly the re-routing this verdict exists to
-                            # stop, and caching that agent would carry it into
-                            # every later turn. Raising reaches the outer handler,
-                            # which emits the controlled provider /
-                            # missing-credential error instead of the 401.
-                            raise_for_custom_provider_route(_runtime_bundle)
+                            # The managed view must cover BOTH the re-resolution
+                            # and its route verdict: a managed-only provider is
+                            # invisible outside the scope.
+                            with managed_provider_read_scope(_resolved_profile_name):
+                                if _alias_route is not None:
+                                    _runtime_bundle = _resolve_model_alias_connection_bundle(
+                                        _alias_route,
+                                        _heal_rt,
+                                        profile_name=_resolved_profile_name,
+                                    )
+                                else:
+                                    _runtime_bundle = _resolve_runtime_connection_bundle(
+                                        resolved_provider, resolved_api_key, resolved_base_url, _heal_rt,
+                                        profile_name=_resolved_profile_name,
+                                        custom_provider_lookup=_session_requested_provider,
+                                    )
+                                # The re-resolve can turn a previously routable named
+                                # route terminal (the record's key_cmd stopped
+                                # minting, the pool drained, the row was edited
+                                # mid-turn). Abandon the retry BEFORE _AIAgent and
+                                # before the SESSION_AGENT_CACHE write below: healing
+                                # a 401 by handing the constructor an incomplete pair
+                                # is exactly the re-routing this verdict exists to
+                                # stop, and caching that agent would carry it into
+                                # every later turn. Raising reaches the outer handler,
+                                # which emits the controlled provider /
+                                # missing-credential error instead of the 401.
+                                raise_for_custom_provider_route(_runtime_bundle)
                             resolved_provider = _runtime_bundle['provider']
                             resolved_api_key = _runtime_bundle['api_key']
                             resolved_base_url = _runtime_bundle['base_url']
@@ -19084,6 +19097,7 @@ def _run_agent_streaming(
             # "Authentication error" — the 401 is a symptom, the unroutable
             # named provider is the cause the user can actually fix.
             _heal_route_classification = None
+            _heal_route_verdict = None
             if not _self_healed:
                 # ── Credential self-heal on 401 (#1401) ──
                 # Bind the session's profile so the self-heal re-resolve AND the
@@ -19130,20 +19144,26 @@ def _run_agent_streaming(
                     # Rebuild the COMPLETE bundle (see the returned-error retry
                     # above): replacing only provider/key/base_url would leave
                     # the pre-heal credential_pool / api_mode / ACP fields on a
-                    # custom endpoint that owns none of them.
-                    if _alias_route is not None:
-                        _runtime_bundle = _resolve_model_alias_connection_bundle(
-                            _alias_route,
-                            _heal_rt,
-                            profile_name=_resolved_profile_name,
-                        )
-                    else:
-                        _runtime_bundle = _resolve_runtime_connection_bundle(
-                            resolved_provider, resolved_api_key, resolved_base_url, _heal_rt,
-                            profile_name=_resolved_profile_name,
-                            custom_provider_lookup=_session_requested_provider,
-                        )
-                    _heal_route_verdict = custom_provider_route_error(_runtime_bundle)
+                    # custom endpoint that owns none of them. Keep the managed
+                    # view over both the re-resolution and the route verdict,
+                    # exactly like the returned-error branch.
+                    with managed_provider_read_scope(_resolved_profile_name):
+                        if _alias_route is not None:
+                            _runtime_bundle = _resolve_model_alias_connection_bundle(
+                                _alias_route,
+                                _heal_rt,
+                                profile_name=_resolved_profile_name,
+                            )
+                        else:
+                            _runtime_bundle = _resolve_runtime_connection_bundle(
+                                resolved_provider, resolved_api_key, resolved_base_url, _heal_rt,
+                                profile_name=_resolved_profile_name,
+                                custom_provider_lookup=_session_requested_provider,
+                            )
+                        try:
+                            raise_for_custom_provider_route(_runtime_bundle)
+                        except CustomProviderRouteError as _route_exc:
+                            _heal_route_verdict = _route_exc
                     if _heal_route_verdict is not None:
                         # The refreshed credential did not produce a routable
                         # named connection. Abandon the heal BEFORE _AIAgent and

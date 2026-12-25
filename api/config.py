@@ -27,6 +27,7 @@ import urllib.error
 import urllib.request
 import uuid
 import weakref
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -3357,7 +3358,7 @@ def _get_provider_base_url(provider_id):
     explicit = (prov_cfg.get("base_url") or "").strip().rstrip("/")
     if explicit:
         return explicit
-    model_cfg = cfg.get("model", {}) or {}
+    model_cfg = _provider_read_config().get("model", {}) or {}
     if isinstance(model_cfg, dict):
         model_provider = str(model_cfg.get("provider") or "").strip().lower()
         if model_provider == str(provider_id).strip().lower():
@@ -3367,8 +3368,92 @@ def _get_provider_base_url(provider_id):
     return None
 
 
+@contextmanager
+def managed_provider_read_scope(profile=None):
+    """A catalog/turn-only view. Settings and the shared config cache stay raw.
+
+    Read the profile file by identity: the global cache has already expanded
+    references against process env and cannot safely be the base for this merge.
+    Keep key_env lookups under the same binding as template expansion.
+
+    The managed file is read once when the scope is entered. The managed
+    credential check reuses that read for every verdict inside the scope
+    (:func:`_current_managed_route_state`), and a scope nested inside another one
+    for the same profile home reuses the outer read. The previous state is
+    restored on exit.
+    """
+    from api.profiles import get_hermes_home_for_profile
+
+    home = get_hermes_home_for_profile(profile) if profile else _active_profile_home()
+    home_key = str(Path(home).expanduser())
+    previous_scope = getattr(_thread_ctx, "managed_scope", None)
+    if previous_scope is not None and previous_scope[0] == home_key:
+        document, state = previous_scope[1], previous_scope[2]
+    else:
+        document = _managed_scope_mapping()
+        state = _managed_route_state_for(document, home)
+    _thread_ctx.managed_scope = (home_key, document, state)
+    try:
+        with _managed_provider_view(home, document.get("providers")):
+            yield
+    finally:
+        _thread_ctx.managed_scope = previous_scope
+
+
+@contextmanager
+def _managed_provider_view(home, managed):
+    """The provider read view of :func:`managed_provider_read_scope` for one managed read."""
+    if not isinstance(managed, dict) or not managed:
+        yield
+        return
+
+    from api.profiles import (
+        expand_profile_config,
+        load_profile_config,
+        profile_env_binding,
+    )
+    from hermes_cli.config import _deep_merge
+
+    path = isolated_profile_config_path(home)
+    env = profile_env_binding(home)
+    # Parse through the profile loader, pinned to the isolated config source, so
+    # this reader goes through the helper like every other ${VAR}-bound reader:
+    # the RAW document merges with the managed overlay first, and the single
+    # expansion below (under the same binding) covers the merged view.
+    raw = load_profile_config(home, env=env, raw=True, config_path=path) if path is not None else {}
+    previous_env = getattr(_thread_ctx, "env", {})
+    previous_block = getattr(_thread_ctx, "block_process_env_fallback", False)
+    previous_view = getattr(_thread_ctx, "provider_read_config", None)
+    try:
+        _set_thread_env(**env)
+        _thread_ctx.block_process_env_fallback = True
+        # Expand through the profile loader's own helper: it keeps the same
+        # RecursionError guard as the loader, so a recursive YAML alias
+        # elsewhere in the profile document cannot escape this scope and take
+        # down the catalog or chat with a 500. A cyclic document is served
+        # unexpanded, exactly as the profile loader serves it.
+        # The managed read can be shared with a nested scope, so the view
+        # never holds its objects.
+        view = expand_profile_config(
+            home, _deep_merge(raw, {"providers": copy.deepcopy(managed)}), env=env
+        )
+        assert isinstance(view, dict)  # a mapping merged and expanded as a mapping
+        _apply_config_defaults(view)
+        _thread_ctx.provider_read_config = view
+        yield
+    finally:
+        _thread_ctx.provider_read_config = previous_view
+        _thread_ctx.env = previous_env
+        _thread_ctx.block_process_env_fallback = previous_block
+
+
+def _provider_read_config(*, refresh=False):
+    view = getattr(_thread_ctx, "provider_read_config", None)
+    return view if view is not None else (get_config() if refresh else cfg)
+
+
 def _get_providers_cfg() -> dict:
-    providers_cfg = cfg.get("providers")
+    providers_cfg = _provider_read_config().get("providers")
     return providers_cfg if isinstance(providers_cfg, dict) else {}
 
 
@@ -3563,6 +3648,7 @@ def resolve_model_provider(model_id: str, *, explicitly_picked: bool = False) ->
     legacy redundant-prefix strip so it keeps routing when cold. Warm provenance
     (endpoint-advertised ids) always takes precedence over this flag.
     """
+    cfg = _provider_read_config()
     config_provider = None
     config_base_url = None
     model_cfg = cfg.get("model", {})
@@ -4235,9 +4321,11 @@ def raise_for_custom_provider_route(bundle: dict) -> dict:
 
     The single chokepoint every AIAgent-constructing consumer goes through, so
     "this route is unresolvable" cannot degrade into "resolve it some other way"
-    at the constructor.
+    at the constructor. It is also where a credential from the managed config
+    file is held to the endpoints its managed record declares
+    (:func:`managed_credential_route_error`).
     """
-    verdict = custom_provider_route_error(bundle)
+    verdict = custom_provider_route_error(bundle) or managed_credential_route_error(bundle)
     if verdict is None:
         return bundle
     raise CustomProviderRouteError(
@@ -4509,6 +4597,789 @@ def _provider_identity_sources(config: object) -> tuple:
     return (_with_managed_scope(raw), _with_managed_scope(get_config_snapshot()))
 
 
+class _UnreadableManagedConfig(dict):
+    """An empty managed mapping standing for a managed file that exists but could not be read.
+
+    Every reader that merges the managed file sees an empty mapping, exactly as
+    before. The managed credential check sees the marker and fails closed
+    (:func:`_managed_pair_verdict`).
+    """
+
+    __slots__ = ()
+
+
+def _managed_scope_mapping() -> dict:
+    try:
+        from hermes_cli.managed_scope import load_managed_config
+        try:
+            # Handle parser errors here: a YAML exception can echo credential lines.
+            data = load_managed_config(strict=True)
+        except TypeError as exc:
+            if "unexpected keyword argument 'strict'" not in str(exc):
+                raise
+            data = load_managed_config()  # older Agent reader
+        return data if isinstance(data, dict) else {}
+    except ImportError:
+        return {}
+    except Exception:
+        # The strict reader raises only for a managed file (or directory) that is
+        # present but cannot be read or parsed; a missing file is simply absent.
+        logger.debug("managed configuration unreadable; using profile configuration")
+        return _UnreadableManagedConfig()
+
+
+# ── Managed credentials stay on the endpoints their managed record declares ──
+#
+# Before WebUI sends a credential that comes from the managed (administrator)
+# config file, it checks that the endpoint is one the same managed holder
+# declares in that file. The
+# rule is judged where the final (endpoint, credential) pair exists, by the
+# credential itself rather than by provider name, because a provider name does
+# not reliably identify which record supplied the credential a route carries. A
+# credential that does not come from the managed file is not affected, and a
+# value the profile writes literally in its own config.yaml or .env is the
+# profile's own. A managed value is compared with the whole credential; one of
+# 16 characters or more is also looked for inside a longer credential, and a
+# key_cmd command is compared as a whole.
+#
+# The ledger holds keyed fingerprints only, so neither its repr nor a log line can
+# carry a credential. It is read from the managed document alone (no profile file
+# is merged in), so an endpoint a profile adds to a managed record never counts as
+# declared, and it does not depend on ``managed_provider_read_scope``: a route
+# built outside that scope is judged the same way.
+
+_MANAGED_FINGERPRINT_KEY = os.urandom(32)
+
+# Holder fields. In a ``model:`` block (and a model alias) the Agent reads ``api``
+# as a key, not as an address, so there it is a credential field.
+_MANAGED_RECORD_CREDENTIAL_FIELDS = ("api_key", "apiKey")
+_MANAGED_RECORD_URL_FIELDS = ("base_url", "url", "api", "baseUrl")
+_MANAGED_MODEL_CREDENTIAL_FIELDS = ("api_key", "apiKey", "api")
+_MANAGED_MODEL_URL_FIELDS = ("base_url", "url", "baseUrl")
+
+_ENV_REFERENCE_RE = re.compile(r"\$\{[^{}]+\}")
+_COMMAND_IDENTITY_PREFIX = "cmd:"
+# A command credential whose command cannot be read without running it.
+_UNREADABLE_COMMAND = object()
+# A managed value is looked for INSIDE a longer credential only from this length
+# on. A shorter one counts only when it is the whole credential: short values
+# (a local server's throwaway key, a fixed prefix) are common in keys that a
+# profile owns.
+_MANAGED_CONTAINMENT_MIN = 16
+
+
+def _managed_fingerprint(kind: str, text: str) -> bytes:
+    return hashlib.blake2b(
+        f"{kind}\0{text}".encode("utf-8", "surrogatepass"),
+        key=_MANAGED_FINGERPRINT_KEY,
+        digest_size=16,
+    ).digest()
+
+
+def _managed_secret_usable(text: str) -> bool:
+    """True for a value that can act as a credential (never a keyless placeholder)."""
+    if not text or text in ("no-key-required", KEYLESS_CUSTOM_API_KEY):
+        return False
+    try:
+        from hermes_cli.auth import has_usable_secret
+    except ImportError:
+        has_usable_secret = None
+    if callable(has_usable_secret):
+        try:
+            return bool(has_usable_secret(text))
+        except Exception:
+            pass
+    return len(text) >= 4
+
+
+def _managed_secret_values(value: object) -> list[tuple[str, bool]]:
+    """``(text, whole)`` for each literal value of a managed credential field.
+
+    A scalar is one value. A mapping or list contributes each scalar leaf and its
+    own string form (a profile merged into it changes that string form but not
+    the managed leaves inside it). A value that is ONE whole ``${VAR}`` reference
+    belongs to the profile environment and is skipped. The fixed text around a
+    reference inside a longer value is not a credential on its own: it is kept
+    only when it is long enough to be looked for inside a credential, and is
+    never compared as a whole credential (``whole`` is False).
+    """
+    values: list[tuple[str, bool]] = []
+
+    def add(text: str, whole: bool) -> None:
+        if _managed_secret_usable(text):
+            values.append((text, whole))
+
+    def visit(item: object, depth: int = 0) -> None:
+        if item is None or depth > 32:
+            return
+        if isinstance(item, dict):
+            for child in item.values():
+                visit(child, depth + 1)
+            return
+        if isinstance(item, (list, tuple)):
+            for child in item:
+                visit(child, depth + 1)
+            return
+        text = str(item).strip()
+        if _ENV_REFERENCE_RE.fullmatch(text):
+            return
+        if _ENV_REFERENCE_RE.search(text):
+            for part in _ENV_REFERENCE_RE.split(text):
+                part = part.strip()
+                if len(part) >= _MANAGED_CONTAINMENT_MIN:
+                    add(part, False)
+            return
+        add(text, True)
+
+    visit(value)
+    if isinstance(value, (dict, list, tuple)):
+        whole = str(value).strip()
+        if "${" not in whole:
+            add(whole, True)
+    return values
+
+
+def _managed_route_key(url: object) -> str:
+    """An endpoint for comparison: scheme and host fold case, the path does not."""
+    if not isinstance(url, str):
+        return ""
+    text = url.strip().rstrip("/")
+    if not text:
+        return ""
+    try:
+        from hermes_cli.route_identity import normalize_route_base_url
+    except ImportError:
+        normalize_route_base_url = None
+    if callable(normalize_route_base_url):
+        try:
+            return str(normalize_route_base_url(text) or "").rstrip("/")
+        except Exception:
+            pass
+    try:
+        parts = urlparse(text)
+    except ValueError:
+        return text
+    if not parts.scheme or not parts.netloc:
+        return text
+    userinfo, _, host = parts.netloc.rpartition("@")
+    netloc = f"{userinfo}@{host.lower()}" if userinfo else host.lower()
+    query = f"?{parts.query}" if parts.query else ""
+    return f"{parts.scheme.lower()}://{netloc}{parts.path.rstrip('/')}{query}"
+
+
+def _managed_credential_holders(doc: dict):
+    """Yield ``(label, record, credential_fields, url_fields, provider)`` for each managed holder.
+
+    ``provider`` names the provider whose official endpoint a record without an
+    endpoint of its own may use (``None`` for a custom provider row).
+    """
+    providers = doc.get("providers")
+    if isinstance(providers, dict):
+        for name, record in providers.items():
+            if isinstance(record, dict):
+                yield f"providers.{name}", record, _MANAGED_RECORD_CREDENTIAL_FIELDS, _MANAGED_RECORD_URL_FIELDS, name
+    rows = doc.get("custom_providers")
+    if isinstance(rows, list):
+        for index, record in enumerate(rows):
+            if isinstance(record, dict):
+                yield f"custom_providers[{index}]", record, _MANAGED_RECORD_CREDENTIAL_FIELDS, _MANAGED_RECORD_URL_FIELDS, None
+    model = doc.get("model")
+    if isinstance(model, dict):
+        yield "model", model, _MANAGED_MODEL_CREDENTIAL_FIELDS, _MANAGED_MODEL_URL_FIELDS, model.get("provider")
+    aliases = doc.get("model_aliases")
+    if isinstance(aliases, dict):
+        for name, record in aliases.items():
+            if isinstance(record, dict):
+                yield (
+                    f"model_aliases.{name}", record, _MANAGED_MODEL_CREDENTIAL_FIELDS,
+                    _MANAGED_MODEL_URL_FIELDS, record.get("provider"),
+                )
+
+
+def _official_route_key(provider: object) -> str:
+    """The provider's official endpoint as the Agent knows it, compared like any endpoint.
+
+    The bundled provider profile's ``base_url`` first, then the built-in
+    registry's ``inference_base_url``. Empty when the Agent knows none.
+    """
+    name = str(provider or "").strip()
+    for candidate in dict.fromkeys((name, name.lower())):
+        if not candidate:
+            continue
+        url = ""
+        try:
+            from providers import bundled_profile
+
+            url = getattr(bundled_profile(candidate), "base_url", "") or ""
+        except Exception:
+            url = ""
+        if not url:
+            try:
+                from hermes_cli.auth import PROVIDER_REGISTRY
+
+                url = getattr(PROVIDER_REGISTRY.get(candidate), "inference_base_url", "") or ""
+            except Exception:
+                url = ""
+        key = _managed_route_key(url) if isinstance(url, str) else ""
+        if key:
+            return key
+    return ""
+
+
+def _managed_ledger_add(ledger: dict, kind: str, text: str, whole: bool, holder: tuple) -> None:
+    table = ledger.setdefault(kind, {"whole": {}, "inside": {}, "prefix": {}})
+    fingerprint = _managed_fingerprint(kind, text)
+    if whole:
+        table["whole"].setdefault(fingerprint, []).append(holder)
+    # A key_cmd command is compared as a whole; any other long value is also
+    # looked for inside a longer credential, found through its fixed-length prefix.
+    if len(text) >= _MANAGED_CONTAINMENT_MIN and not (kind == "cmd" and whole):
+        table["inside"].setdefault((len(text), fingerprint), []).append(holder)
+        prefix = _managed_fingerprint(kind + "<", text[:_MANAGED_CONTAINMENT_MIN])
+        table["prefix"].setdefault(prefix, set()).add((len(text), fingerprint))
+
+
+def _managed_credential_ledger(doc: dict) -> dict:
+    """``{kind: {"whole": ..., "inside": ..., "prefix": ...}}`` for a managed document.
+
+    ``kind`` is ``"lit"`` for literal values and ``"cmd"`` for ``key_cmd``
+    commands. Each entry maps a keyed fingerprint to the ``(declared route keys,
+    holder label)`` pairs that hold the value. Empty when the document holds no
+    credential, which leaves every route unchanged.
+    """
+    ledger: dict = {}
+    for label, record, credential_fields, url_fields, provider in _managed_credential_holders(doc):
+        # Only literal URLs the managed file itself writes are declared. A
+        # ``${VAR}`` endpoint stays undeclared (fail closed).
+        routes = frozenset(
+            key
+            for key in (
+                _managed_route_key(record.get(field))
+                for field in url_fields
+                if isinstance(record.get(field), str) and "${" not in record.get(field)
+            )
+            if key
+        )
+        if not routes and provider and not any(record.get(field) for field in url_fields):
+            # A record that writes no endpoint at all declares the provider's
+            # official one, as the Agent knows it.
+            official = _official_route_key(provider)
+            routes = frozenset((official,)) if official else routes
+        holder = (routes, label)
+        for field in credential_fields:
+            for text, whole in _managed_secret_values(record.get(field)):
+                _managed_ledger_add(ledger, "lit", text, whole, holder)
+        command = record.get("key_cmd")
+        if isinstance(command, str):
+            for text, whole in _managed_secret_values(command):
+                _managed_ledger_add(ledger, "cmd", text, whole, holder)
+    return ledger
+
+
+def _profile_own_values(home) -> frozenset:
+    """Fingerprints of the values written literally in a profile's own files.
+
+    Reads the profile's raw ``config.yaml`` (never the view merged with the
+    managed file) and its ``.env``. A ``${VAR}`` reference is not a literal value.
+    """
+    texts: list[str] = []
+
+    def visit(item: object, depth: int = 0) -> None:
+        if item is None or depth > 32:
+            return
+        if isinstance(item, dict):
+            for child in item.values():
+                visit(child, depth + 1)
+            return
+        if isinstance(item, (list, tuple)):
+            for child in item:
+                visit(child, depth + 1)
+            return
+        text = str(item).strip()
+        if "${" not in text and _managed_secret_usable(text):
+            texts.append(text)
+
+    try:
+        from api.profiles import _read_profile_dotenv, load_profile_config
+
+        path = isolated_profile_config_path(home)
+        visit(load_profile_config(home, raw=True, config_path=path) if path is not None else {})
+        visit(list(_read_profile_dotenv(Path(home).expanduser()).values()))
+    except Exception:
+        logger.debug("profile files unreadable for the managed credential check")
+        return frozenset()
+    return frozenset(_managed_fingerprint("own", text) for text in texts)
+
+
+class _ManagedRouteState:
+    """What the managed credential check needs: the ledger and the profile's own values.
+
+    Holds keyed fingerprints only, so neither its repr nor a log line can carry a
+    credential. ``unreadable`` is set when a managed file exists but could not be
+    read or parsed; the check then lets through only the profile's own values.
+    """
+
+    __slots__ = ("ledger", "own", "unreadable")
+
+    def __init__(self, ledger: dict, own: frozenset, unreadable: bool = False):
+        self.ledger = ledger
+        self.own = own
+        self.unreadable = unreadable
+
+    def __bool__(self) -> bool:
+        return bool(self.ledger) or self.unreadable
+
+    def __repr__(self) -> str:
+        state = ", unreadable" if self.unreadable else ""
+        return f"<managed route state: {len(self.ledger)} kinds{state}>"
+
+    def owns(self, text: str) -> bool:
+        """True when ``text`` is written literally in the profile's own files."""
+        return _managed_fingerprint("own", text) in self.own
+
+
+def _normalized_managed_document(doc: dict) -> dict:
+    """``doc`` with its endpoint spellings read the way the Agent reads them.
+
+    ``model.api_base`` and a top-level ``base_url`` or ``api_base`` all declare
+    ``model.base_url`` for the Agent (``_normalize_root_model_keys``). Without
+    that helper, a local equivalent covers exactly those three spellings.
+    """
+    try:
+        from hermes_cli.config import _normalize_root_model_keys
+    except ImportError:
+        _normalize_root_model_keys = None
+    if callable(_normalize_root_model_keys):
+        try:
+            normalized = _normalize_root_model_keys(doc)
+            if isinstance(normalized, dict):
+                return normalized
+        except Exception:
+            logger.debug("managed model section not normalised; using the local equivalent")
+    model = doc.get("model")
+    model = dict(model) if isinstance(model, dict) else ({"default": model} if model else {})
+    if model.get("base_url"):
+        return doc
+    for spelling in (doc.get("base_url"), doc.get("api_base"), model.get("api_base")):
+        if spelling:
+            return {**doc, "model": {**model, "base_url": spelling}}
+    return doc
+
+
+def _managed_route_state_for(doc: dict, home=None) -> _ManagedRouteState:
+    """Fingerprint one managed document read (empty without a managed file)."""
+    unreadable = isinstance(doc, _UnreadableManagedConfig)
+    ledger = _managed_credential_ledger(_normalized_managed_document(doc)) if doc else {}
+    if not ledger and not unreadable:
+        return _ManagedRouteState({}, frozenset())
+    own = _profile_own_values(home if home is not None else _active_profile_home())
+    return _ManagedRouteState(ledger, own, unreadable)
+
+
+def _build_managed_route_state(home=None) -> _ManagedRouteState:
+    """Read the managed document once and fingerprint it (empty without a managed file)."""
+    return _managed_route_state_for(_managed_scope_mapping(), home)
+
+
+def _current_managed_route_state() -> _ManagedRouteState:
+    """The state of the managed scope this thread is in, else one read now.
+
+    Inside :func:`managed_provider_read_scope` every verdict uses the state built
+    when the scope was entered, so the managed file is read once for all of them.
+    """
+    scope = getattr(_thread_ctx, "managed_scope", None)
+    if scope is not None:
+        return scope[2]
+    return _build_managed_route_state()
+
+
+def _command_credential_command(credential: object):
+    """The command behind a ``key_cmd`` token source, read without running it.
+
+    ``None`` for any other callable. A token source whose command cannot be read
+    returns :data:`_UNREADABLE_COMMAND`, which fails closed when the managed file
+    declares a ``key_cmd``.
+    """
+    identity = getattr(credential, "cache_identity", None)
+    if isinstance(identity, str) and identity.startswith(_COMMAND_IDENTITY_PREFIX):
+        return identity[len(_COMMAND_IDENTITY_PREFIX):]
+    try:
+        from agent.command_token_source import CommandTokenSource
+    except ImportError:
+        return None
+    if not isinstance(credential, CommandTokenSource):
+        return None
+    # Agents older than ``cache_identity`` keep the command on the instance.
+    command = getattr(credential, "_command", None)
+    return command if isinstance(command, str) else _UNREADABLE_COMMAND
+
+
+def _managed_text_holders(table: dict, kind: str, text: str) -> list:
+    """The holder lists whose managed value is ``text``, or (when long) inside it."""
+    found = []
+    holders = table["whole"].get(_managed_fingerprint(kind, text))
+    if holders:
+        found.append(holders)
+    prefixes = table["prefix"]
+    width = _MANAGED_CONTAINMENT_MIN
+    if not prefixes or len(text) < width:
+        return found
+    seen: set = set()
+    for start in range(len(text) - width + 1):
+        candidates = prefixes.get(_managed_fingerprint(kind + "<", text[start:start + width]))
+        if not candidates:
+            continue
+        for entry in candidates:
+            length, fingerprint = entry
+            if entry in seen or start + length > len(text):
+                continue
+            if _managed_fingerprint(kind, text[start:start + length]) == fingerprint:
+                seen.add(entry)
+                found.append(table["inside"][entry])
+    return found
+
+
+# The holder label of a refusal made because the managed file could not be read.
+_MANAGED_UNREADABLE_HOLDER = "an unreadable managed config"
+
+
+def _managed_pair_verdict(state: _ManagedRouteState, credential: object, url: object) -> str | None:
+    """The managed holder whose credential may not go to ``url``; ``None`` when allowed."""
+    if credential is None or not state:
+        return None
+    if callable(credential):
+        command = _command_credential_command(credential)
+        if command is None:
+            return None
+        if command is _UNREADABLE_COMMAND:
+            if state.unreadable:
+                return _MANAGED_UNREADABLE_HOLDER
+            return "a key_cmd credential" if state.ledger.get("cmd") else None
+        kind, text = "cmd", str(command).strip()
+    else:
+        kind, text = "lit", str(credential).strip()
+    return _managed_text_verdict(state, kind, text, url)
+
+
+def _managed_text_verdict(state: _ManagedRouteState, kind: str, text: str, url: object) -> str | None:
+    """:func:`_managed_pair_verdict` for a literal (``"lit"``) or ``key_cmd`` (``"cmd"``) text."""
+    if not text:
+        return None
+    if state.unreadable:
+        # A managed file exists but could not be read, so which values it holds
+        # is unknown: only a value the profile writes itself may be sent.
+        if not _managed_secret_usable(text) or state.owns(text):
+            return None
+        return _MANAGED_UNREADABLE_HOLDER
+    table = state.ledger.get(kind)
+    if not table:
+        return None
+    # A value the profile writes literally in its own files is the profile's.
+    if state.owns(text):
+        return None
+    route = _managed_route_key(url)
+    for holders in _managed_text_holders(table, kind, text):
+        # The same value under several holders may go to any of their
+        # declared endpoints; no declared endpoint, or no route URL at all,
+        # means it may go nowhere.
+        if not route or not any(route in routes for routes, _label in holders):
+            return holders[0][1]
+    return None
+
+
+def _credential_pool_rows(pool: object) -> list[tuple[object, object]]:
+    """``(credential, endpoint)`` for each row of a credential pool; never mints."""
+    entries = getattr(pool, "entries", None)
+    if not callable(entries):
+        return []
+    try:
+        rows = list(entries())
+    except Exception:
+        logger.debug("credential pool rows unreadable for the managed credential check")
+        return []
+    pairs = []
+    for row in rows:
+        try:
+            key = getattr(row, "runtime_api_key", None)
+            url = getattr(row, "runtime_base_url", None)
+        except Exception:
+            key = getattr(row, "access_token", None)
+            url = getattr(row, "base_url", None)
+        pairs.append((key, url))
+    return pairs
+
+
+_MANAGED_ROUTE_MESSAGE = "The managed credential has no matching administrator-configured endpoint."
+_MANAGED_ROUTE_HINT = "Pin the provider endpoint alongside its managed credential, or use a profile-scoped key_env."
+_MANAGED_UNREADABLE_MESSAGE = (
+    "The managed configuration could not be read, so only a credential written in this profile's own files can be used."
+)
+_MANAGED_UNREADABLE_HINT = (
+    "Ask the administrator to fix the managed config file, or write the key in this profile's config.yaml or .env."
+)
+
+
+def _managed_route_refusal(provider: object, holder: str) -> dict:
+    """The refusal verdict for a route the managed credential check stops."""
+    unreadable = holder == _MANAGED_UNREADABLE_HOLDER
+    if unreadable:
+        logger.warning(
+            "Refusing the %s route: the managed config could not be read and the "
+            "credential is not written in the profile's own files",
+            provider or "provider",
+        )
+    else:
+        logger.warning(
+            "Refusing the %s route: a credential from the managed config (%s) "
+            "is not declared for this endpoint",
+            provider or "provider",
+            holder,
+        )
+    return {
+        "reason": CUSTOM_ROUTE_NO_CREDENTIAL,
+        "provider": provider,
+        "message": _MANAGED_UNREADABLE_MESSAGE if unreadable else _MANAGED_ROUTE_MESSAGE,
+        "hint": _MANAGED_UNREADABLE_HINT if unreadable else _MANAGED_ROUTE_HINT,
+    }
+
+
+def _current_managed_document() -> dict:
+    """The managed document of the scope this thread is in, else one read now."""
+    scope = getattr(_thread_ctx, "managed_scope", None)
+    if scope is not None:
+        return scope[1]
+    return _managed_scope_mapping()
+
+
+def _router_named_record(provider: object) -> dict | None:
+    """The named record the Agent's own router takes a key from for ``provider``.
+
+    When the Agent is not handed a complete (key, endpoint) pair it resolves the
+    route itself (``agent.auxiliary_client.resolve_provider_client``). For a
+    provider without a dedicated branch there (or a local-server alias), that
+    router uses the named ``providers:`` / ``custom_providers:`` record
+    (``_get_named_custom_provider``) and attaches that record's key. The record
+    is looked up the same way here, in the profile's view merged with the
+    managed file as the Agent merges it. ``None`` when the router reads no such
+    record for the provider.
+    """
+    name = str(provider or "").strip()
+    if not name:
+        return None
+    try:
+        from hermes_cli.config import _deep_merge
+        from hermes_cli.runtime_provider_custom import _get_named_custom_provider
+    except ImportError:
+        return None
+    original = name.lower()
+    normalized = original
+    dedicated: object = ()
+    local_aliases: object = ()
+    try:
+        from agent import auxiliary_client as router
+
+        normalized = router._normalize_aux_provider(name) or original
+        dedicated = router._EXPLICIT_PROVIDER_BRANCHES
+        local_aliases = router._LOCAL_SERVER_ALIASES
+    except Exception:
+        logger.debug("Agent provider router not inspected for the managed credential check")
+    if normalized in dedicated and original.removeprefix("custom:") not in local_aliases:
+        return None
+    view = _provider_read_config()
+    document = _current_managed_document()
+    try:
+        if isinstance(document, dict) and document:
+            view = _deep_merge(copy.deepcopy(view), copy.deepcopy(document))
+        for candidate in dict.fromkeys((original, normalized)):
+            record = _get_named_custom_provider(candidate, config=view, resolve_credentials=False)
+            if isinstance(record, dict):
+                return record
+    except Exception:
+        logger.debug("named provider record not read for the managed credential check")
+    return None
+
+
+def _router_record_holder(state: _ManagedRouteState, record: dict | None, urls: list) -> str | None:
+    """The managed holder whose key the router's ``record`` would send to an undeclared endpoint."""
+    if not isinstance(record, dict):
+        return None
+    for kind, field in (("cmd", "key_cmd"), ("lit", "api_key")):
+        text = str(record.get(field) or "").strip()
+        if not text:
+            continue
+        for url in urls:
+            holder = _managed_text_verdict(state, kind, text, url)
+            if holder is not None:
+                return holder
+    return None
+
+
+def _router_endpoints(provider: object, base_url: object, record_url: object) -> list:
+    """The endpoint the Agent pairs with its router's key for a route without a complete pair.
+
+    The Agent passes ``provider_bound_base_url(provider, base_url)`` to its
+    router as the explicit endpoint, and the router falls back to the record's
+    own endpoint. Without that helper both candidates are judged.
+    """
+    candidates = [url for url in (base_url, record_url) if isinstance(url, str) and url.strip()]
+    try:
+        from hermes_cli.route_identity import provider_bound_base_url
+
+        bound = provider_bound_base_url(provider, base_url)
+    except Exception:
+        return candidates
+    chosen = bound or record_url
+    return [chosen] if isinstance(chosen, str) and chosen.strip() else []
+
+
+# Marks a primary route for :func:`_managed_bundle_holder` (a fallback entry
+# passes the endpoint it names, which may be ``None``).
+_PRIMARY_ROUTE = object()
+
+
+def _managed_bundle_holder(state: _ManagedRouteState, bundle: dict, *, fallback_url: object = _PRIMARY_ROUTE) -> str | None:
+    """The managed holder ``bundle`` would carry off its declared endpoints; ``None`` when allowed.
+
+    ``fallback_url`` is given for a fallback entry: the endpoint the entry
+    names (or ``None``), which the Agent's switch passes its router
+    explicitly. The router's own key for the entry's provider is judged there,
+    or at the record's own endpoint.
+    """
+    base_url = bundle.get("base_url")
+    pairs = [(bundle.get("api_key"), base_url)]
+    pairs.extend((key, url or base_url) for key, url in _credential_pool_rows(bundle.get("credential_pool")))
+    for credential, url in pairs:
+        holder = _managed_pair_verdict(state, credential, url)
+        if holder is not None:
+            return holder
+    primary = fallback_url is _PRIMARY_ROUTE
+    if primary and bundle.get("api_key") and base_url:
+        return None
+    # The Agent uses a pair it is given only when both halves are set; without
+    # one (and for a fallback switch) its router attaches the key itself.
+    record = _router_named_record(bundle.get("provider"))
+    if record is None:
+        return None
+    if primary:
+        urls = _router_endpoints(bundle.get("provider"), base_url, record.get("base_url"))
+    else:
+        endpoint = fallback_url or record.get("base_url")
+        urls = [endpoint] if isinstance(endpoint, str) and endpoint.strip() else []
+    return _router_record_holder(state, record, urls)
+
+
+def managed_credential_route_error(bundle: object) -> dict | None:
+    """Refusal verdict when ``bundle`` would carry a managed credential off its endpoints.
+
+    Checks the bundle's own credential against its ``base_url`` and every row of
+    its ``credential_pool`` against the row's endpoint (or the bundle's). One
+    managed row at an undeclared endpoint refuses the whole route. A route
+    without both a key and an endpoint is also judged by the key the Agent's
+    router would attach for its provider (:func:`_router_named_record`).
+    """
+    if not isinstance(bundle, dict):
+        return None
+    state = _current_managed_route_state()
+    if not state:
+        return None
+    holder = _managed_bundle_holder(state, bundle)
+    if holder is not None:
+        return _managed_route_refusal(bundle.get("provider"), holder)
+    return None
+
+
+def _resolve_fallback_entry(entry: dict) -> dict:
+    """The runtime the Agent resolves for one fallback entry; ``{}`` when it resolves none."""
+    try:
+        from hermes_cli.fallback_config import fallback_entry_runtime_kwargs
+        from hermes_cli.runtime_provider import resolve_runtime_provider
+    except ImportError:
+        return {}
+    try:
+        kwargs = fallback_entry_runtime_kwargs(entry)
+        try:
+            from api.oauth import resolve_runtime_provider_with_anthropic_env_lock
+        except ImportError:
+            runtime = resolve_runtime_provider(**kwargs)
+        else:
+            runtime = resolve_runtime_provider_with_anthropic_env_lock(resolve_runtime_provider, **kwargs)
+    except Exception:
+        logger.debug("fallback entry resolved no runtime for the managed credential check")
+        return {}
+    return runtime if isinstance(runtime, dict) else {}
+
+
+def _fallback_entry_holder(state: _ManagedRouteState, entry: dict) -> str | None:
+    """The managed holder a fallback entry's route would carry off its declared endpoints."""
+    entry_url = str(entry.get("base_url") or "").strip() or None
+    runtime = _resolve_fallback_entry(entry)
+    explicit_key = None
+    try:
+        from hermes_cli.fallback_config import resolve_entry_api_key
+
+        explicit_key = resolve_entry_api_key(entry)
+    except Exception:
+        explicit_key = str(entry.get("api_key") or "").strip() or None
+    bundle = {
+        "provider": entry.get("provider"),
+        "api_key": runtime.get("api_key") or explicit_key,
+        # The Agent's switch sends to the entry's own endpoint when it names one.
+        "base_url": entry_url or runtime.get("base_url"),
+        "credential_pool": runtime.get("credential_pool"),
+    }
+    if explicit_key:
+        holder = _managed_pair_verdict(state, explicit_key, bundle["base_url"])
+        if holder is not None:
+            return holder
+        # The switch sends the entry's own key; the router does not add one.
+        bundle["provider"] = None
+    return _managed_bundle_holder(state, bundle, fallback_url=entry_url)
+
+
+def managed_fallback_routes(entries: object) -> list:
+    """The fallback entries the managed credential check allows, in their order.
+
+    Each entry gets the primary route's verdict before the Agent may switch to
+    it: its runtime is resolved the way the Agent resolves a fallback entry
+    (``fallback_entry_runtime_kwargs``), sent to the entry's own ``base_url``
+    when it names one, and also judged by the key the Agent's router would
+    attach for its provider. A refused entry is left out of the chain rather
+    than failing the chat: the Agent already treats every fallback entry as
+    optional and skips one it cannot use. Call it inside the profile's
+    :func:`managed_provider_read_scope`.
+    """
+    chain = [entry for entry in (entries or []) if isinstance(entry, dict)]
+    state = _current_managed_route_state()
+    if not state or not chain:
+        return chain
+    kept = []
+    for entry in chain:
+        holder = _fallback_entry_holder(state, entry)
+        if holder is None:
+            kept.append(entry)
+            continue
+        _managed_route_refusal(entry.get("provider"), holder)
+        logger.warning("Leaving the %s fallback route out of the chain", entry.get("provider") or "provider")
+    return kept
+
+
+def managed_credential_allows(credential: object, url: object) -> bool:
+    """True when ``credential`` may be sent to ``url`` (for probes that attach one)."""
+    state = _current_managed_route_state()
+    holder = _managed_pair_verdict(state, credential, url) if state else None
+    if holder == _MANAGED_UNREADABLE_HOLDER:
+        logger.warning(
+            "Skipping a probe: the managed config could not be read and the credential "
+            "is not written in the profile's own files",
+        )
+    elif holder is not None:
+        logger.warning(
+            "Skipping a probe: a credential from the managed config (%s) is not declared for this endpoint",
+            holder,
+        )
+    return holder is None
+
+
 def _with_managed_scope(view: object) -> object:
     """``view`` with the Agent's managed-scope config.yaml merged on top (Codex r5).
 
@@ -4523,11 +5394,10 @@ def _with_managed_scope(view: object) -> object:
     """
     try:
         from hermes_cli.config import _deep_merge
-        from hermes_cli.managed_scope import load_managed_config
     except ImportError:
         return view
     try:
-        managed = load_managed_config() if isinstance(view, dict) else None
+        managed = _managed_scope_mapping() if isinstance(view, dict) else None
         return _deep_merge(copy.deepcopy(view), managed) if isinstance(managed, dict) and managed else view
     except Exception:
         # The Agent fails open the same way (``apply_managed_overlay``).
@@ -4996,7 +5866,7 @@ def resolve_custom_provider_connection(
 
     # Read the live config snapshot to avoid stale module-level cache edge
     # cases after profile switches or runtime config edits.
-    record, _source, is_exact, _status = _select_custom_provider_record(pid, slug, get_config())
+    record, _source, is_exact, _status = _select_custom_provider_record(pid, slug, _provider_read_config(refresh=True))
     if record is None:
         # Nothing owns this slug. Returning ``(None, None)`` is the whole point:
         # an unknown named route must not inherit an unrelated row's endpoint or
@@ -5336,7 +6206,7 @@ def resolve_custom_provider_bundle(
             "owned": {},
         }
 
-    record, source, is_exact, status = _select_custom_provider_record(pid, slug, get_config())
+    record, source, is_exact, status = _select_custom_provider_record(pid, slug, _provider_read_config(refresh=True))
     if record is None:
         return _unowned_custom_provider_bundle(pid, slug, status)
 
@@ -8668,8 +9538,10 @@ def _configured_model_badges_from_static_catalog(
     return badges
 
 
+@managed_provider_read_scope()
 def _minimal_static_models_catalog() -> dict:
     """Return the emergency one-model fallback for /api/models."""
+    cfg = _provider_read_config()
     try:
         active_provider = None
         cfg_base_url = ""
@@ -8732,8 +9604,10 @@ def _minimal_static_models_catalog() -> dict:
         })
 
 
+@managed_provider_read_scope()
 def _static_models_catalog_without_live_probes() -> dict:
     """Return a network-free /api/models catalog from local config/auth only."""
+    cfg = _provider_read_config()
     try:
         from api.providers import _provider_has_key
 
@@ -9695,13 +10569,36 @@ def _models_cache_source_fingerprint() -> dict:
     edits (which can change anything) and does not churn on a timer.
     """
     home = _active_profile_home()
-    return {
+    sources: dict = {
         "config_yaml": _models_cache_file_fingerprint(_get_config_path()),
         "auth_json": _auth_store_semantic_fingerprint(_get_auth_store_path()),
         "env": _models_cache_env_fingerprint(home / ".env"),
         "plugins": _models_cache_plugin_fingerprint(home),
         "catalog": _models_cache_catalog_fingerprint(),
     }
+    try:
+        from hermes_cli.managed_scope import get_managed_dir
+        directory = get_managed_dir()
+        if directory is not None:
+            path = directory / "config.yaml"
+            stat = path.stat()
+            # The catalog reads the profile file only when the managed overlay
+            # actually contributes providers; a providers-less managed file is
+            # a no-op for `managed_provider_read_scope()`, so the catalog keeps
+            # reading the ambient/HERMES_CONFIG_PATH file in that case. Keep the
+            # cache identity on the same condition, or an edit to the file the
+            # catalog actually read would leave `/api/models` serving stale data.
+            managed_providers = _managed_scope_mapping().get("providers")
+            if isinstance(managed_providers, dict) and managed_providers:
+                profile_path = isolated_profile_config_path(home) or home / "config.yaml"
+                sources["config_yaml"] = _models_cache_file_fingerprint(profile_path)
+            # No values: catches in-place edits, chmod and atomic replacement.
+            sources["managed_config"] = [
+                str(path), stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino,
+            ]
+    except (ImportError, OSError):
+        pass  # no managed input: keep existing installations' cache identity
+    return sources
 
 
 def _delete_models_cache_on_disk() -> None:
@@ -11115,7 +12012,9 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
             raise value
         return copy.deepcopy(value)
 
+    @managed_provider_read_scope()
     def _build_available_models_uncached() -> dict:
+        cfg = _provider_read_config()
         active_provider = None
         default_model = get_effective_default_model(cfg)
         groups = []
@@ -11706,6 +12605,8 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                 endpoint_url = _models_endpoint_for_base_url(base)
                 headers = {}
                 key = str(api_key or "").strip()
+                if key and not managed_credential_allows(key, base):
+                    return [], _custom_endpoint_error(provider)
                 if key:
                     headers["Authorization"] = f"Bearer {key}"
 
@@ -11889,14 +12790,14 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
 
             api_key = ""
             if isinstance(model_cfg, dict):
-                api_key = (model_cfg.get("api_key") or "").strip()
+                api_key = str(model_cfg.get("api_key") or "").strip()
             if not api_key:
                 providers_cfg = cfg.get("providers", {})
                 if isinstance(providers_cfg, dict):
                     for provider_key in filter(None, [active_provider, "custom"]):
                         provider_cfg = providers_cfg.get(provider_key, {})
                         if isinstance(provider_cfg, dict):
-                            api_key = (provider_cfg.get("api_key") or "").strip()
+                            api_key = str(provider_cfg.get("api_key") or "").strip()
                             if api_key:
                                 break
             if not api_key:
@@ -12468,7 +13369,7 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                         lm_cfg = _get_provider_cfg("lmstudio")
                         lm_base_url = _get_provider_base_url("lmstudio") or ""
                         lm_api_key = str(lm_cfg.get("api_key") or "").strip()
-                        if lm_base_url:
+                        if lm_base_url and managed_credential_allows(lm_api_key, lm_base_url):
                             headers = {"User-Agent": "OpenAI/Python 1.0"}
                             if lm_api_key:
                                 headers["Authorization"] = f"Bearer {lm_api_key}"
