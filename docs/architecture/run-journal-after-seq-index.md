@@ -9,8 +9,11 @@ the JSONL journal and its archived copy remain authoritative.
 The index applies only to a live `.jsonl` file with no archive present. It stores
 one entry every 256 complete rows, including the entry's maximum sequence,
 absolute byte offset, line number, and SHA-256 digest of the byte segment since
-the previous checkpoint. A bounded LRU retains at most 64 paths. Malformed-row
-text is retained only up to 1 MiB per path; the current response remains complete
+the previous checkpoint; checkpoints therefore grow with journal length (one
+per 256 rows). A bounded LRU retains at most 64 paths. Malformed-row
+diagnostics are charged against a 1 MiB per-path budget by effective size:
+each entry costs its raw UTF-8 length plus a 200-byte per-entry overhead to
+approximate the Python object memory. The current response remains complete
 when that budget is exceeded, but the path is not cached.
 
 Authoritative recovery (`validated_recovery=True`) uses the existing locking and
@@ -60,3 +63,25 @@ fallback read supplies the response from current journal bytes; a later request
 may build a fresh index. `ctime_ns` is only a cheap same-size invalidation check,
 not the sole generation authority—the segment digest covers larger regrowth and
 coarse timestamp cases as well.
+
+## Delete fences and their lifetime
+
+A read that starts before `delete_run_journal` must not publish its entry
+afterwards: the path may have been removed and re-created on a reused inode, so
+a stale entry would answer for a different journal. Each indexed path therefore
+carries a fence holding a delete generation plus a count of the in-flight reads
+that claimed it.
+
+An indexed read claims its fence before opening the file and releases it in a
+`finally`, so every exit and exception path releases the claim. A confirmed
+deletion bumps the generation **in place** — it never pops a fence a reader still
+holds, because an older reader whose token was popped would compare equal again
+and republish its stale entry.
+
+A fence is retired only once no reader can publish through it (no claims) and no
+cached entry still needs it. Three sites retire: the reader's own release, an LRU
+eviction of that path, and a confirmed deletion of the session directory. A
+fence whose reader is still in flight survives both eviction and deletion, so
+overlapping readers stay protected while repeated read/delete lifecycles and
+paths beyond the LRU capacity do not accumulate records for the process
+lifetime.
