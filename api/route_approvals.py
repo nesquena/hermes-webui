@@ -87,13 +87,20 @@ _allowlist_save_lock = _serialize_allowlist_saves(_agent_approval)
 
 
 def _keys_persist_choice(module):
-    """The Agent's ``_persist_choice(session_key, choice, keys)``, else None.
+    """The Agent's reconciling ``_persist_choice(session_key, choice, keys)``, else None.
 
+    A keys-shaped third argument only proves the calling convention. Permanent
+    delegation is safe only when the Agent also tracks an on-disk baseline and
+    syncs hand edits before saving; otherwise WebUI keeps the answer session-only.
     Agents before 2026-10-06 (v2026.9.24) take ``(key, description, is_tirith)``
-    tuples as the third argument; WebUI then grants and saves the keys itself.
+    tuples as the third argument and therefore fail this capability check too.
     """
     persist = getattr(module, "_persist_choice", None)
-    if not callable(persist):
+    if not callable(persist) or not callable(getattr(module, "save_permanent_allowlist", None)):
+        return None
+    if not callable(getattr(module, "_sync_permanent_from_disk", None)):
+        return None
+    if not isinstance(getattr(module, "_permanent_baseline_by_home", None), dict):
         return None
     try:
         params = list(inspect.signature(persist).parameters)

@@ -85,6 +85,8 @@ def _run_failure_case(api_js: str) -> dict:
             _extract_fn(MESSAGES_JS, "_releaseApprovalResponseOwner"),
             _extract_fn(MESSAGES_JS, "_setApprovalControlsDisabled"),
             _extract_fn(MESSAGES_JS, "_setPromptFlyoutHidden"),
+            _extract_fn(MESSAGES_JS, "_approvalOfferedScopes"),
+            _extract_fn(MESSAGES_JS, "_syncApprovalScopeButtons"),
             _extract_fn(MESSAGES_JS, "showApprovalCard"),
             _extract_fn(MESSAGES_JS, "_restoreFailedApprovalResponse"),
             _extract_fn(MESSAGES_JS, "_isGatewayUnavailableOrphan"),
@@ -126,6 +128,10 @@ function makeButton(id) {{
   return {{
     id,
     disabled: false,
+    hidden: false,
+    attributes: {{}},
+    setAttribute(name, value) {{ this.attributes[name] = String(value); }},
+    removeAttribute(name) {{ delete this.attributes[name]; }},
     classList: {{
       values: new Set(),
       add(value) {{ this.values.add(value); }},
@@ -286,6 +292,8 @@ def test_poll_rerender_keeps_inflight_buttons_disabled_and_blocks_duplicates():
             _extract_fn(MESSAGES_JS, "_releaseApprovalResponseOwner"),
             _extract_fn(MESSAGES_JS, "_setApprovalControlsDisabled"),
             _extract_fn(MESSAGES_JS, "_setPromptFlyoutHidden"),
+            _extract_fn(MESSAGES_JS, "_approvalOfferedScopes"),
+            _extract_fn(MESSAGES_JS, "_syncApprovalScopeButtons"),
             _extract_fn(MESSAGES_JS, "showApprovalCard"),
             _extract_fn(MESSAGES_JS, "_restoreFailedApprovalResponse"),
             _extract_fn(MESSAGES_JS, "_isGatewayUnavailableOrphan"),
@@ -324,6 +332,10 @@ function makeButton(id) {{
   return {{
     id,
     disabled: false,
+    hidden: false,
+    attributes: {{}},
+    setAttribute(name, value) {{ this.attributes[name] = String(value); }},
+    removeAttribute(name) {{ delete this.attributes[name]; }},
     classList: {{
       values: new Set(),
       add(value) {{ this.values.add(value); }},
