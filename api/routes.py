@@ -17635,6 +17635,222 @@ def _render_index_shell_base() -> str:
     return base
 
 
+def _full_display_messages_from_state_rows(s, state_db_messages, *, owner_positions=None) -> list:
+    """Return the full transcript GET /api/session shows (no msg_limit, or msg_limit=all).
+
+    /api/session/truncate resolves an edit's keep_count against this same list (#9739).
+    """
+    state_db_messages = _suppress_native_image_display_mirrors(
+        s,
+        state_db_messages,
+    )
+    # #quiet-delegation: stamp the pending turn's _source onto the
+    # freshly-read state.db rows BEFORE merge/projection, so a
+    # reload during the deferred-save window cannot adopt the
+    # hidden handoff as a visible user row.
+    state_db_messages = _stamp_pending_source_for_display(
+        s,
+        state_db_messages,
+    )
+    lineage_owners = {}
+    sidecar_messages = _webui_sidecar_lineage_messages_for_display(
+        s, owner_positions=lineage_owners,
+    )
+    lineage_parent = _webui_lineage_parent_session_for_display(s)
+    projection_sidecar_messages = _merged_webui_lineage_messages_for_display(
+        s,
+        sidecar_messages,
+        parent_session=lineage_parent,
+    )
+    _all_msgs = merge_session_messages_append_only(
+        sidecar_messages,
+        state_db_messages,
+        truncation_watermark=getattr(s, "truncation_watermark", None),
+        truncation_boundary=getattr(s, "truncation_boundary", None),
+        incoming_provenance="state_db",
+        cancelled_journal_owner_messages=getattr(s, "messages", None) or [],
+    )
+    _all_msgs = _merged_webui_lineage_messages_for_display(
+        s,
+        _all_msgs,
+        parent_session=lineage_parent,
+    )
+    _all_msgs = _project_native_image_payload_conflicts_for_display(
+        projection_sidecar_messages,
+        state_db_messages,
+        _all_msgs,
+    )
+    if owner_positions is not None:
+        owner_positions.clear()
+        owner_positions.update(_display_projected_owner_positions(
+            sidecar_messages, _all_msgs, lineage_owners,
+        ))
+    return _all_msgs
+
+
+def _session_display_messages_for_truncate(s, *, owner_positions=None) -> list:
+    """Return the transcript GET /api/session?msg_limit=all shows for ``s`` (#9739).
+
+    The browser's edit keep_count indexes this list, not ``s.messages``.
+    ``owner_positions``, when given, receives the saved-row -> display-row map
+    GET places tool cards with; it stays empty on the messaging-session path.
+    """
+    if owner_positions is not None:
+        owner_positions.clear()
+    sid = s.session_id
+    cli_meta = _lookup_cli_session_metadata(sid) if _session_requires_cli_metadata_lookup(s) else {}
+    state_db_messages = []
+    if _is_messaging_session_record(s) or _is_messaging_session_record(cli_meta):
+        cli_messages = get_cli_session_messages(sid)
+        if cli_messages:
+            return _merged_session_messages_for_display(s, cli_messages)
+    else:
+        reader_kwargs = {"profile": getattr(s, "profile", None) or None}
+        if _cancelled_journal_turn_owner(getattr(s, "messages", None) or [], include_live_partial=True):
+            reader_kwargs["include_row_identity"] = True
+        backstop = _state_db_backstop_limit_for_display(s, None)
+        if backstop is not None:
+            reader_kwargs["limit"] = backstop
+        state_db_messages = get_state_db_session_messages(sid, **reader_kwargs)
+    return _full_display_messages_from_state_rows(s, state_db_messages, owner_positions=owner_positions)
+
+
+def _truncate_target_matches(messages, keep, target) -> bool:
+    """Return whether ``messages[keep]`` is the row the browser is editing (#9739).
+
+    A message id never decides: ids restart in every session, so a parent row
+    can share one. The role must agree, the timestamp
+    must agree to the second (as the merge keys compare it) unless the browser
+    sent none with the row's text, and the text, when sent, must match either
+    the saved row or the credential-masked form GET /api/session shows.
+    """
+    from api.models import (
+        _content_identity_for_key,
+        _normalized_message_timestamp_for_key,
+    )
+
+    row = messages[keep] if 0 <= keep < len(messages) else None
+    if not isinstance(row, dict) or str(row.get("role") or "") != str(target.get("role") or ""):
+        return False
+    content = target.get("content")
+    if not (isinstance(content, str) and target.get("timestamp") is None) and (
+        _normalized_message_timestamp_for_key(row.get("timestamp"))
+        != _normalized_message_timestamp_for_key(target.get("timestamp"))
+    ):
+        return False
+    if not isinstance(content, str):
+        return True
+    wanted = _content_identity_for_key(content)
+    if _content_identity_for_key(row.get("content")) == wanted:
+        return True
+    # GET /api/session and the `done` payload mask credentials (api_redact_enabled),
+    # so for a row carrying a secret the browser only ever holds the masked text.
+    shown = (redact_session_data({"messages": [row]}).get("messages") or [None])[0]
+    return isinstance(shown, dict) and _content_identity_for_key(shown.get("content")) == wanted
+
+
+def _holds_rows_in_order(messages, wanted) -> bool:
+    """Return whether ``messages`` has every row of ``wanted``, in order (others may sit between)."""
+    kept = iter([_session_message_visible_key(row) for row in messages or []])
+    return all(_session_message_visible_key(row) in kept for row in wanted or [])
+
+
+def _truncate_at_edited_row(s, keep, target):
+    """Cut ``s`` just before the row the browser is editing (#9739). Caller holds the session lock.
+
+    keep_count indexes the transcript GET /api/session shows (snapshot-parent
+    stitch + state.db rows) for a session with no parent link and for a
+    continuation whose saved rows already start with its parent's. A
+    continuation that holds only its own turns, and a messaging chat (GET
+    merges its rows through another reader than `done`), keep the legacy
+    positional sidecar cut. Otherwise ``target`` must be the row at keep_count
+    in GET's list or, with its timestamp, the saved row there: a final payload
+    with no regeneration revision carries the saved rows themselves. When the
+    kept prefix is the sidecar's own the cut is the plain sidecar slice;
+    otherwise the kept display rows become the sidecar. Returns the old
+    (message, context) counts, or (None, None) with nothing changed when
+    ``target`` isn't at that position.
+    """
+    from api.session_ops import truncate_session_at_keep
+
+    if getattr(s, "parent_session_id", None):
+        try:
+            _parent = get_session(s.parent_session_id)
+        except Exception:
+            _parent = None
+        # Only a continuation that already holds its parent's turns shows one list everywhere.
+        if not getattr(_parent, "messages", None) or not _holds_rows_in_order(s.messages, _parent.messages):
+            return truncate_session_at_keep(s, keep)
+    cli_meta = _lookup_cli_session_metadata(s.session_id) if _session_requires_cli_metadata_lookup(s) else {}
+    if _is_messaging_session_record(s) or _is_messaging_session_record(cli_meta):
+        # GET merges a messaging session's rows from another reader than `done` does.
+        return truncate_session_at_keep(s, keep)
+    display_owners = {}  # saved position -> display position, as GET places tool cards
+    display = _session_display_messages_for_truncate(s, owner_positions=display_owners)
+    if not _truncate_target_matches(display, keep, target):
+        saved = s.messages or []
+        if (
+            keep >= min(len(display), len(saved))
+            and target.get("timestamp") is None
+            and target.get("message_id") in (None, "")
+        ):
+            # A row only the browser holds (its send never started): nothing to cut.
+            return len(saved), len(getattr(s, "context_messages", None) or [])
+        if target.get("timestamp") is not None and _truncate_target_matches(saved, keep, target):
+            # A final payload with no regeneration revision (a background-job
+            # turn last, an imported session) carries the saved rows themselves.
+            return truncate_session_at_keep(s, keep)
+        return None, None
+    owners = _display_exact_owner_positions(s, display)  # sidecar position -> display position
+    # Where GET merged the parent's rows in, the display holds the parent's copy of a
+    # row the sidecar also has: find it by the key that merge used.
+    shown_at = {}
+    for i, row in enumerate(display):
+        shown_at.setdefault(_session_message_merge_key(row), i)
+    for i, row in enumerate(s.messages or []):
+        if i not in owners and _session_message_merge_key(row) in shown_at:
+            owners[i] = shown_at[_session_message_merge_key(row)]
+    keeps_sidecar_prefix = keep <= len(s.messages or []) and all(owners.get(i) == i for i in range(keep))
+    if not keeps_sidecar_prefix and getattr(s, "context_messages", None):
+        # The kept rows can include ones only state.db holds: cut the history the next
+        # send would use, or the model gets their answers without their prompts.
+        s.context_messages = reconciled_state_db_messages_for_session(s, prefer_context=True)
+    counts = truncate_session_at_keep(s, keep, source_messages=None if keeps_sidecar_prefix else display)
+    if not keeps_sidecar_prefix:
+        # Tool cards move with their rows, so none lands on a different kept row.
+        # The owner is the same object in the display list, else the row GET's
+        # lineage map places the card on (a stitched child's display rows are all
+        # copies). A card whose row was cut, or that GET can't place and so hides,
+        # points past the end, as after a plain cut.
+        past_end = len(display)
+        for card in getattr(s, "tool_calls", None) or []:
+            if isinstance(card, dict) and type(card.get("assistant_msg_idx")) is int:
+                owner = card["assistant_msg_idx"]
+                moved = owners.get(owner, display_owners.get(owner))
+                card["assistant_msg_idx"] = moved if type(moved) is int else past_end
+    # A compression continuation cut inside its snapshot parent's transcript
+    # would get the cut rows stitched back from that parent, which ignores this
+    # watermark. Detach it as /clear does (#5553).
+    parent_sid = getattr(s, "parent_session_id", None)
+    if parent_sid:
+        try:
+            parent = get_session(parent_sid)
+        except Exception:
+            parent = None
+        parent_rows = getattr(parent, "messages", None) or []
+        # GET never stitches a non-fork snapshot into a fork (the same source test as
+        # _webui_sidecar_lineage_messages_for_display), and a child cut among its own
+        # rows loses no parent row: both keep their link.
+        def _source(obj):
+            return str(getattr(obj, "session_source", "") or "").strip().lower()
+        stitched = _source(s) != "fork" or _source(parent) == "fork"
+        if getattr(parent, "pre_compression_snapshot", False) and stitched and not _holds_rows_in_order(s.messages, parent_rows):
+            s.parent_session_id = None
+            s.compression_anchor_visible_idx = None
+            s.compression_anchor_message_key = None
+    return counts
+
+
 def _handle_session_get(handler, parsed) -> bool:
     """GET /api/session — full session payload (messages, tool calls, lineage...). Extracted verbatim from handle_get; every early-return path calls _diag.finish() (see the tier2c note inside)."""
     import time as _time
@@ -17876,51 +18092,9 @@ def _handle_session_get(handler, parsed) -> bool:
                         owner_positions=_display_owner_positions,
                     )
             else:
-                state_db_messages = _suppress_native_image_display_mirrors(
-                    s,
-                    state_db_messages,
+                _all_msgs = _full_display_messages_from_state_rows(
+                    s, state_db_messages, owner_positions=_display_owner_positions,
                 )
-                # #quiet-delegation: stamp the pending turn's _source onto the
-                # freshly-read state.db rows BEFORE merge/projection, so a
-                # reload during the deferred-save window cannot adopt the
-                # hidden handoff as a visible user row.
-                state_db_messages = _stamp_pending_source_for_display(
-                    s,
-                    state_db_messages,
-                )
-                lineage_owners = {}
-                sidecar_messages = _webui_sidecar_lineage_messages_for_display(
-                    s, owner_positions=lineage_owners,
-                )
-                lineage_parent = _webui_lineage_parent_session_for_display(s)
-                projection_sidecar_messages = _merged_webui_lineage_messages_for_display(
-                    s,
-                    sidecar_messages,
-                    parent_session=lineage_parent,
-                )
-                _all_msgs = merge_session_messages_append_only(
-                    sidecar_messages,
-                    state_db_messages,
-                    truncation_watermark=getattr(s, "truncation_watermark", None),
-                    truncation_boundary=getattr(s, "truncation_boundary", None),
-                    incoming_provenance="state_db",
-                    cancelled_journal_owner_messages=getattr(s, "messages", None) or [],
-                )
-                _all_msgs = _merged_webui_lineage_messages_for_display(
-                    s,
-                    _all_msgs,
-                    parent_session=lineage_parent,
-                )
-                _all_msgs = _project_native_image_payload_conflicts_for_display(
-                    projection_sidecar_messages,
-                    state_db_messages,
-                    _all_msgs,
-                )
-                if _display_owner_positions is not None:
-                    _display_owner_positions.clear()
-                    _display_owner_positions.update(_display_projected_owner_positions(
-                        sidecar_messages, _all_msgs, lineage_owners,
-                    ))
         else:
             if is_messaging_session and cli_messages:
                 _all_msgs = _merged_session_messages_for_display(s, cli_messages)
@@ -22206,6 +22380,10 @@ def handle_post(handler, parsed) -> bool:
             return bad(handler, "keep_count must be an integer")
         if keep < 0:
             return bad(handler, "keep_count must be non-negative")
+        # Optional identity of the row at keep_count, i.e. the row being edited (#9739).
+        target = body.get("target_message")
+        if target is not None and not isinstance(target, dict):
+            return bad(handler, "target_message must be an object")
         with _get_session_agent_lock(body["session_id"]):
             try:
                 s = _resolve_session_under_lock(body["session_id"], s)
@@ -22215,7 +22393,14 @@ def handle_post(handler, parsed) -> bool:
                 return bad(handler, "Session not found", 404)
             from api.session_ops import truncate_session_at_keep
 
-            old_msg_count, old_ctx_count = truncate_session_at_keep(s, keep)
+            if target is None:
+                # No row identity (a page from before #9739): the positional
+                # sidecar cut, exactly as before.
+                old_msg_count, old_ctx_count = truncate_session_at_keep(s, keep)
+            else:
+                old_msg_count, old_ctx_count = _truncate_at_edited_row(s, keep, target)
+                if old_msg_count is None:
+                    return bad(handler, "The message being edited is no longer at that position. Reload and try again.", 409)
             s.save()
             _publish_saved_session(body["session_id"], s)
             logger.info(

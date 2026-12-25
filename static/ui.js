@@ -25499,6 +25499,10 @@ function editMessage(btn) {
   const body = row.querySelector('.msg-body');
   if(!body || row.dataset.editing) return;
   row.dataset.editing = '1';
+  // #9739: the message being edited, taken now: a full load before "Send edit" can
+  // put another row at this index.
+  const openIdx = _oldestIdx + (typeof _rowCurrentRawIdx==='function' ? _rowCurrentRawIdx(row, msgIdx) : msgIdx);
+  const openedRow = S.messages[typeof _messageRawIdxForSessionIndex==='function' ? _messageRawIdxForSessionIndex(openIdx) : msgIdx];
 
   // Replace msg-body with an editable textarea
   const ta = document.createElement('textarea');
@@ -25521,7 +25525,7 @@ function editMessage(btn) {
     // Re-read the row's index at send time: history can load (e.g. the outline
     // opening) after the edit opened, which re-bases data-msg-idx (#2184).
     if(typeof _rowCurrentRawIdx==='function') msgIdx = _rowCurrentRawIdx(row, msgIdx);
-    await submitEdit(msgIdx, newText);
+    await submitEdit(msgIdx, newText, openedRow);
   };
   bar.querySelector('.msg-edit-cancel').onclick = () => cancelEdit(row, originalText, body);
 
@@ -25566,7 +25570,7 @@ function autoResizeTextarea(ta) {
 // future caller would silently reopen the hole. Cleared in a finally so an early
 // return or a throw cannot wedge editing off for the rest of the page's life.
 let _submitEditInFlight = false;
-async function submitEdit(msgIdx, newText) {
+async function submitEdit(msgIdx, newText, openedRow) {
   if(!S.session || S.busy || _submitEditInFlight) return;
   // #8523: a session another client owns is read-only here. send() refuses it, so stop before the
   // truncate: the edit must not cut the transcript and then end with no message.
@@ -25575,6 +25579,15 @@ async function submitEdit(msgIdx, newText) {
   try {
     const initialSid = S.session.session_id;
     const absoluteKeepCount = _oldestIdx + msgIdx;
+    // #9739: name the edited row too, so the server refuses (409) a keep_count
+    // that does not point at it instead of cutting a different row.
+    const editedRow = openedRow || S.messages[typeof _messageRawIdxForSessionIndex==='function' ? _messageRawIdxForSessionIndex(absoluteKeepCount) : msgIdx];
+    const targetMessage = editedRow ? {
+      role: editedRow.role,
+      timestamp: editedRow.timestamp ?? null,
+      message_id: editedRow.message_id || editedRow.id || null,
+      content: editedRow._sentText || (typeof editedRow.content === 'string' ? editedRow.content : null),
+    } : undefined;
     // #5924: capture the deliberate-pick signal up front (pre-network), scoped to
     // initialSid — a non-default session model (vs profile default), which is
     // inference-free and survives the failed send's marker consumption. See
@@ -25587,7 +25600,8 @@ async function submitEdit(msgIdx, newText) {
     try {
       await api('/api/session/truncate', {method:'POST', body:JSON.stringify({
         session_id: initialSid,
-        keep_count: absoluteKeepCount
+        keep_count: absoluteKeepCount,
+        target_message: targetMessage
       })});
       // #5924 SILENT-race guard: a session switch during the truncate await must not
       // let this recovery apply session A's intent (truncate/re-arm/send) to the
