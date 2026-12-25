@@ -18974,6 +18974,19 @@ def handle_get(handler, parsed) -> bool:
             settings["update_channel_version"] = channel_version_badge(channel)
         except Exception:
             pass
+        try:
+            _hostname = (_socket.gethostname() or "").strip()
+        except Exception:
+            _hostname = ""
+        if _hostname:
+            _server_identity = {"name": _hostname}
+            try:
+                _candidate_origin = (_request_base_url(handler) or "").strip().rstrip("/").lower()
+                if _candidate_origin and _candidate_origin in _allowed_public_origins():
+                    _server_identity["url"] = _candidate_origin
+            except Exception:
+                pass
+            settings["server"] = _server_identity
         return j(handler, settings)
 
     if parsed.path == "/api/transcribe/capability":
