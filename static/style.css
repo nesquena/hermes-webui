@@ -7574,11 +7574,37 @@ main.main.showing-insights > #mainInsights{display:flex;overflow-y:auto;}
 .kanban-task-preview-body{font-size:12px;color:var(--muted);line-height:1.45;margin-bottom:6px;}
 .kanban-status-actions{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 4px;}
 .kanban-status-actions .btn{font-size:11px;padding:4px 8px;}
+/* #8282: ordinary status moves and the contextual Block/Unblock pair are two
+   role="group" siblings that still share ONE wrapping flex row —
+   display:contents keeps their buttons as direct flex items, so an applicable
+   Unblock is no longer pushed onto a line of its own by the status moves.
+   Touch sizing below is untouched: the row gets shorter because fewer
+   invalid actions render, not because padding was shaved. */
+.kanban-status-group{display:contents;}
+.kanban-status-actions .kanban-action--contextual{border-style:dashed;}
+/* Transition note prompt (#8282). The note is context, not a wake timer. */
+.kanban-note-overlay{position:fixed;inset:0;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:16px;z-index:1200;}
+.kanban-note-card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:16px;width:min(440px,100%);display:flex;flex-direction:column;gap:10px;box-shadow:0 12px 40px rgba(0,0,0,.45);}
+.kanban-note-title{font-size:14px;font-weight:650;color:var(--text);}
+.kanban-note-hint{font-size:12px;color:var(--muted);line-height:1.45;}
+.kanban-note-input{width:100%;min-height:72px;background:var(--input-bg);border:1px solid var(--border);border-radius:8px;color:var(--text);font:inherit;font-size:13px;padding:8px;resize:vertical;}
+.kanban-note-input:focus{outline:2px solid var(--accent);outline-offset:1px;}
+.kanban-note-actions{display:flex;justify-content:flex-end;gap:8px;}
+.kanban-note-actions .btn{min-height:44px;}
 /* UX44-F1 touch target: the shared detail status buttons (incl. the Review
    handoff button) measured 33px tall on phone/tablet, below the 44px touch
    minimum. Scoped to pointer:coarse per the repo's existing touch precedents
    so desktop (fine pointer) rendering is unchanged. */
 @media (pointer:coarse){.kanban-status-actions .btn{min-height:44px;}}
+/* #8282: an empty column is a drag target, not a heading that needs a column's
+   width. Narrow it on pointer-friendly viewports only (the ≤640px single-column
+   snap layout keeps its 82vw columns) so a populated board fits more real
+   cards without shrinking any column that actually holds text. */
+@media (min-width:641px){
+  .kanban-column.is-empty{min-width:120px;max-width:140px;flex:0 0 auto;}
+  .kanban-column.is-empty .kanban-column-body{min-height:0;}
+  .kanban-column.is-empty .kanban-empty{font-size:11px;}
+}
 /* Generic styled buttons used throughout the Kanban panel. The Kanban PR
    stack standardised on `.btn` / `.btn.secondary` class names but never
    shipped the matching CSS, so without these rules buttons fall back to
