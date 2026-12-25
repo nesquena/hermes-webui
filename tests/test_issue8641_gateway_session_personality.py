@@ -1081,3 +1081,38 @@ def test_gateway_turn_active_named_owner_expands_personality_from_owner_env(tmp_
     assert spy[-1]["personality"] == "OWNED_PROFILE_ENV_PERSONALITY_CANARY"
     assert "OWNED_PROFILE_ENV_PERSONALITY_CANARY" in system_prompt
     assert "FOREIGN_PROCESS_ENV_PERSONALITY_CANARY" not in system_prompt
+
+
+def test_gateway_turn_active_owner_custom_config_override_still_resolves(tmp_path, monkeypatch):
+    """A HERMES_CONFIG_PATH file inside the owner home keeps answering the turn.
+
+    The ambient path must re-expand the SELECTED config file under the owner's
+    binding; a fixed ``home/config.yaml`` read would silently drop this
+    override and lose the personality selection.
+    """
+    base = _real_loader_base(tmp_path, monkeypatch, "owner-a")
+    owner_home = base / "profiles" / "owner-a"
+    owner_home.mkdir(parents=True, exist_ok=True)
+    custom = owner_home / "custom.yaml"
+    custom.write_text(
+        "agent:\n"
+        "  personalities:\n"
+        "    same-name: ${PERSONALITY_TEXT}\n",
+        encoding="utf-8",
+    )
+    (owner_home / ".env").write_text(
+        "PERSONALITY_TEXT=OWNED_CUSTOM_CONFIG_CANARY\n", encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_CONFIG_PATH", str(custom))
+    monkeypatch.setenv("PERSONALITY_TEXT", "FOREIGN_PROCESS_ENV_PERSONALITY_CANARY")
+    api_config.reload_config()
+    spy = []
+
+    system_prompt, _ = _gateway_turn(
+        tmp_path, monkeypatch, {}, "same-name",
+        tag="active-owner-custom-config", spy=spy, profile="owner-a",
+    )
+
+    assert spy[-1]["personality"] == "OWNED_CUSTOM_CONFIG_CANARY"
+    assert "OWNED_CUSTOM_CONFIG_CANARY" in system_prompt
+    assert "FOREIGN_PROCESS_ENV_PERSONALITY_CANARY" not in system_prompt

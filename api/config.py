@@ -1040,9 +1040,16 @@ def get_config_for_profile_home(
         ambient = get_config()
         if ambient is not _cfg_cache or _cfg_has_in_memory_overrides():
             return ambient
-        from api.profiles import load_profile_config
+        from api.profiles import expand_profile_config
 
-        profile_cfg = load_profile_config(Path(profile_home).expanduser())
+        # Re-expand the SELECTED config file (an owning-home override or the
+        # ambient one) under the owner's binding: load_profile_config(home)
+        # always opens home/config.yaml and would ignore an override file
+        # elsewhere in the owner home (e.g. home/custom.yaml).
+        raw = _load_yaml_config_file_raw(_get_config_path())
+        if not isinstance(raw, dict):
+            raw = {}
+        profile_cfg = expand_profile_config(Path(profile_home).expanduser(), raw)
         if not isinstance(profile_cfg, dict):
             profile_cfg = {}
         _apply_config_defaults(profile_cfg)
