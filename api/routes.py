@@ -17500,6 +17500,252 @@ def _handle_shutdown(handler) -> bool:
     return True
 
 
+_SERVER_RESTART_LOCK = threading.Lock()
+
+
+def _detect_server_mode() -> str:
+    """Detect how the WebUI server was launched (foreground/Docker/systemd/launchd/native-app/ctl)."""
+    # Docker: marker file or .dockerenv
+    if os.path.isfile("/.within_container") or os.path.isfile("/.dockerenv"):
+        return "Docker"
+    # systemd: presence of INVOCATION_ID (set by systemd for services; JOURNAL_STREAM alone can be inherited by interactive sessions)
+    if os.environ.get("INVOCATION_ID"):
+        return "systemd"
+    # launchd: LAUNCHD_JOB_KEY env var set by launchctl
+    if os.environ.get("LAUNCHD_JOB_KEY") or os.environ.get("launchd_uid"):
+        # Also check launchctl for our label
+        try:
+            import subprocess
+            label = os.environ.get(
+                "HERMES_WEBUI_LAUNCHD_LABEL",
+                "com.parantoux.hermes-webui",
+            )
+            result = subprocess.run(
+                ["launchctl", "print", f"gui/{os.getuid()}/{label}"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if result.returncode == 0:
+                return "launchd"
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            pass
+        return "launchd"
+    # Native app: check if launched via electron/desktop app
+    if os.environ.get("HERMES_WEBUI_NATIVE_APP") or "Electron" in os.environ.get("ELECTRON_RUN_AS_NODE", ""):
+        return "native-app"
+    return "foreground"
+
+
+def _decode_ctl_state_value(value: str) -> str:
+    """Decode a bash printf '%q' or quoted value from ctl's state env file."""
+    if os.name == "nt" and not (
+        len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'")
+    ):
+        # Raw Windows paths (e.g. C:\repo) have single backslashes that POSIX shlex
+        # would strip as escapes; printf '%q' doubles backslashes (C:\\repo).
+        if (
+            len(value) >= 3
+            and value[0].isalpha()
+            and value[1:3] == ":\\"
+            and "\\\\" not in value
+            and "\\ " not in value
+        ):
+            return value
+    try:
+        tokens = shlex.split(value, posix=True)
+        return " ".join(tokens) if tokens else ""
+    except ValueError:
+        return value
+
+
+def _read_ctl_state_env(state_file: str) -> dict[str, str] | None:
+    """Parse KEY=VALUE lines from ctl's state env file, decoding bash %q values."""
+    if not os.path.isfile(state_file):
+        return None
+    try:
+        with open(state_file, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except (FileNotFoundError, OSError, UnicodeDecodeError):
+        return None
+    env: dict[str, str] = {}
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if key:
+            env[key] = _decode_ctl_state_value(value)
+    return env
+
+
+def _normalize_ctl_repo_root(raw_root: str) -> str | None:
+    """Normalize a REPO_ROOT path (converting MSYS /c/... paths on Windows)."""
+    root = raw_root.strip()
+    if not root:
+        return None
+    if os.name == "nt" and len(root) >= 2 and root[0] == "/" and root[1].isalpha() and (len(root) == 2 or root[2] == "/"):
+        root = f"{root[1].upper()}:{root[2:] or '/'}"
+    try:
+        return os.path.normcase(str(Path(root).resolve()))
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _is_ctl_owned(pid_file: str, state_file: str, mode: str) -> int | None:
+    """Return the owned PID when mode, PID file, and state REPO_ROOT all match."""
+    if mode != "foreground":
+        return None
+
+    pid_from_file: int | None = None
+    try:
+        with open(pid_file, encoding="utf-8") as f:
+            content = f.read().strip()
+            if content and content.isdigit():
+                pid_from_file = int(content)
+    except (FileNotFoundError, ValueError, OSError, UnicodeDecodeError):
+        return None
+
+    allowed_pids = {os.getpid()}
+    if os.name == "nt":
+        allowed_pids.add(os.getppid())
+    if pid_from_file is None or pid_from_file not in allowed_pids:
+        return None
+
+    state_env = _read_ctl_state_env(state_file)
+    if not state_env:
+        return None
+
+    norm_state_root = _normalize_ctl_repo_root(state_env.get("REPO_ROOT", ""))
+    norm_config_root = _normalize_ctl_repo_root(str(api_config.REPO_ROOT))
+    if not norm_state_root or not norm_config_root or norm_state_root != norm_config_root:
+        return None
+
+    return pid_from_file
+
+
+def _handle_server_restart(handler) -> bool:
+    """Restart the WebUI server process via ctl.sh (POST /api/server/restart).
+
+    Validates ctl ownership via mode, PID file, and state file REPO_ROOT, then
+    delegates to ``./ctl.sh restart``. Concurrent requests are serialized by a
+    threading lock that remains held once the child is spawned.
+    """
+    arm_connection_close_if_body_pending(handler)
+    hermes_home = os.environ.get(
+        "HERMES_HOME",
+        os.path.join(os.path.expanduser("~"), ".hermes"),
+    )
+    pid_file = os.environ.get(
+        "HERMES_WEBUI_PID_FILE",
+        os.path.join(hermes_home, "webui.pid"),
+    )
+    state_file = os.environ.get(
+        "HERMES_WEBUI_CTL_STATE_FILE",
+        os.path.join(hermes_home, "webui.ctl.env"),
+    )
+
+    # ── Validate ctl ownership ────────────────────────────────────────────
+    mode = _detect_server_mode()
+    pid_from_file = _is_ctl_owned(pid_file, state_file, mode)
+
+    if pid_from_file is None:
+        logger.info(
+            "[server-restart] refused: ctl ownership check failed (mode=%s)",
+            mode,
+        )
+        j(
+            handler,
+            {
+                "ok": False,
+                "error": (
+                    f"Cannot restart: WebUI is running in {mode} mode. "
+                    "Restart it manually using the appropriate method for your setup. "
+                    "For ctl.sh-managed instances, use './ctl.sh restart' from the terminal."
+                ),
+                "mode": mode,
+            },
+            status=400,
+        )
+        return True
+
+    # ── Concurrent-request guard ──────────────────────────────────────────
+    if not _SERVER_RESTART_LOCK.acquire(blocking=False):
+        logger.info("[server-restart] busy: concurrent restart request rejected")
+        j(
+            handler,
+            {"ok": False, "error": "Restart already in progress. Please wait."},
+            status=429,
+        )
+        return True
+
+    # ── Locate ctl.sh ─────────────────────────────────────────────────────
+    ctl_path = Path(api_config.REPO_ROOT) / "ctl.sh"
+    if not ctl_path.is_file():
+        _SERVER_RESTART_LOCK.release()
+        logger.error("[server-restart] ctl.sh not found at %s", ctl_path)
+        j(
+            handler,
+            {
+                "ok": False,
+                "error": f"ctl.sh not found at {ctl_path}. Cannot restart.",
+            },
+            status=500,
+        )
+        return True
+
+    # ── Acknowledge, then restart asynchronously ──────────────────────────
+    try:
+        logger.info(
+            "[server-restart] initiating restart for PID %s via %s",
+            pid_from_file,
+            ctl_path,
+        )
+        state_env = _read_ctl_state_env(state_file) or {}
+        shutdown_drain_seconds: int | None = None
+        raw_drain = state_env.get("SHUTDOWN_DRAIN_SECONDS", "").strip()
+        if raw_drain:
+            try:
+                parsed_drain = int(raw_drain)
+                if parsed_drain >= 0:
+                    shutdown_drain_seconds = min(parsed_drain, 3600)
+            except ValueError:
+                pass
+        ack_payload: dict[str, object] = {
+            "ok": True,
+            "status": "restarting",
+            "message": "Server restart initiated via ctl.sh",
+            "pid": pid_from_file,
+            "server_started_at": SERVER_START_TIME,
+        }
+        if shutdown_drain_seconds is not None:
+            ack_payload["shutdown_drain_seconds"] = shutdown_drain_seconds
+        j(handler, ack_payload)
+
+        def _do_restart() -> None:
+            try:
+                time.sleep(0.3)
+                subprocess.Popen(
+                    [str(ctl_path), "restart"],
+                    cwd=str(api_config.REPO_ROOT),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+            except Exception:
+                logger.exception("[server-restart] failed to spawn ctl.sh restart")
+                _SERVER_RESTART_LOCK.release()
+
+        threading.Thread(target=_do_restart, daemon=True).start()
+        return True
+    except Exception:
+        if _SERVER_RESTART_LOCK.locked():
+            _SERVER_RESTART_LOCK.release()
+        raise
+
+
 def _handle_health_restart(handler) -> bool:
     """Restart the Hermes messaging gateway service."""
     # This endpoint never consumes its request body on any outcome, so close when
@@ -20238,6 +20484,9 @@ def handle_post(handler, parsed) -> bool:
 
     if parsed.path == "/api/shutdown":
         return _handle_shutdown(handler)
+
+    if parsed.path == "/api/server/restart":
+        return _handle_server_restart(handler)
 
     if parsed.path == "/api/health/restart":
         return _handle_health_restart(handler)
