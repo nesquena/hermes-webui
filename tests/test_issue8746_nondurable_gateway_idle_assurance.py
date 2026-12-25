@@ -259,7 +259,7 @@ def test_webui_only_copy_never_asserts_gateway_state_in_any_locale():
     )
     assert proc.returncode == 0, proc.stderr
     data = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert len(data["codes"]) == 15
+    assert len(data["codes"]) == 16
 
     for code, message in data["messages"].items():
         assert isinstance(message, str) and message, f"{code}: missing webui-only copy"

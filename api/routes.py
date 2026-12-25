@@ -15256,6 +15256,15 @@ _LOGIN_LOCALE = {
         "invalid_pw": "Neplatn\u00e9 heslo",
         "conn_failed": "P\u0159ipojen\u00ed selhalo",
     },
+    "fa": {
+        "lang": "fa-IR",
+        "title": "\u0648\u0631\u0648\u062f",
+        "subtitle": "\u0628\u0631\u0627\u06cc \u0627\u062f\u0627\u0645\u0647 \u0631\u0645\u0632 \u0639\u0628\u0648\u0631 \u062e\u0648\u062f \u0631\u0627 \u0648\u0627\u0631\u062f \u06a9\u0646\u06cc\u062f",
+        "placeholder": "\u0631\u0645\u0632 \u0639\u0628\u0648\u0631",
+        "btn": "\u0648\u0631\u0648\u062f",
+        "invalid_pw": "\u0631\u0645\u0632 \u0639\u0628\u0648\u0631 \u0646\u0627\u0645\u0639\u062a\u0628\u0631",
+        "conn_failed": "\u0627\u062a\u0635\u0627\u0644 \u0646\u0627\u0645\u0648\u0641\u0642 \u0628\u0648\u062f",
+    },
 }
 
 
@@ -15331,7 +15340,7 @@ def _login_locale_from_accept_language(header: str | None) -> str | None:
 
 # ── Login page (self-contained, no external deps) ────────────────────────────
 _LOGIN_PAGE_HTML = """<!doctype html>
-<html lang="{{LANG}}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="{{LANG}}" dir="{{DIR}}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{{BOT_NAME}} — {{LOGIN_TITLE}}</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
@@ -18530,11 +18539,13 @@ def handle_get(handler, parsed) -> bool:
         else:
             _password_form_html = ""
         version_token = quote(WEBUI_VERSION, safe="")
+        _login_dir = "rtl" if _login_locale_key == "fa" else "ltr"
         _page = (
             _LOGIN_PAGE_HTML.replace("{{BOT_NAME}}", _bn)
             .replace("{{BOT_NAME_INITIAL}}", _bn[0].upper())
             .replace("{{WEBUI_VERSION}}", version_token)
             .replace("{{LANG}}", _html.escape(_login_strings["lang"]))
+            .replace("{{DIR}}", _login_dir)
             .replace("{{LOGIN_TITLE}}", _html.escape(_login_strings["title"]))
             .replace("{{LOGIN_SUBTITLE}}", _html.escape(_login_strings["subtitle"]))
             .replace("{{PASSWORD_FORM_HTML}}", _password_form_html)

@@ -108,10 +108,10 @@ PB_I18N_KEYS_RETIRED = (
     "pb_effort_max",
 )
 
-# LOCALES block order in static/i18n.js (15 blocks).
+# LOCALES block order in static/i18n.js (16 blocks).
 I18N_LOCALES = (
     "en", "it", "ja", "ru", "es", "de", "zh", "zh-Hant",
-    "pt", "ko", "fr", "cs", "tr", "pl", "vi",
+    "pt", "ko", "fr", "cs", "tr", "pl", "vi", "fa",
 )
 
 
@@ -249,7 +249,7 @@ def test_project_bindings_ui_strings_are_localized():
 def test_project_bindings_i18n_keys_present_in_all_locales():
     """Every locale block defines the full pb_* key set (i18n.js parity)."""
     src = _read_static("i18n.js")
-    assert len(I18N_LOCALES) == 15
+    assert len(I18N_LOCALES) == 16
     for loc in I18N_LOCALES:
         chunk = _i18n_locale_chunk(src, loc)
         missing = [k for k in PB_I18N_KEYS if ("%s: '" % k) not in chunk]
