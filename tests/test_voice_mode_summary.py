@@ -11,6 +11,7 @@ from api.routes import _local_agent_worker_kwargs
 from api.streaming import (
     _attach_voice_summary_to_display,
     _extract_voice_summary_from_result,
+    _new_turn_context_from_messages,
     _session_payload_with_full_messages,
     _settle_result_messages,
     _webui_ephemeral_system_prompt,
@@ -184,6 +185,34 @@ def test_settle_without_the_flag_keeps_fence_like_content():
 
     assert session.messages[-1]["content"] == content
     assert "speech" not in session.messages[-1]
+
+
+def test_new_turn_context_strips_stale_voice_summary_fence():
+    """A raw voice fence left in a historical assistant row must not reach the
+    next turn's model context — there it would read as the required format and
+    keep being emitted after voice mode was turned off."""
+    history = [
+        _user("question"),
+        _assistant("Technical answer.\n\n```voice-summary\nSpoken version.\n```"),
+    ]
+
+    out = _new_turn_context_from_messages(history, "next question")
+
+    assert out[-1]["content"] == "Technical answer."
+    assert history[-1]["content"].endswith("```")
+
+
+def test_new_turn_context_keeps_regular_fences_and_other_rows():
+    history = [
+        _user("question"),
+        _assistant("Example:\n\n```python\nprint('x')\n```"),
+        {"role": "tool", "content": '{"ok": true}'},
+    ]
+
+    out = _new_turn_context_from_messages(history, "next question")
+
+    assert out[-2]["content"] == history[-2]["content"]
+    assert out[-1] == history[-1]
 
 
 def test_local_worker_kwargs_carry_voice_summary():

@@ -12061,9 +12061,31 @@ def _has_task_resume_compaction_marker(messages):
     return False
 
 
+def _strip_stale_voice_summary_fences_from_context(messages):
+    """Drop a trailing ```voice-summary fence from historical assistant rows.
+
+    Voice-mode turns strip the fence before the WebUI persists its own copy, but
+    the copy persisted by the Hermes agent to state.db keeps the raw fenced text.
+    When that history is fed back to the model on a later non-voice turn, the
+    model can read the fence as the expected answer format and keep emitting one
+    — and with voice mode off nothing strips it again. Normalize only a final
+    voice-summary block; every other message passes through untouched.
+    """
+    out = []
+    for message in messages or []:
+        if isinstance(message, dict) and message.get("role") == "assistant":
+            content = message.get("content")
+            parsed = _voice_summary_from_tail(content) if isinstance(content, str) else None
+            if parsed:
+                message = {**message, "content": parsed[1]}
+        out.append(message)
+    return out
+
+
 def _new_turn_context_from_messages(messages, msg_text):
     """Return provider-facing history for a new user turn from a message list."""
     history = _drop_checkpointed_current_user_from_context(messages, msg_text)
+    history = _strip_stale_voice_summary_fences_from_context(history)
     if _is_casual_fresh_chat_message(msg_text) and _has_task_resume_compaction_marker(history):
         return []
     return history
