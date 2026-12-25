@@ -225,6 +225,16 @@ def test_drain_promotes_exactly_one_per_boundary():
     assert "promote exactly ONE" in drain, "one-per-boundary must be documented in code"
 
 
+def test_processing_log_retention_cap():
+    """The heartbeat endpoint must cap the accumulated log at 200 lines —
+    otherwise every settle grows it forever and Session.to_dict() ships
+    the whole history on every load."""
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parent.parent / "api" / "routes.py").read_text(encoding="utf-8")
+    block = src[src.index('if parsed.path == "/api/session/heartbeat"'):src.index('if parsed.path == "/api/session/branch"')]
+    assert "s.processing_log = log[-200:]" in block, "accumulated log must be capped at 200"
+
+
 def test_clear_steer_tombstone_clears_dual_key():
     """Accepting a steer must clear its session_id:steer_id deletion marker,
     not only the legacy normalized-text marker — otherwise stale markers

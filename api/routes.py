@@ -22426,7 +22426,11 @@ def handle_post(handler, parsed) -> bool:
                 return bad(handler, "Session not found", 404)
             log = list(getattr(s, "processing_log", None) or [])
             log.extend(lines[-200:])
-            s.processing_log = log
+            # Retention cap: keep only the most recent 200 lines — the log
+            # is a settle-time heartbeat record, not an archive. Without
+            # this, every settle grows the log by up to 200 lines forever
+            # and Session.to_dict() ships the whole history on every load.
+            s.processing_log = log[-200:]
             s.save()
             _publish_saved_session(body["session_id"], s)
         return j(
