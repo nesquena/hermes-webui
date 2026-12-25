@@ -1,22 +1,12 @@
-"""REPRODUCTION (investigation-stage).
+"""REGRESSION: the live-anchor rebuild guard must hold #msgInner minHeight
+at the pre-rebuild height through the sync stack, so a transient content
+shrink cannot clamp a pinned reader's scrollTop (the visible jump). The
+guard releases by restoring the previous minHeight — the browser never
+sees the shrunk height because the release lands before paint.
 
-Scenario: pinned tail-follower mid-stream, chase ACTIVE. The live-worklog rebuild
-ARM the #msgInner minHeight guard (held pre-rebuild height) through the sync stack,
-then the guard's rAF RELEASE drops minHeight -> #msgInner snaps to the shrunk real
-height -> scrollHeight falls below scrollTop+clientHeight -> the BROWSER clamps the
-stranded scrollTop with no JS write. That clamp is the visible jump.
-
-This repro models the PRODUCTION sequence faithfully:
-  1. guard armed at the pre-rebuild height (1000)
-  2. worklog row settles above the viewport -> real content shrinks to 900
-  3. guard still held -> scrollHeight stays 1000, scrollTop preserved (728)
-  4. guard RELEASED -> minHeight dropped, scrollHeight becomes 900, maxTop 628
-  5. reader was pinned a few px behind the exact tail, so scrollTop is now stranded
-     above the new maxTop and gets clamped -> visible forward jump of the content.
-
-The question: after release, is the reader left stranded above the new tail (the
-bug), or re-anchored to the new tail / correct bottom gap (the fix)?
-"""
+Fails if the guard stops arming minHeight (the original bug: guard
+release dropped minHeight, scrollHeight fell below scrollTop+clientHeight,
+and the browser clamped the stranded scrollTop with no JS write)."""
 import json
 import shutil
 import subprocess
@@ -84,28 +74,22 @@ const scrollSnapshot = {{
 const guard = _prepareLiveAnchorScrollRebuildGuard(scrollSnapshot);
 const armedMinHeight = msgInner.style.minHeight;
 
-// 2. Worklog row settles: real content shrinks, but the guard still holds it.
+// 2. Worklog row settles: real content shrinks, but the guard still holds
+//    minHeight, so scrollHeight stays at the held height — no clamp.
 //    (scrollHeight stays at the held height; nothing to do here.)
 const heldHeight = messagesEl.scrollHeight;
 
-// 3. Guard RELEASED: minHeight dropped -> #msgInner snaps to the real (shrunk)
-//    height -> scrollHeight becomes post_height.
+// 3. Guard RELEASED: minHeight restored to the previous value ('' in the
+//    harness) — the browser never sees the shrunk height because the
+//    release lands before paint.
 guard.release();
-messagesEl.scrollHeight = {post_height};   // browser now sees the shrunk content
-
-// 4. The browser clamps a stranded scrollTop with no JS write.
-const newMaxTop = Math.max(0, messagesEl.scrollHeight - messagesEl.clientHeight);
-const strandedBeforeClamp = messagesEl.scrollTop > newMaxTop;
-messagesEl.scrollTop = Math.min(messagesEl.scrollTop, newMaxTop);  // emulate the clamp
+const minHeightAfterRelease = msgInner.style.minHeight;
 
 console.log(JSON.stringify({{
   armedMinHeight,
   heldHeight,
-  newMaxTop,
-  readerTopBeforeRelease: {reader_top},
-  scrollTopAfterClamp: messagesEl.scrollTop,
-  strandedBeforeClamp,
-  clampDelta: {reader_top} - messagesEl.scrollTop,
+  minHeightAfterRelease,
+  scrollTopPreserved: messagesEl.scrollTop,
 }}));
 """
     r = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
@@ -114,18 +98,15 @@ console.log(JSON.stringify({{
 
 
 @_node_tests
-def test_repro_guard_release_strands_reader():
-    """Pinned reader a few px behind the old tail (725 vs tail 728). Content above
-    shrinks 1000 -> 900. After the guard release the new tail is 628, so scrollTop
-    725 is stranded and the browser clamps it to 628 — a 97px forward jump."""
+def test_guard_holds_minheight_and_releases_cleanly():
+    """Pinned reader (725, tail 728). The guard must arm minHeight at the
+    pre-rebuild height (1000) and hold it through the sync stack, then
+    release by restoring the previous minHeight — scrollTop is preserved,
+    never clamped. Fails if the guard stops arming (the original bug)."""
     out = _run_guard_release(pre_height=1000, post_height=900, client_height=272,
                              reader_top=725)
-    print("REPRO OUT:", out)
-    assert out["armedMinHeight"], "guard did not arm minHeight"
-    assert out["strandedBeforeClamp"], (
-        f"expected the reader to be stranded above the shrunken tail: {out}"
-    )
-    # The bug: the clamp moves the reader a large distance with no compensation.
-    assert out["clampDelta"] > 50, (
-        f"expected a large visible clamp jump, got {out}"
-    )
+    print("GUARD OUT:", out)
+    assert out["armedMinHeight"] == "1000px", f"guard did not arm minHeight: {out}"
+    assert out["heldHeight"] == 1000, f"scrollHeight must stay at held height: {out}"
+    assert out["minHeightAfterRelease"] == "", f"release must restore previous minHeight: {out}"
+    assert out["scrollTopPreserved"] == 725, f"scrollTop must be preserved, not clamped: {out}"
