@@ -1026,6 +1026,23 @@ function bumpWorkspaceTreeGen(){
 }
 if(typeof window!=='undefined') window.bumpWorkspaceTreeGen = bumpWorkspaceTreeGen;
 
+// Two loadDir() calls can be in flight at once (a conversation's deferred refresh and
+// the refresh after a workspace write), and their /api/list responses can arrive in
+// either order. Each load is numbered when it starts. An older load never replaces a
+// listing a newer load has already shown of the same tree (conversation, generation
+// and workspace: treeScope in loadDir): it skips its first render. Without this, a
+// response taken before a change and landing last repainted the tree as it was. A
+// listing shown for another tree (the conversation's workspace changed) is replaced.
+// Each folder listing in the cache remembers the cache epoch its request was sent in.
+// Any load of the tree on screen fills an empty slot (so an older load can still show
+// the folder), but a listing requested earlier never replaces one requested later, and
+// a load fetches again any expanded folder whose listing predates the latest clear.
+let _wsTreeLoadSeq = 0;     // the number of the most recently started loadDir()
+let _wsTreeEntriesSeq = 0;  // the number of the load whose listing S.entries holds
+let _wsTreeEntriesScope = null;  // the tree that listing was drawn for (its treeScope)
+let _wsTreeCacheEpoch = 0;  // goes up each time S._dirCache is cleared
+const _wsTreeCacheListedAt = new Map();  // folder -> cache epoch its listing was requested in
+
 function showWorkspaceTreeSkeleton(){
   const tree = $('fileTree');
   if(!tree) return;
@@ -1074,6 +1091,8 @@ async function loadDir(path, opts={}){
   const refreshExpanded=!!(opts&&opts.refreshExpanded);
   if(!S.session)return;
   const sessionId=S.session.session_id;
+  const requestedWorkspace=S.session.workspace||'';  // the binding this listing is asked for
+  const loadSeq=++_wsTreeLoadSeq;  // ordered against concurrent loads (see _wsTreeLoadSeq)
   const treeGen=_wsTreeGen;  // #4671: capture the workspace-tree generation. A profile
                              // switch bumps it (bumpWorkspaceTreeGen), so a stale response
                              // from the previous workspace — which would pass the session_id
@@ -1085,7 +1104,8 @@ async function loadDir(path, opts={}){
   try{
     if(!path||path==='.'||refreshExpanded){
       if(typeof _syncWorkspaceBirthtimeSupportScope==='function') _syncWorkspaceBirthtimeSupportScope((S.session&&S.session.workspace)||'');
-      S._dirCache={};
+      S._dirCache={};_wsTreeCacheListedAt.clear();
+      _wsTreeCacheEpoch+=1;
       _restoreExpandedDirs();  // restore per-workspace expanded state after root and refresh resets
     }
     S.currentDir=path||'.';
@@ -1094,9 +1114,19 @@ async function loadDir(path, opts={}){
       `/api/list?session_id=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(path||'.')}`
     );
     if(!S.session||S.session.session_id!==sessionId||treeGen!==_wsTreeGen)return;
-    if(data.workspace_recovered&&data.workspace){
+    // The conversation left the workspace this listing was asked for while it was in
+    // flight (Clear installed the recovered session, or another load's recovery reply
+    // landed first). Only a recovery reply moves the conversation. Any other reply is
+    // kept when it names the workspace the conversation is in now (the server had
+    // already recovered it), and dropped otherwise, rows and folders alike: it lists
+    // the workspace the conversation left. Both moves take that name from the server.
+    const recovered=!!(data.workspace_recovered&&data.workspace);
+    if(!recovered&&(S.session.workspace||'')!==requestedWorkspace
+       &&String(data.workspace||'')!==String(S.session.workspace||''))return;
+    if(recovered){
       S.session.workspace=String(data.workspace);
-      S._dirCache={};
+      S._dirCache={};_wsTreeCacheListedAt.clear();
+      _wsTreeCacheEpoch+=1;
       _restoreExpandedDirs();
       if(typeof syncWorkspaceDisplays==='function')syncWorkspaceDisplays();
       if(typeof syncTerminalButton==='function')syncTerminalButton();
@@ -1109,25 +1139,58 @@ async function loadDir(path, opts={}){
     // position is only ever carried within one tree (a11y-helpers.js). Row
     // paths are workspace-relative, so the folder shown does not matter.
     const treeScope=[sessionId,treeGen,(S.session&&S.session.workspace)||''].join('\n');
-    if(refillsExpanded) refill={};
-    S.entries=data.entries||[];renderBreadcrumb();renderFileTree({partial:refill,scope:treeScope});
-    // #2673 — refresh Artifacts tab when its source data (the file tree) updates.
-    if(typeof renderSessionArtifacts==='function') renderSessionArtifacts();
+    // A load that started later has already shown its listing of this tree: this one
+    // is older and must not replace it (see _wsTreeLoadSeq). It still fills expanded
+    // folders below. A listing drawn for another tree is always replaced.
+    if(treeScope!==_wsTreeEntriesScope||loadSeq>=_wsTreeEntriesSeq){
+      _wsTreeEntriesScope=treeScope;
+      _wsTreeEntriesSeq=loadSeq;
+      if(refillsExpanded) refill={};
+      S.entries=data.entries||[];renderBreadcrumb();renderFileTree({partial:refill,scope:treeScope});
+      // #2673 — refresh Artifacts tab when its source data (the file tree) updates.
+      if(typeof renderSessionArtifacts==='function') renderSessionArtifacts();
+    }else if(refillsExpanded){
+      // Keep this same-tree refill in the focus carry without accepting its older rows.
+      refill={};
+      renderFileTree({partial:refill,scope:treeScope});
+    }
     // Pre-fetch contents of restored expanded dirs so they render without a second click
     // (parallelized — avoids serial waterfall when multiple dirs are expanded)
     if(!path||path==='.'||refreshExpanded){
       const expanded=S._expandedDirs||new Set();
-      const pending=[...expanded].filter(dirPath=>!S._dirCache[dirPath]);
+      // A folder listed before the latest clear (an older load filling the gap) is
+      // fetched again: it may predate the change the clearing load was started for.
+      const pending=[...expanded].filter(dirPath=>!S._dirCache[dirPath]
+        ||(_wsTreeCacheListedAt.has(dirPath)&&_wsTreeCacheListedAt.get(dirPath)<_wsTreeCacheEpoch));
       if(pending.length){
+        const listedAt=_wsTreeCacheEpoch;  // the cache epoch these listings are requested in
         const results=await Promise.all(pending.map(dirPath=>
           api(_workspaceRouteForPath(dirPath, 'list'))
             .then(dc=>({dirPath,entries:dc.entries||[]}))
-            .catch(()=>({dirPath,entries:[]}))
+            // A failed request caches nothing: an empty listing would outrank a real
+            // one requested earlier, and reopening the folder would not ask again.
+            .catch(()=>({dirPath,failed:true}))
         ));
         if(!S.session||S.session.session_id!==sessionId||treeGen!==_wsTreeGen)return;
-        for(const {dirPath,entries} of results) S._dirCache[dirPath]=entries;
+        // Any load of the tree on screen fills an empty slot. Otherwise the listing
+        // requested in the later cache epoch wins; within one epoch (or over a listing
+        // written elsewhere), only the load whose root listing is shown overwrites. A
+        // load whose tree was replaced by another workspace's caches nothing: its
+        // folders were listed for the old tree.
+        const showsTree=treeScope===_wsTreeEntriesScope;
+        const ownsListing=loadSeq>=_wsTreeEntriesSeq;
+        for(const {dirPath,entries,failed} of results){
+          if(failed||!showsTree) continue;
+          const previous=_wsTreeCacheListedAt.get(dirPath);
+          if(!S._dirCache[dirPath]||(previous===undefined?ownsListing
+              :(listedAt>previous||(listedAt===previous&&ownsListing)))){
+            S._dirCache[dirPath]=entries;
+            _wsTreeCacheListedAt.set(dirPath,listedAt);
+          }
+        }
       }
-      if(expanded.size>0)renderFileTree({completesRefill:refill,scope:treeScope});
+      // A load whose tree another workspace's replaced meanwhile draws nothing more.
+      if(expanded.size>0&&treeScope===_wsTreeEntriesScope)renderFileTree({completesRefill:refill,scope:treeScope});
     }
     if(!preservePreview&&typeof clearPreview==='function'){
       const hiddenEdits=typeof _previewHasUnsavedEdits==='function'&&_previewHasUnsavedEdits();
