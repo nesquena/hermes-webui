@@ -3628,6 +3628,15 @@ def _build_session_list_cache_payload(
         visible_scoped = [
             s for s in visible_scoped if _session_has_server_visible_messages(s)
         ]
+    has_active_runs = any(
+        isinstance(s, dict) and (
+            s.get("is_streaming")
+            or s.get("cron_running")
+            or s.get("pending_user_message")
+            or s.get("has_pending_user_message")
+        )
+        for s in (*visible_scoped, *archived_scoped)
+    )
     if exclude_hidden:
         archived_scoped = [s for s in archived_scoped if not s.get("default_hidden")]
         visible_scoped = [s for s in visible_scoped if not s.get("default_hidden")]
@@ -3761,6 +3770,7 @@ def _build_session_list_cache_payload(
         "archived_cli_count": archived_cli_count,
         "webui_session_count": webui_session_count,
         "cli_session_count": cli_session_count,
+        "has_active_runs": has_active_runs,
         "include_archived": include_archived,
         "archived_limit": archived_limit,
         "archived_offset": archived_offset,
@@ -3781,6 +3791,50 @@ def _build_session_list_cache_payload(
 def _session_list_payload_to_response(payload: dict) -> dict:
     safe_merged = []
     runtime_rows = _session_list_cache_overlay_runtime_rows(payload.get("sessions", []) or [])
+    returned_ids = {
+        str(s.get("session_id") or "").strip()
+        for s in runtime_rows
+        if isinstance(s, dict) and str(s.get("session_id") or "").strip()
+    }
+    row_active = any(
+        isinstance(s, dict)
+        and (
+            s.get("is_streaming")
+            or s.get("cron_running")
+            or s.get("has_pending_user_message")
+            or s.get("pending_user_message")
+        )
+        for s in runtime_rows
+    )
+    all_profiles = bool(payload.get("all_profiles", False))
+    active_profile = payload.get("active_profile")
+    try:
+        active_stream_ids = _route_session_list_cache._session_list_cache_active_stream_ids()
+    except Exception:
+        active_stream_ids = set()
+    try:
+        cron_active = bool(_route_session_list_cache._session_list_cache_running_cron_jobs())
+    except Exception:
+        cron_active = False
+    live_profile_active = False
+    has_other_active_runs = False
+    with LOCK:
+        for sid, live in SESSIONS.items():
+            if not all_profiles and not _profiles_match(
+                getattr(live, "profile", None), active_profile
+            ):
+                continue
+            has_pending = bool(getattr(live, "pending_user_message", None))
+            stream_id = getattr(live, "active_stream_id", None)
+            has_stream = bool(stream_id and stream_id in active_stream_ids)
+            if not (has_pending or has_stream):
+                continue
+            live_profile_active = True
+            sid_str = str(sid or "").strip()
+            if sid_str not in returned_ids:
+                has_other_active_runs = True
+                break
+    has_active_runs = bool(row_active or live_profile_active or cron_active)
     # Read the redaction setting ONCE for the whole response and thread it through
     # every row, instead of letting each row's _redact_text() re-read settings.json
     # from disk (per title). The _sidebar_session_response_item -> _redact_text(_enabled=...)
@@ -3813,6 +3867,8 @@ def _session_list_payload_to_response(payload: dict) -> dict:
         "all_profiles": bool(payload.get("all_profiles", False)),
         "active_profile": payload.get("active_profile"),
         "other_profile_count": int(payload.get("other_profile_count", 0)),
+        "has_active_runs": has_active_runs,
+        "has_other_active_runs": has_other_active_runs,
         "server_time": time.time(),
         "server_tz": time.strftime("%z"),
     }
