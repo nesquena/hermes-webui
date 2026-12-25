@@ -21,6 +21,8 @@ import yaml
 
 from api import config, profiles, providers, routes
 
+pytestmark = pytest.mark.usefixtures("probe_transport_via_urlopen")
+
 
 PID = "custom:demo-key"
 MODEL = "synthetic-model"

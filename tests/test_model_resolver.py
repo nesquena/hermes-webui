@@ -6,6 +6,8 @@ tuples for different provider configurations.
 import pytest
 import api.config as config
 
+pytestmark = pytest.mark.usefixtures("probe_transport_via_urlopen")
+
 
 def _resolve_with_config(model_id, provider=None, base_url=None, default=None, custom_providers=None,
                          explicitly_picked=False):

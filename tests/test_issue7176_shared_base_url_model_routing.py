@@ -23,6 +23,8 @@ from api.config import (
     resolve_model_provider,
 )
 
+pytestmark = pytest.mark.usefixtures("probe_transport_via_urlopen")
+
 SHARED_BASE_URL = "https://gateway.example/v1"
 
 
