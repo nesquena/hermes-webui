@@ -267,6 +267,42 @@ def test_sidebar_builder_strips_the_exemption_flag_from_its_rows():
 # exemption reaches it.
 # ─────────────────────────────────────────────────────────────────────────────
 
+# Transient markers the server uses BETWEEN all_sessions() and the collapse.
+# None of them may be serialized in a client response.
+_INTERNAL_MARKERS = (
+    "_lineage_collapse_exempt",
+    "_show_pre_compression_snapshot",
+    "_superseded_compression_segment",
+)
+
+
+def _run_probe(probe, tmp_path):
+    """Run a probe against a real isolated state.db and return its JSON."""
+    import subprocess
+
+    home = tmp_path / "home"
+    state = tmp_path / "webui"
+    (state / "sessions").mkdir(parents=True)
+    home.mkdir()
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "HERMES_HOME": str(home),
+        "HERMES_BASE_HOME": str(home),
+        "HERMES_WEBUI_STATE_DIR": str(state),
+        "HERMES_WEBUI_ISOLATED_PROFILE": "0",
+        "HERMES_DISABLE_LAZY_INSTALLS": "1",
+        "HERMES_WEBUI_TEST_NETWORK_BLOCK": "1",
+    }
+    proc = subprocess.run(
+        [sys.executable, "-c", probe, str(home), str(tmp_path)],
+        cwd=Path(__file__).resolve().parent.parent,
+        env=env, capture_output=True, text=True, timeout=180,
+    )
+    assert proc.returncode == 0, proc.stderr[-4000:]
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
 _PAYLOAD_PROBE = r'''
 import json, sqlite3, sys
 from pathlib import Path
@@ -280,6 +316,8 @@ db = sqlite3.connect(home / "state.db")
 db.executescript(SCHEMA)
 db.commit()
 db.close()
+
+MARKERS = ("_lineage_collapse_exempt", "_show_pre_compression_snapshot", "_superseded_compression_segment")
 
 
 def msgs(n, ts):
@@ -300,52 +338,147 @@ add("snap", 1000.0, 30, pre_compression_snapshot=True)
 add("mid", 1010.0, 5, parent_session_id="snap", end_reason="compression", ended_at=1015.0)
 add("tip", 1020.0, 3, parent_session_id="snap")
 
-payload = routes._session_list_payload_to_response(routes._build_session_list_cache_payload(
-    active_profile="default",
-    all_profiles=False,
-    show_cli_sessions=True,
-    show_previous_messaging_sessions=False,
-    show_cron_sessions=False,
-    show_claude_code_sessions=False,
-    sidebar_source="webui",
-))["sessions"]
-print(json.dumps(sorted(row["session_id"] for row in payload)))
+
+def projection(include_archived):
+    rows = routes._session_list_payload_to_response(routes._build_session_list_cache_payload(
+        active_profile="default",
+        all_profiles=False,
+        show_cli_sessions=True,
+        show_previous_messaging_sessions=False,
+        show_cron_sessions=False,
+        show_claude_code_sessions=False,
+        sidebar_source="webui",
+        include_archived=include_archived,
+    ))["sessions"]
+    return {
+        "ids": sorted(row["session_id"] for row in rows),
+        "flagged": sorted(row.get("session_id") for row in rows if any(m in row for m in MARKERS)),
+    }
+
+
+print(json.dumps({"default": projection(False), "archived": projection(True)}))
+'''
+
+_SEARCH_PROBE = r'''
+import io, json, sqlite3, sys
+from pathlib import Path
+from urllib.parse import urlparse
+from api import models, routes
+
+home, workspace = Path(sys.argv[1]), sys.argv[2]
+SCHEMA = """CREATE TABLE sessions(id TEXT PRIMARY KEY, source TEXT, title TEXT, model TEXT, started_at REAL,
+  message_count INTEGER, parent_session_id TEXT, model_config TEXT, end_reason TEXT, ended_at REAL);
+CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp REAL);"""
+db = sqlite3.connect(home / "state.db")
+db.executescript(SCHEMA)
+db.commit()
+db.close()
+
+MARKERS = ("_lineage_collapse_exempt", "_show_pre_compression_snapshot", "_superseded_compression_segment")
+
+
+def msgs(n, ts, content):
+    return [{"role": "user" if i % 2 == 0 else "assistant", "content": content, "timestamp": ts}
+            for i in range(n)]
+
+
+def add(sid, ts, n, content, **kw):
+    models.Session(sid, title=sid, workspace=workspace, profile="default",
+                   messages=msgs(n, ts, content), created_at=ts, updated_at=ts,
+                   session_source="webui", **kw).save(touch_updated_at=False)
+
+
+# The same lineage shape, with distinct body text so a content search can hit
+# the re-exposed snapshot and, separately, the superseded continuation.
+add("snap", 1000.0, 30, "visible-body", pre_compression_snapshot=True)
+add("mid", 1010.0, 5, "historical-body", parent_session_id="snap", end_reason="compression", ended_at=1015.0)
+add("tip", 1020.0, 3, "tip-body", parent_session_id="snap")
+
+
+class _Handler:
+    """Minimal handler the real JSON serializer (``api.helpers.j``) can drive."""
+
+    def __init__(self):
+        self.status = None
+        self.headers = {}
+        self.wfile = io.BytesIO()
+
+    def send_response(self, status):
+        self.status = status
+
+    def send_header(self, key, value):
+        self.headers[key] = value
+
+    def end_headers(self):
+        pass
+
+
+def run(query):
+    handler = _Handler()
+    routes._handle_sessions_search(handler, urlparse(query))
+    body = json.loads(handler.wfile.getvalue().decode("utf-8"))
+    rows = body["sessions"]
+    return {
+        "ids": sorted(row.get("session_id") for row in rows),
+        "flagged": sorted(row.get("session_id") for row in rows if any(m in row for m in MARKERS)),
+        "match_types": {row.get("session_id"): row.get("match_type") for row in rows},
+    }
+
+
+print(json.dumps({
+    "empty": run("/api/sessions/search?q="),
+    "title": run("/api/sessions/search?q=snap"),
+    "content_snapshot": run("/api/sessions/search?q=visible-body"),
+    "content_superseded": run("/api/sessions/search?q=historical-body"),
+}))
 '''
 
 
 def test_reexposed_snapshot_survives_the_real_payload_builder(tmp_path):
-    """The exemption has to hold where the collapse is actually invoked.
+    """The exemption has to hold in BOTH sidebar projections.
 
     Greptile's point on the first finding: the helper test hands the collapse a
     flag the real caller never delivers.  This drives a real ``state.db``
     through ``all_sessions()`` and ``_build_session_list_cache_payload()``, so
     the row reaching the collapse is the one the server really sends.
+
+    The builder feeds the SAME row dictionaries to the visible and the
+    archived-inclusive projections and collapses the visible list first.  A
+    collapse that pops the exemption off those shared dicts then hides ``mid``
+    from the archived view.  Both projections must keep the whole lineage, and
+    neither response may serialize an internal marker.
     """
-    import subprocess
+    result = _run_probe(_PAYLOAD_PROBE, tmp_path)
 
-    home = tmp_path / "home"
-    state = tmp_path / "webui"
-    (state / "sessions").mkdir(parents=True)
-    home.mkdir()
-    env = {
-        **os.environ,
-        "HOME": str(tmp_path),
-        "HERMES_HOME": str(home),
-        "HERMES_BASE_HOME": str(home),
-        "HERMES_WEBUI_STATE_DIR": str(state),
-        "HERMES_WEBUI_ISOLATED_PROFILE": "0",
-        "HERMES_DISABLE_LAZY_INSTALLS": "1",
-        "HERMES_WEBUI_TEST_NETWORK_BLOCK": "1",
-    }
-    proc = subprocess.run(
-        [sys.executable, "-c", _PAYLOAD_PROBE, str(home), str(tmp_path)],
-        cwd=Path(__file__).resolve().parent.parent,
-        env=env, capture_output=True, text=True, timeout=180,
-    )
-    assert proc.returncode == 0, proc.stderr[-4000:]
-    ids = json.loads(proc.stdout.strip().splitlines()[-1])
+    # Positive control: the default (visible-only) projection.
+    assert result["default"]["ids"] == ["mid", "snap", "tip"], result
+    assert result["default"]["flagged"] == [], result
+    # include_archived must not consume the snapshot exemption.
+    assert result["archived"]["ids"] == ["mid", "snap", "tip"], result
+    assert result["archived"]["flagged"] == [], result
 
-    assert ids == ["mid", "snap", "tip"], (
-        "A deliberately re-exposed fuller snapshot must leave its whole lineage "
-        f"in the sidebar payload.  Got: {ids}"
-    )
+
+def test_search_response_never_serializes_the_internal_marker(tmp_path):
+    """``/api/sessions/search`` copies whole rows; the transient marker must not ride along.
+
+    ``all_sessions()`` stamps ``_lineage_collapse_exempt`` on a deliberately
+    re-exposed snapshot so the sidebar collapse leaves that lineage alone.  The
+    list endpoint projects rows through a field allowlist, but search returns
+    the copied row, so every branch (empty query, title match, content match)
+    has to strip the marker at the response boundary.  Historical content that
+    survives only in a superseded segment must still be findable.
+    """
+    result = _run_probe(_SEARCH_PROBE, tmp_path)
+
+    # The re-exposed snapshot is in every result set; it must carry no marker.
+    assert result["empty"]["ids"] == ["mid", "snap", "tip"], result
+    assert result["empty"]["flagged"] == [], result
+    assert result["title"]["ids"] == ["snap"], result
+    assert result["title"]["flagged"] == [], result
+    assert result["content_snapshot"]["ids"] == ["snap"], result
+    assert result["content_snapshot"]["flagged"] == [], result
+    assert result["content_snapshot"]["match_types"]["snap"] == "content", result
+    # A historical content match in a superseded segment is still returned.
+    assert result["content_superseded"]["ids"] == ["mid"], result
+    assert result["content_superseded"]["flagged"] == [], result
+    assert result["content_superseded"]["match_types"]["mid"] == "content", result
