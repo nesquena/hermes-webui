@@ -1756,6 +1756,13 @@ def _owner_bound_personality_config(session, fallback: Optional[dict]) -> Option
     #3961): a reference the owner does not define stays a literal instead of
     borrowing a server or another profile's value.
 
+    The read stays on the same ``get_config_for_profile_home`` path that
+    produces ``_cfg`` so every supported configuration channel remains intact:
+    an ambient/in-memory config, an owning-home override, and a missing home
+    (``{}`` — a home that no longer exists owns no personalities, so no
+    built-in default is invented for it). Only the direct profile-file read is
+    asked to bind the profile's own env (``bind_profile_env``).
+
     Root/default sessions keep *fallback* -- the ambient reader is already
     bound to the launch-time env snapshot (``api.paths.STARTUP_ENV``).
     """
@@ -1764,16 +1771,17 @@ def _owner_bound_personality_config(session, fallback: Optional[dict]) -> Option
         return fallback
     try:
         from api import profiles as _profiles
-        from api.config import _apply_config_defaults
+        from api.config import get_config_for_profile_home
+
         if _profiles._is_root_profile(profile_name):
             return fallback
         home = _profiles.get_hermes_home_for_profile(profile_name)
-        cfg = _profiles.load_profile_config(home)
+        cfg = get_config_for_profile_home(
+            home, isolate_config_override=True,
+            allow_root_config_override=False, bind_profile_env=True,
+        )
         if not isinstance(cfg, dict):
             return fallback
-        # Same shape the unbound reader returned: built-in personalities stay
-        # available to a named owner that defines only its own.
-        _apply_config_defaults(cfg)
         return cfg
     except Exception:
         logger.debug(

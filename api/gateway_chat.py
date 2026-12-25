@@ -2428,33 +2428,30 @@ def _gateway_personality_config_for_session(session) -> dict:
     under the very same name. An owned-but-empty config therefore stays empty.
 
     The session's own profile home is the same ownership input the embedded
-    worker uses (``api/streaming.py``), but this instruction read is stricter:
-    it never uses the thread-local/process-active resolver or an external
-    ``HERMES_CONFIG_PATH``. A home that cannot be read owns an empty config
-    rather than the ambient one, so an unusable owner degrades to "no
-    personality" instead of "someone else's personality".
-
-    The reader is ``api.profiles.load_profile_config``: it reads only the
-    owner's ``config.yaml`` and expands ``${VAR}`` references under that
-    profile's ``profile_env_binding`` with process-environment fallback
-    blocked. That is stricter than the endpoint/settings resolver, which keeps
-    its ambient ``HERMES_CONFIG_PATH`` authority. Personality definitions
-    therefore always come from the owner home's own file and environment,
-    including for root/default sessions.
+    worker uses (``api/streaming.py``), and it reads through the same owner
+    config reader: ``get_config_for_profile_home(..., isolate_config_override=
+    True, allow_root_config_override=False, bind_profile_env=True)``. That
+    keeps the supported configuration channels (an ambient/in-memory config
+    and an override that lives inside the owning home) while dropping every
+    fast path that belongs to another profile and the root profile's external
+    ``HERMES_CONFIG_PATH`` authority; a home that cannot be read owns an empty
+    config rather than the ambient one, so an unusable owner degrades to "no
+    personality" instead of "someone else's personality". ``bind_profile_env``
+    expands ``${VAR}`` under the owning profile's ``profile_env_binding`` with
+    process-environment fallback blocked, so personality definitions always
+    come from the owner home's own file and environment.
     """
-    from pathlib import Path
-
     from api import profiles as _profiles
-    from api.config import _apply_config_defaults
+    from api.config import get_config_for_profile_home
 
     try:
         home = _profiles.get_hermes_home_for_profile(str(getattr(session, "profile", None) or ""))
-        if not Path(home).expanduser().exists():
-            return {}
-        cfg = _profiles.load_profile_config(home)
+        cfg = get_config_for_profile_home(
+            home, isolate_config_override=True,
+            allow_root_config_override=False, bind_profile_env=True,
+        )
         if not isinstance(cfg, dict):
             return {}
-        _apply_config_defaults(cfg)
     except Exception:
         logger.debug(
             "gateway personality: could not read the config owned by session profile %r; "

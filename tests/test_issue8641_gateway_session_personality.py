@@ -16,6 +16,7 @@ actually puts on the wire -- not on the helper in isolation.
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import ExitStack
 import json
 import queue
 import sys
@@ -857,7 +858,8 @@ class _FakeSession:
         return "/tmp/fake-8641.json"
 
 
-def _embedded_ephemeral_prompt(personality, cfg, tag="a"):
+def _embedded_ephemeral_prompt(personality, cfg, tag="a", profile=None,
+                               mock_owner_reader=True):
     """Run one embedded WebUI turn; return the agent's ephemeral system prompt."""
     captured = {}
     # A fresh session id per call: the SESSION_AGENT_CACHE would otherwise hand
@@ -876,6 +878,7 @@ def _embedded_ephemeral_prompt(personality, cfg, tag="a"):
     fake_session.session_id = f"sess-8641-embedded-{tag}"
     fake_session.active_stream_id = f"stream-8641-embedded-{tag}"
     fake_session.personality = personality
+    fake_session.profile = profile
 
     fake_rt_module = types.ModuleType("hermes_cli.runtime_provider")
     fake_rt_module.resolve_runtime_provider = mock.Mock(return_value={
@@ -910,13 +913,16 @@ def _embedded_ephemeral_prompt(personality, cfg, tag="a"):
     }
     _saved_modules = {name: sys.modules.get(name) for name in _patched_modules}
 
-    with mock.patch.object(streaming, "get_session", return_value=fake_session), \
-         mock.patch.object(streaming, "_get_ai_agent", return_value=Agent), \
-         mock.patch.object(streaming, "resolve_model_provider",
-                           return_value=("gpt-4o", "openai-codex", None)), \
-         mock.patch("api.config.get_config", return_value=cfg), \
-         mock.patch("api.config.get_config_for_profile_home", return_value=cfg), \
-         mock.patch("api.config._resolve_cli_toolsets", return_value=[]):
+    with ExitStack() as stack:
+        stack.enter_context(mock.patch.object(streaming, "get_session", return_value=fake_session))
+        stack.enter_context(mock.patch.object(streaming, "_get_ai_agent", return_value=Agent))
+        stack.enter_context(mock.patch.object(streaming, "resolve_model_provider",
+                                              return_value=("gpt-4o", "openai-codex", None)))
+        stack.enter_context(mock.patch("api.config.get_config", return_value=cfg))
+        if mock_owner_reader:
+            stack.enter_context(mock.patch("api.config.get_config_for_profile_home",
+                                           return_value=cfg))
+        stack.enter_context(mock.patch("api.config._resolve_cli_toolsets", return_value=[]))
         try:
             sys.modules.update(_patched_modules)
             streaming.STREAMS[fake_session.active_stream_id] = queue.Queue()
@@ -994,3 +1000,50 @@ def test_gateway_personality_is_not_duplicated_into_saved_history(tmp_path, monk
         for p in sorted((tmp_path / "sessions").glob("*.json"))
     )
     assert "Answer in one short sentence." not in saved
+
+
+# ── the embedded worker reads the owner config through the shared reader ──
+
+def test_embedded_turn_named_owner_uses_the_config_selected_for_its_owner():
+    """The embedded personality read stays on the owner-config reader.
+
+    ``_cfg`` (and every test/model double that pins it) answers through
+    ``get_config_for_profile_home``. A named session's personality must come
+    from that same selected config instead of a second, unrelated loader.
+    """
+    cfg = _cfg(dict(PERSONALITIES))
+
+    prompt = _embedded_ephemeral_prompt(
+        "analyst", cfg, tag="named-owner", profile="owner-a"
+    )
+
+    assert "Lead with the evidence." in prompt
+    assert "Tone: measured" in prompt
+
+
+def test_embedded_turn_missing_named_home_defines_no_personality(tmp_path, monkeypatch):
+    """A named home that no longer exists owns NO personalities, embedded too.
+
+    ``get_config_for_profile_home`` answers ``{}`` for a home it cannot read,
+    and the turn then carries no personality. The integration read the owner
+    file through a second loader, which filled that missing home with the
+    built-in defaults and injected ``concise`` for a dangling owner.
+    """
+    from api import profiles as profiles_mod
+
+    base = tmp_path / "base-home-8641"
+    (base / "profiles").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(profiles_mod, "_DEFAULT_HERMES_HOME", base)
+    profiles_mod._invalidate_root_profile_cache()
+    profiles_mod._invalidate_list_profiles_cache()
+    monkeypatch.setattr(profiles_mod, "_active_profile", "default")
+    monkeypatch.setattr(profiles_mod._tls, "profile", None, raising=False)
+
+    cfg = _cfg(dict(PERSONALITIES))
+    prompt = _embedded_ephemeral_prompt(
+        "concise", cfg, tag="missing-home", profile="ghost-8641",
+        mock_owner_reader=False,
+    )
+
+    assert "You are a concise assistant" not in prompt
+    assert "WebUI progress guidance" in prompt
