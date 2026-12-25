@@ -4323,19 +4323,86 @@ function _currentLoadedRenderableMessageCount(){
   return count;
 }
 
+function _isEmptyPartialActivityMessage(m){
+  if(!m||typeof m!=='object') return false;
+  if(m.role!=='assistant'||!m._partial) return false;
+  const content=m.content==null?'':m.content;
+  if(typeof content==='string') return !content.trim();
+  if(Array.isArray(content)){
+    for(const part of content){
+      if(part&&typeof part==='object'){
+        if(part.type==='text'&&String(part.text||part.content||'').trim()) return false;
+        continue;
+      }
+      if(String(part||'').trim()) return false;
+    }
+    return true;
+  }
+  return !String(content).trim();
+}
+
+function _messageCountsTowardWindowLimit(m){
+  // Mirror api/routes.py:_message_counts_as_renderable_for_window() so
+  // frontend msg_limit widths match the server's window accounting (counting
+  // non-tool rows such as context-compaction summaries, while excluding hidden
+  // tool rows, delegation_wakeup rows, empty partial activity rows, and
+  // display-only client rows).
+  if(!m||typeof m!=='object') return false;
+  if(m._displayOnlyRow) return false;
+  if(m._source==='delegation_wakeup') return false;
+  if(_isEmptyPartialActivityMessage(m)) return false;
+  const role=String(m.role||'').trim().toLowerCase();
+  return !!(role&&role!=='tool');
+}
+
+function _currentLoadedWindowRowCount(){
+  let count=0;
+  for(const m of (S.messages||[])){
+    if(_messageCountsTowardWindowLimit(m)) count++;
+  }
+  return count;
+}
+
+function _sessionReloadMessageKey(m){
+  if(!m||!m.role) return '';
+  const ts=m._ts||m.timestamp||'';
+  let body='';
+  if(typeof m.content==='string') body=m.content;
+  else if(Array.isArray(m.content)){
+    try{ body=m.content.map(p=>(p&&typeof p==='object')?(p.text||p.input_text||'')||'':String(p||'')).join('').slice(0,160); }catch(_){ body=''; }
+  }
+  return `${m.role}|${ts}|${body.slice(0,160)}`;
+}
+
 function _captureSameSessionForceReloadHint(sid){
   const loadedRenderableCount=_currentLoadedRenderableMessageCount();
+  const loadedWindowCount=typeof _currentLoadedWindowRowCount==='function'
+    ? _currentLoadedWindowRowCount()
+    : loadedRenderableCount;
   const loadedMessageCount=Array.isArray(S.messages)?S.messages.length:0;
   const knownMessageCount=Number(S.session&&S.session.session_id===sid&&S.session.message_count)||loadedMessageCount;
-  if(!sid || (loadedRenderableCount<=0 && loadedMessageCount<=0)){
+  const knownGeneration=(S.session&&S.session.session_id===sid&&Number.isSafeInteger(S.session.transcript_generation))
+    ? S.session.transcript_generation
+    : null;
+  const oldestIdx=(typeof _oldestIdx==='number'&&Number.isSafeInteger(_oldestIdx)&&_oldestIdx>=0)
+    ? _oldestIdx
+    : 0;
+  const firstMessageKey=(Array.isArray(S.messages)&&S.messages.length>0&&typeof _sessionReloadMessageKey==='function')
+    ? _sessionReloadMessageKey(S.messages[0])
+    : '';
+  if(!sid || (loadedRenderableCount<=0 && loadedWindowCount<=0 && loadedMessageCount<=0)){
     _sameSessionForceReloadHint=null;
     return;
   }
   _sameSessionForceReloadHint={
     session_id:sid,
     loaded_renderable_count:loadedRenderableCount,
+    loaded_window_count:loadedWindowCount,
     loaded_message_count:loadedMessageCount,
     message_count:knownMessageCount,
+    transcript_generation:knownGeneration,
+    oldest_idx:oldestIdx,
+    first_message_key:firstMessageKey,
     truncated:!!_messagesTruncated,
   };
 }
@@ -4349,13 +4416,22 @@ function _messageReloadLimitForSession(sid){
   const hint=_sameSessionForceReloadHint;
   if(hint&&hint.session_id===sid){
     const loadedRenderableCount=Math.max(0,Number(hint.loaded_renderable_count)||0);
+    const loadedWindowCount=Math.max(0,Number(hint.loaded_window_count)||0);
     const loadedMessageCount=Math.max(0,Number(hint.loaded_message_count)||0);
-    if(loadedRenderableCount>0 || loadedMessageCount>0){
-      if(!hint.truncated) return null;
+    if(loadedRenderableCount>0 || loadedWindowCount>0 || loadedMessageCount>0){
       const previousMessageCount=Math.max(0,Number(hint.message_count)||0);
+      if(!hint.truncated && (previousMessageCount<=0 || loadedMessageCount>=previousMessageCount)) return null;
       const currentMessageCount=Math.max(0,Number(S.session&&S.session.session_id===sid&&S.session.message_count)||0);
       const appendedMessageCount=Math.max(0,currentMessageCount-previousMessageCount);
-      return Math.max(_INITIAL_MSG_LIMIT,loadedRenderableCount,loadedMessageCount+appendedMessageCount);
+      // msg_limit counts non-tool window rows on the backend (see
+      // api/routes.py:_message_counts_as_renderable_for_window). Using raw
+      // loadedMessageCount (which includes hidden role="tool" rows) causes
+      // exponential window growth across refreshes until reloadLimit exceeds
+      // _msgLimitMax and drops msg_limit entirely.
+      const baseWindowCount=loadedWindowCount>0
+        ? loadedWindowCount
+        : (loadedRenderableCount>0 ? loadedRenderableCount : loadedMessageCount);
+      return Math.max(_INITIAL_MSG_LIMIT,baseWindowCount+appendedMessageCount);
     }
   }
   return _INITIAL_MSG_LIMIT;
@@ -4415,6 +4491,9 @@ async function _ensureMessagesLoaded(sid, opts) {
   }
   // Fetch session messages with a tail window for fast initial load.
   const reloadLimit = _messageReloadLimitForSession(sid); // defaults to _INITIAL_MSG_LIMIT
+  const reloadHint = (typeof _sameSessionForceReloadHint !== 'undefined' && _sameSessionForceReloadHint && _sameSessionForceReloadHint.session_id === sid)
+    ? _sameSessionForceReloadHint
+    : null;
   // A reload window above the server's msg_limit ceiling would be clamped by
   // the backend (returning only the last _MSG_LIMIT_MAX rows), which can
   // silently SHRINK an already-loaded transcript that had more than the ceiling
@@ -4422,7 +4501,26 @@ async function _ensureMessagesLoaded(sid, opts) {
   // window exceeds the ceiling, fall back to the bare full-transcript request
   // (no msg_limit / no expand_renderable) so a same-session refresh never drops
   // already-loaded older rows (Codex gate #6154, silent row-loss).
-  const boundedReloadLimit = (reloadLimit && reloadLimit <= _msgLimitMax) ? reloadLimit : null;
+  //
+  // However, when a truncated session had `loaded_window_count <= _msgLimitMax`
+  // and `reloadLimit > _msgLimitMax` only because raw `appendedMessageCount`
+  // includes a burst of hidden tool rows, probe with `msg_limit=_msgLimitMax`
+  // first. If the bounded response's `_messages_offset` still covers
+  // `reloadHint.oldest_idx`, no loaded history was displaced and we avoid
+  // downloading the entire transcript; only if `_messages_offset` moved past
+  // `reloadHint.oldest_idx` do we fall back to the bare full-transcript fetch.
+  const probeBoundedOverCeiling = !!(
+    reloadLimit &&
+    reloadLimit > _msgLimitMax &&
+    reloadHint &&
+    reloadHint.truncated === true &&
+    Number.isSafeInteger(reloadHint.oldest_idx) &&
+    reloadHint.oldest_idx > 0 &&
+    Math.max(0, Number(reloadHint.loaded_window_count) || 0) <= _msgLimitMax
+  );
+  const boundedReloadLimit = (reloadLimit && reloadLimit <= _msgLimitMax)
+    ? reloadLimit
+    : (probeBoundedOverCeiling ? _msgLimitMax : null);
   const reloadLimitParam = boundedReloadLimit ? `&msg_limit=${boundedReloadLimit}` : '';
   // Older frontends used expand_renderable=1 to request visible-row expansion.
   // The server now counts msg_limit by visible transcript rows by default; keep
@@ -4434,6 +4532,20 @@ async function _ensureMessagesLoaded(sid, opts) {
       `/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0${reloadLimitParam}${expandParam}`,
       {timeoutMs:120000}
     );
+    if (probeBoundedOverCeiling && _ownsLoad() && data && data.session) {
+      const respTruncated = !!data.session._messages_truncated;
+      const hasOffset = typeof data.session._messages_offset === 'number' && Number.isSafeInteger(data.session._messages_offset);
+      const respOffset = hasOffset ? data.session._messages_offset : 0;
+      const respGen = data.session.transcript_generation;
+      const sameGeneration = reloadHint.transcript_generation == null ||
+        (Number.isSafeInteger(respGen) && respGen === reloadHint.transcript_generation);
+      if (respTruncated && sameGeneration && (!hasOffset || respOffset > reloadHint.oldest_idx)) {
+        data = await api(
+          `/api/session?session_id=${encodeURIComponent(sid)}&messages=1&resolve_model=0`,
+          {timeoutMs:120000}
+        );
+      }
+    }
   } finally {
     if (_ownsLoad()) _clearSameSessionForceReloadHint(sid);
   }
@@ -4449,6 +4561,28 @@ async function _ensureMessagesLoaded(sid, opts) {
   // toast on every mobile message (SSE/visibility events trigger this reload path
   // more aggressively on mobile).
   let msgs = (data.session.messages || []).filter(m => m && m.role);
+  if (
+    probeBoundedOverCeiling &&
+    reloadHint &&
+    _oldestIdx < reloadHint.oldest_idx &&
+    reloadHint.first_message_key &&
+    typeof _sessionReloadMessageKey === 'function'
+  ) {
+    const respGen = data.session.transcript_generation;
+    const sameGeneration = reloadHint.transcript_generation == null ||
+      (Number.isSafeInteger(respGen) && respGen === reloadHint.transcript_generation);
+    const sliceAt = reloadHint.oldest_idx - _oldestIdx;
+    if (
+      sameGeneration &&
+      sliceAt > 0 &&
+      sliceAt < msgs.length &&
+      _sessionReloadMessageKey(msgs[sliceAt]) === reloadHint.first_message_key
+    ) {
+      msgs = msgs.slice(sliceAt);
+      _oldestIdx = reloadHint.oldest_idx;
+      _messagesTruncated = true;
+    }
+  }
   // Skip _syncToolCalls when INFLIGHT exists — the INFLIGHT restore path
   // (loadSession line ~871) will overwrite S.toolCalls from INFLIGHT[sid].toolCalls.
   // Clearing here and then overwriting is wasteful, and if S.busy becomes true
@@ -5386,7 +5520,11 @@ async function _loadOlderMessages() {
     //    bounded and never hits the ceiling, so the head stays reachable for
     //    arbitrarily long transcripts. (This is the same paging request the
     //    race-fallback below uses, proven correct there.)
-    const requestedLimit = Math.max(_INITIAL_MSG_LIMIT, (S.messages || []).length + _INITIAL_MSG_LIMIT);
+    const loadedWindowCount = typeof _currentLoadedWindowRowCount === 'function'
+      ? _currentLoadedWindowRowCount()
+      : 0;
+    const currentWindowBase = loadedWindowCount > 0 ? loadedWindowCount : (S.messages || []).length;
+    const requestedLimit = Math.max(_INITIAL_MSG_LIMIT, currentWindowBase + _INITIAL_MSG_LIMIT);
     const useBeforePaging = requestedLimit >= _msgLimitMax;
     const data = useBeforePaging
       ? await api(
