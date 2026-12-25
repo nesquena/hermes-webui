@@ -300,6 +300,24 @@ def test_display_projection_keeps_native_identity_without_inventing_merge_id():
     assert "id" not in rows[0]  # state.db cold reads do not synthesize this either
 
 
+def test_terminal_receipt_persisted_turn_rides_on_canonical_snapshot(protocol, monkeypatch):
+    client = Client()
+    persisted_turn = {
+        "row_ids": [7, 8],
+        "complete": True,
+        "user_row_id": 7,
+        "final_assistant_row_id": 8,
+    }
+    client.result = {"final_response": "original session reply", "persisted_turn": persisted_turn}
+    @asynccontextmanager
+    async def connect(home):
+        yield client
+    monkeypatch.setattr(sessions, "connect_local", connect)
+    instance, _, _ = relay()
+    assert asyncio.run(instance.run()) == ("original session reply", {})
+    assert instance.snapshot["persisted_turn"] == persisted_turn
+
+
 def test_distinct_clarification_ids_do_not_collapse_equal_questions():
     from api import clarify
     sid = "canonical-clarify-identity-test"
