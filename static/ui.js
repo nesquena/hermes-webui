@@ -9066,6 +9066,15 @@ let _lastMessageScrollIntentMs=-Infinity;
 const MESSAGE_KEY_SCROLL_INTENT_SUPPRESS_MS=1200;
 let _lastMessageKeyScrollIntentMs=-Infinity;
 let _newMessageCueVisible=false;
+// #8839: tail state the reader is presumed to have already seen. A real
+// reply can land a moment BEFORE a render starts (idle append: the caller
+// pushes and renders synchronously), so comparing only against the render's
+// pre-wipe snapshot misses it — the snapshot already contains the new tail.
+// The seen-baseline is what the reader last had in view: it advances when the
+// reader is at/near the bottom, when a cue was shown, and on session switch /
+// stream start (set to null so the next render adopts the new transcript
+// without raising).
+let _messageTailStateSeen=null;
 let _lastMessageRenderAt=-Infinity;
 function _recentMessageRenderArtifactWindow(ms){
   return performance.now()-_lastMessageRenderAt<(ms||1400);
@@ -9233,13 +9242,46 @@ function _clearNewMessageScrollCue(){
   _newMessageCueVisible=false;
   _syncScrollToBottomCue(false,{newMessage:false});
 }
+// #9429 review: the scroll handler's near-tail branch clears the arrival cue,
+// so it must adopt what is at the tail as seen too. It was the only
+// cue-clearing path that never re-baselined: a reader who manually scrolled
+// back to the tail could later have a measurement/jump render compare against
+// a stale witness and raise "New message" for text already read. Adopting
+// only re-baselines content already on screen — a genuinely new arrival still
+// advances past this witness and raises normally.
+function _markMessageTailCaughtUp(bottomDistance){
+  // #9429 review, both rounds: the cue is cleared across the whole near-tail
+  // band (existing behaviour — the pill is recoverable on the next render),
+  // but the seen-baseline advances ONLY within the same 80px band the other
+  // baseline updates use. An 81–249px reader may not have the newest row in
+  // view, and consuming an arrival there is irreversible: a reply whose first
+  // render stayed under the growth gate would never raise its cue again.
+  _clearNewMessageScrollCue();
+  if(!(Number(bottomDistance)<=80)) return;
+  if(typeof _messageTailStateSeen!=='undefined'&&typeof _messageScrollTailState==='function') _messageTailStateSeen=_messageScrollTailState();
+}
 function _maybeShowNewMessageScrollCue(scrollSnapshot){
   const el=document.getElementById('messages');
   if(!el||!scrollSnapshot) return;
   const previousHeight=Number(scrollSnapshot.scrollHeight)||0;
   const distance=el.scrollHeight-el.scrollTop-el.clientHeight;
-  if(el.scrollHeight>previousHeight+24 && distance>80) _showNewMessageScrollCue();
+  // #8839: growth alone is not arrival. Require the transcript TAIL to have
+  // advanced — either during this render (snapshot witness) or since the
+  // reader last had it in view (seen-baseline witness) — before reading a
+  // taller transcript as "New message": mounting older history, re-measuring
+  // rows and the blank-viewport recovery's nested render all grow scrollHeight
+  // while the tail is untouched. The distance/growth thresholds are unchanged;
+  // this only removes the geometry-only false cue.
+  const contentAdvanced=_messageScrollContentAdvanced(scrollSnapshot);
+  let cueShown=false;
+  if(el.scrollHeight>previousHeight+24 && distance>80 && contentAdvanced){ _showNewMessageScrollCue(); cueShown=true; }
   else _syncScrollToBottomCue(distance>80,{newMessage:_newMessageCueVisible});
+  // Advance the seen-baseline ONLY when the reader is at/near the tail (they can
+  // see the newest row) or the arrival was actually reported. Advancing on
+  // "content advanced" alone would consume an arrival whose own render happened
+  // to shrink / stay under the growth gate (virtual window re-derivation), and
+  // the next render — the one with real growth — would then read as unchanged.
+  if(typeof _messageTailStateSeen!=='undefined'&&(distance<=80||cueShown)) _messageTailStateSeen=_messageScrollTailState();
 }
 if(typeof document!=='undefined'){
   document.addEventListener('wheel',_recordNonMessageScrollIntent,{capture:true,passive:true});
@@ -9258,6 +9300,9 @@ if(typeof document!=='undefined'){
 function _resetScrollDirectionTracker(){
   _cancelMessageJumpScroll();
   _clearNewMessageScrollCue();
+  // #8839: a new transcript adopts its own tail on the first cue check instead
+  // of comparing against the previous chat's.
+  _messageTailStateSeen=null;
   _lastScrollTop=null;
   _lastMessageClientHeight=null;
   _lastMessageScrollHeight=null;
@@ -9287,6 +9332,17 @@ function _resetStreamScrollFollow(){
   // undo them and silently disable auto-follow for the new stream.
   _cancelBottomSettle();
   _clearNewMessageScrollCue();
+  // #8839 review (#9429): adopt the tail as it stands when the stream starts —
+  // this is the PRE-ARRIVAL witness. Tokens and the settled reply that land
+  // afterwards are judged against it, so a reply that completes before the
+  // terminal render still reads as an arrival at settlement. Clearing to null
+  // here deferred adoption to _advanceMessageTailStateSeen()'s null-baseline
+  // branch AFTER the terminal render; that branch then marked the unseen
+  // completed reply as seen and _messageScrollContentAdvanced() found both the
+  // render snapshot and the freshly adopted witness describing the already-
+  // arrived tail, leaving the pill on End for an unpinned reader (phone touch
+  // flow, virtualization off).
+  if(typeof _messageTailStateSeen!=='undefined'&&typeof _messageScrollTailState==='function') _messageTailStateSeen=_messageScrollTailState();
   _messageUserUnpinned=false;
   _scrollPinned=true;
   _nearBottomCount=0;
@@ -9599,7 +9655,13 @@ if(typeof window!=='undefined'){
         _nearBottomCount=0;
         _scrollPinned=false;
       }
-      if(nearBottom) _clearNewMessageScrollCue();
+      if(nearBottom){
+        // The scroll harnesses inject this listener body as a standalone
+        // function without the #9429 helper; degrade to the pre-fix
+        // clear-only behaviour there instead of throwing a ReferenceError.
+        if(typeof _markMessageTailCaughtUp==='function') _markMessageTailCaughtUp(bottomDistance);
+        else _clearNewMessageScrollCue();
+      }
       const showBottomButton=!_scrollPinned && el.scrollHeight-top-el.clientHeight>80;
       _syncScrollToBottomCue(showBottomButton,{newMessage:_newMessageCueVisible});
       if(typeof _updateSessionStartJumpButton==='function') _updateSessionStartJumpButton();
@@ -10439,6 +10501,9 @@ function scrollToBottom(){
   _clearNewMessageScrollCue();
   _scrollPinned=true;
   _messageUserUnpinned=false;
+  // #8839: an explicit pin-to-bottom means the reader is looking at the tail —
+  // re-baseline it so content they have in view never raises later.
+  if(typeof _messageTailStateSeen!=='undefined') _messageTailStateSeen=_messageScrollTailState();
   // Write scrollTop once synchronously to anchor the viewport, then let
   // ResizeObserver settle handle any late layout growth (Prism, KaTeX,
   // Mermaid, images).  Using force=false so the observer runs — force=true
@@ -21626,6 +21691,113 @@ function _hydrateIdLinkedHistoricalToolScenes(messages, options){
   return hydrated;
 }
 
+// #8839: a taller transcript is not a new message. Mounting older history,
+// re-measuring rows and re-windowing the virtual list all grow scrollHeight
+// without any reply arriving, and the cue's growth heuristic could not tell
+// those renders apart from a real one. Real content can only appear at the
+// transcript TAIL: a reply extends the newest stored message (or, while it is
+// still streaming, grows the live turn's text, which is where tokens land
+// before the message is persisted). A render that only mounts head-side rows
+// changes neither, so the state captured before a render is identical after it.
+//
+// The stored tail's identity deliberately excludes the raw index (a prepend
+// shifts it) and is completed by the message COUNT, which distinguishes three
+// shapes that all move the tail:
+//   - append / replace (count grew or held): the newest row is new content;
+//   - prepend (count grew, tail identical): older history, NOT an arrival;
+//   - undo / truncation / a refresh reverting optimistic rows (count shrank):
+//     the tail was replaced by something OLDER, never an arrival.
+// Imported rows often carry no id at all, so the tail's role, text length and
+// text hash stand in for the id there.
+function _messageScrollTailIdentity(message){
+  if(message&&typeof message==='object'){
+    for(const key of ['message_id','id','local_id']){
+      const value=message[key];
+      if(typeof value==='string'&&value.trim()) return 'id:'+value.trim();
+      if(typeof value==='number'&&Number.isFinite(value)) return 'id:'+String(value);
+    }
+  }
+  let text='';
+  if(message&&typeof message==='object'){
+    const content=message.content;
+    if(typeof content==='string') text=content;
+    else if(Array.isArray(content)) text=content.filter(part=>part&&typeof part==='object'&&part.type==='text').map(part=>String(part.text||'')).join('\n');
+  }
+  let hash=2166136261;
+  for(let i=0;i<text.length;i++){ hash^=text.charCodeAt(i); hash=Math.imul(hash,16777619)>>>0; }
+  return `text:${String((message&&message.role)||'')}:${text.length}:${hash.toString(16)}`;
+}
+function _messageScrollTailState(){
+  // textContent (not innerText) keeps this off the layout path: the cue check
+  // already pays one scrollHeight read, and a streaming turn re-renders many
+  // times per second. Hidden worklog/anchor segments inflate the length, but
+  // that only makes the judge MORE sensitive — the failure mode that matters
+  // is missing a real reply, and extra sensitivity at worst re-raises a cue
+  // the pre-#8839 growth heuristic would have raised anyway.
+  let liveLength=-1;
+  if(typeof document!=='undefined'&&document&&typeof document.getElementById==='function'){
+    const live=document.getElementById('liveAssistantTurn');
+    if(live){
+      const text=(typeof live.textContent==='string')?live.textContent:'';
+      liveLength=text.length;
+    }
+  }
+  const messages=(typeof S!=='undefined'&&S&&Array.isArray(S.messages))?S.messages:[];
+  return {
+    count:messages.length,
+    tail:messages.length?_messageScrollTailIdentity(messages[messages.length-1]):'empty',
+    live:liveLength,
+  };
+}
+function _messageScrollTailStateAdvanced(base,current){
+  if(!base||!current||typeof base!=='object'||typeof current!=='object') return null;
+  // The live streamed turn is where tokens land before persistence: any change
+  // there is real content.
+  if(base.live!==current.live) return true;
+  if(base.tail!==current.tail) return current.count>=base.count;
+  return false;
+}
+function _messageScrollContentAdvanced(scrollSnapshot){
+  if(typeof _messageScrollTailState!=='function') return true;
+  const current=_messageScrollTailState();
+  // Two independent content witnesses, either is enough:
+  //  1. the render's own pre-wipe snapshot — catches a token that landed
+  //     WHILE the render ran (the stream/measurement coincidence the
+  //     _geometryOnly approach swallowed);
+  //  2. the seen-baseline — catches a reply that landed BEFORE the render
+  //     started (an idle append renders after the push, so its snapshot
+  //     already contains the new tail).
+  // Geometry-only growth changes neither witness, which is what keeps the
+  // jump/measurement/recovery renders from raising a false cue.
+  const snapshotState=(scrollSnapshot&&scrollSnapshot.tailState&&typeof scrollSnapshot.tailState==='object')?scrollSnapshot.tailState:null;
+  const seenState=(typeof _messageTailStateSeen!=='undefined'&&_messageTailStateSeen&&typeof _messageTailStateSeen==='object')?_messageTailStateSeen:null;
+  const bySnapshot=snapshotState?_messageScrollTailStateAdvanced(snapshotState,current):null;
+  const bySeen=seenState?_messageScrollTailStateAdvanced(seenState,current):null;
+  // No content witness at all (synthetic snapshots): keep the pre-#8839
+  // growth-only judgement rather than muting the cue for that caller.
+  if(bySnapshot===null&&bySeen===null) return true;
+  return bySnapshot===true||bySeen===true;
+}
+// #8839: mark the transcript tail as "already seen". Runs after every render's
+// scroll settle (see renderMessages' two call sites). Two cases advance:
+//  - first sight (`seen` is still null, e.g. right after boot / session switch
+//    / stream start): adopt whatever is at the tail — there is no earlier
+//    baseline to compare against, and the initial mount must not be judged;
+//  - the reader is at/near the tail (within 80px), so anything new there is in
+//    view and must not raise when they scroll away later.
+// Deliberately NOT advanced for an away reader with unchanged content: that
+// keeps the baseline behind any later arrival. And a reply whose own render
+// shrinks under the growth gate must not be consumed here either — the next
+// render with real growth still has to see it (the cue path advances only
+// when the cue was actually shown).
+function _advanceMessageTailStateSeen(){
+  if(typeof _messageTailStateSeen==='undefined'||typeof _messageScrollTailState!=='function') return;
+  if(_messageTailStateSeen===null){ _messageTailStateSeen=_messageScrollTailState(); return; }
+  const el=$('messages');
+  if(!el) return;
+  if(el.scrollHeight-el.scrollTop-el.clientHeight<=80) _messageTailStateSeen=_messageScrollTailState();
+}
+
 function _captureMessageScrollSnapshot(){
   const el=$('messages');
   if(!el) return null;
@@ -21643,6 +21815,9 @@ function _captureMessageScrollSnapshot(){
     inputGeneration:typeof _messageScrollInputGeneration==='number' ? _messageScrollInputGeneration : 0,
     pinned:readerAwayFromBottom?false:_shouldFollowMessagesOnDomReplace(),
     userUnpinned:readerAwayFromBottom?true:_messageUserUnpinned,
+    // #8839: the content state taken BEFORE this render, so its cue check can
+    // tell a reply that landed during the render from head-side growth.
+    tailState:(typeof _messageScrollTailState==='function')?_messageScrollTailState():null,
   };
 }
 function _messageScrollSnapshotInputChanged(snapshot){
@@ -22597,6 +22772,7 @@ function renderMessages(options){
       // #7591: capture ownership before the restore re-arms the latch.
       const recoveryOwnership=_captureMessageRecoveryOwnership();
       _scrollAfterMessageRender(preserveScroll, scrollSnapshot);
+      if(typeof _advanceMessageTailStateSeen==='function') _advanceMessageTailStateSeen();
       if(_maybeRecoverVirtualizedBlankViewport(options, preserveScroll, virtualWindow, recoveryOwnership)) return;
       _updateMessageVirtualMeasurements(renderVisWithIdx, renderVisibleIdxs, virtualWindow);
       requestAnimationFrame(()=>_postProcessWithAnchorSuppression(inner));
@@ -24370,6 +24546,8 @@ function renderMessages(options){
   // programmatic write from this render's own.
   const recoveryOwnership=_captureMessageRecoveryOwnership();
   _scrollAfterMessageRender(preserveScroll, scrollSnapshot);
+  // typeof guard: node harnesses extract renderMessages() without its helpers (#6717).
+  if(typeof _advanceMessageTailStateSeen==='function') _advanceMessageTailStateSeen();
   if(_maybeRecoverVirtualizedBlankViewport(options, preserveScroll, virtualWindow, recoveryOwnership)) return;
   // Apply syntax highlighting after DOM is built
   requestAnimationFrame(()=>_postProcessWithAnchorSuppression(inner));
