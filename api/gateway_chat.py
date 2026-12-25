@@ -1,6 +1,7 @@
 """Default-off Hermes Gateway bridge for browser-originated chat turns."""
 from __future__ import annotations
 
+import copy
 import http.client
 import json
 import logging
@@ -1292,6 +1293,40 @@ def _gateway_run_headers(session_id, api_key) -> dict:
     return headers
 
 
+def _gateway_runs_context_messages(session) -> list:
+    """Provider-context rows for a Runs request, reconciled with state.db.
+
+    A native turn (e.g. a background wake) can append its completion to
+    state.db while the idle sidecar keeps its earlier ``context_messages``;
+    display reconciliation shows it, so the next request must carry it too
+    (#8711). Reconciliation may enrich row dicts in place (``api_content``),
+    so it runs on a request-local view whose rows are detached copies; one
+    identity map keeps rows shared between ``messages`` and
+    ``context_messages`` shared in the view.
+    """
+    # Deliberately not reconciled: an empty context is a new session, a
+    # legacy/imported one with only ``messages`` (history is left to the
+    # gateway's own transcript) or a /clear (the caller's empty-history
+    # sentinel), exactly as before #8711.
+    if not getattr(session, "context_messages", None):
+        return []
+    from api.models import reconciled_state_db_messages_for_session
+
+    view = copy.copy(session)
+    copies = {}
+    for name in ("messages", "context_messages"):
+        rows = getattr(session, name, None)
+        if not isinstance(rows, list):
+            continue
+        detached = []
+        for row in rows:
+            if isinstance(row, dict):
+                row = copies.setdefault(id(row), dict(row))
+            detached.append(row)
+        setattr(view, name, detached)
+    return reconciled_state_db_messages_for_session(view, prefer_context=True) or []
+
+
 def _run_gateway_runs_api_streaming(
     session_id, msg_text, model, workspace, stream_id,
     base_url, api_key, prefill_messages, body_extras,
@@ -1348,7 +1383,7 @@ def _run_gateway_runs_api_streaming(
         # /clear leaves the gateway store intact, so its pre-clear transcript
         # resurrected wholesale).
         active_row_excluded = False
-        for entry in getattr(session, "context_messages", None) or []:
+        for entry in _gateway_runs_context_messages(session):
             if not isinstance(entry, dict):
                 continue
             if _active_turn_token_matches(entry, active_turn_identity):
