@@ -92,7 +92,8 @@ def _install_cron_jobs(monkeypatch, jobs_by_home, current_home):
     monkeypatch.setitem(sys.modules, "cron.jobs", cron_jobs)
 
 
-def test_crons_route_hides_other_profiles_by_default_but_reports_count(monkeypatch):
+@pytest.mark.parametrize("health", ["unavailable", "writable", "unwritable", "error"])
+def test_crons_route_hides_other_profiles_by_default_but_reports_count(monkeypatch, health):
     import api.profiles as profiles
     import api.routes as routes
 
@@ -103,6 +104,21 @@ def test_crons_route_hides_other_profiles_by_default_but_reports_count(monkeypat
         "beta-home": [{"id": "job-shared", "name": "Beta", "profile": None}],
     }
     _install_cron_jobs(monkeypatch, jobs_by_home, current_home)
+
+    probes = []
+
+    def probe_report(path):
+        probes.append(path)
+        if health == "error":
+            raise RuntimeError("private storage details")
+        return {"error": "private storage details"} if health == "unwritable" else None
+
+    if health != "unavailable":
+        store_health = types.ModuleType("cron.store_health")
+        store_health.probe_report = probe_report
+        monkeypatch.setitem(sys.modules, "cron.store_health", store_health)
+    else:
+        monkeypatch.setitem(sys.modules, "cron.store_health", None)
 
     class _Ctx:
         def __init__(self, home):
@@ -154,6 +170,11 @@ def test_crons_route_hides_other_profiles_by_default_but_reports_count(monkeypat
     assert body["jobs"][0]["read_only"] is False
     assert body["jobs"][1]["read_only"] is True
     assert body["jobs"][1]["profile"] is None
+    expected = {"writable": False, "unwritable": True}.get(health)
+    assert body["jobs"][0]["storage_paused"] is expected
+    assert body["jobs"][1]["storage_paused"] is None
+    assert probes == ([] if health == "unavailable" else [Path("alpha-home/cron")] * 2)
+    assert "private storage details" not in json.dumps(body)
 
 
 def test_crons_route_dedupes_root_aliases_by_resolved_home(monkeypatch):
