@@ -9718,6 +9718,19 @@ function _activityLastObservedAge(group){
   if(!Number.isFinite(stamp)||stamp<=0)return null;
   return Math.max(0,_activityNowSeconds()-stamp);
 }
+function _validatedLocaleTag(tag){
+  // Validate an interface locale once per distinct tag. Invalid results are
+  // cached too: a bad tag must not be re-probed for every transcript row.
+  const raw=(typeof tag==='string')?tag.trim():'';
+  if(!raw)return undefined;
+  const f=_validatedLocaleTag;
+  if(!f._cache)f._cache=new Map();
+  if(f._cache.has(raw))return f._cache.get(raw);
+  let loc;
+  try{ new Intl.DateTimeFormat(raw); loc=raw; }catch(_){ loc=undefined; }
+  f._cache.set(raw,loc);
+  return loc;
+}
 function _intlFormatter(locales, options){
   // Shared Intl.DateTimeFormat cache for per-row timestamp labels: building a
   // formatter per row dominated long-transcript renders. The browser's default
@@ -9737,29 +9750,40 @@ function _intlFormatter(locales, options){
   if(!fmt){ fmt=new Intl.DateTimeFormat(locales,options); f._cache.set(key,fmt); }
   return fmt;
 }
-function _activityClockLabel(ts){
+function _activityClockLabel(ts, locale){
   const stamp=Number(ts||_activityNowSeconds());
   if(!Number.isFinite(stamp)||stamp<=0)return'';
   try{
     const d=new Date(stamp*1000);
+    // #9224: render in the interface language, not the browser's default.
+    // The tag is _locale._speech (the BCP 47 tag setLocale() applies). The
+    // guard keeps this readable before i18n.js has booted and on pages that
+    // never load it (share.html); the shared validator keeps an invalid tag
+    // from throwing a RangeError out of a render path.
+    const loc=_validatedLocaleTag((typeof locale==='string'&&locale)?locale
+      :((typeof _locale==='undefined'||!_locale)?'':String(_locale._speech||'')));
     // Date's locale methods return "Invalid Date", whereas Intl.format throws.
-    if(isNaN(d.getTime()))return d.toLocaleTimeString([], {hour:'numeric',minute:'2-digit'});
+    if(isNaN(d.getTime()))return d.toLocaleTimeString(loc? [loc]:[], {hour:'numeric',minute:'2-digit'});
     const opts={hour:'numeric',minute:'2-digit'};
-    const fmt=typeof _intlFormatter==='function'?_intlFormatter([],opts):new Intl.DateTimeFormat([],opts);
+    const fmt=typeof _intlFormatter==='function'?_intlFormatter(loc? [loc]:[],opts):new Intl.DateTimeFormat(loc? [loc]:[],opts);
     return fmt.format(d);
   }catch(_){return'';}
 }
 // Full date+time label for the worklog event-time tooltip (title attr). Guards the
 // same valid-Date range as _timestampSeconds so a bad epoch never yields "Invalid
 // Date" in the tooltip. (#5739)
-function _activityFullClockLabel(ts){
+function _activityFullClockLabel(ts, locale){
   const stamp=Number(ts);
   if(!Number.isFinite(stamp)||stamp<=0||stamp>8.64e12)return'';
   try{
     const d=new Date(stamp*1000);
     if(isNaN(d.getTime()))return'';
+    // #9224: same interface-locale rule as _activityClockLabel -- the month
+    // names in this tooltip must match the interface language.
+    const loc=_validatedLocaleTag((typeof locale==='string'&&locale)?locale
+      :((typeof _locale==='undefined'||!_locale)?'':String(_locale._speech||'')));
     const opts={year:'numeric',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'};
-    const fmt=typeof _intlFormatter==='function'?_intlFormatter([],opts):new Intl.DateTimeFormat([],opts);
+    const fmt=typeof _intlFormatter==='function'?_intlFormatter(loc? [loc]:[],opts):new Intl.DateTimeFormat(loc? [loc]:[],opts);
     return fmt.format(d);
   }catch(_){return'';}
 }
@@ -16109,10 +16133,17 @@ function _fmtDateSep(d){
   // hwc: same strings as the sidebar day buckets, already in every locale.
   if(diffDays===0) return t('session_time_bucket_today');
   if(diffDays===1) return t('session_time_bucket_yesterday');
-  if(diffDays>0 && diffDays<7) return dStart.toLocaleDateString([], {weekday:'long'});
+  // #9204: format the weekday / short-date in the active interface language,
+  // not the browser's default locale. _locale._speech is the BCP 47 tag
+  // setLocale() applied (same source boot.js feeds SpeechRecognition.lang).
+  // Guard the read and use the shared validator: an unset or invalid tag falls
+  // back to the browser default so a bad tag can never throw a RangeError here.
+  const _sepLocale=_validatedLocaleTag((typeof _locale!=='undefined'&&_locale._speech)||'');
+  const _sepLocales=_sepLocale?[_sepLocale]:[];
+  if(diffDays>0 && diffDays<7) return dStart.toLocaleDateString(_sepLocales, {weekday:'long'});
   const opts={month:'short', day:'numeric'};
   if(todayStart.getFullYear()!==dStart.getFullYear()) opts.year='numeric';
-  return dStart.toLocaleDateString([], opts);
+  return dStart.toLocaleDateString(_sepLocales, opts);
 }
 const _ERR_MSG_RE=/^(?:\*\*error\b|error:|connection lost|no response received)/i;
 function _messageHasReasoningPayload(m){
@@ -20855,12 +20886,27 @@ function _formatMessageFooterTimestamp(tsVal){
   // offsets like India +0530 that Etc/GMT cannot express. Falls back to plain
   // toLocaleString when sessions.js hasn't loaded yet.
   const fmt=(typeof _formatInServerTz==='function')?_formatInServerTz:null;
+  // #9224: render the footer in the interface language, not the browser's
+  // default locale, so a German interface shows "12. Okt., 15:34" next to the
+  // "12. Okt." separator instead of mixing in "Oct 12, 3:34 PM".
+  //
+  // The tag is _locale._speech (the BCP 47 tag setLocale() applies). The
+  // guard keeps this readable before i18n.js has booted and on pages that
+  // never load it (share.html); the shared validator keeps an unset or invalid
+  // tag from throwing a RangeError out of a render path.
+  const loc=_validatedLocaleTag((typeof _locale==='undefined'||!_locale)?'':String(_locale._speech||''));
   if(_isSameLocalDay(date, now)){
     const opts={hour:'2-digit', minute:'2-digit'};
-    return fmt?fmt(date,opts):date.toLocaleTimeString([], opts);
+    if(fmt) return fmt(date,opts,loc);
+    // Fallback path (sessions.js not loaded yet): an invalid tag would throw
+    // a RangeError out of the render, so fall back to the browser default.
+    try{ return date.toLocaleTimeString(loc? [loc]:[], opts); }
+    catch(_){ return date.toLocaleTimeString([], opts); }
   }
   const opts={month:'short', day:'numeric', hour:'numeric', minute:'2-digit'};
-  return fmt?fmt(date,opts):date.toLocaleString([], opts);
+  if(fmt) return fmt(date,opts,loc);
+  try{ return date.toLocaleString(loc? [loc]:[], opts); }
+  catch(_){ return date.toLocaleString([], opts); }
 }
 function _compressionEngineForSession(){
   return String(
@@ -23146,7 +23192,19 @@ function renderMessages(options){
     // _formatInServerTz handles fractional-hour offsets (India +0530 etc.)
     // correctly via offset arithmetic; bare toLocaleString is the browser-tz fallback.
     const _fmtSv=(typeof _formatInServerTz==='function')?_formatInServerTz:null;
-    const tsTitle=tsVal?(_fmtSv?_fmtSv(new Date(tsVal*1000),{}):new Date(tsVal*1000).toLocaleString()):'';
+    // #9224: the hover title is the full form of the footer timestamp right
+    // below it -- render both in the interface language, never in the
+    // browser's default locale. An unset or invalid tag falls back to the
+    // browser default inside the formatter.
+    const _tsLoc=_validatedLocaleTag((typeof _locale==='undefined'||!_locale)?'':String(_locale._speech||''));
+    let tsTitle='';
+    if(tsVal){
+      if(_fmtSv) tsTitle=_fmtSv(new Date(tsVal*1000),{},_tsLoc);
+      else{
+        try{ tsTitle=new Date(tsVal*1000).toLocaleString(_tsLoc? [_tsLoc]:[]); }
+        catch(_){ tsTitle=new Date(tsVal*1000).toLocaleString(); }
+      }
+    }
     const tsTime=_formatMessageFooterTimestamp(tsVal);
     const timeHtml = tsTime ? `<span class="msg-time" title="${esc(tsTitle)}">${tsTime}</span>` : '';
     // #3114: show jump-to-question on every assistant message that has a

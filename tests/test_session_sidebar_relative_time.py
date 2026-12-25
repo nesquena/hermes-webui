@@ -4,6 +4,7 @@ import subprocess
 import textwrap
 
 REPO_ROOT = pathlib.Path(__file__).parent.parent.resolve()
+UI_JS = (REPO_ROOT / "static" / "ui.js").read_text(encoding="utf-8")
 SESSIONS_JS = (REPO_ROOT / "static" / "sessions.js").read_text(encoding="utf-8")
 STYLE_CSS = (REPO_ROOT / "static" / "style.css").read_text(encoding="utf-8")
 I18N_JS = (REPO_ROOT / "static" / "i18n.js").read_text(encoding="utf-8")
@@ -27,15 +28,18 @@ def _extract_function(source: str, name: str) -> str:
 
 def _run_session_time_case(script_body: str) -> dict:
     functions = "\n\n".join(
-        _extract_function(SESSIONS_JS, name)
-        for name in (
-            "_sessionTimestampMs",
-            "_localDayOrdinal",
-            "_sessionCalendarBoundaries",
-            "_formatSessionDate",
-            "_formatRelativeSessionTime",
-            "_sessionTimeBucketLabel",
-        )
+        [_extract_function(UI_JS, "_validatedLocaleTag")]
+        + [
+            _extract_function(SESSIONS_JS, name)
+            for name in (
+                "_sessionTimestampMs",
+                "_localDayOrdinal",
+                "_sessionCalendarBoundaries",
+                "_formatSessionDate",
+                "_formatRelativeSessionTime",
+                "_sessionTimeBucketLabel",
+            )
+        ]
     )
     script = textwrap.dedent(
         f"""

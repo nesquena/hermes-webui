@@ -1079,6 +1079,7 @@ const _sessionHtmlCache = {
   delete(sid){ cacheDeletes.push(sid); },
 };
 
+eval(extractFunc('_validatedLocaleTag'));
 eval(extractFunc('renderMessages'));
 eval(extractFunc('_captureMessageRecoveryOwnership'));
 eval(extractFunc('_restoreMessageScrollSnapshot'));

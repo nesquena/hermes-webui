@@ -83,17 +83,20 @@ def _extract_function(source: str, name: str) -> str:
 def _run_time_case(script_body: str, tz: str = "UTC") -> dict:
     """Extract time-related functions and run a script body via Node.js."""
     functions = "\n\n".join(
-        _extract_function(SESSIONS_JS, name)
-        for name in (
-            "_sessionTimestampMs",
-            "_localDayOrdinal",
-            "_serverNowMs",
-            "_serverTzOptions",
-            "_sessionCalendarBoundaries",
-            "_formatSessionDate",
-            "_formatRelativeSessionTime",
-            "_sessionTimeBucketLabel",
-        )
+        [_extract_function(UI_JS, "_validatedLocaleTag")]
+        + [
+            _extract_function(SESSIONS_JS, name)
+            for name in (
+                "_sessionTimestampMs",
+                "_localDayOrdinal",
+                "_serverNowMs",
+                "_serverTzOptions",
+                "_sessionCalendarBoundaries",
+                "_formatSessionDate",
+                "_formatRelativeSessionTime",
+                "_sessionTimeBucketLabel",
+            )
+        ]
     )
     script = textwrap.dedent(
         f"""
@@ -383,6 +386,7 @@ def test_message_footer_timestamp_uses_server_tz():
           return adjusted.toLocaleString(undefined, {{ ...options, timeZone: 'UTC' }});
         }}
         {is_same_day_fn}
+        {_extract_function(UI_JS, "_validatedLocaleTag")}
         {fmt_fn}
         // Timestamp for 2026-03-29 02:00:00 UTC = 10:00 in UTC+8
         const tsVal = 1774749600;
@@ -423,6 +427,7 @@ def test_message_footer_timestamp_handles_fractional_offset():
           return adjusted.toLocaleString(undefined, {{ ...options, timeZone: 'UTC' }});
         }}
         {is_same_day_fn}
+        {_extract_function(UI_JS, "_validatedLocaleTag")}
         {fmt_fn}
         // 2026-03-29 02:00:00 UTC = 07:30 IST (UTC+5:30)
         const tsVal = 1774749600;
@@ -456,6 +461,7 @@ def test_message_footer_timestamp_falls_back_without_server_tz():
         // _serverTzOptions is not defined — simulates sessions.js not loaded
         let _serverTimeDelta = 0;
         {is_same_day_fn}
+        {_extract_function(UI_JS, "_validatedLocaleTag")}
         {fmt_fn}
         const tsVal = 1774749600;  // 2026-04-28 10:00 UTC
         const result = _formatMessageFooterTimestamp(tsVal);

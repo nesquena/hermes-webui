@@ -17,7 +17,10 @@ def _function(path, name):
 
 def _functions():
     return "\n".join([
+        _function("static/ui.js", "_validatedLocaleTag"),
         _function("static/ui.js", "_intlFormatter"),
+        _function("static/ui.js", "_isSameLocalDay"),
+        _function("static/ui.js", "_formatMessageFooterTimestamp"),
         _function("static/ui.js", "_activityClockLabel"),
         _function("static/ui.js", "_activityFullClockLabel"),
         _function("static/sessions.js", "_formatInServerTz"),
@@ -72,38 +75,80 @@ def test_timestamp_formatters_reuse_intl_instances():
     script = r"""
 const assert=require('node:assert/strict');
 const _activityNowSeconds=()=>1700000000;
+var _locale={_speech:'de-DE'};
 let _serverTz='+0530';
 FUNCTIONS
+const RealDate=Date;
+const pinnedNow=new Date(2026,2,15,12,0,0).getTime();
+Date=class extends RealDate{
+  constructor(...args){ super(...(args.length?args:[pinnedNow])); }
+  static now(){ return pinnedNow; }
+};
 let constructed=0, probes=0;
 const Native=Intl.DateTimeFormat;
 // Formatter builds (with options) and the argument-less default locale/zone
 // probe that guards the cache are counted separately: the probe must run once
-// per task, not once per row.
+// per task, not once per row. The interface locale is deliberately set: the
+// activity labels must validate it through the shared cache too.
 Intl.DateTimeFormat=new Proxy(Native,{construct(target,args){if(args.length)constructed++;else probes++;return Reflect.construct(target,args);}});
 (async()=>{
+const nowSec=Math.floor(Date.now()/1000);
 for(let i=0;i<100;i++){
   _activityClockLabel(1700000000+i);
   _activityFullClockLabel(1700000000+i);
-  _formatInServerTz(new Date((1700000000+i)*1000),{hour:'2-digit',minute:'2-digit'});
-  _formatInServerTz(new Date((1700000000+i)*1000),{});
+  _formatMessageFooterTimestamp(nowSec+i);
+  _formatInServerTz(new Date((1700000000+i)*1000),{hour:'2-digit',minute:'2-digit'},_locale._speech);
+  _formatInServerTz(new Date((1700000000+i)*1000),{},_locale._speech);
 }
-assert.equal(constructed,4);
+assert.equal(constructed,5);
 assert.equal(probes,1);
 // Server offset changes shift the Date anew but reuse the identical UTC format.
 _serverTz='-0330';
-_formatInServerTz(new Date(1700000000000),{hour:'2-digit',minute:'2-digit'});
-assert.equal(constructed,4);
+_formatInServerTz(new Date(1700000000000),{hour:'2-digit',minute:'2-digit'},_locale._speech);
+assert.equal(constructed,5);
 // The browser-zone fallback must not reuse the server-zone formatter.
 _serverTz='+0000';
-_formatInServerTz(new Date(1700000000000),{hour:'2-digit',minute:'2-digit'});
-assert.equal(constructed,5);
+_formatInServerTz(new Date(1700000000000),{hour:'2-digit',minute:'2-digit'},_locale._speech);
+assert.equal(constructed,6);
 assert.equal(probes,1);
 // The next task checks the default locale/zone again, once.
 await Promise.resolve();
 for(let i=0;i<100;i++) _activityClockLabel(1700000000+i);
 assert.equal(probes,2);
-assert.equal(constructed,5);
+assert.equal(constructed,6);
 })().catch(e=>{console.error(e);process.exitCode=1;});
+"""
+    _run(script)
+
+
+def test_invalid_interface_locale_validation_is_cached():
+    """A bad tag is probed once, not once per activity row."""
+    script = r"""
+const assert=require('node:assert/strict');
+const _activityNowSeconds=()=>1700000000;
+var _locale={_speech:'not a valid tag!!'};
+let _serverTz='+0530';
+FUNCTIONS
+const RealDate=Date;
+const pinnedNow=new Date(2026,2,15,12,0,0).getTime();
+Date=class extends RealDate{
+  constructor(...args){ super(...(args.length?args:[pinnedNow])); }
+  static now(){ return pinnedNow; }
+};
+let constructed=0, probes=0;
+const Native=Intl.DateTimeFormat;
+Intl.DateTimeFormat=new Proxy(Native,{construct(target,args){if(args.length)constructed++;else probes++;return Reflect.construct(target,args);}});
+const nowSec=Math.floor(Date.now()/1000);
+for(let i=0;i<100;i++){
+  _activityClockLabel(1700000000+i);
+  _activityFullClockLabel(1700000000+i);
+  _formatMessageFooterTimestamp(nowSec+i);
+  _formatInServerTz(new Date((1700000000+i)*1000),{hour:'2-digit',minute:'2-digit'});
+  _formatInServerTz(new Date((1700000000+i)*1000),{});
+}
+// One cached invalid-tag probe plus the four real option-specific formatters.
+assert.equal(constructed,5);
+assert.equal(probes,1);
 """
     _run(script)
 

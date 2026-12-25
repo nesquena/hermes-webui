@@ -332,6 +332,7 @@ function _stripWorkspaceDisplayPrefix(value) { return String(value || ''); }
 function _stripLeadingAssistantThinkingMarkup(value) { return String(value || ''); }
 function _getCachedRender(value) { return String(value || ''); }
 function _formatInServerTz() { return ''; }
+function _validatedLocaleTag() { return undefined; }
 function _formatMessageFooterTimestamp() { return ''; }
 function _questionJumpButtonHtml() { return ''; }
 function _formatTurnTps() { return ''; }
