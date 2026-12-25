@@ -225,6 +225,20 @@ def test_drain_promotes_exactly_one_per_boundary():
     assert "promote exactly ONE" in drain, "one-per-boundary must be documented in code"
 
 
+def test_clear_steer_tombstone_clears_dual_key():
+    """Accepting a steer must clear its session_id:steer_id deletion marker,
+    not only the legacy normalized-text marker — otherwise stale markers
+    build up in session.deleted_steers."""
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parent.parent / "api" / "streaming.py").read_text(encoding="utf-8")
+    clear = src[src.index("def _clear_steer_tombstone"):src.index("def _deliver_steer_with_tombstone")]
+    assert "def _clear_steer_tombstone(sid: str, text: str, steer_id=None)" in clear
+    assert '_dual = f"{sid}:{steer_id}"' in clear, "dual-key marker must be cleared"
+    assert '_dual in _ds' in clear, "dual-key marker removal must run"
+    deliver = src[src.index("def _deliver_steer_with_tombstone"):src.index("def _handle_chat_steer")]
+    assert "_clear_steer_tombstone(sid, text, steer_id)" in deliver, "acceptance must pass steer_id"
+
+
 def test_seed_seeds_steer_counter_and_loadsession_seeds_tombstones():
     """The counter must seed from session.steer_ids (no restart at 1), and
     loadSession must call the seeder so deletes persist across reloads."""

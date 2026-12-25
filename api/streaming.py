@@ -20221,14 +20221,18 @@ def _deliver_gateway_steer(sid: str, result: dict, text: str) -> dict:
     return result
 
 
-def _clear_steer_tombstone(sid: str, text: str) -> None:
-    """Drop this text's delete tombstone so the settlement merge keeps a steer
+def _clear_steer_tombstone(sid: str, text: str, steer_id=None) -> None:
+    """Drop this steer's delete tombstone so the settlement merge keeps a steer
     the user re-introduced. Runs under the per-session lock — the same one
     /api/session/delete-steer holds — and re-reads the CURRENT deleted_steers
     list before changing it, so a concurrent delete from another tab is not
-    clobbered (greptile P1 #4995311054)."""
+    clobbered (greptile P1 #4995311054). Clears both the dual-key
+    session_id:steer_id marker and the legacy normalized-text marker — the
+    dual-key form is what /api/session/delete-steer now stores, so clearing
+    only the text form left stale markers building up."""
     _norm = _steer_deleted_identity(text)
-    if not _norm:
+    _dual = f"{sid}:{steer_id}" if steer_id else None
+    if not _norm and not _dual:
         return
     try:
         with _get_session_agent_lock(sid):
@@ -20237,8 +20241,15 @@ def _clear_steer_tombstone(sid: str, text: str) -> None:
             except KeyError:
                 return
             _ds = list(getattr(_tsession, "deleted_steers", None) or [])
-            if _norm in _ds:
-                _tsession.deleted_steers = [d for d in _ds if d != _norm]
+            _changed = False
+            if _norm and _norm in _ds:
+                _ds = [d for d in _ds if d != _norm]
+                _changed = True
+            if _dual and _dual in _ds:
+                _ds = [d for d in _ds if d != _dual]
+                _changed = True
+            if _changed:
+                _tsession.deleted_steers = _ds
                 _tsession.save()
     except Exception:
         logger.debug("steer tombstone clear failed for session %s", sid, exc_info=True)
@@ -20265,7 +20276,7 @@ def _deliver_steer_with_tombstone(sid: str, result: dict, text: str, steer_id=No
                 _s.steer_ids = _ids[-50:]
             except Exception:
                 pass
-        _clear_steer_tombstone(sid, text)
+        _clear_steer_tombstone(sid, text, steer_id)
     return delivered
 
 
