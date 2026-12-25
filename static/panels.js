@@ -9902,7 +9902,14 @@ function _preferencesPayloadFromUi(){
   const soundCb=$('settingsSoundEnabled');
   if(soundCb) payload.sound_enabled=soundCb.checked;
   const rtlCb=$('settingsRtl');
-  if(rtlCb) payload.rtl=rtlCb.checked;
+  if(rtlCb){
+    payload.rtl=rtlCb.checked;
+    const modeVal = ['auto','on','off'].includes(rtlCb.value) ? rtlCb.value : (window._rtlMode||(localStorage.getItem('hermes-rtl-mode')||'auto'));
+    if (rtlCb.type !== 'checkbox') {
+      payload.rtl = (modeVal === 'on' || (modeVal === 'auto' && ((typeof _locale!=='undefined'&&_locale&&_locale._lang==='fa')||localStorage.getItem('hermes-lang')==='fa')));
+    }
+    payload.rtl_mode = modeVal;
+  }
   const notifCb=$('settingsNotificationsEnabled');
   if(notifCb) payload.notifications_enabled=notifCb.checked;
   const sidebarDensitySel=$('settingsSidebarDensity');
@@ -10086,6 +10093,9 @@ async function _autosavePreferencesSettings(payload){
     }
     if(payload&&payload.new_chat_on_workspace_switch!==undefined){
       window._newChatOnWorkspaceSwitch=!!(saved&&saved.new_chat_on_workspace_switch);  // #5473
+    }
+    if(saved && typeof saved.rtl_mode === 'string' && ['auto','on','off'].includes(saved.rtl_mode)){
+      window._serverRtlMode = saved.rtl_mode;
     }
     _settingsPreferencesAutosaveRetryPayload=null;
     _setPreferencesAutosaveStatus('saved');
@@ -10543,6 +10553,17 @@ async function loadSettingsPanel(){
     // Language preference — populate from LOCALES bundle
     const langSel=$('settingsLanguage');
     if(langSel){
+      langSel.addEventListener('change',function(){
+        if(typeof setLocale==='function'){setLocale(this.value);if(typeof applyLocaleToDOM==='function')applyLocaleToDOM();}
+        const b=$('settingsRtl');
+        if(b&&(window._rtlMode||'auto')==='auto'){
+          const a=this.value==='fa';
+          if(b.type==='checkbox') b.checked=a;
+          else if(b.value==='auto') b.value='auto';
+          document.documentElement.classList.toggle('chat-content-rtl',a);
+        }
+        _schedulePreferencesAutosave();
+      },{once:false});
       langSel.innerHTML='';
       if(typeof LOCALES!=='undefined'){
         for(const [code,bundle] of Object.entries(LOCALES)){
@@ -10552,10 +10573,6 @@ async function loadSettingsPanel(){
         }
       }
       langSel.value=resolvedLanguage;
-      langSel.addEventListener('change',function(){
-        if(typeof setLocale==='function'){setLocale(this.value);if(typeof applyLocaleToDOM==='function')applyLocaleToDOM();}
-        _schedulePreferencesAutosave();
-      },{once:false});
     }
     const showUsageCb=$('settingsShowTokenUsage');
     if(showUsageCb){showUsageCb.checked=!!settings.show_token_usage;showUsageCb.addEventListener('change',_schedulePreferencesAutosave,{once:false});}
@@ -10747,14 +10764,51 @@ async function loadSettingsPanel(){
     // Right-to-left chat layout (#1721 salvage) — Settings-only, no composer button.
     const rtlCb=$('settingsRtl');
     if(rtlCb){
-      const saved=!!settings.rtl || localStorage.getItem('hermes-rtl')==='true';
-      rtlCb.checked=saved;
-      try{localStorage.setItem('hermes-rtl',saved?'true':'false');}catch(_){}
-      document.documentElement.classList.toggle('chat-content-rtl',saved);
+      const currentLocale = (typeof _locale !== 'undefined' && _locale && _locale._lang) || (typeof resolvePreferredLocale === 'function' ? resolvePreferredLocale() : localStorage.getItem('hermes-lang'));
+      const isFaLocale = currentLocale === 'fa';
+      let localRtlMode = localStorage.getItem('hermes-rtl-mode');
+      const legacyLocalRtl = localStorage.getItem('hermes-rtl');
+      if (!localRtlMode && legacyLocalRtl === 'true') {
+        localRtlMode = 'on';
+        try { localStorage.setItem('hermes-rtl-mode', localRtlMode); } catch (_) {}
+      }
+      const serverRtlMode = (settings && typeof settings.rtl_mode === 'string' && ['auto','on','off'].includes(settings.rtl_mode) && (!settings._rtl_mode_synthesized || !localRtlMode))
+        ? settings.rtl_mode
+        : (settings && settings.rtl === true && !settings.rtl_mode ? 'on' : null);
+      let effectiveMode;
+      if (serverRtlMode) {
+        effectiveMode = serverRtlMode;
+        try { localStorage.setItem('hermes-rtl-mode', serverRtlMode); } catch (_) {}
+      } else if (localRtlMode && ['auto','on','off'].includes(localRtlMode)) {
+        effectiveMode = localRtlMode;
+      } else {
+        effectiveMode = 'auto';
+      }
+      window._rtlMode = effectiveMode;
+      if (serverRtlMode) window._serverRtlMode = serverRtlMode;
+      const isRtlActive = effectiveMode === 'on' ? true : (effectiveMode === 'off' ? false : isFaLocale);
+      if (rtlCb.type === 'checkbox') {
+        rtlCb.checked = isRtlActive;
+      } else {
+        rtlCb.value = effectiveMode;
+      }
+      document.documentElement.classList.toggle('chat-content-rtl', isRtlActive);
       rtlCb.addEventListener('change',()=>{
-        const on=rtlCb.checked;
-        try{localStorage.setItem('hermes-rtl',on?'true':'false');}catch(_){}
-        document.documentElement.classList.toggle('chat-content-rtl',on);
+        let newMode, on;
+        if (rtlCb.type === 'checkbox') {
+          on = rtlCb.checked;
+          newMode = on ? 'on' : 'off';
+        } else {
+          newMode = ['auto','on','off'].includes(rtlCb.value) ? rtlCb.value : 'auto';
+          const curLoc = (typeof _locale !== 'undefined' && _locale && _locale._lang) || (typeof resolvePreferredLocale === 'function' ? resolvePreferredLocale() : localStorage.getItem('hermes-lang'));
+          on = newMode === 'on' ? true : (newMode === 'off' ? false : (curLoc === 'fa'));
+        }
+        window._rtlMode = newMode;
+        try{
+          localStorage.setItem('hermes-rtl-mode', newMode);
+          localStorage.setItem('hermes-rtl', on ? 'true' : 'false');
+        }catch(_){}
+        document.documentElement.classList.toggle('chat-content-rtl', on);
         _schedulePreferencesAutosave();
       },{once:false});
     }
@@ -13522,6 +13576,13 @@ function _applySavedSettingsUi(saved, body, opts){
   window._botName=body.bot_name||'Hermes';
   if(typeof applyBotName==='function') applyBotName();
   else if(typeof _applyBusyComposerPlaceholder==='function') _applyBusyComposerPlaceholder();
+  const _savedMode = (saved && typeof saved.rtl_mode === 'string' && ['auto','on','off'].includes(saved.rtl_mode))
+    ? saved.rtl_mode
+    : ((body && typeof body.rtl_mode === 'string' && ['auto','on','off'].includes(body.rtl_mode)) ? body.rtl_mode : null);
+  if (_savedMode) {
+    window._serverRtlMode = _savedMode;
+    if (!window._rtlMode) window._rtlMode = _savedMode;
+  }
   if(typeof setLocale==='function') setLocale(language);
   if(typeof applyLocaleToDOM==='function') applyLocaleToDOM();
   _ensureComposerControlVisibilityState(saved||body||{});
@@ -14259,6 +14320,12 @@ async function saveSettings(andClose){
   body.whats_new_summary_enabled=!!($('settingsWhatsNewSummary')||{}).checked;
   body.sound_enabled=!!($('settingsSoundEnabled')||{}).checked;
   body.rtl=!!($('settingsRtl')||{}).checked;
+  const _rtlEl = $('settingsRtl');
+  const _rtlElMode = _rtlEl && ['auto','on','off'].includes(_rtlEl.value) ? _rtlEl.value : (window._rtlMode||(localStorage.getItem('hermes-rtl-mode')||'auto'));
+  if (_rtlEl && _rtlEl.type !== 'checkbox') {
+    body.rtl = (_rtlElMode === 'on' || (_rtlElMode === 'auto' && ((typeof _locale!=='undefined'&&_locale&&_locale._lang==='fa')||localStorage.getItem('hermes-lang')==='fa')));
+  }
+  body.rtl_mode = _rtlElMode;
   body.notifications_enabled=!!($('settingsNotificationsEnabled')||{}).checked;
   body.show_thinking=window._showThinking!==false;
   body.sidebar_density=sidebarDensity;
