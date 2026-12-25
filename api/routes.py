@@ -3239,10 +3239,22 @@ def _collapse_compression_lineage_rows(rows: list[dict]) -> list[dict]:
     /api/sessions/search. Collapsing inside the model layer would make text that
     survives only in a superseded segment unfindable. Here the rows merely leave
     the list; they stay in the index and remain openable by session id.
+
+    The caller's row dictionaries are never mutated: the builder collapses two
+    projections over the same rows and both must see the same decisions.
     """
     if not rows:
         return rows
-    flagged = _collapse_superseded_compression_segments_for_sidebar(rows)
+    # Collapse a private copy of every row.  The sidebar builder hands the SAME
+    # row dictionaries to both the visible and the archived-inclusive
+    # projections and collapses the visible list first; the collapse reads the
+    # re-exposed-snapshot exemption off those rows and writes the superseded
+    # flag onto them.  Mutating the caller's rows let the first projection
+    # consume the exemption the second still needed, so a fuller snapshot's
+    # continuation vanished from the archived view (include_archived=True).
+    # Independent dictionaries per projection keep the decision alive for both.
+    working = [dict(row) for row in rows]
+    flagged = _collapse_superseded_compression_segments_for_sidebar(working)
     for row in flagged:
         row.pop('_lineage_collapse_exempt', None)
     return [row for row in flagged if not row.pop('_superseded_compression_segment', False)]
@@ -24731,6 +24743,19 @@ def _session_search_preview(text, query, max_len=124):
     return excerpt
 
 
+def _strip_sidebar_transient_flags(item: dict) -> None:
+    """Drop the transient sidebar marker from a search response row, in place.
+
+    ``all_sessions()`` stamps ``_lineage_collapse_exempt`` on a deliberately
+    re-exposed pre-compression snapshot so the sidebar builder's collapse leaves
+    that lineage alone (``api.models._strip_sidebar_internal_flags``).  The
+    /api/sessions list never serializes it, its row shape is a field allowlist,
+    but /api/sessions/search copies whole rows into its response, so the marker
+    would leak.  Strip it at the response boundary in every branch.
+    """
+    item.pop("_lineage_collapse_exempt", None)
+
+
 def _handle_sessions_search(handler, parsed):
     qs = parse_qs(parsed.query)
     q = qs.get("q", [""])[0].lower().strip()
@@ -24765,6 +24790,7 @@ def _handle_sessions_search(handler, parsed):
         safe_sessions = []
         for s in sessions:
             item = dict(s)
+            _strip_sidebar_transient_flags(item)
             if isinstance(item.get("title"), str):
                 item["title"] = _redact_text(item["title"], _enabled=_search_redact_enabled)
             _redact_sidebar_title_fields(item, _search_redact_enabled)
@@ -24780,6 +24806,7 @@ def _handle_sessions_search(handler, parsed):
         title_match = q in (s.get("title") or "").lower()
         if title_match:
             item = dict(s, match_type="title")
+            _strip_sidebar_transient_flags(item)
             if isinstance(item.get("title"), str):
                 item["title"] = _redact_text(item["title"], _enabled=_search_redact_enabled)
             _redact_sidebar_title_fields(item, _search_redact_enabled)
@@ -24811,6 +24838,7 @@ def _handle_sessions_search(handler, parsed):
                         # index into a paged tail window; the frontend
                         # translates it before jumping (#5106).
                         item = dict(s, match_type="content", match_message_idx=raw_idx)
+                        _strip_sidebar_transient_flags(item)
                         preview = _session_search_preview(c, q)
                         if preview:
                             item["match_preview"] = _redact_text(preview, _enabled=_search_redact_enabled)
