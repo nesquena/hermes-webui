@@ -385,6 +385,7 @@ def run_turn(monkeypatch, homes):
                 self.model_provider = "hermes"
                 self.messages = []
                 self.context_messages = []
+                self.tool_calls = []
                 self.path = str(workspace / "session.json")
                 self.active_stream_id = stream_id
                 self.pending_user_message = None
@@ -394,6 +395,9 @@ def run_turn(monkeypatch, homes):
 
             def save(self, *args, **kwargs):
                 return None
+
+            def compact(self):
+                return {"session_id": self.session_id, "profile": self.profile}
 
         class _FakeMeter:
             def __getattr__(self, name):

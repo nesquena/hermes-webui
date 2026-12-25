@@ -625,26 +625,39 @@ def test_success_repeated_assistant_text_ignores_empty_error_field(tmp_path, mon
     assert not any(event == "apperror" for event, _ in events)
 
 
-def test_non_auth_silent_failure_still_uses_no_response(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure_kind", ["silent", "exception"])
+@pytest.mark.parametrize("save_fails", [False, True])
+def test_non_auth_terminal_failure_persists_only_after_save(tmp_path, monkeypatch, failure_kind, save_fails):
     session = _prepare_session("silent_failure", "stream_silent_failure", pending_user_message="Please handle silence")
 
     class SilentFailureAgent(MockAgent):
         def run_conversation(self, **kwargs):
+            if failure_kind == "exception":
+                raise RuntimeError("synthetic provider failure")
             return {
                 "messages": list(kwargs.get("conversation_history") or []),
                 "error": "",
             }
 
-    fake_queue = _run_stream(monkeypatch, session, "stream_silent_failure", SilentFailureAgent, workspace=str(tmp_path))
+    save = Session.save
+    def save_unless_error(self, *args, **kwargs):
+        if save_fails and self.session_id == session.session_id and any(row.get("_error") for row in self.messages):
+            raise OSError("synthetic save failure")
+        return save(self, *args, **kwargs)
+    with mock.patch.object(Session, "save", save_unless_error):
+        fake_queue = _run_stream(monkeypatch, session, "stream_silent_failure", SilentFailureAgent, workspace=str(tmp_path))
     saved = Session.load("silent_failure")
     assert saved is not None
 
     events = _queue_events(fake_queue)
     apperrors = [data for event, data in events if event == "apperror"]
     assert apperrors, "expected apperror for silent failure"
-    assert apperrors[-1]["type"] == "no_response"
+    if failure_kind == "silent":
+        assert apperrors[-1]["type"] == "no_response"
     assert apperrors[-1]["type"] != "auth_mismatch"
-    assert saved.messages[-1]["_error"] is True
+    assert apperrors[-1]["terminal_session_persisted"] is not save_fails
+    assert ("session" in apperrors[-1]) is not save_fails
+    assert any(row.get("_error") for row in saved.messages) is not save_fails
 
 
 def test_live_settlement_empty_hint_does_not_append_empty_emphasis(tmp_path, monkeypatch):
