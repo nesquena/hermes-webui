@@ -488,6 +488,112 @@ def are_passkeys_enabled() -> bool:
         return False
 
 
+_OIDC_INTENT_ENV_KEYS = (
+    "HERMES_WEBUI_OIDC_ISSUER",
+    "HERMES_WEBUI_OIDC_CLIENT_ID",
+    "HERMES_WEBUI_OIDC_CLIENT_SECRET",
+    "HERMES_WEBUI_OIDC_REDIRECT_URI",
+    "HERMES_WEBUI_OIDC_SCOPES",
+    "HERMES_WEBUI_OIDC_ALLOW_CLAIM",
+    "HERMES_WEBUI_OIDC_ALLOW_VALUES",
+    "HERMES_WEBUI_OIDC_ALLOW_PRIVATE_ENDPOINTS",
+    "HERMES_WEBUI_OIDC_TOKEN_AUTH_METHOD",
+)
+
+
+def _is_oidc_intent_value(key: str, value: object) -> bool:
+    """Return True if *value* for *key* indicates operator intent to configure OIDC."""
+    text = str(value or "").strip()
+    if not text:
+        return False
+    if key == "HERMES_WEBUI_OIDC_ALLOW_PRIVATE_ENDPOINTS":
+        return text.lower() in ("1", "true", "yes")
+    return True
+
+
+def _has_configured_oidc_intent() -> bool:
+    """Return True if any OIDC setting is configured in operator grant, env, root .env, or config."""
+    try:
+        from api import profiles
+
+        if any(_is_oidc_intent_value(k, v) for k, v in profiles._INITIAL_OIDC_GRANT.items()):
+            return True
+    except Exception:
+        pass
+
+    try:
+        from api import paths as _paths, profiles
+
+        op_env = profiles.operator_env()
+        loaded_profile_keys = getattr(profiles, "_loaded_profile_env_keys", ())
+        for k in _OIDC_INTENT_ENV_KEYS:
+            if k in op_env:
+                val = op_env[k]
+            elif k in _paths.STARTUP_ENV or k in loaded_profile_keys:
+                # Dropped from operator_env() because a named launch home's .env
+                # supplied it, or loaded into os.environ from a profile .env.
+                continue
+            else:
+                val = os.getenv(k)
+            if _is_oidc_intent_value(k, val):
+                return True
+    except Exception:
+        if any(_is_oidc_intent_value(k, os.getenv(k)) for k in _OIDC_INTENT_ENV_KEYS):
+            return True
+
+    try:
+        from api import profiles
+
+        root_env = Path(profiles._DEFAULT_HERMES_HOME) / ".env"
+        if root_env.exists():
+            dotenv_vals = profiles._agent_env_file_reader()(root_env)
+            if isinstance(dotenv_vals, dict) and any(
+                _is_oidc_intent_value(k, dotenv_vals.get(k)) for k in _OIDC_INTENT_ENV_KEYS
+            ):
+                return True
+    except Exception:
+        pass
+
+    try:
+        cfg = get_config()
+        raw = cfg.get("webui_oidc") if isinstance(cfg, dict) else None
+        if isinstance(raw, dict) and any(
+            (bool(v) if isinstance(v, (bool, list, tuple, set)) else bool(str(v or "").strip()))
+            for v in raw.values()
+        ):
+            return True
+    except Exception:
+        pass
+
+    return False
+
+
+def _config_file_could_enable_oidc() -> bool:
+    """True when the operator's config file cannot rule OIDC out: it cannot be
+    read or parsed, or it already configures ``webui_oidc`` (#6286 round 4)."""
+    try:
+        from api import config as _config
+
+        path = _config._get_config_path()
+        if not path.is_file():
+            return False
+        try:
+            from api import yaml_compat as _yaml
+
+            loaded = _yaml.safe_load(path.read_text(encoding="utf-8"))
+        except Exception:
+            return True
+        raw = loaded.get("webui_oidc") if isinstance(loaded, dict) else None
+        if isinstance(raw, dict):
+            return any(
+                (bool(v) if isinstance(v, (bool, list, tuple, set)) else bool(str(v or "").strip()))
+                for v in raw.values()
+            )
+        return False
+    except Exception:
+        return False
+
+
 def is_oidc_auth_enabled() -> bool:
     """True if native OIDC login is configured for WebUI sessions."""
     try:
@@ -496,7 +602,9 @@ def is_oidc_auth_enabled() -> bool:
         return is_oidc_enabled()
     except Exception as exc:
         logger.debug("Failed to inspect OIDC availability: %s", exc)
-        return False
+        if _has_configured_oidc_intent():
+            return True
+        return _config_file_could_enable_oidc()
 
 
 def _safe_subnet_of(net, other) -> bool:
@@ -610,26 +718,29 @@ def get_oidc_startup_warning() -> str | None:
         logger.debug("Failed to read webui_oidc config", exc_info=True)
         raw = {}
 
-    def pick(name: str, env_name: str) -> str:
-        env_value = os.getenv(env_name)
-        value = env_value if env_value is not None else raw.get(name)
-        return str(value or "").strip()
-
-    issuer = bool(pick("issuer", "HERMES_WEBUI_OIDC_ISSUER"))
-    client_id = bool(pick("client_id", "HERMES_WEBUI_OIDC_CLIENT_ID"))
-    allow_claim = bool(pick("allow_claim", "HERMES_WEBUI_OIDC_ALLOW_CLAIM"))
-    raw_allow_env = os.getenv("HERMES_WEBUI_OIDC_ALLOW_VALUES")
-    raw_allow = raw_allow_env if raw_allow_env is not None else raw.get("allow_values")
-    normalized_allow_values = []
-    allow_values_warning = None
     try:
         from api import auth_oidc
 
-        normalized_allow_values = auth_oidc._normalize_allow_values(raw_allow)
-        allow_values_warning = auth_oidc._ALLOW_VALUES_WHITESPACE_WARNING
+        resolved = auth_oidc._resolve_oidc_config(config_loader=get_config)
     except Exception:
-        logger.debug("Failed to normalize OIDC allow_values", exc_info=True)
+        logger.debug("Failed to resolve OIDC configuration", exc_info=True)
+        if _has_configured_oidc_intent():
+            return (
+                "Native OIDC login is configured but its settings could not be resolved; "
+                "the optional OIDC dependencies may be missing, so OIDC login will not be "
+                "enabled and the authentication gate stays closed until they are available."
+            )
+        return None
+
+    issuer = bool(resolved.get("issuer"))
+    client_id = bool(resolved.get("client_id"))
+    allow_claim = bool(resolved.get("allow_claim"))
+    normalized_allow_values = resolved.get("allow_values") or []
     allow_values = bool(normalized_allow_values)
+
+    raw_allow_env = os.getenv("HERMES_WEBUI_OIDC_ALLOW_VALUES")
+    raw_allow = raw_allow_env if raw_allow_env is not None else raw.get("allow_values")
+    allow_values_warning = auth_oidc._ALLOW_VALUES_WHITESPACE_WARNING
 
     if not any((issuer, client_id, allow_claim, allow_values)):
         return None

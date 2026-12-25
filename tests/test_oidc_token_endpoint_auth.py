@@ -45,14 +45,14 @@ def _run_token_exchange(monkeypatch, *, cfg, discovery_extra=None):
 
     captured = {}
 
-    def fake_post(url, form_data, headers=None):
+    def fake_post(url, form_data, headers=None, **_kwargs):
         captured["url"] = url
         captured["form"] = dict(form_data)
         captured["headers"] = dict(headers or {})
         return {"id_token": "stub-id-token"}
 
     monkeypatch.setattr(auth_oidc, "_resolve_oidc_config", lambda: cfg)
-    monkeypatch.setattr(auth_oidc, "_get_discovery_document", lambda _issuer: discovery)
+    monkeypatch.setattr(auth_oidc, "_get_discovery_document", lambda *_args, **_kwargs: discovery)
     monkeypatch.setattr(auth_oidc, "_post_form_json", fake_post)
     monkeypatch.setattr(
         auth_oidc,
