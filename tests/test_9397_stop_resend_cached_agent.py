@@ -171,11 +171,85 @@ class FakeAgentOld(_FakeAgentBase):
 # Defect 1: cancelled worker must not mutate shared cached Agent
 # ---------------------------------------------------------------------------
 
+def _run_cancelled_cache_hit_worker(tmp_path, monkeypatch, session, maps,
+                                    stream_id="old-run"):
+    """Drive a worker that already passed entry, park it on cached-Agent
+    reuse, then Stop-cancel it and let it continue.
+
+    Entry-time cancellation (a stream removed before the worker starts) is
+    handled by the `q is None` early return at the top of
+    ``_run_agent_streaming`` and never reaches the cache-hit branch. A real
+    Stop that lands while the worker is starting (the #9397 window) is
+    published while the worker is parked on ``_refresh_cached_agent_runtime``
+    — after the cache hit, before the pre-admission cancel guard — so this
+    drives the worker through that production boundary.
+    """
+    parked = threading.Event()
+    release = threading.Event()
+    worker_name = "cancelled-worker"
+
+    def _refresh_with_pause(agent, agent_kwargs):
+        if threading.current_thread().name == worker_name:
+            parked.set()
+            release.wait(30)
+        return True
+
+    monkeypatch.setattr(
+        streaming, "_refresh_cached_agent_runtime", _refresh_with_pause)
+
+    worker = None
+    try:
+        old_events = queue.Queue()
+        maps["STREAMS"][stream_id] = old_events
+        maps["STREAM_SESSION_OWNERS"][stream_id] = "s9397"
+        maps["CANCEL_FLAGS"][stream_id] = threading.Event()
+        config.register_session_writeback_owner("s9397", stream_id)
+        session.active_stream_id = stream_id
+        session.pending_user_message = "Do the task."
+        session.pending_started_at = 2.0
+        session.save()
+
+        worker = threading.Thread(
+            target=streaming._run_agent_streaming,
+            args=("s9397", "Do the task.", "test-model", str(tmp_path), stream_id),
+            name=worker_name,
+            daemon=True,
+        )
+        worker.start()
+        assert parked.wait(30), \
+            "worker never reached the cached-Agent reuse step"
+
+        # Stop published while the worker is parked inside the cache-hit flow.
+        streaming.cancel_stream(stream_id)
+
+        release.set()
+        worker.join(30)
+        assert not worker.is_alive(), "cancelled worker did not finish"
+    finally:
+        release.set()
+        if worker is not None:
+            worker.join(timeout=10)
+        if worker is not None and worker.is_alive():
+            import faulthandler
+            import sys as _sys
+            faulthandler.dump_traceback(file=_sys.stderr)
+            raise AssertionError(
+                f"worker threads leaked: [{worker_name}]")
+
+
 @pytest.mark.parametrize("agent_cls", [FakeAgentCurrent, FakeAgentOld])
 def test_9397_cancelled_worker_does_not_mutate_cached_agent(
         tmp_path, monkeypatch, agent_cls):
-    """Stop-then-resend: the cancelled (old) worker must return before
-    rebinding callbacks or adopting a SessionDB on the shared cached Agent."""
+    """Stop-then-resend: a worker that borrows the cached Agent and is
+    cancelled before admission must return before rebinding callbacks or
+    adopting a SessionDB on the shared cached Agent.
+
+    The cancel is published while the worker is parked on the cache-hit reuse
+    step, so the worker reaches the pre-admission cancel guard in
+    ``_run_agent_streaming``'s cache-hit branch. On frozen master (no guard)
+    the worker rebinds callbacks on the borrowed Agent and the mutation
+    assertion fails behaviorally.
+    """
     session, events, lock, maps = _make_session(tmp_path, monkeypatch)
     _patch_common(monkeypatch, session, agent_cls)
 
@@ -187,36 +261,55 @@ def test_9397_cancelled_worker_does_not_mutate_cached_agent(
     cached_agent = maps["SESSION_AGENT_CACHE"]["s9397"][0]
     cached_agent._mutation_log.clear()
 
-    # --- Step 2: simulate Stop (cancel the stream) --------------------------
-    streaming.cancel_stream("run")
-
-    # --- Step 3: resend with a new stream, but pause the new worker's
-    # run_conversation so the old (cancelled) worker can attempt mutation
-    # first.  We simulate the old worker by directly calling the code path
-    # with the cancelled stream_id.
-    # After Stop, the old stream is detached; a direct call with the old
-    # stream_id exercises the "cancelled worker hits cache" path.
-    old_events = queue.Queue()
-    maps["STREAMS"]["old-run"] = old_events
-    maps["STREAM_SESSION_OWNERS"]["old-run"] = "s9397"
-    config.register_session_writeback_owner("s9397", "old-run")
-
-    # Mark the old stream as cancelled *before* the worker starts
-    flag = threading.Event()
-    flag.set()
-    maps["CANCEL_FLAGS"]["old-run"] = flag
-
-    # Remove from STREAMS to simulate the Stop having already detached it
-    del maps["STREAMS"]["old-run"]
-
-    # The old worker starts, hits the cache, and must NOT mutate the agent
-    streaming._run_agent_streaming(
-        "s9397", "Do the task.", "test-model", str(tmp_path), "old-run")
+    # --- Step 2: Stop the worker while it is parked on the cache hit -------
+    _run_cancelled_cache_hit_worker(tmp_path, monkeypatch, session, maps)
 
     # The cached agent must be untouched: no callback rebinds, no SessionDB
     # adoption, no interrupt resets.
     assert cached_agent._mutation_log == [], \
         f"cancelled worker mutated cached Agent: {cached_agent._mutation_log}"
+
+
+def test_9397_cancelled_cached_agent_reuse_closes_per_request_session_db(
+        tmp_path, monkeypatch):
+    """A cancelled cache-hit worker must not strand its per-request SessionDB.
+
+    A successful cache-hit reuse closes or adopts the request's SessionDB
+    handle (``_reuse_cached_agent_session_db``). The pre-admission cancel
+    early return runs before that reuse, so it must close the handle itself;
+    otherwise every cancelled resend leaks one open state.db handle. Frozen
+    master never reaches this branch (it adopts the handle through the normal
+    reuse path) and passes; the unfixed integration leaves the handle neither
+    adopted nor closed and fails.
+    """
+    session, events, lock, maps = _make_session(tmp_path, monkeypatch)
+    _patch_common(monkeypatch, session, FakeAgentCurrent)
+
+    created = []
+
+    def _recording_session_db(*args, **kwargs):
+        inst = MagicMock(name="SessionDB")
+        created.append(inst)
+        return inst
+
+    state = sys.modules["hermes_state"]
+    monkeypatch.setattr(state, "SessionDB", _recording_session_db)
+
+    # --- Step 1: initial run to populate the cache -------------------------
+    streaming._run_agent_streaming(
+        "s9397", "Do the task.", "test-model", str(tmp_path), "run")
+    cached_agent = maps["SESSION_AGENT_CACHE"]["s9397"][0]
+    created.clear()
+
+    # --- Step 2: Stop the worker while it is parked on the cache hit -------
+    _run_cancelled_cache_hit_worker(tmp_path, monkeypatch, session, maps)
+
+    assert len(created) == 1, \
+        f"expected one per-request SessionDB for the cancelled worker, got {len(created)}"
+    db = created[0]
+    assert getattr(cached_agent, "_session_db", None) is db or db.close.called, (
+        "cancelled cache-hit worker leaked its per-request SessionDB: "
+        "the handle was neither adopted by the cached Agent nor closed")
 
 
 # ---------------------------------------------------------------------------

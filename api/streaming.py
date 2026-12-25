@@ -16701,7 +16701,28 @@ def _run_agent_streaming(
                         # the rejected-admission path in
                         # _register_agent_if_current(): no drain, close or
                         # interrupt of the borrowed Agent.
+                        #
+                        # This request's own per-request SessionDB was never
+                        # adopted because cache-hit reuse never ran: close it
+                        # here so a cancelled cache hit keeps the same
+                        # deterministic cleanup as a successful reuse (which
+                        # closes or adopts the handle). Leaking it would strand
+                        # an open state.db handle per cancelled resend.
+                        _unused_session_db = _session_db
+                        if (
+                            _unused_session_db is not None
+                            and _unused_session_db is getattr(agent, "_session_db", None)
+                        ):
+                            _unused_session_db = None
                         agent = None
+                        if _unused_session_db is not None:
+                            try:
+                                _unused_session_db.close()
+                            except Exception:
+                                logger.debug(
+                                    "Failed to close unused session_db handle on cancelled cached Agent reuse",
+                                    exc_info=True,
+                                )
                         with _agent_lock:
                             _finalize_cancelled_turn(
                                 s, ephemeral=ephemeral,
