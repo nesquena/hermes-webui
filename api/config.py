@@ -1769,6 +1769,33 @@ def _native_identity_scope(native: dict, index: tuple, pid: str, slug: str) -> d
     return dict(items[pos] for pos in sorted(positions))
 
 
+def _custom_probe_host(config: dict, provider: str, base_url: str | None = None) -> str:
+    """Read an explicit loopback Host for a named provider behind a tunnel.
+
+    Keep the connection URL intact. Never infer the header from a sibling
+    provider with the same URL, or forward arbitrary extra_headers.
+    """
+    if not provider or not provider.startswith("custom:"):
+        return ""
+    for entry in _custom_provider_entries(config):
+        if _custom_provider_slug_from_name(entry.get("name")) != provider:
+            continue
+        base = str(entry.get("base_url") or "").strip().rstrip("/")
+        if not base or (base_url is not None and base != base_url.strip().rstrip("/")):
+            return ""
+        headers = entry.get("extra_headers")
+        if not isinstance(headers, dict):
+            return ""
+        values = [v for k, v in headers.items() if str(k).lower() == "host"]
+        if len(values) != 1 or not isinstance(values[0], str):
+            return ""
+        match = re.fullmatch(r"(?:localhost|127[.]0[.]0[.]1|\[::1\])(?::([0-9]{1,5}))?", values[0], re.I)
+        if match and (not match[1] or 0 < int(match[1]) <= 65535):
+            return values[0]
+        return ""
+    return ""
+
+
 def _custom_provider_entries(
     config_obj: dict | None = None, *, for_catalog: bool = False,
 ) -> list[dict]:
@@ -11054,12 +11081,12 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
 
     # Retain successful probes across the full-cap continuation; only truncated
     # attempts are removed before rebuilding the catalog on the same worker.
-    _custom_endpoint_probe_memo: dict[tuple[str, str], tuple[str, object]] = {}
-    _truncated_probes: set[tuple[str, str]] = set()
+    _custom_endpoint_probe_memo: dict[tuple[str, str, str], tuple[str, object]] = {}
+    _truncated_probes: set[tuple[str, str, str]] = set()
     # A slice limits serial waiting, not the lifetime of the HTTP attempt.
     # Later probes can run while earlier slow probes use the shared window.
     # Only the catalog worker consumes outcomes/mutates the probe memo.
-    _pending_probes: dict[tuple[str, str], tuple[threading.Event, dict]] = {}
+    _pending_probes: dict[tuple[str, str, str], tuple[threading.Event, dict]] = {}
 
     def _read_probe_payload(req, probe_key, timeout):
         import urllib.request
@@ -11665,7 +11692,7 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
         # dead endpoint cost the rebuild two full connect timeouts and two slots of
         # the shared window. A named ``custom_providers`` entry can likewise repeat
         # an endpoint an earlier entry already probed. Memoise by (endpoint URL,
-        # credential) and reuse the outcome, so an endpoint is probed at most once
+        # credential, Host) and reuse the outcome, so each combination runs once
         # per initial pass (slice-truncated attempts get one full-cap retry).
         #
         # The credential is part of the identity: the same URL with a different key
@@ -11675,9 +11702,9 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
         # SSRF/validation checks — a consumer that would have been blocked is still
         # blocked rather than served another caller's result.
 
-        def _custom_endpoint_probe_key(endpoint_url: str, headers: dict) -> tuple[str, str]:
-            """Identity of one custom-endpoint probe: the URL it hits + the credential it sends."""
-            return (endpoint_url, str(headers.get("Authorization") or ""))
+        def _custom_endpoint_probe_key(endpoint_url: str, headers: dict) -> tuple[str, str, str]:
+            """Identity of one custom-endpoint probe: URL, credential and virtual host."""
+            return (endpoint_url, str(headers.get("Authorization") or ""), headers.get("Host", ""))
 
         def _read_custom_endpoint_models(
             base_url: object,
@@ -11695,7 +11722,7 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
             # rebuild does not pay the same timeout twice. It stays None when the
             # validation refuses the URL, so a consumer that would have been blocked
             # is never served another caller's memoized result.
-            probe_key: tuple[str, str] | None = None
+            probe_key: tuple[str, str, str] | None = None
             probe_timeout = CUSTOM_MODELS_ENDPOINT_TIMEOUT_SECONDS
             try:
                 import ipaddress
@@ -11739,6 +11766,9 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                     except socket.gaierror:
                         pass
 
+                host = _custom_probe_host(cfg, provider, base)
+                if host:
+                    headers["Host"] = host
                 probe_key = _custom_endpoint_probe_key(endpoint_url, headers)
                 memoized = _custom_endpoint_probe_memo.get(probe_key)
                 if memoized is not None:
@@ -11757,7 +11787,10 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                 req = urllib.request.Request(endpoint_url, method="GET")
                 req.add_header("User-Agent", "OpenAI/Python 1.0")
                 for k, v in headers.items():
-                    req.add_header(k, v)
+                    if k == "Host":
+                        req.add_unredirected_header(k, v)
+                    else:
+                        req.add_header(k, v)
                 # #7481: the caller may hand us a fair-share slice of the shared
                 # rebuild budget (see _CustomProbeSchedule) instead of the full
                 # per-endpoint cap, so one unreachable endpoint cannot starve the

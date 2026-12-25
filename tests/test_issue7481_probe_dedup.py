@@ -8,7 +8,7 @@ the same unreachable LAN host, so one dead endpoint used to cost the rebuild tha
 host's connect timeout TWICE, and two named ``custom_providers`` entries can share an
 endpoint just as easily.
 
-The fix memoises each probe by (endpoint URL, credential) for the duration of one
+The fix memoises each probe by (endpoint URL, credential, Host) for the duration of one
 rebuild, so a repeated endpoint reuses the first outcome — including a failure, which
 is exactly what used to stall the rebuild a second time — while a different URL or a
 different credential is still probed in its own right.
@@ -319,3 +319,29 @@ def test_trailing_slash_spelling_of_one_endpoint_is_a_single_probe(
     cfg.get_available_models()
 
     assert _hosts(observed, "live") == ["shared.example"]
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_shared_endpoint_distinguishes_host_override(monkeypatch, isolate_models_catalog_state, active):
+    import urllib.request
+    from tests.test_issue7481_custom_probe_budget_fairness import _FakeResponse
+
+    base = "https://shared.example/v1"
+    _configure(monkeypatch, active_base_url=None, custom_providers=[
+        {"name": "Proxy A", "base_url": base, "extra_headers": {"Host": "localhost:11434"}},
+        {"name": "Proxy B", "base_url": base},
+    ])
+    if active:
+        cfg.cfg["model"] = {"provider": "custom:proxy-a", "base_url": base, "default": "local-chat"}
+    hosts = []
+
+    def probe(req, timeout=None):
+        host = req.unredirected_hdrs.get("Host")
+        hosts.append(host)
+        return _FakeResponse({"data": [{"id": "local-chat" if host else "other-chat"}]})
+
+    monkeypatch.setattr(urllib.request, "urlopen", probe)
+    groups = _models_by_provider(cfg.get_available_models())
+    assert groups["custom:proxy-a"] == ["local-chat"]
+    assert groups["custom:proxy-b"] == ["other-chat"]
+    assert hosts == ["localhost:11434", None]
