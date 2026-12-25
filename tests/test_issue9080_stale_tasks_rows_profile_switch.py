@@ -130,6 +130,7 @@ let _cronList = null;
 let _cronLoadGeneration = 0;
 let _cronAcceptedLoadGeneration = 0;
 let _cronLatestLoadSettled = Promise.resolve();
+let _cronFormGeneration = 0;
 const _cronNewJobIds = new Set();
 let _skillsData = null;
 let _workspaceList = [];
