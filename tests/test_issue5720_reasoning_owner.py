@@ -28,6 +28,7 @@ def _run_reasoning_scene(
     switch_before_frame: bool = False,
     reasoning_boundary: str = "",
     lifecycle_case: str = "",
+    fragment_guard_case: dict | None = None,
 ) -> dict:
     assert NODE, "node is required for the #5720 browser-chain regression"
     env = os.environ.copy()
@@ -58,6 +59,11 @@ def _run_reasoning_scene(
         env["ISSUE5720_REASONING_BOUNDARY"] = reasoning_boundary
     if lifecycle_case:
         env["ISSUE5720_LIFECYCLE_CASE"] = lifecycle_case
+    if fragment_guard_case is not None:
+        env["ISSUE5720_REASONING_BURST"] = "1"
+        env["ISSUE5720_FRAGMENT_GUARD_CASE"] = json.dumps(
+            fragment_guard_case, ensure_ascii=False
+        )
     result = subprocess.run(
         [NODE, "-e", _NODE_SCENE],
         cwd=ROOT,
@@ -239,6 +245,126 @@ def test_reasoning_boundary_flushes_tail_before_pending_frame(boundary):
     if boundary in ("done", "cancel", "apperror"):
         assert result["settled"] is True
         assert result["inflight_cleared"] is True
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.parametrize("activity_mode", ["transparent_stream", "compact_worklog"])
+@pytest.mark.parametrize("first_boundary", ["tool", "interim_assistant"])
+@pytest.mark.parametrize("short_text", ["行", "行。"])
+@pytest.mark.parametrize(
+    "next_boundary", ["tool", "interim_assistant", "interim_assistant_streamed"]
+)
+def test_completed_short_boundary_segment_flushes_before_next_boundary(
+    activity_mode, first_boundary, short_text, next_boundary
+):
+    """A 1-2 char boundary segment defers while it can still grow, but once the
+    next tool/interim boundary closes the segment it must reach the reasoning
+    activity registry before the accumulator is reset."""
+    result = _run_reasoning_scene(
+        activity_mode=activity_mode,
+        fragment_guard_case={
+            "mode": "boundary",
+            "text": short_text,
+            "first_boundary": first_boundary,
+            "next_boundary": next_boundary,
+            "followup": True,
+        },
+    )
+    stages = result["stages"]
+    long_initial = result["long_initial"]
+    long_followup = result["long_followup"]
+
+    assert long_initial in stages["after_first_boundary"]["reasoning_events"]
+    # Fragment deferral still holds while more chunks can arrive: no standalone
+    # 1-2 character Thinking card or committed segment before the next boundary.
+    at_short = stages["after_segment_chunks"]
+    assert short_text not in at_short["reasoning_events"]
+    assert short_text not in at_short["card_texts"]
+
+    # The next boundary closes this segment and resets the accumulator: the
+    # completed short segment must already be in the reasoning registry.
+    at_boundary = stages["after_next_boundary"]
+    assert short_text in at_boundary["reasoning_events"], (
+        f"completed {len(short_text)}-char segment {short_text!r} was dropped "
+        f"before {next_boundary} reset the accumulator: "
+        f"{at_boundary['reasoning_events']}"
+    )
+
+    # The following longer reasoning segment still renders, without inheriting
+    # the flushed short segment's text from a stale accumulator.
+    after_followup = stages["after_followup"]
+    followup_matches = [
+        t for t in after_followup["reasoning_events"] if long_followup in (t or "")
+    ]
+    assert followup_matches, after_followup["reasoning_events"]
+    assert all(not t.startswith(short_text) for t in followup_matches)
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.parametrize("activity_mode", ["transparent_stream", "compact_worklog"])
+@pytest.mark.parametrize("first_boundary", ["tool", "interim_assistant"])
+@pytest.mark.parametrize("opener", ["继续分析", "Plan"])
+def test_boundary_ordinary_longer_opener_paints_without_waiting_for_boundary(
+    activity_mode, first_boundary, opener
+):
+    result = _run_reasoning_scene(
+        activity_mode=activity_mode,
+        fragment_guard_case={
+            "mode": "boundary",
+            "text": opener,
+            "first_boundary": first_boundary,
+            "next_boundary": "",
+        },
+    )
+    at_opener = result["stages"]["after_segment_chunks"]
+    assert opener in at_opener["reasoning_events"]
+    assert any(opener in (c or "") for c in at_opener["card_texts"])
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.parametrize("activity_mode", ["transparent_stream", "compact_worklog"])
+@pytest.mark.parametrize("first_boundary", ["tool", "interim_assistant"])
+@pytest.mark.parametrize("short_text", ["行", "行。"])
+@pytest.mark.parametrize("terminal", ["done", "cancel", "apperror"])
+def test_boundary_short_segment_flushes_on_terminal(
+    activity_mode, first_boundary, short_text, terminal
+):
+    """A deferred 1-2 char boundary segment that never gets a second chunk is
+    still committed to the reasoning activity registry when the stream ends."""
+    result = _run_reasoning_scene(
+        activity_mode=activity_mode,
+        fragment_guard_case={
+            "mode": "boundary",
+            "text": short_text,
+            "first_boundary": first_boundary,
+            "next_boundary": "",
+            "terminal": terminal,
+        },
+    )
+    at_terminal = result["stages"]["after_terminal"]
+    assert short_text in at_terminal["reasoning_events"], (
+        f"terminal {terminal} dropped deferred short segment {short_text!r}: "
+        f"{at_terminal['reasoning_events']}"
+    )
+
+
+@pytest.mark.skipif(NODE is None, reason="node not on PATH")
+@pytest.mark.parametrize("activity_mode", ["transparent_stream", "compact_worklog"])
+@pytest.mark.parametrize("first_text", ["行", "行。", "Plan"])
+def test_turn_initial_first_token_paints_immediately_without_boundary(
+    activity_mode, first_text
+):
+    """#5720: the turn's own opening reasoning chunk is not boundary-guarded."""
+    result = _run_reasoning_scene(
+        activity_mode=activity_mode,
+        fragment_guard_case={
+            "mode": "turn_initial",
+            "text": first_text,
+        },
+    )
+    at_first = result["stages"]["after_first_chunk"]
+    assert first_text in at_first["reasoning_events"]
+    assert first_text in at_first["card_texts"]
 
 
 @pytest.mark.skipif(NODE is None, reason="node not on PATH")
@@ -674,7 +800,90 @@ if(deferredFrames){
     return {session_id:'sid-1',messages:[{role:'user',content:'question'},{role:'assistant',content:'Final answer',reasoning}],active_stream_id:null};
   }
   const lifecycle=process.env.ISSUE5720_LIFECYCLE_CASE;
-  if(lifecycle){
+  const fragmentGuardCase=process.env.ISSUE5720_FRAGMENT_GUARD_CASE||'';
+  if(fragmentGuardCase){
+    eval(extractFunc(uiSrc,'_anchorSceneToolRowLogicalKey'));
+    global.renderMd=text=>String(text);
+    const fcfg=JSON.parse(fragmentGuardCase);
+    const longInitial='First long reasoning paragraph before any boundary, plenty of characters.';
+    const longFollowup='Following longer reasoning after the boundary that renders normally.';
+    function emitBoundarySpec(spec,tag){
+      if(spec==='tool') return source.emit('tool',{name:'terminal',tid:'tid-'+tag,args:{command:'echo '+tag}});
+      if(spec==='interim_assistant') return source.emit('interim_assistant',{text:'Interim note '+tag,already_streamed:false});
+      if(spec==='interim_assistant_streamed') return source.emit('interim_assistant',{text:'Interim streamed '+tag,already_streamed:true});
+      throw new Error('unsupported boundary spec '+spec);
+    }
+    function emitTerminalSpec(spec){
+      if(spec==='done') return source.emit('done',{session:finalSession(''),usage:{}});
+      if(spec==='cancel') return source.emit('cancel',{status:'cancelled'});
+      if(spec==='apperror') return source.emit('apperror',{message:'boom'});
+      throw new Error('unsupported terminal spec '+spec);
+    }
+    function drainTimersBounded(){
+      return (async()=>{
+        for(let i=0;i<50&&timers.size;i++){
+          const [id,fn]=timers.entries().next().value;
+          timers.delete(id);
+          await fn();
+          for(let j=0;j<10;j++) await Promise.resolve();
+          drainFrames();
+        }
+      })();
+    }
+    function fgSnap(label){
+      const registry=window._liveAnchorRegistries.get('stream-1');
+      const reasoningEvents=registry&&registry.anchor&&Array.isArray(registry.anchor.activity_events)
+        ? registry.anchor.activity_events.filter(e=>e&&e.source_event_type==='reasoning')
+        : [];
+      const cards=turn.querySelectorAll('.thinking-card-body pre,.wl-reason,[data-worklog-reason-source="reasoning"]')
+        .map(el=>el.textContent);
+      return {
+        label,
+        reasoning_events:reasoningEvents.map(e=>e.payload&&e.payload.text),
+        card_texts:cards,
+        settled,
+      };
+    }
+    (async()=>{
+      const stages={};
+      if(fcfg.mode==='turn_initial'){
+        await source.emit('reasoning',{text:fcfg.text});
+        drainFrames();
+        stages.after_first_chunk=fgSnap('after_first_chunk');
+      }else if(fcfg.mode==='boundary'){
+        await source.emit('reasoning',{text:longInitial});
+        drainFrames();
+        stages.after_long_initial=fgSnap('after_long_initial');
+        await emitBoundarySpec(fcfg.first_boundary,'b1');
+        drainFrames();
+        stages.after_first_boundary=fgSnap('after_first_boundary');
+        await source.emit('reasoning',{text:fcfg.text});
+        drainFrames();
+        stages.after_segment_chunks=fgSnap('after_segment_chunks');
+        if(fcfg.next_boundary){
+          await emitBoundarySpec(fcfg.next_boundary,'b2');
+          drainFrames();
+          stages.after_next_boundary=fgSnap('after_next_boundary');
+        }
+        if(fcfg.terminal){
+          await emitTerminalSpec(fcfg.terminal);
+          drainFrames();
+          await drainTimersBounded();
+          drainFrames();
+          stages.after_terminal=fgSnap('after_terminal');
+        }
+        if(fcfg.followup){
+          await source.emit('reasoning',{text:longFollowup});
+          drainFrames();
+          stages.after_followup=fgSnap('after_followup');
+        }
+      }else{
+        throw new Error('unknown fragment guard mode '+fcfg.mode);
+      }
+      process.stdout.write(JSON.stringify({long_initial:longInitial,long_followup:longFollowup,stages}));
+      process.exit(0);
+    })().catch(error=>{console.error(error&&error.stack||String(error));process.exit(1);});
+  }else if(lifecycle){
     (async()=>{
       if(lifecycle==='token_reconnect'){
         global.renderMd=text=>String(text);
