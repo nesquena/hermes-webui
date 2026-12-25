@@ -526,6 +526,311 @@ class TestScheduleRestart:
             "process recompiles from fresh source"
         )
 
+    def test_reexec_drops_profile_dotenv_terminal_keys(self, monkeypatch, tmp_path):
+        """The restart must drop profile-.env TERMINAL_* keys before re-exec.
+
+        os.execv() and the Windows detached spawn both hand the live process
+        environment to the successor, whose launch-policy capture
+        (_capture_launch_terminal_env) freezes what it finds there. Without
+        the alignment, the profile .env values loaded during this process
+        would be inherited and frozen as env-only launch policy.
+        Launcher-set TERMINAL_* keys must survive.
+        """
+        import api.profiles as profiles
+        import api.updates as upd
+
+        home = tmp_path / "home"
+        home.mkdir()
+        (home / ".env").write_text(
+            "TERMINAL_SSH_HOST=old.example\nOTHER_SETTING=keep-me\n",
+            encoding="utf-8",
+        )
+        # Model the launcher env: TERMINAL_ENV is launcher-set and survives.
+        monkeypatch.setattr(profiles, "_INITIAL_PROCESS_ENV", {"TERMINAL_ENV": "ssh"})
+        # No switch ran here: unknown loan owner keeps the launcher set.
+        import api.streaming as _streaming
+        monkeypatch.setattr(_streaming, "_LAUNCH_TERMINAL_ENV_OWNER", None)
+        monkeypatch.setenv("TERMINAL_ENV", "ssh")
+
+        captured_env = {}
+
+        def fake_execv(exe, args):
+            captured_env.update(dict(os.environ))
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr(upd, "_wait_until_restart_safe", lambda *a, **k: {"restart_blocked": False})
+        monkeypatch.setattr(os, "execv", fake_execv)
+        # Isolate the record: pop nothing from ambient env at reload entry.
+        monkeypatch.setattr(profiles, "_loaded_profile_env_keys", set())
+
+        # Snapshot ambient TERMINAL_* keys BEFORE the profile load: the
+        # daemon thread runs in this process before teardown, so its real
+        # pops are undone for genuine ambient keys, but profile-loaded keys
+        # stay excluded from that restoration (cleanup targets, not
+        # ambient state).
+        seeded = {"TERMINAL_ENV"}
+        ambient = {
+            key: os.environ[key]
+            for key in os.environ
+            if key.startswith("TERMINAL_") and key not in seeded
+        }
+        profiles._reload_dotenv(home)
+        # Live poison: the .env value IS in the environment the successor
+        # would inherit, and the record knows both keys.
+        assert os.environ["TERMINAL_SSH_HOST"] == "old.example"
+        assert profiles._loaded_profile_env_keys >= {
+            "TERMINAL_SSH_HOST",
+            "OTHER_SETTING",
+        }
+
+        try:
+            upd._schedule_restart(delay=0.05)
+            deadline = time.monotonic() + 5.0
+            while not captured_env and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert captured_env, "restart thread never reached os.execv"
+
+            assert "TERMINAL_SSH_HOST" not in captured_env, (
+                "profile-.env TERMINAL_* keys must be dropped before re-exec; "
+                f"leaked into successor env: TERMINAL_SSH_HOST="
+                f"{captured_env.get('TERMINAL_SSH_HOST')!r}"
+            )
+            assert captured_env.get("TERMINAL_ENV") == "ssh", (
+                "launcher-set TERMINAL_* keys must survive the restart"
+            )
+            assert captured_env.get("OTHER_SETTING") == "keep-me", (
+                "non-TERMINAL profile keys are not this strip's concern"
+            )
+        finally:
+            os.environ.pop("OTHER_SETTING", None)
+            os.environ.pop("TERMINAL_SSH_HOST", None)
+            for key, value in ambient.items():
+                if os.environ.get(key) != value:
+                    os.environ[key] = value
+
+    def test_reexec_restores_launcher_and_strips_turn_mirror_keys(self, monkeypatch, tmp_path):
+        """Launcher-set TERMINAL_* values are restored; non-launcher keys are stripped.
+
+        Two reviewer cases on the first cut (record-driven strip): a profile
+        .env that overrides a launcher-set key made the restart delete the
+        key entirely, losing the launcher's policy; and turn-mirror values
+        (TERMINAL_CWD, mirrored settings) are not profile-.env keys, so they
+        survived the strip and were freezable as launch policy. The cleanup
+        anchors on _INITIAL_PROCESS_ENV instead: restore launcher-set values,
+        strip everything else.
+        """
+        import api.profiles as profiles
+        import api.updates as upd
+
+        home = tmp_path / "home"
+        home.mkdir()
+        (home / ".env").write_text(
+            "TERMINAL_ENV=docker\nTERMINAL_SSH_HOST=old.example\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            profiles,
+            "_INITIAL_PROCESS_ENV",
+            {"TERMINAL_ENV": "ssh", "TERMINAL_BACKEND": "local"},
+        )
+        # No switch ran here: unknown loan owner keeps the launcher set.
+        import api.streaming as _streaming
+        monkeypatch.setattr(_streaming, "_LAUNCH_TERMINAL_ENV_OWNER", None)
+        monkeypatch.setenv("TERMINAL_ENV", "docker")        # profile overwrote
+        monkeypatch.setenv("TERMINAL_BACKEND", "local")     # launcher, untouched
+        monkeypatch.setenv("TERMINAL_CWD", "/tmp/turn-ws")  # turn-mirror value
+
+        captured_env = {}
+
+        def fake_execv(exe, args):
+            captured_env.update(dict(os.environ))
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr(upd, "_wait_until_restart_safe", lambda *a, **k: {"restart_blocked": False})
+        monkeypatch.setattr(os, "execv", fake_execv)
+        monkeypatch.setattr(profiles, "_loaded_profile_env_keys", set())
+
+        # Snapshot ambient TERMINAL_* keys BEFORE the profile load: the
+        # daemon thread runs in this process before teardown, so its real
+        # pops are undone for genuine ambient keys, but profile-loaded keys
+        # stay excluded from that restoration (cleanup targets, not
+        # ambient state).
+        seeded = {"TERMINAL_ENV", "TERMINAL_BACKEND", "TERMINAL_CWD"}
+        ambient = {
+            key: os.environ[key]
+            for key in os.environ
+            if key.startswith("TERMINAL_") and key not in seeded
+        }
+        profiles._reload_dotenv(home)
+        # Live poison: the profile overwrote the launcher key, and the
+        # mirror key sits in the environment the successor would inherit.
+        assert os.environ["TERMINAL_ENV"] == "docker"
+        assert profiles._loaded_profile_env_keys >= {
+            "TERMINAL_ENV",
+            "TERMINAL_SSH_HOST",
+        }
+
+        try:
+            upd._schedule_restart(delay=0.05)
+            deadline = time.monotonic() + 5.0
+            while not captured_env and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert captured_env, "restart thread never reached os.execv"
+
+            assert captured_env.get("TERMINAL_ENV") == "ssh", (
+                "the launcher-set value must be restored after a profile .env "
+                f"override; successor got {captured_env.get('TERMINAL_ENV')!r}"
+            )
+            assert "TERMINAL_CWD" not in captured_env, (
+                "turn-mirror values must be stripped before re-exec; "
+                f"leaked: TERMINAL_CWD={captured_env.get('TERMINAL_CWD')!r}"
+            )
+            assert captured_env.get("TERMINAL_BACKEND") == "local"
+            assert "TERMINAL_SSH_HOST" not in captured_env
+        finally:
+            os.environ.pop("TERMINAL_SSH_HOST", None)
+            for key, value in ambient.items():
+                if os.environ.get(key) != value:
+                    os.environ[key] = value
+
+    def test_reexec_after_owner_switch_strips_launcher_keys(self, monkeypatch, tmp_path):
+        """A process-wide switch must not hand the launcher env to the new owner.
+
+        The launch snapshot is a loan to the owner recorded at capture time
+        (the comment on _capture_launch_terminal_env in api/streaming.py):
+        a process-wide switch re-pins the owner and the gate hides the
+        snapshot from the new owner within this process. A self-update
+        re-exec would defeat that gate: switch_profile writes the sticky
+        active_profile file that pins the successor's startup owner, so
+        the successor's capture-time owner IS the switched-to home and a
+        plain restore would freeze the launcher values as its policy.
+        The alignment therefore strips launcher-set keys too when the
+        live owner has moved off the recorded loan owner.
+        """
+        import api.profiles as profiles
+        import api.updates as upd
+
+        boot_home = tmp_path / "boot"      # the launcher's home (owner A)
+        boot_home.mkdir()
+        new_home = tmp_path / "switched"   # profile B: no terminal policy
+        new_home.mkdir()
+        (new_home / ".env").write_text(
+            "TERMINAL_SSH_HOST=old.example\n",
+            encoding="utf-8",
+        )
+        import api.streaming as _streaming
+
+        monkeypatch.setattr(profiles, "_INITIAL_PROCESS_ENV", {"TERMINAL_ENV": "ssh"})
+        # The launcher never set HERMES_HOME (the systemd shape this fix
+        # targets): the startup owner came from the sticky active_profile
+        # file, which the old raw-env-var check could not see.
+        monkeypatch.setattr(profiles, "_INITIAL_HERMES_HOME", "")
+        # The loan owner recorded at capture time anchors the decision: it
+        # is the launcher's home, and the live owner has moved off it.
+        monkeypatch.setattr(_streaming, "_LAUNCH_TERMINAL_ENV_OWNER", str(boot_home))
+        # The process-wide switch ran: owner re-pinned, and the sticky
+        # active_profile file now names the new home, which is what pins
+        # the successor's startup owner.
+        monkeypatch.setattr(profiles, "_PROCESS_PROFILE_HOME", str(new_home))
+        monkeypatch.setenv("HERMES_HOME", str(new_home))
+        monkeypatch.setenv("TERMINAL_ENV", "ssh")
+
+        captured_env = {}
+
+        def fake_execv(exe, args):
+            captured_env.update(dict(os.environ))
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr(upd, "_wait_until_restart_safe", lambda *a, **k: {"restart_blocked": False})
+        monkeypatch.setattr(os, "execv", fake_execv)
+        monkeypatch.setattr(profiles, "_loaded_profile_env_keys", set())
+
+        seeded = {"TERMINAL_ENV"}
+        ambient = {
+            key: os.environ[key]
+            for key in os.environ
+            if key.startswith("TERMINAL_") and key not in seeded
+        }
+        profiles._reload_dotenv(new_home)
+        assert os.environ["TERMINAL_SSH_HOST"] == "old.example"
+        try:
+            upd._schedule_restart(delay=0.05)
+            deadline = time.monotonic() + 5.0
+            while not captured_env and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert captured_env, "restart thread never reached os.execv"
+
+            assert "TERMINAL_ENV" not in captured_env, (
+                "launcher-set keys must not transfer to the switched-to owner; "
+                f"leaked: TERMINAL_ENV={captured_env.get('TERMINAL_ENV')!r}"
+            )
+            assert "TERMINAL_SSH_HOST" not in captured_env
+        finally:
+            os.environ.pop("TERMINAL_SSH_HOST", None)
+            for key, value in ambient.items():
+                if os.environ.get(key) != value:
+                    os.environ[key] = value
+
+    def test_reexec_keeps_launcher_keys_for_the_recorded_owner(self, monkeypatch, tmp_path):
+        """The recorded loan owner still gets the launcher set restored.
+
+        The startup owner is whoever init_profile_state pinned at boot (in
+        non-isolated mode resolved from the sticky active_profile file),
+        and the capture records it as the loan owner. With that owner
+        still live, a profile .env overwrite of a launcher key restores
+        the launcher value across the restart instead of stripping it.
+        """
+        import api.profiles as profiles
+        import api.updates as upd
+        import api.streaming as _streaming
+
+        startup_home = tmp_path / "startup"   # the pinned startup owner
+        startup_home.mkdir()
+        (startup_home / ".env").write_text(
+            "TERMINAL_ENV=docker\nTERMINAL_SSH_HOST=old.example\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(profiles, "_INITIAL_PROCESS_ENV", {"TERMINAL_ENV": "ssh"})
+        monkeypatch.setattr(_streaming, "_LAUNCH_TERMINAL_ENV_OWNER", str(startup_home))
+        monkeypatch.setattr(profiles, "_PROCESS_PROFILE_HOME", str(startup_home))
+        monkeypatch.setenv("TERMINAL_ENV", "docker")   # profile overwrote
+
+        captured_env = {}
+
+        def fake_execv(exe, args):
+            captured_env.update(dict(os.environ))
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr(upd, "_wait_until_restart_safe", lambda *a, **k: {"restart_blocked": False})
+        monkeypatch.setattr(os, "execv", fake_execv)
+        monkeypatch.setattr(profiles, "_loaded_profile_env_keys", set())
+
+        seeded = {"TERMINAL_ENV"}
+        ambient = {
+            key: os.environ[key]
+            for key in os.environ
+            if key.startswith("TERMINAL_") and key not in seeded
+        }
+        profiles._reload_dotenv(startup_home)
+        assert os.environ["TERMINAL_ENV"] == "docker"
+        try:
+            upd._schedule_restart(delay=0.05)
+            deadline = time.monotonic() + 5.0
+            while not captured_env and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert captured_env, "restart thread never reached os.execv"
+
+            assert captured_env.get("TERMINAL_ENV") == "ssh", (
+                "the recorded loan owner keeps the launcher policy across the "
+                f"restart; successor got {captured_env.get('TERMINAL_ENV')!r}"
+            )
+            assert "TERMINAL_SSH_HOST" not in captured_env
+        finally:
+            os.environ.pop("TERMINAL_SSH_HOST", None)
+            for key, value in ambient.items():
+                if os.environ.get(key) != value:
+                    os.environ[key] = value
+
 
 class TestApplyUpdateRestartSafety:
     """Self-update must not re-exec while WebUI-owned runs are active (unless forced, #7293)."""
