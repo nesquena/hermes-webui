@@ -1006,7 +1006,7 @@ def test_midstream_promo_no_rebuild_and_prompt_row_shape():
     # Bug 2: the inline steer box must render like a normal prompt row
     # (msg-row + msg-body), not a distinct bordered box.
     drain = msgs[msgs.index("source.addEventListener('steer_delivered'"):]
-    assert "_box.className='msg-row'" in drain and "_box.dataset.role='user'" in drain, \
+    assert "_box.className='msg-row steer-inline-box'" in drain and "_box.dataset.role='user'" in drain, \
         "inline steer box must be a user prompt row"
     assert "_body.className='msg-body'" in drain
     assert "steer-permanent-box steer-inline-box" not in drain, \
