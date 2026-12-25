@@ -732,15 +732,18 @@ def clear_request_profile() -> None:
     _tls.profile = None
 
 
-def _resolve_profile_home_for_name(name: str) -> Path:
+def _resolve_profile_home_for_name(name: object) -> Path:
     """Resolve a logical profile name to its Hermes home path.
 
     Root/default aliases resolve to _DEFAULT_HERMES_HOME.  Valid named profiles
     resolve to _DEFAULT_HERMES_HOME/profiles/<name> even when the directory has
     not been created yet; the agent layer may create it on first use.  Invalid
     names fall back to the base home so traversal-shaped cookie values cannot
-    influence filesystem paths.
+    influence filesystem paths.  Non-string owners are treated as absent before
+    any root-name or isolated-profile comparison.
     """
+    if not isinstance(name, str):
+        name = None
     # In isolated mode, every logical profile lookup clamps to the configured
     # startup HERMES_HOME so callers cannot resolve a foreign profile path.
     if _is_isolated_profile_mode():

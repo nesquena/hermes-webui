@@ -1612,6 +1612,64 @@ def read_session_lineage_report(db_path: Path, session_id: str | None, max_hops:
     }
 
 
+def read_session_origin(db_path: Path, session_id: str) -> tuple[str, bool]:
+    """Return one session's lowercased ``source`` and native-binding state.
+
+    The owning row records who created the conversation, but ``source`` alone
+    is not the whole eligibility story: an authenticated native local binding
+    makes the row continuable under its existing Agent-owned identity.  The
+    binding keys below are the same ``state_meta`` records the Agent's
+    ``binding_marks`` reads; their presence is not a WebUI authorization grant,
+    and the Agent still validates the receipt and caller on resume.
+
+    Returns ``("", False)`` when the origin cannot be proven -- a missing row,
+    an older schema without the column, or an unreadable database.  Unknown
+    origin is never reported as a specific owner.
+    """
+    sid = str(session_id or '').strip()
+    if not sid or not Path(db_path).exists():
+        return "", False
+    try:
+        with closing(open_state_db_readonly(Path(db_path))) as conn:
+            try:
+                row = conn.execute(
+                    "SELECT source, chat_id FROM sessions WHERE id = ?", (sid,)
+                ).fetchone()
+            except Exception:
+                # Older/minimal schemas predate ``chat_id``; the source still
+                # answers the question and the session id is the owner.
+                row = conn.execute(
+                    "SELECT source, NULL FROM sessions WHERE id = ?", (sid,)
+                ).fetchone()
+            if not row:
+                return "", False
+            source = str(row[0] or '').strip().lower()
+            if source != "webui":
+                return source, False
+            # A native local receipt is owned by the row's logical conversation id
+            # (``chat_id``), which can differ from the physical segment id after a
+            # reset or compression.  This mirrors the Agent's binding_marks lookup.
+            owner = str(row[1] or sid).strip()
+            try:
+                bound = conn.execute(
+                    "SELECT 1 FROM state_meta WHERE key IN (?, ?) LIMIT 1",
+                    (
+                        "gateway.local_policy.v1:" + owner,
+                        "gateway.local_legacy.v1:" + owner,
+                    ),
+                ).fetchone() is not None
+            except Exception:
+                bound = False
+            return source, bound
+    except Exception:
+        return "", False
+
+
+def read_session_source(db_path: Path, session_id: str) -> str:
+    """Compatibility wrapper returning only the authoritative source label."""
+    return read_session_origin(db_path, session_id)[0]
+
+
 def read_session_lineage_metadata(db_path: Path, session_ids: list[str] | set[str]) -> dict[str, dict]:
     """Return compression-lineage metadata for known WebUI sidebar sessions.
 
