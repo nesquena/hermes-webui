@@ -130,8 +130,11 @@ function renderSessionList(){}
 function markInflight(sid, streamId){ rec('markInflight', sid, streamId); }
 function saveInflightState(){}
 function clearInflightState(){}
-function queueSessionMessage(sid, payload){ rec('queueSessionMessage', sid, payload && payload.text); }
-function updateQueueBadge(){}
+function queueSessionMessage(sid, payload){
+  rec('queueSessionMessage', sid, payload && payload.text);
+  rec('queueSessionMessage.keys', sid, Object.keys(payload).sort());
+}
+function updateQueueBadge(sid){ rec('updateQueueBadge', sid); }
 function showToast(msg){ rec('showToast', String(msg)); }
 function attachLiveStream(sid, streamId){ rec('attachLiveStream', sid, streamId); }
 async function uploadPendingFiles(opts){ return []; }
@@ -714,6 +717,7 @@ def test_queued_slash_send_keeps_its_continuation_token(typed, parsed):
     ("a_composer", "expect_retire"),
     [
         ("/moa compare the plans", True),
+        ("/moa compare the plans\n", True),
         ("note typed in A", False),
     ],
 )
@@ -744,7 +748,7 @@ def test_queued_slash_send_retires_a_saved_draft_only_if_it_is_that_text(a_compo
   switchTo(null, '/moa compare the plans');
   const pE = send();
   await flush();
-  switchTo('A', '__A_COMPOSER__');
+  switchTo('A', __A_COMPOSER_JSON__);
   S.busy = true;
   releaseMeta({available:true, command:null});
   await flush();
@@ -755,19 +759,45 @@ def test_queued_slash_send_retires_a_saved_draft_only_if_it_is_that_text(a_compo
   out.composerAfterSend = input.value;
   resolveStart('A');
   await pA;
-""".replace("__A_COMPOSER__", a_composer)
+""".replace("__A_COMPOSER_JSON__", json.dumps(a_composer))
     )
     assert _named(result, "queueSessionMessage") == [["A", "/moa compare the plans"]]
     retired = _named(result, "_clearComposerDraftIfUnchanged")
     if expect_retire:
-        assert retired == [["A", "/moa compare the plans", [], 3]], "the saved copy of the queued text must be compare-and-cleared"
+        assert retired == [["A", a_composer, [], 3]], "the saved raw draft must be compare-and-cleared"
         assert result["out"]["composerAfterSend"] == ""
     else:
         assert retired == [], "the chat's own draft must not be touched"
         assert result["out"]["composerAfterSend"] == "note typed in A"
-    assert not [args for args in _named(result, "_clearComposerDraft") if args == ["A", "/moa compare the plans"]], (
-        "never the unconditional clear: it would wipe a different draft not restored yet"
+    assert _named(result, "_clearComposerDraft") == [["A", "first in A"]], "only the first send may clear a draft unconditionally"
+    keys = _named(result, "queueSessionMessage.keys")
+    assert len(keys) == 1 and keys[0][0] == "A" and "goal_continuation_id" not in keys[0][1]
+    assert _named(result, "updateQueueBadge") == [["A"]]
+    assert _named(result, "showToast") == [['Queued: "/moa compare the plans"']]
+    _assert_lock_released(result)
+
+
+def test_reopened_parked_chat_keeps_attachments_in_the_reentrant_queue():
+    """Refocusing a parked lock must retain the early queue path, including files."""
+    result = _run(
+        """
+  type('first in A');
+  const pA = send();
+  await flush();
+  switchTo('B', 'first in B');
+  const pB = send();
+  await flush();
+  resolveStart('B');
+  await pB;
+  switchTo('A', 'follow-up with attachment');
+  S.pendingFiles = [{name:'notes.txt', path:'/attachments/notes.txt'}];
+  queueSessionMessage = (sid, payload) => rec('queue.files', sid, payload.files);
+  await send();
+  resolveStart('A');
+  await pA;
+"""
     )
+    assert _named(result, "queue.files") == [["A", [{"name": "notes.txt", "path": "/attachments/notes.txt"}]]]
     _assert_lock_released(result)
 
 def test_every_lock_reader_asks_about_its_own_chat():
