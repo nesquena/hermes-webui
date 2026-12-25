@@ -8313,8 +8313,61 @@ function _highlightReasoningOption(effort){
   const dd=$('composerReasoningDropdown');
   if(!dd) return;
   dd.querySelectorAll('.reasoning-option').forEach(function(opt){
-    opt.classList.toggle('selected',opt.dataset.effort===effort);
+    const selected=opt.dataset.effort===effort;
+    opt.classList.toggle('selected',selected);
+    if(typeof opt.setAttribute!=='function') return;
+    opt.setAttribute('role','option');
+    opt.setAttribute('tabindex','-1');
+    opt.setAttribute('aria-selected',selected?'true':'false');
   });
+}
+
+function _setReasoningPickerExpanded(expanded){
+  [$('composerReasoningChip'),$('composerMobileReasoningAction')].forEach(function(el){
+    if(el&&typeof el.setAttribute==='function') el.setAttribute('aria-expanded',expanded?'true':'false');
+  });
+}
+
+function _visibleReasoningOptions(dd){
+  return Array.from(dd.querySelectorAll('.reasoning-option')).filter(function(opt){
+    return opt.style.display!=='none';
+  });
+}
+
+// Keyboard contract for the effort listbox: focus starts on the selected level,
+// arrows/Home/End move it, Enter/Space pick it, Escape closes and hands focus
+// back to the chip. Handled keys stop here so the global j/k session switcher
+// and document Escape handlers never act behind the menu.
+function _reasoningPickerKeydown(e){
+  const dd=e.currentTarget;
+  if(!dd||!dd.classList.contains('open')) return;
+  // Hand focus back to the trigger first so the default Tab/Shift+Tab moves on
+  // from the chip instead of from a row that is about to be hidden.
+  if(e.key==='Tab'){closeReasoningDropdown();return;}
+  if(e.key==='Escape'){
+    e.preventDefault();e.stopPropagation();
+    closeReasoningDropdown();
+    return;
+  }
+  const opts=_visibleReasoningOptions(dd);
+  const cur=opts.indexOf(document.activeElement);
+  let next=null;
+  if(e.key==='ArrowDown') next=cur<0?0:(cur+1)%opts.length;
+  else if(e.key==='ArrowUp') next=cur<0?opts.length-1:(cur-1+opts.length)%opts.length;
+  else if(e.key==='Home') next=0;
+  else if(e.key==='End') next=opts.length-1;
+  else if(e.key==='Enter'||e.key===' '){
+    e.preventDefault();e.stopPropagation();
+    if(cur>=0) opts[cur].click();
+    return;
+  }
+  else if(typeof e.key==='string'&&e.key.length===1&&!e.ctrlKey&&!e.metaKey&&!e.altKey){
+    e.stopPropagation();
+    return;
+  }
+  if(next===null||!opts.length) return;
+  e.preventDefault();e.stopPropagation();
+  opts[next].focus();
 }
 
 function toggleReasoningDropdown(){
@@ -8334,6 +8387,14 @@ function toggleReasoningDropdown(){
   chip.classList.add('active');
   const mobileAction=$('composerMobileReasoningAction');
   if(mobileAction) mobileAction.classList.add('active');
+  _setReasoningPickerExpanded(true);
+  if(!dd.dataset.keyboardBound&&typeof dd.addEventListener==='function'){
+    dd.dataset.keyboardBound='1';
+    dd.addEventListener('keydown',_reasoningPickerKeydown);
+  }
+  const opts=_visibleReasoningOptions(dd);
+  const target=opts.find(function(opt){return opt.classList.contains('selected');})||opts[0];
+  if(target&&typeof target.focus==='function') target.focus({preventScroll:true});
 }
 
 function _positionReasoningDropdown(){
@@ -8356,9 +8417,11 @@ function closeReasoningDropdown(){
   const dd=$('composerReasoningDropdown');
   const chip=$('composerReasoningChip');
   const mobileAction=$('composerMobileReasoningAction');
+  if(dd&&dd.classList.contains('open')&&typeof _returnModelPickerFocus==='function') _returnModelPickerFocus(dd,[mobileAction,chip]);
   if(dd) dd.classList.remove('open');
   if(chip) chip.classList.remove('active');
   if(mobileAction) mobileAction.classList.remove('active');
+  _setReasoningPickerExpanded(false);
 }
 
 document.addEventListener('click',function(e){
