@@ -216,11 +216,71 @@ def test_tip_drain_fails_closed_on_unknown_or_mismatched_profile(
         assert [e["process_id"] for e in cfg.DEFERRED_PROCESS_WAKEUPS.get("childtwo", [])] == ["proc-cross"]
 
 
-def test_streaming_teardown_drains_live_session_id_after_compression():
-    from pathlib import Path
+def test_streaming_teardown_drains_live_session_id_after_compression(monkeypatch):
+    """Execute _run_agent_streaming teardown after s.session_id rotates to childthree."""
+    import queue
 
-    source = (Path(__file__).resolve().parent.parent / "api" / "streaming.py").read_text(
-        encoding="utf-8"
+    from api import streaming
+
+    stream_id = "stream-9527-rotate"
+    drained: list[str] = []
+    fake_session = types.SimpleNamespace(
+        session_id="childtwo",
+        profile="default",
+        pending_user_source="webui",
+        workspace="",
     )
-    assert '_drain_session_id = str(getattr(s, "session_id", None) or session_id)' in source
-    assert "drain_deferred_wakeups_for_session(_drain_session_id)" in source
+    fake_meter = types.SimpleNamespace(
+        begin_session=lambda _sid: None,
+        end_session=lambda _sid: None,
+        get_interval=lambda: 1.0,
+    )
+
+    monkeypatch.setitem(streaming.STREAMS, stream_id, queue.Queue())
+    monkeypatch.setattr(streaming, "meter", lambda: fake_meter)
+    monkeypatch.setattr(streaming, "get_session", lambda _sid: fake_session)
+
+    def _rotate_and_exit(_s, _stream_id, _msg_text):
+        fake_session.session_id = "childthree"
+        raise RuntimeError("stop-to-verify-teardown")
+
+    monkeypatch.setattr(streaming, "_active_turn_authority", _rotate_and_exit)
+    monkeypatch.setattr(bp, "drain_deferred_wakeups_for_session", drained.append)
+
+    try:
+        streaming._run_agent_streaming("childtwo", "hi", "model-x", ".", stream_id)
+    except RuntimeError as exc:
+        assert "stop-to-verify-teardown" in str(exc)
+
+    assert drained == ["childthree"]
+
+
+def test_streaming_teardown_falls_back_to_original_session_id_if_load_fails(monkeypatch):
+    """When get_session raises before s is assigned, teardown drains the original session_id."""
+    import queue
+
+    from api import streaming
+
+    stream_id = "stream-9527-load-fail"
+    drained: list[str] = []
+    fake_meter = types.SimpleNamespace(
+        begin_session=lambda _sid: None,
+        end_session=lambda _sid: None,
+        get_interval=lambda: 1.0,
+    )
+
+    monkeypatch.setitem(streaming.STREAMS, stream_id, queue.Queue())
+    monkeypatch.setattr(streaming, "meter", lambda: fake_meter)
+
+    def _missing_session(_sid):
+        raise KeyError("missing")
+
+    monkeypatch.setattr(streaming, "get_session", _missing_session)
+    monkeypatch.setattr(bp, "drain_deferred_wakeups_for_session", drained.append)
+
+    try:
+        streaming._run_agent_streaming("childtwo", "hi", "model-x", ".", stream_id)
+    except KeyError:
+        pass
+
+    assert drained == ["childtwo"]
