@@ -6585,11 +6585,26 @@ def _urlopen_no_redirect(req, timeout):
 
     Probes stay on the URL the user configured: a 3xx surfaces as
     ``HTTPError`` and the probe fails like any other unreachable endpoint, so
-    ``base_url`` should name the final URL. Otherwise this is the stock urllib
-    opener (environment proxies, default TLS context), the same as
-    ``urllib.request.urlopen``.
+    ``base_url`` should name the final URL.
+
+    A new opener is built per probe, so the proxy variables are read at call
+    time, including a named profile's own ``.env`` applied around the request.
+    ``NO_PROXY`` is matched with the Agent's rules when the Agent provides them
+    (``agent.proxy_bypass``: CIDR ranges, ``*.example.com`` and ``host:port``,
+    which stdlib urllib doesn't understand), so a probe takes the same route as
+    the Agent's chat client. Agents without that module, or any error in it,
+    fall back to urllib's own environment proxy handling. TLS uses the default
+    context.
     """
-    return urllib.request.build_opener(_NoRedirectHandler).open(req, timeout=timeout)  # nosec B310
+    handlers = [_NoRedirectHandler]
+    try:
+        from agent.proxy_bypass import should_bypass_proxy
+
+        if should_bypass_proxy(req.full_url):
+            handlers.append(urllib.request.ProxyHandler({}))
+    except Exception:
+        pass
+    return urllib.request.build_opener(*handlers).open(req, timeout=timeout)  # nosec B310
 
 
 def _get_lmstudio_reasoning_probe_api_key() -> str | None:
