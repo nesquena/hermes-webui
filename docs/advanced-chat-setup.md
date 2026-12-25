@@ -375,10 +375,15 @@ running Gateway; it does not start one.
 For eligible Desktop, CLI/TUI and messaging sessions, text follow-ups then resume
 the **same conversation** through native authorization. The Gateway owns admission,
 model/tool configuration, execution and history. WebUI translates its events and
-controls into the existing browser stream and approval/clarification cards. Stop
-targets only the WebUI admission or its execution generation. The existing WebUI
-session-YOLO switch answers individual approvals while enabled; it does not change
-the Gateway's own persisted YOLO setting.
+controls into the existing browser stream and approval/clarification cards.
+A personality selected in WebUI on WebUI-originated REST/runs-API turns is
+resolved only from the session's own profile configuration. The native
+`prompt.submit` this transport uses carries no system-prompt field, so the
+personality does not travel with a Gateway session-transport turn; an external
+`HERMES_CONFIG_PATH` does not replace the owning profile's personality
+definitions. Stop targets only the WebUI admission or its execution generation.
+The existing WebUI session-YOLO switch answers individual approvals while
+enabled; it does not change the Gateway's own persisted YOLO setting.
 
 The pending WebUI sidecar stores the exact submission and stable input ID before
 sending. After a connection loss or WebUI restart, retrying that ID recovers the
