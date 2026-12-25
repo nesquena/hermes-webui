@@ -1314,6 +1314,36 @@ def _session_id_visible_to_request_profile(handler, sid, *, emit_error: bool = T
     return True
 
 
+def _idempotent_replay_session_authorized(handler, sid) -> bool:
+    """Return whether a stored acceptance may be replayed for ``sid``.
+
+    A replay returns the stored session/stream/turn identity, so it is an
+    authorization-relevant read.  The key is not a credential: prove that the
+    session still exists and that its durable ownership matches the active
+    profile before returning a persisted acceptance.
+    """
+    if not isinstance(sid, str) or not sid.strip() or not is_safe_session_id(sid):
+        bad(handler, "Session not found", 404)
+        return False
+    try:
+        session_profile = get_session_profile_readonly(sid)
+    except (KeyError, OSError, ValueError, TypeError):
+        bad(handler, "Session not found", 404)
+        return False
+    if not isinstance(session_profile, str) or not session_profile.strip():
+        bad(handler, "Session not found", 404)
+        return False
+    if not _profiles_match(session_profile, _get_active_profile_name()):
+        j(handler, {
+            "error": "Session belongs to a different profile",
+            "code": "session_profile_mismatch",
+            "session_id": sid,
+            "profile": session_profile,
+        }, status=409)
+        return False
+    return True
+
+
 def _stream_id_owner_session_id(stream_id: str | None) -> str | None:
     """Resolve stream owner session_id via active-run registry first, fallback to journal."""
     stream_id = str(stream_id or "").strip()
@@ -22522,6 +22552,7 @@ def handle_post(handler, parsed) -> bool:
             lambda: _handle_chat_start(handler, body, diag=diag),
             profile=_get_active_profile_name,
             diag=diag,
+            authorize_replay=lambda sid: _idempotent_replay_session_authorized(handler, sid),
         )
 
     if parsed.path == "/api/chat":

@@ -1,35 +1,15 @@
-"""Opt-in, process-local ``Idempotency-Key`` dedupe for ``POST /api/chat/start`` (#7435).
+"""Idempotency-Key admission/replay for ``POST /api/chat/start`` (#7435/#9658/#7782).
 
-A client that loses the response to ``/api/chat/start`` cannot tell whether its
-turn was admitted. The browser's ``api()`` helper retries a POST after a network
-error, and native or automation clients retry too, so one Send could start two
-turns. A client that sends the same ``Idempotency-Key`` header on every attempt
-of one Send gets the original admission replayed instead of a second turn.
+The public entry point is :func:`run_chat_start`.  It owns the client-visible
+contract introduced by #9658: one claim per (profile, session, key), a
+whole-body fingerprint, replay marking, conflict/in-flight responses, and a
+bounded wait for a concurrent duplicate.  The production store is the durable
+WAL-backed store from :mod:`api.idempotency`; the in-memory store remains for
+isolated tests and for callers that explicitly install it.
 
-Contract (see docs/advanced-chat-setup.md):
-
-* The key is scoped to (active profile, ``session_id``, key) and bound to a
-  fingerprint of the whole JSON request body.
-* The first request is admitted normally. Only an admitted turn (a 2xx response
-  with a ``stream_id``) is recorded. A refused or failed request releases the key,
-  so a retry runs as a fresh request.
-* A matching retry gets the recorded JSON and status back, marked
-  ``"replayed_from_idempotency_key": true``, and starts no turn.
-* The same key with a different body is ``409 idempotency_conflict``.
-* A duplicate that arrives while the first request is still being admitted waits
-  up to ``IN_FLIGHT_WAIT_SECONDS`` for its result, then gets
-  ``409 idempotency_in_flight`` with ``Retry-After: 1``.
-* Recorded admissions expire after ``TTL_SECONDS``. After that, or after a WebUI
-  restart (the store is in memory only), the key behaves as new. The store keeps
-  at most ``MAX_ENTRIES`` recorded admissions and evicts the least recently used.
-* A present but malformed key is ``400 idempotency_key_invalid``. A request with
-  no key keeps exactly the previous behaviour.
-* A body whose fingerprint cannot be computed (nested too deeply for
-  ``json.dumps``) runs as a plain request, as if it had no key.
-
-The header name, error codes and replay marker follow the durable design proposed
-in PR #7782 by @chhxbchhxb, so that store can later replace this one without a
-client-visible change.
+Keeping admission and replay in this module is deliberate.  ``api.routes``
+must not grow a second claim path inside ``_handle_chat_start``: both local
+and Gateway-backed starts pass through this one wrapper.
 """
 
 from __future__ import annotations
@@ -37,12 +17,17 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
+import os
 import threading
 import time
+import uuid
 from collections import OrderedDict
 from typing import NamedTuple
 
 from api.helpers import j
+
+logger = logging.getLogger(__name__)
 
 IDEMPOTENCY_HEADER = "Idempotency-Key"
 TTL_SECONDS = 15 * 60
@@ -51,12 +36,19 @@ IN_FLIGHT_WAIT_SECONDS = 10.0
 MAX_KEY_LENGTH = 200
 REPLAY_MARKER = "replayed_from_idempotency_key"
 
+_POLL_SECONDS = 0.05
+_BODY_KEY_ABSENT = object()
+
 
 class Claim(NamedTuple):
-    outcome: str  # "owner" | "replay" | "conflict" | "in_flight"
+    outcome: str  # owner | replay | conflict | in_flight | expired | outcome_unknown | unavailable
     token: object = None
     response: dict | None = None
     status: int | None = None
+
+
+class ChatStartPersistenceError(Exception):
+    """A turn was admitted, but its acceptance could not be made replayable."""
 
 
 class _Entry:
@@ -140,7 +132,201 @@ class ChatStartIdempotencyStore:
             del self._entries[scope]
 
 
-CHAT_START_IDEMPOTENCY = ChatStartIdempotencyStore()
+class _PersistentClaim:
+    __slots__ = ("scope", "storage_key", "profile", "session_id", "raw_key", "provisional_stream", "admitted")
+
+    def __init__(self, scope, storage_key, profile, session_id, raw_key, provisional_stream):
+        self.scope = scope
+        self.storage_key = storage_key
+        self.profile = profile
+        self.session_id = session_id
+        self.raw_key = raw_key
+        self.provisional_stream = provisional_stream
+        self.admitted = False
+
+
+class PersistentChatStartIdempotencyStore:
+    """Adapt the durable store to #9658's ``claim/complete/release`` contract.
+
+    The durable store keys records by ``(profile, raw_key)``.  #9658 scopes a
+    key by ``(profile, session_id, raw_key)``, so the adapter encodes the
+    session into an internal storage key with an unambiguous length prefix.
+    The caller's raw key is never replaced in responses or errors.
+    """
+
+    def __init__(self, backend_factory=None):
+        self._backend_factory = backend_factory
+
+    def _get_backend(self):
+        # Resolve on every operation.  ``set_idempotency_store`` is the
+        # supported injection/restart hook; caching the first backend here
+        # would keep using a detached store after a reload or test swap.
+        if self._backend_factory is None:
+            from api import idempotency
+
+            return idempotency.get_idempotency_store()
+        return self._backend_factory()
+
+    def __len__(self):
+        # A diagnostic len() before the first keyed request must not create
+        # the operator's durable store as a side effect.
+        if self._backend_factory is not None:
+            backend = self._backend_factory()
+        else:
+            from api import idempotency
+
+            backend = idempotency._store
+        if backend is None:
+            return 0
+        return sum(1 for _ in backend.keys())
+
+    @staticmethod
+    def _storage_key(scope):
+        _profile, session_id, raw_key = scope
+        session = str(session_id)
+        return f"{len(session)}:{session}:{raw_key}"
+
+    def claim(self, scope, fingerprint, *, wait_seconds=0.0) -> Claim:
+        from api.idempotency import (
+            IdempotencyConflict,
+            IdempotencyInFlight,
+            IdempotencyKeyExpired,
+            IdempotencyOutcomeUnknown,
+            IdempotencyStoreUnavailable,
+            build_response_payload,
+        )
+
+        profile, session_id, raw_key = scope
+        storage_key = self._storage_key(scope)
+        deadline = time.monotonic() + max(0.0, float(wait_seconds))
+        provisional_stream = f"stream-{uuid.uuid4().hex}"
+        provisional_turn = f"turn-{uuid.uuid4().hex}"
+        while True:
+            try:
+                backend = self._get_backend()
+                record = backend.claim_with_identity(
+                    storage_key,
+                    fingerprint,
+                    profile=profile,
+                    session_id=str(session_id),
+                    stream_id=provisional_stream,
+                    turn_id=provisional_turn,
+                )
+            except IdempotencyConflict:
+                return Claim("conflict")
+            except IdempotencyKeyExpired:
+                return Claim("expired")
+            except IdempotencyOutcomeUnknown:
+                return Claim("outcome_unknown")
+            except IdempotencyStoreUnavailable:
+                return Claim("unavailable")
+            except IdempotencyInFlight:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return Claim("in_flight")
+                time.sleep(min(_POLL_SECONDS, remaining))
+                continue
+            except Exception:
+                logger.warning("idempotency: durable claim failed", exc_info=True)
+                return Claim("unavailable")
+
+            if record.status == "complete" or (record.status == "pending" and record.stream_id):
+                return Claim(
+                    "replay",
+                    response=build_response_payload(record),
+                    status=int(record.response_status or 200),
+                )
+            return Claim(
+                "owner",
+                token=_PersistentClaim(
+                    scope,
+                    storage_key,
+                    str(profile),
+                    str(session_id),
+                    str(raw_key),
+                    provisional_stream,
+                ),
+            )
+
+    def _token_matches(self, token):
+        try:
+            record = self._get_backend().lookup(token.storage_key, profile=token.profile)
+        except Exception:
+            return False
+        return bool(
+            record is not None
+            and record.status == "pending"
+            and record.owner_pid == os.getpid()
+            and record.pending_stream_id == token.provisional_stream
+        )
+
+    def complete(self, token, response, status) -> None:
+        """Persist an admitted response, reconciling identity if completion fails."""
+        if not isinstance(token, _PersistentClaim):
+            raise TypeError("persistent store requires a persistent claim token")
+        token.admitted = True
+        if not self._token_matches(token):
+            raise ChatStartPersistenceError("idempotency claim changed before completion")
+        backend = self._get_backend()
+        session_id = response.get("session_id") or token.session_id
+        stream_id = response.get("stream_id") or ""
+        turn_id = response.get("turn_id") or ""
+        try:
+            backend.complete(
+                token.storage_key,
+                profile=token.profile,
+                session_id=session_id,
+                stream_id=stream_id,
+                turn_id=turn_id,
+                response_status=int(status),
+                response_payload=response,
+            )
+        except Exception as exc:
+            # The turn is already real.  Never release its guard: bind the
+            # proven identity onto the pending record so a retry replays it.
+            logger.warning(
+                "idempotency: complete() failed for key %r; reconciling admitted identity: %s",
+                token.raw_key,
+                exc,
+            )
+            try:
+                backend.reconcile(
+                    token.storage_key,
+                    profile=token.profile,
+                    session_id=session_id,
+                    stream_id=stream_id,
+                    turn_id=turn_id,
+                )
+            except Exception as reconcile_exc:
+                logger.warning(
+                    "idempotency: reconcile() failed for key %r: %s",
+                    token.raw_key,
+                    reconcile_exc,
+                )
+            raise ChatStartPersistenceError(
+                "turn started but could not be recorded for replay"
+            ) from exc
+
+    def release(self, token) -> None:
+        """Drop a refused claim, but never drop one whose turn was admitted."""
+        if not isinstance(token, _PersistentClaim):
+            raise TypeError("persistent store requires a persistent claim token")
+        if token.admitted or not self._token_matches(token):
+            return
+        try:
+            self._get_backend().release(token.storage_key, profile=token.profile)
+        except Exception as exc:
+            # The response (or original exception) is already being handled.
+            # release() restores the pending guard on a failed durable drop,
+            # so retain it and never mask that outcome with a second error.
+            logger.warning(
+                "idempotency: release() could not durably drop key %r: %s",
+                token.raw_key,
+                exc,
+            )
+
+
+CHAT_START_IDEMPOTENCY = PersistentChatStartIdempotencyStore()
 _CURRENT = threading.local()
 
 
@@ -157,14 +343,9 @@ def validate_key(raw) -> str:
 
 
 def request_fingerprint(body) -> str:
-    # The canonical JSON keeps every code point as itself (ensure_ascii=False) and
-    # "surrogatepass" encodes a lone UTF-16 surrogate too. read_body() decodes raw
-    # bytes with surrogatepass, so a body can hold lone surrogates in any value or
-    # object key, and the route accepts it without a key: the fingerprint must not
-    # raise on one. It must also stay injective: with ensure_ascii=True a character
-    # outside the BMP and the same pair sent as two lone surrogates both became
-    # "\ud800\udc00", so two different bodies shared a fingerprint. Generalized UTF-8
-    # (surrogatepass) maps every code point to its own bytes, so they stay apart.
+    # Keep #9658's whole-body, lossless fingerprint.  ensure_ascii=True maps a
+    # non-BMP character and the same code point sent as two lone surrogates to
+    # the same escape text; surrogatepass keeps those requests distinct.
     canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
     return hashlib.sha256(canonical.encode("utf-8", "surrogatepass")).hexdigest()
 
@@ -181,17 +362,34 @@ def record_admission(response, status) -> None:
     if not response.get("stream_id"):
         return
     store, token = current
+    if isinstance(store, PersistentChatStartIdempotencyStore):
+        # Keep _CURRENT.claim set on failure.  run_chat_start's finally calls
+        # release(), which is a no-op after token.admitted is set.
+        store.complete(token, response, status)
+        _CURRENT.claim = None
+        return
     _CURRENT.claim = None
     store.complete(token, response, status)
 
 
-def run_chat_start(handler, body, start, *, profile=None, diag=None):
-    """Run ``start()`` (the chat/start handler) under the Idempotency-Key contract."""
+def _extract_raw_key(handler, body):
     headers = getattr(handler, "headers", None)
-    raw_key = headers.get(IDEMPOTENCY_HEADER) if headers is not None else None
-    if not isinstance(raw_key, str):
-        # Absent. Real HTTP header values are always strings; anything else (a
-        # handler without real headers) is treated as no key: a plain call.
+    header_value = headers.get(IDEMPOTENCY_HEADER) if headers is not None else None
+    # Real HTTP header values are strings.  Preserve #9658's treatment of a
+    # non-string test double as no header while still honoring the PR's body
+    # transport when it is explicitly present.
+    if not isinstance(header_value, str):
+        header_value = _BODY_KEY_ABSENT
+    body_value = body.get("idempotency_key", _BODY_KEY_ABSENT) if isinstance(body, dict) else _BODY_KEY_ABSENT
+    if body_value is not _BODY_KEY_ABSENT:
+        return body_value
+    return header_value
+
+
+def run_chat_start(handler, body, start, *, profile=None, diag=None, authorize_replay=None):
+    """Run ``start()`` under the single Idempotency-Key admission/replay path."""
+    raw_key = _extract_raw_key(handler, body)
+    if raw_key is _BODY_KEY_ABSENT:
         return start()
     try:
         try:
@@ -206,17 +404,31 @@ def run_chat_start(handler, body, start, *, profile=None, diag=None):
         except Exception:
             profile_name = ""
         store = CHAT_START_IDEMPOTENCY
+        if isinstance(store, PersistentChatStartIdempotencyStore) and not profile_name:
+            return j(handler, {
+                "error": "idempotency store unavailable; retry",
+                "code": "idempotency_store_unavailable",
+                "idempotency_key": key,
+            }, status=503)
         try:
             fingerprint = request_fingerprint(body)
         except (RecursionError, ValueError, TypeError):
-            # A body json.loads() accepted that json.dumps() cannot serialize: on
-            # Python 3.11 the encoder reaches the recursion limit one nesting level
-            # before the decoder. Run it as a plain request, exactly as without a key.
-            return start()
+            # A keyed request must never fall through to the unkeyed path when
+            # its identity cannot be computed: a retry could admit the same
+            # turn twice. Refuse before claim/start so no worker is launched.
+            return j(handler, {
+                "error": "Unable to fingerprint the request body for idempotency; retry with a smaller body.",
+                "code": "idempotency_fingerprint_invalid",
+                "idempotency_key": key,
+            }, status=400)
         if diag:
             diag.stage("idempotency_claim")
         claim = store.claim((profile_name, sid, key), fingerprint, wait_seconds=IN_FLIGHT_WAIT_SECONDS)
         if claim.outcome == "replay":
+            if authorize_replay is not None and isinstance(store, PersistentChatStartIdempotencyStore):
+                stored_sid = (claim.response or {}).get("session_id")
+                if not authorize_replay(stored_sid):
+                    return None
             return j(handler, {**(claim.response or {}), REPLAY_MARKER: True}, status=int(claim.status or 200))
         if claim.outcome == "conflict":
             return j(handler, {
@@ -231,9 +443,33 @@ def run_chat_start(handler, body, start, *, profile=None, diag=None):
                 "idempotency_key": key,
                 "retry_after_seconds": 1,
             }, status=409, extra_headers={"Retry-After": "1"})
+        if claim.outcome == "expired":
+            return j(handler, {
+                "error": f"The {IDEMPOTENCY_HEADER} has expired; use a new key.",
+                "code": "idempotency_key_expired",
+                "idempotency_key": key,
+            }, status=410)
+        if claim.outcome == "outcome_unknown":
+            return j(handler, {
+                "error": "A previous attempt may have run; check the session before retrying or use a new key.",
+                "code": "idempotency_outcome_unknown",
+                "idempotency_key": key,
+            }, status=409)
+        if claim.outcome == "unavailable":
+            return j(handler, {
+                "error": "idempotency store unavailable; retry",
+                "code": "idempotency_store_unavailable",
+                "idempotency_key": key,
+            }, status=503)
         _CURRENT.claim = (store, claim.token)
         try:
             return start()
+        except ChatStartPersistenceError as exc:
+            return j(handler, {
+                "error": str(exc),
+                "code": "idempotency_store_unavailable",
+                "idempotency_key": key,
+            }, status=503)
         finally:
             # Still set: the request admitted no turn (refused, failed or raised).
             if getattr(_CURRENT, "claim", None) is not None:

@@ -436,10 +436,11 @@ def test_same_key_with_a_non_bmp_character_then_the_raw_surrogate_pair_is_a_conf
     assert len(starts) == 3
 
 
-def test_keyed_and_unkeyed_agree_at_the_deepest_nesting_the_route_accepts(chat_start_world):
-    """On Python 3.11 json.dumps reaches the recursion limit one level before json.loads:
-    a keyed body at the deepest accepted nesting must start like the unkeyed one, not 500."""
+def test_keyed_deep_nesting_fails_closed_when_fingerprinting_fails(chat_start_world):
+    """Unkeyed requests keep the legacy decoder boundary; a keyed request that
+    cannot be fingerprinted must fail closed instead of entering that path."""
     post = chat_start_world["post"]
+    starts = chat_start_world["starts"]
 
     def raw(depth):
         return _RAW_PREFIX + b"[" * depth + b"]" * depth + b"}"
@@ -450,10 +451,17 @@ def test_keyed_and_unkeyed_agree_at_the_deepest_nesting_the_route_accepts(chat_s
         mid = (lo + hi) // 2
         lo, hi = (mid, hi) if post(raw(mid)).status == 200 else (lo, mid)
     for depth in range(lo - 2, lo + 2):
+        before = len(starts)
         unkeyed = post(raw(depth)).status
-        keyed = post(raw(depth), {"Idempotency-Key": f"webui-deep-{depth}"}).status
-        assert keyed == unkeyed, (depth, lo, unkeyed, keyed)
+        keyed_response = post(raw(depth), {"Idempotency-Key": f"webui-deep-{depth}"})
+        keyed = keyed_response.status
         assert unkeyed == (200 if depth <= lo else 400)
+        if keyed != unkeyed:
+            assert (unkeyed, keyed) == (200, 400), (depth, lo, unkeyed, keyed)
+            assert keyed_response.payload()["code"] == "idempotency_fingerprint_invalid"
+            assert len(starts) == before + 1, "only the unkeyed request may start"
+        else:
+            assert keyed == unkeyed
 
 
 def test_distinct_keys_are_distinct_sends(chat_start_world):
