@@ -8668,14 +8668,188 @@ def _configured_model_badges_from_static_catalog(
     return badges
 
 
+def _configured_default_provider_identity_keys(provider: object, cfg: dict) -> set[str]:
+    """Return the catalog identities that may name one configured provider."""
+    raw = str(provider or "").strip()
+    if not raw:
+        return set()
+    keys = {_canonicalise_provider_id(raw) or raw.lower()}
+    if (
+        not raw.lower().startswith("custom:")
+        and raw.lower() not in _PROVIDER_MODELS
+        and raw.lower() not in _PROVIDER_DISPLAY
+    ):
+        # Named ``providers.<slug>`` records are exposed by the catalog as
+        # ``custom:<slug>``.  Treat those two spellings as one identity even
+        # when the record is not also duplicated under custom_providers.
+        keys.add(f"custom:{raw.lower()}")
+    try:
+        for entry in _custom_provider_entries(cfg, for_catalog=True):
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "").strip()
+            slug = _custom_provider_slug_from_name(name) if name else None
+            if slug and (raw.lower() in {name.lower(), slug} or raw.lower() == f"custom:{slug}"):
+                keys.add(slug)
+                keys.add(slug.removeprefix("custom:"))
+    except Exception:
+        pass
+    return keys
+
+
+def _configured_default_ownership_state(
+    default_model: str,
+    raw_provider: object,
+    active_provider: object,
+    cfg: dict,
+    *,
+    live_models_by_provider: dict | None = None,
+    live_complete_by_provider: dict | None = None,
+    live_failed_by_provider: set | None = None,
+    credential_pool_providers: set | None = None,
+) -> str:
+    """Classify whether a configured-default provider pin is safe to keep.
+
+    The result is deliberately tri-state.  ``known-mismatch`` is reserved for
+    a complete comparable source that proves the pair wrong; every missing,
+    truncated, failed or unbound source stays ``unknown``.  Callers may keep a
+    provider only for ``owned`` and otherwise let the existing resolver run.
+    """
+    model = str(default_model or "").strip()
+    if not model or not isinstance(cfg, dict):
+        return "unknown"
+    raw_keys = _configured_default_provider_identity_keys(raw_provider, cfg)
+    active_keys = _configured_default_provider_identity_keys(active_provider, cfg)
+    if not active_keys:
+        active_keys = set(raw_keys)
+    if not active_keys:
+        return "unknown"
+
+    def _matching_keys(mapping: dict, keys: set[str]) -> list[str]:
+        if not isinstance(mapping, dict):
+            return []
+        matched = []
+        for candidate in mapping:
+            candidate_keys = _configured_default_provider_identity_keys(candidate, cfg)
+            if keys & candidate_keys:
+                matched.append(candidate)
+        return matched
+
+    def _model_declared(entry: dict | None) -> bool:
+        if not isinstance(entry, dict):
+            return False
+        if str(entry.get("model") or "").strip() == model:
+            return True
+        if _provider_models_are_discovered_catalog(entry):
+            return False
+        return model in _configured_model_ids(entry.get("models"))
+
+    providers_cfg = cfg.get("providers", {})
+    provider_evidence: dict[str, dict] = {}
+    if isinstance(providers_cfg, dict):
+        for raw_key, entry in providers_cfg.items():
+            if not isinstance(entry, dict):
+                continue
+            if _is_native_custom_provider_key(raw_key):
+                pid = _custom_provider_slug_from_name(raw_key) or str(raw_key)
+            else:
+                pid = _canonicalise_provider_id(raw_key) or str(raw_key)
+            provider_evidence.setdefault(pid, {}).update(entry)
+    try:
+        for entry in _custom_provider_entries(cfg, for_catalog=True):
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "").strip()
+            slug = _custom_provider_slug_from_name(name) if name else "custom"
+            provider_evidence.setdefault(slug or "custom", {}).update(entry)
+    except Exception:
+        pass
+
+    fallback = cfg.get("fallback_providers", [])
+    if isinstance(fallback, list):
+        for entry in fallback:
+            if not isinstance(entry, dict) or str(entry.get("model") or "").strip() != model:
+                continue
+            if _configured_default_provider_identity_keys(entry.get("provider"), cfg) & (raw_keys | active_keys):
+                return "owned"
+
+    # A raw config key that binds the default but resolves to another exposed
+    # provider is the silent wrong-credential case.  Normal custom-name →
+    # custom:<name> canonicalisation is not a mismatch because the identity
+    # sets intersect above.
+    if raw_keys and active_keys and not (raw_keys & active_keys):
+        for key in _matching_keys(provider_evidence, raw_keys):
+            if _model_declared(provider_evidence.get(key)):
+                return "known-mismatch"
+        return "unknown"
+
+    selected_keys = active_keys or raw_keys
+    pool_keys = set()
+    for provider in credential_pool_providers or set():
+        pool_keys |= _configured_default_provider_identity_keys(provider, cfg)
+    if selected_keys & pool_keys:
+        return "owned"
+
+    for key in _matching_keys(provider_evidence, selected_keys):
+        if _model_declared(provider_evidence.get(key)):
+            return "owned"
+
+    live_models = live_models_by_provider or {}
+    live_complete = live_complete_by_provider or {}
+    live_failed = live_failed_by_provider or set()
+    for key in _matching_keys(live_models, selected_keys):
+        failed_keys = {
+            candidate
+            for candidate in live_failed
+            if _configured_default_provider_identity_keys(candidate, cfg) & selected_keys
+        }
+        if key in failed_keys or not bool(live_complete.get(key)):
+            return "unknown"
+        ids = live_models.get(key) or []
+        return "owned" if model in {str(item or "").strip() for item in ids} else "known-mismatch"
+
+    # Built-in static catalogs are a declared source only when they actually
+    # contain the model.  A key/base_url alone, an empty list, or a missing
+    # provider is not ownership evidence.
+    for key in selected_keys:
+        static_models = _PROVIDER_MODELS.get(key, [])
+        if static_models:
+            ids = {
+                str(item.get("id") if isinstance(item, dict) else item or "").strip()
+                for item in static_models
+            }
+            return "owned" if model in ids else "unknown"
+    return "unknown"
+
+
+def _configured_default_ownership_payload(
+    default_model: str,
+    raw_provider: object,
+    active_provider: object,
+    cfg: dict,
+    **evidence,
+) -> dict:
+    """Return the bounded catalog/cache signal; never include credentials."""
+    return {
+        "model": str(default_model or "").strip(),
+        "provider": str(raw_provider or active_provider or "").strip() or None,
+        "resolved_provider": str(active_provider or "").strip() or None,
+        "state": _configured_default_ownership_state(
+            default_model, raw_provider, active_provider, cfg, **evidence
+        ),
+    }
+
+
 def _minimal_static_models_catalog() -> dict:
     """Return the emergency one-model fallback for /api/models."""
     try:
         active_provider = None
+        raw_active_provider = None
         cfg_base_url = ""
         model_cfg = cfg.get("model", {}) if isinstance(cfg, dict) else {}
         if isinstance(model_cfg, dict):
-            active_provider = model_cfg.get("provider")
+            raw_active_provider = model_cfg.get("provider")
+            active_provider = raw_active_provider
             cfg_base_url = model_cfg.get("base_url", "") or ""
         # Resolved before provider detection so the shared-base_url
         # disambiguation (#7176) can prefer the entry that owns this model.
@@ -8720,6 +8894,9 @@ def _minimal_static_models_catalog() -> dict:
             "configured_model_badges": {},
             "groups": groups,
             "aliases": {},
+            "configured_default_ownership": _configured_default_ownership_payload(
+                default_model, raw_active_provider, active_provider, cfg
+            ),
         })
     except Exception:
         logger.debug("minimal static models catalog build failed", exc_info=True)
@@ -8729,6 +8906,9 @@ def _minimal_static_models_catalog() -> dict:
             "configured_model_badges": {},
             "groups": [],
             "aliases": {},
+            "configured_default_ownership": {
+                "model": "", "provider": None, "resolved_provider": None, "state": "unknown"
+            },
         })
 
 
@@ -8738,10 +8918,12 @@ def _static_models_catalog_without_live_probes() -> dict:
         from api.providers import _provider_has_key
 
         active_provider = None
+        raw_active_provider = None
         cfg_base_url = ""
         model_cfg = cfg.get("model", {}) if isinstance(cfg, dict) else {}
         if isinstance(model_cfg, dict):
-            active_provider = model_cfg.get("provider")
+            raw_active_provider = model_cfg.get("provider")
+            active_provider = raw_active_provider
             cfg_base_url = model_cfg.get("base_url", "") or ""
         # Resolved before provider detection so the shared-base_url
         # disambiguation (#7176) can prefer the entry that owns this model.
@@ -9043,13 +9225,24 @@ def _static_models_catalog_without_live_probes() -> dict:
         ]
 
         providers_with_keys: set[str] = set()
+        ownership_pool_providers: set[str] = set()
         try:
             _pool = auth_store.get("credential_pool", {}) if isinstance(auth_store, dict) else {}
             if isinstance(_pool, dict):
-                for _pid in _pool:
+                for _pid, _entries in _pool.items():
                     _canonical = _canonicalise_provider_id(_pid)
                     if _canonical:
                         providers_with_keys.add(_canonical)
+                    if isinstance(_entries, list) and any(
+                        isinstance(_entry, dict)
+                        and not _is_ambient_gh_cli_entry(
+                            str(_entry.get("source", "") or ""),
+                            str(_entry.get("label", "") or ""),
+                            str(_entry.get("key_source", "") or ""),
+                        )
+                        for _entry in _entries
+                    ):
+                        ownership_pool_providers.add(str(_pid))
         except Exception:
             pass
         try:
@@ -9103,6 +9296,13 @@ def _static_models_catalog_without_live_probes() -> dict:
             ),
             "groups": groups,
             "aliases": model_aliases,
+            "configured_default_ownership": _configured_default_ownership_payload(
+                default_model,
+                raw_active_provider,
+                active_provider,
+                cfg,
+                credential_pool_providers=ownership_pool_providers,
+            ),
         })
     except Exception:
         logger.debug("static models catalog build failed", exc_info=True)
@@ -9270,7 +9470,7 @@ def _current_webui_version() -> str | None:
 # guarantees that even if a future release accidentally reuses the same
 # WebUI version string (or a debug build doesn't have a version), a structural
 # change still invalidates the cache.
-_MODELS_CACHE_SCHEMA_VERSION = 3
+_MODELS_CACHE_SCHEMA_VERSION = 4
 
 
 _models_cache_path = STATE_DIR / "models_cache.json"
@@ -9999,7 +10199,60 @@ def _load_models_cache_from_disk() -> dict | None:
                 if isinstance(cache.get("aliases"), dict)
                 else _model_aliases_from_config()
             ),
+            "configured_default_ownership": (
+                cache["configured_default_ownership"]
+                if isinstance(cache.get("configured_default_ownership"), dict)
+                else {
+                    "model": cache["default_model"],
+                    "provider": cache["active_provider"],
+                    "resolved_provider": cache["active_provider"],
+                    "state": "unknown",
+                }
+            ),
         })
+    except Exception:
+        return None
+
+
+def get_cached_configured_default_ownership(profile: str | None = None) -> dict | None:
+    """Read the bounded ownership signal without triggering a catalog rebuild.
+
+    Session creation must not pay for live provider discovery.  The in-memory
+    snapshot is usable only when its published source fingerprint still matches
+    the active profile; otherwise the profile-keyed disk cache is read through
+    the normal strict loader.  A miss is ``None`` (unknown), never permission to
+    keep a provider pin.
+    """
+    try:
+        from api.profiles import get_active_profile_name
+
+        active_profile = get_active_profile_name()
+        if profile and active_profile != profile:
+            return None
+        current_fingerprint = _models_cache_source_fingerprint()
+        cache = None
+        provenance = _models_cache_provenance
+        if (
+            provenance is not None
+            and provenance[1] == current_fingerprint
+            and _is_valid_models_cache(provenance[0])
+        ):
+            cache = provenance[0]
+        if cache is None:
+            cache = _load_models_cache_from_disk()
+        if not isinstance(cache, dict):
+            return None
+        signal = cache.get("configured_default_ownership")
+        if not isinstance(signal, dict) or signal.get("state") not in {
+            "owned", "known-mismatch", "unknown"
+        }:
+            return None
+        return {
+            "model": signal.get("model"),
+            "provider": signal.get("provider"),
+            "resolved_provider": signal.get("resolved_provider"),
+            "state": signal["state"],
+        }
     except Exception:
         return None
 
@@ -10418,6 +10671,14 @@ def _load_stale_models_cache_from_disk() -> dict | None:
             "configured_model_badges": cache["configured_model_badges"],
             "groups": cache["groups"],
             "aliases": aliases,
+            # A timeout fallback may be old even when its source fingerprint
+            # still matches.  Never let it promote a provider pin.
+            "configured_default_ownership": {
+                "model": cache["default_model"],
+                "provider": cache["active_provider"],
+                "resolved_provider": cache["active_provider"],
+                "state": "unknown",
+            },
         })
     except Exception:
         return None
@@ -10470,6 +10731,16 @@ def _save_models_cache_to_disk(
             "default_model": cache["default_model"],
             "configured_model_badges": cache["configured_model_badges"],
             "groups": cache["groups"],
+            "configured_default_ownership": (
+                cache["configured_default_ownership"]
+                if isinstance(cache.get("configured_default_ownership"), dict)
+                else {
+                    "model": cache["default_model"],
+                    "provider": cache["active_provider"],
+                    "resolved_provider": cache["active_provider"],
+                    "state": "unknown",
+                }
+            ),
         }
         runtime_version = _current_webui_version()
         if runtime_version is not None:
@@ -11117,6 +11388,7 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
 
     def _build_available_models_uncached() -> dict:
         active_provider = None
+        raw_active_provider = None
         default_model = get_effective_default_model(cfg)
         groups = []
 
@@ -11244,7 +11516,8 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
         if isinstance(model_cfg, str):
             pass  # default_model already set by get_effective_default_model
         elif isinstance(model_cfg, dict):
-            active_provider = model_cfg.get("provider")
+            raw_active_provider = model_cfg.get("provider")
+            active_provider = raw_active_provider
             cfg_default = model_cfg.get("default", "")
             cfg_base_url = model_cfg.get("base_url", "")
             if cfg_default:
@@ -11279,6 +11552,24 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                     )
             except Exception:
                 logger.debug("Failed to load auth store from %s", auth_store_path)
+
+        ownership_pool_providers: set[str] = set()
+        try:
+            _ownership_pool = auth_store.get("credential_pool", {}) if isinstance(auth_store, dict) else {}
+            if isinstance(_ownership_pool, dict):
+                for _pid, _entries in _ownership_pool.items():
+                    if isinstance(_entries, list) and any(
+                        isinstance(_entry, dict)
+                        and not _is_ambient_gh_cli_entry(
+                            str(_entry.get("source", "") or ""),
+                            str(_entry.get("label", "") or ""),
+                            str(_entry.get("key_source", "") or ""),
+                        )
+                        for _entry in _entries
+                    ):
+                        ownership_pool_providers.add(str(_pid))
+        except Exception:
+            pass
 
         # 3. Detect available providers.
         detected_providers = set()
@@ -11854,6 +12145,9 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
         # 4. Fetch models from custom endpoint if base_url is configured
         auto_detected_models = []
         auto_detected_models_by_provider: dict[str, list[dict]] = {}
+        ownership_live_models: dict[str, list[str]] = {}
+        ownership_live_complete: dict[str, bool] = {}
+        ownership_live_failed: set[str] = set()
         _active_probe_owner = None
         if cfg_base_url:
             base_url = cfg_base_url.strip()
@@ -11928,6 +12222,15 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                 trusted_base_urls=tuple(_trusted_custom_bases),
                 timeout_seconds=custom_probe_schedule.next_timeout(),
             )
+            _active_owner_key = provider.lower()
+            ownership_live_models[_active_owner_key] = [
+                str(item.get("id") or "").strip()
+                for item in _active_endpoint_models
+                if isinstance(item, dict) and str(item.get("id") or "").strip()
+            ]
+            ownership_live_complete[_active_owner_key] = _active_endpoint_error is None
+            if _active_endpoint_error is not None:
+                ownership_live_failed.add(_active_owner_key)
             for auto_model in _active_endpoint_models:
                 auto_detected_models.append(auto_model)
                 provider_key = provider.lower()
@@ -11993,6 +12296,7 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                         auto_detected_models_by_provider.pop(_slug, None)
                     _live_models = auto_detected_models_by_provider.get(_slug)
                     _live_error = None
+                    _probed_live = False
                     if _cp_has_configured_models:
                         # Skip the live /v1/models probe when an allowlist
                         # exists — the curated list wins and probe failures
@@ -12009,6 +12313,22 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                             api_key=_cp_api_key,
                             trusted_base_urls=(_cp_base_url,),
                             timeout_seconds=custom_probe_schedule.next_timeout(),
+                        )
+                        _probed_live = True
+                    if _slug and _probed_live:
+                        ownership_live_models[_slug] = [
+                            str(item.get("id") or "").strip()
+                            for item in _live_models
+                            if isinstance(item, dict) and str(item.get("id") or "").strip()
+                        ]
+                        ownership_live_complete[_slug] = _live_error is None
+                        if _live_error is not None:
+                            ownership_live_failed.add(_slug)
+                    elif _slug and _slug in ownership_live_models:
+                        # The active model.base_url probe already produced this
+                        # provider's catalog; retain its completeness verdict.
+                        ownership_live_complete.setdefault(
+                            _slug, _slug not in ownership_live_failed
                         )
                     if _live_error:
                         _named_custom_errors[_slug] = _live_error
@@ -12793,6 +13113,16 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
             "configured_model_badges": _build_configured_model_badges(),
             "groups": groups,
             "aliases": model_aliases,
+            "configured_default_ownership": _configured_default_ownership_payload(
+                default_model,
+                raw_active_provider,
+                active_provider,
+                cfg,
+                live_models_by_provider=ownership_live_models,
+                live_complete_by_provider=ownership_live_complete,
+                live_failed_by_provider=ownership_live_failed,
+                credential_pool_providers=ownership_pool_providers,
+            ),
         })
 
     # ── FAST PATH ─────────────────────────────────────────────────────────────

@@ -11558,6 +11558,30 @@ def _session_model_state_from_request(
     return model_value, provider
 
 
+def _session_create_model_state(data: dict) -> tuple[str | None, str | None]:
+    """Resolve a new-session pair, then fence the configured-default pin.
+
+    The ownership signal is consulted only at this session-create boundary.
+    The shared resolver and every other caller keep their existing behaviour.
+    ``owned`` keeps the requested provider; ``known-mismatch`` and ``unknown``
+    both defer to the resolver's slow path by dropping only the provider pin.
+    """
+    model, provider = _session_model_state_from_request(
+        data.get("model"),
+        data.get("model_provider"),
+    )
+    profile = data.get("profile") or get_active_profile_name()
+    try:
+        from api.models import _configured_default_ownership_for_profile
+
+        ownership = _configured_default_ownership_for_profile(profile, model, provider)
+    except Exception:
+        ownership = "unknown"
+    if ownership in {"known-mismatch", "unknown"}:
+        provider = None
+    return model, provider
+
+
 def _invalidate_session_route_state_if_changed(
     session,
     *,
@@ -20743,10 +20767,7 @@ def handle_post(handler, parsed) -> bool:
                 logger.exception("failed to create worktree-backed session")
                 return bad(handler, f"Failed to create worktree: {e}", status=500)
         _sn_t3 = time.monotonic()
-        model, model_provider = _session_model_state_from_request(
-            body.get("model"),
-            body.get("model_provider"),
-        )
+        model, model_provider = _session_create_model_state(body)
         try:
             enabled_toolsets = _validate_session_toolsets_shape(body.get("enabled_toolsets"))
         except ValueError as e:

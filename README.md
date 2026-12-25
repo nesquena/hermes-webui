@@ -239,6 +239,14 @@ If an AI assistant is helping with install, reinstall, bootstrap, provider setup
 - CLI session bridge -- CLI sessions from hermes-agent's SQLite store appear in the sidebar with a gold "cli" badge; click to import with full history and reply normally
 - Token/cost display -- input tokens, output tokens, estimated cost shown per conversation (toggle in Settings or `/usage` command)
 
+#### New Chat model selection across profile switches
+
+New Chat chooses its model/provider pair in this order: a project-bound model, a one-shot override from the empty composer (when no conversation is loaded), the profile's configured default, a fresh explicit picker choice, then the ordinary picker or persisted preference. A configured default travels with its own provider; sharing an endpoint does not merge provider identities.
+
+Switching to a profile without a configured default starts a one-shot model reset. The switch clears the previous profile's default pair, shared persisted preference, and the loaded session's explicit-pick marker. Until the destination catalog has been rebuilt and reconciled into a non-empty picker, New Chat quarantines the old picker selection and shared persisted pair. An empty or failed catalog leaves the reset armed; a successful non-empty rebuild ends it.
+
+While the reset is armed, a project-bound model, the empty composer's override, or a fresh picker choice made on the loaded session can still be used. The fresh choice is session-scoped, so it follows successive New Chat creations and remains available after a failed create for retry; loading another session or switching profiles retires it. The shared `localStorage` preference is not authority during the reset because another tab can rewrite it and it may still contain the previous profile's pair.
+
 ### Workspace file browser
 - Directory tree with expand/collapse (single-click toggles, double-click navigates)
 - Breadcrumb navigation with clickable path segments
