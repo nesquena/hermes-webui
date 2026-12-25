@@ -225,6 +225,17 @@ def test_drain_promotes_exactly_one_per_boundary():
     assert "promote exactly ONE" in drain, "one-per-boundary must be documented in code"
 
 
+def test_steer_id_is_per_session_integer_counter():
+    """The dual key sessionId:steerId lets each session index its own steers
+    starting at 1 — no global uniqueness needed."""
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parent.parent / "static" / "commands.js").read_text(encoding="utf-8")
+    show = src[src.index("function _showSteerIndicator"):src.index("function _markSteerDelivered")]
+    assert "window._steerSeqBySid" in show, "steer_id must be a per-session integer counter"
+    assert "id:String(_steerSeq)" in show, "entry id must be the per-session integer"
+    assert "steer-'+Date.now()" not in show, "random global ids are no longer used"
+
+
 def test_loadSession_resets_explicit_detach():
     """loadSession resets scroll state for a fresh chat — including
     _messageExplicitDetach, or the new chat inherits the 20px

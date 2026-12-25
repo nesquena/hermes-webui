@@ -1986,8 +1986,11 @@ function _showSteerIndicator(text,opts){
   const existing=_steerPendingList().find(s=>!s.permanent&&String(s.text||'').trim().toLowerCase()===key);
   if(existing) return;
   // P1 fix (#4980771701): Store the owning session and stream with each entry.
+  // Dual primary key sessionId:steerId — steerId is a simple per-session
+  // integer starting at 1, so no global uniqueness is needed.
+  const _steerSeq = (typeof window!=='undefined' ? (window._steerSeqBySid = window._steerSeqBySid || {})[sid] = ((window._steerSeqBySid[sid] || 0) + 1) : Date.now());
   const entry={
-    id:'steer-'+Date.now()+'-'+Math.random().toString(36).slice(2,7),
+    id:String(_steerSeq),
     text:cleaned,
     segsAtDelivery:_steerSegCount(),
     permanent:false,
