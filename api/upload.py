@@ -734,9 +734,50 @@ def _stt_provider_capability_from_module(stt):
                 return False
 
         def has_openai_audio():
+            # Older agents expose `_has_openai_audio_backend() -> bool`.
+            # Hermes Agent >= v1.0.4 replaced it with
+            # `_openai_audio_unavailable_reason() -> Optional[str]` (None when
+            # OpenAI audio has usable credentials, else a reason string), and
+            # the helper may live in `speech.transcription.transcriber` (#9756).
             helper = getattr(stt, "_has_openai_audio_backend", None)
+            if callable(helper):
+                try:
+                    return bool(helper())
+                except Exception:
+                    return False
+
+            reason_helper = getattr(stt, "_openai_audio_unavailable_reason", None)
+            if not callable(reason_helper):
+                from api.agent_compat import agent_attr
+
+                try:
+                    reason_helper = agent_attr(
+                        stt,
+                        "_openai_audio_unavailable_reason",
+                        "speech.transcription.transcriber",
+                        None,
+                    )
+                except Exception:
+                    reason_helper = None
+            if callable(reason_helper):
+                try:
+                    return reason_helper() is None
+                except Exception:
+                    return False
+
+            from api.agent_compat import agent_attr
+
             try:
-                return bool(helper()) if callable(helper) else False
+                compat_helper = agent_attr(
+                    stt,
+                    "_has_openai_audio_backend",
+                    "speech.transcription.transcriber",
+                    None,
+                )
+            except Exception:
+                compat_helper = None
+            try:
+                return bool(compat_helper()) if callable(compat_helper) else False
             except Exception:
                 return False
 
