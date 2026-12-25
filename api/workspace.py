@@ -7,7 +7,9 @@ profile has its own workspace configuration.  State files live at
 ``{profile_home}/webui_state/last_workspace.txt``.  The global STATE_DIR
 paths are used as fallback when no profile module is available.
 """
+import base64
 import hashlib
+import hmac
 import json
 import logging
 import os
@@ -1629,7 +1631,38 @@ def serialize_workspace_entries_for_browser(entries: list[dict] | None) -> list[
     return payload
 
 
+class WorkspaceDirectoryCursorError(ValueError):
+    """A listing cursor is invalid for this directory."""
+
+
+def _workspace_cursor(key, target, identity, token=None):
+    from api.auth import _signing_key
+
+    def signature(payload):
+        binding = b"workspace-list-cursor:" + os.fsencode(target) + f"\n{identity}\n{payload}".encode()
+        return hmac.new(_signing_key(), binding, hashlib.sha256).hexdigest()
+
+    if token is None:
+        payload = base64.urlsafe_b64encode(json.dumps({'v': 1, 'k': key}, separators=(',', ':')).encode()).decode().rstrip('=')
+        return payload + '.' + signature(payload)
+    try:
+        payload, mac = token.split('.')
+        if not hmac.compare_digest(signature(payload), mac):
+            raise ValueError()
+        data = json.loads(base64.urlsafe_b64decode(payload + '=' * (-len(payload) % 4)))
+        value = data['k']
+        if data['v'] != 1 or not isinstance(value, list) or len(value) != 3 or type(value[0]) is not int or value[0] not in (0, 1, 2) or not all(isinstance(v, str) for v in value[1:]):
+            raise ValueError()
+        return tuple(value)
+    except (ValueError, TypeError, KeyError, UnicodeError):
+        raise WorkspaceDirectoryCursorError('Invalid directory cursor') from None
+
+
 def list_dir(workspace: Path, rel: str='.'):
+    return list_dir_page(workspace, rel)['entries']
+
+
+def list_dir_page(workspace: Path, rel: str='.', cursor: str | None = None):
     target = safe_resolve_ws(workspace, rel)
     if not target.is_dir():
         raise FileNotFoundError(f"Not a directory: {rel}")
@@ -1760,17 +1793,22 @@ def list_dir(workspace: Path, rel: str='.'):
                     is_file = de.is_file()
                 except OSError:
                     pass
-            return (not is_link, is_file, de.name.lower())
+            return (0 if is_link else 2 if is_file else 1, de.name.lower(), de.name)
 
         dir_fd = open_anchored_fd(workspace, target, want_dir=True)
         try:
             st = os.fstat(dir_fd)
             if not stat.S_ISDIR(st.st_mode):
                 raise FileNotFoundError(f"Not a directory: {rel}")
+            identity = (st.st_dev, st.st_ino, _birthtime_ns(st))
+            last_key = _workspace_cursor(None, target_resolved, identity, cursor) if cursor else None
             with os.scandir(dir_fd) as scan:
                 scandir_entries = sorted(scan, key=_sort_key_de)
             for de in scandir_entries:
                 name = de.name
+                key = _sort_key_de(de)
+                if last_key is not None and key <= last_key:
+                    continue
                 is_symlink = de.is_symlink()
                 raw_link = None
                 if is_symlink:
@@ -1790,7 +1828,7 @@ def list_dir(workspace: Path, rel: str='.'):
                     except OSError:
                         reachable = False
                 _process(name, is_symlink, raw_link, lst, reachable)
-                if len(entries) >= 200:
+                if len(entries) > 200:
                     break
         finally:
             try:
@@ -1810,10 +1848,16 @@ def list_dir(workspace: Path, rel: str='.'):
                     is_file = p.is_file()
                 except OSError:
                     pass
-            return (not is_link, is_file, p.name.lower())
+            return (0 if is_link else 2 if is_file else 1, p.name.lower(), p.name)
 
+        st = target.stat()
+        identity = (st.st_dev, st.st_ino, _birthtime_ns(st))
+        last_key = _workspace_cursor(None, target_resolved, identity, cursor) if cursor else None
         for item in sorted(target.iterdir(), key=_sort_key_p):
             name = item.name
+            key = _sort_key_p(item)
+            if last_key is not None and key <= last_key:
+                continue
             is_symlink = item.is_symlink()
             raw_link = None
             if is_symlink:
@@ -1833,9 +1877,13 @@ def list_dir(workspace: Path, rel: str='.'):
                 except OSError:
                     reachable = False
             _process(name, is_symlink, raw_link, lst, reachable)
-            if len(entries) >= 200:
+            if len(entries) > 200:
                 break
-    return entries
+    has_more = len(entries) > 200
+    entries = entries[:200]
+    last = entries[-1] if entries else None
+    next_cursor = _workspace_cursor((last['workspace_sort_rank'], last['name'].lower(), last['name']), target_resolved, identity) if has_more else None
+    return {'entries': entries, 'has_more': has_more, 'cursor': next_cursor}
 
 
 def dir_signature(workspace: Path, rel: str = '.', entries: list[dict] | None = None) -> str:
@@ -2040,11 +2088,12 @@ def resolve_authorized_escape_request(workspace: Path, session_id: str, token: s
     }
 
 
-def list_authorized_escape_dir(workspace: Path, session_id: str, token: str, rel: str) -> dict:
+def list_authorized_escape_dir(workspace: Path, session_id: str, token: str, rel: str, cursor: str | None = None) -> dict:
     resolved = resolve_authorized_escape_request(workspace, session_id, token, rel)
     external_root = resolved["external_root"]
     external_rel = resolved["external_rel"]
-    entries = list_dir(external_root, external_rel)
+    page = list_dir_page(external_root, external_rel, cursor)
+    entries = page['entries']
     surface_path = resolved["surface_path"]
     external_root_resolved = external_root.resolve()
     for entry in entries:
@@ -2063,6 +2112,8 @@ def list_authorized_escape_dir(workspace: Path, session_id: str, token: str, rel
     return {
         "path": resolved["request_path"],
         "entries": entries,
+        "has_more": page["has_more"],
+        "cursor": page["cursor"],
         "signature": dir_signature(external_root, external_rel, entries),
         "virtual_root": surface_path,
         "read_only": True,

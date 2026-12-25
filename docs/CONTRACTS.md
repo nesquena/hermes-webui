@@ -21,6 +21,10 @@ contributor guidance; it does not change runtime behavior or CI gates.
   workflow. Read it for context, but do not edit it in ordinary contributor PRs;
   put release-note-ready wording in the PR body instead.
 
+## Workspace directory listings
+
+`/api/list` and `/api/escape/list` return up to 200 entries, `has_more`, and a signed `cursor` for the next page. A cursor belongs to the resolved directory and its filesystem identity; invalid cursors return HTTP 400. External listings retain their virtual paths and read-only flags. The signature describes the returned page. The listing is live: entries added before the cursor are visible after a refresh, and filesystem identity reuse can make a replaced directory indistinguishable from its predecessor. The portable path-based enumeration retains its existing race limitations.
+
 ## Runtime, durability, and state contracts
 
 - [`docs/architecture/model-picker-routing.md`](architecture/model-picker-routing.md):
