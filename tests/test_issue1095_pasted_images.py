@@ -7,6 +7,8 @@ import os
 import re
 import pytest
 
+from tests.js_source_extract import extract_function
+
 
 def _read_js(name):
     with open(os.path.join('static', name)) as f:
@@ -25,40 +27,31 @@ class TestComposerTrayThumbnails:
 
     def test_rendertray_checks_image_extension(self):
         """renderTray must branch on _IMAGE_EXTS for the file object in S.pendingFiles."""
-        ui = _read_js('ui.js')
-        # Find renderTray function body
-        idx = ui.find('function renderTray()')
-        assert idx >= 0, 'renderTray() not found in ui.js'
-        body = ui[idx:idx + 800]
+        body = extract_function(_read_js('ui.js'), 'renderTray')
         assert '_IMAGE_EXTS.test(' in body, 'renderTray must check _IMAGE_EXTS for thumbnail vs chip'
 
     def test_rendertray_uses_createobjecturl_for_images(self):
         """Image files must use URL.createObjectURL(f) to generate a blob URL for the thumbnail."""
-        ui = _read_js('ui.js')
-        idx = ui.find('function renderTray()')
-        body = ui[idx:idx + 800]
+        body = extract_function(_read_js('ui.js'), 'renderTray')
         assert 'URL.createObjectURL(' in body, 'renderTray must use URL.createObjectURL for image thumbnails'
 
     def test_rendertray_revokes_blob_url_on_remove(self):
         """Blob URLs must be revoked when a file is removed to prevent memory leaks."""
         ui = _read_js('ui.js')
-        idx = ui.find('function renderTray()')
-        body = ui[idx:idx + 2500]
-        assert 'URL.revokeObjectURL(' in body, 'renderTray must revoke blob URL when chip is removed'
+        body = extract_function(ui, 'renderTray')
+        cleanup = extract_function(ui, '_revokeTrayPreviewUrls')
+        assert body.index('_revokeTrayPreviewUrls(tray)') < body.index('tray.innerHTML')
+        assert 'URL.revokeObjectURL(' in cleanup, 'tray cleanup must revoke discarded blob URLs'
 
     def test_rendertray_uses_attach_thumb_class(self):
         """Image chips must use attach-thumb class for the thumbnail <img> element."""
-        ui = _read_js('ui.js')
-        idx = ui.find('function renderTray()')
-        body = ui[idx:idx + 800]
+        body = extract_function(_read_js('ui.js'), 'renderTray')
         assert 'attach-thumb' in body, 'renderTray image chip must use attach-thumb class'
 
     def test_rendertray_non_image_still_uses_paperclip(self):
         """Non-image files must still get the paperclip chip (not thumbnail)."""
-        ui = _read_js('ui.js')
-        idx = ui.find('function renderTray()')
-        body = ui[idx:idx + 800]
-        assert 'paperclip' in body, 'non-image files must still use paperclip chip in renderTray'
+        body = extract_function(_read_js('ui.js'), 'renderTray')
+        assert "li('paperclip'" in body, 'non-image files must still use paperclip chip in renderTray'
 
     def test_attach_thumb_css_present(self):
         """CSS must define .attach-thumb with width/height/object-fit for the thumbnail."""
