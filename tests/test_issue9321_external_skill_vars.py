@@ -29,6 +29,9 @@ FORMS = [
     "%MY-VAR%",
     "$MY-VAR",
     "~/$FOO",
+    "${archive/$FOO",
+    "${archive/$1abc",
+    "${a $FOO/$MY-VAR",
 ]
 
 
@@ -128,6 +131,59 @@ def test_doubled_dollar_keeps_the_platform_result(profile):
     assert expand_path_vars("$$FOO", {"FOO": str(target)}, windows=True) == "$FOO"
     assert _resolve(profile.work, windows=False) == []
     assert _resolve(profile.work, windows=True) == []
+
+
+def test_windows_lookup_is_case_insensitive(profile):
+    """Windows env lookup is case-insensitive; POSIX lookup stays case-sensitive (#9544)."""
+    from api.skill_runtime import expand_path_vars
+
+    env = {"LOCALAPPDATA": "/app/data", "My-Var": "/Z"}
+
+    # Windows matches any casing of %NAME%, $NAME, and ${NAME} regardless of key casing.
+    assert expand_path_vars("%LocalAppData%", env, windows=True) == "/app/data"
+    assert expand_path_vars("%localappdata%", env, windows=True) == "/app/data"
+    assert expand_path_vars("$LocalAppData", env, windows=True) == "/app/data"
+    assert expand_path_vars("${LocalAppData}", env, windows=True) == "/app/data"
+    assert expand_path_vars("%MY-VAR%", env, windows=True) == "/Z"
+    assert expand_path_vars("$my-var", env, windows=True) == "/Z"
+    assert expand_path_vars("${MY-VAR}", env, windows=True) == "/Z"
+
+    # POSIX remains case-sensitive.
+    assert expand_path_vars("$LocalAppData", env, windows=False) == "$LocalAppData"
+    assert expand_path_vars("${LocalAppData}", env, windows=False) == "${LocalAppData}"
+    assert expand_path_vars("$LOCALAPPDATA", env, windows=False) == "/app/data"
+
+    # End-to-end profile resolution under Windows rules resolves mixed-case references.
+    target = _dir(profile.tmp / "appdata-skills")
+    (profile.work / ".env").write_text(f"LOCALAPPDATA={target}\n")
+    _config(profile.work, ["%LocalAppData%", "$LocalAppData", "${localappdata}"])
+
+    assert _resolve(profile.work, windows=True) == [target]
+    assert _resolve(profile.work, windows=False) == []
+
+
+def test_windows_forced_hermes_home_and_home_precedence(profile, monkeypatch):
+    """Lowercase ``hermes_home`` / ``home`` in root's .env must not shadow forced homes on Windows."""
+    import api.paths as paths
+
+    root_shared = _dir(profile.root / "shared")
+    home_shared = _dir(profile.shell_home / "shared")
+    wrong_root = _dir(profile.tmp / "wrong-root")
+    _dir(wrong_root / "shared")
+    wrong_home = _dir(profile.tmp / "wrong-home")
+    _dir(wrong_home / "shared")
+
+    # Launch env already holds uppercase HERMES_HOME and HOME before .env adds
+    # lowercase duplicates; forced values must still win after case folding.
+    monkeypatch.setattr(
+        paths,
+        "STARTUP_ENV",
+        MappingProxyType({"HERMES_HOME": str(wrong_root), "HOME": str(wrong_home)}),
+    )
+    (profile.root / ".env").write_text(f"hermes_home={wrong_root}\nhome={wrong_home}\n")
+    _config(profile.root, ["$HERMES_HOME/shared", "%hermes_home%/shared", "$HOME/shared", "%home%/shared"])
+
+    assert _resolve(profile.root, windows=True) == [root_shared, home_shared]
 
 
 def test_resolver_keeps_the_other_rules_with_the_new_expansion(profile):

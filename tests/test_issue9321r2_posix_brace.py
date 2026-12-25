@@ -1,15 +1,19 @@
-"""POSIX braced references need their closing brace (#9321 follow-up).
+"""POSIX unclosed-brace expansion matches the running stdlib (#9321, #9544).
 
-``posixpath.expandvars`` tokenizes ``${name}`` with a *required* closing brace, so an
-unmatched ``${`` is plain text and a later ``$name`` still expands. The first revision
-of ``expand_path_vars`` ported the module-level ``_varpattern`` instead, whose brace is
-optional: the opener then swallowed the rest of the entry, including a later valid
-reference, and a directory that master resolves became undiscoverable.
+``posixpath.expandvars`` behavior for an unmatched ``${`` changed in CPython
+3.11 when ``posixpath._varpattern`` made the closing brace optional: on Python
+3.11+ an unclosed ``${`` leaves the rest of the string literal, whereas older
+interpreters treated only the opener as literal and still expanded a later
+``$name``. Because the Agent calls ``os.path.expandvars`` on the same running
+interpreter, ``expand_path_vars`` derives its pattern from the running stdlib so
+WebUI and Agent stay in sync across Python versions.
 
-These tests pin that contract on the helper and end-to-end through the resolver, with
-the ordinary bound-reference, unknown-name and closed-brace forms kept as controls.
+These tests pin that contract on the helper and end-to-end through the resolver,
+with ordinary bound-reference, unknown-name, and closed-brace forms kept as
+controls.
 """
 
+import posixpath
 import types
 from types import MappingProxyType
 
@@ -56,22 +60,26 @@ def _resolve(home, **kwargs):
     return profile_external_skill_dirs(home, **kwargs)
 
 
-def test_unmatched_opener_does_not_swallow_a_later_reference():
-    """``${archive/$ROOT`` is text plus a live reference, not one unclosed ``${``."""
+def test_unmatched_opener_matches_running_posix_stdlib(monkeypatch):
+    """Unclosed ``${`` forms match ``posixpath.expandvars`` on this interpreter."""
     from api.skill_runtime import expand_path_vars
 
-    assert expand_path_vars("${archive/$ROOT", BINDING, windows=False) == "${archive/external"
-    # The same class with the reference up front, and one with two later references.
-    assert expand_path_vars("${a $ROOT/$NAME", BINDING, windows=False) == "${a external/value"
+    for name, value in BINDING.items():
+        monkeypatch.setenv(name, value)
+
+    for form in ("${archive/$ROOT", "${a $ROOT/$NAME"):
+        assert expand_path_vars(form, BINDING, windows=False) == posixpath.expandvars(form)
 
 
-def test_unmatched_opener_entry_stays_discoverable(profile):
-    """The directory master resolves must still be a root, not skipped as non-existent."""
-    literal = _dir(profile.work / "${archive" / "external")
+def test_unmatched_opener_entry_matches_running_posix_stdlib(profile, monkeypatch):
+    """The directory ``posixpath.expandvars`` resolves is the root discovered."""
+    monkeypatch.setenv("ROOT", "external")
+    expected_rel = posixpath.expandvars("${archive/$ROOT")
+    expected_dir = _dir(profile.work / expected_rel)
     (profile.work / ".env").write_text("ROOT=external\n")
     _config(profile.work, ["${archive/$ROOT"])
 
-    assert _resolve(profile.work, windows=False) == [literal]
+    assert _resolve(profile.work, windows=False) == [expected_dir]
 
 
 def test_ordinary_reference_forms_are_unchanged(profile):
