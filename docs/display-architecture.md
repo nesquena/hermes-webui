@@ -104,9 +104,14 @@ Scroll management (pinned/follow/chase)
    - Steer is ONLY visible in the composer
 
 5. **PROMOTION (drain, not done)**
-   - The backend emits `steer_delivered` at acceptance and at drain. Only the
-     drain phase promotes: the drain handler appends a DOM inline box in the
-     live turn and flags the entry in `window._steerDrainPromoted`.
+   - The backend emits `steer_delivered` at acceptance and at drain. The
+     FIRST acceptance in a drain cycle emits phase='drain' and promotes
+     immediately (one at a time); subsequent acceptances emit
+     phase='acceptance' and stay in the pending box until the next drain
+     boundary. The drain wrap resets the first-acceptance flag, so each
+     boundary cycle promotes exactly one steer immediately.
+   - The drain handler appends a DOM inline box in the live turn and flags
+     the entry in `window._steerDrainPromoted`.
    - `_reappendSteerIndicator()` promotes only entries flagged in
      `window._steerDrainPromoted` AND rendered (`_steerIsRendered` or an
      inline box present). It marks `s.permanent = true` and removes the entry
