@@ -7149,7 +7149,7 @@ function _snapToTailIfPinned(snapshot){
           if(boxes[k].streamId && _curStreamId && boxes[k].streamId!==_curStreamId) continue;
           if(_blocks.querySelector('[data-steer-inline="'+k+'"]')) continue;
           const _box=document.createElement('div');
-          _box.className='msg-row';
+          _box.className='msg-row steer-inline-box';
           _box.dataset.role='user';
           _box.dataset.steerInline=k;
           const _badge=document.createElement('span');
@@ -8191,7 +8191,7 @@ function _snapToTailIfPinned(snapshot){
               // bordered box (Joe: steers must show in the stream the same
               // as a prompt).
               const _box=document.createElement('div');
-              _box.className='msg-row';
+              _box.className='msg-row steer-inline-box';
               _box.dataset.role='user';
               _box.dataset.steerInline=_key;
               const _badge=document.createElement('span');

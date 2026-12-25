@@ -225,6 +225,17 @@ def test_drain_promotes_exactly_one_per_boundary():
     assert "promote exactly ONE" in drain, "one-per-boundary must be documented in code"
 
 
+def test_inline_boxes_carry_cleanup_class():
+    """Inline steer boxes must carry .steer-inline-box so the settle
+    cleanup (document.querySelectorAll('.steer-inline-box')) removes
+    them before the settled rebuild — otherwise they duplicate the
+    saved row in the finalized turn."""
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
+    assert src.count("_box.className='msg-row steer-inline-box'") == 2, "both creation sites must carry the cleanup class"
+    assert "_box.className='msg-row';" not in src, "bare msg-row boxes would escape cleanup"
+
+
 def test_stop_heartbeat_uses_closure_identity():
     """Terminal cleanup must use the closure's own activeSid/streamId, never
     the global S.session / S.activeStreamId — when one stream ends while
