@@ -5538,13 +5538,10 @@ def _is_deleted_steer_row(m, deleted_set, session_id=None) -> bool:
         )
     ):
         return False
-    # Dual-key first: session_id:steer_id, or the legacy id:<steer_id>.
-    if m.get('steer_id'):
-        _sid = str(m.get('steer_id'))
-        if session_id and f"{session_id}:{_sid}" in deleted_set:
-            return True
-        if ('id:' + _sid) in deleted_set:
-            return True
+    # Dual-key only: session_id:steer_id. A bare steer_id must never
+    # match — that is exactly what the session half prevents.
+    if m.get('steer_id') and session_id and f"{session_id}:{m.get('steer_id')}" in deleted_set:
+        return True
     return _steer_deleted_identity(m.get('content')) in deleted_set
 
 
@@ -12621,8 +12618,8 @@ def _merge_display_messages_after_agent_result(
     _deleted_last_idx = {}
     for _i, _m in enumerate(merged):
         if _is_deleted_steer_row(_m, _deleted_set, session_id):
-            # Key by id when stamped, else by text identity.
-            _deleted_last_idx[_m.get('steer_id') or _steer_deleted_identity(_m.get('content'))] = _i
+            # Key by the dual primary key when stamped, else by text identity.
+            _deleted_last_idx[(f"{session_id}:{_m.get('steer_id')}" if session_id and _m.get('steer_id') else _steer_deleted_identity(_m.get('content')))] = _i
     _seen_steers = set()
     _deduped = []
     for _i, m in enumerate(merged):
@@ -12640,7 +12637,7 @@ def _merge_display_messages_after_agent_result(
             # so a display_kind=None steer carrying the OOB marker matches too.
             # Drop only the MOST RECENT occurrence of a deleted identity —
             # earlier identical steers from previous turns stay.
-            if _is_deleted_steer_row(m, _deleted_set, session_id) and _deleted_last_idx.get(m.get('steer_id') or _steer_deleted_identity(m.get('content'))) == _i:
+            if _is_deleted_steer_row(m, _deleted_set, session_id) and _deleted_last_idx.get((f"{session_id}:{m.get('steer_id')}" if session_id and m.get('steer_id') else _steer_deleted_identity(m.get('content')))) == _i:
                 continue
             if _skey is not None:
                 # P1 fix (#6): include the timestamp in the dedupe key. The
