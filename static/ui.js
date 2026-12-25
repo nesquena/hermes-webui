@@ -4419,7 +4419,7 @@ function _inlineMediaHtmlForRef(ref, sessionId, altText){
   const sid=sessionId
     || (typeof S!=='undefined'&&S&&S.session&&S.session.session_id?String(S.session.session_id):'')
     || '';
-  const apiUrl='api/media?path='+encodeURIComponent(ref)+(sid?'&session_id='+encodeURIComponent(sid):'');
+  const apiUrl='api/media?path='+encodeURIComponent(ref)+(sid?'&session_id='+encodeURIComponent(sid):'')+(typeof hermesWindowProfileQuery==='function'?hermesWindowProfileQuery():'');
   const localKind=_mediaKindForName(ref);
   // localArtifactCard(...)
   if(localKind==='image'){
@@ -11458,12 +11458,12 @@ function renderMd(raw){
         const u=new URL(href);
         if(u.hostname&&!/^(localhost|127\.0\.0\.1|\[::1\])$/i.test(u.hostname)) return href;
         const path=decodeURIComponent((u.pathname||'')+((href.match(/[?#][\s\S]*$/)||[''])[0]));
-        return 'api/media?path='+encodeURIComponent(path)+'&inline=1';
+        return 'api/media?path='+encodeURIComponent(path)+'&inline=1'+(typeof hermesWindowProfileQuery==='function'?hermesWindowProfileQuery():'');
       }catch(_){
         // Fail closed: an unparseable URI with an authority may hide a non-local host.
         if(/^file:\/\/[^/?#]+/i.test(href)) return href;
-        try{ return 'api/media?path='+encodeURIComponent(decodeURIComponent(href.replace(/^file:\/\//i,'')))+'&inline=1'; }
-        catch(__){ return 'api/media?path='+encodeURIComponent(href.replace(/^file:\/\//i,''))+'&inline=1'; }
+        try{ return 'api/media?path='+encodeURIComponent(decodeURIComponent(href.replace(/^file:\/\//i,'')))+'&inline=1'+(typeof hermesWindowProfileQuery==='function'?hermesWindowProfileQuery():''); }
+        catch(__){ return 'api/media?path='+encodeURIComponent(href.replace(/^file:\/\//i,''))+'&inline=1'+(typeof hermesWindowProfileQuery==='function'?hermesWindowProfileQuery():''); }
       }
     }
     return href;
@@ -15904,6 +15904,7 @@ function _topbarMessageMetaText(){
   return t('n_messages',loadedCount);
 }
 function syncTopbar(){
+  if(typeof syncDelegatesStripSession==='function') syncDelegatesStripSession();
   if(!S.session){
     document.title=assistantDisplayName();
     if(typeof syncWorkspaceDisplays==='function') syncWorkspaceDisplays();
@@ -23099,7 +23100,7 @@ function renderMessages(options){
         const fLabel=typeof f==='string'?f:(f&&(f.name||f.filename||f.path))||'';
         const fname=String(fLabel).split('/').pop()||String(fLabel);
         // Use api/file/raw which resolves filename relative to the session workspace.
-        const fileUrl='api/file/raw?session_id='+encodeURIComponent(_attachSid)+'&path='+encodeURIComponent(fname);
+        const fileUrl='api/file/raw?session_id='+encodeURIComponent(_attachSid)+'&path='+encodeURIComponent(fname)+(typeof hermesWindowProfileQuery==='function'?hermesWindowProfileQuery():'');
         return _renderAttachmentHtml(fname,fileUrl);
       }).join('')}</div>`;
     }
@@ -25965,7 +25966,7 @@ const CSV_MAX_SIZE=256*1024; // 256 KB cap for inline CSV rendering
 
 function _mediaSessionQuery(){
   const mediaSessionId=(typeof S!=='undefined'&&S&&S.session&&S.session.session_id)?String(S.session.session_id):'';
-  return mediaSessionId?'&session_id='+encodeURIComponent(mediaSessionId):'';
+  return (mediaSessionId?'&session_id='+encodeURIComponent(mediaSessionId):'')+(typeof hermesWindowProfileQuery==='function'?hermesWindowProfileQuery():'');
 }
 
 // Message-level media snapshots: lazy preview loaders (pdf/html/csv/diff/

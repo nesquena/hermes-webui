@@ -2720,6 +2720,8 @@ async function _switchProfileForSessionLoad(profile){
     const data=await api('/api/profile/switch',{method:'POST',body:JSON.stringify({name}),timeoutToast:false});
     S.activeProfile=data.active||name;
     S.activeProfileIsDefault=!!data.is_default;
+    // Window-local: other open windows keep their own pinned profile.
+    if(typeof HermesWindowProfile!=='undefined'&&HermesWindowProfile) HermesWindowProfile.pin(S.activeProfile);
     if(typeof _resetCronUnreadForProfileSwitch==='function'){
       _resetCronUnreadForProfileSwitch();
     }
@@ -3814,6 +3816,51 @@ function _sessionSourceLabel(filter, count) {
   return filter === 'cli' ? t('sessions_source_cli', n) : t('sessions_source_webui', n);
 }
 
+function _sessionProfileTabGroups(){
+  const counts=_sessionProfileTabCounts;
+  if(!counts||typeof counts!=='object') return null;
+  const active=(typeof S!=='undefined'&&S&&S.activeProfile)||'default';
+  const activeGroup=(typeof S!=='undefined'&&S&&S.activeProfileIsDefault)?'default':active;
+  const names=new Set(Object.keys(counts));
+  names.add(activeGroup);
+  if(_sessionProfileFilter&&_sessionProfileFilter!=='all') names.add(_sessionProfileFilter);
+  if(names.size<2) return null;
+  const rest=[...names].filter(n=>n!==activeGroup).sort();
+  return [activeGroup,...rest].map(group=>({
+    group,
+    // The root profile's rows are grouped as 'default'; show its current name.
+    label:group===activeGroup?active:group,
+    count:Number(counts[group])||0,
+  }));
+}
+
+function _renderSessionProfileTabs(){
+  // Keep the filter in this window's URL even after a navigation rebuilt it.
+  _writeSessionProfileFilterToUrl();
+  const groups=_sessionProfileTabGroups();
+  if(!groups) return null;
+  const tabs=document.createElement('div');
+  tabs.className='session-source-tabs session-profile-tabs';
+  tabs.setAttribute('role','group');
+  tabs.setAttribute('aria-label','Profiles');
+  const selected=_sessionProfileFilter||groups[0].group;
+  const addTab=(value,label,title)=>{
+    const btn=document.createElement('button');
+    btn.type='button';
+    btn.className='session-source-tab session-profile-tab'+(selected===value?' active':'');
+    btn.textContent=label;
+    if(title) btn.title=title;
+    btn.setAttribute('aria-pressed',selected===value?'true':'false');
+    btn.dataset.sessionsProfile=value;
+    btn.onclick=()=>{_setSessionProfileFilter(value);renderSessionList({deferWhileInteracting:false});};
+    tabs.appendChild(btn);
+  };
+  for(const g of groups) addTab(g.group,`${g.label} (${g.count})`,g.label);
+  const total=groups.reduce((n,g)=>n+g.count,0);
+  addTab('all',t('sessions_profile_all',total));
+  return tabs;
+}
+
 function _clearSessionSourceTabCounts() {
   _serverWebuiSessionCount = null;
   _serverCliSessionCount = null;
@@ -3841,6 +3888,12 @@ function _sessionListQueryString() {
   qs.set('sidebar_source', _requestedSessionSidebarSource());
   if(_sessionListExcludeHiddenEnabled()) qs.set('exclude_hidden','1');
   if(_showAllProfiles) qs.set('all_profiles','1');
+  // Per-window profile filter: narrow an aggregate fetch to one profile.
+  const profileScope=(typeof _sessionProfileFetchScope==='function')?_sessionProfileFetchScope():'';
+  if(profileScope){
+    qs.set('all_profiles','1');
+    qs.set('sessions_profile',profileScope);
+  }
   if(_showArchived){
     qs.set('include_archived','1');
     if(!_sessionArchivePagingFilterActive()){
@@ -5743,16 +5796,88 @@ let _serverWebuiSessionCount = null;  // explicit server count for WebUI session
 let _serverCliSessionCount = null;    // explicit server count for CLI sessions
 let _sessionSourceFilter = 'webui';  // 'webui' keeps WebUI chats separate from read-only CLI sessions
 
+// Per-window profile filter for the session list. It lives in this window's URL
+// (?sessions_profile=all|<profile>), so a filtered view is a link and two windows
+// can hold different filters. '' is the default view: the window's own profile.
+// `_showAllProfiles` stays the "rows may belong to other profiles" flag that the
+// archive/hide/batch owner claims and the profile badges key off.
+const SESSIONS_PROFILE_PARAM = 'sessions_profile';
+const SESSIONS_PROFILE_FILTER_RE = /^(?:all|default|[a-z0-9][a-z0-9_-]{0,63})$/;
+let _sessionProfileFilter = '';
+let _sessionProfileTabCounts = null;   // {profile group: count} from an aggregate fetch, else null
+let _sessionProfileTabsWanted = false;  // other profiles exist: fetch the aggregate for tab counts
+
+function _normalizeSessionProfileFilter(value){
+  const v=String(value||'').trim();
+  return SESSIONS_PROFILE_FILTER_RE.test(v)?v:'';
+}
+function _sessionProfileFilterIsActiveProfile(value){
+  if(!value||value==='all') return false;
+  return typeof _profileMatchesActiveProfile==='function'
+    && _profileMatchesActiveProfile(value,(typeof S!=='undefined'&&S&&S.activeProfile)||'default');
+}
+function _syncShowAllProfilesFromFilter(){
+  _showAllProfiles=!!_sessionProfileFilter&&!_sessionProfileFilterIsActiveProfile(_sessionProfileFilter);
+}
+// The profile an aggregate fetch is narrowed to ('' = no narrowing: All, or a
+// plain active-profile fetch when no other profile exists).
+function _sessionProfileFetchScope(){
+  if(_sessionProfileFilter==='all') return '';
+  if(_sessionProfileFilter) return _sessionProfileFilter;
+  return _sessionProfileTabsWanted?((typeof S!=='undefined'&&S&&S.activeProfile)||'default'):'';
+}
+function _writeSessionProfileFilterToUrl(){
+  if(typeof window==='undefined'||!window.location||!window.history||typeof window.history.replaceState!=='function') return;
+  try{
+    const current=new URL(window.location.href);
+    const before=current.searchParams.get(SESSIONS_PROFILE_PARAM)||'';
+    if(before===_sessionProfileFilter) return;
+    if(_sessionProfileFilter) current.searchParams.set(SESSIONS_PROFILE_PARAM,_sessionProfileFilter);
+    else current.searchParams.delete(SESSIONS_PROFILE_PARAM);
+    const qs=current.searchParams.toString();
+    window.history.replaceState(window.history.state||null,'',current.pathname+(qs?`?${qs}`:'')+(current.hash||''));
+  }catch(_e){}
+}
 function _restoreShowAllProfiles(){
+  let fromUrl='';
+  try{ fromUrl=new URL(window.location.href).searchParams.get(SESSIONS_PROFILE_PARAM)||''; }catch(_e){}
+  _sessionProfileFilter=_normalizeSessionProfileFilter(fromUrl);
+  // One-time migration of the old shared "show all profiles" preference: honour
+  // it for this window when the URL does not choose, then drop the shared key so
+  // the filter stays per window.
   try{
     const raw=localStorage.getItem(SHOW_ALL_PROFILES_STORAGE_KEY);
-    _showAllProfiles = raw === '1' || raw === 'true';
-  }catch(_e){ _showAllProfiles = false; }
+    if(raw!==null){
+      if(!fromUrl&&(raw==='1'||raw==='true')) _sessionProfileFilter='all';
+      localStorage.removeItem(SHOW_ALL_PROFILES_STORAGE_KEY);
+    }
+  }catch(_e){}
+  _syncShowAllProfilesFromFilter();
+  _writeSessionProfileFilterToUrl();
+}
+
+function _applySessionProfileTabPayload(sessData){
+  _sessionProfileTabCounts=(sessData&&sessData.all_profiles&&sessData.profile_counts&&typeof sessData.profile_counts==='object')
+    ? sessData.profile_counts
+    : null;
+  if(!_sessionProfileTabsWanted&&sessData&&!sessData.all_profiles&&Number(sessData.other_profile_count)>0){
+    // Other profiles exist: later fetches load the aggregate so the profile tabs
+    // have counts. The list itself stays narrowed to this window's profile.
+    _sessionProfileTabsWanted=true;
+    setTimeout(()=>{ if(typeof renderSessionList==='function') renderSessionList({deferWhileInteracting:false}); },0);
+  }
+}
+
+function _setSessionProfileFilter(value){
+  let next=_normalizeSessionProfileFilter(value);
+  if(_sessionProfileFilterIsActiveProfile(next)) next='';
+  _sessionProfileFilter=next;
+  _syncShowAllProfilesFromFilter();
+  _writeSessionProfileFilterToUrl();
 }
 
 function _setShowAllProfiles(enabled){
-  _showAllProfiles=!!enabled;
-  try{ localStorage.setItem(SHOW_ALL_PROFILES_STORAGE_KEY,_showAllProfiles?'1':'0'); }catch(_e){}
+  _setSessionProfileFilter(enabled?'all':'');
 }
 
 _restoreShowAllProfiles();
@@ -7769,6 +7894,8 @@ function _sessionListRenderSignature(){
       !!_sessionSelectMode,
       (window._sidebarDensity==='detailed'?'d':'c'),
       !!_showAllProfiles,
+      (typeof _sessionProfileFilter!=='undefined'?_sessionProfileFilter:''),
+      (typeof _sessionProfileTabCounts!=='undefined'?_sessionProfileTabCounts:null),
       _otherProfileCount,_archivedWebuiCount,_archivedCliCount,
       _serverWebuiSessionCount,_serverCliSessionCount,
     ]);
@@ -7780,6 +7907,7 @@ function _applySessionListPayload(sessData, projData, opts){
   // without a second round-trip. Stashed on the module for renderSessionListFromCache.
   const applyOpts = (opts && typeof opts === 'object') ? opts : {};
   _otherProfileCount = sessData.other_profile_count || 0;
+  if(typeof _applySessionProfileTabPayload==='function') _applySessionProfileTabPayload(sessData);
   _archivedWebuiCount = Number(sessData.archived_webui_count ?? sessData.archived_count ?? 0);
   _archivedCliCount = Number(sessData.archived_cli_count ?? 0);
   _serverWebuiSessionCount = Object.prototype.hasOwnProperty.call(sessData, 'webui_session_count')
@@ -7817,6 +7945,9 @@ function _applySessionListPayload(sessData, projData, opts){
       ? sessData.active_profile
       : (S.activeProfile || 'default'),
     allProfiles: !!_showAllProfiles,
+    // The window's profile filter tab: two tabs can share every other field
+    // (e.g. two other profiles while All is off), so the cache records it too.
+    profileFilter: _sessionProfileFilter,
     sidebarSource: _requestedSessionSidebarSource(),
     excludeHidden: _sessionListExcludeHiddenEnabled(),
   };
@@ -8054,6 +8185,16 @@ async function _runRenderSessionListRefresh(opts, _gen){
     // switch-owned render (after the embargo lifts) is the only one allowed to resolve the
     // skeleton; if the switch itself fails, its catch clears the skeleton + embargo.
     if (_profileSwitchListEmbargo) return;
+    // A saved ?sessions_profile= naming a profile that no longer exists is
+    // refused with 400. Drop it from this window (and its URL) and load the
+    // default list instead of retrying the same filter forever. Clearing it
+    // makes the retry a plain fetch, so this cannot loop.
+    if (e && e.status === 400 && _sessionProfileFilter && _sessionProfileFilter !== 'all'
+        && /sessions_profile/.test(String(e.message || ''))) {
+      _setSessionProfileFilter('');
+      void renderSessionList(Object.assign({}, opts || {}, {deferWhileInteracting:false}));
+      return;
+    }
     _showSessionListLoadError(e);
     // Only fall back to the cached rows if they were loaded under the SAME
     // scope we're requesting now. After a profile switch the cache holds the
@@ -8063,12 +8204,14 @@ async function _runRenderSessionListRefresh(opts, _gen){
     const _curScope = {
       profile: S.activeProfile || 'default',
       allProfiles: !!_showAllProfiles,
+      profileFilter: _sessionProfileFilter,
       sidebarSource: _requestedSessionSidebarSource(),
       excludeHidden: _sessionListExcludeHiddenEnabled(),
     };
     const _scopeMatches = _allSessionsScope
       && _allSessionsScope.profile === _curScope.profile
       && _allSessionsScope.allProfiles === _curScope.allProfiles
+      && _allSessionsScope.profileFilter === _curScope.profileFilter
       && _allSessionsScope.sidebarSource === _curScope.sidebarSource
       && _allSessionsScope.excludeHidden === _curScope.excludeHidden;
     // #4671: the /api/sessions fetch failed — clear the skeleton flag so this error
@@ -10990,6 +11133,13 @@ function renderSessionListFromCache(){
     }
     list.appendChild(sourceTabs);
   }
+  // Profile filter tabs (per window, in the URL as ?sessions_profile=). Rows of
+  // other profiles live SERVER-SIDE behind ?all_profiles=1, so choosing a tab
+  // refetches; counts come from the server (renamed-root aliases are folded
+  // there). Hidden when the server did not aggregate (single profile, or
+  // isolated-profile mode).
+  const profileTabs=_renderSessionProfileTabs();
+  if(profileTabs) list.appendChild(profileTabs);
   // Project filter bar — show when there are real projects OR there are
   // unassigned sessions (so the Unassigned chip has something to filter to).
   const hasUnprojected=_sidebarHasUnprojectedRows(profileFiltered, projectIdFor);
@@ -11088,25 +11238,6 @@ function renderSessionListFromCache(){
     addBtn.onclick=(e)=>{e.stopPropagation();_startProjectCreate(bar,addBtn);};
     bar.appendChild(addBtn);
     list.appendChild(bar);
-  }
-  // Profile filter toggle (show sessions from other profiles).
-  // Cross-profile rows live SERVER-SIDE behind ?all_profiles=1, so the toggle
-  // must trigger a refetch — there's no client-cached aggregate to slice through.
-  // The server is authoritative for the count (renamed-root cross-alias is
-  // server-side). A naive strict-equality client fallback would mis-count.
-  const otherProfileCount = _otherProfileCount;
-  if(otherProfileCount>0&&!_showAllProfiles){
-    const pfToggle=document.createElement('div');
-    pfToggle.style.cssText='font-size:10px;padding:4px 10px;color:var(--muted);cursor:pointer;text-align:center;opacity:.7;';
-    pfToggle.textContent='Show '+otherProfileCount+' from other profiles';
-    pfToggle.onclick=()=>{_setShowAllProfiles(true);renderSessionList({deferWhileInteracting:false});};
-    list.appendChild(pfToggle);
-  } else if(_showAllProfiles){
-    const pfToggle=document.createElement('div');
-    pfToggle.style.cssText='font-size:10px;padding:4px 10px;color:var(--muted);cursor:pointer;text-align:center;opacity:.7;';
-    pfToggle.textContent='Show active profile only';
-    pfToggle.onclick=()=>{_setShowAllProfiles(false);renderSessionList({deferWhileInteracting:false});};
-    list.appendChild(pfToggle);
   }
   // Show/hide archived toggle if there are archived sessions. Archived rows
   // are fetched on demand so large histories do not bloat every sidebar poll.
@@ -12532,14 +12663,6 @@ async function _handleActiveSessionStorageEvent(e){
   if(typeof _repaintSidebarForBackgroundChurn==='function') _repaintSidebarForBackgroundChurn();
 }
 
-async function _handleShowAllProfilesStorageEvent(e){
-  if(!e || e.key !== SHOW_ALL_PROFILES_STORAGE_KEY) return;
-  const next=e.newValue==='1'||e.newValue==='true';
-  if(_showAllProfiles===next) return;
-  _showAllProfiles=next;
-  if(typeof renderSessionList==='function') await renderSessionList({deferWhileInteracting:false});
-}
-
 function _handleUnreadStorageEvent(e){
   if(!e || !e.key) return;
   // A concurrent WebUI client on the same origin/profile changed one of the
@@ -12563,7 +12686,6 @@ function _handleUnreadStorageEvent(e){
 if(typeof window!=='undefined'){
   window.addEventListener('storage', (e) => {
     void _handleActiveSessionStorageEvent(e);
-    void _handleShowAllProfilesStorageEvent(e);
     void _handleUnreadStorageEvent(e);
   });
   window.addEventListener('popstate', () => {
