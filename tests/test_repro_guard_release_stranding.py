@@ -58,15 +58,25 @@ const document = {{ getElementById: (id) => id === 'liveAssistantTurn' ? {{}} : 
 const msgInner = {{ style: {{ minHeight: '' }}, dataset: {{}} }};
 const messagesEl = {{
   scrollHeight: {pre_height},
-  scrollTop: {reader_top},
   clientHeight: {client_height},
+  _scrollTop: {reader_top},
 }};
+Object.defineProperty(messagesEl, 'scrollTop', {{
+  get() {{ return this._scrollTop; }},
+  // A real browser caps scrollTop at scrollHeight - clientHeight. A
+  // plain-object stub that accepts 725 on a 900px content is
+  // impossible — the cap is what makes the test honest.
+  set(v) {{ this._scrollTop = Math.min(v, Math.max(0, this.scrollHeight - this.clientHeight)); }},
+}});
 const $ = (id) => id === 'messages' ? messagesEl : id === 'msgInner' ? msgInner : null;
 let _rafQueue = [];
 const requestAnimationFrame = (cb) => _rafQueue.push(cb);
 function _restoreMessageScrollSnapshotSameFrame(snapshot) {{
-  // Pinned restore: put scrollTop back to the captured position.
-  messagesEl.scrollTop = snapshot.top;
+  // Production pinned restore: scrollTop = maxTop (the new tail) and
+  // re-pin so the chase resumes — without this, the reader stays
+  // unpinned away from the bottom.
+  messagesEl.scrollTop = Math.max(0, messagesEl.scrollHeight - messagesEl.clientHeight);
+  _messageUserUnpinned = false; _scrollPinned = true; _nearBottomCount = 2;
 }}
 
 {guard_fn}
@@ -98,7 +108,8 @@ console.log(JSON.stringify({{
   minHeightAfterRelease: msgInner.style.minHeight,
   scrollTopAfterRelease: messagesEl.scrollTop,
   newMaxTop,
-  scrollTopPreserved: messagesEl.scrollTop === {reader_top},
+  atNewTail: messagesEl.scrollTop === Math.max(0, messagesEl.scrollHeight - messagesEl.clientHeight),
+  repinned: _scrollPinned === true && _nearBottomCount === 2,
 }}));
 """
     r = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
@@ -117,5 +128,8 @@ def test_guard_holds_minheight_and_releases_cleanly():
     print("GUARD OUT:", out)
     assert out["armedMinHeight"] == "1000px", f"guard did not arm minHeight: {out}"
     assert out["minHeightAfterRelease"] == "", f"release must restore previous minHeight: {out}"
-    assert out["scrollTopAfterRelease"] == 725, f"snapshot restore must put scrollTop back to 725, not clamp to {out['newMaxTop']}: {out}"
-    assert out["scrollTopPreserved"] is True, f"scrollTop must be preserved through the two-frame release: {out}"
+    # A browser cannot hold 725 on a 900px content (maxTop 628) — the
+    # pinned restore puts the reader at the NEW tail, not the old position.
+    assert out["scrollTopAfterRelease"] == out["newMaxTop"], f"reader must end at the new tail ({out['newMaxTop']}), not stranded above it: {out}"
+    assert out["atNewTail"] is True, f"reader must be at the new tail after the two-frame release: {out}"
+    assert out["repinned"] is True, f"restore must re-pin the reader so the chase resumes: {out}"
