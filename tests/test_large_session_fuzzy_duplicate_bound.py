@@ -121,3 +121,253 @@ def test_small_visible_set_preserves_fuzzy_recovery():
     fuzzy_only = ("assistant", "canonical answer with suffix", "")
 
     assert models._matching_visible_duplicate(fuzzy_only, keys) in keys
+
+
+# ---------------------------------------------------------------------------
+# #9368: containment must not absorb genuinely newer rows
+# ---------------------------------------------------------------------------
+
+
+def test_matching_visible_duplicate_rejects_containment_for_new_row():
+    """#9368: a newer row whose text contains an earlier row's text is NOT a
+    duplicate — it is a genuinely new row that must be merged.
+    """
+    import api.models as models
+
+    # Existing row: short reply
+    keys = {("user", "yes", "")}
+    # New row: longer instruction that happens to contain "yes"
+    new_row = ("user", "yes, push it to the release branch", "")
+
+    assert models._matching_visible_duplicate(new_row, keys) is None
+
+
+def test_matching_visible_duplicate_rejects_reverse_containment_for_new_row():
+    """#9368: a newer row whose text is contained in an earlier row's text is
+    NOT a duplicate — it is a genuinely new row that must be merged.
+    """
+    import api.models as models
+
+    # Existing row: longer instruction
+    keys = {("user", "yes, push it to the release branch", "")}
+    # New row: short reply that happens to be contained in the earlier row
+    new_row = ("user", "yes", "")
+
+    assert models._matching_visible_duplicate(new_row, keys) is None
+
+
+def test_matching_visible_duplicate_rejects_token_containment_for_new_row():
+    """#9368: loose token containment must not absorb a new row whose tokens
+    happen to contain an earlier row's tokens.
+    """
+    import api.models as models
+
+    # Existing row: "ok"
+    keys = {("user", "ok", "")}
+    # New row: "Let's check the token budget…" — loose tokens contain "ok"
+    # inside "token", but this is a genuinely new instruction.
+    new_row = ("user", "Let's check the token budget…", "")
+
+    assert models._matching_visible_duplicate(new_row, keys) is None
+
+
+def test_matching_visible_duplicate_keeps_exact_replay():
+    """#9368: an exact replay of an existing row is still absorbed — the fix
+    must not break the legitimate dedup case.
+    """
+    import api.models as models
+
+    keys = {("user", "yes", "")}
+    replay = ("user", "yes", "")
+
+    assert models._matching_visible_duplicate(replay, keys) in keys
+
+
+def test_matching_visible_duplicate_keeps_near_equal_replay():
+    """#9368: a near-equal replay (minor whitespace/case difference) is still
+    absorbed — the fix must not break legitimate fuzzy recovery.
+    """
+    import api.models as models
+
+    keys = {("user", "yes, push it", "")}
+    near_equal = ("user", "  yes, push it  ", "")
+
+    assert models._matching_visible_duplicate(near_equal, keys) in keys
+
+
+@pytest.mark.parametrize(
+    "role,old_content,new_content,extra",
+    (
+        (
+            "user",
+            "review the plan",
+            "review the plan and then run the deployment checks",
+            {},
+        ),
+        (
+            "assistant",
+            "review the plan",
+            "review the plan and then run the deployment checks",
+            {},
+        ),
+        (
+            "tool",
+            "review the plan",
+            "review the plan and then run the deployment checks",
+            {"tool_call_id": "new-tool-call"},
+        ),
+    ),
+)
+def test_merge_preserves_longer_containment_as_new_row(
+    role, old_content, new_content, extra
+):
+    """Containment alone must not hide a genuinely newer merged row."""
+    import api.models as models
+
+    old_extra = {"tool_call_id": "old-tool-call"} if role == "tool" else {}
+    sidecar = [
+        {"role": role, "content": old_content, "timestamp": 100, **old_extra},
+        {"role": "assistant", "content": "settled answer", "timestamp": 101},
+    ]
+    incoming = {"role": role, "content": new_content, "timestamp": 200, **extra}
+
+    merged = models.merge_session_messages_append_only(sidecar, [incoming])
+
+    assert merged[-1] is incoming
+    assert sum(message.get("content") == new_content for message in merged) == 1
+
+
+@pytest.mark.parametrize(
+    "incoming_content",
+    ("review the plan", "  Review   the plan  "),
+)
+def test_merge_keeps_exact_and_near_equal_replay_controls(incoming_content):
+    import api.models as models
+
+    sidecar = [
+        {"role": "user", "content": "review the plan", "timestamp": 100},
+        {"role": "assistant", "content": "settled answer", "timestamp": 101},
+    ]
+    incoming = {"role": "user", "content": incoming_content, "timestamp": 200}
+
+    merged = models.merge_session_messages_append_only(sidecar, [incoming])
+
+    assert len(merged) == len(sidecar)
+    assert merged[-1]["content"] == "settled answer"
+
+
+# ---------------------------------------------------------------------------
+# #9368 follow-up: the containment gate must still absorb the PROTOCOL
+# PROJECTIONS the two stores legitimately differ by.  Refusing every
+# containment also refuses those, and the row is then merged twice.
+# ---------------------------------------------------------------------------
+
+
+def test_merge_absorbs_native_image_protocol_projection():
+    """state.db keeps the visible text plus one ``[screenshot]`` token.
+
+    The sidecar owns the structured content, the Agent store owns the scalar
+    mirror.  They are one row, so the merge must keep a single user row.
+    """
+    import api.models as models
+
+    sidecar = [
+        {
+            "role": "user",
+            "content": "Describe this image",
+            "timestamp": 900.0,
+            "attachments": [
+                {"name": "sample.png", "mime": "image/png", "is_image": True}
+            ],
+        }
+    ]
+    incoming = {
+        "role": "user",
+        "content": (
+            "[Workspace::v1: /fixture] Describe this image [screenshot] "
+            "Recall note: the sample is neutral."
+        ),
+        "timestamp": 900.0,
+        "_state_db_row_id": 1,
+    }
+
+    merged = models.merge_session_messages_append_only(sidecar, [incoming])
+
+    users = [message for message in merged if message.get("role") == "user"]
+    assert len(users) == 1, [message.get("content") for message in users]
+
+
+def test_merge_absorbs_workspace_prefix_protocol_projection():
+    """The bare ``[Workspace::v1: …]`` prompt wrapper is one row seen twice."""
+    import api.models as models
+
+    sidecar = [
+        {"role": "user", "content": "noch weitere prs?", "timestamp": 900.0},
+    ]
+    incoming = {
+        "role": "user",
+        "content": "[Workspace::v1: /fixture] noch weitere prs?",
+        "timestamp": 900.0,
+        "_state_db_row_id": 7,
+    }
+
+    merged = models.merge_session_messages_append_only(sidecar, [incoming])
+
+    users = [message for message in merged if message.get("role") == "user"]
+    assert len(users) == 1, [message.get("content") for message in users]
+
+
+def test_screenshot_token_in_user_prose_is_not_a_protocol_projection():
+    """A user message that merely mentions ``[screenshot]`` proves nothing.
+
+    Absorbing such a row would drop a genuinely newer turn from the model
+    history (#9368).
+    """
+    import api.models as models
+
+    sidecar = [
+        {
+            "role": "user",
+            "content": "please include the [screenshot] in your answer",
+            "timestamp": 100.0,
+        }
+    ]
+    incoming = {
+        "role": "user",
+        "content": (
+            "please include the [screenshot] in your answer [screenshot] "
+            "and add more detail"
+        ),
+        "timestamp": 200.0,
+    }
+
+    merged = models.merge_session_messages_append_only(sidecar, [incoming])
+
+    assert any(
+        message.get("content") == incoming["content"] for message in merged
+    ), [message.get("content") for message in merged]
+
+
+def test_compaction_card_next_to_unrelated_row_is_not_a_projection():
+    """A synthetic card beside an unrelated newer row is two rows.
+
+    The card marker alone proves nothing: only a card paired with the SAME
+    card is one row stored twice.
+    """
+    import api.models as models
+
+    sidecar = [
+        {"role": "user", "content": "[Session Arc Summary] compacted"},
+        {"role": "assistant", "content": "last compacted answer"},
+    ]
+    incoming = {
+        "role": "user",
+        "content": "fresh follow-up",
+        "timestamp": 200.0,
+    }
+
+    merged = models.merge_session_messages_append_only(sidecar, [incoming])
+
+    assert any(
+        message.get("content") == incoming["content"] for message in merged
+    ), [message.get("content") for message in merged]
