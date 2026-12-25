@@ -8556,12 +8556,13 @@ def _refresh_index_rows_from_sidecar_metadata(
             out.append(session)
             continue
         # #9012: when a metadata-only prefix omitted 'profile' (e.g. an outside
-        # writer placed it after 'messages'), load the full sidecar so refresh
-        # never overwrites a real owner with None.
+        # writer placed it after 'messages'), load the full sidecar read-only so
+        # refresh never overwrites a real owner with None or rewrites another
+        # profile's file via Session.load()'s repair save (#9007).
         if getattr(sidecar, '_loaded_metadata_only', False) and not getattr(
             sidecar, '_metadata_profile_present', True
         ):
-            full_sidecar = Session.load(sid)
+            full_sidecar = _load_session_for_listing(sid)
             if full_sidecar is not None:
                 sidecar = full_sidecar
         compact = sidecar.compact(include_runtime=True)

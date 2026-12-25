@@ -160,6 +160,7 @@ def test_refresh_eligible_late_profile_sidecar_keeps_real_owner(tmp_path, monkey
     monkeypatch.setattr(models, "SESSION_INDEX_FILE", index_file)
     monkeypatch.setattr(models, "SESSIONS", {})
 
+    partial = {"role": "assistant", "content": "same", "_partial": True}
     sidecar_path = session_dir / "late-refresh.json"
     sidecar_path.write_text(
         json.dumps(
@@ -168,16 +169,18 @@ def test_refresh_eligible_late_profile_sidecar_keeps_real_owner(tmp_path, monkey
                 "title": "Late Refresh",
                 "created_at": 1.0,
                 "updated_at": 1.6,
-                "message_count": 2,
+                "message_count": 3,
                 "messages": [
                     {"role": "user", "content": "hi", "timestamp": 1.0},
-                    {"role": "assistant", "content": "hello", "timestamp": 1.6},
+                    dict(partial),
+                    dict(partial),
                 ],
                 "profile": "work",
             }
         ),
         encoding="utf-8",
     )
+    original_bytes = sidecar_path.read_bytes()
 
     loaded = Session.load_metadata_only("late-refresh")
     assert loaded is not None
@@ -188,11 +191,17 @@ def test_refresh_eligible_late_profile_sidecar_keeps_real_owner(tmp_path, monkey
         "session_id": "late-refresh",
         "title": "Late Refresh",
         "profile": "work",
-        "message_count": 2,
+        "message_count": 3,
         "has_pending_user_message": True,
     }
+    monkeypatch.setattr(
+        Session,
+        "save",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("refresh must never save")),
+    )
     refreshed = models._refresh_index_rows_from_sidecar_metadata(
         [refresh_row],
-        index_message_counts={"late-refresh": 2},
+        index_message_counts={"late-refresh": 3},
     )
     assert refreshed[0]["profile"] == "work"
+    assert sidecar_path.read_bytes() == original_bytes
