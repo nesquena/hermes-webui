@@ -115,6 +115,7 @@ let _auxTasks = [];
 let _auxProviders = [];
 let _auxOriginalConfig = {};
 let _mainAdvancedConfig = null;
+let _mainAdvancedConfigSeq = 0;
 
 function _bindMainAdvancedOptionsButton(){}
 function _openAuxAdvancedOptions(){}
