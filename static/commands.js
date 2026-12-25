@@ -37,7 +37,7 @@ const COMMANDS=[
   {name:'background',desc:t('cmd_background'),fn:cmdBackground,arg:'<prompt>',  noEcho:true},
   {name:'status',    desc:t('cmd_status'),   fn:cmdStatus},
   {name:'voice',     desc:t('cmd_voice'),    fn:cmdVoice,     noEcho:true},
-  {name:'reasoning', desc:t('cmd_reasoning'), fn:cmdReasoning, arg:'[show|hide|<effort>]', subArgs:['show','hide','none','minimal','low','medium','high','xhigh','max'], noEcho:true},
+  {name:'reasoning', desc:t('cmd_reasoning'), fn:cmdReasoning, arg:'[show|hide|<effort>]', subArgs:['show','hide','none','minimal','low','medium','high','xhigh','max','persistent'], noEcho:true},
   {name:'yolo', desc:t('cmd_yolo'), fn:cmdYolo, noEcho:true},
   {name:'branch', desc:t('cmd_branch'), fn:cmdBranch, arg:'[name]', noEcho:true},
 ];
@@ -545,8 +545,15 @@ function invalidateSlashSkillCaches(){
   _skillCommandLoadPromise=null;
 }
 
+// 'persistent' is advertised only where the current model offers it.
+function _offeredReasoningArgs(args){
+  const supported=typeof _currentReasoningEffortsSupported==='undefined'?null:_currentReasoningEffortsSupported;
+  const offered=Array.isArray(supported)&&supported.includes('persistent');
+  return args.filter(a=>offered||a!=='persistent');
+}
+
 function _getSlashSubArgOptions(spec){
-  if(Array.isArray(spec)) return Promise.resolve(spec.slice());
+  if(Array.isArray(spec)) return Promise.resolve(_offeredReasoningArgs(spec));
   if(spec==='models') return _loadSlashModelSubArgs();
   if(spec==='personalities') return _loadSlashPersonalitySubArgs();
   if(spec==='skills') return _loadSlashSkillSubArgs();
@@ -2509,13 +2516,13 @@ function cmdReasoning(args){
   const BRAIN='\uD83E\uDDE0';
   // Matches hermes_constants.VALID_REASONING_EFFORTS + 'none' (CLI parity).
   // Keep this WebUI effort list in sync with hermes-agent#29248.
-  const EFFORTS=['none','minimal','low','medium','high','xhigh','max'];
+  const EFFORTS=['none','minimal','low','medium','high','xhigh','max','persistent'];
   // Shared status renderer used by the no-args branch and as a fallback.
   function _fmtStatus(st){
     const vis=(st && st.show_reasoning===false)?'off':'on';
     const eff=(st && st.reasoning_effort)||'default';
     return BRAIN+' Reasoning effort: '+eff+' \u00B7 display: '+vis
-      +'  |  /reasoning show|hide|none|minimal|low|medium|high|xhigh|max';
+      +'  |  /reasoning show|hide|'+_offeredReasoningArgs(EFFORTS).join('|');
   }
   if(!arg){
     // Status — read from the same config.yaml keys the CLI uses.
@@ -2560,7 +2567,7 @@ function cmdReasoning(args){
       });
     return true;
   }
-  showToast('Unknown argument: '+arg+' \u2014 use show|hide|'+EFFORTS.join('|'));
+  showToast('Unknown argument: '+arg+' \u2014 use show|hide|'+_offeredReasoningArgs(EFFORTS).join('|'));
   return true;
 }
 function cmdVoice(){

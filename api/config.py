@@ -12,6 +12,7 @@ Discovery order for all paths:
 import collections
 import copy
 import hashlib
+import importlib
 import json
 import logging
 import math
@@ -6055,6 +6056,9 @@ def get_effective_default_model(config_data: dict | None = None) -> str:
 # will show up in the shared test suite since both sides accept the same set.
 # Keep this WebUI-visible set aligned with hermes-agent#29248.
 VALID_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
+# A mode offered only on some routes, not a rung above ``max``: kept out of the
+# tuple because callers use it as the ascending ladder and as "all levels".
+PERSISTENT_REASONING_EFFORT = "persistent"
 
 
 def parse_reasoning_effort(effort):
@@ -6063,14 +6067,14 @@ def parse_reasoning_effort(effort):
     Returns None when *effort* is empty or unrecognised (caller interprets as
     "use default"), ``{"enabled": False}`` for ``"none"``, and
     ``{"enabled": True, "effort": <level>}`` for any of
-    ``VALID_REASONING_EFFORTS``.
+    ``VALID_REASONING_EFFORTS`` or ``"persistent"``.
     """
     if not effort or not str(effort).strip():
         return None
     eff = str(effort).strip().lower()
     if eff == "none":
         return {"enabled": False}
-    if eff in VALID_REASONING_EFFORTS:
+    if eff in VALID_REASONING_EFFORTS or eff == PERSISTENT_REASONING_EFFORT:
         return {"enabled": True, "effort": eff}
     return None
 
@@ -6808,6 +6812,72 @@ def _configured_reasoning_effort_lists(provider_entry, model_id: str) -> list:
     return configured_lists
 
 
+def _persistent_reasoning_offered(model, provider, base_url) -> bool:
+    """Whether the Agent's route/account rule offers ``persistent`` for *model*.
+
+    Reads the configured route because callers often know only model and
+    provider, while the Agent decides from the endpoint and protocol it will use.
+    """
+    model = str(model or "").strip()
+    if not model:
+        return False
+    try:
+        from api.profiles import expand_profile_config, get_active_hermes_home
+        from hermes_cli.reasoning_persistent import persistent_available
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+        if not provider:
+            _, provider, resolved_base_url = resolve_model_provider(model)
+            base_url = base_url or resolved_base_url
+        provider = _resolve_provider_alias(str(provider or "").strip().lower())
+        model = _strip_provider_hint_for_reasoning(model, provider)
+        # The shared config cache can't expand a ${VAR} from the profile's own .env.
+        home = get_active_hermes_home()
+        path = isolated_profile_config_path(home)
+        config_data = expand_profile_config(home, _load_yaml_config_file_raw(path)) if path else {}
+        alias_base_url = None
+        # A model-alias pick carries an opaque id; the run uses the alias's route.
+        for name, alias in _configured_model_alias_entries(config_data).items():
+            if _model_alias_route_provider(name) == provider:
+                provider = _resolve_provider_alias(alias["provider"].lower())
+                alias_base_url = alias["base_url"]
+                break
+        model_cfg = provider_cfg = {}
+        if alias_base_url:
+            # The alias's endpoint alone decides; a named lookup would prefer
+            # that provider's URL over it.
+            base_url = alias_base_url
+            if provider.startswith("custom"):
+                provider = "custom"
+        else:
+            root_model = config_data.get("model")
+            if isinstance(root_model, dict) and _resolve_provider_alias(
+                str(root_model.get("provider") or "").strip().lower()
+            ) == provider:
+                model_cfg = root_model
+            providers = config_data.get("providers")
+            entry = providers.get(provider) if isinstance(providers, dict) else None
+            if isinstance(entry, dict):
+                provider_cfg = entry
+        # The rule reads the account catalog from the Hermes home; if this
+        # profile's home can't be set, the mode isn't offered.
+        token = set_hermes_home_override(str(home))
+        try:
+            return bool(persistent_available(
+                provider,
+                model,
+                base_url=base_url or provider_cfg.get("base_url") or model_cfg.get("base_url"),
+                api_mode=_custom_record_api_mode(provider_cfg) or _custom_record_api_mode(model_cfg),
+            ))
+        finally:
+            reset_hermes_home_override(token)
+    except ImportError:
+        pass
+    except Exception:
+        logger.debug("persistent reasoning availability check failed", exc_info=True)
+    return False
+
+
 def _resolve_model_reasoning_efforts_impl(
     model_id: str | None = None,
     provider_id: str | None = None,
@@ -6941,6 +7011,8 @@ def coerce_reasoning_effort_for_model(
         return ""
     if raw == "none":
         return "none"
+    if raw == PERSISTENT_REASONING_EFFORT:
+        raw = "max"  # The Agent clamps a stored Persistent the same way.
     if raw not in VALID_REASONING_EFFORTS:
         return ""
     supported = resolve_model_reasoning_efforts(
@@ -7051,6 +7123,18 @@ def resolve_session_reasoning_effort(
     effort_raw = session_effort
     if effort_raw is None:
         effort_raw = _config_reasoning_effort(config_data)
+    if str(effort_raw or "").strip().lower() == PERSISTENT_REASONING_EFFORT:
+        # An Agent with this module lowers the mode itself, from the turn's real
+        # route, so the configured route must not decide for Astra here.
+        try:
+            importlib.import_module("hermes_cli.reasoning_persistent")
+            from agent.reasoning_effort import is_gpt63_astra_model
+
+            model = _strip_provider_hint_for_reasoning(str(model_id or ""), provider_id)
+            if is_gpt63_astra_model(model):
+                return PERSISTENT_REASONING_EFFORT
+        except ImportError:
+            pass
     return coerce_reasoning_effort_for_model(
         effort_raw,
         model_id,
@@ -7125,6 +7209,9 @@ def get_reasoning_status(
         provider_id=resolve_provider,
         base_url=resolve_base_url,
     )
+    persistent = _persistent_reasoning_offered(resolve_model, resolve_provider, base_url)
+    if persistent:
+        supported_efforts = [*supported_efforts, PERSISTENT_REASONING_EFFORT]
     # supports_thinking_toggle: can the user turn thinking on/off at all? An
     # effort-capable model obviously can. The ZAI gate separately exposes the
     # toggle for GLM-4.5–5.1 (which accept `thinking: {"type": ...}` but NOT the
@@ -7141,7 +7228,9 @@ def get_reasoning_status(
         "show_reasoning": bool(show_raw) if isinstance(show_raw, bool) else True,
         # Report the COERCED effort so boot/status/chip read paths agree with
         # what streaming actually sends. (Codex review of the drop-max alignment.)
-        "reasoning_effort": coerce_reasoning_effort_for_model(
+        "reasoning_effort": PERSISTENT_REASONING_EFFORT if (
+            persistent and str(effort_raw or "").strip().lower() == PERSISTENT_REASONING_EFFORT
+        ) else coerce_reasoning_effort_for_model(
             str(effort_raw or "").strip().lower(),
             resolve_model,
             provider_id=resolve_provider,
@@ -7260,10 +7349,10 @@ def normalize_reasoning_effort(effort) -> str:
     ``""`` means provider default. Raises ``ValueError`` for unknown levels.
     """
     raw = str(effort or "").strip().lower()
-    if raw and raw != "none" and raw not in VALID_REASONING_EFFORTS:
+    valid = ("none", *VALID_REASONING_EFFORTS, PERSISTENT_REASONING_EFFORT)
+    if raw and raw not in valid:
         raise ValueError(
-            f"Unknown reasoning effort '{effort}'. "
-            f"Valid: none, {', '.join(VALID_REASONING_EFFORTS)}."
+            f"Unknown reasoning effort '{effort}'. Valid: {', '.join(valid)}."
         )
     return raw
 
@@ -7278,7 +7367,8 @@ def set_reasoning_effort(
     """Persist ``agent.reasoning_effort`` to the active profile's config.yaml.
 
     Mirrors CLI ``/reasoning <level>``: same key, same valid values
-    (``none`` | ``minimal`` | ``low`` | ``medium`` | ``high`` | ``xhigh`` | ``max``).
+    (``none`` | ``minimal`` | ``low`` | ``medium`` | ``high`` | ``xhigh`` | ``max`` |
+    ``persistent``).
 
     An empty string is accepted as "clear the override" — it removes the
     ``agent.reasoning_effort`` key so the provider default takes effect. This is
