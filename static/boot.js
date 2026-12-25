@@ -2937,9 +2937,12 @@ $('modelSelect').onchange=async()=>{
   if(typeof showToast==='function'){
     showToast(t('model_scope_toast')||'Applies to this conversation from your next message.', 3000);
   }
+  const targetSession = S.session;
   S._modelUpdateSeq = (S._modelUpdateSeq || 0) + 1;
   const updateSeq = S._modelUpdateSeq;
-  const targetSession = S.session;
+  if(typeof _rememberSessionModelSelectionRevision==='function'){
+    _rememberSessionModelSelectionRevision(targetSession.session_id,modelState.model,modelState.model_provider,updateSeq);
+  }
   const data = await api('/api/session/update', {method: 'POST', body: JSON.stringify({
     session_id: S.session.session_id,
     workspace: S.session.workspace,
