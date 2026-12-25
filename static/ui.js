@@ -9972,7 +9972,9 @@ function _clearActivityElapsedTimer(){
   _activityElapsedTimerGroup=null;
 }
 
-const _MOBILE_CONFIG_BASE_LABEL='Workspace, model, quota, reasoning, and context settings';
+function _mobileConfigBaseLabel(){
+  return (typeof t==='function'&&t('composer_mobile_config_title'))||'Workspace, model, quota, reasoning, and context settings';
+}
 
 function _setCtxCompressButton(btn,text){
   if(!btn)return;
@@ -9999,11 +10001,12 @@ function _syncMobileCtxDisplay(state){
   const thresholdLine=$('composerMobileContextThreshold');
   const costLine=$('composerMobileContextCost');
   const compressBtn=$('composerMobileCtxCompressBtn');
+  const mobileConfigLabel=_mobileConfigBaseLabel();
   if(!state||!state.visible){
     if(row)row.style.display='none';
     if(mobileConfigBtn){
-      mobileConfigBtn.setAttribute('aria-label',_MOBILE_CONFIG_BASE_LABEL);
-      mobileConfigBtn.setAttribute('title',_MOBILE_CONFIG_BASE_LABEL);
+      mobileConfigBtn.setAttribute('aria-label',mobileConfigLabel);
+      mobileConfigBtn.setAttribute('title',mobileConfigLabel);
     }
     _setCtxCompressButton(compressBtn,'');
     // Reset context ring to 0% to clear any stale values from previous sessions
@@ -10029,8 +10032,8 @@ function _syncMobileCtxDisplay(state){
     );
   })(state.pct);
   if(mobileConfigBtn){
-    mobileConfigBtn.setAttribute('aria-label',`${_MOBILE_CONFIG_BASE_LABEL}; ${state.label}`);
-    mobileConfigBtn.setAttribute('title',`${_MOBILE_CONFIG_BASE_LABEL} \u00b7 ${state.label}`);
+    mobileConfigBtn.setAttribute('aria-label',`${mobileConfigLabel}; ${state.label}`);
+    mobileConfigBtn.setAttribute('title',`${mobileConfigLabel} \u00b7 ${state.label}`);
   }
   if(row){
     row.style.display='';
