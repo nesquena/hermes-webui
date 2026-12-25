@@ -411,6 +411,8 @@ _PROTECTED_ENV_KEYS = frozenset({
     # relaunch from that stamp (#8593); a profile .env moving it would change the
     # answer for the next in-app update restart, which skips docker_init (#8594).
     'HERMES_INSTALL_ROOT',
+    # Transport policy, including HTTPS rollback, belongs to the operator.
+    'HERMES_WEBUI_HSTS_MAX_AGE',
     # Server-wide sidebar window; a profile .env must not widen the per-request query.
     'HERMES_WEBUI_VISIBLE_SESSION_LIMIT',
     # #7656 round-3: HERMES_WEBUI_MAX_SESSION_RESOLVE is a process-wide resource
@@ -1531,7 +1533,7 @@ def _read_profile_dotenv(home: Path) -> dict[str, str]:
                         # operator/deployment posture (e.g. disable isolation via
                         # HERMES_WEBUI_ISOLATED_PROFILE=0) on the runtime-env path
                         # the same way _reload_dotenv() protects the live env.
-                        if k in _PROTECTED_ENV_KEYS:
+                        if (k.upper() if os.name == 'nt' else k) in _PROTECTED_ENV_KEYS:
                             continue
                         env[k] = v
         except Exception:
@@ -1742,6 +1744,7 @@ _BLOCKED_RUNTIME_ENV_KEYS = {
     # profile's own env on any runtime/gateway-parity path.
     'HERMES_WEBUI_ISOLATED_PROFILE',
     'HERMES_WEBUI_VISIBLE_SESSION_LIMIT',
+    'HERMES_WEBUI_HSTS_MAX_AGE',
     # #7656 round-3: process-wide resolve cap. Filter out a profile's
     # .env override the same way we filter the isolated-profile key, so
     # the cap stays at the operator/launcher value across profile
@@ -1758,7 +1761,7 @@ def filter_runtime_env_for_gateway_parity(env: dict[str, str]) -> dict[str, str]
         k = str(key).strip()
         if not k:
             continue
-        if k in _BLOCKED_RUNTIME_ENV_KEYS:
+        if (k.upper() if os.name == 'nt' else k) in _BLOCKED_RUNTIME_ENV_KEYS:
             continue
         if k.startswith('XDG_'):
             continue
@@ -2531,7 +2534,7 @@ def _reload_dotenv(home: Path):
                     # Operator/deployment-level keys are never overridable by a
                     # profile's own .env (#4589 — prevents a contained user from
                     # disabling their isolation via HERMES_WEBUI_ISOLATED_PROFILE=0).
-                    if k in _PROTECTED_ENV_KEYS:
+                    if (k.upper() if os.name == 'nt' else k) in _PROTECTED_ENV_KEYS:
                         logger.warning(
                             "Ignoring protected key %s in profile .env %s; "
                             "operator/deployment env takes precedence",
