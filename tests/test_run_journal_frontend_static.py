@@ -653,6 +653,14 @@ def test_wakeup_pending_row_never_hides_real_user_row_by_text_alone():
 const _PENDING_ACTIVE_TURN_TS_EPSILON=1e-6;
 {helpers}
 const prompt = 'continue the task';
+let _visWithIdxCache=null, _visWithIdxCacheLen=0, _visWithIdxCacheSrc=null;
+function _isPreservedCompressionTaskListMessage(){{ return false; }}
+function _isRecoveryControlMessage(){{ return false; }}
+function _messageHasReasoningPayload(){{ return false; }}
+function _assistantMessageHasVisibleContent(){{ return false; }}
+{_function_body(UI_SRC, "function clearVisibleMessageRowCache")}
+{_function_body(UI_SRC, "function _messageIsRenderable")}
+{_function_body(UI_SRC, "function _getVisibleMessagesWithIdx")}
 
 // Case 1: a REAL earlier row with the same text and a DIFFERENT timestamp.
 // The wakeup pending prompt must NOT adopt/stamp it — the row stays clean and
@@ -674,6 +682,9 @@ const pendingMaterialized = !!resultNoIdentity
 // Case 2: the row that IS the pending turn (exact timestamp) gets stamped so
 // the deferred-save hidden-row predicate still applies.
 const pendingTurnRow = {{role:'user', content:prompt, timestamp:900}};
+// Reload can project the rows before pending recovery stamps the tail in place.
+const S = {{messages:[earlierRealRow, pendingTurnRow]}};
+const beforeAdoption = _getVisibleMessagesWithIdx().map(e => e.rawIdx);
 getPendingSessionMessage(
   {{
     pending_user_message:prompt,
@@ -683,6 +694,7 @@ getPendingSessionMessage(
   [pendingTurnRow]
 );
 const identityRowStamped = pendingTurnRow._source==='delegation_wakeup';
+const afterAdoption = _getVisibleMessagesWithIdx().map(e => e.rawIdx);
 
 // Case 3: ordinary webui prompts keep text-only dedupe — no identity needed.
 const webuiTailRow = {{role:'user', content:prompt, timestamp:300}};
@@ -700,6 +712,7 @@ process.stdout.write(JSON.stringify({{
   earlierRowClean,
   pendingMaterialized,
   identityRowStamped,
+  beforeAdoption, afterAdoption,
   webuiTextDedupeIntact,
 }}));
 """
@@ -712,4 +725,6 @@ process.stdout.write(JSON.stringify({{
     )
     assert result["pendingMaterialized"] is True
     assert result["identityRowStamped"] is True
+    assert result["beforeAdoption"] == [0, 1]
+    assert result["afterAdoption"] == [0], result["afterAdoption"]
     assert result["webuiTextDedupeIntact"] is True
