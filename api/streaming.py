@@ -15187,6 +15187,7 @@ def _run_agent_streaming(
         with STREAMS_LOCK:
             cancelled = cancel_event.is_set() or stream_id not in STREAMS
             if not cancelled:
+                previous_agent = AGENT_INSTANCES.get(stream_id)
                 AGENT_INSTANCES[stream_id] = candidate
                 # Check and publication share one admission, not a check followed
                 # by an unlocked cache/lifecycle write that could undo Stop.
@@ -15203,6 +15204,11 @@ def _run_agent_streaming(
                     except Exception:
                         logger.debug("Lifecycle register_agent failed for session %s", session_id, exc_info=True)
         if not cancelled:
+            # Both retry paths publish here. Transfer only the previous
+            # worker's claim, outside STREAMS_LOCK and after successful admission.
+            if previous_agent is not None and previous_agent is not candidate:
+                from api.state_sync import transfer_reopened_session
+                transfer_reopened_session(session_id, previous_agent, candidate)
             return True
         # A cache hit is a borrowed reusable object, not this worker's private
         # candidate. Stop may already have let a successor reuse it. Rejected
@@ -16815,6 +16821,11 @@ def _run_agent_streaming(
                         _close_evicted_agent_at_session_boundary(_evicted_sid, _evicted_agent)
                     except Exception:
                         logger.debug("Failed to close evicted agent for session %s", _evicted_sid, exc_info=True)
+                    try:
+                        from api.state_sync import end_reopened_session
+                        end_reopened_session(_evicted_sid, agent=_evicted_agent)
+                    except Exception:
+                        logger.debug("Failed to end reopened claimed session %s", _evicted_sid, exc_info=True)
                     logger.debug('[webui] Evicted LRU agent from cache: %s', _evicted_sid)
                 logger.debug('[webui] Created new agent for session %s', session_id)
 
@@ -17122,6 +17133,14 @@ def _run_agent_streaming(
             _run_conversation_projected_history = _agent_replay_settle_projection(
                 _run_conversation_kwargs.get("conversation_history") or []
             )
+            # #9365: the first real turn reopens an ended claimed Desktop/TUI/CLI
+            # row before the Agent writes this turn into it.
+            if str(getattr(s, 'raw_source', None) or getattr(s, 'source_tag', None) or '').strip().lower() not in ('', 'webui'):
+                try:
+                    from api.state_sync import reopen_claimed_session
+                    reopen_claimed_session(session_id, profile=getattr(s, 'profile', None), agent=agent)
+                except Exception:
+                    logger.debug("Failed to reopen claimed session %s", session_id, exc_info=True)
             result = agent.run_conversation(**_run_conversation_kwargs)
             _remember_pending_steer_result(result)
             # #7237 review round-N+1 residual (nesquena-hermes, 2026-09-28):
