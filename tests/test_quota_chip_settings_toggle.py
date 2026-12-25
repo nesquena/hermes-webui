@@ -101,6 +101,13 @@ DE_WINDOW_DESC = (
     "Chip das Limit mit dem geringsten Rest.',"
 )
 
+CS_WINDOW_DESC = (
+    "settings_desc_quota_chip_window: 'U poskytovatelů s více limity (např. 5hodinový, týdenní) určuje, "
+    "který z nich štítek zobrazuje. Přejetím myší na štítek nebo otevřením Nastavení → Poskytovatelé "
+    "zobrazíte všechny. Pokud poskytovatel neuvádí délky limitů, štítek zobrazuje nejnižší zbývající "
+    "hodnotu.',"
+)
+
 
 def test_quota_chip_window_description_names_the_real_surfaces_and_the_fallback():
     """The description points to the hover and Settings → Providers (there is no
@@ -113,9 +120,11 @@ def test_quota_chip_window_description_names_the_real_surfaces_and_the_fallback(
     js = I18N.read_text(encoding="utf-8")
     entry = "settings_desc_quota_chip_window: '" + expected.replace("'", "\\'") + "',"
     assert js.count("settings_desc_quota_chip_window:") == 15
-    # Every locale but German carries the English copy; German is translated (#8787).
-    assert js.count(entry) == 14
+    # Every locale but German and Czech carries the English copy; German is translated (#8787)
+    # and Czech is (#9663).
+    assert js.count(entry) == 13
     assert js.count(DE_WINDOW_DESC) == 1
+    assert js.count(CS_WINDOW_DESC) == 1
     html = INDEX.read_text(encoding="utf-8")
     assert 'data-i18n="settings_desc_quota_chip_window">' + expected + "</div>" in html
     assert "quota panel" not in js and "quota panel" not in html
@@ -126,9 +135,11 @@ def test_quota_chip_window_label_reads_quota_chip_shows():
     ambiguous "Quota chip window". Copy only: the i18n key and select id stay."""
     js = I18N.read_text(encoding="utf-8")
     assert js.count("settings_label_quota_chip_window:") == 15
-    # Every locale but German carries the English copy; German is translated (#8787).
-    assert js.count("settings_label_quota_chip_window: 'Quota chip shows',") == 14
+    # Every locale but German and Czech carries the English copy; German is translated (#8787)
+    # and Czech is (#9663).
+    assert js.count("settings_label_quota_chip_window: 'Quota chip shows',") == 13
     assert js.count("settings_label_quota_chip_window: 'Angezeigtes Limit im Kontingent-Chip',") == 1
+    assert js.count("settings_label_quota_chip_window: 'Štítek kvóty zobrazuje',") == 1
     assert "Quota chip window" not in js
     html = INDEX.read_text(encoding="utf-8")
     assert (
