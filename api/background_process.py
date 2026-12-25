@@ -2366,17 +2366,15 @@ def _sealed_compression_ancestors_for_tip(
         if tip_row.get("ended_at") is not None and reason != "idle_timeout":
             return []
         tip_profile = tip_row.get("profile_name")
+        if not tip_profile:
+            return []
         tip_idx = lineage.index(session_id)
         recoverable: list[str] = []
         for ancestor_id in list(reversed(lineage[:tip_idx]))[:max_hops]:
             row = db.get_session(ancestor_id)
             if not row or row.get("end_reason") != "compression":
                 break
-            if tip_profile not in (None, "") and row.get("profile_name") not in (
-                None,
-                "",
-                tip_profile,
-            ):
+            if row.get("profile_name") != tip_profile:
                 break
             if ancestor_id in candidate_set:
                 recoverable.append(ancestor_id)

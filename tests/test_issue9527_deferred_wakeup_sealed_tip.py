@@ -192,3 +192,35 @@ def test_tip_drain_stops_at_non_compression_ancestor(wakeup_env, monkeypatch):
     assert wakeup_env.started == []
     with cfg.DEFERRED_PROCESS_WAKEUPS_LOCK:
         assert [e["process_id"] for e in cfg.DEFERRED_PROCESS_WAKEUPS.get("sealedparent", [])] == ["proc-old"]
+
+
+@pytest.mark.parametrize("tip_profile,ancestor_profile", [
+    (None, "work"),
+    ("", "work"),
+    ("default", None),
+    ("default", "work"),
+])
+def test_tip_drain_fails_closed_on_unknown_or_mismatched_profile(
+    wakeup_env, monkeypatch, tip_profile, ancestor_profile
+):
+    chain = ["sealedparent", "childone", "childtwo", "childthree"]
+    rows = _three_gen_rows()
+    rows["childthree"]["profile_name"] = tip_profile
+    rows["childtwo"]["profile_name"] = ancestor_profile
+    _install_lineage(monkeypatch, rows, chain)
+    bp.record_deferred_wakeup("childtwo", "proc-cross", "cross profile wakeup")
+
+    assert bp.drain_deferred_wakeups_for_session("childthree") == 0
+    assert wakeup_env.started == []
+    with cfg.DEFERRED_PROCESS_WAKEUPS_LOCK:
+        assert [e["process_id"] for e in cfg.DEFERRED_PROCESS_WAKEUPS.get("childtwo", [])] == ["proc-cross"]
+
+
+def test_streaming_teardown_drains_live_session_id_after_compression():
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parent.parent / "api" / "streaming.py").read_text(
+        encoding="utf-8"
+    )
+    assert '_drain_session_id = str(getattr(s, "session_id", None) or session_id)' in source
+    assert "drain_deferred_wakeups_for_session(_drain_session_id)" in source

@@ -15233,6 +15233,7 @@ def _run_agent_streaming(
     _checkpoint_stop = None
     _ckpt_thread = None
     _agent_lock = None
+    s = None
     try:
         # Register this stream with the global streaming meter and start the 1 Hz
         # metering ticker. Kept INSIDE the outer try so the outer `finally`'s
@@ -19693,14 +19694,15 @@ def _run_agent_streaming(
         # idempotent with the next-turn drain (no double-fire) and the wakeup
         # turn's own teardown finds nothing claimed (no wakeup loop). The
         # drain spawns its own daemon thread, so teardown never blocks.
+        _drain_session_id = str(getattr(s, "session_id", None) or session_id)
         try:
             from api.background_process import drain_deferred_wakeups_for_session
 
-            drain_deferred_wakeups_for_session(session_id)
+            drain_deferred_wakeups_for_session(_drain_session_id)
         except Exception:
             logger.debug(
                 "turn-teardown deferred-wakeup drain failed for session %s",
-                session_id,
+                _drain_session_id,
                 exc_info=True,
             )
 
