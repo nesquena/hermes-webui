@@ -12576,6 +12576,59 @@ function copyMsg(btn){
     setTimeout(()=>{btn.innerHTML=orig;btn.style.color='';},1500);
   }).catch(()=>showToast(t('copy_failed')));
 }
+const _MESSAGE_FEEDBACK_CHOICES=[
+  {value:'like',emoji:'👍',label:'Like'},
+  {value:'dislike',emoji:'👎',label:'Dislike'},
+  {value:'love',emoji:'❤️',label:'Love'},
+  {value:'confused',emoji:'😕',label:'Confused'},
+  {value:'skeptical',emoji:'🤨',label:'Skeptical'},
+];
+const _MESSAGE_FEEDBACK_VALUES=new Set(_MESSAGE_FEEDBACK_CHOICES.map(choice=>choice.value));
+function _messageFeedbackStorageKey(sessionId){
+  return 'hermes-webui-message-feedback-v1:'+encodeURIComponent(String(sessionId||''));
+}
+function _messageFeedbackStoredValue(sessionId,messageIndex){
+  if(!sessionId||!Number.isSafeInteger(messageIndex)||messageIndex<0)return '';
+  try{
+    const stored=JSON.parse(localStorage.getItem(_messageFeedbackStorageKey(sessionId))||'{}');
+    const value=stored&&typeof stored==='object'&&!Array.isArray(stored)?stored[String(messageIndex)]:'';
+    return _MESSAGE_FEEDBACK_VALUES.has(value)?value:'';
+  }catch(_){return '';}
+}
+function _messageFeedbackControlsHtml(sessionId,messageIndex){
+  const sid=String(sessionId||'');
+  if(!sid||!Number.isSafeInteger(messageIndex)||messageIndex<0)return '';
+  const selected=_messageFeedbackStoredValue(sid,messageIndex);
+  const buttons=_MESSAGE_FEEDBACK_CHOICES.map(choice=>{
+    const pressed=selected===choice.value;
+    return `<button type="button" class="msg-action-btn message-feedback-btn" data-feedback-value="${choice.value}" title="${choice.label}" aria-label="${choice.label}" aria-pressed="${pressed?'true':'false'}" onclick="setMessageFeedback(this)">${choice.emoji}</button>`;
+  }).join('');
+  return `<span class="message-feedback-group" data-message-feedback="1" data-session-id="${esc(sid)}" data-message-index="${messageIndex}" role="group" aria-label="Response feedback">${buttons}</span>`;
+}
+function setMessageFeedback(button){
+  const group=button&&button.closest?button.closest('[data-message-feedback="1"]'):null;
+  if(!group||!group.dataset)return;
+  const sessionId=String(group.dataset.sessionId||'');
+  const messageIndex=Number(group.dataset.messageIndex);
+  const value=button.dataset&&button.dataset.feedbackValue;
+  if(!sessionId||!Number.isSafeInteger(messageIndex)||messageIndex<0||!_MESSAGE_FEEDBACK_VALUES.has(value))return;
+  const previous=_messageFeedbackStoredValue(sessionId,messageIndex);
+  const selected=previous===value?'':value;
+  let stored={};
+  try{
+    const parsed=JSON.parse(localStorage.getItem(_messageFeedbackStorageKey(sessionId))||'{}');
+    if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))stored=parsed;
+    if(selected)stored[String(messageIndex)]=selected;
+    else delete stored[String(messageIndex)];
+    if(Object.keys(stored).length)localStorage.setItem(_messageFeedbackStorageKey(sessionId),JSON.stringify(stored));
+    else localStorage.removeItem(_messageFeedbackStorageKey(sessionId));
+  }catch(_){
+    if(typeof showToast==='function')showToast('Feedback could not be saved in this browser.');
+  }
+  for(const sibling of group.querySelectorAll('.message-feedback-btn')){
+    sibling.setAttribute('aria-pressed',sibling.dataset.feedbackValue===selected?'true':'false');
+  }
+}
 function _copyThinkingText(btn){
   const card=btn&&btn.closest?btn.closest('.thinking-card'):null;
   if(!card)return;
@@ -23159,7 +23212,10 @@ function renderMessages(options){
       ? _questionJumpButtonHtml(_qJumpTarget, assistantRawIdxByQuestionRawIdx.get(_qJumpTarget)??rawIdx)
       : '';
     const extensionActionsSlot='<span class="extension-message-actions" data-extension-message-actions></span>';
-    const footHtml = `<div class="msg-foot">${timeHtml}<span class="msg-actions">${editBtn}${ttsBtn}${forkBtn}${copyBtn}${retryBtn}${extensionActionsSlot}</span>${questionJumpBtn}</div>`;
+    const feedbackHtml=(!isUser&&isTurnFinalAssistant&&!m._live&&!isDisplayOnlyRow)
+      ? _messageFeedbackControlsHtml(S.session&&S.session.session_id,_messageSessionIndexForRawIdx(rawIdx))
+      : '';
+    const footHtml = `<div class="msg-foot">${timeHtml}<span class="msg-actions">${editBtn}${ttsBtn}${forkBtn}${copyBtn}${retryBtn}${extensionActionsSlot}${feedbackHtml}</span>${questionJumpBtn}</div>`;
 
     if(_isContextCompactionMessage(m)){
       continue;
