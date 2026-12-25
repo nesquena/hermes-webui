@@ -659,7 +659,7 @@ python3 -c "import hermes_constants; print(hasattr(hermes_constants, 'pin_proces
 |---|---|---|
 | `has no context-local home override (older than v0.18.0)` | Hermes Agent older than v0.18.0 | All memory (external and built-in) is off for every agent. |
 | `no claim_instance; older than 2026-10-17` | Agent without `claim_instance`, and this WebUI serves several profiles (a named profile directory exists, or two profile homes were used) | External providers are off for every agent; built-in memory still works. A single-profile install keeps them. |
-| `returned the same shared provider instance that already serves profile home` | The provider plugin hands every agent one shared instance | The first profile that used it keeps it until the WebUI restarts; the others run without it. |
+| `returned the same shared provider instance that already serves profile home` | The provider plugin hands every agent one shared instance | While a live manager of the first profile still holds the instance (or, for a provider supporting weak references, while the instance itself stays alive), the first profile keeps it and other profiles run without it. A provider without weak reference support (such as a `__slots__` provider) becomes claimable by a later profile once no manager holds it any more (#9061); managers that registered it with `add_provider` also count as holders. |
 
 If Hermes Agent declines to claim an external provider while building a session agent, WebUI includes that provider in the session memory status. Built-in memory remains available when otherwise enabled. This status reports the refusal; recording it does not change whether the constructed agent is cached.
 
@@ -672,7 +672,7 @@ python3 -c "import hermes_constants as h; print('v0.18.0 home override:', callab
 python3 -c "import agent.memory_manager as m; print('claim_instance:', callable(getattr(m, 'claim_instance', None)))"
 ```
 
-**Fix.** Upgrade Hermes Agent and restart the WebUI. For the shared-instance warning, the provider plugin must return a new instance per agent (the documented provider contract); until it does, only the first profile keeps it.
+**Fix.** Upgrade Hermes Agent and restart the WebUI. For the shared-instance warning, the provider plugin must return a new instance per agent (the documented provider contract). Until it does, another profile runs without that shared instance while a manager of its owning profile still holds it; for an instance that cannot be weakly referenced, a later profile can claim it again after every manager that held it is gone (#9061).
 
 **When to file a bug.** File a WebUI bug if memory is off while every diagnostic prints `True` and there is no shared-instance warning, or if one profile's memory shows another profile's entries.
 
