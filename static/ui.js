@@ -10784,6 +10784,95 @@ function _stripVisibleAssistantEchoFromThinking(thinkingText, ...visibleTexts){
   return clean;
 }
 
+// Fold blank-line soft breaks that a model emitted INSIDE a markdown table row.
+//
+// GFM terminates a table at the first blank line. Models occasionally emit a
+// stray "\n\n" mid-cell — typically on long digit runs they read as emphasis
+// boundaries, e.g. an ID mask written as `110101\n\n****01011234`. The table
+// then dies at that row: the cell is left empty and every remaining row spills
+// out as a stray paragraph of raw "| ... |" text.
+//
+// Re-join ONLY when the surrounding block is unambiguously a table: the last
+// emitted line is a table row, and the next non-blank line still closes with a
+// pipe. Two shapes are repaired:
+//   - next line is itself a full "| a | b |" row -> drop the blank line
+//   - next line is a row tail ("... |" with no leading pipe) -> append it to
+//     the previous row, because the model meant one continuous cell
+// Anything else (heading, fence, prose, end of input) leaves the blank line
+// alone so a table can still legitimately end.
+function _foldTableSoftBreaks(input,fenceState){
+  const text=String(input||'');
+  // A state-carrying slice may contain only a fence delimiter, so it must
+  // still be scanned even when it has no blank line of its own.
+  if(text.indexOf('\n\n')<0&&!fenceState) return text;
+  const state=fenceState||{inFence:false,fenceLen:0};
+  // Raw <pre> examples are literal text, not markdown tables. The renderer's
+  // rawPreStash runs later, so protect these blocks before this fold can eat
+  // their blank lines. Recursive slices share fence state: a slice can begin
+  // inside a fenced example, and its closing fence must still close it.
+  const preParts=text.split(/(<pre\b[^>]*>[\s\S]*?<\/pre>)/gi);
+  if(preParts.length>1){
+    return preParts.map((part,index)=>index%2?part:_foldTableSoftBreaks(part,state)).join('');
+  }
+  const lines=text.split('\n');
+  const out=[];
+  const isTableSeparator=line=>/^\s*\|[\s|:-]+\|\s*$/.test(line||'');
+  let inFence=state.inFence,fenceLen=state.fenceLen;
+  for(let i=0;i<lines.length;i++){
+    const line=lines[i];
+    if(inFence){
+      out.push(line);
+      if(_isBacktickFenceClose(line,fenceLen)){inFence=false;fenceLen=0;}
+      continue;
+    }
+    const fenceOpen=_matchBacktickFenceLine(line);
+    if(fenceOpen){out.push(line);inFence=true;fenceLen=fenceOpen.len;continue;}
+    if(line.trim()!==''||!out.length){out.push(line);continue;}
+    const prev=out[out.length-1];
+    // The row may itself be the half the model cut: it opens with a pipe but
+    // no longer closes with one ("| label | **…`110101").
+    if(!/^ {0,3}\|/.test(prev)){out.push(line);continue;}
+    let j=i+1;
+    while(j<lines.length&&lines[j].trim()==='') j++;
+    if(j>=lines.length){out.push(line);continue;}
+    const next=lines[j];
+    if(/^ {0,3}\|.*\|[ \t]*$/.test(next)){
+      // A following header + separator starts a SECOND table. Removing this
+      // blank line would make the table pass absorb its header and separator
+      // as ordinary data rows of the first table.
+      const after=lines[j+1];
+      if(after!==undefined&&isTableSeparator(after)){
+        out.push(line);
+        continue;
+      }
+      // Next line is a complete table row: the blank line is just noise.
+      i=j-1;
+      continue;
+    }
+    if(!/\|[ \t]*$/.test(next)){
+      out.push(line);
+      continue;
+    }
+    // A tail can continue a cell only when the previous row is visibly
+    // incomplete. A complete row followed by prose that happens to end in a
+    // pipe is a paragraph after the table, not another table cell.
+    if(/\|[ \t]*$/.test(prev)){
+      out.push(line);
+      continue;
+    }
+    if(/^ {0,3}(?:#{1,6}[ \t]|>|```)/.test(next)){
+      out.push(line);
+      continue;
+    }
+    // Row tail: the model split one cell across a blank line. Re-join it.
+    out[out.length-1]=prev.replace(/[ \t]+$/,'')+next.trim();
+    i=j;
+  }
+  state.inFence=inFence;
+  state.fenceLen=fenceLen;
+  return out.join('\n');
+}
+
 function renderMd(raw){
   // Raw NULs become U+FFFD (what a browser shows for a NUL in text) before any
   // stash token is generated, so input text can never spell a token.
@@ -10792,6 +10881,13 @@ function renderMd(raw){
   // pre-pass below. LLMs sometimes emit HTML-entity-encoded output; without this
   // a blockquote sent as "&gt; text" would never be recognised as a blockquote.
   s=s.replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&').replace(/&quot;/g,'"').replace(/&#39;/g,"'");
+  // ── Table soft-break fold (must run BEFORE the table pass) ──────────────────
+  // A blank line inside a table row kills the whole table downstream; re-join
+  // it while the surrounding block still reads as a table. See
+  // _foldTableSoftBreaks for the exact acceptance rules. Guarded by typeof so
+  // narrow test drivers that extract renderMd() alone still run (they degrade
+  // to the pre-fix behaviour instead of throwing ReferenceError).
+  if(typeof _foldTableSoftBreaks==='function') s=_foldTableSoftBreaks(s);
   // ── Blockquote pre-pass (must run BEFORE every other markdown pass) ────────
   // Group consecutive >-prefixed lines, strip the > prefix from each line,
   // recursively render the stripped content with the full pipeline, and
