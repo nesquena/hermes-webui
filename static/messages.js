@@ -9751,6 +9751,23 @@ const _SESSION_STREAM_HIDDEN_POLL_MAX_FALSE = 20; // ~2 min at the 6s cadence
 // signal, a poll that fires while another session is in the current pane
 // would attach nothing AND stop polling, leaving the turn invisible until
 // the next user interaction.
+function _prepareServerInitiatedInflight(sid, streamId) {
+  const _curInf = INFLIGHT[sid];
+  const _infHasOldLive = !!(Array.isArray(_curInf && _curInf.messages) && _curInf.messages.some(m => m && m._live));
+  const _hadLocalInflight = !!(_curInf && (_curInf.streamId === streamId || (!_curInf.streamId && !_infHasOldLive)));
+  if (!_hadLocalInflight) {
+    const _cleanMsgs = (Array.isArray(S.messages) ? S.messages : []).filter(m => m && !m._live && !m._pending);
+    INFLIGHT[sid] = {
+      streamId,
+      messages: _cleanMsgs,
+      uploaded: [],
+      toolCalls: [],
+      _serverTurnStarted: true,
+    };
+  }
+  return _hadLocalInflight;
+}
+
 function _attachServerInitiatedStream(sid, streamId, recovered) {
   let handedOff = false;
   try {
@@ -9769,6 +9786,7 @@ function _attachServerInitiatedStream(sid, streamId, recovered) {
     if (existingLive && existingLive.streamId === streamId) return true;
     S.busy = true;
     S.activeStreamId = streamId;
+    const _prevSid = (S.session && S.session.session_id === sid) ? String(S.session.active_stream_id || '').trim() : '';
     if (S.session && S.session.session_id === sid) {
       S.session.active_stream_id = streamId;
       if (!S.session.pending_started_at) S.session.pending_started_at = Date.now()/1000;
@@ -9781,9 +9799,10 @@ function _attachServerInitiatedStream(sid, streamId, recovered) {
     if (typeof startApprovalPolling === 'function') startApprovalPolling(sid);
     if (typeof startClarifyPolling === 'function') startClarifyPolling(sid);
     if (typeof attachLiveStream === 'function') {
+      _prepareServerInitiatedInflight(sid, streamId);
       attachLiveStream(
         sid, streamId,
-        (S.session && S.session.pending_attachments) || [],
+        (_prevSid && _prevSid !== streamId) ? [] : ((S.session && S.session.pending_attachments) || []),
         recovered ? {reconnecting: true} : {},
       );
       // The renderer now owns the stream. Any failure AFTER this point (e.g. a
@@ -9813,6 +9832,7 @@ function _attachServerInitiatedStream(sid, streamId, recovered) {
         S.busy = false;
         S.activeStreamId = null;
         if (S.session) S.session.active_stream_id = null;
+        if (INFLIGHT[sid] && INFLIGHT[sid]._serverTurnStarted && INFLIGHT[sid].streamId === streamId) delete INFLIGHT[sid];
         if (typeof updateSendBtn === 'function') updateSendBtn();
         if (typeof syncTopbar === 'function') syncTopbar();
         if (typeof renderSessionList === 'function') void renderSessionList();
@@ -10106,6 +10126,9 @@ function startSessionStream(sid) {
         // attachLiveStream reconstructs the in-progress stream.
         S.busy = true;
         S.activeStreamId = streamId;
+        const _prevSessionStreamId = (S.session && S.session.session_id === sid)
+          ? String(S.session.active_stream_id || '').trim()
+          : '';
         if (S.session && S.session.session_id === sid) {
           S.session.active_stream_id = streamId;
           if (typeof d.pending_started_at === 'number') S.session.pending_started_at = d.pending_started_at;
@@ -10119,11 +10142,19 @@ function startSessionStream(sid) {
         if (typeof startApprovalPolling === 'function') startApprovalPolling(sid);
         if (typeof startClarifyPolling === 'function') startClarifyPolling(sid);
         if (typeof attachLiveStream === 'function') {
-          attachLiveStream(
-            sid, streamId,
-            (S.session && S.session.pending_attachments) || [],
-            recovered ? {reconnecting: true} : {},
-          );
+          const _hadLocal = _prepareServerInitiatedInflight(sid, streamId);
+          try {
+            attachLiveStream(
+              sid, streamId,
+              (_prevSessionStreamId && _prevSessionStreamId !== streamId) ? [] : ((S.session && S.session.pending_attachments) || []),
+              recovered ? {reconnecting: true} : {},
+            );
+          } catch (_attachErr) {
+            if (!_hadLocal && INFLIGHT[sid] && INFLIGHT[sid]._serverTurnStarted && INFLIGHT[sid].streamId === streamId) {
+              delete INFLIGHT[sid];
+            }
+            throw _attachErr;
+          }
         }
         if (typeof renderSessionList === 'function') void renderSessionList();
       } catch (_) {}

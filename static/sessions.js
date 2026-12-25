@@ -2852,6 +2852,21 @@ async function loadSession(sid){
   // skip below then must not apply to the new turn's prompt.
   const _inflightAtLoadStart=INFLIGHT[sid];
   const _inflightStreamAtLoadStart=String((_inflightAtLoadStart&&_inflightAtLoadStart.streamId)||'').trim();
+  // #8894: snapshot active stream and pending metadata before any await so a
+  // late metadata response for an older stream cannot roll back S.activeStreamId
+  // or re-add the previous stream's prompt as a ghost row.
+  const _activeStreamAtLoadStart=(currentSid===sid)
+    ? String(S.activeStreamId||(S.session&&S.session.active_stream_id)||'').trim()
+    : '';
+  const _pendingMsgAtLoadStart=(currentSid===sid)
+    ? String((S.session&&S.session.pending_user_message)||'').trim()
+    : '';
+  const _pendingStartedAtLoadStart=(currentSid===sid)
+    ? (Number(S.session&&S.session.pending_started_at)||0)
+    : 0;
+  const _pendingAttAtLoadStart=(currentSid===sid&&S.session)
+    ? (S.session.pending_attachments||null)
+    : null;
   if(currentSid!==sid&&typeof _uploadPendingFilesSyncProgressForSession==='function')_uploadPendingFilesSyncProgressForSession(sid);
   // Reset scroll state for fresh session navigation — the reader expects to
   // land at the bottom of the new transcript, not wherever a stale unpin flag
@@ -3183,12 +3198,16 @@ async function loadSession(sid){
     _loadingSessionId=null;
     return loadSession(continuationSid,{...opts,_continuationParentSid:sid,skipLineageResolve:true,skipContinuationResolve:true,force:true,_preloadNotified:true});
   }
+  const _staleMetaCtx=typeof _captureLoadMetadataLiveState==='function'
+    ? _captureLoadMetadataLiveState(sid,data.session,_activeStreamAtLoadStart,_pendingMsgAtLoadStart,_pendingStartedAtLoadStart,_inflightAtLoadStart,_inflightStreamAtLoadStart,_pendingAttAtLoadStart)
+    : null;
   S.session=data.session;
   if(typeof _adoptRegenerationRevision==='function') _adoptRegenerationRevision(data.session);
   if(typeof _clearEmptyComposerModelOverride==='function') _clearEmptyComposerModelOverride();
   // Loading a real existing session abandons any pre-session toolset override
   // staged on the empty composer before any deferred refresh work runs.
   S._pendingSessionToolsets=null;
+  if(typeof _reconcileStaleMetadataSession==='function') _reconcileStaleMetadataSession(_staleMetaCtx,S.session);
   // #9101: key the YOLO view to the installed session, dropping any pill an
   // explicit write for the departing session restored while this load ran.
   if(typeof _applyYoloState==='function') _applyYoloState(sid,false,{reset:true});
@@ -3255,12 +3274,15 @@ async function loadSession(sid){
   // repaint would manufacture a phantom unread. Also clears stale INFLIGHT
   // entries left behind by a crashed/restarted stream. (#5917 gate: reset must
   // precede the acknowledge repaint.)
+  const _preStartMeta=!!(_staleMetaCtx&&_staleMetaCtx.preStart);
   if(!activeStreamId){
-    S.activeStreamId=null;
-    S.busy=false;
-    if(INFLIGHT[sid]){
-      delete INFLIGHT[sid];
-      if(typeof clearInflightState==='function') clearInflightState(sid);
+    if(!_preStartMeta){
+      S.activeStreamId=null;
+      S.busy=false;
+      if(INFLIGHT[sid]){
+        delete INFLIGHT[sid];
+        if(typeof clearInflightState==='function') clearInflightState(sid);
+      }
     }
   }
 
@@ -3341,7 +3363,21 @@ async function loadSession(sid){
     if(typeof clearInflightState==='function') clearInflightState(sid);
   }
 
-  if(INFLIGHT[sid]){
+  const _liveSnap=typeof _snapshotLiveTurnBeforeMsgs==='function'
+    ? _snapshotLiveTurnBeforeMsgs(sid,activeStreamId,_staleMetaCtx) : null;
+  let _m0=null, _mF=false, _np=false, _bp=_preStartMeta;
+  const _st=()=>{
+    if(typeof _reconcileInflightTailAfterMsgs!=='function') return;
+    const r=_reconcileInflightTailAfterMsgs(sid,_liveSnap,_m0,activeStreamId,_mF);
+    if(!r) return;
+    if(r.superseded) activeStreamId=r.activeStreamId;
+    if(r.skipPending) _np=true;
+    if(r.preStart) _bp=true;
+  };
+  const _end=()=>typeof _reconcileEndedInflightAfterMsgs==='function'
+    && _reconcileEndedInflightAfterMsgs(sid,activeStreamId,_liveSnap,_mF,sameSessionForceReload,_loadGeneration,_isCurrentLoad);
+
+  _inf: if(INFLIGHT[sid]){
     _ensureInflightLiveAssistantMessage(INFLIGHT[sid]);
     const inflightMessages=_projectInflightMessagesForActivityBursts(INFLIGHT[sid]);
     S.toolCalls=[];
@@ -3355,12 +3391,15 @@ async function loadSession(sid){
         _rearmActiveSessionStream();
         return;
       }
-      S.messages=inflightMessages;
+      _mF=true;
+      if(INFLIGHT[sid])S.messages=inflightMessages;
     }
     if (!_isCurrentLoad()) {
       _rearmActiveSessionStream();
       return;
     }
+    if(!INFLIGHT[sid]){_end();break _inf;}
+    _m0=S.messages;
     const liveTailPrepared=_prepareRunningLiveTail(S.messages,inflightMessages);
     if(liveTailPrepared){
       S.messages=_dropCurrentTurnAssistantMessages(S.messages);
@@ -3372,12 +3411,13 @@ async function loadSession(sid){
         &&_inflightNamesOtherStream(INFLIGHT[sid],activeStreamId)
         &&!!String((S.session&&S.session.pending_user_message)||'').trim());
     S.toolCalls=(INFLIGHT[sid].toolCalls||[]);
-    if(_mergePendingSessionMessage(S.session,S.messages)&&inflightMessages===(INFLIGHT[sid].messages||[])){
+    _st();
+    if(!_np&&_mergePendingSessionMessage(S.session,S.messages)&&inflightMessages===(INFLIGHT[sid].messages||[])){
       INFLIGHT[sid].messages=S.messages;
     }
     // Refresh todos from cold-load or persisted INFLIGHT before painting.
     if(typeof _hydrateTodosFromSession==='function') _hydrateTodosFromSession(S.session);
-    S.busy=!!activeStreamId;  // #4354: Only assert busy if server confirms active stream.
+    S.busy=!!(activeStreamId||_bp);  // #4354: Only assert busy if server confirms active stream.
     // appendLiveToolCard() is guarded by S.activeStreamId; restore it before
     // replaying persisted live tools so the compact Activity count survives
     // switching away from and back to an active chat (#1715).
@@ -3477,6 +3517,10 @@ async function loadSession(sid){
         _rearmActiveSessionStream();
         return;
       }
+      if (typeof _reconcileIdleLoadFailure === 'function' && _reconcileIdleLoadFailure(sid, activeStreamId, _liveSnap)) {
+        if (_isCurrentLoad()) _loadingSessionId = null;
+        return;
+      }
       // Network errors, server failures, or SSE drops (Chrome error codes 4/5)
       // can cause _ensureMessagesLoaded to throw. Without a try/catch here the
       // "Loading conversation..." div injected at the top of loadSession would
@@ -3534,8 +3578,13 @@ async function loadSession(sid){
     // (hasMessageToolMetadata already computed inside _ensureMessagesLoaded; S.toolCalls set there.)
     updateQueueBadge(sid);
 
-    // Attach pending user message if one is queued.
-    _mergePendingSessionMessage(S.session,S.messages);
+    const _idleRec=typeof _reconcileIdleAfterMsgsLoad==='function'
+      ? _reconcileIdleAfterMsgsLoad(sid,activeStreamId,_liveSnap) : null;
+    if(_idleRec&&_idleRec.superseded) activeStreamId=_idleRec.activeStreamId;
+    if(!(_idleRec&&_idleRec.skipPending)){
+      // Attach pending user message if one is queued.
+      _mergePendingSessionMessage(S.session,S.messages);
+    }
 
     // Self-heal-vs-live-render race guard (maintainer/Codex-reproduced; verified
     // in an isolated instance). `activeStreamId` was snapshotted BEFORE the
@@ -3554,8 +3603,10 @@ async function loadSession(sid){
       S.activeStreamId=activeStreamId;
       // #7640: same reattach validation as the `reattach` branch above.
       if(INFLIGHT[sid]) _normalizeInflightReplayCursorForReattach(INFLIGHT[sid]);
-      if(typeof attachLiveStream==='function') attachLiveStream(sid, activeStreamId, S.session.pending_attachments||[], {reconnecting:true});
-      else if(typeof watchInflightSession==='function') watchInflightSession(sid, activeStreamId);
+      if(!(_idleRec&&_idleRec.hasOpenLive)){
+        if(typeof attachLiveStream==='function') attachLiveStream(sid, activeStreamId, S.session.pending_attachments||[], {reconnecting:true});
+        else if(typeof watchInflightSession==='function') watchInflightSession(sid, activeStreamId);
+      }
       updateSendBtn();
       setStatus('');
       setComposerStatus('');
@@ -3579,6 +3630,7 @@ async function loadSession(sid){
       if(typeof _fetchYoloState==='function') _fetchYoloState(sid,{gen:_loadGeneration});
     }else{
       S.busy=false;
+      if(_idleRec&&_idleRec.preStart) S.busy=true;
       S.activeStreamId=null;
       updateSendBtn();
       setStatus('');
@@ -4428,6 +4480,7 @@ async function _ensureMessagesLoaded(sid, opts) {
   // The server now counts msg_limit by visible transcript rows by default; keep
   // the flag for compatibility with mixed-version deployments.
   const expandParam = boundedReloadLimit ? '&expand_renderable=1' : '';
+  const _sessionAtStart = S.session;
   let data;
   try {
     data = await api(
@@ -4440,6 +4493,27 @@ async function _ensureMessagesLoaded(sid, opts) {
   if (!_ownsLoad()) return;
   // Guard: api() may have redirected (401) and returned undefined.
   if (!data || !data.session) return;
+  const _settledDuringMsgs = !!(
+    _sessionAtStart &&
+    S.session &&
+    S.session.session_id === sid &&
+    S.session !== _sessionAtStart &&
+    !(typeof INFLIGHT !== 'undefined' && INFLIGHT && INFLIGHT[sid]) &&
+    !S.busy &&
+    !S.activeStreamId &&
+    Array.isArray(S.messages) &&
+    S.messages.length > 0 &&
+    !S.messages.some(m => m && (m._live || m._pending))
+  );
+  if (_settledDuringMsgs) {
+    const _curGen = Number(S.session.transcript_generation) || 0;
+    const _respGen = Number(data.session.transcript_generation) || 0;
+    const _curCount = Number(S.session.message_count) || S.messages.length;
+    const _respCount = Number(data.session.message_count) || (Array.isArray(data.session.messages) ? data.session.messages.length : 0);
+    if (_curGen > _respGen || (_curGen === _respGen && _curCount > _respCount)) {
+      return;
+    }
+  }
   _messagesTruncated = !!data.session._messages_truncated;
   _oldestIdx = data.session._messages_offset || 0;
   _msgLimitMax = data.session._msg_limit_max || _MSG_LIMIT_MAX;
@@ -4491,6 +4565,35 @@ async function _ensureMessagesLoaded(sid, opts) {
   }
   if(S.session&&S.session.session_id===sid){
     if(typeof _adoptRegenerationRevision==='function') _adoptRegenerationRevision(data.session);
+    // #8894: if messages=1 names the exact same active stream as S.session,
+    // adopt fresh pending metadata (updating or clearing explicitly supplied
+    // fields) and record presence so stale fields cannot survive supersede.
+    const _sessionActiveStreamId=String(S.session.active_stream_id||'').trim();
+    const _msgsActiveStreamId=String(data.session.active_stream_id||'').trim();
+    if(_sessionActiveStreamId&&_msgsActiveStreamId===_sessionActiveStreamId){
+      const _hasOwn=(k)=>Object.prototype.hasOwnProperty.call(data.session,k);
+      const _hasMsg=_hasOwn('pending_user_message')&&!!String(data.session.pending_user_message||'').trim();
+      const _hasStarted=_hasOwn('pending_started_at')&&Number(data.session.pending_started_at)>0;
+      const _hasAtt=_hasOwn('pending_attachments')&&Array.isArray(data.session.pending_attachments)&&data.session.pending_attachments.length>0;
+      const _hasSrc=_hasOwn('pending_user_source')&&!!String(data.session.pending_user_source||'').trim();
+      if(_hasOwn('pending_user_message')){
+        if(_hasMsg) S.session.pending_user_message=data.session.pending_user_message;
+        else delete S.session.pending_user_message;
+      }
+      if(_hasOwn('pending_started_at')){
+        if(_hasStarted) S.session.pending_started_at=Number(data.session.pending_started_at);
+        else delete S.session.pending_started_at;
+      }
+      if(_hasOwn('pending_attachments')){
+        if(_hasAtt) S.session.pending_attachments=data.session.pending_attachments;
+        else delete S.session.pending_attachments;
+      }
+      if(_hasOwn('pending_user_source')){
+        if(_hasSrc) S.session.pending_user_source=data.session.pending_user_source;
+        else delete S.session.pending_user_source;
+      }
+      S.session._msgsPendingSnapshot={streamId:_msgsActiveStreamId,hasMsg:_hasMsg,hasStarted:_hasStarted,hasAtt:_hasAtt,hasSource:_hasSrc};
+    }
     S.session.message_count=Number(data.session.message_count || msgs.length);
     // #quiet-delegation: keep the visible total in step with the reload — the
     // server derives it from the merged transcript on message loads, so the
@@ -5564,6 +5667,344 @@ async function _loadOlderMessages() {
     // (see line ~122), so this is a harmless double-reset.
     _loadingOlder = false;
   }
+}
+
+// #8894: stale-metadata and post-await live-turn helpers for loadSession().
+function _captureLoadMetadataLiveState(sid, m, ss, sm, st, si, sis, sa) {
+  if (!(S.session && S.session.session_id === sid)) return null;
+  const lv = String(S.activeStreamId || S.session.active_stream_id || '').trim();
+  const ms = String((m && m.active_stream_id) || '').trim();
+  const inf = INFLIGHT[sid];
+  const is = String((inf && inf.streamId) || '').trim();
+  const ic = !!(inf && (inf !== si || is !== sis));
+  const ps = !!(ic && !is && S.busy && !S.activeStreamId);
+  if (!((lv && lv !== ss && lv !== ms) || (ic && ((lv && lv !== ms) || (is && is !== ms))) || ps)) {
+    return null;
+  }
+  return {
+    stale: true,
+    preStart: ps,
+    authoritativeStreamId: ps ? null : (lv || is || null),
+    liveSession: S.session,
+    pendingMsgAtLoadStart: String(sm || '').trim(),
+    pendingStartedAtLoadStart: Number(st) || 0,
+    pendingAttAtLoadStart: sa || null,
+  };
+}
+
+function _reconcileStaleMetadataSession(ctx, s) {
+  if (!(ctx && ctx.stale && s)) return;
+  s.active_stream_id = ctx.authoritativeStreamId;
+  const ls = ctx.liveSession;
+  const msg = String((ls && ls.pending_user_message) || '').trim();
+  const chg = !!(msg && msg !== ctx.pendingMsgAtLoadStart);
+  if (chg) s.pending_user_message = ls.pending_user_message;
+  else delete s.pending_user_message;
+  const ts = Number(ls && ls.pending_started_at) || 0;
+  if (ts > 0 && ts !== ctx.pendingStartedAtLoadStart) s.pending_started_at = ts;
+  else delete s.pending_started_at;
+  if (chg && Array.isArray(ls && ls.pending_attachments) && ls.pending_attachments !== ctx.pendingAttAtLoadStart) {
+    s.pending_attachments = ls.pending_attachments;
+  } else {
+    delete s.pending_attachments;
+  }
+  if (chg && String((ls && ls.pending_user_source) || '').trim()) {
+    s.pending_user_source = ls.pending_user_source;
+  } else {
+    delete s.pending_user_source;
+  }
+  delete s.runtime_journal_snapshot;
+}
+
+function _snapshotLiveTurnBeforeMsgs(sid, a, ctx) {
+  const inf = INFLIGHT[sid];
+  const same = !!(S.session && S.session.session_id === sid);
+  return {
+    streamId: String(a || '').trim(),
+    liveStreamAtSnap: same ? String(S.activeStreamId || S.session.active_stream_id || '').trim() : '',
+    inflight: inf,
+    inflightStreamId: String((inf && inf.streamId) || '').trim(),
+    inflightMessages: inf ? inf.messages : null,
+    inflightMessagesLen: Array.isArray(inf && inf.messages) ? inf.messages.length : 0,
+    staleMeta: !!(ctx && ctx.stale),
+    preStart: !!(ctx && ctx.preStart),
+    pendingMsg: same ? String(S.session.pending_user_message || '').trim() : '',
+    pendingStarted: same ? (Number(S.session.pending_started_at) || 0) : 0,
+    sessionObj: same ? S.session : null,
+  };
+}
+
+function _hasOpenLiveStream(sid, id) {
+  const ex = (typeof LIVE_STREAMS !== 'undefined' && LIVE_STREAMS) ? LIVE_STREAMS[sid] : null;
+  return !!(id && ex && ex.streamId === id && ex.source && ex.source.readyState !== 2);
+}
+
+function _detectPostMsgsSupersede(sid, snap) {
+  const live = (S.session && S.session.session_id === sid)
+    ? String(S.activeStreamId || S.session.active_stream_id || '').trim()
+    : '';
+  const inf = INFLIGHT[sid];
+  const infSid = String((inf && inf.streamId) || '').trim();
+  const infChanged = !!(inf && (inf !== snap.inflight || infSid !== snap.inflightStreamId));
+  const preStart = !!(infChanged && !infSid && S.busy && !S.activeStreamId);
+  return {
+    live,
+    inf,
+    infSid,
+    infChanged,
+    preStart,
+    superseded: !!((live && live !== snap.streamId && live !== snap.liveStreamAtSnap) || infChanged),
+  };
+}
+
+function _inflightHasLiveOrPendingPrompt(inf) {
+  if (!inf || inf._serverTurnStarted || !Array.isArray(inf.messages) || !inf.messages.length) return false;
+  if (inf.messages.some(m => m && m._live)) return true;
+  const last = inf.messages[inf.messages.length - 1];
+  return !!(last && String(last.role || '') === 'user' && last._pending);
+}
+
+function _appendOptimisticUserTail(baseMessages, inf) {
+  const base = Array.isArray(baseMessages) ? baseMessages : [];
+  const msgs = Array.isArray(inf && inf.messages) ? inf.messages : [];
+  if (!msgs.length || msgs.some(m => m && m._live)) return base;
+  const last = msgs[msgs.length - 1];
+  if (!last || String(last.role || '') !== 'user' || !last._pending) return base;
+  const cands = [];
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    if (m && String(m.role || '') === 'user' && m._pending) cands.unshift(m);
+    else break;
+  }
+  const baseUsers = [];
+  for (let j = base.length - 1; j >= 0 && baseUsers.length < cands.length; j--) {
+    const r = base[j];
+    if (r && !r._displayOnlyRow && String(r.role || '') === 'user') baseUsers.push(r);
+  }
+  const merged = [...base];
+  for (const u of cands) {
+    if (_hasCurrentTailUserDuplicate(merged, u)) continue;
+    const ut = _messageTimestampValue(u);
+    const alreadyPresent = baseUsers.some(r => {
+      if (!_sameTranscriptMessage(r, u)) return false;
+      const rt = _messageTimestampValue(r);
+      return rt === null || ut === null || rt >= ut - 60;
+    });
+    if (!alreadyPresent) merged.push(u);
+  }
+  return merged;
+}
+
+function _stripStalePendingFieldsOnSupersede(s, snap, nextSid, force) {
+  if (!s) return;
+  const ms = s._msgsPendingSnapshot;
+  delete s._msgsPendingSnapshot;
+  if (!force && nextSid && ms && ms.streamId === nextSid) {
+    if (!ms.hasMsg) delete s.pending_user_message;
+    if (!ms.hasStarted && (Number(s.pending_started_at) || 0) === snap.pendingStarted) {
+      delete s.pending_started_at;
+    }
+    if (!ms.hasAtt) delete s.pending_attachments;
+    if (!ms.hasSource) delete s.pending_user_source;
+    delete s.runtime_journal_snapshot;
+    return;
+  }
+  let drop = false;
+  if (force || String(s.pending_user_message || '').trim() === snap.pendingMsg) {
+    delete s.pending_user_message;
+    drop = true;
+  }
+  if ((Number(s.pending_started_at) || 0) === snap.pendingStarted) {
+    delete s.pending_started_at;
+  }
+  if (drop) {
+    delete s.pending_attachments;
+    delete s.pending_user_source;
+  }
+  delete s.runtime_journal_snapshot;
+}
+
+function _mergeSupersededInflightTail(baseMsgs, inf, nextSid, failed) {
+  _ensureInflightLiveAssistantMessage(inf);
+  const fresh = _projectInflightMessagesForActivityBursts(inf);
+  let base = failed ? [] : (Array.isArray(baseMsgs) ? baseMsgs : []);
+  if (_prepareRunningLiveTail(base, fresh)) base = _dropCurrentTurnAssistantMessages(base);
+  return _appendOptimisticUserTail(
+    _mergeInflightTailMessages(base, fresh, _inflightTurnOwnerStart(S.session, inf, nextSid), false),
+    inf,
+  );
+}
+
+function _applySupersededStream(sid, det, activeStreamId, snap) {
+  const nextSid = det.preStart ? null : (det.live || det.infSid || activeStreamId);
+  if (S.session && S.session.session_id === sid) {
+    S.session.active_stream_id = nextSid;
+    _stripStalePendingFieldsOnSupersede(S.session, snap, nextSid, det.preStart);
+  }
+  return nextSid;
+}
+
+function _reconcileInflightTailAfterMsgs(sid, snap, baseMsgs, activeStreamId, failed) {
+  if (!snap) return null;
+  const det = _detectPostMsgsSupersede(sid, snap);
+  if (det.superseded) {
+    const nextSid = _applySupersededStream(sid, det, activeStreamId, snap);
+    const hasOpen = _hasOpenLiveStream(sid, nextSid);
+    const inf = det.inf;
+    const untouched = !!(
+      inf &&
+      inf === snap.inflight &&
+      det.infSid === snap.inflightStreamId &&
+      inf.messages === snap.inflightMessages &&
+      (Array.isArray(inf.messages) ? inf.messages.length : 0) === snap.inflightMessagesLen
+    );
+    if (inf && inf._serverTurnStarted) {
+      S.messages = _mergeSupersededInflightTail(baseMsgs, inf, nextSid, failed);
+      S.toolCalls = inf.toolCalls || [];
+      inf.reattach = !!(nextSid && !hasOpen);
+      return {superseded: true, skipPending: false, preStart: false, activeStreamId: nextSid};
+    }
+    if (inf && !untouched && (det.infChanged || (det.infSid && nextSid && det.infSid === nextSid))) {
+      S.messages = _mergeSupersededInflightTail(baseMsgs, inf, nextSid, failed);
+      S.toolCalls = inf.toolCalls || [];
+      if (hasOpen) inf.reattach = false;
+      return {superseded: true, skipPending: _inflightHasLiveOrPendingPrompt(inf), preStart: det.preStart, activeStreamId: nextSid};
+    }
+    S.messages = failed ? [] : (Array.isArray(baseMsgs) ? [...baseMsgs] : []);
+    S.toolCalls = [];
+    INFLIGHT[sid] = {streamId: nextSid || '', messages: [], toolCalls: [], reattach: !!(nextSid && !hasOpen)};
+    return {superseded: true, skipPending: false, preStart: false, activeStreamId: nextSid};
+  }
+  if (S.session && S.session.session_id === sid) delete S.session._msgsPendingSnapshot;
+  if ((snap.preStart || snap.staleMeta) && det.inf) {
+    const n = Array.isArray(S.messages) ? S.messages.length : 0;
+    S.messages = _appendOptimisticUserTail(S.messages, det.inf);
+    return {
+      superseded: false,
+      skipPending: (Array.isArray(S.messages) && S.messages.length > n) || snap.preStart,
+      preStart: snap.preStart,
+      activeStreamId,
+    };
+  }
+  return null;
+}
+
+function _reconcileEndedInflightAfterMsgs(sid, activeStreamId, snap, failed, sameSessionForceReload, loadGen, isCurrentLoad) {
+  const det = snap ? _detectPostMsgsSupersede(sid, snap) : null;
+  if (det && det.superseded && det.live) {
+    const nextSid = _applySupersededStream(sid, det, activeStreamId, snap);
+    if (failed) {
+      S.messages = (Array.isArray(S.messages) ? S.messages : []).filter(m => m && !m._live && !m._pending);
+      S.toolCalls = [];
+    }
+    _mergePendingSessionMessage(S.session, S.messages);
+    if (typeof _hydrateTodosFromSession === 'function') _hydrateTodosFromSession(S.session);
+    S.busy = true;
+    S.activeStreamId = nextSid;
+    if (nextSid && !_hasOpenLiveStream(sid, nextSid)) {
+      if (typeof attachLiveStream === 'function') {
+        attachLiveStream(sid, nextSid, (S.session && S.session.pending_attachments) || [], {reconnecting: true});
+      } else if (typeof watchInflightSession === 'function') {
+        watchInflightSession(sid, nextSid);
+      }
+    }
+    if (typeof updateSendBtn === 'function') updateSendBtn();
+    if (typeof setStatus === 'function') setStatus('');
+    if (typeof setComposerStatus === 'function') setComposerStatus('');
+    if (typeof syncTopbar === 'function') syncTopbar();
+    if (typeof renderMessages === 'function') renderMessages(sameSessionForceReload ? {preserveScroll: true} : undefined);
+    if (typeof ensureLiveWorklogShell === 'function') ensureLiveWorklogShell();
+    else if (typeof appendThinking === 'function') appendThinking();
+    if (typeof _deferWorkspaceRefreshForSession === 'function') _deferWorkspaceRefreshForSession(sid);
+    if (typeof updateQueueBadge === 'function') updateQueueBadge(sid);
+    if (typeof startApprovalPolling === 'function') startApprovalPolling(sid);
+    if (typeof startClarifyPolling === 'function') startClarifyPolling(sid);
+    if (typeof isCurrentLoad === 'function' && isCurrentLoad() && typeof _fetchYoloState === 'function') {
+      _fetchYoloState(sid, {gen: loadGen});
+    }
+    return true;
+  }
+  if (S.session && S.session.session_id === sid) {
+    S.session.active_stream_id = null;
+    if (snap) _stripStalePendingFieldsOnSupersede(S.session, snap, null, true);
+    delete S.session._msgsPendingSnapshot;
+    delete S.session.pending_started_at;
+    delete S.session.pending_user_message;
+    delete S.session.pending_attachments;
+    delete S.session.pending_user_source;
+    delete S.session.runtime_journal_snapshot;
+  }
+  const settledByDone = !!(snap && snap.sessionObj && S.session && S.session.session_id === sid && S.session !== snap.sessionObj);
+  if (failed) {
+    S.messages = (Array.isArray(S.messages) ? S.messages : []).filter(m => m && !m._live && !m._pending);
+    if (!S.messages.length && snap && Array.isArray(snap.inflightMessages)) {
+      S.messages = snap.inflightMessages.filter(m => m && !m._live && !m._pending);
+    }
+    if (!settledByDone) S.toolCalls = [];
+  }
+  if (typeof _hydrateTodosFromSession === 'function') _hydrateTodosFromSession(S.session);
+  S.busy = false;
+  S.activeStreamId = null;
+  if (typeof updateSendBtn === 'function') updateSendBtn();
+  if (typeof setStatus === 'function') setStatus('');
+  if (typeof setComposerStatus === 'function') setComposerStatus('');
+  if (typeof updateQueueBadge === 'function') updateQueueBadge(sid);
+  if (typeof syncTopbar === 'function') syncTopbar();
+  if (typeof renderMessages === 'function') renderMessages(sameSessionForceReload ? {preserveScroll: true} : undefined);
+  if (typeof startApprovalPolling === 'function') startApprovalPolling(sid);
+  if (typeof isCurrentLoad === 'function' && isCurrentLoad() && typeof _fetchYoloState === 'function') {
+    _fetchYoloState(sid, {gen: loadGen});
+  }
+  if (typeof resumeManualCompressionForSession === 'function') resumeManualCompressionForSession(sid);
+  if (typeof _deferWorkspaceRefreshForSession === 'function') _deferWorkspaceRefreshForSession(sid);
+  return false;
+}
+
+function _reconcileIdleAfterMsgsLoad(sid, activeStreamId, snap) {
+  if (!snap) return null;
+  const det = _detectPostMsgsSupersede(sid, snap);
+  if (!det.superseded) {
+    if (S.session && S.session.session_id === sid) delete S.session._msgsPendingSnapshot;
+    return null;
+  }
+  const nextSid = _applySupersededStream(sid, det, activeStreamId, snap);
+  if (det.inf) {
+    S.messages = _mergeSupersededInflightTail(S.messages, det.inf, nextSid, false);
+    S.toolCalls = det.inf.toolCalls || [];
+  }
+  return {
+    superseded: true,
+    skipPending: _inflightHasLiveOrPendingPrompt(det.inf),
+    preStart: det.preStart,
+    activeStreamId: nextSid,
+    hasOpenLive: _hasOpenLiveStream(sid, nextSid),
+  };
+}
+
+function _reconcileIdleLoadFailure(sid, activeStreamId, snap) {
+  if (!snap) return false;
+  const det = _detectPostMsgsSupersede(sid, snap);
+  if (!det.superseded) return false;
+  const nextSid = _applySupersededStream(sid, det, activeStreamId, snap);
+  S.messages = det.inf
+    ? _mergeSupersededInflightTail(S.messages, det.inf, nextSid, false)
+    : (Array.isArray(S.messages) ? S.messages : []);
+  S.toolCalls = (det.inf && det.inf.toolCalls) || [];
+  S.busy = true;
+  S.activeStreamId = nextSid;
+  if (nextSid && !_hasOpenLiveStream(sid, nextSid)) {
+    if (typeof attachLiveStream === 'function') {
+      attachLiveStream(sid, nextSid, (S.session && S.session.pending_attachments) || [], {reconnecting: true});
+    } else if (typeof watchInflightSession === 'function') {
+      watchInflightSession(sid, nextSid);
+    }
+  }
+  if (typeof updateSendBtn === 'function') updateSendBtn();
+  if (typeof setStatus === 'function') setStatus('');
+  if (typeof setComposerStatus === 'function') setComposerStatus('');
+  if (typeof syncTopbar === 'function') syncTopbar();
+  if (typeof renderMessages === 'function') renderMessages();
+  return true;
 }
 
 // Ensure the full message history is loaded (for undo, export, etc).
