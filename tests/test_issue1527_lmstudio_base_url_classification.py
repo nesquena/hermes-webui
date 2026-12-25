@@ -85,6 +85,13 @@ def _mock_model_discovery(monkeypatch, model_ids: list[str], resolved_ip: str) -
         "urlopen",
         lambda *_args, **_kwargs: _ModelsResponse(model_ids),
     )
+    # Catalog probes go through the origin-bound seam, not urllib.request.urlopen
+    # (#9225); patch the seam so the discovery path is actually intercepted.
+    monkeypatch.setattr(
+        config,
+        "_open_catalog_probe",
+        lambda *_args, **_kwargs: _ModelsResponse(model_ids),
+    )
     monkeypatch.setattr(
         socket,
         "getaddrinfo",

@@ -108,6 +108,7 @@ def _install_urlopen(monkeypatch, *, dead_hosts, live_hosts, clock=None):
         raise urllib.error.URLError(f"unexpected probe: {url}")
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(cfg, "_open_catalog_probe", fake_urlopen)
     return observed
 
 
