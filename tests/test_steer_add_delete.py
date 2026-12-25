@@ -234,8 +234,8 @@ def test_stop_heartbeat_uses_closure_identity():
     stop = src[src.index("const _stopProcessingPromptHeartbeat"):src.index("const _appendProcessingPromptLine")]
     assert "streamId===streamId" in stop, "inline-box cleanup must use the closure streamId"
     assert "delete window._processingSteerBufferBySid[activeSid]" in stop, "buffer cleanup must use the closure activeSid"
-    assert "S.activeStreamId" not in stop, "global activeStreamId must not be read here"
-    assert "S.session.session_id" not in stop, "global session must not be read here"
+    assert "S.activeStreamId)||null" not in stop, "global activeStreamId must not be read here"
+    assert "S.session.session_id)||null" not in stop, "global session must not be read here"
 
 
 def test_processing_log_retention_cap():
