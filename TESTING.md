@@ -1,5 +1,15 @@
 # Hermes Web UI: Browser Testing Plan
 
+## Packaged checkout and relaunch guard (#9562)
+
+The relaunch handoff ownership test ignores generated root-level `build/` and
+`dist/` directories left by wheel builds. Source directories with those names
+below the root are still checked. To verify both cases, run:
+
+```bash
+./scripts/test.sh -q tests/test_9562_build_artifacts.py tests/test_8529_direct_launch_managed_relaunch.py
+```
+
 ## Desktop session sidebar compatibility (#7415)
 
 Run `./scripts/test.sh -q tests/test_desktop_session_sidebar_visibility.py`.

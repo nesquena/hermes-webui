@@ -80,6 +80,8 @@ docs/ui-ux/review-shots/
 
 # Python build metadata (never commit generated egg-info)
 *.egg-info/
+/build/
+/dist/
 
 # Local WebUI runtime data and credentials
 .webui_password
