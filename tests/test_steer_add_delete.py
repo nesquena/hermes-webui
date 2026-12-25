@@ -225,6 +225,20 @@ def test_drain_promotes_exactly_one_per_boundary():
     assert "promote exactly ONE" in drain, "one-per-boundary must be documented in code"
 
 
+def test_steer_lookups_use_composite_key():
+    """All pending-entry lookups must use sessionId + steerId/text — IDs
+    restart per session, so id-alone or text-alone lookups can hit
+    another session's steer."""
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parent.parent / "static" / "commands.js").read_text(encoding="utf-8")
+    show = src[src.index("function _showSteerIndicator"):src.index("function _markSteerDelivered")]
+    assert "s.sessionId===sid" in show, "dedupe must be session-scoped"
+    mark = src[src.index("function _markSteerDelivered"):src.index("function _removeSteerFromStreamMessages")]
+    assert "s.sessionId===sessionId" in mark, "mark-delivered must be session-scoped"
+    rm = src[src.index("function _removePendingSteerById"):src.index("function _removePendingSteerById")+400]
+    assert "s.sessionId===sessionId" in rm, "remove-by-id must use the composite key"
+
+
 def test_ispending_extracts_text_parts():
     """A steer saved as text parts must extract part text, not '[object
     Object]' — otherwise the pending check misses it and the steer shows

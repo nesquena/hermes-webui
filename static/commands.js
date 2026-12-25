@@ -1938,7 +1938,7 @@ function _renderPendingSteerArea(){
       del.className='steer-delete-btn steer-delete-locked';
     }else{
       del.title='Remove this steer'; del.setAttribute('aria-label','Remove this steer');
-      del.addEventListener('click',()=>{ _removePendingSteerById(s.id); });
+      del.addEventListener('click',()=>{ _removePendingSteerById(s.id, s.sessionId); });
     }
     row.appendChild(del); row.appendChild(icon); row.appendChild(body); area.appendChild(row);
   });
@@ -1980,10 +1980,10 @@ function _showSteerIndicator(text,opts){
   }else{
     _steerDeletedTombstones.delete(tombKey);
   }
-  // Dedupe: if a steer with the same text is already pending, don't push again.
-  // This prevents the double-display when _showSteerIndicator is called both
-  // optimistically (immediate) and again by _trySteer's success path.
-  const existing=_steerPendingList().find(s=>!s.permanent&&String(s.text||'').trim().toLowerCase()===key);
+  // Dedupe: if a steer with the same text is already pending in THIS
+  // session, don't push again. Composite key: sessionId + text — a
+  // same-text steer in another session is a different steer.
+  const existing=_steerPendingList().find(s=>!s.permanent&&s.sessionId===sid&&String(s.text||'').trim().toLowerCase()===key);
   if(existing) return;
   // P1 fix (#4980771701): Store the owning session and stream with each entry.
   // Dual primary key sessionId:steerId — steerId is a simple per-session
@@ -2005,10 +2005,12 @@ function _showSteerIndicator(text,opts){
 // The steer was added optimistically on send; acceptance only records delivery.
 // If the user deleted it while the POST was in flight, there is nothing to mark
 // and nothing is re-added — it stays gone. This is what makes delete deterministic.
-function _markSteerDelivered(text){
+function _markSteerDelivered(text, sessionId){
   const cleaned=_stripSteerOobWrapper(text);
   const key=String(cleaned||'').trim().toLowerCase();
-  const entry=_steerPendingList().find(s=>!s.permanent&&String(s.text||'').trim().toLowerCase()===key);
+  // Composite key: sessionId + text — IDs restart per session, so a
+  // text-only lookup could mark another session's steer.
+  const entry=_steerPendingList().find(s=>!s.permanent&&(!sessionId||s.sessionId===sessionId)&&String(s.text||'').trim().toLowerCase()===key);
   if(entry){entry.delivered=true;}
 }
 // Pull a delivered steer's row out of the rendered stream (S.messages) so deleting
@@ -2089,9 +2091,11 @@ function _removeSteerIndicator(text, sid){
 // (session sidecar) via /api/session/delete-steer so it syncs across machines
 // and the settlement merge does not re-append the steer. The in-memory tombstone
 // is an instant local hide; the database record is the source of truth.
-function _removePendingSteerById(id){
+function _removePendingSteerById(id, sessionId){
   const list=_steerPendingList();
-  const idx=list.findIndex(s=>s.id===id);
+  // Composite key: sessionId + steerId — IDs restart per session, so
+  // id alone could select another session's steer.
+  const idx=list.findIndex(s=>s.id===id&&(!sessionId||s.sessionId===sessionId));
   if(idx>=0){
     const s=list[idx];
     list.splice(idx,1);
@@ -2779,7 +2783,7 @@ async function _trySteer(msg, explicitSteer){
       }
       // Deterministic: acceptance only marks the already-pending steer delivered;
       // it never re-adds, so a steer deleted while the POST was in flight stays gone.
-      _markSteerDelivered(_steerIndicatorText(originalMsg,pendingFilesSnapshot));
+      _markSteerDelivered(_steerIndicatorText(originalMsg,pendingFilesSnapshot), ownerSid);
     }
     // Joe's steer bug #1: acceptance does NOT light the processing badge. The steer
     // is now visible sitting in the pending box, so a badge on it is redundant. The
