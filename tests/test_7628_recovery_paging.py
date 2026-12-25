@@ -76,6 +76,7 @@ const MESSAGE_HELPERS = [
   "_isMarkerOnlyAssistantMessage", "_streamRecoveryControlMessageText",
   "_streamRecoveryControlMessage", "_filterRecoveryControlMessages",
   "_replaceMarkerOnlyAssistantWithStreamError", "_messageIdentityKey",
+  "_messageAuthoritativeKey",
   "_isHistoricalAnchorActivityScene", "_carryForwardEphemeralTurnFields",
   "_isTerminalStreamErrorMarkerMessage", "_restoreSettledSession",
   "_mergeSettledToolCallsWithLiveMetadata",
