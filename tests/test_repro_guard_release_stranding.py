@@ -49,6 +49,7 @@ def _run_guard_release(*, pre_height: int, post_height: int, client_height: int,
     reader ends at the captured scrollTop, not clamped to the new tail."""
     guard_fn = _extract_fn(UI_JS, "_prepareLiveAnchorScrollRebuildGuard")
     restore_fn = _extract_fn(UI_JS, "_restoreLiveAnchorScrollSnapshotAfterRebuild")
+    restore_same_fn = _extract_fn(UI_JS, "_restoreMessageScrollSnapshotSameFrame")
     script = f"""
 const S = {{ activeStreamId: 's1', busy: true }};
 let _messageUserUnpinned = false;
@@ -61,25 +62,26 @@ const messagesEl = {{
   clientHeight: {client_height},
   _scrollTop: {reader_top},
 }};
+let _scrollTopWrites = 0;
 Object.defineProperty(messagesEl, 'scrollTop', {{
   get() {{ return this._scrollTop; }},
   // A real browser caps scrollTop at scrollHeight - clientHeight. A
   // plain-object stub that accepts 725 on a 900px content is
   // impossible — the cap is what makes the test honest.
-  set(v) {{ this._scrollTop = Math.min(v, Math.max(0, this.scrollHeight - this.clientHeight)); }},
+  set(v) {{ _scrollTopWrites++; this._scrollTop = Math.min(v, Math.max(0, this.scrollHeight - this.clientHeight)); }},
 }});
 const $ = (id) => id === 'messages' ? messagesEl : id === 'msgInner' ? msgInner : null;
 let _rafQueue = [];
 const requestAnimationFrame = (cb) => _rafQueue.push(cb);
-function _restoreMessageScrollSnapshotSameFrame(snapshot) {{
-  // Production pinned restore: scrollTop = maxTop (the new tail) and
-  // re-pin so the chase resumes — without this, the reader stays
-  // unpinned away from the bottom.
-  messagesEl.scrollTop = Math.max(0, messagesEl.scrollHeight - messagesEl.clientHeight);
-  _messageUserUnpinned = false; _scrollPinned = true; _nearBottomCount = 2;
-}}
+// Stubs for the real _restoreMessageScrollSnapshotSameFrame deps.
+function _messageScrollSnapshotInputChanged() {{ return false; }}
+function _restorePinnedMessageScrollSnapshot() {{ return false; }}
+function _restoreMessageViewportAnchor() {{ return false; }}
+function _remountMessageViewportAnchor() {{ return false; }}
+const performance = {{ now: () => 0 }};
 
 {guard_fn}
+{restore_same_fn}
 {restore_fn}
 
 const scrollSnapshot = {{
@@ -95,12 +97,18 @@ const armedMinHeight = msgInner.style.minHeight;
 _restoreLiveAnchorScrollSnapshotAfterRebuild(scrollSnapshot, guard);
 const _firstFrame = _rafQueue.shift();
 if (_firstFrame) _firstFrame();
-messagesEl.scrollHeight = {post_height};  // shrink visible after layout
+// Guard still held through layout: scrollHeight stays at the held
+// height, scrollTop 725 is still valid. The shrink happens when the
+// pin is RELEASED (second frame), so the clamp and the restore's
+// write are both consequences of the release — not pre-applied.
+const _writesBeforeSecondFrame = _scrollTopWrites;
+const _secondFrame = _rafQueue.shift();
+if (_secondFrame) _secondFrame();
+const _writesAfterSecondFrame = _scrollTopWrites;  // restore's write, before any clamp
+messagesEl.scrollHeight = {post_height};  // shrink visible at release
 // Browser clamps a stranded scrollTop with no JS write — the jump.
 const _newMaxTop = Math.max(0, messagesEl.scrollHeight - messagesEl.clientHeight);
 messagesEl.scrollTop = Math.min(messagesEl.scrollTop, _newMaxTop);
-const _secondFrame = _rafQueue.shift();
-if (_secondFrame) _secondFrame();
 const newMaxTop = Math.max(0, messagesEl.scrollHeight - messagesEl.clientHeight);
 
 console.log(JSON.stringify({{
@@ -110,6 +118,7 @@ console.log(JSON.stringify({{
   newMaxTop,
   atNewTail: messagesEl.scrollTop === Math.max(0, messagesEl.scrollHeight - messagesEl.clientHeight),
   repinned: _scrollPinned === true && _nearBottomCount === 2,
+  restoreWrote: _writesAfterSecondFrame > _writesBeforeSecondFrame,
 }}));
 """
     r = subprocess.run([NODE, "-e", script], capture_output=True, text=True, timeout=30)
@@ -133,3 +142,4 @@ def test_guard_holds_minheight_and_releases_cleanly():
     assert out["scrollTopAfterRelease"] == out["newMaxTop"], f"reader must end at the new tail ({out['newMaxTop']}), not stranded above it: {out}"
     assert out["atNewTail"] is True, f"reader must be at the new tail after the two-frame release: {out}"
     assert out["repinned"] is True, f"restore must re-pin the reader so the chase resumes: {out}"
+    assert out["restoreWrote"] is True, f"restore must WRITE scrollTop after the release, not rely on the browser clamp: {out}"
