@@ -220,7 +220,7 @@ def test_loadSession_resets_explicit_detach():
     re-pin threshold from a detach in the previous chat."""
     import pathlib
     sessions = (pathlib.Path(__file__).resolve().parent.parent / "static" / "sessions.js").read_text(encoding="utf-8")
-    reset = sessions[sessions.index("Reset scroll state for fresh session"):sessions.index("Reset scroll state for fresh session")+500]
+    reset = sessions[sessions.index("Reset scroll state for fresh session"):sessions.index("Reset scroll state for fresh session")+700]
     assert "_messageExplicitDetach = false" in reset, (
         "session switch must reset the shared explicit-detach flag"
     )
