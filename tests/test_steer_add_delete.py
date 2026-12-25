@@ -214,6 +214,17 @@ def test_recovery_bar_respects_manual_scroll():
     )
 
 
+def test_drain_promotes_exactly_one_per_boundary():
+    """Promotion is one per drain boundary by design — the drain wrap
+    pops exactly one queued steer (the rest wait for the next boundary
+    or settle)."""
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parent.parent / "api" / "streaming.py").read_text(encoding="utf-8")
+    drain = src[src.index("def _webui_drain_with_emit"):src.index("agent._drain_pending_steer = _webui_drain_with_emit")]
+    assert drain.count("_queue.pop(0)") == 1, "drain must promote exactly one queued steer"
+    assert "promote exactly ONE" in drain, "one-per-boundary must be documented in code"
+
+
 def test_loadSession_resets_explicit_detach():
     """loadSession resets scroll state for a fresh chat — including
     _messageExplicitDetach, or the new chat inherits the 20px

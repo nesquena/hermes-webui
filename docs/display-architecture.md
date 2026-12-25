@@ -107,9 +107,13 @@ Scroll management (pinned/follow/chase)
    - The backend emits `steer_delivered` at acceptance and at drain. The
      FIRST acceptance in a drain cycle emits phase='drain' and promotes
      immediately (one at a time); subsequent acceptances emit
-     phase='acceptance' and stay in the pending box until the next drain
-     boundary. The drain wrap resets the first-acceptance flag, so each
-     boundary cycle promotes exactly one steer immediately.
+     phase='acceptance' and stay in the pending box. Promotion is
+     ONE PER DRAIN BOUNDARY by design (Joe, 2026-12-22: each steer gets
+     its own turn, with prompt output between steers, not merged into
+     one prompt). A steer accepted alongside others (e.g. C after A and
+     B) waits for the NEXT boundary or the successful settle, which
+     drains everything. The drain wrap resets the first-acceptance flag,
+     so each boundary cycle promotes exactly one steer immediately.
    - The drain handler appends a DOM inline box in the live turn and flags
      the entry in `window._steerDrainPromoted`.
    - `_reappendSteerIndicator()` promotes only entries flagged in
