@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import time
@@ -10,6 +11,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Literal, Mapping
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -245,15 +248,45 @@ def _session_runs_in_process(session_id: str) -> bool:
     return True
 
 
+def _drop_delegation_row(db_path: Path, delegation_id: str, *, now: float) -> bool:
+    """Terminally drop one pending row past the replay age cap, in its owner's ledger.
+
+    The Agent's own replay drops with the same UPDATE (``_replay_pending``), but
+    that replay only runs on the launch ledger, so a non-launch ledger would
+    keep the row ``pending`` forever: the oversized-row guard then blocks its
+    origin session's handoff transport indefinitely. Guarded on still pending,
+    so a concurrent consumer's claim or ACK is never clobbered.
+    """
+    try:
+        conn = sqlite3.connect(db_path, timeout=10.0)
+    except sqlite3.Error:
+        return False
+    try:
+        with conn:
+            cur = conn.execute(
+                """UPDATE async_delegations SET delivery_state='dropped',
+                       delivery_claim=NULL, delivery_claimed_at=NULL, updated_at=?
+                   WHERE delegation_id=? AND delivery_state='pending'""",
+                (now, delegation_id),
+            )
+        return cur.rowcount == 1
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
 def pending_webui_completions(home: Path, *, now: float | None = None) -> tuple[list[dict], int]:
     """Read *home*'s pending completions that an in-process WebUI session should get.
 
     The read-only counterpart of the Agent's startup replay, for ledgers WebUI
     does not own. It selects rows the same way (``state != 'running'``, pending,
-    with an event) and leaves out rows past the replay age cap, which belong to
-    their owner's cleanup. Nothing is written. Raises when an existing ledger
-    cannot be read, so the caller retries. Returns the events and the number of
-    rows whose session could not be classified (the caller retries those).
+    with an event), offers the recent ones, and terminally drops the rows past
+    the replay age cap (the Agent's replay does that itself only on the launch
+    ledger; here the drop is the single write, so an oversized origin session's
+    handoff guard cannot block forever). Raises when an existing ledger cannot
+    be read, so the caller retries. Returns the events and the number of rows
+    whose session could not be classified (the caller retries those).
     """
     db_path = Path(home) / "state.db"
     try:
@@ -287,6 +320,15 @@ def pending_webui_completions(home: Path, *, now: float | None = None) -> tuple[
     for delegation_id, payload, completed_at, dispatched_at, session_id in rows:
         age_basis = completed_at or dispatched_at
         if age_basis and now - age_basis > cap:
+            # Past the replay cap the row can never be offered again; drop it
+            # terminally (result stays queryable), mirroring ``_replay_pending``
+            # on the launch ledger, or it strands the origin session forever.
+            if _drop_delegation_row(db_path, delegation_id, now=now):
+                logger.debug(
+                    "Async delegation %s: pending completion is %.1fh old (cap %.1fh); "
+                    "terminally dropping the replay (result remains queryable).",
+                    delegation_id, (now - age_basis) / 3600.0, cap / 3600.0,
+                )
             continue
         session_id = str(session_id or "")
         if not session_id:
