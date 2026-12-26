@@ -28018,6 +28018,94 @@ async function promptNewFolder(targetDir = S.currentDir || '.'){
   }catch(e){setStatus(t('folder_create_failed')+e.message);}
 }
 
+const _audioTranscriptionInFlight=new WeakSet();
+let _attachmentSttCapabilityCache=null;
+let _attachmentSttCapabilityPromise=null;
+
+async function _attachmentSttCapability(){
+  const now=Date.now();
+  if(_attachmentSttCapabilityCache&&now-_attachmentSttCapabilityCache.at<30000)return _attachmentSttCapabilityCache.value;
+  if(_attachmentSttCapabilityPromise)return _attachmentSttCapabilityPromise;
+  _attachmentSttCapabilityPromise=(async()=>{
+    try{
+      const res=await fetch('api/transcribe/capability',{cache:'no-store',credentials:'include'});
+      const data=await res.json().catch(()=>({}));
+      const value=res.ok&&data?{available:!!data.available,provider:String(data.provider||'')}:{available:false,provider:''};
+      _attachmentSttCapabilityCache={at:Date.now(),value};
+      return value;
+    }catch(_){
+      return {available:false,provider:''};
+    }finally{
+      _attachmentSttCapabilityPromise=null;
+    }
+  })();
+  return _attachmentSttCapabilityPromise;
+}
+
+function _insertAttachmentTranscriptIntoComposer(transcript){
+  const ta=$('msg');
+  const text=String(transcript||'').trim();
+  if(!ta||!text)return false;
+  const existing=String(ta.value||'');
+  ta.value=existing?existing.replace(/\s+$/,'')+'\n\n'+text:text;
+  if(typeof autoResize==='function')autoResize();
+  try{
+    ta.focus();
+    if(typeof ta.setSelectionRange==='function')ta.setSelectionRange(ta.value.length,ta.value.length);
+    ta.dispatchEvent(new Event('input',{bubbles:true}));
+  }catch(_){ }
+  return true;
+}
+
+async function _transcribeAudioAttachment(file, button){
+  if(!file||_audioTranscriptionInFlight.has(file))return;
+  _audioTranscriptionInFlight.add(file);
+  const ownerSid=(S.session&&S.session.session_id)||'';
+  const ownerProfile=S.activeProfile||'default';
+  if(button){button.disabled=true;button.textContent=t('attachment_transcribing');}
+  try{
+    const capability=await _attachmentSttCapability();
+    if(typeof setComposerStatus==='function'){
+      setComposerStatus(capability&&capability.provider
+        ? t('attachment_transcribing_provider',capability.provider)
+        : t('attachment_transcribing'));
+    }
+    const form=new FormData();
+    // Pass the original File object unchanged: multipart preserves its real
+    // filename and MIME type instead of the microphone flow's synthetic WebM name.
+    form.append('file',file,file.name);
+    if(ownerSid)form.append('session_id',ownerSid);
+    form.append('profile',ownerProfile);
+    const res=await fetch('api/transcribe',{method:'POST',credentials:'include',body:form});
+    if(_redirectIfUnauth(res))return;
+    const data=await res.json().catch(()=>({}));
+    if(!res.ok)throw new Error(data.error||t('attachment_transcribe_failed'));
+    const transcript=String(data.transcript||'').trim();
+    if(typeof setComposerStatus==='function')setComposerStatus('');
+    if(!transcript){
+      if(typeof showToast==='function')showToast(t('mic_no_speech'),3000);
+      return;
+    }
+    const currentSid=(S.session&&S.session.session_id)||'';
+    const currentProfile=S.activeProfile||'default';
+    if(currentSid!==ownerSid||currentProfile!==ownerProfile){
+      // The composer is session-scoped draft state. A late provider response
+      // must not write text into whichever chat happens to be on screen.
+      if(typeof showToast==='function')showToast(t('attachment_transcript_wrong_chat'),5000,'warning');
+      return;
+    }
+    if(_insertAttachmentTranscriptIntoComposer(transcript)&&typeof showToast==='function'){
+      showToast(t('attachment_transcript_ready'),2500);
+    }
+  }catch(e){
+    if(typeof setComposerStatus==='function')setComposerStatus('');
+    if(typeof showToast==='function')showToast(t('attachment_transcribe_failed')+(e&&e.message?`: ${e.message}`:''),5000,'error');
+  }finally{
+    _audioTranscriptionInFlight.delete(file);
+    if(button&&document.contains(button)){button.disabled=false;button.textContent=t('attachment_transcribe');}
+  }
+}
+
 function renderTray(){ // non-media files use paperclip chip
   const tray=$('attachTray');tray.innerHTML='';
   if(!S.pendingFiles.length){tray.classList.remove('has-files');updateSendBtn();return;}
@@ -28035,7 +28123,7 @@ function renderTray(){ // non-media files use paperclip chip
       } else if(_SVG_EXTS.test(f.name)){
         chip.innerHTML=`<img class="attach-thumb attach-thumb--svg" src="${esc(blobUrl)}" alt="${esc(f.name)}" title="${esc(f.name)}"><button title="${t('remove_title')}">${li('x',12)}</button>`;
       } else if(mediaKind==='audio'){
-        chip.innerHTML=`<span class="attach-chip-media">🎵 ${esc(f.name)}</span><audio controls preload="metadata" src="${esc(blobUrl)}"></audio><button title="${t('remove_title')}">${li('x',12)}</button>`;
+        chip.innerHTML=`<span class="attach-chip-media">🎵 ${esc(f.name)}</span><audio controls preload="metadata" src="${esc(blobUrl)}"></audio><button title="${t('remove_title')}">${li('x',12)}</button><button type="button" class="attach-transcribe" aria-label="${t('attachment_transcribe')}">${t('attachment_transcribe')}</button>`;
       } else if(mediaKind==='video'){
         chip.innerHTML=`<span class="attach-chip-media">🎬 ${esc(f.name)}</span><video controls preload="metadata" src="${esc(blobUrl)}"></video><button title="${t('remove_title')}">${li('x',12)}</button>`;
       }
@@ -28047,6 +28135,11 @@ function renderTray(){ // non-media files use paperclip chip
       if(chip.dataset.blobUrl) URL.revokeObjectURL(chip.dataset.blobUrl);
       S.pendingFiles.splice(i,1);renderTray();
     };
+    const transcribeBtn=chip.querySelector('.attach-transcribe');
+    if(transcribeBtn){
+      if(_audioTranscriptionInFlight.has(f)){transcribeBtn.disabled=true;transcribeBtn.textContent=t('attachment_transcribing');}
+      transcribeBtn.onclick=()=>_transcribeAudioAttachment(f,transcribeBtn);
+    }
     tray.appendChild(chip);
   });
 }

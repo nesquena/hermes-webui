@@ -301,3 +301,49 @@ def test_handle_transcribe_capability_reports_named_command_provider(monkeypatch
 
     assert available is True
     assert provider == "elevenlabs-gemini"
+
+
+@pytest.mark.parametrize(
+    ("filename", "content_type", "suffix"),
+    [
+        ("meeting note.m4a", "audio/mp4", ".m4a"),
+        ("voice memo.mp3", "audio/mpeg", ".mp3"),
+        ("take-01.wav", "audio/wav", ".wav"),
+    ],
+)
+def test_handle_transcribe_preserves_attachment_suffix_and_cleans_temp(monkeypatch, filename, content_type, suffix):
+    seen_paths = []
+    fake_mod = types.ModuleType("tools.transcription_tools")
+
+    def transcribe(path):
+        seen_paths.append(path)
+        return {"success": True, "transcript": "attachment transcript"}
+
+    fake_mod.transcribe_audio = transcribe
+    _install_fake_transcription_tools(monkeypatch, fake_mod)
+
+    body, request_type = _multipart_body(
+        fields={"session_id": "s1", "profile": "work"},
+        files={"file": (filename, b"original attachment bytes", content_type)},
+    )
+    handler = _FakeHandler(body, request_type)
+    handle_transcribe(handler)
+
+    assert handler.status == 200
+    assert handler.payload() == {"ok": True, "transcript": "attachment transcript"}
+    assert len(seen_paths) == 1
+    assert seen_paths[0].endswith(suffix)
+    assert not upload.Path(seen_paths[0]).exists(), "the temporary audio file must be removed"
+
+
+def test_handle_transcribe_rejects_oversized_attachment_before_read(monkeypatch):
+    fake_mod = types.ModuleType("tools.transcription_tools")
+    fake_mod.transcribe_audio = lambda path: {"success": True, "transcript": "must not run"}
+    _install_fake_transcription_tools(monkeypatch, fake_mod)
+
+    handler = _FakeHandler(b"", "multipart/form-data; boundary=voiceboundary")
+    handler.headers["Content-Length"] = str(upload.MAX_UPLOAD_BYTES + 1)
+    handle_transcribe(handler)
+
+    assert handler.status == 413
+    assert "File too large" in handler.payload()["error"]
