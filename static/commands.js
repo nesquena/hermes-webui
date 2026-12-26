@@ -1850,7 +1850,10 @@ function _seedSteerTombstonesFromSession(){
     if(typeof window!=='undefined' && Array.isArray(sess.steer_ids)){
       let _max=0;
       for(const r of sess.steer_ids){ const n=parseInt(String(r&&r.steer_id||'0'),10); if(Number.isFinite(n)&&n>_max) _max=n; }
-      if(_max>0) window._steerSeqBySid=(window._steerSeqBySid||{})[sid]=Math.max(window._steerSeqBySid[sid]||0,_max);
+      if(_max>0){
+        window._steerSeqBySid=window._steerSeqBySid||{};
+        window._steerSeqBySid[sid]=Math.max(window._steerSeqBySid[sid]||0,_max);
+      }
     }
   }catch(_e){}
 }
@@ -2007,7 +2010,12 @@ function _showSteerIndicator(text,opts){
   // P1 fix (#4980771701): Store the owning session and stream with each entry.
   // Dual primary key sessionId:steerId — steerId is a simple per-session
   // integer starting at 1, so no global uniqueness is needed.
-  const _steerSeq = (typeof window!=='undefined' ? (window._steerSeqBySid = window._steerSeqBySid || {})[sid] = ((window._steerSeqBySid[sid] || 0) + 1) : Date.now());
+  let _steerSeq=Date.now();
+  if(typeof window!=='undefined'){
+    window._steerSeqBySid=window._steerSeqBySid||{};
+    _steerSeq=(window._steerSeqBySid[sid]||0)+1;
+    window._steerSeqBySid[sid]=_steerSeq;
+  }
   const entry={
     id:String(_steerSeq),
     text:cleaned,

@@ -370,6 +370,44 @@ def test_clear_steer_tombstone_clears_previous_attempts_only():
     assert "_clear_steer_tombstone(sid, text, steer_id)" in deliver, "acceptance must pass steer_id"
 
 
+def test_seed_and_show_steer_ids_increment_without_corrupting_counter():
+    production = "\n".join(
+        function_body(CMDS_JS, name)
+        for name in ("_seedSteerTombstonesFromSession", "_steerPendingList", "_showSteerIndicator")
+    )
+    script = r"""
+const window = { _steerPending: [] };
+const S = {
+  session: {
+    session_id: 'sess',
+    steer_ids: [{ steer_id: 2 }, { steer_id: 4 }],
+    deleted_steers: []
+  },
+  activeStreamId: 'stream'
+};
+const _steerDeletedTombstones = new Map();
+function _stripSteerOobWrapper(text) { return String(text || ''); }
+function _steerSegCount() { return 0; }
+function _setupSteerResponseWatch() {}
+function _renderPendingSteerArea() {}
+function _currentSessionId() { return 'sess'; }
+function _currentStreamId() { return 'stream'; }
+""" + production + r"""
+_seedSteerTombstonesFromSession();
+_showSteerIndicator('first');
+_showSteerIndicator('second');
+console.log(JSON.stringify({
+  ids: window._steerPending.map(s => s.id),
+  counter: window._steerSeqBySid,
+  counterType: typeof window._steerSeqBySid
+}));
+"""
+    m = _run_node(script)
+    assert m["ids"] == ["5", "6"], m
+    assert m["counterType"] == "object", m
+    assert m["counter"]["sess"] == 6, m
+
+
 def test_seed_seeds_steer_counter_and_loadsession_seeds_tombstones():
     """The counter must seed from session.steer_ids (no restart at 1), and
     loadSession must call the seeder so deletes persist across reloads."""
@@ -655,17 +693,11 @@ _TRYSTER_FUNCS = [
     "_steerTextWithPendingFiles",
     "_trySteer",
 ]
-# function_body extracts from the `function` keyword, dropping a leading `async`
-# keyword; re-attach it or the body's `await` throws SyntaxError in the harness.
-_ASYNC_FUNCS = {"_steerTextWithPendingFiles", "_trySteer"}
-
-
 def _trysteer_harness(ops_js: str) -> str:
     """Harness that runs the REAL _trySteer through acceptance, with the
     relocated-badge globals declared (window, the sid maps, the upload cache)."""
     fns = "\n".join(
-        ("async " if name in _ASYNC_FUNCS else "") + function_body(CMDS_JS, name)
-        for name in _FUNCS + _TRYSTER_FUNCS
+        function_body(CMDS_JS, name) for name in _FUNCS + _TRYSTER_FUNCS
     )
     return f"""
     const window = {{ _steerPending: [] }};
