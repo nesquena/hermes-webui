@@ -97,7 +97,7 @@ Scroll management (pinned/follow/chase)
 ```
                     ┌──────────┐
          send steer │          │
-         ──────────►│ PENDING  │◄── dedupe (same text)
+         ──────────►│ PENDING  │◄── dedupe (same session + text)
                     │(composer)│
                     └────┬─────┘
                          │ backend persists
@@ -113,24 +113,28 @@ Scroll management (pinned/follow/chase)
                     into one visual row
 ```
 
-### Identity: dual primary key `sessionId:steerId`
+### Identity: durable dual key + session-scoped pending matching
 
 Every steer carries a `steer_id` — a **simple per-session integer starting at
 1** (`window._steerSeqBySid[sid]`), generated at `_showSteerIndicator`. The
 backend records it on acceptance (`session.steer_ids`, capped at 50) and the
-settlement merge stamps it once onto the persisted steer row. All later
-matching — delete, settlement-merge drop, dedup — is by the **dual primary
-key `sessionId:steerId`**, never by text alone.
+settlement merge stamps it once onto the persisted steer row. Where an ID is
+available, durable deletion and ID-aware settlement matching use the **dual
+primary key `sessionId:steerId`**.
+
+Pending UI matching is intentionally different. Before acceptance, pending
+entries and drain events are correlated by `sessionId` plus a normalized text
+head. `_steerIsRendered` and `_steerInlineBoxPresent` perform text-head checks
+against the current visible session, while `_steerDrainPromoted` includes
+`sessionId` in its key; none requires a `steer_id`. Legacy rows without an ID
+use the same text-head fallback for display/settlement.
 
 Why the session half matters: a `steer_id` alone must never match across
-chats. Because the key is dual, each session can safely index its own steers
-starting at 1 — no global uniqueness or random ids needed, and no global
-`steerId` collisions are possible. Two chats can hold identical steer text
-(e.g. "continue"), and a text-only or id-only key would let a
-delete/promotion in one chat affect the other chat's steer. The `sessionId`
-half makes the key session-scoped, so cross-session interactions are
-impossible by construction. Text matching remains only as a fallback for
-legacy rows predating `steer_id`.
+chats, and text alone is not sufficient either. Each session can safely index
+its own steers starting at 1, and two chats can hold identical steer text
+(e.g. "continue"). Session scoping makes delete, promotion, and pending dedupe
+isolated by construction; the dual ID key remains the durable identity when it
+is available.
 
 ### Flow
 
@@ -149,7 +153,9 @@ legacy rows predating `steer_id`.
 
 4. **STREAM ROW (hidden while pending)**
    - Next `/api/session` load includes the steer as a user row
-   - `ui.js` render: if steer matches a non-permanent entry in `_steerPending` → hide stream row (`display:none`)
+   - `ui.js` render: if a steer in the current session matches a non-permanent
+    entry in `_steerPending` by normalized text head → hide stream row
+    (`display:none`)
    - Steer is ONLY visible in the composer
 
 5. **PROMOTION (drain, not done)**
@@ -246,7 +252,8 @@ only via the "Load earlier messages" button when the user scrolls up).
 
 1. **Steer in ONE place** — composer while pending, stream after promotion. Never both.
 2. **Steers show immediately** — optimistic render on enter, delivery in background.
-3. **No duplicates** — dedupe by text (case-insensitive, trimmed) in pending list.
+3. **No duplicates** — dedupe by session-scoped, case-insensitive, trimmed text
+   in the pending list.
 4. **Clean display** — OOB markers (header + footer + steer markers) stripped at render time.
 5. **Adjacent steers combine** — `prevText + '\n' + curText` into one row, previous hidden.
 6. **No done-jump** — snapshot captured after collapse, fraction-preserving restore.
@@ -267,7 +274,8 @@ only via the "Load earlier messages" button when the user scrolls up).
 
 **Mistake:** Calling `_showSteerIndicator` twice for the same steer (once optimistically, once by `_trySteer`'s success path).
 
-**Fix:** Dedupe in `_showSteerIndicator` — if a non-permanent steer with the same text is already pending, return without pushing.
+**Fix:** Dedupe in `_showSteerIndicator` — if a non-permanent steer in the same
+session with the same normalized text is already pending, return without pushing.
 
 ### 3. OOB Marker Leaking
 
