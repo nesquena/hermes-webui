@@ -33162,15 +33162,15 @@ def _handle_chat_sync(handler, body):
         )[:2]
         s.model = model
         s.model_provider = model_provider
-    from api.streaming import _ENV_LOCK
+    from api.streaming import _ENV_LOCK, _TURN_ENV_OVERLAY
 
+    _sync_env_owner = object()
     with _ENV_LOCK:
-        old_cwd = os.environ.get("TERMINAL_CWD")
-        os.environ["TERMINAL_CWD"] = str(workspace)
-        old_exec_ask = os.environ.get("HERMES_EXEC_ASK")
-        old_session_key = os.environ.get("HERMES_SESSION_KEY")
-        os.environ["HERMES_EXEC_ASK"] = "1"
-        os.environ["HERMES_SESSION_KEY"] = s.session_id
+        _TURN_ENV_OVERLAY.apply(_sync_env_owner, {
+            "TERMINAL_CWD": str(workspace),
+            "HERMES_EXEC_ASK": "1",
+            "HERMES_SESSION_KEY": s.session_id,
+        })
     # #8517 all-r1 finding 4: the session's profile home is held from agent
     # construction through the end of run_conversation (closed in ``finally``).
     _sync_turn_scope = contextlib.ExitStack()
@@ -33441,18 +33441,7 @@ def _handle_chat_sync(handler, body):
         except Exception:
             logger.debug("Failed to schedule session cwd sync", exc_info=True)
         with _ENV_LOCK:
-            if old_cwd is None:
-                os.environ.pop("TERMINAL_CWD", None)
-            else:
-                os.environ["TERMINAL_CWD"] = old_cwd
-            if old_exec_ask is None:
-                os.environ.pop("HERMES_EXEC_ASK", None)
-            else:
-                os.environ["HERMES_EXEC_ASK"] = old_exec_ask
-            if old_session_key is None:
-                os.environ.pop("HERMES_SESSION_KEY", None)
-            else:
-                os.environ["HERMES_SESSION_KEY"] = old_session_key
+            _TURN_ENV_OVERLAY.release(_sync_env_owner)
     # #7237 review round-N+2 finding 2 (nesquena-hermes 2026-10-05): the sync
     # path previously never passed ``compression_authorized`` to
     # ``_dedupe_replayed_context_messages``, so every genuine compression was

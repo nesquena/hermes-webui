@@ -33,7 +33,11 @@ def test_discover_mcp_tools_called_after_hermes_home_mutation():
     `HERMES_HOME = _profile_home` assignment, otherwise non-default profile
     MCP servers are never discovered.
     """
-    home_set_line = _line_of(r"os\.environ\['HERMES_HOME'\]\s*=\s*_profile_home")
+    # HERMES_HOME is part of the turn's overrides and reaches os.environ when
+    # the per-turn overlay applies them.
+    home_override_line = _line_of(r"_turn_env_overrides\['HERMES_HOME'\]\s*=\s*_profile_home")
+    home_set_line = _line_of(r"_TURN_ENV_OVERLAY\.apply\(_turn_env_owner, _turn_env_overrides\)")
+    assert home_set_line > home_override_line
     discover_call_line = _line_of(r"discover_mcp_tools\(\)\s*$")
     assert discover_call_line > home_set_line, (
         f"discover_mcp_tools() at line {discover_call_line} must be AFTER the "

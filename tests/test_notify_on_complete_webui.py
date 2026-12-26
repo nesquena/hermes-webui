@@ -30,9 +30,10 @@ def test_webui_sets_gateway_session_platform_for_background_watchers():
     src = Path("api/streaming.py").read_text(encoding="utf-8")
 
     assert "'HERMES_SESSION_PLATFORM': 'webui'" in src
-    assert "os.environ['HERMES_SESSION_PLATFORM'] = 'webui'" in src
-    assert "old_session_platform = os.environ.get('HERMES_SESSION_PLATFORM')" in src
-    assert "os.environ.pop('HERMES_SESSION_PLATFORM', None)" in src
+    # The process env mirror is applied and released through the per-turn overlay.
+    assert "_turn_env_overrides['HERMES_SESSION_PLATFORM'] = 'webui'" in src
+    assert "_TURN_ENV_OVERLAY.apply(_turn_env_owner, _turn_env_overrides)" in src
+    assert "_TURN_ENV_OVERLAY.release(_turn_env_owner)" in src
 
 
 def test_webui_age_gates_stale_background_completion_events():

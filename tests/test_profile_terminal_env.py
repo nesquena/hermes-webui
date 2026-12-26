@@ -53,9 +53,11 @@ def test_streaming_applies_profile_runtime_env_to_agent_run():
     assert "get_profile_runtime_env" in src
     assert "_profile_runtime_env" in src
     assert "_safe_profile_runtime_env" in src
-    assert "old_profile_env" in src
     assert "filter_runtime_env_for_gateway_parity" in src
-    assert "os.environ.update(_safe_profile_runtime_env)" in src
+    # The filtered env is applied through the shared per-turn overlay.
+    assert "_turn_env_overrides = dict(_safe_profile_runtime_env)" in src
+    assert "_TURN_ENV_OVERLAY.apply(_turn_env_owner, _turn_env_overrides)" in src
+    assert "_TURN_ENV_OVERLAY.release(_turn_env_owner)" in src
     assert "os.environ.update(_profile_runtime_env)" not in src
 
 
@@ -88,7 +90,10 @@ def test_profile_background_worker_uses_gateway_parity_runtime_env_filter():
 
     assert "filter_runtime_env_for_gateway_parity" in src
     assert "safe_runtime_env" in src
-    assert "os.environ.update(safe_runtime_env)" in src
+    # The worker applies the filtered env through the shared overlay, never the raw one.
+    assert "_TURN_ENV_OVERLAY.apply(env_owner, {" in src
+    assert "**safe_runtime_env," in src
+    assert "**runtime_env," not in src
     assert "os.environ.update(runtime_env)" not in src
 
 

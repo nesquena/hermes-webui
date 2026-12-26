@@ -1072,8 +1072,8 @@ def apply_onboarding_setup(body: dict) -> dict:
     # Reload the hermes_cli provider/config cache so the next streaming call
     # picks up the new key without requiring a server restart.
     try:
-        from api.profiles import _reload_dotenv
-        _reload_dotenv(_get_active_hermes_home())
+        from api.profiles import _reload_process_env
+        _reload_process_env(_get_active_hermes_home())
     except Exception:
         logger.debug("Failed to reload dotenv")
 
@@ -1149,8 +1149,8 @@ def apply_self_hosted_provider_setup(body: dict) -> dict:
         os.environ[env_var] = api_key
 
     try:
-        from api.profiles import _reload_dotenv
-        _reload_dotenv(_get_active_hermes_home())
+        from api.profiles import _reload_process_env
+        _reload_process_env(_get_active_hermes_home())
     except Exception:
         logger.debug("Failed to reload dotenv")
 
