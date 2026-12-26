@@ -849,6 +849,50 @@ def test_heartbeat_log_durable():
         "done handler must persist the heartbeat log before _finishDone"
 
 
+def test_heartbeat_persist_preserves_authoritative_log():
+    """A heartbeat POST returns the full accumulated log, not just its batch."""
+    import json
+    import subprocess
+
+    root = Path(__file__).resolve().parents[1]
+    msgs = (root / "static" / "messages.js").read_text(encoding="utf-8")
+    start = msgs.index("window._persistHeartbeatLog=async (sid)=>{")
+    end = msgs.index("\n    };", start) + len("\n    };")
+    assignment = msgs[start:end]
+    script = """
+const window = {
+  _heartbeatLogBySid: { sess: ['old-1'] },
+  _postedHeartbeatLogBySid: { sess: ['old-1'] }
+};
+const S = { session: { session_id: 'sess', processing_log: ['old-1'] } };
+let api = async () => ({ processing_log: ['old-1', 'old-2', 'new-1'] });
+""" + assignment + """
+(async () => {
+  await window._persistHeartbeatLog('sess');
+  const authoritative = {
+    session: S.session.processing_log,
+    posted: window._postedHeartbeatLogBySid.sess
+  };
+  api = async () => { throw new Error('offline'); };
+  window._heartbeatLogBySid.sess = ['new-2'];
+  await window._persistHeartbeatLog('sess');
+  const fallback = {
+    session: S.session.processing_log,
+    posted: window._postedHeartbeatLogBySid.sess
+  };
+  console.log(JSON.stringify({ authoritative, fallback }));
+})().catch(e => { console.error(e.stack); process.exit(1); });
+"""
+    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout.strip().splitlines()[-1])
+    expected = ["old-1", "old-2", "new-1"]
+    assert out["authoritative"]["session"] == expected, out
+    assert out["authoritative"]["posted"] == expected, out
+    assert out["fallback"]["session"] == expected + ["new-2"], out
+    assert out["fallback"]["posted"] == expected + ["new-2"], out
+
+
 def test_processing_log_is_steer_test_only_and_not_at_tail():
     from pathlib import Path
     msgs = (Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")

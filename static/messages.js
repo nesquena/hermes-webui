@@ -7025,14 +7025,20 @@ function _snapToTailIfPinned(snapshot){
       try{
         const _log=(window._heartbeatLogBySid&&window._heartbeatLogBySid[sid])||[];
         if(!_log.length||!sid||typeof api!=='function') return;
+        const _prior=(S.session&&S.session.session_id===sid&&Array.isArray(S.session.processing_log))
+          ? S.session.processing_log
+          : ((window._postedHeartbeatLogBySid&&Array.isArray(window._postedHeartbeatLogBySid[sid]))?window._postedHeartbeatLogBySid[sid]:[]);
         window._heartbeatLogBySid[sid]=[];
         const _resp=await api('/api/session/heartbeat',{method:'POST',retries:0,body:JSON.stringify({session_id:sid,lines:_log})}).catch(()=>null);
-        // The done payload was built before this POST, so merge the posted
-        // lines locally for immediate rendering — keyed by session, so a
-        // chat without a processing_log never shows another chat's lines.
+        // The endpoint returns the full accumulated log after applying its
+        // 200-line cap. Use that authoritative value; on a failed request,
+        // retain the prior log plus this batch instead of dropping history.
+        const _authoritative=_resp&&Array.isArray(_resp.processing_log)
+          ? _resp.processing_log.slice()
+          : [..._prior,..._log].slice(-200);
         if(!window._postedHeartbeatLogBySid) window._postedHeartbeatLogBySid={};
-        window._postedHeartbeatLogBySid[sid]=_log;
-        if(S.session && S.session.session_id===sid) S.session.processing_log=_log;
+        window._postedHeartbeatLogBySid[sid]=_authoritative;
+        if(S.session && S.session.session_id===sid) S.session.processing_log=_authoritative;
       }catch(_){}
     };
     // Render the durable processing_log (from the session projection) after
