@@ -1183,6 +1183,37 @@ def truncate_context_for_display_keep(
     return _result(result, len(result) - 1 if result else None)
 
 
+def _record_cli_truncation_boundary(session, full_messages):
+    """Record the origin boundary before any display-history shrink.
+
+    Truncate, retry, and undo all remove a suffix from a claimed CLI/TUI copy.
+    They must leave the same durable frontier, otherwise the next refresh
+    cannot distinguish the removed suffix from genuinely newer origin rows.
+    """
+    # #9369: read the identity-bearing origin once.  The same snapshot supplies
+    # the legacy count and the evidence needed to match the copy's last
+    # consumed origin row.
+    origin_rows = _state_db_rows_for_session(
+        session.session_id, profile=getattr(session, "profile", None),
+    )
+    session.truncation_state_db_row_count = (
+        len(origin_rows)
+        if origin_rows
+        else _state_db_row_count_for_session(
+            session.session_id, profile=getattr(session, "profile", None),
+        )
+    )
+    # The frontier is the last origin row the pre-cut copy held.  A repeated
+    # cut can derive a lower value from the already-shortened copy, so the
+    # prior frontier remains a monotonic lower bound.
+    session.truncation_state_db_row_frontier = (
+        _merge_truncation_state_db_row_frontier(
+            getattr(session, "truncation_state_db_row_frontier", None),
+            _truncation_state_db_row_frontier(full_messages, origin_rows),
+        )
+    )
+
+
 def truncate_session_at_keep(session, keep: int) -> tuple[int, int]:
     """Truncate display + context; set watermark/boundary. Returns old counts."""
     full_messages = list(session.messages or [])
@@ -1207,42 +1238,7 @@ def truncate_session_at_keep(session, keep: int) -> tuple[int, int]:
         )
     session.truncation_watermark = _truncation_watermark_for(session.messages)
     session.truncation_boundary = session.truncation_watermark
-    # #9369: record the state.db row count at truncation time, so the next
-    # chat-start refresh can append only genuinely newer state.db rows instead
-    # of resurrecting the truncated ones.  Read the identity-bearing origin
-    # once: the same snapshot supplies both the legacy count and the evidence
-    # needed to match the copy's last consumed origin row.
-    origin_rows = _state_db_rows_for_session(
-        session.session_id, profile=getattr(session, "profile", None),
-    )
-    session.truncation_state_db_row_count = (
-        len(origin_rows)
-        if origin_rows
-        else _state_db_row_count_for_session(
-            session.session_id, profile=getattr(session, "profile", None),
-        )
-    )
-    # #9369: the durable row id of the last origin row this copy had reached
-    # BEFORE the cut.  The REFRESHED copy is no longer a contiguous prefix of
-    # the origin transcript, so the prefix check cannot decide what is new;
-    # the row frontier can.  It is read from the copy's own rows as they stood
-    # before the truncation, so the rows the user removed are exactly the ones
-    # the refresh must not re-admit — and the rows the origin added afterwards
-    # are not swallowed by a frontier read from the origin's own tail.
-    #
-    # #9369 second cut: this copy may already have been truncated once, so
-    # the last row it still holds can sit BELOW the frontier the earlier cut
-    # recorded.  Replacing the marker with that lower value would move the
-    # boundary backwards and let the rows removed by the first cut resurrect
-    # on the next refresh, so the frontier only ever moves forward.  Either
-    # side may be ``None`` (no proven origin row identity on that cut); the
-    # other one still stands.
-    session.truncation_state_db_row_frontier = (
-        _merge_truncation_state_db_row_frontier(
-            getattr(session, "truncation_state_db_row_frontier", None),
-            _truncation_state_db_row_frontier(full_messages, origin_rows),
-        )
-    )
+    _record_cli_truncation_boundary(session, full_messages)
     # Gateway delegation results delivered before this point are cleared away with the transcript.
     session.delegation_cutoff_ts = time.time()
     return old_msg_count, old_ctx_count
@@ -1307,6 +1303,8 @@ def retry_last(session_id: str) -> dict[str, Any]:
             # Persist the original truncate cutoff so empty-sidecar recovery
             # can distinguish legitimate prefix from deleted suffix.
             s.truncation_boundary = s.truncation_watermark
+            if getattr(s, "is_cli_session", False):
+                _record_cli_truncation_boundary(s, history)
             if isinstance(getattr(s, 'context_messages', None), list) and s.context_messages:
                 truncated_context = _truncate_context_before_row(
                     s.context_messages, history[last_user_idx]
@@ -1372,6 +1370,8 @@ def undo_last(session_id: str) -> dict[str, Any]:
             s.truncation_watermark = _truncation_watermark_for(s.messages)
             # Persist the original truncate cutoff.
             s.truncation_boundary = s.truncation_watermark
+            if getattr(s, "is_cli_session", False):
+                _record_cli_truncation_boundary(s, history)
             if isinstance(getattr(s, 'context_messages', None), list) and s.context_messages:
                 truncated_context = _truncate_context_before_row(
                     s.context_messages, history[last_user_idx]

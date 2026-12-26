@@ -475,14 +475,14 @@ shifts (#5513, #5542).
 ### Claimed CLI truncation refresh
 
 A claimed CLI/TUI sidecar is a WebUI-owned projection of an origin transcript that
-can continue growing independently. When WebUI truncates that projection, the
-removed origin rows must stay removed while genuinely newer origin rows still
-reach the next turn. `truncation_state_db_row_frontier` is the durable authority
-for that boundary: it names the last origin row the pre-cut copy had consumed,
-derived by matching copy rows to the identity-bearing origin in order. A trailing
-WebUI-owned row does not move the boundary, and historically partial row-id
-projections are matched by the existing message identity key rather than by the
-maximum stamped id.
+can continue growing independently. When WebUI truncates that projection — via
+truncate, retry, or undo — the removed origin rows must stay removed while
+genuinely newer origin rows still reach the next turn.
+`truncation_state_db_row_frontier` is the durable authority for that boundary: it
+names the last origin row the pre-cut copy had consumed, derived by matching copy
+rows to the identity-bearing origin in order. A trailing WebUI-owned row does not
+move the boundary, and historically partial row-id projections are matched by the
+existing message identity key rather than by the maximum stamped id.
 
 A legacy `truncation_state_db_row_count` is translated into a frontier once and
 the translated value is persisted. Chat-start refresh, explicit CLI import

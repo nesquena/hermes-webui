@@ -18,6 +18,8 @@ the real refresh — not an internal helper in isolation.
 """
 from __future__ import annotations
 
+import contextlib
+
 import api.models as models
 import api.routes as routes
 from api.models import SESSIONS, Session
@@ -1123,3 +1125,67 @@ def test_public_share_snapshot_respects_truncation_frontier(tmp_path, monkeypatc
     assert session.messages == []
     assert session.truncation_state_db_row_frontier == 2
     assert session.truncation_state_db_row_count == 2
+
+
+def test_retry_records_cli_frontier_and_refresh_keeps_removed_rows_out(
+    tmp_path, monkeypatch,
+):
+    """Retry is a transcript shrink too; it must persist the CLI frontier."""
+    from api.session_ops import retry_last
+
+    sid = "claimed-retry-9369"
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    origin_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "second", 3.0),
+        _state_db_row(4, "assistant", "reply second", 4.0),
+    ]
+    session.messages = [dict(row) for row in origin_rows]
+    session.save()
+    _install_origin_reader(monkeypatch, origin_rows)
+    monkeypatch.setattr(
+        "api.session_ops._get_session_agent_lock",
+        lambda _sid: contextlib.nullcontext(),
+    )
+
+    result = retry_last(sid)
+    assert result["last_user_text"] == "second"
+    _reload_from_disk()
+
+    refreshed = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    assert _contents(refreshed.messages) == ["first", "reply first"]
+    assert refreshed.truncation_state_db_row_frontier == 4
+    assert refreshed.truncation_state_db_row_count == 4
+
+
+def test_undo_records_cli_frontier_and_refresh_keeps_removed_rows_out(
+    tmp_path, monkeypatch,
+):
+    """Undo must leave the same durable boundary as truncate/retry."""
+    from api.session_ops import undo_last
+
+    sid = "claimed-undo-9369"
+    session, _ = _seed_claimed_session(tmp_path, monkeypatch, sid)
+    origin_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "second", 3.0),
+        _state_db_row(4, "assistant", "reply second", 4.0),
+    ]
+    session.messages = [dict(row) for row in origin_rows]
+    session.save()
+    _install_origin_reader(monkeypatch, origin_rows)
+    monkeypatch.setattr(
+        "api.session_ops._get_session_agent_lock",
+        lambda _sid: contextlib.nullcontext(),
+    )
+
+    result = undo_last(sid)
+    assert result["removed_count"] == 2
+    _reload_from_disk()
+
+    refreshed = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+    assert _contents(refreshed.messages) == ["first", "reply first"]
+    assert refreshed.truncation_state_db_row_frontier == 4
+    assert refreshed.truncation_state_db_row_count == 4
