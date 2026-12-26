@@ -288,6 +288,8 @@ def test_gateway_chat_worker_translates_sse_and_persists_session(tmp_path, monke
             return False
 
         def __iter__(self):
+            yield b'event: reasoning.available\n'
+            yield b'data: {"text":"Let me think"}\n\n'
             yield b'event: hermes.tool.progress\n'
             yield b'data: {"tool":"terminal","label":"terminal: pytest","toolCallId":"call-1","status":"running"}\n\n'
             yield b'data: {"choices":[{"delta":{"content":"hel"}}]}\n\n'
@@ -403,6 +405,18 @@ def test_gateway_chat_worker_translates_sse_and_persists_session(tmp_path, monke
     while not subscriber.empty():
         events.append(subscriber.get_nowait())
     event_pairs = [(item[0], item[1]) for item in events]
+    first_tool = next(
+        index for index, (name, _data) in enumerate(event_pairs) if name == "tool"
+    )
+    reasoning_before_tool = "".join(
+        data["text"]
+        for name, data in event_pairs[:first_tool]
+        if name == "reasoning" and isinstance(data, dict)
+    )
+    assert reasoning_before_tool == "Let me think", (
+        "the direct path must release the held reasoning tail before the first "
+        f"real tool row, got {reasoning_before_tool!r}"
+    )
     assert ("tool", {
         "event_type": "tool.started",
         "name": "terminal",

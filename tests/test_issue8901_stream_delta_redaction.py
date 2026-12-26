@@ -22,9 +22,9 @@ Contract verified here:
   5. flush() at stream end releases the held tail without swallowing text;
   6. control: a secret-shaped prefix followed by ordinary words is NOT
      masked (no over-redaction) and is not swallowed;
-  7. wiring: both SSE exits (api/streaming.py ``put``, api/gateway_chat.py
-     ``put_gateway_event``) route token deltas through the redactor, so the
-     run journal stores the redacted text a replay re-sends;
+  7. observable behavior: both SSE exits (api/streaming.py ``put`` and
+     api/gateway_chat.py ``put_gateway_event``) mask split secrets before
+     live delivery and journal replay;
   8. with ``api_redact_enabled`` off the redactor is a pass-through;
   9. a secret LONGER than the tail window (long JWT, multi-kilobyte PEM)
      keeps its pin past window expiry — releasing it would strand the
@@ -280,42 +280,51 @@ def test_disabled_redaction_passes_deltas_through(monkeypatch):
     assert out == "".join(deltas), "user opt-out must disable delta redaction too"
 
 
-# ── 7. Wiring: both SSE exits route token deltas through the redactor ──────
+# ── 7. Observable SSE exit behavior ───────────────────────────────────────
 
 
-def _repo_path(*parts):
-    return Path(__file__).resolve().parents[1].joinpath(*parts)
-
-
-def test_streaming_exit_routes_token_deltas_through_redactor():
-    src = _repo_path("api", "streaming.py").read_text(encoding="utf-8")
-
-    # The old verbatim emit is gone from the live path.
-    assert "put('token', {'text': text})" not in src
-    assert "_delta_redactor.feed(" in src, "on_token must redact each delta"
-    # The held tail is released through one shared helper: once before every
-    # terminal event (done/stream_end/apperror) and once at the paragraph
-    # boundary (interim_assistant), so the tail stays in its own paragraph.
-    assert src.count("flush_stream_delta_tail(_delta_redactor, put)") >= 2, (
-        "the held tail must be released before terminal events and paragraph boundaries"
+def test_streaming_exit_redacts_split_token_deltas(
+    fallback_only, monkeypatch, cleanup_test_sessions
+):
+    """The real local-Agent worker must mask a secret split across callbacks."""
+    events = _drive_token_stream(
+        monkeypatch, ["key " + _FAKE_SK[:12], _FAKE_SK[12:] + " done"]
     )
-
-
-def test_gateway_exit_routes_token_deltas_through_redactor():
-    src = _repo_path("api", "gateway_chat.py").read_text(encoding="utf-8")
-
-    for site in ('emit("token", {"text": delta})', 'put_gateway_event("token", {"text": delta})'):
-        assert site not in src, f"verbatim token emit still present: {site}"
-    # The session-RPC path relays through run_session's emit; it must be
-    # wrapped, not handed the raw put_gateway_event.
-    assert "emit=put_gateway_event" not in src, "session RPC emit bypasses the redactor"
-    # Relay sites (2) + worker site (1) + session wrapper (1).
-    assert src.count(".feed(") >= 4, "every gateway delta site must redact"
-    # All three gateway terminal paths release the tail through the shared
-    # helper: done/stream_end/apperror, run.completed-with-error, run.failed.
-    assert src.count("flush_stream_delta_tail(") >= 3, (
-        "every gateway terminal path must release the held delta tail"
+    tokens = "".join(
+        payload.get("text") or ""
+        for event, payload in events
+        if event == "token" and isinstance(payload, dict)
     )
+    assert _FAKE_SK not in tokens, (
+        f"the streaming exit reassembled the raw secret across deltas: {tokens!r}"
+    )
+    assert "key " in tokens, "the prose before the secret must still stream"
+    assert " done" in tokens, "the prose after the secret must still stream"
+
+
+@pytest.mark.parametrize(
+    "terminal",
+    [
+        {"event": "run.completed", "output": ""},
+        {"event": "run.completed", "error": "boom"},
+        {"event": "run.failed", "error": "boom"},
+    ],
+)
+def test_gateway_exit_redacts_split_token_deltas(terminal):
+    """Every real Gateway terminal path must flush without leaking a split secret."""
+    text, red = _relay_gateway_frames(
+        [
+            {"event": "message.delta", "delta": "key " + _FAKE_SK[:12]},
+            {"event": "message.delta", "delta": _FAKE_SK[12:] + " done"},
+            terminal,
+        ]
+    )
+    assert _FAKE_SK not in text, (
+        f"the gateway relay reassembled the raw secret across deltas: {text!r}"
+    )
+    assert "key " in text, "the prose before the secret must still stream"
+    assert " done" in text, "the prose after the secret must still stream"
+    assert red._tail == "", "every terminal path must release the held delta tail"
 
 
 # ── Real-agent coverage (skipped when hermes-agent is not installed) ───────

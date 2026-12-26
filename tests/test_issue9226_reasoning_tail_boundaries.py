@@ -31,12 +31,6 @@ from api import gateway_chat, gateway_sessions, streaming
 from api.helpers import StreamDeltaRedactor
 
 
-def _repo_path(*parts):
-    import pathlib
-
-    return pathlib.Path(__file__).resolve().parent.parent.joinpath(*parts)
-
-
 REASONING = "Let me think"
 SECRET_HEAD = "Authorization: Bearer sk-"
 
@@ -571,36 +565,6 @@ def test_cancelled_turn_keeps_a_split_key_masked(outer_worker):
     )
     assert not (SPLIT_HEAD.split()[-1] in joined and SPLIT_BODY in joined), (
         f"the split key must not be reconstructable after cancellation: {joined!r}"
-    )
-
-
-def test_direct_path_releases_the_reasoning_tail_before_a_real_tool_frame():
-    """The direct chat-completions path has the same boundary contract.
-
-    Its ``hermes.tool.progress`` branch emits REAL tool frames; without a
-    release the reasoning that produced the tool reaches the page truncated
-    and the missing characters land after the tool row (replay keeps that
-    order). A reasoning frame translated out of that branch must NOT flush —
-    it continues the same prose.
-    """
-    src = _repo_path("api", "gateway_chat.py").read_text(encoding="utf-8")
-    branch = src.split('if sse_event == "hermes.tool.progress":', 1)
-    assert len(branch) == 2, "the direct tool-progress branch must exist"
-    body = branch[1].split('if sse_event == "reasoning.available":', 1)[0]
-
-    assert "release_reasoning_tail()" in body, (
-        "the direct path must release the held reasoning tail before a real "
-        "tool frame, as the session and runs paths do"
-    )
-    # The release must sit in the REAL-tool arm, after the reasoning arm's
-    # early `continue`, so a reasoning delta never flushes its own window.
-    reasoning_arm, tool_arm = body.split("elif stream_id in STREAM_LIVE_TOOL_CALLS:", 1)
-    assert "release_reasoning_tail()" not in reasoning_arm, (
-        "a reasoning delta must not flush the tail before feeding the next "
-        "delta — that reassembles a split key"
-    )
-    assert "release_reasoning_tail()" in tool_arm, (
-        "the real tool arm must release the tail before the tool row"
     )
 
 
