@@ -28,6 +28,11 @@ Sessions normally live in `~/.hermes/webui/sessions/<session_id>.json`, with an 
 
 The steer lifecycle and scroll system below are the most complex parts; the durable-versus-ephemeral distinction is the key rule for maintaining them.
 
+## Visual diagrams
+
+- [General WebUI architecture](architecture/webui-architecture.html)
+- [Steer lifecycle + smooth scroll changes](architecture/webui-steer-scroll-changes.html)
+
 ## Layers
 
 ### Backend (Python)
