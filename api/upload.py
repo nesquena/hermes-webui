@@ -733,10 +733,44 @@ def _stt_provider_capability_from_module(stt):
             except Exception:
                 return False
 
+        def _stt_helper(name):
+            fn = getattr(stt, name, None)
+            return fn if callable(fn) else None
+
+        legacy_openai_helper = _stt_helper("_has_openai_audio_backend")
+        openai_unavailable_reason = _stt_helper("_openai_audio_unavailable_reason")
+        nous_stt_ready_helper = _stt_helper("_nous_stt_ready")
+        explicit_selection_helper = _stt_helper("_explicit_stt_selection")
+
+        # Hermes Agent >= v1.0.4 replaced `_has_openai_audio_backend` with
+        # `_openai_audio_unavailable_reason`, `_nous_stt_ready`, and
+        # `_explicit_stt_selection`, and changed auto-detect so an unset
+        # `stt.provider` only uses managed Nous STT or a free local backend
+        # (never billing a configured cloud API key automatically) (#9756).
+        uses_v104_policy = legacy_openai_helper is None and (
+            openai_unavailable_reason is not None
+            or nous_stt_ready_helper is not None
+            or explicit_selection_helper is not None
+        )
+
         def has_openai_audio():
-            helper = getattr(stt, "_has_openai_audio_backend", None)
+            if legacy_openai_helper is not None:
+                try:
+                    return bool(legacy_openai_helper())
+                except Exception:
+                    return False
+            if openai_unavailable_reason is not None:
+                try:
+                    return openai_unavailable_reason() is None
+                except Exception:
+                    return False
+            return False
+
+        def has_nous_stt_ready():
+            if nous_stt_ready_helper is None:
+                return False
             try:
-                return bool(helper()) if callable(helper) else False
+                return bool(nous_stt_ready_helper())
             except Exception:
                 return False
 
@@ -789,6 +823,36 @@ def _stt_provider_capability_from_module(stt):
             if command_provider_available(provider):
                 return provider
             return "none"
+
+        if uses_v104_policy:
+            if explicit_selection_helper is not None:
+                try:
+                    explicit_provider = explicit_selection_helper(cfg_dict)
+                except Exception:
+                    explicit_provider = None
+            elif "provider" in cfg_dict:
+                raw_provider = str(cfg_dict.get("provider") or "local")
+                explicit_provider = (
+                    "openai" if raw_provider.strip().lower() == "nous" else raw_provider
+                )
+            else:
+                explicit_provider = None
+
+            if explicit_provider is not None:
+                configured = str(explicit_provider or "local")
+                provider = resolve_provider(configured)
+                return provider != "none", provider if provider != "none" else configured
+
+            # Auto-detect on Agent >= v1.0.4: passive managed Nous STT when
+            # entitled, else free local Whisper / ffmpeg-backed local command.
+            # Never invoke `_openai_audio_unavailable_reason()` or select paid
+            # cloud API keys when `stt.provider` is unset.
+            if bool(getattr(stt, "_HAS_OPENAI", False)) and has_nous_stt_ready():
+                return True, "openai"
+            local_provider = resolve_provider("local")
+            if local_provider != "none":
+                return True, local_provider
+            return False, "none"
 
         explicit = "provider" in cfg_dict
         if explicit:
