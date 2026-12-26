@@ -2434,7 +2434,9 @@ function _formatStatusTimestamp(value){
   if(typeof value==='number') date=new Date(value < 1000000000000 ? value*1000 : value);
   else date=new Date(value);
   if(Number.isNaN(date.getTime())) return t('status_unknown');
-  return date.toLocaleString();
+  // #9204 follow-up: interface language, not the browser default.
+  const loc = (() => { const tag = (typeof _locale === 'undefined' || !_locale) ? '' : String(_locale._speech || '').trim(); if (!tag) return undefined; try { new Intl.DateTimeFormat(tag); return tag; } catch (_) { return undefined; } })();
+  return date.toLocaleString(loc);
 }
 function _formatStatusTokens(s){
   const lastUsage=(typeof S!=='undefined'&&(S.lastUsage||s.last_usage))||{};
