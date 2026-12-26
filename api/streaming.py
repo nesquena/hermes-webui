@@ -552,7 +552,7 @@ class _ProcessEnvOverlay:
     owner that does not overlap another behaves like snapshot/restore, except
     that a saved value is kept.
 
-    Callers hold ``_ENV_LOCK`` around ``apply``, ``release`` and ``rebase``.
+    Callers hold ``_ENV_LOCK`` around every method call.
     ``release`` is idempotent: releasing an unknown or already released owner
     is a no-op.
     """
@@ -573,6 +573,20 @@ class _ProcessEnvOverlay:
             environ.pop(key, None)
         else:
             environ[key] = value
+
+    def server_values(self, home):
+        """Overrides that show the server's own values to work for the profile at *home*.
+
+        Empty when the current values already are that profile's own, which
+        ``HERMES_HOME`` tells: every owner of another profile sets it. The
+        running turn's directory and session variables are left alone.
+        """
+        if self._env().get("HERMES_HOME") == str(home):
+            return {}
+        return {
+            key: value for key, value in self._baselines.items()
+            if key not in ("TERMINAL_CWD", "HERMES_EXEC_ASK") and not key.startswith("HERMES_SESSION_")
+        }
 
     def rebase(self, home, changes, *, lasting):
         """Record *changes* saved to the profile at *home* while owners are active.
@@ -599,12 +613,13 @@ class _ProcessEnvOverlay:
         A value of ``None`` removes the variable while the override is active.
         """
         environ = self._env()
+        # Read them all first: names that differ only in case are one variable on Windows.
+        previous = {key: environ.get(key) for key in overrides}
         for key, value in overrides.items():
-            previous = environ.get(key)
             self._write(environ, key, value)
             entries = self._active.get(key)
             if not entries:
-                self._baselines[key] = previous
+                self._baselines[key] = previous[key]
                 entries = self._active[key] = []
             entries.append((owner, value))
             self._owner_keys.setdefault(owner, []).append(key)

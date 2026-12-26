@@ -2030,7 +2030,18 @@ def profile_env_for_background_worker(
     raw_profile = session if isinstance(session, str) else getattr(session, "profile", "")
     profile = str(raw_profile or "").strip()
     if not profile or profile == "default":
-        yield
+        from api.streaming import _ENV_LOCK, _TURN_ENV_OVERLAY
+
+        # The process env is this worker's own, unless another profile's turn or
+        # worker is running; then use the server's values until this one ends.
+        owner = object()
+        with _ENV_LOCK:
+            _TURN_ENV_OVERLAY.apply(owner, _TURN_ENV_OVERLAY.server_values(_DEFAULT_HERMES_HOME))
+        try:
+            yield
+        finally:
+            with _ENV_LOCK:
+                _TURN_ENV_OVERLAY.release(owner)
         return
 
     try:

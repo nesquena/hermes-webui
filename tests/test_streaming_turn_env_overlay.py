@@ -1075,3 +1075,224 @@ def test_real_sync_chat_overlapping_a_turn(monkeypatch, tmp_path, first_to_end):
             overlay._active.pop(key, None)
             overlay._baselines.pop(key, None)
         assert not leftover, "overrides still registered after the sync chat ended"
+
+
+# ── work for the default profile while another profile's turn is current ─────
+
+
+def test_apply_reads_every_previous_value_before_writing():
+    """On Windows, names that differ only in case are the same variable."""
+    env = os._Environ(
+        {"WEBUI_TEST_KEY": "server"}, lambda key: key.upper(), str, str, str,
+    )
+    overlay = _overlay(env)
+    overlay.apply("worker", {"WEBUI_TEST_KEY": None, "WebUI_Test_Key": "work"})
+    assert env["WEBUI_TEST_KEY"] == "work"
+    overlay.release("worker")
+    assert dict(env) == {"WEBUI_TEST_KEY": "server"}
+
+
+SERVER_ENV = {"HERMES_HOME": "/server", KEY_A: "server-a", "TERMINAL_CWD": "/start"}
+
+
+def _two_profile_overlay():
+    env = dict(SERVER_ENV)
+    overlay = _overlay(env)
+    overlay.apply("work", {
+        "HERMES_HOME": "/work", KEY_A: "work-a", KEY_B: "work-b",
+        "TERMINAL_CWD": "/ws", "HERMES_EXEC_ASK": "1", "HERMES_SESSION_KEY": "work-chat",
+    })
+    return env, overlay
+
+
+def test_server_values_are_empty_unless_another_profile_is_current():
+    env = dict(SERVER_ENV)
+    overlay = _overlay(env)
+    assert overlay.server_values("/server") == {}
+    overlay.apply("same", {"HERMES_HOME": "/server", KEY_A: "chat-a"})
+    assert overlay.server_values("/server") == {}
+    # A server that runs as another profile: a turn for *home* itself already
+    # shows the right values, a turn for a third profile doesn't.
+    overlay.apply("home", {"HERMES_HOME": "/default", KEY_A: "default-a"})
+    assert overlay.server_values("/default") == {}
+    overlay.apply("work", {"HERMES_HOME": "/work", KEY_A: "work-a"})
+    assert overlay.server_values("/default") == {"HERMES_HOME": "/server", KEY_A: "server-a"}
+
+
+def test_server_values_leave_the_running_turns_session_variables_alone():
+    env, overlay = _two_profile_overlay()
+    during_turn = dict(env)
+    assert overlay.server_values("/server") == {"HERMES_HOME": "/server", KEY_A: "server-a", KEY_B: None}
+    overlay.apply("helper", overlay.server_values("/server"))
+    assert env == {
+        **SERVER_ENV, "TERMINAL_CWD": "/ws", "HERMES_EXEC_ASK": "1", "HERMES_SESSION_KEY": "work-chat",
+    }
+    overlay.release("helper")
+    assert env == during_turn
+    overlay.release("work")
+    assert env == SERVER_ENV
+
+
+def test_server_values_include_a_lasting_change_but_not_another_profiles():
+    _env, overlay = _two_profile_overlay()
+    overlay.rebase("/work", {KEY_B: "saved-b"}, lasting=False)
+    overlay.rebase("/server", {KEY_A: "saved-a"}, lasting=True)
+    assert overlay.server_values("/server") == {"HERMES_HOME": "/server", KEY_A: "saved-a", KEY_B: None}
+
+
+@pytest.fixture
+def title_harness(turn_harness, tmp_path, monkeypatch):
+    """Real turns of the default profile and of ``work``, and real title generation.
+
+    Only the model calls are replaced; each records the environment it ran in.
+    """
+    from api import profiles, streaming
+
+    home = turn_harness.add_profile("default", {KEY_A: "server-a"})
+    monkeypatch.setattr(profiles, "_DEFAULT_HERMES_HOME", type(tmp_path)(home))
+    monkeypatch.setenv("HERMES_HOME", home)
+    monkeypatch.setenv(KEY_A, "server-a")
+    monkeypatch.delenv(KEY_B, raising=False)
+    turn_harness.home = home
+    turn_harness.calls = calls = []
+
+    def answer(route):
+        calls.append((route, {key: os.environ.get(key) for key in ("HERMES_HOME", KEY_A, KEY_B)}))
+        return "A Generated Title", "llm_aux", ""
+
+    monkeypatch.setattr(streaming, "_aux_title_generation_enabled", lambda: True)
+    monkeypatch.setattr(
+        streaming, "_generate_llm_session_title_via_aux", lambda *_a, **_kw: answer("title model"))
+    monkeypatch.setattr(
+        streaming, "_generate_llm_session_title_for_agent", lambda *_a, **_kw: answer("chat model"))
+
+    def manual(session):
+        return streaming.generate_session_title_for_session(session)
+
+    def automatic(session):
+        session.title, session.llm_title_generated = "Untitled", False
+        streaming._run_background_title_update(
+            session.session_id, "a question", "an answer", "Untitled",
+            lambda *_a: None, agent=object(),
+        )
+
+    turn_harness.make_title = {"manual": manual, "automatic": automatic}
+    return turn_harness
+
+
+# a = a chat of the default profile, b = a chat of ``work``; lower case starts it, upper case ends it.
+@pytest.mark.parametrize("order", ["b", "aAb", "abA", "baA"])
+@pytest.mark.parametrize("separate_title_model", [False, True])
+@pytest.mark.parametrize("how", ["manual", "automatic"])
+def test_real_title_for_a_default_profile_chat_while_another_profile_runs(
+    title_harness, monkeypatch, how, separate_title_model, order,
+):
+    from api import streaming
+
+    monkeypatch.setattr(streaming, "_aux_title_configured", lambda: separate_title_model)
+    before = _watched_env()
+    turns = {
+        "a": title_harness.add_turn("default", {KEY_A: "server-a"}),
+        "b": title_harness.add_turn("work", {KEY_A: "work-a", KEY_B: "work-b"}),
+    }
+    for step in order:
+        (title_harness.start if step.islower() else title_harness.finish)(turns[step.lower()])
+
+    session = streaming.get_session(turns["a"].sid)
+    session.messages = [
+        {"role": "user", "content": "a question"}, {"role": "assistant", "content": "an answer"},
+    ]
+    during_turn = _watched_env()
+    assert during_turn["HERMES_HOME"] == turns["b"].home and during_turn[KEY_A] == "work-a"
+    title_harness.make_title[how](session)
+
+    route = "title model" if how == "manual" or separate_title_model else "chat model"
+    assert title_harness.calls == [
+        (route, {"HERMES_HOME": title_harness.home, KEY_A: "server-a", KEY_B: None}),
+    ]
+    # The running chat has all of its values back, and nothing is left once it ends.
+    assert _watched_env() == during_turn
+    title_harness.finish(turns["b"])
+    assert _watched_env() == before
+
+
+def test_real_title_for_another_profiles_chat_keeps_that_profile(title_harness):
+    from api import streaming
+
+    turn = title_harness.add_turn("work", {KEY_A: "work-a", KEY_B: "work-b"})
+    title_harness.start(turn)
+    session = streaming.get_session(turn.sid)
+    session.messages = [
+        {"role": "user", "content": "a question"}, {"role": "assistant", "content": "an answer"},
+    ]
+    title_harness.make_title["manual"](session)
+    assert title_harness.calls == [
+        ("title model", {"HERMES_HOME": turn.home, KEY_A: "work-a", KEY_B: "work-b"}),
+    ]
+    title_harness.finish(turn)
+
+
+@pytest.mark.parametrize("profile", ["default", ""])
+def test_real_default_profile_worker_that_outlives_the_turn(title_harness, profile):
+    from api import profiles
+
+    before = _watched_env()
+    turn = title_harness.add_turn("work", {KEY_A: "work-a", KEY_B: "work-b"})
+    title_harness.start(turn)
+    with profiles.profile_env_for_background_worker(profile, "test"):
+        # The turn's own directory and session stay as they are meanwhile.
+        assert _watched_env() == {
+            **{key: turn.gate.seen[key] for key in FIXED_KEYS},
+            "HERMES_HOME": title_harness.home, KEY_A: "server-a", KEY_B: None,
+        }
+        title_harness.finish(turn)
+        assert _watched_env() == before
+    assert _watched_env() == before
+
+
+def test_real_default_profile_worker_that_fails_gives_the_turn_its_values_back(title_harness):
+    from api import profiles
+
+    turn = title_harness.add_turn("work", {KEY_A: "work-a", KEY_B: "work-b"})
+    title_harness.start(turn)
+    with pytest.raises(RuntimeError, match="synthetic worker failure"):
+        with profiles.profile_env_for_background_worker("default", "test"):
+            assert os.environ.get(KEY_A) == "server-a"
+            raise RuntimeError("synthetic worker failure")
+    assert _watched_env() == turn.gate.seen
+    title_harness.finish(turn)
+
+
+def test_real_default_profile_worker_after_a_server_profile_switch(turn_harness, server_profile):
+    from api import profiles
+
+    def worker(name):
+        return profiles.profile_env_for_background_worker(name, "test", scope_skill_modules=False)
+
+    turn_harness.add_profile("old", {KEY_A: "old-a"})
+    turn_harness.add_profile("new", {KEY_A: "new-a"})
+    with worker("old"):
+        server_profile.switch()
+        with worker("new"):
+            # The switched-to values are now only in the overlay's record of the server's own.
+            assert os.environ.get(KEY_A) == "new-a"
+            with worker("default"):
+                assert os.environ.get("HERMES_HOME") == str(server_profile.default_home)
+                assert os.environ.get(KEY_A) == "default-a"
+            assert os.environ.get(KEY_A) == "new-a"
+    assert os.environ.get("HERMES_HOME") == str(server_profile.default_home)
+    assert os.environ.get(KEY_A) == "default-a"
+
+
+def test_real_default_profile_worker_during_a_default_turn_on_a_switched_server(
+    turn_harness, server_profile, monkeypatch, tmp_path,
+):
+    from api import profiles
+
+    turn = turn_harness.add_turn("default", {KEY_A: "default-a"})
+    monkeypatch.setattr(profiles, "_DEFAULT_HERMES_HOME", type(tmp_path)(turn.home))
+    turn_harness.start(turn)
+    with profiles.profile_env_for_background_worker("default", "test"):
+        assert os.environ.get(KEY_A) == "default-a"
+    turn_harness.finish(turn)
+    assert os.environ.get(KEY_A) == "active-a"
