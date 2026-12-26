@@ -7,18 +7,18 @@ pre-write, and the settle path must keep retrying after the next layout frame.
 """
 import json
 import re
-import shutil
 import subprocess
 
 import pytest
 
 from pathlib import Path
 
+from tests._jsfn import node_config
+
 ROOT = Path(__file__).resolve().parents[1]
 UI_JS = (ROOT / "static" / "ui.js").read_text(encoding="utf-8")
 
-NODE = shutil.which("node") or str(Path.home() / ".local/bin/node")
-_node_available = Path(NODE).exists()
+NODE, _node_available = node_config()
 _node_tests = pytest.mark.skipif(not _node_available, reason="node not available")
 
 

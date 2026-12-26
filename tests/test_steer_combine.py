@@ -15,14 +15,14 @@ the behaviours Joe's directive names:
 - OOB / STEER_MARKER wrappers are stripped via _stripOob
 """
 import json
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
-NODE = shutil.which("node") or str(Path.home() / ".local/bin/node")
-_node_available = Path(NODE).exists()
+from tests._jsfn import node_config
+
+NODE, _node_available = node_config()
 _node_tests = pytest.mark.skipif(not _node_available, reason="node not available")
 
 UI_JS = Path(__file__).resolve().parent.parent / "static" / "ui.js"
@@ -31,7 +31,6 @@ UI_JS = Path(__file__).resolve().parent.parent / "static" / "ui.js"
 def _extract():
     """Pull the real combine logic out of static/ui.js."""
     src = UI_JS.read_text()
-    lines = src.split("\n")
     is_steer_row_start = src.index("const _isSteerRow=")
     is_steer_row_end = src.index("};", is_steer_row_start) + 2
     is_steer_row = src[is_steer_row_start:is_steer_row_end]

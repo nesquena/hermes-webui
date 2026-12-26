@@ -41,18 +41,16 @@ spike-latch and blank-stranding failures are reproduced exactly as Joe saw them.
 
 import json
 import re
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from tests._jsfn import function_body
+from tests._jsfn import function_body, node_config
 
 REPO = Path(__file__).resolve().parents[1]
 UI_JS = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
-NODE = shutil.which("node") or str(Path.home() / ".local/bin/node")
-_node_available = Path(NODE).exists()
+NODE, _node_available = node_config()
 _node_tests = pytest.mark.skipif(not _node_available, reason="node not available")
 
 

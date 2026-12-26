@@ -13,6 +13,8 @@ leaves the depth one short and the body never closes.
 """
 
 import re
+import shutil
+from pathlib import Path
 
 
 def function_body(src: str, name: str) -> str:
@@ -99,3 +101,9 @@ def function_body(src: str, name: str) -> str:
             continue
         i += 1
     raise AssertionError(f"{name} body not closed")
+
+
+def node_config():
+    """Return ``(node_executable, available)`` with the standard fallback."""
+    node = shutil.which("node") or str(Path.home() / ".local/bin/node")
+    return node, Path(node).exists()

@@ -19,17 +19,15 @@ pre-fix tree and pass only on the fixed tree.
 """
 
 import json
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
-NODE = shutil.which("node") or str(Path.home() / ".local/bin/node")
-_node_available = Path(NODE).exists()
-_node_tests = pytest.mark.skipif(not _node_available, reason="node not available")
+from tests._jsfn import function_body, node_config
 
-from tests._jsfn import function_body
+NODE, _node_available = node_config()
+_node_tests = pytest.mark.skipif(not _node_available, reason="node not available")
 
 REPO = Path(__file__).resolve().parents[1]
 UI_JS = (REPO / "static" / "ui.js").read_text(encoding="utf-8")

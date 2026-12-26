@@ -8,20 +8,18 @@ Fails if the guard stops arming minHeight (the original bug: guard
 release dropped minHeight, scrollHeight fell below scrollTop+clientHeight,
 and the browser clamped the stranded scrollTop with no JS write)."""
 import json
-import shutil
 import subprocess
 
 import pytest
 
 from pathlib import Path
 
-from tests._jsfn import function_body as _extract_fn
+from tests._jsfn import function_body as _extract_fn, node_config
 
 ROOT = Path(__file__).resolve().parents[1]
 UI_JS = (ROOT / "static" / "ui.js").read_text(encoding="utf-8")
 
-NODE = shutil.which("node") or str(Path.home() / ".local/bin/node")
-_node_available = Path(NODE).exists()
+NODE, _node_available = node_config()
 _node_tests = pytest.mark.skipif(not _node_available, reason="node not available")
 
 

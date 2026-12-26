@@ -17,16 +17,16 @@ Executed Node VM tests exercise the production listener body behavior.
 """
 import json
 import pathlib
-import shutil
 import subprocess
 
 import pytest
 
+from tests._jsfn import node_config
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 UI_JS = (REPO / "static" / "ui.js").read_text(encoding="utf-8")
 
-NODE_BIN = shutil.which("node") or str(pathlib.Path.home() / ".local/bin/node")
-_node_available = pathlib.Path(NODE_BIN).exists()
+NODE_BIN, _node_available = node_config()
 _node_tests = pytest.mark.skipif(not _node_available, reason="node not available")
 
 
