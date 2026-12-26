@@ -1483,6 +1483,21 @@ def _read_metadata_json_prefix(path, max_prefix_bytes=_METADATA_PREFIX_MAX_BYTES
     return f'{prefix}\n}}'
 
 
+def _sidecar_contains_key(path: Path, key: str) -> bool:
+    """Check for a JSON key without parsing the large transcript body."""
+    needle = f'"{key}"'.encode('utf-8')
+    overlap = b''
+    with path.open('rb') as handle:
+        while True:
+            chunk = handle.read(64 * 1024)
+            if not chunk:
+                return False
+            data = overlap + chunk
+            if needle in data:
+                return True
+            overlap = data[-(len(needle) - 1):]
+
+
 def _load_session_from_path(path: Path) -> "Session | None":
     """Load a session from an explicit JSON path without consulting SESSION_DIR."""
     try:
@@ -1971,6 +1986,10 @@ class Session:
         # machine that loads this session. Replaces the frontend-only
         # localStorage tombstone (per-browser, never synced).
         self.deleted_steers = kwargs.get('deleted_steers') or []
+        # Steer acceptance records (sessionId:steerId dual key). Restored from
+        # persisted metadata so the UI can seed its per-session counter and the
+        # settlement merge can stamp IDs after a reload.
+        self.steer_ids = kwargs.get('steer_ids') or []
         # Processing heartbeat log (Prompt/Steer processing lines). Durable
         # session state, NOT a message — the model never sees it; the UI
         # renders it after settle so heartbeat output survives cancel.
@@ -2273,6 +2292,7 @@ class Session:
             'gateway_run', 'delegation_reservation', 'delegation_cutoff_ts',
             'skill_provenance',
             'skill_provenance_generation',
+            'steer_ids',
         ]
         guarded_messages, exact_replay_rows_removed = _deduplicate_exact_stable_messages(self.messages)
         if exact_replay_rows_removed:
@@ -2738,6 +2758,11 @@ class Session:
             parsed = json.loads(prefix)
             needed = {'session_id', 'title', 'created_at', 'updated_at'}
             if not needed.issubset(parsed.keys()):
+                return cls.load(sid)
+            # Older sidecars wrote steer_ids after messages, outside the
+            # metadata prefix. Full-load those legacy layouts so the counter
+            # and settlement merge retain the saved IDs.
+            if 'steer_ids' not in parsed and _sidecar_contains_key(p, 'steer_ids'):
                 return cls.load(sid)
             # #8852: mark a stub whose body names another session, as
             # Session.load does, so writers that bypass save() refuse it too.
