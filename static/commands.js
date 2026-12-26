@@ -2002,8 +2002,8 @@ function _showSteerIndicator(text,opts){
     text:cleaned,
     segsAtDelivery:_steerSegCount(),
     permanent:false,
-    sessionId:_currentSessionId(),
-    streamId:_currentStreamId(),
+    sessionId:(opts&&opts.sessionId)||_currentSessionId(),
+    streamId:(opts&&opts.streamId)||_currentStreamId(),
   };
   _steerPendingList().push(entry);
   if(typeof _setupSteerResponseWatch==='function') _setupSteerResponseWatch();

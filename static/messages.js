@@ -8114,7 +8114,9 @@ function _snapToTailIfPinned(snapshot){
         try{
           // Restore as a non-fresh send: a deleted steer (tombstone) must
           // not resurrect on Stop — fromAcceptance keeps the tombstone check.
-          if(typeof _showSteerIndicator==='function') _showSteerIndicator(txt,{fromAcceptance:true});
+          // Pass the payload's own session/stream so the entry lands in the
+          // originating chat, not the visible one.
+          if(typeof _showSteerIndicator==='function') _showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId});
         }catch(_){}
         if(typeof _steerReconcileLeftover==='function') _steerReconcileLeftover(sid,txt);
       }catch(_){}

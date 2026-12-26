@@ -225,6 +225,20 @@ def test_drain_promotes_exactly_one_per_boundary():
     assert "promote exactly ONE" in drain, "one-per-boundary must be documented in code"
 
 
+def test_show_steer_indicator_uses_passed_identity():
+    """A leftover restored from an off-screen chat must land in the
+    originating session/stream, not the visible one — the entry must
+    use opts.sessionId/opts.streamId when passed."""
+    import pathlib
+    cmds = (pathlib.Path(__file__).resolve().parent.parent / "static" / "commands.js").read_text(encoding="utf-8")
+    show = cmds[cmds.index("function _showSteerIndicator"):cmds.index("function _markSteerDelivered")]
+    assert "sessionId:(opts&&opts.sessionId)||_currentSessionId()" in show, "entry must use the passed sessionId"
+    assert "streamId:(opts&&opts.streamId)||_currentStreamId()" in show, "entry must use the passed streamId"
+    msgs = (pathlib.Path(__file__).resolve().parent.parent / "static" / "messages.js").read_text(encoding="utf-8")
+    leftover = msgs[msgs.index("source.addEventListener('pending_steer_leftover'"):msgs.index("source.addEventListener('pending_steer_leftover'")+900]
+    assert "_showSteerIndicator(txt,{fromAcceptance:true,sessionId:sid,streamId:streamId})" in leftover, "leftover handler must pass the payload identity"
+
+
 def test_done_snapshot_captured_before_inline_box_removal():
     """The done handler must capture _doneLiveScrollSnapshot BEFORE removing
     .steer-inline-box rows — removing a box above an unpinned reader's
