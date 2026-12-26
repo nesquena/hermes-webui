@@ -823,6 +823,28 @@ def _truncation_state_db_row_frontier(messages):
     return _max_state_db_row_id(messages)
 
 
+def _merge_truncation_state_db_row_frontier(prior_frontier, cut_frontier):
+    """Keep the higher of the previously recorded frontier and this cut's.
+
+    #9369 second cut: truncating the same claimed copy again sees an
+    already-shortened transcript, so the max row id of the remaining rows is
+    LOWER than the frontier the first cut recorded.  Replacing the marker
+    with that lower value would move the boundary backwards and let the rows
+    removed by the first cut resurrect on the next refresh, so the frontier
+    only ever moves forward.  Either side may be ``None`` (no proven origin
+    row identity on that cut); the other one still stands.
+    """
+    candidates: list[int] = []
+    for candidate in (prior_frontier, cut_frontier):
+        if candidate is None:
+            continue
+        try:
+            candidates.append(int(candidate))
+        except (TypeError, ValueError):
+            continue
+    return max(candidates) if candidates else None
+
+
 def _stamp_intentional_shrink_generation(session, old_message_count: int, new_message_count: int) -> bool:
     """Stamp a new generation only when the visible message list shrinks."""
     if new_message_count >= old_message_count:
@@ -1174,8 +1196,19 @@ def truncate_session_at_keep(session, keep: int) -> tuple[int, int]:
     # before the truncation, so the rows the user removed are exactly the ones
     # the refresh must not re-admit — and the rows the origin added afterwards
     # are not swallowed by a frontier read from the origin's own tail.
-    session.truncation_state_db_row_frontier = _truncation_state_db_row_frontier(
-        full_messages,
+    #
+    # #9369 second cut: this copy may already have been truncated once, so
+    # the rows it still holds are a shortened list whose max row id sits
+    # BELOW the frontier the earlier cut recorded.  Keep the higher marker so
+    # a repeated cut never moves the frontier backwards and resurrects the
+    # rows removed earlier; the copy's own evidence is still the only source
+    # (never the origin tail), so genuinely newer origin rows are not
+    # swallowed.
+    session.truncation_state_db_row_frontier = (
+        _merge_truncation_state_db_row_frontier(
+            getattr(session, "truncation_state_db_row_frontier", None),
+            _truncation_state_db_row_frontier(full_messages),
+        )
     )
     # Gateway delegation results delivered before this point are cleared away with the transcript.
     session.delegation_cutoff_ts = time.time()

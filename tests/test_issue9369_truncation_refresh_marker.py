@@ -781,3 +781,120 @@ def test_removed_row_resembling_a_newer_row_is_not_resurrected(
     ], contents
     assert "removed turn" not in contents
     assert "reply removed" not in contents
+
+
+# ---------------------------------------------------------------------------
+# Maintainer review (2026-12-27): a SECOND truncation on the same claimed copy
+# must not move the frontier backwards.  The copy has already been shortened,
+# so its own max row id is lower than the frontier the first cut recorded;
+# replacing the marker with that lower value lets the first cut's removed
+# rows resurrect on the next refresh.
+# ---------------------------------------------------------------------------
+
+
+def test_second_truncation_to_zero_keeps_prior_frontier(
+    tmp_path, monkeypatch,
+):
+    """#9369 second cut: clearing the already-truncated copy must preserve the
+    frontier the first cut recorded, not re-derive it from the now-empty copy.
+    Refreshing with no origin addition must leave the copy empty.
+    """
+    sid = "claimed-twocut-zero-9369"
+    origin_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "second (truncated)", 3.0),
+        _state_db_row(4, "assistant", "reply second (truncated)", 4.0),
+    ]
+    _claim_and_truncate(tmp_path, monkeypatch, sid, origin_rows, 2)
+
+    # Second cut on the SAME claimed copy: clear it to zero rows.  The origin
+    # has added nothing between the two cuts.
+    _reload_from_disk()
+    second_cut = routes._get_or_materialize_session(sid)
+    assert second_cut.truncation_state_db_row_frontier == 4
+    _truncate(second_cut, 0)
+    second_cut.save()
+    _reload_from_disk()
+
+    reloaded = routes._get_or_materialize_session(sid)
+    assert reloaded.truncation_state_db_row_frontier == 4
+
+    _install_origin_rows(monkeypatch, origin_rows)
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+
+    assert result.messages == [], _contents(result.messages)
+
+
+def test_second_truncation_to_one_keeps_prior_frontier(
+    tmp_path, monkeypatch,
+):
+    """#9369 second cut: truncating the shortened copy again to one row keeps
+    the higher first-cut frontier, so the next refresh does not resurrect the
+    rows removed by the FIRST cut (rows 2-4).
+    """
+    sid = "claimed-twocut-one-9369"
+    origin_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "second (truncated)", 3.0),
+        _state_db_row(4, "assistant", "reply second (truncated)", 4.0),
+    ]
+    _claim_and_truncate(tmp_path, monkeypatch, sid, origin_rows, 2)
+
+    _reload_from_disk()
+    second_cut = routes._get_or_materialize_session(sid)
+    _truncate(second_cut, 1)
+    second_cut.save()
+    _reload_from_disk()
+
+    assert (
+        routes._get_or_materialize_session(
+            sid
+        ).truncation_state_db_row_frontier
+        == 4
+    )
+
+    _install_origin_rows(monkeypatch, origin_rows)
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+
+    assert _contents(result.messages) == ["first"], _contents(result.messages)
+
+
+def test_second_truncation_still_admits_genuinely_new_origin_rows(
+    tmp_path, monkeypatch,
+):
+    """#9369 second cut control: preserving the frontier must not swallow the
+    origin rows the origin adds AFTER the second cut.
+    """
+    sid = "claimed-twocut-new-9369"
+    origin_rows = [
+        _state_db_row(1, "user", "first", 1.0),
+        _state_db_row(2, "assistant", "reply first", 2.0),
+        _state_db_row(3, "user", "second (truncated)", 3.0),
+        _state_db_row(4, "assistant", "reply second (truncated)", 4.0),
+    ]
+    _claim_and_truncate(tmp_path, monkeypatch, sid, origin_rows, 2)
+
+    _reload_from_disk()
+    second_cut = routes._get_or_materialize_session(sid)
+    _truncate(second_cut, 1)
+    second_cut.save()
+    _reload_from_disk()
+
+    # The origin adds new rows after the second cut.
+    origin_rows = origin_rows + [
+        _state_db_row(5, "user", "third (new)", 5.0),
+        _state_db_row(6, "assistant", "reply third (new)", 6.0),
+    ]
+    _install_origin_rows(monkeypatch, origin_rows)
+    result = routes._get_or_materialize_session(sid, refresh_cli_messages=True)
+
+    assert _contents(result.messages) == [
+        "first",
+        "third (new)",
+        "reply third (new)",
+    ], _contents(result.messages)
+    assert not any(
+        "truncated" in (m.get("content") or "") for m in result.messages
+    )
