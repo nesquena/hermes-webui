@@ -807,7 +807,7 @@
      Opt-in via Settings → Skin picker. */
   :root[data-skin="nous"]{
     --bg:#FFFFFF;--sidebar:#F5F5F5;--border:#D0D8E0;--border2:rgba(0,0,0,0.15);
-    --text:#1A2A3A;--muted:#6B7B8B;--accent:#4682B4;--blue:#4682B4;--gold:#4682B4;--code-bg:#F0F2F5;
+    --text:#1A2A3A;--muted:#606F7D;--accent:#4682B4;--blue:#4682B4;--gold:#4682B4;--code-bg:#F0F2F5;
     --surface:#FFFFFF;--topbar-bg:rgba(255,255,255,.98);--main-bg:rgba(255,255,255,0.5);
     --focus-ring:rgba(70,130,180,.3);--focus-glow:rgba(70,130,180,.08);
     --input-bg:rgba(0,0,0,.03);--hover-bg:rgba(0,0,0,.05);
@@ -822,11 +822,11 @@
   }
   :root.dark[data-skin="nous"]{
     --bg:#0A0E14;--sidebar:#0F1419;--border:#1E2A3A;--border2:rgba(255,255,255,0.14);
-    --text:#C8D6E5;--muted:#5A6A7A;--accent:#4682B4;--blue:#4682B4;--gold:#4682B4;--code-bg:#111820;
+    --text:#C8D6E5;--muted:#718496;--accent:#4682B4;--blue:#4682B4;--gold:#4682B4;--code-bg:#111820;
     --surface:#111820;--topbar-bg:rgba(10,14,20,.98);--main-bg:rgba(10,14,20,0.5);
     --focus-ring:rgba(70,130,180,.3);--focus-glow:rgba(70,130,180,.08);
     --input-bg:rgba(255,255,255,.04);--hover-bg:rgba(255,255,255,.06);
-    --strong:#E2E8F0;--em:#5A6A7A;--code-text:#7EB6E0;--code-inline-bg:rgba(70,130,180,.12);--pre-text:#C8D6E5;
+    --strong:#E2E8F0;--em:#718496;--code-text:#7EB6E0;--code-inline-bg:rgba(70,130,180,.12);--pre-text:#C8D6E5;
     --accent-hover:#5A9AD0;--accent-bg:rgba(70,130,180,0.1);--accent-bg-strong:rgba(70,130,180,0.2);--accent-text:#7EB6E0;
     --error:#EF5350;--success:#4CAF50;--warning:#FFA726;--info:#4682B4;
     --surface-subtle:rgba(255,255,255,.025);--surface-subtle-hover:rgba(255,255,255,.045);
