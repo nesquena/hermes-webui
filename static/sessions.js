@@ -1663,6 +1663,27 @@ function _reconcileActiveSessionIdleStateFromList(serverRows) {
   return changed;
 }
 
+function _syncActiveSessionTitleFromServer(serverRow) {
+  if (!S || !S.session || !S.session.session_id || !serverRow) return false;
+  const sid = S.session.session_id;
+  if (serverRow.session_id !== sid) return false;
+  if (typeof _renamingSid !== 'undefined' && _renamingSid === sid) return false;
+  if (typeof _sendInProgressFor === 'function' && _sendInProgressFor(sid)) return false;
+  const nextTitle = typeof serverRow.title === 'string' ? serverRow.title.trim() : '';
+  if (!nextTitle) return false;
+  if (nextTitle === 'Untitled' && S.session.title && S.session.title !== 'Untitled') return false;
+  const nextDisplayTitle = typeof serverRow.display_title === 'string' ? serverRow.display_title.trim() : '';
+  const hasDisplayTitle = Object.prototype.hasOwnProperty.call(S.session, 'display_title');
+  const targetDisplayTitle = nextDisplayTitle || (hasDisplayTitle ? nextTitle : '');
+  const titleChanged = S.session.title !== nextTitle;
+  const displayChanged = Boolean(targetDisplayTitle) && S.session.display_title !== targetDisplayTitle;
+  if (!titleChanged && !displayChanged) return false;
+  S.session.title = nextTitle;
+  if (targetDisplayTitle) S.session.display_title = targetDisplayTitle;
+  if (typeof syncTopbar === 'function') syncTopbar();
+  return true;
+}
+
 function _scheduleActiveSessionIdleReload(sid) {
   if(!sid) return;
   setTimeout(async () => {
@@ -7807,6 +7828,12 @@ function _applySessionListPayload(sessData, projData, opts){
     ? sessData.sidebar_reference_sessions
     : [];
   _reconcileActiveSessionIdleStateFromList(serverSessions);
+  if (typeof _syncActiveSessionTitleFromServer === 'function' && S && S.session && S.session.session_id) {
+    const _activeSidForTitle = S.session.session_id;
+    const _activeTitleRow = serverSessions.find(s => s && s.session_id === _activeSidForTitle)
+      || _sidebarReferenceSessions.find(s => s && s.session_id === _activeSidForTitle);
+    if (_activeTitleRow) _syncActiveSessionTitleFromServer(_activeTitleRow);
+  }
   _allSessions = _mergeOptimisticFirstTurnSessions(serverSessions);
   // Tag the cache with the scope it was loaded under (active profile +
   // all-profiles flag). If a later /api/sessions fails right after a profile
@@ -8455,6 +8482,9 @@ async function refreshActiveSessionIfExternallyUpdated(reason){
        && data.session.active!==S.session.active && _isDelegatedSubagentRow(S.session)){
       S.session.active = data.session.active;
       if(typeof renderMessages==='function') renderMessages({preserveScroll:true});
+    }
+    if(typeof _syncActiveSessionTitleFromServer==='function'){
+      _syncActiveSessionTitleFromServer(data.session);
     }
     return 'unchanged';
   }catch(e){
