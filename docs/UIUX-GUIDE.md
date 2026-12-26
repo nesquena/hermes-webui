@@ -197,6 +197,13 @@ renders the labels as buttons directly below the reply that offered them
 - `HERMES_WEBUI_SUGGESTIONS=0` (`false`/`no`/`off`/`disabled`) opts out
   process-wide: the server drops the prompt line that asks for the block and the
   client renders no buttons, so the raw block just stays visible.
+- Gateway session transport (`webui_gateway_session_transport` = `local`/`unix`)
+  has a known gap: the canonical session protocol's `prompt.submit` carries only
+  the session id, input id and user text - there is no field for an ephemeral
+  system prompt - so the suggestion paragraph never reaches the model on those
+  chats. In-process turns and the Runs API / chat-completions gateway paths do
+  send it (`prefill_messages`); closing the session-transport gap needs an
+  Agent-side protocol extension.
 
 ### Composer sizing
 
