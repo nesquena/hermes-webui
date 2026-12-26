@@ -20372,17 +20372,17 @@ def _deliver_steer_with_tombstone(sid: str, result: dict, text: str, steer_id=No
     delivered = _deliver_gateway_steer(sid, result, text)
     if isinstance(delivered, dict) and delivered.get("accepted"):
         if steer_id:
-            try:
-                from api.sessions import get_session as _gs
-                _s = _gs(sid)
-                _ids = getattr(_s, 'steer_ids', None)
-                if not isinstance(_ids, list):
-                    _ids = []
-                    _s.steer_ids = _ids
+            # Use the canonical loader and persist the acceptance record. The
+            # old api.sessions import raised ImportError and was swallowed,
+            # leaving settlement without the ID needed to honor the deletion.
+            # Keep this lock scope separate from _clear_steer_tombstone(): the
+            # session agent lock is non-reentrant.
+            with _get_session_agent_lock(sid):
+                _s = get_session(sid)
+                _ids = list(getattr(_s, 'steer_ids', None) or [])
                 _ids.append({'steer_id': str(steer_id), 'text': _steer_deleted_identity(text)})
                 _s.steer_ids = _ids[-50:]
-            except Exception:
-                pass
+                _s.save()
         _clear_steer_tombstone(sid, text, steer_id)
     return delivered
 

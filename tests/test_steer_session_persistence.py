@@ -123,3 +123,32 @@ def test_metadata_only_legacy_steer_layout_reads_transcript_once(tmp_path, monke
     assert third.steer_ids == payload["steer_ids"]
     assert third.messages == []
     assert len(opened) == 1, opened
+
+
+def test_accepted_delivery_persists_steer_acceptance_record(tmp_path, monkeypatch):
+    import api.models as models
+    import api.streaming as streaming
+
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    monkeypatch.setattr(models, "SESSION_DIR", session_dir)
+    models.SESSIONS.clear()
+    session = Session(session_id="sess-accept", workspace=str(tmp_path))
+    session.save(touch_updated_at=False, skip_index=True)
+    monkeypatch.setattr(streaming, "get_session", lambda sid: session)
+    monkeypatch.setattr(
+        streaming,
+        "_deliver_gateway_steer",
+        lambda *args: {"accepted": True, "fallback": None, "stream_id": "stream-1"},
+    )
+
+    delivered = streaming._deliver_steer_with_tombstone(
+        "sess-accept", {}, "continue", steer_id="7"
+    )
+    assert delivered["accepted"] is True
+    assert session.steer_ids == [{"steer_id": "7", "text": "continue"}]
+
+    models.SESSIONS.clear()
+    loaded = Session.load_metadata_only("sess-accept")
+    assert loaded is not None
+    assert loaded.steer_ids == [{"steer_id": "7", "text": "continue"}]
