@@ -14813,6 +14813,7 @@ def resolve_wakeup_session_id(session_id: str) -> str:
             _verified_wakeup_continuation_session(session)
         )
     except Exception:
+        _verified_session = None
         continuation_sid = None
         _lineage_pending = False
     if _lineage_pending:
@@ -14822,6 +14823,11 @@ def resolve_wakeup_session_id(session_id: str) -> str:
         # prompt under it would hand the wakeup to a sealed row whose teardown
         # never drains. Keep the recorded key and let admission refuse
         # retryably, which preserves wakeup/retry ownership.
+        return session_id
+    if _verified_session is None:
+        # A verified edge whose continuation cannot serve as a target
+        # (unloadable, inconsistent, or explicitly closed) must not receive
+        # the queued wakeup: keep the recorded key and let admission refuse.
         return session_id
     if continuation_sid and continuation_sid != session_id:
         return continuation_sid
@@ -14851,11 +14857,13 @@ def _verified_wakeup_continuation_session(session):
 
     ``pending=False`` with a session: the deepest verified continuation, i.e.
     the walk stopped because that node names no further continuation. A
-    verified edge whose continuation cannot be loaded returns ``(None, sid,
-    False)`` so admission fails closed instead of resurrecting the sealed
-    parent. ``(None, None, False)`` means no edge verified; callers then keep
-    the requested session, which preserves the conversation's recorded
-    ownership.
+    verified edge whose continuation cannot be loaded — or whose durable row
+    is explicitly closed (``session_reset`` etc., checked through
+    ``continuation_explicitly_closed`` for sidecar edges) — returns ``(None,
+    sid, False)`` so admission fails closed instead of resurrecting the sealed
+    parent or redirecting onto the closed conversation.
+    ``(None, None, False)`` means no edge verified; callers then keep the
+    requested session, which preserves the conversation's recorded ownership.
 
     ``pending=True`` means the budget ran out while a verified continuation was
     still ahead (#9380 review, lineage budget). Every node reached is then an
@@ -14875,7 +14883,10 @@ def _verified_wakeup_continuation_session(session):
     hops = 0
     pending = False
     while True:
-        from api.compression_continuation import durable_compression_continuation
+        from api.compression_continuation import (
+            continuation_explicitly_closed,
+            durable_compression_continuation,
+        )
 
         try:
             sealed, durable_tip = durable_compression_continuation(current)
@@ -14910,6 +14921,14 @@ def _verified_wakeup_continuation_session(session):
                 seen_authority_sids=seen,
             )
             if candidate_session is not None and candidate_sid and candidate_sid not in seen:
+                if continuation_explicitly_closed(current, candidate_sid):
+                    # The sidecar edge names a continuation the profile DB
+                    # already closed explicitly. An explicit closure must not
+                    # authorize a redirect (AGENTS.md): report it like an
+                    # unusable target so admission refuses instead of running
+                    # the wakeup on the closed conversation or reopening the
+                    # archived parent.
+                    return None, candidate_sid, False
                 next_session = candidate_session
                 next_sid = candidate_sid
             elif (
@@ -32155,6 +32174,22 @@ def start_session_turn(
             logger.warning(
                 "start_session_turn: continuation %s of %s has a mismatched "
                 "sidecar; refusing to start",
+                _continuation_sid,
+                session_id,
+            )
+            return {"error": "Session not found", "_status": 404}
+        from api.compression_continuation import continuation_explicitly_closed
+
+        if continuation_explicitly_closed(s, _continuation_sid):
+            # The continuation this lineage names is explicitly closed in the
+            # profile DB (session_reset etc.). An explicit closure must not
+            # authorize a redirect (AGENTS.md): running the turn on the closed
+            # conversation and reopening the archived parent are both wrong —
+            # terminal refusal, like a sealed parent with a confirmed-closed
+            # tip (the wakeup callers' 404 branch clears queued state).
+            logger.warning(
+                "start_session_turn: continuation %s of %s is explicitly "
+                "closed; refusing to start",
                 _continuation_sid,
                 session_id,
             )

@@ -1304,3 +1304,42 @@ def test_rotated_refusal_requeues_prompt_and_schedules_bounded_retry(
     with config_mod.DEFERRED_PROCESS_WAKEUPS_LOCK:
         config_mod.DEFERRED_PROCESS_WAKEUPS.clear()
 
+
+def test_sidecar_closed_continuation_does_not_authorize_redirect(
+    _stub_routes, monkeypatch, tmp_path
+):
+    """Greptile P2 on #9380: a sidecar edge must not redirect onto a closed child.
+
+    The parent carries no durable seal (its profile-DB row never records
+    ``end_reason='compression'``), so the sidecar edge is the only authority.
+    The continuation row ended with an explicit ``session_reset``. Explicit
+    closures and unknown terminal reasons do not authorize a redirect
+    (AGENTS.md): the resolver keeps the recorded key and admission refuses
+    terminally instead of running the wakeup on the closed conversation.
+    """
+    state = pytest.importorskip("hermes_state")
+    from api import profiles
+
+    monkeypatch.syspath_prepend(str(Path(state.__file__).parent))
+    db = state.SessionDB(tmp_path / "state.db")
+    db.create_session("parent000001", source="webui")
+    db.create_session("child0000001", source="webui", parent_session_id="parent000001")
+    db.end_session("child0000001", "session_reset")
+    db.close()
+    monkeypatch.setattr(
+        profiles, "_resolve_profile_home_for_name", lambda name: str(tmp_path)
+    )
+
+    routes_mod, started = _stub_routes
+
+    assert (
+        routes_mod.resolve_wakeup_session_id("parent000001") == "parent000001"
+    ), "an explicitly closed continuation must not become the wakeup key"
+
+    resp = routes_mod.start_session_turn(
+        "parent000001", "background process finished", source="process_wakeup"
+    )
+
+    assert resp == {"error": "Session not found", "_status": 404}
+    assert started == []
+

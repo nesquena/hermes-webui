@@ -388,8 +388,12 @@ deferred-wakeup drains, retry timers, and gateway delegation wakeups) resolve
 the same durable compression lineage before any turn state, workspace, or model
 state is built. A snapshot with a durable seal or a verified continuation is
 retargeted to its live continuation, bounded by the lineage hop limit; a
-legacy snapshot with neither keeps running on the parent as before. The
-selected target is rechecked under its session lock after the locked reload.
+legacy snapshot with neither keeps running on the parent as before. A
+continuation whose durable row is explicitly closed (`session_reset` etc.)
+never authorizes a redirect: the wakeup key is preserved and admission refuses
+terminally (HTTP 404), the same as a sealed parent whose tip is confirmed
+closed. The selected target is rechecked under its session lock after the
+locked reload.
 When the target is sealed by then (`compression_continuation_rotated`), when a
 durable seal names no confirmable continuation tip
 (`compression_continuation_unconfirmed`), or when the hop budget is spent while

@@ -168,6 +168,54 @@ def compression_seal_state(session):
             db.close()
 
 
+def continuation_explicitly_closed(session, continuation_sid):
+    """True when the continuation's durable row records an explicit closure.
+
+    The sidecar fallback of wakeup lineage resolution has no durable seal to
+    consult; an edge recorded before an explicit ``session_reset`` must still
+    not redirect a turn onto the closed conversation ("explicit closures and
+    unknown terminal reasons do not authorize a redirect", AGENTS.md).
+
+    Only a clean row read counts: a missing row, an unavailable profile DB or
+    an old Agent without the read API returns False so legacy sidecar
+    behaviour stays. A continuation that rotated again (``end_reason ==
+    "compression"``) is not closed — the caller keeps walking the lineage.
+    """
+    from api.profiles import _PROFILE_ID_RE, _resolve_profile_home_for_name
+
+    sid = str(continuation_sid or "")
+    profile = str(getattr(session, "profile", None) or "default")
+    if not sid or (profile != "default" and not _PROFILE_ID_RE.fullmatch(profile)):
+        return False
+    db = None
+    try:
+        path = Path(_resolve_profile_home_for_name(profile)) / "state.db"
+        if not path.is_file():
+            return False
+        db = open_compression_reads(path)
+        if not callable(getattr(db, "get_session", None)):
+            return False
+        row = db.get_session(sid)
+        if not row:
+            return False
+        # Only the observed automatic idle closure is resumable: explicit
+        # resets/closures and unknown future reasons are terminal.
+        reason = row.get("end_reason")
+        if reason == "compression":
+            return False
+        if reason not in (None, "", "idle_timeout"):
+            return True
+        return row.get("ended_at") is not None and reason != "idle_timeout"
+    except Exception:
+        logger.debug(
+            "Could not classify compression continuation closure", exc_info=True
+        )
+        return False
+    finally:
+        if db is not None:
+            db.close()
+
+
 def durable_compression_continuation(session):
     """Return (sealed, resumable tip), without making a recovery write.
 
