@@ -37,6 +37,8 @@
 
 ### Fixed
 
+- **Terminal Agent cache:** Refresh cached Agents after SSH port or Docker, Singularity, Modal and Daytona image-setting changes. Existing terminal environments keep their separate lifecycle. (#9386, thanks @webtecnica; related to #5937.)
+
 - **Docker managed Node dependency:** the WebUI image now includes `libatomic1`, needed by the Agent-managed Node binary to load `libatomic.so.1`. Thanks @Notaloop763. (#9710)
 
 - **A non-string `base_url` on a custom or provider config record no longer becomes a URL string or carries that record's key into context-length lookups (#9161, fixes #8982).** When a `custom_providers` entry or `providers.<id>` record had a non-string `base_url` (for example `base_url: 123`), `_custom_record_base_url` and session context-length lookup resolution previously stringified it (or raised `AttributeError` when scanning custom entries) and could pass that custom/provider record's key into `get_model_context_length`. Those config lookup paths now treat a non-string `base_url` as absent for endpoint ownership and withhold the malformed custom/provider record's key from the lookup; a model block's own configured `api_key` and caller-supplied URL handling outside those config lookup paths keep their existing behavior. Thanks @webtecnica.
